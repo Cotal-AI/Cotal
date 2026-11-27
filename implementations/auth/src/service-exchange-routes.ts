@@ -258,7 +258,7 @@ export async function handleExchange(req: IncomingMessage, res: ServerResponse, 
       if (view !== undefined || ttlSec !== undefined) return send(res, 400, { error: "conversation resume cannot mint a bearer" });
       const answer = checkConversationResumeExchange(ctx.dir, owner, actor, actorToken, conversationResume);
       if (answer.status === 401) return refuseExchange(res, ctx, policy, peer, peerThrottled, "refused an agent exchange: conversation resume was refused", 401, answer.body);
-      return send(res, answer.status, answer.body);
+      return send(res, answer.status, answer.body, answer.status === 503 ? { "retry-after": "5" } : {});
     }
     try {
       const grant = ledgerAuthorizeAgentExchange(ctx.dir, owner, actor, actorToken);
@@ -370,7 +370,7 @@ function sendExchangeError(
   if (e instanceof ConnectRateLimited) return sendRateLimited(res, e);
   if (isLocalFilesystemFault(e)) {
     console.error(`auth-service: ${label} (authority row store fault): ${reason}`);
-    return send(res, 503, { error: reason });
+    return send(res, 503, { error: reason }, { "retry-after": "5" });
   }
   if (e instanceof ManagerSelectionRefusal) {
     console.error(`auth-service: ${label}: ${reason}`);

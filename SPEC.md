@@ -1432,21 +1432,27 @@ actor lifecycle and root credential, the grant digest and the issued deadline be
 broker credential that outlasts the bearer. It rechecks the grant, its ancestor envelope, and the
 live root against this evidence, including after restart. A missing, malformed, deleted, or
 conflicting authority record that proves the store says no triggers eviction on the next scan,
-with no grace period. A complete pass waits at most one second before starting the next pass. An
-unreachable reader, transient local row-read fault, or unclassified store error retains the
-receipt and retries without an eviction decision. Local row-read faults on `/exchange` likewise
-answer 503 rather than a definitive 401 refusal.
+with no grace period. Each pass scans at most 64 receipt sequence entries before yielding 100
+milliseconds, and a complete pass waits at most one second before starting the next pass, so
+detection grows linearly with active receipt count (past one second above roughly 640 receipts,
+with up to four concurrent evictions in flight). An unreachable reader, local row-space fault, or
+unclassified store error retains the receipt and retries without an eviction decision. Row-level
+read faults before secret verification on `/exchange` refuse with the same 401 and peer-budget
+charge as an absent grant; row-space or post-secret row-read faults on `/exchange` answer 503 with
+an integer-seconds `Retry-After` header rather than a definitive 401 refusal.
 The authority requests verified native eviction through delivery-admin for the exact broker
 connection. An unanswered target broker does not verify absence. Lifecycle retirement also evicts
-through its existing barrier. If eviction cannot complete, the authority is rolled back to a
-release without the reconciler, the delivery daemon does not support exact connection eviction, or
-an older delivery daemon on a multi-server broker reports verified absence without a reply from
-the target server, a revoked socket can retain its minted grants until expiry, up to 3600 seconds
-instead of 300. A cooperating endpoint closes sooner on definitive refusal at its next renewal,
-normally within about 1800 to 1980 seconds when the exchange can answer directly. Behind a shared
-public reverse-proxy peer bucket saturated by unauthenticated probing, refused exchanges answer
-429 instead of 401, so the revoked seat retries rather than self-closing until the peer bucket
-drains or its broker credential expires, still within the 3600-second maximum.
+through its existing barrier. If eviction cannot complete, the authority cannot read the row or the
+store (such as a folder permission fault, missing reader permission, or JetStream outage), the
+authority is rolled back to a release without the reconciler, the delivery daemon does not support
+exact connection eviction, or an older delivery daemon on a multi-server broker reports verified
+absence without a reply from the target server, a revoked socket can retain its minted grants until
+expiry, up to 3600 seconds instead of 300. A cooperating endpoint closes sooner on definitive
+refusal at its next renewal, normally within about 1800 to 1980 seconds when the exchange can
+answer directly. Behind a shared public reverse-proxy peer bucket saturated by unauthenticated
+probing, refused exchanges answer 429 instead of 401, so the revoked seat retries rather than
+self-closing until the peer bucket drains or its broker credential expires, still within the
+3600-second maximum.
 It cannot use that connection credential to open another socket or
 exchange for a fresh bearer. Operations that independently recheck live authority still refuse.
 

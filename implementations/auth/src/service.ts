@@ -1457,11 +1457,11 @@ export function makePublicHandler(
   return (req, res) => {
     // Global concurrent-admission cap: total public work is bounded regardless of source — and
     // (its own counter) can never consume the loopback face's capacity.
-    if (inFlight >= PUBLIC_MAX_IN_FLIGHT) return send(res, 503, { error: "busy - retry shortly" });
+    if (inFlight >= PUBLIC_MAX_IN_FLIGHT) return send(res, 503, { error: "busy - retry shortly" }, { "retry-after": "5" });
     inFlight++;
     // Hard request deadline: a stalled or slow-dripping request is answered and cut, never held.
     const deadline = setTimeout(() => {
-      if (!res.headersSent) send(res, 503, { error: "request deadline exceeded" });
+      if (!res.headersSent) send(res, 503, { error: "request deadline exceeded" }, { "retry-after": "5" });
       req.destroy();
     }, PUBLIC_DEADLINE_MS);
     res.on("close", () => {

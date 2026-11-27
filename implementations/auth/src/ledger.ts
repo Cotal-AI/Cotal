@@ -34,7 +34,7 @@
  * live grant from the operator).
  */
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
   EpEnvelopeError,
@@ -57,7 +57,7 @@ import {
   type RunDelegation,
 } from "@cotal-ai/core";
 import { grantCommandLine } from "./grant-command.js";
-import { chatSessionAliasPresent } from "./chat-session-row.js";
+import { assertSessionsDirectory, chatSessionAliasPresent } from "./chat-session-row.js";
 import type { ActorGrant } from "./idp.js";
 import type { ValidatedUserToken } from "./token.js";
 import type { AclResolver } from "./permissions.js";
@@ -157,6 +157,11 @@ function assertRowSpaceDirectory(dir: string, kind: ActorKind): string | undefin
   }
   if (stat.isSymbolicLink() || !stat.isDirectory())
     throw definitiveLedgerRefusal(`${path}: actor row space must be a real directory, not a symlink or non-directory`);
+  try {
+    accessSync(path, constants.R_OK | constants.X_OK);
+  } catch (e) {
+    throw new Error(`${path}: actor row space cannot be inspected (${e instanceof Error ? e.message : String(e)})`, { cause: e });
+  }
   return path;
 }
 
@@ -881,16 +886,21 @@ export function ledgerAuthorizeAgentExchange(
 } {
   const deny = () =>
     definitiveLedgerRefusal("agent exchange refused: unknown agent or wrong secret - if this agent should exist, respawn it (`cotal spawn`) to rotate its grant");
+  assertSessionsDirectory(dir);
+  const managedSpace = assertRowSpaceDirectory(dir, "managed-agent");
   let row: ActorRow | undefined;
   try {
-    // Reader isolation: a chat alias is refused with the SAME sentence as every other
-    // failure here, so this unauthenticated surface never reveals that a chat session exists.
+    // Reader isolation: a chat alias or unreadable per-actor row before secret verification refuses
+    // with the SAME counted 401 sentence as a missing row, so an unauthenticated caller cannot tell
+    // whether an actor or chat row exists or bypass the face's refused-exchange budget. Whole
+    // row-space directory faults (`assertRowSpaceDirectory` above) behave identically for existing
+    // and absent actors and propagate as 503.
     if (chatSessionAliasPresent(dir, owner, actor)) throw deny();
-    row = findManagedActor(dir, owner, actor);
+    row = managedSpace ? findManagedActor(dir, owner, actor) : undefined;
   } catch (e) {
-    if (isDefinitiveLedgerRefusal(e) || (e instanceof EpEnvelopeError && e.cause === undefined))
-      throw deny(); // a corrupt row denies exactly like a missing one on this unauthenticated surface
-    throw e; // a transient local filesystem fault cannot read the row and is NOT a credential denial
+    if (!isDefinitiveLedgerRefusal(e) && typeof (e as { cause?: NodeJS.ErrnoException } | null)?.cause?.code === "string")
+      console.error(`auth-service: agent exchange row read failed before secret check: ${e instanceof Error ? e.message : String(e)}`);
+    throw deny();
   }
   if (!row?.tokenHash) throw deny();
   const presented = Buffer.from(hashActorToken(actorToken), "hex");

@@ -98,7 +98,7 @@ const { spawn } = await import("node:child_process");
 const { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync, chmodSync, renameSync, symlinkSync } = await import("node:fs");
 
 if (!connectionCase) {
-  for (const mode of ["retirement", "short", "revocation", "damage", "continuity"]) {
+  for (const mode of ["retirement", "short", "revocation", "damage", "js-outage", "continuity"]) {
     const result = await new Promise<number>((resolve, reject) => {
       const child = spawn(process.execPath, [...process.execArgv, process.argv[1]!], {
         env: { ...process.env, SMOKE_MANAGED_CONNECTION_CASE: mode }, stdio: "inherit",
@@ -138,7 +138,7 @@ const {
   createSpaceAuth, isReachable, mintCreds, newIdentity, serverConfig, setupSpaceStreams,
   principalKey, registry, dmStream, dlvStream, openAclRegistry,
   createEndpointStreams, connzRequestSubject, MEMBERSHIP_INBOX_PREFIX, mintMembershipObserverCreds,
-  epAuthBucket, credRowKey, livenessSubject, userInboxConnId, dmDurable, unicastSubject, recordsBucket, uidReservationKey, mintLifecycleUid,
+  epAuthBucket, credRowKey, lifecycleHeadKey, livenessSubject, userInboxConnId, dmDurable, unicastSubject, recordsBucket, uidReservationKey, mintLifecycleUid,
 } = await import("@cotal-ai/core");
 const { connect, credsAuthenticator, tokenAuthenticator, NoRespondersError, RequestError } = await import("@nats-io/transport-node");
 const { JetStreamApiError, jetstream, jetstreamManager } = await import("@nats-io/jetstream");
@@ -269,14 +269,14 @@ async function waitAuthReady(ms = 15000): Promise<void> {
   }
   throw new Error(`auth service did not become ready under ${dir} in ${ms}ms`);
 }
-async function agentExchange(actor: string, actorToken: string, owner: string): Promise<{ status: number; body: { token?: string; error?: string } }> {
+async function agentExchange(actor: string, actorToken: string, owner: string): Promise<{ status: number; retryAfter: string | null; body: { token?: string; error?: string } }> {
   const info = loadAuthServiceInfo(dir)!;
   const res = await fetch(`${info.url}/exchange`, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${info.cap}` },
     body: JSON.stringify({ owner, actor, actorToken }),
   });
-  return { status: res.status, body: (await res.json().catch(() => ({}))) as { token?: string; error?: string } };
+  return { status: res.status, retryAfter: res.headers.get("retry-after"), body: (await res.json().catch(() => ({}))) as { token?: string; error?: string } };
 }
 const managedRowPath = (owner: string) => join(managedActorLedgerDir(dir), ledgerRowFilename(owner, AGENT));
 
@@ -488,10 +488,15 @@ async function verifyDamagedAuthority(owner: string, signingSeed: string, read: 
     assert.equal((await agentExchange(actor, files.actorToken, owner)).status, 401);
     return () => writeFileSync(path, raw);
   });
-  // Transient local filesystem row-read fault (`chmod 0` -> EACCES when unprivileged):
-  // "the row could not be read", NOT "the row says no". Sweep MUST keep & retry (never evict the
-  // healthy resident socket), and `/exchange` MUST answer 503 (never a definitive 401 refusal).
-  if (typeof process.getuid === "function" && process.getuid() !== 0) {
+  // Folder-level EACCES (`chmod 0` on `actors/managed` when unprivileged): "the authority cannot read
+  // the row space", NOT "the row says no". Sweep MUST keep & retry (never evict the healthy resident
+  // socket), and `/exchange` MUST answer 503 with positive integer `Retry-After` seconds (identical
+  // for existing and absent actors, charging zero against the 30/min peer budget). Row-level `chmod 0`
+  // on an individual `<actor>.json` before secret verification returns 401 and charges once (proven in
+  // `connect-limit.smoke.ts`).
+  if (typeof process.getuid !== "function" || process.getuid() === 0) {
+    console.warn(`SKIP: int2-revoke-hold EACCES folder-fault cell skipped (uid=${typeof process.getuid === "function" ? process.getuid() : "n/a"})`);
+  } else {
     const ex = await agentExchange(actor, files.actorToken, owner);
     assert.equal(ex.status, 200);
     const name = userInboxConnId(owner, actor);
@@ -499,15 +504,16 @@ async function verifyDamagedAuthority(owner: string, signingSeed: string, read: 
     const observed = (await read(false)).find((seat) => seat.name === name);
     assert(observed);
     try {
-      chmodSync(path, 0);
+      chmodSync(dirPath, 0);
       try {
         const faultEx = await agentExchange(actor, files.actorToken, owner);
-        assert.equal(faultEx.status, 503, `transient row-read fault at /exchange must return 503, got ${faultEx.status}: ${JSON.stringify(faultEx.body)}`);
+        assert.equal(faultEx.status, 503, `folder-level EACCES at /exchange must return 503, got ${faultEx.status}: ${JSON.stringify(faultEx.body)}`);
+        assert.equal(faultEx.retryAfter, "5", `503 at /exchange must carry Retry-After: 5, got ${faultEx.retryAfter}`);
         await wait(2500);
-        assert((await read(false)).some(({ cid }) => cid === observed.cid), "transient row-read fault must NOT evict the healthy resident socket");
-      } finally { chmodSync(path, 0o600); }
+        assert((await read(false)).some(({ cid }) => cid === observed.cid), "folder-level EACCES must NOT evict the healthy resident socket");
+      } finally { chmodSync(dirPath, 0o700); }
     } finally { await witness.close(); }
-    console.log("transient row-read fault (EACCES) kept resident socket open across sweep and returned 503 at /exchange");
+    console.log("folder-level EACCES kept resident socket open across sweep and returned 503 + Retry-After: 5 at /exchange");
   }
   // Leader-read transient / unknown errors (`503` JetStreamApiError, `no-responders` RequestError,
   // and an unknown `Error`) on the connect reader MUST keep & retry and never call evict on a
@@ -572,6 +578,24 @@ async function verifyDamagedAuthority(owner: string, signingSeed: string, read: 
   await damage("malformed native UID custody", async () => {
     await recordsKv.put(reservationKey, "{}");
     return () => recordsKv.put(reservationKey, reservation.value);
+  });
+  await damage("ledger row lifecycleUid change", async () => {
+    writeFileSync(path, JSON.stringify({ ...JSON.parse(raw), lifecycleUid: mintLifecycleUid() }), { mode: 0o600 });
+    return () => writeFileSync(path, raw);
+  });
+  await damage("superseded lifecycle head", async () => {
+    const hKey = lifecycleHeadKey(owner, actor);
+    const headEntry = await recordsKv.get(hKey);
+    assert(headEntry);
+    await recordsKv.put(hKey, JSON.stringify({ ...headEntry.json<Record<string, unknown>>(), currentCredentialId: mintLifecycleUid() }));
+    return () => recordsKv.put(hKey, headEntry.value);
+  });
+  await damage("garbled credential row", async (id) => {
+    const key = credRowKey(lifecycleUid, id);
+    const entry = await authKv.get(key);
+    assert(entry);
+    await authKv.put(key, "{not-json");
+    return () => authKv.put(key, entry.value);
   });
   const collision = async (family: "actors" | "chat-sessions") => {
     const rowDir = join(dir, family);
@@ -715,6 +739,14 @@ scenario: try {
   });
   const cookie = signup.headers.get("set-cookie")!.split(";")[0];
   const approve = (userCode: string) => approveDevice({ base, cookie, origin }, userCode);
+  if (connectionCase === "js-outage") {
+    const { runJetStreamOutageProbe } = await import("./_jetstream-outage-probe.js");
+    await runJetStreamOutageProbe({
+      port0: PORT, server: SERVER, space: SPACE, dir, home, store, idpBase: base,
+      clientId: CLIENT_ID, approve, spawnAuthService, waitAuthReady, agentExchange,
+    });
+    break scenario;
+  }
 
   const prepared = await cotalAuthProvider.prepareServer({
     store,
