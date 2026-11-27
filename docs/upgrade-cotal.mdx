@@ -306,6 +306,9 @@ npm at the running CLI's version. A tag, a range, or an omitted spec installs th
 and records `pkg@version` when npm has it cached. An unsuccessful offline repair names the
 affected extensions and still exits 0. When another reconcile already holds the connector lock, the
 command prints `waiting for another connector reconcile to finish` and waits.
+When the registry is unreachable or npm is offline, a manual `cotal update --self` reconciles
+out-of-date built-ins from the installed CLI and first-party operator extensions from npm's cache.
+It leaves the CLI in place and tells you what to run if extensions still need reconciliation.
 On Linux and macOS, `cotal update --self` also removes abandoned extension staging copies
 from the selected connector configuration, even when the CLI is current. Both `cotal update`
 and `cotal update --self` check the previous retained configuration recorded by the selected

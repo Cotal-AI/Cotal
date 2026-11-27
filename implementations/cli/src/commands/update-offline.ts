@@ -6,6 +6,7 @@ import {
   claimUpdateClosureAccess,
   extensionMutationLockPath,
   inspectLock,
+  inheritConnectorConfig,
   extensionPackageDir,
   installedExtensionPackage,
   isExtensionPathSpec,
@@ -14,8 +15,11 @@ import {
   extensionsDir,
   type InstalledExtension,
 } from "@cotal-ai/workspace";
+import { displayRemedy } from "../lib/self-exec.js";
+import { readUpdatePending } from "../lib/update-pending.js";
 import { SEED_BUILTINS } from "../seed/paths.js";
 import { acquireReconcileLock } from "../seed/lock.js";
+import { seedDowngradeRefusal } from "../seed/reconcile.js";
 import { operatorInstallDiffers } from "../seed/verify.js";
 import { stageSeedPayload } from "../seed/store.js";
 import { c } from "../ui.js";
@@ -23,19 +27,35 @@ import { ExtensionAddInterrupted, installExtensionSet, type ExtensionInstallRequ
 import { message } from "./update-process.js";
 import type { UpdateRuntime } from "./update.js";
 
-/** Repair installed packages at this release from local payloads, without activating a new generation. */
-export async function repairOfflineExtensions(current: string, rt: UpdateRuntime, admit: () => Promise<boolean>): Promise<void> {
+/** Inherit the running CLI's generation before repairing its packages, without selecting a space. */
+export async function reconcileOfflineSkew(current: string, rt: UpdateRuntime): Promise<void> {
+  try {
+    const downgrade = seedDowngradeRefusal(current);
+    if (downgrade) throw downgrade;
+    inheritConnectorConfig();
+    await repairOfflineExtensions(current, rt, undefined, true);
+  } catch (error) {
+    if (error instanceof ExtensionAddInterrupted) throw error;
+    rt.err(c.yellow(`Offline extension repair did not finish: ${message(error)}`));
+  } finally {
+    if (readUpdatePending(current).kind !== "none")
+      rt.out(displayRemedy("Extension reconciliation is still pending. When npm can reach the configured registry and offline mode is off, run `cotal update --self` again."));
+  }
+}
+
+/** Repair installed packages from local payloads without activating services. */
+export async function repairOfflineExtensions(current: string, rt: UpdateRuntime, admit?: () => Promise<boolean>, skewed = false): Promise<void> {
   const builtIns = new Set(Object.values(SEEDED_EXTENSIONS).map(entry => entry.pkg));
   const report = (pkg: string, detail: string) => rt.err(c.yellow(`Offline extension repair for ${pkg}@${current} did not finish: ${detail}`));
   let names: string[];
   try {
-    names = repairNames(current, rt, builtIns);
+    names = repairNames(current, rt, builtIns, skewed);
   } catch (error) {
     rt.err(c.yellow(`Offline extension repair did not finish: ${message(error)}`));
     return;
   }
   if (!names.length) return;
-  if (!await admit()) return finishRefused(current, rt, builtIns, report);
+  if (admit && !await admit()) return finishRefused(current, rt, builtIns, report);
   const release: (() => void)[] = [];
   try {
     // Same order as the online reconcile: closure, then the reconcile lock, then the mutation lock.
@@ -58,7 +78,7 @@ export async function repairOfflineExtensions(current: string, rt: UpdateRuntime
       const pkg = SEEDED_EXTENSIONS[name].pkg;
       let request: ExtensionInstallRequest | undefined;
       try {
-        request = stagedSeedRepair(current, rt, report, name);
+        request = stagedSeedRepair(current, rt, report, name, skewed);
       } catch (error) {
         if (error instanceof ExtensionAddInterrupted) throw error;
         report(pkg, message(error));
@@ -73,10 +93,10 @@ export async function repairOfflineExtensions(current: string, rt: UpdateRuntime
       }
     }
     // Admission is checked again after the built-ins. A healthy operator is not named for a refusal that came too late for it.
-    if (!await admit()) {
+    if (admit && !await admit()) {
       finishRefused(current, rt, builtIns, report);
     } else {
-      for (const request of operatorRepairs(current, rt, builtIns)) {
+      for (const request of operatorRepairs(current, rt, builtIns, skewed)) {
         try {
           await installExtensionSet([request], line => rt.err(line), { offline: true });
         } catch (error) {
@@ -100,32 +120,32 @@ function finishRefused(current: string, rt: UpdateRuntime, builtIns: ReadonlySet
 
 /** Packages a repair would touch. This reads the installed copies and writes nothing.
  *  One built-in that cannot be read is named and skipped. The others are still listed. */
-function repairNames(current: string, rt: UpdateRuntime, builtIns: ReadonlySet<string>): string[] {
+function repairNames(current: string, rt: UpdateRuntime, builtIns: ReadonlySet<string>, skewed = false): string[] {
   const entries = rt.extensions();
   const seeded = SEED_BUILTINS.flatMap(name => {
     const pkg = SEEDED_EXTENSIONS[name].pkg;
     const entry = entries.find(item => item.pkg === pkg);
     if (entry === undefined) return [];
     try {
-      return bundledInstallTorn(pkg, entry, current) ? [pkg] : [];
+      return bundledNeedsRepair(pkg, entry, current, skewed) ? [pkg] : [];
     } catch (error) {
       rt.err(c.yellow(`Offline extension repair for ${pkg}@${current} did not finish: ${message(error)}`));
       return [];
     }
   });
-  const operators = entries.flatMap(entry => offlineNpmRepair(entry, current, builtIns) ? [entry.pkg] : []);
+  const operators = entries.flatMap(entry => offlineNpmRepair(entry, current, builtIns, skewed) ? [entry.pkg] : []);
   return [...seeded, ...operators];
 }
 
 /** Copy one torn built-in's shipped payload and return its install request. A missing payload or a package that cannot be read is named and does not stop the others. */
-function stagedSeedRepair(current: string, rt: UpdateRuntime, report: (pkg: string, detail: string) => void, name: string): ExtensionInstallRequest | undefined {
+function stagedSeedRepair(current: string, rt: UpdateRuntime, report: (pkg: string, detail: string) => void, name: string, skewed: boolean): ExtensionInstallRequest | undefined {
   const pkg = SEEDED_EXTENSIONS[name].pkg;
   const entry = rt.extensions().find(item => item.pkg === pkg);
   if (entry === undefined) return undefined;
   try {
     // A package that cannot be read throws here. Catching it keeps the other built-ins and the operator repairs going.
-    if (!bundledInstallTorn(pkg, entry, current)) return undefined;
-    return { pkg, version: current, spec: stageSeedPayload(current, name, { force: true }), source: "seeded" as const };
+    if (!bundledNeedsRepair(pkg, entry, current, skewed)) return undefined;
+    return { pkg, version: current, spec: stageSeedPayload(current, name, { force: true, bundledOnly: skewed }), source: "seeded" as const };
   } catch (error) {
     report(pkg, message(error));
     return undefined;
@@ -188,15 +208,15 @@ function unreadablePackage(pkg: string): NodeJS.ErrnoException | undefined {
 }
 
 /** First-party npm extensions recorded at this release whose install is not the one npm would restore. */
-function operatorRepairs(current: string, rt: UpdateRuntime, builtIns: ReadonlySet<string>): ExtensionInstallRequest[] {
-  return rt.extensions().flatMap(entry => offlineNpmRepair(entry, current, builtIns)
+function operatorRepairs(current: string, rt: UpdateRuntime, builtIns: ReadonlySet<string>, skewed: boolean): ExtensionInstallRequest[] {
+  return rt.extensions().flatMap(entry => offlineNpmRepair(entry, current, builtIns, skewed)
     ? [{ pkg: entry.pkg, version: current, spec: `${entry.pkg}@${current}` }] : []);
 }
 
-/** A recorded built-in at this release whose package or entry file is not usable.
+/** A recorded built-in whose generation differs or whose package or entry file is not usable.
  *  A permission error is not damage: the online install check reports that the same way. */
-function bundledInstallTorn(pkg: string, entry: InstalledExtension, current: string): boolean {
-  if (entry.version !== current) return false;
+function bundledNeedsRepair(pkg: string, entry: InstalledExtension, current: string, skewed: boolean): boolean {
+  if (entry.version !== current) return skewed;
   let installed: ReturnType<typeof installedExtensionPackage>;
   try {
     installed = installedExtensionPackage(pkg);
@@ -210,8 +230,8 @@ function bundledInstallTorn(pkg: string, entry: InstalledExtension, current: str
 }
 
 /** A path spec keeps its own source. A missing spec or a tag or range installs `pkg@version` from the cache. */
-function offlineNpmRepair(entry: InstalledExtension, current: string, builtIns: ReadonlySet<string>): boolean {
-  if (!entry.pkg.startsWith("@cotal-ai/") || builtIns.has(entry.pkg) || entry.version !== current) return false;
+function offlineNpmRepair(entry: InstalledExtension, current: string, builtIns: ReadonlySet<string>, skewed: boolean): boolean {
+  if (!entry.pkg.startsWith("@cotal-ai/") || builtIns.has(entry.pkg) || (!skewed && entry.version !== current)) return false;
   if (typeof entry.spec === "string" && isExtensionPathSpec(entry.spec)) return false;
   return operatorInstallDiffers({ ...entry, spec: `${entry.pkg}@${current}` }, current) !== undefined;
 }

@@ -309,8 +309,8 @@ A runtime bundled with the desktop app refuses `update --self` before changing i
 Update that app with its signed platform installer so the app, CLI and runtime stay together.
 
 If npm is missing from `PATH`, `update --self` exits 1 and `update --check` reports partial results
-with exit 4. Install npm or add it to `PATH`, then retry. A registry connection failure still
-leaves the installation unchanged without failing `update --self`.
+with exit 4. Install npm or add it to `PATH`, then retry. A registry connection failure does not fail
+`update --self` or replace the CLI. A manual run can still reconcile out-of-date extensions locally.
 On Linux and macOS, an installed self-update restores owner write access to its own connector
 directories before staging a release. If it cannot make those directories writable, it names the
 directory to fix and stops before staging.
@@ -558,8 +558,9 @@ keeps a single attempt. If npm reports a refused connection to the proxy set by 
 `HTTPS_PROXY`, manual `cotal update --self` fails and leaves installed packages unchanged. Check those
 proxy settings and retry. For a refused proxy set in npm configuration, the command names the
 `https-proxy` or `proxy` setting to check and exits 0 without replacing installed packages. Cotal
-neither prints the proxy URL nor bypasses it. An unavailable registry without a confirmed proxy
-refusal remains a no-op.
+neither prints the proxy URL nor bypasses it. When the registry is unreachable and no proxy refusal
+is detected, a manual run can still reconcile out-of-date bundled extensions from the installed CLI
+and first-party operator extensions from npm's cache.
 If npm is in offline mode and the latest-version lookup misses Cotal's temporary cache,
 `cotal update --self` reports that the check was skipped and exits 0. It does not retry with network
 access or replace the CLI. A manual run can repair a missing or empty bundled connector from the
@@ -569,6 +570,9 @@ existing cache and the usual continuity checks. A tag, a range, or an omitted sp
 exact version and records `pkg@version`. It names any extensions it could not repair and does
 not stop agents or restart the daemon for this repair. When another reconcile already holds the
 connector lock, the command prints `waiting for another connector reconcile to finish` and waits.
+When extension versions differ from the installed CLI, a manual run also reconciles those versions
+without downloading packages. If work remains, the command tells you what to run once the registry
+is available.
 Before the lookup, the updater can still recover an interrupted update or finish a pending
 extension promotion. It reports a completed promotion separately. Run the command with npm offline
 mode disabled to check for a newer release.

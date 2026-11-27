@@ -5,6 +5,7 @@ import { isIP, SocketAddress } from "node:net";
 import { join } from "node:path";
 import { oneLine, processStartToken, recordUpdateDeferral, type OutputWarning } from "@cotal-ai/workspace";
 import { displayRemedy } from "../lib/self-exec.js";
+import { readUpdatePending } from "../lib/update-pending.js";
 import { c } from "../ui.js";
 import { type CommandResult, RegistryUnavailable, StagingTimeout, parseNpmVersion, failure, message } from "./update-process.js";
 import type { UpdateRuntime } from "./update.js";
@@ -59,7 +60,7 @@ function npmOfflineCacheMiss(result: CommandResult): boolean {
   catch { return false; }
 }
 
-export async function handleLatestVersionFailure(latest: LatestVersionFailure, current: string, rt: UpdateRuntime, unavailable: string, promotionRecovered: boolean, permissionsRestored = false): Promise<number> {
+export async function handleLatestVersionFailure(latest: LatestVersionFailure, current: string, rt: UpdateRuntime, unavailable: string, promotionRecovered: boolean, permissionsRestored = false, repair?: (skewed: boolean) => Promise<void>): Promise<number> {
   if (latest.missingNpm) {
     if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateDeferral(current, "waiting for npm availability", true);
     rt.err(c.red(`✗ cotal-ai version check failed: ${latest.error}. ${MISSING_NPM_REMEDY}`));
@@ -71,6 +72,7 @@ export async function handleLatestVersionFailure(latest: LatestVersionFailure, c
     if (promotionRecovered) rt.out("Completed an interrupted extension promotion.");
     if (permissionsRestored) rt.out("Restored owner write permission on the Cotal connector configuration; no installed packages were replaced.");
     rt.out(`${latest.error}. The latest-version check was skipped.`);
+    if (repair) await repair(readUpdatePending(current).kind === "version-mismatch");
     return 0;
   }
   if (!latest.npmResult || !(releaseReadError(latest.npmResult, "cotal-ai version check failed") instanceof RegistryUnavailable)) {
@@ -88,6 +90,12 @@ export async function handleLatestVersionFailure(latest: LatestVersionFailure, c
       rt.out(`The npm proxy refused the connection (ECONNREFUSED). No installed packages were replaced. Check \`${setting}\` in your npm configuration, then retry.`);
       return 0;
     }
+  }
+  if (repair && readUpdatePending(current).kind === "version-mismatch") {
+    rt.onOfflineVersionCheckSkipped?.();
+    rt.out("The registry cannot be reached. The latest-version check was skipped.");
+    await repair(true);
+    return 0;
   }
   rt.out(unavailable);
   return 0;
