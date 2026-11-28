@@ -4355,8 +4355,10 @@ process.exit(result.status ?? 93);
               const updater = spawn(cliNode, [cliEntry, "update", ...flags], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"], timeout: 240_000, killSignal: "SIGKILL" });
               let out = "", err = "";
               updater.stdout.on("data", b => { out += String(b); }); updater.stderr.on("data", b => { err += String(b); });
-              const code = await new Promise<number | null>((resolve, reject) => { updater.once("error", reject); updater.once("close", resolve); });
-              return { code, out, output: out + err };
+              const { code, signal } = await new Promise<{ code: number | null; signal: string | null }>((resolve, reject) => {
+                updater.once("error", reject); updater.once("close", (code, signal) => resolve({ code, signal }));
+              });
+              return { code, out, output: `${signal ? `update terminated by ${signal}\n` : ""}${err}${out}` };
             };
             type Service = { version: string; pid: number; generation?: { waiting: string }; managers?: { state: string; space: string }[] };
             const observeService = async () => resultOf(await ask(paths.socket, { op: "status" }, 5000)) as Service;

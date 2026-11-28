@@ -2,7 +2,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { clearConnectorActivationDeferral, connectorConfigDir, connectorConfigModeProblem, deferredConnectorReconciliation, deferredUpdateActivation, installationWriter, loadExtensionsManifest, logicalExecutionEntry, recordConnectorReconciliationProgress, updateActivationBlocked } from "@cotal-ai/workspace";
+import { connectorConfigDir, connectorConfigModeProblem, deferredConnectorReconciliation, deferredUpdateActivation, installationWriter, loadExtensionsManifest, logicalExecutionEntry, recordConnectorReconciliationProgress, updateActivationBlocked } from "@cotal-ai/workspace";
 import { observeExecutionVersion, selectExecutionProgram } from "../cotal.js";
 import { fileURLToPath } from "node:url";
 import type { HostedManager } from "./protocol.js";
@@ -118,8 +118,9 @@ export function watchDaemonGeneration(version: string, changed: (version: string
     recordConnectorReconciliationProgress(next, finishing, Date.now() + 600_000);
     busy = true;
     void reconcileInstalledGeneration(true).then(() => {
-      if (installedGenerationVersion() !== next || connectorConfigModeProblem(true)) throw new Error("the installation or connector configuration changed during reconciliation");
-      clearConnectorActivationDeferral(entry, next);
+      // The updater clears its own deferral. Do not take the closure lock on the daemon's
+      // event loop, where a concurrent updater can hold it while awaiting daemon status.
+      if (deferredConnectorReconciliation(entry, next)) throw new Error("the installed updater did not clear its connector deferral");
     }).catch((error: unknown) => {
       if (closed) return;
       const reason = error instanceof Error ? error.message : String(error);
