@@ -52,6 +52,7 @@ import {
   bindGoal,
   createGoal,
   commitGoalResult,
+  deriveReplySubject,
   settleGoalUncertain,
   goalRefOf,
   submissionFingerprint,
@@ -69,6 +70,7 @@ import {
 } from "@cotal-ai/core";
 import { Cancelled, EffectError, digest, type JournalEntry } from "@cotal-ai/lang";
 import { MeshHandler, EpfSettleWatcher, startRun, driveRun, migrateRun, commitMigration, canonicalCwd } from "../src/index.js";
+import { SPAWN_ACCEPT_DEADLINE_MS, SPAWN_CWD_LOOKUP_ATTEMPTS, SPAWN_CWD_TIMEOUT_BUDGET_MS } from "../src/mesh-handler-shared.js";
 // Package imports, not sibling source paths: this package's typecheck pins rootDir to its own tree,
 // so a source import from another package fails TS6059. The fixture entries that mutate core or
 // lang source therefore rebuild that package before the suite runs and after the restore.
@@ -365,13 +367,15 @@ const despawnHandler = (ctx: EpServeContext): unknown => {
  *  does not resolve here is refused here; there is no form of it the caller may still dispatch. */
 let holdResolveOnceFor: string | undefined;
 let heldResolve: Promise<unknown> | undefined;
+let scriptedResolve: ((ctx: EpServeContext) => Promise<unknown>) | undefined;
 const resolveRequests: string[] = [];
 const resolveCwdHandler = (ctx: EpServeContext): unknown => {
   const asked = String(((ctx.request.args ?? {}) as { cwd?: unknown }).cwd);
   resolveRequests.push(asked);
+  if (scriptedResolve) return scriptedResolve(ctx);
   if (asked === holdResolveOnceFor) {
     holdResolveOnceFor = undefined;
-    return heldResolve = wait(31_000).then(() => resolveCwd(asked));
+    return heldResolve = wait(SPAWN_ACCEPT_DEADLINE_MS + 1_000).then(() => resolveCwd(asked));
   }
   return resolveCwd(asked);
 };
@@ -778,6 +782,78 @@ const journalEntries = async (runId: string, kind: string): Promise<JournalEntry
       && spawnInvokes.length === invokesBefore + 1,
     { error: first instanceof Error ? first.message : undefined, resolution, requests: resolveRequests.slice(requestsBefore), submits: spawnInvokes.length - invokesBefore });
 }
+
+// Hold replies on a real route to exercise the client's timeout and abort, not a synthetic error.
+async function checkResolveWait(phase: "first" | "between" | "second" | "timeout" | "malformed"): Promise<void> {
+  const handler = mk(`sp-resolve-${phase}`);
+  const step = stepCtx(token(`cwd${phase}`));
+  const askedBefore = resolveRequests.length;
+  const spawnBefore = spawnInvokes.length;
+  const subscribe = nc.subscribe;
+  const { promise: held, resolve: release } = Promise.withResolvers<void>();
+  let firstNonce: string | undefined;
+  let cancelledAt: number | undefined;
+  const cancel = () => {
+    cancelledAt = performance.now();
+    step.cancel(phase);
+  };
+  if (phase === "between") {
+    nc.subscribe = (...args) => {
+      const sub = subscribe.apply(nc, args);
+      if (args[0].includes(".reply.")) {
+        const unsubscribe = sub.unsubscribe.bind(sub);
+        sub.unsubscribe = (...options) => {
+          unsubscribe(...options);
+          // The first request has reached its deadline and released its nonce subscription.
+          if (firstNonce && args[0].endsWith(`.${firstNonce}`)) cancel();
+        };
+      }
+      return sub;
+    };
+  }
+  scriptedResolve = async (ctx) => {
+    const attempt = resolveRequests.length - askedBefore;
+    firstNonce ??= ctx.subject.nonce;
+    if (phase === "malformed")
+      nc.publish(deriveReplySubject(SPACE, ctx.subject, { instanceId: MGR_IID, epoch: EXEC_EPOCH }), new TextEncoder().encode("{"));
+    if ((phase === "first" && attempt === 1) || (phase === "second" && attempt === 2)) {
+      // Let the broker deliver the request before cancelling its still-held reply.
+      setImmediate(cancel);
+    }
+    await held;
+    return { cwd: preparedRoot, host: "mesh-spawn-smoke-host" };
+  };
+  const started = performance.now();
+  try {
+    const outcome = await withDeadline(handler.spawn({ persona: "placed", cwd: preparedRoot, placement: PLACE }, step.ctx)
+      .then(() => undefined, (error: unknown) => error), SPAWN_CWD_TIMEOUT_BUDGET_MS + 5_000, `directory lookup ${phase}`);
+    const elapsed = performance.now() - started;
+    const attempts = resolveRequests.length - askedBefore;
+    const noSpawn = spawnInvokes.length === spawnBefore && step.bound.resolution === undefined;
+    const detail = { outcome, attempts, elapsed, cancellationMs: cancelledAt === undefined ? undefined : performance.now() - cancelledAt };
+    if (phase === "timeout") {
+      c("two directory lookup timeouts exhaust the lookup budget and fail with L4000 without spawning",
+        outcome instanceof EffectError && outcome.code === "L4000" && outcome.message.includes("no reply to manager.resolve-cwd")
+          && attempts === SPAWN_CWD_LOOKUP_ATTEMPTS && elapsed >= SPAWN_CWD_LOOKUP_ATTEMPTS * (SPAWN_ACCEPT_DEADLINE_MS - 5)
+          && elapsed <= SPAWN_CWD_TIMEOUT_BUDGET_MS + 2_000 && noSpawn, detail);
+    } else if (phase === "malformed") {
+      c("a malformed directory lookup reply fails with L4000 without another lookup or spawn",
+        outcome instanceof EffectError && outcome.code === "L4000" && outcome.message.includes("reply body on the caller's rail is not JSON")
+          && attempts === 1 && noSpawn, detail);
+    } else {
+      c(`directory lookup cancellation (${phase}) ends promptly without spawning`,
+        outcome instanceof Cancelled && outcome.reason === phase && attempts === (phase === "second" ? 2 : 1)
+          && detail.cancellationMs !== undefined && detail.cancellationMs < 3_000 && noSpawn, detail);
+    }
+  } finally {
+    scriptedResolve = undefined;
+    nc.subscribe = subscribe;
+    release();
+  }
+}
+
+for (const phase of ["first", "between", "second", "timeout", "malformed"] as const)
+  await checkResolveWait(phase);
 
 // ── 3c) malformed and missing placement refuse before allocation, never falling back ──────────
 {
@@ -1527,7 +1603,7 @@ log("winner", out.index);
 await serve2.stop();
 await Promise.allSettled(terminals);
 await nc.drain().catch(() => undefined);
-const EXPECTED_CELLS = 107;
+const EXPECTED_CELLS = 112;
 const ran = ok + fail;
 console.log(`mesh-spawn.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

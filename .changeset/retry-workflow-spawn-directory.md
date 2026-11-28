@@ -2,4 +2,4 @@
 "@cotal-ai/runtime": patch
 ---
 
-Retry an unanswered working-directory lookup once on the same manager before submitting a placed workflow spawn.
+Retry a working-directory lookup once on the same manager if it times out before a placed workflow spawn is submitted.

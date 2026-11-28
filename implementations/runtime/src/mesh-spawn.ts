@@ -32,6 +32,7 @@ import {
   readPermits,
   readSupervise,
   SPAWN_ACCEPT_DEADLINE_MS,
+  SPAWN_CWD_LOOKUP_ATTEMPTS,
   spawnDespawnTarget,
   WAIT_POLL_MS,
 } from "./mesh-handler-shared.js";
@@ -180,30 +181,31 @@ export class MeshSpawn {
    * which host resolved it. There is deliberately NO envelope `id`: a resolve binds no goal, takes
    * no reservation and allocates nothing, so a retry or a crash between the phases costs nothing.
    *
-   * EVERY failure direction is a REFUSAL. A path the target cannot resolve is not passed through as
-   * the raw string: the raw string would launch somewhere plausible on the manager's own root, which
-   * is the fail-open outcome this repair exists to remove.
+   * SPAWN_CWD_TIMEOUT_BUDGET_MS in mesh-handler-shared.ts includes the description and both
+   * lookups. The raw path is never dispatched if resolution fails.
    */
   private async resolveCwd(req: SpawnRequest, service: ResolvedService, cwd: string, instanceId: string, signal: EffectContext["signal"]): Promise<CwdResolution> {
+    const request = new AbortController();
+    signal.onCancel((reason) => request.abort(new Cancelled(reason)));
     let reply: EpAttributedReply;
-    for (let retried = false; ; retried = true) {
+    for (let attempt = 1; ; attempt += 1) {
+      if (signal.cancelled) throw new Cancelled(signal.reason ?? "cancelled");
       try {
         reply = await invokeCommand(this.nc, this.binding.space, service, "resolve-cwd", { cwd }, {
           deadlineMs: SPAWN_ACCEPT_DEADLINE_MS,
+          signal: request.signal,
         });
       } catch (err) {
-        // Only repeat an unanswered read. A reply from this instance, including a refusal,
-        // is authoritative. No spawn has been submitted yet.
-        if (!retried && err instanceof EpEnvelopeError && err.code === "deadline-exceeded" && unansweredRequest(err)) {
-          if (signal.cancelled) throw new Cancelled(signal.reason ?? "cancelled");
-          continue;
-        }
+        if (signal.cancelled) throw new Cancelled(signal.reason ?? "cancelled");
+        // Repeat only a lookup that reached its deadline without a reply for this request.
+        if (attempt < SPAWN_CWD_LOOKUP_ATTEMPTS && err instanceof EpEnvelopeError
+          && err.code === "deadline-exceeded" && unansweredRequest(err)) continue;
         throw cwdResolutionRefusal(req.persona, instanceId, cwd,
           err instanceof EpEnvelopeError && err.code === "not-found"
             ? `this manager serves no resolve-cwd command, so it can state no canonical form (${err.message})`
             : String((err as Error)?.message ?? err));
       }
-      if (retried && signal.cancelled) throw new Cancelled(signal.reason ?? "cancelled");
+      if (signal.cancelled) throw new Cancelled(signal.reason ?? "cancelled");
       break;
     }
     if (reply.reply.ok === false)
@@ -422,6 +424,8 @@ export class MeshSpawn {
             await ctx.bind({ ...(inline !== undefined ? { inline } : {}), resolution });
           }
           const spawnService = service.commands.has("spawn") ? service : await this.manager("spawn", req.placement?.instanceId);
+          if (command === "resolve-cwd" && ctx.signal.cancelled)
+            throw new Cancelled(ctx.signal.reason ?? "cancelled");
           reply = await this.invokeManager(spawnService, "spawn",
             // The run id lets a static manager that does not host this run, placed or reached through
             // the class queue, read the run's admission and bound the helper by it (SPEC 14.8).
