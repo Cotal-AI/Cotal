@@ -635,7 +635,7 @@ its message.
 `graceful:false` contract; it does not grant authority or bypass incarnation checks.
 A retry for a malformed manager ID keeps `--force` if you requested it.
 Without an agent name, `stop` refuses before contacting the space. The suggested roster and stop
-commands keep the explicit `--space` and `--server`, and the stop retry keeps the output format.
+commands keep the explicit `--space`, `--server` and output format. If you selected a manager, the roster lists only that manager's agents.
 On an open or static space, if `--on` is not a valid manager instance ID, the retry asks for both
 the agent name and the manager instance ID from the roster.
 `stop --self` uses only a verified managed seat caller and its attributed manager. It accepts no
