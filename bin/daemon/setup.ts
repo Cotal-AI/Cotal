@@ -15,7 +15,7 @@ import { ensureHostedManager, hostingPrerequisite } from "./hosting.js";
  * stay separate commands; this one does not absorb them.
  */
 import { lstatSync } from "node:fs";
-import { claimUpdateClosureAccess, codeSpan, CommandFailure, findMesh, findPreparedSpace, hasUserAuthState, keptCatalogCredentials, resolveOnPath } from "@cotal-ai/workspace";
+import { claimUpdateClosureAccess, codeSpan, CommandFailure, connectorConfigModeProblem, findMesh, findPreparedSpace, hasUserAuthState, isCommandFailure, keptCatalogCredentials, resolveOnPath } from "@cotal-ai/workspace";
 import { normalizeIdpUrl } from "@cotal-ai/auth";
 import type { DaemonPaths } from "./endpoint.js";
 import { EndpointRefusal } from "./endpoint.js";
@@ -129,7 +129,17 @@ export function installedUnitForSetup(paths: DaemonPaths, home?: string): string
 }
 
 async function ensureInstalledUnderClosure(opts: InstallOptions, steps: SetupStep[]): Promise<string | undefined> {
-  let unit = installedUnitForSetup(opts.paths, opts.daemonHome);
+  let unit: string | undefined;
+  try { unit = installedUnitForSetup(opts.paths, opts.daemonHome); }
+  catch (error) {
+    if (process.platform !== "linux" || !isCommandFailure(error) || error.code !== "CONFLICT" ||
+      !isCommandFailure(error.cause) || error.cause.code !== "PERMISSION_DENIED") throw error;
+    const gap = connectorConfigModeProblem();
+    const target = error.cause.target as { path?: string; paths?: string[] } | null;
+    if (!gap || target?.path !== gap.path || target.paths !== undefined) throw error;
+    const { path, mode, owned } = gap;
+    throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", gap.failure.message, { remedy: gap.remedy, native: { code: "CONNECTOR_CONFIG_UNPROTECTED", detail: { path, mode, owned } } });
+  }
   let outcome: string, detail: string;
   if (unit !== undefined) {
     outcome = "already-installed";

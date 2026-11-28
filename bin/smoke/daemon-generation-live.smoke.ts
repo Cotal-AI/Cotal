@@ -60,7 +60,10 @@ if (args.includes("--cold-reconcile") || args.includes("--cold-reconcile-quota")
   const cases = args.includes("--manual-admission-repros")
     ? [["--update-repro", "--manual-admission-race-repro"], ["--update-repro", "--manual-admission-empty-repro"]]
     : args.includes("--finish-connector-update")
-    ? [["--update-repro", "--finish-connector-update"], ["--update-repro", "--finish-connector-update", "--finish-connector-update-manual"]]
+    ? (args.includes("--default-connector-layout") ? [["--default-connector-layout"]] : [[]]).flatMap(layout => [
+        ["--update-repro", "--finish-connector-update", ...layout],
+        ["--update-repro", "--finish-connector-update", "--finish-connector-update-manual", ...layout],
+      ])
     : [args.length ? args : ["--upgrade-active-repro", "--watcher-seat-repro"]];
   for (const flags of cases) {
     await run([join(repo, "node_modules/tsx/dist/cli.mjs"), join(repo, "bin/smoke/daemon-service-connect.smoke.ts"), "--hosting-only", ...(flags.includes("--update-repro") ? [] : ["--upgrade-repro"]), ...flags], { ...env, COTAL_DAEMON_UPGRADE_FIXTURE: fixture });

@@ -80,6 +80,42 @@ async function assertLifecycleExtension(run, { node }, entry, root) {
   assert.equal(readFileSync(join(root, 'config/cotal/extensions/node_modules/lifecycle-extension/node-path'), 'utf8'), node);
 }
 
+async function assertSupersedingConnectorUpdate(run, env, entry, packageRoot, previous, target) {
+  const now = Date.now();
+  writeFileSync(join(env.COTAL_HOME, 'update-check.json'), JSON.stringify({ v: 1, latest: target, attemptedAt: now, checkedAt: now, firstSeenAt: now - 3_601_000 }));
+  const scheduler = await run(process.execPath, ['--input-type=module', '-e', `
+    import assert from 'node:assert/strict';
+    import { readFileSync, writeFileSync } from 'node:fs';
+    import { join } from 'node:path';
+    import { deferredConnectorReconciliation, recordUpdateActivation, recordConnectorReconciliationDeferred } from ${JSON.stringify(pathToFileURL(join(repo, 'packages/workspace/dist/index.js')).href)};
+    import { automaticUpdates } from ${JSON.stringify(pathToFileURL(join(repo, 'bin/dist/daemon/auto-update.js')).href)};
+    import { observeExecutionVersion } from ${JSON.stringify(pathToFileURL(join(repo, 'bin/dist/cotal.js')).href)};
+    const entry = ${JSON.stringify(realpathSync.native(entry))}, previous = ${JSON.stringify(previous)}, target = ${JSON.stringify(target)};
+    Object.defineProperty(globalThis, Symbol.for('cotal.execution.identity'), { value: Object.freeze({ logicalEntry: entry, launchEntry: entry, loadedEntry: entry }) });
+    const path = join(process.env.COTAL_HOME, 'update-attempt.json');
+    recordUpdateActivation(entry, previous, 'waiting for fixture folder repair', true);
+    recordConnectorReconciliationDeferred(previous, false);
+    writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path)), failures: 2, next: Date.now() + 300000 }));
+    const reports = [];
+    const updater = automaticUpdates({ version: previous, eligible: () => true, prepare: async () => {}, abort: async () => {}, report: line => reports.push(line) });
+    try {
+      assert.ok(deferredConnectorReconciliation(entry, previous));
+      assert.equal(updater.status().failures, 2);
+      const deadline = Date.now() + 150000;
+      while (!reports.some(line => line.startsWith('installed ' + target)) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 200));
+      assert.equal(observeExecutionVersion(${JSON.stringify(packageRoot)}), target, JSON.stringify(reports));
+      assert.ok(!deferredConnectorReconciliation(entry, previous));
+      assert.ok(deferredConnectorReconciliation(entry, target));
+      assert.equal(updater.status().failures, 0);
+      assert.equal(updater.status().lastResult, 'installed ' + target + '; connector reconciliation is waiting for folder repair');
+      console.log('automatic scheduler superseded a connector deferral without waiting for its retry clock');
+    } finally { await updater.close(); }
+  `], 165000);
+  assert.equal(scheduler.code, 0, scheduler.output);
+  assert.match(scheduler.output, /superseded a connector deferral/);
+  return scheduler;
+}
+
 /** Runs real npm and the built public entry against a loopback registry. */
 export async function registryArrivalCell({ scenario, entry = join(repo, 'bin/dist/cotal.js'), parent = tmpdir() }) {
   if (scenario === 'corepack-node-fallback') return corepackNodeFallbackCell(entry, parent);
@@ -92,7 +128,8 @@ export async function registryArrivalCell({ scenario, entry = join(repo, 'bin/di
   const noAccept = ['staging-no-accept', 'staging-auto'].includes(scenario);
   const stagingRefused = scenario === 'staging-refused';
   const configAccess = scenario === 'config-access-upgrade' || scenario === 'config-access-auto';
-  const unprotectedConfig = scenario === 'config-unprotected' || scenario === 'config-unprotected-auto';
+  const supersedingDeferral = scenario === 'config-unprotected-newer';
+  const unprotectedConfig = scenario === 'config-unprotected' || scenario === 'config-unprotected-auto' || supersedingDeferral;
   const repairSelection = scenario === 'selection-upgrade' || scenario === 'selection-rollback';
   const extensionMissing = scenario === 'extension-arrives' || scenario === 'extension-unavailable';
   assert(versionNamedNode || repairSelection || configAccess || unprotectedConfig || stagingNetwork || stagingTimeout || stagingRefused || extensionMissing || reconcileInterrupted || ['arrives', 'unavailable', 'integrity', 'reset', 'cache', 'archive-interrupted', 'closure-killed', 'closure-nospace', 'orphan', 'pending', 'closed-scope', 'min-release-age', 'before', 'offline-metadata', 'offline-archive', 'offline-closure', 'offline-staging', 'staging-killed', 'concurrent', 'extension-peers', 'corepack'].includes(scenario));
@@ -126,7 +163,7 @@ export async function registryArrivalCell({ scenario, entry = join(repo, 'bin/di
   if (closureNoSpace) writeFileSync(join(root, 'payload/package/dist/data'), Buffer.alloc(4 * 1024 * 1024));
   if (stagingNetwork) writeFileSync(join(root, 'payload/package/dist/data'), randomBytes(1024 * 1024));
   for (const version of [previous, target]) {
-    writeFileSync(join(root, 'payload/package/package.json'), JSON.stringify({ name: 'cotal-ai', version, bin: { cotal: 'dist/cotal.js' }, ...(staged ? { cotalPreinstall: preinstall } : {}), ...cliDependencies(version), ...lifecycle?.manifest }));
+    writeFileSync(join(root, 'payload/package/package.json'), JSON.stringify({ name: 'cotal-ai', version, bin: { cotal: supersedingDeferral ? './dist/cotal.js' : 'dist/cotal.js' }, ...(staged ? { cotalPreinstall: preinstall } : {}), ...cliDependencies(version), ...lifecycle?.manifest }));
     const contention = scenario === 'concurrent'
       ? `if (process.argv.includes('update')) { const deadline = Date.now() + 30000; while (!existsSync(${JSON.stringify(join(root, 'waiter-observed'))})) { if (Date.now() >= deadline) throw new Error('competing updater did not reach the reservation'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20); } }\n`
       : '';
@@ -346,17 +383,33 @@ export async function registryArrivalCell({ scenario, entry = join(repo, 'bin/di
       assert.equal(report.error.code, 'OPERATION_PARTIAL');
       assert.equal(report.error.message, manual.output.trim());
       assert.equal(report.result.releaseInstalled, false);
+      if (supersedingDeferral) {
+        const scheduler = await assertSupersedingConnectorUpdate(run, env, entry, packageRoot, previous, target);
+        assert.equal(statSync(config).mode & 0o777, 0o777);
+        assert.equal(readFileSync(manifest, 'utf8'), 'not a trusted extension manifest');
+        return { scenario, scheduler };
+      }
       if (scenario === 'config-unprotected-auto') {
         const now = Date.now();
         writeFileSync(join(env.COTAL_HOME, 'update-check.json'), JSON.stringify({ v: 1, latest: target, attemptedAt: now, checkedAt: now, firstSeenAt: now - 3_601_000 }));
         env.COTAL_AUTO_UPDATE = '1';
       }
-      const update = await run(process.execPath, [entry, 'update', '--self'], 180000);
+      const jsonStaging = scenario === 'config-unprotected-auto';
+      const update = await run(process.execPath, [entry, 'update', '--self', ...(jsonStaging ? ['--json'] : [])], 180000);
       assert.equal(update.code, 4, update.output);
-      assert.match(update.output, /cotal-ai@99\.0\.0 installed/);
-      assert.match(update.output, /connector config folder.*writable by every local account/);
-      assert.ok(update.output.includes(`chmod go-w '${config}' && `));
-      assert.equal(update.output.split('\n').filter(line => line.includes('chmod go-w')).length, 1);
+      if (jsonStaging) {
+        const doc = JSON.parse(update.output);
+        assert.equal(doc.outcome, 'partial');
+        assert.equal(doc.completeness, 'partial');
+        assert.equal(doc.error.code, 'OPERATION_PARTIAL');
+        assert.deepEqual(doc.result, { version: target, releaseInstalled: true, reconciliation: 'deferred' });
+        assert.ok(doc.error.message.includes(`chmod go-w '${config}' && `));
+      } else {
+        assert.match(update.output, /cotal-ai@99\.0\.0 installed/);
+        assert.match(update.output, /connector config folder.*writable by every local account/);
+        assert.ok(update.output.includes(`chmod go-w '${config}' && `));
+        assert.equal(update.output.split('\n').filter(line => line.includes('chmod go-w')).length, 1);
+      }
       assert.doesNotMatch(update.output, /fixture reconciliation failed|recovery snapshot saved/);
       const version = await run(process.execPath, [entry, '--version'], 60000);
       assert.equal(version.output.trim(), `cotal-ai ${target}`);
@@ -1298,6 +1351,7 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
     canMount = process.platform === 'linux' && spawnSync('unshare', ['-Urm', 'mount', '-t', 'tmpfs', '-o', 'size=2m', 'tmpfs', mountPoint], { env: childEnv }).status === 0;
   } finally { rmSync(mountPoint, { recursive: true }); }
   const selected = process.argv[2] ? [process.argv[2]] : ['arrives', 'unavailable', 'integrity', 'reset', 'cache', 'orphan', 'closed-scope', 'min-release-age', 'before', 'offline-metadata', 'offline-archive', 'offline-closure', 'offline-staging', 'concurrent', 'extension-peers', 'extension-arrives', ...(process.platform !== 'win32' ? ['corepack'] : []), ...(process.platform === 'linux' ? ['archive-interrupted', 'closure-killed', 'pending', 'reconcile-killed', 'reconcile-orphan', 'staging-killed', 'staging-timeout', 'staging-fetch-timeout', 'staging-partial', 'staging-no-accept', 'staging-trickle', 'staging-auto', 'staging-refused', 'config-access-upgrade', 'config-access-auto', 'config-unprotected', 'config-unprotected-auto', 'selection-upgrade', 'selection-rollback'] : []), ...(canMount ? ['closure-nospace'] : [])];
+  if (!process.argv[2] && process.platform === 'linux') selected.push('config-unprotected-newer');
   for (const scenario of selected) console.log(JSON.stringify(await registryArrivalCell({ scenario })));
   emitSentinel({ passed: selected.length, failed: 0 });
 }

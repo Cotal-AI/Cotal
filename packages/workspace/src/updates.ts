@@ -52,6 +52,8 @@ export interface UpdateRecovery {
   readonly snapshot?: string;
   /** The verified published target is reconciling without using its foreign rollback snapshot. */
   readonly reconcileWithoutSnapshot?: boolean;
+  /** Publication can be recovered without reading or reconciling connector configuration. */
+  readonly connectorReconciliation?: true;
   /** Protected execution journal for staged publication. Absent on published in-place records. */
   readonly execution?: string;
   readonly renames?: readonly { readonly from: string; readonly to: string; readonly done: boolean }[];
@@ -113,6 +115,7 @@ export function readUpdateRecovery(): UpdateRecovery | undefined {
   if (record.admission !== undefined && !validUpdateAdmission(record.admission)) throw new Error("invalid target update admission");
   if (record.snapshot !== undefined && typeof record.snapshot !== "string") throw new Error("invalid update snapshot path");
   if (record.reconcileWithoutSnapshot !== undefined && typeof record.reconcileWithoutSnapshot !== "boolean") throw new Error("invalid update snapshot reconciliation mode");
+  if (record.connectorReconciliation !== undefined && (record.connectorReconciliation !== true || record.snapshot !== undefined || !record.execution || record.reconcileWithoutSnapshot !== true || record.admission?.disposition !== "deferred")) throw new Error("invalid deferred connector recovery record");
   if (record.execution !== undefined && typeof record.execution !== "string") throw new Error("invalid update execution journal path");
   if (record.renames !== undefined && (!Array.isArray(record.renames) || record.renames.some(entry => !entry || typeof entry.from !== "string" || typeof entry.to !== "string" || typeof entry.done !== "boolean"))) throw new Error("invalid update rename journal");
   if (record.owner && !recoveryOwner(record) && !recoverySnapshotProblem(record)) throw new Error("invalid update transaction owner");
@@ -135,6 +138,15 @@ export function recordUpdateCompletion(version: string, result: string, success:
 export function recordConnectorReconciliationDeferred(version: string, releaseInstalled: boolean): void {
   const result = releaseInstalled ? `installed ${version}; connector reconciliation is waiting for folder repair` : `CLI ${version} remains installed; connector reconciliation is waiting for folder repair`;
   save("update-attempt.json", { version, failures: 0, connectorReconciliationPending: true, deferred: result, result, next: Date.now() + 60_000 });
+}
+
+/** Publish the watcher's current result without spending a release installation attempt. */
+export function recordConnectorReconciliationProgress(version: string, result: string, next: number, failed = false): void {
+  const previous = readRecord("update-attempt.json") as { version?: string; result?: string; failures?: number; next?: number } | undefined;
+  if (previous?.version !== undefined && previous.version !== version) return;
+  if (!failed && previous?.result === result && (previous.next ?? 0) > Date.now()) return;
+  const failures = Number.isSafeInteger(previous?.failures) && previous!.failures! >= 0 ? previous!.failures! : 0;
+  save("update-attempt.json", { version, failures: failures + Number(failed), connectorReconciliationPending: true, deferred: result, result, next });
 }
 
 /** Count an automatic attempt only after replacement begins. */

@@ -187,6 +187,20 @@ if (["linux", "darwin"].includes(process.platform)) {
         writeFileSync(join(installed, "dist/cotal-program.js"), "process.exit(7);\n");
         assert.throws(() => recovery.verify("0.1.0"), /exit 7/);
         writeFileSync(join(installed, "dist/cotal-program.js"), "console.log('cotal-ai 0.1.0');\n");
+        const legacyRecovery = claimUpdateClosureAccess();
+        try {
+          writeUpdateRecovery({ previous: "0.1.0", target: "0.2.0", installed: "0.1.0", phase: "replacing", execution: staged.journal, reconcileWithoutSnapshot: true, reason: "global replacement in progress", admission: { disposition: "deferred", occupied: null, hostedSpaces: [], reason: "machine daemon custody could not be checked" } });
+        } finally { legacyRecovery(); }
+        let releaseOnly = false;
+        await recoverInterruptedUpdate({ ...updateRuntime, recoverExecution: (_path, withoutConnectors) => {
+          releaseOnly = withoutConnectors === true;
+          throw new Error("legacy recovery must not open the release-only journal");
+        } }, true);
+        assert.equal(releaseOnly, false);
+        assert.equal(readUpdateRecovery()?.reason, "global replacement in progress");
+        const { clearUpdateRecovery } = await import("@cotal-ai/workspace");
+        clearUpdateRecovery();
+        console.log("execution transaction: main's recovery record did not enter release-only recovery");
         const config = join(scratch, "unprotected-config");
         mkdirSync(config, { mode: 0o700 }); chmodSync(config, 0o777);
         const previousConfig = process.env.XDG_CONFIG_HOME; process.env.XDG_CONFIG_HOME = config;
@@ -198,7 +212,7 @@ if (["linux", "darwin"].includes(process.platform)) {
             const reason = "Connector reconciliation and daemon activation are waiting: fixture config protection";
             const release = claimUpdateClosureAccess();
             try {
-              writeUpdateRecovery({ previous: "0.1.0", target: "0.2.0", installed: "0.1.0", phase: "replacing", owner: updateClosureOwner(), execution: update.journal, reconcileWithoutSnapshot: true, reason, admission: { disposition: "deferred", occupied: null, hostedSpaces: [], reason } });
+              writeUpdateRecovery({ previous: "0.1.0", target: "0.2.0", installed: "0.1.0", phase: "replacing", owner: updateClosureOwner(), execution: update.journal, reconcileWithoutSnapshot: true, connectorReconciliation: true, reason, admission: { disposition: "deferred", occupied: null, hostedSpaces: [], reason } });
               if (published) { recordUpdateActivation(installedEntry, "0.2.0", reason, true); update.publish(); }
             } finally { release(); }
             const restored = await recoverInterruptedUpdate({ ...updateRuntime, recoverExecution: recoverExecutionUpdate });

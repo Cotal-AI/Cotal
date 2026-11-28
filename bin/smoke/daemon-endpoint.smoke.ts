@@ -89,14 +89,15 @@ async function foreignConnectorRepair(base: string): Promise<void> {
     check("daemon refuses to repair a folder another account owns", !reply.ok && reply.error.code === "PERMISSION_DENIED" && reply.error.message.includes("owned by another account") && after.mode === before.mode && after.uid === before.uid && readdirSync(folder).length === 0, reply);
     if (uid === 0) chownSync(folder, uid, process.getgid!());
     else {
-      // Map the caller and the same subordinate UID into one namespace, then return the fixture to the caller.
+      // Map both IDs so the fixture's original directory can be returned to the caller.
       chmodSync(base, 0o755);
       try {
-        const repairedOwner = spawnSync("unshare", ["--user", "--map-auto", `--map-user=${uid}:0`, `--map-group=${process.getgid!()}:0`, "--setuid", "0", "--setgid", "0", "--", "chown", "0:0", folder], { encoding: "utf8", timeout: 15_000 });
-        if (repairedOwner.status !== 0) { rmSync(folder, { recursive: true }); mkdirSync(folder, { mode: 0o755 }); }
+        const repairedOwner = spawnSync("unshare", ["--user", `--map-users=0:${before.uid}:1`, `--map-users=1:${uid}:1`, "--setuid", "0", "--", "chown", "1", folder], { encoding: "utf8", timeout: 15_000 });
+        if (repairedOwner.status !== 0) { untested++; console.log(`  ○ UNTESTED connector ownership correction: ${repairedOwner.stderr.trim() || repairedOwner.error || "namespace chown failed"}`); return; }
       } finally { chmodSync(base, 0o700); }
     }
-    check("the same mode is accepted once the config folder is owned by this account", connectorConfigModeProblem() === undefined);
+    const corrected = lstatSync(folder);
+    check("the same folder and mode are accepted once owned by this account", corrected.dev === before.dev && corrected.ino === before.ino && corrected.mode === before.mode && corrected.uid === uid && connectorConfigModeProblem() === undefined, corrected);
     const repaired = await exchangeDesktopRequest({ paths: d.paths, peerUid }, { op: "connector-config-repair" });
     check("repair is a no-op after the ownership requirement is met", repaired.ok && "result" in repaired && JSON.stringify(repaired.result) === '{"path":null,"mode":null}', repaired);
   } finally {

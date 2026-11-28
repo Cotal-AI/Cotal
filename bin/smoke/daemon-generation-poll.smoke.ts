@@ -42,11 +42,16 @@ if (!["linux", "darwin"].includes(process.platform)) {
   fs.mkdirSync(config, { mode: 0o700 });
   fs.chmodSync(config, 0o777);
   try {
-    await assert.rejects(reconcileHostedConnectors("0.1.0"), error => {
+    await assert.rejects(reconcileHostedConnectors("0.2.0"), error => {
       assert.ok(error instanceof UnprotectedConnectorConfig);
       assert.deepEqual(error.detail, { path: fs.realpathSync(config), mode: 0o777, owned: true });
       return true;
     });
+    const seed = join(config, "cotal", "seed");
+    fs.mkdirSync(seed, { recursive: true });
+    fs.writeFileSync(join(seed, "stamp.json"), '{"generation":"0.2.0"}');
+    await reconcileHostedConnectors("0.2.0");
+    fs.rmSync(join(seed, "stamp.json"));
   } finally { fs.chmodSync(config, 0o700); }
   await assert.rejects(reconcileHostedConnectors("0.1.0"), ReplacedDaemonGeneration);
   const read = fs.readFileSync, readdir = fs.readdirSync, open = fs.openSync;
@@ -144,16 +149,21 @@ if (!["linux", "darwin"].includes(process.platform)) {
     }
     console.log("daemon generation poll: idle metadata reads, corrupt refusal, unmarked observation, slow entry retry and one-line child failure causes passed");
     if (process.argv.includes("--repaired-config")) {
-      const { recordUpdateActivation, deferredUpdateActivation } = await import("@cotal-ai/workspace");
+      const { recordUpdateActivation, deferredUpdateActivation, recordConnectorReconciliationDeferred } = await import("@cotal-ai/workspace");
       packageAt(source, "0.5.0");
       const reconciliation = join(home, "reconciled");
+      const failReconciliation = join(home, "fail-reconciliation");
+      const attemptPath = join(home, "update-attempt.json");
+      const attempt = () => JSON.parse(fs.readFileSync(attemptPath, "utf8"));
       const workspace = pathToFileURL(join(repo, "packages/workspace/dist/index.js")).href;
       fs.writeFileSync(join(source, "dist/cotal-program.js"), `
-        import { writeFileSync } from "node:fs";
-        import { clearConnectorActivationDeferral, connectorConfigModeProblem } from ${JSON.stringify(workspace)};
+        import { existsSync, writeFileSync } from "node:fs";
+        import { clearConnectorActivationDeferral, connectorConfigModeProblem, recordUpdateCompletion } from ${JSON.stringify(workspace)};
         if (process.argv[2] === "update") {
           if (connectorConfigModeProblem(true)) process.exit(4);
+          if (existsSync(${JSON.stringify(failReconciliation)})) { console.error("fixture integration is unavailable"); process.exit(7); }
           writeFileSync(${JSON.stringify(reconciliation)}, "0.5.0");
+          recordUpdateCompletion("0.5.0", "manual update reconciled", true);
           clearConnectorActivationDeferral(${JSON.stringify(entry)}, "0.5.0");
         } else console.log("cotal-ai 0.5.0");
       `);
@@ -163,19 +173,32 @@ if (!["linux", "darwin"].includes(process.platform)) {
         fs.chmodSync(config, 0o777);
         const activated: string[] = [], messages: string[] = [];
         recordUpdateActivation(entry, "0.5.0", "Connector reconciliation and daemon activation are waiting: fixture config protection", true);
+        recordConnectorReconciliationDeferred("0.5.0", true);
         stop = watchDaemonGeneration("0.1.0", async version => {
           assert.equal(fs.readFileSync(reconciliation, "utf8"), version);
           activated.push(version);
         }, message => { messages.push(message); });
         await until(() => messages.some(message => message.includes("activation deferred")));
         assert.equal(fs.existsSync(reconciliation), false);
+        assert.equal(attempt().failures, 0);
+        assert.match(attempt().result, /fixture config protection/);
+        if (!manual) fs.writeFileSync(failReconciliation, "");
         fs.chmodSync(config, 0o755);
         if (manual) {
           const result = spawnSync(process.execPath, [entry, "update"], { encoding: "utf8", timeout: 15_000 });
           assert.equal(result.status, 0, result.stderr);
+        } else {
+          await until(() => attempt().failures === 1);
+          assert.match(attempt().result, /fixture integration is unavailable/);
+          assert.equal(attempt().connectorReconciliationPending, true);
+          assert.ok(attempt().next <= Date.now() + 5000);
+          assert.equal(activated.length, 0);
+          fs.rmSync(failReconciliation);
+          console.log("daemon generation poll: finishing failure recorded after repair and retried");
         }
         await until(() => activated.includes("0.5.0"));
         assert.equal(deferredUpdateActivation(entry, "0.5.0"), undefined);
+        assert.equal(attempt().connectorReconciliationPending, undefined);
         stop();
         console.log(`daemon generation poll: ${manual ? "chmod and update" : "chmod alone"} reconciled before releasing activation`);
       }

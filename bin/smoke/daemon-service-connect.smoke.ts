@@ -89,7 +89,7 @@
 import assert from "node:assert/strict";
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { connect as netConnect, createServer as createNetServer, type AddressInfo, type Server as NetServer, type Socket } from "node:net";
-import { mkdtempSync, chmodSync, mkdirSync, rmSync, existsSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { mkdtempSync, chmodSync, chownSync, mkdirSync, rmSync, existsSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
@@ -127,6 +127,8 @@ const upgradeFixture = process.env.COTAL_DAEMON_UPGRADE_FIXTURE;
 const retiredAppRuntime = process.env.COTAL_DAEMON_RETIRED_APP_RUNTIME;
 const upgrading = ["--upgrade-repro", "--update-repro", "--setup-upgrade-repro"].some((flag) => process.argv.includes(flag));
 const finishConnectorUpdate = process.argv.includes("--finish-connector-update");
+const defaultConnectorLayout = process.argv.includes("--default-connector-layout");
+const currentStampCase = process.argv.includes("--current-stamp-foreign") ? "foreign" : process.argv.includes("--current-stamp-unsafe") ? "unsafe" : process.argv.includes("--current-stamp-retry") ? "retry" : undefined;
 const manualAdmissionEmpty = process.argv.includes("--manual-admission-empty-repro");
 const manualAdmissionRace = manualAdmissionEmpty || process.argv.includes("--manual-admission-race-repro");
 if (manualAdmissionRace && (!process.argv.includes("--hosting-only") || !process.argv.includes("--update-repro"))) throw new Error("manual admission repro requires --hosting-only --update-repro");
@@ -191,6 +193,45 @@ async function cell(title: string, body: () => Promise<void>): Promise<void> {
   try { await body(); } catch (e) { fail++; console.log(`  ✗ FAIL: ${title} crashed: ${e instanceof Error ? e.message : String(e)}`.slice(0, 600)); }
 }
 type Frame = Record<string, unknown>;
+async function checkCurrentHostedStamp(root: string, kind: NonNullable<typeof currentStampCase>, start: () => Promise<Frame>): Promise<void> {
+  const config = join(root, "config");
+  const seed = join(config, "cotal", "seed");
+  const cursor = join(seed, "reconcile.cursor.json");
+  const uid = process.getuid!();
+  const namespace = (script: string) => {
+    const result = spawnSync("unshare", ["--user", "--map-auto", "--setuid", "0", "--setgid", "0", "--", "/bin/sh", "-c", script, "sh", config], { encoding: "utf8", timeout: 15_000 });
+    assert.equal(result.status, 0, result.stderr || String(result.error));
+  };
+  const stamp = readFileSync(join(seed, "stamp.json"), "utf8");
+  assert.equal(JSON.parse(stamp).generation, fixtureVersion);
+  try {
+    if (kind === "foreign" && uid !== 0) {
+      const saved = join(root, "config-owned");
+      renameSync(config, saved);
+      chmodSync(root, 0o733);
+      namespace('mkdir -m 777 "$1"');
+      for (const name of readdirSync(saved)) renameSync(join(saved, name), join(config, name));
+      namespace('chmod 755 "$1"');
+    } else if (kind === "foreign") chownSync(config, 65534, 65534);
+    else if (kind === "unsafe") chmodSync(config, 0o777);
+    else writeFileSync(cursor, JSON.stringify({ nonce: "failed", package: "claude", phase: "add", failed: `seed generation ${fixtureVersion}\nfixture previous failure` }));
+    const directory = statSync(config);
+    assert.equal(directory.uid === uid, kind !== "foreign");
+    if (kind !== "retry") assert.equal(directory.mode & 0o777, kind === "foreign" ? 0o755 : 0o777);
+    const reply = await start();
+    console.log("CURRENT_STAMP_HOSTED", JSON.stringify({ kind, uid, owner: directory.uid, mode: (directory.mode & 0o777).toString(8), stamp: JSON.parse(stamp), reply }));
+    assert.equal(resultOf(reply).state, "answering");
+    if (kind === "retry") assert.ok(!existsSync(cursor), "hosted start retried and cleared the recorded same-generation seed failure");
+    else assert.equal(readFileSync(join(seed, "stamp.json"), "utf8"), stamp);
+    check(`current seed stamp with ${kind} config reaches an answering hosted Manager`, true);
+  } finally {
+    if (kind === "foreign" && existsSync(config) && statSync(config).uid !== uid) {
+      if (uid === 0) chownSync(config, uid, process.getgid!());
+      else namespace('chmod 777 "$1"');
+    } else if (existsSync(config)) chmodSync(config, 0o755);
+    chmodSync(root, 0o700);
+  }
+}
 let seq = 0;
 async function ask(socket: string, req: Frame, ms = 40_000): Promise<Frame> {
   const sock = netConnect(socket);
@@ -1971,7 +2012,8 @@ try {
     });
 
     await cell("H1 shipped setup hosts an answering Manager independently of machine approval", async () => {
-      seedUnitReceipt(join(repo, "bin/dist/cotal.js"), true, process.execPath, join(root, process.argv.includes("--hosted-refusal-repro") ? "native-config" : "config"));
+      const unitConfig = join(root, !defaultConnectorLayout && (process.argv.includes("--hosted-refusal-repro") || finishConnectorUpdate) ? "native-config" : "config");
+      seedUnitReceipt(join(repo, "bin/dist/cotal.js"), true, process.execPath, unitConfig);
       await d.close();
       // D0 already activated this interactive actor. Extend its grant without replacing its lifecycle.
       const cliLifecycle = grantActor(ctx[0]!.stateDir, { owner: fixture.owner, actor: "cli", lifecycleUid: fixture.cliUid, scope: ["supervise", "spawn", "run", "role:default"], allowSubscribe: [">"], allowPublish: [">"] }).lifecycleUid!;
@@ -2017,7 +2059,7 @@ const ep=new CotalEndpoint({space:process.env.COTAL_SPACE,servers:process.env.CO
       }
       const env: NodeJS.ProcessEnv = { USER: "smoke", LOGNAME: "smoke", PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"), XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rtDir, TMPDIR: scratchParent, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off", NO_COLOR: "1" };
       env.PATH = env.PATH!.split(":").filter(entry => entry.startsWith("/")).join(":");
-      if (process.argv.includes("--daemon-seed-repro")) env.COTAL_ALLOW_CHECKOUT_SEED = "1";
+      if (process.argv.includes("--daemon-seed-repro") || currentStampCase === "retry") env.COTAL_ALLOW_CHECKOUT_SEED = "1";
       if (claudeWakeOnly || process.argv.includes("--hosted-seed-repro")) {
         delete env.COTAL_SKIP_CONNECTOR_SEED;
         env.COTAL_ALLOW_CHECKOUT_SEED = "1";
@@ -2226,7 +2268,7 @@ process.stdin.once('data', () => {
           writeFileSync(gate, `const fs = require('node:fs'); const net = require('node:net'); const original = net.Socket.prototype.write; if (process.argv.includes('update') && process.argv.includes('--self')) net.Socket.prototype.write = function(chunk, ...args) { if (String(chunk).includes('managers-prepare-restart') && (${!process.argv.includes("--rollback-busy-repro")} || (fs.existsSync(${JSON.stringify(join(home, "update-recovery.json"))}) && JSON.parse(fs.readFileSync(${JSON.stringify(join(home, "update-recovery.json"))}, 'utf8'))?.phase === 'restoring'))) { fs.writeFileSync(${JSON.stringify(join(root, "updater-entered"))}, 'ready'); const end = Date.now() + 60000; while (!fs.existsSync(${JSON.stringify(join(root, "updater-release"))})) { if (Date.now() > end) throw new Error('fixture updater gate timed out'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20); } } return original.call(this, chunk, ...args); };`);
           Object.assign(env, { NODE_OPTIONS: `--require=${gate}` });
         }
-        seedUnitReceipt(cliEntry, true, cliNode, join(root, finishConnectorUpdate ? "native-config" : "config"));
+        seedUnitReceipt(cliEntry, true, cliNode, unitConfig);
       }
       const connectorUpgrade = process.argv.includes("--upgrade-connectors-repro");
       if (retiredAppRuntime) {
@@ -2409,7 +2451,7 @@ process.stdin.once('data', () => {
         });
         await new Promise<void>((resolve) => upgradeControl!.listen(0, "127.0.0.1", resolve));
         const controlPort = (upgradeControl.address() as AddressInfo).port;
-        writeFileSync(join(recorder, "systemctl"), `#!${process.execPath}\n(async()=>{const args=process.argv.slice(2).join(' ');if(args==='--user show-environment'){console.log(${JSON.stringify(`XDG_CONFIG_HOME=${join(root, finishConnectorUpdate ? "native-config" : "config")}`)});process.exit(0)}if(!['--user --no-ask-password --no-pager stop cotal-daemon.service','--user --no-ask-password --no-pager start cotal-daemon.service'].includes(args))process.exit(99);const op=args.includes(' stop ')?'stop':'start';const r=await fetch('http://127.0.0.1:${controlPort}/'+op);if(!r.ok)process.exit(99);})();\n`, { mode: 0o700 });
+        writeFileSync(join(recorder, "systemctl"), `#!${process.execPath}\n(async()=>{const args=process.argv.slice(2).join(' ');if(args==='--user show-environment'){console.log(${JSON.stringify(`XDG_CONFIG_HOME=${unitConfig}`)});process.exit(0)}if(!['--user --no-ask-password --no-pager stop cotal-daemon.service','--user --no-ask-password --no-pager start cotal-daemon.service'].includes(args))process.exit(99);const op=args.includes(' stop ')?'stop':'start';const r=await fetch('http://127.0.0.1:${controlPort}/'+op);if(!r.ok)process.exit(99);})();\n`, { mode: 0o700 });
         env.PATH = `${recorder}:${env.PATH}`;
       }
       if (pathRecording) {
@@ -2425,6 +2467,12 @@ process.stdin.once('data', () => {
         writeFileSync(join(pathBin, "systemctl"), `#!${process.execPath}\nconst args=process.argv.slice(2);if(args.join(' ')==='--user show-environment'){console.log(${JSON.stringify(`XDG_CONFIG_HOME=${join(root, "config")}`)});process.exit(0)}const op=args.includes('daemon-reload')?'daemon-reload':args.at(-2);if(!['stop','start','disable','daemon-reload'].includes(op))process.exit(99);fetch('http://127.0.0.1:${port}/'+op).then(r=>{if(!r.ok)process.exit(99)}).catch(()=>process.exit(99));\n`, { mode: 0o700 });
       }
       try {
+        if (currentStampCase) {
+          recordMesh({ ...original, server: published.server, tlsRequired: false, policyCheckedAt: new Date(Date.now() + 3600_000).toISOString(), userAuth: { ...published.userAuth, remote: true, sentinelCredsPath: original.userAuth!.sentinelCredsPath } });
+          saveIdpSession(home, idpUrl, { token: SESSION, expiresAt: Math.floor(Date.now() / 1000) + 3600, sub: "machine-owner" });
+          await checkCurrentHostedStamp(root, currentStampCase, () => ask(paths.socket, { op: "manager-start", space: ON }, 100_000));
+          return;
+        }
         if (process.argv.includes("--signin-parity")) {
           const publicCli = async (...args: string[]) => {
             const command = spawn(process.execPath, [cliEntry, ...args], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
@@ -3103,21 +3151,29 @@ process.stdin.once('data', () => {
           const config = join(root, "config");
           const remedy = `chmod go-w ${config}`;
           const descendantMode = statSync(prefix).mode;
+          const stamp = join(config, "cotal", "seed", "stamp.json");
+          const stampBytes = readFileSync(stamp);
+          rmSync(stamp);
           chmodSync(config, 0o777);
           try {
             const unsafe = await cli("setup", "--space", ON, "--idp", idpUrl);
-            firstSetup = unsafe;
+            if (!defaultConnectorLayout) firstSetup = unsafe;
             console.log("  H1 unprotected config setup", JSON.stringify(unsafe));
             assert.equal(unsafe.code, 2, unsafe.err);
             assert.match(unsafe.doc.error.message, /writable by every local account/);
             assert.equal(unsafe.doc.error.cause?.code, "CONNECTOR_CONFIG_UNPROTECTED");
             assert.deepEqual(unsafe.doc.error.cause?.detail, { path: config, mode: 0o777, owned: true });
             assert.equal(unsafe.doc.error.remedy, remedy);
-            const observed = await cli("status", "--space", ON);
-            const row = observed.doc.result.managers.find((m: { space: string }) => m.space === ON);
-            assert.equal(row.reasonCode, "CONNECTOR_CONFIG_UNPROTECTED");
-            assert.deepEqual(row.reasonDetail, { path: config, mode: 0o777, owned: true });
-            assert.equal(row.next, remedy);
+            if (defaultConnectorLayout) {
+              assert.ok(existsSync(join(config, "systemd/user/cotal-daemon.service")));
+              assert.ok(!unsafe.err.includes("sign-in:"));
+              assert.equal(resultOf(await ask(paths.socket, { op: "status" })).pid, child.pid);
+            } else {
+              const row = resultOf(await ask(paths.socket, { op: "status" })).managers.find((m: { space: string }) => m.space === ON);
+              assert.equal(row.reasonCode, "CONNECTOR_CONFIG_UNPROTECTED");
+              assert.deepEqual(row.reasonDetail, { path: config, mode: 0o777, owned: true });
+              assert.equal(row.next, remedy);
+            }
             const bad = await ask(paths.socket, { op: "connector-config-repair", path: home });
             assert.equal(bad.ok, false);
             assert.deepEqual(bad.error, { code: "UNKNOWN_FIELD", message: 'unknown request field "path"' });
@@ -3131,6 +3187,7 @@ process.stdin.once('data', () => {
             const paste = spawnSync("/bin/sh", ["-c", remedy], { env });
             assert.equal(paste.status, 0);
             assert.equal(statSync(config).mode & 0o777, 0o755);
+            writeFileSync(stamp, stampBytes);
           } catch (error) { chmodSync(config, 0o700); throw error; }
         }
         const stopStatusPoll = retiredAppRuntime && !explicitHome ? pollStartupStatus(paths.socket) : undefined;
@@ -4291,6 +4348,9 @@ process.exit(result.status ?? 93);
         if (process.argv.includes("--upgrade-repro") || process.argv.includes("--update-repro")) {
           if (finishConnectorUpdate) {
             const config = join(root, "config");
+            const unit = join(unitConfig, "systemd/user/cotal-daemon.service");
+            const unitBytes = readFileSync(unit);
+            if (defaultConnectorLayout) assert.equal(unit, join(config, "systemd/user/cotal-daemon.service"));
             const runUpdate = async (...flags: string[]) => {
               const updater = spawn(cliNode, [cliEntry, "update", ...flags], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"], timeout: 240_000, killSignal: "SIGKILL" });
               let out = "", err = "";
@@ -4318,6 +4378,7 @@ process.exit(result.status ?? 93);
               assert.equal(waiting.version, "0.151.2");
               assert.match(waiting.generation?.waiting ?? "", /Connector reconciliation and daemon activation are waiting:/);
               assert.equal(child.pid, oldPid);
+              assert.deepEqual(readFileSync(unit), unitBytes);
             } finally { chmodSync(config, 0o755); }
             if (process.argv.includes("--finish-connector-update-manual")) {
               const finished = await runUpdate();
@@ -4341,7 +4402,7 @@ process.exit(result.status ?? 93);
             assert.equal(attempt.version, "0.151.3");
             assert.notEqual(attempt.connectorReconciliationPending, true);
             const route = process.argv.includes("--finish-connector-update-manual") ? "chmod and explicit update" : "chmod alone";
-            console.log(`  ✓ ${route}: the seeded connector reconciled and the new service answers without a deferral`);
+            console.log(`  ✓ ${route}: the seeded connector reconciled and the new service answers without a deferral (${defaultConnectorLayout ? "default" : "separate-unit"} layout)`);
             return;
           }
           if (process.argv.includes("--prepare-abort-repro")) {

@@ -68,7 +68,7 @@ async function updateWithoutConnectorConfig(args: ParsedArgs, rt: UpdateRuntime,
     if (rt.globalVersion?.(root) !== current) throw new Error("the installed CLI changed during update; run the installed CLI again");
     execution = await rt.prepareExecution(version, root, reason);
     await execution.preflight(args.values);
-    writeUpdateRecovery({ previous: current, target: version, installed: current, phase: "replacing", owner: updateClosureOwner(), execution: execution.journal, reconcileWithoutSnapshot: true, reason, admission: { disposition: "deferred", occupied: null, hostedSpaces: [], reason } });
+    writeUpdateRecovery({ previous: current, target: version, installed: current, phase: "replacing", owner: updateClosureOwner(), execution: execution.journal, reconcileWithoutSnapshot: true, connectorReconciliation: true, reason, admission: { disposition: "deferred", occupied: null, hostedSpaces: [], reason } });
     try {
       execution.publish();
       execution.verify(version);
@@ -97,7 +97,7 @@ async function updateWithoutConnectorConfig(args: ParsedArgs, rt: UpdateRuntime,
 
 /** Finish or restore only the protected execution journal. No connector snapshot was taken. */
 export function isCliOnlyUpdate(record: UpdateRecovery): record is UpdateRecovery & { execution: string } {
-  return !record.snapshot && record.execution !== undefined && record.reconcileWithoutSnapshot === true && record.admission?.disposition === "deferred";
+  return record.connectorReconciliation === true && record.execution !== undefined;
 }
 
 export function recoverUpdateWithoutConnectorConfig(rt: UpdateRuntime, observed: UpdateRecovery & { execution: string }): { entry: string; version: string } | undefined {

@@ -1,13 +1,14 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { readFileSync, existsSync, closeSync, ftruncateSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { openPrivateAppend, writeSecretFileAtomic } from "@cotal-ai/core";
 import { checkForUpdate, deferredConnectorReconciliation, homeCotalDir, loadExtensionsManifest, logicalExecutionEntry, newerUpdate, readUpdateCheck, readUpdateRecovery, readUpdateSettings, recoveryDisposition, UPDATE_DAY_MS, UPDATE_HOUR_MS } from "@cotal-ai/workspace";
 import type { DaemonUpdateStatus } from "./protocol.js";
 import { cleanWindowsUpdate, startWindowsUpdate } from "./update-windows.js";
 import { WINDOWS_INTERRUPTED_UPDATE, readWindowsUpdatePause } from "@cotal-ai/workspace";
 import { cleanLaunchUpdate, startLaunchUpdate } from "./update-launchd.js";
+import { observeExecutionVersion } from "../cotal.js";
 
 function reconciliationPending(version: string): boolean {
   try {
@@ -117,7 +118,13 @@ export function automaticUpdates(host: UpdateHost): { status(): DaemonUpdateStat
     const cached = process.env.COTAL_NO_UPDATE_CHECK !== "1" && (settings.auto || settings.notify) ? await checkForUpdate() : readUpdateCheck();
     const recovery = readUpdateRecovery();
     const retiring = recovery !== undefined && recoveryDisposition(recovery).action === "retire";
-    if (closed || !retiring && Date.now() < state.next) return;
+    const entry = !retiring && !desktop ? logicalExecutionEntry() : undefined;
+    const selected = entry && (process.platform === "linux" || process.platform === "darwin") ? observeExecutionVersion(dirname(dirname(entry))) : host.version;
+    const pending = entry && deferredConnectorReconciliation(entry, selected);
+    const superseding = pending && cached?.latest !== undefined && !cached.error && newerUpdate(cached.latest, selected);
+    // The watcher records and retries the selected release. A new version keeps its own schedule.
+    if (closed || !retiring && pending && !superseding) return;
+    if (!retiring && Date.now() < state.next && !(superseding && state.version !== cached?.latest)) return;
     if (desktop) {
       state = { ...state, next: Date.now() + UPDATE_DAY_MS + Math.random() * UPDATE_HOUR_MS };
       persist();
@@ -125,8 +132,6 @@ export function automaticUpdates(host: UpdateHost): { status(): DaemonUpdateStat
     }
     if (host.eligible() !== true || !status().automatic) return;
     if (closed) return;
-    const entry = logicalExecutionEntry();
-    if (!retiring && entry && state.version && deferredConnectorReconciliation(entry, state.version)) return; // The generation watcher owns the finishing pass.
     if (!cached?.latest || cached.error) { state = { ...state, result: cached?.error ?? "registry check unavailable", next: Date.now() + UPDATE_HOUR_MS }; persist(); return; }
     const reconciling = !retiring && !newerUpdate(cached.latest, host.version) && reconciliationPending(host.version);
     if (state.version !== cached.latest) state = { version: cached.latest, failures: 0, result: "new release observed", next: 0 };
@@ -168,10 +173,12 @@ export function automaticUpdates(host: UpdateHost): { status(): DaemonUpdateStat
       child = undefined;
       const recorded = JSON.parse(readFileSync(join(homeCotalDir(), "update-attempt.json"), "utf8")) as Attempt;
       // An updater that ended without recording an outcome did not update: say so and count it.
-      state = ended.code !== 0 && recorded.result === updating
-        ? { ...recorded, failures: recorded.failures + 1, result: `updater ended with ${ended.code ?? "a signal"}: ${ended.output.trim().split("\n").filter(Boolean).slice(-3).join(" ").slice(0, 400)}`, next: Date.now() + UPDATE_HOUR_MS }
-        : recorded;
-      persist(); host.report(state.result);
+      state = recorded;
+      if (ended.code !== 0 && recorded.result === updating) {
+        state = { ...recorded, failures: recorded.failures + 1, result: `updater ended with ${ended.code ?? "a signal"}: ${ended.output.trim().split("\n").filter(Boolean).slice(-3).join(" ").slice(0, 400)}`, next: Date.now() + UPDATE_HOUR_MS };
+        persist();
+      }
+      host.report(state.result);
     } finally { if (!closed) await host.abort(); }
   };
   const timer = setInterval(() => {

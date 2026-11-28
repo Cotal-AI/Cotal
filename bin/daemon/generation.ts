@@ -2,7 +2,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { clearConnectorActivationDeferral, connectorConfigDir, connectorConfigModeProblem, deferredConnectorReconciliation, deferredUpdateActivation, installationWriter, loadExtensionsManifest, logicalExecutionEntry, updateActivationBlocked } from "@cotal-ai/workspace";
+import { clearConnectorActivationDeferral, connectorConfigDir, connectorConfigModeProblem, deferredConnectorReconciliation, deferredUpdateActivation, installationWriter, loadExtensionsManifest, logicalExecutionEntry, recordConnectorReconciliationProgress, updateActivationBlocked } from "@cotal-ai/workspace";
 import { observeExecutionVersion, selectExecutionProgram } from "../cotal.js";
 import { fileURLToPath } from "node:url";
 import type { HostedManager } from "./protocol.js";
@@ -23,18 +23,18 @@ export class ReplacedDaemonGeneration extends Error {
 
 export async function reconcileHostedConnectors(version: string): Promise<void> {
   if (updateActivationBlocked()) throw new Error("an update is in progress, retry in a minute");
-  const configMode = connectorConfigModeProblem();
-  if (configMode) throw new UnprotectedConnectorConfig(configMode.failure.message, configMode.remedy, { path: configMode.path, mode: configMode.mode, owned: configMode.owned });
   const installed = installedGenerationVersion();
   if (installed !== version) throw new ReplacedDaemonGeneration(version, installed);
   try {
     const seed = join(connectorConfigDir(), "seed");
     const stamp = JSON.parse(readFileSync(join(seed, "stamp.json"), "utf8"));
-    const skewed = loadExtensionsManifest().extensions.some((entry) => entry.pkg.startsWith("@cotal-ai/") && entry.version !== version);
-    if (stamp?.generation === version && !skewed && !existsSync(join(seed, "reconcile.cursor.json"))) return;
+    if (stamp?.generation === version && !existsSync(join(seed, "reconcile.cursor.json")) &&
+      !loadExtensionsManifest().extensions.some((entry) => entry.pkg.startsWith("@cotal-ai/") && entry.version !== version)) return;
   } catch (error) {
     if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
+  const configMode = connectorConfigModeProblem();
+  if (configMode) throw new UnprotectedConnectorConfig(configMode.failure.message, configMode.remedy, { path: configMode.path, mode: configMode.mode, owned: configMode.owned });
   await reconcileInstalledGeneration();
 }
 
@@ -80,12 +80,6 @@ async function reconcileInstalledGeneration(activation = false): Promise<void> {
   });
 }
 
-function resumeConnectorActivation(entry: string, next: string): boolean {
-  if (!deferredConnectorReconciliation(entry, next) || installationWriter()) return false;
-  try { return !connectorConfigModeProblem(true); }
-  catch { return false; }
-}
-
 /** Poll cheap package metadata. Expensive validation and activation attempts back off on failure. */
 export function watchDaemonGeneration(version: string, changed: (version: string) => Promise<void>, report: (line: string) => void, pending: (version: string | undefined, reason?: string) => void = () => {}, activate = true): () => void {
   const file = packageFile();
@@ -94,6 +88,7 @@ export function watchDaemonGeneration(version: string, changed: (version: string
   let busy = false, closed = false, candidate: string | undefined;
   let retryAt = 0, delay = 5000, lastReport = "";
   let probeMs = initialProbeMs;
+  let connectorVersion: string | undefined;
   const announce = (line: string) => { if (line !== lastReport) { lastReport = line; report(line); } };
   const failed = (next: string, reason: string) => {
     pending(next, reason);
@@ -101,6 +96,38 @@ export function watchDaemonGeneration(version: string, changed: (version: string
     retryAt = Date.now() + delay;
     delay = Math.min(300_000, delay * 2);
     busy = false;
+  };
+  const finishDeferred = (next: string, deferred: string) => {
+    if (connectorVersion !== next) { connectorVersion = next; retryAt = 0; delay = 5000; }
+    if (installationWriter()) return;
+    let wait: string | undefined;
+    try { if (connectorConfigModeProblem(true)) wait = deferred; }
+    catch (error) { wait = error instanceof Error ? error.message : String(error); }
+    if (!activate && !wait) wait = "no verified native launch marker; run `cotal update` with the installed CLI";
+    if (wait) {
+      if (wait === deferred) { retryAt = 0; delay = 5000; }
+      pending(next, wait);
+      announce(`daemon: installed CLI ${next} activation deferred: ${wait}; current generation remains loaded`);
+      recordConnectorReconciliationProgress(next, wait, Date.now() + 30_000);
+      return;
+    }
+    if (Date.now() < retryAt) return;
+    const finishing = `reconciling connectors for installed CLI ${next}`;
+    pending(next, finishing);
+    announce(`daemon: ${finishing}`);
+    recordConnectorReconciliationProgress(next, finishing, Date.now() + 600_000);
+    busy = true;
+    void reconcileInstalledGeneration(true).then(() => {
+      if (installedGenerationVersion() !== next || connectorConfigModeProblem(true)) throw new Error("the installation or connector configuration changed during reconciliation");
+      clearConnectorActivationDeferral(entry, next);
+    }).catch((error: unknown) => {
+      if (closed) return;
+      const reason = error instanceof Error ? error.message : String(error);
+      failed(next, reason);
+      try {
+        if (!installationWriter() && deferredConnectorReconciliation(entry, next)) recordConnectorReconciliationProgress(next, reason, retryAt, true);
+      } catch (error) { announce(`daemon: could not record connector reconciliation: ${String(error)}`); }
+    }).finally(() => { busy = false; });
   };
   const timer = setInterval(() => {
     if (busy || closed) return;
@@ -111,17 +138,10 @@ export function watchDaemonGeneration(version: string, changed: (version: string
     } catch { return; }
     try {
       const deferred = deferredUpdateActivation(entry, next);
-      if (deferred && (next !== version || deferredConnectorReconciliation(entry, next))) {
+      if (deferred && deferredConnectorReconciliation(entry, next)) { finishDeferred(next, deferred); return; }
+      if (deferred && next !== version) {
         pending(next, deferred);
         announce(`daemon: installed CLI ${next} activation deferred: ${deferred}; current generation remains loaded`);
-        if (activate && Date.now() >= retryAt && resumeConnectorActivation(entry, next)) {
-          busy = true;
-          void reconcileInstalledGeneration(true).then(() => {
-            if (installedGenerationVersion() !== next || connectorConfigModeProblem(true)) throw new Error("the installation or connector configuration changed during reconciliation");
-            clearConnectorActivationDeferral(entry, next);
-            busy = false;
-          }).catch((error: unknown) => { if (!closed) failed(next, error instanceof Error ? error.message : String(error)); });
-        }
         return;
       }
     } catch { pending(next, "activation authority is unreadable; current generation remains loaded"); return; }

@@ -77,8 +77,10 @@ with `path`, integer `mode` (POSIX permission and special bits, without file typ
 `owned` (whether the folder belongs to the daemon's account).
 For a folder owned by another non-root account, an administrator must make it owned by the
 daemon's account or root. Changing its mode alone does not clear that refusal.
+A current seed stamp with no pending seed or version mismatch still admits the Manager without a reconciliation pass.
 In CLI setup JSON, these are `error.cause.code` and `error.cause.detail`, with
 `LIFECYCLE_BLOCKED` as the error code. The desktop bridge carries them in `error.native`.
+Setup reports the same diagnosis if protection prevents verifying the recorded Linux unit under that folder.
 
 The local daemon accepts `connector-config-repair` with only the standard `v`, `id` and `op`
 fields. It accepts no path or mode. On Linux and macOS, it checks the current configured folder
