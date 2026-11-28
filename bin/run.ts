@@ -13,7 +13,6 @@
  * must never be the executable entry — importing it on an old Node crashes at parse time.
  */
 import { registry, type ExtensionRef } from "@cotal-ai/core";
-import { isAbsolute } from "node:path";
 import { handOverStartupInterrupt, releaseStartupInterrupt } from "./startup-interrupt.js";
 import { pendingLaunchDeferral } from "./daemon/pending-launch-deferral.js";
 
@@ -81,10 +80,9 @@ const { installUpdateNotice } = await import("./update-notice.js");
 // roots keep the explicit-import model.
 // The bundled app uses only stock daemon operations, never operator extension discovery or seeding.
 const desktopBridge = argv.length === 2 && argv[0] === "daemon" && argv[1] === "desktop";
-async function resumeDeferredActivation(word: string | undefined, help: boolean): Promise<void> {
-  if (help || !word || !/^[a-z]/.test(word) || ["agent-bearer", "daemon", "deliver", "feedback-intake", "auth-service", "supervise", "mcp", "update"].includes(word)
-    || process.env.COTAL_UPDATE_PARENT || process.env.COTAL_DAEMON_NATIVE_SERVICE || (process.platform !== "linux" && process.platform !== "darwin")
-    || (process.env.COTAL_HOME && !isAbsolute(process.env.COTAL_HOME)) || argv.some(arg => arg === "--daemon-home" || arg.startsWith("--daemon-home="))) return;
+async function resumeDeferredActivation(word: string): Promise<void> {
+  if (word.startsWith("__") || ["help", "completion", "agent-bearer", "daemon", "deliver", "feedback-intake", "auth-service", "supervise", "mcp", "update"].includes(word)
+    || process.env.COTAL_UPDATE_PARENT || process.env.COTAL_DAEMON_NATIVE_SERVICE || (process.platform !== "linux" && process.platform !== "darwin")) return;
   const { deferredUpdateActivation, logicalExecutionEntry } = await import("@cotal-ai/workspace");
   const entry = logicalExecutionEntry();
   if (entry && deferredUpdateActivation(entry, currentVersion) === pendingLaunchDeferral)
@@ -93,9 +91,12 @@ async function resumeDeferredActivation(word: string | undefined, help: boolean)
 // The bundled reference must open even when the extension inventory needs repair.
 await runCli(registry, argv, {
   extensions: !desktopBridge && commandWord(argv) !== "docs",
-  async prepare(word, help) {
+  async beforeCommand(word, args) {
     // An ordinary command remains usable if activation cannot be confirmed.
-    await resumeDeferredActivation(word, help).catch(() => {});
+    if (args.values["dry-run"] !== true && args.values["daemon-home"] === undefined)
+      await resumeDeferredActivation(word).catch(() => {});
+  },
+  async prepare(word, help) {
     // Keep the recovery message available even when a command surface cannot load.
     if (word !== undefined && !help) installUpdateNotice(argv, currentVersion);
     if (word !== undefined && registry.provides("command", word)) await registry.load("command", word);

@@ -447,6 +447,8 @@ export interface RunCliOptions {
    *  command's work begins, or kept for a command that declares `keepsStartupNotice`, whose own
    *  notice takes it over. */
   startupNotice?: StartupNotice;
+  /** @internal Composition-root work for a validated command before it runs. */
+  beforeCommand?: (name: string, args: ParsedArgs) => Promise<void>;
 }
 
 /** A usage refusal on stderr, then, when a command is given, the help `--help` prints for the same
@@ -1342,6 +1344,7 @@ async function executeDispatchedCommand(
   if (opts.startupNotice && cmd.keepsStartupNotice) keepStartupNotice(opts.startupNotice);
   else await opts.startupNotice?.release();
   try {
+    await opts.beforeCommand?.(cmd.name, parsed);
     await execute();
   } catch (e) {
     // On a terminal, a refused unpinned manager selection among several live managers is asked
