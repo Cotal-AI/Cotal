@@ -13,8 +13,8 @@
  * and in `--json`, which `actor list` takes as `auth grants` does. With `--sub`, both list only the rows
  * of the owner that IdP subject derives to, titled with the subject and that owner, and an empty
  * `--sub` is a value refusal. `actor label` changes only an interactive row's label and keeps its
- * lifecycle and grant time; it refuses a missing row, a managed agent's row, and a static space. Bare
- * `cotal auth` fills its Next lines
+ * lifecycle and grant time; it refuses a missing row, a managed agent's row, and a static space.
+ * Both revoke spellings report a managed grant without changing its row. Bare `cotal auth` fills its Next lines
  * with the named or resolved space. `auth retire` refuses UNSUPPORTED there too, and its help and
  * refusal name the lever that works, rotating the space identity. Broker-free; the mesh registry and
  * the prepared spaces are private to this run.
@@ -22,6 +22,7 @@
  * Run: pnpm smoke:actor-target
  */
 import { strict as nodeAssert } from "node:assert";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -200,6 +201,25 @@ try {
     const managed = await run(actorCommand, root, { space, owner }, ["label", "worker", "x"]);
     assert.equal(managed.failure?.code, "UNSUPPORTED", `actor label of a managed agent refuses UNSUPPORTED: ${managed.failure?.message}`);
     assert.equal(findManagedActor(dir, owner, "worker")?.label, undefined, "a managed agent's row is not relabelled");
+    const worker = findManagedActor(dir, owner, "worker");
+    const bin = join(import.meta.dirname, "../../..", "bin/dist/cotal.js");
+    const revokeManaged = (name: string, output: string) => spawnSync(process.execPath, [bin, name, "revoke", "worker", "--owner", owner, "--space", space, output], {
+      cwd: root, env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1" }, encoding: "utf8", timeout: 30_000,
+    });
+    const revokedPlain = revokeManaged("actor", "--plain");
+    const diagnostic = flat(revokedPlain.stderr ?? "");
+    assert.equal(revokedPlain.status, 5, `managed actor revoke keeps exit 5: ${revokedPlain.error ?? diagnostic}`);
+    assert.match(diagnostic, /grant is managed by the agent's spawn lifecycle\. No grant was revoked\./);
+    assert.ok(["cotal", "pnpm cotal"].some((cli) => diagnostic.includes(`use \`${cli} stop <name>\``)), diagnostic);
+    assert.match(diagnostic, /For a running foreground agent, exit it normally/);
+    assert.doesNotMatch(diagnostic, /could not be read|respawn/);
+    const revokedJson = revokeManaged("auth", "--json");
+    assert.equal(revokedJson.status, 5, `managed auth revoke keeps exit 5: ${revokedJson.error ?? revokedJson.stderr}`);
+    const failure = JSON.parse(revokedJson.stdout);
+    assert.deepEqual([failure.outcome, failure.error.code, failure.target], ["failed", "OPERATION_FAILED", { space, actor: "worker" }]);
+    assert.match(failure.error.message, /grant is managed/);
+    assert.match(failure.error.remedy, /use `cotal stop <name>`/);
+    assert.deepEqual(findManagedActor(dir, owner, "worker"), worker, "neither revoke spelling changes the managed row");
     for (const [words, values, why] of [
       [["label", "rev"], { space, owner }, "no label"],
       [["label", "rev", ""], { space, owner }, "an empty label"],
