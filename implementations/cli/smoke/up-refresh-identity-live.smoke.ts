@@ -74,7 +74,7 @@ async function makeFixture(label: string): Promise<Fixture> {
     home,
     root,
     server,
-    env: { ...rootEnv, HOME: home, COTAL_HOME: home, XDG_CONFIG_HOME: xdg, COTAL_SKIP_CONNECTOR_SEED: "1" },
+    env: { ...rootEnv, HOME: home, COTAL_HOME: home, XDG_CONFIG_HOME: xdg, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1" },
     sandbox,
   };
 }
