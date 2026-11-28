@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { writePluginFixture } from "../../../../scripts/plugin-fixture.mjs";
 import { checkBuiltInRetirement } from "./builtin-retirement.js";
-import { boot, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, tmpdir, join, check, cotal, freshCfg, seedDir, manifestPath, readJson, writeJson, track, finishScenario } from "./harness.js";
+import { boot, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync, tmpdir, join, check, cotal, freshCfg, seedDir, manifestPath, readJson, writeJson, track, finishScenario } from "./harness.js";
 
 // A third-party extension recorded in the manifest whose package directory is gone: never installed
 // there, or pruned by npm as extraneous because the prefix's package.json does not list it. Either
