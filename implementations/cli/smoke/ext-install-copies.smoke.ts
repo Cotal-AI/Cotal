@@ -92,8 +92,8 @@ function main(): void {
       npm_config_cache: join(dir, "npm-cache"), npm_config_userconfig: join(dir, "user.npmrc"),
       npm_config_globalconfig: join(dir, "global.npmrc"), npm_config_update_notifier: "false",
     };
-    const child = (args: string[], extra?: NodeJS.ProcessEnv) =>
-      spawnSync(process.execPath, args, { cwd: dir, env: { ...env, ...extra }, encoding: "utf8", timeout: 180_000 });
+    const child = (args: string[], extra?: NodeJS.ProcessEnv, node = process.execPath) =>
+      spawnSync(node, args, { cwd: dir, env: { ...env, ...extra }, encoding: "utf8", timeout: 180_000 });
     const offline = { npm_config_cache: join(dir, "empty-npm-cache"), npm_config_offline: "true" };
     return { prefix: join(xdg, "cotal", "extensions"), env, child, offline, cli: (args: string[], extra?: NodeJS.ProcessEnv) => child([binary, ...args], extra) };
   };
@@ -209,7 +209,7 @@ function main(): void {
       ["node-conditional", { ".": { node: { import: "./greet.mjs" }, default: "./fallback.mjs" } }],
     ] as const) {
       const dir = join(root, `exports-entry-${form}`);
-      const { prefix, cli } = sandbox(dir);
+      const { prefix, child, cli } = sandbox(dir);
       const source = join(dir, "example-extension");
       const name = "cotal-example-greet";
       commandFixture(source, name, "greet-example", {
@@ -237,7 +237,10 @@ function main(): void {
       const before = readFileSync(manifestPath, "utf8");
       const noNpm = join(dir, "empty-path");
       mkdirSync(noNpm);
-      const unavailable = cli(["ext", "add", "./example-extension"], { PATH: noNpm });
+      // A Node installation with sibling npm can install even with an empty PATH.
+      const withoutBundledNpm = process.platform === "win32" ? process.execPath : join(noNpm, "node");
+      if (process.platform !== "win32") cpSync(process.execPath, withoutBundledNpm);
+      const unavailable = child([binary, "ext", "add", "./example-extension"], { PATH: noNpm }, withoutBundledNpm);
       assert.equal(unavailable.status, 2, unavailable.stderr);
       assert.match(unavailable.stderr, /DEPENDENCY_UNAVAILABLE/);
       assert.match(unavailable.stderr, /npm --version/);
