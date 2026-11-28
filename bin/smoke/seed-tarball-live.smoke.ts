@@ -394,7 +394,8 @@ async function checkPackageLockCellsAndUpgrade(
         { defaultCount: Object.keys(defaultLock.packages).length, controlCount: Object.keys(controlLock.packages).length });
     }
 
-    // Stale prefix without package-lock.json (seeded by published cotal-ai when on npm, else packed head with lock removed): first update reinstalls once, second changes nothing.
+    // Remove the fixture's lock after either install so the repair starts from the same state
+    // regardless of whether the published version writes a lock.
     {
       const staleCase = makeCase("stale-prefix-without-lock");
       writeFileSync(staleCase.userNpmrc, "package-lock=false\n");
@@ -416,10 +417,10 @@ async function checkPackageLockCellsAndUpgrade(
         const pubVer = (await runGlobalCli(staleCase.globalPrefix, ["--version"], { cwd: staleCase.dir, env: staleCase.env })).stdout.trim();
         check(`stale-prefix setup: installed packed cotal-ai@${version}`, pubVer.split("\n")[0] === `cotal-ai ${version}`, pubVer);
         await runGlobalCli(staleCase.globalPrefix, ["ext", "seed"], { cwd: staleCase.dir, env: { ...staleCase.env, npm_config_registry: overlayUrl }, timeout: 240_000 });
-        rmSync(join(await queryGlobalExtRoot(staleCase.globalPrefix, staleCase.dir, staleCase.env), "package-lock.json"));
       }
       const staleExtDir = await queryGlobalExtRoot(staleCase.globalPrefix, staleCase.dir, staleCase.env);
       const staleLockPath = join(staleExtDir, "package-lock.json");
+      rmSync(staleLockPath, { force: true });
       check(`stale ${version} extension prefix has no package-lock.json before repair`,
         !existsSync(staleLockPath) && existsSync(join(staleExtDir, "extensions.json")));
 
