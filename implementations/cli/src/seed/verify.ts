@@ -122,7 +122,8 @@ export function installedDeclarationDiffers(entry: InstalledExtension, installed
  * generation and any recorded spec matches what the update would install. The prefix lock records
  * the package at that version, every package the lock records is on disk at its recorded version
  * ({@link prefixLockDiffers}), and the extension's resolved entry is a nonempty regular file
- * that Node can import with its dependencies for a legacy package, or a matching declaration for a factory.
+ * that Node can import with its dependencies. A declared plugin must also match its recorded
+ * declaration and export a factory, but verification does not invoke that factory.
  * Any doubt is a reason, and a reason runs the ordinary reinstall.
  */
 export function operatorInstallDiffers(entry: InstalledExtension, generation: string): string | undefined {
@@ -144,9 +145,11 @@ export function operatorInstallDiffers(entry: InstalledExtension, generation: st
   const file = statSync(path, { throwIfNoEntry: false });
   if (!file?.isFile()) return "entry file is missing";
   if (file.size === 0) return "entry file is empty";
-  if (installed.cotal !== undefined) return undefined;
-  // Import in a fresh process so registrations and Node's module cache stay out of the updater.
-  const probe = spawnSync(process.execPath, ["--input-type=module", "-e", "await import(process.argv[1]); process.exit(0)", pathToFileURL(path).href], {
+  // Keep import side effects and Node's module cache out of the update process.
+  const script = installed.cotal === undefined
+    ? "await import(process.argv[1]); process.exit(0)"
+    : "const entry = await import(process.argv[1]); process.exit(typeof entry.default === 'function' ? 0 : 1)";
+  const probe = spawnSync(process.execPath, ["--input-type=module", "-e", script, pathToFileURL(path).href], {
     stdio: "ignore", timeout: 15_000, killSignal: "SIGKILL", windowsHide: true,
   });
   return probe.status === 0 ? undefined : "entry file failed to load";
