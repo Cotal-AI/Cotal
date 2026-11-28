@@ -192,17 +192,17 @@ try {
     check("late durable copy of the absent confirmed id is committed", late.n === 1, late);
   }
 
-  // ── Receive-time quiet classification survives overflow and classification-cap exhaustion.
-  //    Once the bounded evicted map fills, unknown ambient fails closed to pull-only for the session. ──
+  // Receive-time quiet classification survives overflow and classification-cap exhaustion.
   {
     const a2 = new MeshAgent({ ...cfg, id: "quiet_overflow_agent", quiet: ["ch"] });
     a2.on("error", () => {});
-    a2.ep.emit("message", msg("quiet-original"), mkDelivery(false, { n: 0 }), meta);
+    const original = msg("quiet-original");
+    a2.ep.emit("message", original, mkDelivery(false, { n: 0 }), meta);
     // Keep overflowing quiet ambient past the 4096 evicted-classification cap.
     for (let i = 0; i < 4300; i++) a2.ep.emit("message", msg(`quiet-fill-${i}`), mkDelivery(false, { n: 0 }), meta);
     await a2.setChannelMode("ch", "normal");
     const late = { n: 0 };
-    a2.ep.emit("message", msg("quiet-original"), mkDelivery(true, late), meta);
+    a2.ep.emit("message", original, mkDelivery(true, late), meta);
     check("classification-cap exhaustion never reclassifies a late quiet copy as automatic", !a2.peekInbox("automatic").some((i) => i.id === "quiet-original"));
     check("classification-cap exhaustion fails closed to pull-only", a2.peekInbox("pull-only").some((i) => i.id === "quiet-original"));
 
@@ -219,6 +219,22 @@ try {
     const mention = { ...msg("unsafe-quiet-mention"), mentions: ["otto"] };
     a2.ep.emit("message", mention, mkDelivery(true, { n: 0 }), meta);
     check("a quiet @mention remains automatic under fail-closed classification", a2.peekInbox("automatic").some((i) => i.id === "unsafe-quiet-mention"));
+  }
+
+  {
+    const a2 = new MeshAgent({ ...cfg, id: "replay_overflow_agent" });
+    a2.on("error", () => {});
+    const original = { ...msg("historical-original"), ts: Date.now() + 60_000 };
+    const replay = { ...meta, historical: true };
+    a2.ep.emit("message", original, mkDelivery(false, { n: 0 }), replay);
+    for (let i = 0; i < 4300; i++) {
+      a2.ep.emit("message", { ...msg(`history-fill-${i}`), ts: original.ts }, mkDelivery(false, { n: 0 }), replay);
+    }
+    a2.ep.emit("message", original, mkDelivery(true, { n: 0 }), meta);
+    check("an evicted replay post's stored copy remains pull-only", a2.peekInbox("pull-only").some((i) => i.id === original.id));
+    const fresh = { ...msg("fresh-stored"), ts: original.ts + 1 };
+    a2.ep.emit("message", fresh, mkDelivery(true, { n: 0 }), meta);
+    check("a newer stored channel post is automatic after replay overflow", a2.peekInbox("automatic").some((i) => i.id === fresh.id));
   }
 
   // ── Receive-time hard drops survive the live→durable transition after modes change. ──
@@ -246,14 +262,15 @@ try {
   {
     const a2 = new MeshAgent({ ...cfg, id: "handled_quiet_rotation", quiet: ["ch"] });
     a2.on("error", () => {});
-    a2.ep.emit("message", msg("handled-quiet-original"), mkDelivery(false, { n: 0 }), meta);
+    const original = msg("handled-quiet-original");
+    a2.ep.emit("message", original, mkDelivery(false, { n: 0 }), meta);
     a2.drainInbox(undefined, "pull-only");
     for (let i = 0; i < 8500; i++) {
       a2.ep.emit("message", msg(`handled-quiet-${i}`), mkDelivery(false, { n: 0 }), meta);
       a2.drainInbox(undefined, "pull-only");
     }
     await a2.setChannelMode("ch", "normal");
-    a2.ep.emit("message", msg("handled-quiet-original"), mkDelivery(true, { n: 0 }), meta);
+    a2.ep.emit("message", original, mkDelivery(true, { n: 0 }), meta);
     check("handled-window rotation never turns a late quiet copy automatic", !a2.peekInbox("automatic").some((i) => i.id === "handled-quiet-original"));
     check("handled-disposition exhaustion fails closed to pull-only", a2.peekInbox("pull-only").some((i) => i.id === "handled-quiet-original"));
   }

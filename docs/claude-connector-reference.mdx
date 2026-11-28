@@ -588,9 +588,10 @@ the broker redelivers it after the ack wait until a redelivery finds room. A dir
 pending on the session's DM durable, where `cotal deliver pending <name>` counts it. A role request
 stays on its role's shared queue, which that command does not read. A full inbox therefore delays
 directed mail until the session drains it.
-If the bounded live/durable classification guard also fills, the connector fails closed:
-otherwise-normal ambient becomes pull-only until restart. Muted hard-drop and normal focus recall
-still take precedence. Focus also keeps a bounded exclusion list so mode toggles cannot recall
+If the bounded live/durable classification guard fills, the connector keeps possible late copies
+pull-only. It uses sender timestamps to tell newer posts apart from those copies. Sender clock
+skew can affect this comparison. Muted hard-drop and normal focus recall still take precedence.
+Focus also keeps a bounded exclusion list so mode toggles cannot recall
 quiet/muted traffic; if that safety bound fills, recall skips the affected channel and reports it
 as incomplete rather than risk resurfacing excluded content. While focus recall is unsafe on a
 channel, a new non-historical mention on that unmuted channel still wakes the agent and its body

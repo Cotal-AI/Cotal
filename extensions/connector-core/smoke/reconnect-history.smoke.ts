@@ -58,7 +58,7 @@ async function checkWideReplay(manager: CotalEndpoint, publisher: CotalEndpoint)
   const text = "x".repeat(16_384);
   for (let i = 0; i < count; i += 4) {
     await Promise.all(Array.from({ length: 4 }, (_, j) =>
-      publisher.multicast(text, { channel: channels[(i + j) % channels.length] }),
+      withSenderClock(60_000, () => publisher.multicast(text, { channel: channels[(i + j) % channels.length] })),
     ));
   }
 
@@ -90,7 +90,15 @@ async function checkWideReplay(manager: CotalEndpoint, publisher: CotalEndpoint)
   assert(maxTurnCount > 0 && maxTurnCount <= 256 && maxTurnMs < 250,
     "each replay turn must handle at most 256 posts and take less than 250 ms");
   assert(joinMs < 30_000, "12,000 posts must replay and bind in under 30 seconds");
+  assert(agent.omittedChannelPosts >= count - 200, "the replay must overflow the inbox");
   assert(agent.peekInbox("pull-only").some(item => item.historical && item.channel?.startsWith("replay.wide.")));
+  assert.equal(agent.pendingWake(), 0, "replayed history does not wake the connector");
+  // Only the root wildcard covers this channel, so the probe has no stored copy.
+  const live = await publisher.multicast("fresh ambient after wide replay", { channel: "replay.control.wide-live" });
+  await until(() => agent.peekInbox().some(item => item.id === live.id), "the live post did not arrive");
+  assert(agent.peekInbox("automatic").some(item => item.id === live.id && !item.historical),
+    "fresh ambient must remain automatic after wide replay overflows the inbox");
+  assert.equal(agent.pendingWake(), 1);
   await agent.stop();
 }
 

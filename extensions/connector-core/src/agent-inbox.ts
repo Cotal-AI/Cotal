@@ -72,9 +72,7 @@ export class AgentInbox {
    *  got wrong (it acked at receive time, before handling). Two rotating windows bound memory. */
   private handledIds = new Set<string>();
   private handledIdsPrev = new Set<string>();
-  /** Receive-time classes for overflow-evicted, unhandled channel ambient. Capacity exhaustion
-   *  permanently degrades unknown ambient to pull-only for this session rather than risk a late
-   *  live/durable copy changing from quiet to automatic. */
+  /** Receive-time classes for overflow-evicted, unhandled channel ambient. */
   private evictedClassifications = new Map<string, { pullOnly: boolean; channel: string }>();
   /** Surfaced to the host but not yet committed or abandoned, counted per holding frame because
    *  frames overlap. See {@link holdInFlight}. */
@@ -85,6 +83,10 @@ export class AgentInbox {
   /** Ack-wait renewal timers of held durable deliveries, by receive key. See {@link keepOwned}. */
   private renewals = new Map<string, ReturnType<typeof setInterval>>();
   private classificationUnsafe = false;
+  /** Greatest sender stamp of an evicted or handled pull-only ambient post, by history class.
+   *  Native subscriptions do not deliver copies of the backlog read at join. */
+  private pullOnlyThrough = -Infinity;
+  private historicalPullOnlyThrough = -Infinity;
   /** Terminal receive-time decisions that must survive the live→durable transition: successfully
    *  surfaced pull-only messages and hard drops under muted/focus. Capacity loss degrades the
    *  corresponding whole class fail-closed for the rest of the session. */
@@ -366,8 +368,9 @@ export class AgentInbox {
       // so a turn on a peer's reply is a turn on its automatic output, and two such seats on one
       // channel would answer each other without end (#2395).
       const automaticReply = this.config.channelRepliesPullOnly === true && !!item.replyTo;
-      const pullOnly =
-        snapshottedPullOnly || (!item.mentionsMe && (automaticReply || this.classificationUnsafe));
+      const pullOnlyThrough = delivery.durable ? Math.max(this.pullOnlyThrough, this.historicalPullOnlyThrough) : this.pullOnlyThrough;
+      const possibleLateCopy = this.classificationUnsafe && (!Number.isFinite(item.ts) || item.ts <= pullOnlyThrough);
+      const pullOnly = snapshottedPullOnly || (!item.mentionsMe && (automaticReply || possibleLateCopy));
       if (pullOnly) this.excludeFromFocus(item);
       this.buffer(item, delivery, pullOnly, idless);
       return;
@@ -460,6 +463,7 @@ export class AgentInbox {
   private rememberEvicted(p: Pending): void {
     if (p.item.kind !== "channel" || p.item.mentionsMe || !p.item.channel) return;
     if (p.item.id === "") return; // #624: an empty id is never a key; one delivery's classification must not inherit to another
+    this.notePullOnly(p);
     if (this.classificationUnsafe) return;
     if (!this.evictedClassifications.has(p.item.id) && this.evictedClassifications.size >= CLASSIFICATION_CAP) {
       this.classificationUnsafe = true;
@@ -467,6 +471,12 @@ export class AgentInbox {
       return;
     }
     this.evictedClassifications.set(p.item.id, { pullOnly: p.pullOnly, channel: p.item.channel });
+  }
+
+  private notePullOnly({ item, pullOnly }: Pending): void {
+    if (!pullOnly || item.kind !== "channel" || item.mentionsMe || item.id === "" || !Number.isFinite(item.ts)) return;
+    if (item.historical) this.historicalPullOnlyThrough = Math.max(this.historicalPullOnlyThrough, item.ts);
+    else this.pullOnlyThrough = Math.max(this.pullOnlyThrough, item.ts);
   }
 
   private excludeFromFocus(item: InboxItem): void {
@@ -970,6 +980,7 @@ export class AgentInbox {
   private commitPending(taken: Pending[]): InboxItem[] {
     for (const p of taken) {
       p.ack();
+      this.notePullOnly(p);
       this.markHandled(p.item.id, p.pullOnly);
       this.evictedClassifications.delete(p.item.id);
     }
