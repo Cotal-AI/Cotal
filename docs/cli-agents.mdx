@@ -763,7 +763,7 @@ launched under a different display name.
 `persona --on <full-manager-instance>` lists that manager's authorized catalog.
 `persona show <name> --on <id>` reads a card only when its native ownership policy allows it.
 A name-only row does not grant access to its instructions or permission to redefine it.
-These operations never substitute the local catalog or another manager.
+These operations never substitute the local catalog or another manager. If the manager ID is malformed, the suggested read keeps the original space, broker and output format.
 
 `persona create <name> --on <id>` accepts one of `--file`, `--prompt` or `--from`.
 Use `--file -` to read a complete persona card from standard input, or `--from -` to read

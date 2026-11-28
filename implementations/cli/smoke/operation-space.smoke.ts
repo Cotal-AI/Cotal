@@ -233,7 +233,8 @@ check("personas new with a corrected name creates the definition",
 
 // A malformed --on names the command to rerun, with --on written once.
 for (const [argv, rerun] of [
-  [["persona", "--on", "bad"], "cotal persona --on <instance>"],
+  [["persona", "--space", "elsewhere", "--on", "bad"], "cotal persona --space elsewhere --json --on <instance>"],
+  [["persona", "show", "reader", "--server", "nats://127.0.0.1:39200", "--on", "bad"], "cotal persona show reader --server nats://127.0.0.1:39200 --json --on <instance>"],
   // #7322: a verb that targets an agent keeps the agent, its other positionals and the space it named.
   [["stop", "default_agent", "--on", "bad"], "cotal stop default_agent --json --on <instance>"],
   // #7644: input gives its text again, quoted for a shell, rather than a `<text>` a shell reads as a redirection.
