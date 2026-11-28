@@ -7,6 +7,7 @@ import {
   IncompleteKvScan,
   invokeCommand,
   readGoalStatus,
+  unansweredRequest,
   EpEnvelopeError,
   type EpAttributedReply,
   type GoalRef,
@@ -183,21 +184,27 @@ export class MeshSpawn {
    * the raw string: the raw string would launch somewhere plausible on the manager's own root, which
    * is the fail-open outcome this repair exists to remove.
    */
-  private async resolveCwd(req: SpawnRequest, service: ResolvedService, cwd: string, instanceId: string): Promise<CwdResolution> {
+  private async resolveCwd(req: SpawnRequest, service: ResolvedService, cwd: string, instanceId: string, signal: EffectContext["signal"]): Promise<CwdResolution> {
     let reply: EpAttributedReply;
-    try {
-      reply = await invokeCommand(this.nc, this.binding.space, service, "resolve-cwd", { cwd }, {
-        deadlineMs: SPAWN_ACCEPT_DEADLINE_MS,
-      });
-    } catch (err) {
-      // An older manager does not list `resolve-cwd`, and `invokeCommand` refuses an unlisted
-      // command with `not-found` before it publishes anything. That is
-      // the fail-CLOSED direction and it stays closed: a host that cannot answer the question does
-      // not get handed the caller's guess.
-      throw cwdResolutionRefusal(req.persona, instanceId, cwd,
-        err instanceof EpEnvelopeError && err.code === "not-found"
-          ? `this manager serves no resolve-cwd command, so it can state no canonical form (${err.message})`
-          : String((err as Error)?.message ?? err));
+    for (let retried = false; ; retried = true) {
+      try {
+        reply = await invokeCommand(this.nc, this.binding.space, service, "resolve-cwd", { cwd }, {
+          deadlineMs: SPAWN_ACCEPT_DEADLINE_MS,
+        });
+      } catch (err) {
+        // Only repeat an unanswered read. A reply from this instance, including a refusal,
+        // is authoritative. No spawn has been submitted yet.
+        if (!retried && err instanceof EpEnvelopeError && err.code === "deadline-exceeded" && unansweredRequest(err)) {
+          if (signal.cancelled) throw new Cancelled(signal.reason ?? "cancelled");
+          continue;
+        }
+        throw cwdResolutionRefusal(req.persona, instanceId, cwd,
+          err instanceof EpEnvelopeError && err.code === "not-found"
+            ? `this manager serves no resolve-cwd command, so it can state no canonical form (${err.message})`
+            : String((err as Error)?.message ?? err));
+      }
+      if (retried && signal.cancelled) throw new Cancelled(signal.reason ?? "cancelled");
+      break;
     }
     if (reply.reply.ok === false)
       throw cwdResolutionRefusal(req.persona, instanceId, cwd, reply.reply.error.message);
@@ -408,7 +415,7 @@ export class MeshSpawn {
           const service = await this.manager(command, req.placement?.instanceId);
           if (req.cwd !== undefined && resolution === undefined) {
             // `req.placement` is guaranteed here: a cwd without one refused at the affinity gate above.
-            resolution = await this.resolveCwd(req, service, req.cwd, req.placement?.instanceId ?? "");
+            resolution = await this.resolveCwd(req, service, req.cwd, req.placement?.instanceId ?? "", ctx.signal);
             // PERSIST BEFORE SUBMITTING. The resolution is what phase B dispatches and what a
             // resume re-reads; binding it after the submission would leave a crash in between with
             // a launched seat whose directory no record names.
@@ -425,7 +432,7 @@ export class MeshSpawn {
         } catch (err) {
           // A refusal this handler RAISED is never a lost reply: it was decided here, before
           // anything was submitted, so it is re-thrown rather than weighed against a goal record.
-          if (err instanceof EffectError) throw err;
+          if (err instanceof EffectError || err instanceof Cancelled) throw err;
           // The invoke did not come back — which does not prove nothing happened: the request may
           // have been accepted while the reply was lost. The goal record is the arbiter: a durable
           // trace under this goalId means the submission landed, so proceed to its terminal; none

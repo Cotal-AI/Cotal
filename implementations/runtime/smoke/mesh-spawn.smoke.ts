@@ -363,8 +363,20 @@ const despawnHandler = (ctx: EpServeContext): unknown => {
 /** #1616 item 5, the phase-A responder. It is the manager side on purpose: `canonicalCwd` runs
  *  against THIS process's filesystem, which is the one the child will be launched on. A path that
  *  does not resolve here is refused here; there is no form of it the caller may still dispatch. */
+let holdResolveOnceFor: string | undefined;
+let heldResolve: Promise<unknown> | undefined;
+const resolveRequests: string[] = [];
 const resolveCwdHandler = (ctx: EpServeContext): unknown => {
   const asked = String(((ctx.request.args ?? {}) as { cwd?: unknown }).cwd);
+  resolveRequests.push(asked);
+  if (asked === holdResolveOnceFor) {
+    holdResolveOnceFor = undefined;
+    return heldResolve = wait(31_000).then(() => resolveCwd(asked));
+  }
+  return resolveCwd(asked);
+};
+
+function resolveCwd(asked: string): unknown {
   let answered: string;
   try {
     answered = canonicalCwd(asked);
@@ -374,7 +386,7 @@ const resolveCwdHandler = (ctx: EpServeContext): unknown => {
   }
   resolves.push({ asked, answered });
   return { cwd: answered, host: "mesh-spawn-smoke-host" };
-};
+}
 
 const defs: EpCommandDef[] = [
   { command: "spawn", contract: COMPILED.spawn, handler: spawnHandler },
@@ -748,6 +760,25 @@ const journalEntries = async (runId: string, kind: string): Promise<JournalEntry
     { first: first?.agent, resumed: resumed?.agent, invokes: spawnInvokes.length - invokesBefore, launches: placements.length - launchesBefore });
 }
 
+// A late read during a placed spawn is safe to repeat, but the spawn itself must run once.
+{
+  const handler = mk("sp-resolve-retry");
+  const ctx = stepCtx(token("resolveretry"));
+  const invokesBefore = spawnInvokes.length;
+  const requestsBefore = resolveRequests.length;
+  holdResolveOnceFor = preparedRoot;
+  const first = await withDeadline(handler.spawn({ persona: "placed", cwd: preparedRoot, placement: PLACE }, ctx.ctx)
+    .catch((e: unknown) => e), 45_000, "a placed spawn with a late directory lookup");
+  const resolution = ctx.bound.resolution as { cwd?: string; instanceId?: string } | undefined;
+  await heldResolve;
+  c("one unanswered directory lookup is retried on the pinned instance before exactly one spawn",
+    first !== undefined && !(first instanceof Error) && holdResolveOnceFor === undefined
+      && resolveRequests.slice(requestsBefore).join("\n") === `${preparedRoot}\n${preparedRoot}`
+      && resolution?.cwd === realpathSync(preparedRoot) && resolution.instanceId === MGR_IID
+      && spawnInvokes.length === invokesBefore + 1,
+    { error: first instanceof Error ? first.message : undefined, resolution, requests: resolveRequests.slice(requestsBefore), submits: spawnInvokes.length - invokesBefore });
+}
+
 // ── 3c) malformed and missing placement refuse before allocation, never falling back ──────────
 {
   console.log("• 3c — bad cwd values refuse without fallback");
@@ -760,6 +791,7 @@ const journalEntries = async (runId: string, kind: string): Promise<JournalEntry
   c("a malformed cwd is an explicit catchable refusal before manager submission",
     malformed instanceof EffectError && malformed.code === "L4000" && /absolute directory/.test(malformed.message), malformed?.message);
   const absent = join(sd, "does-not-exist");
+  const requestsBefore = resolveRequests.length;
   const missing = await handler.spawn({ persona: "placed", cwd: absent, placement: PLACE }, stepCtx(token("x")).ctx)
     .then(() => undefined, (e: unknown) => e as EffectError);
   // #1616 item 5, THE FAILURE DIRECTION. Killed by M25 "an unresolvable cwd falls back to the raw
@@ -768,6 +800,7 @@ const journalEntries = async (runId: string, kind: string): Promise<JournalEntry
   c("a cwd the target cannot resolve is refused L4000 by the target's own resolution, with no raw-path fallback",
     missing instanceof EffectError && missing.code === "L4000"
       && /was not resolved by manager instance/.test(missing.message)
+      && resolveRequests.length === requestsBefore + 1
       && resolves.at(-1)?.asked === absent && resolves.at(-1)?.answered === null, missing?.message);
   // ZERO submissions now, where the pre-phase-A code submitted one and let the manager refuse it:
   // an unresolvable path never reaches a spawn submission at all. The non-zero control for this
@@ -1494,7 +1527,7 @@ log("winner", out.index);
 await serve2.stop();
 await Promise.allSettled(terminals);
 await nc.drain().catch(() => undefined);
-const EXPECTED_CELLS = 106;
+const EXPECTED_CELLS = 107;
 const ran = ok + fail;
 console.log(`mesh-spawn.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {
