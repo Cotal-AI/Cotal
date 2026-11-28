@@ -154,8 +154,9 @@ and consent checks.
 
 All execution generations are retained. The update that first installs this support still runs the
 older updater. The desktop app's bundled runtime updates through its signed platform installer
-and refuses staged execution retention. Windows keeps its existing in-place update route and
-does not use retained publication.
+and refuses staged execution retention. The desktop service uses the app's bundled npm to look up
+the latest version for status and installer-only notices. The lookup does not install an update.
+Windows keeps its existing in-place update route and does not use retained publication.
 
 ## Plan the upgrade
 
