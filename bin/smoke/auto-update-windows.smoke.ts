@@ -14,8 +14,8 @@ const assert: typeof strictAssert = counted.assert as typeof strictAssert;
 const home = mkdtempSync(join(tmpdir(), "windows-auto-state-"));
 process.env.COTAL_HOME = home;
 
-async function registrySelection({ desktop, packageRoot, updaterRoot, path, version, node }: {
-  desktop: boolean; packageRoot: string; updaterRoot: string; path?: string; version?: string; node?: string;
+async function registrySelection({ desktop, packageRoot, updaterRoot, path, version, node, windows = true }: {
+  desktop: boolean; packageRoot: string; updaterRoot: string; path?: string; version?: string; node: string; windows?: boolean;
 }) {
   const settings = mkdtempSync(join(home, "registry-"));
   const empty = join(settings, "empty-path");
@@ -28,7 +28,8 @@ async function registrySelection({ desktop, packageRoot, updaterRoot, path, vers
     const { automaticUpdates } = await import(${JSON.stringify(pathToFileURL(join(updaterRoot, "dist/daemon/auto-update.js")).href)});
     const entry = realpathSync.native(${JSON.stringify(join(packageRoot, "dist/cotal.js"))});
     Object.defineProperty(globalThis, Symbol.for('cotal.execution.identity'), { value: Object.freeze({ logicalEntry: entry, loadedEntry: entry }) });
-    ${node ? `Object.defineProperty(process, 'execPath', { value: ${JSON.stringify(node)} });` : "Object.defineProperty(process, 'platform', { value: 'win32' });"}
+    Object.defineProperty(process, 'execPath', { value: ${JSON.stringify(node)} });
+    ${windows ? "Object.defineProperty(process, 'platform', { value: 'win32' });" : ""}
     const reports = [];
     const updater = automaticUpdates({ version: '1.0.0', eligible: () => true, prepare: async () => { throw new Error('unexpected update'); }, abort: async () => {}, report: line => reports.push(line) });
     try {
@@ -40,7 +41,7 @@ async function registrySelection({ desktop, packageRoot, updaterRoot, path, vers
       console.log(JSON.stringify({ attempt, cached, status, reports }));
     } finally { await updater.close(); }
   `;
-  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") && key.toLowerCase() !== "path")), COTAL_HOME: settings, PATH: path ?? empty, DO_NOT_TRACK: "1" };
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") && key.toLowerCase() !== "path")), COTAL_HOME: settings, PATH: path ?? empty, DO_NOT_TRACK: "1", npm_config_registry: "http://127.0.0.1:1" };
   const child = spawn(process.execPath, ["--input-type=module", "-e", source], { cwd: settings, env, timeout: 45_000, stdio: ["ignore", "pipe", "pipe"] });
   let out = "", err = "";
   child.stdout.on("data", chunk => { out += chunk; });
@@ -64,6 +65,14 @@ async function registrySelection({ desktop, packageRoot, updaterRoot, path, vers
     assert.equal(attempt.result, cached.error);
     assert.equal(status.lastResult, cached.error);
   }
+}
+
+function registryNode(root: string): string {
+  const bin = join(root, "bin");
+  mkdirSync(bin, { recursive: true });
+  const node = join(bin, "node");
+  symlinkSync(process.execPath, node);
+  return node;
 }
 
 function writeRegistryNpm(root: string, version: string) {
@@ -211,18 +220,17 @@ try {
   const path = join(home, "path-npm");
   mkdirSync(path);
   writeFileSync(join(path, "npm"), '#!/bin/sh\n[ "$1 $2 $3" = "view cotal-ai@latest version" ] || exit 1\necho \'"0.9.0"\'\n', { mode: 0o755 });
-  const nodePrefix = join(home, "node-install"), node = join(nodePrefix, "bin/node");
-  mkdirSync(join(nodePrefix, "bin"), { recursive: true });
-  symlinkSync(process.execPath, node);
+  const nodePrefix = join(home, "node-install"), node = registryNode(nodePrefix);
+  const nodeWithoutNpm = registryNode(join(home, "node-without-npm"));
   writeRegistryNpm(join(nodePrefix, "lib/node_modules/npm"), "1.0.0");
   const binRoot = fileURLToPath(new URL("../", import.meta.url));
   writeFileSync(join(packageRoot, "package.json"), '{"name":"cotal-ai","bin":{"cotal":"./dist/cotal.js"}}');
   await Promise.all([
-    registrySelection({ desktop: true, packageRoot: bundled, updaterRoot: desktopRoot, version: "1.0.0" }),
-    registrySelection({ desktop: true, packageRoot: bundled, updaterRoot: desktopRoot, path, version: "0.9.0" }),
-    registrySelection({ desktop: true, packageRoot: desktopRoot, updaterRoot: desktopRoot }),
-    registrySelection({ desktop: false, packageRoot, updaterRoot: binRoot }),
-    registrySelection({ desktop: false, packageRoot, updaterRoot: binRoot, node, version: "1.0.0" }),
+    registrySelection({ desktop: true, packageRoot: bundled, updaterRoot: desktopRoot, node: nodeWithoutNpm, version: "1.0.0" }),
+    registrySelection({ desktop: true, packageRoot: bundled, updaterRoot: desktopRoot, node: nodeWithoutNpm, path, version: "0.9.0" }),
+    registrySelection({ desktop: true, packageRoot: desktopRoot, updaterRoot: desktopRoot, node: nodeWithoutNpm }),
+    registrySelection({ desktop: false, packageRoot, updaterRoot: binRoot, node: nodeWithoutNpm }),
+    registrySelection({ desktop: false, packageRoot, updaterRoot: binRoot, node, windows: false, version: "1.0.0" }),
   ]);
   rmSync(join(desktopRoot, "desktop-runtime.json"));
   const noMarkerOutcome = runRelocatedStart();
