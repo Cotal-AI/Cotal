@@ -21,9 +21,9 @@ container=$(docker run -d --privileged --cgroupns=private --tmpfs /run --tmpfs /
     if command -v apt-get >/dev/null; then
       export DEBIAN_FRONTEND=noninteractive
       apt-get update -qq
-      apt-get install -y -qq systemd dbus dbus-user-session sudo xvfb xauth python3-pyatspi at-spi2-core xdg-utils
+      apt-get install -y -qq systemd dbus dbus-user-session sudo xvfb xauth xdotool python3-pyatspi at-spi2-core xdg-utils
     else
-      dnf -y -q install systemd dbus-daemon sudo xorg-x11-server-Xvfb xorg-x11-xauth python3-pyatspi at-spi2-core shadow-utils xdg-utils
+      dnf -y -q install systemd dbus-daemon sudo xorg-x11-server-Xvfb xorg-x11-xauth xdotool python3-pyatspi at-spi2-core shadow-utils xdg-utils
     fi
     exec /usr/lib/systemd/systemd
   ')

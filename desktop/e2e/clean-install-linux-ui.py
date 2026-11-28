@@ -1,5 +1,7 @@
 import json
+import subprocess
 import sys
+import time
 from http.client import HTTPConnection
 from urllib.parse import urlsplit
 
@@ -19,9 +21,22 @@ def attributes(element):
 
 def editable(element):
     try:
-        return element.queryEditableText() is not None
+        return element.queryEditableText()
     except NotImplementedError:
-        return False
+        return None
+
+
+def type_into_entry(app, node, target, value):
+    # WebKit can expose URL inputs as focused entries without EditableText.
+    xdotool = '/usr/bin/xdotool'
+    windows = subprocess.check_output([
+        xdotool, 'search', '--all', '--onlyvisible', '--pid', str(app.get_process_id()), '--name', '^Cotal$',
+    ], text=True).split()
+    assert len(windows) == 1, 'Expected one visible X11 Cotal window.'
+    subprocess.run([xdotool, 'windowfocus', '--sync', windows[0]], check=True)
+    assert node.getState().contains(pyatspi.STATE_FOCUSED), f'The {target} entry is not focused.'
+    subprocess.run([xdotool, 'key', '--clearmodifiers', 'ctrl+a'], check=True)
+    subprocess.run([xdotool, 'type', '--clearmodifiers', '--', value], check=True)
 
 
 def main():
@@ -48,11 +63,11 @@ def main():
         'login': 'Continue in browser', 'dashboard': 'Open dashboard', 'details': 'Details',
     }
     available = [node for node in descendants(apps[0]) if node.getState().contains(pyatspi.STATE_SHOWING)]
-    matches = [node for node in available if attributes(node).get('id') == target]
     if operation == 'fill':
-        matches = [node for node in matches if editable(node)]
+        available = [node for node in available if node.getRole() == pyatspi.ROLE_ENTRY or editable(node)]
+    matches = [node for node in available if attributes(node).get('id') == target]
     if not matches and target in labels:
-        matches = [node for node in available if node.name == labels[target] and (operation != 'fill' or editable(node))]
+        matches = [node for node in available if node.name == labels[target]]
     assert len(matches) == 1, f'Expected one visible {target} control; found {len(matches)}.'
     node = matches[0]
     if operation == 'click':
@@ -61,7 +76,17 @@ def main():
         assert choices and action.doAction(choices[0]), f'Could not activate {target}.'
         print('true')
     elif operation == 'fill':
-        assert node.queryEditableText().setTextContents(values[0]), f'Could not enter {target}.'
+        entry = editable(node)
+        if entry is not None:
+            assert entry.setTextContents(values[0]), f'Could not enter {target}.'
+        else:
+            type_into_entry(apps[0], node, target, values[0])
+        for _ in range(20):
+            if node.queryText().getText(0, -1) == values[0]:
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError(f'The {target} entry did not retain the expected text.')
         print('true')
     elif operation == 'text':
         print(json.dumps(node.queryText().getText(0, -1)))
