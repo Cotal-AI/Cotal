@@ -78,7 +78,8 @@ if (subcommand === "tool-seat") {
     ...(typeof event.text === "string" ? { text: event.text.replace(/"token"\s*:\s*"[^"]+"/g, '"token":"[redacted]"') } : {}),
   }) + "\n");
   mesh.on("error", () => {});
-  const tool = cotalToolSpecs(config).find((s) => s.name === "cotal_run")!;
+  const specs = cotalToolSpecs(config);
+  const tool = specs.find((s) => s.name === "cotal_run")!;
   const waitFor = async (condition: () => boolean | Promise<boolean>) => {
     const deadline = Date.now() + 30_000;
     while (!await condition()) {
@@ -90,7 +91,20 @@ if (subcommand === "tool-seat") {
     await mesh.start();
     trace({ kind: "tool-joined", runCapability: config.capabilities?.includes("run"), managerPinned: !!config.managerInstanceId });
     if (tool) trace({ kind: "tool-guidance", truthful: tool.description.includes("managed agent on a user-auth mesh") && !tool.description.includes("static authentication with issued caller authority") });
-    if (config.name === "toolbaseline") {
+    if (config.name === "toolask") {
+      let args: Record<string, unknown> | undefined;
+      await waitFor(() => {
+        const relay = mesh.peekPendingTurns()?.text.match(/command="run-answer", self=true and args=(\{.*\})\.$/m)?.[1];
+        if (!relay) return false;
+        args = JSON.parse(relay.replace("<json record>", '{"estimate":7}'));
+        return true;
+      });
+      const describe = specs.find((s) => s.name === "cotal_describe")!;
+      const invoke = specs.find((s) => s.name === "cotal_invoke")!;
+      const described = await describe.run(mesh, config, parseToolArgs(describe, { endpoint: "manager" }));
+      const answer = await invoke.run(mesh, config, parseToolArgs(invoke, { endpoint: "manager", command: "run-answer", self: true, args }));
+      trace({ kind: "tool-ask-answer", describeOk: described.isError !== true, hasRunTool: !!tool, ...answer });
+    } else if (config.name === "toolbaseline") {
       const refused = await mesh.run("start", { source: 'log("missing-run must refuse");' });
       trace({ kind: "tool-missing-run", hidden: !tool, ok: refused.ok, error: refused.error });
     } else if (config.name === "toolpin") {
@@ -231,7 +245,7 @@ import {
   eventChannel, loadAgentFile, readRunAdmission, runDriverCaller,
   openRecordsBucket, createRunSpec, writeRunStatus, newTakeoverId, type RunListPage,
   RUN_HOST_KIND, COTAL_LANG_RUN_HOST, type RunHost, type RunHostDrive,
-  issuedUserCaller, resolveService, invokeCommand, type EpCaller, type Connector, type EpAttributedReply, registry,
+  issuedUserCaller, resolveService, invokeCommand, parseEpSubject, type EpCaller, type Connector, type EpAttributedReply, registry,
 } from "@cotal-ai/core";
 import { authDir, userAuthStateDir, workspaceSecretStore, saveSpaceAuth, recordMesh, assertUserAuthInfo } from "@cotal-ai/workspace";
 import {
@@ -366,6 +380,7 @@ try {
   mkdirSync(join(root, ".cotal", "agents"), { recursive: true });
   writeFileSync(join(root, ".cotal", "agents", "owned.md"), "---\nname: owned\nagent: u4-seat\ncapabilities: [spawn]\nsubscribe: []\nallowSubscribe: []\nallowPublish: []\n---\nNative owned seat.\n");
   const callArgs = { store: hostStore, dir: hostDir };
+  const servedAnswers: string[] = [];
   const callAuthority = (request: Parameters<NonNullable<typeof cotalAuthProvider.managerServiceAuthority>>[0]["request"]) => cotalAuthProvider.managerServiceAuthority!({ ...callArgs, request });
   // One participant manager for `owner`, registered through the stock authority. #3959 boots a
   // second one from another root, as an owner running a manager per host does.
@@ -392,7 +407,10 @@ try {
       renewExecutor: async () => remote.materialCredential(await callAuthority(remote.remoteManagerAuthorityRequest(state, "cli", "renew", { registrationProof: proof })), "executor", state.identities.executor),
       runHosting: remote.remoteRunHosting({ state, owner, registrationProof: proof, accountPublicKey: standing.accountPublicKey, processEpoch: registered.processEpoch,
         requestRunAdmission: (request) => cotalAuthProvider.requestRemoteRunAdmission!({ ...callArgs, request }),
-        requestRunAttempt: (request) => cotalAuthProvider.requestRemoteRunAttempt!({ ...callArgs, request }), call: callAuthority,
+        requestRunAttempt: (request) => {
+          if (request.operator?.served) servedAnswers.push(request.operator.served);
+          return cotalAuthProvider.requestRemoteRunAttempt!({ ...callArgs, request });
+        }, call: callAuthority,
       }),
       authorizeAdmin: async (caller) => {
         const request = remote.remoteManagerAdminAuthorizationRequest(state, "cli", proof, registered.processEpoch, caller);
@@ -536,6 +554,25 @@ try {
   cell("MCP cotal_despawn with instance stops the peer on the named manager", answered("unbound-despawn-on") &&
     String(seat("unbound-despawn-on").text).startsWith("Stopping despawnee") && despawnedOnB, { call: seat("unbound-despawn-on"), despawnedOnB });
   cell("#3959 each seat call reached the manager it named (runs: spawner 2, other 1)", onA.runs === before.a.runs + 2 && onB.runs === before.b.runs + 1, { before, onA, onB });
+  writeFileSync(join(root, ".cotal", "agents", "toolask.md"), "---\nname: toolask\nagent: u4-seat\ncapabilities: []\nsubscribe: []\nallowSubscribe: []\nallowPublish: []\n---\nNative seat for the relayed ask.\n");
+  const askSeenBefore = servedAnswers.length;
+  const askRun = await start(`const seat = await spawn("toolask", { placement: { endpoint: "manager", instanceId: "${state.instanceId}" } }); const answer = await ask(seat, { name: "size", schema: { estimate: "number" }, deadline: "30s" }); log("estimate", answer.estimate);`);
+  await until(() => trace().some((e) => e.kind === "tool-ask-answer"), "managed seat answered the relayed ask");
+  const askReply = trace().find((e) => e.kind === "tool-ask-answer")!;
+  cell("a baseline seat's unpinned native answer uses the admitting manager's instance rail beside another manager",
+    askReply.describeOk === true && askReply.hasRunTool === false && askReply.isError !== true &&
+    String(askReply.text).includes(`answered by instance ${state.instanceId}`) &&
+    servedAnswers.slice(askSeenBefore).some((subject) => {
+      const route = parseEpSubject(subject);
+      return route?.plane === "request" && route.route === "inst" && route.instanceId === state.instanceId &&
+        route.command === "run-answer" && route.target?.mode === "self" && route.caller.owner === owner &&
+        route.caller.actor === "toolask" && route.caller.uid === askReply.uid;
+    }),
+    askReply);
+  await until(async () => ((await status(askRun)).status as { state?: string }).state === "completed", "native ask run completed");
+  const askJournal = (await status(askRun)).journal as Array<{ step?: string; answer?: { value?: { estimate?: number }; by?: string } }>;
+  check("the run records the matching typed answer under the managed seat's name",
+    askJournal.some((row) => row.step === "/ask:size#0" && row.answer?.by === "toolask" && row.answer.value?.estimate === 7));
   // The cells above leave one manager live and an empty trace, as the cells below expect.
   await managerB.stop({ withAgents: true });
   managerB = undefined;

@@ -119,8 +119,10 @@ pause expires and refuses a relay already past it. The seat calls `cotal_describ
 `manager`, then `cotal_invoke` with `endpoint: "manager"`, `command: "run-answer"`, `self: true`
 and `args` containing the relayed `runId`, `stepKey` and requested `value`. This uses the native
 connection's own identity even when the harness strips the shell's mesh environment. It needs no
-`run` grant or `run-status` read. Answer before ending the host turn. `cotal_yield` submits no
-answer value and can withdraw the pending relay that authorizes a baseline answer.
+`run` grant or `run-status` read. On a user-auth mesh the managed seat sends the matching answer
+to the manager that relayed the ask, even when several managers are live. Answer before ending the
+host turn. `cotal_yield` submits no answer value and can withdraw the pending relay that authorizes
+a baseline answer.
 The manager records the authenticated caller as the answerer. A spawned seat's
 baseline credential carries only the self-targeted `run-answer` row, and the manager accepts it only
 for the open ask or escalation relayed to that exact incarnation. It cannot answer another seat's
