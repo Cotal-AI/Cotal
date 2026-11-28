@@ -5,16 +5,16 @@ import { importAccountComputerSpace, type SpaceCatalogSnapshot } from "@cotal-ai
 import type { ServiceConnections } from "./service.js";
 import type { HostedManager } from "./protocol.js";
 import { findMesh, readMeshRegistry, recordMeshes } from "@cotal-ai/workspace";
-import { connectCheck } from "./connect.js";
 import { knownMachineAccounts } from "@cotal-ai/auth";
-import { ensureHostedManager, hostingPrerequisite } from "./hosting.js";
-import { managerStartFailure, ManagerStartupError, managerStartupCode, startupPrerequisiteCode, type ManagerStartFailureCode } from "./manager-start-failure.js";
+import { checkHostingPrerequisite, ensureHostedManager } from "./hosting.js";
+import { managerStartFailure, ManagerStartupError, managerStartupCode, type ManagerStartFailureCode } from "./manager-start-failure.js";
 
 interface ManagedSpace { owner: string; id: string; revision: number; removedAt?: number }
 interface Saved { v: 1; spaces: Record<string, ManagedSpace> }
 interface Managers {
   status(space: string): HostedManager;
   startupFailure(space: string): ManagerStartFailureCode | undefined;
+  hasLiveChild(space: string): boolean;
   refresh(space: string): Promise<HostedManager>;
   start(space: string): Promise<HostedManager>;
   disconnect(space: string, options?: { account?: boolean }): Promise<unknown>;
@@ -54,8 +54,9 @@ function createHostingReport(saved: Saved, managers: Managers) {
       for (const row of rows) {
         const savedSpace = saved.spaces[row.slug];
         if (savedSpace?.removedAt !== undefined || managers.status(row.slug).state === "answering") continue;
-        const code = savedSpace && savedSpace.owner !== owner ? "space-unavailable" :
-          failures.get(owner)?.get(row.id) ?? (savedSpace?.id === row.id ? managers.startupFailure(row.slug) : undefined);
+        const observed = savedSpace?.owner === owner && savedSpace.id === row.id ? managers.startupFailure(row.slug) : undefined;
+        const code = managers.hasLiveChild(row.slug) ? observed : savedSpace && savedSpace.owner !== owner ? "space-unavailable" :
+          failures.get(owner)?.get(row.id) ?? observed;
         if (code) byId.set(row.id, code);
       }
       return [...byId].sort(([a], [b]) => a.localeCompare(b)).map(([id, code]) => managerStartFailure(id, code));
@@ -148,8 +149,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
         if (legacy) { failures.delete(row.id); continue; }
         // Persist custody before the first operation, so restart knows which spaces it may remove.
         saved.spaces[row.slug] = { owner: account.ownerKey, id: row.id, revision: bindingRevisions[row.id]! }; persist();
-        const check = await connectCheck(row.slug, home);
-        if (!hostingPrerequisite(check.outcome) || check.outcome === "account-mismatch") throw new ManagerStartupError(startupPrerequisiteCode(check.outcome), check.outcome);
+        const check = await checkHostingPrerequisite(row.slug, home);
         failures.delete(row.id);
         const manager = await ensureHostedManager(row.slug, managers);
         if (manager.state !== "answering") throw new Error("Manager is not answering");
@@ -179,7 +179,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
       } catch (error) {
         const safe = error instanceof Error && /^[a-z -]{1,100}$/i.test(error.message) ? error.message : "space connection refused; inspect daemon status";
         refusals.set(row.slug, safe); retryAt.set(row.slug, Date.now() + 30_000);
-        if (awaitingManager && (error instanceof ManagerStartupError || !managers.startupFailure(row.slug)))
+        if (awaitingManager && !managers.hasLiveChild(row.slug) && (error instanceof ManagerStartupError || !managers.startupFailure(row.slug)))
           failures.set(row.id, managerStartupCode(error));
       }
     }

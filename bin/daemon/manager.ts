@@ -274,8 +274,8 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     const current = live.get(space);
     if (current) return current.view.state === "answering" || current.stopping ? undefined : current.startupFailure;
     if (existsSync(refusalFile(space))) {
-      const { startupFailure, registrationCleanup } = readRefusal(space);
-      return isManagerStartFailureCode(startupFailure) ? startupFailure : registrationCleanup ? "local-state-error" : "start-failed";
+      const { startupFailure } = readRefusal(space);
+      if (isManagerStartFailureCode(startupFailure)) return startupFailure;
     }
     if (readManagerCleanup(home, space)?.phase === "unknown") return "local-state-error";
   };
@@ -558,7 +558,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     const storeIdentity = workspaceSecretStore(entry.root).identity;
     if (storeIdentity.kind !== "fs") throw new ManagerStartupError("local-state-error", "hosted Manager cleanup requires the original filesystem store identity");
     if (savedCleanup) {
-      validateManagerCleanupAuthority(savedCleanup);
+      try { validateManagerCleanupAuthority(savedCleanup); } catch (error) { throw new ManagerStartupError("local-state-error", error instanceof Error ? error.message : String(error)); }
       if (savedCleanup.root !== entry.root || savedCleanup.provider !== entry.userAuth.provider || JSON.stringify(savedCleanup.storeIdentity) !== JSON.stringify(storeIdentity))
         throw new ManagerStartupError("local-state-error", "the hosted Manager cleanup coordinates do not match this space's authority");
     } else {
@@ -783,7 +783,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     return current.starting;
   };
   return {
-    start, status, refresh, startupFailure,
+    start, status, refresh, startupFailure, hasLiveChild: (space: string) => { const child = live.get(space)?.child; return !!child?.pid && child.exitCode === null && child.signalCode === null; },
     ...hostedAgentActions(home, live),
     async agents(cachedOnly = false): Promise<HostedAgents[]> {
       const observations = await Promise.all([...live.values()].filter(l => l.view.state !== "stopped").map(async l => {
