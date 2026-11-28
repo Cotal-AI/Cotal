@@ -1062,7 +1062,7 @@ export const scenarios = [
   })),
   ...[
     ["disk-full", { ...connectedApps, statusFields: { diskFull: true } }, "Disk full", "Your disk is full", "problem", "Check again"],
-    ["explicit-stop", { installed: true, serviceStopped: true, explicitStop: true }, "Service stopped", "The background service is stopped", "problem", "Start"],
+    ["explicit-stop", { installed: true, serviceStopped: true, explicitStop: true }, "Service stopped", "The background service is stopped", "problem", "Start service"],
     ["updating", { ...connectedApps, statusFields: { generation: { state: "starting" } } }, "Updating", "Cotal is updating", "waiting"],
     ["repair", { ...accountOnly }, "Repair needed", "This computer needs a repair", "problem"],
   ].map(([name, state, word, title, tone, action]) => ({
