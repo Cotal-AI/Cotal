@@ -441,7 +441,8 @@ try {
     check("H1 running daemon status rejects malformed space as usage", malformed.status === 1 && malformed.doc.error?.code === "USAGE_INVALID" && malformed.doc.target?.space === "bad space", malformed);
     const targetArgs = ["--daemon-home", managed, "--space", "unknown-space"];
     const connect = await cli(["service-connect", ...targetArgs, "--json"]);
-    check("H1 connecting an unknown space names the missing registration and lists the remedy", connect.status === 2 && connect.doc.error?.code === "TARGET_NOT_FOUND" && connect.doc.error.cause?.code === "NOT_REGISTERED" && connect.doc.error.message?.includes("unknown-space is not registered") === true && connect.doc.error.remedy?.includes("`cotal space`") === true, connect);
+    const lookup = "cotal daemon spaces --json --daemon-home '" + managed.replaceAll("'", "'\\''") + "'";
+    check("H1 connecting an unknown space names the missing registration and the selected daemon's JSON inventory", connect.status === 2 && connect.doc.error?.code === "TARGET_NOT_FOUND" && connect.doc.error.cause?.code === "NOT_REGISTERED" && connect.doc.error.message?.includes("unknown-space is not registered") === true && connect.doc.error.remedy?.includes(`\`${lookup}\``) === true, connect);
     const serviceStatus = await cli(["service-status", ...targetArgs, "--json"]);
     check("H1 service status of an unknown space gives the same refusal and remedy as connect", serviceStatus.status === 2 && serviceStatus.doc.error?.code === connect.doc.error?.code && serviceStatus.doc.error?.cause?.code === connect.doc.error?.cause?.code && serviceStatus.doc.error?.remedy === connect.doc.error?.remedy, serviceStatus);
     for (let attempt = 0; attempt < 2; attempt++) {
