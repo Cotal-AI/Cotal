@@ -272,6 +272,9 @@ for (const [verb, ...args] of [["stop", "target"], ["attach", "target"], ["statu
       refused.status === 1 && refused.stderr.includes(`\`cotal ps --space elsewhere --server ${server}\``) && !refused.stderr.includes("`cotal ps`"), shown(refused));
   }
 }
+const namedStatusPin = cotal("status", "target", "--space", "elsewhere", "--plain", "--on", "bad");
+check("named status keeps plain output on the manager lookup", namedStatusPin.status === 1 &&
+  namedStatusPin.stderr.includes("`cotal ps --plain --space elsewhere`"), shown(namedStatusPin));
 const createPin = cotal("persona", "create", "h1", "--prompt", "keep this definition private", "--on", "bad", "--space", "opsp", "--server", "nats://127.0.0.1:39200", "--json");
 check("persona create with a malformed pin tells JSON callers to replace only the original --on value",
   createPin.status === 1 && createPin.envelope?.error?.code === "USAGE_INVALID" &&
@@ -300,7 +303,7 @@ for (const words of [["describe", "manager"], ["invoke", "ep:manager", "ps"]]) {
   const denied = cotal("endpoint", ...words, "--on", "bad", "--space", "elsewhere", "--server", server, "--json");
   const message = denied.envelope?.error?.message ?? "";
   check(`endpoint ${words[0]} names the requested Manager roster for a malformed pin`, denied.status === 1 &&
-    denied.envelope?.error?.code === "USAGE_INVALID" && message.includes(`\`cotal ps --space elsewhere --server ${server}\``) && !message.includes("`cotal ps`"), shown(denied));
+    denied.envelope?.error?.code === "USAGE_INVALID" && message.includes(`\`cotal ps --json --space elsewhere --server ${server}\``) && !message.includes("`cotal ps`"), shown(denied));
 }
 const otherEndpoint = cotal("endpoint", "invoke", "ref:reviews", "read", "--args", '{"note":"fixture body"}', "--on", "bad", "--json");
 check("a saved endpoint pin keeps the original request and never suggests a Manager roster", otherEndpoint.status === 1 &&
