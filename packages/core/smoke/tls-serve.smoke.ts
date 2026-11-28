@@ -4,7 +4,6 @@ import { writeFileSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { setDefaultResultOrder } from "node:dns";
 import net from "node:net";
 import { createSpaceAuth, serverConfig, openServerConfig, mintCreds, newIdentity, isReachable, validateTlsMaterial, probeServedCert, dialerFor, probeConnect } from "../src/index.js";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -289,13 +288,17 @@ await sleep(300);
     acceptedPlain.reply, /PONG/,
     `an OPEN plaintext broker should answer PING with PONG (no auth in the way); saw ${JSON.stringify(acceptedPlain.reply)}`,
   );
-  const plainName = `nats://localhost:${openPlainPort}`;
-  setDefaultResultOrder("ipv4first");
-  const namedPlain = await dialerFor(plainName)({ servers: plainName, resolve: false, reconnect: false, timeout: 3000 });
-  await namedPlain.close();
-  const tlsName = `tls://localhost:${openPlainPort}`;
-  await assert.rejects(() => dialerFor(tlsName)({ servers: tlsName, resolve: false, reconnect: false, timeout: 3000 }), /TLS|tls/i,
-    "a TLS URL with a DNS name requires TLS even without an options block");
+  const namedDial = `
+    import assert from "node:assert/strict";
+    import { dialerFor } from ${JSON.stringify(new URL("../src/index.ts", import.meta.url).href)};
+    const dial = (servers) => dialerFor(servers)({ servers, resolve: false, reconnect: false, timeout: 3000 });
+    const plain = await dial("nats://localhost:${openPlainPort}");
+    await plain.flush();
+    await plain.close();
+    await assert.rejects(() => dial("tls://localhost:${openPlainPort}"), /server does not support 'tls'/i);
+  `;
+  const namedControl = spawnSync(process.execPath, ["--dns-result-order=ipv4first", "--import", import.meta.resolve("tsx"), "--input-type=module", "-e", namedDial], { encoding: "utf8", timeout: 10_000 });
+  assert.equal(namedControl.status, 0, `a DNS TLS URL must refuse the plaintext listener that accepted the nats:// control:\n${namedControl.stdout}${namedControl.stderr}`);
   openPlain.kill();
   await sleep(300);
 

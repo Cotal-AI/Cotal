@@ -334,11 +334,11 @@ function deliveryArgv(port: number): string {
   return (ps.stdout ?? "").trim().split("\n").filter(Boolean)[0] ?? "";
 }
 
-function sandbox(): { home: string; cwd: string } {
+function sandbox(privateHome = false): { home: string; cwd: string } {
   const home = join(root, `home-${homes.length}`);
   const cwd = join(root, `proj-${homes.length}`);
   mkdirSync(join(cwd, ".cotal"), { recursive: true });
-  mkdirSync(home, { recursive: true, mode: 0o700 });
+  mkdirSync(home, { recursive: true, ...(privateHome ? { mode: 0o700 } : {}) });
   return { home, cwd };
 }
 
@@ -364,6 +364,37 @@ async function route(name: string, fn: () => Promise<void>): Promise<void> {
     outcomes.push({ route: name, ok: false, err: e instanceof Error ? e.message : String(e) });
     console.log(`  ✗ ${name}: FAILED`);
   }
+}
+
+function checkRecoveryBroker(server: string, expected?: string): void {
+  const check = `
+    import assert from "node:assert/strict";
+    import { brokerVersion } from ${JSON.stringify(new URL("../../implementations/cli/src/commands/up-broker-auth.ts", import.meta.url).href)};
+    import { connect } from ${JSON.stringify(import.meta.resolve("@nats-io/transport-node"))};
+    import { jetstream, jetstreamManager } from ${JSON.stringify(import.meta.resolve("@nats-io/jetstream"))};
+    const server = ${JSON.stringify(server)}, expected = ${JSON.stringify(expected) ?? "undefined"};
+    const nc = await connect({ servers: server, tls: {}, resolve: false, reconnect: false, timeout: 3000 });
+    try {
+      const manager = await jetstreamManager(nc);
+      if (expected === undefined) {
+        await manager.streams.add({ name: "DNS_RESTORE_TEST", subjects: ["dns.restore.test"], storage: "file" });
+        await jetstream(nc).publish("dns.restore.test", new TextEncoder().encode("before restart"));
+      } else {
+        assert.equal((await manager.streams.getMessage("DNS_RESTORE_TEST", { seq: 1 })).string(), "before restart");
+      }
+    } finally { await nc.close(); }
+    if (expected !== undefined) {
+      assert.ok((await brokerVersion(server, "dnsrestore", undefined, expected)).version);
+      await assert.rejects(() => brokerVersion(server, "dnsrestore", undefined, expected + "-other"), {
+        code: "OPERATION_FAILED",
+        message: "the TLS address " + server + " did not reach the nats-server this start launched",
+      });
+    }
+  `;
+  const result = spawnSync(process.execPath, ["--dns-result-order=ipv4first", "--import", import.meta.resolve("tsx"), "--input-type=module", "-e", check], {
+    encoding: "utf8", timeout: 15_000, env: { ...process.env, NODE_EXTRA_CA_CERTS: caFile },
+  });
+  assert.equal(result.status, 0, `file-backed recovery and verified broker name check:\n${result.stdout}${result.stderr}`);
 }
 
 async function main(): Promise<void> {
@@ -536,7 +567,7 @@ async function main(): Promise<void> {
 
   for (const [routeName, answer] of [["dns-nonlocal", "192.0.2.55"], ["dns-unresolved", undefined]] as const) {
     await route(routeName, async () => {
-      const { home, cwd } = sandbox();
+      const { home, cwd } = sandbox(true);
       const port = await freePort();
       rememberSandbox(home, port, cwd);
       absentStacks.add(cwd);
@@ -580,8 +611,51 @@ require('node:module').syncBuiltinESMExports();\n`);
     down(home, cwd);
   });
 
+  if (process.platform !== "win32") for (const exits of [false, true]) await route(exits ? "dns-restore-exit" : "dns-restore-delay", async () => {
+    const { home, cwd } = sandbox(exits);
+    const port = await freePort();
+    rememberSandbox(home, port, cwd);
+    if (exits) absentStacks.add(cwd);
+    const bin = join(cwd, "bin");
+    mkdirSync(bin);
+    const server = `tls://localhost:${port}`;
+    const args = ["up", "--open", "--no-manager", "--space", "dnsrestore", "--server", server, "--store-dir", "./store",
+      "--tls-cert", pkiFiles.dnsCert, "--tls-key", pkiFiles.dnsKey];
+    if (!exits) {
+      const initial = cotal(args, home, cwd);
+      assert.equal(initial.status, 0, initial.out);
+      checkRecoveryBroker(server);
+      down(home, cwd);
+    }
+    // Model the quiet recovery interval, then hand off to the real broker with the CLI's arguments.
+    writeFileSync(join(bin, "nats-server"), `#!/bin/sh
+if [ "$1" = --version ]; then exec "$SMOKE_REAL_NATS" "$@"; fi
+echo 'Starting restore for stream smoke'
+${exits ? "sleep 1\nexit 42" : "sleep 12\necho 'Restored 1 messages'\nexec \"$SMOKE_REAL_NATS\" \"$@\""}
+`, { mode: 0o755 });
+    const realBroker = spawnSync("sh", ["-c", "command -v nats-server"], { encoding: "utf8" }).stdout.trim();
+    assert.ok(realBroker, "the recovery fixture needs a real nats-server");
+    const started = Date.now();
+    const result = cotal(args, home, cwd, { PATH: `${bin}:${process.env.PATH}`, SMOKE_REAL_NATS: realBroker });
+    if (exits) {
+      assert.equal(result.status, 5, result.out);
+      assert.match(result.out, /exited with code 42 before it answered/);
+      assert.match(result.out, /Code:\s+OPERATION_FAILED/);
+      assert.equal(existsSync(join(cwd, ".cotal", "nats.pid")), false);
+      assert.equal(await serverInfo(port), undefined);
+    } else {
+      assert.equal(result.status, 0, result.out);
+      assert.ok(Date.now() - started >= 12_000, "the recovery interval must exceed the old proof budget");
+      const live = await serverInfo(port);
+      assert.match(String(live?.server_name), /^cotal-/);
+      assert.equal(live?.tls_required, true);
+      checkRecoveryBroker(server, String(live?.server_name));
+      down(home, cwd);
+    }
+  });
+
   await route("dns-manifest-refusal", async () => {
-    const { home, cwd } = sandbox();
+    const { home, cwd } = sandbox(true);
     const port = await freePort();
     rememberSandbox(home, port, cwd);
     absentStacks.add(cwd);
@@ -594,7 +668,7 @@ require('node:module').syncBuiltinESMExports();\n`);
   });
 
   await route("dns-occupied-wildcard", async () => {
-    const { home, cwd } = sandbox();
+    const { home, cwd } = sandbox(true);
     const port = await freePort();
     rememberSandbox(home, port, cwd);
     absentStacks.add(cwd);
@@ -610,7 +684,7 @@ require('node:module').syncBuiltinESMExports();\n`);
   });
 
   if (process.platform !== "win32") await route("dns-foreign-listener", async () => {
-    const { home, cwd } = sandbox();
+    const { home, cwd } = sandbox(true);
     const port = await freePort();
     rememberSandbox(home, port, cwd);
     absentStacks.add(cwd);
@@ -633,8 +707,10 @@ net.createServer(socket => {
     writeFileSync(join(bin, "nats-server"), `#!/bin/sh\nif [ "$1" = --version ]; then echo 'nats-server: v2.14.0'; exit 0; fi\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(peer)}\n`, { mode: 0o755 });
     const result = cotal(["up", "--no-manager", "--host", "0.0.0.0", "--server", `tls://localhost:${port}`,
       "--tls-cert", pkiFiles.dnsCert, "--tls-key", pkiFiles.dnsKey], home, cwd, { PATH: `${bin}:${process.env.PATH}` });
-    assert.notEqual(result.status, 0, result.out);
+    assert.equal(result.status, 5, result.out);
+    assert.match(result.out, /Code:\s+OPERATION_FAILED/);
     assert.match(result.out, /did not reach the nats-server this start launched/);
+    assert.match(result.out, /Next\s+free the broker port, check that the TLS name resolves to the local bind address, then run/);
     assert.equal(existsSync(marker), false, "the substituted listener must receive no CONNECT");
     assert.equal(existsSync(join(cwd, ".cotal", "nats.pid")), false);
   });
@@ -1289,9 +1365,9 @@ net.createServer(socket => {
     if (!o.ok) console.log((o.err ?? "").split("\n").map((l) => `        ${l}`).join("\n"));
   }
   const failed = outcomes.filter((o) => !o.ok);
-  const expected = process.platform === "win32" ? 26 : 27;
+  const expected = process.platform === "win32" ? 26 : 29;
   if (outcomes.length !== expected)
-    throw new Error(`HARNESS: expected ${expected} routes, recorded ${outcomes.length}. A route did not run.`);
+    throw new Error(`HARNESS: expected ${expected} routes, recorded ${outcomes.length} — a route did not run at all`);
   if (failed.length > 0)
     throw new Error(`${failed.length}/${expected} routes FAILED: ${failed.map((f) => f.route).join(", ")}`);
 }
@@ -1320,4 +1396,4 @@ try {
   }
 }
 if (failures.length > 0) throw new AggregateError(failures, "up-tls-routes failed");
-console.log(`✓ up-tls-routes: ${outcomes.length}/${outcomes.length} routes passed.`);
+console.log(`✓ up-tls-routes: ${outcomes.length}/${outcomes.length} routes encrypt or refuse; admission proved on each, one variable apart`);

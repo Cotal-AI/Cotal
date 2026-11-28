@@ -27,7 +27,6 @@ import {
   meshesForRoot,
   userAuthSpacesOnDisk,
   readMaintenanceJournal,
-  readBrokerPolicy,
   rootNamesNoSpace,
   SPACE_NAME_MAX,
   spaceNameTooLong,
@@ -114,8 +113,7 @@ export function validateUpArguments(args: ParsedArgs, beforeRestore = false): vo
   if (named && !named.ok) throw new CommandFailure("refused", "USAGE_INVALID", `${named.message.replace(/^✗ /, "")}; nothing was started or written`, { remedy: named.remedy });
   // A manifest boot checks its own `--server` override against `broker.servers`.
   const server = args.values.server as string | undefined;
-  const tlsRoot = typeof args.values.root === "string" ? resolve(args.values.root) : freshFolderRoot(args.values) ?? cotalRoot();
-  const serverProblem = server !== undefined && !args.values.file ? upServerProblem(server, args.values["tls-cert"] !== undefined || Boolean(tlsDialName(server) && readBrokerPolicy(tlsRoot)?.transport.kind === "tls-required")) : undefined;
+  const serverProblem = server !== undefined && !args.values.file ? upServerProblem(server, args.values["tls-cert"] !== undefined) : undefined;
   if (serverProblem) throw new FlagValueRefusal(`${serverProblem}; nothing was started or written`, `pass the IP address the local broker listens on, for example ${serverExample(String(args.values.server), args.values.host as string | undefined)}`);
   // A --host that is no bind host, or a bind that does not serve --server's address, refuses here,
   // before the controller stack writes its journal or trust.
@@ -125,6 +123,7 @@ export function validateUpArguments(args: ParsedArgs, beforeRestore = false): vo
   if (spaceTooLong) throw new CommandFailure("refused", "USAGE_INVALID", `${spaceTooLong}; nothing was started or written`, { remedy: `choose a space name of at most ${SPACE_NAME_MAX} characters` });
   // A prepared or controller-owned root has no route that serves TLS, so any TLS input refuses here,
   // once and naming the route that does, before the checks below send it from one TLS form to another.
+  const tlsRoot = typeof args.values.root === "string" ? resolve(args.values.root) : freshFolderRoot(args.values) ?? cotalRoot();
   if (!args.values.file && requestsTls(args.values) && !readMaintenanceJournal(tlsRoot)) controllerStackApplies(tlsRoot, (args.values.space as string | undefined) ?? folderSpace(), args.values);
   // A --tls-cert broker serves TLS only, and its address says so, so every client dials tls:// and
   // checks the certificate against the address it names.

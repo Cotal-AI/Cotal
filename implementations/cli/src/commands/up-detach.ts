@@ -83,7 +83,7 @@ import { brokerAddressConflict } from "../lib/broker-service.js";
 import { pendingOrdinaryResumes } from "./up-pending.js";
 import { authTimeoutArgs, commitTransportPolicy, assertServesDialHost } from "./up-transport.js";
 import { postStart, recreateMemoryBuckets } from "./up-stores.js";
-import { type BrokerFacts, brokerVersion, writeOpenBrokerConf, authSetup } from "./up-broker-auth.js";
+import { type BrokerFacts, brokerVersion, dnsListenerMismatch, writeOpenBrokerConf, authSetup } from "./up-broker-auth.js";
 import { folderSpace } from "./up-args.js";
 
 function waitForChildExit(child: ChildProcess, timeoutMs: number): Promise<boolean> {
@@ -297,8 +297,20 @@ export async function awaitSpawnedListener(l: {
   const { child, server, space } = l;
   let facts: BrokerFacts;
   try {
-    if (l.dnsProof) await proveDnsListener(l.dnsProof, child, server);
-    if (!(await waitReady(server, l.creds, l.tls, l.log))) throw exitedBeforeReady(l) ?? new Error(`nats-server did not become reachable at ${server} - see ${l.log}`);
+    let proof = l.dnsProof;
+    const ready = await waitReady(child, l.log, async () => {
+      if (proof) {
+        const info = await readNatsInfoGreeting(proof.endpoint);
+        if (!info) return false;
+        if (info.server_name !== proof.name || info.tls_required !== true) throw exitedBeforeReady(l) ?? dnsListenerMismatch(server);
+        proof = undefined;
+      }
+      if (exitedBeforeReady(l)) return false;
+      const reachable = await isReachable(server, l.creds ? { creds: l.creds } : undefined);
+      if (l.tls) await refuseUntrustedListener(server, l.creds);
+      return reachable;
+    });
+    if (!ready) throw exitedBeforeReady(l) ?? new Error(`nats-server did not become reachable at ${server} - see ${l.log}`);
     facts = await brokerVersion(server, space, l.creds, l.dnsProof?.name);
   } catch (e) {
     await stopFailedListener(child, true, l.heldLock);
@@ -311,16 +323,6 @@ export async function awaitSpawnedListener(l: {
       ),
     );
   if (l.boundListener) await l.boundListener.verify();
-}
-
-async function proveDnsListener(proof: { endpoint: string; name: string }, child: ChildProcess, server: string): Promise<void> {
-  for (let attempt = 0; attempt < 50; attempt++) {
-    const info = await readNatsInfoGreeting(proof.endpoint);
-    if (info?.server_name === proof.name && info.tls_required === true) return;
-    if (info || child.exitCode !== null || child.signalCode !== null) break;
-    await new Promise<void>((resolve) => setTimeout(resolve, 200));
-  }
-  throw new Error(`the TLS address ${server} did not reach the nats-server this start launched`);
 }
 
 /** The failure of a listener that exited before it answered: the executable, the exit code or signal
@@ -951,15 +953,16 @@ export function seedPersonaAfterUp(root: string, quiet = false): void {
   if (written && !quiet) for (const line of hang("  ", `wrote ${written.what}: ${written.path}`, terminalWidth(process.stdout))) console.log(c.dim(line));
 }
 
-async function waitReady(server: string, creds?: string, tls = false, log?: string): Promise<boolean> {
+async function waitReady(child: ChildProcess, log: string, probe: () => Promise<boolean>): Promise<boolean> {
   // Fifty silent probes is the bound for a broker that is not advancing. A listener that is up, or a
   // broker log that keeps growing or recording a JetStream restore, is evidence the process is still
   // recovering, so the wait continues instead of stopping it at a fixed count.
   let evidence = 0;
   let silent = 0;
   for (let i = 0; silent < 50; i++) {
-    const reachable = await isReachable(server, creds ? { creds } : undefined);
-    if (tls) await refuseUntrustedListener(server, creds);
+    if (child.exitCode !== null || child.signalCode !== null) return false;
+    const reachable = await probe();
+    if (child.exitCode !== null || child.signalCode !== null) return false;
     if (reachable) return true;
     const { evidence: next, restoring } = brokerRecoveryEvidence(log);
     // Any restore evidence seen during the wait is progress, including evidence already present on
