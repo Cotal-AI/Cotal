@@ -483,9 +483,8 @@ function globalConfigFallbacks(): void {
       check();
       if (name === "timeout") assert.ok(Date.now() - started < 2_000, "a timed-out probe is not repeated");
     }
-    const keys = Object.keys(process.env).filter(key => /^npm_config_globalconfig$/i.test(key));
-    const env: NodeJS.ProcessEnv = { ...process.env, HOME: root, USERPROFILE: root, npm_config_prefix: join(root, "empty-prefix"), npm_config_userconfig: join(root, "empty-userconfig") };
-    for (const key of keys) delete env[key];
+    const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, HOME: root, USERPROFILE: root,
+      npm_config_prefix: join(root, "empty-prefix"), npm_config_userconfig: join(root, "empty-userconfig") };
     for (const args of [["root", "-g"], ["install", "@cotal-ai/fixture"], ["install", "-g", "cotal-ai@1.0.0"],
       ["install", "-g", "cotal-ai@0.9.0"], ["remove", "fixture"]]) {
       const ordinary = npmInvocation(env, args);
@@ -499,10 +498,11 @@ if (process.platform !== "win32") globalConfigFallbacks();
 
 async function projectedClosureDiagnostics(): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), "cotal-closure-diagnostics-"));
-  const envBefore = { ...process.env };
+  const npmKeys = Object.keys(process.env).filter(key => /^npm_config_/i.test(key));
+  const envBefore = new Map([...npmKeys, "PATH", "FIXTURE_CLOSURE_TOKEN"].map(key => [key, process.env[key]]));
   const original = join(root, "original.npmrc"), name = "@cotal-ai/core", version = "99.0.0";
   try {
-    for (const key of Object.keys(process.env)) if (/^npm_config_/i.test(key)) delete process.env[key];
+    for (const key of npmKeys) delete process.env[key];
     process.env.PATH = `${root}${delimiter}${process.env.PATH ?? ""}`;
     for (const [failure, user] of [["ETARGET", "cotal"], ["ENOSPC", "npm"]]) {
       const token = failure === "ENOSPC" ? "code ENOSPC" : "No matching version found for";
@@ -541,8 +541,10 @@ process.exitCode = 1;
       });
     }
   } finally {
-    for (const key of Object.keys(process.env)) if (!Object.hasOwn(envBefore, key)) delete process.env[key];
-    Object.assign(process.env, envBefore);
+    for (const [key, value] of envBefore) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
     rmSync(root, { recursive: true, force: true });
   }
 }

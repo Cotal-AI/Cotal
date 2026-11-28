@@ -44,9 +44,8 @@ const prefix = args[args.indexOf('--prefix') + 1];
 const matches = { closure: args[0] === 'install' && /^cotal-closure-check-/.test(require('node:path').basename(prefix ?? '')),
   stage: args[0] === 'install' && args.includes('-g') && /^\\.installing-/.test(require('node:path').basename(prefix ?? '')),
   remove: args[0] === 'remove' };
-const env = { ...process.env };
-if (matches[${JSON.stringify(operation)}]) env.NODE_OPTIONS = ((env.NODE_OPTIONS ?? '') + ' --import=' + ${JSON.stringify(pathToFileURL(preload).href)}).trim();
-const result = spawnSync(${JSON.stringify(lookup.stdout.trim())}, args, { env, stdio: 'inherit' });
+if (matches[${JSON.stringify(operation)}]) process.env.NODE_OPTIONS = ((process.env.NODE_OPTIONS ?? '') + ' --import=' + ${JSON.stringify(pathToFileURL(preload).href)}).trim();
+const result = spawnSync(${JSON.stringify(lookup.stdout.trim())}, args, { stdio: 'inherit' });
 process.exit(result.status ?? 1);
 `, { mode: 0o700 });
   env.PATH = `${tools}${delimiter}${env.PATH}`;
