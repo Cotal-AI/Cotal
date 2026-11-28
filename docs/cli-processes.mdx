@@ -1661,7 +1661,7 @@ same `credential-expired` diagnosis. `connect-check`, registration and setup sto
 the space authority. Other unusable proofs retain their existing refusal.
 
 Every other answer is a refusal and nothing is connected. An unregistered space is
-`TARGET_NOT_FOUND` (`NOT_REGISTERED`). Check the name or run `cotal space` to list registered spaces.
+`TARGET_NOT_FOUND` (`NOT_REGISTERED`). Check the name or use the suggested `cotal daemon spaces` command to read the same daemon's registry without refreshing it.
 For a registered static-auth or open space, `service-connect` refuses `UNSUPPORTED` and points to
 `cotal up` in the folder that hosts the space. The local stack runs its Manager.
 Not yet approved is `LIFECYCLE_BLOCKED`
@@ -1697,7 +1697,7 @@ answers with no lost connection. Otherwise it refuses with the code `OFFLINE` (t
 look up the space's host) or `SPACE_UNREACHABLE` (it can, and the space does not answer), or with
 `MANAGER_<STATE>`, such as `MANAGER_STARTING`, for the Manager's own state. With no current
 answer or saved register request, a space that is not registered locally reports `NOT_REGISTERED`
-(`TARGET_NOT_FOUND`). Check the name or run `cotal space` to list registered spaces. A registered
+(`TARGET_NOT_FOUND`). Check the name or use the suggested `cotal daemon spaces` command to read the same daemon's registry without refreshing it. A registered
 user-auth space without a request reports `NOT_REQUESTED` (`TARGET_NOT_FOUND`), including after a
 restart. A registered static-auth or open space instead
 reports `UNSUPPORTED` and points to `cotal up`. `service-disconnect` clears any old daemon hosting
