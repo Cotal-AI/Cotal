@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { servedConnectorStatuses } from "./connector-inventory.js";
+import { ConnectorNotInstalled } from "./harness-resolution.js";
 import type { ManagerStatus, ManagerStopImpact } from "./manager-service-contract.js";
 import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
@@ -144,6 +145,8 @@ export class StatusAndModels {
       try {
         connector = await this.resolveConnector(requested);
       } catch (e) {
+        if (e instanceof ConnectorNotInstalled)
+          return { ok: false, code: "not-found", error: `On the machine running Manager ${this.managerInstanceId}: ${rejectionText(e)}` };
         return { ok: false, error: rejectionText(e) };
       }
       const result = await one(connector);
