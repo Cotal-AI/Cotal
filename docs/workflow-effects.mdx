@@ -224,10 +224,14 @@ itself once due. An accept the manager cannot finish is unwound to a failed term
 it bound, and a retry of that submission is refused naming the terminal rather than accepted a
 second time.
 
-While a turn waits, a NATS client timeout reading its result, deadline or presence is retried
+While a turn waits, it keeps its relay through a known broker disconnect or reconnect, up to its
+existing deadline. If the deadline passes while disconnected, the turn fails with L4003, and the
+host writes that outcome to the journal after reconnecting. When the client reconnects before the
+deadline, the run reads the durable result and deadline again.
+A NATS client timeout reading the result, deadline or presence on a connected client is retried
 with bounded backoff. The diagnostic names `readGoalResult`, `expired` or `presenceDeath`.
-Six unanswered attempts fail with L4026. Six attempts affected by measured host starvation
-fail with L4025. The counters are separate and neither resets during a read's retries.
+Six unanswered attempts on a connected client fail with L4026. Six attempts affected by measured
+host starvation fail with L4025. The counters are separate and neither resets during a read's retries.
 Other read errors are not retried. A turn that fails on a read claims its primary timer and
 withdraws its relay before returning, so a later yield cannot report that it continued an
 abandoned turn. A cleanup failure reports both errors without replacing L4025 or L4026 with

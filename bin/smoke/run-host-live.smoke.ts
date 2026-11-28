@@ -36,6 +36,7 @@ const {
   issuedPermitsSubject, issuedPermitsPattern, chatSubject, registry, eventChannel, LEASE_TTL_MS,
   instanceOnlyManagerCapabilities, runCallerCapabilities, createRunAdmission, admissionBucket,
   activateRun, createRunSpec, recordRunProgram, readRunRecord, startTimerWriter, writeRunStatus,
+  reconcileSpaceMemoryBuckets, epfStreamName, goalResultSubject,
 } = await import("../../packages/core/dist/index.js");
 const { jetstream, jetstreamManager } = await import("@nats-io/jetstream");
 type EpCallerT = import("@cotal-ai/core").EpCaller;
@@ -95,6 +96,103 @@ let rc = 1;
 // Seat processes this suite's managers spawned, each recorded with its start identity from the
 // managers' own handles. `_owned-seats.ts` judges them by the shipped identity rule.
 const ownedSeats: OwnedSeatT[] = [];
+
+type HostConnection = Awaited<ReturnType<typeof connect>>;
+type TurnSeat = { id: string; lifecycleUid: string; issued?: { generation: string }; handle: { pid?: number } };
+const dialBroker = (servers: string, creds: string, maxReconnectAttempts: number) => connect({
+  servers, ...standaloneConnectOpts({ creds, tls: false }), maxReconnectAttempts,
+});
+
+async function turnOutageCells(manager: InstanceType<typeof Manager>, broker: typeof brokerA,
+  space: string, root: string, provisioner: string, timerCreds: string,
+  start: (source: string) => Promise<string>, show: (runId: string) => Promise<RunStatusViewT | undefined>,
+): Promise<void> {
+  const host = manager as unknown as {
+    agents: Map<string, TurnSeat>;
+    runHosting: { runs: Map<string, { mediatorNc: HostConnection }> };
+  };
+  const restoreMemory = () => reconcileSpaceMemoryBuckets({ servers: broker.servers, space, creds: provisioner });
+  const terminal = (v: RunStatusViewT | undefined) => v?.journal.find((row): row is Extract<RunJournalRowT, { kind: "step" }> =>
+    row.kind === "step" && row.effect === "turn" && row.state === "settled");
+  const prepare = async (name: string, deadline: string) => {
+    const runId = await start(`const seat = await spawn("${name}", { events: false }); await turn(seat, { name: "ready", deadline: "${deadline}" });`);
+    const parked = await until(async () => (await show(runId))?.journal.find(row =>
+      row.kind === "step" && row.effect === "turn" && row.state === "pending" && row.deadlineAt !== undefined), 20_000);
+    if (parked?.kind !== "step" || parked.deadlineAt === undefined)
+      throw new Error(`turn on ${name} did not park: ${JSON.stringify((await show(runId))?.status)}`);
+    const seat = host.agents.get(name);
+    if (seat?.handle.pid === undefined) throw new Error(`turn on ${name} has no live seat process`);
+    ownedSeats.push(recordOwnedSeat(name, seat.handle.pid));
+    const creds = readFileSync(agentLifecycleSecretFilePaths(root, space, name, seat.lifecycleUid).creds, "utf8");
+    const caller = { owner: DEV_OWNER, actor: seat.id, uid: seat.lifecycleUid, ...(seat.issued ? { generation: seat.issued.generation } : {}) } as EpCallerT;
+    const self = async (command: string, args?: Record<string, unknown>) => {
+      const conn = await dialBroker(broker.servers, creds, 0);
+      try {
+        const service = await resolveService(conn, space, "manager", caller, { deadlineMs: 8_000 });
+        return (await invokeCommand(conn, space, service, command, args, {
+          target: { mode: "self" }, deadlineMs: 8_000, currentEpoch: async () => service.responder.epoch,
+        })).reply;
+      } finally { await conn.close(); }
+    };
+    const pull = async () => ((await self("turn-pending")).data as { turns?: { goalId: string }[] } | undefined)?.turns?.[0]?.goalId;
+    const goalId = await pull();
+    const mediator = host.runHosting.runs.get(runId)?.mediatorNc;
+    if (goalId === undefined || mediator === undefined) throw new Error(`turn on ${name} has no pending relay`);
+    return { runId, seat, goalId, mediator, pull, self, deadlineAt: parked.deadlineAt };
+  };
+
+  const unanswered = await prepare("turn-unanswered", "5m");
+  const result = goalResultSubject(space, { endpoint: "manager", caller: runDriverCaller(unanswered.runId), goalId: unanswered.goalId });
+  const client = unanswered.mediator as unknown as { protocol: {
+    connected: boolean;
+    publish(subject: string, data: Uint8Array, options?: unknown): void;
+  } };
+  const publish = client.protocol.publish;
+  let dropped = 0;
+  let stayedConnected = true;
+  client.protocol.publish = function (subject, data, options) {
+    if (subject === `$JS.API.STREAM.MSG.GET.${epfStreamName(space)}`
+      && JSON.parse(new TextDecoder().decode(data)).last_by_subj === result) {
+      stayedConnected &&= client.protocol.connected;
+      dropped++;
+      return;
+    }
+    publish.call(this, subject, data, options);
+  };
+  try {
+    const failed = await until(async () => terminal(await show(unanswered.runId)), 60_000);
+    c("six unanswered reads on a connected hosted turn still fail with L4026",
+      stayedConnected && dropped === 6 && failed?.errorCode === "L4026", { dropped, stayedConnected, failed });
+  } finally { client.protocol.publish = publish; }
+
+  const long = await prepare("turn-reconnect", "4h");
+  const short = await prepare("turn-expires", "15s");
+  await broker.interrupt(async () => {
+    await wait(180_000);
+    process.kill(long.seat.handle.pid!, 0);
+    process.kill(short.seat.handle.pid!, 0);
+  });
+  await restoreMemory();
+  const timerNc = await dialBroker(broker.servers, timerCreds, -1);
+  try {
+    const timers = await startTimerWriter(timerNc, space);
+    void timers.done.catch(() => {});
+    try {
+      const same = await until(() => long.pull().catch(() => undefined), 20_000);
+      const yielded = same === long.goalId ? await long.self("turn-yield", { goalId: same, status: "done" }) : undefined;
+      const completed = await until(async () => {
+        const v = await show(long.runId);
+        return v?.status?.state === "completed" ? v : undefined;
+      }, 30_000);
+      c("a hosted turn completes on the original goal and run attempt after a 180-second broker stop",
+        same === long.goalId && (yielded?.data as { state?: string } | undefined)?.state === "succeeded"
+          && completed?.status?.epoch === 1 && terminal(completed)?.outcome === "ok", { same, yielded, journal: completed?.journal });
+      const expired = await until(async () => terminal(await show(short.runId)), 45_000);
+      c("a hosted turn whose deadline passes during the same outage fails with L4003",
+        expired?.errorCode === "L4003" && Math.abs((expired.endedAt ?? 0) - short.deadlineAt) < 2_500, expired);
+    } finally { await timers.stop(); }
+  } finally { await timerNc.close(); }
+}
 
 // ── Phase A: JWT-auth broker, the `run` capability alone ─────────────────────────────────────
 const spaceA = `runhost-${Math.random().toString(36).slice(2, 8)}`;
@@ -1094,7 +1192,7 @@ try {
       [resolve("bin/dist/cotal.js"), "run", ...args, "--space", spaceA, "--server", brokerA.servers, "--json"],
       { cwd: wsA, env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1" }, timeout: 30_000 })).stdout;
     const creds = await mintCreds(auth, newIdentity(), "delivery");
-    const timerConnection = () => connect({ servers: brokerA.servers, ...standaloneConnectOpts({ creds, tls: false }), maxReconnectAttempts: -1 });
+    const timerConnection = () => dialBroker(brokerA.servers, creds, -1);
     let timerNc = await timerConnection();
     try {
       const timer = await startTimerWriter(timerNc, spaceA);
@@ -1305,11 +1403,57 @@ try {
   console.log("  ✗ FAIL: phase B threw", (e as Error).stack ?? String(e));
 }
 
+async function checkHostedTurnOutages(): Promise<void> {
+  const space = "runhost-turns";
+  const turnAuth = await createSpaceAuth(space);
+  const broker = await bootBroker(turnAuth);
+  const root = mkdtempSync(join(tmpdir(), "cotal-runhost-turns-"));
+  scratch.push(root);
+  let host: InstanceType<typeof Manager> | undefined;
+  let daemon: Awaited<ReturnType<typeof bootDeliveryDaemon>> | undefined;
+  try {
+    const provisioner = await mintCreds(turnAuth, newIdentity(), "provisioner");
+    const timerCreds = await mintCreds(turnAuth, newIdentity(), "delivery");
+    await setupSpaceStreams({ servers: broker.servers, space, creds: provisioner });
+    mkdirSync(join(root, ".cotal", "agents"), { recursive: true });
+    saveSpaceAuth(authDir(root), turnAuth);
+    recordMesh({ space, server: broker.servers, root, mode: "auth", ts: new Date().toISOString() });
+    for (const name of ["turn-unanswered", "turn-reconnect", "turn-expires"])
+      writeFileSync(join(root, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nrole: worker\nagent: run-answer-stub\ncapabilities: []\n---\n`);
+    daemon = await bootDeliveryDaemon({ space, servers: broker.servers, auth: turnAuth, reloadStoreIdentity: workspaceSecretStore(root).identity });
+    host = new Manager({ space, servers: broker.servers, runtime: "pty", workspaceRoot: root });
+    await host.start();
+    const cli = async (...args: string[]) => JSON.parse((await execFile(process.execPath,
+      [resolve("bin/dist/cotal.js"), "run", ...args, "--space", space, "--server", broker.servers, "--json"],
+      { cwd: root, env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1" }, timeout: 15_000 })).stdout);
+    await turnOutageCells(host, broker, space, root, provisioner, timerCreds, async source => {
+      const file = join(root, "turn-outage.cotal.js");
+      writeFileSync(file, source);
+      return (await cli("start", "--file", file)).result.result.runId as string;
+    }, async runId => {
+      try { return (await cli("show", runId)).result.view as RunStatusViewT; }
+      catch { return undefined; }
+    });
+  } finally {
+    try { await host?.stop({ withAgents: true }); } finally {
+      try { await daemon?.stop(); } finally { await broker.stop(); }
+    }
+  }
+}
+
 // Teardown runs on the failing path too, so a phase that threw with seats up still takes them down.
 // Phase A's own catch already stopped `mgrB`; `mgr` here is phase B's.
 try { await nc?.drain(); } catch { /* teardown */ }
 try { await mgr?.stop({ withAgents: true }); } catch { /* teardown */ }
 try { await delivery?.stop(); } catch { /* teardown */ }
+for (const k of kids) { try { k.kill("SIGKILL"); } catch { /* gone */ } }
+await brokerA.stop().catch(() => undefined);
+
+console.log("C. accepted turns survive broker reconnection until their own deadline");
+try { await checkHostedTurnOutages(); } catch (e) {
+  fail++;
+  console.log("  ✗ FAIL: phase C threw", (e as Error).stack ?? String(e));
+}
 {
   // An unverifiable seat is a failure here, never an exit: the cell cannot claim a clean teardown
   // for a process whose identity it could not check.
@@ -1325,14 +1469,12 @@ try { await delivery?.stop(); } catch { /* teardown */ }
   if (stillUp.running.length) console.log(`  ! seat processes still running after SIGKILL: ${stillUp.running.join(", ")}`);
 }
 
-const EXPECTED_CELLS = 118;
+const EXPECTED_CELLS = 121;
 if (pass + fail !== EXPECTED_CELLS) {
   console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);
   fail += 1;
 }
 rc = fail === 0 ? 0 : 1;
-for (const k of kids) { try { k.kill("SIGKILL"); } catch { /* gone */ } }
-await brokerA.stop().catch(() => undefined);
 for (const d of scratch) rmSync(d, { recursive: true, force: true });
 console.log(`run-host-live.smoke: ${pass} passed, ${fail} failed`);
 process.exit(rc);

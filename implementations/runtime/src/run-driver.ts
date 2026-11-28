@@ -286,6 +286,7 @@ export interface DriveRequest {
   /** Keep a hosted attempt's terminal status pending across transport failures until its
    *  connection closes. The host keeps this connection and its credential alive until drive ends. */
   readonly statusConnection?: Pick<NatsConnection, "isClosed">;
+  readonly beforeTurnDeadlineAppend?: () => Promise<void> | undefined;
   readonly seed?: string;
   readonly file?: string;
   readonly effectCeiling?: number;
@@ -587,6 +588,8 @@ async function drive(
   let anchor: ((journalHigh: number) => Promise<void>) | undefined;
   const store = new RunJournalStore(appender, async (high) => {
     if (anchor !== undefined) await anchor(high);
+  }, (entry) => {
+    if (entry.kind === "turn" && entry.error?.code === "L4003") return req.beforeTurnDeadlineAppend?.();
   });
   let flipped: ReadonlySet<string>;
   try {

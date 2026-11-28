@@ -52,6 +52,7 @@ import { startRun, driveRun, PauseToken, type DriveOutcome } from "./run-driver.
 import { createRunEffectHost } from "./run-effect-host.js";
 import { createRunScopeAuthority } from "./run-scope-authority.js";
 import { createRunRecordHost, runRecordView } from "./run-record-host.js";
+import { waitForTurnJournal, watchTurnTransport } from "./turn-transport.js";
 import { locateOpenCheckpoint, answerOpenCheckpoint, locateAcceptedAnswer, amendAcceptedAnswer } from "./resolve-checkpoint.js";
 import type { KV, KvEntry } from "@nats-io/kv";
 import { Kvm } from "@nats-io/kv";
@@ -334,6 +335,10 @@ export const cotalLangRunHost: RunHost = {
       holder: req.holder, defaultCheckpointTimeout: req.defaultCheckpointTimeout,
     }, authority, admission, cancellationObserved);
     const records = createRunRecordHost(mediator, req.endpoint, req.runId);
+    const journalTransport = watchTurnTransport(planes.nc);
+    const recordsTransport = watchTurnTransport(mediator.nc);
+    const journalReconnecting = () => !planes.nc.isClosed() && !mediator.nc.isClosed()
+      && (journalTransport.reconnecting() || recordsTransport.reconnecting());
     const driveReq = {
       space: planes.space,
       endpoint: req.endpoint,
@@ -341,6 +346,7 @@ export const cotalLangRunHost: RunHost = {
       source: req.source,
       kv: runRecordView(planes.kv, records, planes.space),
       statusConnection: planes.nc,
+      beforeTurnDeadlineAppend: () => journalReconnecting() ? waitForTurnJournal(journalReconnecting) : undefined,
       lease: req.lease,
       handler,
       pause,

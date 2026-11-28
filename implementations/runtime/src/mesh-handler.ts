@@ -1183,6 +1183,7 @@ export class MeshHandler {
   private readonly turnAsk = new TurnAsk({
     self: () => this,
     binding: () => this.binding,
+    nc: () => this.nc,
     kv: () => this.kv,
     services: () => this.services,
     lag: () => this.lag,

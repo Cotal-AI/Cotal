@@ -103,6 +103,7 @@ export class RunJournalStore implements JournalStore {
   constructor(
     private readonly appender: RunJournalAppender,
     private readonly anchor?: (journalHigh: number) => Promise<void>,
+    private readonly beforeAppend?: (entry: JournalEntry) => Promise<void> | undefined,
   ) {}
 
   /** True once the underlying appender is finished. A driver polls this to stop early rather than
@@ -121,6 +122,8 @@ export class RunJournalStore implements JournalStore {
       );
     }
     try {
+      const ready = this.beforeAppend?.(entry);
+      if (ready !== undefined) await ready;
       // The stamp is the entry's own clock — its end when it has one, its start while it is pending
       // — carried so a record is readable on its own. It is NOT the journal's ordering: the PubAck
       // sequence is that, and nothing downstream sorts by this.

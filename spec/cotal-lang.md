@@ -514,7 +514,10 @@ keys in a placement record are not projected, and key order never matters (§4.4
 - **`turn`** wakes an agent for one turn; it reads its own channels and speaks for itself. The
   result is its yield status: `done`, `blocked`, or `handoff` (with `to`), and `at`. The handler
   reports a handoff to an agent outside the run as L4005, one across worktrees as L4004, an elapsed
-  `deadline` as L4003, and a dead agent as L4002. Two concurrent `turn`s on one handle (two
+  `deadline` as L4003, and a dead agent as L4002. While the host's client knows it is disconnected
+  or reconnecting, an accepted turn keeps its relay up to that same deadline. On reconnect, the
+  host reads the durable result and deadline again. Only unanswered reads on a connected client
+  count toward L4026. Two concurrent `turn`s on one handle (two
   branches turning the same agent) MUST be serialized at the dispatch: the second begins when the
   first settles, in dispatch order, so an agent is never asked to take two turns at once and no
   handler has to defend against it.
