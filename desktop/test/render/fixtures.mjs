@@ -54,6 +54,9 @@ export function nativeStub(scenario) {
       if (command.startsWith("plugin:")) return null;
       if (command !== "daemon_request") throw new Error(`Unexpected native command: ${command}`);
       const request = args.request; let index = 0;
+      if (request.op === "status" && state.powerRequests?.length) state.powerStatusReads = (state.powerStatusReads ?? 0) + 1;
+      if (request.op === "status" && state.powerStatusUnavailable) return fail("UNREACHABLE", "The background service did not answer.");
+      if (request.op === "status" && state.startStatusHold && state.powerRequests?.some(body => body.op === "start")) await new Promise(resolve => { window.__releaseStartStatus = resolve; });
       if (state.trackAppNavigation && ["install", "login", "setup"].includes(request.op)) {
         (state.connectionActions ??= []).push(request.op);
       }
@@ -1169,21 +1172,27 @@ export const scenarios = [
     assert.deepEqual(await requests(), [...before, { op: "stop", confirm: true, agents: ["alpha", "beta", "gamma"] }]);
     assert.equal(await page.evaluate(() => window.__renderState.stoppedByYou), true);
   } },
-  { name: "service-stop-refused", state: { installed: true, connected: true, signedIn: true, stopFails: true }, act: async page => {
+  ...["running", "stopped", "unreadable"].map(outcome => ({ name: outcome === "running" ? "service-stop-refused" : `service-stop-unconfirmed-${outcome}`, state: { installed: true, connected: true, signedIn: true, stopFails: true }, act: async page => {
     await page.evaluate(() => window.__emitTauri("desktop-stop-service", null));
     await page.locator("#service-stop-result").waitFor();
   }, expect: async page => {
     assert.equal(await page.locator("#service-confirmation").isHidden(), true);
     assert.equal(await page.locator("#stop-service").isHidden(), true);
     assert.equal(await page.locator("#service-stop-result p").textContent(), "Cotal couldn't confirm that the background service stopped.");
-    const before = await page.evaluate(() => window.__renderState.statusRequests);
-    const checkAgain = page.getByRole("button", { name: "Check again", exact: true });
-    assert.equal(await checkAgain.count(), 1);
-    await checkAgain.click();
-    await page.locator("#stop-service").waitFor();
-    assert.equal(await page.evaluate(() => window.__renderState.statusRequests), before + 1);
+    assert.equal(await page.getByRole("button", { name: "Check again", exact: true }).count(), 0);
+    assert.equal(await page.evaluate(() => window.__renderState.powerStatusReads ?? 0), 0);
+    await page.evaluate(value => {
+      if (value === "stopped") Object.assign(window.__renderState, { serviceStopped: true, stoppedByYou: true });
+      if (value === "unreadable") window.__renderState.powerStatusUnavailable = true;
+    }, outcome);
+    await page.locator("#service-stop-result").waitFor({ state: "hidden", timeout: 6000 });
+    assert.equal(await page.evaluate(() => window.__renderState.powerStatusReads), 1);
     assert.deepEqual(await page.evaluate(() => window.__renderState.powerRequests), [{ op: "stop" }]);
-  } },
+    assert.equal(await page.locator("#settings-panel").isHidden(), true);
+    if (outcome === "running") assert.equal(await page.locator("#sidebar-status-word").textContent(), "Connected");
+    if (outcome === "stopped") await page.getByRole("button", { name: "Start service", exact: true }).waitFor();
+    if (outcome === "unreadable") await page.getByRole("button", { name: "Repair", exact: true }).waitFor();
+  } })),
   { name: "service-stop-no-agents", state: { installed: true, connected: true, signedIn: true }, act: async page => {
     await page.click("#view-settings");
     assert.equal(await page.getByRole("button", { name: "Stop background service", exact: true }).count(), 1);
@@ -1275,22 +1284,37 @@ export const scenarios = [
       assert.equal(await page.locator("#sign-in-panel").isVisible(), true, "the started service returns to Welcome");
       assert.equal(await page.locator("#setup-progress").isHidden(), true, "no step keeps spinning after the service started");
     } },
+  { name: "service-start-from-stopped", state: { installed: true, serviceStopped: true, stoppedByYou: true, connected: true, signedIn: true, startStatusHold: true }, act: page => page.click("#recover"), expect: async page => {
+    await page.waitForFunction(() => typeof window.__releaseStartStatus === "function");
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Service stopped");
+    assert.equal(await page.locator("#footer-note").isHidden(), true);
+    assert.deepEqual(await page.evaluate(() => window.__renderState.powerRequests), [{ op: "start" }]);
+    await page.evaluate(() => window.__releaseStartStatus());
+    await page.waitForFunction(() => document.querySelector("#sidebar-status-word")?.textContent === "Connected");
+    assert.equal(await page.locator("#service-start-result").isHidden(), true);
+    assert.equal(await page.evaluate(() => window.__renderState.powerStatusReads), 1);
+  } },
   { name: "sign-in-service-progress-clears", state: { waiting: true, installProgress: ["verifying the recorded installation and owned task before startup"] }, act: page => page.click("#login"), expect: async page => {
     await page.locator("#approval").waitFor();
     assert.equal(await page.locator("#setup-progress").isHidden(), true, "no service step keeps spinning while sign-in waits");
   } },
-  { name: "service-start-unconfirmed", state: { installed: true, serviceStopped: true, stoppedByYou: true, startFails: true }, act: page => page.click("#recover"), expect: async page => {
+  ...["stopped", "running", "unreadable"].map(outcome => ({ name: outcome === "stopped" ? "service-start-unconfirmed" : `service-start-unconfirmed-${outcome}`, state: { installed: true, serviceStopped: true, stoppedByYou: true, startFails: true, connected: true, signedIn: true }, act: page => page.click("#recover"), expect: async page => {
     await page.locator("#service-start-result").waitFor();
     assert.equal(await page.locator("#service-start-result p").textContent(), "Cotal couldn't confirm that the background service started.");
     assert.equal(await page.getByRole("button", { name: "Start service", exact: true }).count(), 0);
-    const before = await page.evaluate(() => window.__renderState.stoppedStatusChecks);
-    const checkAgain = page.getByRole("button", { name: "Check again", exact: true });
-    assert.equal(await checkAgain.count(), 1);
-    await checkAgain.click();
-    await page.getByRole("button", { name: "Start service", exact: true }).waitFor();
-    assert.equal(await page.evaluate(() => window.__renderState.stoppedStatusChecks), before + 1);
+    assert.equal(await page.getByRole("button", { name: "Check again", exact: true }).count(), 0);
+    assert.equal(await page.evaluate(() => window.__renderState.powerStatusReads ?? 0), 0);
+    await page.evaluate(value => {
+      if (value === "running") window.__renderState.serviceStopped = false;
+      if (value === "unreadable") window.__renderState.powerStatusUnavailable = true;
+    }, outcome);
+    await page.locator("#service-start-result").waitFor({ state: "hidden", timeout: 6000 });
+    assert.equal(await page.evaluate(() => window.__renderState.powerStatusReads), 1);
     assert.deepEqual(await page.evaluate(() => window.__renderState.powerRequests), [{ op: "start" }]);
-  } },
+    if (outcome === "stopped") await page.getByRole("button", { name: "Start service", exact: true }).waitFor();
+    if (outcome === "running") assert.equal(await page.locator("#sidebar-status-word").textContent(), "Connected");
+    if (outcome === "unreadable") await page.getByRole("button", { name: "Repair", exact: true }).waitFor();
+  } })),
   { name: "welcome-service-stopped", state: { serviceStopped: true }, expect: async page => {
     assert.equal(await page.locator("#connection-title").textContent(), "The background service is not running");
     assert.equal(await page.locator("#recover").textContent(), "Start service");
@@ -1467,11 +1491,14 @@ for (const source of ["settings-available", "settings-missing", "audit-pin-offer
     await page.locator("#release-notes").scrollIntoViewIfNeeded();
     const geometry = await page.locator("#settings-panel").evaluate(card => {
       const about = document.querySelector("#settings-versions").closest(".settings-row");
-      const box = card.closest("main").getBoundingClientRect();
+      const main = card.closest("main");
+      const box = main.getBoundingClientRect();
       const row = about.getBoundingClientRect();
       return { nestedScroll: getComputedStyle(card).overflowY,
+        scroll: main.scrollHeight - main.clientHeight,
         contained: row.top >= box.top - 1 && row.bottom <= box.bottom + 1 };
     });
+    console.log(`${source} Settings geometry: ${JSON.stringify(geometry)}`);
     assert.equal(geometry.contained, true, "About is fully reachable in the main scroller");
     assert.doesNotMatch(geometry.nestedScroll, /^(auto|scroll)$/, "Settings has no separate scroller");
   });

@@ -210,7 +210,6 @@ function renderServiceControls(): void {
   el<HTMLButtonElement>("service-confirm").disabled = disabled;
   el<HTMLButtonElement>("service-cancel").disabled = disabled;
   el("service-stop-result").hidden = servicePowerUnknown !== "stop";
-  el<HTMLButtonElement>("service-stop-check").disabled = disabled;
 }
 function renderSettings(): void {
   const configured = stage === "finished" && !setupActive;
@@ -570,7 +569,6 @@ function showStage(next: Stage, focus = false): void {
   }
   el("recovery-panel").hidden = !recovery || repairPlan !== undefined || servicePowerUnknown === "start";
   el("service-start-result").hidden = servicePowerUnknown !== "start";
-  el<HTMLButtonElement>("service-start-check").disabled = busy;
   // The recover button opens the installer, so its link stays hidden.
   el("setup-installer").hidden = true;
   el("recover-apps").hidden = surfaceRecovery || issue !== "NO_AVAILABLE_CONNECTOR";
@@ -960,7 +958,6 @@ async function showStatus(status: Record<string, unknown>, current: () => boolea
   serviceAvailability = undefined;
   if (stageBeforeService) { const back = stageBeforeService; stageBeforeService = undefined; if (!completedSetup) { listOpened = false; showStage(back); } }
   ready = status.state === "ready";
-  if (ready && servicePowerUnknown === "start") servicePowerUnknown = undefined;
   daemonVersion = String(status.version);
   upgradeNeeded = appVersion !== undefined && status.version !== appVersion;
   if ((statusProblem && !upgradeNeeded) || (ready && (problem === "NOT_ANSWERING" || problem === "DAEMON_LOST" || (!upgradeNeeded && el("refusal-detail").textContent?.startsWith("App version "))))) clearDetails();
@@ -1105,7 +1102,7 @@ function startStatusWatch(): void {
     }
   });
 }
-async function refresh(): Promise<void> {
+async function refresh(afterPowerCheck = false): Promise<void> {
   const space = selectedSpace();
   const generation = ++refreshGeneration;
   const current = () => generation === refreshGeneration && space === selectedSpace();
@@ -1123,7 +1120,9 @@ async function refresh(): Promise<void> {
     state("unavailable");
     // An error from an action stays until the person acts on it; a background check never replaces it.
     if (problem && !statusProblem) { buttons(); return; }
-    if (!(notSetUpYet(error) && (stage === "welcome" || stage === "sign-in") && !loginActive)) refusal(error, true);
+    if (afterPowerCheck && !(error instanceof DaemonRefusal && error.code === "NOT_RUNNING")) {
+      refusal(new DaemonRefusal("OPERATION_UNKNOWN", error instanceof Error ? error.message : String(error)), true);
+    } else if (!(notSetUpYet(error) && (stage === "welcome" || stage === "sign-in") && !loginActive)) refusal(error, true);
     if (listOpened) showStage("finished");
   }
   buttons();
@@ -1224,8 +1223,8 @@ el("recover").addEventListener("click", () => {
       if (error instanceof DaemonRefusal && error.native === "NOT_ANSWERING") throw error;
       return undefined;
     });
-    await refresh();
-    if (result?.state !== "start-requested" || !ready) servicePowerUnknown = "start";
+    if (result?.state === "start-requested") { await refresh(); if (ready) return; }
+    await recheckServicePower("start");
   });
   else if (recovery === "install") void action(async () => {
     clearDetails();
@@ -1236,10 +1235,16 @@ el("recover").addEventListener("click", () => {
   });
   else void action(async () => { if (!keepNotAnswering) clearDetails(); await refresh(); });
 });
-el("service-start-check").addEventListener("click", () => void action(async () => {
-  servicePowerUnknown = undefined;
-  await refresh();
-}));
+async function recheckServicePower(operation: "stop" | "start", review = stopReviewGeneration): Promise<void> {
+  clearDetails();
+  servicePowerUnknown = operation;
+  showStage(stage);
+  await new Promise<void>(resolve => setTimeout(resolve, 2000));
+  try {
+    await refresh(true);
+    if (operation === "stop" && settingsOpen && review === stopReviewGeneration) selectView("view-connection");
+  } finally { servicePowerUnknown = undefined; }
+}
 /** The install request's progress lines all say "running"; only its result ends them, so the list resets. */
 async function startService(): Promise<void> {
   notice("Preparing the background service…");
@@ -1419,8 +1424,7 @@ async function stopBackgroundService(names?: readonly string[]): Promise<void> {
     clearStopReview();
     el<HTMLDetailsElement>("service-log").open = false;
     if (result?.state !== "stopped") {
-      await refresh();
-      servicePowerUnknown = "stop";
+      await recheckServicePower("stop", review);
       return;
     }
     if (review === stopReviewGeneration) selectView("view-connection");
@@ -1433,10 +1437,6 @@ el("service-confirm").addEventListener("click", () => { if (settingsOpen && stop
 el("service-cancel").addEventListener("click", () => {
   clearStopReview(); renderServiceControls(); el("stop-service").focus();
 });
-el("service-stop-check").addEventListener("click", () => void action(async () => {
-  servicePowerUnknown = undefined;
-  await refresh();
-}));
 for (const [index, id] of viewTabs.entries()) {
   el(id).addEventListener("click", () => { selectView(id); el(id).focus(); });
   el(id).addEventListener("keydown", event => {
