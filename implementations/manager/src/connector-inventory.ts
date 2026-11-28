@@ -42,9 +42,11 @@ function inspectedRow(connector: Pick<DeclaredConnector, "name" | "eventPlane" |
 export class ConnectorInventory {
   /** Connector harness inventory. Available paths stay pinned while they still exist and resolve on
    *  PATH. Missing or removed rows are rechecked when launch, model lookup or status asks, without
-   *  stopping unrelated Manager work. */
+   *  stopping unrelated Manager work, and a once-available connector never silently switches to a
+   *  different executable path across flaps. */
   connectorStatuses: ManagerConnectorStatus[] = [];
   private connectorRequirements = new Map<string, ConnectorRequirements>();
+  private pinnedBinaries = new Map<string, Readonly<Record<string, string>>>();
   private claudeWakeRecheck?: Promise<void>;
   private manifestWatch?: ManifestWatch;
   private inspecting = false;
@@ -124,8 +126,10 @@ export class ConnectorInventory {
       const row = previousRows.get(name);
       requirements.set(name, req);
       if (row && sameInstall(previous?.entry, entry) && previous?.restart === req.restart) return row;
-      const { binaries, reason } = resolveHarness(name, requires);
-      return inspectedRow(connector, binaries, req.restart ?? reason ?? (req.needsClaudeWake ? "Claude wake channel setup is pending" : undefined));
+      const { binaries, reason } = resolveHarness(name, requires, this.pinnedBinaries.get(name));
+      const unavailable = req.restart ?? reason ?? (req.needsClaudeWake ? "Claude wake channel setup is pending" : undefined);
+      if (!unavailable) this.pinnedBinaries.set(name, { ...binaries });
+      return inspectedRow(connector, binaries, unavailable);
     });
     this.connectorRequirements = requirements;
     this.connectorStatuses = rows.sort((a, b) => a.agent.localeCompare(b.agent));
@@ -143,6 +147,7 @@ export class ConnectorInventory {
 
   private async inspectConnectors(): Promise<void> {
     this.bootNotes = [];
+    this.pinnedBinaries.clear();
     if (this.settings.execution === "none") { this.connectorStatuses = []; return; }
     const rows: ManagerConnectorStatus[] = [];
     let declared: Array<Pick<DeclaredConnector, "name" | "requires" | "eventPlane" | "prompts" | "askPermissions" | "reasoningEvents"> & { entry?: InstalledExtension }>;
@@ -176,6 +181,7 @@ export class ConnectorInventory {
       const reason = requirements?.restart ?? missing ?? (requirements?.needsClaudeWake ? await this.prepareClaudeWake() : undefined);
       rows.push(inspectedRow(connector, binaries, reason));
       if (reason) this.bootNotes.push(`! manager boot: connector ${name} unavailable - ${reason}`);
+      else this.pinnedBinaries.set(name, { ...binaries });
     }
     this.connectorStatuses = rows.sort((a, b) => a.agent.localeCompare(b.agent));
     if (!this.parts.seatLaunch.classSpawnEnabled())
@@ -193,8 +199,8 @@ export class ConnectorInventory {
       cotal[cotal.length - 1] = logicalExecutionEntry() ?? cotal.at(-1)!;
       await provider.connector.run({ cotal, machineHost: true });
     } catch (error) {
-      const detail = oneLine(rejectionText(error).replace(/eyJ[A-Za-z0-9_.-]*/g, "<redacted>").slice(0, 800));
-      return `Claude wake channel setup failed: ${detail}. Correct the cause and run \`${this.settings.machineSetupCommand}\` on this computer.`;
+      const detail = oneLine(rejectionText(error).replace(/eyJ[A-Za-z0-9_.-]*/g, "<redacted>").slice(0, 800)).replace(/[.!?]+$/, "");
+      return `Claude wake channel setup failed: ${detail}. Correct the cause and run \`${this.settings.machineSetupCommand}\` on this computer`;
     }
   }
 
@@ -208,8 +214,10 @@ export class ConnectorInventory {
       if (name !== undefined && row.agent !== name) continue;
       const requirements = this.connectorRequirements.get(row.agent);
       if (row.state === "available") {
-        const requires = requirements?.requires ?? Object.keys(row.binaries);
-        const { binaries, reason } = resolveHarness(row.agent, requires, row.binaries);
+        const pinned = this.pinnedBinaries.get(row.agent) ?? { ...row.binaries };
+        this.pinnedBinaries.set(row.agent, pinned);
+        const requires = requirements?.requires ?? Object.keys(pinned);
+        const { binaries, reason } = resolveHarness(row.agent, requires, pinned);
         row.binaries = binaries;
         if (reason) {
           row.state = "unavailable";
@@ -223,7 +231,8 @@ export class ConnectorInventory {
         pending = this.claudeWakeRecheck;
         continue;
       }
-      const { binaries, reason } = resolveHarness(row.agent, requirements.requires);
+      const pinned = this.pinnedBinaries.get(row.agent);
+      const { binaries, reason } = resolveHarness(row.agent, requirements.requires, pinned);
       if (reason) {
         row.binaries = binaries;
         row.reason = reason;
@@ -233,16 +242,18 @@ export class ConnectorInventory {
         pending = this.claudeWakeRecheck = this.prepareClaudeWake().then((failure) => {
           this.reconcileManifest();
           if (!this.connectorStatuses.includes(row)) return;
-          const rechecked = resolveHarness(row.agent, requirements.requires, binaries);
+          const rechecked = resolveHarness(row.agent, requirements.requires, pinned ?? binaries);
           row.binaries = rechecked.binaries;
           if (failure || rechecked.reason) { row.reason = failure ?? rechecked.reason; return; }
           const alreadyEnabled = this.parts.seatLaunch.classSpawnEnabled();
+          this.pinnedBinaries.set(row.agent, { ...rechecked.binaries });
           row.state = "available";
           delete row.reason;
           if (!alreadyEnabled) this.parts.servePlane.syncClassSpawn();
         }).finally(() => { this.claudeWakeRecheck = undefined; release(); });
         void pending.catch((error) => console.error(`! manager: Claude recheck failed: ${rejectionText(error)}`));
       } else {
+        this.pinnedBinaries.set(row.agent, { ...binaries });
         row.binaries = binaries;
         row.state = "available";
         delete row.reason;
