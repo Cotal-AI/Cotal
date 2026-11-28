@@ -1467,8 +1467,8 @@ created or repaired. Bash and Zsh completion offer file paths for `--daemon-home
 existing directories; the directory checks still apply when the command runs.
 On Linux, when a foreground daemon is stopped, `daemon status` and `daemon service-connect`
 name the `cotal daemon serve` command for the selected home, including `--daemon-home` if supplied.
-If the daemon is running but its socket is in a different runtime directory, `status` and a second
-`serve` tell you to use the running daemon's `XDG_RUNTIME_DIR` before checking status again.
+If the daemon is running but its socket is in a different runtime directory, `status`, `name`, `spaces`
+and a second `serve` tell you to use the running daemon's `XDG_RUNTIME_DIR` before checking status again.
 
 `serve` holds the lifetime lock `<dir>/daemon.lock` while it runs. The default daemon holds the
 same lock at `<COTAL_HOME>/daemon/daemon.lock`. A second `serve` for the same daemon refuses

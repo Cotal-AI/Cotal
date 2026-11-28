@@ -417,7 +417,7 @@ try {
     const args = ["--daemon-home", managed];
     const command = "`cotal daemon status --daemon-home '" + managed.replaceAll("'", "'\\''") + "'`";
     const remedy = `use the same XDG_RUNTIME_DIR as the running daemon, then run ${command}`;
-    for (const [op, code, native] of [["status", "TARGET_UNAVAILABLE", "NOT_RUNNING"], ["serve", "CONFLICT", "LOCK_HELD"]] as const) {
+    for (const [op, code, native] of [["status", "TARGET_UNAVAILABLE", "NOT_RUNNING"], ["name", "TARGET_UNAVAILABLE", "NOT_RUNNING"], ["spaces", "TARGET_UNAVAILABLE", "NOT_RUNNING"], ["serve", "CONFLICT", "LOCK_HELD"]] as const) {
       const json = await cli([op, ...args, "--json"], 30_000, env);
       const plain = await cli([op, ...args, "--plain"], 30_000, env);
       check(`H1 ${op} keeps its refusal and tells both formats to use the serving runtime and selected home`, json.status === 2
