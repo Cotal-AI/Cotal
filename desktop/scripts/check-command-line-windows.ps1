@@ -21,9 +21,10 @@ $ErrorActionPreference = 'Stop'
 if (!$Disposable -and $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'This installs and uninstalls Cotal for this user. Pass -Disposable, and only on a throwaway machine.' }
 $Setup = (Resolve-Path -LiteralPath $Setup).Path
 $UpdateSetup = if ($UpdateSetup) { (Resolve-Path -LiteralPath $UpdateSetup).Path } else { $Setup }
-$root = Join-Path $env:LOCALAPPDATA 'Cotal'
+$defaultRoot = Join-Path $env:LOCALAPPDATA 'Cotal'
+$root = if ($Baseline -or $Expect -eq 'absent') { $defaultRoot } else { Join-Path $env:LOCALAPPDATA 'Cotal-command-line-test' }
 $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Cotal'
-if ((Test-Path -LiteralPath $uninstallKey) -or (Test-Path -LiteralPath (Join-Path $root 'cotal-desktop.exe'))) { throw "Cotal is already installed for this user in $root. Use a machine without it." }
+if ((Test-Path -LiteralPath $uninstallKey) -or (Test-Path -LiteralPath (Join-Path $defaultRoot 'cotal-desktop.exe')) -or (Test-Path -LiteralPath (Join-Path $root 'cotal-desktop.exe'))) { throw 'Cotal is already installed for this user. Use a machine without it.' }
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 
 function Read-UserPath {
@@ -43,6 +44,13 @@ $script:failures = @()
 function Check([string]$name, $actual, $expected) {
   $script:checks++
   if ("$actual" -ceq "$expected") { Write-Output "ok   $name" } else { $script:failures += $name; Write-Output "FAIL $name`n     expected [$expected]`n     got      [$actual]" }
+}
+function Recorded-Location([Microsoft.Win32.RegistryView]$view) {
+  $user = [Microsoft.Win32.RegistryKey]::OpenBaseKey('CurrentUser', $view)
+  try {
+    $key = $user.OpenSubKey('Software\Cotal\Cotal')
+    if ($key) { try { return $key.GetValue('') } finally { $key.Dispose() } }
+  } finally { $user.Dispose() }
 }
 # A new terminal gets PATH from the registry: the machine PATH, then the user PATH. This session's
 # PATH is from before the install, so each check starts its shell with the registry's.
@@ -64,7 +72,7 @@ function Run-Installer([string]$file, [string[]]$arguments) {
 }
 function Uninstall-Nsis {
   $uninstaller = Join-Path $root 'uninstall.exe'
-  Run-Installer $uninstaller @('/S', "_?=$root")
+  Run-Installer $uninstaller @('/S')
   Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
 }
 function Installed([string]$when, [string]$directory, [string]$firstCotal) {
@@ -108,7 +116,7 @@ try {
       Run-Installer $Setup @('/S', '/UPDATE')
       Installed 'updating the earlier release' $root (Join-Path $root 'bin\cotal.cmd')
     } else {
-      Run-Installer $Setup @('/S')
+      Run-Installer $Setup @('/S', "/D=$root")
       Installed 'install' $root (Join-Path $root 'bin\cotal.cmd')
     }
     Run-Installer $UpdateSetup @('/S', '/UPDATE')
@@ -116,6 +124,9 @@ try {
     Uninstall-Nsis
     Removed 'uninstall' $root
     Check 'uninstall puts the user PATH back exactly' (Read-UserPath).value $original.value
+    foreach ($view in 'Registry32', 'Registry64') {
+      Check "silent uninstall keeps the install folder in $view" (Recorded-Location $view) $root
+    }
 
     # A cotal already on PATH (npm puts its launchers in a user PATH folder) keeps running. This
     # PATH ends with a semicolon, as Windows writes its default one, and must come back exactly.
@@ -125,11 +136,16 @@ try {
     $withOther = @{ value = $(if ($original.value) { "$($original.value.TrimEnd(';'));$other;" } else { "$other;" }); kind = $(if ($original.kind) { $original.kind } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }) }
     Write-UserPath $withOther
     Run-Installer $Setup @('/S')
-    Installed 'install with another cotal on PATH' $root (Join-Path $other 'cotal.cmd')
+    Installed 'reinstall to the recorded folder with another cotal on PATH' $root (Join-Path $other 'cotal.cmd')
     Check 'the other cotal still runs in a new Command Prompt' (Fresh 'cmd' 'cotal').text 'other-cotal'
     Uninstall-Nsis
     Check 'uninstall puts a user PATH ending in a semicolon back exactly, the other cotal included' (Read-UserPath).value $withOther.value
     Write-UserPath $original
+    & reg.exe delete "HKCU\Software\Cotal\Cotal" /f
+    Check 'clearing the recorded install folder succeeds' $LASTEXITCODE 0
+    foreach ($view in 'Registry32', 'Registry64') {
+      Check "the install folder is no longer recorded in $view" (Recorded-Location $view) $null
+    }
 
     if ($Msi) {
       $log = Join-Path $Out 'msi-install.log'
