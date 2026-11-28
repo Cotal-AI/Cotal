@@ -360,9 +360,9 @@ for (const target of [isolated("timeout"), control]) {
   assert.ok(Date.now() - started >= 15_000, "real readiness window elapsed");
   checkInstallation(target);
   assert.deepEqual(operations(target.calls).slice(before.length), target === control
-    // A recorded start validates the receipt twice; a fresh install searches for recovery then plans.
+    // A recorded start validates the receipt twice and reads automatic startup before starting.
     // Unlike the control above, this fresh target has no preceding status recovery lookup.
-    ? ["directory-read", "directory-read", "start"] : ["directory-read", "directory-read", "linger-read", "daemon-reload", "enable", "start"]);
+    ? ["directory-read", "directory-read", "autostart-read", "start"] : ["directory-read", "directory-read", "linger-read", "daemon-reload", "enable", "start"]);
   assert.equal(timedOut.ok, false);
   assert.equal(timedOut.error?.code, "DEPENDENCY_UNAVAILABLE");
   assert.equal(timedOut.error?.native?.code, "NOT_ANSWERING");
