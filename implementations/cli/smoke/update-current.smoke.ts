@@ -16,7 +16,40 @@ import { SEED_BUILTINS } from "../src/seed/paths.js";
 import { repairRuntimeEntry } from "./update-runtime-entry.smoke.js";
 const counted = countedAssert(strictAssert);
 const assert: typeof strictAssert = counted.assert as typeof strictAssert;
+
+function windowsInterruptSkipsExitCallbacks(): void {
+  const root = mkdtempSync(join(tmpdir(), "cotal-npm-interrupt-"));
+  try {
+    const source = join(root, "original.npmrc"), keep = join(root, "keep"), unexpected = join(root, "exit-wrote");
+    const original = "registry=http://127.0.0.1:1/\n";
+    writeFileSync(source, original);
+    writeFileSync(keep, "unchanged");
+    const helper = new URL("../dist/lib/npm-reachability.js", import.meta.url).href;
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", `
+      import assert from 'node:assert/strict';
+      import { existsSync, rmSync, writeFileSync } from 'node:fs';
+      import { privateNpmrc } from ${JSON.stringify(helper)};
+      const [source, scratch, keep, unexpected] = process.argv.slice(1);
+      process.once('exit', () => writeFileSync(unexpected, 'exit callback ran'));
+      process.on('exit', () => rmSync(keep));
+      const config = privateNpmrc(source, scratch, {});
+      assert(config && existsSync(config.file));
+      assert(process.emit('SIGINT'));
+      assert.fail('the interrupt did not terminate the process');
+    `, source, root, keep, unexpected], { cwd: root, encoding: "utf8", timeout: 10_000 });
+    assert.equal(result.error, undefined);
+    assert.notEqual(result.status, null, result.stderr);
+    assert.equal(result.status! >>> 0, 0xC000013A, result.stderr);
+    assert.equal(result.signal, null);
+    assert.deepEqual(readdirSync(root).sort(), ["keep", "original.npmrc"]);
+    assert.equal(readFileSync(keep, "utf8"), "unchanged");
+    assert.equal(readFileSync(source, "utf8"), original);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}
+
 if (process.platform === "win32") {
+  // This checks the JS callback effects. Console status parity is measured separately.
+  windowsInterruptSkipsExitCallbacks();
   const prefix = mkdtempSync(join(tmpdir(), "cotal update prefix "));
   const previous = process.env.npm_config_prefix;
   try {

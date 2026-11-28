@@ -115,9 +115,11 @@ function removeOnInterrupt(remove: () => void): () => void {
     const listener = () => {
       if (process.listenerCount(signal) > 1) return;
       try { dispose(); } catch { /* A scratch cleanup error cannot change the exit signal. */ }
-      // Match the console default, STATUS_CONTROL_C_EXIT, instead of TerminateProcess(1).
-      if (windows) process.exit(0xC000013A | 0);
-      else process.kill(process.pid, signal);
+      if (windows) {
+        // The console event has been consumed. Preserve its status without running exit callbacks.
+        process.removeAllListeners("exit");
+        process.exit(0xC000013A | 0);
+      } else process.kill(process.pid, signal);
     };
     handlers.set(signal, listener);
     process.prependListener(signal, listener);
