@@ -197,6 +197,9 @@ for (const level of ["regular", "minimal"]) {
 
 for (const level of ["regular", "minimal"]) {
   const s = sandbox();
+  const windows = process.platform === "win32";
+  writeFileSync(join(s.project, windows ? "npm.cmd" : "npm"), windows
+    ? "@echo off\r\nexit /b 1\r\n" : "#!/bin/sh\nexit 1\n", { mode: 0o700 });
   const r = await s.run(["ext", "remove", "not-installed"], {
     COTAL_SKIP_CONNECTOR_SEED: undefined, COTAL_ALLOW_CHECKOUT_SEED: "1", COTAL_TELEMETRY: level,
     PATH: s.project, APPDATA: s.home, LOCALAPPDATA: s.home,
