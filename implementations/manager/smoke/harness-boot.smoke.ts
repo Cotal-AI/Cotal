@@ -1003,7 +1003,7 @@ try {
             identity: { mode: "open" as const, id: newIdentity().id, lifecycleUid: mintLifecycleUid() },
             launch: {
               connector: "boot-present",
-              runtime: "fake",
+              runtime: "pty",
               cwd: workspaceRoot,
               source: { kind: "persona" as const, ref: name, configPath, configSha256 },
               allowSubscribe: [],
@@ -1055,7 +1055,7 @@ try {
         let batchSpawnCalls = 0;
         const spawnedNames: string[] = [];
         const batchRuntime = {
-          kind: "fake",
+          kind: "pty",
           streamsTerminal: false,
           spawn: (name: string, spec: { command: string; args: string[]; env?: Record<string, string> }, cwd: string) => {
             batchSpawnCalls++;
@@ -1063,7 +1063,7 @@ try {
             const exec = spawnSync(spec.command, spec.args, { cwd, env: spec.env, encoding: "utf8" });
             if (name === "res-a") rmSync(resumeExec, { force: true });
             let state: "running" | "exited" = exec.error ? "exited" : "running";
-            return { name, kind: "fake", status: () => state, stop: () => { state = "exited"; }, waitForExit: async () => {}, interrupt: () => {}, attach: () => fakeSession };
+            return { name, kind: "pty", status: () => state, stop: () => { state = "exited"; }, waitForExit: async () => {}, interrupt: () => {}, attach: () => fakeSession };
           },
         };
         BM.runtime = batchRuntime;
