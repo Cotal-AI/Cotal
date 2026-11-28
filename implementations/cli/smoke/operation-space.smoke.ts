@@ -233,7 +233,8 @@ check("personas new with a corrected name creates the definition",
 
 // A malformed --on names the command to rerun, with --on written once.
 for (const [argv, rerun] of [
-  [["persona", "--on", "bad"], "cotal persona --on <instance>"],
+  [["persona", "--space", "elsewhere", "--on", "bad"], "cotal persona --space elsewhere --json --on <instance>"],
+  [["persona", "show", "reader", "--server", "nats://127.0.0.1:39200", "--on", "bad"], "cotal persona show reader --server nats://127.0.0.1:39200 --json --on <instance>"],
   // #7322: a verb that targets an agent keeps the agent, its other positionals and the space it named.
   [["stop", "default_agent", "--on", "bad"], "cotal stop default_agent --json --on <instance>"],
   // #7644: input gives its text again, quoted for a shell, rather than a `<text>` a shell reads as a redirection.
@@ -244,7 +245,7 @@ for (const [argv, rerun] of [
   // #7644: ps and models keep the --space and filter they were given.
   [["ps", "--space", "elsewhere", "--on", "bad"], "cotal ps --json --space elsewhere --on <instance>"],
   [["ps", "--slots", "--server", "nats://127.0.0.1:39200", "--on", "bogus"], "cotal ps --slots --json --server nats://127.0.0.1:39200 --on <instance>"],
-  [["models", "--harness", "claude", "--on", "bad"], "cotal models --harness claude --on <instance>"],
+  [["models", "--harness", "claude", "--refresh", "--space", "opsp", "--on", "bad"], "cotal models --harness claude --refresh --json --space opsp --on <instance>"],
   [["spawn", "default", "-d", "--on", "bad"], "cotal spawn default -d --json --on <instance>"],
 ] as const) {
   const pinned = cotal(...argv, "--json");
@@ -252,6 +253,10 @@ for (const [argv, rerun] of [
   check(`${argv.slice(0, -2).join(" ")} --on bad names ${rerun} and never --on twice`,
     pinned.status === 1 && pinned.envelope?.error?.code === "USAGE_INVALID" && (pinned.envelope.error.remedy ?? "").endsWith(`rerun it as \`${rerun}\``) && !said.includes("--on --on"), shown(pinned));
 }
+const emptyModelsPin = cotal("models", "--harness", "pi", "--refresh", "--space", "opsp", "--plain", "--on=");
+check("an empty model catalog pin keeps plain output on the roster and the filtered refresh",
+  emptyModelsPin.status === 1 && emptyModelsPin.stderr.includes("cotal ps --plain --space opsp") &&
+  emptyModelsPin.stderr.includes("cotal models --harness pi --refresh --plain --space opsp --on <instance>"), shown(emptyModelsPin));
 const emptyPsPin = cotal("ps", "--slots", "--space", "elsewhere", "--json", "--on=");
 const lookupHint = emptyPsPin.envelope?.error?.message ?? "";
 check("an empty slot pin names the JSON manager lookup and a separate JSON slot retry", emptyPsPin.status === 1
