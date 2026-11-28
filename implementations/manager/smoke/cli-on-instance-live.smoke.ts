@@ -171,7 +171,7 @@ const strip = (s: string): string => s.replace(/\x1b\[[0-9;]*m/g, "");
 type PsEnvelope = {
   outcome: string; completeness: string; target: { scope?: string; managerInstanceId?: string | null } | null;
   result: { items: { name?: string }[]; managers: { instanceId: string; state: string; reportedHost?: string }[] } | null;
-  warnings: { code: string; target: { managerInstanceId?: string } }[]; error?: { code: string };
+  warnings: { code: string; target: { managerInstanceId?: string } }[]; error?: { code: string; message: string };
 };
 /** stdout as the one envelope `--json` promises, or undefined when it is anything else. */
 function envelopeOf(r: Run): PsEnvelope | undefined {
@@ -800,6 +800,10 @@ try {
   m1 = new Manager({ space, servers: SERVERS, runtime: "pty", workspaceRoot: root5, installedExtensions: true });
   await m1.start();
   const IID5 = (m1 as unknown as MgrPriv).managerInstanceId;
+  const absentCatalog = await cotal(["models", "--on", IID5, "--harness", "claude", "--space", space, "--json"], root1);
+  const catalogError = envelopeOf(absentCatalog)?.error;
+  check("a model lookup names the Manager missing the connector and where to install it", absentCatalog.status === 2 && catalogError?.code === "TARGET_NOT_FOUND" &&
+    catalogError.message.includes(`On the machine running Manager ${IID5}:`) && catalogError.message.includes("cotal ext add @cotal-ai/connector-claude-code"), catalogError);
   const onHost = `manager ${IID5} on host ${hostname()}`;
   const addThere = "add it where that manager runs, such as `cotal ext add @cotal-ai/connector-claude-code`, then restart that manager";
   const pinnedApp = await cotal(["spawn", "bare", "--detach", "--on", IID5, "--harness", "claude", "--space", space], root1);

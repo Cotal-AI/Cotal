@@ -6,6 +6,9 @@ import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
 import type { ManagerConfig } from "./manager-config.js";
 
+/** The requested connector is absent from this Manager's installed extension manifest. */
+export class ConnectorNotInstalled extends Error {}
+
 /** The opt-in launch fields a seat keeps, each present only when asked, so a launch without them is
  *  built and recorded as before and every relaunch of the seat asks as its spawn did. */
 export function optInLaunchFields(launch: { askPermissions?: boolean; reasoningEvents?: boolean }): { askPermissions?: true; reasoningEvents?: true } {
@@ -104,7 +107,7 @@ export class HarnessResolution {
   async resolveConnector(name: string): Promise<Connector> {
     if (!this.installedExtensions) return registry.resolve<Connector>("connector", name);
     this.parts.connectorInventory.reconcileManifest();
-    if (!manifestExtensionNames("connector").includes(name)) throw new Error(connectorInstallHint(name));
+    if (!manifestExtensionNames("connector").includes(name)) throw new ConnectorNotInstalled(connectorInstallHint(name));
     return materializeFromManifest<Connector>({ kind: "connector", name }, { hint: (ref) => connectorInstallHint(ref.name), expectedGeneration: this.config.expectedConnectorGeneration });
   }
 
