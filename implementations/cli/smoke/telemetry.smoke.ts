@@ -11,14 +11,15 @@
  */
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireLock } from "@cotal-ai/core";
 import { assertSmokeSandboxDown, createSuite, listenOn, onFreePort } from "@cotal-ai/smoke-kit";
-import { CommandFailure } from "@cotal-ai/workspace";
+import { acquireMaintenanceLock, CommandFailure, releaseMaintenanceLock, userAuthStateDir } from "@cotal-ai/workspace";
 import { telemetryErrorText } from "../src/telemetry.js";
+import { liveServicesRefusal } from "../src/commands/down-services.js";
 import { recordedProcessRefusal } from "../src/commands/service-registry.js";
 import { membershipConversionRefusal } from "../src/commands/up-stores.js";
 import { clean, cotalPty, wait } from "./_console-pty.js";
@@ -86,6 +87,23 @@ const MINIMAL = [...COMMON, "command", "outcome", "exitCode", "durationMs"];
 const REGULAR = [...MINIMAL, "account", "subcommand", "flags", "errorCode", "errorMessage", "errorStack", "interactive", "shell", "terminal"];
 const INSTALL = [...COMMON, "account", "osRelease", "packageManager", "installMethod", "connectors", "extensions", "runtimes", "meshes", "hostedMesh", "uptimeDays"];
 
+{
+  const s = sandbox(), file = "fixture-private-workflow.cotal.js";
+  writeFileSync(join(s.project, file), "const = ;");
+  const r = await s.run(["run", "validate", file, "--json"]), event = r.sent.find(row => row.event === "command");
+  check("invalid workflow findings stay local while telemetry matches the refusal", r.status === 1 && r.envelope?.outcome === "refused" && r.stdout.includes("SCHEMA_INVALID") && r.stdout.includes(file) &&
+    event?.outcome === "refused" && event.errorCode === "SCHEMA_INVALID" && event.errorMessage === null && event.errorStack === null && !JSON.stringify(r.sent).includes(file), shown(r));
+}
+
+if (process.platform !== "win32") {
+  const s = sandbox(), cfg = join(s.home, "fixture-update-config");
+  mkdirSync(cfg);
+  chmodSync(cfg, 0o707);
+  const r = await s.run(["update"], { XDG_CONFIG_HOME: cfg }), event = r.sent.find(row => row.event === "command");
+  check("update reports a config folder permission refusal without collecting its path", r.status === 1 && r.stderr.includes("config folder protection:") && r.stderr.includes("chmod o-w") && r.stderr.includes("fixture-update-config") &&
+    event?.outcome === "refused" && event.errorCode === "PERMISSION_DENIED" && event.errorMessage === null && event.errorStack === null && !JSON.stringify(r.sent).includes("fixture-update-config"), shown(r));
+}
+
 // ---- regular: the first command of the day sends the install event, then its own ----
 {
   const s = sandbox();
@@ -136,6 +154,19 @@ const INSTALL = [...COMMON, "account", "osRelease", "packageManager", "installMe
 
 {
   const s = sandbox();
+  const prepared = await s.run(["space", "create", "lock-test", "--root", s.project, "--json"]);
+  check("prepare the project for the maintenance lock refusal", prepared.status === 0);
+  const held = acquireMaintenanceLock(s.project, { operation: "fixture" });
+  try {
+    const busy = await s.run(["up", "--space", "lock-test", "--no-manager", "--json"]);
+    const event = busy.sent.find((body) => body.event === "command");
+    check("a contended stack lock names the holder PID only locally", busy.status === 2 && busy.stdout.includes(`(pid ${process.pid})`)
+      && event?.errorCode === "LIFECYCLE_BLOCKED" && event.errorMessage === null && event.errorStack === null);
+  } finally { releaseMaintenanceLock(held); }
+}
+
+{
+  const s = sandbox();
   const firstUse = acquireLock(`${s.settingsPath}.lock`);
   try {
     const busy = await s.run(["version"]);
@@ -175,12 +206,16 @@ for (const level of ["regular", "minimal"]) {
 
 for (const level of ["regular", "minimal"]) {
   const s = sandbox();
+  const windows = process.platform === "win32";
+  writeFileSync(join(s.project, windows ? "npm.cmd" : "npm"),
+    windows ? "@echo off\r\necho fixture npm failure 1>&2\r\nexit /b 1\r\n" : "#!/bin/sh\nprintf 'fixture npm failure\\n' >&2\nexit 1\n",
+    { mode: 0o700 });
   const r = await s.run(["ext", "remove", "not-installed"], {
     COTAL_SKIP_CONNECTOR_SEED: undefined, COTAL_ALLOW_CHECKOUT_SEED: "1", COTAL_TELEMETRY: level,
     PATH: s.project, APPDATA: s.home, LOCALAPPDATA: s.home,
   });
   const commands = r.sent.filter((body) => body.event === "command");
-  check(`a seed child failed before removal at ${level}`, r.status === 1 && r.stderr.includes("failed to seed connector") && r.stderr.includes("npm install failed"), shown(r));
+  check(`a seed child failed before removal at ${level}`, r.status === 1 && r.stderr.includes("failed to seed connector") && r.stderr.includes("npm install failed: fixture npm failure"), shown(r));
   check(`only the operator's command reports at ${level}`, commands.length === 1 && commands[0]?.command === "ext" && commands[0]?.exitCode === 1 && commands[0]?.outcome === "error" && (level === "minimal" ? sameKeys(commands[0], MINIMAL) : commands[0]?.subcommand === "remove"), commands.map((body) => body.subcommand));
   check(`the seed child sends no install event at ${level}`, r.sent.filter((body) => body.event === "install").length === (level === "regular" ? 1 : 0));
 }
@@ -202,6 +237,41 @@ for (const level of ["regular", "minimal"]) {
     configEvent?.errorCode === "SCHEMA_INVALID" && configEvent.errorMessage === null && configEvent.errorStack === null && !JSON.stringify(blocked.sent).includes(marker), shown(blocked));
   check("an unexpanded store path names the working folder only locally", r.status === 1 && r.stdout.includes(marker) && !existsSync(join(s.project, "artifact")) &&
     event?.errorCode === "USAGE_INVALID" && event.errorMessage === null && event.errorStack === null && !JSON.stringify(r.sent).includes(marker), shown(r));
+}
+
+{
+  const s = sandbox(), marker = "fixture-retained-store", store = join(s.project, `store ${marker}`), config = join(s.project, ".cotal"), missing = join(s.project, "absent");
+  mkdirSync(config, { recursive: true }); mkdirSync(join(store, "jetstream"), { recursive: true });
+  writeFileSync(join(config, "server-open.conf"), `jetstream { store_dir: ${JSON.stringify(store)} }\n`);
+  writeFileSync(join(s.project, "cotal.yaml"), 'apiVersion: cotal/v1\nkind: Mesh\nspace: sample\nbroker: { servers: "nats://127.0.0.1:14222", auth: false }\nchannels:\n  lobby: { description: "fixture" }\n');
+  for (const args of [[], ["--store-dir", missing]]) {
+    const r = await s.run(["up", "-f", "cotal.yaml", "--dry-run", ...args]), event = r.sent.find(row => row.event === "command");
+    check(`last-store conflict keeps its path local with ${args.length ? "a missing" : "no"} store option`, r.status === 2 && r.stderr.replace(/\s+/g, " ").includes(`--store-dir '${store}'`) && !existsSync(missing) &&
+      event?.errorCode === "CONFLICT" && event.errorMessage === null && event.errorStack === null && !JSON.stringify(r.sent).includes(marker), shown(r));
+  }
+}
+
+if (process.platform !== "win32" && process.getuid?.() !== 0) {
+  const marker = "fixture-existing-store", s = sandbox(`project ${marker}`), space = "storeaccess";
+  const prepared = await s.run(["space", "create", space, "--root", s.project, "--json"]);
+  const store = join(s.project, ".cotal", "nats", "jetstream");
+  mkdirSync(store, { recursive: true, mode: 0o700 }); chmodSync(store, 0o500);
+  try {
+    for (const args of [["ps"], ["up", "--server", "nats://127.0.0.1:1"]]) {
+      const r = await s.run([...args, "--space", space, "--json"]), event = r.sent.find(row => row.event === "command");
+      check(`${args[0]} keeps an existing store permission diagnostic local`, prepared.status === 0 && r.status === 2 && r.stdout.includes(marker) && r.stdout.includes("chmod") &&
+        event?.errorCode === "PERMISSION_DENIED" && event.errorMessage === null && event.errorStack === null && !JSON.stringify(r.sent).includes(marker), shown(r));
+    }
+  } finally { chmodSync(store, 0o700); }
+}
+
+{
+  const s = sandbox(), marker = "fixture-preferences-marker", config = join(s.home, `config ${marker}`);
+  const dir = join(config, "cotal"), file = join(dir, "preferences.json");
+  mkdirSync(dir, { recursive: true }); writeFileSync(file, "{", { mode: 0o600 });
+  const r = await s.run(["history", "--json"], { XDG_CONFIG_HOME: config }), event = r.sent.find(row => row.event === "command");
+  check("invalid preferences name the file and parse error only locally", r.status === 1 && r.stdout.includes(marker) && r.stdout.includes("not JSON") && readFileSync(file, "utf8") === "{" &&
+    event?.errorCode === "SCHEMA_INVALID" && event.errorMessage === null && event.errorStack === null && !JSON.stringify(r.sent).includes(marker), shown(r));
 }
 
 {
@@ -304,6 +374,21 @@ for (const level of ["regular", "minimal"]) {
 }
 
 {
+  const s = sandbox("project with private-location-marker"), space = "fixture-space";
+  const prepared = await s.run(["space", "create", space, "--root", s.project, "--json"]);
+  check("prepare the project for the startup mode refusal", prepared.status === 0);
+  const state = userAuthStateDir(s.project, space);
+  mkdirSync(state, { recursive: true, mode: 0o700 });
+  const marker = join(state, "idp.json");
+  writeFileSync(marker, "{}", { mode: 0o600 });
+  const r = await s.run(["up", "--space", space, "--detach", "--server", "nats://127.0.0.1:1"]);
+  const event = r.sent.find(body => body.event === "command");
+  check("startup mode conflict names the state directory only locally", r.status === 2 && (r.stderr + r.stdout).includes(state) &&
+    readFileSync(marker, "utf8") === "{}" && !existsSync(join(s.project, ".cotal", "stack-controller.json")) &&
+    event?.errorCode === "CONFLICT" && event.errorMessage === null && event.errorStack === null && !JSON.stringify(r.sent).includes("private-location-marker"));
+}
+
+{
   const s = sandbox(), space = "private-preset-fixture";
   const marker = "private-root-fixture", file = join(s.project, `regular file ${marker}`);
   writeFileSync(file, "original");
@@ -333,6 +418,12 @@ for (const level of ["regular", "minimal"]) {
     const denied = await s.run(["space", "create", space, "--root", root, "--json"]), event = denied.sent.find(body => body.event === "command");
     check("an unwritable project is named only in the local preparation refusal", denied.status === 2 && denied.stdout.includes(root) && !existsSync(join(root, ".cotal")) &&
       event?.errorCode === "PERMISSION_DENIED" && event.errorMessage === null && event.errorStack === null && !JSON.stringify(denied.sent).includes(marker), shown(denied));
+    const store = join(root, "store");
+    for (const args of [["up"], ["backup", "restore", "artifact"]]) {
+      const r = await s.run([...args, "--store-dir", store, "--json"]), reported = r.sent.find(body => body.event === "command");
+      check(`${args.join(" ")} keeps an unwritable store parent local`, r.status === 2 && r.stdout.includes(store) && !existsSync(store) &&
+        reported?.errorCode === "PERMISSION_DENIED" && reported.errorMessage === null && reported.errorStack === null && !JSON.stringify(r.sent).includes(marker), shown(r));
+    }
   }
   const add = await s.run(["space", "add", space, "--server", "nats://127.0.0.1:1", "--root", file, "--json"]);
   const addEvent = add.sent.find(body => body.event === "command");
@@ -435,9 +526,12 @@ for (const level of ["regular", "minimal"]) {
     const other = new CommandFailure("refused", code, "no available target", { target: { space } });
     check(`an unpinned ${code} diagnostic still reports its reason`, telemetryErrorText("ps", other).message === other.message);
   }
-  const recorded = recordedProcessRefusal("manager", { pid: 3123, label: "Manager" }, space, "stop");
+  const recorded = recordedProcessRefusal("manager", { pid: 3123, label: "Manager" }, space, "/fixture", "stop", "json");
   const refused = telemetryErrorText("down", recorded);
   check("a service control refusal names the process locally only", recorded.code === "UNSUPPORTED" && recorded.message.includes(space) && recorded.message.includes("3123") && refused.message === null && refused.stack === null);
+  const service = liveServicesRefusal(space, [{ definition: "fixture-worker", instanceId: "fixture-instance", host: "fixture-host", process: "running", recordedState: "running", action: "stop-first", reason: null, remedy: null }], "down --preserve-state");
+  const blocked = telemetryErrorText("down", service);
+  check("a service blocking shutdown is identified locally but not in telemetry", service?.code === "LIFECYCLE_BLOCKED" && service.message.includes("fixture-worker instance fixture-instance") && blocked.message === null && blocked.stack === null);
   const failure = membershipConversionRefusal(space);
   const text = telemetryErrorText("up", failure);
   check("a legacy membership refusal keeps the space in its local target but out of the reported diagnostic",

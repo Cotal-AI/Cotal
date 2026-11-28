@@ -385,8 +385,8 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
         return;
       }
       const managerResult = (run: () => ManagerResult | Promise<ManagerResult>) => replyTask(respondToManagerRequest(req, run, write, counters, notifyStatusWatchers, log));
-      if (req.op === "manager-start" || req.op === "manager-status") {
-        managerResult(() => req.op === "manager-start" ? managers.start(req.space) : managers.refresh(req.space));
+      if (req.op === "manager-start" || req.op === "manager-status" || req.op === "manager-repair-cleanup") {
+        managerResult(() => req.op === "manager-start" ? managers.start(req.space) : req.op === "manager-repair-cleanup" ? managers.repairCleanup(req.space) : managers.refresh(req.space));
         return;
       }
       if (req.op === "connector-config-repair") {
