@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
-import { canonicalRoot, codeSpan, CommandFailure, homeCotalDir, resolveOnPath, shellPath, windowsShellWord } from "@cotal-ai/workspace";
+import { canonicalRoot, codeSpan, CommandFailure, homeCotalDir, resolveOnPath, shellPath, windowsShellWord, type Presentation } from "@cotal-ai/workspace";
 import { nativeRun } from "./install-native-run.js";
 import type { NativeResult } from "./install.js";
 
@@ -206,6 +206,11 @@ function serviceHomeRemedy(environment: ReadonlyMap<string, string>): string {
     return "Remove-Item Env:LOCALAPPDATA; or pass --daemon-home <directory>";
   }
   return "pass --daemon-home <directory>";
+}
+
+export function missingSpaceRemedy(home?: string, output: Presentation = "rich"): string {
+  const command = daemonCommandCopy("spaces", home, output === "rich" ? [] : [`--${output}`]);
+  return `Check the space name or run ${codeSpan(command)} to list the spaces this daemon sees.`;
 }
 
 export const NON_USER_AUTH_MESSAGE = "this space does not use user sign-in. The machine service hosts Managers only for user-auth participant spaces";

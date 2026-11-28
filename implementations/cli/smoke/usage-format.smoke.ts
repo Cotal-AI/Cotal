@@ -308,6 +308,26 @@ check("typographic help used as an option value stays literal", helpValue.status
 const historyTypo = run(["history", "\u2013\u2013limit=10", "--json"]);
 check("the typographic history option correction retains the attached limit", historyTypo.status === 1 && historyTypo.stderr === ""
   && JSON.parse(historyTypo.stdout).error.remedy === "type the option with hyphens: --limit=10", shown(historyTypo));
+for (const [cmd, sub, args] of [
+  ["history", "limit", ["limit", "–server=nats://localhost:4222"]],
+  ["history", "limit", ["–creds=fixture", "limit"]],
+  ["history", "clear", ["clear", "--dry-run", "–limit=5"]],
+  ["service", "status", ["status", "broker", "–exec=fixture"]],
+  ["endpoint", "", ["–file=fixture"]],
+  ["endpoint", "", ["list", "–file=fixture"]],
+  ["endpoint", "init", ["init", "com.example.fixture", "–file=fixture"]],
+  ["endpoint", "show", ["–file=fixture", "show", "fixture"]],
+  ["endpoint", "describe", ["describe", "com.example.fixture", "–timeout=50"]],
+  ["endpoint", "work lease", ["work", "–result={}", "lease", "fixture", "pool"]],
+] as const) {
+  const refused = run([cmd, ...args, "--json"]);
+  const error = JSON.parse(refused.stdout).error;
+  const help = /`cotal (help [\w -]+)`/.exec(error.remedy)?.[1];
+  const retry = help && run(help.split(" "));
+  const scope = [cmd, sub].filter(Boolean).join(" ");
+  check(`a pasted option outside ${scope} points to working scoped help`, refused.status === 1 && refused.stderr === ""
+    && error.code === "USAGE_INVALID" && help === `help ${scope}` && !!retry && retry.status === 0 && retry.stdout.includes(`cotal ${scope}`), shown(refused));
+}
 if (process.platform !== "win32") {
   const query = "reviewer's $HOME = usage";
   const refused = run(["docs", `\u2013\u2013search=${query}`]);
@@ -407,8 +427,16 @@ if (process.platform !== "win32") {
   const partial = run(["endpoint", "init", "scratch", "--dir", `partial-parent/${"x".repeat(256)}/scratch`, "--json"], {}, cwd);
   const partialReceipt = JSON.parse(partial.stdout);
   check("endpoint init reports directories created before a component exceeds the filename limit", partial.status === 4
-    && partialReceipt.error?.code === "OPERATION_PARTIAL" && JSON.stringify(partialReceipt.changed) === JSON.stringify([{ path: join(cwd, "partial-parent"), kind: "directory", complete: true }])
+    && partialReceipt.error?.code === "OPERATION_PARTIAL" && partialReceipt.error.cause?.code === "ENAMETOOLONG"
+    && JSON.stringify(partialReceipt.changed) === JSON.stringify([{ path: join(cwd, "partial-parent"), kind: "directory", complete: true }])
     && (statSync(join(cwd, "partial-parent")).mode & 0o777) === 0o700, shown(partial));
+  const noChanges = run(["endpoint", "init", "scratch", "--dir", `partial-parent/${"x".repeat(256)}/scratch`, "--json"], {}, cwd);
+  const rejectedPath = JSON.parse(noChanges.stdout);
+  check("an overlong path under an existing parent is a usage refusal without changes", noChanges.status === 1 && rejectedPath.outcome === "refused" &&
+    rejectedPath.error?.code === "USAGE_INVALID" && rejectedPath.error.cause?.code === "ENAMETOOLONG" && !rejectedPath.changed, shown(noChanges));
+  const partialText = run(["endpoint", "init", "scratch", "--dir", `partial-text/${"x".repeat(256)}`, "--plain"], {}, cwd);
+  check("a partial scaffold names its retained directory and the shorter-path remedy in text", partialText.status === 4 && partialText.stderr.includes("ENAMETOOLONG") &&
+    partialText.stderr.includes(join(cwd, "partial-text")) && partialText.stderr.includes("shorter path"), shown(partialText));
 
   const directoryArgs = ["endpoint", "check", dir];
   const directoryText = [run(directoryArgs, {}, cwd), run([...directoryArgs, "--plain"], {}, cwd)];
@@ -879,7 +907,10 @@ for (const [args, usage, foreign] of [
       };
       bind(tree);
       const visit = (node: ts.Node): void => {
-        const text = ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) ? node.text
+        // The argument of codeSpan() is printed inside backticks, so a shell line there, such as
+        // `cd <dir> && cotal down`, already has its command in a code span.
+        const spanned = node.parent !== undefined && ts.isCallExpression(node.parent) && node.parent.expression.getText(tree) === "codeSpan" && node.parent.arguments[0] === node;
+        const text = spanned ? undefined : ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) ? node.text
           : ts.isTemplateExpression(node) ? node.head.text + node.templateSpans.map((span) => (display.has(span.expression.getText(tree)) ? "cotal" : "${}") + span.literal.text).join("") : undefined;
         if (text !== undefined && !exempt.some(([path, literal]) => path === file && literal.test(text)))
           for (const at of bare(text)) offenders.push(`${file}:${tree.getLineAndCharacterOfPosition(node.getStart(tree)).line + 1}: ${JSON.stringify(text.slice(Math.max(0, at - 40), at + 40))}`);
