@@ -68,7 +68,7 @@ try {
     mkdirSync(seedDir(cfg), { recursive: true });
     writeFileSync(cursor, JSON.stringify({ nonce: "legacy", package: "claude", phase: "add",
       failed: 'failed to seed connector "claude" from C:\\Users\\test\\Cotal\\seed\\store\\0.162.0\\claude: cannot run "npm": not found on PATH' }));
-    const next = boot(cfg);
+    const next = cotal(cfg, ["space", "create", "after-older-failure", "--root", track(mkdtempSync(join(tmpdir(), "cotal-older-seed-")))]);
     check("an ordinary command recovers an older failed first seed without a completed stamp",
       next.status === 0 && listNames(cfg).includes("claude") && !existsSync(cursor), next.stderr);
   }
