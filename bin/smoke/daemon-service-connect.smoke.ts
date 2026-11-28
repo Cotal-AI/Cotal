@@ -262,12 +262,18 @@ const jwk = { ...await exportJWK(key.publicKey), kid: "a2b2-idp" };
 const SESSION = "a2b2-session-handle-not-a-secret";
 let idpOrigin = "";
 const accountOnly = process.argv.includes("--account-only");
+const startupFailureRepro = process.argv.includes("--account-manager-failure-repro");
+const liveProbeRepro = process.argv.includes("--account-manager-live-probe-repro");
+const startupCause = process.argv.find(arg => arg.startsWith("--startup-cause="))?.split("=")[1] ?? "connector-setup-failed";
+const prerequisite = process.argv.find(arg => arg.startsWith("--startup-prerequisite="))?.split("=")[1];
 if (process.argv.includes("--account-custody-repro")) {
   assert.ok(accountOnly && !process.argv.includes("--no-manager-only"), "custody cases require the hosted account-computer fixture");
 }
 let accountDesired = false;
 let accountRevision = 1;
-let accountRegistration: { managers?: { spaceId: string; instanceId: string }[] } | undefined;
+let accountRegistration: { managers?: { spaceId: string; instanceId: string }[]; managerStartFailures?: unknown } | undefined;
+let probeHeartbeats: unknown[] = [];
+let accountPolls = 0;
 let accountBindingRevision = 1;
 let accountHttp = 200;
 let intentConflicts = 0;
@@ -350,8 +356,10 @@ const idp = createHttpServer(async (req: IncomingMessage, res: ServerResponse) =
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(Buffer.from(chunk));
       accountRegistration = JSON.parse(Buffer.concat(chunks).toString()) as typeof accountRegistration;
+      if (liveProbeRepro) probeHeartbeats.push(accountRegistration?.managerStartFailures);
       res.end(JSON.stringify({ v: 1, machine: { id: machineId, lastSeenAt: new Date().toISOString() } })); return;
     }
+    accountPolls++;
     await accountGetGate?.();
     if (accountHang && req.method === "GET") { accountHangs++; return; }
     if (accountHttp !== 200) { res.writeHead(accountHttp); res.end(accountHttp === 304 ? undefined : "{}"); return; }
@@ -385,13 +393,23 @@ const idp = createHttpServer(async (req: IncomingMessage, res: ServerResponse) =
       if (deregisterMode === "unsupported") { res.writeHead(404); res.end("{}"); return; }
       if (deregisterMode === "unknown") { req.socket.destroy(); return; }
     }
-    if (process.argv.includes("--account-hosted") && req.url.endsWith("/service-endpoint-authority")) { res.writeHead(404); res.end("{}"); return; }
+    if (req.url.endsWith("/service-endpoint-authority")) {
+      if (startupFailureRepro && (prerequisite === "authority-401" || prerequisite === "authority-403")) {
+        res.writeHead(prerequisite === "authority-401" ? 401 : 403);
+        return void res.end(JSON.stringify({ error: "fixture authority refusal" }));
+      }
+      if (process.argv.includes("--account-hosted")) { res.writeHead(404); return void res.end("{}"); }
+    }
     catalogAuthorityRequests++;
     if (shutdownLatency) await sleep(150);
     if (catalogAuthorityDown) { res.writeHead(503); res.end("{}"); return; }
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk as Buffer);
     if (req.method === "POST" && req.url.endsWith("/manager-service-authority") && JSON.parse(Buffer.concat(chunks).toString()).request?.operation === "prepare") catalogManagerStarts++;
+    if (startupFailureRepro && req.url.endsWith("/manager-service-authority") && ["permission-denied", "start-failed"].includes(startupCause)) {
+      res.writeHead(startupCause === "permission-denied" ? 403 : 400);
+      res.end(JSON.stringify({ error: "fixture authority refusal" })); return;
+    }
     if (req.url === `/space/${catalogSpace}/exchange`) {
       const request = JSON.parse(Buffer.concat(chunks).toString()) as { view?: unknown; managerInstanceId?: unknown };
       exchangeReads.push({ view: request.view, managerInstanceId: request.managerInstanceId });
@@ -406,6 +424,7 @@ const idp = createHttpServer(async (req: IncomingMessage, res: ServerResponse) =
   if (req.url === "/api/auth/token" && tokenFailure === "unreachable") { req.socket.destroy(); return; }
   if (req.url === "/api/auth/token" && tokenFailure === "unusable") { res.writeHead(503); return void res.end("{}"); }
   if (req.url === "/api/auth/token" && idpRevoked) { res.writeHead(401); return void res.end("{}"); }
+  if (req.url === "/api/auth/token" && startupFailureRepro && prerequisite === "provider-403" && accountDesired) { res.writeHead(403); return void res.end("{}"); }
   if (req.url === "/api/auth/token" && (req.headers.authorization ?? "") === `Bearer ${SESSION}`) {
     await tokenGate?.(res);
     if (res.destroyed) return;
@@ -765,15 +784,24 @@ try {
           const known = space === OFF;
           const expectedState = known ? "not-requested" : "not-registered";
           const expectedCode = known ? "NOT_REQUESTED" : "NOT_REGISTERED";
-          const expectedNext = known ? `cotal daemon register --space ${space}` : "`cotal space`";
+          const next = (format: "json" | "plain") => known ? `cotal daemon register --space ${space}` : `\`cotal daemon spaces --${format}\``;
           const socket = await statusS(space);
           check(`C0 ${phase}: socket status for ${space} is ${expectedState}`, stateOf(socket) === expectedState, socket);
           const json = await cli(["service-status", "--space", space]);
-          check(`C0 ${phase}: JSON status for ${space} refuses ${expectedCode}`, json.status === 2 && json.doc?.error?.code === "TARGET_NOT_FOUND" && json.doc?.error?.cause?.code === expectedCode, json.doc);
+          check(`C0 ${phase}: JSON status for ${space} refuses ${expectedCode} and names its next step`, json.status === 2 && json.doc?.error?.code === "TARGET_NOT_FOUND" && json.doc?.error?.cause?.code === expectedCode && json.doc.error.remedy?.includes(next("json")), json.doc);
           const plain = await cli(["service-status", "--space", space], "--plain");
-          check(`C0 ${phase}: text status for ${space} shows ${expectedCode} and the next step`, plain.status === 2 && plain.err.includes(expectedCode) && plain.err.includes("TARGET_NOT_FOUND") && plain.err.includes(expectedNext), plain.err);
+          check(`C0 ${phase}: text status for ${space} shows ${expectedCode} and the next step`, plain.status === 2 && plain.err.includes(expectedCode) && plain.err.includes("TARGET_NOT_FOUND") && plain.err.includes(next("plain")), plain.err);
         }
       }
+      const file = join(daemonDir, spaceSegment(OFF), "register-request.json");
+      mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+      writeFileSync(file, "{", { flag: "wx", mode: 0o600 });
+      try {
+        const damaged = await cli(["service-status", "--space", OFF]);
+        check("C0 cold status distinguishes a truncated request from a disconnected service", damaged.status === 2
+          && damaged.doc?.error?.cause?.code === "LOCAL_STATE_ERROR" && !damaged.doc.error.remedy?.includes("daemon register")
+          && readFileSync(file, "utf8") === "{", damaged.doc);
+      } finally { rmSync(file); }
       check("C0 status and refused connect never contact the space", hits.length === beforeHits, { beforeHits, afterHits: hits.length });
       check("C0 status creates no registration or connection records", !filesUnder(daemonDir).some((p) => /(?:register-request|service-identity|service-connect)\.json$|service-store/.test(p)));
     });
@@ -1977,7 +2005,7 @@ try {
       const cliLifecycle = grantActor(ctx[0]!.stateDir, { owner: fixture.owner, actor: "cli", lifecycleUid: fixture.cliUid, scope: ["supervise", "spawn", "run", "role:default"], allowSubscribe: [">"], allowPublish: [">"] }).lifecycleUid!;
       const original = findMesh(ON)!;
       const published = await (await fetch(`${svc[0]!.publicUrl!.replace(/\/$/, "")}/.well-known/cotal-mesh`)).json() as { server: string; tlsRequired?: boolean; userAuth: NonNullable<MeshEntry["userAuth"]> };
-      if (process.argv.includes("--cold-restart-repro") || process.argv.includes("--slow-status-repro") || process.argv.includes("--hosted-latency")) published.server = brokerPathUrl;
+      if (liveProbeRepro || process.argv.includes("--cold-restart-repro") || process.argv.includes("--slow-status-repro") || process.argv.includes("--hosted-latency")) published.server = brokerPathUrl;
       const deliveryStore = new MemoryStore({ kind: "injected", coordinate: `memory:delivery:${ON}` });
       const composition = { injected: true } as const;
       await deliveryStore.put(deliveryCredsKey(ON, composition), await mintCreds(ctx[0]!.auth, newIdentity(), "delivery"));
@@ -2018,6 +2046,7 @@ const ep=new CotalEndpoint({space:process.env.COTAL_SPACE,servers:process.env.CO
       const env: NodeJS.ProcessEnv = { USER: "smoke", LOGNAME: "smoke", PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"), XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rtDir, TMPDIR: scratchParent, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off", NO_COLOR: "1" };
       env.PATH = env.PATH!.split(":").filter(entry => entry.startsWith("/")).join(":");
       if (process.argv.includes("--daemon-seed-repro")) env.COTAL_ALLOW_CHECKOUT_SEED = "1";
+      if (startupFailureRepro) env.COTAL_ALLOW_CHECKOUT_SEED = "1";
       if (claudeWakeOnly || process.argv.includes("--hosted-seed-repro")) {
         delete env.COTAL_SKIP_CONNECTOR_SEED;
         env.COTAL_ALLOW_CHECKOUT_SEED = "1";
@@ -2349,7 +2378,7 @@ process.stdin.once('data', () => {
         // so an application installed into a directory only the terminal has stays unseen until setup refreshes it.
         const servicePath = process.argv.includes("--setup-path-repro") || process.argv.includes("--account-setup-journey") || process.argv.includes("--setup-no-connectors-repro") ? JSON.parse(/^Environment=PATH=(.+)$/m.exec(readFileSync(join(root, "config/systemd/user/cotal-daemon.service"), "utf8"))![1]!) as string : env.PATH;
         let recoveryRestarts = 0;
-        const launch = () => spawn(cliNode, [cliEntry, "daemon", "serve", ...(managedHome ? ["--daemon-home", managedHome] : [])], { cwd: root, env: { ...env, PATH: servicePath, COTAL_SKIP_CONNECTOR_SEED: "1", ...(!upgrading || !process.argv.includes("--generation-process-skew-repro") || process.argv.includes("--generation-marked-repro") ? { COTAL_DAEMON_NATIVE_SERVICE: "1" } : {}) }, stdio: ["ignore", "pipe", "pipe"] as const });
+        const launch = () => spawn(cliNode, [cliEntry, "daemon", "serve", ...(managedHome ? ["--daemon-home", managedHome] : [])], { cwd: root, env: { ...env, PATH: servicePath, COTAL_SKIP_CONNECTOR_SEED: "1", ...(!startupFailureRepro && (!upgrading || !process.argv.includes("--generation-process-skew-repro") || process.argv.includes("--generation-marked-repro")) ? { COTAL_DAEMON_NATIVE_SERVICE: "1" } : {}) }, stdio: ["ignore", "pipe", "pipe"] as const });
         let child = launch();
         let errors = "";
         const attach = () => {
@@ -2571,6 +2600,117 @@ process.stdin.once('data', () => {
             return;
           }
           saveIdpSession(home, idpUrl, { token: SESSION, expiresAt: Math.floor(Date.now() / 1000) + 3600, sub: "machine-owner" });
+          if (liveProbeRepro) {
+            const until = async (test: () => boolean | Promise<boolean>, label: string) => {
+              const deadline = Date.now() + 50_000;
+              while (Date.now() < deadline) { if (await test()) return; await sleep(100); }
+              assert.fail(label);
+            };
+            const legacyRefusal = join(home, "daemon", spaceSegment(ON), "manager-refusal.json");
+            mkdirSync(dirname(legacyRefusal), { recursive: true, mode: 0o700 });
+            writeFileSync(legacyRefusal, JSON.stringify({ space: ON, state: "refused", restarts: 0, reason: "legacy refusal without a code" }), { mode: 0o600 });
+            accountDesired = true;
+            await until(() => accountRegistration?.managers?.some(row => row.spaceId === ON) === true, "Manager registers before the broker path is cut");
+            for (const failures of probeHeartbeats) assert.deepEqual(failures, [], "an uncoded retained refusal does not create a diagnosis");
+            const before = resultOf(await ask(paths.socket, { op: "manager-status", space: ON }));
+            assert.equal(before.state, "answering");
+            assert.ok(before.pid);
+            probeHeartbeats = [];
+            cutBrokerPath();
+            try {
+              for (let round = 0; round < 3; round++) {
+                const failed = resultOf(await ask(paths.socket, { op: "manager-status", space: ON }));
+                assert.equal(failed.state, "starting", "status probe fails while the same child remains alive");
+                assert.equal(failed.pid, before.pid);
+                const next = accountPolls + 1;
+                await until(() => accountPolls >= next, "account reconciliation polls while status probes fail");
+              }
+              assert.ok(probeHeartbeats.length > 0, "fixture sees an actual heartbeat during the outage");
+              console.log("  live Manager during failed probes", JSON.stringify({ pid: before.pid, reports: probeHeartbeats }));
+              for (const failures of probeHeartbeats) assert.deepEqual(failures, [], "probe outages do not report a startup failure");
+              assert.equal(probeHeartbeats.length, 1, "after the answering inventory changes, unchanged probes do not trigger heartbeats");
+            } finally { brokerPathUp = true; }
+            return;
+          }
+          if (startupFailureRepro) {
+            const seed = join(root, "config", "cotal", "seed");
+            const stamp = join(seed, "stamp.json"), cursor = join(seed, "reconcile.cursor.json");
+            const stampBytes = readFileSync(stamp);
+            const privateDetail = "/Users/fixture-private-account/.config/cotal/seed/store/999.0.0/claude";
+            const catalogFolder = join(home, "catalog");
+            const spaceId = "assigned-space-id";
+            const rows = (catalog as { spaces: Record<string, unknown>[] }).spaces;
+            rows[0]!.id = spaceId;
+            const expected: Record<string, readonly [string, string]> = {
+              "connector-setup-failed": ["Cotal could not set up the connections to your agent apps on this computer.", "repair"],
+              "sign-in-required": ["Cotal needs a fresh sign-in for this space on this computer.", "sign-in"],
+              "folder-protection": ["Cotal cannot access a folder it needs on this computer.", "none"],
+              "update-pending": ["Cotal must finish updating on this computer before it can start the Manager.", "none"],
+              "space-unavailable": ["Cotal cannot use this space from this computer right now.", "none"],
+              "permission-denied": ["This space has not allowed this computer to start a Manager.", "none"],
+              "local-state-error": ["Cotal cannot use its saved setup for this space on this computer.", "none"],
+              "start-failed": ["Cotal could not start the Manager on this computer.", "repair"],
+            };
+            assert.ok(Object.hasOwn(expected, startupCause), `unknown startup fixture: ${startupCause}`);
+            if (startupCause === "connector-setup-failed") {
+              // A cursor from a newer generation cannot authorize a connector install by this daemon.
+              writeFileSync(cursor, JSON.stringify({ nonce: "fixture-seed", package: "claude", phase: "add", failed: `failed to seed connector "claude" from ${privateDetail}: npm is not on PATH` }), { mode: 0o600 });
+              rmSync(stamp);
+            } else if (startupCause === "sign-in-required" && !prerequisite) {
+              idpRevoked = true;
+            } else if (startupCause === "folder-protection") {
+              mkdirSync(catalogFolder, { recursive: true, mode: 0o700 });
+              chmodSync(catalogFolder, 0o500);
+            } else if (startupCause === "update-pending") {
+              writeFileSync(join(home, "update-recovery.json"), JSON.stringify({ v: 1, phase: "replacing", previous: fixtureVersion, target: fixtureVersion, installed: fixtureVersion, reason: privateDetail, recordedAt: new Date().toISOString() }), { mode: 0o600 });
+            } else if (startupCause === "space-unavailable") {
+              delete rows[0]!.registration;
+              rows[0]!.unavailable = privateDetail;
+            } else if (startupCause === "local-state-error") {
+              const state = join(home, "daemon", spaceSegment(ON));
+              mkdirSync(state, { recursive: true, mode: 0o700 });
+              const cleanup = prerequisite === "cleanup-authority" ? JSON.stringify({ version: 1, space: ON, root: privateDetail, provider: "cotal", storeIdentity: { kind: "fs", root: privateDetail, id: "00000000-0000-4000-8000-000000000000" }, phase: "hosted" }) : privateDetail;
+              writeFileSync(join(state, "manager-cleanup.json"), cleanup, { mode: 0o600 });
+            }
+            accountDesired = true;
+            const poll = async (test: () => boolean | Promise<boolean>, label: string, timeout = 15_000) => {
+              const deadline = Date.now() + timeout;
+              while (Date.now() < deadline) { if (await test()) return; await sleep(100); }
+              assert.fail(label);
+            };
+            try {
+              if (startupCause === "connector-setup-failed") {
+                let manager: { state?: string; reason?: string } | undefined;
+                await poll(async () => {
+                  manager = resultOf(await ask(paths.socket, { op: "service-status", space: ON })).manager;
+                  return manager?.state === "refused" && manager.reason?.includes(privateDetail) === true;
+                }, "a recorded connector failure locally refuses the real Manager start");
+                console.log("  local Manager refusal", JSON.stringify(manager?.reason));
+              }
+              await poll(() => Array.isArray(accountRegistration?.managerStartFailures) && accountRegistration.managerStartFailures.length > 0, "account heartbeat has no Manager startup failure");
+              const [message, action] = expected[startupCause]!;
+              assert.deepEqual(accountRegistration?.managerStartFailures, [{ spaceId, code: startupCause, message, action }]);
+              assert.doesNotMatch(JSON.stringify(accountRegistration), /fixture-private-account|npm is not on PATH|fixture authority refusal/);
+              assert.deepEqual(accountRegistration?.managers, [], "the heartbeat still has the existing Managers inventory");
+              check(`account heartbeat reports ${startupCause} without local diagnostics`, true);
+              if (startupCause === "connector-setup-failed") {
+                rmSync(cursor);
+                writeFileSync(stamp, stampBytes, { mode: 0o600 });
+                await poll(() => accountRegistration?.managers?.some(row => row.spaceId === spaceId) === true, "running daemon reports answering Manager after seed is repaired", 45_000);
+                assert.deepEqual(accountRegistration?.managerStartFailures, []);
+                check("the same daemon clears the failure when the Manager starts", true);
+              } else if (startupCause === "space-unavailable") {
+                accountDesired = false; accountRevision++;
+                await poll(() => Array.isArray(accountRegistration?.managerStartFailures) && accountRegistration.managerStartFailures.length === 0, "turning the space off clears its failure");
+                check("turning off the desired space clears its reported failure", true);
+              }
+            } finally {
+              if (startupCause === "folder-protection") chmodSync(catalogFolder, 0o700);
+              if (startupCause === "sign-in-required") idpRevoked = false;
+              console.log("  account heartbeat", JSON.stringify({ managers: accountRegistration?.managers, managerStartFailures: accountRegistration?.managerStartFailures }));
+            }
+            return;
+          }
           const pendingPublished = await (await fetch(`${svc[2]!.publicUrl!.replace(/\/$/, "")}/.well-known/cotal-mesh`)).json() as Record<string, any>;
           accountTargets.set(DENY, svc[2]!.publicUrl!.replace(/\/$/, ""));
           grantActor(ctx[2]!.stateDir, { owner: deriveOwnerForIdpSubject((await loadOwnerSecret(ctx[2]!.store, DENY))!, idpOrigin, "machine-owner"), actor: "cli", scope: ["supervise", "spawn", "run", "role:default"], allowSubscribe: [">"], allowPublish: [">"] });
