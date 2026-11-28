@@ -113,7 +113,7 @@ export async function ext(args: ParsedArgs): Promise<void> {
   }
   if (sub === "seed") {
     const { repair, reset, force } = args.values as { repair?: boolean; reset?: boolean; force?: boolean };
-    try { return await runSeed({ repair, reset, force }); }
+    try { return await runSeed({ repair, reset, force }, false, process.connected === true && process.env.COTAL_SKIP_CONNECTOR_SEED === "1"); }
     catch (error) {
       if (!isCommandFailure(error) || error.code !== "PERMISSION_DENIED") throw error;
       // Seed's text maintenance surface keeps exit 1 while showing the permission remedy.
