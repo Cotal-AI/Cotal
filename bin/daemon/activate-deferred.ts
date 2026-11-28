@@ -22,7 +22,7 @@ export async function activateDeferredLaunch(entry: string, version: string): Pr
   if (!identity.same) return;
   const idle = async (status: typeof current.result) => {
     if (status.pid !== lifetime.pid || status.version !== current.result.version || !Array.isArray(status.managers)) return false;
-    return (await Promise.all(status.managers.map(manager => manager.pid === undefined ? manager.state !== "starting"
+    return (await Promise.all(status.managers.map(async manager => manager.pid === undefined ? manager.state !== "starting"
       : !!manager.instanceId && manager.state === "answering" && await hostedLaunchesIdle(manager.space, manager.instanceId)))).every(Boolean);
   };
   if (!await idle(current.result)) return;
