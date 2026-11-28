@@ -1,7 +1,7 @@
 /** Live shipped update against an owned daemon socket and recording native service. */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { connect, createServer as createSocketServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -87,7 +87,10 @@ bare.stderr.on("data", chunk => bareErr += String(chunk));
 const bareCode = await new Promise(resolve => bare.once("exit", resolve));
 const bareDoc = JSON.parse(bareOut);
 if (bareCode !== 2 || bareDoc.error?.code !== "DEPENDENCY_UNAVAILABLE" || !bareErr.includes("Signing in to Cotal Cloud. For another host, use `cotal login --idp <url>`.")) throw new Error(`bare setup service refusal changed: ${bareOut}${bareErr}`);
-if (existsSync(join(bareConfig, "cotal", "seed")) || existsSync(join(bareConfig, "cotal", "extensions.json")) || existsSync(join(home, "daemon")) || existsSync(join(bareConfig, "systemd")) || existsSync(usageNativeLog)) throw new Error("bare setup service refusal wrote connector, daemon or native service state");
+// Setup serializes with other app changes through an empty lock file in the service folder, taken
+// before the service is inspected. That file is the only entry a refused setup may leave there.
+const bareDaemonEntries = existsSync(join(home, "daemon")) ? readdirSync(join(home, "daemon")) : [];
+if (existsSync(join(bareConfig, "cotal", "seed")) || existsSync(join(bareConfig, "cotal", "extensions.json")) || bareDaemonEntries.some(entry => entry !== "agent-app.lock") || existsSync(join(bareConfig, "systemd")) || existsSync(usageNativeLog)) throw new Error("bare setup service refusal wrote connector, daemon or native service state");
 console.log("PASS bare setup selects Cloud then refuses unavailable service without writing state");
 for (const args of ["bad.space", "a".repeat(65), "bad space"].flatMap(space => [["--space", space], ["--no-manager", "--space", space, "--wait", "0"]])) {
   const usage = spawn(process.execPath, [join(repo, "bin/dist/cotal.js"), "daemon", "setup", ...args, "--json"], { cwd: root, env: usageEnv, stdio: ["ignore", "pipe", "pipe"] });
