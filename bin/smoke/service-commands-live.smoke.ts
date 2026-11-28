@@ -574,9 +574,9 @@ try {
     const stackManager = envelope(upCotal(["service", "logs", "stack-manager", "--json", "--tail", "5"]));
     check("  and cotal service logs stack-manager reads the same file", stackManager.outcome === "ok" && stackManager.result?.path === json.result?.path && stackManager.result?.lines?.length === 5, stackManager);
     if (isManagerLog(json.result?.path)) checkRecordedManagerTail(json.result.path);
-    const refusedStop = envelope(upCotal(["manager", "stop", "--yes", "--json"])) as LogsEnvelope & { error?: { code?: string; remedy?: string } };
+    const refusedStop = envelope(upCotal(["manager", "stop", "--dry-run", "--json"])) as LogsEnvelope & { error?: { code?: string; remedy?: string } };
     check("cotal manager stop still refuses it UNSUPPORTED with the stack advice",
-      refusedStop.outcome === "refused" && refusedStop.error?.code === "UNSUPPORTED" && refusedStop.error.remedy === "it stops with its stack through `cotal down`, or where `cotal supervise` runs it; stopping that manager stops every hosted workflow run it drives, and `cotal down` also stops the broker and agents", refusedStop);
+      refusedStop.outcome === "refused" && refusedStop.error?.code === "UNSUPPORTED" && refusedStop.error.remedy?.includes(`run \`cotal down --dry-run --space=${UP_SPACE} --json\` in ${realpathSync(upProject)}`) === true && !refusedStop.error.remedy.includes("`cotal down`"), refusedStop);
     const refusedInstall = envelope(upCotal(["manager", "install", "--dry-run", "--json"])) as LogsEnvelope & { error?: { code?: string; remedy?: string } };
     check("  and so does cotal manager install --dry-run while it runs, with the same advice",
       refusedInstall.outcome === "refused" && refusedInstall.error?.code === "UNSUPPORTED" && refusedInstall.error.remedy === refusedStop.error?.remedy, refusedInstall);
@@ -707,9 +707,10 @@ try {
     check("the prepared stack's broker shutdown log is available through service logs",
       brokerLog.status === 0 && brokerLog.stdout.includes("Initiating JetStream Shutdown") &&
       brokerLog.stdout.includes("Server Exiting") && !existsSync(join(controllerRoot, ".cotal", "nats.log")), out(brokerLog));
-    const controllerList = controller(["service", "--space", controllerSpace, "--json"]);
+    const controllerList = cotal(["service", "--space", controllerSpace, "--json"]);
     const controllerRows = (JSON.parse(controllerList.stdout) as { result: { services: Row[] } }).result.services;
-    check("a stopped controller member's Next remains cotal up", row(controllerRows, "stack-broker")?.next === "cotal up", controllerRows);
+    const upCommand = `cotal up --root '${controllerRoot}' --space ${controllerSpace}`;
+    check("a stopped controller member listed from another project names its own stack root and space", row(controllerRows, "stack-broker")?.next === upCommand, controllerRows);
     for (const action of ["start", "restart"]) {
       const refused = controller(["service", action, "stack-broker", "--space", controllerSpace, "--json", ...(action === "restart" ? ["--yes"] : [])]);
       const refusal = JSON.parse(refused.stdout) as { error?: { code?: string } };
@@ -727,7 +728,6 @@ try {
     const beforeOverride = stackManagerStatus();
     const overridePreview = controller(["manager", "start", "--space", controllerSpace, "--dry-run", "--console-port", consolePort, "--json"]);
     const override = JSON.parse(overridePreview.stdout);
-    const upCommand = `cotal up --root '${controllerRoot}' --space ${controllerSpace}`;
     check("a stack manager override names working stack commands and the separate manager preset",
       overridePreview.status === 2 && override.error?.code === "CONFLICT" && override.target?.name === "stack-manager"
       && override.error.remedy?.includes(`\`${upCommand}\``) && override.error.remedy?.includes(`\`${upCommand} --no-manager\``)
