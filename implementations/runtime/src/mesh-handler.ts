@@ -143,7 +143,7 @@ export class MeshHandler {
      * starvation from one that was never starved at all.
      */
     private readonly onStarved: (note: string) => void = (note) => console.error(note),
-  ) {}
+  ) { if (nc != null) this.turnAsk.watchConnection(); }
 
   /**
    * Resolved manager commands, each memoized as a PROMISE so concurrent branches asking for the
@@ -1197,7 +1197,7 @@ export class MeshHandler {
     manager: (command, instanceId) => this.manager(command, instanceId),
     invokeManager: (service, command, args, opts) => this.invokeManager(service, command, args, opts),
     relayManagerBeforeSubmit: (host, command, ref, kind, label) => this.relayManagerBeforeSubmit(host, command, ref, kind, label),
-    arm: (ref, deadline) => this.arm(ref, deadline),
+    arm: (ref, deadline) => this.services ? this.services.pauses.arm(ref.token, deadline) : this.arm(ref, deadline),
     expired: (ref) => this.expired(ref),
     cancelTimer: (ref) => this.cancelTimer(ref),
     settle: (ref, signal, relayed) => this.settle(ref, signal, relayed),

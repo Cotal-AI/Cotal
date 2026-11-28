@@ -3,12 +3,12 @@
  *  mesh handler composes it; the run-memory maps it writes are the handler's, mutated in place, and
  *  every input, the handler's own members included, is read through the handler at its use. */
 import {
-  EpEnvelopeError, listRunNotices, markRunNoticeConsumed, principalKey, readCheckpointAnswer, readGoalResult, readGoalStatus,
+  EpEnvelopeError, isStreamNotFound, listRunNotices, markRunNoticeConsumed, principalKey, readCheckpointAnswer, readGoalResult, readGoalStatus,
   type ActionContext, type CheckpointRef, type CheckpointSettleFact, type EpAttributedReply, type EpVerbTarget, type GoalRef,
   type GoalResultFact, type ResolvedService,
 } from "@cotal-ai/core";
 import {
-  Cancelled, EffectError, askSchemaShape, conformsToAskSchema, parseDuration, stepKeyString,
+  Cancelled, EffectError, RunReleased, askSchemaShape, conformsToAskSchema, parseDuration, stepKeyString,
   type AgentHandleValue, type AskFieldKind, type AskRequest, type CancelSignal, type EffectContext, type TurnRequest,
   type TurnResultValue,
 } from "@cotal-ai/lang";
@@ -24,7 +24,7 @@ import type { DeathWatch } from "./mesh-seat-watch.js";
 import { askAttemptToken } from "./pause-tokens.js";
 import { PauseOverdue } from "./run-pause-host.js";
 import { renderRunContext } from "./run-context.js";
-import { watchTurnTransport } from "./turn-transport.js";
+import { TURN_RECONNECT_GRACE_MS, TurnConnectionClosed, TurnTransportRelease, waitForTurnConnection, watchTurnTransport } from "./turn-transport.js";
 
 type AskSeat = SeatAddress & { schema: unknown };
 const rereadTurnResult = Symbol("reread turn result after reconnect");
@@ -120,18 +120,24 @@ export class TurnAsk {
   private transport?: ReturnType<typeof watchTurnTransport>;
   constructor(private readonly deps: TurnAskDeps) {}
 
-  private turnPoll(transport: ReturnType<typeof watchTurnTransport>, signal: CancelSignal, label: string, deadlineAt: number) {
+  watchConnection() { return this.transport ??= watchTurnTransport(this.deps.nc()); }
+
+  private turnPoll(transport: ReturnType<typeof watchTurnTransport>, ctx: EffectContext, label: string, deadlineAt: number) {
+    const stopAt = performance.now() + Math.max(0, deadlineAt - this.now()) + TURN_RECONNECT_GRACE_MS;
     let generation = transport.disconnects();
     return <T>(what: string, read: () => Promise<T>, first = false): Promise<T> => {
-      return servedDespiteStarvation(read, this.lag, `${label} ${what}`, this.onStarved, {
+      return servedDespiteStarvation(async () => {
+        let answer: T;
+        try { answer = await read(); }
+        catch (error) {
+          if (transport.closed()) throw new TurnConnectionClosed();
+          throw error;
+        }
+        if (!first && (transport.reconnecting() || generation !== transport.disconnects())) throw rereadTurnResult;
+        return answer;
+      }, this.lag, `${label} ${what}`, this.onStarved, {
         beforeRead: async () => {
-          for (;;) {
-            if (signal.cancelled) throw new Cancelled(signal.reason ?? "cancelled");
-            if (!transport.reconnecting()) break;
-            const remaining = deadlineAt - this.now();
-            if (remaining <= 0) throw new EffectError("L4003", "turn-deadline", `${label} deadline elapsed before a yield`);
-            await delay(Math.min(remaining, 250));
-          }
+          await waitForTurnConnection(transport, ctx.signal, stopAt);
           if (generation !== transport.disconnects()) {
             if (!first) throw rereadTurnResult;
             generation = transport.disconnects();
@@ -197,7 +203,7 @@ export class TurnAsk {
    */
   async turn(req: TurnRequest, ctx: EffectContext): Promise<TurnResultValue> {
     if (ctx.signal.cancelled) throw new Cancelled(ctx.signal.reason ?? "cancelled");
-    const transport = this.transport ??= watchTurnTransport(this.deps.nc());
+    const transport = this.watchConnection();
     const { name, uid } = parseAgentHandle(req.agent.agent);
     const goalId = ctx.requestId;
     const ref: GoalRef = { endpoint: this.binding.endpoint, caller: this.binding.caller, goalId };
@@ -207,6 +213,7 @@ export class TurnAsk {
     let ext: Readonly<Record<string, unknown>> | undefined =
       ctx.resume?.goalId === goalId ? (ctx.resume as Readonly<Record<string, unknown>>) : undefined;
     if (ext === undefined) {
+      await waitForTurnConnection(transport, ctx.signal, performance.now() + TURN_RECONNECT_GRACE_MS);
       const seat = this.handler.seatAddress(name, uid);
       if (seat.address === undefined) {
         if (seat.why === "not-in-roster")
@@ -307,36 +314,52 @@ export class TurnAsk {
       this.turnsTaken.set(`${name}#${uid}`, taken + 1);
     }
     this.recordTurnGoal(`${name}#${uid}`, goalId);
+    return this.waitForTurn(req, ctx, ext, ref, primary, scope, name, uid, transport);
+  }
+
+  private async waitForTurn(req: TurnRequest, ctx: EffectContext, ext: Readonly<Record<string, unknown>>,
+    ref: GoalRef, primary: CheckpointRef, scope: string, name: string, uid: string,
+    transport: ReturnType<typeof watchTurnTransport>): Promise<TurnResultValue> {
+    const { goalId } = ref;
     const deadlineAt = ext.deadlineAt;
     if (typeof deadlineAt !== "number")
       throw new Error(`turn(${name}#${uid}) resumed with no recorded deadline; a garbled external state never authorizes`);
-    // The client's OWN deadline authority: minted on the first pass, attached to on re-entry.
-    await this.arm(primary, deadlineAt);
-
-    const actx = await this.actionCtx();
-    const watch: DeathWatch = {};
+    let watch: DeathWatch = {};
     // Only re-enter the read, never the relay submission or its outcome processing. Each read
     // gets the pause plane's bounded timeout/starvation policy and names itself in diagnostics.
-    const poll = this.turnPoll(transport, ctx.signal, `turn(${name}#${uid})`, deadlineAt);
-    const result = (first = false) => poll("readGoalResult", () => readGoalResult(actx, ref), first);
+    const poll = this.turnPoll(transport, ctx, `turn(${name}#${uid})`, deadlineAt);
+    const result = (first = false) => poll("readGoalResult", async () => readGoalResult(await this.actionCtx(), ref), first);
     const expired = () => poll("expired", () => this.expired(primary));
+    const finish = async (fact: GoalResultFact): Promise<TurnResultValue> => {
+      await poll("claimTurnTimer", () => this.cancelTimer(primary));
+      return this.turnOutcome(req, fact, ext, scope, name, uid);
+    };
     const decided = async (): Promise<boolean> =>
       ctx.signal.cancelled || (await result()) !== undefined || (await expired()) !== undefined;
     try {
+      // Restore the primary pause before polling, so an abandoned read can still claim it.
+      // A re-entry past an unminted pause's deadline must read the relay's durable result instead.
+      try { await poll("armTurnTimer", () => this.arm(primary, deadlineAt), true); }
+      catch (error) { if (!(error instanceof PauseOverdue)) throw error; }
       for (;;) {
         if (ctx.signal.cancelled) throw new Cancelled(ctx.signal.reason ?? "cancelled");
-        const fact = await result(true);
-        if (fact !== undefined) {
-          await this.cancelTimer(primary);
-          return await this.turnOutcome(req, fact, ext, scope, name, uid);
-        }
         let reason: Awaited<ReturnType<TurnAskDeps["presenceDeath"]>>;
         try {
-          if (await expired() !== undefined)
+          const fact = await result(true);
+          if (fact !== undefined) return await finish(fact);
+          if (await expired() !== undefined) {
+            const settled = await result();
+            if (settled !== undefined) return await finish(settled);
             throw new EffectError("L4003", "turn-deadline", `turn(${name}#${uid}) deadline elapsed before a yield`);
-          reason = await poll("presenceDeath", () => this.presenceDeath(name, uid, watch, decided));
+          }
+          reason = await poll("presenceDeath", () => this.presenceDeath(name, uid, watch, decided)).catch(error => {
+            if (!(transport.disconnects() > 0 && isStreamNotFound(error))) throw error;
+            // Missing derived presence cannot establish death or supersession.
+            watch = {};
+            return undefined;
+          });
         } catch (error) {
-          if (error === rereadTurnResult) continue;
+          if (error === rereadTurnResult) { watch = {}; continue; }
           throw error;
         }
         if (reason !== undefined) {
@@ -346,6 +369,9 @@ export class TurnAsk {
         await delay(WAIT_POLL_MS);
       }
     } catch (e) {
+      if (e instanceof RunReleased) throw e;
+      if (e instanceof Cancelled && transport.reconnecting())
+        throw new TurnTransportRelease(e.reason);
       // A turn that ends on the run's side without a yield the run accepted (its deadline, the
       // seat's death, a refused handoff, a cancellation) is not a reply, whatever the relay
       // records later: `wait(replied)` reads the verdict this branch raised, never a stale yield.
@@ -353,8 +379,9 @@ export class TurnAsk {
       // In particular a read that exhausted its retry budget must not leave a live relay that
       // tells the seat its later yield continued a turn the run already abandoned. The ordinary
       // turn verdicts already have an authority: death, the shared deadline, or a yielded handoff.
-      // Do not ask a dead manager to confirm the client's independent deadline or death verdict.
-      const terminal = e instanceof EffectError && ["L4002", "L4003", "L4004", "L4005"].includes(e.code);
+      // An already settled deadline, or a closed client, does not need relay withdrawal.
+      const terminal = e instanceof TurnConnectionClosed
+        || (e instanceof EffectError && ["L4002", "L4003", "L4004", "L4005"].includes(e.code));
       if (!terminal) {
         // Neither cleanup failure may prevent the other resource from being retired.
         const cleanup = await Promise.allSettled([

@@ -13,6 +13,7 @@
  */
 
 import { canonicalize } from "json-canonicalize";
+import { RunReleased } from "./effects.js";
 import { NotCrossable, assertCrossable, assertScopeValueCrossable, deepFreeze } from "./values.js";
 import { RuntimeFault } from "./errors.js";
 import { type JournalKind, type StepKey, scopeTraits, stepKeyString } from "./keys.js";
@@ -556,6 +557,7 @@ export class Journal {
     try {
       await this.store.append(entry);
     } catch (e) {
+      if (e instanceof RunReleased) throw e;
       throw new JournalAppendRejected(k, entry.state, e as Error);
     }
   }

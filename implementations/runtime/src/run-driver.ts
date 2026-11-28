@@ -286,7 +286,8 @@ export interface DriveRequest {
   /** Keep a hosted attempt's terminal status pending across transport failures until its
    *  connection closes. The host keeps this connection and its credential alive until drive ends. */
   readonly statusConnection?: Pick<NatsConnection, "isClosed">;
-  readonly beforeTurnDeadlineAppend?: () => Promise<void> | undefined;
+  readonly beforeTurnAppend?: (entry: JournalEntry) => Promise<void> | undefined;
+  readonly turnStatusUnavailable?: () => boolean;
   readonly seed?: string;
   readonly file?: string;
   readonly effectCeiling?: number;
@@ -589,7 +590,7 @@ async function drive(
   const store = new RunJournalStore(appender, async (high) => {
     if (anchor !== undefined) await anchor(high);
   }, (entry) => {
-    if (entry.kind === "turn" && entry.error?.code === "L4003") return req.beforeTurnDeadlineAppend?.();
+    if (entry.kind === "turn" && entry.state === "settled") return req.beforeTurnAppend?.(entry);
   });
   let flipped: ReadonlySet<string>;
   try {
@@ -742,6 +743,7 @@ async function drive(
     await noteFinal(req, "completed", appender.journalHigh, specRevision, statusRevision);
     return { status: "completed", result };
   } catch (e) {
+    if (e instanceof RunReleased && req.turnStatusUnavailable?.()) return { status: "released", reason: e };
     // L5010 is the journal saying it could not record — the run is not this driver's any more. It
     // arrives here rather than at the append because the interpreter is what was holding the stack.
     if (e instanceof JournalAppendRejected) {

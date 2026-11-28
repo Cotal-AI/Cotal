@@ -224,17 +224,27 @@ itself once due. An accept the manager cannot finish is unwound to a failed term
 it bound, and a retry of that submission is refused naming the terminal rather than accepted a
 second time.
 
-While a turn waits, it keeps its relay through a known broker disconnect or reconnect, up to its
-existing deadline. If the deadline passes while disconnected, the turn fails with L4003, and the
-host writes that outcome to the journal after reconnecting. When the client reconnects before the
-deadline, the run reads the durable result and deadline again.
+A known broker disconnect pauses the turn's reads without extending its relay deadline. On
+reconnect, a durable yield accepted before the deadline wins even if reconnect comes later. The
+host reports L4003 only when durable evidence shows the deadline expired without a result. It
+cannot observe presence death while disconnected. Missing presence storage after reconnect is not
+evidence that the seat died.
+
+The host waits for its turn client to reconnect up to 30 seconds past the accepted deadline, or
+up to 30 seconds if the turn has no accepted deadline yet. A disconnected journal can delay a
+settling append for up to 30 seconds. Cancellation interrupts either reconnect wait. If either
+wait ends on cancellation or at its bound while disconnected, the host releases the attempt
+without recording a turn outcome. A permanently closed turn client raises L4000 and names the
+closure.
+
 A NATS client timeout reading the result, deadline or presence on a connected client is retried
 with bounded backoff. The diagnostic names `readGoalResult`, `expired` or `presenceDeath`.
 Six unanswered attempts on a connected client fail with L4026. Six attempts affected by measured
 host starvation fail with L4025. The counters are separate and neither resets during a read's retries.
-Other read errors are not retried. A turn that fails on a read claims its primary timer and
-withdraws its relay before returning, so a later yield cannot report that it continued an
-abandoned turn. A cleanup failure reports both errors without replacing L4025 or L4026 with
+Other read errors are not retried. Except when the turn client is permanently closed, a turn
+that fails on a read claims its primary timer and withdraws its relay before returning, so a
+later yield cannot report that it continued an abandoned turn. A cleanup failure reports both
+errors without replacing L4025 or L4026 with
 L4000. Withdrawal must finish before the failure returns and can wait until the relay's
 deadline if the manager is unreachable.
 
@@ -283,7 +293,9 @@ code, since sending it again changes nothing: a manager that serves no `cancel` 
 `failed-precondition`. The run reads the relay's deadline from its goal and retries a failed
 read, since the relay may still be served until the deadline is known. A goal record
 that can never yield a deadline, such as one that is not JSON, fails the branch's step at once,
-and so does a refusal that lasts past the deadline.
+and so does a refusal that lasts past the deadline. If a turn is waiting for its broker client or
+journal to reconnect, cancellation releases the attempt without settling the turn. It does not
+confirm that the manager withdrew the relay.
 
 
 ## Placement [#worktrees-and-placement]

@@ -337,7 +337,7 @@ export const cotalLangRunHost: RunHost = {
     const records = createRunRecordHost(mediator, req.endpoint, req.runId);
     const journalTransport = watchTurnTransport(planes.nc);
     const recordsTransport = watchTurnTransport(mediator.nc);
-    const journalReconnecting = () => !planes.nc.isClosed() && !mediator.nc.isClosed()
+    const journalReconnecting = () => !journalTransport.closed()
       && (journalTransport.reconnecting() || recordsTransport.reconnecting());
     const driveReq = {
       space: planes.space,
@@ -346,7 +346,11 @@ export const cotalLangRunHost: RunHost = {
       source: req.source,
       kv: runRecordView(planes.kv, records, planes.space),
       statusConnection: planes.nc,
-      beforeTurnDeadlineAppend: () => journalReconnecting() ? waitForTurnJournal(journalReconnecting) : undefined,
+      beforeTurnAppend: (entry: JournalEntry) => journalReconnecting()
+        ? waitForTurnJournal(journalReconnecting, () => cancellationObserved() ?? pause.reason
+          ?? (entry.status === "cancelled" ? "the turn was cancelled while the journal was disconnected" : undefined))
+        : undefined,
+      turnStatusUnavailable: () => journalReconnecting() || journalTransport.closed(),
       lease: req.lease,
       handler,
       pause,

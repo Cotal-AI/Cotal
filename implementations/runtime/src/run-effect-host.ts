@@ -4,6 +4,7 @@ import { EpfSettleWatcher, MeshHandler, type MeshHandlerBinding } from "./mesh-h
 import { createRunPauseHost } from "./run-pause-host.js";
 import { createRunWaitHost } from "./run-wait-host.js";
 import { RunScopeAuthority, isHold } from "./run-scope-authority.js";
+import { TURN_RECONNECT_GRACE_MS, waitForTurnConnection, watchTurnTransport } from "./turn-transport.js";
 
 export interface RunEffectHost extends EffectHandler {
   adopted(entries: readonly JournalEntry[]): Promise<string[]>;
@@ -30,6 +31,8 @@ export function createRunEffectHost(
     const request = structuredClone(req);
     const key = structuredClone(ctx.key);
     const captured = { ...ctx, key };
+    if (kind === "turn")
+      await waitForTurnConnection(watchTurnTransport(broker.nc), captured.signal, performance.now() + TURN_RECONNECT_GRACE_MS);
     const entry = await authority.effect(kind, captured);
     const held = isHold(kind, entry, captured);
     // Before the hold's first bind, end the pause the held step's first dispatch armed, so the hold
