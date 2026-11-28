@@ -536,7 +536,7 @@ export const scenarios = [
         : invoke(command, args);
     });
     await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
-    await page.click("#open-settings"); await page.click("#open-settings");
+    await page.click("#view-settings"); await page.click("#view-connection");
     await page.locator("#recovery-panel:visible").waitFor();
   }, expect: async page => {
     assert.doesNotMatch(await page.locator("#refusal-detail").textContent(), /https?:\/\//);
