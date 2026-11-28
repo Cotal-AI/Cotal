@@ -124,3 +124,20 @@ async function lockInterruptedRunRecovery(dir: string): Promise<() => void> {
     }
   }
 }
+
+/** The HTTP status an authority refusal carries, when the refusal recorded one. A reply that wraps
+ *  the refusal keeps it as its cause, which is not part of the reply. */
+export function recoveryHttpStatus(error: unknown): number | undefined {
+  const direct = (error as { status?: unknown } | undefined)?.status;
+  const carried = (error as { cause?: { status?: unknown; body?: unknown } } | undefined)?.cause;
+  const status = direct ?? (carried !== undefined && "body" in carried ? carried.status : undefined);
+  return typeof status === "number" && Number.isInteger(status) ? status : undefined;
+}
+
+/** How long a rate-limit refusal asked this retry to wait, in seconds, when it named a wait. */
+export function recoveryRetryAfterSeconds(error: unknown): number | undefined {
+  const carried = (error as { cause?: { retryAfterSeconds?: unknown; body?: unknown } } | undefined)?.cause;
+  const seconds = (error as { retryAfterSeconds?: unknown } | undefined)?.retryAfterSeconds
+    ?? (carried !== undefined && "body" in carried ? carried.retryAfterSeconds : undefined);
+  return typeof seconds === "number" && Number.isSafeInteger(seconds) ? seconds : undefined;
+}

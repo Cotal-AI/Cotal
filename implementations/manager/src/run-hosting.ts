@@ -43,7 +43,7 @@ import { drainAndClose } from "@cotal-ai/core";
 import { randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import {
-  readInterruptedRunRecovery, updateInterruptedRunRecovery,
+  readInterruptedRunRecovery, recoveryHttpStatus, recoveryRetryAfterSeconds, updateInterruptedRunRecovery,
   type InterruptedRunRecovery, type InterruptedRunRecoveryRead,
 } from "./interrupted-run-recovery.js";
 import { ClosedConnectionError, ConnectionError, credsAuthenticator, RequestError, TimeoutError, type NatsConnection } from "@nats-io/transport-node";
@@ -1464,12 +1464,6 @@ function retryInterruptedRun(error: unknown): boolean {
     || recoveryHttpStatus(error) === 429;
 }
 
-/** The HTTP status an authority refusal carries, when the refusal recorded one. */
-function recoveryHttpStatus(error: unknown): number | undefined {
-  const status = (error as { status?: unknown } | undefined)?.status;
-  return typeof status === "number" && Number.isInteger(status) ? status : undefined;
-}
-
 /** How long a retry may sleep before the window ends. A rate-limit answer waits for the time it
  *  named, never longer than one ordinary gap and never past the window. Anything else returns the
  *  time left, so the caller can tell a closed window from a retry. */
@@ -1477,8 +1471,8 @@ function interruptedRunRetryWaitMs(error: unknown, until: number): number {
   const left = until - Date.now();
   if (left <= 0) return 0;
   if (recoveryHttpStatus(error) !== 429) return left;
-  const seconds = (error as { retryAfterSeconds?: unknown } | undefined)?.retryAfterSeconds;
-  const asked = typeof seconds === "number" && Number.isSafeInteger(seconds) && seconds >= 1
+  const seconds = recoveryRetryAfterSeconds(error);
+  const asked = seconds !== undefined && seconds >= 1
     ? Math.min(seconds * 1000, INTERRUPTED_RUN_RATE_LIMIT_WAIT_MS) : INTERRUPTED_RUN_RATE_LIMIT_WAIT_MS;
   return Math.min(asked, left);
 }

@@ -58,9 +58,9 @@ const idp = createServer(async (req, res) => {
     return;
   }
   if (req.url === "/api/auth/token" && runRecovery === "idp-unsupported") {
-    recoveryFailures.push("IdP HTTP 501");
-    res.writeHead(501).end("plain");
-    return;
+    recoveryFailures.push(recoveryFailures.length ? `retried at ${Date.now()}` : "IdP HTTP 501");
+    if (recoveryFailures.length > 1) runRecovery = undefined;
+    else { res.writeHead(501).end("plain"); return; }
   }
   if (req.url === "/api/auth/token" && runRecovery === "idp-rate") {
     if (recoveryFailures.length) {
@@ -284,7 +284,13 @@ async function recoverInterruptedRun(
       console.log(`PASS one HTTP 429 ${outcome} recovered inside the same window`);
       return;
     }
-    if (outcome === "unsupported-read" || outcome === "idp-unsupported") {
+    if (outcome === "idp-unsupported") {
+      await until("the identity-provider server error was not retried", async () => recoveryFailures.length >= 2 ? true : undefined, 40_000);
+      assert.match(recoveryLogs[0]!, /retrying automatic recovery/);
+      console.log("PASS one HTTP 501 from the identity provider was retried as a server error");
+      return;
+    }
+    if (outcome === "unsupported-read") {
       await until("the unsupported read did not stop recovery", async () => recoveryLogs[0], 20_000);
       assert.match(recoveryLogs[0]!, /could not resume/);
       await wait(2_500);

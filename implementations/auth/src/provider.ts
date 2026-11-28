@@ -147,11 +147,16 @@ export const cotalAuthProvider: AuthProvider = {
         if (request.operator && request.operator.answers === undefined) {
           const message = error instanceof ManagerAuthorityRefusal && isManagerAuthorityOutage(error.status)
             ? "the run authority is temporarily unavailable; retry the read in a few seconds" : error.message;
-          throw new EpEnvelopeError("unavailable", message, undefined, "not-executed");
+          const refused = new EpEnvelopeError("unavailable", message, undefined, "not-executed");
+          if (error instanceof ManagerAuthorityRefusal && error.status === 501 && request.operator.served === undefined) refused.cause = error;
+          throw refused;
         }
-        if (request.attempt && request.attempt.served === undefined)
-          throw new EpEnvelopeError("unavailable", error.message, undefined,
+        if (request.attempt && request.attempt.served === undefined) {
+          const refused = new EpEnvelopeError("unavailable", error.message, undefined,
             error instanceof IdpTokenServerError || error instanceof IdpUnreachableError ? "not-executed" : "unknown");
+          if (error instanceof ManagerAuthorityRefusal && (error.status === 501 || error.status === 429)) refused.cause = error;
+          throw refused;
+        }
       }
       throw error;
     }
