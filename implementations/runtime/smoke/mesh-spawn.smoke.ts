@@ -790,7 +790,8 @@ async function checkResolveWait(phase: "first" | "between" | "second" | "timeout
   const askedBefore = resolveRequests.length;
   const spawnBefore = spawnInvokes.length;
   const subscribe = nc.subscribe;
-  const { promise: held, resolve: release } = Promise.withResolvers<void>();
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
   let firstNonce: string | undefined;
   let cancelledAt: number | undefined;
   const cancel = () => {
@@ -831,6 +832,7 @@ async function checkResolveWait(phase: "first" | "between" | "second" | "timeout
     const attempts = resolveRequests.length - askedBefore;
     const noSpawn = spawnInvokes.length === spawnBefore && step.bound.resolution === undefined;
     const detail = { outcome, attempts, elapsed, cancellationMs: cancelledAt === undefined ? undefined : performance.now() - cancelledAt };
+    console.log(`  directory lookup ${phase}: ${attempts} requests, ${Math.round(elapsed)} ms, ${noSpawn ? "no spawn" : "spawn submitted"}${detail.cancellationMs === undefined ? "" : `, cancelled in ${Math.round(detail.cancellationMs)} ms`}`);
     if (phase === "timeout") {
       c("two directory lookup timeouts exhaust the lookup budget and fail with L4000 without spawning",
         outcome instanceof EffectError && outcome.code === "L4000" && outcome.message.includes("no reply to manager.resolve-cwd")
