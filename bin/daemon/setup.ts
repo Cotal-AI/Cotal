@@ -14,7 +14,8 @@ import { ensureHostedManager, hostingPrerequisite } from "./hosting.js";
  * It composes the existing commands and adds no new authority. Pausing, renaming and disconnecting
  * stay separate commands; this one does not absorb them.
  */
-import { lstatSync } from "node:fs";
+import { lstatSync, existsSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { claimUpdateClosureAccess, codeSpan, CommandFailure, findMesh, findPreparedSpace, hasUserAuthState, keptCatalogCredentials, resolveOnPath } from "@cotal-ai/workspace";
 import { normalizeIdpUrl } from "@cotal-ai/auth";
 import type { DaemonPaths } from "./endpoint.js";
@@ -132,7 +133,7 @@ async function ensureInstalledUnderClosure(opts: InstallOptions, steps: SetupSte
   let outcome: string, detail: string;
   if (unit !== undefined) {
     outcome = "already-installed";
-    detail = `${unit} is already installed; it was left as it is`;
+    detail = `${unit} is already installed`;
   } else {
     // Nothing is recorded, so this would install. A daemon that is already answering was started
     // some other way, by hand or by a container entrypoint, and installing now would start a
@@ -226,10 +227,14 @@ async function refreshApplicationsUnderClosure(opts: InstallOptions, steps: Setu
   const installation = installedDaemonIdentity(opts.paths, opts.daemonHome);
   // A Windows task pins no PATH: restarted unchanged, its daemon reads the current user PATH, whichever
   // installation registered it, and keeps the version it runs. A unit or LaunchAgent is rewritten, which
-  // only its own installation does. The message names no command line; the terminal remedy still does.
-  if (!installation.same && process.platform !== "win32") throw new CommandFailure("refused", "CONFLICT", "the background service was set up by another Cotal installation, so this one cannot refresh it", { remedy: `run setup from ${installation.installed}` });
+    // only its own installation does. Neither the message nor its remedy names a command line. The
+    // native detail names the owning installation as data, so the app can say it in plain words. The
+    // owner's entry is what is classified, never this copy's own: a desktop runtime marker beside the
+    // owner's entry means the app, anything else a command-line install.
+    if (!installation.same && process.platform !== "win32") throw new CommandFailure("refused", "CONFLICT", "the background service was set up by another Cotal installation, so this one cannot refresh it", { remedy: "use the Cotal installation that set up the background service", native: { code: "ANOTHER_INSTALLATION", detail: { owner: { kind: existsSync(join(dirname(dirname(installation.installedEntry)), "desktop-runtime.json")) ? "app" : "cli" } } } });
   const { version: _version, ...unversioned } = opts;
   const expected: InstallOptions = installation.same ? opts : unversioned;
+  const unit = process.platform === "win32" ? "" : planUninstall(opts.paths, opts.daemonHome).unit;
   const refresh = planInstalledPathRefresh(opts.paths, opts.daemonHome);
   if (!refresh && process.platform !== "win32") return false;
   opts.report("service: waiting for hosted Managers to confirm readiness and an idle restart fence; readiness observation waits up to 15s", { step: "manager", outcome: "running", detail: "waiting for hosted Managers to confirm readiness and an idle restart fence" });
@@ -239,14 +244,18 @@ async function refreshApplicationsUnderClosure(opts: InstallOptions, steps: Setu
     throw error;
   }
   try {
-    refresh?.();
+    if (refresh) {
+      const updating = `updating ${unit} pinned PATH`;
+      opts.report(`service: ${updating}`, { step: "install", outcome: "running", detail: updating });
+      refresh();
+    }
     await restartInstalled(opts.paths, opts.daemonHome, true, expected.version, restartProgress(opts));
   } catch (error) {
     try { if (process.platform !== "win32") await managerViaDaemon(opts, { op: "managers-abort-restart" }); }
     catch { /* Preserve the installation or native service failure. */ }
     throw error;
   }
-  const detail = process.platform === "win32" ? "restarted the service to read the current user PATH" : "refreshed the pinned PATH from this invocation, keeping existing directories";
+  const detail = process.platform === "win32" ? "restarted the service to read the current user PATH" : `restarted ${unit} with the updated PATH`;
   steps.push({ step: "install", outcome: "path-refreshed", detail });
   opts.report(`service: ${detail}`, steps.at(-1));
   await waitForDaemon(expected, 60);

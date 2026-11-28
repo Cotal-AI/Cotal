@@ -46,6 +46,13 @@
       "rationale": "Down refusal remedy: names what blocks the stack root path and the stop to retry; a filesystem fact, not agent presence or work progress."
     },
     {
+      "path": "implementations/cli/src/commands/down.ts",
+      "kind": "derived-output",
+      "anchor": "downInOwningRoot(at, values)",
+      "class": "non-render/control",
+      "rationale": "Down dry-run refusal remedy: names the stop command to run from the folder that owns the stack; a registration and filesystem fact, not presence."
+    },
+    {
       "path": "implementations/cli/src/commands/ext.ts",
       "kind": "derived-output",
       "anchor": "`extension set verification failed for ${request.pkg}: ${child.stderr || child.error?.message || child.status}`",
