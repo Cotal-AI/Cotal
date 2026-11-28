@@ -562,5 +562,5 @@ try {
   rmSync(root, { recursive: true, force: true });
 }
 
-if (pass !== 41) throw new Error(`expected 41 checks, ran ${pass}`);
+if (pass !== 58) throw new Error(`expected 58 checks, ran ${pass}`);
 console.log(`\n${pass} checks passed`);
