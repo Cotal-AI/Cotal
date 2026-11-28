@@ -536,17 +536,13 @@ export const scenarios = [
   } },
   { name: "details-address-for-terminal", state: { installed: true, signedIn: true, connected: true }, act: async page => {
     await page.locator("#connected-panel:visible").waitFor();
+    await page.waitForFunction(() => typeof window.__closeStatusWatch === "function");
     await page.evaluate(() => {
-      const invoke = window.__TAURI_INTERNALS__.invoke;
-      window.__TAURI_INTERNALS__.invoke = (command, args) => command === "daemon_request" && (args.request.op === "status" || args.request.op === "status-watch")
-        ? Promise.resolve({ v: 1, event: "result", ok: false, error: { code: "UNREACHABLE", message: "the service stopped at https://cloud.cotal.ai/api/auth" } })
-        : invoke(command, args);
+      window.__closeStatusWatch({ v: 1, event: "result", ok: false, error: { code: "UNREACHABLE", message: "the service stopped at https://cloud.cotal.ai/api/auth" } });
     });
-    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
-    await page.click("#open-settings"); await page.click("#open-settings");
     await page.locator("#recovery-panel:visible").waitFor();
   }, expect: async page => {
-    assert.doesNotMatch(await page.locator("#refusal-detail").textContent(), /https?:\/\//);
+    assert.equal(await page.locator("#refusal-detail").textContent(), "UNREACHABLE\nThe background service refused this request. Repair shows what it found.");
     assert.doesNotMatch(await page.locator("main").textContent(), /cloud\.cotal\.ai\/api/);
   } },
   { name: 'mac-apply-busy-reason', state: { installed: true, signedIn: true, connected: true, update, appUpdate: { phase: 'available', version: '0.161.0', reason: 'An app operation is still running. Finish it, then choose Restart to update.' } },
