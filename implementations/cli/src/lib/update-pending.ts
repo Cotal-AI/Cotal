@@ -1,6 +1,7 @@
 import { isCommandFailure, loadExtensionsManifest, readUpdateRecovery, recoveryDisposition, type UpdateRecovery } from "@cotal-ai/workspace";
 
 const receiptRepair = "Run `cotal update --self` to reconcile this installation.";
+export const updateExtensionsInstruction = "Run `cotal update` to reconcile this home's extensions.";
 export const manifestRepair = "run `cotal ext seed --repair` to preserve the damaged file and rebuild the built-in inventory";
 export const manifestReadRemedy = (error: unknown): string => isCommandFailure(error) && error.remedy ? error.remedy : manifestRepair;
 
@@ -26,7 +27,7 @@ export function readUpdatePending(current: string): UpdatePending {
     const extensions = loadExtensionsManifest().extensions
       .filter(entry => entry.pkg.startsWith("@cotal-ai/") && entry.version !== current)
       .map(entry => ({ package: entry.pkg, version: entry.version }));
-    return extensions.length ? { kind: "version-mismatch", extensions, instruction: "Reconciliation pending: Run `cotal update` to reconcile this home's extensions." } : { kind: "none" };
+    return extensions.length ? { kind: "version-mismatch", extensions, instruction: `Reconciliation pending: ${updateExtensionsInstruction}` } : { kind: "none" };
   } catch (error) {
     return { kind: "unreadable", source: "manifest", error: error instanceof Error ? error.message : String(error), instruction: manifestReadRemedy(error) };
   }

@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, renameSync } from "node:fs";
+import { existsSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
@@ -28,12 +28,13 @@ import {
   type InstalledExtensionPackage,
 } from "@cotal-ai/workspace";
 import { c } from "../ui.js";
-import { displayCmd, selfArgv, verifiedCotalExecutables } from "../lib/self-exec.js";
+import { displayRemedy, selfArgv, verifiedCotalExecutables } from "../lib/self-exec.js";
 import type { ExtensionInstallRequest } from "../commands/ext.js";
+import { updateExtensionsInstruction } from "../lib/update-pending.js";
 import { claimExtensionMutation } from "../lib/ext-mutation.js";
 import { recoverExtensionPromotion } from "../lib/extension-stage.js";
 import { exitInterrupted, handOverStartupNotice, INTERRUPT_SIGNALS, type InterruptSignal } from "../lib/interrupt-notice.js";
-import { assertReleasedSeedWriter, entryScript, isValidSemver, parseSemver, SEED_BUILTINS, seedDir, seedGeneration, seedStoreDir, seedStorePath, stampPath } from "./paths.js";
+import { assertReleasedSeedWriter, entryScript, isValidSemver, parseSemver, readJsonFile, SEED_BUILTINS, seedDir, seedGeneration, seedStoreDir, seedStorePath, stampPath, writeJsonAtomic } from "./paths.js";
 import {
   acquireReconcileLock,
   clearChildMarker,
@@ -637,6 +638,7 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
     ),
   ).map((entry) => ({ pkg: entry.pkg, spec: operatorUpdateSpec(entry, generation), version: generation }));
 
+  let deferred: OperatorRetry | undefined;
   if (mode === "verify") {
     const { installExtensionSet } = await import("../commands/ext.js");
     await installExtensionSet([...staged, ...operators]);
@@ -644,28 +646,26 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
     for (const entry of operators) verifyOperatorInstalled(entry.pkg, generation);
   } else if (operators.length) {
     clearCursor();
-    const { absentOfficialOperatorExtension } = await import("../commands/ext.js");
-    const absent = automaticUpgrade ? new Set(loadExtensionsManifest().extensions.filter(absentOfficialOperatorExtension).map(entry => entry.pkg)) : new Set<string>();
-    const installed = operators.filter(entry => !absent.has(entry.pkg));
-    const missing = operators.filter(entry => absent.has(entry.pkg));
-    for (const group of [installed, missing]) {
-      if (!group.length) continue;
-      if (!await reconcileUpgradeOperators(group, generation, group === missing))
-        return { noop: false, seeded, refreshed, verified, removedKept };
-      refreshed.push(...group.map(entry => entry.pkg));
-    }
+    deferred = await reconcileUpgradeOperators(operators, generation, automaticUpgrade, refreshed);
   }
 
   // An npm upgrade reaches this path before the command runs. Refresh harness-owned copies before
   // stamping the generation: a failed refresh must remain an incomplete upgrade on the next boot.
-  if (migrationFrom) await refreshInstalls();
+  if (migrationFrom && (!deferred?.previouslyDeferred || seeded.length || refreshed.length)) await refreshInstalls();
   await checkInterrupted(true);
 
   // Commit: authority (+ backup) → witness → stamp (LAST); THEN drop the cursor + recovery obligation
   // and GC old stores. A crash above (including a repair that quarantined then died mid-reinstall)
   // remains detectable and recoverable on the next boot.
+  if (deferred) {
+    if (!deferred.previouslyDeferred || seeded.length) writeAuthority(everSeeded);
+    clearRecovery();
+    recordOperatorRetry(deferred);
+    return { noop: false, seeded, refreshed, verified, removedKept };
+  }
   writeAuthority(everSeeded);
   ensureWitness(generation);
+  if (migrationFrom) rmSync(operatorRetryPath(), { force: true });
   const committedStamp = writeStamp(generation, entryScript());
   if (stampGen !== generation) moved = { ...(stampGen === undefined ? {} : { from: stampGen }), to: generation };
   if (migrationFrom) announceSeedMigration(migrationFrom, committedStamp);
@@ -678,20 +678,65 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
   return { noop: false, seeded, refreshed, verified, removedKept };
 }
 
-/** A pending operator upgrade keeps its manifest and old stamp so it can retry independently. */
-async function reconcileUpgradeOperators(requests: readonly ExtensionInstallRequest[], generation: string, deferCacheMiss: boolean): Promise<boolean> {
-  const { installExtensionSet } = await import("../commands/ext.js");
-  for (const { pkg } of requests) console.error(c.dim(`Reconciling extension ${pkg}@${generation}`));
+const operatorRetryPath = (): string => join(seedDir(), "operator-fetch.retry.json");
+const OPERATOR_RETRY_MS = 60_000;
+type OperatorRetryRecord = { generation: string; attemptedAt: number };
+type OperatorRetry = { record: OperatorRetryRecord; previouslyDeferred: boolean; packages: string[]; attempted: boolean };
+
+/** Under the seed lock, absent packages in a pending upgrade retry independently of installed ones. */
+async function reconcileUpgradeOperators(requests: readonly ExtensionInstallRequest[], generation: string, automaticUpgrade: boolean, refreshed: string[]): Promise<OperatorRetry | undefined> {
+  const { absentOfficialOperatorExtension } = await import("../commands/ext.js");
+  const absent = automaticUpgrade ? new Set(loadExtensionsManifest().extensions.filter(absentOfficialOperatorExtension).map(entry => entry.pkg)) : new Set<string>();
+  const installed = requests.filter(entry => !absent.has(entry.pkg));
+  const missing = requests.filter(entry => absent.has(entry.pkg));
+  if (installed.length) {
+    await installUpgradeOperators(installed, generation, false, false);
+    refreshed.push(...installed.map(entry => entry.pkg));
+  }
+  if (!missing.length) return;
+
+  const previous = readOperatorRetry();
+  const sameRelease = previous?.generation === generation;
+  const now = Date.now();
+  const packages = missing.map(({ pkg }) => pkg);
+  if (sameRelease && now >= previous.attemptedAt && now - previous.attemptedAt < OPERATOR_RETRY_MS)
+    return { record: previous, previouslyDeferred: true, packages, attempted: false };
+  if (await installUpgradeOperators(missing, generation, true, sameRelease)) {
+    refreshed.push(...packages);
+    return;
+  }
+  return { record: { generation, attemptedAt: Date.now() }, previouslyDeferred: sameRelease, packages, attempted: true };
+}
+
+/** An unreadable retry hint is not evidence that any installation work finished. */
+function readOperatorRetry(): OperatorRetryRecord | undefined {
   try {
-    await installExtensionSet(requests, console.error, { isolate: true });
+    const record = readJsonFile<OperatorRetryRecord>(operatorRetryPath());
+    if (typeof record?.generation === "string" && Number.isSafeInteger(record.attemptedAt)) return record;
+  } catch { /* Recheck the upgrade without relying on the hint. */ }
+}
+
+/** Publish the retry hint only after harness refresh has completed. It is not a failed seed cursor. */
+function recordOperatorRetry(retry: OperatorRetry): void {
+  if (!retry.attempted) return;
+  try { writeJsonAtomic(operatorRetryPath(), retry.record); }
+  catch { /* The retry hint does not take part in the seed commit. */ }
+  if (!retry.previouslyDeferred) console.error(c.yellow(
+    `! Could not fetch ${retry.packages.join(", ")}. ${displayRemedy(updateExtensionsInstruction)}`));
+}
+
+async function installUpgradeOperators(requests: readonly ExtensionInstallRequest[], generation: string, deferNetworkFailure: boolean, quiet: boolean): Promise<boolean> {
+  const { installExtensionSet } = await import("../commands/ext.js");
+  if (!quiet) for (const { pkg } of requests) console.error(c.dim(`Reconciling extension ${pkg}@${generation}`));
+  try {
+    await installExtensionSet(requests, console.error, { isolate: true, ...(deferNetworkFailure ? { automaticFetch: true } : {}) });
     for (const { pkg } of requests) verifyOperatorInstalled(pkg, generation);
     return true;
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
-    if (deferCacheMiss && error instanceof Error && typeof error.cause === "string" &&
-      /^npm (?:error|ERR!) code ENOTCACHED\b/m.test(error.cause) && !existsSync(extensionNpmMutationPath())) {
-      console.error(c.yellow(`! The npm cache does not have ${requests.map(({ pkg }) => pkg).join(", ")}. Run \`${displayCmd()} ext seed\` when npm can reach the registry.`));
-      return false;
+    if (deferNetworkFailure && error instanceof Error && typeof error.cause === "string" && !existsSync(extensionNpmMutationPath())) {
+      const { registryNetworkFailure } = await import("../commands/update-release.js");
+      if (/^npm (?:error|ERR!) code ENOTCACHED\b/m.test(error.cause) || registryNetworkFailure(error.cause)) return false;
     }
     const desktop = isBundledDesktopRuntime();
     const packages = requests.map(({ pkg }) => `${pkg}@${generation}`).join(", ");
