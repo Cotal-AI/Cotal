@@ -11,12 +11,14 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import {
   consumerConfigFromCheckpoint,
   hardenPrivate,
+  readPluginMaintenanceState,
   spaceBackupInventory,
   spacePluginStreams,
   validateSpaceAuth,
   validateBackupStreamState,
   validateCanonicalBackupStreamConfig,
   wfjStreamName,
+  type SpaceAuth,
 } from "@cotal-ai/core";
 import {
   CommandFailure,
@@ -62,6 +64,7 @@ import {
   type MaintenanceClaim,
   type MaintenanceLock,
   type MaintenanceReadyRecord,
+  type Presentation,
   type ProcessOwner,
   type RestoreActiveRecord,
   type RestoreDegradedRecord,
@@ -76,10 +79,11 @@ import {
 import { controllerStackApplies } from "../commands/stack-up.js";
 import { ArtifactFileFault, artifactReadRefusal, artifactStreams, BACKUP_MANIFEST_FORMAT_V1, declaredArtifactStreams, inspectBackupArtifact, missingBackupPath, missingBackupPathText, notAnArtifactRefusal, readStagedCheckpoints, stageArtifact, type BackupManifest, type StagedArtifact } from "./backup-artifact.js";
 import { authorityFingerprint } from "./maintenance-files.js";
-import { attemptProcessesGone, ensurePrivateAttemptsDir, startIsolatedBroker, sweepAttemptResidue, type IsolatedBroker } from "./isolated-broker.js";
+import { attemptProcessesGone, connectIsolatedBroker, createAttemptClone, ensurePrivateAttemptsDir, startIsolatedBroker, sweepAttemptResidue, type IsolatedBroker } from "./isolated-broker.js";
 import { inspectPreviousStore, readRegistryDefault, readRunJournals, rolledBackRuns } from "./rolled-back-runs.js";
 import { noticeOnInterrupt } from "./interrupt-notice.js";
 import { displayCmd } from "./self-exec.js";
+import { localDiagnostic } from "../telemetry.js";
 import { assertEndpointUnreachable } from "./endpoint-cut.js";
 import { acquireStackOperationLock } from "./stack-journal.js";
 import { checkStorePath, foreignEntriesRefusal, missingRestoreStoreParent, oldStoreForeignEntries } from "./store-dir.js";
@@ -365,7 +369,7 @@ function assertNewStorePath(target: string, source: string): void {
   if (!statSync(dirname(target), { throwIfNoEntry: false })?.isDirectory()) throw missingRestoreStoreParent(target);
   const remedy = "name a --store-dir path that does not exist yet, inside an existing directory; the restore creates it";
   if (target !== source && lstatSync(target, { throwIfNoEntry: false }))
-    throw new CommandFailure("refused", "USAGE_INVALID", `the --store-dir path ${target} already exists, and a restore creates its store directory itself; nothing was restored`, { target: { storeDir: target }, remedy });
+    throw localDiagnostic(new CommandFailure("refused", "USAGE_INVALID", `the --store-dir path ${target} already exists, and a restore creates its store directory itself; nothing was restored`, { target: { storeDir: target }, remedy }));
 }
 
 function assertRestoreTargetPath(source: string, artifact: string, attempts: string, target: string, explicit: boolean): void {
@@ -704,7 +708,7 @@ export function restoreLaunch(root: string, flags: RestoreFlags, journal: Mainte
 
 /** Recheck the validated launch under the operation lock, before staging. `progress` receives the
  *  seat admission lines, which `backup restore` routes to stderr to keep stdout for its receipt. */
-export async function prepareRestore(root: string, flags: RestoreFlags, validateLaunch?: (launch: RestoreLaunch, controller: boolean) => Promise<void>, progress?: (line: string) => void): Promise<PreparedRestore> {
+export async function prepareRestore(root: string, flags: RestoreFlags, validateLaunch?: (launch: RestoreLaunch, controller: boolean) => Promise<void>, { progress, presentation = "rich" }: { progress?: (line: string) => void; presentation?: Presentation } = {}): Promise<PreparedRestore> {
   const attemptId = `restore-${randomUUID()}`;
   const serverNonce = randomUUID().replaceAll("-", "");
   const serverName = `${attemptId}-${serverNonce}`;
@@ -822,7 +826,8 @@ export async function prepareRestore(root: string, flags: RestoreFlags, validate
       const denied = artifactReadRefusal(error, artifactPath, root);
       if (denied) throw denied;
       if (!(error instanceof ArtifactFileFault)) throw error;
-      throw new CommandFailure("refused", "SCHEMA_INVALID", `${error.message}; nothing was restored`, { target: { root, directory: artifactPath, file: error.file, fault: error.fault }, remedy: `this copy cannot be restored as it is: check it with ${codeSpan(`cotal backup verify ${shellPath(artifactPath)}`)}, or restore another copy of the same artifact; the preserved cut is unchanged` });
+      const verify = codeSpan(`cotal backup verify ${shellPath(artifactPath)}${presentation === "rich" ? "" : ` --${presentation}`}`);
+      throw localDiagnostic(new CommandFailure("refused", "SCHEMA_INVALID", `${error.message}; nothing was restored`, { target: { root, directory: artifactPath, file: error.file, fault: error.fault }, remedy: `this copy cannot be restored as it is: check it with ${verify}, or restore another copy of the same artifact; the preserved cut is unchanged` }));
     }
     staged = artifact;
     await validateManifest(artifact.manifest, flags, journal, currentAuthority);
