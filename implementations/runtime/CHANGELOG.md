@@ -1,5 +1,67 @@
 # @cotal-ai/runtime
 
+## 0.185.1
+
+### Patch Changes
+
+- bdfa4e4: Keep the selected broker, caller and output format when a hosted workflow answer or amendment points to the journal for a missing step.
+- 6473266: Keep the target and output format in the run list suggested when a hosted answer or amendment has a malformed run ID.
+- 816333b: Preserve the error code when a command reports a failure alongside its findings, including credential health checks. Keep the findings and diagnostic text out of command telemetry.
+- Updated dependencies [ec13d0c]
+- Updated dependencies [8ffcff5]
+- Updated dependencies [8ffcff5]
+- Updated dependencies [33722af]
+- Updated dependencies [816333b]
+  - @cotal-ai/workspace@0.185.1
+  - @cotal-ai/core@0.185.1
+  - @cotal-ai/lang@0.185.1
+
+## 0.185.0
+
+### Patch Changes
+
+- 4def782: Report an invalid offline workflow as a validation refusal in command telemetry. The file name and detailed findings stay in the local report.
+- Updated dependencies [4def782]
+- Updated dependencies [9708a08]
+- Updated dependencies [658b202]
+  - @cotal-ai/workspace@0.185.0
+  - @cotal-ai/core@0.185.0
+  - @cotal-ai/lang@0.185.0
+
+## 0.184.1
+
+### Patch Changes
+
+- 48f3312: When a workflow inventory page needs a Manager ID, or a hosted run command rejects a malformed ID, point to the roster in the requested space, broker and output format. Keep private broker and caller details out of the advice.
+- Updated dependencies [0a2d3dd]
+- Updated dependencies [c3e56b3]
+- Updated dependencies [7c5c7ff]
+  - @cotal-ai/workspace@0.184.1
+  - @cotal-ai/core@0.184.1
+  - @cotal-ai/lang@0.184.1
+
+## 0.184.0
+
+### Patch Changes
+
+- 4974e08: Report a conflict when local workflow resume receives a file that differs from the recorded program, and explain how to resume with the original source.
+- Updated dependencies [68fc37d]
+- Updated dependencies [14aa844]
+- Updated dependencies [f9301f2]
+- Updated dependencies [902f3c3]
+- Updated dependencies [35fa703]
+- Updated dependencies [50b7040]
+- Updated dependencies [e693bb2]
+- Updated dependencies [56ff3d1]
+- Updated dependencies [6e28100]
+- Updated dependencies [5efbfdc]
+- Updated dependencies [274a820]
+- Updated dependencies [aa7d8a2]
+- Updated dependencies [ec3c29f]
+  - @cotal-ai/core@0.184.0
+  - @cotal-ai/workspace@0.184.0
+  - @cotal-ai/lang@0.184.0
+
 ## 0.183.1
 
 ### Patch Changes

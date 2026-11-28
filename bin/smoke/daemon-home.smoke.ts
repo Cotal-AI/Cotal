@@ -292,7 +292,7 @@ try {
       const result = await cli([mode, "--daemon-home", managed, "--space", "missing", "--json", ...(mode === "setup" ? ["--wait", "bad"] : [])]);
       check(`G2 ${mode} refuses with its selected space and command`, result.status === (mode === "setup" ? 1 : 2) && result.doc.command === `daemon ${mode}` && result.doc.target?.space === "missing", result.doc);
       if (mode.startsWith("service-")) check(`G2 stopped ${mode} still reports the missing daemon for a valid space`, result.doc.error?.code === "TARGET_UNAVAILABLE" && result.doc.error.cause?.code === "NOT_RUNNING", result.doc);
-      if (mode === "connect-check" || mode === "service-connect") check(`G2 stopped ${mode} names the same quoted foreground start`, result.doc.error?.cause?.code === "NOT_RUNNING" && result.doc.error.remedy === expected, result.doc);
+      if (mode !== "setup") check(`G2 stopped ${mode} names the same quoted foreground start`, result.doc.error?.cause?.code === "NOT_RUNNING" && result.doc.error.remedy === expected, result.doc);
     }
     for (const mode of ["name", "spaces"]) {
       const explicit = await cli([mode, "--daemon-home", managed, "--json"]);
@@ -433,9 +433,13 @@ try {
     const args = ["--daemon-home", managed];
     const command = "`cotal daemon status --daemon-home '" + managed.replaceAll("'", "'\\''") + "'`";
     const remedy = `use the same XDG_RUNTIME_DIR as the running daemon, then run ${command}`;
-    for (const [op, code, native] of [["status", "TARGET_UNAVAILABLE", "NOT_RUNNING"], ["serve", "CONFLICT", "LOCK_HELD"]] as const) {
-      const json = await cli([op, ...args, "--json"], 30_000, env);
-      const plain = await cli([op, ...args, "--plain"], 30_000, env);
+    const spaceOps = ["connect-check", "register", "service-status", "service-connect", "service-disconnect"];
+    for (const op of ["status", "name", "spaces", "serve", ...spaceOps]) {
+      const scope = spaceOps.includes(op) ? ["--space", "sample"] : [];
+      const code = op === "serve" ? "CONFLICT" : "TARGET_UNAVAILABLE";
+      const native = op === "serve" ? "LOCK_HELD" : "NOT_RUNNING";
+      const json = await cli([op, ...scope, ...args, "--json"], 30_000, env);
+      const plain = await cli([op, ...scope, ...args, "--plain"], 30_000, env);
       check(`H1 ${op} keeps its refusal and tells both formats to use the serving runtime and selected home`, json.status === 2
         && json.doc.error?.code === code && json.doc.error?.cause?.code === native
         && json.doc.error?.message?.includes("a different runtime directory") === true && json.doc.error?.remedy === remedy
@@ -453,7 +457,8 @@ try {
     check("H1 running daemon status rejects malformed space as usage", malformed.status === 1 && malformed.doc.error?.code === "USAGE_INVALID" && malformed.doc.target?.space === "bad space", malformed);
     const targetArgs = ["--daemon-home", managed, "--space", "unknown-space"];
     const connect = await cli(["service-connect", ...targetArgs, "--json"]);
-    check("H1 connecting an unknown space names the missing registration and lists the remedy", connect.status === 2 && connect.doc.error?.code === "TARGET_NOT_FOUND" && connect.doc.error.cause?.code === "NOT_REGISTERED" && connect.doc.error.message?.includes("unknown-space is not registered") === true && connect.doc.error.remedy?.includes("`cotal space`") === true, connect);
+    const lookup = "cotal daemon spaces --json --daemon-home '" + managed.replaceAll("'", "'\\''") + "'";
+    check("H1 connecting an unknown space names the missing registration and the selected daemon's JSON inventory", connect.status === 2 && connect.doc.error?.code === "TARGET_NOT_FOUND" && connect.doc.error.cause?.code === "NOT_REGISTERED" && connect.doc.error.message?.includes("unknown-space is not registered") === true && connect.doc.error.remedy?.includes(`\`${lookup}\``) === true, connect);
     const serviceStatus = await cli(["service-status", ...targetArgs, "--json"]);
     check("H1 service status of an unknown space gives the same refusal and remedy as connect", serviceStatus.status === 2 && serviceStatus.doc.error?.code === connect.doc.error?.code && serviceStatus.doc.error?.cause?.code === connect.doc.error?.cause?.code && serviceStatus.doc.error?.remedy === connect.doc.error?.remedy, serviceStatus);
     for (let attempt = 0; attempt < 2; attempt++) {
