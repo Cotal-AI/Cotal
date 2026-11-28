@@ -347,14 +347,14 @@ its version on the `Broker executable` line, and `--json` carries them as `resul
 `status` shows the same under This machine, and `setup` refuses the old one the same way. When the
 `nats-server` a detached start on the retained launcher ran exits before it answers, `up` fails
 `OPERATION_FAILED`, exit 5, naming that file, its exit code or signal, and its log `.cotal/nats.log`.
-The next step is to read that log, then fix the file or take it off PATH, and run `cotal up` again. A
+Read that log, fix the file or take it off PATH, and repeat the original `cotal up` command with all its options. A
 broker still running when the wait ends leaves the outcome unconfirmed, `OPERATION_UNKNOWN`, exit 3.
 A foreground `up` on the retained launcher stops its members when the broker exits. If the broker
 has answered and exits 0, as it does after an external `down`, `up` exits 0 without reporting a
 crash or claiming the mesh is still registered. An abnormal exit makes `up` exit 5. Its diagnostic
 names the exit code or signal and says the mesh stays recorded only when the registry holds that
 broker's record. If the broker exits before it answers, startup fails and leaves the mesh
-unrecorded. Read the terminal output, then fix the file or take it off PATH and run `cotal up` again.
+unrecorded. Read the terminal output and fix the file or take it off PATH. Repeat the original command with its foreground option so this terminal still owns the stack.
 
 
 ### File protection
