@@ -172,7 +172,7 @@ try {
   writeFileSync(join(fakeSysRoot, "System32", "schtasks.exe"), "#!/bin/sh\necho \"$@\" >> \"$COTAL_SCHTASKS_LOG\"\nexit 0\n", { mode: 0o755 });
   cpSync(fileURLToPath(new URL("../dist", import.meta.url)), join(desktopRoot, "dist"), { recursive: true });
   symlinkSync(fileURLToPath(new URL("../node_modules", import.meta.url)), join(desktopRoot, "node_modules"), "dir");
-  writeFileSync(join(desktopRoot, "package.json"), JSON.stringify({ name: "cotal-ai", bin: { cotal: "dist/cotal.js" } }));
+  writeFileSync(join(desktopRoot, "package.json"), JSON.stringify({ name: "cotal-ai", bin: { cotal: "./dist/cotal.js" } }));
   writeFileSync(join(desktopRoot, "desktop-runtime.json"), JSON.stringify({ schema: 1, version: "0.0.0-desktop" }));
   assert.throws(() => windowsAutomaticPrefix(desktopEntry), /desktop app runtime/);
   const runRelocatedStart = () => {
