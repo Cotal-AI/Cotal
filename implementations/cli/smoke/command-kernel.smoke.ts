@@ -742,6 +742,9 @@ async function completionOut(positionals: string[]): Promise<string> {
   assert.deepEqual(denied.native, { code: "permission-denied" }, "a refused read keeps the endpoint's code as its cause");
   assert.equal(readFailure({ error: "x", code: "unauthenticated" }).code, "AUTH_REQUIRED", "an unauthenticated read needs a sign-in");
   assert.equal(readFailure({ error: "x", code: "contract-mismatch" }).code, "UNSUPPORTED", "a read the manager's contract does not serve is UNSUPPORTED");
+  const unreadable = readFailure({ error: "the registry could not be read", code: "failed-precondition" });
+  assert.equal(`${unreadable.outcome}/${unreadable.code}`, "refused/LIFECYCLE_BLOCKED", "a failed read precondition is a refusal, not an internal error or an empty roster");
+  assert.equal(unreadable.native?.code, "failed-precondition", "the registry refusal keeps the endpoint code");
   const internal = readFailure({ error: "boom", code: "internal" });
   assert.equal(`${internal.outcome}/${internal.code}`, "failed/OPERATION_FAILED", "a read that failed for an unclassified reason is failed, not unknown");
   assert.equal(readFailure({ error: "boom" }).code, "OPERATION_FAILED", "a read failure with no code is failed");
