@@ -77,10 +77,9 @@ try {
   check.equal(bad.envelope.error?.code, "USAGE_INVALID");
   check.match(bad.envelope.error?.message ?? "", /instanceId "not-a-pin" is not a valid lifecycle token/);
   check.match(bad.envelope.error?.message ?? "", /A manager's name or host is taken only on a user-auth mesh/);
-  const roster = `\`cotal ps --space samplemesh --server ${server}\``;
-  check.ok(bad.envelope.error?.remedy?.includes(`${roster} prints each manager's instance id`));
-  const ps = ["ps", "--space", "samplemesh", "--server", server];
   const jsonRoster = `\`cotal ps --json --space samplemesh --server ${server}\``;
+  check.ok(bad.envelope.error?.remedy?.includes(`${jsonRoster} prints each manager's instance id`));
+  const ps = ["ps", "--space", "samplemesh", "--server", server];
   for (const pin of ["", "local.sample", "not-a-pin"]) {
     const read = preview([...ps, "--on", pin, "--json"]);
     check.equal(read.status, 1);
