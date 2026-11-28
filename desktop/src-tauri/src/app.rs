@@ -132,7 +132,7 @@ pub(crate) async fn run_request(app: &AppHandle, slots: &RequestSlots, request: 
                     let mut frame: Value = serde_json::from_slice(&line).map_err(|_| "The daemon client returned an invalid JSON frame.")?;
                     if frame.get("v").and_then(Value::as_u64) != Some(1) { return Err("The daemon client protocol is unsupported.".into()); }
                     match frame.get("event").and_then(Value::as_str) {
-                        Some("login-prompt" | "setup-progress" | "agent-app-progress") => on_event.as_ref().ok_or("Unexpected progress from the update preference reader.")?.send(frame).map_err(|_| "The application closed its progress view.")?,
+                        Some("login-prompt" | "setup-progress" | "agent-app-progress" | "repair-progress") => on_event.as_ref().ok_or("Unexpected progress from the update preference reader.")?.send(frame).map_err(|_| "The application closed its progress view.")?,
                         Some("status") if is_watch => {
                             if agent_terminal.is_none() { agent_terminal = Some(terminal_available().await); }
                             frame["result"]["agentTerminal"] = Value::Bool(agent_terminal.unwrap_or(false));
@@ -218,11 +218,6 @@ pub(crate) async fn run_request(app: &AppHandle, slots: &RequestSlots, request: 
     Ok(frame)
 }
 
-fn update_tray_stop(app: &AppHandle, frame: &Value) -> Result<(), String> {
-    app.state::<TrayStop>().0.set_enabled(frame["ok"] == true && frame["result"]["state"] == "ready")
-        .map_err(|error| error.to_string())
-}
-
 async fn terminal_available() -> bool {
     tauri::async_runtime::spawn_blocking(crate::terminal::available).await.unwrap_or(false)
 }
@@ -250,37 +245,29 @@ fn set_update_notice(app: AppHandle, version: Option<String>) -> Result<(), Stri
     item.set_enabled(version.is_some()).map_err(|e| e.to_string())
 }
 
-/// The tray menu shows the word the window computed, plus how many agents are running. It never
-/// reads the connection state from the frame, so an account poll's failure cannot change it.
 fn write_tray(app: &AppHandle, frame: &Value) -> Result<(), String> {
-    update_tray_stop(app, frame)?;
-    let word = app.state::<SurfaceWord>().0.lock().map_err(|_| "The tray state was poisoned.")?.clone();
+    app.state::<TrayStop>().0.set_enabled(frame["ok"] == true && frame["result"]["state"] == "ready")
+        .map_err(|error| error.to_string())?;
     let agents = crate::presence::agent_count(frame);
     *app.state::<AgentCount>().0.lock().map_err(|_| "The tray state was poisoned.")? = agents.clone();
-    let status = crate::presence::tray_menu(Some(word.as_str()).filter(|value| !value.is_empty()), &agents);
-    app.state::<TrayStatus>().0.set_text(&status).map_err(|error| error.to_string())
+    let word = app.state::<SurfaceWord>().0.lock().map_err(|_| "The tray state was poisoned.")?.clone();
+    let menu = crate::presence::tray_menu(&word, &agents);
+    app.state::<TrayStatus>().0.set_text(&menu).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
-fn set_connection_state(app: AppHandle, connected: bool, lost: Option<String>, label: Option<String>) -> Result<(), String> {
-    if let Some(text) = label.as_deref().filter(|value| !value.is_empty()) {
-        *app.state::<SurfaceWord>().0.lock().map_err(|_| "The tray state was poisoned.")? = text.to_string();
-        let agents = app.state::<AgentCount>().0.lock().map_err(|_| "The tray state was poisoned.")?.clone();
-        let menu = crate::presence::tray_menu(Some(text), &agents);
-        app.state::<TrayStatus>().0.set_text(&menu).map_err(|error| error.to_string())?;
-    }
+fn set_connection_state(app: AppHandle, connected: bool, label: String) -> Result<(), String> {
+    // Keep the connection argument in the command contract. The label alone drives the tray copy.
+    let _ = connected;
+    let word = crate::presence::tray_word(&label);
+    *app.state::<SurfaceWord>().0.lock().map_err(|_| "The tray state was poisoned.")? = word.to_string();
+    let agents = app.state::<AgentCount>().0.lock().map_err(|_| "The tray state was poisoned.")?.clone();
+    let menu = crate::presence::tray_menu(word, &agents);
+    app.state::<TrayStatus>().0.set_text(&menu).map_err(|error| error.to_string())?;
     let tray = app
         .tray_by_id("machine")
         .ok_or("The system tray is unavailable.")?;
-    let known = ["Connected", "Offline", "Can't connect", "Sign in required", "Needs attention", "Starting", "Ready", "Not connected", "Checking connection", "Service stopped"];
-    let status = match (label.as_deref().filter(|value| known.contains(value)), lost.as_deref()) {
-        (Some(text), _) => text,
-        (_, Some("offline")) => "offline",
-        (_, Some("unreachable")) => "can't connect",
-        (_, _) if connected => "connected",
-        _ => "not connected",
-    };
-    tray.set_tooltip(Some(format!("Cotal: {status}")))
+    tray.set_tooltip(Some(format!("Cotal: {word}")))
     .map_err(|_| "The tray status could not be updated.".into())
 }
 
@@ -387,9 +374,16 @@ pub fn run() {
             window.set_background_color(Some(tauri::window::Color(255, 252, 238, 255)))?;
             #[cfg(target_os = "macos")]
             app.handle().set_activation_policy(tauri::ActivationPolicy::Accessory)?;
-            app.manage(native_presence::load(app.handle())?);
-            let status = MenuItem::with_id(app, "status", "Checking connection…", false, None::<&str>)?;
+            #[allow(unused_mut)]
+            let mut presence = native_presence::load(app.handle())?;
+            #[cfg(target_os = "macos")]
+            if let Err(reason) = crate::command_line::ensure_on_shell_path(app.handle()) {
+                presence.1 = Some(match presence.1.take() { Some(notice) => format!("{notice}\n{reason}"), None => reason });
+            }
+            app.manage(presence);
+            let status = MenuItem::with_id(app, "status", "Starting", false, None::<&str>)?;
             let settings = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
+            let repair = MenuItem::with_id(app, "repair", "Repair…", true, None::<&str>)?;
             let stop = MenuItem::with_id(app, "stop-service", "Stop background service", false, None::<&str>)?;
             let dashboard = MenuItem::with_id(app, "dashboard", "Open dashboard", true, None::<&str>)?;
             let quit = MenuItem::with_id(
@@ -400,7 +394,7 @@ pub fn run() {
                 None::<&str>,
             )?;
             let update = MenuItem::with_id(app, "update", "No desktop update", false, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&status, &update, &settings, &stop, &dashboard, &quit])?;
+            let menu = Menu::with_items(app, &[&status, &update, &settings, &repair, &stop, &dashboard, &quit])?;
             app.manage(TrayStop(stop));
             app.manage(TrayUpdate(update));
             app.manage(TrayStatus(status));
@@ -413,7 +407,7 @@ pub fn run() {
             TrayIconBuilder::with_id("machine")
                 .icon(icon)
                 .menu(&menu)
-                .tooltip("Cotal: not connected")
+                .tooltip("Cotal: Starting")
                 .show_menu_on_left_click(true)
                 .on_tray_icon_event(|tray, event| {
                     if matches!(
@@ -427,6 +421,7 @@ pub fn run() {
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "update" => { show(app); let _ = app.emit("desktop-open-settings", ()); }
                     "settings" => { show(app); let _ = app.emit("desktop-open-settings", ()); }
+                    "repair" => { show(app); let _ = app.emit("desktop-open-repair", ()); }
                     "stop-service" => { show(app); let _ = app.emit("desktop-stop-service", ()); }
                     "dashboard" => { show(app); let _ = app.emit("desktop-open-dashboard", ()); }
                     "quit" => { if app.state::<crate::app_activity::Activity>().request_exit() { stop_watch(app); app.exit(0); } },
