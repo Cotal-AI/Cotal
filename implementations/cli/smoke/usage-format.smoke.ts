@@ -313,13 +313,20 @@ for (const [cmd, sub, args] of [
   ["history", "limit", ["–creds=fixture", "limit"]],
   ["history", "clear", ["clear", "--dry-run", "–limit=5"]],
   ["service", "status", ["status", "broker", "–exec=fixture"]],
+  ["endpoint", "", ["–file=fixture"]],
+  ["endpoint", "", ["list", "–file=fixture"]],
+  ["endpoint", "init", ["init", "com.example.fixture", "–file=fixture"]],
+  ["endpoint", "show", ["–file=fixture", "show", "fixture"]],
+  ["endpoint", "describe", ["describe", "com.example.fixture", "–timeout=50"]],
+  ["endpoint", "work lease", ["work", "–result={}", "lease", "fixture", "pool"]],
 ] as const) {
   const refused = run([cmd, ...args, "--json"]);
   const error = JSON.parse(refused.stdout).error;
   const help = /`cotal (help [\w -]+)`/.exec(error.remedy)?.[1];
   const retry = help && run(help.split(" "));
-  check(`a pasted option outside ${cmd} ${sub} points to working scoped help`, refused.status === 1 && refused.stderr === ""
-    && error.code === "USAGE_INVALID" && help === `help ${cmd} ${sub}` && !!retry && retry.status === 0 && retry.stdout.includes(`cotal ${cmd} ${sub}`), shown(refused));
+  const scope = [cmd, sub].filter(Boolean).join(" ");
+  check(`a pasted option outside ${scope} points to working scoped help`, refused.status === 1 && refused.stderr === ""
+    && error.code === "USAGE_INVALID" && help === `help ${scope}` && !!retry && retry.status === 0 && retry.stdout.includes(`cotal ${scope}`), shown(refused));
 }
 if (process.platform !== "win32") {
   const query = "reviewer's $HOME = usage";
