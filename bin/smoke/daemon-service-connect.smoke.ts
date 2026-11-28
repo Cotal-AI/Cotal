@@ -784,15 +784,24 @@ try {
           const known = space === OFF;
           const expectedState = known ? "not-requested" : "not-registered";
           const expectedCode = known ? "NOT_REQUESTED" : "NOT_REGISTERED";
-          const expectedNext = known ? `cotal daemon register --space ${space}` : "`cotal space`";
+          const next = (format: "json" | "plain") => known ? `cotal daemon register --space ${space}` : `\`cotal daemon spaces --${format}\``;
           const socket = await statusS(space);
           check(`C0 ${phase}: socket status for ${space} is ${expectedState}`, stateOf(socket) === expectedState, socket);
           const json = await cli(["service-status", "--space", space]);
-          check(`C0 ${phase}: JSON status for ${space} refuses ${expectedCode}`, json.status === 2 && json.doc?.error?.code === "TARGET_NOT_FOUND" && json.doc?.error?.cause?.code === expectedCode, json.doc);
+          check(`C0 ${phase}: JSON status for ${space} refuses ${expectedCode} and names its next step`, json.status === 2 && json.doc?.error?.code === "TARGET_NOT_FOUND" && json.doc?.error?.cause?.code === expectedCode && json.doc.error.remedy?.includes(next("json")), json.doc);
           const plain = await cli(["service-status", "--space", space], "--plain");
-          check(`C0 ${phase}: text status for ${space} shows ${expectedCode} and the next step`, plain.status === 2 && plain.err.includes(expectedCode) && plain.err.includes("TARGET_NOT_FOUND") && plain.err.includes(expectedNext), plain.err);
+          check(`C0 ${phase}: text status for ${space} shows ${expectedCode} and the next step`, plain.status === 2 && plain.err.includes(expectedCode) && plain.err.includes("TARGET_NOT_FOUND") && plain.err.includes(next("plain")), plain.err);
         }
       }
+      const file = join(daemonDir, spaceSegment(OFF), "register-request.json");
+      mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+      writeFileSync(file, "{", { flag: "wx", mode: 0o600 });
+      try {
+        const damaged = await cli(["service-status", "--space", OFF]);
+        check("C0 cold status distinguishes a truncated request from a disconnected service", damaged.status === 2
+          && damaged.doc?.error?.cause?.code === "LOCAL_STATE_ERROR" && !damaged.doc.error.remedy?.includes("daemon register")
+          && readFileSync(file, "utf8") === "{", damaged.doc);
+      } finally { rmSync(file); }
       check("C0 status and refused connect never contact the space", hits.length === beforeHits, { beforeHits, afterHits: hits.length });
       check("C0 status creates no registration or connection records", !filesUnder(daemonDir).some((p) => /(?:register-request|service-identity|service-connect)\.json$|service-store/.test(p)));
     });
