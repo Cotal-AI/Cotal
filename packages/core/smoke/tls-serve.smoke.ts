@@ -4,6 +4,7 @@ import { writeFileSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
+import { setDefaultResultOrder } from "node:dns";
 import net from "node:net";
 import { createSpaceAuth, serverConfig, openServerConfig, mintCreds, newIdentity, isReachable, validateTlsMaterial, probeServedCert, dialerFor, probeConnect } from "../src/index.js";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -288,6 +289,13 @@ await sleep(300);
     acceptedPlain.reply, /PONG/,
     `an OPEN plaintext broker should answer PING with PONG (no auth in the way); saw ${JSON.stringify(acceptedPlain.reply)}`,
   );
+  const plainName = `nats://localhost:${openPlainPort}`;
+  setDefaultResultOrder("ipv4first");
+  const namedPlain = await dialerFor(plainName)({ servers: plainName, resolve: false, reconnect: false, timeout: 3000 });
+  await namedPlain.close();
+  const tlsName = `tls://localhost:${openPlainPort}`;
+  await assert.rejects(() => dialerFor(tlsName)({ servers: tlsName, resolve: false, reconnect: false, timeout: 3000 }), /TLS|tls/i,
+    "a TLS URL with a DNS name requires TLS even without an options block");
   openPlain.kill();
   await sleep(300);
 

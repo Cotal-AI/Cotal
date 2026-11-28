@@ -227,10 +227,9 @@ export async function addressHolder(what: string, host: string, port: number): P
 }
 
 /** An occupied legacy broker bind and the two ways to start without that conflict. */
-export async function brokerAddressConflict(server: string, command: string | ((server: string, host: string) => Promise<{ original: string; alternate?: string }>), bindHost?: string, onWait?: (address: string, seconds: number) => void): Promise<{ message: string; remedy: string } | undefined> {
-  const { url: address, port } = brokerUrlAndPort(server);
-  const dialHost = address.protocol === "tls:" && bindHost !== undefined && !address.hostname.startsWith("[") && !isIP(address.hostname)
-    ? bindHost : brokerListenAddress(server).host;
+export async function brokerAddressConflict(server: string, command: string | ((server: string, host: string) => Promise<{ original: string; alternate?: string }>), bindHost?: string, onWait?: (address: string, seconds: number) => void, bindEndpoint = server): Promise<{ message: string; remedy: string } | undefined> {
+  const { host: dialHost, port } = brokerListenAddress(bindEndpoint);
+  const address = new URL(server);
   const host = bindHost ?? dialHost;
   let deadline: number | undefined;
   for (;;) {

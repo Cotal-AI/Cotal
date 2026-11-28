@@ -22,6 +22,7 @@ import {
 import {
   type SeatCap,
   CommandFailure,
+  readNatsInfoGreeting,
   assertUserAuthInfo,
   authDir,
   soleSpaceOf,
@@ -286,7 +287,7 @@ export async function awaitSpawnedListener(l: {
   /** The listener serves TLS, so a certificate this client refuses ends the wait. */
   tls: boolean;
   /** A fresh DNS-addressed start checks that the TLS connection reached this launch. */
-  serverName?: string;
+  dnsProof?: { endpoint: string; name: string };
   /** Where the listener's output goes, named when it never answers. */
   log: string;
   boundListener?: DetachOpts["boundListener"];
@@ -296,8 +297,9 @@ export async function awaitSpawnedListener(l: {
   const { child, server, space } = l;
   let facts: BrokerFacts;
   try {
+    if (l.dnsProof) await proveDnsListener(l.dnsProof, child, server);
     if (!(await waitReady(server, l.creds, l.tls, l.log))) throw exitedBeforeReady(l) ?? new Error(`nats-server did not become reachable at ${server} - see ${l.log}`);
-    facts = await brokerVersion(server, space, l.creds, l.serverName);
+    facts = await brokerVersion(server, space, l.creds, l.dnsProof?.name);
   } catch (e) {
     await stopFailedListener(child, true, l.heldLock);
     throw e;
@@ -309,6 +311,16 @@ export async function awaitSpawnedListener(l: {
       ),
     );
   if (l.boundListener) await l.boundListener.verify();
+}
+
+async function proveDnsListener(proof: { endpoint: string; name: string }, child: ChildProcess, server: string): Promise<void> {
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const info = await readNatsInfoGreeting(proof.endpoint);
+    if (info?.server_name === proof.name && info.tls_required === true) return;
+    if (info || child.exitCode !== null || child.signalCode !== null) break;
+    await new Promise<void>((resolve) => setTimeout(resolve, 200));
+  }
+  throw new Error(`the TLS address ${server} did not reach the nats-server this start launched`);
 }
 
 /** The failure of a listener that exited before it answered: the executable, the exit code or signal
@@ -449,7 +461,7 @@ export async function serveReadyListener(l: {
 }
 
 export interface DetachOpts {
-  serverName?: string;
+  dnsProof?: { endpoint: string; name: string };
   /**
    * The listener's transport, resolved and validated by the CALLER.
    *
@@ -572,7 +584,7 @@ export async function prepareBrokerStart(opts: DetachOpts) {
   const confPath = setup ? setup.confPath : writeOpenBrokerConf(storeDir, space, { brokerVersion: renderingBinary.version, port, host, transport, maxFileStore: opts.maxFileStore, maxPayload, logFile, logfileSizeLimit: opts.logfileSizeLimit, logfileMaxNum: opts.logfileMaxNum });
   // Trust preparation awaits; the pinned store is checked again before its config is handed back.
   if (opts.existingStore) recheckExistingStore(opts.existingStore, { space, storeDir });
-  const serverName = opts.boundListener?.serverName ?? opts.serverName;
+  const serverName = opts.boundListener?.serverName ?? opts.dnsProof?.name;
   const args = [
     "-c", confPath,
     ...(serverName ? ["--name", serverName] : []),
@@ -606,7 +618,7 @@ export async function startMeshDetached(
   await recordSpawnedListener(child, listenerStartedAt, opts.boundListener, opts.heldLock);
   child.unref();
 
-  await awaitSpawnedListener({ child, executable: { path: bin, source, version }, server, space, creds: setup?.creds, tls: transport.kind === "tls-required", log: logPath, boundListener: opts.boundListener, heldLock: opts.heldLock, serverName: opts.serverName });
+  await awaitSpawnedListener({ child, executable: { path: bin, source, version }, server, space, creds: setup?.creds, tls: transport.kind === "tls-required", log: logPath, boundListener: opts.boundListener, heldLock: opts.heldLock, dnsProof: opts.dnsProof });
   const { authService, controlPlane } = await serveReadyListener({
     child, server, space, storeDir, setup, seedFile: opts.seed, transport, maxPayload,
     ...(opts.recreateIssuedStores !== undefined ? { recreateIssuedStores: opts.recreateIssuedStores } : {}),
@@ -646,10 +658,10 @@ export async function startMeshDetached(
 /** Refuse a broker address another program holds without answering NATS, such as a web server, as
  *  the controller stack refuses it. nats-server would exit on its bind with only a log line, and the
  *  readiness probe would wait on that program instead. `command` is the start the remedy reruns. */
-export async function assertBrokerAddressFree(server: string, command: Parameters<typeof brokerAddressConflict>[1], bindHost?: string, waitForTimeWait = false): Promise<void> {
+export async function assertBrokerAddressFree(server: string, command: Parameters<typeof brokerAddressConflict>[1], bindHost?: string, waitForTimeWait = false, bindEndpoint?: string): Promise<void> {
   const conflict = await brokerAddressConflict(server, command, bindHost, waitForTimeWait ? (address, seconds) => {
     process.stderr.write(`Waiting up to ${seconds} seconds for TIME-WAIT to clear on the broker address ${address}\n`);
-  } : undefined);
+  } : undefined, bindEndpoint);
   if (!conflict) return;
   throw new CommandFailure("refused", "CONFLICT", `${conflict.message} (bind failed: address already in use); no broker was launched`, {
     target: { root: cotalRoot(), server, bindError: "EADDRINUSE" }, remedy: conflict.remedy,

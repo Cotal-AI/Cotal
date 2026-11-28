@@ -338,7 +338,7 @@ function sandbox(): { home: string; cwd: string } {
   const home = join(root, `home-${homes.length}`);
   const cwd = join(root, `proj-${homes.length}`);
   mkdirSync(join(cwd, ".cotal"), { recursive: true });
-  mkdirSync(home, { recursive: true });
+  mkdirSync(home, { recursive: true, mode: 0o700 });
   return { home, cwd };
 }
 
@@ -532,6 +532,111 @@ async function main(): Promise<void> {
     const send = cotal(["send", "-c", "general", "DNS-only TLS probe"], home, cwd);
     assert.equal(send.status, 0, `a later process must reach the broker over verified TLS:\n${send.out}`);
     down(home, cwd);
+  });
+
+  for (const [routeName, answer] of [["dns-nonlocal", "192.0.2.55"], ["dns-unresolved", undefined]] as const) {
+    await route(routeName, async () => {
+      const { home, cwd } = sandbox();
+      const port = await freePort();
+      rememberSandbox(home, port, cwd);
+      absentStacks.add(cwd);
+      const fixture = join(cwd, "lookup.cjs");
+      writeFileSync(fixture, `const dns = require('node:dns/promises');
+const original = dns.lookup;
+dns.lookup = async (host, options) => {
+  if (host !== 'localhost') return original(host, options);
+  ${answer ? `return [{ address: ${JSON.stringify(answer)}, family: 4 }];` : `throw Object.assign(new Error('not found'), { code: 'ENOTFOUND' });`}
+};
+require('node:module').syncBuiltinESMExports();\n`);
+      const result = cotal(["up", "--no-manager", "--host", "0.0.0.0", "--server", `tls://localhost:${port}`,
+        "--tls-cert", pkiFiles.dnsCert, "--tls-key", pkiFiles.dnsKey], home, cwd, { NODE_OPTIONS: `--require=${JSON.stringify(fixture)}` });
+      assert.equal(result.status, 1, result.out);
+      assert.match(result.out, /does not resolve exclusively to local addresses/);
+      assert.equal(await serverInfo(port), undefined);
+      assert.equal(existsSync(join(cwd, ".cotal", "auth")), false);
+    });
+  }
+
+  await route("dns-bootstrap-pin", async () => {
+    const { home, cwd } = sandbox();
+    const port = await freePort();
+    rememberSandbox(home, port, cwd);
+    const fixture = join(cwd, "pin.cjs");
+    writeFileSync(fixture, `const dns = require('node:dns');
+const promises = require('node:dns/promises');
+const original = dns.lookup, originalAsync = promises.lookup;
+const name = 'localhost';
+promises.lookup = async (host, options) => host === name ? [{ address: '127.0.0.1', family: 4 }] : originalAsync(host, options);
+dns.lookup = (host, options, done) => {
+  if (host !== name) return original(host, options, done);
+  if (typeof options === 'function') { done = options; options = {}; }
+  queueMicrotask(() => options?.all ? done(null, [{ address: '127.0.0.2', family: 4 }]) : done(null, '127.0.0.2', 4));
+};
+require('node:module').syncBuiltinESMExports();\n`);
+    const result = cotal(["up", "--open", "--no-manager", "--server", `tls://localhost:${port}`,
+      "--tls-cert", pkiFiles.dnsCert, "--tls-key", pkiFiles.dnsKey], home, cwd, { NODE_OPTIONS: `--require=${JSON.stringify(fixture)}` });
+    assert.equal(result.status, 0, `bootstrap must dial the checked address without another lookup:\n${result.out}`);
+    assert.equal((await serverInfo(port))?.tls_required, true);
+    down(home, cwd);
+  });
+
+  await route("dns-manifest-refusal", async () => {
+    const { home, cwd } = sandbox();
+    const port = await freePort();
+    rememberSandbox(home, port, cwd);
+    absentStacks.add(cwd);
+    writeFileSync(join(cwd, "cotal.yaml"), `apiVersion: cotal/v1\nkind: Mesh\nspace: dnsmanifest\nbroker:\n  servers: tls://localhost:${port}\n  auth: false\nchannels: {}\nagents: {}\n`);
+    const result = cotal(["up", "-f", "cotal.yaml", "--no-manager", "--tls-cert", pkiFiles.dnsCert, "--tls-key", pkiFiles.dnsKey], home, cwd);
+    assert.equal(result.status, 2, result.out);
+    assert.match(result.out, /concrete IP literal/);
+    assert.equal(await serverInfo(port), undefined);
+    assert.equal(existsSync(join(cwd, ".cotal", "broker-policy.json")), false);
+  });
+
+  await route("dns-occupied-wildcard", async () => {
+    const { home, cwd } = sandbox();
+    const port = await freePort();
+    rememberSandbox(home, port, cwd);
+    absentStacks.add(cwd);
+    const listener = net.createServer((socket) => { socket.end(); });
+    await new Promise<void>((resolve) => listener.listen(port, "127.0.0.1", resolve));
+    try {
+      const result = cotal(["up", "--no-manager", "--host", "0.0.0.0", "--server", `tls://localhost:${port}`,
+        "--tls-cert", pkiFiles.dnsCert, "--tls-key", pkiFiles.dnsKey], home, cwd);
+      assert.equal(result.status, 2, result.out);
+      assert.match(result.out, /bind failed: address already in use/);
+      assert.equal(existsSync(join(cwd, ".cotal", "nats.pid")), false);
+    } finally { await new Promise<void>((resolve) => listener.close(() => resolve())); }
+  });
+
+  if (process.platform !== "win32") await route("dns-foreign-listener", async () => {
+    const { home, cwd } = sandbox();
+    const port = await freePort();
+    rememberSandbox(home, port, cwd);
+    absentStacks.add(cwd);
+    const bin = join(cwd, "bin"), marker = join(cwd, "received-connect");
+    mkdirSync(bin);
+    const peer = join(cwd, "peer.cjs");
+    writeFileSync(peer, `const fs = require('node:fs');
+const net = require('node:net');
+const tls = require('node:tls');
+const secureContext = tls.createSecureContext({ cert: fs.readFileSync(${JSON.stringify(pkiFiles.dnsCert)}), key: fs.readFileSync(${JSON.stringify(pkiFiles.dnsKey)}) });
+net.createServer(socket => {
+  socket.write('INFO {"server_name":"foreign","version":"2.14.0","tls_required":true}\\r\\n');
+  const secure = new tls.TLSSocket(socket, { isServer: true, secureContext });
+  secure.on('error', () => {});
+  secure.on('data', () => {
+    fs.writeFileSync(${JSON.stringify(marker)}, 'received');
+    secure.write('PONG\\r\\n');
+  });
+}).listen(${port}, '127.0.0.1');\n`);
+    writeFileSync(join(bin, "nats-server"), `#!/bin/sh\nif [ "$1" = --version ]; then echo 'nats-server: v2.14.0'; exit 0; fi\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(peer)}\n`, { mode: 0o755 });
+    const result = cotal(["up", "--no-manager", "--host", "0.0.0.0", "--server", `tls://localhost:${port}`,
+      "--tls-cert", pkiFiles.dnsCert, "--tls-key", pkiFiles.dnsKey], home, cwd, { PATH: `${bin}:${process.env.PATH}` });
+    assert.notEqual(result.status, 0, result.out);
+    assert.match(result.out, /did not reach the nats-server this start launched/);
+    assert.equal(existsSync(marker), false, "the substituted listener must receive no CONNECT");
+    assert.equal(existsSync(join(cwd, ".cotal", "nats.pid")), false);
   });
 
 
@@ -1184,10 +1289,11 @@ async function main(): Promise<void> {
     if (!o.ok) console.log((o.err ?? "").split("\n").map((l) => `        ${l}`).join("\n"));
   }
   const failed = outcomes.filter((o) => !o.ok);
-  if (outcomes.length !== 21)
-    throw new Error(`HARNESS: expected 21 routes, recorded ${outcomes.length}. A route did not run.`);
+  const expected = process.platform === "win32" ? 26 : 27;
+  if (outcomes.length !== expected)
+    throw new Error(`HARNESS: expected ${expected} routes, recorded ${outcomes.length}. A route did not run.`);
   if (failed.length > 0)
-    throw new Error(`${failed.length}/21 routes FAILED: ${failed.map((f) => f.route).join(", ")}`);
+    throw new Error(`${failed.length}/${expected} routes FAILED: ${failed.map((f) => f.route).join(", ")}`);
 }
 
 const failures: unknown[] = [];
@@ -1214,4 +1320,4 @@ try {
   }
 }
 if (failures.length > 0) throw new AggregateError(failures, "up-tls-routes failed");
-console.log("✓ up-tls-routes: 21/21 routes encrypt or refuse. Admission proved on each, one variable apart.");
+console.log(`✓ up-tls-routes: ${outcomes.length}/${outcomes.length} routes passed.`);

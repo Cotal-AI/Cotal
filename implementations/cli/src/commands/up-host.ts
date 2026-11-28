@@ -18,14 +18,17 @@ export function tlsDialName(server: string | undefined): string | undefined {
 }
 
 /** Check the machine's resolver, including its hosts file. The URL keeps the name for TLS. */
-export async function assertLocalTlsDialName(server: string | undefined, bind = "127.0.0.1"): Promise<void> {
+export async function localTlsDial(server: string | undefined, bind = "127.0.0.1"): Promise<{ server: string; endpoint: string; name: string } | undefined> {
   const name = tlsDialName(server);
-  if (!name) return;
+  if (!server || !name) return undefined;
   const local = new Set(Object.values(networkInterfaces()).flatMap((rows) => rows?.map(({ address }) => address) ?? []));
   const addresses = await lookup(name, { all: true }).catch(() => []);
-  const covered = (address: string, family: number) => bind === address || bind === name ||
-    WILDCARD_HOSTS.has(bind) && (bind !== "0.0.0.0" || family === 4);
-  if (addresses.some(({ address, family }) => covered(address, family)) && addresses.every(({ address }) => local.has(address))) return;
+  const selected = addresses.find(({ address, family }) => family === 4 && (bind === address || WILDCARD_HOSTS.has(bind)));
+  if (selected && addresses.every(({ address }) => local.has(address))) {
+    const url = new URL(server);
+    url.hostname = selected.address;
+    return { server, endpoint: url.href, name };
+  }
   throw new CommandFailure("refused", "USAGE_INVALID", `--server names ${name}, which does not resolve exclusively to local addresses with one reachable through the broker bind ${bind}; nothing was started or written`, {
     remedy: "resolve the TLS server name to a local address and use a matching --host",
   });

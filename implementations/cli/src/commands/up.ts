@@ -13,7 +13,7 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 import {
-  isReachable,
+  isReachable, withBrokerStartupDial,
   DEFAULT_SERVER,
   CONTRACT_ARTIFACT_MAX_BYTES,
   MANAGER_START_PAYLOAD_FLOOR,
@@ -161,7 +161,7 @@ import {
   refuseMissingNamedStore,
   checkStartStore,
 } from "./up-transport.js";
-import { assertLocalTlsDialName, reconcileHostAndServer, tlsDialName } from "./up-host.js";
+import { localTlsDial, reconcileHostAndServer, tlsDialName } from "./up-host.js";
 import {
   registeredAddressHolder,
   refuseRegisteredAddress,
@@ -437,7 +437,7 @@ export async function up(args: ParsedArgs, inheritedLock?: MaintenanceLock, fres
   let adopted = false;
   try {
     validateUpArguments(args);
-    if (!args.values.file) await assertLocalTlsDialName(args.values.server as string | undefined, args.values.host as string | undefined);
+    const pin = args.values.file ? undefined : await localTlsDial(args.values.server as string | undefined, args.values.host as string | undefined);
     const root = args.values.root === undefined ? undefined : preparedUpRoot(String(args.values.root));
     const fresh = args.values.root === undefined ? freshFolderRoot(args.values) : undefined;
     checkNewUpSpace(args.values.space, root ?? fresh);
@@ -472,7 +472,7 @@ export async function up(args: ParsedArgs, inheritedLock?: MaintenanceLock, fres
         throw new CommandFailure("refused", "CONFLICT", "the selected --root changed before startup; no inherited workspace was used", { target: { root } });
       }
     }
-    try { return await runUp(invocation, previousCwd, inheritedLock, () => { adopted = true; }, freshTeamBoot, restoreSink); }
+    try { return await withBrokerStartupDial(pin, () => runUp(invocation, previousCwd, inheritedLock, () => { adopted = true; }, freshTeamBoot, restoreSink, pin?.endpoint)); }
     catch (error) {
       if (fresh) removeEmptyRecords(join(fresh, ".cotal"));
       throw error;
@@ -506,7 +506,7 @@ function retainedStartupPresentationRefusal(root: string): CommandFailure {
   return new CommandFailure("refused", "UNSUPPORTED", "this startup uses the retained native launcher, which has no structured or plain receipt; nothing was started", { target: { root }, remedy: "use a fresh prepared root with static auth, --open, or plain-loopback --user-auth for the controller-owned stack, or omit --json/--plain" });
 }
 
-async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: MaintenanceLock, onAdopt?: () => void, freshTeamBoot = false, restoreSink?: (result: RestoreStartupResult) => void): Promise<void> {
+async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: MaintenanceLock, onAdopt?: () => void, freshTeamBoot = false, restoreSink?: (result: RestoreStartupResult) => void, tlsEndpoint?: string): Promise<void> {
   const values = args.values as {
     server?: string; "store-dir"?: string; "max-file-store"?: string; "log-file"?: string; "logfile-size-limit"?: string; "logfile-max-num"?: string; "auth-timeout"?: string; "max-payload"?: string; "account-resolver"?: string; space?: string; root?: string; open?: boolean; "user-auth"?: boolean; "service-endpoints"?: boolean; idp?: string;
     "exchange-public-port"?: string; "exchange-public-url"?: string; "exchange-trusted-proxy"?: boolean; "advertised-server"?: string; "agent-provisioning-url"?: string;
@@ -1801,7 +1801,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
     }
     refuseRegisteredAddress(server, space, `start this one at another address with \`cotal up --server nats://${host}:<port>\``);
   }
-  await assertBrokerAddressFree(server, legacyUpRetry(args.raw), host, values.foreground === true && !resumeAttempt);
+  await assertBrokerAddressFree(server, legacyUpRetry(args.raw), host, values.foreground === true && !resumeAttempt, tlsEndpoint);
   // A repair keeps its own store rules above, and a resume or restore names its store.
   if (!resumeAttempt && !repairing) {
     if (values["store-dir"] === undefined) values["store-dir"] = reopenLastStore(cotalPath("nats"));
@@ -1821,7 +1821,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
     onSpawn: (pid: number, startedAt: string) => bindSpawnedOrdinaryResumeListener(ordinaryAttempt, pid, startedAt, startupLock),
     verify: async () => { await verifySpawnedOrdinaryListener(ordinaryAttempt); },
   } : undefined;
-  const dnsServerName = !boundListener && tlsDialName(server) ? `cotal-${randomUUID()}` : undefined;
+  const dnsProof = !boundListener && tlsEndpoint ? { endpoint: tlsEndpoint, name: `cotal-${randomUUID()}` } : undefined;
   const seedFile = loadChannelsFile(cotalRoot(), values.channels, !resumeAttempt && values.open === true);
   if (values.detach) {
     // A `backup restore` owns its own receipt: the native launcher's progress lines stay off stdout.
@@ -1835,7 +1835,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
     if (!quietRestore) console.log(`${renderReport({ space: receiptSpace, sections: [] }, "rich", process.stdout)}\n`);
     const { pid, executable, authService, controlPlane: planeReturned, delivery, deliveryLost, manager } = await startMeshDetached({
       transport,
-      server, serverName: dnsServerName,
+      server, dnsProof,
       storeDir: values["store-dir"],
       maxFileStore,
       logFile,
@@ -1939,7 +1939,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
   const renderingBinary = brokerSetup?.brokerBinary ?? await resolveNatsServer();
   if (!renderingBinary.version) throw unreadVersion(renderingBinary);
   const confPath = brokerSetup ? brokerSetup.confPath : writeOpenBrokerConf(storeDir, space, { brokerVersion: renderingBinary.version, port, host, transport, maxFileStore, maxPayload: brokerMaxPayload, logFile, logfileSizeLimit, logfileMaxNum });
-  const serverName = boundListener?.serverName ?? dnsServerName;
+  const serverName = boundListener?.serverName ?? dnsProof?.name;
   const natsArgs = ["-c", confPath, ...(serverName ? ["--name", serverName] : [])];
   const natsServer = renderingBinary;
   const bin = natsServer.path;
@@ -1958,7 +1958,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
   await recordSpawnedListener(child, listenerStartedAt, boundListener, startupLock);
   const foreground = holdForegroundListener({ child, server, space, executable: natsServer, log: brokerOutput, resuming: resumeAttempt !== undefined, restored, releaseStartupLock });
   try {
-    await awaitSpawnedListener({ child, executable: natsServer, server, space, creds: setup?.creds, tls: transport.kind === "tls-required", log: brokerOutput, boundListener, heldLock: startupLock, serverName: dnsServerName });
+    await awaitSpawnedListener({ child, executable: natsServer, server, space, creds: setup?.creds, tls: transport.kind === "tls-required", log: brokerOutput, boundListener, heldLock: startupLock, dnsProof });
     foreground.listenerReady();
     await foreground.waitForRestoreStop();
     // A DAEMON THAT DIES UNDER THIS RUNNING BROKER IS RESTARTED HERE (#2469). It exits on its own once
