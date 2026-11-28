@@ -1,7 +1,7 @@
 {
   "name": "@cotal-ai/connector-hermes",
   "description": "Cotal connector for the Hermes (Nous Research) agent.",
-  "version": "0.184.1",
+  "version": "0.185.0",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -54,7 +54,7 @@
   ],
   "cotal": {
     "contract": 1,
-    "core": "0.184.1",
+    "core": "0.185.0",
     "provides": [
       {
         "kind": "connector",
