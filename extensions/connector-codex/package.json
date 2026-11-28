@@ -52,7 +52,7 @@
   ],
   "cotal": {
     "contract": 1,
-    "core": "0.183.1",
+    "core": "0.184.0",
     "provides": [
       {
         "kind": "connector",
