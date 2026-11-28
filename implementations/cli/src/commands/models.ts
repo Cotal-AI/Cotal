@@ -54,7 +54,7 @@ export async function models(args: ParsedArgs): Promise<void> {
   const retry = v.server !== undefined && brokerAddressForDisplay(v.server) !== v.server
     ? { remedy: "replace only the --on value in the original command with the full manager instance id" }
     : onRerun("cotal models", v, [...harness, ...(v.refresh ? ["--refresh"] : []), ...output]);
-  const on = await managerPin(v, retry, onRerun("cotal ps", v, output));
+  const on = await managerPin(v, retry);
   const t = await resolveControlTarget(v, "control-caller-privileged", on, { onRefusal: "throw" });
   const target = { space: t.space, harness: v.harness ?? null, requestedInstanceId: on ?? null };
   const live = on === undefined && t.auth.bearer === undefined ? await refuseWithoutLiveManager(t.space, t.server, t.auth, target, "list its model catalogs") : undefined;

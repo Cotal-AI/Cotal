@@ -140,7 +140,7 @@ function unrecordListener(space: string, server: string): void {
 
 function reportListenerCrash(space: string, server: string, executable: NatsServer, log: string, code: number | null, signal: NodeJS.Signals | null): void {
   const detail = signal ? `signal ${signal}` : `code ${code}`;
-  const repair = `log: see ${log}; repair: ${codeSpan(`cotal up --server ${shellWord(server)} --space ${shellWord(space)}`)}`;
+  const repair = `log: see ${log}; repair: ${codeSpan(`cotal up --foreground --server ${shellWord(server)} --space ${shellWord(space)}`)}`;
   let outcome: string;
   try {
     const mine = findMesh(space);
