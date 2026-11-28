@@ -54,6 +54,7 @@ import { scheduledTaskName, scheduledTaskService } from "./install-win32.js";
 import { daemonCommandCopy, windowsDaemonFirstStart } from "./guidance.js";
 import { recoverPausedTask } from "./restart-recovery.js";
 import { assertDesktopSetupComplete } from "./desktop-setup.js";
+import { serviceApplicationPath } from "./desktop-path.js";
 import { removeAllServiceRecords } from "./service-records.js";
 import { assertServiceRepairPair, readServiceRepair, repairReplies, repairReplyResult, servicePolicyRepairFile, serviceRepairFile, sourceDigest } from "./service-repair.js";
 
@@ -130,7 +131,7 @@ export function renderDaemonUnit(unitDirectory: string, daemonHome: string | und
     "Type=notify",
     "NotifyAccess=all",
     "TimeoutStartSec=60",
-    `Environment=PATH=${unitValue(pinnedPath())}`,
+    `Environment=PATH=${unitValue(serviceApplicationPath())}`,
     "Environment=COTAL_DAEMON_NATIVE_SERVICE=1",
     `ExecStart=${argv.map((part) => unitValue(part, true)).join(" ")}`,
     "Restart=always",
@@ -236,9 +237,14 @@ function loginctl(args: readonly string[]): { status: number | null; stdout: str
 }
 
 function lingerEnabled(user: string): boolean {
+  return readLinger(user) === true;
+}
+
+function readLinger(user: string): boolean | undefined {
   const read = loginctl(["show-user", user, "--property=Linger"]);
-  // An unknown user (never logged in, no session) answers nonzero; that is "not lingering".
-  return read.status === 0 && read.stdout.split("\n").includes("Linger=yes");
+  if (read.status !== 0) return;
+  const state = read.stdout.trim();
+  if (state === "Linger=yes" || state === "Linger=no") return state === "Linger=yes";
 }
 
 /** The user whose manager this install targets, read from the environment and never from argv. */
@@ -246,6 +252,45 @@ function invokingUser(): string {
   const user = process.env.USER || process.env.LOGNAME;
   if (!user || !/^[A-Za-z0-9._][A-Za-z0-9._-]{0,31}$/.test(user)) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "this session's USER and LOGNAME do not name the user whose systemd manager would run the daemon", { remedy: "run from a logged-in session of the user who will run the daemon (login sets USER and LOGNAME)" });
   return user;
+}
+
+function enableLingerCommand(user: string): string {
+  return `sudo loginctl enable-linger ${user}`;
+}
+
+function enableUnitCommand(unit: string): string {
+  return `systemctl --user enable --now ${unit}`;
+}
+
+function lingerRepair(user: string, unit: string): string {
+  return `Ask an administrator to run ${codeSpan(enableLingerCommand(user))}, then run ${codeSpan(enableUnitCommand(unit))} yourself.`;
+}
+
+export function linuxAutostartUnverified(unit: string, user = '"$USER"'): string {
+  return `The recorded service's autostart could not be verified. Check it with ${codeSpan(`loginctl show-user ${user} --property=Linger`)} and ${codeSpan(`systemctl --user is-enabled ${unit}`)}.`;
+}
+
+/** A receipt records ownership, not autostart. Null means the recorded service could not be checked. */
+export function linuxAutostartWarning(paths: DaemonPaths, daemonHome?: string, setupUnit?: string): string | null | undefined {
+  if (process.platform !== "linux") return;
+  const receipt = readReceipt(paths);
+  if (!receipt || (receipt.mechanism !== undefined && receipt.mechanism !== "systemd-user")) return setupUnit === undefined ? undefined : null;
+  if (setupUnit !== undefined && receipt.unit !== setupUnit) return null;
+  if (!existsSync(receipt.unitPath)) return null;
+  try {
+    assertLinuxRecordedUnit(paths, daemonHome, receipt);
+    const user = invokingUser();
+    const linger = readLinger(user);
+    if (linger === undefined) return null;
+    const result = nativeRun("systemctl", ["--user", "--no-ask-password", "--no-pager", "show", receipt.unit, "--property=UnitFileState", "--value"], daemonUserServiceEnv(), 5000);
+    const state = result.status === 0 ? result.stdout.trim() : undefined;
+    if (linger && state === "enabled") return;
+    if (state === "disabled" || state === "enabled-runtime") {
+      return `The service is not enabled at boot and will not start automatically after a restart.${linger ? ` Run ${codeSpan(enableUnitCommand(receipt.unit))}.` : ` Linger is off, so it will not keep running after logout. ${lingerRepair(user, receipt.unit)}`}`;
+    }
+    if (!linger && state === "enabled") return `Linger is off, so the service will not keep running after logout or start at boot before you log in. Ask an administrator to run ${codeSpan(enableLingerCommand(user))}.`;
+  } catch { /* A failed read does not prove autostart and must not change the command's outcome. */ }
+  return null;
 }
 
 interface InstallPlan {
@@ -288,7 +333,7 @@ function assertNoServiceRepair(paths: Pick<DaemonPaths, "state">): void {
 
 function nativeInstallPlan(service: NativeService, paths: DaemonPaths, daemonHome: string | undefined): NativePlan {
   refuseInstalled(paths, daemonHome);
-  return service.plan(paths, daemonHome, daemonServeArgv(daemonHome), pinnedPath);
+  return service.plan(paths, daemonHome, daemonServeArgv(daemonHome), () => serviceApplicationPath());
 }
 
 /** Everything `install` would do, with no effect: the unit it would write and, on Linux, the linger it needs. */
@@ -381,7 +426,10 @@ function applyInstallUnlocked(paths: DaemonPaths, daemonHome: string | undefined
   writeReceipt(paths, { v: 1, mechanism: "systemd-user", unit: rendered.unit, unitPath: rendered.unitPath, unitSha256: rendered.sha256, installedAt: new Date().toISOString(), ...(daemonHome !== undefined ? { daemonHome } : {}), ...omitted });
   if (!plan.lingerAlready) {
     const enabled = loginctl(["enable-linger", plan.user]);
-    if (enabled.status !== 0 || !lingerEnabled(plan.user)) throw new CommandFailure("refused", "PERMISSION_DENIED", `linger could not be enabled for ${plan.user}, so the recorded unit was not enabled or started. Remove it with \`cotal daemon uninstall\`, enable linger with loginctl enable-linger ${plan.user} and run this again`);
+    const linger = enabled.status === 0 ? readLinger(plan.user) : false;
+    if (!linger) throw new CommandFailure("refused", "PERMISSION_DENIED", `linger could not be ${linger === undefined ? "verified" : "enabled"} for ${plan.user}, so the recorded unit was not enabled or started`, {
+      remedy: linger === undefined ? linuxAutostartUnverified(plan.unit, plan.user) : lingerRepair(plan.user, plan.unit),
+    });
   }
   assertSystemdSource(rendered.unitPath, rendered.sha256);
   submitSystemdUnitRegistration("reload", rendered.unit);
@@ -494,7 +542,12 @@ export function planInstalledPathRefresh(paths: DaemonPaths, daemonHome?: string
   const { receipt, plan } = recordedUnit(paths, daemonHome);
   if (plan.mechanism === "scheduled-task") return undefined;
   const source = readFileSync(receipt.unitPath, "utf8");
-  const next = refreshedDaemonPath(plan.mechanism, source)!;
+  const os = plan.mechanism === "launchd-agent" ? "darwin" : "linux";
+  const merged = [...new Set([
+    ...pinnedPath(process.env.PATH ?? "", posix).split(posix.delimiter),
+    ...pinnedPath(pinnedPathMatch(plan.mechanism, source).old, posix).split(posix.delimiter),
+  ])].join(posix.delimiter);
+  const next = refreshedDaemonPath(plan.mechanism, source, serviceApplicationPath(merged, os))!;
   const sha256 = createHash("sha256").update(next).digest("hex");
   return () => {
     const lock = process.platform === "darwin" || process.platform === "linux" ? acquireLock(join(paths.state, "service-repair.lock")) : undefined;
@@ -511,14 +564,17 @@ export function planInstalledPathRefresh(paths: DaemonPaths, daemonHome?: string
 }
 
 /** Start only the recorded, unchanged service. This does not restart an already-running daemon.
- *  `resume` is only for `cotal daemon start`: a service stopped with `cotal daemon stop` is disabled,
- *  and only that command turns automatic start back on. Setup and install omit it, so they do not
- *  undo the stop. */
+ *  `resume` turns automatic start back on. `cotal daemon start`, setup and the app's Start pass it,
+ *  so a service the person stopped starts again and stays set to start on its own. */
 export async function startInstalled(paths: DaemonPaths, daemonHome: string | undefined, expectedVersion?: string, report?: (detail: string) => void, resume = false): Promise<UninstallPlan> {
   const lock = process.platform === "darwin" || process.platform === "linux" ? await acquireLockAsync(join(paths.state, "service-repair.lock")) : undefined;
   try {
   assertDesktopSetupComplete();
-  if (process.platform === "win32") return restartWindowsInstalled(paths, daemonHome, expectedVersion, report, true, undefined, resume);
+  if (process.platform === "win32") {
+    const started = await restartWindowsInstalled(paths, daemonHome, expectedVersion, report, true, undefined, resume);
+    if (resume) clearPersonStop(paths);
+    return started;
+  }
   const { receipt, plan, service } = recordedUnit(paths, daemonHome);
   if (!service && resume && process.platform === "linux") {
     const read = nativeRun("systemctl", ["--user", "--no-ask-password", "--no-pager", "show", plan.unit, "--property=UnitFileState", "--value"], daemonUserServiceEnv());
@@ -529,16 +585,75 @@ export async function startInstalled(paths: DaemonPaths, daemonHome: string | un
   }
   if (service) service.start(receipt, resume);
   else submitSystemdUnitControl("start", plan.unit);
+  if (resume) clearPersonStop(paths);
   return plan;
   } finally { lock?.release(); }
 }
 
+/** The person stopped the service. A disabled unit on its own is not this: a restart can disable one too. */
+function personStopFile(paths: Pick<DaemonPaths, "state">): string {
+  return join(paths.state, "service-stopped-by-you");
+}
+
+export function personStopped(paths: Pick<DaemonPaths, "state">): boolean {
+  return existsSync(personStopFile(paths));
+}
+
+function markPersonStop(paths: Pick<DaemonPaths, "state">): void {
+  writeSecretFile(personStopFile(paths), "stopped\n");
+}
+
+function clearPersonStop(paths: Pick<DaemonPaths, "state">): void {
+  rmSync(personStopFile(paths), { force: true });
+}
+
+/** Ask the running daemon to stop, then wait until its process has exited. A service that is not running needs nothing. */
+async function requestDaemonStop(paths: DaemonPaths): Promise<void> {
+  const before = readLifetimeRecord(paths.lock);
+  let socket: Awaited<ReturnType<typeof openVerified>> | undefined;
+  try { socket = await openVerified({ paths, timeoutMs: 5000 }); }
+  catch (error) { if (error instanceof EndpointRefusal && error.code === "NOT_RUNNING") return; throw error; }
+  const owner = readLifetimeRecord(paths.lock);
+  if (!owner?.start || before?.pid !== owner.pid || before.start !== owner.start) {
+    socket.destroy();
+    throw new CommandFailure("refused", "CONFLICT", "the daemon changed while its stop was prepared, so it was not stopped");
+  }
+  socket.on("error", () => {});
+  try { await requestInstalledDaemon(socket, "daemon-stop"); }
+  catch (error) { if (processBirth(owner.pid) === owner.start) { socket.destroy(); throw error; } }
+  if (processBirth(owner.pid) === owner.start) {
+    try { await requestInstalledDaemon(socket, "daemon-stop", true); }
+    catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      const ended = error instanceof Error && error.message === "daemon closed the connection without a reply";
+      if (code !== "EPIPE" && code !== "ECONNRESET" && !ended && processBirth(owner.pid) === owner.start) { socket.destroy(); throw error; }
+    }
+  }
+  socket.destroy();
+  const deadline = Date.now() + 130_000;
+  for (;;) {
+    if (processBirth(owner.pid) !== owner.start) {
+      try { const probe = await openVerified({ paths, timeoutMs: 1000 }); probe.destroy(); }
+      catch (error) { if (error instanceof EndpointRefusal && error.code === "NOT_RUNNING") return; }
+    }
+    if (Date.now() >= deadline) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the daemon did not exit after its stop was committed; automatic start was not changed");
+    await delay(100);
+  }
+}
+
 /** Turn off automatic start, then stop the recorded service. The unit, plist or task stays installed,
- *  and so do the sign-in and the spaces. `cotal daemon start` turns automatic start back on. */
-export async function stopInstalled(paths: DaemonPaths, daemonHome: string | undefined): Promise<UninstallPlan> {
+ *  and so do the sign-in and the spaces. `cotal daemon start` turns automatic start back on.
+ *  `confirm` runs under the stop lock. It returns the live list, and a list that no longer matches
+ *  the one the person confirmed is not stopped. */
+export async function stopInstalled(paths: DaemonPaths, daemonHome: string | undefined, expected: readonly string[] = [], confirm?: () => Promise<readonly string[] | undefined>): Promise<UninstallPlan & { readonly agents: readonly string[] }> {
   const lock = process.platform === "darwin" || process.platform === "linux" ? await acquireLockAsync(join(paths.state, "service-repair.lock")) : undefined;
   try {
+    const agents = confirm ? await confirm() ?? undefined : expected;
+    if (agents === undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the running agents could not be read again, so the background service was not stopped");
+    const same = agents.length === expected.length && agents.every((name, index) => name === expected[index]);
+    if (!same) throw new CommandFailure("refused", "CONFLICT", `the running agents changed to: ${agents.length ? agents.join(", ") : "none"}. Nothing was stopped`, { remedy: "run the stop again so it names the current agents", changed: agents });
     const { receipt, plan, service } = recordedUnit(paths, daemonHome);
+    if (service && process.platform === "win32") await requestDaemonStop(paths);
     if (service) await service.stop(receipt);
     else {
       submitSystemdUnitRegistration("disable", plan.unit);
@@ -546,9 +661,11 @@ export async function stopInstalled(paths: DaemonPaths, daemonHome: string | und
       if (read.status !== 0) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `systemctl --user show ${plan.unit} did not confirm UnitFileState after disable (${read.detail}); the service was not stopped`);
       const state = read.stdout.trim();
       if (state !== "disabled" && state !== "static") throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `the recorded service ${plan.unit} did not confirm automatic start off (${state || "empty"}); it was not stopped`);
-      submitSystemdUnitControl("stop", plan.unit);
+      try { submitSystemdUnitControl("stop", plan.unit); }
+      catch (error) { throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `automatic start is already off for ${plan.unit}, and the service did not stop. Start it again with \`cotal daemon start\` to turn automatic start back on.`, { cause: error }); }
     }
-    return plan;
+    markPersonStop(paths);
+    return { ...plan, agents };
   } finally { lock?.release(); }
 }
 
@@ -730,7 +847,7 @@ export async function repairMissingInstalledProgram(paths: DaemonPaths, daemonHo
     const renderedUnit = linux && !intent ? renderDaemonUnit(dirname(receipt.unitPath), daemonHome) : undefined;
     const next = intent ? { text: intent.nextSource, sha256: sourceDigest(intent.nextSource) }
       : renderedUnit ? { text: renderedUnit.bytes, sha256: renderedUnit.sha256 }
-      : renderLaunchAgent({ label: receipt.unit, argv, searchPath: pinnedPath(), workingDirectory: homedir(), logPath: join(paths.state, "daemon.log") });
+      : renderLaunchAgent({ label: receipt.unit, argv, searchPath: serviceApplicationPath(), workingDirectory: homedir(), logPath: join(paths.state, "daemon.log") });
     const published = !!intent && readFileSync(receipt.unitPath, "utf8") === intent.nextSource;
     const enabled = intent?.enabled ?? (linux ? systemd(receipt).enabled : service!.isEnabled(receipt));
     owner = readLifetimeRecord(paths.lock);
@@ -1053,7 +1170,8 @@ async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: string, 
         exclusion.release(); exclusion = undefined;
         progress(startOnly ? "starting the verified owned scheduled task" : "enabling and starting the verified owned scheduled task");
         if (automatic && !pauseAttempted) task.startEnabled(receipt);
-        else task.start(receipt, resume);
+        // A pause this restart made itself is not the person's stop. Only a disable found already in place stays disabled.
+        else task.start(receipt, resume || pauseAttempted);
       } else if (!(startOnly || automatic) || native.instances !== 1 || native.enabled !== true) {
         throw new Error("the owned task is absent or still has native instances");
       }

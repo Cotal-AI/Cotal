@@ -29,12 +29,11 @@ import { registry, type Command, type FlagSpec, type ParsedArgs } from "@cotal-a
 import { CommandFailure, logicalExecutionEntry, codeSpan, homeCotalDir, keptCatalogCredentials, jsonFlag, plainFlag, presentationOf, recordOperationContext, renderReport, writeResult, type Report } from "@cotal-ai/workspace";
 import { cloudAuthUrl, isCotalCloudIdp, openLoginBrowser, isDiscoveryName, resolveDiscoveryLogin } from "@cotal-ai/workspace";
 import { chooseAccountChoice, IdpConfigurationError, normalizeIdpUrl } from "@cotal-ai/auth";
-import { EndpointRefusal, defaultPeerUid, defaultPeerPid, checkDir, daemonPaths, daemonPathsFor, daemonUserServiceEnv, ensureStateDir, type DaemonPaths, type EndpointProblemCode } from "./endpoint.js";
+import { EndpointRefusal, defaultPeerUid, defaultPeerPid, checkDir, daemonPaths, daemonPathsFor, ensureStateDir, type DaemonPaths, type EndpointProblemCode } from "./endpoint.js";
 import { serveDaemon } from "./server.js";
 import { loginFromCli } from "./cli-login.js";
 import { connectCheckViaDaemon, managerViaDaemon, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
-import { admitWindowsNativeDaemon, applyInstall, applyUninstall, observeDaemonOwnedService, type DaemonOwnershipObservation, planInstall, planUninstall, repairMissingInstalledProgram, startInstalled, stopInstalled } from "./install.js";
-import { nativeRun } from "./install-native-run.js";
+import { admitWindowsNativeDaemon, applyInstall, applyUninstall, linuxAutostartUnverified, linuxAutostartWarning, observeDaemonOwnedService, personStopped, type DaemonOwnershipObservation, planInstall, planUninstall, repairMissingInstalledProgram, startInstalled, stopInstalled } from "./install.js";
 import { exchangeDesktopRequest, runDesktopBridge } from "./desktop.js";
 import { installedUnitForSetup, runAccountSetup, runSetup } from "./setup.js";
 import { daemonCommandCopy, daemonServiceRequirement, windowsDaemonFirstStart, windowsDaemonHomeAccess, windowsDaemonRemedy } from "./guidance.js";
@@ -186,11 +185,16 @@ async function runningAgentNames(paths: DaemonPaths): Promise<string[] | undefin
   }
   if (!reply.ok) return undefined;
   const names: string[] = [];
+  for (const manager of reply.result.managers ?? []) if (manager.state === "starting") names.push(manager.space);
   for (const inventory of reply.result.agents ?? []) {
     if (inventory.state !== "read") return undefined;
     for (const agent of inventory.agents) if (agent.state === "running") names.push(agent.name);
   }
   return names;
+}
+
+function sameNames(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((name, index) => name === right[index]);
 }
 
 /** Turn off automatic start and stop the recorded service. Files, sign-in and spaces stay. */
@@ -208,31 +212,34 @@ async function stop(args: ParsedArgs): Promise<void> {
     ] }));
     return;
   }
-  const agents = await runningAgentNames(paths);
-  if (agents === undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the running agents could not be read, so the background service was not stopped", { remedy: `run ${codeSpan(daemonCommandCopy("status", home))} and retry, or confirm with --yes when no agent is running` });
-  if (agents.length && values.yes !== true) {
-    const listed = agents.join(", ");
-    if (!process.stdout.isTTY) throw new CommandFailure("refused", "USAGE_INVALID", `stopping the background service also stops these agents: ${listed}. Confirm with --yes; nothing was stopped`);
+  const shown = await runningAgentNames(paths);
+  if (shown === undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the running agents could not be read, so the background service was not stopped", { remedy: `run ${codeSpan(daemonCommandCopy("status", home))} and retry once it can be read` });
+  if (values.yes !== true && (!process.stdout.isTTY || !process.stdin.isTTY)) {
+    const listed = shown.length ? ` Stopping the background service also stops these agents: ${shown.join(", ")}.` : "";
+    throw new CommandFailure("refused", "USAGE_INVALID", `There is no terminal to ask.${listed} Confirm with --yes; nothing was stopped`);
+  }
+  if (shown.length && values.yes !== true) {
     const { createInterface } = await import("node:readline/promises");
     const io = createInterface({ input: process.stdin, output: process.stdout });
-    const answer = (await io.question(`Stopping the background service also stops these agents: ${listed}. Stop it? [y/N] `)).trim().toLowerCase();
+    const answer = (await io.question(`Stopping the background service also stops these agents: ${shown.join(", ")}. Stop it? [y/N] `)).trim().toLowerCase();
     io.close();
-    if (answer !== "y" && answer !== "yes") return;
+    if (answer !== "y" && answer !== "yes") {
+      writeResult(presentation, { command: "daemon stop", target: { unit: plan.unit }, result: { state: "not-stopped", agents: shown } }, () => ({ sections: [
+        { title: "Not stopped", blocks: [{ kind: "lines", lines: [{ text: "Nothing was stopped.", tone: "hint" }] }] },
+      ] }));
+      return;
+    }
   }
-  const result = await stopInstalled(paths, home);
-  writeResult(presentation, { command: "daemon stop", target: { unit: result.unit }, result: { ...result, state: "stopped", agents: agents.length } }, () => ({ sections: [
+  const fresh = await runningAgentNames(paths);
+  if (fresh === undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the running agents could not be read again, so the background service was not stopped", { remedy: `run ${codeSpan(daemonCommandCopy("status", home))} and retry once it can be read` });
+  if (!sameNames(shown, fresh)) throw new CommandFailure("refused", "CONFLICT", `the running agents changed to: ${fresh.length ? fresh.join(", ") : "none"}. Nothing was stopped`, { remedy: "run the stop again so it names the current agents" });
+  const result = await stopInstalled(paths, home, fresh, () => runningAgentNames(paths));
+  writeResult(presentation, { command: "daemon stop", target: { unit: result.unit }, result: { ...result, state: "stopped", agents: fresh } }, () => ({ sections: [
     { title: "Stopped", blocks: [
       { kind: "fields", rows: [["Service", result.unit]] },
-      { kind: "lines", lines: [{ text: `The background service is stopped. It stays stopped through sign-out and a restart. Start it again with ${codeSpan(daemonCommandCopy("start", home))}. Nothing was removed.`, tone: "hint" }] },
+      { kind: "lines", lines: [{ text: `The background service is stopped. Start it again with ${codeSpan(daemonCommandCopy("start", home))}. Nothing was removed.`, tone: "hint" }] },
     ] },
   ] }));
-}
-
-function unitFileState(unit: string): string | undefined {
-  const read = nativeRun("systemctl", ["--user", "--no-ask-password", "--no-pager", "show", unit, "--property=UnitFileState", "--value"], daemonUserServiceEnv());
-  if (read.status !== 0) return undefined;
-  const state = read.stdout.trim();
-  return state || undefined;
 }
 
 async function status(args: ParsedArgs): Promise<void> {
@@ -249,18 +256,21 @@ async function status(args: ParsedArgs): Promise<void> {
     if (refusal !== e) throw asFailure(refusal, home);
     const installed = process.platform === "linux" && e instanceof EndpointRefusal && e.code === "NOT_RUNNING" ? readReceipt(paths) : undefined;
     if (e instanceof EndpointRefusal && installed && /^cotal-daemon(?:-[a-f0-9]{16})?\.service$/.test(installed.unit)) {
-      const file = unitFileState(installed.unit);
-      const stoppedByYou = file === "disabled" || file === "static";
-      throw new CommandFailure("refused", "TARGET_UNAVAILABLE", stoppedByYou ? "You stopped the background service. It stays installed, and it stays stopped through sign-out and a restart." : e.message, {
+      const stoppedByYou = personStopped(paths);
+      throw new CommandFailure("refused", "TARGET_UNAVAILABLE", stoppedByYou ? "You stopped the background service. It stays installed." : e.message, {
         remedy: stoppedByYou
           ? `start it again with ${codeSpan(daemonCommandCopy("start", home))}`
-          : `inspect the recorded service with ${codeSpan(`systemctl --user status ${installed.unit}`)}; run ${codeSpan(daemonCommandCopy("install", home))} to verify its installation and read its repair guidance, then ${codeSpan(daemonCommandCopy("start", home))}`,
+          : linuxAutostartWarning(paths, home) ?? `inspect the recorded service with ${codeSpan(`systemctl --user status ${installed.unit}`)}; run ${codeSpan(daemonCommandCopy("install", home))} to verify its installation and read its repair guidance, then ${codeSpan(daemonCommandCopy("start", home))}`,
         native: { code: e.code },
       });
     }
     if (process.platform === "win32" && e instanceof EndpointRefusal && e.code === "NOT_RUNNING") {
       const receipt = readReceipt(paths);
       const recorded = receipt?.mechanism === "scheduled-task" && receipt.daemonHome === home;
+      if (recorded && personStopped(paths)) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "You stopped the background service. It stays installed.", {
+        remedy: `start it again with ${codeSpan(daemonCommandCopy("start", home))}`,
+        native: { code: e.code },
+      });
       throw new CommandFailure("refused", "TARGET_UNAVAILABLE", e.message, {
         remedy: recorded
           ? `if the recorded task is still registered, start it with ${windowsDaemonRemedy("start", home)}. Read ${nativeDaemonLog(paths.state)} for its last launch output. If no log was created, inspect the task's state and last result in Task Scheduler`
@@ -268,11 +278,18 @@ async function status(args: ParsedArgs): Promise<void> {
         native: { code: e.code },
       });
     }
+    if (process.platform === "darwin" && e instanceof EndpointRefusal && e.code === "NOT_RUNNING" && personStopped(paths)) {
+      throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "You stopped the background service. It stays installed.", {
+        remedy: `start it again with ${codeSpan(daemonCommandCopy("start", home))}`,
+        native: { code: e.code },
+      });
+    }
     throw asFailure(e, home);
   }
   if (!reply.ok) throw new CommandFailure("failed", "OPERATION_FAILED", `the daemon refused the status request: ${reply.error.code} ${reply.error.message}`);
   const result = space ? { ...reply.result, agents: reply.result.agents?.filter(row => row.space === space), managers: [await managerViaDaemon({ paths, peerUid, peerPid }, { op: "manager-status", space }) as import("./protocol.js").HostedManager] } : reply.result;
-  writeResult(presentation, { command: "daemon status", target: space ? { space } : null, result }, statusView);
+  const warning = linuxAutostartWarning(paths, home);
+  writeResult(presentation, { command: "daemon status", target: space ? { space } : null, result, ...(warning ? { warnings: [{ code: "TARGET_UNAVAILABLE", target: null, message: warning }] } : {}) }, statusView);
 }
 
 /** Select the provider before approval or native setup effects. */
@@ -466,12 +483,16 @@ async function unitCommand(args: ParsedArgs, op: "install" | "uninstall"): Promi
       return;
     }
     const r = dry ? { ...planInstall(paths, home), state: "would-install" as const } : applyInstall(paths, home);
-    writeResult(presentation, { command: "daemon install", target: { unit: r.unit }, result: r }, () => ({ sections: [
-      { title: r.alreadyInstalled ? "Already installed" : dry ? "Would install" : "Installed", blocks: [
-        { kind: "fields", rows: [["Unit", r.unit], ["Path", r.unitPath], ["Digest", r.sha256], ["User", r.user], ...(r.mechanism === "systemd-user" ? [["Linger", r.lingerAlready ? "already enabled" : dry ? "would be enabled" : "enabled by this install"] as [string, string]] : []), ["Restart", r.restart], ["Started by", r.wantedBy], ...(r.daemonHome ? [["Daemon home", r.daemonHome] as [string, string]] : [])] },
+    const warning = dry ? undefined : linuxAutostartWarning(paths, home);
+    const autostart = warning === null ? linuxAutostartUnverified(r.unit, r.user) : warning;
+    const linger = warning === null ? "could not be verified" : r.lingerAlready ? "already enabled" : dry ? "would be enabled" : ("lingerEnabled" in r && r.lingerEnabled) ? "enabled by this install" : "not enabled";
+    const target = { unit: r.unit };
+    writeResult(presentation, { command: "daemon install", target, result: r, ...(autostart && presentation === "json" ? { warnings: [{ code: "TARGET_UNAVAILABLE", target, message: autostart }] } : {}) }, () => ({ sections: [
+      { title: autostart ? "Service recorded" : r.alreadyInstalled ? "Already installed" : dry ? "Would install" : "Installed", blocks: [
+        { kind: "fields", rows: [["Unit", r.unit], ["Path", r.unitPath], ["Digest", r.sha256], ["User", r.user], ...(r.mechanism === "systemd-user" ? [["Linger", linger] as [string, string]] : []), ["Restart", r.restart], [autostart ? "Configured target" : "Started by", r.wantedBy], ...(r.daemonHome ? [["Daemon home", r.daemonHome] as [string, string]] : [])] },
         { kind: "lines", lines: [{ text: dry
           ? "Nothing was written, enabled or started."
-          : `${r.mechanism === "systemd-user" ? "It starts at login, restarts on its own, and keeps running after you log out." : "It starts at login and recovers after an exit while you are signed in."} Read it with ${codeSpan(daemonCommandCopy("status", home))}, and remove it with ${codeSpan(daemonCommandCopy("uninstall", home))}.`, tone: "hint" }] },
+          : autostart ?? `${r.mechanism === "systemd-user" ? "It starts at login, restarts on its own, and keeps running after you log out." : "It starts at login and recovers after an exit while you are signed in."} Read it with ${codeSpan(daemonCommandCopy("status", home))}, and remove it with ${codeSpan(daemonCommandCopy("uninstall", home))}.`, tone: "hint" }] },
       ] },
     ] }));
     return;
@@ -492,6 +513,13 @@ async function unitCommand(args: ParsedArgs, op: "install" | "uninstall"): Promi
         ...("removedServiceRecords" in r ? [{ text: `Removed local service credentials and identity records: ${r.removedServiceRecords.length ? r.removedServiceRecords.join(", ") : "none remained"}. Remote records may remain; remove the computer in the dashboard to revoke its authority.`, tone: "hint" as const }] : [])] },
     ] },
   ] }));
+}
+
+function setupAutostartWarnings(paths: DaemonPaths, home: string | undefined, unit: string | undefined, target: unknown) {
+  if (!unit) return [];
+  const warning = linuxAutostartWarning(paths, home, unit);
+  const message = warning === null ? linuxAutostartUnverified(unit) : warning;
+  return message ? [{ code: "TARGET_UNAVAILABLE", target, message }] : [];
 }
 
 /** Connect a headless machine with one command: install, sign in, register, connect. */
@@ -527,7 +555,10 @@ async function setupCommand(args: ParsedArgs): Promise<void> {
     if (!idp) {
       let discovery;
       try { discovery = await exchangeDesktopRequest({ paths, peerUid, peerPid }, { op: "spaces", refresh: true }); }
-      catch { throw new CommandFailure("refused", "AUTH_REQUIRED", "The daemon cannot report its sign-in; pass --idp <url> to connect an account"); }
+      catch {
+        const remedy = linuxAutostartWarning(paths, home);
+        throw new CommandFailure("refused", "AUTH_REQUIRED", "The daemon cannot report its sign-in; pass --idp <url> to connect an account", remedy ? { remedy } : undefined);
+      }
       if (!discovery.ok || "event" in discovery || !("signedInProviders" in discovery.result)) throw new CommandFailure("refused", "AUTH_REQUIRED", "The daemon cannot report its sign-in; pass --idp <url> to connect an account");
       const providers = discovery.result.signedInProviders ?? [];
       if (!providers.length) throw new CommandFailure("refused", "AUTH_REQUIRED", "The daemon is not signed in; pass --idp <url> to connect an account");
@@ -545,7 +576,8 @@ async function setupCommand(args: ParsedArgs): Promise<void> {
         ? "Or open the Machines page in the Cotal Cloud dashboard, find this computer under Account computers, and turn on a space."
         : "You can also choose spaces for this computer in your provider's dashboard.",
     };
-    writeResult(presentation, { command: "daemon setup", target: { idp: idp! }, result: { ...r, ...guidance } }, () => ({ sections: [
+    const target = { idp: idp! };
+    writeResult(presentation, { command: "daemon setup", target, result: { ...r, ...guidance }, warnings: setupAutostartWarnings(paths, home, r.unit, target) }, () => ({ sections: [
       { title: "Connected to your account", blocks: [{ kind: "fields", rows: [["Account", r.label || "Signed in"], ["Computer", r.computer]] },
         { kind: "lines", lines: [guidance?.message ?? `Spaces using this computer: ${r.spaces.join(", ")}`] }] },
       ...(guidance ? [{ title: "Next", blocks: [{ kind: "commands" as const, items: [guidance.next] }, { kind: "lines" as const, lines: [guidance.dashboard] }] }] : []),
@@ -570,13 +602,15 @@ async function setupCommand(args: ParsedArgs): Promise<void> {
   } catch (e) {
     throw asFailure(e);
   }
-  writeResult(presentation, { command: "daemon setup", target: { space }, result: r }, () => ({ sections: [
+  const target = { space };
+  const warnings = setupAutostartWarnings(paths, home, r.unit, target);
+  writeResult(presentation, { command: "daemon setup", target, result: r, warnings }, () => ({ sections: [
     { title: r.manager?.state === "answering" ? "Ready to launch" : "Connected", blocks: [
       { kind: "fields", rows: [["Space", r.space], ...(r.manager?.instanceId ? [["Manager instance", r.manager.instanceId] as [string, string]] : []), ...(r.instanceId ? [["Instance", r.instanceId] as [string, string]] : []), ...(r.unit ? [["Unit", r.unit] as [string, string]] : [])] },
       { kind: "lines", lines: [
         ...r.steps.map((s) => ({ text: `${s.step}: ${s.outcome}`, tone: "hint" as const })),
         ...(r.manager ? [{ text: `Agents can now be launched on this computer from space ${r.space} through Manager instance ${r.manager.instanceId}.`, tone: "hint" as const }, { text: `Machine service: ${r.state}.`, tone: "hint" as const }] : []),
-        { text: `The daemon runs as a user service, restarts on its own and reconnects after a restart. Read it with ${codeSpan(daemonCommandCopy("service-status", home, [["--space", space]]))}, and close the connection with ${codeSpan(daemonCommandCopy("service-disconnect", home, [["--space", space]]))}.`, tone: "hint" as const },
+        { text: `${warnings.length ? "" : "The daemon runs as a user service, restarts on its own and reconnects after a restart. "}Read it with ${codeSpan(daemonCommandCopy("service-status", home, [["--space", space]]))}, and close the connection with ${codeSpan(daemonCommandCopy("service-disconnect", home, [["--space", space]]))}.`, tone: "hint" as const },
       ] },
     ] },
   ] }));
