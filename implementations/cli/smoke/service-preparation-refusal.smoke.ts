@@ -291,13 +291,13 @@ check("service remove of a stack member's definition refuses UNSUPPORTED, exit 2
   const pinned = mkdtempSync(join(home, "pinned-")), decoy = mkdtempSync(join(home, "decoy-")), ran = join(home, "ran.log"), file = join(home, "bare.json");
   for (const [dir, mark] of [[pinned, "pinned"], [decoy, "decoy"]]) writeFileSync(join(dir, "smoke-tick"), `#!/bin/sh\necho ${mark} >> ${ran}\nexec sleep 60\n`, { mode: 0o700 });
   writeFileSync(file, JSON.stringify({ schemaVersion: 1, space: "b1", launch: { type: "process", executable: "smoke-tick", args: [], cwd: root }, readiness: { type: "process", timeoutMs: 3000 } }));
-  const hostPath = process.env.PATH ?? "";
+  const hostPath = "/usr/bin:/bin";
   const refusedLookup = (r: ReturnType<typeof run>) => r.status === 2 && r.envelope?.error?.code === "UNSUPPORTED" && /this PATH has a relative or empty entry; nothing was saved/.test(r.envelope.error.message);
   const relative = run(["service", "add", "bare", "--file", file, "--space", "b1"], { PATH: `.:${pinned}:${hostPath}` });
   check("add with a relative PATH entry refuses the lookup UNSUPPORTED, exit 2", refusedLookup(relative), shown(relative));
   const empty = run(["service", "add", "bare", "--file", file, "--space", "b1"], { PATH: `${pinned}::${hostPath}` });
   check("add with an empty PATH entry refuses it the same way", refusedLookup(empty), shown(empty));
-  const missing = run(["service", "add", "bare", "--file", file, "--space", "b1"]);
+  const missing = run(["service", "add", "bare", "--file", file, "--space", "b1"], { PATH: hostPath });
   check("add of a name not on PATH refuses DEPENDENCY_UNAVAILABLE, exit 2", missing.status === 2 && missing.envelope?.error?.code === "DEPENDENCY_UNAVAILABLE", shown(missing));
   const afterRefused = run(["service", "--space", "b1"]);
   const definitionsNow = afterRefused.envelope?.result?.definitions as { name?: string }[] | undefined;
