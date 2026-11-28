@@ -308,6 +308,19 @@ check("typographic help used as an option value stays literal", helpValue.status
 const historyTypo = run(["history", "\u2013\u2013limit=10", "--json"]);
 check("the typographic history option correction retains the attached limit", historyTypo.status === 1 && historyTypo.stderr === ""
   && JSON.parse(historyTypo.stdout).error.remedy === "type the option with hyphens: --limit=10", shown(historyTypo));
+for (const [cmd, sub, args] of [
+  ["history", "limit", ["limit", "–server=nats://localhost:4222"]],
+  ["history", "limit", ["–creds=fixture", "limit"]],
+  ["history", "clear", ["clear", "--dry-run", "–limit=5"]],
+  ["service", "status", ["status", "broker", "–exec=fixture"]],
+] as const) {
+  const refused = run([cmd, ...args, "--json"]);
+  const error = JSON.parse(refused.stdout).error;
+  const help = /`cotal (help [\w -]+)`/.exec(error.remedy)?.[1];
+  const retry = help && run(help.split(" "));
+  check(`a pasted option outside ${cmd} ${sub} points to working scoped help`, refused.status === 1 && refused.stderr === ""
+    && error.code === "USAGE_INVALID" && help === `help ${cmd} ${sub}` && !!retry && retry.status === 0 && retry.stdout.includes(`cotal ${cmd} ${sub}`), shown(refused));
+}
 if (process.platform !== "win32") {
   const query = "reviewer's $HOME = usage";
   const refused = run(["docs", `\u2013\u2013search=${query}`]);
