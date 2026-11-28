@@ -222,6 +222,9 @@ const gate = (positionals: string[], values: Record<string, string | boolean> = 
         && resume.remedy === `run \`cotal run list --local\` with the original target options. ${correction}`, resume);
   }
   for (const verb of ["answer", "amend"]) {
+    const hosted = gate([verb, "bad/id", "/checkpoint:a#0"], { space: "beta", server, on, json: true, value: "true" });
+    c(`a malformed hosted ${verb} ID lists runs on the requested manager`, usageRefusal(hosted, idFormat) && isCommandFailure(hosted)
+      && hosted.remedy === `list the recorded runs with \`cotal run list --space beta --server '${server}' --on ${on} --json\`. Then replace only the run ID in the original command`, hosted);
     const got = gate([verb, "bad/id", "/checkpoint:a#0"], { local: true, space: "beta", server: "wss://broker.example/ws?token=private", by: "operator", value: "true" });
     c(`the local ${verb} remedy keeps the original target without repeating a private broker URL`,
       usageRefusal(got, idFormat) && isCommandFailure(got) && got.selfContained === true
