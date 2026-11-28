@@ -384,6 +384,10 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
           : req.op === "manager-status" ? managers.refresh(req.space) : managers.inspectLaunches(req.space));
         return;
       }
+      if (req.op === "manager-repair-cleanup") {
+        managerResult(() => managers.repairCleanup(req.space));
+        return;
+      }
       if (req.op === "managers-stop") {
         managerResult(async () => { await Promise.all(managers.all().map((manager) => managers.disconnect(manager.space))); return status(); });
         return;
