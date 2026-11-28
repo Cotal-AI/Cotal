@@ -984,6 +984,14 @@ export const scenarios = [
   { name: "ready", state: {}, act: connect },
   { name: "service-stop-confirmation", state: { installed: true, connected: true, signedIn: true, confirmNames: ["alpha", "beta"] }, act: async page => {
     await page.click("#open-settings");
+    const log = page.locator("#service-log summary");
+    await log.click();
+    await page.locator("#refresh-log").waitFor();
+    assert.equal(await page.locator("#stop-service").isHidden(), true);
+    assert.equal(await page.locator("#settings-versions").isHidden(), true);
+    await log.click();
+    await page.locator("#stop-service").waitFor();
+    assert.deepEqual(await page.evaluate(() => window.__renderState.powerRequests ?? []), []);
     await page.click("#stop-service");
     await page.locator("#service-confirmation").waitFor();
   }, expect: async page => {

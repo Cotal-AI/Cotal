@@ -187,7 +187,12 @@ footer { flex-shrink: 0; }
 .settings-card #settings-startup { padding-top: 4px; }
 .settings-card #settings-startup > h2 { margin-bottom: 0; }
 #service-log:not([open]) > :not(summary) { display: none; }
-#settings-panel:has(#service-log[open]) > :not(.settings-heading):not(#service-log) { display: none; }
+#settings-service-tools { display: flex; align-items: center; gap: var(--s-1); }
+#settings-service-tools > #service-log { flex: 1; min-width: 0; }
+#settings-service-tools #stop-service { min-height: 32px; }
+#settings-service-tools:has(#service-log[open]) #service-controls,
+#settings-service-tools:has(#service-confirmation:not([hidden])) #service-log,
+#settings-panel:has(#service-log[open]) > :not(.settings-heading):not(#settings-service-tools) { display: none; }
 #service-log-text { max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; padding: 12px; background: var(--paper); border: 1px solid var(--rule); }
 #service-log > p, #service-log > button { margin-top: 8px; }
 .status-pill { min-height: 32px; display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px; border: 2px solid var(--ink); border-radius: 999px; background: var(--card); }
