@@ -369,7 +369,7 @@ try {
     const out = strip(r.out);
     check(site.what,
       site.argv[0] === "describe" ? r.status === 1 && describePinRefusal(out) : r.status !== 0
-        && out.includes(`--on wants the manager INSTANCE id as \`cotal ps${site.argv[0] === "ps" ? ` --space ${space}` : ""}\` prints it`)
+        && out.includes(`--on wants the manager INSTANCE id as \`cotal ps --space ${space}\` prints it`)
         && /not the roster's principal id/.test(out)
         && /is a principal id/.test(out)
         && !/no describe reply|did not answer/i.test(out),
