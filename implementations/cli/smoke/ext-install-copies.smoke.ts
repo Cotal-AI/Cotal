@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -499,7 +499,7 @@ async function main(): Promise<void> {
       ["node-conditional", { ".": { node: { import: "./greet.mjs" }, default: "./fallback.mjs" } }],
     ] as const) {
       const dir = join(root, `exports-entry-${form}`);
-      const { prefix, cli } = sandbox(dir);
+      const { prefix, cli, env: sandboxEnv } = sandbox(dir);
       const source = join(dir, "example-extension");
       mkdirSync(source);
       const name = "cotal-example-greet";
@@ -531,7 +531,13 @@ registry.register({ kind: "command", name: "greet-fallback", summary: "Fallback 
       const before = readFileSync(manifestPath, "utf8");
       const noNpm = join(dir, "empty-path");
       mkdirSync(noNpm);
-      const unavailable = cli(["ext", "add", "./example-extension"], { PATH: noNpm });
+      // A Node that ships npm beside it supplies that npm when PATH has none. The refusal is for a
+      // computer with no npm at all, so this run uses the same Node binary from a tree without one.
+      const bareNode = join(dir, "bare-node", "bin", process.platform === "win32" ? "node.exe" : "node");
+      mkdirSync(join(dir, "bare-node", "bin"), { recursive: true });
+      copyFileSync(process.execPath, bareNode);
+      const unavailable = spawnSync(bareNode, [binary, "ext", "add", "./example-extension"],
+        { cwd: dir, env: { ...sandboxEnv, PATH: noNpm }, encoding: "utf8", timeout: 180_000 });
       assert.equal(unavailable.status, 2, unavailable.stderr);
       assert.match(unavailable.stderr, /DEPENDENCY_UNAVAILABLE/);
       assert.match(unavailable.stderr, /npm --version/);
