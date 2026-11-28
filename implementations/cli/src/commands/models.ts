@@ -48,7 +48,13 @@ export async function models(args: ParsedArgs): Promise<void> {
   const v = args.values as FlagValues<typeof modelsFlags>;
   const presentation = presentationOf(v);
   refuseControlCreds(v.creds, v.space);
-  const on = await managerPin(v, onRerun("cotal models", v, v.harness === undefined ? [] : ["--harness", v.harness]));
+  const option = (flag: string, value: string) => value.startsWith("-") ? [`${flag}=${value}`] : [flag, value];
+  const harness = v.harness === undefined ? [] : option("--harness", v.harness);
+  const output = presentation === "rich" ? [] : [`--${presentation}`];
+  const retry = v.server !== undefined && brokerAddressForDisplay(v.server) !== v.server
+    ? { remedy: "replace only the --on value in the original command with the full manager instance id" }
+    : onRerun("cotal models", v, [...harness, ...(v.refresh ? ["--refresh"] : []), ...output]);
+  const on = await managerPin(v, retry);
   const t = await resolveControlTarget(v, "control-caller-privileged", on, { onRefusal: "throw" });
   const target = { space: t.space, harness: v.harness ?? null, requestedInstanceId: on ?? null };
   const live = on === undefined && t.auth.bearer === undefined ? await refuseWithoutLiveManager(t.space, t.server, t.auth, target, "list its model catalogs") : undefined;
@@ -73,8 +79,7 @@ export async function models(args: ParsedArgs): Promise<void> {
         : {}),
     },
     (result) => {
-      const option = (flag: string, value: string) => value.startsWith("-") ? [`${flag}=${value}`] : [flag, value];
-      const base = onRerun("cotal models", {}, [...option("--space", result.space), ...(v.harness === undefined ? [] : option("--harness", v.harness))]);
+      const base = onRerun("cotal models", {}, [...option("--space", result.space), ...harness]);
       const server = v.server === undefined ? undefined : t.server;
       const atBroker = (command: string) => server !== undefined && brokerAddressForDisplay(server) !== server
         ? `${command} --server <url>` : onRerun(command, { server });
