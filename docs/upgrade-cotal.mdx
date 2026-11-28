@@ -352,8 +352,10 @@ finishes a pending extension reconciliation even when the CLI is already at the 
 It checks running-manager continuity before installation repair.
 On Linux, a supervisor in another user's installation or an isolated container does not add local
 custody. A supervisor that resolves to this installation still counts, including one launched
-through sudo. If attribution remains uncertain, update refuses with the process ID, numeric user
-ID and stop command before contacting an unselected remote Manager.
+through sudo. When a retained npm installation is renamed, update can identify it from the
+supervisor's live native PTY mapping. A supervisor from this installation still counts, and one
+from a separate installation does not. If attribution remains uncertain, update refuses with the
+process ID, numeric user ID and stop command before contacting an unselected remote Manager.
 From 0.167.1, an update run inside another account's controller project leaves that project's
 records and processes untouched and reports that continuity was not checked. It does not borrow
 the account's credentials or reconcile its configuration. Explicit space, server, credential and

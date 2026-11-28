@@ -218,6 +218,8 @@ async function checkRenamedManagerInstall(): Promise<void> {
   const { createRequire } = await import("node:module");
   const { dirname, relative } = await import("node:path");
   const { localUpdateManagers } = await import("../src/lib/update-managers.js");
+  const { supervisorMayServe } = await import("../src/lib/manager-proc.js");
+  const { recordMesh } = await import("@cotal-ai/workspace");
   const root = realpathSync(mkdtempSync(join(tmpdir(), "cotal-update-mapped-install-")));
   const repo = join(import.meta.dirname, "../../..");
   const archPackage = `@lydell/node-pty-linux-${process.arch}`;
@@ -265,14 +267,19 @@ async function checkRenamedManagerInstall(): Promise<void> {
     const generatedMapping = join(retained, "node_modules", archPackage, ptyFile);
     const alias = join(root, "alias"), aliasEntry = join(alias, "lib/node_modules/cotal-ai/dist/cotal.js");
     symlinkSync(own.prefix, alias);
-    const space = "mapped-manager-install", port = await freePort(), server = `nats://127.0.0.1:${port}`;
+    const space = `mapped-manager-install-${process.pid}`, port = await freePort(), server = `nats://127.0.0.1:${port}`;
+    const project = join(root, "project");
+    mkdirSync(join(project, ".cotal"), { mode: 0o700 });
+    process.env.COTAL_HOME = env.COTAL_HOME;
+    try { recordMesh({ space, server, root: project, mode: "open", origin: "manual", ts: new Date().toISOString() }); }
+    finally { process.env.COTAL_HOME = join(root, "updater"); }
     const store = mkdtempSync(join(root, SMOKE_BROKER_TOKEN));
     const broker = spawn("nats-server", ["-js", "-a", "127.0.0.1", "-p", String(port), "-sd", store], { env, stdio: "ignore" });
     const releaseBroker = teardownOnSignal(broker, store);
     try {
       await awaitBrokerReady(() => isReachable(server), { servers: server, attempts: 50, delayMs: 100 });
       for (const [entry, mapping, mode] of [[foreign.entry, foreign.mapping, "foreign"], [generated.entry, generatedMapping, "generation"], [aliasEntry, own.mapping, "local"]] as const) {
-        const child = spawn(process.execPath, [entry, "supervise", "--space", space, "--server", server], { cwd: join(root, "project"), env, stdio: ["ignore", "pipe", "pipe"] });
+        const child = spawn(process.execPath, [entry, "supervise", "--space", space, "--server", server], { cwd: project, env, stdio: ["ignore", "pipe", "pipe"] });
         const releaseChild = teardownOnSignal(child);
         let output = "";
         child.stdout.on("data", chunk => { output += chunk; });
@@ -287,7 +294,7 @@ async function checkRenamedManagerInstall(): Promise<void> {
           const settled = async (path = mapping) => {
             let stable = false;
             while (child.exitCode === null && Date.now() < deadline && !stable) {
-              stable = mapped(path) && exeReady();
+              stable = output.includes("manager up") && mapped(path) && exeReady();
               await new Promise(resolve => setTimeout(resolve, 25));
               stable &&= mapped(path) && exeReady();
             }
@@ -297,6 +304,8 @@ async function checkRenamedManagerInstall(): Promise<void> {
           if (mode === "foreign" || mode === "generation") {
             if (mode === "generation") {
               assert.deepEqual(localUpdateManagers({ space }, own.entry), [], "a self-updated foreign Manager does not block while its launch entry resolves");
+              assert.equal(supervisorMayServe(space, generated.entry), true, "the logical entry establishes custody before the move");
+              assert.equal(supervisorMayServe(space, own.entry), false, "a resolvable separate install is excluded before the move");
               const badId = join(generated.prefix, "lib/.cotal-generations/not-a-generation-id/cotal-ai");
               mkdirSync(dirname(badId), { recursive: true });
               renameSync(retained, badId);
@@ -318,12 +327,19 @@ async function checkRenamedManagerInstall(): Promise<void> {
             if (mode === "generation") {
               mkdirSync(prefix);
               assert.throws(() => localUpdateManagers({ space }, own.entry), new RegExp(`local Manager continuity cannot be established: Manager pid ${child.pid}`), "a directory at the old prefix is not inferred as a rename");
+              assert.throws(() => supervisorMayServe(space, own.entry), new RegExp(`supervise pid ${child.pid}`), "the target check also leaves an unproved move unresolved");
               rmdirSync(prefix);
             }
             assert.deepEqual(localUpdateManagers({ space }, own.entry), [], "a foreign Manager with a missing launch entry does not block");
             if (mode === "generation") {
-              const currentEntry = join(`${prefix}.moved`, relative(prefix, current), "dist/cotal.js");
-              assert.throws(() => localUpdateManagers({ space }, currentEntry), new RegExp(`Manager pid ${child.pid}.*has no proven CLI entry`), "an older own generation cannot be skipped as foreign");
+              const moved = (path: string) => join(`${prefix}.moved`, relative(prefix, path));
+              assert.ok(!existsSync(entry) && mapped(moved(mapping)), "the old launch path is gone and the native mapping points to the renamed prefix");
+              assert.equal(supervisorMayServe(space, own.entry), false, "the renamed foreign installation adds no custody for this space");
+              assert.equal(supervisorMayServe(`${space}-other`, moved(entry)), false, "the renamed supervisor does not count for another space");
+              for (const installedEntry of [moved(entry), moved(join(retained, "dist/cotal.js")), moved(join(current, "dist/cotal.js"))]) {
+                assert.equal(supervisorMayServe(space, installedEntry), true, "the renamed installation retains custody through either entry and across generations");
+                assert.ok(localUpdateManagers({ space }, installedEntry).some(manager => manager.pid === child.pid), "install-wide discovery retains the same running Manager");
+              }
             }
           } else {
             assert.ok(localUpdateManagers({ space }, own.entry).some(manager => manager.pid === child.pid), "a resolvable symlink into the installation retains Manager custody");
