@@ -92,9 +92,12 @@ try {
   check.ok(["cotal", "pnpm cotal"].some((launcher) =>
     textRead.stderr.includes(`\`${launcher} ps --space samplemesh --server ${server}\``)), textRead.stderr);
 
-  const empty = preview([...base, "--on", ""]);
-  check.equal(empty.status, 1, JSON.stringify(empty.envelope));
-  check.equal(empty.envelope.error?.code, "USAGE_INVALID");
+  for (const pin of ["", "local.sample"]) {
+    const refused = preview([...base, "--on", pin]);
+    check.equal(refused.status, 1, JSON.stringify(refused.envelope));
+    check.equal(refused.envelope.error?.code, "USAGE_INVALID");
+    check.ok(refused.envelope.error?.message?.includes(jsonRoster), refused.envelope.error?.message);
+  }
 
   const pin = "a".repeat(26);
   const valid = preview([...base, "--on", pin]);

@@ -49,7 +49,7 @@ import {
   type Presentation,
   type Report,
 } from "@cotal-ai/workspace";
-import { OFFICIAL_CLIENT_APPS, OFFICIAL_RUNTIMES, OFFICIAL_RUNTIME_TOOLS, extensionNames, materializeExtension } from "../ext-loader.js";
+import { OFFICIAL_CLIENT_APPS, OFFICIAL_RUNTIMES, OFFICIAL_RUNTIME_TOOLS, extensionNames, materializeExtension, nonReleaseCoreSkew } from "../ext-loader.js";
 import { agentSkillsHome, agentSkillsSkew, canonicalSkillsDir, installAgentSkills, validateAgentSkillsManifest, type AgentSkillsResult } from "../lib/agent-skills.js";
 import { cliVersion } from "../lib/version.js";
 import { seedWriterKind } from "../seed/paths.js";
@@ -73,7 +73,7 @@ import type { SetupStackStartResult } from "./setup-start.js";
 import { runtimeProviders } from "./runtimes.js";
 import { onInstanceId } from "../lib/control.js";
 import { signedInSpace } from "../lib/conversation-identity.js";
-import { addFromBundle, checkLocalSpace, checkSelfHostedSpace, recordLocalSpace, type LocalSpaceState, type SelfHostedSpace } from "./space-registration.js";
+import { addFromBundle, checkLocalSpace, checkSelfHostedSpace, projectRootKind, recordLocalSpace, type LocalSpaceState, type SelfHostedSpace } from "./space-registration.js";
 import { mkdirPrivate } from "../lib/private-directory.js";
 
 const ONBOARD_VERSION = "2";
@@ -316,8 +316,9 @@ function scriptedInputs(v: SetupValues, choices: readonly RuntimeChoice[]): Setu
     throw new MissingFlags(`setup asks nothing here, so every input is a flag: pass ${missing.map((flag) => `--${flag}`).join(", ")}`, remedy);
   }
   const project = resolve(v.project!);
-  const createProject = v.destination === "local" && v.yes === true && !existsSync(project);
-  if (!isDir(project) && !createProject) throw localDiagnostic(usage(`--project ${project} is not a directory`, "create the folder first, or pass an existing one"));
+  const kind = projectRootKind(project);
+  const createProject = kind === "missing" && v.destination === "local" && v.yes === true;
+  if (kind !== "directory" && !createProject) throw localDiagnostic(usage(`--project ${project} is not a directory`, kind === "missing" ? "create the folder first, or pass an existing one" : "pass an existing directory with --project"));
   return { destination: destinationOf(v.destination!), harness: v.harness!, runtimes: runtimeFlags(v.runtime ?? [], choices), project, createProject, space: v.space!, ...(v["connection-file"] === undefined ? {} : { connectionFile: v["connection-file"] }) };
 }
 
@@ -1282,7 +1283,13 @@ async function reconcileOtherConnectorSkills(
 export async function refreshConnectorInstalls(report?: (line: string) => void, selfUpdate = false): Promise<string[]> {
   const lines: string[] = [];
   const failures: string[] = [];
-  for (const connector of await setupConnectorSurface()) {
+  const names = [...new Set([...registry.all<Connector>("connector").map((c) => c.name), ...manifestExtensionNames("connector")])].sort();
+  for (const name of names) {
+    const connectorSkew = nonReleaseCoreSkew({ kind: "connector", name });
+    if (connectorSkew) { console.error(`! ${connectorSkew}`); continue; }
+    const connector = await materializeExtension<Connector>({ kind: "connector", name });
+    const setupSkew = connector.setup ? nonReleaseCoreSkew(connector.setup) : undefined;
+    if (setupSkew) { console.error(`! ${setupSkew}`); continue; }
     // Refresh owns installed state even when a harness executable disappeared. Its provider must
     // distinguish an absent integration from one it cannot update; availability must not hide it.
     const refresh = (await connectorSetupProvider(connector))?.refresh;
@@ -1362,6 +1369,8 @@ async function setUpClients(space: string, narrate: boolean, interactive: boolea
 export async function refreshClientInstalls(): Promise<string[]> {
   const lines: string[] = [];
   for (const name of extensionNames("client-setup")) {
+    const skew = nonReleaseCoreSkew({ kind: "client-setup", name });
+    if (skew) { console.error(`! ${skew}`); continue; }
     const refresh = (await materializeExtension<ClientSetupProvider>({ kind: "client-setup", name })).refresh;
     if (refresh) lines.push(`${refresh.title}: ${await refresh.run({ cotal: selfArgv() })}`);
   }

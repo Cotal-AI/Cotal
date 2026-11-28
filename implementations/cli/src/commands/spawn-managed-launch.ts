@@ -169,6 +169,7 @@ export async function launchManagedPersona(
   // when `--name` is given it OVERRIDES the file's `name:` (foreground's `requested`), threaded
   // as the op's `identity` so it is never silently dropped in detached mode.
   let on = await managerPin(values, spawnRerun(values, positionals));
+  const pinAdvice = { canOmitPin: values.detach === true };
   // From a managed seat's own shell the launch is the SEAT's, as its `cotal_spawn` tool is: the
   // manager records the seat as the spawner, so the seat can stop the child it asked for (#718).
   // `--on` keeps the pin on that path too.
@@ -190,7 +191,7 @@ export async function launchManagedPersona(
     const probe = await resolveControlTarget(flags, "control-caller-privileged", on, { onRefusal: "throw" });
     const pin = on ?? probe.auth.managerInstanceId;
     if (pin !== undefined) {
-      if (!probe.auth.bearer) await refuseUnregisteredManager(probe.space, probe.server, probe.auth, pin);
+      if (!probe.auth.bearer) await refuseUnregisteredManager(probe.space, probe.server, probe.auth, pin, pinAdvice);
       on = pin;
       const selection = await managerSelection(values, pin, probe);
       if (selection.manager.host !== hostname()) {
@@ -224,7 +225,7 @@ export async function launchManagedPersona(
   }
   const live = on === undefined && !t.auth.bearer ? await refuseWithoutLiveManager(t.space, t.server, t.auth, { space: t.space, managerInstanceId: null, managerEpoch: null }, "launch an agent") : undefined;
   // A pin the registry does not list is refused at once; only a registered manager is waited on.
-  if (on !== undefined && !t.auth.bearer) await refuseUnregisteredManager(t.space, t.server, t.auth, on);
+  if (on !== undefined && !t.auth.bearer) await refuseUnregisteredManager(t.space, t.server, t.auth, on, pinAdvice);
   if (values.runtime !== undefined) await refuseRuntimeHere(values.runtime.trim(), t, on ?? t.auth.managerInstanceId, live);
   migrateProjectTrust();
   const { ref, from: personaFrom } = spawnPersona(values.config, positionals, { space: t.space, preferences: cachedPreferences() });

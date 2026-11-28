@@ -1,5 +1,33 @@
 # @cotal-ai/runtime
 
+## 0.185.1
+
+### Patch Changes
+
+- bdfa4e4: Keep the selected broker, caller and output format when a hosted workflow answer or amendment points to the journal for a missing step.
+- 6473266: Keep the target and output format in the run list suggested when a hosted answer or amendment has a malformed run ID.
+- 816333b: Preserve the error code when a command reports a failure alongside its findings, including credential health checks. Keep the findings and diagnostic text out of command telemetry.
+- Updated dependencies [ec13d0c]
+- Updated dependencies [8ffcff5]
+- Updated dependencies [8ffcff5]
+- Updated dependencies [33722af]
+- Updated dependencies [816333b]
+  - @cotal-ai/workspace@0.185.1
+  - @cotal-ai/core@0.185.1
+  - @cotal-ai/lang@0.185.1
+
+## 0.185.0
+
+### Patch Changes
+
+- 4def782: Report an invalid offline workflow as a validation refusal in command telemetry. The file name and detailed findings stay in the local report.
+- Updated dependencies [4def782]
+- Updated dependencies [9708a08]
+- Updated dependencies [658b202]
+  - @cotal-ai/workspace@0.185.0
+  - @cotal-ai/core@0.185.0
+  - @cotal-ai/lang@0.185.0
+
 ## 0.184.1
 
 ### Patch Changes

@@ -778,7 +778,7 @@ export function managerRefusal(command: string, space: string, args: Record<stri
   const remedy = busy ? { remedy: `wait until one of them has activated, then run ${command === "run-resume" ? "the resume" : "the start"} again; \`cotal run\` lists a run once it has` }
     : resumeBlocked ? { remedy: `read the run's recorded state with \`cotal run show ${args.runId}${selection}\`` }
     : err?.code === "not-found" && command === "run-status" ? { remedy: journalIdRemedy("show", { ...values, space }) }
-    : err?.code !== "not-found" ? {} : { remedy: command === "run-answer" && typeof args?.runId === "string" && !missingRun ? `read the run's ${args.amend === true ? "answers" : "open requests"} with \`cotal run show ${args.runId}${selection}\`` : `list the recorded runs with \`cotal run${selection}${listSelection}\`` };
+    : err?.code !== "not-found" ? {} : { remedy: command === "run-answer" && typeof args?.runId === "string" && !missingRun ? missingStepRead(args.runId, args.amend === true, { ...values, space, endpoint: typeof args.endpoint === "string" ? args.endpoint : values.endpoint }) : `list the recorded runs with \`cotal run${selection}${listSelection}\`` };
   if (code) {
     const problems = err?.details?.filter((d) => d.kind === LANG_PROBLEM_DETAIL_KIND);
     if (problems?.length) return new CommandFailure("refused", "SCHEMA_INVALID", message, {
@@ -1207,6 +1207,16 @@ function journalIdRemedy(verb: string, values: RunValues): string {
   return `${codeSpan(`cotal run${target}${output}`)} lists the runs; run ${codeSpan(`cotal run ${verb} <run-id>${target}${retryFlag("limit", values.limit)}${output}`)}`;
 }
 
+function missingStepRead(runId: string, amend: boolean, values: RunValues): string {
+  const read = `read the run's ${amend ? "answers" : "open requests"} with `;
+  const show = `cotal run show ${shellPath(runId)}`;
+  const output = values.json ? " --json" : values.plain ? " --plain" : "";
+  if (values.server !== undefined && brokerAddressForDisplay(values.server) !== values.server)
+    return `${read}${codeSpan(show + output)}, keeping the original target options`;
+  const target = (["space", "on", "endpoint", "server", "creds"] as const).map((flag) => retryFlag(flag, values[flag])).join("");
+  return read + codeSpan(show + target + output);
+}
+
 function managerPinRemedy(values: RunValues): string {
   const retry = "then repeat the original command with --on <instance> and all other options unchanged";
   if (values.creds !== undefined || (values.server !== undefined && brokerAddressForDisplay(values.server) !== values.server))
@@ -1245,8 +1255,8 @@ export function workflowArguments(args: ParsedArgs): { values: RunValues; verb: 
     try { assertIdToken(first, "run id"); } catch {
       const message = `run ${raw}: ${JSON.stringify(boundedValue(first, SHOWN_VALUE_MAX))} is not a run id, which is 1 to 64 letters, digits, "_" or "-"`;
       if (verb === "journal") usage(message, journalIdRemedy(raw, values));
-      if (verb === "migrate" || verb === "resume" || (values.local === true && ["answer", "amend", "revoke"].includes(verb)))
-        usage(message, `${runInventory(values, verb === "resume" && !values.local ? "hosted" : "local")}. Then replace only the run ID in the original command`);
+      if (verb !== "revoke" || values.local === true)
+        usage(message, `${runInventory(values, verb === "migrate" || values.local ? "local" : "hosted")}. Then replace only the run ID in the original command`);
       usage(`${message}; \`cotal run\` lists them`);
     }
   }

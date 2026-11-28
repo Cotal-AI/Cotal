@@ -1,5 +1,16 @@
 # @cotal-ai/core
 
+## 0.185.1
+
+### Patch Changes
+
+- 8ffcff5: Prepare backup, restore, retention, and deletion for isolated plugin channel history without enabling it in any space.
+- 8ffcff5: Prepare isolated plugin channel permissions without changing grants in existing spaces.
+
+## 0.185.0
+
+No changes in this release.
+
 ## 0.184.1
 
 ### Patch Changes
