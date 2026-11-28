@@ -509,8 +509,9 @@ async function foregroundCrashKeepsRecord(): Promise<void> {
     check("a killed broker makes the foreground `up` exit 5, a failed run's code, not Node's unsettled-await 13", exitCode === 5, { exitCode, stdout, stderr });
     check("...stderr names 'exited unexpectedly'", /exited unexpectedly/.test(stderr), stderr);
     check("...and 'stays recorded'", /stays recorded/.test(stderr), stderr);
-    check("...and the repair command naming this space", stderr.includes(`cotal up --server ${fixture.server} --space ${space}`), stderr);
-    check("...in the recorded mesh's whole line, with no claim that the exit came before the record", stderr.includes(`✗ nats-server exited unexpectedly (signal SIGKILL); the mesh "${space}" stays recorded (\`cotal meshes\` lists it offline); log: see the terminal output above; repair: \`cotal up --server ${fixture.server} --space ${space}\``) && !stderr.includes("before the mesh"), stderr);
+    const repair = `cotal up --foreground --server ${fixture.server} --space ${space}`;
+    check("...and the foreground repair command naming the same broker and space", stderr.includes(repair), stderr);
+    check("...in the recorded mesh's whole line, with no claim that the exit came before the record", stderr.includes(`✗ nats-server exited unexpectedly (signal SIGKILL); the mesh "${space}" stays recorded (\`cotal meshes\` lists it offline); log: see the terminal output above; repair: \`${repair}\``) && !stderr.includes("before the mesh"), stderr);
     const meshes = cotal(fixture, ["meshes"]);
     check("`cotal meshes` tags the crashed mesh offline", new RegExp(`${space}[^\n]*offline`).test(`${meshes.stdout}`), meshes.stdout);
 
