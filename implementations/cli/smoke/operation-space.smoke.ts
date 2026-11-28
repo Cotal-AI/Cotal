@@ -267,9 +267,10 @@ for (const [verb, ...args] of [["stop", "target"], ["attach", "target"], ["statu
       refused.status === 1 && refused.stderr.includes(`\`cotal ps --space elsewhere --server ${server}\``) && !refused.stderr.includes("`cotal ps`"), shown(refused));
   }
 }
-const createPin = cotal("persona", "create", "h1", "--prompt", "keep this definition private", "--on", "bad", "--space", "opsp", "--json");
+const createPin = cotal("persona", "create", "h1", "--prompt", "keep this definition private", "--on", "bad", "--space", "opsp", "--server", "nats://127.0.0.1:39200", "--json");
 check("persona create with a malformed pin tells JSON callers to replace only the original --on value",
   createPin.status === 1 && createPin.envelope?.error?.code === "USAGE_INVALID" &&
+  (createPin.envelope.error.remedy ?? "").includes("`cotal ps --space opsp --server nats://127.0.0.1:39200 --json`") &&
   (createPin.envelope.error.remedy ?? "").includes("replace only the --on value in the original command") &&
   !createPin.stdout.includes("cotal persona create h1 --on") && !createPin.stdout.includes("keep this definition private"), shown(createPin));
 // #7644: a principal id, an empty value and an endpoint's malformed --on are refused while the
@@ -392,6 +393,29 @@ if (process.platform !== "win32") {
       refused.envelope.error.message === `the editor ${JSON.stringify(visual)} was not found - not saved` &&
       readdirSync(drafts).length === 0 && readFileSync(persona, "utf8") === saved, shown(refused));
   }
+  for (const code of [126, 127]) {
+    const edited = jsonEdit(`sh '${editorScript(`shell-${code}`, `printf 'extra\\n' >> "$1"; exit ${code}`)}'`);
+    const [dir] = readdirSync(drafts), file = join(drafts, dir ?? "", "rev.md");
+    check(`a shell editor that changed the draft before exit ${code} reports the retained bytes`,
+      edited.status === 0 && edited.envelope?.outcome === "no-op" && edited.stdout.includes(file) && existsSync(file) &&
+      readFileSync(file, "utf8") === saved + "extra\n" && readFileSync(persona, "utf8") === saved, shown(edited));
+    if (dir) rmSync(join(drafts, dir), { recursive: true });
+  }
+  const moved = jsonEdit(editorScript("ed-save-as", `printf 'extra\\n' >> "$1"; mv "$1" "$1.copy"`));
+  const [folder] = readdirSync(drafts), copy = join(drafts, folder ?? "", "rev.md.copy");
+  check("a missing editor draft names the private folder and leaves a saved-as copy there intact",
+    moved.status === 2 && moved.envelope?.error?.code === "TARGET_NOT_FOUND" && moved.envelope.error.message?.includes("draft") === true &&
+    !!folder && moved.envelope.error.remedy?.includes(dirname(copy)) === true && existsSync(copy) && readFileSync(copy, "utf8") === saved + "extra\n" && readFileSync(persona, "utf8") === saved, shown(moved));
+  if (folder) rmSync(join(drafts, folder), { recursive: true });
+  if (process.getuid?.() !== 0) for (const code of [0, 3]) {
+    const refused = jsonEdit(editorScript(`unreadable-${code}`, `printf 'extra\\n' >> "$1"; chmod 000 "$1"; exit ${code}`));
+    const [dir] = readdirSync(drafts), file = join(drafts, dir ?? "", "rev.md");
+    if (existsSync(file)) chmodSync(file, 0o600);
+    check(`an unreadable edit after exit ${code} leaves recoverable bytes at the repair path`,
+      refused.status === 2 && refused.envelope?.error?.code === "PERMISSION_DENIED" && refused.envelope.error.remedy?.includes(file) === true &&
+      existsSync(file) && readFileSync(file, "utf8") === saved + "extra\n" && readFileSync(persona, "utf8") === saved, shown(refused));
+    if (dir) rmSync(join(drafts, dir), { recursive: true });
+  }
   const reportingEditor = editorScript("editor with spaces", `test "$1" = --wait && test -f "$2" || exit 1
 printf 'Editor stdout\n'
 printf 'Editor stderr\n' >&2`);
@@ -436,7 +460,7 @@ const catalog = dirname(agentFilePath(root, "default"));
 const noName = cotal("spawn", "nosuch", "--dry-run", "--json");
 check("spawn --dry-run of a missing name is TARGET_NOT_FOUND, naming the catalog and --file",
   noName.status === 2 && noName.envelope?.error?.code === "TARGET_NOT_FOUND" && noName.envelope.error.message === `no persona "nosuch" in ${catalog} (mesh "opsp")`
-    && noName.envelope.error.remedy === "pass a catalog name, or a persona file elsewhere with `--file <persona.md>`", shown(noName));
+    && noName.envelope.error.remedy === "list the catalog with `cotal persona --space opsp --json`, then pass a name from it, or a persona file with `--file <persona.md>`", shown(noName));
 const noFile = cotal("spawn", "--file", "missing.md", "--dry-run", "--json");
 check("spawn --dry-run of a missing --file names the file it checked",
   noFile.status === 2 && noFile.envelope?.error?.code === "TARGET_NOT_FOUND" && noFile.envelope.error.message === `no persona "missing.md": ${join(root, "missing.md")} was not found`, shown(noFile));

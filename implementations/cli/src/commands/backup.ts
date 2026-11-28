@@ -8,7 +8,7 @@ import type { NatsConnection } from "@nats-io/transport-node";
 import {
   downloadStreamSnapshot,
   oneLine,
-  spaceBackupInventory,
+  readPluginMaintenanceState,
   validateCanonicalBackupStreamConfig,
   validateBackupStreamState,
   validatePersistentConsumerInventory,
@@ -188,11 +188,19 @@ function requireReady(root: string, storeDir: string, named: boolean): Maintenan
   return record;
 }
 
-async function inspectionConnection(broker: IsolatedBroker): Promise<NatsConnection> {
-  return connectIsolatedBroker(broker, broker.initialLogin);
+async function inspectionConnection(broker: IsolatedBroker, space: string, selected: SpaceBackupSelection, open: boolean): Promise<{ nc: NatsConnection; pluginChannels: boolean }> {
+  if (open) return { nc: await connectIsolatedBroker(broker, broker.initialLogin), pluginChannels: false };
+  const stateReader = await connectIsolatedBroker(broker, broker.initialLogin);
+  let pluginChannels: boolean;
+  try {
+    pluginChannels = (await readPluginMaintenanceState(stateReader, space)).state.enabled;
+  } finally { await drainAndClose(stateReader).catch(() => {}); }
+  const login = await broker.addLogin({ profile: "backup", scope: { operation: "inspect", selection: selected, pluginChannels } });
+  return { nc: await connectIsolatedBroker(broker, login), pluginChannels };
 }
 
-async function collectInventory(nc: NatsConnection, space: string, selected: SpaceBackupSelection, held: readonly string[], openBackup: boolean): Promise<{
+async function collectInventory(nc: NatsConnection, space: string, selected: SpaceBackupSelection, mode: MaintenanceReadyRecord["mode"], pluginChannels: boolean): Promise<{
+  held: readonly string[];
   checkpoints: PersistentConsumerCheckpoint[];
 }> {
   const requestPage = async <T>(subject: string, offset: number): Promise<T & { total: number; offset: number; limit: number }> => {
@@ -218,12 +226,11 @@ async function collectInventory(nc: NatsConnection, space: string, selected: Spa
     offset = next;
   }
   // The clone is a stopped store on a fresh broker, so the memory-backed presence bucket is gone.
-  validateSpaceBackupInventory(space, streamNames, { atRest: true });
-  const inventory = spaceBackupInventory(space);
-  const expected = held;
+  const inventory = validateSpaceBackupInventory(space, streamNames, { atRest: true, pluginChannels });
+  const held = artifactStreams({ format: BACKUP_MANIFEST_FORMAT, space, selection: selected, mode }, inventory);
   const consumersByStream: Record<string, ConsumerInfo[]> = {};
   const statesByStream: Record<string, BackupStreamState> = {};
-  for (const stream of expected) {
+  for (const stream of held) {
     const infoMessage = await nc.request(`$JS.API.STREAM.INFO.${stream}`, "{}", { timeout: 10_000 });
     const streamInfo = JSON.parse(infoMessage.string()) as {
       state?: Readonly<Record<string, unknown>>;
@@ -252,7 +259,7 @@ async function collectInventory(nc: NatsConnection, space: string, selected: Spa
     const consumers = consumersByStream[registry] ?? [];
     if (consumers.some((consumer) => !isStoppedKvWatcher(registry, consumer)))
       throw new Error(`${registry} has an unsupported consumer`);
-    return { checkpoints: [] };
+    return { held, checkpoints: [] };
   }
   const backedConsumers = Object.fromEntries(held.map((stream) => {
     const consumers = consumersByStream[stream] ?? [];
@@ -261,7 +268,7 @@ async function collectInventory(nc: NatsConnection, space: string, selected: Spa
         throw new Error(`${stream}/${consumer.name} has an unsupported stopped KV watcher config: ${JSON.stringify(consumer.config)}`);
     return [stream, consumers.filter((consumer) => !isStoppedKvWatcher(stream, consumer))];
   }));
-  return { checkpoints: validatePersistentConsumerInventory(space, backedConsumers, statesByStream, held, openBackup) };
+  return { held, checkpoints: validatePersistentConsumerInventory(space, backedConsumers, statesByStream, held, mode === "open") };
 }
 
 export function isStoppedKvWatcher(stream: string, consumer: ConsumerInfo): boolean {
@@ -376,14 +383,20 @@ function canonicalFuturePath(path: string): string {
 /** Project missing components from the closest existing ancestor, unless it is a dangling link. */
 function canonicalMissingBackupPath(path: string): string | undefined {
   let ancestor = dirname(path);
-  while (!lstatSync(ancestor, { throwIfNoEntry: false })) {
+  let entry = lstatSync(ancestor, { throwIfNoEntry: false });
+  while (!entry) {
     const parent = dirname(ancestor);
     if (parent === ancestor) return undefined;
     ancestor = parent;
+    entry = lstatSync(ancestor, { throwIfNoEntry: false });
   }
   try { return join(realpathSync.native(ancestor), relative(ancestor, path)); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    if (entry.isSymbolicLink()) throw new CommandFailure("refused", "TARGET_NOT_FOUND", `the backup destination passes through ${codeSpan(shellWord(ancestor))}, a link whose target does not exist; nothing was written`, {
+      target: { directory: path, folder: dirname(path), missing: "folder", link: ancestor }, native: { code: "ENOENT" },
+      remedy: "repair the linked folder or choose a destination in an existing directory",
+    });
     return undefined;
   }
 }
@@ -416,8 +429,7 @@ function assertDestinationTraversable(destinationPath: string, folder: string): 
 
 /** Refuse a destination restore would refuse: the journal directory and both lock paths.
  *  A sibling directly under `.cotal/maintenance` is not one of those paths. */
-function assertReservedMaintenanceDestination(root: string, destinationPath: string, missingFolder: boolean): void {
-  const artifact = missingFolder ? canonicalMissingBackupPath(destinationPath) : canonicalFuturePath(destinationPath);
+function assertReservedMaintenanceDestination(root: string, destinationPath: string, artifact: string | undefined): void {
   if (!artifact) return;
   const { versionDir, lock, reaper } = maintenancePaths(root);
   const reserved = [
@@ -432,15 +444,18 @@ function assertReservedMaintenanceDestination(root: string, destinationPath: str
   throw new CommandFailure("refused", "USAGE_INVALID", `the backup destination ${destinationPath} ${relation} ${what}${relation === "is" ? "" : ` ${path}`}; nothing was written`, { target: { directory: destinationPath, overlaps: path }, remedy: `name a destination outside ${path}`, selfContained: true });
 }
 
-function assertBackupPaths(root: string, source: string, destinationPath: string): void {
-  const artifact = canonicalFuturePath(destinationPath);
-  const attempts = resolve(root, ".cotal", "maintenance", "attempts");
-  if (overlaps(source, attempts)) throw new Error("preserved source must not overlap the maintenance attempt directory");
-  if (overlaps(artifact, source)) throw new Error("backup destination must not overlap the preserved source store");
+function assertOutsideAttempts(artifact: string, attempts: string, destinationPath: string): void {
   if (overlaps(artifact, attempts))
     throw new CommandFailure("refused", "USAGE_INVALID", `the backup destination ${destinationPath} overlaps the maintenance attempt directory ${attempts}. No backup was created.`, {
       target: { directory: destinationPath, attemptId: null, priorClaimAttemptId: null }, remedy: `name a destination outside ${attempts}`, selfContained: true,
     });
+}
+
+function assertBackupPaths(attempts: string, source: string, destinationPath: string): void {
+  const artifact = canonicalFuturePath(destinationPath);
+  if (overlaps(source, attempts)) throw new Error("preserved source must not overlap the maintenance attempt directory");
+  if (overlaps(artifact, source)) throw new Error("backup destination must not overlap the preserved source store");
+  assertOutsideAttempts(artifact, attempts, destinationPath);
 }
 
 async function snapshotStream(
@@ -644,8 +659,8 @@ async function createBackup(args: ParsedArgs, observed: BackupObservation): Prom
     throw new CommandFailure("refused", "CONFLICT", partial ? `the backup destination ${destinationPath} is the partial artifact of interrupted backup attempt ${partial}; backup create writes only a new directory` : "the backup destination already exists; backup create writes only a new directory", { target: { directory: destinationPath }, remedy: partial ? `remove it with \`cotal backup recover ${partial} --yes\`, then run this create again` : "name a directory that does not exist yet" });
   }
   const missingFolder = missingBackupPath(destinationPath) === "folder";
-  assertReservedMaintenanceDestination(root, destinationPath, missingFolder);
   const artifact = missingFolder ? canonicalMissingBackupPath(destinationPath) : canonicalFuturePath(destinationPath);
+  assertReservedMaintenanceDestination(root, destinationPath, artifact);
   // A destination the preserved store holds, or one in a folder this account cannot write, is refused
   // here, before the lock, so it leaves no attempt behind.
   const preserved = journal.state === "ready" || journal.state === "claimed" ? journal.source.path : undefined;
@@ -657,6 +672,8 @@ async function createBackup(args: ParsedArgs, observed: BackupObservation): Prom
     .find((path) => overlaps(artifact, path));
   if (cleaned)
     throw new CommandFailure("refused", "USAGE_INVALID", `the backup destination ${destinationPath} is inside ${cleaned}, which \`cotal clean all\` removes; nothing was written`, { target: { directory: destinationPath, removedBy: cleaned }, remedy: `name a destination outside ${cleaned}`, selfContained: true });
+  const attempts = resolve(canonicalRoot(root), ".cotal", "maintenance", "attempts");
+  if (artifact) assertOutsideAttempts(artifact, attempts, destinationPath);
   if (missingFolder)
     throw new CommandFailure("refused", "TARGET_NOT_FOUND", `there is no folder ${folder} to create the backup in; nothing was written`, { target: { directory: destinationPath, folder, missing: "folder" }, remedy: "create that folder first; backup create makes only the artifact's own folder" });
   try { accessSync(folder, constants.W_OK | constants.X_OK); }
@@ -707,7 +724,7 @@ async function createBackup(args: ParsedArgs, observed: BackupObservation): Prom
       observed.mutationAttempted = true;
     }
     ready = requireReady(root, storeDir, values["store-dir"] !== undefined);
-    assertBackupPaths(root, ready.source.path, destinationPath);
+    assertBackupPaths(attempts, ready.source.path, destinationPath);
     // The journal is ready with no live claim, and the destination is proven disjoint from the
     // attempts directory: any attempts-dir content is dead-attempt residue.
     sweepAttemptResidue(root);
@@ -756,7 +773,7 @@ async function createBackup(args: ParsedArgs, observed: BackupObservation): Prom
       auth,
       deadline,
       label: "backup",
-      initialScope: { profile: "backup", scope: { operation: "inspect", selection: selected } },
+      initialScope: { profile: "backup", scope: ready.mode === "open" ? { operation: "inspect", selection: selected } : { operation: "plugin-state" } },
       attemptId,
     });
     recordMaintenanceClaimResources(lock, {
@@ -771,14 +788,8 @@ async function createBackup(args: ParsedArgs, observed: BackupObservation): Prom
     releaseMaintenanceLock(lock);
     lock = undefined as never;
 
-    const held = artifactStreams({ format: BACKUP_MANIFEST_FORMAT, space: ready.space, selection: selected, mode: ready.mode });
-    const inspect = await inspectionConnection(broker);
-    let checkpoints;
-    try {
-      ({ checkpoints } = await collectInventory(inspect, ready.space, selected, held, ready.mode === "open"));
-    } finally {
-      await drainAndClose(inspect).catch(() => {});
-    }
+    const { nc: inspect, pluginChannels } = await inspectionConnection(broker, ready.space, selected, ready.mode === "open");
+    const { held, checkpoints } = await collectInventory(inspect, ready.space, selected, ready.mode, pluginChannels).finally(() => drainAndClose(inspect).catch(() => {}));
     if (process.env.COTAL_SMOKE_FAIL_BACKUP_STAGE === "initiation")
       throw new Error("smoke-injected failure at snapshot initiation");
     const files: BackupFileRecord[] = [];
