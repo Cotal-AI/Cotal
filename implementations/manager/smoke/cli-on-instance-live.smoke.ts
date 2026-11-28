@@ -119,6 +119,7 @@ const home = join(dir, "home");
 // Private, as cotal creates its own home: the local-record store refuses a group- or world-readable one.
 mkdirSync(home, { recursive: true, mode: 0o700 });
 process.env.COTAL_HOME = home;
+process.env.DO_NOT_TRACK = "1"; // Fixture CLI calls must not create a telemetry identity or send events.
 const mkRoot = (tag: string): string => {
   const r = join(dir, tag);
   mkdirSync(join(r, ".cotal", "agents"), { recursive: true });
@@ -859,7 +860,6 @@ try {
   console.log("\n13. invoke --timeout bounds the contract read of an endpoint nothing serves");
   const unservedMessage = "no instance of nosuch answered its contract read within the 1000ms --timeout, so nothing is serving it, none could be reached, or the deadline was too short";
   const timeoutRemedy = "rerun the original command with `--timeout 10000`, keeping all other arguments and flags unchanged";
-  const unservedRemedy = `start the service that serves nosuch, then run the command again, or ${timeoutRemedy}. \`cotal service --space ${space}\` lists this space's services`;
   let startedAt = performance.now();
   const unserved = await cotal(["invoke", "nosuch", "ping", "--timeout", "1000", "--space", space], root1);
   const unservedMs = Math.round(performance.now() - startedAt);
@@ -882,7 +882,7 @@ try {
   const expectedEnv = {
     schemaVersion: 1, command: "invoke", target: { space, endpoint: "nosuch", command: "ping", requestedInstanceId: null, requestId: "<id>", accepted: null },
     outcome: "refused", completeness: "not-checked", result: null, warnings: [],
-    error: { code: "TARGET_UNAVAILABLE", message: unservedMessage, remedy: unservedRemedy, cause: { code: "deadline-exceeded" } },
+    error: { code: "TARGET_UNAVAILABLE", message: unservedMessage, remedy: `start the service that serves nosuch, then run the command again, or ${timeoutRemedy}. \`cotal service --space ${space} --json\` lists this space's services`, cause: { code: "deadline-exceeded" } },
   };
   check("...and its --json envelope keeps its shape, within 5s",
     unservedJson.status === 2 && unservedJsonMs < 5000 && typeof unservedEnv?.target?.requestId === "string" &&
