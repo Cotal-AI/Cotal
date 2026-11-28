@@ -59,8 +59,7 @@ if (process.platform === "linux") {
   const resolvedConfig = realpathSync(config);
   const unitName = `cotal-daemon-${createHash("sha256").update(resolvedHome).digest("hex").slice(0, 16)}.service`;
   const unitPath = join(resolvedConfig, "systemd", "user", unitName);
-  const node = process.execPath;
-  const unitBytes = `[Unit]\nDescription=Cotal daemon smoke\n[Service]\nEnvironment=PATH="/usr/bin"\nEnvironment=COTAL_DAEMON_NATIVE_SERVICE=1\nExecStart="${node}" "${node}" daemon serve --daemon-home "${resolvedHome}"\n[Install]\nWantedBy=default.target\n`;
+  const unitBytes = `[Unit]\nDescription=Cotal daemon smoke\n[Service]\nEnvironment=PATH="/usr/bin"\nEnvironment=COTAL_DAEMON_NATIVE_SERVICE=1\nExecStart=${[process.execPath, daemon, "daemon", "serve", "--daemon-home", resolvedHome].map((part) => JSON.stringify(part)).join(" ")}\n[Install]\nWantedBy=default.target\n`;
   writeFileSync(unitPath, unitBytes, { mode: 0o600 });
   const receipt = {
     v: 1,
@@ -88,23 +87,25 @@ if (process.platform === "linux") {
     const result = spawnSync(process.execPath, [daemon, "daemon", verb, "--daemon-home", home, "--json", ...extra], {
       cwd: root, env, encoding: "utf8", timeout: 30_000,
     });
-    const doc = result.stdout ? JSON.parse(result.stdout) as { result?: { state?: string }; error?: { message?: string; remedy?: string } } : undefined;
+    const doc = result.stdout ? JSON.parse(result.stdout) as { result?: { state?: string; unit?: string; agents?: string[] }; error?: { code?: string; message?: string; remedy?: string } } : undefined;
     return { status: result.status, doc, stderr: result.stderr, error: result.error?.message };
   };
   const before = operations().length;
   const dry = run("stop", ["--dry-run"]);
   const dryOps = operations().slice(before);
-  check("dry-run stop changes nothing", dry.status === 0 && dry.doc?.result?.state === "would-stop" && !dryOps.some((op) => op === "disable" || op === "stop" || op === "enable" || op === "start") && existsSync(unitPath) && existsSync(join(home, "service-unit.json")), dry);
-  const stopped = run("stop", ["--yes"]);
+  check("dry-run stop changes nothing", dry.status === 0 && dry.doc?.result?.state === "would-stop" && dry.doc.result.unit === unitName && dry.doc.result.agents === undefined && !dryOps.some((op) => op === "disable" || op === "stop" || op === "enable" || op === "start") && existsSync(unitPath) && existsSync(join(home, "service-unit.json")), dry);
+  const plain = spawnSync(process.execPath, [daemon, "daemon", "stop", "--daemon-home", home, "--dry-run", "--plain"], { cwd: root, env, encoding: "utf8", timeout: 30_000 });
+  check("plain dry-run names the service and says nothing was stopped", plain.status === 0 && plain.stdout.includes(unitName) && plain.stdout.includes("Nothing was stopped."), plain.stdout);
+  const stopped = run("stop", ["-y"]);
   const stoppedOps = operations().slice(before);
-  check("stop disables automatic start and then stops", stopped.status === 0 && stopped.doc?.result?.state === "stopped"
+  check("stop with -y disables automatic start and then stops", stopped.status === 0 && stopped.doc?.result?.state === "stopped" && stopped.doc.result.unit === unitName && stopped.doc.result.agents?.length === 0
     && stoppedOps.indexOf("disable") >= 0 && stoppedOps.indexOf("disable") < stoppedOps.lastIndexOf("stop"), stoppedOps);
   check("stop keeps the unit and the receipt", existsSync(unitPath) && readFileSync(unitPath, "utf8") === unitBytes && existsSync(join(home, "service-unit.json")));
   const status = run("status");
   const remedy = status.doc?.error?.remedy ?? "";
   const message = status.doc?.error?.message ?? "";
   check("status says the service was stopped and names cotal daemon start, not systemctl",
-    status.status === 2 && message.includes("You stopped the background service") && remedy.includes("cotal daemon start") && !remedy.includes("systemctl") && !message.includes("systemctl"),
+    status.status === 2 && status.doc?.error?.code === "TARGET_UNAVAILABLE" && message.includes("You stopped the background service") && remedy.includes("cotal daemon start") && !remedy.includes("systemctl") && !message.includes("systemctl"),
     status.doc?.error);
   const resumed = run("start");
   const resumedOps = operations().slice(stoppedOps.length + before);
@@ -115,14 +116,14 @@ if (process.platform === "linux") {
     const result = spawnSync(process.execPath, [daemon, "daemon", "desktop", "--daemon-home", home], {
       cwd: root, env, encoding: "utf8", timeout: 30_000, input: `${JSON.stringify(body)}\n`,
     });
-    const frames = result.stdout.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as { event?: string; ok?: boolean; result?: { state?: string; agents?: string[] }; error?: { code?: string; detail?: { installed?: boolean; stopped?: string } } });
+    const frames = result.stdout.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as { event?: string; ok?: boolean; result?: { state?: string; unit?: string; agents?: string[] }; error?: { code?: string; detail?: { installed?: boolean; stopped?: string } } });
     return { status: result.status, frame: frames.at(-1), stderr: result.stderr };
   };
   writeFileSync(contextFile, `${JSON.stringify({ ...JSON.parse(readFileSync(contextFile, "utf8")), unitFileState: "enabled" })}\n`);
   const asked = operations().length;
   const plainStop = desktop({ op: "stop" });
   const plainOps = operations().slice(asked);
-  check("the app stop request disables and then stops when no agent is running", plainStop.status === 0 && plainStop.frame?.ok === true && plainStop.frame.result?.state === "stopped"
+  check("the app stop request disables and then stops when no agent is running", plainStop.status === 0 && plainStop.frame?.ok === true && plainStop.frame.result?.state === "stopped" && plainStop.frame.result.unit === unitName && plainStop.frame.result.agents?.length === 0
     && plainOps.indexOf("disable") >= 0 && plainOps.indexOf("disable") < plainOps.lastIndexOf("stop") && existsSync(unitPath), plainStop.frame);
   const afterStop = desktop({ op: "status" });
   check("status after an intentional stop says stopped by you", afterStop.frame?.ok === false && afterStop.frame?.error?.code === "NOT_RUNNING" && afterStop.frame.error.detail?.installed === true && afterStop.frame.error.detail.stopped === "by-you", afterStop.frame);
@@ -132,7 +133,7 @@ if (process.platform === "linux") {
   check("status-watch after an intentional stop says stopped by you", watched.frame?.ok === false && watched.frame?.error?.code === "NOT_RUNNING" && watched.frame.error.detail?.installed === true && watched.frame.error.detail.stopped === "by-you", watched.frame);
   const appStart = desktop({ op: "start" });
   const appStartOps = operations().slice(asked + plainOps.length);
-  check("the app start request enables and then starts", appStart.status === 0 && appStart.frame?.ok === true && appStart.frame.result?.state === "start-requested"
+  check("the app start request enables and then starts", appStart.status === 0 && appStart.frame?.ok === true && appStart.frame.result?.state === "start-requested" && appStart.frame.result.unit === unitName
     && appStartOps.indexOf("enable") >= 0 && appStartOps.indexOf("enable") < appStartOps.lastIndexOf("start"), appStart.frame);
   const extra = desktop({ op: "stop", confirm: true, extra: true });
   check("the app stop request rejects a field it does not take", extra.frame?.ok === false && extra.frame?.error?.code === "BAD_REQUEST", extra.frame);
