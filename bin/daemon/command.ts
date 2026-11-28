@@ -289,7 +289,7 @@ async function connectCheckCommand(args: ParsedArgs): Promise<void> {
   try {
     reply = await connectCheckViaDaemon({ paths, peerUid, peerPid, space });
   } catch (e) {
-    throw asFailure(e, home);
+    throw asFailure(otherRuntimeRefusal(e, paths, home), home);
   }
   if (!reply.ok) throw new CommandFailure("refused", "USAGE_INVALID", `the daemon refused the connect check: ${reply.code} ${reply.message}`, { native: { code: reply.code } });
   const r: ConnectCheckResult = reply.result;
@@ -315,12 +315,12 @@ async function registerCommand(args: ParsedArgs): Promise<void> {
   const presentation = presentationOf(args.values);
   const space = (args.values as { space?: string }).space;
   if (typeof space !== "string" || !space) throw new CommandFailure("refused", "USAGE_INVALID", "cotal daemon register needs --space <s>");
-  const { paths } = resolveTarget(args);
+  const { paths, home } = resolveTarget(args);
   let reply;
   try {
     reply = await registerViaDaemon({ paths, peerUid, peerPid, space });
   } catch (e) {
-    throw asFailure(e);
+    throw asFailure(otherRuntimeRefusal(e, paths, home), home);
   }
   if (!reply.ok) throw new CommandFailure("refused", "USAGE_INVALID", `the daemon refused the registration request: ${reply.code} ${reply.message}`, { native: { code: reply.code } });
   const r: RegisterResult = reply.result;
@@ -355,7 +355,7 @@ async function serviceCommand(args: ParsedArgs, op: "service-connect" | "service
   try {
     reply = await serviceViaDaemon({ paths, peerUid, peerPid, space, op });
   } catch (e) {
-    throw asFailure(e, home);
+    throw asFailure(otherRuntimeRefusal(e, paths, home), home);
   }
   if (!reply.ok) throw new CommandFailure("refused", "USAGE_INVALID", `the daemon refused the service request: ${reply.code} ${reply.message}`, { native: { code: reply.code } });
   const r: ServiceConnectionResult = reply.result;
@@ -720,7 +720,7 @@ async function run(args: ParsedArgs): Promise<void> {
     const { paths, home } = resolveTarget(args);
     let reply;
     try { reply = await exchangeDesktopRequest({ paths, peerUid, peerPid }, { op: "name", ...(rest[0] !== undefined ? { name: rest[0] } : {}) }); }
-    catch (error) { throw asFailure(error, home); }
+    catch (error) { throw asFailure(otherRuntimeRefusal(error, paths, home), home); }
     if (!reply.ok) throw new CommandFailure("refused", "USAGE_INVALID", reply.error.message);
     if ("event" in reply || !("computer" in reply.result) || typeof reply.result.computer !== "string") throw new CommandFailure("failed", "OPERATION_FAILED", "the daemon returned no computer name");
     const result = { computer: reply.result.computer };
@@ -731,7 +731,7 @@ async function run(args: ParsedArgs): Promise<void> {
     const { paths, home } = resolveTarget(args);
     let reply;
     try { reply = await exchangeDesktopRequest({ paths, peerUid, peerPid }, { op: "spaces", refresh: args.values.refresh === true }); }
-    catch (error) { throw asFailure(error, home); }
+    catch (error) { throw asFailure(otherRuntimeRefusal(error, paths, home), home); }
     if (!reply.ok) {
       if (reply.error.code === "DEPENDENCY_UNAVAILABLE") throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", reply.error.message, { remedy: reply.error.remedy, native: { code: reply.error.code } });
       throw new CommandFailure("failed", "OPERATION_FAILED", "the daemon could not read its spaces", { native: { code: reply.error.code } });

@@ -276,7 +276,7 @@ try {
       const result = await cli([mode, "--daemon-home", managed, "--space", "missing", "--json", ...(mode === "setup" ? ["--wait", "bad"] : [])]);
       check(`G2 ${mode} refuses with its selected space and command`, result.status === (mode === "setup" ? 1 : 2) && result.doc.command === `daemon ${mode}` && result.doc.target?.space === "missing", result.doc);
       if (mode.startsWith("service-")) check(`G2 stopped ${mode} still reports the missing daemon for a valid space`, result.doc.error?.code === "TARGET_UNAVAILABLE" && result.doc.error.cause?.code === "NOT_RUNNING", result.doc);
-      if (mode === "connect-check" || mode === "service-connect") check(`G2 stopped ${mode} names the same quoted foreground start`, result.doc.error?.cause?.code === "NOT_RUNNING" && result.doc.error.remedy === expected, result.doc);
+      if (mode !== "setup") check(`G2 stopped ${mode} names the same quoted foreground start`, result.doc.error?.cause?.code === "NOT_RUNNING" && result.doc.error.remedy === expected, result.doc);
     }
     for (const mode of ["name", "spaces"]) {
       const explicit = await cli([mode, "--daemon-home", managed, "--json"]);
@@ -417,9 +417,13 @@ try {
     const args = ["--daemon-home", managed];
     const command = "`cotal daemon status --daemon-home '" + managed.replaceAll("'", "'\\''") + "'`";
     const remedy = `use the same XDG_RUNTIME_DIR as the running daemon, then run ${command}`;
-    for (const [op, code, native] of [["status", "TARGET_UNAVAILABLE", "NOT_RUNNING"], ["serve", "CONFLICT", "LOCK_HELD"]] as const) {
-      const json = await cli([op, ...args, "--json"], 30_000, env);
-      const plain = await cli([op, ...args, "--plain"], 30_000, env);
+    const spaceOps = ["connect-check", "register", "service-status", "service-connect", "service-disconnect"];
+    for (const op of ["status", "name", "spaces", "serve", ...spaceOps]) {
+      const scope = spaceOps.includes(op) ? ["--space", "sample"] : [];
+      const code = op === "serve" ? "CONFLICT" : "TARGET_UNAVAILABLE";
+      const native = op === "serve" ? "LOCK_HELD" : "NOT_RUNNING";
+      const json = await cli([op, ...scope, ...args, "--json"], 30_000, env);
+      const plain = await cli([op, ...scope, ...args, "--plain"], 30_000, env);
       check(`H1 ${op} keeps its refusal and tells both formats to use the serving runtime and selected home`, json.status === 2
         && json.doc.error?.code === code && json.doc.error?.cause?.code === native
         && json.doc.error?.message?.includes("a different runtime directory") === true && json.doc.error?.remedy === remedy
