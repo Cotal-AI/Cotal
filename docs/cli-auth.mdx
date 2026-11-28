@@ -435,10 +435,13 @@ the next connect with no restart, and evicts the principal's live connections. I
 takes no `--yes`, because a later grant gives the actor access again under a new lifecycle. It reports
 `verified gone` only when the delivery daemon's eviction result names the principal and shows a
 complete scan with no connection left; any other result prints `live-connection eviction INCOMPLETE`
-with its counts, or with the reason the result was not accepted. `actor revoke` and `auth revoke`
-leave a managed grant unchanged and report that it belongs to the agent's spawn lifecycle. Use
-`cotal stop <name>` in the same space for a manager-owned agent. Exit a running foreground agent
-normally. See [identity & auth](identity-and-auth.mdx).
+with its counts, or with the reason the result was not accepted. The spawn path writes managed-agent
+rows separately from interactive rows. `actor revoke` and `auth revoke` leave managed grants unchanged
+and name the step for the agent's launch. For a local Manager seat, run the printed `cotal stop`
+command. For a remote Manager seat, use the printed `cotal ps` command to find the seat, then stop it
+on that Manager. Exit a running foreground agent normally. If its grant remains after exit, rerun the
+original `cotal spawn` command with a different `--name`. This starts a new agent and does not free the
+old name. See [identity & auth](identity-and-auth.mdx).
 
 
 ## doctor [#doctor]

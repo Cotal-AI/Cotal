@@ -11,7 +11,7 @@ import { SERVICE_ENDPOINT_USAGE, serviceEndpointHostCall, type ServiceEndpointVa
  */
 import * as prompts from "@clack/prompts";
 import { assertDerivedOwnerToken, assertLifecycleToken, assertValidChannel, assertValidOwnerToken, assertValidRole, registry, resolveAuthProvider, resolveSpaceCatalogConsumer, type Command, type FlagSpec, type ParsedArgs, type SecretStore, type Subcommand } from "@cotal-ai/core";
-import { CommandFailure, resolvePreference, STORE_CONTENTS, storeContentsText, credentialMintFlags, validateCredentialMintArguments, validateCredentialRevokeArguments, exportSpaceSigner, signerExportFlags, validateSignerExportInput, inputDisabledByFlag, isWorkspaceTargetError, resolveMeshTarget, resolveOnPath, targetErrorCode, spaceFlag, isCommandFailure, oneLine, boundedValue, SHOWN_VALUE_MAX, jsonFlag, plainFlag, presentationOf, renderReport, writeResult, findCotalRoot, getSpaceAuth, homeCotalDir, keptCatalogCredentials, loadMeshes, removeCatalogAccount, untilInputEnds, userAuthStateDir, deprecatedDaemonEntry, workspaceErrorParts, workspaceSecretStore, type CredentialAction, type MeshEntry, type MeshTarget, type RefusalCode } from "@cotal-ai/workspace";
+import { codeSpan, CommandFailure, resolvePreference, STORE_CONTENTS, storeContentsText, credentialMintFlags, validateCredentialMintArguments, validateCredentialRevokeArguments, exportSpaceSigner, signerExportFlags, validateSignerExportInput, inputDisabledByFlag, isWorkspaceTargetError, resolveMeshTarget, targetErrorCode, spaceFlag, isCommandFailure, oneLine, boundedValue, SHOWN_VALUE_MAX, jsonFlag, plainFlag, presentationOf, renderReport, writeResult, findCotalRoot, getSpaceAuth, homeCotalDir, keptCatalogCredentials, loadMeshes, removeCatalogAccount, untilInputEnds, userAuthStateDir, deprecatedDaemonEntry, workspaceErrorParts, workspaceSecretStore, type CredentialAction, type MeshEntry, type MeshTarget, type RefusalCode } from "@cotal-ai/workspace";
 import {
   type DeviceLoginPrompt,
   stageIdpSession,
@@ -34,6 +34,7 @@ import { findInteractiveActor, findManagedActor, loadActorLedger, withManagedGra
 import { INTERACTIVE_RETIRE_PATH } from "./service.js";
 import { runAuthService } from "./service-host.js";
 import { loadAuthServiceInfo, loadOwnerSecret, loadPinnedIdp } from "./store.js";
+import { FOREGROUND_REPLACEMENT, managerSeatRepair } from "./root-credential.js";
 
 import { isDiscoveryName, resolveDiscoveryLogin, resolveNativeMigration, COTAL_CLOUD_IDP, cloudAuthUrl, openLoginBrowser, readCurrent, setAdoptedCurrent } from "@cotal-ai/workspace";
 
@@ -505,6 +506,16 @@ async function runServiceEndpoint(args: ParsedArgs, target: AuthTarget): Promise
   });
 }
 
+function managedRevokeRemedy(row: ActorRow, space: string): string {
+  const spaceArg = `--space${space.startsWith("-") ? "=" : " "}'${space.replaceAll("'", "'\\''")}'`;
+  switch (row.custody?.kind) {
+    case "local-manager": return codeSpan(`cotal stop ${row.actor} ${spaceArg}`);
+    case "remote-manager": return managerSeatRepair(row.custody.instanceId, spaceArg);
+    case "foreground": return `If this foreground launch is still running, exit it normally. If its grant remains, in ${FOREGROUND_REPLACEMENT}`;
+    default: return "Ask the space operator to identify the launch that owns this grant.";
+  }
+}
+
 /** A grant read or change, `auth grants|grant|revoke` or its `actor list|grant|revoke` spelling, at
  *  the target {@link localAuthTarget} resolved, once {@link validateGrantUsage} has passed. */
 async function runActor(args: ParsedArgs, target: AuthTarget, command: "auth" | "actor"): Promise<void> {
@@ -612,11 +623,11 @@ async function runActor(args: ParsedArgs, target: AuthTarget, command: "auth" | 
       const owner = await resolveGrantOwner(st, values, "nothing was revoked");
       const current = findInteractiveActor(dir, owner, actor);
       if (!current) {
-        if (findManagedActor(dir, owner, actor)) {
-          const cli = presentationOf(args.values) === "json" || resolveOnPath("cotal") ? "cotal" : "pnpm cotal";
-          throw new CommandFailure("failed", "OPERATION_FAILED", "This grant is managed by the agent's spawn lifecycle. No grant was revoked.", {
+        const managed = findManagedActor(dir, owner, actor);
+        if (managed) {
+          throw new CommandFailure("failed", "OPERATION_FAILED", `"${owner}/${actor}" is a managed agent, and its row belongs to its spawn lifecycle. Nothing was revoked.`, {
             target: { space, actor },
-            remedy: `For a manager-owned agent, use \`${cli} stop <name>\` in the same space. For a running foreground agent, exit it normally.`,
+            remedy: managedRevokeRemedy(managed, space),
           });
         }
         writeResult(presentationOf(args.values), { command, target: { space, owner, actor }, result: { kind: "actor-revoke", revoked: false, liveConnections: "not-checked" }, noOp: true }, () => ({ sections: [{ title: "No grant to revoke", blocks: [{ kind: "fields", rows: [["Principal", `${owner}.${actor}`], ["Space", space]] }, { kind: "lines", lines: ["No interactive grant was found. No live-connection result is implied."] }] }] }));
