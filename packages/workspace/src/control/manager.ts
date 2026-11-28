@@ -1000,6 +1000,7 @@ const READ_REFUSALS: Readonly<Record<string, RefusalCode>> = {
   "deadline-exceeded": "TARGET_UNAVAILABLE",
   unimplemented: "UNSUPPORTED",
   "contract-mismatch": "UNSUPPORTED",
+  "failed-precondition": "LIFECYCLE_BLOCKED",
   conflict: "CONFLICT",
   expired: "LIFECYCLE_BLOCKED",
 };
