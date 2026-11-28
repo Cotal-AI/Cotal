@@ -80,7 +80,8 @@ import { displayCmd, displayProjectTrustFailure } from "../lib/self-exec.js";
 import { completedFlagValue, completingFlagValue, hasCompletedFlagValue, positionalsForCompletion } from "../lib/completion.js";
 import { preflightOrExit, resolveTargetOrExit } from "../lib/connect.js";
 import { onInstance } from "../lib/control.js";
-import { askSpawnPlace } from "../lib/manager-choice.js";
+import { askSpawnPlace, managerRosterHint } from "../lib/manager-choice.js";
+import { targetWords } from "../lib/confirmation-required.js";
 import { canPrompt } from "./meshes-wizard.js";
 import { listDeclaredChannels, listDeclaredRoles, listPersonaNames } from "../lib/personas.js";
 import { personaCatalog, unreadablePersona } from "../lib/persona-files.js";
@@ -187,7 +188,7 @@ export function validateSpawnArguments(args: ParsedArgs) {
   const values = args.values as FlagValues<typeof spawnFlags>;
   const handoffRefusal = managedHandoffRefusal();
   if (handoffRefusal) throw handoffRefusal;
-  presentationOf(values);
+  const output = presentationOf(values);
   if (args.positionals[0] !== undefined && !args.positionals[0].trim())
     throw new CommandFailure("refused", "USAGE_INVALID", "persona cannot be empty", { remedy: "name a persona, or omit it to use the default persona" });
   if (values.resume !== undefined && !values.resume.trim())
@@ -246,7 +247,10 @@ export function validateSpawnArguments(args: ParsedArgs) {
   for (const field of ["harness", "agent", "model", "variant", "name", "cwd"] as const) if (values[field] !== undefined && !values[field]!.trim())
     throw new CommandFailure("refused", "USAGE_INVALID", `--${field} cannot be empty`);
   if (values.events && values["no-events"]) throw new CommandFailure("refused", "USAGE_INVALID", "choose --events or --no-events, not both");
-  if (values.on !== undefined) onInstance(values.on, spawnRerun(values, args.positionals));
+  if (values.on !== undefined) {
+    const roster = managerRosterHint(values, `cotal ps${output === "rich" ? "" : ` --${output}`}${targetWords({ space: values.space, server: values.server })}`);
+    onInstance(values.on, spawnRerun(values, args.positionals), roster);
+  }
   try {
     parseLaunchOptions(values.opt);
     if (values.role !== undefined) assertValidRole(values.role);
