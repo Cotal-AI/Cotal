@@ -104,8 +104,34 @@ registry.register({ kind: 'command', name: '${command}', summary: 'Print a test 
   }
 }
 
+const optionalOperator = "@cotal-ai/cmux";
+
+function checkFreshPackedRemoval(entry: string, cwd: string, env: NodeJS.ProcessEnv): void {
+  const pkg = optionalOperator;
+  const config = mkdtempSync(join(env.HOME!, "fresh-removal-config-"));
+  const run = (args: string[], extra: NodeJS.ProcessEnv = {}) =>
+    spawnSync(process.execPath, [entry, ...args], { cwd, env: { ...env, XDG_CONFIG_HOME: config, ...extra }, encoding: "utf8" });
+  const seed = run(["ext", "seed"]);
+  if (seed.status !== 0) throw new Error(seed.stderr);
+  const add = run(["ext", "add", pkg]);
+  if (add.status !== 0) throw new Error(add.stderr);
+  const root = run(["ext", "root"]);
+  if (root.status !== 0) throw new Error(root.stderr);
+  const extensions = root.stdout.trim();
+  rmSync(join(extensions, "node_modules", pkg), { recursive: true });
+  const remove = run(["ext", "remove", pkg], {
+    npm_config_offline: "true", npm_config_cache: mkdtempSync(join(env.HOME!, "empty-remove-cache-")),
+  });
+  const manifest = JSON.parse(readFileSync(join(extensions, "extensions.json"), "utf8"));
+  const npmManifest = JSON.parse(readFileSync(join(extensions, "package.json"), "utf8"));
+  const lock = JSON.parse(readFileSync(join(extensions, "package-lock.json"), "utf8"));
+  check("fresh packed prefix removes a missing operator offline with an empty cache",
+    remove.status === 0 && remove.stdout.includes(`removed ${pkg}`) && !manifest.extensions.some((item: { pkg: string }) => item.pkg === pkg) &&
+    !npmManifest.dependencies?.[pkg] && !lock.packages[`node_modules/${pkg}`], remove.stdout + remove.stderr);
+}
+
 function checkUnavailableOperator(entry: string, cwd: string, env: NodeJS.ProcessEnv, extensions: string, builtIns: readonly string[]): void {
-  const pkg = "@cotal-ai/cmux";
+  const pkg = optionalOperator;
   const run = (args: string[], extra: NodeJS.ProcessEnv = {}) =>
     spawnSync(process.execPath, [entry, ...args], { cwd, env: { ...env, ...extra }, encoding: "utf8" });
   const add = run(["ext", "add", `${pkg}@0.183.0`]);
@@ -143,10 +169,7 @@ process.exit(require('node:child_process').spawnSync(${JSON.stringify(npm)}, pro
         snapshot() === beforeRemove && !existsSync(join(installed, pkg)) && readFileSync(stampPath, "utf8") === stamp,
     };
   };
-  const plain = refuseWithoutChanges();
   const retry = join(seed, "operator-fetch.retry");
-  check("packed empty-cache removal of the missing operator refuses before npm with one retry command",
-    plain.passed && !existsSync(cursor) && !existsSync(retry), plain.out);
 
   const root = mkdtempSync(join(env.HOME!, "operator-space-"));
   const ordinary = run(["space", "create", "operator-offline", "--root", root], offline);
@@ -160,13 +183,19 @@ process.exit(require('node:child_process').spawnSync(${JSON.stringify(npm)}, pro
     builtIns.length === 7 && inodes() === before && readFileSync(stampPath, "utf8") === stamp &&
     !/reinstalling every built-in|Reconciling built-in/.test(update.stderr), update.stderr);
 
-  writeFileSync(join(installed, "@cotal-ai/web", "damaged.txt"), "changed built-in payload\n");
+  const lock = JSON.parse(readFileSync(join(extensions, "package-lock.json"), "utf8"));
+  const sdk = Object.keys(lock.packages).find(key => key.endsWith("node_modules/@modelcontextprotocol/sdk") && existsSync(join(extensions, key)));
+  if (!sdk) throw new Error("the packed fixture needs the retained SDK registry dependency");
+  rmSync(join(extensions, sdk), { recursive: true });
+  const plain = refuseWithoutChanges();
+  check("packed empty-cache removal with a missing retained dependency refuses before npm with one retry command",
+    plain.passed && !existsSync(cursor), plain.out);
   const mixed = run(["update"], offline);
   const savedCursor = existsSync(cursor) ? readFileSync(cursor, "utf8") : "";
   const blocked = run(["space", "create", "mixed-failure", "--root", root], offline);
   const mixedRemove = refuseWithoutChanges();
-  check("a changed packed built-in retains the failed cursor through the empty-cache refusal",
-    mixed.status === 1 && /"failed"/.test(savedCursor) && mixed.stderr.includes("Reconciling built-in web") &&
+  check("a missing packed built-in dependency retains the failed cursor through the empty-cache refusal",
+    mixed.status === 1 && /"failed"/.test(savedCursor) && /reinstalling every built-in.*@modelcontextprotocol\/sdk/.test(mixed.stderr) &&
     blocked.status !== 0 && /previous connector seed failed/.test(blocked.stderr) &&
     mixedRemove.passed && readFileSync(cursor, "utf8") === savedCursor,
     mixed.stderr + blocked.stderr + mixedRemove.out);
@@ -354,6 +383,7 @@ try {
   const hermes = manifest.extensions.find((e) => e.pkg === "@cotal-ai/connector-hermes");
   check("connector installed from the durable store under the isolated config (pubDir branch)", Boolean(hermes && hermes.spec.startsWith(cfg)), hermes?.spec);
   const firstParty = ["@cotal-ai/connector-claude-code", "@cotal-ai/connector-opencode", "@cotal-ai/connector-codex", "@cotal-ai/connector-hermes", "@cotal-ai/connector-jcode", "@cotal-ai/pi", "@cotal-ai/web"];
+  if (process.platform !== "win32") checkFreshPackedRemoval(invokedBin, prefix, seedEnv);
   const seededEntries = manifest.extensions.filter((e) => firstParty.includes(e.pkg));
   const allSeeded = seededEntries.every((e) => e.source === "seeded");
   check("all seven first-party exts recorded source:seeded (registered into the binary's single core)", allSeeded && seededEntries.length === 7);

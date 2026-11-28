@@ -12,6 +12,7 @@ import { BIN, HOST_ENV, boot, check, cotal, freshCfg, mkdtempSync, readJson, see
 // The packed-tarball smoke covers the byte-for-byte proof in explicit update.
 const PKG = "@cotal-ai/cmux";
 const WARNING = `! Could not fetch ${PKG}. Automatic reconciliation will retry after 60 seconds`;
+const REMINDER = `! Still waiting to install ${PKG}. Cotal will try again.`;
 const warnedOnce = (stderr: string): boolean => stderr.split(WARNING).length === 2;
 
 function listed(prefix: string): string[] {
@@ -65,8 +66,9 @@ async function checkRegistryResponses(cfg: string, prefix: string, stampBefore: 
   const fetchTimeout = 8_000;
   const run = (name: string, port: number) => new Promise<{ status: number; stderr: string }>((resolve) => {
     const env = { ...HOST_ENV, XDG_CONFIG_HOME: cfg, COTAL_ALLOW_CHECKOUT_SEED: "1", npm_config_fetch_timeout: String(fetchTimeout),
+      npm_config_fetch_retries: "2", npm_config_fetch_retry_mintimeout: "100", npm_config_fetch_retry_maxtimeout: "200",
       npm_config_registry: `http://127.0.0.1:${port}`, npm_config_cache: track(mkdtempSync(join(tmpdir(), "cotal-registry-cache-"))) };
-    execFile(process.execPath, [BIN, ...spaceArgs(name)], { encoding: "utf8", env, timeout: 55_000 },
+    execFile(process.execPath, [BIN, ...spaceArgs(name)], { encoding: "utf8", env, timeout: 90_000 },
       (error, _stdout, stderr) => resolve({ status: error ? Number(error.code ?? -1) : 0, stderr }));
   });
   try {
@@ -76,33 +78,47 @@ async function checkRegistryResponses(cfg: string, prefix: string, stampBefore: 
     const elapsed = Date.now() - start;
     const timeoutWarning = `! The npm registry timed out while fetching ${PKG}.`;
     check(`missing optional: silent registry follows npm's ${fetchTimeout}ms request budget and warns once (${elapsed}ms CLI time)`,
-      first.status === 0 && silent.count() > 0 && elapsed >= fetchTimeout && first.stderr.split(timeoutWarning).length === 2 &&
+      first.status === 0 && silent.count() >= 3 && elapsed >= 3 * fetchTimeout && first.stderr.split(timeoutWarning).length === 2 &&
       !existsSync(retryPath(cfg)) && sameBuiltIns(before, prefix) && readFileSync(join(seedDir(cfg), "stamp.json"), "utf8") === stampBefore, first);
   } finally {
     await silent.close();
   }
-  let held = false;
-  const slow = await registryPort(async (req, res) => {
-    try {
-      const pathname = new URL(req.url ?? "/", "https://registry.npmjs.org").pathname;
-      const upstream = await fetch(`https://registry.npmjs.org${pathname}`, { signal: AbortSignal.timeout(15_000) });
-      if (!held && decodeURIComponent(pathname) === `/${PKG}`) {
-        held = true;
-        await delay(5_000);
+  const installed = join(prefix, "node_modules", PKG);
+  for (const fault of ["always-503", "always-reset", "once-503", "once-reset", "slow"] as const) {
+    rmSync(installed, { recursive: true, force: true });
+    let requests = 0;
+    const proxy = await registryPort(async (req, res) => {
+      try {
+        const pathname = new URL(req.url ?? "/", "https://registry.npmjs.org").pathname;
+        const first = decodeURIComponent(pathname) === `/${PKG}` && ++requests === 1;
+        if (decodeURIComponent(pathname) === `/${PKG}` && (first || fault.startsWith("always-"))) {
+          if (fault.endsWith("503")) { res.writeHead(503).end(); return; }
+          if (fault.endsWith("reset")) { req.socket.destroy(); return; }
+          if (fault === "slow") await delay(5_000);
+        }
+        const upstream = await fetch(`https://registry.npmjs.org${pathname}`, { signal: AbortSignal.timeout(15_000) });
+        if (upstream.headers.get("content-type")) res.setHeader("content-type", upstream.headers.get("content-type")!);
+        res.writeHead(upstream.status).end(Buffer.from(await upstream.arrayBuffer()));
+      } catch {
+        res.writeHead(502).end();
       }
-      if (upstream.headers.get("content-type")) res.setHeader("content-type", upstream.headers.get("content-type")!);
-      res.writeHead(upstream.status).end(Buffer.from(await upstream.arrayBuffer()));
-    } catch {
-      res.writeHead(502).end();
+    });
+    try {
+      const online = await run(fault, proxy.port);
+      const common = online.status === 0 && !existsSync(retryPath(cfg));
+      if (fault.startsWith("always-")) {
+        const warning = `! Could not fetch ${PKG} after npm's registry attempts. Cotal will try again.`;
+        check(`missing optional: exhausted ${fault} budget warns and continues without a retry hint`,
+          common && requests >= 3 && online.stderr.split(warning).length === 2 && !existsSync(installed) &&
+          readFileSync(join(seedDir(cfg), "stamp.json"), "utf8") === stampBefore, { ...online, requests });
+      } else {
+        check(`missing optional: ${fault === "slow" ? "a registry response held five seconds" : fault} installs without a warning`,
+          common && requests >= (fault === "slow" ? 1 : 2) && !online.stderr.includes("! Could not fetch") && !online.stderr.includes("registry timed out") &&
+          existsSync(join(installed, "package.json")), { ...online, requests });
+      }
+    } finally {
+      await proxy.close();
     }
-  });
-  try {
-    const online = await run("slow", slow.port);
-    check("missing optional: a registry response held five seconds installs without a warning",
-      online.status === 0 && held && !online.stderr.includes("! Could not fetch") && !online.stderr.includes("registry timed out") &&
-      !existsSync(retryPath(cfg)) && existsSync(join(prefix, "node_modules", PKG, "package.json")), online);
-  } finally {
-    await slow.close();
   }
 }
 
@@ -138,10 +154,12 @@ try {
     command.status === 0 && warnedOnce(command.stderr) && !existsSync(cursor),
     `status ${command.status}\n${command.stderr.slice(-600)}`);
   check("missing optional: the warning does not advance the stamp", readFileSync(stampPath, "utf8") === stampBefore && sameBuiltIns(before, prefix));
-  const later = [cotal(cfg, spaceArgs("backoff-second"), offline), cotal(cfg, spaceArgs("backoff-third"), offline)];
+  const later = [cotal(cfg, [...spaceArgs("backoff-second"), "--json"], offline), cotal(cfg, spaceArgs("backoff-third"), offline)];
   const outputs = [command, ...later].map(({ stderr }) => stderr).join("\n");
-  check("missing optional: only one install is attempted across three commands within the retry interval",
-    later.every(({ status }) => status === 0) && outputs.split(`Reconciling extension ${PKG}@`).length === 2 && warnedOnce(outputs) &&
+  check("missing optional: one attempt and one warning, then a stderr reminder on each deferred command",
+    later.every(({ status, stdout, stderr }) => status === 0 && !stdout.includes(REMINDER) && stderr.split(REMINDER).length === 2) &&
+    JSON.parse(later[0]!.stdout).result !== undefined && !command.stderr.includes(REMINDER) &&
+    outputs.split(`Reconciling extension ${PKG}@`).length === 2 && warnedOnce(outputs) &&
     readFileSync(stampPath, "utf8") === stampBefore && sameBuiltIns(before, prefix), outputs);
   const explicit = cotal(cfg, ["ext", "seed"], offline);
   check("missing optional: explicit seed bypasses backoff and fails without reporting success",
@@ -178,10 +196,11 @@ try {
   expireRetry(cfg);
   const closed = await registryPort();
   const start = Date.now();
-  const unreachable = cotal(cfg, spaceArgs("closed"), { npm_config_registry: `http://127.0.0.1:${closed.port}`, npm_config_cache: cache });
+  const unreachable = cotal(cfg, spaceArgs("closed"), { npm_config_registry: `http://127.0.0.1:${closed.port}`, npm_config_cache: cache,
+    npm_config_fetch_retry_mintimeout: "100", npm_config_fetch_retry_maxtimeout: "200" });
   const elapsed = Date.now() - start;
   await closed.close();
-  check(`missing optional: refused connection warns once and the command runs without npm retry delays (${elapsed}ms)`,
+  check(`missing optional: refused connection warns once and the command runs (${elapsed}ms)`,
     unreachable.status === 0 && elapsed < 45_000 && warnedOnce(unreachable.stderr) && sameBuiltIns(closedBefore, prefix) && !existsSync(cursor),
     `status ${unreachable.status}\n${unreachable.stderr.slice(-600)}`);
 

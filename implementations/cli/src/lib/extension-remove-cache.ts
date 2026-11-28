@@ -7,7 +7,6 @@ import { seedWriterKind } from "../seed/paths.js";
 interface LockedPackage {
   resolved?: string;
   dependencies?: Record<string, string>;
-  optional?: boolean;
 }
 
 /** An offline removal can finish without fetching only when npm can reuse the retained packages.
@@ -22,29 +21,29 @@ export function offlineRemovalNeedsCache(prefix: string, removing: string, exten
     const cache = npmCache(prefix);
     if (!cache || !emptyCache(cache)) return false;
     const lock = readLock(join(prefix, "package-lock.json"));
-    const actual = readLock(join(prefix, "node_modules", ".package-lock.json"));
-    return seeded.some(({ pkg }) => {
-      const key = `node_modules/${pkg}`;
-      const expected = lock[key];
-      if (!expected?.resolved?.startsWith("file:")) return false;
-      // A moved file dependency can still be installed but carry its former identity in npm's
-      // actual-tree lock. npm can unpack the retained built-in's registry dependencies again.
-      const recorded = actual[key]?.resolved;
-      const moved = recorded?.startsWith("file:") && recorded !== expected.resolved;
-      return Object.keys(expected.dependencies ?? {}).some((dep) => {
-        if (!/^(?:@[\w.~-]+\/)?[\w-][\w.~-]*$/.test(dep)) return false;
-        const nested = `${key}/node_modules/${dep}`;
-        const path = lock[nested] ? nested : `node_modules/${dep}`;
-        const entry = lock[path];
-        return /^https?:/.test(entry?.resolved ?? "") && !entry?.optional &&
-          (moved || !existsSync(join(prefix, path, "package.json")));
+    const seen = new Set<string>();
+    const missing = (key: string): boolean => {
+      const entry = lock[key];
+      if (!entry || seen.has(key) || key === `node_modules/${removing}`) return false;
+      seen.add(key);
+      if (/^https?:/.test(entry.resolved ?? "") && !existsSync(join(prefix, key, "package.json"))) return true;
+      return Object.keys(entry.dependencies ?? {}).some(dep => {
+        if (!packageName.test(dep)) return false;
+        for (let parent = key; parent; parent = parent.slice(0, Math.max(0, parent.lastIndexOf("/node_modules/")))) {
+          const nested = `${parent}/node_modules/${dep}`;
+          if (lock[nested]) return missing(nested);
+        }
+        return missing(`node_modules/${dep}`);
       });
-    });
+    };
+    return seeded.some(({ pkg }) => packageName.test(pkg) && missing(`node_modules/${pkg}`));
   } catch {
     // Failure to read npm's local evidence is not grounds for adding a removal refusal.
     return false;
   }
 }
+
+const packageName = /^(?:@[\w.~-]+\/)?[\w-][\w.~-]*$/;
 
 function readLock(path: string): Record<string, LockedPackage> {
   const source = readLocalRecordSource(path, 8 * 1024 * 1024);

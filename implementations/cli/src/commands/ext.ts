@@ -341,9 +341,8 @@ export async function installExtensionSet(
     const specs = requests.map(({ spec }) => isPathSpec(spec) ? realpathSync(spec) : spec);
     // npm's own update notifier can query the registry even in offline mode.
     const cacheOnly = opts?.offline ? ["--offline"] : [];
-    const automatedFetch = opts?.automatic ? ["--fetch-retries=0"] : [];
     const notifier = opts?.offline || opts?.automatic ? ["--update-notifier=false"] : [];
-    const result = await npm(["install", "--save", "--no-audit", "--no-fund", "--install-links", ...cacheOnly, ...automatedFetch, ...notifier, ...specs], npmPrefix);
+    const result = await npm(["install", "--save", "--no-audit", "--no-fund", "--install-links", ...cacheOnly, ...notifier, ...specs], npmPrefix);
     const pendingMutation = existsSync(mutationPath);
     if (pendingMutation) stage.retain();
     if (interrupted) throw new ExtensionAddInterrupted(requests[0]!.pkg);

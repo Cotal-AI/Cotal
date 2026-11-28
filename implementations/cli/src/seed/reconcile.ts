@@ -652,10 +652,14 @@ const OPERATOR_RETRY_MS = 60_000;
 async function reconcileOperators(requests: readonly ExtensionInstallRequest[], generation: string, automatic: boolean): Promise<boolean> {
   const retry = join(seedDir(), "operator-fetch.retry");
   const key = createHash("sha256").update(JSON.stringify(requests)).digest("hex");
+  const listed = requests.map(({ pkg }) => pkg).join(", ");
   if (automatic) {
     try {
       const age = Date.now() - statSync(retry).mtimeMs;
-      if (age >= 0 && age < OPERATOR_RETRY_MS && readFileSync(retry, "utf8").trim() === JSON.stringify(key)) return false;
+      if (age >= 0 && age < OPERATOR_RETRY_MS && readFileSync(retry, "utf8").trim() === JSON.stringify(key)) {
+        console.error(c.yellow(`! Still waiting to install ${listed}. Cotal will try again.`));
+        return false;
+      }
     } catch { /* An absent or unreadable hint does not prevent an attempt. */ }
   }
   const { installExtensionSet } = await import("../commands/ext.js");
@@ -668,9 +672,10 @@ async function reconcileOperators(requests: readonly ExtensionInstallRequest[], 
     const failure = automatic && error instanceof Error && typeof error.cause === "string"
       ? (await import("../commands/update-release.js")).npmRegistryFailure(error.cause) : undefined;
     if (failure) {
-      const listed = requests.map(({ pkg }) => pkg).join(", ");
       if (failure === "timeout") {
         console.error(c.yellow(`! The npm registry timed out while fetching ${listed}.`));
+      } else if (failure === "transient") {
+        console.error(c.yellow(`! Could not fetch ${listed} after npm's registry attempts. Cotal will try again.`));
       } else {
         try { writeJsonAtomic(retry, key); } catch { /* A retry hint must not block the command. */ }
         const manual = isBundledDesktopRuntime() ? "" : `, or run \`${displayCmd()} update\` to retry now`;

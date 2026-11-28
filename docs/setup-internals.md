@@ -573,16 +573,16 @@ A missing first-party operator package does not void the proof of a built-in tha
 identical. The check still includes hoisted dependencies. If only the operator reinstall fails,
 `cotal update` names the package, exits non-zero and leaves no seed cursor. If the same update
 also needed to reinstall a built-in, the failed cursor stays. For automatic operator reconciliation,
-npm uses its configured request timeout (five minutes by default) with no fetch retries. An answer
-within that budget can still install the extension. If the stopped installer reports no route, a
-DNS failure, a refused connection, or an offline cache miss, the CLI warns once and runs the command
-without advancing the seed stamp. It defers another automatic attempt for 60 seconds using the
-`seed/operator-fetch.retry` file. If npm times out instead, the CLI warns and continues without
-creating a retry hint. `cotal update` retries immediately. Explicit `cotal ext seed` still
-reports the failure and exits non-zero. In a packed install, removing a missing optional extension
-can require npm to reinstall dependencies of the retained built-ins. With npm offline and an empty
-cache, the CLI refuses that removal before invoking npm and prints the command to retry when back
-online. On a setup retry, reconcile checks the staged add and the seed
+npm uses its configured request timeout (five minutes per request by default) and fetch retries. If
+the stopped installer reports no route, a DNS failure, a refused connection or an offline cache miss,
+the CLI warns and runs the command without advancing the seed stamp. It defers another automatic
+attempt for 60 seconds using the `seed/operator-fetch.retry` file. Each command that defers an attempt
+prints a one-line reminder on stderr. If npm times out or exhausts its retries on a transient registry
+error, the CLI warns and continues without creating a retry hint. `cotal update` retries immediately.
+Explicit `cotal ext seed` still reports the failure and exits non-zero. When npm is offline with an
+empty cache, Cotal refuses to remove a missing optional extension from a packed install if a required
+registry dependency of a retained built-in is missing from disk. The refusal runs no npm command and
+prints the command to retry online. On a setup retry, reconcile checks the staged add and the seed
 records under both locks. When those records identify an interrupted first install and no
 installer is active or ambiguous, setup uses the same verified reinstall as `cotal ext seed
 --repair`. A missing generation stamp alone is not enough.

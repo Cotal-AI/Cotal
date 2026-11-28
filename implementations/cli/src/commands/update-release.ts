@@ -247,10 +247,10 @@ function registryFetchTimeout(code: unknown, text: unknown): boolean {
 }
 
 function npmErrorCode(detail: string): string | undefined {
-  return /(?:^|\n|^target staging failed: )npm (?:error|ERR!) code ([A-Z_]+)(?:\s|$)/.exec(detail)?.[1];
+  return /(?:^|\n|^target staging failed: )npm (?:error|ERR!) code ([A-Z0-9_]+)(?:\s|$)/.exec(detail)?.[1];
 }
 
-export function npmRegistryFailure(detail: string): "timeout" | "unreachable" | "uncached" | undefined {
+export function npmRegistryFailure(detail: string): "timeout" | "unreachable" | "uncached" | "transient" | undefined {
   const code = npmErrorCode(detail);
   if (registryFetchTimeout(code, detail)) return "timeout";
   if (code === "ENOTCACHED") return "uncached";
@@ -258,6 +258,7 @@ export function npmRegistryFailure(detail: string): "timeout" | "unreachable" | 
   const networkCode = (code === "FETCH_ERROR" ? requestCode : code ?? requestCode) ?? "";
   if (UNREACHABLE_ERROR_CODE.test(networkCode)) return "unreachable";
   if (NETWORK_TIMEOUT_CODE.test(networkCode)) return "timeout";
+  if (/^(?:ECONNRESET|ECONNABORTED|E408|E429|E5\d\d)$/.test(networkCode)) return "transient";
 }
 
 export function registryNetworkFailure(error: unknown): boolean {
