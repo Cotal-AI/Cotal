@@ -1,4 +1,5 @@
-import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { globalConfigDir } from "@cotal-ai/core";
 import { CommandFailure, connectorConfigDir, homeCotalDir, isCommandFailure, loadExtensionsManifest, prepareConnectorConfigForUpdate, protectedLocalDirectory, repairConnectorSelection, restoreConnectorManifestAccessForUpdate, type UnreadableConnectorSelection } from "@cotal-ai/workspace";
@@ -15,8 +16,49 @@ export function connectorBootstrapPending(): boolean {
     if (!absent(homeCotalDir(), ["claude-plugin", "codex-plugin"])) return false;
     const installs = join(global, "installs");
     const directory = lstatSync(installs, { throwIfNoEntry: false });
-    return !directory || directory.isDirectory() && !readdirSync(installs).some(name => /^[a-f0-9]{64}$/.test(name));
+    if (directory && (!directory.isDirectory() || readdirSync(installs).some(name => /^[a-f0-9]{64}$/.test(name)))) return false;
+    return !hasNativeConnectorRegistration();
   } catch { return false; }
+}
+
+/** Read only the app-owned records that can outlive the Cotal configuration and marketplace. */
+function hasNativeConnectorRegistration(): boolean {
+  const home = homedir();
+  const env = process.env;
+  const claude = env.CLAUDE_CONFIG_DIR?.trim();
+  const cache = env.CLAUDE_CODE_PLUGIN_CACHE_DIR?.trim() || join(claude || join(home, ".claude"), "plugins");
+  const plugins = nativeRecord(join(cache, "installed_plugins.json"), "plugins");
+  if (["cotal@cotal-mesh", "cotal-skills@cotal-mesh"].some(key => {
+    const entries = plugins[key];
+    return entries !== undefined && (!Array.isArray(entries) || entries.length > 0);
+  })) return true;
+  if (Object.hasOwn(nativeRecord(join(claude || home, ".claude.json"), "mcpServers"), "cotal")) return true;
+
+  // Match the locations and legacy entry recognized by the Claude Desktop setup provider.
+  const desktop = process.platform === "darwin" ? join(home, "Library", "Application Support", "Claude", "claude_desktop_config.json")
+    : process.platform === "win32" && env.APPDATA ? join(env.APPDATA, "Claude", "claude_desktop_config.json") : undefined;
+  if (desktop) {
+    const servers = nativeRecord(desktop, "mcpServers");
+    const args = (servers.cotal as { args?: unknown } | undefined)?.args;
+    if (Object.hasOwn(servers, "cotal-desktop") || (Array.isArray(args) && args.includes("--desktop"))) return true;
+  }
+
+  const codex = env.CODEX_HOME?.trim() || join(home, ".codex");
+  return !!lstatSync(join(codex, "plugins", "cache", "cotal-mesh"), { throwIfNoEntry: false });
+}
+
+function nativeRecord(path: string, key: string): Record<string, unknown> {
+  // An unreadable or malformed record cannot prove the absence of a registration.
+  const file = lstatSync(path, { throwIfNoEntry: false });
+  if (!file) return {};
+  if (!(file.isSymbolicLink() ? statSync(path) : file).isFile()) throw new Error("invalid harness config file");
+  const text = readFileSync(path, "utf8");
+  const config: unknown = text.trim() ? JSON.parse(text) : {};
+  if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error("invalid harness config");
+  const record = (config as Record<string, unknown>)[key];
+  if (record === undefined) return {};
+  if (!record || typeof record !== "object" || Array.isArray(record)) throw new Error("invalid harness registration records");
+  return record as Record<string, unknown>;
 }
 
 /** Check the closest existing ancestor outside the Cotal folder, whose modes update does not repair. */

@@ -18,8 +18,8 @@ try {
     const storeRoot = join(cfg, "cotal", "seed", "store");
     const generation = readJson(join(sd, "stamp.json")).generation;
     const openCodePayload = join(storeRoot, generation, "opencode");
-    check("automatic seeding keeps payload paths off the screen", existsSync(join(openCodePayload, "package.json")) &&
-      !`${first.stdout}${first.stderr}`.includes(storeRoot), first.stderr);
+    check("provenance: an opted-in checkout reports its first automatic payload destination",
+      first.stderr.includes(`operator-global seed store payload (opencode): ${openCodePayload}`) && existsSync(join(openCodePayload, "package.json")), first.stderr);
 
     const explicitCfg = track(freshCfg());
     const explicit = cotal(explicitCfg, ["ext", "seed"]);

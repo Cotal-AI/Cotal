@@ -46,9 +46,10 @@ appendFileSync(${JSON.stringify(invocations)}, process.argv[2] + " " + process.e
 if (process.argv[2] === "view" && process.argv[3] === "cotal-ai@latest") console.log(${JSON.stringify(JSON.stringify(version))});
 else process.exit(spawnSync(${JSON.stringify(npm)}, process.argv.slice(2), { stdio: "inherit" }).status ?? 1);
 `, { mode: 0o755 });
-  const run = (...args: string[]) => spawnSync(process.execPath, [entry, ...args], {
-    cwd, encoding: "utf8", env: { ...env, PATH: `${tools}${delimiter}${env.PATH}`, NO_COLOR: "1" },
+  const runWith = (overrides: NodeJS.ProcessEnv, ...args: string[]) => spawnSync(process.execPath, [entry, ...args], {
+    cwd, encoding: "utf8", env: { ...env, PATH: `${tools}${delimiter}${env.PATH}`, NO_COLOR: "1", ...overrides },
   });
+  const run = (...args: string[]) => runWith({}, ...args);
   const before = run("update", "--check");
   check("a fresh install has no recorded extensions and matches the latest tag", before.status === 0 &&
     /CLI update:\s+matches latest tag/.test(before.stdout) && before.stdout.includes("No extensions in the recorded inventory."), before.stdout + before.stderr);
@@ -64,8 +65,16 @@ else process.exit(spawnSync(${JSON.stringify(npm)}, process.argv.slice(2), { std
   const calls = existsSync(invocations) ? readFileSync(invocations, "utf8").trim().split("\n") : [];
   check("the version check and first-use connector seed use the running Node with PATH's npm",
     calls.includes(`view ${process.execPath}`) && calls.includes(`install ${process.execPath}`), calls);
-  check("the first command that needs seeding installs the built-ins without printing their store paths",
-    result.status === 0 && /built-in web reconciled/.test(output) && !/operator-global seed store payload|[/\\]seed[/\\]store[/\\]/.test(output), output);
+  const builtins = ["claude", "opencode", "codex", "hermes", "jcode", "pi", "web"];
+  check("the first command that needs seeding installs all seven built-ins without printing their store paths",
+    result.status === 0 && builtins.every(name => output.includes(`built-in ${name} reconciled`)) &&
+    !/operator-global seed store payload|[/\\]seed[/\\]store[/\\]/.test(output), output);
+
+  const disabled = runWith({ COTAL_SKIP_CONNECTOR_SEED: "1", XDG_CONFIG_HOME: join(env.HOME!, "config-seed-disabled") }, "update", "--self");
+  const explicit = disabled.stdout + disabled.stderr;
+  check("a fresh current self-update still installs all seven built-ins when automatic seeding is disabled",
+    disabled.status === 0 && builtins.every(name => explicit.includes(`operator-global seed store payload (${name})`)) &&
+    !/set up by the first command that needs them/.test(explicit), explicit);
 }
 
 function checkNewPrefixRefresh(entry: string, cwd: string, env: NodeJS.ProcessEnv, tarballs: string[]): void {
@@ -116,6 +125,30 @@ else if (area === "plugin" && noun === "marketplace" && verb === "list") {
   check("a current self-update in a second prefix refreshes both Codex CLI records", update.status === 0 &&
     /Built-in connectors/.test(update.stdout) && argv(registration).includes(nextEntry) &&
     cached.length === 1 && argv(join(cache, cached[0]!, "dist/cli.json")).includes(nextEntry), update.stdout + update.stderr);
+}
+
+function checkLaterAutomaticWrites(entry: string, cwd: string, env: NodeJS.ProcessEnv, root: string, version: string): void {
+  const manifest = join(root, "extensions", "extensions.json");
+  const seed = join(root, "seed");
+  const run = () => spawnSync(process.execPath, [entry, "ext", "remove", "@fixture/absent"], {
+    cwd, encoding: "utf8", env: { ...env, NO_COLOR: "1" },
+  });
+  const inventory = JSON.parse(readFileSync(manifest, "utf8"));
+  const claude = inventory.extensions.find((row: { pkg: string }) => row.pkg === "@cotal-ai/connector-claude-code");
+  claude.version = "0.0.1";
+  writeFileSync(manifest, JSON.stringify(inventory));
+  const refresh = run();
+  const provenance = `operator-global seed store payload (claude): ${join(seed, "store", version, "claude")}`;
+  check("automatic refresh of a stale installed connector reports the rewritten payload destination",
+    refresh.status === 0 && refresh.stderr.includes(provenance), refresh.stdout + refresh.stderr);
+
+  const stamp = join(seed, "stamp.json"), cursor = join(seed, "reconcile.cursor.json");
+  writeFileSync(stamp, JSON.stringify({ ...JSON.parse(readFileSync(stamp, "utf8")), generation: "0.0.1" }));
+  writeFileSync(cursor, JSON.stringify({ nonce: "deadbeef", package: "claude", phase: "add" }));
+  const repair = run();
+  check("automatic repair of an interrupted connector upgrade reports the rewritten payload destination",
+    repair.status === 0 && repair.stderr.includes(provenance) && !existsSync(cursor) &&
+    JSON.parse(readFileSync(stamp, "utf8")).generation === version, repair.stdout + repair.stderr);
 }
 
 async function checkLocalOperatorUpdate(entry: string, cwd: string, env: NodeJS.ProcessEnv, version: string, extensions: string): Promise<void> {
@@ -483,6 +516,7 @@ try {
   if (process.platform === "linux") {
     await checkLocalOperatorUpdate(invokedBin, prefix, seedEnv, umbrellaVersion, extensionPrefix);
     checkNewPrefixRefresh(invokedBin, prefix, seedEnv, tarballs.map(file => join(tgz, file)));
+    checkLaterAutomaticWrites(invokedBin, prefix, seedEnv, connectorRoot, umbrellaVersion);
   }
 } finally {
   rmSync(base, { recursive: true, force: true });

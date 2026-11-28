@@ -14,7 +14,8 @@ export async function reportWithoutConnectorReconciliation(version: string, rt: 
     await reportCurrentConnectorState(version, rt);
     return true;
   }
-  if (!recovering && rt.env.COTAL_AUTO_UPDATE !== "1" && !["space", "server", "creds", "on"].some(key => typeof target[key] === "string") && rt.canDeferConnectorBootstrap?.()) {
+  if (!recovering && rt.env.COTAL_AUTO_UPDATE !== "1" && rt.env.COTAL_SKIP_CONNECTOR_SEED !== "1" &&
+      !["space", "server", "creds", "on"].some(key => typeof target[key] === "string") && rt.canDeferConnectorBootstrap?.()) {
     reportUncheckedPreparedRecords(rt, target);
     rt.out("No newer CLI version. Built-in connectors are set up by the first command that needs them.");
     return true;

@@ -115,10 +115,15 @@ async function bootstrapGuards(): Promise<void> {
     ["extension-lock", "config/cotal/.extensions.lock"],
     ["old-install-key", `config/cotal/installs/${"a".repeat(64)}/sets/${version}/cotal/seed`],
     ["older-harness-registration", "home/codex-plugin/plugins/cotal/dist/cli.json"],
-    ["automatic", ""], ["space", ""], ["on", ""],
+    ["claude-plugin-record", "claude-cache/installed_plugins.json"],
+    ["claude-user-mcp", "claude-config/.claude.json"],
+    ["claude-desktop-mcp", "home/Library/Application Support/Claude/claude_desktop_config.json"],
+    ["codex-plugin-cache", "codex-config/plugins/cache/cotal-mesh/cotal/0.0.1/dist/cli.json"],
+    ["automatic-seeding-disabled", ""], ["automatic", ""], ["space", ""], ["on", ""],
     ...["home/daemon/service-unit.json", "home/daemon/daemon.lock", "config/cotal/seed", "config/cotal/extensions",
       "config/cotal/.extensions.lock", "config/cotal/.extensions-promotion.json", "config/cotal/installs",
-      "home/claude-plugin", "home/codex-plugin"].map(path => ["read-error", path]),
+      "home/claude-plugin", "home/codex-plugin", "claude-cache/installed_plugins.json", "claude-config/.claude.json",
+      "codex-config/plugins/cache/cotal-mesh"].map(path => ["read-error", path]),
   ] as const;
   for (const [index, [kind, relative]] of cases.entries()) {
     const directory = join(root, `guard-${index}`);
@@ -127,12 +132,21 @@ async function bootstrapGuards(): Promise<void> {
     if (kind === "seed" || kind === "old-install-key") mkdirSync(path, { recursive: true, mode: 0o700 });
     else if (relative && kind !== "read-error") {
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+      const old = join(directory, "former-prefix");
+      const server = { command: process.execPath, args: [join(old, "claude-plugin/cotal/dist/seat.cjs")] };
       const data = kind === "inventory" ? { extensions: [{ pkg: "@cotal-ai/pi", version, provides: [], commands: [], source: "seeded" }] }
-        : kind === "older-harness-registration" ? { argv: [process.execPath, join(directory, "former-prefix/dist/cotal.js")] } : undefined;
+        : kind === "older-harness-registration" || kind === "codex-plugin-cache" ? { argv: [process.execPath, join(old, "dist/cotal.js")] }
+        : kind === "claude-plugin-record" ? { version: 2, plugins: { "cotal@cotal-mesh": [{ scope: "user", installPath: old, version: "0.0.1" }] } }
+        : kind === "claude-user-mcp" ? { mcpServers: { cotal: server } }
+        : kind === "claude-desktop-mcp" ? { mcpServers: { cotal: { ...server, args: [...server.args, "--desktop"] } } }
+        : undefined;
       writeFileSync(path, data ? JSON.stringify(data) : "", { mode: 0o600 });
     }
     const preload = join(directory, "guard.mjs");
     writeFileSync(preload, `import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module';
+${kind === "claude-desktop-mcp" ? `// Exercise the macOS config lookup without selecting other macOS runtime paths.
+const host = process.platform;
+Object.defineProperty(process, 'platform', { get: () => new Error().stack.includes('hasNativeConnectorRegistration') ? 'darwin' : host });` : ""}
 const { lstatSync, readdirSync } = fs;
 fs.readdirSync = (file, ...args) => file === '/proc' ? [] : readdirSync(file, ...args);
 fs.lstatSync = (file, ...args) => {
@@ -148,9 +162,12 @@ syncBuiltinESMExports();\n`);
       cwd: directory, stdio: ["ignore", "pipe", "pipe"], env: {
         PATH: process.env.PATH, HOME: join(directory, "home"), COTAL_HOME: join(directory, "home"),
         XDG_CONFIG_HOME: join(directory, "config"), TMPDIR: join(directory, "tmp"),
+        CLAUDE_CONFIG_DIR: join(directory, "claude-config"), CLAUDE_CODE_PLUGIN_CACHE_DIR: join(directory, "claude-cache"),
+        CODEX_HOME: join(directory, "codex-config"),
         npm_config_registry: `http://127.0.0.1:${(registry.address() as AddressInfo).port}`,
         COTAL_ALLOW_CHECKOUT_SEED: "1", DO_NOT_TRACK: "1", NO_COLOR: "1", NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`,
         ...(kind === "automatic" ? { COTAL_AUTO_UPDATE: "1" } : {}),
+        ...(kind === "automatic-seeding-disabled" ? { COTAL_SKIP_CONNECTOR_SEED: "1" } : {}),
       },
     });
     let output = "";
@@ -163,6 +180,8 @@ syncBuiltinESMExports();\n`);
     assert.notEqual(code, null, `${kind} ${relative}: ${output}`);
     assert.doesNotMatch(output, /Built-in connectors are set up by the first command/);
     if (kind === "read-error") assert.match(output, /fixture: deciding path is unreadable/);
+    if (["automatic-seeding-disabled", "claude-plugin-record", "claude-user-mcp", "claude-desktop-mcp", "codex-plugin-cache"].includes(kind))
+      assert.match(output, /^Built-in connectors$/m, `${kind}: ${output}`);
     assert.match(output, target.length ? /running manager continuity check|installed connector reconciliation admission/i
       : /^Built-in connectors$|extensions manifest|extension mutation lock|daemon lifetime/im, `${kind} ${relative}: ${output}`);
     console.log(`PASS real update bootstrap guard: ${kind} ${relative}`);
