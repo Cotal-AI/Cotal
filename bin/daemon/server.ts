@@ -22,7 +22,7 @@ import { createServer, type Server, type Socket } from "node:net";
 import { localPeerCredentials, listenPipe, windowsUserSid, type PipeListener, type PipePeer, type PipeRefused } from "@cotal-ai/seat";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal, adoptPipe, assertSocketPathFits, assertSupportedPlatform, checkDir, checkSocket, defaultPeerUid, ensureDir, ensureStateDir, type DaemonPaths, type PeerUid } from "./endpoint.js";
 import { claimSocketPath, generationOf, holdLifetime, processBirth, type DaemonPeerLifetime, type HeldLifetime } from "./lifetime.js";
-import { encode, parseRequest, type ConnectCheckResult, type DaemonResponse, type DaemonStatus, type HostedLaunchInspection, type HostedManager, type LogoutChange, type RegisterResult, type ServiceConnectionResult } from "./protocol.js";
+import { encode, parseRequest, type ConnectCheckResult, type DaemonRequest, type DaemonResponse, type DaemonStatus, type HostedLaunchInspection, type HostedManager, type LogoutChange, type RegisterResult, type ServiceConnectionResult } from "./protocol.js";
 import { createLoginCoordinator, type LoginCoordinator } from "./login.js";
 import { connectCheck } from "./connect.js";
 import { createServiceConnections } from "./service.js";
@@ -37,6 +37,16 @@ import { agentAppRequest, type AgentAppRequest } from "./desktop-agent-apps.js";
 import { withAppMutation } from "./agent-app-admission.js";
 
 type ManagerResult = DaemonStatus | HostedManager | HostedLaunchInspection | ServiceConnectionResult | { argv: string[] };
+function hostedManagerRequest(req: DaemonRequest, managers: ReturnType<typeof createHostedManagers>): (() => Promise<HostedManager | HostedLaunchInspection>) | undefined {
+  switch (req.op) {
+    case "manager-start": return () => managers.start(req.space);
+    case "manager-status": return () => managers.refresh(req.space);
+    case "manager-launch-inspect": return () => managers.inspectLaunches(req.space);
+    case "manager-repair-cleanup": return () => managers.repairCleanup(req.space);
+    default: return undefined;
+  }
+}
+
 function managerResultError(op: string, error: unknown, log: (message: string) => void) {
   const clean = (value: string) => value.replace(/\u001b\[[0-9;]*m/g, "").replace(/eyJ[A-Za-z0-9_.-]*/g, "<redacted>").slice(0, 1000);
   const cause = clean(String(error instanceof Error ? error.message : error));
@@ -379,15 +389,8 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
           return write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: false, error: managerResultError(req.op, error, log) });
         }));
       };
-      if (req.op === "manager-start" || req.op === "manager-status" || req.op === "manager-launch-inspect") {
-        managerResult(() => req.op === "manager-start" ? managers.start(req.space)
-          : req.op === "manager-status" ? managers.refresh(req.space) : managers.inspectLaunches(req.space));
-        return;
-      }
-      if (req.op === "manager-repair-cleanup") {
-        managerResult(() => managers.repairCleanup(req.space));
-        return;
-      }
+      const managerRequest = hostedManagerRequest(req, managers);
+      if (managerRequest) return managerResult(managerRequest);
       if (req.op === "managers-stop") {
         managerResult(async () => { await Promise.all(managers.all().map((manager) => managers.disconnect(manager.space))); return status(); });
         return;

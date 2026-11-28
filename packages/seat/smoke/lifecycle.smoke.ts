@@ -892,7 +892,8 @@ async function sharedCustodyCell(): Promise<boolean> {
   const entry = new URL("../dist/index.js", import.meta.url).href;
   const absent = spawnSync(process.execPath, ["--input-type=module", "-e",
     `const { linuxSharedCustodyAvailable } = await import(${JSON.stringify(entry)}); process.exitCode = linuxSharedCustodyAvailable() ? 1 : 0;`], {
-    env: { ...process.env, DBUS_SESSION_BUS_ADDRESS: "unix:path=/nonexistent/cotal-smoke-user-bus", XDG_RUNTIME_DIR: "/nonexistent/cotal-smoke-runtime" },
+    env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))),
+      DBUS_SESSION_BUS_ADDRESS: "unix:path=/nonexistent/cotal-smoke-user-bus", XDG_RUNTIME_DIR: "/nonexistent/cotal-smoke-runtime" },
     timeout: 5000,
   });
   check("Linux without an answering user manager does not enable shared PTY custody", absent.status === 0);
