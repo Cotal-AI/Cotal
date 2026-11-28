@@ -5,9 +5,10 @@ import { spawn } from "node:child_process";
 import { acquireLock, acquireLockAsync } from "@cotal-ai/core";
 import { cmdSpawnSpec } from "./win-cmd.js";
 import { homedir } from "node:os";
-import { join, parse } from "node:path";
+import { dirname, join, parse } from "node:path";
 import { homeCotalDir } from "./cotal-home.js";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { logicalExecutionEntry } from "./execution-identity.js";
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
 
 export const UPDATE_DAY_MS = 24 * 60 * 60 * 1000;
@@ -45,6 +46,17 @@ export async function observeUpdateVersion(version: string): Promise<number> {
   finally { held.release(); }
 }
 
+function registryCommand() {
+  const args = ["view", "cotal-ai@latest", "version", "--json", "--fetch-retries=0", "--fetch-timeout=3000", "--update-notifier=false"];
+  const entry = logicalExecutionEntry();
+  const root = entry && dirname(dirname(entry));
+  if (!root || !existsSync(join(root, "desktop-runtime.json"))) return cmdSpawnSpec("npm", args);
+  // The installer ships this same npm entry with its matching Node for connector setup.
+  const npm = join(root, "node_modules", "npm", "bin", "npm-cli.js");
+  if (!existsSync(npm) || realpathSync.native(npm) !== npm) throw new Error("bundled npm unavailable");
+  return { file: process.execPath, args: [npm, ...args], windowsVerbatimArguments: false };
+}
+
 /** Registry access goes through npm so scoped registry, proxy and TLS policy stay authoritative. */
 export async function checkForUpdate(): Promise<UpdateCheck | undefined> {
   if (process.env.COTAL_NO_UPDATE_CHECK === "1") return readUpdateCheck();
@@ -57,8 +69,14 @@ export async function checkForUpdate(): Promise<UpdateCheck | undefined> {
     const cached = readUpdateCheck();
     if (cached && now - (cached.checkedAt ?? 0) < UPDATE_DAY_MS && !cached.error || cached && now - cached.attemptedAt < UPDATE_HOUR_MS) return cached;
     const result = await new Promise<{ version?: string; error?: string }>(resolve => {
-      const command = cmdSpawnSpec("npm", ["view", "cotal-ai@latest", "version", "--json", "--fetch-retries=0", "--fetch-timeout=3000", "--update-notifier=false"]);
-      const child = spawn(command.file, command.args, { cwd: parse(homedir()).root, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, windowsVerbatimArguments: command.windowsVerbatimArguments });
+      let child;
+      try {
+        const command = registryCommand();
+        child = spawn(command.file, command.args, { cwd: parse(homedir()).root, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, windowsVerbatimArguments: command.windowsVerbatimArguments });
+      } catch (error) {
+        resolve({ error: error instanceof Error ? error.message : String(error) });
+        return;
+      }
       let stdout = "";
       const timeout = setTimeout(() => child.kill(), 4000);
       child.stdout.on("data", chunk => { stdout += chunk; if (stdout.length > 8192) child.kill(); });

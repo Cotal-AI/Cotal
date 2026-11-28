@@ -3,7 +3,7 @@ import strictAssert from "node:assert/strict";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { countedAssert, emitSentinel } from "./sentinel.mjs";
 import { windowsBootDisposition, readWindowsUpdatePause, clearWindowsUpdateAfterManualSuccess, windowsUpdateManuallyCleared, WINDOWS_INTERRUPTED_UPDATE } from "@cotal-ai/workspace";
@@ -13,6 +13,55 @@ const counted = countedAssert(strictAssert);
 const assert: typeof strictAssert = counted.assert as typeof strictAssert;
 const home = mkdtempSync(join(tmpdir(), "windows-auto-state-"));
 process.env.COTAL_HOME = home;
+
+async function registryWithoutSystemNpm(desktop: boolean, packageRoot: string, updaterRoot: string) {
+  const settings = mkdtempSync(join(home, "registry-"));
+  const empty = join(settings, "empty-path");
+  mkdirSync(empty);
+  writeFileSync(join(settings, "update-attempt.json"), '{"failures":0,"result":"due","next":0}\n', { mode: 0o600 });
+  const source = `
+    import { readFileSync, realpathSync } from 'node:fs';
+    import { join } from 'node:path';
+    import { setTimeout as delay } from 'node:timers/promises';
+    const { automaticUpdates } = await import(${JSON.stringify(pathToFileURL(join(updaterRoot, "dist/daemon/auto-update.js")).href)});
+    const entry = realpathSync.native(${JSON.stringify(join(packageRoot, "dist/cotal.js"))});
+    Object.defineProperty(globalThis, Symbol.for('cotal.execution.identity'), { value: Object.freeze({ logicalEntry: entry, loadedEntry: entry }) });
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    const reports = [];
+    const updater = automaticUpdates({ version: '1.0.0', eligible: () => true, prepare: async () => { throw new Error('unexpected update'); }, abort: async () => {}, report: line => reports.push(line) });
+    try {
+      await delay(32_000);
+      const read = name => JSON.parse(readFileSync(join(process.env.COTAL_HOME, name), 'utf8'));
+      const attempt = read('update-attempt.json');
+      const cached = read('update-check.json');
+      await updater.check();
+      console.log(JSON.stringify({ attempt, cached, status: updater.status(), reports }));
+    } finally { await updater.close(); }
+  `;
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") && key.toLowerCase() !== "path")), COTAL_HOME: settings, PATH: empty, DO_NOT_TRACK: "1" };
+  const child = spawn(process.execPath, ["--input-type=module", "-e", source], { cwd: settings, env, timeout: 45_000, stdio: ["ignore", "pipe", "pipe"] });
+  let out = "", err = "";
+  child.stdout.on("data", chunk => { out += chunk; });
+  child.stderr.on("data", chunk => { err += chunk; });
+  const code = await new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("close", resolve); });
+  assert.equal(code, 0, err || out);
+  const { attempt, cached, status, reports } = JSON.parse(out);
+  assert.deepEqual(reports, []);
+  assert.equal(status.channel, desktop ? "desktop" : "npm");
+  assert.ok(attempt.next > Date.now(), "the scheduled pass advances its next attempt");
+  if (desktop) {
+    assert.equal(status.latest, "1.0.0");
+    assert.equal(status.automatic, false);
+    assert.equal(cached.error, undefined);
+    assert.ok(attempt.next > Date.now() + 23 * 3600_000);
+  } else {
+    assert.match(cached.error, /cannot run "npm": not found on PATH/);
+    assert.ok(cached.attemptedAt > 0);
+    assert.equal(cached.latest, undefined);
+    assert.equal(attempt.result, cached.error);
+  }
+}
+
 try {
   assert.equal(windowsBootDisposition(8, 8), "same");
   assert.equal(windowsBootDisposition(8, 9), "later");
@@ -143,6 +192,18 @@ try {
   assert.match(desktopOutcome.message ?? "", /desktop app runtime/);
   assert.equal(readdirSync(desktopHome).length, 0, "desktop runtime refusal must write zero files");
   assert.equal(existsSync(schtasksLog), false, "desktop runtime refusal must create zero tasks");
+  const bundled = join(home, "bundled-runtime");
+  mkdirSync(join(bundled, "dist"), { recursive: true });
+  mkdirSync(join(bundled, "node_modules/npm/bin"), { recursive: true });
+  writeFileSync(join(bundled, "dist/cotal.js"), "");
+  writeFileSync(join(bundled, "package.json"), '{"name":"cotal-ai","bin":{"cotal":"./dist/cotal.js"}}');
+  writeFileSync(join(bundled, "desktop-runtime.json"), "{}");
+  writeFileSync(join(bundled, "node_modules/npm/bin/npm-cli.js"), 'if (process.argv.slice(2, 5).join(" ") !== "view cotal-ai@latest version") process.exit(1); console.log(JSON.stringify("1.0.0"));\n');
+  writeFileSync(join(packageRoot, "package.json"), '{"name":"cotal-ai","bin":{"cotal":"./dist/cotal.js"}}');
+  await Promise.all([
+    registryWithoutSystemNpm(true, bundled, desktopRoot),
+    registryWithoutSystemNpm(false, packageRoot, fileURLToPath(new URL("../", import.meta.url))),
+  ]);
   rmSync(join(desktopRoot, "desktop-runtime.json"));
   const noMarkerOutcome = runRelocatedStart();
   assert.equal(noMarkerOutcome.refused, true);
