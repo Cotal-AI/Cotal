@@ -50,12 +50,14 @@ async function step(label, action) {
 }
 async function until(read, accepts, message, seconds = 45) {
   const end = Date.now() + seconds * 1000;
+  let refusal;
   do {
-    const value = await read().catch(() => undefined);
+    refusal = undefined;
+    const value = await read().catch(error => { refusal = error.stderr?.trim() || error.message; });
     if (accepts(value)) return value;
     await delay(500);
   } while (Date.now() < end);
-  throw new Error(message);
+  throw new Error(refusal ? `${message} ${refusal}` : message);
 }
 async function install(path) {
   if (mac) {
@@ -94,7 +96,7 @@ function packaged() {
 }
 async function ui(operation, ...args) {
   const { stdout } = mac ? await run('/usr/bin/swift', [join(test, 'mac-updater-driver.swift'), app, operation, ...args], { timeout: 12_000 })
-    : windows ? await ps(join(test, 'win-updater-driver.ps1'), [app, operation, ...args])
+    : windows ? await ps(join(test, 'win-updater-driver.ps1'), [app, operation, ...args, '-DirectControl'])
       : await run('/usr/bin/python3', [linuxUi, operation, ...args], { timeout: 12_000 });
   const result = JSON.parse(stdout);
   return operation === 'text' ? result.text ?? result : result;
@@ -143,7 +145,7 @@ async function connect(fixture) {
 }
 async function signin(fixture) {
   await until(() => ui('click', 'other-host'), Boolean, 'The app did not offer a custom host.');
-  await ui('fill', 'provider', fixture.idpUrl);
+  await until(() => ui('fill', 'provider', fixture.idpUrl), Boolean, 'The app did not expose an editable sign-in URL.');
   await until(() => ui('click', 'login'), Boolean, 'The app did not accept the loopback sign-in URL.');
 }
 async function observeClean() {

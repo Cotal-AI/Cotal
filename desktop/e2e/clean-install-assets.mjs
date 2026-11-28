@@ -32,7 +32,10 @@ async function download(assets, name) {
   assert.ok(response.ok && response.body, `Could not download ${name}: HTTP ${response.status}`);
   const path = join(dir, name);
   await pipeline(Readable.fromWeb(response.body), createWriteStream(path));
-  if (asset.digest) await verify(path, asset.digest.replace(/^sha256:/, ''));
+  if (asset.digest) {
+    assert.match(asset.digest, /^sha256:[a-f0-9]{64}$/, `Invalid release digest for ${name}.`);
+    await verify(path, asset.digest.slice('sha256:'.length));
+  }
   return path;
 }
 async function verify(path, expected) {
@@ -53,10 +56,18 @@ if (version) {
   }[format];
   const assets = await release('Cotal-AI/Cotal', `v${version}`);
   const path = await download(assets, name);
-  if (!assets.find(item => item.name === name).digest) console.log(`GitHub did not supply a SHA-256 digest for ${name}.`);
+  const hasDigest = Boolean(assets.find(item => item.name === name).digest);
+  console.log(hasDigest ? `Verified the published SHA-256 for ${name}.` : `GitHub did not supply a SHA-256 digest for ${name}.`);
   if (format === 'dmg') execFileSync('/usr/bin/hdiutil', ['verify', path], { stdio: 'ignore' });
-  if (format === 'exe') {
-    const script = "$s = Get-AuthenticodeSignature -LiteralPath $env:OLD_DESKTOP_INSTALLER; if ($s.Status -eq 'NotSigned') { 'The published installer is unsigned.' } elseif ($s.Status -ne 'Valid') { exit 1 }";
-    execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { env: { ...process.env, OLD_DESKTOP_INSTALLER: path }, stdio: ['ignore', 'inherit', 'ignore'] });
+  if (format === 'exe' && !hasDigest) {
+    const script = "$ErrorActionPreference = 'Stop'; (Get-AuthenticodeSignature -LiteralPath $env:OLD_DESKTOP_INSTALLER).Status.ToString()";
+    let status;
+    try {
+      status = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { env: { ...process.env, OLD_DESKTOP_INSTALLER: path }, stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8' }).trim();
+    } catch {
+      throw new Error(`Could not read the Authenticode status for ${name}.`);
+    }
+    assert.equal(status, 'Valid', `Expected a valid Authenticode signature for ${name} without a published SHA-256 digest.`);
+    console.log(`Verified the Authenticode signature for ${name}.`);
   }
 }

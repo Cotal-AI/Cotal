@@ -17,6 +17,13 @@ def attributes(element):
     return dict(item.split(':', 1) for item in element.getAttributes() if ':' in item)
 
 
+def editable(element):
+    try:
+        return element.queryEditableText() is not None
+    except NotImplementedError:
+        return False
+
+
 def main():
     operation, *args = sys.argv[1:]
     if operation == 'open':
@@ -40,12 +47,14 @@ def main():
         'other-host': 'Use another Cotal host', 'provider': 'Cotal host sign-in URL',
         'login': 'Continue in browser', 'dashboard': 'Open dashboard', 'details': 'Details',
     }
-    matches = [node for node in descendants(apps[0]) if attributes(node).get('id') == target]
+    available = [node for node in descendants(apps[0]) if node.getState().contains(pyatspi.STATE_SHOWING)]
+    matches = [node for node in available if attributes(node).get('id') == target]
+    if operation == 'fill':
+        matches = [node for node in matches if editable(node)]
     if not matches and target in labels:
-        matches = [node for node in descendants(apps[0]) if node.name == labels[target]]
-    visible = [node for node in matches if node.getState().contains(pyatspi.STATE_SHOWING)]
-    assert len(visible) == 1, f'Expected one visible {target} control.'
-    node = visible[0]
+        matches = [node for node in available if node.name == labels[target] and (operation != 'fill' or editable(node))]
+    assert len(matches) == 1, f'Expected one visible {target} control; found {len(matches)}.'
+    node = matches[0]
     if operation == 'click':
         action = node.queryAction()
         choices = [i for i in range(action.nActions) if action.getName(i) in ('click', 'press', 'activate')]
