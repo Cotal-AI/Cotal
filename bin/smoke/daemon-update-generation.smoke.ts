@@ -60,6 +60,14 @@ async function proveLaunchSettlementPolicy(): Promise<void> {
   await assert.rejects(heldDeadline.run, error => error instanceof HostedLaunchSettlementTimeout && error.message.includes(`"${name}"`) && /daemon service-disconnect --space example`/.test(error.message) && error.message.includes("No installed packages were changed"));
   assert.equal(heldDeadline.elapsed(), 15_000);
   assert.equal(heldDeadline.lines.length, 1);
+  let elapsed = 0;
+  await assert.rejects(() => waitForHostedLaunches("example", "original", async () => observation(1), async timeout => {
+    if (elapsed < 14_000) return { ...held, reserved: 1 };
+    elapsed += timeout;
+    throw new Error("timed out waiting for the daemon's reply");
+  }, "update", () => {}, { now: () => elapsed, sleep: async ms => { elapsed += ms; } }), error =>
+    error instanceof HostedLaunchSettlementTimeout && error.pending === "held" && error.message.includes(name));
+  assert.equal(elapsed, 15_000);
   const mixed = fixture(t => observation(t < 175_000 ? 2 : 0), t => t < 175_000 ? held : { reserved: 0, held: 0, names: [] });
   assert.equal((await mixed.run()).agentCount, 7, "a concurrent hold does not shorten an ordinary launch's readiness window");
   assert.equal(mixed.lines.length, 1);

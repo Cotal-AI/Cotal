@@ -73,7 +73,12 @@ export async function waitForHostedLaunches(
       if (!Number.isSafeInteger(reserved) || reserved < 0) throw new Error(`Manager ${space} returned an invalid launch reservation count`);
     }
     if (privateSupported && remaining() > 0) {
-      launches = await inspect(Math.min(3_000, remaining()));
+      try { launches = await inspect(Math.min(3_000, remaining())); }
+      catch (error) {
+        // A reply that misses the deadline cannot invalidate a confirmed hold or authorize restart.
+        if (remaining() <= 0 && launches?.held && launches.held === launches.reserved) throw timedOut();
+        throw error;
+      }
       privateSupported = launches !== undefined;
       heldDeadline = launches?.held && launches.held === launches.reserved
         ? Math.min(heldDeadline, clock.now() + HELD_LAUNCH_WAIT_MS) : deadline;
