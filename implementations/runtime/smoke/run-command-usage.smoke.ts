@@ -392,9 +392,9 @@ const VERBS = ["start", "resume", "ps", "journal", "answer", "amend", "revoke", 
   const readDescribed = unansweredHostFailure("run-ps", "s", noDescribeReply);
   const on = "a".repeat(26), server = "nats://127.0.0.1:39200";
   const pinned = unansweredHostFailure("run-status", "s", noDescribeReply, { on, server, json: true });
-  c("an unanswered pinned journal read names the JSON roster on the same broker and Manager", pinned.remedy?.includes(`\`cotal ps --space s --server ${server} --on ${on} --json\``) === true, pinned.remedy);
+  c("an unanswered pinned journal read names the JSON roster on the same broker and Manager", pinned.remedy?.includes(`\`cotal ps --space s --server '${server}' --on ${on} --json\``) === true, pinned.remedy);
   const unpinned = unansweredHostFailure("run-ps", "s", noDescribeReply, { server, plain: true });
-  c("an unanswered unpinned inventory names infrastructure status in plain output", unpinned.remedy?.includes(`\`cotal status --space s --server ${server} --plain\``) === true, unpinned.remedy);
+  c("an unanswered unpinned inventory names infrastructure status in plain output", unpinned.remedy?.includes(`\`cotal status --space s --server '${server}' --plain\``) === true, unpinned.remedy);
   const privateRoute = unansweredHostFailure("run-status", "s", noDescribeReply, { on, creds: "private-caller.creds" });
   c("the diagnostic never substitutes the default caller for an explicit one", privateRoute.remedy?.includes("same space, broker and caller") === true && !privateRoute.remedy.includes("private-caller.creds"), privateRoute.remedy);
   c("a read whose describe drew no answer stays TARGET_UNAVAILABLE", readDescribed.outcome === "refused" && readDescribed.code === "TARGET_UNAVAILABLE", { outcome: readDescribed.outcome, code: readDescribed.code });
