@@ -76,11 +76,12 @@ try {
   // ── a failed seed beside an absent package: repair, remove, reset ────────────────────────────────
   {
     const { cfg, dir } = fixture(false);
-    // `node` and nothing else on PATH, so the seed child's `npm install` cannot start.
-    const bin = track(mkdtempSync(join(tmpdir(), "cotal-seed-no-npm-")));
+    // Fail the installer without depending on how the running Node was distributed.
+    const bin = track(mkdtempSync(join(tmpdir(), "cotal-seed-failing-npm-")));
     symlinkSync(process.execPath, join(bin, "node"));
+    writeFileSync(join(bin, "npm"), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
     const failed = boot(cfg, { PATH: bin });
-    check("absent extension recovery: a seed without npm fails and keeps its cursor", failed.status !== 0 && existsSync(cursorPath(cfg)), failed.stderr);
+    check("absent extension recovery: a failing npm keeps the seed cursor", failed.status !== 0 && existsSync(cursorPath(cfg)), failed.stderr);
     const repair = cotal(cfg, ["ext", "seed", "--repair"]);
     check("absent extension recovery: --repair names the absent package, never its spec", repair.status === 0 && warned(repair, dir), repair.stderr);
     check("absent extension recovery: --repair seeds all seven built-ins and clears the cursor", seededAll(cfg), recorded(cfg));
