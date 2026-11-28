@@ -45,8 +45,8 @@ export async function activateDeferredLaunch(entry: string, version: string): Pr
     try {
       const fenced = await managerViaDaemon(peer, { op: "managers-prepare-restart" });
       if (!("pid" in fenced && "version" in fenced) || fenced.pid !== lifetime.pid || fenced.version !== current.result.version) return;
-      // Prepare closes admission, waits for previously admitted launches and refuses a nonempty
-      // inventory. Check the child-scoped evidence rather than asking the closed public route.
+      // Prepare closes admission, drains in-flight launches and requires an empty inventory.
+      // Check the child-scoped evidence while the public route is fenced.
       const prepared = await queryDaemon({ paths, timeoutMs: 12_000 });
       if (!prepared.ok || !emptyPreparedRestart(prepared.result, fenced) || !pending()) return;
       await restartInstalled(paths, undefined, false, version, undefined, undefined, { ...lifetime, receiptKey: identity.receiptKey });
