@@ -556,7 +556,8 @@ function retryCreateStep(args: ParsedArgs): string {
   const quote = process.platform === "win32" ? (path: string) => `"${path}"` : shellWord;
   const selectionFlag = only === undefined ? "" : ` --only ${only}`;
   const storeFlag = store === undefined ? "" : ` --store-dir${store.startsWith("-") ? "=" : " "}${quote(store)}`;
-  const command = `${args.values.json === true ? "cotal" : displayCmd()} backup create ${quote(destination)}${selectionFlag}${storeFlag}`;
+  const format = presentationOf(args.values);
+  const command = `${format === "json" ? "cotal" : displayCmd()} backup create ${quote(destination)}${selectionFlag}${storeFlag}${format === "rich" ? "" : ` --${format}`}`;
   return oneLine(command) === command
     ? `run ${codeSpan(command)} again`
     : "rerun your original backup command from the same folder (a path cannot be displayed unchanged)";
