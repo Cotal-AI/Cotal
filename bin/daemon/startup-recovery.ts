@@ -10,14 +10,16 @@
  * Two rules keep that recovery deadlock-free across both older published releases and current
  * builds without weakening ordinary update or service-start guarantees:
  *
- *  1. On Linux, `daemon serve` passes `startupRecoveryChildEnv(process.env)` as the startup
- *     recovery runtime's `env` (omitting `XDG_RUNTIME_DIR` on `COTAL_DAEMON_NATIVE_SERVICE=1`
- *     before `daemon.sock` is bound, so restored published reconcile children whose `daemonPaths()`
- *     falls back to `/run/user/<uid>` see an empty non-directory marker and return cleanly from
- *     `waitForInstalledDaemonGeneration` via `NO_RUNTIME_DIR`), and current reconcile children
- *     additionally skip `waitForInstalledGeneration` directly when `nativeStartupUpdateRecoveryParent`
- *     confirms the live native `daemon serve` restoring parent. Foreground `cotal daemon serve`,
- *     `cotal update` children, and macOS and Windows keep the wait.
+ *  1. On Linux, when native `daemon serve` (`COTAL_DAEMON_NATIVE_SERVICE === "1"`) spawns the
+ *     restored reconcile child before opening `daemon.sock`, it holds `service-repair.lock` and
+ *     parks `<state>/service-unit.json` at `<state>/service-startup-recovery.json` for the span of
+ *     that reconcile child, restoring it immediately when the child exits (and automatically if a
+ *     later command inspects the daemon state after an interrupted recovery). Every published and
+ *     current reconcile child keeps its unchanged environment: `reportRunningManager` verifies
+ *     continuity normally through `daemonPaths()`, while `waitForInstalledDaemonGeneration` sees no
+ *     `service-unit.json` and returns immediately without starting its own unit or waiting 120s on
+ *     itself. Foreground `cotal daemon serve`, `cotal update` children, and macOS and Windows keep
+ *     the receipt and the wait.
  *
  *  2. `systemctl --user start` for an installed daemon uses a 65-second call timeout derived from
  *     the unit's `TimeoutStartSec=60` plus a 5-second margin. When `systemctl --user start` fails
@@ -26,7 +28,7 @@
  *     that exact `previous` version, gated on before/after proof on `<home>/update-recovery.json`.
  */
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, lstatSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
@@ -35,6 +37,7 @@ import {
   CommandFailure,
   homeCotalDir,
   inspectLock,
+  processStartToken,
   readLocalRecordSource,
   readUpdateRecovery,
   recoveryDisposition,
@@ -47,6 +50,7 @@ import {
 import { queryDaemon } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
 import { nativeRun } from "./install-native-run.js";
+import { unitReceiptFile } from "./install-receipt.js";
 import type { NativeRun } from "./install.js";
 import { processBirth, readLifetimeRecord } from "./lifetime.js";
 
@@ -59,9 +63,6 @@ export const DAEMON_SYSTEMD_START_TIMEOUT_MS =
   (DAEMON_SYSTEMD_START_TIMEOUT_SEC + DAEMON_SYSTEMD_START_CALL_MARGIN_SEC) * 1000;
 /** Maximum wait for `Restart=always` to bring up the restored daemon after proven startup recovery. */
 export const DAEMON_SYSTEMD_RECOVERY_WAIT_MS = DAEMON_SYSTEMD_START_TIMEOUT_SEC * 1000;
-/** Total recovery budget (`systemctl start` + post-start `Restart=always` readiness + lock re-acquire). */
-export const DAEMON_SYSTEMD_RECOVERY_BUDGET_MS =
-  DAEMON_SYSTEMD_START_TIMEOUT_MS + DAEMON_SYSTEMD_RECOVERY_WAIT_MS;
 
 export interface DaemonClosureScope {
   suspend<T>(fn: () => Promise<T>, remainingBudgetMs?: () => number): Promise<T>;
@@ -70,6 +71,7 @@ export interface DaemonClosureScope {
 
 export interface DaemonClosureScopeDeps {
   readonly claim?: (recover?: boolean) => () => void;
+  readonly acquire?: (path: string, opts?: AcquireOptions) => Promise<HeldLock>;
   readonly inspect?: typeof inspectLock;
   readonly readRecovery?: typeof readUpdateRecovery;
   readonly lockFile?: string;
@@ -77,19 +79,21 @@ export interface DaemonClosureScopeDeps {
   readonly defaultReacquireWaitMs?: number;
 }
 
-function waitForBoundedClosureReacquire(
+async function acquireBoundedDaemonClosure(
   waitMs: number,
   env: NodeJS.ProcessEnv,
+  acquire: (path: string, opts?: AcquireOptions) => Promise<HeldLock>,
   inspect: typeof inspectLock,
   readRecovery: typeof readUpdateRecovery,
   lockFile: string,
-): void {
+): Promise<() => void> {
   const started = Date.now();
   const boundedWaitMs = Math.max(0, waitMs);
   const deadline = started + boundedWaitMs;
   let updateDeadline: number | undefined;
   let announced = false;
   let announcedWriter = false;
+
   for (;;) {
     const current = inspect(lockFile);
     const record = readRecovery();
@@ -97,15 +101,55 @@ function waitForBoundedClosureReacquire(
       if (record && record.phase !== "verified-ready") {
         throw new Error("an interrupted update needs restoration; run `cotal update --self`");
       }
-      return;
+      let held: HeldLock | undefined;
+      try {
+        held = await acquire(lockFile, { label: "a closure writer", waitMs: 0 });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (!message.includes("is held by a live process")) throw error;
+      }
+      if (held) {
+        const afterRecord = readRecovery();
+        if (afterRecord && afterRecord.phase !== "verified-ready") {
+          held.release();
+          throw new Error("an interrupted update needs restoration; run `cotal update --self`");
+        }
+        const startToken = processStartToken(process.pid) ?? "";
+        env.COTAL_UPDATE_CLOSURE_OWNER = String(process.pid);
+        env.COTAL_UPDATE_CLOSURE_NONCE = held.nonce;
+        env.COTAL_UPDATE_CLOSURE_START = startToken;
+        let released = false;
+        return () => {
+          if (released) return;
+          released = true;
+          held.release();
+          if (env.COTAL_UPDATE_CLOSURE_NONCE === held.nonce) {
+            delete env.COTAL_UPDATE_CLOSURE_OWNER;
+            delete env.COTAL_UPDATE_CLOSURE_NONCE;
+            delete env.COTAL_UPDATE_CLOSURE_START;
+            delete env.COTAL_UPDATE_CLOSURE_TRANSACTION;
+          }
+        };
+      }
+      const raced = inspect(lockFile);
+      if (raced.state !== "active") {
+        await delay(Math.min(10, Math.max(1, deadline - Date.now())));
+        if (Date.now() >= deadline) {
+          throw new Error(`the Cotal update closure lock did not settle within ${Math.round(boundedWaitMs / 1000)} seconds`);
+        }
+        continue;
+      }
     }
+    const active = current.state === "active" ? current : inspect(lockFile);
+    if (active.state !== "active") continue;
     if (
-      String(current.owner.pid) === env.COTAL_UPDATE_CLOSURE_OWNER &&
-      current.owner.nonce === env.COTAL_UPDATE_CLOSURE_NONCE
+      String(active.owner.pid) === env.COTAL_UPDATE_CLOSURE_OWNER &&
+      active.owner.nonce === env.COTAL_UPDATE_CLOSURE_NONCE
     ) {
-      return;
+      return () => {};
     }
-    const updating = record?.owner?.pid === current.owner.pid && record.owner.nonce === current.owner.nonce;
+    const latestRecord = readRecovery();
+    const updating = latestRecord?.owner?.pid === active.owner.pid && latestRecord.owner.nonce === active.owner.nonce;
     if (updating) {
       updateDeadline ??= Date.now() + Math.min(120_000, Math.max(0, deadline - Date.now()));
       if (!announced) {
@@ -113,7 +157,7 @@ function waitForBoundedClosureReacquire(
         announced = true;
       }
     } else if (!announcedWriter && Date.now() - started >= 1_000) {
-      console.error(`waiting for another cotal command (pid ${current.owner.pid}) to finish changing this installation`);
+      console.error(`waiting for another cotal command (pid ${active.owner.pid}) to finish changing this installation`);
       announcedWriter = true;
     }
     const effectiveWaitMs = updating ? Math.min(120_000, boundedWaitMs) : boundedWaitMs;
@@ -122,10 +166,10 @@ function waitForBoundedClosureReacquire(
       throw new Error(
         updating
           ? `Cotal update did not finish within ${Math.round(effectiveWaitMs / 1000)} seconds; retry once it finishes`
-          : `closure writer pid ${current.owner.pid} did not finish within ${Math.round(boundedWaitMs / 1000)} seconds`,
+          : `closure writer pid ${active.owner.pid} did not finish within ${Math.round(boundedWaitMs / 1000)} seconds`,
       );
     }
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(25, Math.max(1, stopAt - Date.now())));
+    await delay(Math.min(25, Math.max(1, stopAt - Date.now())));
   }
 }
 
@@ -133,12 +177,14 @@ function waitForBoundedClosureReacquire(
  * Claim `.update-closure.lock` for a `bin/daemon/` caller (`setup.ts`) so `startSystemdDaemonUnit`
  * can suspend that single claim during proven startup recovery without exposing a public workspace
  * symbol or risking a double-release if re-acquisition fails. Re-acquisition announces contended
- * waits on stderr like `main` and stays bounded by the remaining recovery budget.
+ * waits on stderr like `main`, preserves the interrupted-update restoration check, and stays
+ * bounded by the remaining recovery budget with no 300-second synchronous fallback.
  */
 let activeDaemonClosureScope: DaemonClosureScope | undefined;
 
 export function claimSuspendableDaemonClosure(deps: DaemonClosureScopeDeps = {}): DaemonClosureScope {
   const claim = deps.claim ?? claimUpdateClosureAccess;
+  const acquire = deps.acquire ?? acquireLockAsync;
   const inspect = deps.inspect ?? inspectLock;
   const readRecovery = deps.readRecovery ?? readUpdateRecovery;
   const env = deps.env ?? process.env;
@@ -160,14 +206,15 @@ export function claimSuspendableDaemonClosure(deps: DaemonClosureScopeDeps = {})
       } finally {
         const waitMs = Math.max(0, remainingBudgetMs ? remainingBudgetMs() : fallbackWaitMs);
         try {
-          waitForBoundedClosureReacquire(
+          const lockFile = deps.lockFile ?? join(homeCotalDir(), ".update-closure.lock");
+          releaseUnderlying = await acquireBoundedDaemonClosure(
             waitMs,
             env,
+            acquire,
             inspect,
             readRecovery,
-            deps.lockFile ?? join(homeCotalDir(), ".update-closure.lock"),
+            lockFile,
           );
-          releaseUnderlying = claim(true);
         } catch (reacquireError) {
           if (!failed) {
             const detail = reacquireError instanceof Error ? reacquireError.message : String(reacquireError);
@@ -255,88 +302,106 @@ export async function claimSuspendableServiceRepairLock(
   };
 }
 
-/**
- * Environment passed to `recoverInterruptedUpdate(..., true)` inside `daemon serve` before
- * `daemon.sock` is bound. On native Linux `daemon serve` (`COTAL_DAEMON_NATIVE_SERVICE === "1"`),
- * setting `XDG_RUNTIME_DIR: "/dev/null"` in the child copy (never mutating `process.env`) makes
- * unmodified older published reconcile children (`cotal-ai@0.183.1` and earlier) receive
- * `EndpointRefusal("NO_RUNTIME_DIR")` in `daemonPaths()` instead of falling back to `/run/user/<uid>`,
- * so `reportRunningManager` falls back to local/retained Manager continuity and
- * `waitForInstalledDaemonGeneration` returns immediately instead of waiting 120s for a socket the
- * parent has not opened yet. Foreground `daemon serve` and non-Linux platforms keep `env` unchanged.
- */
-export function startupRecoveryChildEnv(
-  env: NodeJS.ProcessEnv = process.env,
-  platform: NodeJS.Platform = process.platform,
-): NodeJS.ProcessEnv {
-  if (platform !== "linux" || env.COTAL_DAEMON_NATIVE_SERVICE !== "1") return env;
-  return { ...env, XDG_RUNTIME_DIR: "/dev/null" };
+/** Where native Linux startup recovery parks `service-unit.json` while its reconcile child runs. */
+export function startupRecoveryParkedReceiptFile(paths: Pick<DaemonPaths, "state">): string {
+  return join(paths.state, "service-startup-recovery.json");
 }
 
-/** Read a live Linux parent process's argument tokens from `/proc/<ppid>/cmdline`, or `undefined`. */
-export function readParentArgv(ppid: number, platform: NodeJS.Platform = process.platform): string[] | undefined {
-  if (platform !== "linux" || !Number.isSafeInteger(ppid) || ppid <= 0) return undefined;
-  try {
-    const raw = readFileSync(`/proc/${ppid}/cmdline`, "utf8");
-    const tokens = raw.split("\0");
-    if (tokens.at(-1) === "") tokens.pop();
-    return tokens.length ? tokens : undefined;
-  } catch {
-    return undefined;
+function validReceiptBuffer(raw: Buffer | undefined): boolean {
+  if (!raw) return false;
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw.toString("utf8")); }
+  catch { return false; }
+  if (!parsed || typeof parsed !== "object") return false;
+  const row = parsed as Record<string, unknown>;
+  if (
+    row.v !== 1 ||
+    typeof row.unit !== "string" ||
+    typeof row.unitPath !== "string" ||
+    typeof row.unitSha256 !== "string" ||
+    typeof row.installedAt !== "string"
+  ) {
+    return false;
   }
+  return row.mechanism === undefined || row.mechanism === "systemd-user" || row.mechanism === "launchd-agent" || row.mechanism === "scheduled-task";
 }
 
-/** Whether Linux `argv` belongs to a `daemon serve` host, never `update`. */
-export function isDaemonServeArgv(argv: readonly string[] | undefined, platform: NodeJS.Platform = process.platform): boolean {
-  if (platform !== "linux" || !argv || argv.length === 0) return false;
-  for (let i = 0; i < argv.length - 1; i++) {
-    if (argv[i] === "daemon" && argv[i + 1] === "serve") {
-      return !argv.slice(0, i).includes("update");
+/**
+ * Restore `<state>/service-unit.json` from `<state>/service-startup-recovery.json` if an earlier
+ * native Linux startup recovery died while its reconcile child was running.
+ */
+export function restoreParkedStartupReceipt(paths: Pick<DaemonPaths, "state">): void {
+  if (process.platform !== "linux") return;
+  const parked = startupRecoveryParkedReceiptFile(paths);
+  try {
+    if (!lstatSync(parked, { throwIfNoEntry: false })) return;
+  } catch {
+    return;
+  }
+  const receipt = unitReceiptFile(paths);
+  if (existsSync(receipt)) {
+    const raw = readLocalRecordSource(parked, 64 * 1024, true);
+    if (validReceiptBuffer(raw)) rmSync(parked, { force: true });
+    return;
+  }
+  const raw = readLocalRecordSource(parked, 64 * 1024, true);
+  if (!validReceiptBuffer(raw)) {
+    throw new CommandFailure("refused", "CONFLICT", "the parked daemon service receipt could not be verified; nothing was changed");
+  }
+  renameSync(parked, receipt);
+}
+
+/**
+ * Run the startup recovery `reconcile` child for native Linux `daemon serve` with
+ * `<state>/service-unit.json` parked under `service-repair.lock`, without changing the child's
+ * environment. Every published and current reconcile child keeps `daemonPaths()` intact for
+ * `reportRunningManager` (`preparedRestart: true` and deferred-admission alike) and returns
+ * immediately from `waitForInstalledDaemonGeneration` because `service-unit.json` is absent.
+ */
+export async function withNativeStartupRecoveryReconcile<T>(
+  run: () => Promise<T>,
+  opts: {
+    readonly stateDir?: string;
+    readonly daemonHome?: string;
+    readonly env?: NodeJS.ProcessEnv;
+    readonly platform?: NodeJS.Platform;
+    readonly acquire?: (path: string, opts?: AcquireOptions) => Promise<HeldLock>;
+  } = {},
+): Promise<T> {
+  const platform = opts.platform ?? process.platform;
+  const env = opts.env ?? process.env;
+  if (platform !== "linux" || env.COTAL_DAEMON_NATIVE_SERVICE !== "1" || opts.daemonHome !== undefined) {
+    return await run();
+  }
+  const state = opts.stateDir ?? join(homeCotalDir(), "daemon");
+  const receipt = unitReceiptFile({ state });
+  const parked = startupRecoveryParkedReceiptFile({ state });
+  if (!existsSync(receipt) && !existsSync(parked)) return await run();
+  const acquire = opts.acquire ?? acquireLockAsync;
+  const lock = await acquire(join(state, "service-repair.lock"), {
+    label: "the daemon service lock",
+    waitMs: DAEMON_SYSTEMD_RECOVERY_WAIT_MS,
+  });
+  let moved = false;
+  try {
+    restoreParkedStartupReceipt({ state });
+    if (existsSync(receipt)) {
+      const raw = readLocalRecordSource(receipt, 64 * 1024, true);
+      if (validReceiptBuffer(raw)) {
+        renameSync(receipt, parked);
+        moved = true;
+      }
+    }
+    return await run();
+  } finally {
+    try {
+      if (moved && !existsSync(receipt) && existsSync(parked)) {
+        renameSync(parked, receipt);
+      }
+    } finally {
+      lock.release();
     }
   }
-  return false;
-}
-
-export interface StartupRecoveryParentDeps {
-  readonly env?: NodeJS.ProcessEnv;
-  readonly ppid?: number;
-  readonly platform?: NodeJS.Platform;
-  readonly readRecovery?: () => UpdateRecovery | undefined;
-  readonly ownerStart?: (pid: number) => string | undefined;
-  readonly parentArgv?: (pid: number) => readonly string[] | undefined;
-}
-
-/**
- * True on Linux only when this bound reconcile child's parent is a native `daemon serve` running
- * startup update recovery (`COTAL_DAEMON_NATIVE_SERVICE === "1"`, `phase === "restoring"`, live
- * `owner` matching `process.ppid` and its start token, and parent argv proving `daemon serve`).
- */
-export function nativeStartupUpdateRecoveryParent(
-  beforeWriteRecovery?: UpdateRecovery,
-  deps: StartupRecoveryParentDeps = {},
-): boolean {
-  const platform = deps.platform ?? process.platform;
-  if (platform !== "linux") return false;
-  const env = deps.env ?? process.env;
-  const ppid = deps.ppid ?? process.ppid;
-  if (env.COTAL_DAEMON_NATIVE_SERVICE !== "1") return false;
-  if (!Number.isSafeInteger(ppid) || ppid <= 0 || env.COTAL_UPDATE_PARENT !== String(ppid)) return false;
-  let record = beforeWriteRecovery;
-  if (!record) {
-    try { record = (deps.readRecovery ?? readUpdateRecovery)(); }
-    catch { return false; }
-  }
-  if (!record || record.phase !== "restoring") return false;
-  const owner = recoveryOwner(record);
-  if (!owner || owner.pid !== ppid || !owner.start) return false;
-  if (env.COTAL_UPDATE_CLOSURE_NONCE !== undefined && owner.nonce !== env.COTAL_UPDATE_CLOSURE_NONCE) return false;
-  let liveStart: string | undefined;
-  try { liveStart = (deps.ownerStart ?? recoveryProcessStartToken)(ppid); }
-  catch { return false; }
-  if (liveStart === undefined || liveStart !== owner.start) return false;
-  if (env.COTAL_UPDATE_CLOSURE_START !== undefined && env.COTAL_UPDATE_CLOSURE_START !== "" && owner.start !== env.COTAL_UPDATE_CLOSURE_START) return false;
-  const argv = (deps.parentArgv ?? ((pid: number) => readParentArgv(pid, platform)))(ppid);
-  return isDaemonServeArgv(argv, platform);
 }
 
 /** Evidence captured before `systemctl --user start` that startup recovery will run and exit. */

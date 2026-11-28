@@ -585,11 +585,18 @@ async function serve(args: ParsedArgs): Promise<void> {
     const disposition = cleanWindowsUpdate();
     automaticCustodyPaused = disposition === "paused" || disposition === "pending";
   }
-  const { startupRecoveryChildEnv } = await import("./startup-recovery.js");
+  const { withNativeStartupRecoveryReconcile } = await import("./startup-recovery.js");
   const deferredRecovery = readUpdateRecovery();
   const observedLiveUpdater = !automaticCustodyPaused && deferredRecovery !== undefined && liveUpdateClosureOwner(deferredRecovery);
   const recoveryRuntime = { ...updateRuntime, recoverExecution: recoverExecutionUpdate };
-  const startupRecoveryRuntime = { ...recoveryRuntime, get env() { return startupRecoveryChildEnv(process.env); } };
+  const daemonHomeRaw = (args.values as { "daemon-home"?: string })["daemon-home"];
+  const startupRecoveryRuntime: typeof updateRuntime = {
+    ...recoveryRuntime,
+    spawnGlobal: (root, operation, file, spawnArgs, env, inherit, windowsVerbatimArguments, staging) => {
+      const invoke = () => recoveryRuntime.spawnGlobal(root, operation, file, spawnArgs, env, inherit, windowsVerbatimArguments, staging);
+      return operation === "reconcile" ? withNativeStartupRecoveryReconcile(invoke, { daemonHome: daemonHomeRaw }) : invoke();
+    },
+  };
   if (!automaticCustodyPaused && await recoverInterruptedUpdate(startupRecoveryRuntime, true)) throw new Error("interrupted update restored the previous installation; restart the daemon with the restored CLI");
   if (!updateRuntime.checkout() && logicalExecutionEntry()) cleanupExecutionStore(executionInstallRoot());
   const { paths, home } = resolveTarget(args);

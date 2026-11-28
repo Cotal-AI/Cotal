@@ -4,17 +4,22 @@
  *  Cell 1: Shared systemd start constants (`DAEMON_SYSTEMD_START_TIMEOUT_SEC === 60`,
  *          `DAEMON_SYSTEMD_START_TIMEOUT_MS === 65_000`, `DAEMON_SYSTEMD_RECOVERY_WAIT_MS === 60_000`)
  *          and `renderDaemonUnit` `TimeoutStartSec=60`.
- *  Cell 2: `nativeStartupUpdateRecoveryParent` and `startupRecoveryChildEnv` predicate matrix:
- *          Linux-only (`darwin` and `win32` always keep `main` behaviour); accepts native Linux
- *          `daemon serve` only when `COTAL_DAEMON_NATIVE_SERVICE === "1"`, `phase === "restoring"`,
- *          and live `owner` matches `ppid` + start token; rejects foreground `daemon serve`,
- *          `cotal update` parent argv, non-`restoring` phases, and dead/reused PIDs.
- *  Cell 3: Built-CLI reconcile child with live native `daemon serve` parent in `restoring` phase skips
- *          `waitForInstalledGeneration` and exits 0 promptly, even with a recorded same-install unit and
- *          no answering `daemon.sock`.
- *  Cell 4: Built-CLI reconcile child with live foreground `cotal daemon serve` parent keeps the wait.
- *  Cell 5: Built-CLI reconcile child with live `cotal update` parent (even with `COTAL_DAEMON_NATIVE_SERVICE=1`
- *          inherited) keeps the wait.
+ *  Cell 2: `withNativeStartupRecoveryReconcile` and `restoreParkedStartupReceipt` unit and crash-safety
+ *          matrix: Linux-only (`darwin` and `win32` never park `service-unit.json`); parks
+ *          `<state>/service-unit.json` at `<state>/service-startup-recovery.json` under
+ *          `service-repair.lock` only when `COTAL_DAEMON_NATIVE_SERVICE === "1"` and `daemonHome` is
+ *          absent; leaves child environment completely untouched; restores `service-unit.json` after
+ *          both child success and child throw; and automatically restores an orphaned parked receipt
+ *          on subsequent `preflightInstalledDaemon` / `planInstall` / `startInstalled` calls.
+ *  Cell 3: Built-CLI reconcile child spawned through `withNativeStartupRecoveryReconcile` on native
+ *          Linux `daemon serve` succeeds for BOTH `preparedRestart: true` (printing
+ *          `hosted Manager continuity: daemon lifetime proves no live host`) and deferred-admission
+ *          (`preparedRestart: false`), keeps its unchanged `XDG_RUNTIME_DIR`, skips
+ *          `waitForInstalledDaemonGeneration`, and leaves `service-unit.json` restored afterward.
+ *  Cell 4: Built-CLI reconcile child under foreground `daemon serve` (no `COTAL_DAEMON_NATIVE_SERVICE=1`)
+ *          keeps `service-unit.json` in place and runs `waitForInstalledDaemonGeneration`.
+ *  Cell 5: Built-CLI reconcile child under `cotal update` parent (even with `COTAL_DAEMON_NATIVE_SERVICE=1`)
+ *          keeps `service-unit.json` in place and runs `waitForInstalledDaemonGeneration`.
  *  Cell 6: `startSystemdDaemonUnit` passes derived `65_000` ms timeout to `systemctl --user start`,
  *          suspends both `.update-closure.lock` and `service-repair.lock` across `systemctl start` AND
  *          the post-start recovery wait, requires the reply's `version === previous` (rejecting wrong
@@ -26,11 +31,17 @@
  *          - `"daemon-restart"` (`restartInstalled`) preserves exact `OPERATION_UNKNOWN` message,
  *            `target: { unit }`, and remedy on non-zero exit across all 6 missing-proof cases, plus
  *            wrong-version timeout.
- *  Cell 8: Bounded, announced lock re-acquisition and failure handling (`claimSuspendableDaemonClosure`
- *          and `claimSuspendableServiceRepairLock`): re-acquires pass `recover = false` and bound
- *          `waitMs` to the remaining recovery budget, announce contended waits on stderr, convert
- *          timeout into a clean `DEPENDENCY_UNAVAILABLE` `CommandFailure` with remedy, and keep outer
- *          `release()` a safe no-op that never throws `TypeError` or masks an earlier failure.
+ *  Cell 8: Race-free bounded, announced lock re-acquisition and failure handling
+ *          (`claimSuspendableDaemonClosure` and `claimSuspendableServiceRepairLock`):
+ *          - Direct `acquireLockAsync` with `waitMs: 0` inside the bounded inspection loop eliminates
+ *            the 300-second `claim(true)` race, checks `readUpdateRecovery()` both before and after
+ *            acquisition (releasing and refusing if an interrupted update needs restoration), announces
+ *            both active-updater (`waiting for a Cotal update to finish`) and generic writer waits on
+ *            stderr, and converts timeout into a clean `DEPENDENCY_UNAVAILABLE` `CommandFailure`.
+ *          - Built-CLI `cotal daemon start --json` with a live external process seizing
+ *            `service-repair.lock` during suspended recovery prints
+ *            `waiting for another daemon service operation to finish` on real stderr and succeeds once
+ *            the external holder releases.
  *  Cell 9: Built-CLI `cotal daemon start --json` end-to-end:
  *          (a) Startup recovery exit (`status !== 0` + `"null\n"` tombstone) followed by `Restart=always`
  *              spawning a real `daemon serve` succeeds with non-enumerable `recoveredVersion` (unchanged
@@ -43,16 +54,17 @@
  *              the recovery wait, pins `waitForDaemon` to `"0.182.1"`, and exits `0`.
  *          (b) Version-mismatch restart (`ensureInstalledUnderClosure`) with startup recovery reports
  *              `restarted through its recorded service to load Cotal 0.182.1` (the restored `previous`
- *              version actually loaded, never the interrupted target version).
+ *              version actually loaded, never the interrupted target version), including when followed by
+ *              a PATH refresh (`c10d-vm-path`).
  *          (c) `refreshServiceForApplication` (desktop agent-app install path) pins post-recovery
  *              `waitForDaemon` to `recoveredVersion`.
- *  Cell 11: Interrupted upgrade from a published-shape previous release (`0.183.1` without
- *           `nativeStartupUpdateRecoveryParent` or `skipStartupRecoveryWait`) to current head:
- *           starting native `daemon serve` from head restores `0.183.1` onto disk and spawns the
- *           restored `0.183.1` reconcile child with `startupRecoveryChildEnv` (`XDG_RUNTIME_DIR="/dev/null"`
- *           in the child copy while parent `process.env.XDG_RUNTIME_DIR` stays untouched), so the
- *           unmodified `0.183.1` child exits `0` promptly without self-waiting 120s in
- *           `waitForInstalledDaemonGeneration` and `update-recovery.json` clears to `"null\n"`.
+ *  Cell 11: Interrupted upgrade from stock previous release (`0.184.1` with unmodified `update-entry.ts`)
+ *           to current head across BOTH record shapes (`preparedRestart: true` and deferred-admission
+ *           `preparedRestart: false`): starting native `daemon serve` from head restores `0.184.1` onto
+ *           disk, parks `service-unit.json` during the restored `0.184.1` reconcile child without
+ *           modifying its environment, verifies `daemon lifetime proves no live host` for
+ *           `preparedRestart: true`, restores `service-unit.json`, and clears `update-recovery.json` to
+ *           `"null\n"` without self-waiting 120s or invoking `systemctl start`.
  */
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
@@ -88,22 +100,20 @@ import {
 import { createSuite, killAndAwaitExit, skipSuite } from "@cotal-ai/smoke-kit";
 import { queryDaemon } from "../daemon/client.js";
 import { DAEMON_PROTOCOL_VERSION, daemonPaths } from "../daemon/endpoint.js";
-import { renderDaemonUnit, type NativeResult, type NativeRun } from "../daemon/install.js";
+import { preflightInstalledDaemon, renderDaemonUnit, type NativeResult, type NativeRun } from "../daemon/install.js";
 import { processBirth } from "../daemon/lifetime.js";
 import { serveDaemon } from "../daemon/server.js";
 import {
   claimSuspendableDaemonClosure,
   claimSuspendableServiceRepairLock,
-  DAEMON_SYSTEMD_RECOVERY_BUDGET_MS,
   DAEMON_SYSTEMD_RECOVERY_WAIT_MS,
   DAEMON_SYSTEMD_START_CALL_MARGIN_SEC,
   DAEMON_SYSTEMD_START_TIMEOUT_MS,
   DAEMON_SYSTEMD_START_TIMEOUT_SEC,
-  isDaemonServeArgv,
-  nativeStartupUpdateRecoveryParent,
-  readParentArgv,
+  restoreParkedStartupReceipt,
   startSystemdDaemonUnit,
-  startupRecoveryChildEnv,
+  startupRecoveryParkedReceiptFile,
+  withNativeStartupRecoveryReconcile,
 } from "../daemon/startup-recovery.js";
 
 for (const key of Object.keys(process.env)) {
@@ -172,7 +182,6 @@ try {
     check("start call margin is 5s", DAEMON_SYSTEMD_START_CALL_MARGIN_SEC === 5);
     check("derived systemctl start call timeout is 65_000 ms", DAEMON_SYSTEMD_START_TIMEOUT_MS === 65_000);
     check("derived post-start recovery wait is 60_000 ms", DAEMON_SYSTEMD_RECOVERY_WAIT_MS === 60_000);
-    check("derived total recovery budget is 125_000 ms", DAEMON_SYSTEMD_RECOVERY_BUDGET_MS === 125_000);
     const savedArgv1 = process.argv[1];
     const savedExecArgv = process.execArgv;
     const savedPath = process.env.PATH;
@@ -197,143 +206,147 @@ try {
     );
   }
 
-  // ---- Cell 2: nativeStartupUpdateRecoveryParent predicate matrix (Linux-only) ----
+  // ---- Cell 2: withNativeStartupRecoveryReconcile and restoreParkedStartupReceipt matrix ----
   {
-    const baseRecord: UpdateRecovery = {
+    const dir2 = join(root, "cell2-park-receipt");
+    mkdirSync(dir2, { recursive: true, mode: 0o700 });
+    const env2 = cleanBaseEnv(dir2);
+    const paths2 = daemonPaths(env2, env2.COTAL_HOME!);
+    mkdirSync(paths2.state, { recursive: true, mode: 0o700 });
+    const unitDir2 = join(env2.XDG_CONFIG_HOME!, "systemd", "user");
+    mkdirSync(unitDir2, { recursive: true, mode: 0o700 });
+    const unitPath2 = join(unitDir2, "cotal-daemon.service");
+    const unitBytes2 = [
+      "[Unit]",
+      "Description=Cotal machine daemon",
+      "",
+      "[Service]",
+      "Type=notify",
+      "NotifyAccess=all",
+      "TimeoutStartSec=60",
+      `Environment=PATH="${process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin"}"`,
+      "Environment=COTAL_DAEMON_NATIVE_SERVICE=1",
+      `ExecStart="${process.execPath}" "${cli}" "daemon" "serve"`,
+      "Restart=always",
+      "OOMPolicy=continue",
+      "",
+    ].join("\n");
+    writeFileSync(unitPath2, unitBytes2, { mode: 0o600 });
+    const receiptPath2 = join(paths2.state, "service-unit.json");
+    const parkedPath2 = startupRecoveryParkedReceiptFile(paths2);
+    const receiptText2 = `${JSON.stringify({
       v: 1,
-      previous: "0.182.1",
-      target: "0.183.1",
-      installed: "0.182.1",
-      phase: "restoring",
-      owner: { pid: 4242, start: "98765", nonce: "nonce-1" },
-      snapshot: join(root, "snap"),
-      reason: "interrupted update",
-      recordedAt: new Date().toISOString(),
-    };
-    const baseEnv: NodeJS.ProcessEnv = {
-      COTAL_DAEMON_NATIVE_SERVICE: "1",
-      COTAL_UPDATE_PARENT: "4242",
-      COTAL_UPDATE_CLOSURE_NONCE: "nonce-1",
-      COTAL_UPDATE_CLOSURE_START: "98765",
-    };
+      mechanism: "systemd-user",
+      unit: "cotal-daemon.service",
+      unitPath: unitPath2,
+      unitSha256: createHash("sha256").update(unitBytes2).digest("hex"),
+      installedAt: new Date().toISOString(),
+    })}\n`;
+    writeFileSync(receiptPath2, receiptText2, { mode: 0o600 });
 
-    check(
-      "accepts native Linux daemon serve restoring parent",
-      nativeStartupUpdateRecoveryParent(baseRecord, {
-        env: baseEnv,
-        ppid: 4242,
-        platform: "linux",
-        ownerStart: () => "98765",
-        parentArgv: () => ["/usr/bin/node", "/opt/cotal/dist/cotal.js", "daemon", "serve"],
-      }),
+    const nativeEnv2: NodeJS.ProcessEnv = { ...env2, COTAL_DAEMON_NATIVE_SERVICE: "1" };
+    let parkedDuringNative = false;
+    let serviceLockHeldDuringNative = false;
+    await withNativeStartupRecoveryReconcile(
+      async () => {
+        parkedDuringNative = !existsSync(receiptPath2) && existsSync(parkedPath2);
+        serviceLockHeldDuringNative = inspectLock(join(paths2.state, "service-repair.lock")).state === "active";
+      },
+      { stateDir: paths2.state, env: nativeEnv2, platform: "linux" },
     );
     check(
-      "rejects macOS (darwin) so non-Linux platforms keep main behaviour",
-      !nativeStartupUpdateRecoveryParent(baseRecord, {
-        env: baseEnv,
-        ppid: 4242,
-        platform: "darwin",
-        ownerStart: () => "98765",
-        parentArgv: () => ["/usr/local/bin/node", "/opt/cotal/dist/cotal.js", "daemon", "serve"],
-      }) &&
-        readParentArgv(process.pid, "darwin") === undefined &&
-        !isDaemonServeArgv(["/usr/local/bin/node", "/opt/cotal/dist/cotal.js", "daemon", "serve"], "darwin"),
+      "native Linux startup recovery parks service-unit.json under service-repair.lock and restores it on return",
+      parkedDuringNative &&
+        serviceLockHeldDuringNative &&
+        existsSync(receiptPath2) &&
+        !existsSync(parkedPath2) &&
+        readFileSync(receiptPath2, "utf8") === receiptText2 &&
+        nativeEnv2.XDG_RUNTIME_DIR === env2.XDG_RUNTIME_DIR,
     );
-    check(
-      "rejects Windows (win32) so non-Linux platforms keep main behaviour",
-      !nativeStartupUpdateRecoveryParent(baseRecord, {
-        env: baseEnv,
-        ppid: 4242,
-        platform: "win32",
-        ownerStart: () => "98765",
-        parentArgv: () => ["C:\\Program Files\\nodejs\\node.exe", "C:\\cotal\\dist\\daemon-native.js", "daemon", "serve"],
-      }) &&
-        readParentArgv(process.pid, "win32") === undefined &&
-        !isDaemonServeArgv(["C:\\Users\\u\\AppData\\Local\\Cotal\\cotal-desktop.exe", "--daemon"], "win32"),
-    );
-    check(
-      "rejects foreground daemon serve without COTAL_DAEMON_NATIVE_SERVICE=1",
-      !nativeStartupUpdateRecoveryParent(baseRecord, {
-        env: { ...baseEnv, COTAL_DAEMON_NATIVE_SERVICE: undefined },
-        ppid: 4242,
-        platform: "linux",
-        ownerStart: () => "98765",
-        parentArgv: () => ["/usr/bin/node", "/opt/cotal/dist/cotal.js", "daemon", "serve"],
-      }),
-    );
-    check(
-      "rejects cotal update --self parent even when COTAL_DAEMON_NATIVE_SERVICE=1 is set",
-      !nativeStartupUpdateRecoveryParent(baseRecord, {
-        env: baseEnv,
-        ppid: 4242,
-        platform: "linux",
-        ownerStart: () => "98765",
-        parentArgv: () => ["/usr/bin/node", "/opt/cotal/dist/cotal.js", "update", "--self"],
-      }),
-    );
-    check(
-      "rejects update argv mentioning daemon serve after update token",
-      !isDaemonServeArgv(["/usr/bin/node", "/opt/cotal/dist/cotal.js", "update", "daemon", "serve"], "linux"),
-    );
-    for (const phase of ["replacing", "verified-ready", "paused"] as const) {
-      check(
-        `rejects non-restoring phase ${phase}`,
-        !nativeStartupUpdateRecoveryParent(
-          { ...baseRecord, phase },
-          {
-            env: baseEnv,
-            ppid: 4242,
-            platform: "linux",
-            ownerStart: () => "98765",
-            parentArgv: () => ["/usr/bin/node", "/opt/cotal/dist/cotal.js", "daemon", "serve"],
-          },
-        ),
+
+    // Restores receipt even when inner reconcile throws
+    let threw2 = false;
+    try {
+      await withNativeStartupRecoveryReconcile(
+        async () => {
+          throw new Error("simulated reconcile error");
+        },
+        { stateDir: paths2.state, env: nativeEnv2, platform: "linux" },
       );
+    } catch {
+      threw2 = true;
     }
     check(
-      "rejects owner start token mismatch (PID reuse)",
-      !nativeStartupUpdateRecoveryParent(baseRecord, {
-        env: baseEnv,
-        ppid: 4242,
-        platform: "linux",
-        ownerStart: () => "11111",
-        parentArgv: () => ["/usr/bin/node", "/opt/cotal/dist/cotal.js", "daemon", "serve"],
-      }),
+      "native Linux startup recovery restores service-unit.json even when reconcile throws",
+      threw2 && existsSync(receiptPath2) && !existsSync(parkedPath2),
     );
-    check(
-      "rejects dead or unreadable parent start token",
-      !nativeStartupUpdateRecoveryParent(baseRecord, {
-        env: baseEnv,
-        ppid: 4242,
-        platform: "linux",
-        ownerStart: () => undefined,
-        parentArgv: () => ["/usr/bin/node", "/opt/cotal/dist/cotal.js", "daemon", "serve"],
-      }),
+
+    // Non-Linux platforms, foreground daemon serve, and explicit --daemon-home never park service-unit.json
+    for (const platform of ["darwin", "win32"] as const) {
+      let stayed = false;
+      await withNativeStartupRecoveryReconcile(
+        async () => {
+          stayed = existsSync(receiptPath2) && !existsSync(parkedPath2);
+        },
+        { stateDir: paths2.state, env: nativeEnv2, platform },
+      );
+      check(`leaves service-unit.json untouched on ${platform}`, stayed);
+    }
+    let stayedForeground = false;
+    await withNativeStartupRecoveryReconcile(
+      async () => {
+        stayedForeground = existsSync(receiptPath2) && !existsSync(parkedPath2);
+      },
+      { stateDir: paths2.state, env: env2, platform: "linux" },
     );
-    check(
-      "readParentArgv reads live Linux /proc/<pid>/cmdline tokens",
-      Array.isArray(readParentArgv(process.pid, "linux")) && readParentArgv(process.pid, "linux")!.length >= 2,
+    check("leaves service-unit.json untouched on foreground daemon serve without COTAL_DAEMON_NATIVE_SERVICE=1", stayedForeground);
+
+    let stayedCustomHome = false;
+    await withNativeStartupRecoveryReconcile(
+      async () => {
+        stayedCustomHome = existsSync(receiptPath2) && !existsSync(parkedPath2);
+      },
+      { stateDir: paths2.state, daemonHome: join(dir2, "custom-home"), env: nativeEnv2, platform: "linux" },
     );
-    const parentOrig: NodeJS.ProcessEnv = { COTAL_DAEMON_NATIVE_SERVICE: "1", XDG_RUNTIME_DIR: "/run/user/1000" };
-    const nativeChildEnv = startupRecoveryChildEnv(parentOrig, "linux");
+    check("leaves service-unit.json untouched when --daemon-home is specified", stayedCustomHome);
+
+    // Orphaned parked receipt (e.g. SIGKILL mid-reconcile) is automatically restored by preflightInstalledDaemon / restoreParkedStartupReceipt
+    writeFileSync(parkedPath2, receiptText2, { mode: 0o600 });
+    rmSync(receiptPath2, { force: true });
+    const savedXdg2 = process.env.XDG_CONFIG_HOME;
+    const savedArgv2 = process.argv[1];
+    const savedExecArgv2 = process.execArgv;
+    try {
+      process.env.XDG_CONFIG_HOME = env2.XDG_CONFIG_HOME;
+      process.argv[1] = cli;
+      process.execArgv = [];
+      const preflighted = preflightInstalledDaemon(paths2);
+      check(
+        "preflightInstalledDaemon automatically restores orphaned service-startup-recovery.json when service-repair.lock is free",
+        preflighted && existsSync(receiptPath2) && !existsSync(parkedPath2) && readFileSync(receiptPath2, "utf8") === receiptText2,
+      );
+    } finally {
+      if (savedXdg2 === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = savedXdg2;
+      process.argv[1] = savedArgv2;
+      process.execArgv = savedExecArgv2;
+    }
+    // Duplicate parked + live receipt cleans up parked copy cleanly
+    writeFileSync(parkedPath2, receiptText2, { mode: 0o600 });
+    restoreParkedStartupReceipt(paths2);
     check(
-      "startupRecoveryChildEnv sets XDG_RUNTIME_DIR=/dev/null on native Linux copy without mutating parent env",
-      nativeChildEnv.XDG_RUNTIME_DIR === "/dev/null" && parentOrig.XDG_RUNTIME_DIR === "/run/user/1000",
-    );
-    check(
-      "startupRecoveryChildEnv leaves foreground Linux and non-Linux env unchanged",
-      startupRecoveryChildEnv({ XDG_RUNTIME_DIR: "/run/user/1000" }, "linux").XDG_RUNTIME_DIR === "/run/user/1000" &&
-        startupRecoveryChildEnv(parentOrig, "darwin").XDG_RUNTIME_DIR === "/run/user/1000" &&
-        startupRecoveryChildEnv(parentOrig, "win32").XDG_RUNTIME_DIR === "/run/user/1000",
+      "restoreParkedStartupReceipt removes duplicate parked file when service-unit.json is already present",
+      existsSync(receiptPath2) && !existsSync(parkedPath2),
     );
   }
 
   // ---- Helper to test built-CLI reconcile child behavior under a controlled live parent ----
   async function runBoundReconcileUnderParent(opts: {
     label: string;
-    parentArgvTail: string[];
+    useStartupWrapper: boolean;
     nativeMarker: boolean;
-  }): Promise<{ code: number | null; signal: NodeJS.Signals | null; output: string; elapsedMs: number }> {
+    preparedRestart: boolean;
+  }): Promise<{ code: number | null; signal: NodeJS.Signals | null; output: string; elapsedMs: number; receiptPresentAfter: boolean }> {
     const dir = join(root, opts.label);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const env = cleanBaseEnv(dir);
@@ -362,8 +375,9 @@ try {
       "",
     ].join("\n");
     writeFileSync(unitPath, unitBytes, { mode: 0o600 });
+    const receiptFile = join(paths.state, "service-unit.json");
     writeFileSync(
-      join(paths.state, "service-unit.json"),
+      receiptFile,
       JSON.stringify({
         v: 1,
         mechanism: "systemd-user",
@@ -393,6 +407,7 @@ process.exit(0);
     );
 
     const workspaceHref = new URL("../../packages/workspace/dist/index.js", import.meta.url).href;
+    const startupRecoveryHref = new URL("../dist/daemon/startup-recovery.js", import.meta.url).href;
     const parentDriver = join(dir, "parent-driver.mjs");
     writeFileSync(
       parentDriver,
@@ -400,6 +415,7 @@ process.exit(0);
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 const { claimUpdateClosureAccess, updateClosureChildEnv, updateClosureOwner, writeUpdateRecovery } = await import(${JSON.stringify(workspaceHref)});
+const { withNativeStartupRecoveryReconcile } = await import(${JSON.stringify(startupRecoveryHref)});
 const snapshot = join(process.env.XDG_CONFIG_HOME, "cotal", ".update-snapshot-cell");
 mkdirSync(snapshot, { recursive: true, mode: 0o700 });
 const release = claimUpdateClosureAccess();
@@ -410,7 +426,7 @@ writeUpdateRecovery({
   phase: "restoring",
   reason: "interrupted update test",
   owner: updateClosureOwner(),
-  preparedRestart: false,
+  preparedRestart: ${JSON.stringify(opts.preparedRestart)},
   snapshot,
 });
 const childEnv = {
@@ -420,16 +436,19 @@ const childEnv = {
   COTAL_ALLOW_CHECKOUT_SEED: "1",
   COTAL_SKIP_CONNECTOR_SEED: "1",
 };
-const child = spawn(${JSON.stringify(process.execPath)}, [${JSON.stringify(cli)}, "update"], {
-  cwd: ${JSON.stringify(dir)},
-  env: childEnv,
-  stdio: ["ignore", "pipe", "pipe"],
-  timeout: 30_000,
-  killSignal: "SIGKILL",
-});
-child.stdout.on("data", chunk => process.stdout.write(chunk));
-child.stderr.on("data", chunk => process.stderr.write(chunk));
-const code = await new Promise(resolve => child.once("close", resolve));
+const runChild = async () => {
+  const child = spawn(${JSON.stringify(process.execPath)}, [${JSON.stringify(cli)}, "update"], {
+    cwd: ${JSON.stringify(dir)},
+    env: childEnv,
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: 30_000,
+    killSignal: "SIGKILL",
+  });
+  child.stdout.on("data", chunk => process.stdout.write(chunk));
+  child.stderr.on("data", chunk => process.stderr.write(chunk));
+  return await new Promise(resolve => child.once("close", resolve));
+};
+const code = ${opts.useStartupWrapper ? "await withNativeStartupRecoveryReconcile(runChild)" : "await runChild()"};
 release();
 process.exit(code ?? 1);
 `,
@@ -441,7 +460,7 @@ process.exit(code ?? 1);
       ...(opts.nativeMarker ? { COTAL_DAEMON_NATIVE_SERVICE: "1" } : {}),
     };
     const started = Date.now();
-    const parent = spawn(process.execPath, [parentDriver, ...opts.parentArgvTail], {
+    const parent = spawn(process.execPath, [parentDriver], {
       cwd: dir,
       env: parentEnv,
       stdio: ["ignore", "pipe", "pipe"],
@@ -458,22 +477,43 @@ process.exit(code ?? 1);
     const exited = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
       parent.once("close", (code, signal) => resolve({ code, signal })),
     );
-    return { ...exited, output, elapsedMs: Date.now() - started };
+    return {
+      ...exited,
+      output,
+      elapsedMs: Date.now() - started,
+      receiptPresentAfter: existsSync(receiptFile) && !existsSync(startupRecoveryParkedReceiptFile(paths)),
+    };
   }
 
-  // ---- Cell 3: Built-CLI reconcile child under native `daemon serve` parent skips wait ----
+  // ---- Cell 3: Built-CLI reconcile child under native `daemon serve` startup recovery succeeds for BOTH preparedRestart: true and false ----
   {
-    const res = await runBoundReconcileUnderParent({
-      label: "cell3-native-serve",
-      parentArgvTail: ["daemon", "serve"],
+    const resPrepared = await runBoundReconcileUnderParent({
+      label: "cell3a-native-prepared",
+      useStartupWrapper: true,
       nativeMarker: true,
+      preparedRestart: true,
     });
-    check("native daemon serve startup-recovery child exits 0", res.code === 0, res);
+    check("native daemon serve startup-recovery child with preparedRestart: true exits 0 and restores service-unit.json", resPrepared.code === 0 && resPrepared.receiptPresentAfter, resPrepared);
     check(
-      "native daemon serve startup-recovery child skips waitForInstalledDaemonGeneration",
-      !res.output.includes("waiting up to 120s for Cotal") &&
-        !res.output.includes("cotal-daemon.service: service is disabled"),
-      res.output,
+      "native daemon serve startup-recovery child with preparedRestart: true verifies daemon lifetime continuity and skips waitForInstalledDaemonGeneration",
+      resPrepared.output.includes("hosted Manager continuity: daemon lifetime proves no live host") &&
+        !resPrepared.output.includes("waiting up to 120s for Cotal") &&
+        !resPrepared.output.includes("cotal-daemon.service: service is disabled"),
+      resPrepared.output,
+    );
+
+    const resDeferred = await runBoundReconcileUnderParent({
+      label: "cell3b-native-deferred",
+      useStartupWrapper: true,
+      nativeMarker: true,
+      preparedRestart: false,
+    });
+    check("native daemon serve startup-recovery child with deferred admission exits 0 and restores service-unit.json", resDeferred.code === 0 && resDeferred.receiptPresentAfter, resDeferred);
+    check(
+      "native daemon serve startup-recovery child with deferred admission skips waitForInstalledDaemonGeneration",
+      !resDeferred.output.includes("waiting up to 120s for Cotal") &&
+        !resDeferred.output.includes("cotal-daemon.service: service is disabled"),
+      resDeferred.output,
     );
   }
 
@@ -481,13 +521,15 @@ process.exit(code ?? 1);
   {
     const res = await runBoundReconcileUnderParent({
       label: "cell4-foreground-serve",
-      parentArgvTail: ["daemon", "serve"],
+      useStartupWrapper: true,
       nativeMarker: false,
+      preparedRestart: true,
     });
-    check("foreground daemon serve child exits 0", res.code === 0, res);
+    check("foreground daemon serve child exits 0", res.code === 0 && res.receiptPresentAfter, res);
     check(
       "foreground daemon serve child still runs waitForInstalledDaemonGeneration",
-      res.output.includes("waiting up to 120s for Cotal") &&
+      res.output.includes("hosted Manager continuity: daemon lifetime proves no live host") &&
+        res.output.includes("waiting up to 120s for Cotal") &&
         res.output.includes("cotal-daemon.service: service is disabled; not started"),
       res.output,
     );
@@ -497,10 +539,11 @@ process.exit(code ?? 1);
   {
     const res = await runBoundReconcileUnderParent({
       label: "cell5-update-parent",
-      parentArgvTail: ["update", "--self"],
+      useStartupWrapper: false,
       nativeMarker: true,
+      preparedRestart: true,
     });
-    check("cotal update parent child exits 0", res.code === 0, res);
+    check("cotal update parent child exits 0", res.code === 0 && res.receiptPresentAfter, res);
     check(
       "cotal update parent child still runs waitForInstalledDaemonGeneration even with native marker",
       res.output.includes("waiting up to 120s for Cotal") &&
@@ -885,19 +928,20 @@ process.exit(code ?? 1);
     }
   }
 
-  // ---- Cell 8: Bounded, announced lock re-acquisition and failure handling ----
+  // ---- Cell 8: Race-free bounded, announced lock re-acquisition and failure handling ----
   {
-    // (a) Closure re-acquire enforces remaining budget via bounded inspection before claim(true), and converts failure into clean CommandFailure refusal
-    const closureCallArgs: Array<boolean | undefined> = [];
+    // (a) Closure re-acquire acquires directly with waitMs: 0 (no 300s claim(true) race), and converts failure into clean CommandFailure refusal
+    let acquireCallsA = 0;
     const closureScopeA = claimSuspendableDaemonClosure({
       env: {},
       lockFile: "/nonexistent/closure.lock",
       inspect: () => ({ state: "absent" }),
       readRecovery: () => undefined,
-      claim: (recover) => {
-        closureCallArgs.push(recover);
-        if (closureCallArgs.length > 1) throw new Error("closure writer pid 77777 did not finish within 1 seconds");
-        return () => {};
+      claim: () => () => {},
+      acquire: async (_path, opts) => {
+        acquireCallsA++;
+        if (opts?.waitMs !== 0) throw new Error(`expected waitMs: 0, received ${opts?.waitMs}`);
+        throw new Error("closure lock simulated error");
       },
     });
     let reacquireErrA: unknown;
@@ -909,9 +953,9 @@ process.exit(code ?? 1);
       closureScopeA.release();
     }
     check(
-      "closure re-acquire inspects bounded budget and re-claims with recover=true",
-      closureCallArgs.length === 2 && closureCallArgs[0] === undefined && closureCallArgs[1] === true,
-      closureCallArgs,
+      "closure re-acquire calls acquireLockAsync with waitMs: 0 instead of 300s claim(true)",
+      acquireCallsA === 1,
+      acquireCallsA,
     );
     check(
       "closure re-acquire failure after inner success throws DEPENDENCY_UNAVAILABLE refusal with remedy and safe release()",
@@ -924,18 +968,108 @@ process.exit(code ?? 1);
       reacquireErrA,
     );
 
+    // (a2) Race between inspect("absent") and acquire(): if another writer grabs the lock or writes an interrupted recovery record in between, re-acquire stays bounded or releases and refuses
+    let raceInspectCalls = 0;
+    let releasedAfterPostAcquireCheck = false;
+    const postAcquireScope = claimSuspendableDaemonClosure({
+      env: {},
+      lockFile: "/nonexistent/closure.lock",
+      inspect: () => ({ state: "absent" }),
+      readRecovery: () => {
+        raceInspectCalls++;
+        // First read before acquire sees undefined; second read immediately after acquire sees paused record!
+        if (raceInspectCalls >= 2) {
+          return {
+            v: 1,
+            previous: "0.184.0",
+            target: "0.184.1",
+            installed: "0.184.0",
+            phase: "paused",
+            reason: "interrupted update",
+            recordedAt: new Date().toISOString(),
+          };
+        }
+        return undefined;
+      },
+      claim: () => () => {},
+      acquire: async () => ({
+        nonce: "post-check-nonce",
+        release() {
+          releasedAfterPostAcquireCheck = true;
+        },
+      }),
+    });
+    let postAcquireErr: unknown;
+    try {
+      await postAcquireScope.suspend(async () => "ok", () => 1_000);
+    } catch (error) {
+      postAcquireErr = error;
+    } finally {
+      postAcquireScope.release();
+    }
+    check(
+      "closure re-acquire re-checks readUpdateRecovery after acquiring lock, releases held lock, and refuses interrupted update",
+      releasedAfterPostAcquireCheck &&
+        postAcquireErr instanceof CommandFailure &&
+        postAcquireErr.message.includes("an interrupted update needs restoration; run `cotal update --self`"),
+      { releasedAfterPostAcquireCheck, postAcquireErr },
+    );
+
+    // (a3) Active updater branch announces `waiting for a Cotal update to finish` and respects bounded budget
+    const origErrA3 = console.error;
+    const updaterLines: string[] = [];
+    console.error = (...args: unknown[]) => {
+      updaterLines.push(args.map(String).join(" "));
+    };
+    try {
+      const updaterScope = claimSuspendableDaemonClosure({
+        env: {},
+        lockFile: "/nonexistent/closure.lock",
+        inspect: () => ({
+          state: "active",
+          owner: { pid: 88888, start: "start-88888", nonce: "upd-nonce", ts: Date.now() },
+        }),
+        readRecovery: () => ({
+          v: 1,
+          previous: "0.184.0",
+          target: "0.184.1",
+          installed: "0.184.1",
+          phase: "replacing",
+          owner: { pid: 88888, start: "start-88888", nonce: "upd-nonce" },
+          reason: "updating",
+          recordedAt: new Date().toISOString(),
+        }),
+        claim: () => () => {},
+      });
+      let updaterErr: unknown;
+      try {
+        await updaterScope.suspend(async () => "ok", () => 300);
+      } catch (error) {
+        updaterErr = error;
+      } finally {
+        updaterScope.release();
+      }
+      check(
+        "active updater contention announces 'waiting for a Cotal update to finish' and fails within remaining budget",
+        updaterLines.includes("waiting for a Cotal update to finish") &&
+          updaterErr instanceof CommandFailure &&
+          updaterErr.message.includes("Cotal update did not finish within"),
+        { updaterLines, updaterErr },
+      );
+    } finally {
+      console.error = origErrA3;
+    }
+
     // (b) Closure re-acquire fails after inner fn() threw -> original refusal is preserved and scope.release() never throws TypeError
-    let closureClaimsB = 0;
     const primaryFailure = new CommandFailure("unknown", "OPERATION_UNKNOWN", "primary start failure");
     const closureScopeB = claimSuspendableDaemonClosure({
       env: {},
       lockFile: "/nonexistent/closure.lock",
       inspect: () => ({ state: "absent" }),
       readRecovery: () => undefined,
-      claim: () => {
-        closureClaimsB++;
-        if (closureClaimsB > 1) throw new Error("closure lock wedged");
-        return () => {};
+      claim: () => () => {},
+      acquire: async () => {
+        throw new Error("closure lock wedged");
       },
     });
     let caughtB: unknown;
@@ -1169,16 +1303,31 @@ process.exit(code ?? 1);
     );
 
     let replacement: ReturnType<typeof spawn> | undefined;
+    let lockContender: ReturnType<typeof spawn> | undefined;
     let mainPid = 0;
     let startCalls = 0;
     let serviceRepairLockFreeDuringStart = false;
-    let mode: "recover" | "fail" = "recover";
+    let mode: "recover" | "recover-contended-lock" | "fail" = "recover";
+    const workspaceHref9 = new URL("../../packages/workspace/dist/index.js", import.meta.url).href;
     const control = createServer((req, res) => {
       if (req.url === "/start") {
         startCalls++;
         serviceRepairLockFreeDuringStart = inspectLock(join(paths.state, "service-repair.lock")).state === "absent";
-        if (mode === "recover") {
+        if (mode === "recover" || mode === "recover-contended-lock") {
           writeFileSync(join(env.COTAL_HOME!, "update-recovery.json"), "null\n", { mode: 0o600 });
+          if (mode === "recover-contended-lock") {
+            lockContender = spawn(
+              process.execPath,
+              [
+                "--input-type=module",
+                "-e",
+                `const { acquireLock } = await import(${JSON.stringify(workspaceHref9)});
+                 const lock = acquireLock(${JSON.stringify(join(paths.state, "service-repair.lock"))}, { waitMs: 1000 });
+                 setTimeout(() => { lock.release(); process.exit(0); }, 1800);`,
+              ],
+              { cwd: dir, env, stdio: "ignore", timeout: 10_000, killSignal: "SIGKILL" },
+            );
+          }
           setTimeout(() => {
             replacement = spawn(process.execPath, [cli, "daemon", "serve"], {
               cwd: dir,
@@ -1266,6 +1415,60 @@ if (args.includes("show") && args.includes("cotal-daemon.service")) {
         mainPid = 0;
       }
 
+      // Verify real built-CLI contended service-repair.lock re-acquisition prints stderr wait sentence and succeeds once released
+      mode = "recover-contended-lock";
+      const savedCotalHome9b = process.env.COTAL_HOME;
+      const savedXdgConfig9b = process.env.XDG_CONFIG_HOME;
+      process.env.COTAL_HOME = env.COTAL_HOME;
+      process.env.XDG_CONFIG_HOME = env.XDG_CONFIG_HOME;
+      try {
+        writeUpdateRecovery({
+          previous: version,
+          target: version,
+          installed: version,
+          phase: "replacing",
+          reason: "global replacement in progress",
+          owner: { pid: 2_147_483_644, start: "dead-token-2", nonce: "dead-cell9b" },
+          snapshot,
+        });
+      } finally {
+        if (savedCotalHome9b === undefined) delete process.env.COTAL_HOME;
+        else process.env.COTAL_HOME = savedCotalHome9b;
+        if (savedXdgConfig9b === undefined) delete process.env.XDG_CONFIG_HOME;
+        else process.env.XDG_CONFIG_HOME = savedXdgConfig9b;
+      }
+      const contendedCliCmd = spawn(process.execPath, [cli, "daemon", "start", "--json"], {
+        cwd: dir,
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout: 30_000,
+        killSignal: "SIGKILL",
+      });
+      let contendedCliOut = "";
+      let contendedCliErr = "";
+      contendedCliCmd.stdout.on("data", (b) => {
+        contendedCliOut += String(b);
+      });
+      contendedCliCmd.stderr.on("data", (b) => {
+        contendedCliErr += String(b);
+      });
+      const contendedCliCode = await new Promise<number | null>((resolve) => contendedCliCmd.once("close", resolve));
+      check(
+        "built-CLI daemon start prints 'waiting for another daemon service operation to finish' on stderr during contended service-repair.lock re-acquire and succeeds once released",
+        contendedCliCode === 0 &&
+          contendedCliErr.includes("waiting for another daemon service operation to finish"),
+        { contendedCliCode, contendedCliOut, contendedCliErr },
+      );
+      if (lockContender) {
+        await killAndAwaitExit(lockContender, "SIGKILL");
+        lockContender = undefined;
+      }
+      if (replacement) {
+        await killAndAwaitExit(replacement, "SIGTERM");
+        replacement = undefined;
+        mainPid = 0;
+      }
+
       // Now verify non-recovery failure keeps main's exact JSON shape and exit 3
       mode = "fail";
       rmSync(join(env.COTAL_HOME!, "update-recovery.json"), { force: true });
@@ -1297,6 +1500,9 @@ if (args.includes("show") && args.includes("cotal-daemon.service")) {
         { code2, doc2 },
       );
     } finally {
+      if (lockContender) {
+        await killAndAwaitExit(lockContender, "SIGKILL");
+      }
       if (replacement) {
         await killAndAwaitExit(replacement, "SIGTERM");
       }
@@ -1712,22 +1918,13 @@ console.log(JSON.stringify({ result, lines }));
     }
   }
 
-  // ---- Cell 11: Interrupted upgrade from published-shape 0.183.1 (without skipStartupRecoveryWait) to head ----
+  // ---- Cell 11: Interrupted upgrade from stock previous release (0.184.1) to head for BOTH preparedRestart: true and deferred admission ----
   {
-    const dir = join(root, "cell11-published-to-head");
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const env = cleanBaseEnv(dir);
-    const prefix = join(dir, "prefix");
-    const cache = join(dir, "npm-cache");
-    const native = join(dir, "native");
-    for (const d of [prefix, cache, native]) mkdirSync(d, { recursive: true, mode: 0o700 });
-
-    const baselineVersion = "0.183.1";
-    const headVersion = "0.999.0";
-    const fixtureDir = join(dir, "upgrade-fixture");
+    const fixtureRoot = join(root, "cell11-shared-fixture");
+    mkdirSync(fixtureRoot, { recursive: true, mode: 0o700 });
     const built = spawnSync(
       process.execPath,
-      [join(repo, "bin/smoke/build-daemon-upgrade-fixture.mjs"), fixtureDir, "--workspace-source"],
+      [join(repo, "bin/smoke/build-daemon-upgrade-fixture.mjs"), fixtureRoot, "--workspace-source"],
       { cwd: repo, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: 300_000, killSignal: "SIGKILL" },
     );
     check(
@@ -1778,94 +1975,84 @@ console.log(JSON.stringify({ result, lines }));
       walkFirstParty(join(treeDir, "node_modules"));
     };
 
-    // Baseline 0.183.1 tree: strip nativeStartupUpdateRecoveryParent / skipStartupRecoveryWait so its reconcile
-    // child has published cotal-ai@0.183.1's exact waitForInstalledGeneration behaviour.
-    const baseTree = join(fixtureDir, "hoisted-fix2-0.151.2");
+    const baselineVersion = "0.184.1";
+    const headVersion = "0.999.0";
+    const baseTree = join(fixtureRoot, "hoisted-fix2-0.151.2");
     reversionTree(baseTree, baselineVersion);
-    const baseUpdateEntryPath = join(baseTree, "dist/daemon/update-entry.js");
-    const strippedBaseUpdateEntry = readFileSync(baseUpdateEntryPath, "utf8")
-      .replace(/import\s*\{\s*nativeStartupUpdateRecoveryParent\s*\}\s*from\s*["']\.\/startup-recovery\.js["'];\r?\n/, "")
-      .replace(
-        "const recoveryAdmission = readUpdateRecovery(), skipStartupRecoveryWait = nativeStartupUpdateRecoveryParent(recoveryAdmission);",
-        "const recoveryAdmission = readUpdateRecovery();",
-      )
-      .replace(/\s*if\s*\(skipStartupRecoveryWait\)\s*return;\r?\n/, "\n");
-    writeFileSync(baseUpdateEntryPath, strippedBaseUpdateEntry);
-    check(
-      "baseline 0.183.1 update-entry has neither nativeStartupUpdateRecoveryParent nor skipStartupRecoveryWait",
-      !strippedBaseUpdateEntry.includes("nativeStartupUpdateRecoveryParent") &&
-        !strippedBaseUpdateEntry.includes("skipStartupRecoveryWait"),
-    );
-
-    const headTree = join(fixtureDir, "hoisted-fix2-0.151.3");
+    const headTree = join(fixtureRoot, "hoisted-fix2-0.151.3");
     reversionTree(headTree, headVersion);
 
-    Object.assign(env, {
-      PATH: `${native}:${join(prefix, "bin")}:${process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin"}`,
-      npm_config_prefix: prefix,
-      npm_config_cache: cache,
-      npm_config_update_notifier: "false",
-      npm_config_audit: "false",
-      npm_config_fund: "false",
-      COTAL_SKIP_CONNECTOR_SEED: "1",
-    });
-    writeSeedState(env.XDG_CONFIG_HOME!, baselineVersion);
+    async function runInterruptedUpgradeCell(preparedRestart: boolean): Promise<void> {
+      const label = preparedRestart ? "c11a-prepared" : "c11b-deferred";
+      const dir = join(root, label);
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const env = cleanBaseEnv(dir);
+      const prefix = join(dir, "prefix");
+      const cache = join(dir, "npm-cache");
+      const native = join(dir, "native");
+      for (const d of [prefix, cache, native]) mkdirSync(d, { recursive: true, mode: 0o700 });
 
-    // Materialize baseline 0.183.1 into global prefix layout (<prefix>/lib/node_modules/cotal-ai + <prefix>/bin/cotal)
-    mkdirSync(join(prefix, "lib/node_modules"), { recursive: true, mode: 0o755 });
-    mkdirSync(join(prefix, "bin"), { recursive: true, mode: 0o755 });
-    const cpBase = spawnSync("cp", ["-a", baseTree, join(prefix, "lib/node_modules/cotal-ai")], {
-      cwd: dir,
-      encoding: "utf8",
-      timeout: 60_000,
-      killSignal: "SIGKILL",
-    });
-    check("initial global placement of 0.183.1 succeeded", cpBase.status === 0, cpBase.stderr || cpBase.stdout);
-    symlinkSync("../lib/node_modules/cotal-ai/dist/cotal.js", join(prefix, "bin/cotal"));
-    chmodSync(join(prefix, "lib/node_modules/cotal-ai/dist/cotal.js"), 0o755);
+      Object.assign(env, {
+        PATH: `${native}:${join(prefix, "bin")}:${process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin"}`,
+        npm_config_prefix: prefix,
+        npm_config_cache: cache,
+        npm_config_update_notifier: "false",
+        npm_config_audit: "false",
+        npm_config_fund: "false",
+        COTAL_SKIP_CONNECTOR_SEED: "1",
+      });
+      writeSeedState(env.XDG_CONFIG_HOME!, baselineVersion);
 
-    const installedRoot = realpathSync(join(prefix, "lib/node_modules/cotal-ai"));
-    const installedEntry = join(installedRoot, "dist/cotal.js");
-    const paths = daemonPaths(env, env.COTAL_HOME!);
-    mkdirSync(paths.state, { recursive: true, mode: 0o700 });
-    const unitDir = join(env.XDG_CONFIG_HOME!, "systemd", "user");
-    mkdirSync(unitDir, { recursive: true, mode: 0o700 });
-    const unitPath = join(unitDir, "cotal-daemon.service");
-    const unitBytes = [
-      "[Unit]",
-      "Description=Cotal machine daemon",
-      "",
-      "[Service]",
-      "Type=notify",
-      "NotifyAccess=all",
-      "TimeoutStartSec=60",
-      `Environment=PATH="${env.PATH}"`,
-      "Environment=COTAL_DAEMON_NATIVE_SERVICE=1",
-      `ExecStart="${process.execPath}" "${installedEntry}" "daemon" "serve"`,
-      "Restart=always",
-      "",
-    ].join("\n");
-    writeFileSync(unitPath, unitBytes, { mode: 0o600 });
-    writeFileSync(
-      join(paths.state, "service-unit.json"),
-      `${JSON.stringify({
+      mkdirSync(join(prefix, "lib/node_modules"), { recursive: true, mode: 0o755 });
+      mkdirSync(join(prefix, "bin"), { recursive: true, mode: 0o755 });
+      const cpBase = spawnSync("cp", ["-a", baseTree, join(prefix, "lib/node_modules/cotal-ai")], {
+        cwd: dir,
+        encoding: "utf8",
+        timeout: 60_000,
+        killSignal: "SIGKILL",
+      });
+      check(`${label}: initial global placement of ${baselineVersion} succeeded`, cpBase.status === 0, cpBase.stderr || cpBase.stdout);
+      symlinkSync("../lib/node_modules/cotal-ai/dist/cotal.js", join(prefix, "bin/cotal"));
+      chmodSync(join(prefix, "lib/node_modules/cotal-ai/dist/cotal.js"), 0o755);
+
+      const installedRoot = realpathSync(join(prefix, "lib/node_modules/cotal-ai"));
+      const installedEntry = join(installedRoot, "dist/cotal.js");
+      const paths = daemonPaths(env, env.COTAL_HOME!);
+      mkdirSync(paths.state, { recursive: true, mode: 0o700 });
+      const unitDir = join(env.XDG_CONFIG_HOME!, "systemd", "user");
+      mkdirSync(unitDir, { recursive: true, mode: 0o700 });
+      const unitPath = join(unitDir, "cotal-daemon.service");
+      const unitBytes = [
+        "[Unit]",
+        "Description=Cotal machine daemon",
+        "",
+        "[Service]",
+        "Type=notify",
+        "NotifyAccess=all",
+        "TimeoutStartSec=60",
+        `Environment=PATH="${env.PATH}"`,
+        "Environment=COTAL_DAEMON_NATIVE_SERVICE=1",
+        `ExecStart="${process.execPath}" "${installedEntry}" "daemon" "serve"`,
+        "Restart=always",
+        "OOMPolicy=continue",
+        "",
+      ].join("\n");
+      writeFileSync(unitPath, unitBytes, { mode: 0o600 });
+      const receiptPath = join(paths.state, "service-unit.json");
+      const receiptText = `${JSON.stringify({
         v: 1,
         mechanism: "systemd-user",
         unit: "cotal-daemon.service",
         unitPath,
         unitSha256: createHash("sha256").update(unitBytes).digest("hex"),
         installedAt: new Date().toISOString(),
-      })}\n`,
-      { mode: 0o600 },
-    );
+      })}\n`;
+      writeFileSync(receiptPath, receiptText, { mode: 0o600 });
 
-    // Fake systemctl that stays enabled and answers show-environment; if the 0.183.1 child ever reached
-    // waitForInstalledDaemonGeneration with a reachable runtime dir, it would call `systemctl start` and
-    // block 120s waiting for daemon.sock!
-    const childStartCallsFile = join(dir, "child-systemctl-starts.log");
-    writeFileSync(
-      join(native, "systemctl"),
-      `#!${process.execPath}
+      const childStartCallsFile = join(dir, "child-systemctl-starts.log");
+      writeFileSync(
+        join(native, "systemctl"),
+        `#!${process.execPath}
 const fs = require("node:fs");
 const args = process.argv.slice(2);
 if (args.join(" ") === "--user show-environment") {
@@ -1882,18 +2069,16 @@ if (args.includes("start")) {
 }
 process.exit(0);
 `,
-      { mode: 0o700 },
-    );
+        { mode: 0o700 },
+      );
 
-    // Stage and publish headTree as the active generation over installed 0.183.1, leaving an interrupted
-    // `phase: "replacing"` update-recovery.json with a real closure snapshot owned by a dead process.
-    const interruptStageScript = join(dir, "stage-interrupt.mjs");
-    const execTxHref = new URL("../dist/execution-transaction.js", import.meta.url).href;
-    const snapshotHref = new URL("../../implementations/cli/dist/lib/update-snapshot.js", import.meta.url).href;
-    const workspaceHref = new URL("../../packages/workspace/dist/index.js", import.meta.url).href;
-    writeFileSync(
-      interruptStageScript,
-      `const { journalExecutionTransaction, publishExecutionTransaction, retainExecutionGeneration } = await import(${JSON.stringify(execTxHref)});
+      const interruptStageScript = join(dir, "stage-interrupt.mjs");
+      const execTxHref = new URL("../dist/execution-transaction.js", import.meta.url).href;
+      const snapshotHref = new URL("../../implementations/cli/dist/lib/update-snapshot.js", import.meta.url).href;
+      const workspaceHref = new URL("../../packages/workspace/dist/index.js", import.meta.url).href;
+      writeFileSync(
+        interruptStageScript,
+        `const { journalExecutionTransaction, publishExecutionTransaction, retainExecutionGeneration } = await import(${JSON.stringify(execTxHref)});
 const { snapshotUpdateClosure } = await import(${JSON.stringify(snapshotHref)});
 const { claimUpdateClosureAccess, updateClosureOwner, writeUpdateRecovery } = await import(${JSON.stringify(workspaceHref)});
 const release = claimUpdateClosureAccess();
@@ -1907,7 +2092,7 @@ writeUpdateRecovery({
   phase: "replacing",
   reason: "staged execution replacement in progress",
   owner: updateClosureOwner(),
-  preparedRestart: false,
+  preparedRestart: ${JSON.stringify(preparedRestart)},
   execution: journal,
   snapshot: snapshot.path,
 });
@@ -1915,85 +2100,93 @@ publishExecutionTransaction(${JSON.stringify(installedRoot)}, journal);
 release();
 process.exit(0);
 `,
-      { mode: 0o600 },
-    );
-    const stageRun = spawnSync(process.execPath, [interruptStageScript], {
-      cwd: dir,
-      env,
-      encoding: "utf8",
-      timeout: 120_000,
-      killSignal: "SIGKILL",
-    });
-    check("staged 0.183.1 -> head interruption prepared cleanly", stageRun.status === 0, stageRun.stderr || stageRun.stdout);
+        { mode: 0o600 },
+      );
+      const stageRun = spawnSync(process.execPath, [interruptStageScript], {
+        cwd: dir,
+        env,
+        encoding: "utf8",
+        timeout: 120_000,
+        killSignal: "SIGKILL",
+      });
+      check(`${label}: staged ${baselineVersion} -> head interruption prepared cleanly`, stageRun.status === 0, stageRun.stderr || stageRun.stdout);
 
-    // Confirm active execution is now headVersion before native daemon serve starts
-    const verBefore = spawnSync(process.execPath, [installedEntry, "--version"], {
-      cwd: dir,
-      env,
-      encoding: "utf8",
-      timeout: 15_000,
-      killSignal: "SIGKILL",
-    });
-    check(
-      "installed entry reports headVersion before native daemon serve startup recovery",
-      verBefore.status === 0 && verBefore.stdout.split(/\r?\n/, 1)[0] === `cotal-ai ${headVersion}`,
-      verBefore.stdout + verBefore.stderr,
-    );
+      const verBefore = spawnSync(process.execPath, [installedEntry, "--version"], {
+        cwd: dir,
+        env,
+        encoding: "utf8",
+        timeout: 15_000,
+        killSignal: "SIGKILL",
+      });
+      check(
+        `${label}: installed entry reports headVersion before native daemon serve startup recovery`,
+        verBefore.status === 0 && verBefore.stdout.split(/\r?\n/, 1)[0] === `cotal-ai ${headVersion}`,
+        verBefore.stdout + verBefore.stderr,
+      );
 
-    // Now start native `daemon serve` (which boots headVersion's code via selectExecutionProgram, restores 0.183.1,
-    // and spawns the restored 0.183.1 reconcile child BEFORE daemon.sock exists). Without startupRecoveryChildEnv,
-    // the 0.183.1 reconcile child would self-wait 120s and time out!
-    const recoveryStarted = Date.now();
-    const serveChild = spawn(process.execPath, [installedEntry, "daemon", "serve"], {
-      cwd: dir,
-      env: { ...env, COTAL_DAEMON_NATIVE_SERVICE: "1" },
-      stdio: ["ignore", "pipe", "pipe"],
-      timeout: 45_000,
-      killSignal: "SIGKILL",
-    });
-    let serveOut = "";
-    serveChild.stdout.on("data", (chunk) => {
-      serveOut += String(chunk);
-    });
-    serveChild.stderr.on("data", (chunk) => {
-      serveOut += String(chunk);
-    });
-    const serveClosed = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
-      serveChild.once("close", (code, signal) => resolve({ code, signal })),
-    );
-    const recoveryElapsed = Date.now() - recoveryStarted;
+      const recoveryStarted = Date.now();
+      const serveChild = spawn(process.execPath, [installedEntry, "daemon", "serve"], {
+        cwd: dir,
+        env: { ...env, COTAL_DAEMON_NATIVE_SERVICE: "1" },
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout: 45_000,
+        killSignal: "SIGKILL",
+      });
+      let serveOut = "";
+      serveChild.stdout.on("data", (chunk) => {
+        serveOut += String(chunk);
+      });
+      serveChild.stderr.on("data", (chunk) => {
+        serveOut += String(chunk);
+      });
+      const serveClosed = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
+        serveChild.once("close", (code, signal) => resolve({ code, signal })),
+      );
+      const recoveryElapsed = Date.now() - recoveryStarted;
 
-    check(
-      "native daemon serve restores published-shape 0.183.1 and exits promptly (<35s, no 120s child self-wait)",
-      serveClosed.signal === null &&
-        serveClosed.code !== 0 &&
-        recoveryElapsed < 35_000 &&
-        serveOut.includes(`Restored cotal-ai@${baselineVersion} after an interrupted update.`) &&
-        serveOut.includes("interrupted update restored the previous installation; restart the daemon with the restored CLI") &&
-        !serveOut.includes("waiting up to 120s for Cotal"),
-      { serveClosed, recoveryElapsed, serveOut },
-    );
-    check(
-      "restored 0.183.1 reconcile child did not invoke systemctl start during startup recovery",
-      !existsSync(childStartCallsFile),
-      existsSync(childStartCallsFile) ? readFileSync(childStartCallsFile, "utf8") : "",
-    );
-    check(
-      "update-recovery.json holds exact null tombstone after published->head startup recovery",
-      readFileSync(join(env.COTAL_HOME!, "update-recovery.json"), "utf8").trim() === "null",
-    );
-    const verAfter = spawnSync(process.execPath, [installedEntry, "--version"], {
-      cwd: dir,
-      env,
-      encoding: "utf8",
-      timeout: 15_000,
-      killSignal: "SIGKILL",
-    });
-    check(
-      "installed entry reports restored 0.183.1 after startup recovery",
-      verAfter.status === 0 && verAfter.stdout.split(/\r?\n/, 1)[0] === `cotal-ai ${baselineVersion}`,
-      verAfter.stdout + verAfter.stderr,
-    );
+      check(
+        `${label}: native daemon serve restores ${baselineVersion} cleanly without child self-wait or /dev/null error`,
+        serveClosed.signal === null &&
+          serveClosed.code !== 0 &&
+          recoveryElapsed < 35_000 &&
+          serveOut.includes(`Restored cotal-ai@${baselineVersion} after an interrupted update.`) &&
+          serveOut.includes("interrupted update restored the previous installation; restart the daemon with the restored CLI") &&
+          (!preparedRestart || serveOut.includes("hosted Manager continuity: daemon lifetime proves no live host")) &&
+          !serveOut.includes("waiting up to 120s for Cotal") &&
+          !serveOut.includes("/dev/null"),
+        { serveClosed, recoveryElapsed, serveOut },
+      );
+      check(
+        `${label}: restored ${baselineVersion} reconcile child did not invoke systemctl start during startup recovery`,
+        !existsSync(childStartCallsFile),
+        existsSync(childStartCallsFile) ? readFileSync(childStartCallsFile, "utf8") : "",
+      );
+      check(
+        `${label}: service-unit.json is restored intact and service-startup-recovery.json is removed`,
+        existsSync(receiptPath) &&
+          !existsSync(startupRecoveryParkedReceiptFile(paths)) &&
+          readFileSync(receiptPath, "utf8") === receiptText,
+      );
+      check(
+        `${label}: update-recovery.json holds exact null tombstone after startup recovery`,
+        readFileSync(join(env.COTAL_HOME!, "update-recovery.json"), "utf8").trim() === "null",
+      );
+      const verAfter = spawnSync(process.execPath, [installedEntry, "--version"], {
+        cwd: dir,
+        env,
+        encoding: "utf8",
+        timeout: 15_000,
+        killSignal: "SIGKILL",
+      });
+      check(
+        `${label}: installed entry reports restored ${baselineVersion} after startup recovery`,
+        verAfter.status === 0 && verAfter.stdout.split(/\r?\n/, 1)[0] === `cotal-ai ${baselineVersion}`,
+        verAfter.stdout + verAfter.stderr,
+      );
+    }
+
+    await runInterruptedUpgradeCell(true);
+    await runInterruptedUpgradeCell(false);
   }
 } finally {
   rmSync(root, { recursive: true, force: true });
