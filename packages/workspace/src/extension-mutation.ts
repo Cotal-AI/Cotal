@@ -27,6 +27,17 @@ function globalUpdateChildPath(root: string): string {
   return join(canonicalGlobalRoot(root), ".cotal-update-child");
 }
 
+/** A startup activation may share the updater's lock but must not recover its child record. */
+export function claimIdleGlobalUpdateRoot(root: string): (() => void) | undefined {
+  const canonical = realpathSync(root);
+  const lock = acquireLock(join(canonical, ".cotal-update.lock"), { waitMs: 0 });
+  try {
+    if (!lstatSync(globalUpdateChildPath(canonical), { throwIfNoEntry: false })) return () => lock.release();
+  } catch (error) { lock.release(); throw error; }
+  lock.release();
+  return undefined;
+}
+
 /** The owner record stays immutable. Renewing updaters touch its inode without changing custody. */
 export function claimGlobalNpmUpdateLock(root: string, opts: { waitMs?: number; renew?: boolean; onWait?: () => void; repairAmbiguous?: () => void } = {}): () => void {
   const waitMs = opts.waitMs ?? 0;

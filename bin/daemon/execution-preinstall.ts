@@ -10,6 +10,7 @@ import { observeUpdateDaemon, sameUpdateDaemon } from "./update-lifetime.js";
 import { processBirth } from "./lifetime.js";
 import { HostedLaunchSettlementTimeout, readSettledHostedStatus } from "./update-launch-settlement.js";
 import { PREINSTALL_PROGRESS } from "./execution-preinstall-client.js";
+import { pendingLaunchDeferral } from "./pending-launch-deferral.js";
 
 export interface ExecutionPreinstallRequest {
   readonly v: 1;
@@ -25,8 +26,6 @@ export interface ExecutionPreinstallRequest {
 export function stagedLaunchDeadline(request: Pick<ExecutionPreinstallRequest, "supportsExtendedLaunchWait">, started: number): number {
   return started + (request.supportsExtendedLaunchWait === true ? 200_000 : 80_000);
 }
-
-export const pendingLaunchDeferral = "a hosted spawn is still in progress";
 
 export function stagedCustodyDeferral(error: unknown): Extract<UpdateAdmission, { disposition: "deferred" }> {
   if (error instanceof HostedLaunchSettlementTimeout && error.pending === "held") throw error;

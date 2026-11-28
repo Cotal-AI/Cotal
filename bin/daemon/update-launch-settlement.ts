@@ -18,16 +18,26 @@ const HELD_LAUNCH_WAIT_MS = 15_000;
 
 type LaunchStatus = { instanceId?: unknown; agentCount?: number; custody?: string; stopImpact?: { reservedLaunches?: number } };
 
-export function readSettledHostedStatus(paths: DaemonPaths, space: string, instanceId: string, retry: "update" | "update --self", report: (line: string) => void, deadline?: number): Promise<LaunchStatus> {
+function withHostedStatus<T>(space: string, instanceId: string, run: (read: (timeoutMs: number) => Promise<LaunchStatus>) => Promise<T>): Promise<T> {
   return withIdpSessionDir(homeCotalDir(), async () => {
     const target = await resolveControlTarget({ space }, "control-caller-privileged", instanceId, { onRefusal: "throw", readOnly: true });
     const client = { versionSkew: (text: string) => text, roster: async () => [] };
-    return waitForHostedLaunches(space, instanceId, async timeoutMs => {
+    return run(async timeoutMs => {
       const reply = await askManager(client, space, target.server, "managerStatus", undefined, target.auth, "owner", timeoutMs, { instanceId });
       if (!reply.ok) throw new Error(reply.error ?? "hosted Manager status did not answer");
       return reply.data as LaunchStatus;
-    }, timeoutMs => inspectHostedLaunches(paths, space, instanceId, timeoutMs), retry, report, undefined, deadline);
+    });
   });
+}
+
+export async function hostedLaunchesIdle(space: string, instanceId: string): Promise<boolean> {
+  const status = await withHostedStatus(space, instanceId, read => read(3_000));
+  return status.instanceId === instanceId && status.agentCount === 0 && status.stopImpact?.reservedLaunches === 0;
+}
+
+export function readSettledHostedStatus(paths: DaemonPaths, space: string, instanceId: string, retry: "update" | "update --self", report: (line: string) => void, deadline?: number): Promise<LaunchStatus> {
+  return withHostedStatus(space, instanceId, read => waitForHostedLaunches(space, instanceId, read,
+    timeoutMs => inspectHostedLaunches(paths, space, instanceId, timeoutMs), retry, report, undefined, deadline));
 }
 
 /** Wait for reservations, never for steady-state seats. A later restart still needs its own fence. */

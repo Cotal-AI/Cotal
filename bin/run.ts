@@ -13,7 +13,9 @@
  * must never be the executable entry — importing it on an old Node crashes at parse time.
  */
 import { registry, type ExtensionRef } from "@cotal-ai/core";
+import { isAbsolute } from "node:path";
 import { handOverStartupInterrupt, releaseStartupInterrupt } from "./startup-interrupt.js";
+import { pendingLaunchDeferral } from "./daemon/pending-launch-deferral.js";
 
 // Each surface self-registers when imported. The whole CLI imports them one after another in this
 // order, which is the order the root's static imports evaluated them in; display order is still a
@@ -79,10 +81,21 @@ const { installUpdateNotice } = await import("./update-notice.js");
 // roots keep the explicit-import model.
 // The bundled app uses only stock daemon operations, never operator extension discovery or seeding.
 const desktopBridge = argv.length === 2 && argv[0] === "daemon" && argv[1] === "desktop";
+async function resumeDeferredActivation(word: string | undefined, help: boolean): Promise<void> {
+  if (help || !word || !/^[a-z]/.test(word) || ["agent-bearer", "daemon", "deliver", "feedback-intake", "auth-service", "supervise", "mcp", "update"].includes(word)
+    || process.env.COTAL_UPDATE_PARENT || process.env.COTAL_DAEMON_NATIVE_SERVICE || (process.platform !== "linux" && process.platform !== "darwin")
+    || (process.env.COTAL_HOME && !isAbsolute(process.env.COTAL_HOME)) || argv.some(arg => arg === "--daemon-home" || arg.startsWith("--daemon-home="))) return;
+  const { deferredUpdateActivation, logicalExecutionEntry } = await import("@cotal-ai/workspace");
+  const entry = logicalExecutionEntry();
+  if (entry && deferredUpdateActivation(entry, currentVersion) === pendingLaunchDeferral)
+    await (await import("./daemon/activate-deferred.js")).activateDeferredLaunch(entry, currentVersion);
+}
 // The bundled reference must open even when the extension inventory needs repair.
 await runCli(registry, argv, {
   extensions: !desktopBridge && commandWord(argv) !== "docs",
   async prepare(word, help) {
+    // An ordinary command remains usable if activation cannot be confirmed.
+    await resumeDeferredActivation(word, help).catch(() => {});
     // Keep the recovery message available even when a command surface cannot load.
     if (word !== undefined && !help) installUpdateNotice(argv, currentVersion);
     if (word !== undefined && registry.provides("command", word)) await registry.load("command", word);

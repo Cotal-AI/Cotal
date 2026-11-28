@@ -10,3 +10,5 @@ Run eligible Linux daemon-hosted PTYs in a separate shared host with a cgroup pe
 Processes a hosted Linux PTY seat starts end when the seat exits or stops, even if they detach from its terminal.
 
 Updates wait for hosted launches to settle and name any PTY launch still held at the deadline, with the command to clear it.
+
+A released updater can finish installing while a hosted launch is pending, leaving daemon activation until the launch and its agents finish.

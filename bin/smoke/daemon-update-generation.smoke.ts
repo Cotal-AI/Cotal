@@ -69,7 +69,7 @@ async function proveLaunchSettlementPolicy(): Promise<void> {
 
   const legacy = fixture(t => observation(t < 121_000 ? 1 : 0), () => undefined, stagedLaunchDeadline({}, 0), 15_000);
   const deferred = await legacy.run().catch(stagedCustodyDeferral);
-  assert.deepEqual(deferred, { disposition: "deferred", occupied: null, hostedSpaces: [], reason: "a hosted spawn is still in progress" });
+  assert.deepEqual(deferred, { disposition: "deferred", occupied: null, hostedSpaces: [], reason: "a hosted spawn is still in progress; run `cotal update` after it settles and its agents finish" });
   assert.equal(legacy.elapsed(), 80_000, "legacy budget includes earlier custody checks and leaves 40 seconds of the released watchdog");
   assert.equal(legacy.lines.length, 1);
   const modern = fixture(t => observation(t < 175_000 ? 1 : 0), () => undefined, stagedLaunchDeadline({ supportsExtendedLaunchWait: true }, 0), 15_000);

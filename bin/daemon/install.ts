@@ -1174,11 +1174,22 @@ async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: string, 
 }
 
 /** Restart only the source and native job recorded for this daemon. */
-export async function restartInstalled(paths: DaemonPaths, daemonHome?: string, reload = false, expectedVersion?: string, report?: (detail: string) => void, automatic?: WindowsAutomaticRestart): Promise<UninstallPlan> {
-  const lock = process.platform === "darwin" || process.platform === "linux" ? await acquireLockAsync(join(paths.state, "service-repair.lock")) : undefined;
+export async function restartInstalled(paths: DaemonPaths, daemonHome?: string, reload = false, expectedVersion?: string, report?: (detail: string) => void, automatic?: WindowsAutomaticRestart, deferred?: { pid: number; start: string; receiptKey: string }): Promise<UninstallPlan> {
+  const lock = process.platform === "darwin" || process.platform === "linux" ? await acquireLockAsync(join(paths.state, "service-repair.lock"), deferred ? { waitMs: 0 } : undefined) : undefined;
   try {
   if (process.platform === "win32") return restartWindowsInstalled(paths, daemonHome, expectedVersion, report, false, automatic);
-  const { receipt, plan, service } = recordedUnit(paths, daemonHome);
+  const recorded = recordedUnit(paths, daemonHome);
+  const { receipt, plan, service } = recorded;
+  if (deferred) {
+    if (`${receipt.installedAt}:${receipt.unitSha256}` !== deferred.receiptKey || !recordedDaemonIdentity(recorded).same) throw new Error("the recorded service changed before activation");
+    const source = readLocalRecordSource(receipt.unitPath, 64 * 1024, true)?.toString("utf8");
+    if (!source || sourceDigest(source) !== receipt.unitSha256) throw new Error("the recorded service source changed before activation");
+    const job = service ? darwinLaunchdJob(receipt.unit) : undefined;
+    const pid = service ? (job?.state === "loaded" ? job.job.pid : undefined)
+      : observeSystemdRepairUnit((file, args, env, timeout) => nativeRun(file, args, env ?? daemonUserServiceEnv(), timeout), receipt, source).pid;
+    const owner = readLifetimeRecord(paths.lock);
+    if (pid !== deferred.pid || !owner || owner.pid !== pid || owner.start !== deferred.start || processBirth(pid) !== deferred.start) throw new Error("the recorded native daemon changed before activation");
+  }
   if (service) service.restart(receipt, reload);
   else {
     submitSystemdUnitControl("stop", plan.unit, daemonUserServiceEnv());

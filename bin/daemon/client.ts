@@ -91,13 +91,23 @@ export async function inspectHostedLaunches(paths: DaemonPaths, space: string, i
 }
 
 /** Send a bounded machine-control request after authenticating the daemon's live process. */
-export async function managerViaDaemon(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">, request: { op: "manager-start" | "manager-status" | "manager-repair-cleanup"; space: string } | { op: "managers-stop" | "managers-prepare-restart" | "managers-abort-restart" }): Promise<HostedManager | DaemonStatus> {
-  const sock = await openVerified(opts);
+export async function managerViaDaemon(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid"> & { readonly expectedLifetime?: { pid: number; start: string }; readonly timeoutMs?: number }, request: { op: "manager-start" | "manager-status" | "manager-repair-cleanup"; space: string } | { op: "managers-stop" | "managers-prepare-restart" | "managers-abort-restart" }): Promise<HostedManager | DaemonStatus> {
+  const expected = opts.expectedLifetime;
+  const sock = await openVerified(expected && process.platform !== "win32" ? { ...opts, peerPid: socket => {
+    const pid = (opts.peerPid ?? defaultPeerPid)(socket);
+    if (pid !== expected.pid || processBirth(pid) !== expected.start) throw new Error("the machine daemon changed before the request was sent");
+    return pid;
+  } } : opts);
   try {
+    if (expected) {
+      const { pid, start } = expected;
+      const current = observeLifetimeRecord(opts.paths.lock).record;
+      if (current?.pid !== pid || current.start !== start || processBirth(pid) !== start) throw new Error("the machine daemon changed before the request was sent");
+    }
     const id = randomUUID().replaceAll("-", "");
     sock.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, ...request } as DaemonRequest));
     // A start may reconcile connectors for up to ten minutes, then wait for Manager readiness.
-    const reply = JSON.parse(await readLine(sock, request.op === "manager-start" || request.op === "manager-repair-cleanup" ? 730_000 : 130_000)) as DaemonResponse;
+    const reply = JSON.parse(await readLine(sock, opts.timeoutMs ?? (request.op === "manager-start" || request.op === "manager-repair-cleanup" ? 730_000 : 130_000))) as DaemonResponse;
     if (!reply.ok) {
       const cleanup = request.op === "manager-repair-cleanup";
       throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", cleanup ? `the old registration was not removed: ${reply.error.code} ${reply.error.message}` : `the daemon refused ${request.op}: ${reply.error.code} ${reply.error.message}`, { native: { code: reply.error.code }, remedy: reply.error.remedy ?? (reply.error.code === "UNKNOWN_OP" ? "restart the recorded Cotal daemon user service with this platform's service manager, then retry" : cleanup ? "run `cotal daemon repair` to check this computer again" : "inspect the daemon's hosting records and retry the operation") });
