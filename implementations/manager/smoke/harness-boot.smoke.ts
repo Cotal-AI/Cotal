@@ -738,11 +738,11 @@ try {
     });
     const libManager = new Manager({ space: "lib-core-peer", servers, runtime: "pty", workspaceRoot, installedExtensions: true });
     (libManager as unknown as { runtime: unknown }).runtime = {
-      kind: "fake", streamsTerminal: false,
+      kind: "pty", streamsTerminal: false,
       spawn: (name: string, spec: { command: string; args: string[]; env?: Record<string, string> }, cwd: string) => {
         spawnSync(spec.command, spec.args, { cwd, env: spec.env, encoding: "utf8" });
         let state = "running";
-        return { name, kind: "fake", status: () => state, stop: () => { state = "exited"; }, waitForExit: async () => state === "exited", interrupt: () => {}, attach: () => ({ cols: 80, rows: 24, backlog: () => Buffer.alloc(0), onData: () => () => {}, onExit: () => () => {}, write: () => {}, resize: () => {} }) };
+        return { name, kind: "pty", status: () => state, stop: () => { state = "exited"; }, waitForExit: async () => state === "exited", interrupt: () => {}, attach: () => ({ cols: 80, rows: 24, backlog: () => Buffer.alloc(0), onData: () => () => {}, onExit: () => () => {}, write: () => {}, resize: () => {} }) };
       },
     };
     try {
