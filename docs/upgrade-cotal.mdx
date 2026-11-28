@@ -154,8 +154,11 @@ and consent checks.
 
 All execution generations are retained. The update that first installs this support still runs the
 older updater. The desktop app's bundled runtime updates through its signed platform installer
-and refuses staged execution retention. The desktop service uses the app's bundled npm to look up
-the latest version for status and installer-only notices. The lookup does not install an update.
+and refuses staged execution retention. The desktop service uses the same npm selection as connector
+setup to look up the latest version for status and installer-only notices. It can use the app's
+bundled npm if npm is missing from `PATH`. The lookup does not install an update.
+The app's bundled npm reads your `~/.npmrc` and `npm_config_*` environment variables, but it does
+not read the global `npmrc` from a separate npm installation.
 Windows keeps its existing in-place update route and does not use retained publication.
 
 ## Plan the upgrade

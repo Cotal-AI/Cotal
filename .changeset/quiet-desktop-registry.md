@@ -1,5 +1,6 @@
 ---
 "@cotal-ai/workspace": patch
+"cotal-ai": patch
 ---
 
-Use the desktop app's bundled npm to check for new versions, and record a failed check if npm is unavailable instead of interrupting the daemon's update schedule.
+Use the same npm selection for update checks and connector setup, and keep the daemon's update schedule running if npm is unavailable.
