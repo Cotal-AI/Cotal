@@ -1,7 +1,7 @@
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { discardLaunchArtifacts, loadAgentFile, registry, writeLaunchArtifact, type Connector, type CommandListOpts, type LaunchOpts, type LaunchSpec } from "@cotal-ai/core";
-import { aclEnv, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv, mcpServerEnvKeys } from "@cotal-ai/connector-core";
+import { aclEnv, CLAUDE_MESH_AUTO_ALLOWED_TOOLS, connectorLaunchOptions, controlEndpoint, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv, mcpServerEnvKeys, nameEnv } from "@cotal-ai/connector-core";
 import { carriedForkRecord, claudeResumeTranscript, placeCarried, refuseCarriedLaunch } from "./carried.js";
 import { CLAUDE_READY_TEXTS, CLAUDE_STARTUP_BLOCKERS, CLAUDE_WORKSPACE_TRUST_REPLIES } from "./trust.js";
 import { assertChannelServerDeclared, claudeUserMcpEnvKeys } from "./user-mcp.js";
@@ -18,6 +18,16 @@ export { CLAUDE_PROVIDER_KEYS };
 
 /** Name the cotal MCP server is registered under via --mcp-config (see buildLaunch). */
 const MCP_SERVER_NAME = "cotal";
+const isAllowedTools = (key: string): boolean => key === "allowedTools" || key === "allowed-tools";
+const DOCS_ALLOW = "WebFetch(domain:github.com),WebFetch(domain:raw.githubusercontent.com)";
+
+function allowedToolArgs(images: string[], passthrough: readonly (readonly [string, string])[], mesh: boolean): string[] {
+  if (!mesh) return ["--allowedTools", DOCS_ALLOW, ...images];
+  // Claude accepts separate values under one allow flag, including native comma-separated rules.
+  const own = passthrough.filter(([key, value]) => isAllowedTools(key) && value).map(([, value]) => value);
+  const cotal = CLAUDE_MESH_AUTO_ALLOWED_TOOLS.map((name) => `mcp__${MCP_SERVER_NAME}__${name}`);
+  return ["--allowedTools", DOCS_ALLOW, ...images.slice(1), ...new Set([...cotal, ...own])];
+}
 
 /** Channel ref for `--dangerously-load-development-channels`, which turns on the cotal MCP server's
  *  `claude/channel` capability so an idle session wakes the instant a peer message arrives. The ref
@@ -255,11 +265,6 @@ export const claudeConnector: Connector = {
       ? [` ${prompt}`, "--dangerously-load-development-channels", CHANNEL_REF, "--plugin-dir", PLUGIN_ROOT]
       : ["--dangerously-load-development-channels", CHANNEL_REF, "--plugin-dir", PLUGIN_ROOT];
 
-    // Pre-allow fetching the public Cotal docs so a doc-grounded persona (e.g. david)
-    // can look something up under `npx` (no repo on disk) without prompting the operator
-    // mid-demo. Additive under the default permission mode — leaves other tools as-is.
-    args.push("--allowedTools", "WebFetch(domain:github.com),WebFetch(domain:raw.githubusercontent.com)");
-
     // Keep Claude's native MCP sources and policy by default. Explicit sharing selections and
     // carried private homes remain isolated. The plugin stays enabled for hooks and channel wakes.
     // cotal is spread LAST so a shared server can never shadow the mesh server by reusing its name.
@@ -277,7 +282,7 @@ export const claudeConnector: Connector = {
     const chosen = modelFlags(opts, passthrough);
     const fieldArgs = launchFieldArgs(opts, passthrough);
     const permissionMode = passthrough.find(([key]) => key === "permission-mode")?.[1];
-    const allowMeshTools = opts.cwd && (opts.askPermissions || (permissionMode && permissionMode !== "bypassPermissions")) &&
+    const allowMeshTools = Boolean(opts.cwd && (opts.askPermissions || (permissionMode && permissionMode !== "bypassPermissions"))) &&
       !passthrough.some(([key]) => key === "dangerously-skip-permissions");
     // The private files this launch writes. The launcher that spawns the spec removes them once the
     // child has exited (core launch-artifacts).
@@ -294,8 +299,7 @@ export const claudeConnector: Connector = {
       env.COTAL_CONTROL_SOCKET = control.path;
       const images = imageFolder(artifacts);
       Object.assign(env, images.env);
-      args.push(...images.args);
-      if (allowMeshTools) args.push("--allowedTools", `mcp__${MCP_SERVER_NAME}`);
+      args.push(...allowedToolArgs(images.args, passthrough, allowMeshTools));
       Object.assign(env, materialEnv({ creds: opts.creds, servers: opts.servers, control, eventsRequired: opts.eventsRequired, eventPayloads: opts.eventPayloads, askPermissions: opts.askPermissions, reasoningEvents: opts.reasoningEvents, userAuth: opts.userAuth }, artifacts));
       Object.assign(env, firstCommandEnv(opts.firstCommand, artifacts));
       // Default (no shared servers): pass the config inline, unchanged. With shared servers, write it
@@ -343,9 +347,10 @@ export const claudeConnector: Connector = {
       // `--key value`, and an empty value (`--opt foo=`) renders a bare boolean `--foo`. No allow-list,
       // no deny-list — the spawn capability is the trust boundary (see connectorLaunchOptions), not the
       // flag set. An operator can already run `claude` with any flag directly, and a peer's cotal_spawn
-      // is gated by the spawn capability itself; every `claude` flag is forwarded verbatim.
+      // is gated by the spawn capability itself. Combine the native allow values above for prompting managed seats.
       args.push(...fieldArgs);
       for (const [k, val] of passthrough) {
+        if (allowMeshTools && isAllowedTools(k)) continue;
         if (val === "") args.push(`--${k}`);
         else args.push(`--${k}`, val);
       }

@@ -48,8 +48,8 @@ claude --mcp-config '{"mcpServers":{"cotal":{…}}}' \
 
 - **Tool permissions.** A managed seat defaults to `--permission-mode bypassPermissions`.
   To enable prompts, pass `--opt permission-mode=default` or another mode that asks. The connector
-  pre-allows its own `cotal` MCP server on those launches so the seat can use the mesh without an
-  approval prompt. Claude still applies its deny rules and managed policy. The connector adds the
+  pre-allows only the [mesh tools listed below](#tool-permissions) on those launches. Claude still
+  applies its deny rules and managed policy. The connector adds the
   bypass default only when the launch options carry neither `permission-mode` nor
   `dangerously-skip-permissions`. A foreground `cotal spawn` runs in your terminal, so it keeps
   Claude's own permission mode and you answer its prompts there. With a mode that asks, the agent's
@@ -61,7 +61,7 @@ claude --mcp-config '{"mcpServers":{"cotal":{…}}}' \
   names both ways forward: accept it yourself once with `claude --permission-mode bypassPermissions`
   in a terminal, or launch with `--opt permission-mode=default`. A launch with `askPermissions`
   ([opt-in launch fields](connectors.mdx#opt-in-launch-fields)) starts in `--permission-mode default`,
-  managed or foreground, and pre-allows the `cotal` server only on managed launches. It refuses a
+  managed or foreground, and pre-allows the listed mesh tools only on managed launches. It refuses a
   launch option that sets `permission-mode` or `dangerously-skip-permissions` as well. Windows does
   not take `askPermissions` because the connector does not serve the prompts there.
 
@@ -705,8 +705,19 @@ A seat that Cotal launched serves Claude's tool permissions on its own `agent`
 endpoint ([SPEC §13.22](../SPEC.md#1322-the-agent-endpoint)). The agent's owner can read and answer
 them from another session. No Manager has to run, and nothing is stored on the broker. A managed seat
 launches with `bypassPermissions` and asks nothing, so launch it with `askPermissions`, or pass
-`--opt permission-mode=default` or another mode that asks. The managed seat pre-allows its own
-`cotal` MCP server. Other tools still follow Claude's permission settings.
+`--opt permission-mode=default` or another mode that asks. The managed seat pre-allows these Cotal tools:
+
+- Presence and connection: `cotal_orientation`, `cotal_connection_status`, `cotal_reconnect`, `cotal_roster`, `cotal_status`.
+- Messages: `cotal_inbox`, `cotal_send`, `cotal_dm`, `cotal_anycast`.
+- Channels: `cotal_channels`, `cotal_channel_info`, `cotal_channel_mode`, `cotal_join`, `cotal_leave`.
+- Help and workflow replies: `cotal_docs`, `cotal_yield`.
+
+`cotal_wait` is a conversation gateway tool and is not offered on a managed seat. Personal
+connections and disconnections are also outside this launch rule. Other Cotal tools, including
+agent and persona management, starting runs, feedback, and service endpoint calls, still follow
+Claude's permission settings and can leave the seat waiting for its owner to answer. Claude still
+applies its deny rules and managed policy to the listed tools. Operator `allowedTools` rules are
+added to the same native flag.
 
 The plugin registers `PermissionRequest` with a timeout of 2147483 seconds, the longest Claude
 accepts. The hook relay keeps its 2-second deadline for the dial and the connector's proof, and then

@@ -673,6 +673,18 @@ const decisionOf = (h: HookRun | undefined) => printed(h)?.hookSpecificOutput?.d
 /** Each card the run showed for `id`, so a case can say what no card claims. */
 const cardsOf = (id: string) => (timelines.get(id)?.states ?? []).join(" ");
 const NO_FALSE_CLAIM = /did not run|ran after|too late|late|stopped waiting/i;
+const ORIENTATION_TOOL = "mcp__cotal__cotal_orientation";
+const ORIENTATION_PROMPT = "Call the Cotal orientation tool once, then reply done.";
+const DENIED_ORIENTATION_PROMPT = "Call the Cotal orientation tool once. If it is unavailable or denied, call cotal_connection_status once instead. Then reply done.";
+const CONNECTION_STATUS_TOOL = "mcp__cotal__cotal_connection_status";
+const permissionRequested = (s: Seat, tool: string) => hooksOf(s, "PermissionRequest").some((h) => h.event.tool_name === tool);
+function toolResults(s: Seat, tool: string): unknown[] {
+  return hooksOf(s, "PostToolBatch").flatMap((h) => {
+    const calls = h.event.tool_calls as { tool_name?: string; tool_response?: unknown }[] | undefined;
+    return calls?.filter((call) => call.tool_name === tool).map((call) => call.tool_response) ?? [];
+  });
+}
+const gotOrientation = (s: Seat) => toolResults(s, ORIENTATION_TOOL).some((response) => JSON.stringify(response)?.includes("Identity state: bound"));
 
 type Case = { name: string; run: (name: string) => Promise<void> };
 const cases: Case[] = [
@@ -682,20 +694,14 @@ const cases: Case[] = [
       for (const askPermissions of [false, true]) {
         const mode = askPermissions ? "askPermissions" : "permission-mode=default";
         const s = await launch(name, { managed: true, askPermissions });
-        const tool = "mcp__cotal__cotal_orientation";
-        const meshPermission = () => hooksOf(s, "PermissionRequest").some((h) => h.event.tool_name === tool);
-        await s.say("Call the Cotal orientation tool once, then reply done.");
+        await s.say(ORIENTATION_PROMPT);
         const result = await until(() => {
-          if (meshPermission()) return "asked";
-          const completed = hooksOf(s, "PostToolBatch").some((h) => {
-            const calls = h.event.tool_calls as { tool_name?: string; tool_response?: unknown }[] | undefined;
-            return calls?.some((call) => call.tool_name === tool && JSON.stringify(call.tool_response)?.includes("Identity state: bound"));
-          });
-          return completed && s.presence()?.status === "idle" ? "completed" : undefined;
+          if (permissionRequested(s, ORIENTATION_TOOL)) return "asked";
+          return gotOrientation(s) && s.presence()?.status === "idle" ? "completed" : undefined;
         }, 90_000, 200);
         const prompts = await list(s);
         check(`${name}: ${mode} completes the first Cotal call without a permission prompt`,
-          result === "completed" && !meshPermission() && prompts.open.length === 0 && prompts.closed.length === 0,
+          result === "completed" && !permissionRequested(s, ORIENTATION_TOOL) && prompts.open.length === 0 && prompts.closed.length === 0,
           { result, prompts, screen: s.screen() });
         if (result === "completed") {
           const { hook } = await ask(s, touch(target("managed-bash")));
@@ -703,6 +709,39 @@ const cases: Case[] = [
         }
         await s.close();
       }
+    },
+  },
+  {
+    name: "managed-mesh-permission-boundary",
+    run: async (name) => {
+      const f = target("operator-allow");
+      const s = await launch(name, { managed: true, launchOptions: { allowedTools: `Bash(touch ${f})` } });
+      await s.say(touch(f));
+      const ran = await until(() => permissionRequested(s, "Bash") ? "asked"
+        : existsSync(f) && s.presence()?.status === "idle" ? "completed" : undefined, 90_000);
+      check(`${name}: Claude honors an operator allow rule alongside the mesh rules`, ran === "completed", { ran, screen: s.screen() });
+      if (ran === "completed") {
+        const { p, hook } = await ask(s, "Call the Cotal endpoint inventory tool cotal_endpoints once, then reply done.");
+        check(`${name}: endpoint inventory still asks and is waiting for its owner`,
+          hook?.event.tool_name === "mcp__cotal__cotal_endpoints" && p.state.kind === "open" &&
+          (await until(() => s.presence()?.condition?.code === "approval", 10_000)) === true, p);
+        await answer(s, p, "deny");
+      }
+      await s.close();
+
+      const denied = await launch(name, { managed: true, launchOptions: {
+        settings: JSON.stringify({ permissions: { deny: [ORIENTATION_TOOL] } }),
+      } });
+      await denied.say(DENIED_ORIENTATION_PROMPT);
+      const result = await until(() => {
+        if (permissionRequested(denied, ORIENTATION_TOOL)) return "asked";
+        if (gotOrientation(denied)) return "completed";
+        const fallback = toolResults(denied, CONNECTION_STATUS_TOOL).some((response) => JSON.stringify(response)?.includes("transportConnected"));
+        return fallback && hooksOf(denied, "Stop").length > 0 ? "blocked" : undefined;
+      }, 90_000);
+      check(`${name}: Claude's explicit deny wins over the exact orientation allow rule`,
+        result === "blocked" && (await idle(denied)) === true && !gotOrientation(denied) && (await list(denied)).open.length === 0,
+        { result, responses: toolResults(denied, ORIENTATION_TOOL), screen: denied.screen() });
     },
   },
   {

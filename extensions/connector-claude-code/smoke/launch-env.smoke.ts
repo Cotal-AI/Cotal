@@ -23,6 +23,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { discardLaunchArtifacts, LAUNCH_MATERIAL_ENV, readLaunchMaterial } from "@cotal-ai/core";
+import { CLAUDE_MESH_AUTO_ALLOWED_TOOLS, configFromEnv, cotalToolSpecs } from "@cotal-ai/connector-core";
 import { claudeConnector, CLAUDE_PROVIDER_KEYS } from "../src/extension.js";
 
 // Each launch makes its private directories under the temp dir, and nothing here starts a child to
@@ -191,8 +192,12 @@ check(
 // a managed launch with its `cwd`; a foreground launch has none and keeps Claude's own mode.
 const permissionModes = (args: string[]): string[] =>
   args.flatMap((a, i) => (a === "--permission-mode" ? [args[i + 1] ?? ""] : []));
-const allowedTools = (args: string[]): string[] =>
-  args.flatMap((a, i) => (a === "--allowedTools" ? [args[i + 1] ?? ""] : []));
+const allowedTools = (args: string[]): string[] => args.flatMap((a, i) => {
+  if (a !== "--allowedTools" && a !== "--allowed-tools") return [];
+  const end = args.findIndex((value, j) => j > i && value.startsWith("--"));
+  return args.slice(i + 1, end >= 0 ? end : undefined);
+});
+const allowedMeshTools = (args: string[]): string[] => allowedTools(args).filter((rule) => rule.startsWith("mcp__cotal"));
 // A managed launch needs a declared cotal server: this project's .mcp.json names one, so the cells
 // below launch; a cwd without one, under a user config without one, refuses.
 const managedRoot = mkdtempSync(join(tmpdir(), "cotal-launch-env-"));
@@ -230,10 +235,30 @@ check(
   JSON.stringify(permissionModes(promptedArgs)) === JSON.stringify(["default"]),
   permissionModes(promptedArgs),
 );
-check("a managed seat in an explicit prompting mode pre-allows the Cotal MCP server",
-  allowedTools(promptedArgs).includes("mcp__cotal"), promptedArgs);
+const expectedMeshRules = CLAUDE_MESH_AUTO_ALLOWED_TOOLS.map((name) => `mcp__cotal__${name}`);
+check("a managed seat in an explicit prompting mode pre-allows exactly the named mesh tools",
+  JSON.stringify(allowedMeshTools(promptedArgs)) === JSON.stringify(expectedMeshRules), promptedArgs);
 check("default bypass mode and a foreground launch do not add a Cotal MCP allow rule",
-  [defaultArgs, foregroundArgs].every((args) => !allowedTools(args).includes("mcp__cotal")));
+  [defaultArgs, foregroundArgs].every((args) => allowedMeshTools(args).length === 0));
+
+const prompting = ["cotal_describe", "cotal_despawn", "cotal_endpoints", "cotal_feedback", "cotal_invoke",
+  "cotal_persona", "cotal_personas", "cotal_run", "cotal_spawn"];
+const offered = cotalToolSpecs(configFromEnv({ COTAL_NAME: "smoke", COTAL_SPACE: "smoke" }), "claude-code")
+  .map(({ name }) => name).sort();
+const classified = [...CLAUDE_MESH_AUTO_ALLOWED_TOOLS, ...prompting].sort();
+check("every managed tool has exactly one deliberate permission classification",
+  JSON.stringify(offered) === JSON.stringify(classified), { offered, classified });
+
+for (const key of ["allowedTools", "allowed-tools"]) {
+  const own = claudeConnector.buildLaunch({ space: "smoke", name: "claude-own-allow", events: false, cwd: managedCwd,
+    launchOptions: { "permission-mode": "default", [key]: "Bash(touch *)", disallowedTools: "mcp__cotal__cotal_inbox" },
+  });
+  check(`an operator's ${key} value shares one native allow flag and keeps the deny rule`,
+    own.args.filter((arg) => arg === "--allowedTools" || arg === "--allowed-tools").length === 1 &&
+      allowedTools(own.args).includes("Bash(touch *)") && allowedMeshTools(own.args).length === expectedMeshRules.length &&
+      own.args[own.args.indexOf("--disallowedTools") + 1] === "mcp__cotal__cotal_inbox", own.args);
+  discardLaunchArtifacts(own.artifacts ?? []);
+}
 const skippedArgs = claudeConnector.buildLaunch({
   space: "smoke",
   name: "claude-5",
@@ -267,8 +292,8 @@ check(
   const settings = (args: string[]): string[] => args.flatMap((a, i) => (a === "--settings" ? [args[i + 1] ?? ""] : []));
   check("askPermissions launches a managed seat in Claude's default mode, not bypass", JSON.stringify(permissionModes(asking.args)) === JSON.stringify(["default"]), permissionModes(asking.args));
   check("askPermissions launches a foreground seat in the default mode too", JSON.stringify(permissionModes(foreground.args)) === JSON.stringify(["default"]), permissionModes(foreground.args));
-  check("askPermissions pre-allows the Cotal MCP server for managed seats only",
-    allowedTools(asking.args).includes("mcp__cotal") && !allowedTools(foreground.args).includes("mcp__cotal"));
+  check("askPermissions pre-allows the named mesh tools for managed seats only",
+    JSON.stringify(allowedMeshTools(asking.args)) === JSON.stringify(expectedMeshRules) && allowedMeshTools(foreground.args).length === 0);
   for (const option of [{ "permission-mode": "plan" }, { "dangerously-skip-permissions": "" }]) {
     const why = refusalOf({ askPermissions: true, launchOptions: option });
     check(`askPermissions with the launch option ${Object.keys(option)[0]} refuses the launch`, /askPermissions/.test(why) && why.includes(Object.keys(option)[0]!), why);

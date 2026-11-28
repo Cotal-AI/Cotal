@@ -356,6 +356,27 @@ function sendChannelRefusal(channel: string): string | undefined {
   return `"${channel}" is a pattern, and a post goes to one concrete channel. ${reach}To reach several channels, post to each by name; cotal_channels lists the existing ones. Nothing was sent.`;
 }
 
+/** Tools a managed Claude seat may use without asking to maintain its own mesh connection and
+ *  talk to peers. Keep this explicit: a new tool follows Claude's permission rules by default. */
+export const CLAUDE_MESH_AUTO_ALLOWED_TOOLS = [
+  "cotal_anycast",
+  "cotal_channel_info",
+  "cotal_channel_mode",
+  "cotal_channels",
+  "cotal_connection_status",
+  "cotal_dm",
+  "cotal_docs",
+  "cotal_inbox",
+  "cotal_join",
+  "cotal_leave",
+  "cotal_orientation",
+  "cotal_reconnect",
+  "cotal_roster",
+  "cotal_send",
+  "cotal_status",
+  "cotal_yield",
+] as const;
+
 /** The full Cotal tool set for a given config. Renderers iterate this; `source` names the
  *  hosting connector and is stamped onto outgoing feedback. An explicit env restricts feedback's
  *  Git lookup to its global config; omitted preserves process inheritance and repository lookup.
