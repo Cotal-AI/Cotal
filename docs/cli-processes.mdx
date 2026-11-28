@@ -1465,10 +1465,8 @@ A relative path or the Cotal home refuses `USAGE_INVALID`, a missing
 directory `TARGET_NOT_FOUND`, and a symlinked, foreign or loose one `PERMISSION_DENIED`. Nothing is
 created or repaired. Bash and Zsh completion offer file paths for `--daemon-home`, including
 existing directories; the directory checks still apply when the command runs.
-On Linux, when a foreground daemon is stopped, `daemon status` and `daemon service-connect`
-name the `cotal daemon serve` command for the selected home, including `--daemon-home` if supplied.
-If the daemon is running but its socket is in a different runtime directory, `status`, `name`, `spaces`
-and a second `serve` tell you to use the running daemon's `XDG_RUNTIME_DIR` before checking status again.
+On Linux, when a foreground daemon is stopped, the suggested `cotal daemon serve` command keeps the selected `--daemon-home`.
+If the daemon is running in a different runtime directory, `status`, `name`, `spaces`, `connect-check`, `register`, the service connection commands and a second `serve` direct you to check status with the running daemon's `XDG_RUNTIME_DIR`.
 
 `serve` holds the lifetime lock `<dir>/daemon.lock` while it runs. The default daemon holds the
 same lock at `<COTAL_HOME>/daemon/daemon.lock`. A second `serve` for the same daemon refuses
