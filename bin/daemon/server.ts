@@ -37,13 +37,18 @@ import { agentAppRequest, type AgentAppRequest } from "./desktop-agent-apps.js";
 import { withAppMutation } from "./agent-app-admission.js";
 
 type ManagerResult = DaemonStatus | HostedManager | HostedLaunchInspection | ServiceConnectionResult | { argv: string[] };
-function hostedManagerRequest(req: DaemonRequest, managers: ReturnType<typeof createHostedManagers>): (() => Promise<HostedManager | HostedLaunchInspection>) | undefined {
+type HostedManagerRequest = Extract<DaemonRequest, { op: "manager-start" | "manager-status" | "manager-launch-inspect" | "manager-repair-cleanup" }>;
+
+function isHostedManagerRequest(req: DaemonRequest): req is HostedManagerRequest {
+  return req.op === "manager-start" || req.op === "manager-status" || req.op === "manager-launch-inspect" || req.op === "manager-repair-cleanup";
+}
+
+function hostedManagerRequest(req: HostedManagerRequest, managers: ReturnType<typeof createHostedManagers>): Promise<HostedManager | HostedLaunchInspection> {
   switch (req.op) {
-    case "manager-start": return () => managers.start(req.space);
-    case "manager-status": return () => managers.refresh(req.space);
-    case "manager-launch-inspect": return () => managers.inspectLaunches(req.space);
-    case "manager-repair-cleanup": return () => managers.repairCleanup(req.space);
-    default: return undefined;
+    case "manager-start": return managers.start(req.space);
+    case "manager-status": return managers.refresh(req.space);
+    case "manager-launch-inspect": return managers.inspectLaunches(req.space);
+    case "manager-repair-cleanup": return managers.repairCleanup(req.space);
   }
 }
 
@@ -389,8 +394,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
           return write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: false, error: managerResultError(req.op, error, log) });
         }));
       };
-      const managerRequest = hostedManagerRequest(req, managers);
-      if (managerRequest) return managerResult(managerRequest);
+      if (isHostedManagerRequest(req)) return managerResult(() => hostedManagerRequest(req, managers));
       if (req.op === "managers-stop") {
         managerResult(async () => { await Promise.all(managers.all().map((manager) => managers.disconnect(manager.space))); return status(); });
         return;
