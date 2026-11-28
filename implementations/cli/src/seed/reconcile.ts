@@ -10,6 +10,7 @@ import {
   CorruptExtensionsManifestError,
   BUILT_IN_PACKAGES,
   SEEDED_EXTENSIONS,
+  bindExtensionPeers,
   connectorConfigDir,
   connectorMetadataStale,
   extensionPackageDir,
@@ -20,6 +21,7 @@ import {
   isBundledDesktopRuntime,
   loadExtensionsManifest,
   logicalExecutionEntry,
+  provenance,
   quarantineExtensionsManifest,
   repairConnectorSelection,
   type InstalledExtension,
@@ -63,7 +65,7 @@ import {
   type Stamp,
 } from "./authority.js";
 import { gcSeedStore, stageSeedPayload } from "./store.js";
-import { installedDeclarationDiffers, prefixLockDiffers, seededInstallDiffers, operatorInstallDiffers, operatorUpdateSpec } from "./verify.js";
+import { installedDeclarationDiffers, prefixLockDiffers, seededInstallDiffers, operatorInstallDiffers, operatorUpdateSpec, reconcilesOperatorExtension, seededPeerLinksCurrent } from "./verify.js";
 import { assertAutomaticSeedManagers } from "./manager-guard.js";
 
 /**
@@ -129,7 +131,7 @@ export function seedInstallationCurrent(): boolean {
     const entries = SEED_BUILTINS.map(name => ({ name, entry: installedEntry(name) }));
     if (entries.some(({ entry }) => entry !== undefined) && prefixLockDiffers() !== undefined) return false;
     return entries.every(({ name, entry }) => entry === undefined ||
-      seededInstallDiffers(name, generation, entry) === undefined);
+      (seededInstallDiffers(name, generation, entry) === undefined && seededPeerLinksCurrent(entry.pkg)));
   } catch {
     return false;
   }
@@ -414,9 +416,24 @@ function builtinsAccounted(): boolean {
 function builtinsMetadataCurrent(generation: string = seedGeneration()): boolean {
   for (const name of SEED_BUILTINS) {
     const entry = installedEntry(name);
-    if (entry && (entry.source !== "seeded" || entry.version !== generation || !entry.installId || connectorMetadataStale(entry))) return false;
+    if (entry && seededMetadataStale(entry, generation)) return false;
   }
   return true;
+}
+
+function seededMetadataStale(entry: InstalledExtension, generation: string): boolean {
+  if (entry.source !== "seeded" || entry.version !== generation || connectorMetadataStale(entry)) return true;
+  try {
+    const installed = installedExtensionPackage(entry.pkg);
+    return !installed || installedDeclarationDiffers(entry, installed, generation) !== undefined;
+  } catch {
+    return true;
+  }
+}
+
+function rebindSeededPeers(pkg: string): void {
+  for (const link of bindExtensionPeers([pkg], pkg))
+    provenance.wrote(`${link.peer} link (${link.owner} → this CLI's copy)`, link.destination);
 }
 
 /** Why an operator-installed official extension needs to be brought to `generation`, or undefined when
@@ -435,12 +452,12 @@ function operatorPackageDiffers(entry: InstalledExtension, generation: string): 
   return installedDeclarationDiffers(entry, installed, generation);
 }
 
-/** Whether every operator-installed official `@cotal-ai/*` extension is recorded and on disk at `generation`. */
+/** Whether every operator extension eligible for reconciliation is on disk at `generation`. */
 function officialExtensionsCurrent(generation: string): boolean {
   try {
     const builtIns = new Set(Object.values(SEEDED_EXTENSIONS).map((entry) => entry.pkg));
     return loadExtensionsManifest().extensions.every(
-      (entry) => !entry.pkg.startsWith("@cotal-ai/") || builtIns.has(entry.pkg) || Object.hasOwn(BUILT_IN_PACKAGES, entry.pkg) || operatorPackageDiffers(entry, generation) === undefined,
+      (entry) => !reconcilesOperatorExtension(entry, generation) || builtIns.has(entry.pkg) || Object.hasOwn(BUILT_IN_PACKAGES, entry.pkg) || operatorPackageDiffers(entry, generation) === undefined,
     );
   } catch {
     return false;
@@ -595,14 +612,16 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
       // disk (a partial tear can leave package.json while a required file is gone).
       const isSeeded = entry.source === "seeded";
       const torn = mode === "repair" && isSeeded && (repairAllSeeded || typeof entry.spec !== "string" || installState(name) !== "intact");
-      const metadataStale = !isSeeded || entry.version !== generation || !entry.installId || connectorMetadataStale(entry);
+      const metadataStale = seededMetadataStale(entry, generation);
       let refresh = mode === "force" || torn || metadataStale || isStrictlyNewer(generation, stampGen);
       if (mode === "auto" && refresh && !torn && !metadataStale && entry.version === generation && seededInstallDiffers(name, generation, entry) === undefined) {
+        rebindSeededPeers(entry.pkg);
         refresh = false;
       }
       if (mode === "verify" && !refresh) {
         const differs = unverifiable() ?? seededInstallDiffers(name, generation, entry);
         if (differs === undefined) {
+          rebindSeededPeers(entry.pkg);
           verified.push(name);
         } else {
           if (!voided) console.error(c.dim(`${name}: ${differs}; reinstalling`));
@@ -626,7 +645,7 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
 
   const builtIns = new Set(Object.values(SEEDED_EXTENSIONS).map((entry) => entry.pkg));
   const operators = mode === "reset" ? [] : loadExtensionsManifest().extensions.filter((entry) =>
-    entry.pkg.startsWith("@cotal-ai/") && !builtIns.has(entry.pkg) && !Object.hasOwn(BUILT_IN_PACKAGES, entry.pkg) && (
+    reconcilesOperatorExtension(entry, generation) && !builtIns.has(entry.pkg) && !Object.hasOwn(BUILT_IN_PACKAGES, entry.pkg) && (
       mode === "verify"
         ? operatorInstallDiffers(entry, generation) !== undefined
         : mode === "force" || (mode === "repair" && repairAllSeeded) || operatorPackageDiffers(entry, generation) !== undefined

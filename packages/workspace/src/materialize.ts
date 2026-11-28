@@ -4,16 +4,20 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { commitPlugin, registry, stagePlugin, type Extension, type ExtensionRef } from "@cotal-ai/core";
 import {
+  bindExtensionPeers,
   extensionPackageDir,
   extensionProvides,
   extensionReinstallAdvice,
   hostPackageDir,
   installedExtensionPackage,
+  isReleaseExtension,
   loadExtensionsManifest,
   type InstalledExtension,
   type InstalledExtensionPackage,
 } from "./extensions.js";
+import { extensionCorePeerProblem } from "./extension-core-peer.js";
 import { claimExtensionMutationLockAsync } from "./extension-mutation.js";
+import { diagnosePeerSkew, upgradeRemedy } from "./import-diagnosis.js";
 import { SEEDED_EXTENSIONS } from "./official-connectors.js";
 import { connectorConfigDir } from "./connector-retention.js";
 import { matchesInstalledPluginDeclaration, readPluginDeclaration, samePluginDeclaration } from "./plugin-declaration.js";
@@ -74,6 +78,57 @@ export function resolveExtensionEntry(dir: string, meta: InstalledExtensionPacka
   }
 }
 
+/** Diagnose a missing export against the same metadata snapshot used to link and import a legacy extension. */
+function importFailure(pkg: string, version: string, e: unknown, remedy: string, meta: InstalledExtensionPackage): Error {
+  const message = e instanceof Error ? e.message : String(e);
+  const missing = /The requested module '([^']+)' does not provide an export named '([^']+)'/.exec(message);
+  if (!missing) return new Error(`extension ${pkg}@${version} failed to import: ${message} - ${remedy}`);
+
+  const [, peer, symbol] = missing;
+  const head = `extension ${pkg}@${version} failed to import: it needs \`${symbol}\` from ${peer}`;
+  const skew = diagnosePeerSkew(pkg, version, peer, meta.peerDependencies?.[peer]);
+  if (!skew) {
+    return new Error(
+      `${head}, which the linked ${peer} does not export. This cotal cannot locate its own ${peer} to compare against, ` +
+        `so neither side can be named as behind - compare the two installs before reinstalling either.`,
+    );
+  }
+  const at = `the linked ${peer} ${skew.peerVersion} at ${skew.peerPath} does not export it`;
+  switch (skew.side) {
+    case "peer-behind":
+      return new Error(
+        `${head}, and ${at}. The installed ${peer} is BEHIND: ${skew.because} - ` +
+          `${upgradeRemedy(skew.peerPath, skew.needsAtLeast)}. Reinstalling the extension cannot add an export to an ` +
+          `older ${peer}.`,
+      );
+    case "same-version":
+      return new Error(
+        `${head}, and ${at}. Both packages report ${skew.peerVersion}. ` +
+          `Check the extension's import and the exports of the linked peer before replacing either build.`,
+      );
+    case "extension-behind":
+      return new Error(`${head}, and ${at}. The extension is the older side: ${skew.because} - ${remedy}`);
+    case "unrankable":
+      return new Error(
+        `${head}, and ${at}. Neither side can be named as behind: ${skew.because} - compare the two installs before ` +
+          `reinstalling either.`,
+      );
+  }
+}
+
+/** Import a legacy package's entry, reusing the caller's validated metadata when supplied. */
+export async function importExtensionEntry(pkg: string, version: string, remedy: string | (() => string), metadata?: InstalledExtensionPackage): Promise<void> {
+  const advice = () => typeof remedy === "string" ? remedy : remedy();
+  const dir = extensionPackageDir(pkg);
+  const meta = metadata ?? installedExtensionPackage(pkg);
+  if (!meta) throw new Error(`extension ${pkg} is not installed at ${dir} - ${advice()}`);
+  try {
+    await import(pathToFileURL(resolveExtensionEntry(dir, meta)).href);
+  } catch (e) {
+    throw importFailure(pkg, version, e, advice(), meta);
+  }
+}
+
 /** Serialize staging and validation so concurrent loads do not interleave registry writes. */
 let loadChain: Promise<void> = Promise.resolve();
 
@@ -107,10 +162,14 @@ async function withExtensionLock(load: () => Promise<void>): Promise<void> {
 
 /**
  * Verify the pin, resolve the entry, and import the package TRANSACTIONALLY and INVISIBLY. The
- * factory's registrations stay private until they agree with the declaration and installed inventory.
+ * registrations stay private until the package satisfies its legacy or declared factory contract.
  */
-export async function importInstalledExtension(ext: InstalledExtension, advertised: ExtensionRef): Promise<void> {
+export async function importInstalledExtension(ext: InstalledExtension, advertised: ExtensionRef, opts?: { requireCurrent?: boolean }): Promise<void> {
   return enqueueLoad(() => withExtensionLock(async () => {
+    if (!opts?.requireCurrent && !ext.installId) {
+      await loadOne(ext, advertised);
+      return;
+    }
     const entries = loadExtensionsManifest().extensions;
     reconcileExtensionScopes(entries);
     const current = entries.find((entry) => entry.pkg === ext.pkg);
@@ -183,12 +242,18 @@ async function loadFactory(ext: InstalledExtension, onDisk: InstalledExtensionPa
 }
 
 async function loadOne(ext: InstalledExtension, advertised: ExtensionRef, manager = false): Promise<void> {
-  // A successful factory publishes its complete scope. Reuse it for any sibling provider.
   const pkg = ext.pkg;
   const restart = extensionRestartReason(ext, manager);
   if (restart) throw new Error(restart);
-  if (registry.has(advertised.kind, advertised.name)) return;
+  const checkLegacyPeer = pkg.startsWith("@cotal-ai/") && !isReleaseExtension(ext);
+  // The Manager rechecks non-release legacy core ranges even for an already-loaded provider.
+  const cached = registry.has(advertised.kind, advertised.name);
+  if (cached && !(manager && checkLegacyPeer)) return;
   const onDisk = installedExtensionPackage(pkg);
+  if (cached) {
+    if (onDisk && onDisk.cotal === undefined && !ext.installId) assertLegacyCorePeer(ext, onDisk);
+    return;
+  }
   if (!onDisk) {
     throw new Error(`extension ${pkg} is in the manifest but not installed at ${extensionPackageDir(pkg)} - ${extensionReinstallAdvice(ext)}`);
   }
@@ -198,11 +263,40 @@ async function loadOne(ext: InstalledExtension, advertised: ExtensionRef, manage
     );
   }
   if (onDisk.cotal === undefined) {
-    const remedy = pkg.startsWith("@cotal-ai/") ? extensionReinstallAdvice(ext) : `run \`cotal ext add ${pkg}@latest\`, or \`cotal ext remove ${pkg}\` to remove it`;
-    throw new Error(`extension ${pkg}@${ext.version} was built for the old contract. ${remedy}`);
+    if (ext.installId) throw new Error(`extension ${pkg}@${ext.version}: the installed plugin declaration is missing. ${extensionReinstallAdvice(ext)}`);
+    await loadLegacy(ext, onDisk, advertised);
+    return;
   }
   try { await loadFactory(ext, onDisk, advertised); }
   catch (error) { throw new Error(`extension ${pkg}@${ext.version}: ${(error as Error).message}`, { cause: error }); }
+}
+
+function assertLegacyCorePeer(ext: InstalledExtension, onDisk: InstalledExtensionPackage): void {
+  if (ext.pkg.startsWith("@cotal-ai/") && !isReleaseExtension(ext)) {
+    const coreProblem = extensionCorePeerProblem(ext.pkg, onDisk.peerDependencies?.["@cotal-ai/core"]);
+    if (coreProblem) throw new Error(`${coreProblem} ${extensionReinstallAdvice(ext)}`);
+  }
+}
+
+async function loadLegacy(ext: InstalledExtension, onDisk: InstalledExtensionPackage, advertised: ExtensionRef): Promise<void> {
+  const { pkg } = ext;
+  assertLegacyCorePeer(ext, onDisk);
+  // The prefix is machine-global, but global installs, npx, and source worktrees are distinct hosts.
+  // Rebind before the first import in this process so registration lands in this host's core registry.
+  bindExtensionPeers([pkg], pkg, { operationMetadata: onDisk });
+  // The import self-registers into OUR registry (core is linked); runStaged keeps those
+  // registrations invisible until we've validated them, so a throw discards the stage untouched.
+  const { staged } = await registry.runStaged(() =>
+    importExtensionEntry(pkg, ext.version, () => extensionReinstallAdvice(ext), onDisk),
+  );
+  // Publish ONLY if the package advertised the requested provider. Otherwise commit NONE of its
+  // registrations (never leave a package's other keys live when its advertised one is absent).
+  if (!staged.some((r) => r.kind === advertised.kind && r.name === advertised.name)) {
+    throw new Error(
+      `extension ${pkg}@${ext.version} imported but did not register ${advertised.kind} "${advertised.name}" - ${extensionReinstallAdvice(ext)}`,
+    );
+  }
+  registry.commitStaged(staged);
 }
 
 /**
@@ -242,7 +336,7 @@ export async function materializeFromManifest<T extends Extension = Extension>(
           opts.hint?.(ref) ?? `no installed extension provides ${ref.kind} "${ref.name}" - install it with \`cotal ext add <npm-package>\``,
         );
       }
-      if (opts.expectedGeneration !== undefined && ext.pkg.startsWith("@cotal-ai/") && ext.version !== opts.expectedGeneration) {
+      if (opts.expectedGeneration !== undefined && isReleaseExtension(ext) && ext.version !== opts.expectedGeneration) {
         const seeded = Object.values(SEEDED_EXTENSIONS).some((item) => item.pkg === ext.pkg);
         throw new Error(
           seeded

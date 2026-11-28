@@ -9,10 +9,11 @@
  */
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import fs, { existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
 import { DEV_OWNER, epCall, isReachable, mintLifecycleUid, newIdentity, registry, type Connector, type ConnectorSetupProvider, type LaunchOpts } from "@cotal-ai/core";
 import { connect } from "@nats-io/transport-node";
 import { MANAGER_CONTRACTS, type ManagerStatus } from "../src/manager-service-contract.js";
@@ -123,6 +124,7 @@ async function checkManifestReconcile(): Promise<void> {
   const manager = new Manager({ space, servers, runtime: "pty", workspaceRoot, installedExtensions: true });
   const internal = manager as unknown as {
     connectorInventory: { connectorStatuses: ManagerStatus["connectors"]; startManifestWatch(): void; stopManifestWatch(): void };
+    servePlane: { serviceServe?: { nc: { flush(): Promise<void> } } };
     resolveConnector(name: string): Promise<Connector>;
     loadSeatRuntime(kind: string): Promise<void>;
     runtimeFor(kind: string): unknown;
@@ -175,12 +177,15 @@ async function checkManifestReconcile(): Promise<void> {
     }
     publish({ ...target, installId: randomUUID() });
     check("removing the last available connector disables class spawn", !internal.managerStatusData().classSpawn);
+    const flushServe = async () => {
+      const serving = internal.servePlane.serviceServe;
+      if (!serving) throw new Error("Manager has no serving connection");
+      // The caller uses another connection. Its flush cannot order the Manager's SUB/UNSUB.
+      await serving.nc.flush();
+    };
+    await flushServe();
     const spawnProbe = () => call("spawn", { name: "rail-probe", agent: "reconcile-new", events: false });
-    let omitted = false;
-    for (let i = 0; i < 10 && !omitted; i++) {
-      omitted = await spawnProbe().then(() => false, (error: unknown) => /no responder/.test(String(error)));
-      if (!omitted) await wait(25);
-    }
+    const omitted = await spawnProbe().then(() => false, (error: unknown) => /no responder/.test(String(error)));
     check("the disabled class spawn rail has no subscriber", omitted);
     const launchMarker = join(root, "restored-rail-launch");
     const add = writeReconcilePlugin("reconcile-new", `import {writeFileSync} from 'node:fs';
@@ -190,6 +195,7 @@ async function checkManifestReconcile(): Promise<void> {
       }});`);
     publish(add);
     check("adding an available connector re-enables class spawn", internal.managerStatusData().classSpawn);
+    await flushServe();
     const restored = await spawnProbe();
     // The rail acknowledges admission before the lifecycle calls buildLaunch.
     for (let i = 0; i < 100 && !existsSync(launchMarker); i++) await wait(50);
@@ -693,6 +699,71 @@ try {
       await observed.stop({ withAgents: true });
     }
   }
+
+  // Library `new Manager({ installedExtensions: true })` loads compatible local `@cotal-ai/*`
+  // connectors at non-matching versions directly without CLI setup, and refuses core-skewed ones.
+  {
+    process.env.PATH = binDir;
+    writeFileSync(present, script, { mode: 0o700 });
+    const extRoot = extensionsDir();
+    const compatPkg = "@cotal-ai/lib-manager-compat";
+    const skewedPkg = "@cotal-ai/lib-manager-skewed";
+    const compatMarker = join(root, "lib-manager-compat-imported");
+    const skewedMarker = join(root, "lib-manager-skewed-imported");
+    const legacyVersion = "0.179.0"; // Deliberately not the host version: compatibility is based on the core peer range.
+    const coreLinkTarget = fileURLToPath(new URL("../../../packages/core", import.meta.url));
+    for (const [pkg, peerRange, connectorName, body] of [
+      [compatPkg, "*", "lib-compat-connector", `import { writeFileSync } from "node:fs";\nimport { registry } from "@cotal-ai/core";\nwriteFileSync(${JSON.stringify(compatMarker)}, "loaded");\nregistry.register({ kind: "connector", name: "lib-compat-connector", requires: ["present-harness"], waitsForOperator: () => "fixture input screen", buildLaunch: (opts) => ({ command: opts.resolvedBinaries?.["present-harness"] ?? "present-harness", args: [] }) });\n`],
+      [skewedPkg, ">=99.0.0", "lib-skewed-connector", `import { writeFileSync } from "node:fs";\nimport { registry } from "@cotal-ai/core";\nwriteFileSync(${JSON.stringify(skewedMarker)}, "loaded");\nregistry.register({ kind: "connector", name: "lib-skewed-connector", requires: ["present-harness"], buildLaunch: (opts) => ({ command: opts.resolvedBinaries?.["present-harness"] ?? "present-harness", args: [] }) });\n`],
+    ] as const) {
+      const pkgDir = join(extRoot, "node_modules", ...pkg.split("/"));
+      const peerCoreDir = join(pkgDir, "node_modules/@cotal-ai");
+      mkdirSync(peerCoreDir, { recursive: true });
+      symlinkSync(coreLinkTarget, join(peerCoreDir, "core"), "junction");
+      writeFileSync(join(pkgDir, "package.json"), JSON.stringify({
+        name: pkg,
+        version: legacyVersion,
+        type: "module",
+        main: "index.mjs",
+        peerDependencies: { "@cotal-ai/core": peerRange },
+      }));
+      writeFileSync(join(pkgDir, "index.mjs"), body);
+      writeFileSync(join(workspaceRoot, ".cotal", "agents", `${connectorName}.md`), `---\nname: ${connectorName}\nagent: ${connectorName}\n---\n`);
+    }
+    saveExtensionsManifest({
+      extensions: [
+        { pkg: compatPkg, version: legacyVersion, spec: "./lib-compat", provides: [{ kind: "connector", name: "lib-compat-connector" }], commands: [], connectors: [{ name: "lib-compat-connector", requires: ["present-harness"], eventPlane: false }] },
+        { pkg: skewedPkg, version: legacyVersion, spec: "./lib-skewed", provides: [{ kind: "connector", name: "lib-skewed-connector" }], commands: [], connectors: [{ name: "lib-skewed-connector", requires: ["present-harness"], eventPlane: false }] },
+      ],
+    });
+    const libManager = new Manager({ space: "lib-core-peer", servers, runtime: "pty", workspaceRoot, installedExtensions: true });
+    (libManager as unknown as { runtime: unknown }).runtime = {
+      kind: "fake", streamsTerminal: false,
+      spawn: (name: string, spec: { command: string; args: string[]; env?: Record<string, string> }, cwd: string) => {
+        spawnSync(spec.command, spec.args, { cwd, env: spec.env, encoding: "utf8" });
+        let state = "running";
+        return { name, kind: "fake", status: () => state, stop: () => { state = "exited"; }, waitForExit: async () => state === "exited", interrupt: () => {}, attach: () => ({ cols: 80, rows: 24, backlog: () => Buffer.alloc(0), onData: () => () => {}, onExit: () => () => {}, write: () => {}, resize: () => {} }) };
+      },
+    };
+    try {
+      await libManager.start();
+      const compatSpawn = await libManager.startAgent({ name: "lib-compat-connector", agent: "lib-compat-connector", events: false });
+      check(
+        "library Manager materializes a compatible local @cotal-ai/* connector at another version",
+        compatSpawn.ok === true && existsSync(compatMarker),
+        compatSpawn,
+      );
+      const skewedSpawn = await libManager.startAgent({ name: "lib-skewed-connector", agent: "lib-skewed-connector", events: false });
+      check(
+        "library Manager refuses a core-skewed local @cotal-ai/* connector before importing it",
+        skewedSpawn.ok === false && skewedSpawn.error?.includes(`${skewedPkg} declares @cotal-ai/core ">=99.0.0"`) === true && !existsSync(skewedMarker),
+        skewedSpawn,
+      );
+    } finally {
+      await libManager.stop({ withAgents: true }).catch(() => {});
+    }
+  }
+
   {
     saveExtensionsManifest({
       extensions: [
@@ -1457,5 +1528,5 @@ try {
   rmSync(root, { recursive: true, force: true });
 }
 
-if (pass !== 75) throw new Error(`expected 75 checks, ran ${pass}`);
+if (pass !== 77) throw new Error(`expected 77 checks, ran ${pass}`);
 console.log(`\n${pass} checks passed`);

@@ -1,4 +1,4 @@
-import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { shellPath } from "./local-record-source.js";
@@ -109,6 +109,31 @@ export interface ExtensionsManifest {
 /** A dot-relative or native absolute package path, including drive and UNC paths on Windows. */
 export function isExtensionPathSpec(spec: string, absolute: (p: string) => boolean = isAbsolute): boolean {
   return spec.startsWith(".") || absolute(spec);
+}
+
+const FIRST_PARTY_PACKAGE = /^@cotal-ai\/[a-zA-Z0-9._~-]+$/;
+const REGISTRY_SELECTOR = /^[a-z0-9._~^*<>=|+ -]+$/i;
+
+/** Whether an inventory entry is a registry-managed first-party release package rather than a local, tarball, Git, or URL install. */
+export function isReleaseExtension(entry: { readonly pkg: string; readonly source?: "seeded"; readonly spec?: unknown }): boolean {
+  if (!FIRST_PARTY_PACKAGE.test(entry.pkg)) return false;
+  if (entry.source === "seeded" || typeof entry.spec !== "string") return true;
+  const spec = entry.spec.trim();
+  if (spec === entry.pkg || spec === `${entry.pkg}@`) return true;
+  const aliasTail = spec.startsWith(`${entry.pkg}@npm:${entry.pkg}`)
+    ? spec.slice(`${entry.pkg}@npm:${entry.pkg}`.length)
+    : spec.startsWith(`npm:${entry.pkg}`)
+      ? spec.slice(`npm:${entry.pkg}`.length)
+      : undefined;
+  if (aliasTail !== undefined && aliasTail !== "" && !aliasTail.startsWith("@")) return false;
+  const rawSelector = aliasTail !== undefined
+    ? aliasTail.replace(/^@/, "").trim()
+    : spec.startsWith(`${entry.pkg}@`)
+      ? spec.slice(entry.pkg.length + 1).trim()
+      : undefined;
+  if (rawSelector === undefined) return false;
+  if (!rawSelector) return true;
+  return rawSelector !== "." && rawSelector !== ".." && REGISTRY_SELECTOR.test(rawSelector) && !/\.(?:tgz|tar(?:\.gz)?)$/i.test(rawSelector);
 }
 
 /** Recovery for a recorded extension. Do not echo a registry URL or opaque selector in advice. */
@@ -331,6 +356,13 @@ export function extensionPackageDir(pkg: string): string {
   return join(extensionsDir(), "node_modules", pkg);
 }
 
+export interface BoundExtensionPeer {
+  readonly owner: string;
+  readonly peer: string;
+  readonly source: string;
+  readonly destination: string;
+}
+
 /** Locate a package in the host's own module graph. */
 export function hostPackageDir(name: string): string {
   let dir = dirname(fileURLToPath(import.meta.resolve(name)));
@@ -402,4 +434,62 @@ export function installedExtensionPackage(pkg: string): InstalledExtensionPackag
 /** The installed package's CURRENT version, as {@link installedExtensionPackage} reads it. */
 export function installedExtensionVersion(pkg: string): string | undefined {
   return installedExtensionPackage(pkg)?.version;
+}
+
+/** Bind legacy extensions' shared peers to the current host. Callers must hold the extension lock.
+ * `onAbsent` receives a missing sibling package. `operationMetadata` reuses the validated package
+ * read for the operation package, while other owners are read through {@link installedExtensionPackage}. */
+export function bindExtensionPeers(
+  owners: readonly string[],
+  operationPkg: string,
+  opts: { force?: boolean; onAbsent?: (owner: string) => void; operationMetadata?: InstalledExtensionPackage } = {},
+): readonly BoundExtensionPeer[] {
+  const planned: BoundExtensionPeer[] = [];
+  for (const owner of owners) {
+    const meta = owner === operationPkg && opts.operationMetadata !== undefined
+      ? opts.operationMetadata
+      : installedExtensionPackage(owner);
+    if (!meta) {
+      const dir = extensionPackageDir(owner);
+      if (!lstatSync(dir, { throwIfNoEntry: false })) {
+        if (opts.onAbsent && owner !== operationPkg) {
+          opts.onAbsent(owner);
+          continue;
+        }
+        throw new Error(`extension ${owner} is not installed at ${dir} - re-add it with \`cotal ext add\``);
+      }
+      throw new CorruptExtensionPackageError(owner, join(dir, "package.json"), "file is missing from the installed package");
+    }
+    if (meta.cotal !== undefined) continue;
+    for (const peer of Object.keys(meta.peerDependencies ?? {}).filter((name) => name.startsWith("@cotal-ai/"))) {
+      let source: string;
+      try {
+        source = realpathSync(hostPackageDir(peer));
+      } catch {
+        throw new Error(`${operationPkg}: ${owner} peer-depends on ${peer}, which this cotal binary does not carry - the peer can't be linked`);
+      }
+      planned.push({ owner, peer, source, destination: join(extensionPackageDir(owner), "node_modules", ...peer.split("/")) });
+    }
+  }
+
+  const bound: BoundExtensionPeer[] = [];
+  for (const link of planned) {
+    let current: string | undefined;
+    try {
+      current = realpathSync(link.destination);
+    } catch {
+      // Missing and dangling links are both repaired below.
+    }
+    if (!opts.force && current === link.source) continue;
+    try {
+      rmSync(link.destination, { recursive: true, force: true });
+      mkdirSync(dirname(link.destination), { recursive: true });
+      symlinkSync(link.source, link.destination, "junction");
+      if (realpathSync(link.destination) !== link.source) throw new Error("the resulting link resolves to a different package");
+    } catch (e) {
+      throw new Error(`${operationPkg} could not link ${link.peer} for ${link.owner}: ${(e as Error).message}`);
+    }
+    bound.push(link);
+  }
+  return bound;
 }

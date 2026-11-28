@@ -2,9 +2,32 @@ import { spawnSync } from "node:child_process";
 import { lstatSync, readdirSync, readFileSync, realpathSync, statSync, type Dirent } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { SEEDED_EXTENSIONS, extensionPackageDir, extensionsDir, installedExtensionPackage, isExtensionPathSpec, matchesInstalledPluginDeclaration, readPluginDeclaration, resolveExtensionEntry, type InstalledExtension, type InstalledExtensionPackage } from "@cotal-ai/workspace";
+import { SEEDED_EXTENSIONS, extensionPackageDir, extensionsDir, hostPackageDir, installedExtensionPackage, isExtensionPathSpec, isReleaseExtension, matchesInstalledPluginDeclaration, readPluginDeclaration, resolveExtensionEntry, type InstalledExtension, type InstalledExtensionPackage } from "@cotal-ai/workspace";
 import { seedStorePath, shippedSourceDir } from "./paths.js";
 import { sharedPlacements, type SharedPlacement } from "./shared.js";
+
+/** Check the links installed by the peer binder without changing the extension tree. */
+export function seededPeerLinksCurrent(pkg: string): boolean {
+  const installed = installedExtensionPackage(pkg);
+  if (!installed) return false;
+  if (installed.cotal !== undefined) return true;
+  try {
+    return Object.keys(installed.peerDependencies ?? {}).every(peer =>
+      !peer.startsWith("@cotal-ai/") ||
+      realpathSync(join(extensionPackageDir(pkg), "node_modules", peer)) === realpathSync(hostPackageDir(peer)));
+  } catch {
+    return false;
+  }
+}
+
+const claudeTypesDir = join(".claude-plugin", "types");
+
+/** Claude writes editor metadata here at launch. The plugin manifest, hooks and Node entry points
+ * live outside this directory. The caller still verifies shipped files and rejects all symlinks. */
+function isGeneratedClaudeMetadata(file: string): boolean {
+  return file === "tsconfig.json" || file === join(claudeTypesDir, ".gitignore") ||
+    (file.startsWith(claudeTypesDir + sep) && /(?:\.d\.[cm]?ts|\.json)$/.test(file));
+}
 
 /**
  * Why `cotal update` still has to reinstall a seeded built-in that is recorded at this generation, or
@@ -33,6 +56,10 @@ export function seededInstallDiffers(name: string, generation: string, entry: In
   if (kind.isSymbolicLink()) return "installed as a link, not a copy";
   if (!kind.isDirectory()) return "the installed path is not a directory";
   if (!realpathSync(installed).startsWith(realpathSync(extensionsDir()) + sep)) return "the installed copy resolves outside the extensions prefix";
+  const metadata = installedExtensionPackage(pkg);
+  if (!metadata) return "the installed copy has no package metadata";
+  const declarationProblem = installedDeclarationDiffers(entry, metadata, generation);
+  if (declarationProblem) return declarationProblem;
   const shipped = shippedSourceDir(name);
   const own = payloadFiles(shipped);
   if (typeof own === "string") return `the shipped payload ${own}`;
@@ -53,7 +80,9 @@ export function seededInstallDiffers(name: string, generation: string, entry: In
   for (const [copy, label] of [[store, "the seed store copy"], [installed, "the installed copy"]] as const) {
     const listed = payloadFiles(copy);
     if (typeof listed === "string") return `${label} ${listed}`;
-    const have = [...listed].sort();
+    const have = (name === "claude" && copy === installed
+      ? listed.filter(file => sources.has(file) || !isGeneratedClaudeMetadata(file))
+      : listed).sort();
     if (have.length !== files.length) return `${label} holds ${have.length} files, the shipped payload ${files.length}`;
     for (let i = 0; i < files.length; i++) {
       if (have[i] !== files[i]) return `${label} has ${have[i]} where the shipped payload has ${files[i]}`;
@@ -63,13 +92,23 @@ export function seededInstallDiffers(name: string, generation: string, entry: In
   return undefined;
 }
 
+function matchingOperatorPath(entry: InstalledExtension, generation: string): string | undefined {
+  if (entry.version === generation && typeof entry.spec === "string" && isExtensionPathSpec(entry.spec)) return entry.spec;
+}
+
+/** Registry packages reconcile to the running generation. A scoped path can only repair its own generation. */
+export function reconcilesOperatorExtension(entry: InstalledExtension, generation: string): boolean {
+  return isReleaseExtension(entry) || (entry.pkg.startsWith("@cotal-ai/") && matchingOperatorPath(entry, generation) !== undefined);
+}
+
 /** The source for a matching-generation repair is the operator's path, if one was recorded. */
 export function operatorUpdateSpec(entry: InstalledExtension, generation: string): string {
-  return entry.version === generation && typeof entry.spec === "string" && isExtensionPathSpec(entry.spec) ? entry.spec : `${entry.pkg}@${generation}`;
+  return matchingOperatorPath(entry, generation) ?? `${entry.pkg}@${generation}`;
 }
 
 /** Compare the package declaration with the generation and the cached installation receipt. */
 export function installedDeclarationDiffers(entry: InstalledExtension, installed: InstalledExtensionPackage, generation: string): string | undefined {
+  if (installed.cotal === undefined && !entry.installId) return undefined;
   try {
     const declared = readPluginDeclaration(installed.cotal);
     if (!entry.installId || declared.core !== generation) return "plugin declaration does not match this release";
@@ -83,7 +122,7 @@ export function installedDeclarationDiffers(entry: InstalledExtension, installed
  * generation and any recorded spec matches what the update would install. The prefix lock records
  * the package at that version, every package the lock records is on disk at its recorded version
  * ({@link prefixLockDiffers}), and the extension's resolved entry is a nonempty regular file
- * that Node can import with its dependencies.
+ * that Node can import with its dependencies for a legacy package, or a matching declaration for a factory.
  * Any doubt is a reason, and a reason runs the ordinary reinstall.
  */
 export function operatorInstallDiffers(entry: InstalledExtension, generation: string): string | undefined {
@@ -105,8 +144,9 @@ export function operatorInstallDiffers(entry: InstalledExtension, generation: st
   const file = statSync(path, { throwIfNoEntry: false });
   if (!file?.isFile()) return "entry file is missing";
   if (file.size === 0) return "entry file is empty";
+  if (installed.cotal !== undefined) return undefined;
   // Import in a fresh process so registrations and Node's module cache stay out of the updater.
-  const probe = spawnSync(process.execPath, ["--input-type=module", "-e", "const entry = await import(process.argv[1]); process.exit(typeof entry.default === 'function' ? 0 : 1)", pathToFileURL(path).href], {
+  const probe = spawnSync(process.execPath, ["--input-type=module", "-e", "await import(process.argv[1]); process.exit(0)", pathToFileURL(path).href], {
     stdio: "ignore", timeout: 15_000, killSignal: "SIGKILL", windowsHide: true,
   });
   return probe.status === 0 ? undefined : "entry file failed to load";
