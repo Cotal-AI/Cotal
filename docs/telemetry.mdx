@@ -75,6 +75,7 @@ When a subscription falls outside `allowSubscribe`, the local diagnostic names t
 reports the mismatch without the subscription or the allowed channels.
 When a service preset has never started, its refusal names the space locally. Telemetry records the
 code without the message or stack, including when `manager logs` names a missing log file.
+If a service exits before readiness and the CLI quotes its last log line, the event keeps the outcome and error code but omits the message and stack. This also applies when a restart reports the failed replacement.
 The space and PID also stay local when a service command cannot control a process started by `up` or `supervise`.
 When a separately started service blocks `up`, its name, PID and instance ID stay in the local refusal. When a saved service blocks shutdown of a legacy stack, its name, instance ID and process details also stay local. The command event keeps the refusal code.
 When another operation holds the stack's maintenance lock, the CLI shows its PID locally. The command event omits the diagnostic message and stack when the holder is known.

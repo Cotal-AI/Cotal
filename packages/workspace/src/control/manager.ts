@@ -937,8 +937,9 @@ export async function reportedManagerHost(client: ControlClient, space: string, 
 
 /** A pinned instance the space's registry does not list has nothing behind it to answer, so the
  *  command is refused before it waits out the reply deadline, naming the managers that are running.
- *  A registry this side cannot read leaves the request to settle it. */
-export async function refuseUnregisteredManager(space: string, server: string, auth: ControlAuth, on: string): Promise<void> {
+ *  A registry this side cannot read leaves the request to settle it. Only suggest omitting the pin
+ *  when the command would still go to a Manager without it. */
+export async function refuseUnregisteredManager(space: string, server: string, auth: ControlAuth, on: string, { canOmitPin = true } = {}): Promise<void> {
   let running: string[];
   try {
     running = await liveManagerIds(space, server, auth);
@@ -954,7 +955,7 @@ export async function refuseUnregisteredManager(space: string, server: string, a
   const which = running.length === 1 ? `the one running is ${running[0]}` : `the ones running are ${running.join(", ")}`;
   throw new CommandFailure("refused", "TARGET_NOT_FOUND", `--on ${on} names no manager running for space ${space}; ${which}. Nothing was sent`, {
     target,
-    remedy: running.length === 1 ? `run it again with --on ${running[0]}, or without --on` : "run it again with --on naming one of them",
+    remedy: running.length === 1 ? `run it again with --on ${running[0]}${canOmitPin ? ", or without --on" : ""}` : "run it again with --on naming one of them",
   });
 }
 

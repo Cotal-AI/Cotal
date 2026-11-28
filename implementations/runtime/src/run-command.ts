@@ -1245,8 +1245,8 @@ export function workflowArguments(args: ParsedArgs): { values: RunValues; verb: 
     try { assertIdToken(first, "run id"); } catch {
       const message = `run ${raw}: ${JSON.stringify(boundedValue(first, SHOWN_VALUE_MAX))} is not a run id, which is 1 to 64 letters, digits, "_" or "-"`;
       if (verb === "journal") usage(message, journalIdRemedy(raw, values));
-      if (verb === "migrate" || verb === "resume" || (values.local === true && ["answer", "amend", "revoke"].includes(verb)))
-        usage(message, `${runInventory(values, verb === "resume" && !values.local ? "hosted" : "local")}. Then replace only the run ID in the original command`);
+      if (verb !== "revoke" || values.local === true)
+        usage(message, `${runInventory(values, verb === "migrate" || values.local ? "local" : "hosted")}. Then replace only the run ID in the original command`);
       usage(`${message}; \`cotal run\` lists them`);
     }
   }
