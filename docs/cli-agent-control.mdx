@@ -243,8 +243,9 @@ On a user-auth mesh `ps` also renders each managed agent's last credential-refre
   instance's rail is reported as refused by the broker, not as an unresponsive manager. A manager
   that answers with a refusal is shown with its own cause; "no manager reachable" is said only when
   nothing answered at all. If the scatter's own registry read fails (the freeze or the reconcile),
-  `ps` says the manager registry could not be read rather than pronouncing on the managers, which
-  may all be up. When nothing answered and this root's stack manager process still runs, as a hung
+  `ps` reports the registry error. If the registry stream is missing, the read refuses with
+  `LIFECYCLE_BLOCKED` (exit 2) and keeps `failed-precondition` as the cause. It returns no roster;
+  the managers may still be running. When nothing answered and this root's stack manager process still runs, as a hung
   one does, `ps` refuses `TARGET_UNAVAILABLE` naming its pid, and its Next ends that process so bare
   `cotal up` starts the manager again.
 

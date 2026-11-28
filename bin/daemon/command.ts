@@ -720,7 +720,7 @@ async function run(args: ParsedArgs): Promise<void> {
     const { paths, home } = resolveTarget(args);
     let reply;
     try { reply = await exchangeDesktopRequest({ paths, peerUid, peerPid }, { op: "name", ...(rest[0] !== undefined ? { name: rest[0] } : {}) }); }
-    catch (error) { throw asFailure(error, home); }
+    catch (error) { throw asFailure(otherRuntimeRefusal(error, paths, home), home); }
     if (!reply.ok) {
       if (reply.error.code === "OPERATION_FAILED") throw new CommandFailure("failed", "OPERATION_FAILED", reply.error.message);
       throw new CommandFailure("refused", "USAGE_INVALID", reply.error.message);
@@ -734,7 +734,7 @@ async function run(args: ParsedArgs): Promise<void> {
     const { paths, home } = resolveTarget(args);
     let reply;
     try { reply = await exchangeDesktopRequest({ paths, peerUid, peerPid }, { op: "spaces", refresh: args.values.refresh === true }); }
-    catch (error) { throw asFailure(error, home); }
+    catch (error) { throw asFailure(otherRuntimeRefusal(error, paths, home), home); }
     if (!reply.ok) {
       if (reply.error.code === "DEPENDENCY_UNAVAILABLE") throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", reply.error.message, { remedy: reply.error.remedy, native: { code: reply.error.code } });
       throw new CommandFailure("failed", "OPERATION_FAILED", "the daemon could not read its spaces", { native: { code: reply.error.code } });
