@@ -97,7 +97,7 @@ address refuses `CONFLICT` (exit 2), as `backup restore` and a resuming `up` ref
 says to stop the process that listens there and run the same `backup create` again. Retry commands
 quote the destination and any `--store-dir` path for POSIX shells, or for PowerShell and `cmd.exe`
 on Windows, when both paths can be displayed and copied unchanged. Otherwise, Next asks you to
-rerun your original command. Run either from the same project folder. Any other refusal or failure
+rerun your original command. The retry keeps `--json` or `--plain` if you requested it. Run it from the same project folder. Any other refusal or failure
 shows the check's own sentence as its native detail.
 A failure that removed what it wrote leaves the preserved cut ready, and its Next names the same
 `backup create` to run again once that cause is fixed.

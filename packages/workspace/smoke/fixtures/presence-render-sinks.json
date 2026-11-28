@@ -3891,7 +3891,7 @@
     {
       "path": "implementations/cli/src/lib/persona-files.ts",
       "kind": "derived-output",
-      "anchor": "`Interrupted while the editor was open, so nothing was saved. Your draft is kept in ${edit.draft}; remove ${dirname(edit.draft)} when you are done.`",
+      "anchor": "`Interrupted while the editor was open, so nothing was saved${edit.notice}`",
       "class": "non-render/control",
       "rationale": "Persona editor failure: the editor process's exit status or interruption in a not-saved message; process state, not agent presence."
     },
