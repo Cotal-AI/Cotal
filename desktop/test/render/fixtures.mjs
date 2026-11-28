@@ -1128,6 +1128,7 @@ export const scenarios = [
   { name: "service-stop-confirmation", state: { installed: true, connected: true, signedIn: true, confirmNames: ["alpha", "beta"] }, act: async page => {
     await page.click("#view-settings");
     const log = page.locator("#service-log summary");
+    assert.equal(await page.locator("#settings-service-tools").evaluate(row => row.getBoundingClientRect().height), 44, "Stop and the closed log share one Settings row");
     await log.click();
     await page.locator("#refresh-log").waitFor();
     assert.equal(await page.locator("#stop-service").isHidden(), true);
