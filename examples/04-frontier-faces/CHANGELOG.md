@@ -1,5 +1,12 @@
 # @cotal-ai/example-04-frontier-faces
 
+## 0.0.138
+
+### Patch Changes
+
+- @cotal-ai/core@0.185.2
+- @cotal-ai/workspace@0.185.2
+
 ## 0.0.137
 
 ### Patch Changes
