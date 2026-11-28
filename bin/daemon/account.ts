@@ -2,8 +2,9 @@ import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { ComputerVitals } from "@cotal-ai/manager";
 import { defaultComputerName, readComputerName, saveComputerName } from "./computer-name.js";
-import { findMesh } from "@cotal-ai/workspace";
+import { codeSpan, findMesh } from "@cotal-ai/workspace";
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
+import { daemonCommandCopy } from "./guidance.js";
 import { loadIdpSession, normalizeIdpUrl, requestAccountMachine, signedInMachineAccounts, withIdpSessionDir } from "@cotal-ai/auth";
 import { validateCatalogSnapshot, type SpaceCatalogSnapshot } from "@cotal-ai/cli";
 import { accountComputerId } from "./account-identity.js";
@@ -108,7 +109,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
   try { name = readComputerName(home); }
   catch {
     name = defaultComputerName();
-    nameWarning = 'Computer name record is unreadable. Replace it with `cotal daemon name "<name>"`.';
+    nameWarning = `Computer name record is unreadable. Replace it with ${codeSpan(`${daemonCommandCopy("name", home)} "<name>"`)}.`;
   }
   const pendingNames = new Set<string>();
   const pausedLogoutIdps = new Set<string>();

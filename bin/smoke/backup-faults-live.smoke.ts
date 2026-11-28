@@ -21,6 +21,8 @@ import { acquireMaintenanceLock, authDir, loadSoleSpaceAuth, releaseMaintenanceL
 import { assertSmokeSandboxDown, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { BACKUP_MANIFEST_FORMAT, type BackupManifest } from "../../implementations/cli/src/lib/backup-artifact.js";
 
+// Standalone runs start real CLI children and deliberately trigger backup failures.
+process.env.DO_NOT_TRACK = "1";
 const worktree = resolve(import.meta.dirname, "..", "..");
 const cliPath = join(worktree, "bin", "cotal.ts");
 const taskSeedPath = join(worktree, "implementations", "cli", "smoke", "seed-task-durable.ts");
@@ -484,7 +486,7 @@ async function backupStageFaultScenario(): Promise<void> {
         assert.equal(faulted.status, 5, `disk-full failure exits 5\n${faulted.stderr}`);
         const next = faulted.stderr.split("\nNext\n")[1] ?? "";
         const retry = /then run (`{2,})((?:pnpm )?cotal backup create .+?)\1 again/.exec(next)?.[2];
-        assert.ok(retry, `Next gives a copyable retry after freeing space\n${faulted.stderr}`);
+        assert.ok(retry?.endsWith(" --plain"), `Next keeps plain output on the retry after freeing space\n${faulted.stderr}`);
         must("paste the disk-full retry", spawnSync("sh", ["-c", `cotal() { "$COTAL_TEST_TSX" "$COTAL_TEST_CLI" "$@"; }; pnpm() { "$@"; }\n${retry}`], {
           cwd: root, env: { ...env, COTAL_TEST_TSX: tsx, COTAL_TEST_CLI: cliPath }, encoding: "utf8", timeout: 240_000,
         }));
@@ -668,7 +670,7 @@ async function interruptedRestoreScenario(): Promise<void> {
       const envelope = JSON.parse(lost.stdout) as { target?: { attemptId?: unknown; holderPid?: unknown; holderOperation?: unknown }; error?: { code?: string; message?: string; remedy?: string } };
       assert.equal(lost.status, 2, `a create that meets the lock refuses\n${lost.stdout}${lost.stderr}`);
       assert.ok(envelope.error?.code === "LIFECYCLE_BLOCKED" && envelope.error.message === `backup create is refused: a backup create, process ${process.pid}, has held this root's maintenance lock since ${contender.owner.startedAt}; nothing was changed`
-        && envelope.error.remedy?.startsWith(`wait for process ${process.pid} to finish, then run \`cotal backup create ${join(root, "contended")}\` again`)
+        && envelope.error.remedy?.startsWith(`wait for process ${process.pid} to finish, then run \`cotal backup create ${join(root, "contended")} --json\` again`)
         && envelope.target?.holderPid === process.pid && envelope.target.holderOperation === "backup create" && !("attemptId" in envelope.target), `the losing create names the lock holder\n${lost.stdout}`);
     } finally { releaseMaintenanceLock(contender); }
 
