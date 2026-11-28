@@ -1244,9 +1244,11 @@ if (process.platform !== "win32") {
   for (const amend of [false, true]) {
     const missing = managerRefusal("run-answer", "beta", { runId: "run-missing", amend }, { code: "not-found", message: "run run-missing: no run is recorded under that id" }, { on: "mgr-1" });
     c(`a missing run on ${amend ? "amend" : "answer"} lists the same space and manager`, missing.remedy === "list the recorded runs with `cotal run --space beta --on mgr-1`", missing);
-    const step = managerRefusal("run-answer", "beta", { runId: "run-1", endpoint: "other", amend }, { code: "not-found", message: "no step is recorded under that key" }, { on: "mgr-1" });
-    c(`a missing step on ${amend ? "amend" : "answer"} reads the run on the same target`, step.remedy === `read the run's ${amend ? "answers" : "open requests"} with \`cotal run show run-1 --space beta --on mgr-1 --endpoint other\``, step);
+    const step = managerRefusal("run-answer", "beta", { runId: "run-1", endpoint: "other", amend }, { code: "not-found", message: "no step is recorded under that key" }, { on: "mgr-1", server: "nats://127.0.0.1:4321", creds: "fixture caller.creds", ...(amend ? { plain: true } : { json: true }) });
+    c(`a missing step on ${amend ? "amend" : "answer"} reads the run on the same target in the requested format`, step.remedy === `read the run's ${amend ? "answers" : "open requests"} with \`cotal run show run-1 --space beta --on mgr-1 --endpoint other --server 'nats://127.0.0.1:4321' --creds 'fixture caller.creds' --${amend ? "plain" : "json"}\``, step);
   }
+  const privateStep = managerRefusal("run-answer", "beta", { runId: "run-1" }, { code: "not-found", message: "no open request" }, { server: "wss://broker.example/ws?token=private", json: true });
+  c("a missing step with a private broker asks for the original target options", privateStep.remedy === "read the run's open requests with `cotal run show run-1 --json`, keeping the original target options", privateStep);
   c("a resume of a completed run is LIFECYCLE_BLOCKED with the manager's sentence, and Next reads the run", blocked.code === "LIFECYCLE_BLOCKED" && blocked.message === finished.message && blocked.remedy === "read the run's recorded state with `cotal run show run-1 --space s`", blocked);
   const notFound = { code: "not-found", message: "run run-1: no record on endpoint manager" };
   const missing = managerRefusal("run-status", "beta", { runId: "run-1" }, notFound, { on: "mgr-1", endpoint: "manager", server: "nats://127.0.0.1:4321", json: true });
