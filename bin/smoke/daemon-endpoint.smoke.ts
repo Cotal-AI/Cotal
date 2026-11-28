@@ -81,7 +81,10 @@ async function foreignConnectorRepair(base: string): Promise<void> {
   try {
     const problem = connectorConfigModeProblem();
     check("config protection diagnoses ownership and gives an actionable ownership remedy", problem?.owned === false && problem.failure.message.endsWith(`${folder} is owned by another account`) && problem.remedy === `ask an administrator to make ${folder} owned by your account or root`, problem);
-    const update = spawnSync(process.execPath, [join(repo, "bin/dist/cotal.js"), "update", "--json"], { env: { ...process.env, COTAL_HOME: home, COTAL_NO_UPDATE_CHECK: "1", COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1" }, cwd: rt, encoding: "utf8", timeout: 30_000 });
+    const update = spawnSync(process.execPath, [join(repo, "bin/dist/cotal.js"), "update", "--json"], {
+      env: { HOME: home, PATH: process.env.PATH, XDG_CONFIG_HOME: folder, XDG_RUNTIME_DIR: rt, COTAL_HOME: home, COTAL_NO_UPDATE_CHECK: "1", COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1" },
+      cwd: rt, encoding: "utf8", timeout: 30_000,
+    });
     const deferred = JSON.parse(update.stdout);
     check("update names foreign ownership in the partial outcome", update.status === 4 && deferred.error?.message?.includes(`${folder} is owned by another account`) && deferred.error.message.includes(`make ${folder} owned by your account or root`), deferred);
     const reply = await exchangeDesktopRequest({ paths: d.paths, peerUid }, { op: "connector-config-repair" });
