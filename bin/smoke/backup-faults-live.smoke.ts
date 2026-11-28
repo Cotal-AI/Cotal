@@ -21,6 +21,8 @@ import { acquireMaintenanceLock, authDir, loadSoleSpaceAuth, releaseMaintenanceL
 import { assertSmokeSandboxDown, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { BACKUP_MANIFEST_FORMAT, type BackupManifest } from "../../implementations/cli/src/lib/backup-artifact.js";
 
+// Standalone runs start real CLI children and deliberately trigger backup failures.
+process.env.DO_NOT_TRACK = "1";
 const worktree = resolve(import.meta.dirname, "..", "..");
 const cliPath = join(worktree, "bin", "cotal.ts");
 const taskSeedPath = join(worktree, "implementations", "cli", "smoke", "seed-task-durable.ts");
