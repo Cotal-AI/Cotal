@@ -17,11 +17,9 @@ const THINKING_SUMMARIES = { showThinkingSummaries: true };
 const CLAUDE_MODE_SETTINGS: Readonly<Record<string, string>> = { fast: "fastMode", ultracode: "ultracode" };
 
 /**
- * The permission flags. `askPermissions` launches in Claude's `default` mode, which asks before a tool
- * runs, so its prompts reach the agent endpoint. Otherwise a managed seat (marked by `cwd`) bypasses
- * prompts: nobody sits at its terminal, and a seat whose first mesh tool call stalled on a prompt
- * looked dead to its peers. The operator's own permission option replaces that default, and a
- * foreground launch keeps Claude's own mode, answered in the operator's terminal.
+ * The permission flags. `askPermissions` launches in Claude's `default` mode so prompts reach the
+ * agent endpoint. A managed seat (marked by `cwd`) defaults to bypass mode. The operator's own
+ * permission option replaces that default, and a foreground launch keeps Claude's own mode.
  */
 function permissionArgs(opts: LaunchOpts, passthrough: Passthrough): string[] {
   const own = passthrough.find(([k]) => PERMISSION_KEYS.includes(k));

@@ -295,7 +295,8 @@ cotal spawn --harness claude --opt permission-mode=default
 
 For an unattended agent, arrange a way to answer prompts before using that mode.
 A launch with the [`askPermissions` field](connectors.mdx#opt-in-launch-fields) starts in that mode without `--opt`.
-The agent's owner can answer each tool permission from another session while Claude's dialog stays open.
+In a prompting mode, a managed seat can use its own Cotal tools without asking. Other tools still follow Claude's permission settings.
+The agent's owner can answer prompts from another session while Claude's dialog stays open.
 See [Tool permissions](claude-connector-reference.mdx#tool-permissions).
 Native `--opt` values carry host-launch authority. See [Launch agents](launch-agents.mdx#set-launch-options).
 

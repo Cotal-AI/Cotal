@@ -46,13 +46,14 @@ claude --mcp-config '{"mcpServers":{"cotal":{…}}}' \
   would read it as an option. Values given through `--opt` are passed to Claude as written and are
   not covered by these rules.
 
-- **Tool permissions.** A managed seat has no human at its terminal, so it launches with
-  `--permission-mode bypassPermissions`: a prompt under the default mode would stop its first mesh
-  tool call until someone answered it, and nobody can. To get prompts back, pass
-  `--opt permission-mode=default` (or another mode); the connector adds the default only when the
-  launch options carry neither `permission-mode` nor `dangerously-skip-permissions`. A foreground
-  `cotal spawn` runs in your terminal, so it keeps Claude's own permission mode and you answer its
-  prompts there. With a mode that asks, the agent's owner can also answer each
+- **Tool permissions.** A managed seat defaults to `--permission-mode bypassPermissions`.
+  To enable prompts, pass `--opt permission-mode=default` or another mode that asks. The connector
+  pre-allows its own `cotal` MCP server on those launches so the seat can use the mesh without an
+  approval prompt. Claude still applies its deny rules and managed policy. The connector adds the
+  bypass default only when the launch options carry neither `permission-mode` nor
+  `dangerously-skip-permissions`. A foreground `cotal spawn` runs in your terminal, so it keeps
+  Claude's own permission mode and you answer its prompts there. With a mode that asks, the agent's
+  owner can also answer each
   tool permission ([Tool permissions](#tool-permissions)). Claude refuses
   the bypass mode as root and under a policy that disables it; such a host must pass a mode.
   Claude also asks each user to accept the bypass mode once, in a warning only that user may answer.
@@ -60,9 +61,9 @@ claude --mcp-config '{"mcpServers":{"cotal":{…}}}' \
   names both ways forward: accept it yourself once with `claude --permission-mode bypassPermissions`
   in a terminal, or launch with `--opt permission-mode=default`. A launch with `askPermissions`
   ([opt-in launch fields](connectors.mdx#opt-in-launch-fields)) starts in `--permission-mode default`,
-  managed or foreground, and refuses a launch option that sets `permission-mode` or
-  `dangerously-skip-permissions` as well. Windows does not take `askPermissions`, because nothing
-  serves the prompts there.
+  managed or foreground, and pre-allows the `cotal` server only on managed launches. It refuses a
+  launch option that sets `permission-mode` or `dangerously-skip-permissions` as well. Windows does
+  not take `askPermissions` because the connector does not serve the prompts there.
 
 - **Model auth.** Locally, `claude` still reads macOS Keychain / `~/.claude`. In a container or
   CI there is no Keychain, so the connector forwards the documented credential set:
@@ -704,7 +705,8 @@ A seat that Cotal launched serves Claude's tool permissions on its own `agent`
 endpoint ([SPEC §13.22](../SPEC.md#1322-the-agent-endpoint)). The agent's owner can read and answer
 them from another session. No Manager has to run, and nothing is stored on the broker. A managed seat
 launches with `bypassPermissions` and asks nothing, so launch it with `askPermissions`, or pass
-`--opt permission-mode=default` or another mode that asks.
+`--opt permission-mode=default` or another mode that asks. The managed seat pre-allows its own
+`cotal` MCP server. Other tools still follow Claude's permission settings.
 
 The plugin registers `PermissionRequest` with a timeout of 2147483 seconds, the longest Claude
 accepts. The hook relay keeps its 2-second deadline for the dial and the connector's proof, and then

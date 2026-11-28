@@ -27,8 +27,8 @@
  * Claude's login is CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY when set, else the access token from
  * the operator's Claude credentials file, never its refresh token. It travels only in the child env and
  * is never written or printed. HOME, CLAUDE_CONFIG_DIR, COTAL_HOME and the XDG dirs are scratch, and
- * nothing is written to the operator's own config. The model is haiku (CLAUDE_PROMPTS_MODEL), each case
- * asks for one or two `touch` calls, and CLAUDE_PROMPTS_CASES=a,b runs a subset. Evidence (every hook
+ * nothing is written to the operator's own config. CLAUDE_PROMPTS_MODEL selects the model and
+ * CLAUDE_PROMPTS_CASES=a,b runs a subset. Evidence (every hook
  * event, every prompt state with its card, screens) goes to CLAUDE_PROMPTS_LOG_DIR when set. Kills only
  * what it starts.
  *
@@ -59,7 +59,7 @@ const WT = resolve(import.meta.dirname, "..", "..");
 const PLUGIN_ROOT = join(WT, "extensions", "connector-claude-code");
 const HOOK = join(PLUGIN_ROOT, "dist", "hook.cjs");
 const SEAT_ENTRY = join(PLUGIN_ROOT, "dist", "seat.cjs");
-const MODEL = process.env.CLAUDE_PROMPTS_MODEL?.trim() || "haiku";
+const MODEL = process.env.CLAUDE_PROMPTS_MODEL?.trim() || "claude-opus-5-5";
 const ONLY = new Set((process.env.CLAUDE_PROMPTS_CASES ?? "").split(",").map((s) => s.trim()).filter(Boolean));
 const LOG_DIR = process.env.CLAUDE_PROMPTS_LOG_DIR?.trim() || undefined;
 const COLS = 200, ROWS = 50;
@@ -115,9 +115,6 @@ Object.assign(process.env, {
   XDG_STATE_HOME: dir("xdg", "state"), XDG_CACHE_HOME: dir("xdg", "cache"), COTAL_HOME: cotalHome, CLAUDE_CONFIG_DIR: claudeConfig,
   ...credential,
 });
-// A profile that has run Claude once, with the work directory trusted.
-writeFileSync(join(claudeConfig, ".claude.json"), JSON.stringify({ hasCompletedOnboarding: true, theme: "dark", projects: { [work]: { hasTrustDialogAccepted: true } } }), { mode: 0o600 });
-
 /** Launch artifacts of seats still open. On any exit, these and the scratch directory are removed. */
 const artifacts = new Set<string>();
 process.on("exit", () => {
@@ -387,6 +384,11 @@ function pluginCopy(name: string, seatArgs: string[]): string {
 }
 const SEAT_ARGS = ["--optimize-for-size", "--max-semi-space-size=1", SEAT_ENTRY];
 const plugin = pluginCopy("shimmed", SEAT_ARGS);
+// A managed launch needs the server declared in Claude's own profile.
+writeFileSync(join(claudeConfig, ".claude.json"), JSON.stringify({
+  hasCompletedOnboarding: true, theme: "dark", projects: { [work]: { hasTrustDialogAccepted: true } },
+  mcpServers: { cotal: { command: "node", args: SEAT_ARGS } },
+}), { mode: 0o600 });
 
 // ---- a seat: one real Claude Code, launched from the shipped launch material ------------------------
 
@@ -416,7 +418,7 @@ const READY = ["? for shortcuts", "(shift+tab to cycle)"];
 let seatSeq = 0;
 const open: Seat[] = [];
 
-async function launch(name: string, o: { launchOptions?: Record<string, unknown>; plugin?: string; seatArgs?: string[] } = {}): Promise<Seat> {
+async function launch(name: string, o: { launchOptions?: Record<string, unknown>; managed?: boolean; askPermissions?: boolean; plugin?: string; seatArgs?: string[] } = {}): Promise<Seat> {
   const actor = `pp${++seatSeq}`;
   runLabel.set(actor, name);
   const who: Who = { owner: A, actor, uid: mintLifecycleUid(), kind: "managed-agent" };
@@ -427,9 +429,9 @@ async function launch(name: string, o: { launchOptions?: Record<string, unknown>
   const spec = claudeConnector.buildLaunch({
     space, name: actor, servers: SERVERS, lifecycleUid: who.uid, model: MODEL, events: false,
     userAuth: { owner: who.owner, actor: who.actor, sentinelCredsPath: sentinelPath, bearerCmd: [process.execPath, join(bearerDir, "bearer.mjs"), whoFile] },
-    // The account's own default can be auto mode, which asks nothing. Every case runs in default mode
-    // unless it names another, the way an operator passes `--opt permission-mode=<mode>`.
-    launchOptions: { "permission-mode": "default", ...o.launchOptions },
+    ...(o.managed ? { cwd: work } : {}),
+    ...(o.askPermissions ? { askPermissions: true, launchOptions: o.launchOptions ?? {} }
+      : { launchOptions: { "permission-mode": "default", ...o.launchOptions } }),
   });
   for (const a of spec.artifacts ?? []) artifacts.add(a);
   const args = [...spec.args];
@@ -674,6 +676,35 @@ const NO_FALSE_CLAIM = /did not run|ran after|too late|late|stopped waiting/i;
 
 type Case = { name: string; run: (name: string) => Promise<void> };
 const cases: Case[] = [
+  {
+    name: "managed-mesh-tools",
+    run: async (name) => {
+      for (const askPermissions of [false, true]) {
+        const mode = askPermissions ? "askPermissions" : "permission-mode=default";
+        const s = await launch(name, { managed: true, askPermissions });
+        const tool = "mcp__cotal__cotal_orientation";
+        const meshPermission = () => hooksOf(s, "PermissionRequest").some((h) => h.event.tool_name === tool);
+        await s.say("Call the Cotal orientation tool once, then reply done.");
+        const result = await until(() => {
+          if (meshPermission()) return "asked";
+          const completed = hooksOf(s, "PostToolBatch").some((h) => {
+            const calls = h.event.tool_calls as { tool_name?: string; tool_response?: unknown }[] | undefined;
+            return calls?.some((call) => call.tool_name === tool && JSON.stringify(call.tool_response)?.includes("Identity state: bound"));
+          });
+          return completed && s.presence()?.status === "idle" ? "completed" : undefined;
+        }, 90_000, 200);
+        const prompts = await list(s);
+        check(`${name}: ${mode} completes the first Cotal call without a permission prompt`,
+          result === "completed" && !meshPermission() && prompts.open.length === 0 && prompts.closed.length === 0,
+          { result, prompts, screen: s.screen() });
+        if (result === "completed") {
+          const { hook } = await ask(s, touch(target("managed-bash")));
+          check(`${name}: ${mode} still prompts for Bash`, hook?.event.tool_name === "Bash", hook?.event.tool_name);
+        }
+        await s.close();
+      }
+    },
+  },
   {
     name: "remote-allow",
     run: async (name) => {

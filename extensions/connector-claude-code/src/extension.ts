@@ -276,6 +276,9 @@ export const claudeConnector: Connector = {
     const passthrough = connectorLaunchOptions("claude", opts.launchOptions).map(([k, v]) => [k, String(v)] as const);
     const chosen = modelFlags(opts, passthrough);
     const fieldArgs = launchFieldArgs(opts, passthrough);
+    const permissionMode = passthrough.find(([key]) => key === "permission-mode")?.[1];
+    const allowMeshTools = opts.cwd && (opts.askPermissions || (permissionMode && permissionMode !== "bypassPermissions")) &&
+      !passthrough.some(([key]) => key === "dangerously-skip-permissions");
     // The private files this launch writes. The launcher that spawns the spec removes them once the
     // child has exited (core launch-artifacts).
     // Creds, broker URL and the control token ride a 0600 file; only its path is exported, so the
@@ -292,6 +295,7 @@ export const claudeConnector: Connector = {
       const images = imageFolder(artifacts);
       Object.assign(env, images.env);
       args.push(...images.args);
+      if (allowMeshTools) args.push("--allowedTools", `mcp__${MCP_SERVER_NAME}`);
       Object.assign(env, materialEnv({ creds: opts.creds, servers: opts.servers, control, eventsRequired: opts.eventsRequired, eventPayloads: opts.eventPayloads, askPermissions: opts.askPermissions, reasoningEvents: opts.reasoningEvents, userAuth: opts.userAuth }, artifacts));
       Object.assign(env, firstCommandEnv(opts.firstCommand, artifacts));
       // Default (no shared servers): pass the config inline, unchanged. With shared servers, write it

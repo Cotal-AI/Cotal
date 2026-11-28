@@ -191,6 +191,8 @@ check(
 // a managed launch with its `cwd`; a foreground launch has none and keeps Claude's own mode.
 const permissionModes = (args: string[]): string[] =>
   args.flatMap((a, i) => (a === "--permission-mode" ? [args[i + 1] ?? ""] : []));
+const allowedTools = (args: string[]): string[] =>
+  args.flatMap((a, i) => (a === "--allowedTools" ? [args[i + 1] ?? ""] : []));
 // A managed launch needs a declared cotal server: this project's .mcp.json names one, so the cells
 // below launch; a cwd without one, under a user config without one, refuses.
 const managedRoot = mkdtempSync(join(tmpdir(), "cotal-launch-env-"));
@@ -228,6 +230,10 @@ check(
   JSON.stringify(permissionModes(promptedArgs)) === JSON.stringify(["default"]),
   permissionModes(promptedArgs),
 );
+check("a managed seat in an explicit prompting mode pre-allows the Cotal MCP server",
+  allowedTools(promptedArgs).includes("mcp__cotal"), promptedArgs);
+check("default bypass mode and a foreground launch do not add a Cotal MCP allow rule",
+  [defaultArgs, foregroundArgs].every((args) => !allowedTools(args).includes("mcp__cotal")));
 const skippedArgs = claudeConnector.buildLaunch({
   space: "smoke",
   name: "claude-5",
@@ -261,6 +267,8 @@ check(
   const settings = (args: string[]): string[] => args.flatMap((a, i) => (a === "--settings" ? [args[i + 1] ?? ""] : []));
   check("askPermissions launches a managed seat in Claude's default mode, not bypass", JSON.stringify(permissionModes(asking.args)) === JSON.stringify(["default"]), permissionModes(asking.args));
   check("askPermissions launches a foreground seat in the default mode too", JSON.stringify(permissionModes(foreground.args)) === JSON.stringify(["default"]), permissionModes(foreground.args));
+  check("askPermissions pre-allows the Cotal MCP server for managed seats only",
+    allowedTools(asking.args).includes("mcp__cotal") && !allowedTools(foreground.args).includes("mcp__cotal"));
   for (const option of [{ "permission-mode": "plan" }, { "dangerously-skip-permissions": "" }]) {
     const why = refusalOf({ askPermissions: true, launchOptions: option });
     check(`askPermissions with the launch option ${Object.keys(option)[0]} refuses the launch`, /askPermissions/.test(why) && why.includes(Object.keys(option)[0]!), why);
@@ -292,7 +300,7 @@ check(
 if (process.platform !== "win32") {
   const spec = claudeConnector.buildLaunch({ space: "smoke", name: "claude-10", events: false, cwd: managedCwd, askPermissions: true } as never);
   const dir = spec.env!.COTAL_CLAUDE_TURN_IMAGES ?? "";
-  const rules = spec.args.flatMap((a, i) => (a === "--allowedTools" ? [spec.args[i + 1] ?? ""] : []));
+  const rules = allowedTools(spec.args);
   check("the launch names a private image folder that is one of its artifacts",
     dir !== "" && (statSync(dir).mode & 0o777) === 0o700 && (spec.artifacts ?? []).includes(dir), { dir, artifacts: spec.artifacts });
   check("the model may read that folder without asking", rules.includes(`Read(/${dir}/**)`), rules);
