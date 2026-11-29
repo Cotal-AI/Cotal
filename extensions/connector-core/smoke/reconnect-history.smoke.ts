@@ -52,17 +52,22 @@ async function wideReader(manager: CotalEndpoint, name: string, subscribe: strin
   return agent;
 }
 
-async function checkWideReplay(manager: CotalEndpoint, publisher: CotalEndpoint) {
-  const count = 12_000;
-  const channels = Array.from({ length: 16 }, (_, i) => `replay.wide.c${i}`);
+const wideReplayCount = 12_000;
+const wideReplayChannels = Array.from({ length: 16 }, (_, i) => `replay.wide.c${i}`);
+
+async function seedWideReplay(publisher: CotalEndpoint) {
   const text = "x".repeat(16_384);
-  for (let i = 0; i < count; i += 4) {
+  for (let i = 0; i < wideReplayCount; i += 4) {
     await Promise.all(Array.from({ length: 4 }, (_, j) =>
-      withSenderClock(60_000, () => publisher.multicast(text, { channel: channels[(i + j) % channels.length] })),
+      withSenderClock(60 * 60_000, () => publisher.multicast(text, {
+        channel: wideReplayChannels[(i + j) % wideReplayChannels.length],
+      })),
     ));
   }
+}
 
-  const agent = await wideReader(manager, "wide-reader", [">", "replay.wide.>"]);
+async function checkWideReplay(manager: CotalEndpoint, publisher: CotalEndpoint, livePublisher: CotalEndpoint) {
+  const agent = await wideReader(manager, "wide-reader", [">", "replay.wide.>", channel]);
   const began = performance.now();
   const rssBefore = Math.max(process.memoryUsage.rss(), process.resourceUsage().maxRSS * 1024);
   let peakBytes = 0, replayed = 0, turnCount = 0, maxTurnCount = 0, maxTurnMs = 0;
@@ -83,14 +88,14 @@ async function checkWideReplay(manager: CotalEndpoint, publisher: CotalEndpoint)
   await new Promise<void>(resolve => setImmediate(resolve));
   const rssGrowthMiB = Math.max(0, process.resourceUsage().maxRSS * 1024 - rssBefore) / 2 ** 20;
   const peakBufferMiB = peakBytes / 2 ** 20;
-  const measured = { count, channels: channels.length, replayed, joinMs, rssGrowthMiB, peakBufferMiB, maxTurnMs, maxTurnCount };
+  const measured = { count: wideReplayCount, channels: wideReplayChannels.length, replayed, joinMs, rssGrowthMiB, peakBufferMiB, maxTurnMs, maxTurnCount };
   console.log(`wide channel replay: ${JSON.stringify(measured)}`);
   assert(peakBufferMiB < 128 && rssGrowthMiB < 192, "joining must not retain the 187.5 MiB replay payload");
-  assert.equal(replayed, count, "the root and covered family must deliver each historical post once");
+  assert.equal(replayed, wideReplayCount, "the root and covered family must deliver each historical post once");
   assert(maxTurnCount > 0 && maxTurnCount <= 256 && maxTurnMs < 250,
     "each replay turn must handle at most 256 posts and take less than 250 ms");
   assert(joinMs < 30_000, "12,000 posts must replay and bind in under 30 seconds");
-  assert(agent.omittedChannelPosts >= count - 200, "the replay must overflow the inbox");
+  assert(agent.omittedChannelPosts >= wideReplayCount - 200, "the replay must overflow the inbox");
   assert(agent.peekInbox("pull-only").some(item => item.historical && item.channel?.startsWith("replay.wide.")));
   assert.equal(agent.pendingWake(), 0, "replayed history does not wake the connector");
   // Only the root wildcard covers this channel, so the probe has no stored copy.
@@ -99,7 +104,37 @@ async function checkWideReplay(manager: CotalEndpoint, publisher: CotalEndpoint)
   assert(agent.peekInbox("automatic").some(item => item.id === live.id && !item.historical),
     "fresh ambient must remain automatic after wide replay overflows the inbox");
   assert.equal(agent.pendingWake(), 1);
+  agent.drainInbox(undefined, "automatic");
+  await checkWideReplayReconnect(agent, livePublisher);
   await agent.stop();
+}
+
+async function checkWideReplayReconnect(agent: MeshAgent, publisher: CotalEndpoint) {
+  assert(agent.ep.hasDurableMembership(channel), "the seat needs a stored-copy membership");
+  const connection = agent.ep["connection"];
+  const bind = connection.connectAndBind.bind(connection);
+  const copies: { id: string; durable: boolean }[] = [];
+  agent.ep.on("message", (message, delivery, meta) => {
+    if (!meta.historical && message.channel === channel) copies.push({ id: message.id, durable: delivery.durable });
+  });
+  let sent: Awaited<ReturnType<CotalEndpoint["multicast"]>> | undefined;
+  connection.connectAndBind = async (...args: Parameters<typeof bind>) => {
+    connection.connectAndBind = bind;
+    sent = await publisher.multicast("fresh ambient during reconnect after wide replay", { channel });
+    return bind(...args);
+  };
+  try {
+    assert((await agent.reconnect()).ok);
+  } finally {
+    connection.connectAndBind = bind;
+  }
+  const probe = sent;
+  assert(probe, "a fresh publisher must send while the old connection is closed and before dial");
+  await until(() => copies.some(item => item.id === probe.id), "the stored post did not arrive after reconnect");
+  assert.deepEqual(copies.filter(item => item.id === probe.id), [{ id: probe.id, durable: true }]);
+  assert(agent.peekInbox("automatic").some(item => item.id === probe.id && !item.historical));
+  assert.equal(agent.pendingWake(), 1, "a stored post must wake despite the future-stamped replay");
+  console.log("PASS wide replay reconnect: a fresh stored copy stays automatic");
 }
 
 async function checkOverlappingWindows(manager: CotalEndpoint, publisher: CotalEndpoint, creds: string) {
@@ -396,9 +431,6 @@ try {
   });
   endpoints.push(delivery);
   await delivery.start();
-  await delivery.startPlane3((owner, uid) => delivery.aclForOwner(owner, uid));
-  const lease = await delivery.acquireDeliveryLease(0);
-  await delivery.markDeliveryLeaseReady(0, lease);
   const grant = { allowSubscribe: [channel], allowPublish: [channel], subscribe: [channel] };
   async function identity(allowPublish = grant.allowPublish) {
     const id = newIdentity();
@@ -423,6 +455,11 @@ try {
   });
   endpoints.push(publisher);
   await publisher.start();
+  // Preexisting history is read on join, without queuing it in the live fan-out consumer.
+  await seedWideReplay(publisher);
+  await delivery.startPlane3((owner, uid) => delivery.aclForOwner(owner, uid));
+  const lease = await delivery.acquireDeliveryLease(0);
+  await delivery.markDeliveryLeaseReady(0, lease);
   const bob = await identity();
   const first = await seat("bob", bob);
   assert(first.ep.hasDurableMembership(channel), "the returning seat must have a durable membership");
@@ -522,7 +559,15 @@ try {
   }
   assert.deepEqual(rebuildFailures, [], "held rebuild joins must succeed on the replacement connection");
   await checkJoinRecoveryDeadline(manager);
-  await checkWideReplay(manager, publisher);
+  const carol = await identity();
+  const livePublisher = new CotalEndpoint({
+    space, servers, creds: carol.creds, lifecycleUid: carol.uid, channels: [],
+    consume: false, watchPresence: false, registerPresence: false,
+    card: { id: carol.id.id, name: "carol", kind: "agent" },
+  });
+  endpoints.push(livePublisher);
+  await livePublisher.start();
+  await checkWideReplay(manager, publisher, livePublisher);
   await checkInterruptedReplay(manager, publisher);
   await checkOverlappingWindows(manager, publisher, creds);
 } finally {
@@ -531,4 +576,4 @@ try {
   await killAndAwaitExit(broker);
   release();
 }
-emitSentinel({ passed: 16, failed: 0 });
+emitSentinel({ passed: 17, failed: 0 });

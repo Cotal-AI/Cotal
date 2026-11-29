@@ -72,8 +72,8 @@ export class AgentInbox {
    *  got wrong (it acked at receive time, before handling). Two rotating windows bound memory. */
   private handledIds = new Set<string>();
   private handledIdsPrev = new Set<string>();
-  /** Receive-time classes for overflow-evicted, unhandled channel ambient. */
-  private evictedClassifications = new Map<string, { pullOnly: boolean; channel: string }>();
+  /** Receive-time classes for the most recently evicted ambient channel IDs. */
+  private evictedClassifications = new Map<string, boolean>();
   /** Surfaced to the host but not yet committed or abandoned, counted per holding frame because
    *  frames overlap. See {@link holdInFlight}. */
   private inFlightIds = new Map<string, number>();
@@ -82,15 +82,9 @@ export class AgentInbox {
   private lowerOnRelease = new Set<string>();
   /** Ack-wait renewal timers of held durable deliveries, by receive key. See {@link keepOwned}. */
   private renewals = new Map<string, ReturnType<typeof setInterval>>();
-  private classificationUnsafe = false;
-  /** Greatest sender stamp of an evicted or handled pull-only ambient post, by history class.
-   *  Native subscriptions do not deliver copies of the backlog read at join. */
-  private pullOnlyThrough = -Infinity;
-  private historicalPullOnlyThrough = -Infinity;
-  /** Terminal receive-time decisions that must survive the live→durable transition: successfully
-   *  surfaced pull-only messages and hard drops under muted/focus. Capacity loss degrades the
-   *  corresponding whole class fail-closed for the rest of the session. */
+  /** Recently surfaced pull-only IDs keep their disposition across delivery paths. */
   private protectedPullOnlyIds = new Set<string>();
+  /** Muted and focus drops retain their separate fail-closed policy. */
   private protectedDropIds = new Set<string>();
   private dropUnsafe = false;
   /** Wall-clock time of the latest inbox drain that actually committed at least one delivery.
@@ -265,9 +259,8 @@ export class AgentInbox {
     // transition window. There, if the DURABLE copy arrived first and a LIVE copy lands second,
     // overwriting with the live no-op would leave the durable copy uncommitted → JS redelivers it → it
     // double-surfaces. So only a durable delivery may replace the stored handle; a live duplicate is
-    // dropped as-is. A durable duplicate also re-announces the still-pending item through the
-    // ordinary `incoming` policy path. That turns JetStream redelivery into a timer-free retry for
-    // a wake the host dropped, without bypassing quiet/attention or adapter in-flight guards.
+    // dropped as-is. A first stored channel copy upgrades the handle without a second wake.
+    // JetStream redelivery re-announces the item so a dropped wake can be retried.
     const existing = key === undefined ? undefined : this.inbox.find((p) => p.item.id === key) ?? this.gated.find((p) => p.item.id === key);
     if (existing) {
       if (delivery.durable) {
@@ -279,7 +272,7 @@ export class AgentInbox {
         // A role request taken for an earlier copy and not yet shown needs a take of this one: the
         // broker redelivered it, so the earlier take may have lost it to another holder.
         else if (existing.take && existing.takenCount !== existing.item.deliveryCount) this.regate(existing);
-        this.emit("incoming", existing.item);
+        if (existing.item.kind !== "channel" || (delivery.redelivery?.deliveryCount ?? 1) > 1) this.emit("incoming", existing.item);
       }
       return;
     }
@@ -332,13 +325,13 @@ export class AgentInbox {
       if (cm === "muted") {
         this.evictedClassifications.delete(item.id);
         this.excludeFromFocus(item);
-        this.protectDisposition(item.id, "drop");
+        this.protectDrop(item.id);
         delivery.ack();
         return;
       }
       const remembered = item.id === "" ? undefined : this.evictedClassifications.get(item.id); // #624: an empty id never carries a remembered classification
-      if (remembered) this.evictedClassifications.delete(item.id);
-      const snapshottedPullOnly = item.historical || (!item.mentionsMe && (remembered?.pullOnly ?? cm === "quiet"));
+      if (remembered !== undefined) this.evictedClassifications.delete(item.id);
+      const snapshottedPullOnly = item.historical || (!item.mentionsMe && (remembered ?? cm === "quiet"));
       if (cm === "quiet" || snapshottedPullOnly) this.excludeFromFocus(item);
       // An unsafe channel cannot recall even a fresh mention. Keep that body in the existing
       // bounded pull lane, never the automatic lane, including on quiet channels. Muted and
@@ -349,10 +342,9 @@ export class AgentInbox {
         this.emit("mention-wake", item);
         return;
       }
-      // Current normal+focus remains the stronger hard gate unless this exact id was previously
-      // received pull-only. classificationUnsafe must not turn focus-dropped traffic into a buffer.
+      // Normal focus drops new traffic, while remembered pull-only items keep their lane.
       if (cm !== "quiet" && !snapshottedPullOnly && this._attention === "focus") {
-        this.protectDisposition(item.id, "drop");
+        this.protectDrop(item.id);
         delivery.ack();
         // #662: recall cannot pick this copy out from an identical one with another disposition, so
         // its body is held here, pull-only, and recall hands back only copies nothing is bound to.
@@ -368,9 +360,7 @@ export class AgentInbox {
       // so a turn on a peer's reply is a turn on its automatic output, and two such seats on one
       // channel would answer each other without end (#2395).
       const automaticReply = this.config.channelRepliesPullOnly === true && !!item.replyTo;
-      const pullOnlyThrough = delivery.durable ? Math.max(this.pullOnlyThrough, this.historicalPullOnlyThrough) : this.pullOnlyThrough;
-      const possibleLateCopy = this.classificationUnsafe && (!Number.isFinite(item.ts) || item.ts <= pullOnlyThrough);
-      const pullOnly = snapshottedPullOnly || (!item.mentionsMe && (automaticReply || possibleLateCopy));
+      const pullOnly = snapshottedPullOnly || (!item.mentionsMe && automaticReply);
       if (pullOnly) this.excludeFromFocus(item);
       this.buffer(item, delivery, pullOnly, idless);
       return;
@@ -463,20 +453,9 @@ export class AgentInbox {
   private rememberEvicted(p: Pending): void {
     if (p.item.kind !== "channel" || p.item.mentionsMe || !p.item.channel) return;
     if (p.item.id === "") return; // #624: an empty id is never a key; one delivery's classification must not inherit to another
-    this.notePullOnly(p);
-    if (this.classificationUnsafe) return;
-    if (!this.evictedClassifications.has(p.item.id) && this.evictedClassifications.size >= CLASSIFICATION_CAP) {
-      this.classificationUnsafe = true;
-      this.evictedClassifications.clear();
-      return;
-    }
-    this.evictedClassifications.set(p.item.id, { pullOnly: p.pullOnly, channel: p.item.channel });
-  }
-
-  private notePullOnly({ item, pullOnly }: Pending): void {
-    if (!pullOnly || item.kind !== "channel" || item.mentionsMe || item.id === "" || !Number.isFinite(item.ts)) return;
-    if (item.historical) this.historicalPullOnlyThrough = Math.max(this.historicalPullOnlyThrough, item.ts);
-    else this.pullOnlyThrough = Math.max(this.pullOnlyThrough, item.ts);
+    const classes = this.evictedClassifications;
+    classes.set(p.item.id, p.pullOnly);
+    if (classes.size > CLASSIFICATION_CAP) classes.delete(classes.keys().next().value!);
   }
 
   private excludeFromFocus(item: InboxItem): void {
@@ -601,18 +580,11 @@ export class AgentInbox {
     return tally.unbound.some((c) => c.epoch >= epoch && c.frontier !== undefined && c.frontier >= seq);
   }
 
-  private protectDisposition(id: string, disposition: "pull-only" | "drop"): void {
+  private protectDrop(id: string): void {
     if (id === "") return; // #624: an empty id is never a dedup key, so it is never recorded as one
-    const ids = disposition === "drop" ? this.protectedDropIds : this.protectedPullOnlyIds;
-    if ((disposition === "drop" ? this.dropUnsafe : this.classificationUnsafe) || ids.has(id)) return;
-    if (ids.size >= PROTECTED_DISPOSITION_CAP) {
-      if (disposition === "drop") this.dropUnsafe = true;
-      else this.classificationUnsafe = true;
-      // Keep known hard drops suppressed across later mode changes. The set stays bounded.
-      if (disposition !== "drop") ids.clear();
-      return;
-    }
-    ids.add(id);
+    if (this.dropUnsafe || this.protectedDropIds.has(id)) return;
+    if (this.protectedDropIds.size >= PROTECTED_DISPOSITION_CAP) this.dropUnsafe = true;
+    else this.protectedDropIds.add(id);
   }
 
   /** Normalize a wire message into an {@link InboxItem}. `kind` is the **authenticated** class
@@ -957,7 +929,7 @@ export class AgentInbox {
     const pullOnly = new Map(selected.map((p) => [p.item.recvKey, p.pullOnly]));
     for (const id of requested) {
       const remembered = id !== "" ? this.evictedClassifications.get(id) : undefined;
-      if (!pullOnly.has(id) && remembered) pullOnly.set(id, remembered.pullOnly);
+      if (!pullOnly.has(id) && remembered !== undefined) pullOnly.set(id, remembered);
     }
     this.inbox = this.inbox.filter((p) => !present.has(p.item.recvKey));
     const automatic = selected.some((p) => !p.pullOnly);
@@ -980,7 +952,6 @@ export class AgentInbox {
   private commitPending(taken: Pending[]): InboxItem[] {
     for (const p of taken) {
       p.ack();
-      this.notePullOnly(p);
       this.markHandled(p.item.id, p.pullOnly);
       this.evictedClassifications.delete(p.item.id);
     }
@@ -996,7 +967,11 @@ export class AgentInbox {
    *  starts — so memory stays ~2× the cap while the lookup horizon never shrinks below it. */
   private markHandled(id: string, pullOnly = false): void {
     if (id === "") return; // #624: an empty id is never a dedup key, so it is never recorded as one
-    if (pullOnly) this.protectDisposition(id, "pull-only");
+    if (pullOnly) {
+      const ids = this.protectedPullOnlyIds;
+      ids.add(id);
+      if (ids.size > PROTECTED_DISPOSITION_CAP) ids.delete(ids.values().next().value!);
+    }
     this.handledIds.add(id);
     if (this.handledIds.size >= 4096) {
       this.handledIdsPrev = this.handledIds;
