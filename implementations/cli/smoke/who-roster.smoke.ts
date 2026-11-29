@@ -237,7 +237,12 @@ try {
       observed?.fault === fault && observed.events.some((e) => e.startsWith("observed ")) && read.status === 4 &&
       read.envelope?.outcome === "partial" && read.envelope.completeness === "partial" &&
       read.envelope.warnings.some((w) => w.code === code), { observed, ...shown(read) });
+    const rows = Object.values(rowsOf(read));
+    check(`a ${fault} roster cannot rule out managers for the seats it saw`,
+      read.envelope?.result?.managers === "unread" && (fault === "unpopulated" ? rows.length === 0 : rows.length > 0 && rows.every((row) => row.managed === null)), shown(read));
   }
+  const partialPlain = await run(["who", "--plain"], { SMOKE_WHO_WATCH_FAULT: "unpopulated", SMOKE_WHO_WATCH_TRACE: join(home, "partial-plain.json") }, faultPreload);
+  check("a partial roster with no rows does not declare the space empty", partialPlain.status === 4 && partialPlain.stdout.includes("partial roster has no agent rows") && !partialPlain.stdout.includes("no agents present"), shown(partialPlain));
 
   const diagnosticMarker = "fixture: probe module failed";
   const diagnosticFailure = join(home, "probe-error.mjs");
