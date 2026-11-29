@@ -1060,7 +1060,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
     return interrupted;
   }
   if (hangup) return 129;
-  if (installed.stderr) rt.stderr(installed.stderr);
+  if (installed.stderr) rt.stderr(installed.scrub?.(installed.stderr) ?? installed.stderr);
   if (installed.status !== 0) {
     rt.err(c.red(`✗ global cotal-ai@${targetVersion} install failed: ${failure(installed)}`));
     return await repairReplacement(`global install failed: ${failure(installed)}`);

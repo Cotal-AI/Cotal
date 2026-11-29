@@ -8,7 +8,7 @@
  *  outside the recorded members is touched. The whole apply holds the root's maintenance lock. */
 import { displayCmd } from "../lib/self-exec.js";
 import { accessSync, constants, lstatSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import * as prompts from "../lib/prompts.js";
 import { CotalEndpoint, DEFAULT_SPACE, deliveryLeaseHolderFor, MANAGER_START_PAYLOAD_FLOOR, mintCreds, newIdentity, type ParsedArgs } from "@cotal-ai/core";
@@ -61,13 +61,24 @@ export function stackRootElsewhere(space: string, root: string): string | undefi
 }
 
 /** The same `down`, without `--space`, for a refusal that names the folder to run it from. */
-export const sameDown = (values: ParsedArgs["values"]): string =>
-  [`${displayCmd()} down`, ...["dry-run", "with-agents", "preserve-state", "yes"].filter((flag) => values[flag] === true).map((flag) => `--${flag}`)].join(" ");
+export const sameDown = (values: ParsedArgs["values"], fromAnyFolder = false): string =>
+  [`${displayCmd({ fromAnyFolder })} down`, ...["dry-run", "with-agents", "preserve-state", "yes"].filter((flag) => values[flag] === true).map((flag) => `--${flag}`)].join(" ");
 
 /** A preview can keep its output format at either a legacy or controller stack's root. */
 export function downInOwningRoot(root: string | undefined, values: ParsedArgs["values"]): string {
   const mode = values["dry-run"] === true ? presentationOf(values) : "rich";
-  const retry = sameDown(values) + (mode === "rich" ? "" : ` --${mode}`);
+  const { "store-dir": store, "session-store": sessions } = values as { "store-dir"?: string; "session-store"?: string[] };
+  const words = [sameDown(values, store !== undefined || Boolean(sessions?.length))];
+  for (const [flag, paths] of [["store-dir", store === undefined ? [] : [store]], ["session-store", sessions ?? []]] as const) {
+    for (const path of paths) {
+      const absolute = path && resolve(path);
+      const word = oneLine(absolute) !== absolute ? undefined : process.platform === "win32" ? windowsShellWord(absolute) : shellWord(absolute);
+      if (word === undefined) return "verify the original project folder and repeat the request there with the same store selections as absolute paths; this path cannot be shown in a copyable command";
+      words.push(`--${flag}=${word}`);
+    }
+  }
+  if (mode !== "rich") words.push(`--${mode}`);
+  const retry = words.join(" ");
   if (root === undefined) return `run ${codeSpan(retry)} in the project that started the stack`;
   return blockedDownRootRemedy(root, retry) ?? `run ${codeSpan(retry)} from ${root}`;
 }
