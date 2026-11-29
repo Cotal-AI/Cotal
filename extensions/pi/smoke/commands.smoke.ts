@@ -308,6 +308,18 @@ console.log("\n7. interrupt aborts pi's turn");
   const state = await dispatcher.interrupt!();
   check("a running turn is aborted and answered once it ended", state === "interrupted" && s.aborts === 1 && !s.turnOpen, { state, aborts: s.aborts });
 }
+{
+  const { s, dispatcher, queueTurn } = seat();
+  queueTurn("first");
+  await until(() => s.states.length === 1);
+  queueTurn("second");
+  await sleep(50);
+  check("an owner's turn queued behind a running one waits", s.userMessages.length === 1, s.userMessages);
+  await dispatcher.interrupt!();
+  await until(() => s.states.length === 2);
+  check("stopping the running owner's turn starts the queued one", s.states[1] === "turn:started" && s.userMessages[1] === "second",
+    { states: s.states, userMessages: s.userMessages });
+}
 
 console.log("\n8. a held delivery lets a command start the next turn");
 {

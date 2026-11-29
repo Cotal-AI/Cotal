@@ -95,6 +95,7 @@ const configFor = (name: string): AgentConfig => {
 const BEARERS: Record<string, string> = { "tok-a": "acct_a", "tok-b": "acct_b" };
 const live = new Map<string, { account: string; conn: GatewayConnection }>();
 const opened: string[] = [];
+const spaceAttempts: { account: string; name: string; space: string; approvalId: string | undefined }[] = [];
 const selections = new Map<string, unknown>();
 const reserved = new Set<string>();
 const pendingApproval = { requestId: "approval-request-0123456789012345", proposed: null,
@@ -108,9 +109,14 @@ const host: GatewayHost = {
     if (typeof account !== "string") throw new Error("no valid bearer");
     return account;
   },
-  async open(account, name, _context, selection, approvalId) {
+  async open(account, name, _context, selection, approvalId, requestedSpace) {
     opened.push(`${account}/${name}`);
     selections.set(`${account}/${name}`, selection);
+    if (requestedSpace !== undefined) {
+      spaceAttempts.push({ account, name, space: requestedSpace, approvalId });
+      if (requestedSpace !== "team_mesh") throw new Error("You do not have access to the requested space.");
+      if (name === "space_pending") throw new ApprovalRequired(pendingApproval, requestedSpace);
+    }
     if (name === "approval_probe") {
       if (approvalId) resumedApprovals.push(`${account}/${approvalId}`);
       if (approvalId && approvalRecorded) throw new Error("the authority has not recorded the person's approval");
@@ -128,7 +134,7 @@ const host: GatewayHost = {
     const key = `${account}/${name}`;
     if (reserved.has(key)) throw new NameTaken(name);
     reserved.add(key);
-    const config = configFor(name);
+    const config = { ...configFor(name), space: requestedSpace ?? space };
     const agent = new MeshAgent(config);
     agent.on("error", () => {});
     agent.start();
@@ -171,7 +177,7 @@ const http = createServer(async (req, res) => {
   const auth: AuthInfo | undefined = account ? { token: token!, clientId: "smoke", scopes: [], extra: { account } } : undefined;
   // /mcp-selection is the same embedder with permission requests turned on, as Cotal Cloud serves it.
   const selection = req.url === "/mcp-selection";
-  await handleGatewayRequest(host, { req, res, body: req.method === "POST" ? await readBody(req) : undefined, waitSeconds: WAIT, approvalHoldSeconds: 3, approvalResume: true, selection, ...(auth ? { auth } : {}) });
+  await handleGatewayRequest(host, { req, res, body: req.method === "POST" ? await readBody(req) : undefined, waitSeconds: WAIT, approvalHoldSeconds: 3, approvalResume: true, selection, ...(req.url === "/mcp-space" ? { space: true } : {}), ...(auth ? { auth } : {}) });
 });
 const httpPort = await new Promise<number>((resolve) => http.listen(0, "127.0.0.1", () => resolve((http.address() as { port: number }).port)));
 const url = new URL(`http://127.0.0.1:${httpPort}/mcp`);
@@ -215,6 +221,32 @@ async function sleepingTools(client: Client, connectionId: string): Promise<void
   }
 }
 const idOf = (r: CallResult): string => /connection_id: (\S+)/.exec(r.text)?.[1] ?? "";
+
+async function checkHttpSpaceSelection(): Promise<void> {
+  const client = await clientFor("tok-a", new URL("/mcp-space", url));
+  const connectTool = (await client.listTools()).tools.find((tool) => tool.name === "cotal_connect");
+  check("an HTTP gateway can list space as an optional argument",
+    !!connectTool?.inputSchema.properties?.space && !connectTool.inputSchema.required?.includes("space"), connectTool);
+
+  const accepted = await call(client, "cotal_connect", { name: "space_allowed", space: " team_mesh " });
+  const id = idOf(accepted);
+  assert.deepEqual(spaceAttempts.splice(0), [{ account: "acct_a", name: "space_allowed", space: "team_mesh", approvalId: undefined }]);
+  check("the selected space reaches the authenticated host and the connection uses it", !accepted.isError && live.get(id)?.conn.config.space === "team_mesh", accepted);
+  await call(client, "cotal_disconnect", { connection_id: id });
+
+  const beforeRefusal = opened.length;
+  const denied = await call(client, "cotal_connect", { name: "space_denied", space: "other_mesh" });
+  assert.deepEqual(spaceAttempts.splice(0), [{ account: "acct_a", name: "space_denied", space: "other_mesh", approvalId: undefined }]);
+  check("the caller gets the host's space refusal without a retry or connection",
+    denied.isError && denied.text === 'cotal_connect failed for "space_denied": You do not have access to the requested space.' && opened.length === beforeRefusal + 1, denied);
+
+  const pending = await call(client, "cotal_connect", { name: "space_pending", space: "team_mesh" });
+  const attempts = spaceAttempts.splice(0);
+  check("host approval stays bound to the chosen space, including retries",
+    !pending.isError && !idOf(pending) && pending.text.includes('This connection would join space "team_mesh".') && pending.text.includes("and the same space") &&
+      attempts.length >= 2 && attempts.every((attempt, i) => attempt.space === "team_mesh" && attempt.approvalId === (i === 0 ? undefined : pendingApproval.approval.id)),
+    { pending, attempts });
+}
 
 const observer = new CotalEndpoint({ space, servers, card: { name: "observer", kind: "agent", id: "observer" }, channels: ["lobby", "incidents"], lifecycleUid: mintLifecycleUid() });
 observer.on("error", () => {});
@@ -284,8 +316,8 @@ try {
     tools.map((t) => ({ name: t.name, annotations: t.annotations })),
   );
   check("connect and disconnect are offered", names.has("cotal_connect") && names.has("cotal_disconnect"));
-  check("a hosted gateway does not offer native space selection", tools.find((t) => t.name === "cotal_connect")?.inputSchema.properties?.space === undefined);
   const plainConnect = tools.find((t) => t.name === "cotal_connect");
+  check("a hosted gateway does not offer space selection by default", !!plainConnect && plainConnect.inputSchema.properties?.space === undefined);
   check("without selection a hosted connect offers no permission request or automatic replacement name",
     ["channels", "role", "capabilities"].every((k) => plainConnect?.inputSchema.properties?.[k] === undefined) && !plainConnect?.description?.includes("Ask for what") &&
       !!plainConnect?.description?.includes("A signed-in or hosted connection refuses a taken name") &&
@@ -305,7 +337,7 @@ try {
   opened.length = 0;
   selections.clear();
   const hostedSpace = await call(a, "cotal_connect", { name: "space_probe", space: "another_mesh" }).catch(() => ({ isError: true, text: "schema refusal" }));
-  check("a hosted caller cannot retarget its signed-in space", hostedSpace.isError && opened.length === 0, hostedSpace);
+  check("a hosted caller cannot choose a space without opt-in", hostedSpace.isError && opened.length === 0, hostedSpace);
   check("seat authority is not offered", !["cotal_spawn", "cotal_despawn", "cotal_persona", "cotal_run", "cotal_reconnect", "cotal_yield"].some((n) => names.has(n)));
   const routed = tools.filter((t) => t.name !== "cotal_connect");
   check(
@@ -410,6 +442,7 @@ try {
   const selfApproval = await call(a, "cotal_connect", { name: "approval_probe", approved: true }).catch(() => ({ isError: true, text: "schema refusal" }));
   const foreignFlag = await call(a, "cotal_connect", { name: "approval_probe", approval_id: "INVALID" }).catch(() => ({ isError: true, text: "schema refusal" }));
   check("self-approval flags and invalid resume handles run nothing", selfApproval.isError && foreignFlag.isError && opened.length === beforeSelfApproval);
+  await checkHttpSpaceSelection();
 
   // ---- no fallback ----
   const missing = await a.callTool({ name: "cotal_roster", arguments: {} }).then(

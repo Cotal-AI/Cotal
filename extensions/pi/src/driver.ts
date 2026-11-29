@@ -299,7 +299,10 @@ export class PiDriver {
       if (this.batches.length === 0) {
         this.continuationAttempts = 0;
         this._state = "idle";
-        this.publishIdleWhenSettled(context);
+        // A turn with no batch of ours, such as an owner's turn that was stopped, still frees pi for
+        // whatever queued behind it.
+        this.pump();
+        if (this._state === "idle") this.publishIdleWhenSettled(context);
         return;
       }
       this.pendingContinuation = true;

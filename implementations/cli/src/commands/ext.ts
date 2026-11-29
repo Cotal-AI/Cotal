@@ -25,6 +25,7 @@ import { BUILT_IN_PACKAGES, bindExtensionPeers, checkPluginCore, commandFailureR
 import { builtInExtension, builtInWebAdd } from "../lib/built-in-extension.js";
 import { assertLegacyExtensionCorePeer } from "../lib/extension-core-peer.js";
 import { assertLegacyExtensionDependencies, legacyExtensionEntry } from "../lib/extension-install-legacy.js";
+import { localDiagnostic } from "../telemetry.js";
 
 export const extFlags = [
   jsonFlag,
@@ -408,7 +409,12 @@ export async function installExtensionSet(
     process.env.XDG_CONFIG_HOME = stage.config;
     for (const request of requests) {
       const meta = installedExtensionPackage(request.pkg);
-      if (!meta || request.version !== undefined && meta.version !== request.version) throw new Error(`extension set installed an unexpected version of ${request.pkg}`);
+      if (!meta) throw localDiagnostic(new CommandFailure("failed", "OPERATION_FAILED",
+        `npm completed without installing ${oneLine(request.pkg)} in the managed extensions folder. No change to installed extensions was applied.`, {
+          target: { package: request.pkg },
+          remedy: "check npm's `package-lock-only` and `dry-run` settings. Configure npm to install package files rather than only write a lockfile or report a dry run, then retry the original command",
+        }));
+      if (request.version !== undefined && meta.version !== request.version) throw new Error(`extension set installed an unexpected version of ${request.pkg}`);
       const dir = extensionPackageDir(request.pkg);
       if (opts?.checkCoreVersion) {
         if (meta.cotal === undefined) assertLegacyExtensionCorePeer(request.pkg, meta);

@@ -94,7 +94,7 @@ import {
   waitForReleasePreflight,
 } from "./update-release.js";
 import { admitReconciliation, refusal, reportRunningManagers } from "./update-continuity.js";
-export { isStoppedLocalMesh, reportRunningManagers, readUpdateManagerContinuity, readManagerContinuity, printLegacyReport } from "./update-continuity.js";
+export { hasUnreadMappedUpdateManager, isStoppedLocalMesh, reportRunningManagers, readUpdateManagerContinuity, readManagerContinuity, printLegacyReport } from "./update-continuity.js";
 
 export { parseNpmVersion, installedUpdatePrefix, verifyGlobalEntry } from "./update-process.js";
 export { localUpdateManagers } from "../lib/update-managers.js";
@@ -162,7 +162,7 @@ export interface UpdateRuntime {
   refreshConnectors(report: (line: string) => void, selfUpdate: boolean): Promise<void>;
   /** Bring the entries client setup wrote in ACP clients to this release, once the operator
    *  extensions that provide them are current. Return completed refreshes and report individual failures. */
-  refreshClients(onFailure?: (problem: string) => void): Promise<readonly string[]>;
+  refreshClients(onFailure?: (problem: string, error?: unknown) => void): Promise<readonly string[]>;
   reportRunningManager(target: Record<string, unknown>): Promise<"none" | "legacy">;
   /** Authenticate and retain an installed same-version repair before its connector writes. */
   prepareReconciliation?(target: Record<string, unknown>): Promise<void>;
@@ -189,7 +189,7 @@ export interface UpdateRuntime {
   /** The verified prefix of an installed POSIX npm CLI, absent for a checkout or local/npx copy. */
   installPrefix(): string | undefined;
   npm(args: string[], inherit?: boolean): CommandResult;
-  npmAsync(args: string[], archiveCache?: string): Promise<CommandResult>;
+  npmAsync(args: string[], cache?: string, stopOnSignal?: boolean): Promise<CommandResult>;
   spawn(file: string, args: string[], env: NodeJS.ProcessEnv, inherit?: boolean): CommandResult;
   spawnGlobal(
     root: string,
@@ -734,14 +734,17 @@ async function reconcileCurrent(
  *  ships in an operator extension, so this runs once the pass has made them current, and after the
  *  pass is released, because loading a provider takes the extension lock the pass holds. */
 async function refreshClients(rt: UpdateRuntime): Promise<boolean> {
-  let ok = true;
-  const failed = (problem: string) => { ok = false; rt.err(c.red(`✗ client integrations: ${problem}`)); };
+  const failures: unknown[] = [];
+  const failed = (problem: string, error?: unknown) => { failures.push(error); rt.err(c.red(`✗ client integrations: ${problem}`)); };
   try {
     const lines = await rt.refreshClients(failed);
     if (lines.length > 0) rt.out(c.bold("Client integrations"));
     for (const line of lines) rt.out(c.green(`✓ ${line}`));
-  } catch (e) { failed(message(e)); }
-  return ok;
+  } catch (e) { failed(message(e), e); }
+  const first = failures[0];
+  if (isCommandFailure(first) && failures.every(e => isCommandFailure(e) && e.code === first.code && e.outcome === first.outcome))
+    recordOperationContext({ reportedFailure: { outcome: first.outcome, code: first.code } });
+  return failures.length === 0;
 }
 
 /** Bring every first-party operator extension to `current`, under the update pass the caller holds,

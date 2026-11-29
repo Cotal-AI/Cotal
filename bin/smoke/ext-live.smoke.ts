@@ -25,7 +25,7 @@ import { tmpdir } from "node:os";
 import { createServer } from "node:http";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { recordMesh } from "@cotal-ai/workspace";
+import { hostPackageDir, recordMesh } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { writePluginFixture, type FixtureProvider } from "../../scripts/plugin-fixture.mjs";
 
@@ -109,6 +109,51 @@ writeFileSync(goodMetadata, JSON.stringify({ ...JSON.parse(readFileSync(goodMeta
 ok("ext list starts empty", /No extensions installed\./.test(cotal(["ext", "list"]).stdout));
 
 {
+  const inventory = () => existsSync(manifestPath) ? readFileSync(manifestPath, "utf8") : undefined;
+  const before = inventory();
+  const legacyPkg = "cotal-ext-no-files-legacy";
+  const legacy = fixture(legacyPkg, `import { registry } from "@cotal-ai/core";
+registry.register({ kind: "command", name: "no-files-legacy", summary: "Print a fixture greeting", run() { console.log("hello"); } });`, { legacy: true });
+  for (const setting of ["package_lock_only", "dry_run"]) {
+    const r = cotal(["ext", "add", goodFixture], { extraEnv: { [`npm_config_${setting}`]: "true", npm_config_offline: "true" } });
+    ok(`${setting}: npm success without package files gives recovery advice and keeps the inventory unchanged`,
+      r.status === 5 && r.stderr.includes("OPERATION_FAILED") && r.stderr.includes("npm completed without installing cotal-ext-fixture") &&
+      r.stderr.includes("package-lock-only") && r.stderr.includes("dry-run") &&
+      !r.stderr.includes("unexpected version") && !existsSync(installedPkg) && inventory() === before, r.stderr.slice(-400));
+    const legacyResult = cotal(["ext", "add", legacy], { extraEnv: { [`npm_config_${setting}`]: "true", npm_config_offline: "true" } });
+    ok(`${setting}: a legacy package gets the same no-files refusal and rollback`,
+      legacyResult.status === 5 && legacyResult.stderr.includes("OPERATION_FAILED") &&
+      legacyResult.stderr.includes(`npm completed without installing ${legacyPkg} in the managed extensions folder. No change to installed extensions was applied.`) &&
+      legacyResult.stderr.includes("package-lock-only") && legacyResult.stderr.includes("dry-run") &&
+      !existsSync(join(extDir, "node_modules", legacyPkg)) && inventory() === before, legacyResult.stderr.slice(-600));
+  }
+}
+
+{
+  const core = "@cotal-ai/core";
+  const { version } = JSON.parse(readFileSync(join(hostPackageDir(core), "package.json"), "utf8")) as { version: string };
+  const name = "demo-wrong-peer";
+  const pkg = "cotal-wrong-peer-demo";
+  const marker = join(sandbox, "wrong-peer-imported");
+  const body = `import { writeFileSync } from "node:fs";
+import { registry } from "@cotal-ai/core";
+writeFileSync(${JSON.stringify(marker)}, "imported");
+registry.register({ kind: "command", name: ${JSON.stringify(name)}, summary: "Print a greeting", run() { console.log("peer ran"); } });`;
+  fixture(pkg, body, { legacy: true, packageFields: { peerDependencies: { [core]: ">=99.0.0" } } });
+  const operand = `./${pkg}`;
+  const list = () => cotal(["ext", "list", "--json"]);
+  const inventory = list().stdout;
+  const wrong = cotal(["ext", "add", operand]);
+  ok("a cleanly importing package with an incompatible core range is refused",
+    wrong.status === 1 && wrong.stdout === "" && wrong.stderr.startsWith(`✗ ${pkg} declares ${core} ">=99.0.0"`)
+      && wrong.stderr.includes(`${core} ${version}`) && wrong.stderr.includes("`npm view cotal-ai versions --json`"), wrong);
+  ok("a fresh refusal does not create the extension root or expose or import the command",
+    !existsSync(extDir) && !existsSync(marker) && list().stdout === inventory && cotal([name]).status !== 0);
+  ok("a fresh refusal leaves no staging or rollback files",
+    readdirSync(join(configDir, "cotal")).every((entry) => !entry.startsWith(".extensions.")));
+}
+
+{
   const web = "@cotal-ai/web";
   const message = `${web} is built into this CLI.`;
   const webPath = resolve(import.meta.dirname, "..", "..", "implementations", "web");
@@ -117,7 +162,6 @@ ok("ext list starts empty", /No extensions installed\./.test(cotal(["ext", "list
   for (const [form, operand] of [["registry name", web], ["local package path", webPath]] as const) {
     const text = cotal(["ext", "add", operand], options);
     ok(`built-in web add by ${form} prints exactly one text line`, text.status === 0 && text.stdout === `${message}\n` && text.stderr === "", text);
-
     const json = cotal(["ext", "add", operand, "--json"], options);
     ok(`built-in web add by ${form} exits successfully in JSON mode`, json.status === 0 && json.stderr === "", json);
     const envelope = JSON.parse(json.stdout);

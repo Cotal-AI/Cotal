@@ -455,4 +455,4 @@ jobs:
             if [ -n "$detail" ]; then printf '%s\n' "$detail"; fi
             printf '\n%s\n' "$notes"
           } > "$RUNNER_TEMP/release-notes.md"
-          gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --latest --notes-file "$RUNNER_TEMP/release-notes.md"
+          gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --latest=false --notes-file "$RUNNER_TEMP/release-notes.md"

@@ -510,8 +510,9 @@ deleted under its running stack and name `cotal down --yes`, then `cotal up`. Th
 the broker answers that the chat stream is not found. A broker that answers no JetStream request
 has not lost its streams: nats-server stops JetStream after a store write it could not make and
 keeps the streams in its store. `send` and the other commands that read the space first then refuse
-`DEPENDENCY_UNAVAILABLE`, naming the write failure the broker's log records and its repair, and a
-broker restart brings the history back. To drop
+`DEPENDENCY_UNAVAILABLE`, naming the write failure the broker's log records and its repair. After
+repair, restarting the broker brings the history back. If the stack was started without a Manager,
+the suggested restart keeps `--no-manager`. To drop
 the space instead, run `cotal down --yes` in its root, then `space forget`. On a legacy root, run
 `cotal down`, then `cotal up` to start it again with empty streams.
 

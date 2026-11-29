@@ -1345,7 +1345,7 @@ async function setUpClients(space: string, narrate: boolean, interactive: boolea
 
 /** Refresh existing client entries after updating their provider extensions. Return completed refreshes.
  * Without a failure handler, the first provider error stops the refresh. */
-export async function refreshClientInstalls(onFailure?: (problem: string) => void): Promise<string[]> {
+export async function refreshClientInstalls(onFailure?: (problem: string, error: unknown) => void): Promise<string[]> {
   const lines: string[] = [];
   for (const name of extensionNames("client-setup")) {
     const skew = nonReleaseCoreSkew({ kind: "client-setup", name });
@@ -1355,7 +1355,7 @@ export async function refreshClientInstalls(onFailure?: (problem: string) => voi
       if (refresh) lines.push(`${refresh.title}: ${await refresh.run({ cotal: selfArgv() })}`);
     } catch (error) {
       if (!onFailure) throw error;
-      onFailure(`${name}: ${error instanceof Error ? error.message : String(error)}`);
+      onFailure(`${name}: ${error instanceof Error ? error.message : String(error)}`, error);
     }
   }
   return lines;
