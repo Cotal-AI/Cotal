@@ -307,7 +307,7 @@ export class EndpointMessaging {
     const ack = await this.conn.js.publish(eventPayloadSubject(this.identity.space, this.identity.owner, this.identity.actor), JSON.stringify(message),
       { msgID: opts.id, expect: { lastSubjectSequence: opts.expectedLastSubjectSeq } }).catch((error: unknown) => {
       if (error instanceof JetStreamApiError) {
-        if (error.code === 10023) this.notePayloadStop("broker-storage");
+        if (error.code === 10002 || error.code === 10023) this.notePayloadStop("broker-storage");
         else if (error.code === 10077) this.notePayloadStop(/maximum bytes exceeded/i.test(error.message) ? "payload-capacity" : "broker-storage");
         else if (isCasLoss(error)) this.notePayloadStop("sequence");
       }

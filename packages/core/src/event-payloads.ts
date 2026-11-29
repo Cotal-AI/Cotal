@@ -23,6 +23,6 @@ export function eventPayloadStream(space: string): string {
   return `EVP_${spacePrefix(space).slice("cotal.".length)}`;
 }
 
-/** Advisory presence metadata; never used to authorize a payload read or write. */
+/** Advisory presence metadata with no effect on payload permissions. */
 export const EVENT_PAYLOAD_STOP_META_KEY = "ai.cotal.eventPayloadStop";
 export type EventPayloadStop = "payload-capacity" | "broker-storage" | "sequence";

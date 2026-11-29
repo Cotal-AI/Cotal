@@ -47,7 +47,7 @@ async function checkPayloadRecovery(writer: CotalEndpoint, observer: CotalEndpoi
   assert.equal(result.dm, undefined, "DMs are not in a default clear");
   assert.equal((await jsm.streams.info(stream)).state.bytes, 0);
   await js.publish(chatSubject(space, owner, "long", "general"), "chat after purge");
-  await js.publish(unicastSubject(space, owner, "long", owner, "reader"), "DM after purge");
+  await js.publish(unicastSubject(space, owner, "reader", owner, "long"), "DM after purge");
   await assert.rejects(send(before.last_seq), (e: unknown) => e instanceof JetStreamApiError && e.code === 10071);
   await waitForReason("sequence");
   await send(0);

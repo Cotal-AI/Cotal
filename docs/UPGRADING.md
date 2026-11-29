@@ -1,6 +1,6 @@
 # Upgrading a running deployment
 
-## Tool payload history and full backups
+## Full backups of tool payload history
 
 An upgrade does not change the payload stream in an existing space. A stream created with a
 1,000-frame cap per agent still evicts its oldest frames at that cap. New spaces and spaces
