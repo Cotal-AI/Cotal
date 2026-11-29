@@ -6,7 +6,7 @@ import { pidfileState } from "../commands/down.js";
 import { shellWord } from "./endpoint-errors.js";
 import { readOwnedLogTail, readServiceLog } from "./service-process.js";
 import { serviceInstances, instanceProjection } from "./service-instances.js";
-import { readStackJournal, STACK_DEFINITION } from "./stack-journal.js";
+import { readStackJournal, STACK_DEFINITION, stackStartedWithoutManager } from "./stack-journal.js";
 
 /** What the running local broker's own log says about its JetStream store: a write it could not
  *  make, or damage it found in a stored file. nats-server reports a stream's write error natively
@@ -106,6 +106,16 @@ export function storeWriteRepair(failed: Extract<StoreWriteObservation, { state:
   if (/read-only file system/i.test(failed.cause)) return `make the file system that holds ${where} writable again`;
   if (/no space left|quota exceeded/i.test(failed.cause)) return `free space on the disk that holds ${where}`;
   return `fix what failed the write to ${where}: ${failed.cause}`;
+}
+
+/** Keep a deliberately omitted manager out of the restart of the broker named by the journal. */
+export function storeWriteRestart(root: string | undefined, space: string, server: string): string {
+  try {
+    const journal = root === undefined ? undefined : readStackJournal(root)?.journal;
+    if (journal?.space === space && brokerUrlKey(journal.server) === brokerUrlKey(server) && stackStartedWithoutManager(journal))
+      return "cotal up --no-manager";
+  } catch { /* an unreadable journal cannot attribute a launch option */ }
+  return "cotal up";
 }
 
 /** The warnings nats-server logs for damage it finds in a stored file: a message block whose records
