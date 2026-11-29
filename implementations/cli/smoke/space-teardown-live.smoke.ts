@@ -77,9 +77,10 @@
  *
  * Sandboxes COTAL_HOME and every project root. Run: pnpm smoke:space-teardown:live
  */
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { connect as tcpConnect, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { connect } from "@nats-io/transport-node";
@@ -129,6 +130,61 @@ const cliWithEnv = (cwd: string, args: string[], childEnv: NodeJS.ProcessEnv): R
 const cli = (cwd: string, ...args: string[]) => cliWithEnv(cwd, args, env);
 const shown = (run: Run) => ({ status: run.status, error: run.env?.error, out: run.stdout.slice(-1000), err: run.stderr.slice(-1500) });
 
+async function checkPluginInspectionDisconnect(space: string, stream: string, manager: Awaited<ReturnType<typeof jetstreamManager>>): Promise<void> {
+  const entry = findMesh(space)!;
+  const upstreamPort = Number(new URL(entry.server).port);
+  const subject = `$JS.API.STREAM.INFO.${stream} `;
+  const sockets = new Set<Socket>();
+  let interrupted = false;
+  const relay = createServer((client) => {
+    const upstream = tcpConnect(upstreamPort, "127.0.0.1");
+    for (const socket of [client, upstream]) {
+      sockets.add(socket);
+      socket.once("close", () => { sockets.delete(socket); client.destroy(); upstream.destroy(); });
+      socket.on("error", () => { client.destroy(); upstream.destroy(); });
+    }
+    upstream.pipe(client);
+    let tail = "";
+    client.on("data", (chunk) => {
+      const text = tail + chunk.toString("latin1");
+      if (text.includes(subject)) {
+        interrupted = true;
+        client.destroy();
+        upstream.destroy();
+        return;
+      }
+      tail = text.slice(1 - subject.length);
+      upstream.write(chunk);
+    });
+  });
+  await new Promise<void>((ready, reject) => {
+    relay.once("error", reject);
+    relay.listen(0, "127.0.0.1", ready);
+  });
+  try {
+    const address = relay.address();
+    if (!address || typeof address === "string") throw new Error("the inspection relay did not bind a TCP port");
+    recordMesh({ ...entry, server: `nats://127.0.0.1:${address.port}` });
+    const result = await new Promise<Run>((done) => {
+      execFile(process.execPath, [CLI, "space", "delete", space, "--dry-run", "--json"], { cwd: home, env, timeout: 30_000 }, (error, stdout, stderr) => {
+        let envelope: Envelope | undefined;
+        try { envelope = JSON.parse(stdout) as Envelope; } catch { envelope = undefined; }
+        done({ status: error ? typeof error.code === "number" ? error.code : null : 0, stdout, stderr, env: envelope });
+      });
+    });
+    const remaining = await manager.streams.info(stream);
+    check("a plugin stream inspection disconnect keeps OPERATION_FAILED and exit 5 without deleting history",
+      interrupted && result.status === 5 && result.env?.outcome === "failed" && result.env.error?.code === "OPERATION_FAILED"
+        && remaining.state.messages === 1, { interrupted, run: shown(result), messages: remaining.state.messages });
+  } finally {
+    try { recordMesh(entry); }
+    finally {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((done) => relay.close(() => done()));
+    }
+  }
+}
+
 async function deleteWithPluginHistory(root: string, space: string): Promise<Run> {
   const server = findMesh(space)!.server;
   const auth = (await getSpaceAuth(workspaceSecretStore(root), space))!;
@@ -154,6 +210,7 @@ async function deleteWithPluginHistory(root: string, space: string): Promise<Run
     const preview = cli(home, "space", "delete", space, "--dry-run", "--json");
     const streams = preview.env?.result?.streams as { name: string; messages: number }[] | undefined;
     check("authenticated plugin teardown preview names the exact history and omits the decoy", preview.status === 0 && streams !== undefined && streams.some((entry) => entry.name === names[0] && entry.messages === 1) && !streams.some((entry) => entry.name === names[1]), shown(preview));
+    await checkPluginInspectionDisconnect(space, names[0], manager);
     const deleted = cli(home, "space", "delete", space, "--yes");
     const gone = await manager.streams.info(names[0]).then(() => false, isStreamNotFound);
     const durableGone = await manager.consumers.info(names[0], PLUGIN_FANOUT_DURABLE).then(() => false, isStreamNotFound);

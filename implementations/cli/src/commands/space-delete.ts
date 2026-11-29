@@ -1,6 +1,6 @@
 import * as prompts from "../lib/prompts.js";
 import { Kvm } from "@nats-io/kv";
-import { JetStreamApiCodes, jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
+import { JetStreamApiCodes, JetStreamApiError, jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
 import { PermissionViolationError, type NatsConnection } from "@nats-io/transport-node";
 import { canPrompt } from "./meshes-wizard.js";
 import {
@@ -25,7 +25,11 @@ function scopedDeletionStream(space: string, name: string): boolean {
   return isTransferStream(space, name) || spacePluginStreams(space).includes(name);
 }
 
-function pluginDeletionFailure(space: string, streams: readonly string[], action: string): CommandFailure | undefined {
+function pluginDeletionFailure(error: unknown, space: string, streams: readonly string[], action: string): CommandFailure | undefined {
+  const denied = (cause: unknown) => cause instanceof PermissionViolationError
+    || (cause instanceof JetStreamApiError && cause.api_error.code === 403)
+    || (cause instanceof CommandFailure && (cause.code === "AUTH_REQUIRED" || cause.code === "PERMISSION_DENIED"));
+  if (!denied(error) && !(error instanceof Error && denied(error.cause))) return undefined;
   const plugin = spacePluginStreams(space).find((name) => streams.includes(name));
   if (!plugin) return undefined;
   return new CommandFailure("refused", "AUTH_REQUIRED", `could not ${action} plugin channel history stream ${codeSpan(plugin)}; no delete request was submitted`, { target: { space } });
@@ -247,7 +251,7 @@ async function readSpaceDeletion(name: string, entry = resolveSpaceDeletionEntry
       // not name at mint. Mint a second, exact-name grant; do not widen the first connection.
       const identity = newIdentity();
       const creds = await mintCreds(auth, identity, "teardown", { lifecycleUid: mintLifecycleUid(), transferStreams: transfers }).catch((error: unknown) => {
-        throw pluginDeletionFailure(name, transfers, "mint the exact credential for") ?? error;
+        throw pluginDeletionFailure(error, name, transfers, "mint the exact credential for") ?? error;
       });
       transferConnection = await dialerFor(entry.server)({ servers: entry.server, ...standaloneConnectOpts({ creds, tls: entry.tlsRequired === true }), inboxPrefix: `_INBOX_${identity.id}`, timeout: 2_000, reconnect: false, maxReconnectAttempts: 0 });
       if (transferConnection.info?.server_id !== info.server_id || transferConnection.info?.auth_required !== true)
@@ -265,7 +269,7 @@ async function readSpaceDeletion(name: string, entry = resolveSpaceDeletionEntry
         streams.push({ name: stream, kind, state: "present", messages: observed.state.messages });
       } catch (error) {
         if (!isJetStreamMissing(error, JetStreamApiCodes.StreamNotFound))
-          throw pluginDeletionFailure(name, [stream], "inspect") ?? error;
+          throw pluginDeletionFailure(error, name, [stream], "inspect") ?? error;
         streams.push({ name: stream, kind, state: "absent", messages: null });
       }
     }
@@ -347,7 +351,7 @@ async function applySpaceDeletion(observed: DeletionObservation, progress: Delet
     try {
       const identity = newIdentity();
       credential = { creds: await mintCreds(auth, identity, "teardown", { lifecycleUid: mintLifecycleUid(), transferStreams: transfers }), id: identity.id, account: auth.account.pub };
-    } catch { throw pluginDeletionFailure(result.space, transfers, "mint the exact credential for") ?? new CommandFailure("refused", "AUTH_REQUIRED", "the exact-scope teardown credential could not be minted; no delete request was submitted", { target }); }
+    } catch (error) { throw pluginDeletionFailure(error, result.space, transfers, "mint the exact credential for") ?? new CommandFailure("refused", "AUTH_REQUIRED", "the exact-scope teardown credential could not be minted; no delete request was submitted", { target }); }
   }
   let nc: NatsConnection;
   try {
