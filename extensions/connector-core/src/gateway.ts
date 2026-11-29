@@ -136,13 +136,13 @@ export const NATIVE_GATEWAY_TOOLS: ReadonlySet<string> = new Set([
   "cotal_reconnect",
 ]);
 
-const READ_ONLY = { readOnlyHint: true, destructiveHint: false };
-const ADDITIVE = { readOnlyHint: false, destructiveHint: false };
-const UPDATING = { readOnlyHint: false, destructiveHint: true };
+const READ_ONLY = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
+const ADDITIVE = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
+const UPDATING = { readOnlyHint: false, destructiveHint: true, openWorldHint: false };
 
 // Inbox and wait consume messages, and anycast can cancel a request. Status can change attention,
 // and disconnect, leave and channel mode can remove a connection or subscription. None of those are
-// read-only queries.
+// read-only queries. Sends cannot be recalled, and spawn starts a process on the person's behalf.
 const GATEWAY_ANNOTATIONS: Readonly<Record<string, ToolAnnotations>> = {
   cotal_connect: ADDITIVE,
   cotal_disconnect: UPDATING,
@@ -152,8 +152,8 @@ const GATEWAY_ANNOTATIONS: Readonly<Record<string, ToolAnnotations>> = {
   cotal_roster: READ_ONLY,
   cotal_docs: READ_ONLY,
   cotal_inbox: UPDATING,
-  cotal_send: ADDITIVE,
-  cotal_dm: ADDITIVE,
+  cotal_send: UPDATING,
+  cotal_dm: UPDATING,
   cotal_anycast: UPDATING,
   cotal_status: UPDATING,
   cotal_channel_info: READ_ONLY,
@@ -161,7 +161,7 @@ const GATEWAY_ANNOTATIONS: Readonly<Record<string, ToolAnnotations>> = {
   cotal_channel_mode: UPDATING,
   cotal_join: ADDITIVE,
   cotal_leave: UPDATING,
-  cotal_spawn: ADDITIVE,
+  cotal_spawn: UPDATING,
   cotal_persona: UPDATING,
   cotal_personas: READ_ONLY,
   cotal_despawn: UPDATING,
@@ -779,17 +779,19 @@ export function registerCotalGatewayTools(
 /** How a conversation hears messages when nothing can wake it: the last part of
  *  {@link GATEWAY_INSTRUCTIONS}. */
 export const GATEWAY_LISTENING =
-  "Messages reach you only when you call a tool: to listen, call cotal_wait, which returns as soon as a " +
-  "message arrives. When the person asks you to stay on Cotal or keep listening, call cotal_wait again each " +
-  "time it returns and handle each message as it arrives, until they ask you to stop.";
+  "Without automatic delivery, messages reach you only when you call a tool. When asked to listen, call " +
+  "`cotal_wait`, which returns as soon as a message arrives. If asked to keep listening or stay on Cotal, " +
+  "call it again each time it returns and handle each message as it arrives, until the person asks you to stop.";
 
 /** How a conversation joins and names its connection: the first part of {@link GATEWAY_INSTRUCTIONS}. */
 export const GATEWAY_CONNECTING =
-  "Cotal connects this conversation to the person's Cotal space after they approve its permissions. " +
-  "Call cotal_connect with a short name. If approval is pending, show the person its link and wait for " +
-  "their decision; do not approve for them or poll. Then resume the same request as directed. Only a " +
-  "successful connection returns connection_id, required on every other cotal tool call. Each conversation " +
-  "needs its own connection. Never reuse another conversation's connection_id or approval_id.";
+  "Cotal connects this chat to the person's agents. Use the Cotal tools, never the `cotal` command line. " +
+  "If not connected, call `cotal_connect` first with a short name on the server for the intended mesh. " +
+  "If approval is pending, show the approval link and wait for the person's decision. Never approve for them or poll. " +
+  'For "who is here", call `cotal_roster` after connecting. Call `cotal_wait` only when asked to listen. ' +
+  "After approval, resume the same request as directed. Only a successful connection returns `connection_id`, " +
+  "required on every other Cotal tool call. Each conversation needs its own connection. Never reuse another " +
+  "conversation's `connection_id` or `approval_id`.";
 
 /** The server instructions {@link handleGatewayRequest} sends when the embedder gives none. */
 export const GATEWAY_INSTRUCTIONS = `${GATEWAY_CONNECTING} ${GATEWAY_LISTENING}`;

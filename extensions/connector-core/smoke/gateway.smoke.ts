@@ -285,6 +285,9 @@ try {
 
   // ---- the handler ----
   check("the handler sends the default instructions", a.getInstructions() === GATEWAY_INSTRUCTIONS, a.getInstructions());
+  const lead = a.getInstructions()?.slice(0, 512) ?? "";
+  check("the hosted instruction lead explains which tools to use and when",
+    /never the `cotal` command line\..*`cotal_connect` first.*show the approval link.*Never approve for them.*`cotal_roster`.*`cotal_wait` only when asked to listen\./.test(lead), lead);
   check("the handler's serverInfo names the loaded Cotal release", a.getServerVersion()?.name === "cotal" && a.getServerVersion()?.version === DOCS_VERSION, a.getServerVersion());
   for (const method of ["GET", "DELETE"]) {
     const r = await fetch(url, { method, headers: { authorization: "Bearer tok-a", accept: "text/event-stream, application/json" } });
@@ -305,14 +308,15 @@ try {
   const tools = (await a.listTools()).tools;
   const names = new Set(tools.map((t) => t.name));
   const readOnly = new Set(["cotal_orientation", "cotal_connection_status", "cotal_roster", "cotal_docs", "cotal_channel_info", "cotal_channels"]);
-  const additive = new Set(["cotal_connect", "cotal_send", "cotal_dm", "cotal_join"]);
-  const destructive = new Set(["cotal_disconnect", "cotal_wait", "cotal_inbox", "cotal_anycast", "cotal_status", "cotal_channel_mode", "cotal_leave"]);
+  const additive = new Set(["cotal_connect", "cotal_join"]);
+  const destructive = new Set(["cotal_disconnect", "cotal_wait", "cotal_inbox", "cotal_send", "cotal_dm", "cotal_anycast", "cotal_status", "cotal_channel_mode", "cotal_leave"]);
   check(
-    "every gateway tool declares its read and update effects",
+    "every hosted gateway tool declares its read and update effects and closed world",
     tools.length === readOnly.size + additive.size + destructive.size && tools.every((t) =>
       (readOnly.has(t.name) || additive.has(t.name) || destructive.has(t.name)) &&
       t.annotations?.readOnlyHint === readOnly.has(t.name) &&
-      t.annotations?.destructiveHint === destructive.has(t.name)),
+      t.annotations?.destructiveHint === destructive.has(t.name) &&
+      t.annotations?.openWorldHint === false),
     tools.map((t) => ({ name: t.name, annotations: t.annotations })),
   );
   check("connect and disconnect are offered", names.has("cotal_connect") && names.has("cotal_disconnect"));
