@@ -3300,6 +3300,18 @@ process.stdin.once('data', () => {
             const record = join(home, activationRecord);
             const validRecord = readFileSync(record, "utf8");
             if (deferredActivationEmpty) {
+              const quotedEntry = `'${join(globalPrefix, "bin", "cotal").replaceAll("'", "'\\''")}'`;
+              const terminal = spawn("script", ["-qefc", `${quotedEntry} update --self`, "/dev/null"], { cwd: root, env: { ...env, TERM: "xterm", npm_config_prefix: globalPrefix }, stdio: ["pipe", "pipe", "pipe"], timeout: 90_000 });
+              const prompt = "Stop these agents and continue the update? [y/N]";
+              let terminalText = "", answered = false;
+              terminal.stdout.on("data", chunk => {
+                terminalText += String(chunk);
+                if (!answered && terminalText.includes(prompt)) { answered = true; terminal.stdin.write("n\n"); }
+              });
+              terminal.stderr.on("data", chunk => { terminalText += String(chunk); });
+              const terminalCode = await new Promise<number | null>((resolve, reject) => { terminal.once("error", reject); terminal.once("close", resolve); });
+              const afterDecline = await daemon();
+              check("A terminal retry asks once and preserves the same seat when declined", terminalCode === 0 && answered && terminalText.split(prompt).length === 2 && terminalText.includes(seat) && hint.test(terminalText) && afterDecline.pid === before.pid && afterDecline.agents?.some((row: any) => row.agents?.some((agent: any) => agent.name === seat && agent.lifecycleUid === (started.data as any).lifecycleUid)), { terminalCode, terminalText, afterDecline });
               writeFileSync(record, "{");
               try {
                 const damaged = await installed("update", "--self", "--stop-agents");
@@ -3356,13 +3368,27 @@ if (process.argv.includes('update')) net.Socket.prototype.write = function(chunk
             const after = await daemon();
             check("Current self-update without deferred activation keeps the existing fast path", current.code === 0 && current.text.includes(currentPackages) && !/activation is still waiting|activated installed Cotal|Built-in connectors/.test(current.text) && after.pid === ready.pid && after.version === ready.version && after.generation === undefined, { current, after });
             if (deferredActivationEmpty) {
-              writeFileSync(record, validRecord, { mode: 0o600 });
-              const stopped = await fetch(`http://127.0.0.1:${(upgradeControl!.address() as AddressInfo).port}/stop`);
-              assert.ok(stopped.ok, "fixture service must be stopped before retry");
-              await stopped.text();
+              const stopWithPendingRecord = async () => {
+                writeFileSync(record, validRecord, { mode: 0o600 });
+                const stopped = await fetch(`http://127.0.0.1:${(upgradeControl!.address() as AddressInfo).port}/stop`);
+                assert.ok(stopped.ok, "fixture service must be stopped before retry");
+                await stopped.text();
+              };
+              await stopWithPendingRecord();
               const cold = await installed("update", "--self");
               const running = await daemon();
               check("Pending activation starts the stopped enabled service through the guarded path", cold.code === 0 && cold.text.includes(currentPackages) && !cold.text.includes("activation is still waiting") && running.pid !== ready.pid && running.version === "0.151.3" && running.managers?.some((row: any) => row.space === ON && row.state === "answering"), { cold, running });
+              await stopWithPendingRecord();
+              const vanish = join(root, "deferred-record-vanish.cjs");
+              writeFileSync(vanish, `const fs = require('node:fs'); const read = fs.readFileSync; let reads = 0;
+fs.readFileSync = function(path, ...args) {
+  if (path === ${JSON.stringify(record)} && ++reads === 2) fs.unlinkSync(path);
+  return read.call(this, path, ...args);
+};
+require('node:module').syncBuiltinESMExports();`);
+              const vanished = await installedWithEnv({ NODE_OPTIONS: `--require=${vanish}` }, "update", "--self");
+              const startedAfterRemoval = await daemon();
+              check("An activation record removed during retry falls through to guarded startup", vanished.code === 0 && vanished.text.includes(currentPackages) && !/activation is still waiting|activated installed Cotal/.test(vanished.text) && !existsSync(record) && startedAfterRemoval.pid !== running.pid && startedAfterRemoval.version === "0.151.3" && startedAfterRemoval.managers?.some((row: any) => row.space === ON && row.state === "answering"), { vanished, startedAfterRemoval });
             }
           } finally { await request("stop", { name: seat }).catch(() => {}); }
           return;
