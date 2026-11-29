@@ -113,6 +113,7 @@ const env: Record<string, string> = {
   COTAL_SKIP_CONNECTOR_SEED: "1",
   COTAL_SKIP_ASSIST: "1",
   COTAL_NO_UPDATE_CHECK: "1",
+  DO_NOT_TRACK: "1",
   PATH: [bin, ...(process.platform === "win32" ? [join(process.execPath, "..")] : [])].join(delimiter),
   TERM: "xterm-256color",
 };
