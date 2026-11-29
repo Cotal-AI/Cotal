@@ -979,7 +979,7 @@ export class MeshAgent extends EventEmitter {
   async roleHolders(role: string): Promise<{ id: string; name: string }[] | undefined> {
     const { roster, failure } = await this.readRoster();
     if (failure) return undefined;
-    return roster.filter((p) => p.card.role === role && p.status !== "offline").map((p) => ({ id: p.card.id, name: p.card.name }));
+    return roster.filter((p) => p.card.role === role && p.status !== "offline" && p.status !== "asleep").map((p) => ({ id: p.card.id, name: p.card.name }));
   }
 
   private managerCallBearer(argv: string[], signal?: AbortSignal): Promise<string> {
@@ -1013,7 +1013,7 @@ export class MeshAgent extends EventEmitter {
     let dropBearer: (() => void) | undefined;
     if (seatRead) {
       const roster = await this.ep.readPresence();
-      const live = roster.filter(p => p.status !== "offline" &&
+      const live = roster.filter(p => p.status !== "offline" && p.status !== "asleep" &&
         (!this.config.userAuth || p.card.id.startsWith(`${this.config.userAuth.owner}.`)));
       const peer = resolvePeerInRoster(live, args!.name as string);
       if (!peer) throw new EpEnvelopeError("not-found", `no agent ${JSON.stringify(args!.name)} is held in live presence`, undefined, "not-executed");

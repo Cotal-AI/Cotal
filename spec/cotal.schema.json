@@ -504,6 +504,20 @@
           "$ref": "#/definitions/PresenceRuntime",
           "description": "The process that publishes this record, with its observed start. Status, activity, heartbeats and reconnects inside the process leave it unchanged; a new process publishes a new one. An offline record keeps it to name the process that went away, so it dates a running duration only while the record is live. Missing means the publisher reports none: unknown, not zero."
         },
+        "sleep": {
+          "description": "Start of the current sleep, in epoch milliseconds. Present only on an asleep record.",
+          "properties": {
+            "at": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 8640000000000000
+            }
+          },
+          "required": [
+            "at"
+          ],
+          "type": "object"
+        },
         "status": {
           "$ref": "#/definitions/PresenceStatus"
         },
@@ -639,11 +653,12 @@
       "type": "string"
     },
     "PresenceStatus": {
-      "description": "Lifecycle status of a participant.\n- `idle`: connected, no active task\n- `waiting`: blocked — awaiting input, approval, or a peer\n- `working`: actively executing a task / in a turn\n- `offline`: disconnected or heartbeat lapsed (derived by observers, not self-set while live)",
+      "description": "Lifecycle status of a participant.\n- `idle`: connected, no active task\n- `waiting`: blocked — awaiting input, approval, or a peer\n- `working`: actively executing a task / in a turn\n- `asleep`: addressable under the same lifecycle, but not running\n- `offline`: disconnected or heartbeat lapsed (derived by observers, not self-set while live)",
       "enum": [
         "idle",
         "waiting",
         "working",
+        "asleep",
         "offline"
       ],
       "type": "string"

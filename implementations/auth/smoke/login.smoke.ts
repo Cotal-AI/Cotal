@@ -400,6 +400,7 @@ console.log("C2) advertised space catalog cache");
   let credentialRequests = 0;
   let conditional = 0;
   let failCatalog = false;
+  let rejectSession = false;
   let invalidCatalog = false;
   let foreignTrust: "idp" | "issuer" | "endpoint" | undefined;
   let advertiseCatalog = true;
@@ -422,6 +423,7 @@ console.log("C2) advertised space catalog cache");
     if (req.url === "/spaces") {
       catalogRequests++;
       if (req.headers["if-none-match"] === '"v1"') conditional++;
+      if (rejectSession) return void res.writeHead(401).end();
       if (failCatalog) return void res.writeHead(503).end();
       if (invalidCatalog) {
         res.writeHead(200, { "content-type": "application/json", etag: '"bad"' });
@@ -481,6 +483,12 @@ console.log("C2) advertised space catalog cache");
   check("a snapshot younger than five seconds makes zero requests", warm[0]?.state === "fresh" && tokenRequests === 1 && catalogRequests === 1, warm);
   const priorHome = process.env.COTAL_HOME;
   process.env.COTAL_HOME = catalogDir;
+  rejectSession = true;
+  const rejected = await syncMod.sync({ positionals: [], raw: [], values: { idp: catalogIdp, json: true } }).then(() => undefined, (e: unknown) => e);
+  check("sync classifies a real catalog 401 as a rejected sign-in, with a scoped retry",
+    (await import("@cotal-ai/workspace")).isCommandFailure(rejected) && rejected.code === "AUTH_REQUIRED" &&
+    rejected.remedy?.includes(`cotal sync --idp ${catalogIdp}`) === true && !rejected.remedy.includes("check the IdP is reachable"));
+  rejectSession = false;
   await prepareCatalogTargets({ idpUrl: catalogIdp, force: true });
   const discoveredRequired = (await import("@cotal-ai/workspace")).findMesh("shared_project");
   check("catalog reconciliation preserves registration.policy.events required",

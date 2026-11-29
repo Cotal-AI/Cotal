@@ -186,6 +186,6 @@ export async function spawnLaunchPreview(args: Pick<ParsedArgs, "positionals"> &
 }
 
 function previewPersonaReadFailure(path: string, code: string | undefined, target: object): CommandFailure {
-  if (code === "ENOTDIR") return nonDirectoryPersonaPath(path, target);
+  if (code === "ENOTDIR") return localDiagnostic(nonDirectoryPersonaPath(path, target));
   return new CommandFailure("refused", "PERMISSION_DENIED", `cannot read persona: ${path}`, { target });
 }

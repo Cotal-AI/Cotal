@@ -106,6 +106,8 @@ That sign-in runs in a terminal. It installs Cotal with `curl -fsSL https://get.
 | Deleting a session | Hides that agent run from the list. The agent keeps running. |
 
 A later prompt sent as a `turn` joins the agent's queue, as one of the agent's own commands does. While the agent finishes earlier work, the prompt waits there and its turn stays open, however long that takes. The turn shows only the agent's run for that prompt.
+A new prompt to an asleep agent fails without sending input. Ask the Manager that holds the agent to wake it.
+If an agent goes to sleep during a prompt, the prompt fails as soon as the client sees the change. The agent may still finish the work when it wakes. Both failures carry `L4030` in the error data.
 If the agent does not start working on a later prompt within 30 seconds of taking it, or of having it typed in, the turn ends with a note saying so.
 The agent still has the prompt, and answers it when it gets to it.
 
