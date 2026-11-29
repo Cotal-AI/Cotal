@@ -194,7 +194,7 @@
   "packages/core/smoke/backup-live.smoke.ts": 13,
   "packages/core/smoke/chat-history-limit.smoke.ts": 5,
   "packages/core/smoke/conditional-dlv.smoke.ts": 1,
-  "packages/core/smoke/delete-space-auth.smoke.ts": 1,
+  "packages/core/smoke/delete-space-auth.smoke.ts": 3,
   "packages/core/smoke/delivery-lease.smoke.ts": 3,
   "packages/core/smoke/delivery-reconnect.smoke.ts": 2,
   "packages/core/smoke/deprovision-agent-auth.smoke.ts": 2,
