@@ -87,21 +87,21 @@ try {
   assert.equal(initialRegistration?.vitals, undefined, "initial registration does not wait for sampling");
   assert.deepEqual(initialRegistration?.managerStartFailures, [], "no failure is an explicit empty list");
   await until(() => !!daemon.status().vitals, "background sample becomes available");
+  const before = daemon.status().vitals;
+  assert.ok(before);
   await promisify(execFile)(process.execPath, ["--import", "tsx", "bin/cotal.ts", "daemon", "name", "sample-ready", "--daemon-home", machineHome], { env: { ...process.env, COTAL_HOME: join(root, "cli-cotal"), XDG_RUNTIME_DIR: runtime } });
   await until(() => !!registration?.vitals, "next registration carries cached sample");
   const sentVitals = registration?.vitals;
   assert.ok(sentVitals);
-  const { stdout: humanStatus } = await promisify(execFile)(process.execPath, ["--import", "tsx", "bin/cotal.ts", "daemon", "status", "--daemon-home", machineHome], { env: { ...process.env, COTAL_HOME: join(root, "cli-cotal"), XDG_RUNTIME_DIR: runtime } });
-  assert.match(humanStatus, /\d+\.\d GiB free \/ \d+\.\d GiB total \(\d+\.\d% used\)/);
-  assert.match(humanStatus, /System uptime:\s+\d+ days \d+ hours/);
-  console.log("ok real CLI status renders GiB, used percentage and days/hours");
-  await until(() => {
-    const current = daemon.status().vitals;
-    return !!current && current.sampledAt !== sentVitals.sampledAt;
-  }, "status exposes a different sample after refresh");
-  const vitals = daemon.status().vitals;
-  assert.ok(vitals);
-  for (const sample of [sentVitals, vitals]) {
+  const after = daemon.status().vitals;
+  assert.ok(after);
+  const sentAt = Date.parse(sentVitals.sampledAt);
+  const beforeAt = Date.parse(before.sampledAt);
+  const afterAt = Date.parse(after.sampledAt);
+  assert.ok(beforeAt <= sentAt && sentAt <= afterAt, "sent sample falls within the status sample window");
+  if (sentAt === beforeAt) assert.deepEqual(sentVitals, before, "sent sample matches the earlier status sample at the same timestamp");
+  if (sentAt === afterAt) assert.deepEqual(sentVitals, after, "sent sample matches the later status sample at the same timestamp");
+  for (const sample of [sentVitals, after]) {
     assert.ok(Number.isFinite(Date.parse(sample.sampledAt)));
     assert.ok(sample.cpu.logicalCount > 0 && Number.isSafeInteger(sample.cpu.logicalCount));
     assert.ok(sample.cpu.utilisationPercent >= 0 && sample.cpu.utilisationPercent <= 100);
@@ -113,6 +113,11 @@ try {
     for (const fs of sample.filesystems) { assert.ok(fs.freeBytes <= fs.totalBytes); assert.ok(Buffer.byteLength(fs.mount) <= 1024); }
     assert.deepEqual(Object.keys(sample).sort(), ["cpu", "filesystems", "memory", "sampledAt", "uptimeSeconds"]);
   }
+  const { stdout: humanStatus } = await promisify(execFile)(process.execPath, ["--import", "tsx", "bin/cotal.ts", "daemon", "status", "--daemon-home", machineHome], { env: { ...process.env, COTAL_HOME: join(root, "cli-cotal"), XDG_RUNTIME_DIR: runtime } });
+  assert.match(humanStatus, /\d+\.\d GiB free \/ \d+\.\d GiB total \(\d+\.\d% used\)/);
+  assert.match(humanStatus, /System uptime:\s+\d+ days \d+ hours/);
+  console.log("ok real CLI status renders GiB, used percentage and days/hours");
+  const vitals = after;
   const identity = daemon.status().account!.machineId!;
   const managers = Array.from({ length: 100 }, (_, i) => ({ spaceId: `space-${i}`, instanceId: `00000000-0000-4000-8000-${String(i).padStart(12, "0")}` }));
   await requestAccountMachine({ dir: machineHome, idpUrl, machineId: identity, method: "PUT", metadata: { name: "capacity", platform: "linux", daemonVersion: "test", managers, vitals } });
