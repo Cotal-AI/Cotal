@@ -295,8 +295,10 @@ cotal spawn --harness claude --opt permission-mode=default
 
 For an unattended agent, arrange a way to answer prompts before using that mode.
 A launch with the [`askPermissions` field](connectors.mdx#opt-in-launch-fields) starts in that mode without `--opt`.
-In a prompting mode, a managed seat pre-allows only the [listed Cotal mesh tools](claude-connector-reference.mdx#tool-permissions).
-Agent and persona management, starting runs, and calling service endpoints still follow Claude's permission settings and can ask.
+Managed seats in `default` and `acceptEdits` pre-allow the tools below. Other calls, including role requests, still follow Claude's permission settings and can ask. Cotal adds no rules for its tools in `plan`, `dontAsk`, `auto`, or `bypassPermissions`.
+
+Cotal tools pre-allowed: `cotal_channel_info`, `cotal_channel_mode`, `cotal_channels`, `cotal_connection_status`, `cotal_dm`, `cotal_docs`, `cotal_inbox`, `cotal_join`, `cotal_leave`, `cotal_orientation`, `cotal_reconnect`, `cotal_roster`, `cotal_send`, `cotal_status`, `cotal_yield`.
+
 The agent's owner can answer prompts from another session while Claude's dialog stays open.
 See [Tool permissions](claude-connector-reference.mdx#tool-permissions).
 Native `--opt` values carry host-launch authority. See [Launch agents](launch-agents.mdx#set-launch-options).

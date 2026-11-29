@@ -23,8 +23,9 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { discardLaunchArtifacts, LAUNCH_MATERIAL_ENV, readLaunchMaterial } from "@cotal-ai/core";
-import { CLAUDE_MESH_AUTO_ALLOWED_TOOLS, configFromEnv, cotalToolSpecs } from "@cotal-ai/connector-core";
+import { configFromEnv, cotalToolSpecs } from "@cotal-ai/connector-core";
 import { claudeConnector, CLAUDE_PROVIDER_KEYS } from "../src/extension.js";
+import { CLAUDE_MESH_AUTO_ALLOWED_TOOLS } from "../src/mesh-permissions.js";
 
 // Each launch makes its private directories under the temp dir, and nothing here starts a child to
 // remove them, so they go in a scratch temp dir this suite removes.
@@ -241,13 +242,34 @@ check("a managed seat in an explicit prompting mode pre-allows exactly the named
 check("default bypass mode and a foreground launch do not add a Cotal MCP allow rule",
   [defaultArgs, foregroundArgs].every((args) => allowedMeshTools(args).length === 0));
 
-const prompting = ["cotal_describe", "cotal_despawn", "cotal_endpoints", "cotal_feedback", "cotal_invoke",
-  "cotal_persona", "cotal_personas", "cotal_run", "cotal_spawn"];
 const offered = cotalToolSpecs(configFromEnv({ COTAL_NAME: "smoke", COTAL_SPACE: "smoke" }), "claude-code")
   .map(({ name }) => name).sort();
-const classified = [...CLAUDE_MESH_AUTO_ALLOWED_TOOLS, ...prompting].sort();
+const classifications = ["tool-specs", "tool-specs-inbox", "tool-specs-manager"].flatMap((file) => {
+  const source = readFileSync(new URL(`../../connector-core/src/${file}.ts`, import.meta.url), "utf8");
+  return [...source.matchAll(/name: "(cotal_[a-z_]+)",\s*claudePermission: "(mesh|native)"/g)];
+});
+const classified = classifications.map(([, name]) => name).sort();
+const meshNames = [...CLAUDE_MESH_AUTO_ALLOWED_TOOLS].sort();
 check("every managed tool has exactly one deliberate permission classification",
   JSON.stringify(offered) === JSON.stringify(classified), { offered, classified });
+check("only tools classified for mesh access are named in the private launch allowlist",
+  JSON.stringify(classifications.filter(([, , permission]) => permission === "mesh").map(([, name]) => name).sort()) === JSON.stringify(meshNames));
+
+for (const page of ["claude-connector-reference", "connect-claude", "connectors"]) {
+  const text = readFileSync(new URL(`../../../docs/${page}.mdx`, import.meta.url), "utf8");
+  const lists = text.split("Cotal tools pre-allowed: ").slice(1).map((part) =>
+    [...(part.split("\n", 1)[0] ?? "").matchAll(/`(cotal_[a-z_]+)`/g)].map((m) => m[1]).sort());
+  check(`${page} names exactly the pre-allowed Cotal tools`, lists.length === 1 && JSON.stringify(lists[0]) === JSON.stringify(meshNames), lists);
+}
+
+for (const mode of ["acceptEdits", "plan", "dontAsk", "auto", "bypassPermissions", "future-mode"]) {
+  const spec = claudeConnector.buildLaunch({ space: "smoke", name: "claude-mode", events: false, cwd: managedCwd,
+    launchOptions: { "permission-mode": mode } });
+  const addsMeshRules = mode === "acceptEdits";
+  check(`a managed ${mode} launch keeps its native mode and only adds explicitly scoped rules`,
+    permissionModes(spec.args)[0] === mode && JSON.stringify(allowedMeshTools(spec.args)) === JSON.stringify(addsMeshRules ? expectedMeshRules : []), spec.args);
+  discardLaunchArtifacts(spec.artifacts ?? []);
+}
 
 for (const key of ["allowedTools", "allowed-tools"]) {
   const own = claudeConnector.buildLaunch({ space: "smoke", name: "claude-own-allow", events: false, cwd: managedCwd,
@@ -258,6 +280,11 @@ for (const key of ["allowedTools", "allowed-tools"]) {
       allowedTools(own.args).includes("Bash(touch *)") && allowedMeshTools(own.args).length === expectedMeshRules.length &&
       own.args[own.args.indexOf("--disallowedTools") + 1] === "mcp__cotal__cotal_inbox", own.args);
   discardLaunchArtifacts(own.artifacts ?? []);
+  const empty = claudeConnector.buildLaunch({ space: "smoke", name: "claude-empty-allow", events: false, cwd: managedCwd,
+    launchOptions: { "permission-mode": "default", [key]: "" } });
+  check(`an empty ${key} value reaches Claude as a bare flag without automatic mesh rules`,
+    empty.args.at(-1) === `--${key}` && allowedMeshTools(empty.args).length === 0, empty.args);
+  discardLaunchArtifacts(empty.artifacts ?? []);
 }
 const skippedArgs = claudeConnector.buildLaunch({
   space: "smoke",

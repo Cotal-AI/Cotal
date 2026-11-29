@@ -59,6 +59,7 @@ const WT = resolve(import.meta.dirname, "..", "..");
 const PLUGIN_ROOT = join(WT, "extensions", "connector-claude-code");
 const HOOK = join(PLUGIN_ROOT, "dist", "hook.cjs");
 const SEAT_ENTRY = join(PLUGIN_ROOT, "dist", "seat.cjs");
+// Pin the current Claude model so live runs do not depend on a moving model alias.
 const MODEL = process.env.CLAUDE_PROMPTS_MODEL?.trim() || "claude-opus-5-5";
 const ONLY = new Set((process.env.CLAUDE_PROMPTS_CASES ?? "").split(",").map((s) => s.trim()).filter(Boolean));
 const LOG_DIR = process.env.CLAUDE_PROMPTS_LOG_DIR?.trim() || undefined;
@@ -712,6 +713,27 @@ const cases: Case[] = [
     },
   },
   {
+    name: "managed-mesh-modes",
+    run: async (name) => {
+      for (const mode of ["acceptEdits", "plan", "dontAsk"]) {
+        const s = await launch(name, { managed: true, launchOptions: { "permission-mode": mode } });
+        await s.say(ORIENTATION_PROMPT);
+        const result = await until(() => {
+          if (permissionRequested(s, ORIENTATION_TOOL)) return "prompted";
+          if (!hooksOf(s, "Stop").length || s.presence()?.status !== "idle") return undefined;
+          if (gotOrientation(s)) return "completed";
+          if (toolResults(s, ORIENTATION_TOOL).some((response) => JSON.stringify(response)?.includes("don't ask mode"))) return "denied";
+          return undefined;
+        }, 30_000);
+        const expected = mode === "plan" ? "prompted" : mode === "dontAsk" ? "denied" : "completed";
+        check(`${name}: orientation in ${mode} is ${expected}`,
+          result === expected && (expected === "prompted" || (await list(s)).open.length === 0),
+          { result, screen: s.screen() });
+        await s.close();
+      }
+    },
+  },
+  {
     name: "managed-mesh-permission-boundary",
     run: async (name) => {
       const f = target("operator-allow");
@@ -726,6 +748,14 @@ const cases: Case[] = [
           hook?.event.tool_name === "mcp__cotal__cotal_endpoints" && p.state.kind === "open" &&
           (await until(() => s.presence()?.condition?.code === "approval", 10_000)) === true, p);
         await answer(s, p, "deny");
+        if (await idle(s)) {
+          const { p: rolePrompt, hook: roleHook } = await ask(s, "Call cotal_anycast once with seq 1 to read a role request status, then reply done.");
+          check(`${name}: anycast follows Claude's native permission rules`,
+            roleHook?.event.tool_name === "mcp__cotal__cotal_anycast" && rolePrompt.state.kind === "open", rolePrompt);
+          await answer(s, rolePrompt, "deny");
+        } else {
+          throw new Error(`${name}: Claude did not finish the endpoint inventory turn`);
+        }
       }
       await s.close();
 

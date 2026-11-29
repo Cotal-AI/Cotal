@@ -356,27 +356,6 @@ function sendChannelRefusal(channel: string): string | undefined {
   return `"${channel}" is a pattern, and a post goes to one concrete channel. ${reach}To reach several channels, post to each by name; cotal_channels lists the existing ones. Nothing was sent.`;
 }
 
-/** Tools a managed Claude seat may use without asking to maintain its own mesh connection and
- *  talk to peers. Keep this explicit: a new tool follows Claude's permission rules by default. */
-export const CLAUDE_MESH_AUTO_ALLOWED_TOOLS = [
-  "cotal_anycast",
-  "cotal_channel_info",
-  "cotal_channel_mode",
-  "cotal_channels",
-  "cotal_connection_status",
-  "cotal_dm",
-  "cotal_docs",
-  "cotal_inbox",
-  "cotal_join",
-  "cotal_leave",
-  "cotal_orientation",
-  "cotal_reconnect",
-  "cotal_roster",
-  "cotal_send",
-  "cotal_status",
-  "cotal_yield",
-] as const;
-
 /** The full Cotal tool set for a given config. Renderers iterate this; `source` names the
  *  hosting connector and is stamped onto outgoing feedback. An explicit env restricts feedback's
  *  Git lookup to its global config; omitted preserves process inheritance and repository lookup.
@@ -409,7 +388,7 @@ export function cotalToolSpecs(
   const defaultChannel = defaultSendChannel(config, config.subscribe);
   const specs: CotalToolSpecDecl[] = [
     {
-      name: "cotal_orientation",
+      name: "cotal_orientation", claudePermission: "mesh",
       title: "Cotal: orient (who you are & what you can do)",
       description:
         "Your orientation card: who you are (bound state, display name/role, owner+actor principal, lifecycle and replacement identity, space), the recorded model pin if one was set, the channels you can read and post to, " +
@@ -427,7 +406,7 @@ export function cotalToolSpecs(
       },
     },
     {
-      name: "cotal_connection_status",
+      name: "cotal_connection_status", claudePermission: "mesh",
       title: "Cotal: connection status",
       description:
         "Report this session's mesh connection as one of six states, plus the raw facts it is " +
@@ -521,7 +500,7 @@ export function cotalToolSpecs(
       },
     },
     {
-      name: "cotal_docs",
+      name: "cotal_docs", claudePermission: "mesh",
       title: "Cotal: read the docs (version-exact)",
       description:
         "Read the authoritative Cotal docs bundled with this installed version: the wire spec, the " +
@@ -556,7 +535,7 @@ export function cotalToolSpecs(
       },
     },
     {
-      name: "cotal_roster",
+      name: "cotal_roster", claudePermission: "mesh",
       title: "Cotal: who's present",
       description:
         "List the agents currently present in your Cotal space, with their role, status, and current activity. A name that is only whitespace is shown as that participant's id.",
@@ -606,7 +585,7 @@ export function cotalToolSpecs(
     },
     ...inboxToolSpecs(emptyInboxNote),
     {
-      name: "cotal_send",
+      name: "cotal_send", claudePermission: "mesh",
       title: "Cotal: broadcast to a channel",
       description:
         "Post to a channel. Use it for anything more than one agent could use, now or later: briefs, plans, status, decisions, results. " +
@@ -653,7 +632,7 @@ export function cotalToolSpecs(
       },
     },
     {
-      name: "cotal_dm",
+      name: "cotal_dm", claudePermission: "mesh",
       title: "Cotal: direct-message a peer",
       description:
         "Private message to one agent. Other agents can't read it. It wakes that agent even in dnd. An offline recipient can receive it only if the same lifecycle reconnects and its inbox still exists. " +
@@ -701,7 +680,7 @@ export function cotalToolSpecs(
       },
     },
     {
-      name: "cotal_anycast",
+      name: "cotal_anycast", claudePermission: "native",
       title: "Cotal: ask any agent of a role",
       description:
         "Ask whoever holds a role. Use it only when the team was built for it, with agents that hold the role to take requests, such as a pool of reviewers started with cotal_spawn and role. " +
@@ -756,7 +735,7 @@ export function cotalToolSpecs(
       },
     },
     {
-      name: "cotal_status",
+      name: "cotal_status", claudePermission: "mesh",
       title: "Cotal: set your status / attention",
       description:
         "Set your presence status (what you're doing, so peers can see) and/or your attention mode (how much peer traffic interrupts you). Both are optional: pass only the one you want to change; with neither, it reports your current status and attention. A connector that sees your turns also sets status itself, working when a turn starts and idle when it ends, so a status you set holds until your next turn starts. This changes presence only and does not complete a workflow turn.",
@@ -793,7 +772,7 @@ export function cotalToolSpecs(
       },
     },
     {
-      name: "cotal_channel_info",
+      name: "cotal_channel_info", claudePermission: "mesh",
       title: "Cotal: what a channel is for",
       description:
         "Read a channel's purpose and notes before you first post there.",
@@ -809,7 +788,7 @@ export function cotalToolSpecs(
       },
     },
     {
-      name: "cotal_channels",
+      name: "cotal_channels", claudePermission: "mesh",
       title: "Cotal: list channels",
       description:
         "List the channels you are on or may join, with each one's purpose. Check here before making a new channel, and follow the names the space already uses.",
@@ -889,7 +868,7 @@ export function cotalToolSpecs(
       },
     },
     {
-      name: "cotal_channel_mode",
+      name: "cotal_channel_mode", claudePermission: "mesh",
       title: "Cotal: silence or mute a channel",
       description:
         "Set how a single channel interrupts you: your per-channel attention, more specific than cotal_status. " +
@@ -920,7 +899,7 @@ export function cotalToolSpecs(
       },
     },
     {
-      name: "cotal_join",
+      name: "cotal_join", claudePermission: "mesh",
       title: "Cotal: join a channel",
       description:
         "Join a channel to see its posts. If the channel replays history, you also get its recent posts as catch-up. Join the channel of every task you are part of. You can join only channels your read permission covers. " +
@@ -970,7 +949,7 @@ export function cotalToolSpecs(
       },
     },
     {
-      name: "cotal_leave",
+      name: "cotal_leave", claudePermission: "mesh",
       title: "Cotal: leave a channel",
       description:
         "Leave a channel when you are done with its task. You stay reachable by DM and anycast. Posts already waiting from it stop entering your turns and stay readable with cotal_inbox; a mention of you still does.",
@@ -988,7 +967,7 @@ export function cotalToolSpecs(
     },
     ...managerToolSpecs(config, source, env),
     {
-      name: "cotal_endpoints",
+      name: "cotal_endpoints", claudePermission: "native",
       title: "Cotal: list the endpoints you can call",
       description:
         "List the endpoints registered in this space that this session can call, and for each one the commands its grants cover and the request forms they allow. The space's registry answers from the grants recorded when this session's credential was issued, so the broker or the endpoint can still refuse a listed command. Endpoints where this session holds no command are left out, and so are endpoints whose command declarations cannot be read. A command whose grants are too many to list form by form is named under `unprojected`. On a user-auth mesh manager commands ride a separate manager-call credential; pass view=\"manager\" to list what that credential can call. Call cotal_describe for a command's input schema. A page holds up to 100 endpoints; pass the previous page's `next` as `after` for the next one.",
@@ -1022,7 +1001,7 @@ export function cotalToolSpecs(
       },
     },
     {
-      name: "cotal_describe",
+      name: "cotal_describe", claudePermission: "native",
       title: "Cotal: describe an endpoint",
       description:
         "List the commands a registered endpoint serves, as this session's credential sees them: each command's capability, whether it is targeted, and its input schema. The surface comes from the endpoint's describe reply and the content-addressed contract store, digest-verified, never from the endpoint's own claims. Read it before cotal_invoke, with the same instance if you pass one.",
@@ -1053,7 +1032,7 @@ export function cotalToolSpecs(
       },
     },
     {
-      name: "cotal_invoke",
+      name: "cotal_invoke", claudePermission: "native",
       title: "Cotal: invoke an endpoint command",
       description:
         "Call one command on a registered endpoint with JSON arguments, over this session's own connection and grants. The arguments are checked against the command's digest-verified input schema before anything is sent, and the reply against its output schema. A failure reports its code and outcome: `not-executed` means the command did not run; `unknown` means it may have. Do not repeat a call whose outcome is unknown without checking first.",
@@ -1089,7 +1068,7 @@ export function cotalToolSpecs(
       },
     },
     {
-      name: "cotal_reconnect",
+      name: "cotal_reconnect", claudePermission: "mesh",
       title: "Cotal: reconnect to the mesh",
       description:
         "Tear down and rebuild this session's mesh connection in-process: the manual recovery path when the connection has wedged (the counterpart to Claude Code's /mcp reconnect, and a complement to the automatic self-heal). Zero-argument and local only; it does not ride the mesh link. Returns a one-line status. If channel drop tracking is exhausted, reports transport recovery with persistent channel degradation and the need to restart the session. Direct messages, anycast and fresh unmuted mentions remain available. On an authenticated mesh, if this session's direct-message inbox is gone from the broker, reports that reconnecting cannot restore it and that restarting or respawning the session does.",
@@ -1112,5 +1091,5 @@ export function cotalToolSpecs(
     .filter((spec) => canSpawn || (spec.name !== "cotal_spawn" && spec.name !== "cotal_persona" && spec.name !== "cotal_personas"))
     .filter((spec) => canRun || spec.name !== "cotal_run")
     .filter((spec) => !offered || offered.has(spec.name))
-    .map((spec) => ({ ...spec, schema: z.strictObject(spec.schema ?? {}) }));
+    .map(({ claudePermission: _classification, ...spec }) => ({ ...spec, schema: z.strictObject(spec.schema ?? {}) }));
 }

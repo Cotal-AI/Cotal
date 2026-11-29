@@ -47,9 +47,9 @@ claude --mcp-config '{"mcpServers":{"cotal":{…}}}' \
   not covered by these rules.
 
 - **Tool permissions.** A managed seat defaults to `--permission-mode bypassPermissions`.
-  To enable prompts, pass `--opt permission-mode=default` or another mode that asks. The connector
-  pre-allows only the [mesh tools listed below](#tool-permissions) on those launches. Claude still
-  applies its deny rules and managed policy. The connector adds the
+  To enable prompts, pass `--opt permission-mode=default`. The connector pre-allows the
+  [listed Cotal tools](#tool-permissions) in `default` and `acceptEdits`. A Claude
+  `permissions.deny` rule passed through `--settings` can still block a listed tool. The connector adds the
   bypass default only when the launch options carry neither `permission-mode` nor
   `dangerously-skip-permissions`. A foreground `cotal spawn` runs in your terminal, so it keeps
   Claude's own permission mode and you answer its prompts there. With a mode that asks, the agent's
@@ -705,19 +705,27 @@ A seat that Cotal launched serves Claude's tool permissions on its own `agent`
 endpoint ([SPEC §13.22](../SPEC.md#1322-the-agent-endpoint)). The agent's owner can read and answer
 them from another session. No Manager has to run, and nothing is stored on the broker. A managed seat
 launches with `bypassPermissions` and asks nothing, so launch it with `askPermissions`, or pass
-`--opt permission-mode=default` or another mode that asks. The managed seat pre-allows these Cotal tools:
+`--opt permission-mode=default`.
 
-- Presence and connection: `cotal_orientation`, `cotal_connection_status`, `cotal_reconnect`, `cotal_roster`, `cotal_status`.
-- Messages: `cotal_inbox`, `cotal_send`, `cotal_dm`, `cotal_anycast`.
-- Channels: `cotal_channels`, `cotal_channel_info`, `cotal_channel_mode`, `cotal_join`, `cotal_leave`.
-- Help and workflow replies: `cotal_docs`, `cotal_yield`.
+Cotal tools pre-allowed: `cotal_channel_info`, `cotal_channel_mode`, `cotal_channels`, `cotal_connection_status`, `cotal_dm`, `cotal_docs`, `cotal_inbox`, `cotal_join`, `cotal_leave`, `cotal_orientation`, `cotal_reconnect`, `cotal_roster`, `cotal_send`, `cotal_status`, `cotal_yield`.
+
+| Claude mode | Cotal tool permission |
+| --- | --- |
+| `default` (including `askPermissions`) and `acceptEdits` | Claude asks for orientation without the exemption. Managed seats pre-allow the listed tools and keep Claude's permission behavior for other calls. |
+| `plan` | Claude still asks for orientation even with an exact allow rule. Cotal adds no rules for its tools in this mode. |
+| `dontAsk` | Claude refuses calls that it has not allowed instead of prompting. Cotal adds no allow rules for its tools. |
+| `auto` | Claude decides whether to run a call. Cotal adds no allow rules for its tools. |
+| `bypassPermissions` | Claude does not prompt. Cotal adds no allow rules for its tools. |
 
 `cotal_wait` is a conversation gateway tool and is not offered on a managed seat. Personal
 connections and disconnections are also outside this launch rule. Other Cotal tools, including
-agent and persona management, starting runs, feedback, and service endpoint calls, still follow
-Claude's permission settings and can leave the seat waiting for its owner to answer. Claude still
-applies its deny rules and managed policy to the listed tools. Operator `allowedTools` rules are
-added to the same native flag.
+`cotal_anycast`, agent and persona management, starting runs, feedback, and service endpoint calls,
+still follow Claude's permission settings and can leave the seat waiting for its owner to answer.
+`cotal_yield` can hand off an assigned turn, and `cotal_docs` can fetch documentation when asked to refresh.
+A `permissions.deny` rule passed through `--settings` can block a listed tool. Organization-managed
+permission policy was not tested separately. Cotal combines nonempty operator `allowedTools` rules
+with the listed tools. An empty value goes to Claude as a bare flag without the automatic mesh rules.
+Claude Code 2.1.330 rejects that flag with a missing-argument error.
 
 The plugin registers `PermissionRequest` with a timeout of 2147483 seconds, the longest Claude
 accepts. The hook relay keeps its 2-second deadline for the dial and the connector's proof, and then

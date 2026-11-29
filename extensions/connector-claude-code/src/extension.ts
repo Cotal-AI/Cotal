@@ -1,13 +1,14 @@
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { discardLaunchArtifacts, loadAgentFile, registry, writeLaunchArtifact, type Connector, type CommandListOpts, type LaunchOpts, type LaunchSpec } from "@cotal-ai/core";
-import { aclEnv, CLAUDE_MESH_AUTO_ALLOWED_TOOLS, connectorLaunchOptions, controlEndpoint, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv, mcpServerEnvKeys, nameEnv } from "@cotal-ai/connector-core";
+import { aclEnv, connectorLaunchOptions, controlEndpoint, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv, mcpServerEnvKeys, nameEnv } from "@cotal-ai/connector-core";
 import { carriedForkRecord, claudeResumeTranscript, placeCarried, refuseCarriedLaunch } from "./carried.js";
 import { CLAUDE_READY_TEXTS, CLAUDE_STARTUP_BLOCKERS, CLAUDE_WORKSPACE_TRUST_REPLIES } from "./trust.js";
 import { assertChannelServerDeclared, claudeUserMcpEnvKeys } from "./user-mcp.js";
 import { HOST_EXE_ENV, resolveHostExe } from "./once-exit.js";
 import { HOOK_CONTEXT_CHARS } from "./hooks.js";
 import { launchFieldArgs } from "./launch-fields.js";
+import { allowsMeshTools, CLAUDE_MESH_AUTO_ALLOWED_TOOLS, isAllowedTools } from "./mesh-permissions.js";
 import { CLAUDE_EFFORT_LEVELS, listClaudeModels } from "./models.js";
 import { imageFolder } from "./turn-images.js";
 import { CLAUDE_PROVIDER_KEYS } from "./provider-keys.js";
@@ -18,13 +19,12 @@ export { CLAUDE_PROVIDER_KEYS };
 
 /** Name the cotal MCP server is registered under via --mcp-config (see buildLaunch). */
 const MCP_SERVER_NAME = "cotal";
-const isAllowedTools = (key: string): boolean => key === "allowedTools" || key === "allowed-tools";
 const DOCS_ALLOW = "WebFetch(domain:github.com),WebFetch(domain:raw.githubusercontent.com)";
 
 function allowedToolArgs(images: string[], passthrough: readonly (readonly [string, string])[], mesh: boolean): string[] {
   if (!mesh) return ["--allowedTools", DOCS_ALLOW, ...images];
   // Claude accepts separate values under one allow flag, including native comma-separated rules.
-  const own = passthrough.filter(([key, value]) => isAllowedTools(key) && value).map(([, value]) => value);
+  const own = passthrough.filter(([key]) => isAllowedTools(key)).map(([, value]) => value);
   const cotal = CLAUDE_MESH_AUTO_ALLOWED_TOOLS.map((name) => `mcp__${MCP_SERVER_NAME}__${name}`);
   return ["--allowedTools", DOCS_ALLOW, ...images.slice(1), ...new Set([...cotal, ...own])];
 }
@@ -281,9 +281,7 @@ export const claudeConnector: Connector = {
     const passthrough = connectorLaunchOptions("claude", opts.launchOptions).map(([k, v]) => [k, String(v)] as const);
     const chosen = modelFlags(opts, passthrough);
     const fieldArgs = launchFieldArgs(opts, passthrough);
-    const permissionMode = passthrough.find(([key]) => key === "permission-mode")?.[1];
-    const allowMeshTools = Boolean(opts.cwd && (opts.askPermissions || (permissionMode && permissionMode !== "bypassPermissions"))) &&
-      !passthrough.some(([key]) => key === "dangerously-skip-permissions");
+    const allowMeshTools = allowsMeshTools(opts, passthrough);
     // The private files this launch writes. The launcher that spawns the spec removes them once the
     // child has exited (core launch-artifacts).
     // Creds, broker URL and the control token ride a 0600 file; only its path is exported, so the
