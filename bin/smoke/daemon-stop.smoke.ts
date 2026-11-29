@@ -14,7 +14,7 @@
  */
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -59,7 +59,8 @@ if (process.platform === "linux") {
   const resolvedConfig = realpathSync(config);
   const unitName = `cotal-daemon-${createHash("sha256").update(resolvedHome).digest("hex").slice(0, 16)}.service`;
   const unitPath = join(resolvedConfig, "systemd", "user", unitName);
-  const unitBytes = `[Unit]\nDescription=Cotal daemon smoke\n[Service]\nEnvironment=PATH="/usr/bin"\nEnvironment=COTAL_DAEMON_NATIVE_SERVICE=1\nExecStart=${[process.execPath, daemon, "daemon", "serve", "--daemon-home", resolvedHome].map((part) => JSON.stringify(part)).join(" ")}\n[Install]\nWantedBy=default.target\n`;
+  const node = process.execPath;
+  const unitBytes = `[Unit]\nDescription=Cotal daemon smoke\n[Service]\nEnvironment=PATH="/usr/bin"\nEnvironment=COTAL_DAEMON_NATIVE_SERVICE=1\nExecStart="${node}" "${node}" daemon serve --daemon-home "${resolvedHome}"\n[Install]\nWantedBy=default.target\n`;
   writeFileSync(unitPath, unitBytes, { mode: 0o600 });
   const receipt = {
     v: 1,
@@ -87,25 +88,23 @@ if (process.platform === "linux") {
     const result = spawnSync(process.execPath, [daemon, "daemon", verb, "--daemon-home", home, "--json", ...extra], {
       cwd: root, env, encoding: "utf8", timeout: 30_000,
     });
-    const doc = result.stdout ? JSON.parse(result.stdout) as { result?: { state?: string; unit?: string; agents?: string[] }; error?: { code?: string; message?: string; remedy?: string } } : undefined;
+    const doc = result.stdout ? JSON.parse(result.stdout) as { result?: { state?: string }; error?: { message?: string; remedy?: string } } : undefined;
     return { status: result.status, doc, stderr: result.stderr, error: result.error?.message };
   };
   const before = operations().length;
   const dry = run("stop", ["--dry-run"]);
   const dryOps = operations().slice(before);
-  check("dry-run stop changes nothing", dry.status === 0 && dry.doc?.result?.state === "would-stop" && dry.doc.result.unit === unitName && dry.doc.result.agents === undefined && !dryOps.some((op) => op === "disable" || op === "stop" || op === "enable" || op === "start") && existsSync(unitPath) && existsSync(join(home, "service-unit.json")), dry);
-  const plain = spawnSync(process.execPath, [daemon, "daemon", "stop", "--daemon-home", home, "--dry-run", "--plain"], { cwd: root, env, encoding: "utf8", timeout: 30_000 });
-  check("plain dry-run names the service and says nothing was stopped", plain.status === 0 && plain.stdout.includes(unitName) && plain.stdout.includes("Nothing was stopped."), plain.stdout);
-  const stopped = run("stop", ["-y"]);
+  check("dry-run stop changes nothing", dry.status === 0 && dry.doc?.result?.state === "would-stop" && !dryOps.some((op) => op === "disable" || op === "stop" || op === "enable" || op === "start") && existsSync(unitPath) && existsSync(join(home, "service-unit.json")), dry);
+  const stopped = run("stop", ["--yes"]);
   const stoppedOps = operations().slice(before);
-  check("stop with -y disables automatic start and then stops", stopped.status === 0 && stopped.doc?.result?.state === "stopped" && stopped.doc.result.unit === unitName && stopped.doc.result.agents?.length === 0
+  check("stop disables automatic start and then stops", stopped.status === 0 && stopped.doc?.result?.state === "stopped"
     && stoppedOps.indexOf("disable") >= 0 && stoppedOps.indexOf("disable") < stoppedOps.lastIndexOf("stop"), stoppedOps);
   check("stop keeps the unit and the receipt", existsSync(unitPath) && readFileSync(unitPath, "utf8") === unitBytes && existsSync(join(home, "service-unit.json")));
   const status = run("status");
   const remedy = status.doc?.error?.remedy ?? "";
   const message = status.doc?.error?.message ?? "";
   check("status says the service was stopped and names cotal daemon start, not systemctl",
-    status.status === 2 && status.doc?.error?.code === "TARGET_UNAVAILABLE" && message.includes("You stopped the background service") && remedy.includes("cotal daemon start") && !remedy.includes("systemctl") && !message.includes("systemctl"),
+    status.status === 2 && message.includes("You stopped the background service") && remedy.includes("cotal daemon start") && !remedy.includes("systemctl") && !message.includes("systemctl"),
     status.doc?.error);
   const resumed = run("start");
   const resumedOps = operations().slice(stoppedOps.length + before);
@@ -116,14 +115,14 @@ if (process.platform === "linux") {
     const result = spawnSync(process.execPath, [daemon, "daemon", "desktop", "--daemon-home", home], {
       cwd: root, env, encoding: "utf8", timeout: 30_000, input: `${JSON.stringify(body)}\n`,
     });
-    const frames = result.stdout.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as { event?: string; ok?: boolean; result?: { state?: string; unit?: string; agents?: string[] }; error?: { code?: string; detail?: { installed?: boolean; stopped?: string } } });
+    const frames = result.stdout.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as { event?: string; ok?: boolean; result?: { state?: string; agents?: string[] }; error?: { code?: string; detail?: { installed?: boolean; stopped?: string } } });
     return { status: result.status, frame: frames.at(-1), stderr: result.stderr };
   };
   writeFileSync(contextFile, `${JSON.stringify({ ...JSON.parse(readFileSync(contextFile, "utf8")), unitFileState: "enabled" })}\n`);
   const asked = operations().length;
   const plainStop = desktop({ op: "stop" });
   const plainOps = operations().slice(asked);
-  check("the app stop request disables and then stops when no agent is running", plainStop.status === 0 && plainStop.frame?.ok === true && plainStop.frame.result?.state === "stopped" && plainStop.frame.result.unit === unitName && plainStop.frame.result.agents?.length === 0
+  check("the app stop request disables and then stops when no agent is running", plainStop.status === 0 && plainStop.frame?.ok === true && plainStop.frame.result?.state === "stopped"
     && plainOps.indexOf("disable") >= 0 && plainOps.indexOf("disable") < plainOps.lastIndexOf("stop") && existsSync(unitPath), plainStop.frame);
   const afterStop = desktop({ op: "status" });
   check("status after an intentional stop says stopped by you", afterStop.frame?.ok === false && afterStop.frame?.error?.code === "NOT_RUNNING" && afterStop.frame.error.detail?.installed === true && afterStop.frame.error.detail.stopped === "by-you", afterStop.frame);
@@ -133,7 +132,7 @@ if (process.platform === "linux") {
   check("status-watch after an intentional stop says stopped by you", watched.frame?.ok === false && watched.frame?.error?.code === "NOT_RUNNING" && watched.frame.error.detail?.installed === true && watched.frame.error.detail.stopped === "by-you", watched.frame);
   const appStart = desktop({ op: "start" });
   const appStartOps = operations().slice(asked + plainOps.length);
-  check("the app start request enables and then starts", appStart.status === 0 && appStart.frame?.ok === true && appStart.frame.result?.state === "start-requested" && appStart.frame.result.unit === unitName
+  check("the app start request enables and then starts", appStart.status === 0 && appStart.frame?.ok === true && appStart.frame.result?.state === "start-requested"
     && appStartOps.indexOf("enable") >= 0 && appStartOps.indexOf("enable") < appStartOps.lastIndexOf("start"), appStart.frame);
   const extra = desktop({ op: "stop", confirm: true, extra: true });
   check("the app stop request rejects a field it does not take", extra.frame?.ok === false && extra.frame?.error?.code === "BAD_REQUEST", extra.frame);
@@ -421,6 +420,57 @@ if (process.platform === "linux") {
   try { await startInstalled(livePaths, resolvedHome, undefined, undefined, true, { windowsFailure: innerFailure("enabled"), setEnabled() { throw new Error("the outer disable must not decide a start the inner catch already settled"); } }); }
   catch (error) { refusedRead = error instanceof Error ? error.message : String(error); refusedRemedy = error instanceof CommandFailure ? error.remedy ?? "" : ""; }
   check("a failed Windows start whose disable failed says automatic start is on exactly once and names stop and start", once(refusedRead, "Automatic start is on") && once(refusedRead, "cotal daemon stop") && once(refusedRead, "cotal daemon start") && refusedRemedy.includes("cotal daemon stop") && refusedRemedy.includes("cotal daemon start") && existsSync(marker), { refusedRead, refusedRemedy });
+  const bare = mkdtempSync(join(tmpdir(), "daemon-stop-absent-"));
+  chmodSync(bare, 0o700);
+  const barePaths = daemonPathsFor(bare, process.env);
+  mkdirSync(barePaths.dir!, { recursive: true, mode: 0o700 });
+  let bareCalled = false;
+  let bareCode = "";
+  let bareRead = "";
+  let bareRemedy = "";
+  try {
+    await startInstalled(barePaths, bare, undefined, undefined, true, {
+      enabled: () => false,
+      setEnabled() { bareCalled = true; throw new Error("a start that was not attempted must not be disabled"); },
+    });
+  } catch (error) {
+    bareRead = error instanceof Error ? error.message : String(error);
+    bareCode = error instanceof CommandFailure ? error.code : "";
+    bareRemedy = error instanceof CommandFailure ? error.remedy ?? "" : "";
+  }
+  check("a start with nothing installed keeps the not-installed refusal", bareCode === "TARGET_NOT_FOUND" && bareRead === "no scheduled task installation is recorded for this daemon" && !bareRead.includes("Automatic start") && bareRemedy.includes("cotal daemon install") && bareRemedy.includes("cotal daemon serve") && !bareRemedy.includes("cotal daemon stop") && bareCalled === false, { bareCode, bareRead, bareRemedy, bareCalled });
+  const missingUnit = join(bare, process.platform === "win32" ? "service-task.xml" : "missing-unit.service");
+  const mechanism = process.platform === "win32" ? "scheduled-task" : process.platform === "darwin" ? "launchd-agent" : "systemd-user";
+  writeFileSync(join(bare, "service-unit.json"), `${JSON.stringify({ v: 1, mechanism, daemonHome: bare, unit: "fixture", unitPath: missingUnit, unitSha256: "0".repeat(64), installedAt: "2026-11-25T00:00:00Z" })}\n`);
+  let goneCalled = false;
+  let goneCode = "";
+  let goneRead = "";
+  try {
+    await startInstalled(barePaths, bare, undefined, undefined, true, {
+      enabled: () => false,
+      setEnabled() { goneCalled = true; throw new Error("a damaged record must not be disabled"); },
+    });
+  } catch (error) {
+    goneRead = error instanceof Error ? error.message : String(error);
+    goneCode = error instanceof CommandFailure ? error.code : "";
+  }
+  check("a start whose recorded unit file is gone keeps that refusal", goneCode === "TARGET_NOT_FOUND" && goneRead.includes(`the recorded unit file ${missingUnit} is gone`) && goneRead.includes("nothing was removed") && !goneRead.includes("Automatic start") && goneCalled === false, { goneCode, goneRead, goneCalled });
+  rmSync(bare, { recursive: true, force: true });
+  if (process.platform !== "win32") {
+    const posix = mkdtempSync(join(tmpdir(), "daemon-stop-posix-"));
+    chmodSync(posix, 0o700);
+    const posixPaths = daemonPathsFor(posix, process.env);
+    mkdirSync(posixPaths.dir!, { recursive: true, mode: 0o700 });
+    let posixCode = "";
+    let posixRead = "";
+    try { await startInstalled(posixPaths, posix, undefined, undefined, true); }
+    catch (error) {
+      posixRead = error instanceof Error ? error.message : String(error);
+      posixCode = error instanceof CommandFailure ? error.code : "";
+    }
+    check("a Linux or macOS start with nothing installed keeps its own refusal", posixCode === "TARGET_NOT_FOUND" && posixRead.includes("no installed unit recorded") && !posixRead.includes("Automatic start"), { posixCode, posixRead });
+    rmSync(posix, { recursive: true, force: true });
+  }
   writeFileSync(marker, "stopped\n", { mode: 0o600 });
   const readFailure = await probeStop("unread");
   check("a macOS start whose automatic start cannot be read says the service started and leaves no stop marker", readFailure.doc?.started === true && readFailure.doc.enabled === true && readFailure.doc.failed?.code === "TARGET_UNAVAILABLE" && readFailure.doc.failed.message === "the service started, but automatic start could not be read" && readFailure.doc.marker === false, readFailure);

@@ -1,5 +1,80 @@
 # @cotal-ai/cli
 
+## 0.185.3
+
+### Patch Changes
+
+- 5f4a039: Component health reports a registration file it cannot read as a permission failure. Malformed registration data still reports a schema failure.
+- d8ecbea: Report malformed extension contributions as damaged inventory instead of listing unnamed contributions or returning an unknown error. Older inventories that record only command names remain supported.
+- 93503d4: Report a missing or invalid extension version as a damaged inventory entry. Listing extensions no longer blames the installed package for a missing version in the inventory.
+- 8cfdf7a: Show the extension inventory remedy in text version reports even when an update recovery notice is also present.
+- c7dc5ee: When this account cannot read its saved preferences, the CLI tells you to restore read access instead of suggesting you remove the file. The diagnostic stays local.
+- 1dae1e6: When connector setup has failed and invalid preferences block its repair, status names the preferences file to fix before running the repair command.
+- 219c962: On Windows, `cotal completion` reports missing bash, zsh, and fish files without returning a partial result.
+- Updated dependencies [d8ecbea]
+- Updated dependencies [93503d4]
+- Updated dependencies [c7dc5ee]
+- Updated dependencies [d302c96]
+- Updated dependencies [23179fa]
+- Updated dependencies [d9833df]
+  - @cotal-ai/workspace@0.185.3
+  - @cotal-ai/core@0.185.3
+  - @cotal-ai/seat@0.185.3
+
+## 0.185.2
+
+### Patch Changes
+
+- 294227a: After a broker exits before startup finishes, keep the original startup options in the recovery instruction so a foreground restart stays in the terminal.
+- 94b65d8: Keep `--no-manager` in the repair command after a recorded foreground broker exits unexpectedly. Following that command no longer starts a Manager the operator did not request.
+- 3c7946d: Keep an explicit project root in the foreground broker repair command so running it from another project reopens the original store.
+- 4e0a555: Let an existing local Manager launch agents when the interrupted update is proven to belong to a different Cotal installation.
+- 3971f21: Keep JSON or plain output on the Manager roster lookup suggested after an invalid Manager ID.
+- 799617f: Keep the requested refresh, output format and target when correcting a manager ID for a model catalog read.
+- b3160b8: When stop needs an agent name, keep the selected Manager and output format on the suggested roster read. A malformed Manager ID still leads to an unpinned lookup.
+- 6fcfd50: Show separate removal choices when a service has several stopped instance records, so copying one command forgets only the chosen record.
+- a9267f7: Keep the selected catalog and output format when correcting the Manager ID on a remote persona read.
+- 6c38345: Keep JSON or plain output when a failed backup create prints a command to retry the same backup.
+- bc98182: Keep the restarted broker in the foreground when following the repair command after a recorded foreground mesh loses its broker.
+- Updated dependencies [4e0a555]
+- Updated dependencies [109b352]
+- Updated dependencies [5d4ad53]
+- Updated dependencies [003db70]
+  - @cotal-ai/workspace@0.185.2
+  - @cotal-ai/core@0.185.2
+  - @cotal-ai/seat@0.185.2
+
+## 0.185.1
+
+### Patch Changes
+
+- ec13d0c: When an attached spawn names a Manager that is no longer running, suggest the remaining Manager's ID without offering to drop the pin and switch launch placement.
+- 7f88b3b: On Linux, `cotal update` refreshes integrations without asking to stop agents when the installation and its background service are current, even when Claude Code has generated TypeScript files for the installed connector.
+- 6a8b9c7: Keep the requested output format in the inventory command suggested when no endpoint instance answers a contract read.
+- 56a1e3c: Point to the selected endpoint subcommand's help when correcting a pasted dash would still leave an unsupported option. Distinguish the work lease and commit commands.
+- 8ffcff5: Prepare backup, restore, retention, and deletion for isolated plugin channel history without enabling it in any space.
+- bd366ad: Extension installs, updates, and removals now pass `--package-lock=true` for Cotal's managed extensions prefix so `package-lock.json` stays current when npm configuration sets `package-lock=false`, without changing the user's npm configuration.
+- 8c55f5b: Point to subcommand help when a pasted option would still be invalid after correcting its dash on history clear, history limit or service status.
+- f48ca9d: Preserve unsaved persona edits when a shell editor changes the draft before exiting with status 126 or 127, or the CLI cannot read the draft. If the editor moved the file, point to its save location instead of suggesting a catalog lookup.
+- 8ffcff5: Prepare isolated plugin channel permissions without changing grants in existing spaces.
+- 33722af: Keep local, tarball, Git, and URL `@cotal-ai/*` extensions on their recorded source instead of fetching `<pkg>@<cli-version>` from npm during `cotal update`, `cotal update --self`, seed reconciliation, and offline extension repair, and validate non-release `@cotal-ai/*` `@cotal-ai/core` peer ranges when loading them in the CLI or Manager. An install on `0.159.1` through `0.183.1` that holds a local `@cotal-ai/*` package the registry does not publish is still refused by that old release's own preflight on `cotal update --self`: upgrade once with `npm i -g cotal-ai@<new>` followed by `cotal update` so the local path already recorded in `extensions.json` is preserved for future self-updates.
+- 2fafa44: While `cotal update --self` installs a newer release, a terminal hangup during package staging, replacement or reconciliation waits for the step in progress to finish without starting the next step, removes its temporary scratch, and exits 129, and on Linux a later `cotal update --self` reclaims Node compile-cache scratch holding a populated reconciliation cache once its recorded updater and worker group have exited and every entry has been idle for 24 hours.
+- 9e51483: Refuse scripted setup before connector preparation if a file blocks the project directory. Suggest another directory instead of telling the operator to create a folder at the blocked path.
+- f0236ab: Keep the requested JSON or plain output in the roster command suggested when a direct recipient or explicit mention is absent.
+- d479f8e: Keep private child output out of command telemetry when a service exits before readiness, including when a restart reports the failure. The local report still shows the diagnostic line and exit status.
+- 53f4c7b: Point a stopped stack member's service-list restart command at the stack's own project and space, even when the list is read from another project.
+- b09f930: Keep the selected space, broker and output format in the Manager roster command suggested for an empty or principal-style spawn pin.
+- 1df62f7: Keep the selected space and output format in the inventory command suggested for a missing team deployment ID.
+- 63a58eb: Record the permission refusal when update cannot use the config folder's parent. Keep the path and repair instructions local.
+- Updated dependencies [ec13d0c]
+- Updated dependencies [8ffcff5]
+- Updated dependencies [8ffcff5]
+- Updated dependencies [33722af]
+- Updated dependencies [816333b]
+  - @cotal-ai/workspace@0.185.1
+  - @cotal-ai/core@0.185.1
+  - @cotal-ai/seat@0.185.1
+
 ## 0.185.0
 
 ### Patch Changes

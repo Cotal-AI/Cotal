@@ -66,6 +66,7 @@ import {
 import { recoverExtensionPromotion } from "./lib/extension-stage.js";
 import { SeedChildFailure, deferredSeedRefusal, reconcileSeededConnectors, seedDowngradeRefusal } from "./seed/reconcile.js";
 import { deferSeedToLaunch } from "./seed/launch.js";
+import { isLocalManagedLaunch } from "./seed/local-launch.js";
 import { isAuthenticSeedChild } from "./seed/lock.js";
 import { printHelpPath, printEntry } from "./help.js";
 import { historySetupFailureRecords, membershipSetupFailureRecords, watchSetupFailureRecords } from "./lib/stream-setup-failure.js";
@@ -578,16 +579,22 @@ function misspelledOption(cmd: Command, rest: readonly string[], flagNames: read
     }
     const typed = positionals.has(index) ? recognize(word) : undefined;
     if (typed?.flagName && typed.flagName !== "help" && (cmd.name === "ext" || cmd.name === "endpoint" || cmd.name === "history" || cmd.name === "service")) {
-      const first = metadataPositionals(cmd, rest, { optionSpelling: (arg) => recognize(arg)?.spelling }).positionals[0]?.value;
-      const sub = findSubcommand(cmd, first);
-      const accepted = sub ? sub.flagNames : cmd.flagNames;
+      const { positionals: modes } = metadataPositionals(cmd, rest, { optionSpelling: (arg) => recognize(arg)?.spelling });
+      const sub = findSubcommand(cmd, modes[0]?.value);
+      const nested = cmd.name === "endpoint" && sub ? findSubcommand(sub, modes[1]?.value) : undefined;
+      const selected = nested ?? sub;
+      const accepted = selected ? selected.flagNames : cmd.flagNames;
       if (cmd.name === "history" && sub?.name === "clear" && HISTORY_LIMIT_FLAGS.some((name) => name === typed.flagName))
         return { message: typed.message, remedy: `omit --${typed.flagName} from \`history clear\` and keep the other arguments. Use it with \`history limit\` to change retention` };
-      // Dropping a target or read limit can change the operation. Point to scoped help instead.
-      if (accepted && !accepted.includes(typed.flagName) && sub && (cmd.name === "history" || (cmd.name === "service" && sub.name === "status")))
-        return { message: typed.message, remedy: `see the options for this operation with \`cotal help ${cmd.name} ${sub.name}\`` };
-      if ((cmd.name === "ext" || (cmd.name === "endpoint" && sub?.name === "check")) && accepted && !accepted.includes(typed.flagName))
-        return { message: typed.message, remedy: `omit this option; \`cotal ${cmd.name}${sub ? ` ${sub.name}` : ""}\` does not take --${typed.flagName}` };
+      if (accepted && !accepted.includes(typed.flagName)) {
+        if (cmd.name === "ext" || (cmd.name === "endpoint" && sub?.name === "check"))
+          return { message: typed.message, remedy: `omit this option; \`cotal ${cmd.name}${sub ? ` ${sub.name}` : ""}\` does not take --${typed.flagName}` };
+        // Dropping a target or read limit can change the operation. Point to scoped help instead.
+        if ((cmd.name === "endpoint" && (sub || !modes.length)) || (cmd.name === "history" && sub) || (cmd.name === "service" && sub?.name === "status")) {
+          const path = [cmd.name, sub?.hidden ? undefined : sub?.name, nested?.name].filter(Boolean).join(" ");
+          return { message: typed.message, remedy: `see the options for this operation with \`cotal help ${path}\`` };
+        }
+      }
     }
     if (typed && typed.flagName === "plain" && asksForJson(cmd, rest))
       return { message: typed.message, remedy: "omit the mistyped plain option" };
@@ -1182,7 +1189,11 @@ async function dispatchCli(registry: Registry, argv: string[], opts: RunCliOptio
     const deferred = cmd?.name === "up" || (cmd?.name === "backup" && parsed?.positionals[0] === "restore");
     try {
       if (deferred) deferStartupSeed(parsed);
-      else await reconcileSeededConnectors(cmd?.name === "setup", ["manager", "supervise", "__daemon-manager"].includes(cmd?.name ?? ""));
+      else {
+        const retryFailed = ["manager", "supervise", "__daemon-manager"].includes(cmd?.name ?? "");
+        const launch = cmd?.name === "spawn" ? parsed?.values : undefined;
+        await reconcileSeededConnectors(cmd?.name === "setup", retryFailed, launch && (() => isLocalManagedLaunch(launch)));
+      }
     } catch (e) {
       dispatchSeedRefusal(e, cmd, parsed, rest);
     }
