@@ -17,7 +17,7 @@ const bundle = build({ root: fileURLToPath(new URL("..", import.meta.url)), logL
   const entry = output.output.find(file => file.type === "chunk" && file.isEntry);
   assert.ok(entry && "code" in entry); return entry.code;
 });
-async function app(options: { relocated?: string; moveFails?: string; openFails?: string; repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean; interrupted?: boolean; interruptedAbout?: boolean; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}) {
+async function app(options: { relocated?: string; moveFails?: string; openFails?: string; installCode?: string; repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean; interrupted?: boolean; interruptedAbout?: boolean; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}) {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8").replace(/<script\b[^>]*><\/script>/g, "");
   const dom = new JSDOM(html, { url: "http://localhost/", pretendToBeVisual: true, runScripts: "outside-only" });
   const win = dom.window, doc = win.document as Document;
@@ -92,6 +92,7 @@ async function app(options: { relocated?: string; moveFails?: string; openFails?
         stopped = false; return ok({ started: true });
       }
       if (r.op === "install") {
+        if (options.installCode) return { v: 1, event: "result", ok: false, error: { code: "CONFLICT", message: "this copy is on a disk image or in an App Translocation folder, so its background service was not registered", native: { code: options.installCode } } } satisfies Frame;
         installed = true;
         if (options.installNotAnswering) {
           stopped = true;
@@ -883,6 +884,21 @@ test("Repair from a temporary copy offers one Move to Applications button, never
   } finally { a.dom.window.close(); }
 });
 
+test("Repair from a temporary copy with other steps to fix applies them, then offers Move to Applications, never Done", async () => {
+  const move = { step: "service-owner", outcome: "cannot", action: "move", found: "This copy is running from a disk image or a temporary App Translocation folder, so Repair won't set up its background service. Move Cotal to Applications, then repair again from there." };
+  const apps = { step: "agent-apps", outcome: "fix", found: "The background service has not found your agent apps.", change: "Let the background service find your agent apps." };
+  const a = await app({ installed: true, connected: true, repairPlan: { digest: DIGEST, steps: [move, apps] }, repairApply: { steps: [move, { ...apps, changed: "The background service found your agent apps." }], repaired: false } });
+  try {
+    await a.click("login"); await a.login();
+    await a.emit("desktop-open-repair");
+    assert.equal(a.node("repair-apply").textContent, "Repair", "the other step is fixed first");
+    await a.click("repair-apply");
+    assert.equal(a.node("repair-apply").textContent, "Move to Applications", "after applying, the move is still the one step");
+    await a.click("repair-apply");
+    assert.equal(a.nativeCalls.filter(call => call === "move_to_applications").length, 1);
+  } finally { a.dom.window.close(); }
+});
+
 test("W6: one approval names every change it approves", async () => {
   const move = { step: "service-owner", outcome: "fix", consent: "takeover", agents: [], owner: { kind: "app" }, found: "Another copy of the Cotal app runs the background service.", change: "Use this app for the background service." };
   const left = { step: "stale-registration", outcome: "fix", consent: "remove-old-registration", space: "research", disconnected: true, found: "An old copy of this computer's agent host is still registered in research.", change: "Remove the old registration. This space stays disconnected from this computer." };
@@ -1419,6 +1435,17 @@ test("a temporary location offers Move to Applications and does not install", as
     assert.equal(a.calls.filter(call => call.op === "install").length, 0);
     // One sentence family with the update path's move (app-update.ts), one native command.
     assert.match(a.node("connection-description").textContent ?? "", /^This copy is running from a disk image or a temporary App Translocation folder\. Move it to Applications to set it up\./);
+  } finally { a.dom.window.close(); }
+});
+test("on a fresh machine the refusal comes at sign-in, and its Move carries no space, so the reopened copy starts at sign-in", async () => {
+  const a = await app({ installed: false, installCode: "TRANSIENT_LOCATION" });
+  try {
+    await a.click("login");
+    assert.equal(a.calls.filter(call => call.op === "login").length, 0, "sign-in stops before asking the browser");
+    assert.equal(a.node("recover").textContent, "Move to Applications");
+    await a.click("recover");
+    assert.equal(a.moveArgs.length, 1);
+    assert.equal(a.moveArgs[0]!.forSetup, undefined, "no space is chosen yet, so no setup record is written");
   } finally { a.dom.window.close(); }
 });
 test("a relocated reopen continues the setup the person chose", async () => {

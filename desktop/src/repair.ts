@@ -108,7 +108,9 @@ export function renderRepair(root: HTMLElement, plan: RepairPlanView, result?: R
   agents.replaceChildren(...stopping.map(agent => { const li = document.createElement("li"); li.textContent = `${agent.name} (${agent.application}) in ${agent.space}`; return li; }));
   agents.hidden = !stopping.length;
   const apply = root.querySelector<HTMLButtonElement>("#repair-apply")!;
-  apply.textContent = result ? "Done" : applyLabel(plan, retried);
+  // After applying, a step only a move can fix still names that move: the panel never ends on Done
+  // while this copy runs from a temporary place.
+  apply.textContent = result ? (moveNeeded(plan) ? "Move to Applications" : "Done") : applyLabel(plan, retried);
 }
 
 export type RepairRequest = (request: Request & { digest?: string; consent?: string[] }) => Promise<Record<string, unknown>>;

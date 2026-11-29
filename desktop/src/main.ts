@@ -851,7 +851,7 @@ el("repair-apply").addEventListener("click", () => {
     const signIn = !repairDone && signInNeeded(plan);
     const update = !repairDone && updateNeeded(plan);
     const reinstall = !repairDone && reinstallNeeded(plan);
-    const move = !repairDone && moveNeeded(plan);
+    const move = moveNeeded(plan);
     closeRepair();
     if (signIn) { beginSignIn(); el<HTMLFormElement>("login-form").requestSubmit(); }
     else if (update) { openSettings(); void settingsAction({ op: "update-check" }); }

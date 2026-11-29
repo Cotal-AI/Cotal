@@ -454,6 +454,12 @@ jobs:
           # The presence check above installed and opened the same app; this check starts from none.
           rm -rf /Applications/Cotal.app
           bash desktop/scripts/check-command-line-macos.sh "$(find desktop/src-tauri/target/release/bundle/dmg -name '*.dmg' -print -quit)"
+      - name: Reproduce a temporary copy and a quarantined reopen on this Mac
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          rm -rf /Applications/Cotal.app
+          bash desktop/scripts/check-temporary-copy-macos.sh "$(find desktop/src-tauri/target/release/bundle/dmg -name '*.dmg' -print -quit)"
       - name: Verify installed Windows shortcuts and taskbar presence
         if: runner.os == 'Windows'
         shell: pwsh
