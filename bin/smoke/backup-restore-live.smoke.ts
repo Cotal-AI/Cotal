@@ -145,13 +145,14 @@ async function seedAuthenticatedDm(root: string, server: string, space: string):
   return { auth, name: inbox.name };
 }
 
-async function checkOpenFullRestore(root: string, server: string, artifact: string, checkpoint: PersistentConsumerCheckpoint, run: ReturnType<typeof sandboxRun>["run"]): Promise<void> {
+async function checkOpenFullRestore(root: string, server: string, artifact: string, checkpoint: PersistentConsumerCheckpoint, run: ReturnType<typeof sandboxRun>["run"], checkPayload: () => void): Promise<void> {
   const mustRun = (...args: string[]) => {
     const result = run(...args);
     assert.equal(result.status, 0, `${args.join(" ")}\n${result.stdout}${result.stderr}`);
   };
   mustRun("backup", "restore", artifact);
   await assertRestoredDm(server, checkpoint);
+  checkPayload();
   const fullRestore = readMaintenanceJournal(root);
   assert.ok(fullRestore?.state === "active");
   mustRun("backup", "cleanup-fallback", fullRestore.restore.attemptId, "--discard-history", "--yes");
@@ -319,7 +320,9 @@ async function scenario(mode: "open" | "auth"): Promise<void> {
     assert.ok(existsSync(join(artifact, "manifest.json")));
     const fullManifest = JSON.parse(readFileSync(join(artifact, "manifest.json"), "utf8")) as BackupManifest;
     assert.equal(fullManifest.format, "cotal-space-backup/v3");
-    assert.equal(fullManifest.streams.find((entry) => entry.stream === eventPayloadStream(space))?.state.messages, 1);
+    const payloadRecord = fullManifest.streams.find((entry) => entry.stream === eventPayloadStream(space));
+    assert.equal(payloadRecord?.state.messages, 1);
+    assert.equal(payloadRecord?.config.max_msgs_per_subject, mode === "open" ? 1000 : -1);
     const registryManifest = JSON.parse(readFileSync(join(registryArtifact, "manifest.json"), "utf8")) as BackupManifest;
     assert.ok(!registryManifest.streams.some((entry) => entry.stream === eventPayloadStream(space)));
     // A full artifact of an authenticated space restores only where its trust state survives, and says so.
@@ -542,7 +545,7 @@ async function scenario(mode: "open" | "auth"): Promise<void> {
       rmSync(join(store, "notes.txt"));
     }
     const restoreArtifact = mode === "open" ? registryArtifact : artifact;
-    if (mode === "open") await checkOpenFullRestore(root, server, artifact, dmCheckpoint, run);
+    if (mode === "open") await checkOpenFullRestore(root, server, artifact, dmCheckpoint, run, () => payload("full"));
     // Adapt real CLI snapshots to the precise v2 inventory. This is not an old-producer artifact.
     // A v3 with that missing stream must refuse; the same bytes declared as v2 must restore.
     if (mode === "auth") {

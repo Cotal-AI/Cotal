@@ -37,6 +37,15 @@ const metaText = (meta: Record<string, unknown> | undefined, key: string): strin
   return typeof v === "string" ? v : undefined;
 };
 
+/** The payload writer reports only one of these fixed reasons in its public presence card. */
+export function payloadRecordingWarning(entry: RosterEntry | undefined): string | undefined {
+  const stop = metaText(entry?.card.meta, "ai.cotal.eventPayloadStop");
+  if (stop === "payload-capacity") return "Transcript recording stopped: tool payload storage is full.";
+  if (stop === "broker-storage") return "Transcript recording stopped: the broker could not store a tool payload.";
+  if (stop === "sequence") return "Transcript recording stopped: the broker could not confirm the tool payload sequence.";
+  return undefined;
+}
+
 /** Whether the agent publishes its event plane, as its card says, as a row field that is absent when
  *  the card does not say. Any value but the two the connector writes says nothing, so the view never
  *  calls a plane on or off on a guess. */

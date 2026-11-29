@@ -781,7 +781,7 @@ member exits before readiness while the space's store holds more than its record
 until there is room, the delivery daemon's lease included. Its next step is `cotal down --yes` and
 `cotal up --max-file-store <bytes>` with a larger cap, which keeps the store's history, after
 `kill -TERM <pid>` for a manager that still runs, as a full store refuses the manager's stop. It
-does not name `cotal history clear`: a purge frees only the channel history's bytes, so it can leave
+does not name `cotal history clear`: a purge frees chat and tool payload storage, but can leave
 the store over its cap, as on a new space whose cap is below the stack's own first writes.
 
 When the stack's broker process is stopped by a signal, such as SIGSTOP, it accepts connections and

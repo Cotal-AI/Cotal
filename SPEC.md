@@ -6472,11 +6472,22 @@ above, so a view never appears beside a cut or withheld value. A reader MUST tre
 display data, never as the arguments, and MUST show a call that has no view, or a view that fails
 this shape, from its name, arguments and result.
 
-The payload stream starts with the chat stream's canonical retention configuration, independently
-of any operator changes to chat retention. A full space backup includes the payload stream and
-restores its retained frames without changing their owner and actor subjects or read grants.
+The payload stream has no entry count or age limit at creation. It shares the broker's file store
+with other streams and accounts. If that store fills, the broker can refuse all file-backed writes,
+including chat, DMs and issuance. Chat history settings do not apply to the payload stream. Setup
+leaves an existing payload stream in place, including its 1,000-per-subject cap if it has one.
+A full space backup includes the payload stream and restores its retained frames without an entry
+count limit. It preserves their owner and actor subjects and read grants. Restore accepts backups from spaces whose
+payload stream kept only the newest 1,000 frames per subject. It cannot recover frames already evicted.
 A registry-only backup excludes payload frames and restores an empty payload stream. Combined
 channel history coverage is not established by this revision.
+
+The reference space-wide history clear purges retained chat and tool payload frames, with DMs
+included only when requested. Its one-shot purger has `STREAM.PURGE` on `EVP_<space>` but does
+not gain read access. The purge frees broker storage but does not reset a writer's local WAL or
+authorize it to change a frozen append expectation. A capacity or sequence refusal on the payload
+rail pauses publication of the paired transcript. Presence can report a fixed advisory reason in
+`card.meta["ai.cotal.eventPayloadStop"]`; it carries no payload data or authority.
 
 The reference WAL v4 freezes the sibling payload body and its acknowledgement with the public
 transaction. Payload publication precedes public publication, and the source cursor advances only
@@ -8670,6 +8681,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 | Date | Revision |
 | --- | --- |
 | 2026-11-29 | **A principal-route caller refuses a request too large for its connection (§13.21), additive.** Before it subscribes or publishes, a caller refuses a request body over the sending connection's `max_payload` as `resource-exhausted`, `not-executed`, with an `ai.cotal.ep.request-size` detail giving `{ endpoint, command, bytes, limit }`. No subject, schema or digest changes. |
+| 2026-11-29 | **Tool payload retention and clear (§13.19).** New and fully restored payload streams have no entry count limit. Existing streams keep their settings. The space-wide purger can reclaim tool payload storage without reading it; an advisory presence value reports a refused payload append. The public chat limit is unchanged. |
 | 2026-11-29 | **Permanent agent identity readers (§13.1), additive.** Define the agent ID and link operation ID grammars and the closed v1 identity record. No writer, credential, command or wire field is enabled. |
 | 2026-11-28 | **The `artifacts` endpoint (§5, §13.23), additive, draft names.** A registered endpoint `artifacts` (cluster `ai.cotal.artifacts`, revision 2) serves the bytes an `artifact` part references: `put-begin`, `put-chunk`, `put-commit`, `fetch-begin`, `fetch-chunk`, `list`, `confirm-attach` and `pin`. An agent holds its request rows only when minted with the capability token `artifacts`; no baseline credential changes. Fetch and list check the channel read before anything that depends on the digest; every `confirm-attach` refusal for an unentitled caller is one tuple with no details; a lapsed reservation of a finished, unconfirmed commit emits `artifact.unconfirmed-commit`. The reference serves it from the delivery daemon only when asked (`cotal up --serve artifacts`). §5 names it as one transport for the referenced bytes. No existing subject, cluster or digest changes. |
 | 2026-11-26 | **Targeted session evictions run outside the in-order admin chain (Appendix B).** A slow eviction can hold one slot without holding the other targeted requests. A delivery daemon runs at most four `evictSessionConnections` requests at once, alongside other admin commands. The verb's request and reply are unchanged. |

@@ -6,7 +6,7 @@
  * Run: pnpm smoke:chat-history-schema-diff
  */
 import type { StreamConfig } from "@nats-io/jetstream";
-import { canonicalBackupStreamConfig, diffSpaceResources, historyLimitDefault, historyLimitStreamName, taskStream, type HistoryLimit, type HistoryLimitStream } from "../src/index.js";
+import { canonicalBackupStreamConfig, diffSpaceResources, eventPayloadStream, historyLimitDefault, historyLimitStreamName, taskStream, type HistoryLimit, type HistoryLimitStream } from "../src/index.js";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 
 let ok = 0, fail = 0;
@@ -72,6 +72,13 @@ for (const stream of ["inbox", "dlv"] as const) {
 const task = canonicalBackupStreamConfig(space, taskStream(space)) as unknown as Record<string, unknown>;
 const taskLimit = rowFor(taskStream(space), { ...task, max_msgs_per_subject: 5 });
 check("a count on TASK, which takes no history limit, is drift", taskLimit.state === "incompatible-or-drifted" && taskLimit.reconciliation.state === "migration-required", { state: taskLimit.state, reconciliation: taskLimit.reconciliation });
+
+const evp = eventPayloadStream(space);
+const currentPayload = canonicalBackupStreamConfig(space, evp) as unknown as Record<string, unknown>;
+const legacyPayload = rowFor(evp, { ...currentPayload, max_msgs_per_subject: 1000 });
+check("stock legacy EVP still has a count, and setup leaves it alone", legacyPayload.state === "legacy-payload-retention" && legacyPayload.reconciliation.state === "no-declared-change", legacyPayload);
+const payloadDrift = rowFor(evp, { ...currentPayload, max_msgs_per_subject: 1000, max_bytes: 1024 });
+check("noncanonical EVP is not treated as the stock legacy config", payloadDrift.state === "incompatible-or-drifted" && payloadDrift.reconciliation.state === "migration-required", payloadDrift);
 
 console.log(`\nchat-history-schema-diff: ${ok} passed, ${fail} failed`);
 emitSentinel({ passed: ok, failed: fail });

@@ -224,7 +224,7 @@ async function waitForLaunchImpact(journal: StackJournal, members: readonly Memb
 function fullStoreStop(journal: StackJournal, manager: Member, store: { path: string; cap?: number } | undefined): CommandFailure {
   const pid = manager.instance.record.value.process?.pid;
   return fullStoreStopRefusal("the manager", store, "no member was stopped", { root: journal.root, space: journal.space, manager: manager.instance.name },
-    `make room with \`cotal history clear --yes\`, which purges all of this space's channel history, then run \`cotal down\`${pid !== undefined ? `; to keep that history, end the manager on this host with kill -TERM ${pid}, which stops its agents by its default policy, then run \`cotal down\`, and \`cotal up --max-file-store <bytes>\` with a larger cap` : ""}`);
+    `make room with \`cotal history clear --yes\`, which purges this space's chat history and tool payloads, then run \`cotal down\`${pid !== undefined ? `; to keep that history, end the manager on this host with kill -TERM ${pid}, which stops its agents by its default policy, then run \`cotal down\`, and \`cotal up --max-file-store <bytes>\` with a larger cap` : ""}`);
 }
 
 /** The refusal of a stack's manager stop while its broker has JetStream disabled, before any member

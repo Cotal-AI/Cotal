@@ -62,7 +62,7 @@ const dmPerSenderFlag = { name: "dm-per-sender", type: "string", value: "<n|none
 export const historyFlags = [...targetFlags, dmsFlag, forceFlag, yesFlag, dryRunFlag, sinceFlag, limitFlag, fromFlag, grepFlag, followFlag, maxAgeFlag, perSenderFlag, inboxMaxAgeFlag, inboxPerAgentFlag, dmMaxAgeFlag, dmPerSenderFlag, jsonFlag, plainFlag] as const satisfies readonly FlagSpec[];
 
 export const historySubcommands = [
-  { name: "clear", flagNames: ["space", "server", "creds", "dms", "yes", "dry-run", "json", "plain"], summary: "confirm and purge all retained channel history in the space it targets", examples: [{ command: "cotal history clear --dry-run", note: "show what clearing history would delete" }, { command: "cotal history clear --yes", note: "delete the retained channel history" }], usage: "cotal history clear [--dms] [-y|--yes|--dry-run] [--json|--plain]", outputs: ["json", "plain"], prepareMeshTarget: false },
+  { name: "clear", flagNames: ["space", "server", "creds", "dms", "yes", "dry-run", "json", "plain"], summary: "confirm and purge retained chat history and tool payloads in the space it targets", examples: [{ command: "cotal history clear --dry-run", note: "show what clearing history would delete" }, { command: "cotal history clear --yes", note: "delete retained chat history and tool payloads" }], usage: "cotal history clear [--dms] [-y|--yes|--dry-run] [--json|--plain]", outputs: ["json", "plain"], prepareMeshTarget: false },
   { name: "limit", flagNames: ["space", "max-age", "per-sender", "inbox-max-age", "inbox-per-agent", "dm-max-age", "dm-per-sender", "yes", "json", "plain"], summary: "show or set how long the space keeps channel posts, stored copies and DMs, by age and count; run it from the space root on the broker host", examples: [{ command: "cotal history limit --per-sender 500 --yes", note: "keep each sender's newest 500 posts without prompting" }, { command: "cotal history limit --inbox-per-agent 5000", note: "keep each agent's newest 5000 stored copies" }, { command: "cotal history limit --dm-max-age 90d", note: "delete DMs once they are 90 days old" }], usage: "cotal history limit [--max-age <age|none>] [--per-sender <n|none>] [--inbox-max-age <age|none>] [--inbox-per-agent <n|none>] [--dm-max-age <age|none>] [--dm-per-sender <n|none>] [-y|--yes] [--json|--plain]", outputs: ["json", "plain"], prepareMeshTarget: false },
 ] as const satisfies readonly Subcommand[];
 
@@ -266,7 +266,7 @@ export function validateHistoryArguments(args: ParsedArgs): void {
   const omitForce = "--force is not supported. Omit --force and keep the other arguments.";
   const replaceForce = "--force is not supported. Replace --force with --yes and keep the other arguments.";
   if (args.positionals[0] === "clear") {
-    if (args.positionals.length !== 1) throw usage("history clear takes no channel; it clears all retained channel history in the space it targets");
+    if (args.positionals.length !== 1) throw usage("history clear takes no channel; it clears retained chat history and tool payloads in the space it targets");
     if ((["since", "limit", "from", "grep", "follow"] as const).some((flag) => values[flag] !== undefined)) throw usage("history clear accepts no read-window or follow flags; use a separate history read");
     if (HISTORY_LIMIT_FLAGS.some((flag) => values[flag] !== undefined)) throw usage("the limit flags such as --max-age belong to history limit");
     if (values.force !== undefined) throw usage(values["dry-run"] || values.yes !== undefined ? omitForce : replaceForce);

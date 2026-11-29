@@ -781,7 +781,7 @@ const QUESTION = "Which one?";
   removeMesh("zeta");
   const clearChannel = run(["history", "clear", "general"], delta);
   check("history clear with a channel refuses naming the space it targets, not the selected space",
-    clearChannel.status === 1 && clearChannel.stderr.includes("history clear takes no channel; it clears all retained channel history in the space it targets") && !/in the selected space/.test(clearChannel.stderr),
+    clearChannel.status === 1 && clearChannel.stderr.includes("history clear takes no channel; it clears retained chat history and tool payloads in the space it targets") && !/in the selected space/.test(clearChannel.stderr),
     shown(clearChannel));
   const listedAway = run(["space", "--json"]), usedAway = run(["use", "--json"]);
   check("control: from a folder with no project space and use name no folder space",

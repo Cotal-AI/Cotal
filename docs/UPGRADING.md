@@ -1,5 +1,20 @@
 # Upgrading a running deployment
 
+## Full backups of tool payload history
+
+An upgrade does not change the payload stream in an existing space. A stream created with a
+1,000-frame cap per agent still evicts its oldest frames at that cap. New spaces and spaces
+created by full restore do not have that count cap. A full restore can keep only the frames still
+present at backup time. It cannot recover evicted frames. Public event-channel history still
+follows chat retention.
+
+Use an updated CLI for full backup and restore of a space whose payload stream has no count cap.
+Older CLIs reject that stream's settings when taking a backup and reject full artifacts recording
+those settings during restore. Keep an untouched backup from before the change if you need to roll
+back to an older CLI. Older connectors can still publish to the same subjects with the same grants.
+Upgrade the auth service for the one-action purger view on user-auth spaces. For explicit `--creds`,
+use a freshly minted purger credential that can purge the payload stream as well as chat.
+
 ## Ended terminal sessions on user-auth spaces
 
 A user-auth terminal connection closes when the full auth service or a callout replica confirms

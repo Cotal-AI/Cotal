@@ -46,11 +46,16 @@ assert.equal(inventory.full.length, 12);
 assert.ok(inventory.backedUp.some((stream) => stream.name === eventPayloadStream(space) && stream.class === "messages"));
 assert.ok(!inventory.registry.includes(eventPayloadStream(space)));
 assert.deepEqual(canonicalBackupStreamConfig(space, chatStream(space)).subjects, ["cotal.backup_smoke.chat.>"]);
-assert.deepEqual(canonicalBackupStreamConfig(space, eventPayloadStream(space)), {
+const payloadStream = eventPayloadStream(space);
+const payloadConfig = canonicalBackupStreamConfig(space, payloadStream);
+assert.deepEqual(payloadConfig, {
   ...canonicalBackupStreamConfig(space, chatStream(space)),
-  name: eventPayloadStream(space),
+  name: payloadStream,
   subjects: [`cotal.${space}.evp.>`],
+  max_msgs_per_subject: -1,
 });
+assert.deepEqual(validateCanonicalBackupStreamConfig(space, payloadStream, { ...payloadConfig, max_msgs_per_subject: 1000 }), payloadConfig);
+assert.throws(() => validateCanonicalBackupStreamConfig(space, payloadStream, { ...payloadConfig, max_msgs_per_subject: 999 }), /max_msgs_per_subject/);
 const endpointStreams = endpointPlaneStreamNames(space);
 assert.equal(endpointStreams.length, 15);
 assert.equal(new Set(endpointStreams).size, 15);

@@ -150,6 +150,17 @@ const work = (root: ParentNode) => root.querySelector('[role=tabpanel][data-stat
 
 // ── 2. Work's states ────────────────────────────────────────────────────────────────────────────
 {
+  const ready = entry("working", "on");
+  const stopped = { ...ready, card: { ...ready.card, meta: { ...ready.card.meta, "ai.cotal.eventPayloadStop": "payload-capacity" } } };
+  const { root, store, m } = await open({ roster: [stopped], sessions: { [ENGINE]: session({ frames: [said("prior", "Earlier work is still here")] }) } });
+  const warning = "Transcript recording stopped: tool payload storage is full.";
+  ok("Work shows that recording stopped without hiding retained work",
+    all(work(root) ?? root, '[role="note"]').some(el => text(el) === warning) && text(work(root)).includes("Earlier work is still here"));
+  await m.run(() => store.set(() => ({ roster: [ready] })));
+  ok("Work clears the warning on a fresh roster update", !text(work(root)).includes(warning));
+  await m.unmount();
+}
+{
   const { root, m } = await open({ roster: [entry("working", "on")], sessions: { [ENGINE]: session({ load: "loading" }) } });
   const busy = root.querySelector('[aria-busy="true"]');
   ok("2.1 loading draws the skeleton rows, busy, under the real header and tabs",
@@ -632,9 +643,11 @@ const rig = (hash: string) => {
   // its name to pick. Picking opens the Agent tab, and the tab holds engine's work while it shows.
   localStorage.clear();
   const f = fake();
+  const ready = entry("working", "on");
+  const stopped = { ...ready, card: { ...ready.card, meta: { ...ready.card.meta, "ai.cotal.eventPayloadStop": "broker-storage" } } };
   const store = seed({
     connection: "connected",
-    roster: [entry("working", "on")],
+    roster: [stopped],
     channels: [{ channel: "team", messages: 1 }],
     open: { channel: "team", messages: [posted("m-1", "app/chess.js is ready")] },
   } as Partial<DashboardState>);
@@ -643,6 +656,13 @@ const rig = (hash: string) => {
   const before = sessionCalls();
   await m.run(() => click(all(m.container, "main [data-slot=message-header] button").find((b) => text(b) === "engine")));
   const picked = sessionCalls();
+  const pane = () => m.container.querySelector("section.ui-pane");
+  const warning = "Transcript recording stopped: the broker could not store a tool payload.";
+  ok("Agent peek shows the broker-storage warning before any turn arrives", text(pane()).includes(warning));
+  await m.run(() => store.set({ sessions: { [ENGINE]: session({ frames: [started("peek", T), said("peek-reply", "Retained turn in the peek", T + 1)] }) } }));
+  ok("Agent peek keeps displaying the warning alongside retained work", text(pane()).includes(warning) && text(pane()).includes("Retained turn in the peek"));
+  await m.run(() => store.set({ roster: [ready] }));
+  ok("Agent peek removes the warning on recovery without hiding retained work", !text(pane()).includes(warning) && text(pane()).includes("Retained turn in the peek"));
   await m.run(() => click(m.container.querySelector("section.ui-pane button[aria-label='Close panel']")));
   same("9.1 picking an agent opens its work once with the Agent tab, and closing the panel closes it, so a closed panel holds nothing",
     { before, picked, closed: sessionCalls(), pane: m.container.querySelector("section.ui-pane") === null },

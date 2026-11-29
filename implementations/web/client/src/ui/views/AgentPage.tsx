@@ -3,7 +3,7 @@ import { useContext, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../icons/Icon.tsx";
 import { messageRoute, type ComposeTarget } from "../../lib/compose.js";
 import { displayNameOf, nameIndex } from "../../lib/names.js";
-import { rosterRows, type RosterRow } from "../../lib/roster.js";
+import { payloadRecordingWarning, rosterRows, type RosterRow } from "../../lib/roster.js";
 import { formatRoute, type AgentTab, type Route } from "../../lib/route.js";
 import { eventCount, foldWork, SESSION_EVENT_CAP, type SessionFrame, type Work, type WorkItem } from "../../lib/session.js";
 import { SESSION_LIMIT_MAX, type Controller } from "../../state/controller.js";
@@ -150,6 +150,7 @@ export function AgentPage({ store, controller, id, tab, at, back, phone = false,
   // An id the roster does not hold is drawn offline, with no heartbeat to report.
   const row: RosterRow = known ?? { id, name, status: "offline", ts: Number.NaN };
   const condition = useMemo(() => conditionOf(entry), [entry]);
+  const recordingWarning = payloadRecordingWarning(entry);
   const badgeOf = useBadgeOf();
   const frames = session?.frames ?? NO_FRAMES;
   const posts = useOwnMessages(store, id);
@@ -355,7 +356,10 @@ export function AgentPage({ store, controller, id, tab, at, back, phone = false,
           <MessageScrollerProvider autoScroll={following}>
             <MessageScroller className="ox-scroller">
               <MessageScrollerViewport ref={viewport} aria-label="Work" onScroll={onScroll}>
-                <MessageScrollerContent className="ox-scrollc">{body}</MessageScrollerContent>
+                <MessageScrollerContent className="ox-scrollc">
+                  {recordingWarning && <PlaneNote>{recordingWarning}</PlaneNote>}
+                  {body}
+                </MessageScrollerContent>
               </MessageScrollerViewport>
               <NewSteps steps={steps} away={!following} />
             </MessageScroller>

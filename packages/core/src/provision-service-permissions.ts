@@ -20,9 +20,8 @@ import type { MintOpts, MintPrincipal } from "./provision-jwt.js";
 
 /** The ephemeral PURGER permission set — minted per-purge inside the daemon's
  *  `opPurge` and `cotal history clear`. Isolates the DESTRUCTIVE history-purge grant
- *  (`STREAM.PURGE.CHAT` + `STREAM.PURGE.DM`) off the always-on supervisor: `--dms` purges the DM stream,
- *  exactly the grant the supervisor must not hold. It PURGES but never READS — no DM/chat consumer, no
- *  `MSG.GET` — so a leaked purger can drop history but cannot read a body. Short-lived (one purge call). */
+ *  (CHAT, EVP and DM) off the always-on supervisor. It can purge but cannot read message bodies:
+ *  no consumer or `MSG.GET` grant. Short-lived (one clear operation). */
 export function purgerPermissions(space: string, pr: MintPrincipal): Record<string, unknown> {
   const CHAT = chatStream(space), DM = dmStream(space);
   return {
@@ -30,6 +29,7 @@ export function purgerPermissions(space: string, pr: MintPrincipal): Record<stri
       allow: [
         "$JS.API.INFO", // jetstreamManager bootstrap; STREAM.PURGE needs no prior STREAM.INFO
         `$JS.API.STREAM.PURGE.${CHAT}`, // clearSpaceHistory chat purge
+        `$JS.API.STREAM.PURGE.${eventPayloadStream(space)}`,
         `$JS.API.STREAM.PURGE.${DM}`, // clearSpaceHistory includeDms — the isolated DM-purge grant
       ],
       // NOTE: this profile does NOT cover `clearChannel` (web/`down -f` channel-delete) — that also does a

@@ -69,6 +69,7 @@ const comparisonLabels: Record<SpaceSchemaDiffRow["state"], string> = {
   "unclassified-stream-settings": "Undeclared settings block apply",
   "creation-options-policy-required": "Creation option policy incomplete",
   "operator-set-history-limit": "Operator-set history limit",
+  "legacy-payload-retention": "Legacy payload retention (1,000 per subject)",
 };
 
 const initializationLabels: Record<SpaceInitializationDiffRow["state"] | "not-compared", string> = {

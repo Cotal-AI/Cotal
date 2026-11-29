@@ -885,7 +885,12 @@ native Code connection to a signed-in mesh uses the same recorder and captures i
 boundary after approved issuance, before joining. Earlier history and time spent waiting for
 approval are not published.
 Its native lifecycle drives presence and recording for that session only; a subagent or another
-conversation cannot end its main run. The event channel keeps the space's normal read permissions.
+conversation cannot end its main run. The event channel keeps the space's normal read permissions
+and chat history limit. A new space's separate tool payload stream has no entry count or age limit.
+The file store is shared with other streams on the broker. When it fills, the broker can refuse
+all file-backed writes, including chat, DMs and credential issuance. The dashboard's Work view
+reports a capacity refusal that stops recording. A full restore removes the stock count limit
+from an older payload stream, but it cannot recover entries the broker already evicted.
 A personal connection makes manager calls only with its own selected grant.
 
 A seat Cotal launched streams its reply text while its command mod runs. The mod reads the lines
