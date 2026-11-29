@@ -1,5 +1,14 @@
 # @cotal-ai/core
 
+## 0.185.4
+
+### Patch Changes
+
+- 276a45c: Start a local TLS broker with a DNS-only certificate by passing its locally resolving name in `cotal up --server`.
+  A single-host `tls://` address naming a DNS host now requires TLS on every client dial.
+- ebec939: Let history maintenance continue when the records bucket was never created, without relaxing full backup inventory checks.
+- 6fd843a: Add permanent agent ID validation and link decision helpers without changing how agents launch or connect.
+
 ## 0.185.3
 
 No changes in this release.

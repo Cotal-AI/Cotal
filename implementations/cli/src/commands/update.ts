@@ -716,31 +716,30 @@ async function reconcileCurrent(
     return finish(false);
   }
 
-  let code: number;
+  let extensionsCurrent: boolean;
   try {
-    const ok = await updateOperatorExtensions(rt, current);
-    if (ok && rt.env.COTAL_AUTO_UPDATE !== "1") {
+    extensionsCurrent = await updateOperatorExtensions(rt, current);
+    if (extensionsCurrent && rt.env.COTAL_AUTO_UPDATE !== "1") {
       rt.out("Cotal updates the managed pi connector, not your standalone pi extension. If you copied it, wait for the update to succeed, then reinstall `@cotal-ai/pi` at the version shown by `cotal --version` and repeat the copy. See https://docs.cotal.ai/docs/connect-pi/#load-the-extension-into-your-own-host");
     }
-    code = finish(ok);
   } finally {
     releaseMutation();
   }
-  return code === 0 ? refreshClients(rt) : code;
+  return finish(extensionsCurrent && await refreshClients(rt));
 }
 
-/** Point the ACP clients' Cotal entries at this Cotal, and return the exit status. A client provider
+/** Point the ACP clients' Cotal entries at this Cotal. A client provider
  *  ships in an operator extension, so this runs once the pass has made them current, and after the
  *  pass is released, because loading a provider takes the extension lock the pass holds. */
-async function refreshClients(rt: UpdateRuntime): Promise<number> {
+async function refreshClients(rt: UpdateRuntime): Promise<boolean> {
   try {
     const lines = await rt.refreshClients();
     if (lines.length > 0) rt.out(c.bold("Client integrations"));
     for (const line of lines) rt.out(c.green(`✓ ${line}`));
-    return 0;
+    return true;
   } catch (e) {
     rt.err(c.red(`✗ client integrations: ${message(e)}`));
-    return 1;
+    return false;
   }
 }
 
@@ -1060,7 +1059,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
     return interrupted;
   }
   if (hangup) return 129;
-  if (installed.stderr) rt.stderr(installed.stderr);
+  if (installed.stderr) rt.stderr(installed.scrub?.(installed.stderr) ?? installed.stderr);
   if (installed.status !== 0) {
     rt.err(c.red(`✗ global cotal-ai@${targetVersion} install failed: ${failure(installed)}`));
     return await repairReplacement(`global install failed: ${failure(installed)}`);

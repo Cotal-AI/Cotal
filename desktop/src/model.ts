@@ -1,5 +1,5 @@
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
-export type Request = { op: string; candidate?: string; holder?: string; space?: string; idp?: string; refresh?: boolean; enabled?: boolean; name?: string; auto?: boolean; notify?: boolean; version?: string; lifecycleUid?: string; digest?: string; consent?: string[] };
+export type Request = { op: string; candidate?: string; holder?: string; space?: string; idp?: string; refresh?: boolean; enabled?: boolean; name?: string; auto?: boolean; notify?: boolean; version?: string; lifecycleUid?: string; digest?: string; consent?: string[]; confirm?: true; agents?: readonly string[] };
 export const COTAL_CLOUD_IDP = "https://cotal.cloud/api/auth";
 /** One sentence family for a Mac copy that runs from a temporary place: setup's refusal and the update
  *  path both name the same place and the same fix, the one Move to Applications command. */
@@ -8,7 +8,7 @@ export function isCotalCloudIdp(provider: string | undefined): boolean {
   return provider === COTAL_CLOUD_IDP || provider === "https://cloud.cotal.ai/api/auth";
 }
 export interface SetupProgress { step: "install" | "sign-in" | "discover" | "manager" | "applications" | "register" | "connect"; outcome: string; detail: string; applications?: readonly string[] }
-export interface Frame { v: 1; event: "result" | "login-prompt" | "setup-progress" | "repair-progress" | "status"; watchMode?: string; progress?: SetupProgress; line?: string; ok?: boolean; result?: Record<string, unknown>; prompt?: Record<string, unknown>; error?: { code: string; message: string; remedy?: string; native?: { code: string; detail?: Record<string, unknown> }; detail?: Record<string, unknown> }; code?: string; message?: string }
+export interface Frame { v: 1; event: "result" | "login-prompt" | "setup-progress" | "repair-progress" | "status"; watchMode?: string; progress?: SetupProgress; line?: string; ok?: boolean; result?: Record<string, unknown>; prompt?: Record<string, unknown>; error?: { code: string; message?: string; remedy?: string; native?: { code: string; detail?: Record<string, unknown> }; detail?: Record<string, unknown> }; code?: string; message?: string }
 
 export class DaemonRefusal extends Error {
   constructor(readonly code: string, message: string, readonly native?: string, readonly remedy?: string, readonly detail?: Record<string, unknown>, readonly result?: Record<string, unknown>) { super(message); }
@@ -258,7 +258,7 @@ export function refusalView(code: string, applications: readonly string[] = []):
     case "AUTH_REQUIRED": case "NOT_SIGNED_IN": return { title: "Sign in to continue", description: "This computer is not signed in. Approve it in your browser to continue.", action: "login", label: "Sign in" };
     case "SETUP_INTERRUPTED": return { title: "Setup was interrupted", description: "This copy of Cotal did not finish installing. Download the installer and run it again.", action: "installer", label: "Download installer" };
     case "NOT_RUNNING": return { title: "The background service is not running", description: "Start it again to continue.", action: "install", label: "Start service" };
-    case "SERVICE_STOPPED": return { title: "The background service is stopped", description: "You stopped the background service. Start it to run agents on this computer again.", action: "start", label: "Start" };
+    case "SERVICE_STOPPED": return { title: "The background service is stopped", description: "You stopped the background service. Start it to run agents on this computer again.", action: "start", label: "Start service" };
     case "DISK_FULL": return { title: "Your disk is full", description: "Free up space on this computer. Cotal continues by itself once there is room.", action: "disk", label: "Check again" };
     case "TRANSIENT_LOCATION": return { title: "Move Cotal to Applications", description: `${TEMPORARY_COPY} Move it to Applications to set it up. Its background service was not registered.`, action: "move", label: "Move to Applications" };
     // The move's own failures. Each offers the one step this app can take, or none when only the
@@ -304,15 +304,37 @@ export function forTerminal(text: string): boolean {
   return /`|\bcotal\s|systemctl|loginctl|launchctl|schtasks|https?:\/\/|(?:^|[\s(])(?:\/|~\/|[A-Za-z]:\\)\S/.test(text);
 }
 
-export function requireResult(frame: Frame): Record<string, unknown> {
+export function requireResult(frame: Frame, power = false): Record<string, unknown> {
   if (frame.v !== 1 || frame.event !== "result" || frame.ok !== true) {
-    const message = frame.error?.message ?? frame.message ?? "The daemon did not confirm this operation.";
+    if (power && (frame.v !== 1 || frame.event !== "result" || frame.ok !== false || !frame.error?.code)) throw new Error("The service did not return a result.");
+    const message = frame.error?.message ?? frame.message ?? (power ? "" : "The daemon did not confirm this operation.");
     const remedy = frame.error?.remedy && !forTerminal(frame.error.remedy) && !/[`]|\/|\\/.test(frame.error.remedy) ? frame.error.remedy : undefined;
-    const shown = forTerminal(message) ? "The background service refused this request. Repair shows what it found." : message;
+    const shown = forTerminal(message) ? power ? "" : "The background service refused this request. Repair shows what it found." : message;
     throw new DaemonRefusal(frame.error?.code ?? "OPERATION_FAILED", [shown, remedy ? `Next: ${remedy}` : ""].filter(Boolean).join("\n"), frame.error?.native?.code, remedy, frame.error?.native?.detail ?? frame.error?.detail, frame.result);
   }
   if (!frame.result || typeof frame.result !== "object" || Array.isArray(frame.result)) throw new Error("The daemon returned an unsupported result.");
   return frame.result;
+}
+
+export function servicePowerUnconfirmed(error: unknown): boolean {
+  if (!(error instanceof DaemonRefusal)) return true;
+  return error.code === "DAEMON_LOST" || error.code === "OPERATION_FAILED" || error.code === "OPERATION_UNKNOWN" && error.native !== "STOP_NOT_SENT";
+}
+
+export type StopRetryView = { description: string; action: "stop"; label: string };
+
+/** The Stop surface offers a fresh review, never Repair or a replay of confirmed agent names. */
+export function stopOutcomeView(error: unknown): StopRetryView | undefined {
+  if (!(error instanceof DaemonRefusal) || servicePowerUnconfirmed(error)) return undefined;
+  const fallback = error.native === "STOP_NOT_SENT" ? "The background service was not asked to stop."
+    : error.code === "TARGET_UNAVAILABLE" ? "Cotal couldn't check the background service, so it wasn't stopped."
+    : error.code === "TARGET_NOT_FOUND" ? "Cotal couldn't find the background service to stop it."
+    : error.code === "CONFLICT" ? "The background service didn't match this installation, so it wasn't stopped."
+    : error.code === "LOCK_HELD" ? "Another operation is changing the background service. It wasn't stopped."
+    : error.code === "PERMISSION_DENIED" || error.code === "PEER_UID_MISMATCH" ? "Cotal doesn't have permission to stop this background service."
+    : "The background service refused to stop.";
+  const message = error.message.split("\n")[0]?.trim();
+  return { description: message && !message.startsWith("Next:") && !forTerminal(message) ? message : fallback, action: "stop", label: "Stop again" };
 }
 
 /** A dashboard link can prefill public onboarding coordinates, never authenticate or connect. */

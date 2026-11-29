@@ -299,6 +299,24 @@ function digestOf(steps: readonly RepairStep[]): string {
   return createHash("sha256").update(JSON.stringify(steps.map(({ step, outcome, consent, owner, agents, agentsUnknown, space, spaces, disconnected }) => ({ step, outcome, consent, owner, agents, agentsUnknown, space, spaces, disconnected })))).digest("hex");
 }
 
+/** The spaces and the account one request may act on. */
+export interface RepairScope { readonly spaces: ReadonlySet<string>; readonly idpUrl?: string }
+
+/** The plan narrowed to one account: its own spaces and its own sign-in. Steps about the service
+ *  itself stay, since there is one service for every account on this computer. */
+export function scopePlan(plan: RepairPlan, scope: RepairScope): RepairPlan {
+  const steps = plan.steps.flatMap((step): RepairStep[] => {
+    if (step.step === "spaces" && step.spaces) {
+      const own = step.spaces.filter(space => scope.spaces.has(space));
+      return [own.length ? { ...step, spaces: own, found: `${own.length === 1 ? "1 space has" : `${own.length} spaces have`} stopped on this computer.` } : { step: "spaces", outcome: "ok", found: "Every space on this computer is running." }];
+    }
+    if (step.step === "stale-registration") return step.space !== undefined && scope.spaces.has(step.space) ? [step] : [];
+    if (step.step === "account") return step.space === scope.idpUrl ? [step] : [];
+    return [step];
+  });
+  return { digest: digestOf(steps), steps };
+}
+
 /** The plan for what `probeRepair` read, for `version`, this installation's version. */
 export function planFrom(probe: RepairProbe, version: string): RepairPlan {
   const { status } = probe;
@@ -382,8 +400,9 @@ export async function startSpaces(step: RepairStep, read: () => Promise<DaemonSt
 }
 
 /** Run the plan the person approved. Refuses when the computer changed since that plan. */
-export async function applyRepair(opts: RepairOptions & { readonly digest: string; readonly consent: readonly RepairConsent[]; readonly throwOnFailure?: boolean }): Promise<RepairResult> {
-  const plan = await planRepair(opts);
+export async function applyRepair(opts: RepairOptions & { readonly digest: string; readonly consent: readonly RepairConsent[]; readonly throwOnFailure?: boolean; readonly onFailure?: (error: unknown) => void; readonly scope?: RepairScope }): Promise<RepairResult> {
+  const scoped = (plan: RepairPlan) => opts.scope ? scopePlan(plan, opts.scope) : plan;
+  const plan = scoped(await planRepair(opts));
   if (plan.digest !== opts.digest) throw new CommandFailure("refused", "CONFLICT", "this computer changed since Repair checked it; nothing was changed", { native: { code: "PLAN_CHANGED" } });
   const missing = plan.steps.find(step => step.outcome === "fix" && step.consent && !opts.consent.includes(step.consent));
   if (missing) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "Repair needs your approval for this step; nothing was changed", { native: { code: "CONSENT_REQUIRED", detail: { step: missing.step } } });
@@ -394,9 +413,10 @@ export async function applyRepair(opts: RepairOptions & { readonly digest: strin
   const done = await runSteps(plan.steps, step => fix(opts, step), opts.report, error => { failure = error; },
     run => withAppMutation(opts.paths, run), step => step.step === "agent-apps");
   // The command line reports a failed step as its refusal; the window reads the partial result.
+  if (failure !== undefined) opts.onFailure?.(failure);
   if (failure !== undefined && opts.throwOnFailure) throw failure;
   let remaining: RepairStep[] | undefined;
-  try { remaining = (await planRepair(opts)).steps.filter(step => step.outcome !== "ok"); } catch { remaining = undefined; }
+  try { remaining = scoped(await planRepair(opts)).steps.filter(step => step.outcome !== "ok"); } catch { remaining = undefined; }
   return { steps: done, repaired: failure === undefined && remaining?.length === 0, ...(remaining ? { remaining } : {}) };
 }
 

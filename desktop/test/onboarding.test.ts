@@ -89,7 +89,7 @@ async function app(options: { relocated?: string; moveFails?: string; openFails?
           const reason = typeof options.installNotAnswering === "string" ? ` It refused to start: ${options.installNotAnswering}` : "";
           return { v: 1, event: "result", ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", message: `Cotal asked the background service on this computer to start, and it did not answer within 15 seconds.${reason}`, remedy: "choose Repair.", native: { code: "NOT_ANSWERING" } } } satisfies Frame;
         }
-        stopped = false; return ok({ started: true });
+        stopped = false; return ok({ state: "start-requested", unit: "test-service" });
       }
       if (r.op === "install") {
         if (options.installCode) return { v: 1, event: "result", ok: false, error: { code: "CONFLICT", message: "this copy is on a disk image or in an App Translocation folder, so its background service was not registered", native: { code: options.installCode } } } satisfies Frame;
@@ -614,7 +614,7 @@ test("Start service starts a stopped background service and leaves no notice", a
     const before = a.node("connection-title").textContent;
     await a.stopByYou();
     await a.tick();
-    assert.equal(a.node("recover").textContent, "Start");
+    assert.equal(a.node("recover").textContent, "Start service");
     assert.equal(a.node("connection-description").textContent, "You stopped the background service. Start it to run agents on this computer again.");
     assert.equal(a.node("details").hidden, true);
     assert.equal(a.node<HTMLButtonElement>("connect").disabled, true);
@@ -638,7 +638,7 @@ test("a stop the person made reads Service stopped in the window and the tray", 
     assert.equal(a.node("connection-title").textContent, "The background service is stopped");
     assert.equal(a.node("connection-description").textContent, "You stopped the background service. Start it to run agents on this computer again.");
     assert.equal(a.node("sidebar-status-word").textContent, "Service stopped");
-    assert.equal(a.node("recover").textContent, "Start");
+    assert.equal(a.node("recover").textContent, "Start service");
   } finally { a.dom.window.close(); }
 });
 
@@ -962,7 +962,7 @@ test("a service start that does not answer within 15 seconds offers Repair, whic
     await a.stopByYou();
     await a.tick();
     assert.equal(a.node("connection-title").textContent, "The background service is stopped");
-    assert.equal(a.node("recover").textContent, "Start");
+    assert.equal(a.node("recover").textContent, "Start service");
     a.options.installNotAnswering = reason;
     await a.click("recover");
     assert.equal(a.node("connection-title").textContent, "The background service has not started");
