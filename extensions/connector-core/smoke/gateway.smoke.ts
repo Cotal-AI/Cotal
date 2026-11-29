@@ -491,10 +491,10 @@ try {
   const overview = tools.find((t) => t.name === "cotal_overview");
   check("overview declares read-only, non-destructive and closed-world hints", overview?.annotations?.readOnlyHint === true &&
     overview.annotations.destructiveHint === false && overview.annotations.openWorldHint === false, overview);
-  const routed = tools.filter((t) => t.name !== "cotal_connect" && t.name !== "cotal_overview");
+  const routed = tools.filter((t) => t.name !== "cotal_connect");
   check(
-    "every routed tool except overview requires connection_id",
-    routed.length === 16 && routed.every((t) => (t.inputSchema.required ?? []).includes("connection_id")),
+    "every routed tool requires connection_id on a host without a viewer, overview included",
+    routed.length === 17 && routed.some((t) => t.name === "cotal_overview") && routed.every((t) => (t.inputSchema.required ?? []).includes("connection_id")),
     routed.map((t) => t.name),
   );
 

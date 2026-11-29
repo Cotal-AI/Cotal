@@ -438,7 +438,7 @@ function registerRoutedGatewayTools(
         title: spec.title,
         annotations: spec.annotations ?? gatewayAnnotations(spec.name),
         description: `${spec.description} ${overview && host.overview ? "Omit connection_id for presence and activity only." : "Requires this conversation's connection_id from cotal_connect."}`,
-        inputSchema: shape.extend({ connection_id: overview ? CONNECTION_ID.optional() : CONNECTION_ID }),
+        inputSchema: shape.extend({ connection_id: overview && host.overview ? CONNECTION_ID.optional() : CONNECTION_ID }),
       },
       async (args: Record<string, unknown>, extra) => {
         const { connection_id, ...rest } = args as { connection_id?: string; agent?: string } & Record<string, unknown>;

@@ -41,9 +41,9 @@ The host implements `GatewayHost`:
   (`OverviewPresence`). Filter by the display name if supplied. The gateway limits and formats the
   reply. Throw if live presence cannot be read. Omit the method if no viewer is available.
 
-`cotal_overview` with `connection_id` uses only the connection that the account owns. With no
-`connection_id`, it calls `overview` if the host implements it and returns presence and activity
-only. The caller cannot select the account or space in the tool arguments. An invalid
+`cotal_overview` with `connection_id` uses only the connection that the account owns. If the host
+implements `overview`, the caller may omit `connection_id`, and the call returns presence and activity
+only. On any other host the tool requires `connection_id`. The caller cannot select the account or space in the tool arguments. An invalid
 `connection_id` never falls back to the host viewer. Personal Codex and Claude Code require a
 connection.
 
