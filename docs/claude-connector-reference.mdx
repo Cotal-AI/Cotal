@@ -998,6 +998,12 @@ still carries no tool inputs or outputs. It keeps tool boundaries and the `CUSTO
 `cotal.toolResult` with `{ toolCallId, isError }`, so metadata-only readers keep completion status.
 A connector whose harness record does not say whether a call failed leaves `isError` out.
 
+The arguments of `Bash`, `Read`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `Glob`, `Grep`,
+`LS`, `WebFetch`, `WebSearch` and `ExitPlanMode` carry a `cotal.view` on the payload rail: the
+call's kind, a one-line title, the file it touches and, for an edit or a write, its diff
+([SPEC 13.19](../SPEC.md#1319-private-tool-results)). The view is built from the call's own input.
+`TodoWrite`, `TaskCreate`, `TaskUpdate`, MCP tools and every other tool carry none.
+
 On an older host, a missing payload stream or a publish permission refusal on
 `$JS.API.STREAM.INFO.EVP_<space>` keeps the emitter publishing names and times only.
 It logs one warning naming the missing stream or permission and does not retry that read while
