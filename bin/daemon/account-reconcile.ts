@@ -46,6 +46,23 @@ function catalogWrite(observe: ObserveWrite | undefined, write: () => void): voi
   catch (error) { observe?.(error, writeDirectory(error, meshesDir())); throw error; }
 }
 
+/** Move a space's catalog registration from one owner to another, as custody moves with it. */
+function moveCatalogOwner(slug: string, from: string, to: string, observe?: ObserveWrite, catalogId?: string): void {
+  const registered = findMesh(slug);
+  if (registered?.origin === "catalog" && registered.catalogOwner === from && (catalogId === undefined || registered.catalogId === catalogId))
+    catalogWrite(observe, () => recordMeshes([{ ...registered, catalogOwner: to }]));
+}
+
+/** Re-key a space saved under the same person's other Cotal Cloud address, and its catalog
+ *  registration, to this account, the way a transfer does: never held against them, nothing
+ *  disconnected or duplicated. Only for the explicit Cloud alias with the same stable id. */
+function rekeyCloudAlias(prior: ManagedSpace, account: AuthSpaceCatalogAccount, row: { slug: string; id: string }, observe?: ObserveWrite): boolean {
+  if (prior.id !== row.id || !cloudAliasOwnerKeys(account).has(prior.owner)) return false;
+  moveCatalogOwner(row.slug, prior.owner, account.ownerKey, observe, row.id);
+  prior.owner = account.ownerKey;
+  return true;
+}
+
 function saveAccountSpaces(file: string, saved: Saved, observe?: ObserveWrite): void {
   const directory = join(file, "..");
   observeWrite(observe, directory, () => { mkSecretDir(directory); writeSecretFileAtomic(file, JSON.stringify(saved)); });
@@ -149,14 +166,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
       signal?.throwIfAborted();
       const prior = saved.spaces[row.slug];
       // The same person signed in through an earlier Cotal Cloud address: the space is already theirs.
-      // Re-key its custody and its catalog registration to this owner, the way a transfer does, so it
-      // is never held against them and nothing is disconnected or duplicated.
-      if (prior && prior.owner !== account.ownerKey && prior.id === row.id && cloudAliasOwnerKeys(account).has(prior.owner)) {
-        const registered = findMesh(row.slug);
-        if (registered?.origin === "catalog" && registered.catalogOwner === prior.owner && registered.catalogId === row.id)
-          catalogWrite(observe, () => recordMeshes([{ ...registered, catalogOwner: account.ownerKey }]));
-        prior.owner = account.ownerKey; persist(); conflicts.delete(row.slug); refusals.delete(row.slug);
-      }
+      if (prior && prior.owner !== account.ownerKey && rekeyCloudAlias(prior, account, row, observe)) { persist(); conflicts.delete(row.slug); refusals.delete(row.slug); }
       if (prior && prior.owner !== account.ownerKey) {
         const holder = knownMachineAccounts(home).find(item => item.ownerKey === prior.owner);
         if (holder && account.issuer && account.sub && !("unavailable" in row)) conflicts.set(row.slug, { owner: prior.owner, candidate: account.ownerKey, holder: holder.idpUrl });
@@ -234,9 +244,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
           throw new Error("The holding account changed. Refresh the space and confirm again.");
         if (!recoverable(prior.owner)) throw new Error("The holding account is still answering. Its connection was not moved.");
         if (!signedIn.has(account.ownerKey) || !account.issuer || !account.sub || !desiredByOwner.get(account.ownerKey)?.has(space)) throw new Error("Sign in again and refresh your spaces before moving this connection.");
-        const registered = findMesh(space);
-        if (registered?.origin === "catalog" && registered.catalogOwner === prior.owner)
-          catalogWrite(observe, () => recordMeshes([{ ...registered, catalogOwner: account.ownerKey }]));
+        moveCatalogOwner(space, prior.owner, account.ownerKey, observe);
         prior.owner = account.ownerKey; persist(); conflicts.delete(space); refusals.delete(space); retryAt.delete(space);
     }),
     hostedManagers: (rows: readonly ReportSpace[]) => answeringManagers(managers, rows), managerStartFailures: report.managerStartFailures,

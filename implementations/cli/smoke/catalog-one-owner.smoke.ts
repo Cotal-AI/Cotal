@@ -2,7 +2,6 @@
  *  Owner identity derives from [issuer, sub], so the two addresses are one owner: a catalog
  *  refresh through the current address must not count that person's own spaces as collisions.
  *  A real collision (a manual registration with a listed name) is still reported, by name. */
-import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
