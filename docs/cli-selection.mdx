@@ -1441,7 +1441,9 @@ That exit replaces the report's own, so a partial report followed by a clean pas
   `refused`, with its native permission repair. The ordinary report names that credential as an
   unreadable part and exits `4` instead of silently skipping lease-holder verification.
   An unreadable renewal record or a recorded adoption refusal makes delivery `refused`, even when
-  its responder is bound. Bare status reports the same finding and exits partial rather than healthy.
+  its responder is bound. If file permissions prevent the read, the delivery row reports the access
+  problem and any available repair. Malformed renewal data calls for restoring a backup.
+  Bare status reports the same finding and exits partial rather than healthy.
 - **web**: `not-started` when the dashboard has no PID record or unsettled owned instance.
   If the dashboard installation data cannot be read in that state, the web check reports `refused` and the command exits `3`.
   A dead PID with a stale record is still `absent` and exits `1`.

@@ -666,6 +666,7 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
     ),
   ).map((entry) => ({ pkg: entry.pkg, spec: operatorUpdateSpec(entry, generation), version: generation }));
 
+  for (const entry of operators) console.error(c.dim(`Reconciling extension ${entry.pkg}@${generation}`));
   if (mode === "verify") {
     const { installExtensionSet } = await import("../commands/ext.js");
     await installExtensionSet([...staged, ...operators]);
@@ -674,7 +675,6 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
   } else if (operators.length) {
     clearCursor();
     const { installExtensionSet } = await import("../commands/ext.js");
-    for (const entry of operators) console.error(c.dim(`Reconciling extension ${entry.pkg}@${generation}`));
     try {
       await installExtensionSet(operators, console.error, { isolate: true });
       for (const entry of operators) {

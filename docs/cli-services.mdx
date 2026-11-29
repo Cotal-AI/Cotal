@@ -322,8 +322,9 @@ process observations and each recorded supervisor; a record count is not a count
 Retained native install, uninstall and unit-action attempts appear with their full instance ID,
 step, position and whether an instance record still exists. They mark the inventory partial:
 a submitted or unknown step may have changed the original unit even if its instance record
-is absent. A legacy PID record is not adopted into the new instance controller. Unreadable
-component records make the inventory partial. Reads do not start, repair or install a service.
+is absent. A legacy PID record is not adopted into the new instance controller. When `manager start` or `manager status` checks that record, an empty or malformed PID does not establish a running Manager. If the PID identifies a different live program, the command refuses instead of reporting that program as the Manager. Leave the record and process in place until you establish ownership.
+A saved Manager service also refuses to launch if its PID record cannot be checked. It reports `PERMISSION_DENIED` when the account cannot read the record, and `SCHEMA_INVALID` when a directory occupies the PID file location. No child is launched in either case.
+Unreadable component records make the inventory partial. Reads do not start, repair or install a service.
 
 `service add <name> --file <definition.json>` imports the version-1 service object described under
 [Adding a service](#adding-a-service). A declared preset uses

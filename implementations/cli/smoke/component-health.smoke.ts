@@ -966,6 +966,17 @@ try {
     ts: "2026-08-21T00:00:00.000Z", owner: "fixture", results: [],
     adoption: { ok: false, error: "fixture broker refusal" },
   });
+  if (process.platform !== "win32") {
+    const path = renewalRecordPath(root, SPACE);
+    chmodSync(path, 0o644);
+    try {
+      const exposed = cli("status", "--components", "--space", SPACE, "--server", server);
+      const row = exposed.stdout.split("Component Health")[1]?.split("\n").find(line => /^\s*delivery\s+refused/.test(line));
+      check("a non-private renewal record names its mode repair without reading its adoption or suggesting a backup",
+        exposed.status === 3 && row?.includes(`chmod 600 ${path}`) === true && !exposed.stdout.includes("from backup") &&
+        !exposed.stdout.includes("fixture broker refusal") && (statSync(path).mode & 0o777) === 0o644, exposed.stdout);
+    } finally { chmodSync(path, 0o600); }
+  }
   const deliveryNotReady = cli("status", "--components", "--space", SPACE, "--server", server);
   const deliveryNotReadyText = `${deliveryNotReady.stdout}${deliveryNotReady.stderr}`;
   check("a recorded renewal refusal wins the verdict while independent delivery readiness stays visible",
