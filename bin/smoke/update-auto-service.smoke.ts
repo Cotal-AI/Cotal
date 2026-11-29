@@ -78,15 +78,19 @@ console.log("PASS off/read and notify preserve preferences without native servic
 const enabled = preference(["--auto", "on"]);
 const read = preference(["--auto"]);
 assert.equal(saved().auto, true);
-const absent = run(["daemon", "status", "--json"]);
-assert.equal(absent.code, 2, absent.text);
-assert.match(absent.text, /NOT_RUNNING/);
-console.log("OBSERVED no daemon endpoint, saved auto=true, and successful preference write/read");
 for (const text of [enabled, read]) {
   assert.match(text, /^Automatic updates: on\n/);
   assert.match(text, /cotal daemon install/, "missing schedule must name the installation command");
 }
 assert.equal(existsSync(nativeLog), false, "missing daemon guidance must not call a service manager");
+const absent = run(["daemon", "status", "--json"]);
+assert.equal(absent.code, 2, absent.text);
+assert.match(absent.text, /NOT_RUNNING/);
+// Status asks the user manager whether it answers so it can name setup or start; that read changes nothing.
+const statusCalls = existsSync(nativeLog) ? readFileSync(nativeLog, "utf8").trim().split("\n").map(line => JSON.parse(line)) : [];
+assert.deepEqual(statusCalls, [{ tool: "systemctl", args: ["--user", "show-environment"] }], "status with no daemon only probes the user manager");
+rmSync(nativeLog);
+console.log("OBSERVED no daemon endpoint, saved auto=true, and successful preference write/read");
 assert.match(preference(["--auto"], { XDG_RUNTIME_DIR: undefined }), /cotal daemon install/);
 for (const overrides of [{ PATH: missing }, { SMOKE_SYSTEMD: "absent", XDG_RUNTIME_DIR: undefined }]) {
   for (const args of [["install", "--dry-run"], ["setup", "--no-input"]]) {
