@@ -1364,15 +1364,20 @@ async function setUpClients(space: string, narrate: boolean, interactive: boolea
 
 /** Run every installed client provider's refresh, so the entries an earlier setup wrote in each
  *  application run this cotal. `cotal update` calls it once the operator extensions are current, since
- *  a client provider ships in one. Returns one line per provider that declares a refresh; a refresh
- *  that fails throws. */
-export async function refreshClientInstalls(): Promise<string[]> {
+ *  a client provider ships in one. Returns completed refreshes. A caller that handles individual
+ *  failures can continue with the other clients. */
+export async function refreshClientInstalls(onFailure?: (problem: string) => void): Promise<string[]> {
   const lines: string[] = [];
   for (const name of extensionNames("client-setup")) {
     const skew = nonReleaseCoreSkew({ kind: "client-setup", name });
     if (skew) { console.error(`! ${skew}`); continue; }
-    const refresh = (await materializeExtension<ClientSetupProvider>({ kind: "client-setup", name })).refresh;
-    if (refresh) lines.push(`${refresh.title}: ${await refresh.run({ cotal: selfArgv() })}`);
+    try {
+      const refresh = (await materializeExtension<ClientSetupProvider>({ kind: "client-setup", name })).refresh;
+      if (refresh) lines.push(`${refresh.title}: ${await refresh.run({ cotal: selfArgv() })}`);
+    } catch (error) {
+      if (!onFailure) throw error;
+      onFailure(`${name}: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
   return lines;
 }
