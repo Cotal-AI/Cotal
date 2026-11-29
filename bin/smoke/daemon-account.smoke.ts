@@ -87,8 +87,8 @@ try {
   assert.equal(initialRegistration?.vitals, undefined, "initial registration does not wait for sampling");
   assert.deepEqual(initialRegistration?.managerStartFailures, [], "no failure is an explicit empty list");
   await until(() => !!daemon.status().vitals, "background sample becomes available");
-  const before = daemon.status().vitals;
-  assert.ok(before);
+  const beforeVitals = daemon.status().vitals;
+  assert.ok(beforeVitals);
   await promisify(execFile)(process.execPath, ["--import", "tsx", "bin/cotal.ts", "daemon", "name", "sample-ready", "--daemon-home", machineHome], { env: { ...process.env, COTAL_HOME: join(root, "cli-cotal"), XDG_RUNTIME_DIR: runtime } });
   await until(() => !!registration?.vitals, "next registration carries cached sample");
   const sentVitals = registration?.vitals;
@@ -96,10 +96,10 @@ try {
   const after = daemon.status().vitals;
   assert.ok(after);
   const sentAt = Date.parse(sentVitals.sampledAt);
-  const beforeAt = Date.parse(before.sampledAt);
+  const beforeAt = Date.parse(beforeVitals.sampledAt);
   const afterAt = Date.parse(after.sampledAt);
   assert.ok(beforeAt <= sentAt && sentAt <= afterAt, "sent sample falls within the status sample window");
-  if (sentAt === beforeAt) assert.deepEqual(sentVitals, before, "sent sample matches the earlier status sample at the same timestamp");
+  if (sentAt === beforeAt) assert.deepEqual(sentVitals, beforeVitals, "sent sample matches the earlier status sample at the same timestamp");
   if (sentAt === afterAt) assert.deepEqual(sentVitals, after, "sent sample matches the later status sample at the same timestamp");
   for (const sample of [sentVitals, after]) {
     assert.ok(Number.isFinite(Date.parse(sample.sampledAt)));
