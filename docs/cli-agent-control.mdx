@@ -55,6 +55,8 @@ space, if the manager ID is malformed, the roster command omits `--on` so you ca
 to put in the attach retry. When you name the agent and mistype the manager ID, the attach retry
 also keeps `--no-reconnect`.
 
+When `ps --server` reads a different broker, it does not use this stack's Manager PID or startup records to explain the result. An empty remote registry shows that no Manager is registered there.
+
 On a controller stack started with `--no-manager`, `ps` refuses `TARGET_UNAVAILABLE`: no manager
 runs, so there are no managed agents to list. Bare `cotal up` adds the manager when the running
 broker's `--max-payload` is at least 263168 bytes. If the running broker's limit is below 263168
@@ -176,7 +178,8 @@ registration its host never removed. On an auth space its row names `cotal endpo
 manager <id> --yes`, run from the space's own root. On any other space only that manager's own clean
 stop removes it, so the row names starting it again and stopping it if its host is still available,
 and says no supported command removes the record if the host is gone. The row stays and the read
-stays `partial`.
+stays `partial`. When a partial read suggests asking one manager, the command keeps the original
+space, broker, roster view and output format. A successful retry covers only that manager.
 
 `--slots --wide` is refused: `--slots` lists durable static slot rows, `--wide` prints live seat facts, and the two answer different questions. Across a multi-manager scatter, `--slots` prints each manager's rows under its own instance header, the same way the plain `ps` scatter does. On an open or user-auth space, `--slots` refuses and shows how to run the same read without `--slots`.
 
@@ -197,7 +200,7 @@ unambiguous owner+actor attribution is required. An omitted variant means no ove
 Cotal does not invent an effective provider default it cannot observe. `ps` also prints two state
 facts per managed agent, because they answer different questions: the process fact from the manager's
 own runtime handle (`running` with its uptime, or `exited` with how long it ran), and the mesh fact
-from the roster (`idle` / `working` / `waiting` / `mesh offline`, or `not in roster` when the seat has
+from the roster (`idle` / `working` / `waiting` / `asleep` / `mesh offline`, or `not in roster` when the seat has
 no presence row at all: a seat that has not joined yet, or one that never did).
 If the bounded launch wait elapsed without a join, `ps` prints
 `join degraded (readiness deadline elapsed)` and the manager's launch diagnosis. JSON carries
@@ -562,6 +565,9 @@ At a Claude selection menu, including `AskUserQuestion`, text input is refused b
 are written. Pasting a number or an answer there can otherwise confirm the highlighted option
 instead of the requested answer. Use `cotal attach --name <n>` and the menu's arrow keys and Enter.
 This refusal also applies to `--no-enter`.
+
+If the agent is asleep, `input` refuses with `LIFECYCLE_BLOCKED` (exit 2) before writing any bytes.
+The refusal includes the sleep start time when the presence record supplies one.
 
 Nothing comes back but a `Terminal input written` receipt. It names the agent, space and manager,
 the bytes the manager reported writing (counting the trailing carriage return) and whether Enter was

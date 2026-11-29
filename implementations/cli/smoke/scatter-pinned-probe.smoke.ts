@@ -292,8 +292,13 @@ try {
     ps.status === 4 && ps.stdout.includes(`remove the record from this space's own root: \`cotal endpoint deregister manager ${IID_CORPSE} --yes\``), { status: ps.status, out: ps.stdout.slice(-700) });
   const slotRead = await cli(["ps", "--slots", "--space", SPACE, "--server", SERVERS, "--json"]);
   const slotReport = JSON.parse(slotRead.stdout);
-  check("a partial slot read keeps the slot view and both target flags in its one-manager retry",
-    slotRead.status === 4 && slotReport.error?.remedy?.includes(`\`cotal ps --on <instance> --slots --space ${SPACE} --server ${SERVERS}\``), slotReport.error);
+  // All fixture arguments are single shell words after substituting the answering instance ID.
+  const next = /`cotal ps ([^`]+)`/.exec(slotReport.error?.remedy ?? "")?.[1].replace(/'?<instance>'?/, IID_LIVE);
+  const pinned = next && await cli(["ps", ...next.split(" ")]);
+  let view: { result?: { kind?: string }; target?: { managerInstanceId?: string } } | undefined;
+  if (pinned && pinned.status === 0) try { view = JSON.parse(pinned.stdout); } catch { /* a text retry is the regression */ }
+  check("the partial JSON slot read's suggested command retrieves JSON slots from the answering manager at the same broker",
+    slotRead.status === 4 && next?.includes(`--space ${SPACE} --server ${SERVERS}`) === true && view?.result?.kind === "slots" && view.target?.managerInstanceId === IID_LIVE, slotReport.error);
   const legacy = await cli(["deregister-instance", "--instance", IID_CORPSE]);
   check("deregister-instance refuses naming endpoint deregister and the static authority it needs, and prints no usage after it",
     legacy.status === 1 && legacy.stderr.includes("the legacy deregistration spelling no longer executes") && legacy.stderr.includes("cotal endpoint deregister <class> <full-instance-id>") &&

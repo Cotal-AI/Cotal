@@ -67,6 +67,13 @@ polls. A successful poll clears the failure count. The daemon rechecks the curre
 candidate sign-in and fresh available catalog registration before moving local custody.
 An answering holder refuses replacement. Matching issuer and subject alone never transfer custody.
 
+## Local daemon disk status
+
+Local daemon status responses and watch events may include `diskFull: true` when a write failed
+for lack of space or quota and its destination has not accepted another write. The field is
+absent when there is no outstanding observed failure. Clients should accept responses without
+it, including from older daemons. The local daemon protocol version is unchanged.
+
 > **Status:** Draft, v0.5 (pre-1.0). This document is the normative wire contract. Libraries
 > (including the reference TypeScript implementation) are thin clients over it; where a
 > client disagrees with this document, this document wins.
@@ -443,7 +450,8 @@ Presence is a per-space directory keyed by instance id. NATS binding: JetStream 
 | Field | Type | Req | Notes |
 | --- | --- | --- | --- |
 | `card` | `AgentCard` | MUST | identity record |
-| `status` | `PresenceStatus` | MUST | `idle`, `waiting`, `working`, or `offline` |
+| `status` | `PresenceStatus` | MUST | `idle`, `waiting`, `working`, `asleep`, or `offline` |
+| `sleep` | object | MAY | `{ at }`. `at` is the time the agent went to sleep, in epoch milliseconds. It is a non-negative integer that can be formatted as a UTC timestamp. `sleep` is present only when `status` is `asleep`. A reader MUST omit a malformed `sleep` field without dropping the record |
 | `condition` | `PresenceCondition` | MAY | harness-reported structured condition. Missing means nothing was reported. A connector relays the harness signal and MUST NOT infer a condition itself |
 | `environment` | string | MAY | opaque reference whose meaning belongs to the provider that issued it. Core MUST NOT parse it |
 | `activity` | string | MAY | freeform current activity |
@@ -475,6 +483,38 @@ Presence is a per-space directory keyed by instance id. NATS binding: JetStream 
 An instance MUST refresh its own presence entry on the heartbeat interval, default 2000 ms.
 The liveness window defaults to 6000 ms. A peer whose `ts` is older than the liveness window
 is considered `offline`.
+
+`asleep` means the agent is not running, keeps its lifecycle, and can be woken by the Manager
+that holds it. Its messages are stored for that lifecycle (§8). A reader MUST omit `runtime`,
+`statusSince`, `activity`, `activitySince`, `activeAt`, `condition`, `environment`, `attention`,
+`channelModes`, `prompts`, and `agentEndpoint` from an `asleep` record it accepts. A reader MUST
+treat an `asleep` agent as addressable: a direct message, a mention and a name lookup resolve
+to it. Its name remains occupied. A reader MUST NOT treat it as running: it does not prove
+readiness, take a turn, or hold an anycast role. An `asleep` record past the liveness window
+reads `offline`, which says nobody is keeping it.
+
+If a fresh workflow turn, ask, checkpoint relay, or direct prompt targets an `asleep` agent and
+no wake trigger applies, the caller MUST refuse without waiting for a turn deadline. The refusal
+MUST say that the agent is asleep and how to wake it, and include the UTC start time when
+`sleep.at` is present. The heartbeat `ts` is not the start time. An already-held workflow turn
+retains its deadline if the runtime pauses the agent; a fresh `asleep` record is not evidence
+that the lifecycle ended.
+
+A watcher MUST report a newly seen sleeper as a status update carrying the whole row, not a
+join. A wake from a known sleeper is also a status update.
+
+A reader MUST NOT infer sleep from an absent, offline, or expired record. If an agent crashes
+and stops heartbeating, a reader that saw it observes `offline` after the liveness window.
+Presence does not distinguish a crash from an update or any other reason for going offline.
+An update alone does not change how a reader interprets a fresh `asleep` record.
+
+A presence key denotes one roster entry. If two writes target the same key, a snapshot reads
+the latest KV revision and a watch applies revisions in broker order, subject to the validation
+and liveness rules in this section. A reader MUST NOT combine fields across those writes or
+infer which writer holds custody from the presence record.
+
+A reader MUST drop a record whose status it does not know and SHOULD report that once per key
+and status rather than on every heartbeat. A reader without `asleep` support drops the record.
 
 Live clients MUST NOT heartbeat as `offline`. A graceful disconnect MAY publish one final
 `offline` presence record. Observers MUST also derive `offline` from stale timestamps and
@@ -1359,6 +1399,13 @@ unstamped row, which the head-equality check denies. Rotating an incarnation's r
 exclusively a lifecycle barrier's job, never a bare re-mint. A bearer MAY carry a server-authored
 **view** claim, selected only by the exchange and re-authorized against the live grant ledger at
 every connect. The callout then mints the connection as that closed profile instead of `agent`.
+
+User bearer readers accept `ver: 1` and `ver: 2`. A version 2 bearer carries `act.agentUid`
+alongside `act.lifecycleUid` and MUST NOT carry `act.view`. The agent UID is `ag_` followed by 26
+lowercase base32 characters (`a-z2-7`). The agent UID is an identity reference, not proof of
+authority. The existing signature, lifetime and connect-time authority checks still apply.
+Malformed or unsupported bearer versions are refused. Issuers mint only `ver: 1` in this revision.
+
 Elevated views such as `admin`, `purger`, `channel-writer`, and `deployer` remain human-only. The
 narrowing `manager-caller` view MAY be minted by either the human or managed-agent exchange and is
 served on both exchange faces. It adds no capability beyond what §9 lists for it: the reads of a `spawn` actor's view, the

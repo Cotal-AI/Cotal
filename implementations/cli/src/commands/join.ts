@@ -5,6 +5,7 @@ import {
   assertValidChannel,
   parseJoinLink,
   resolvePeer,
+  sleepingDmNotice,
   AmbiguousPeerError,
   mintLifecycleUid,
   assertLifecycleToken,
@@ -483,6 +484,8 @@ async function joinSpace(args: ParsedArgs): Promise<void> {
       print(c.green(`→ ${who(ev.presence.card)} joined `) + statusBadge(ev.presence.status) + presenceDetail(ev.presence));
     else if (ev.type === "offline")
       print(c.dim(`← ${who(ev.presence.card)} went offline`));
+    else if (ev.presence.status === "asleep")
+      print(`${c.dim("•")} ${who(ev.presence.card)} is asleep (${statusBadge(ev.presence.status)})`);
     else
       print(
         `${c.dim("•")} ${who(ev.presence.card)} ${statusBadge(ev.presence.status)}${presenceDetail(ev.presence)}${activityDetail(ev.presence)}`,
@@ -670,7 +673,8 @@ async function joinSpace(args: ParsedArgs): Promise<void> {
               await ep.unicast(peer.card.id, text);
               const label = joinPeerLabel({ name: peer.card.name, id: peer.card.id });
               print(`${c.magenta("(DM)")} ${c.dim("you →")} ${c.bold(label)}: ${text}`);
-              if (peer.status === "offline") print(c.yellow(offlineRecipientNotice(label)));
+              const notice = sleepingDmNotice(peer.status) ?? (peer.status === "offline" ? offlineRecipientNotice(label) : undefined);
+              if (notice) print(c.yellow(notice));
             }
           } catch (e) {
             if (!(e instanceof AmbiguousPeerError)) throw e;

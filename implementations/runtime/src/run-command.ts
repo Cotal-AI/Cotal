@@ -491,8 +491,9 @@ async function drive(
       // first line is shown, and the report escapes its control characters.
       const code = status.failure?.code;
       const why = code !== undefined && Object.hasOwn(CATALOG, code) ? `: ${code} ${CATALOG[code as keyof typeof CATALOG]}` : `${code !== undefined ? ` (${code})` : ""}: ${(status.failure?.message ?? (e as Error).message).split("\n")[0]}`;
-      const show = `cotal run show ${runId} --local${endpoint === "manager" ? "" : ` --endpoint ${endpoint}`}`;
-      throw new CommandFailure("failed", "OPERATION_FAILED", `run ${runId} failed${why}`, { target: { space: planes.space, endpoint, run: runId }, remedy: `read its recorded failure with ${show}` });
+      const server = values.server === undefined ? undefined : brokerAddressForDisplay(values.server);
+      const show = `cotal run show ${runId} --local${retryFlag("space", planes.space)}${retryFlag("endpoint", values.endpoint)}${retryFlag("server", server)}`;
+      throw new CommandFailure("failed", "OPERATION_FAILED", `run ${runId} failed${why}`, { target: { space: planes.space, endpoint, run: runId }, remedy: `read its recorded failure with ${codeSpan(show)}` });
     }
     reportOutcome(runId, out);
   } finally {
@@ -1401,7 +1402,8 @@ export function workflowArguments(args: ParsedArgs): { values: RunValues; verb: 
     }
     if (verb === "revoke" || (verb === "migrate" && values.server !== undefined && brokerAddressForDisplay(values.server) !== oneLine(values.server)))
       usage(`run ${raw} prints no ${flag} output`, `remove ${flag} from the original command and rerun it`);
-    const retry = codeSpan(`cotal run check ${a}${(["file", "space", "server", "creds", "endpoint"] as const).map((key) => retryFlag(key, values[key])).join("")}${args.values.local === true ? " --local" : ""}`);
+    const flags = (["file", "space", "server", "creds", "endpoint"] as const).map((key) => retryFlag(key, values[key])).join("") + (args.values.local === true ? " --local" : "");
+    const retry = codeSpan(a?.startsWith("-") ? `cotal run check${flags} -- ${a}` : `cotal run check ${a}${flags}`);
     usage(`run ${raw} prints no ${flag} output`, `run it without ${flag}: ${retry}`);
   }
   return { values, verb, ...(a === undefined ? {} : { a }), ...(b === undefined ? {} : { b }) };

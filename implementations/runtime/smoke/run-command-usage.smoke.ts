@@ -71,6 +71,17 @@ const gate = (positionals: string[], values: Record<string, string | boolean> = 
   }
 }
 
+// A run ID can itself look like a flag. Parse the printed retry without injecting any options.
+{
+  const run = registry.all<Command>("command").find(cmd => cmd.name === "run")!;
+  for (const flag of ["json", "plain"] as const) {
+    const got = gate(["check", "--help"], { file: "edited.js", space: "demo", [flag]: true });
+    const words = isCommandFailure(got) && got.remedy?.match(/`cotal run ([^`]+)`/)?.[1];
+    const retry = words && workflowArguments(parseCommandArgs(run, words.split(" ")));
+    c(`the --${flag} correction still checks the run named --help`, !!retry && retry.verb === "migrate" && retry.a === "--help" && retry.values.file === "edited.js" && retry.values.space === "demo" && !retry.values[flag]);
+  }
+}
+
 // Local answers need their explicit answerer before any plane is opened, in every output mode.
 {
   const modes: Record<string, string | boolean>[] = [{}, { json: true }, { plain: true }];
