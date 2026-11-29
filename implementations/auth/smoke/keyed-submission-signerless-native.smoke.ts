@@ -198,7 +198,10 @@ async function recoverInterruptedRun(
       try {
         result = await observe();
       } catch (error) {
-        if (!(error instanceof Error && error.name === "ClosedConnectionError")) throw error;
+        // A missing responder or a closed broker is this poll waiting. A refusal reply fails in show.
+        const code = (error as { code?: string }).code;
+        const waiting = error instanceof Error && (error.name === "ClosedConnectionError" || code === "unavailable" || code === "deadline-exceeded");
+        if (!waiting) throw error;
       }
       if (result !== undefined) return result;
       assert.ok(Date.now() < end, description);
