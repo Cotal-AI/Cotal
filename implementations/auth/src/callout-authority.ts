@@ -8,12 +8,13 @@ import type { JetStreamManager } from "@nats-io/jetstream";
 import type { KV } from "@nats-io/kv";
 import {
   acceptedReadGrant, actorLedgerSource, assertDerivedOwnerToken, assertLifecycleToken, canonicalJson, connectionAcceptedToken, EpEnvelopeError,
-  importNativeSubjectPermissions, mintGeneration, parseServiceSpec, prepareListing, parseServiceStatus, readSvcRecordLeader, recordSpecKey, recordStatusKey,
+  importNativeSubjectPermissions, mintGeneration, parseServiceSpec, prepareListing, parseServiceStatus, readPluginChannelSpaceState, readSvcRecordLeader, recordSpecKey, recordStatusKey,
   RECORD_KINDS, remoteManagerServePrincipal, serveIssuanceGateKv, SERVICE_ACCESS_TTL_SECONDS, writeAcceptedRow,
   type EpGateState, type HeldIssuerSession, type IssuedAuthorityRef,
 } from "@cotal-ai/core";
 import type { ManagerInstanceIdentity } from "@cotal-ai/workspace";
 import { startAuthCallout, type AuthCalloutLimits, type CalloutAuth, type CalloutConnection } from "./callout.js";
+import { assertChatListsContained, readChatParentRow } from "./chat-parent-pin.js";
 import { chatAwareAclResolver, type ChatSessionAuthority } from "./chat-session-authority.js";
 import { authorizeConnectCredential, readConnectCredentialExpiry, type ConnectReader } from "./connect-reader.js";
 import type { ConnectLimiter } from "./connect-limit.js";
@@ -83,6 +84,7 @@ export function managerGateReads(deps: {
 /** The callout's hooks, as `startAuthCallout` and `calloutPermissions` take them. */
 export interface CalloutAuthority {
   authorizeConnect: (t: ValidatedUserToken) => Promise<{ exp: number; grant: string } | undefined>;
+  resolvePluginChannelState: (space: string) => Promise<{ enabled: boolean }>;
   /** The callout's required native-key issuance recorder (SPEC 13.1 `natkey.`): create-only, then
    *  the same connect authority re-read before the minted JWT may leave. */
   recordIssuance: NativeIssuanceRecorder;
@@ -116,7 +118,7 @@ interface CalloutAuthorityDeps {
   /** The registry the issuance rows are written on and endpoint caller rights are read from. */
   registry: LifecycleRegistry;
   /** The proved connect-credential reader. Throws while it is not bound. */
-  reader: () => ConnectReader;
+  reader: () => ConnectReader | Promise<ConnectReader>;
   chat: Pick<ChatSessionAuthority, "isChatPrincipal" | "authorizeConnect">;
   gate: ManagerGateReads;
   /** Leader reads of the sessions store, for session redemption. */
@@ -133,6 +135,16 @@ const MANAGED_CONNECTION_TTL_SEC = 60 * 60;
 function renewableManagedGrant(dir: string, t: ValidatedUserToken, bearerTtl: number) {
   if (t.act.view !== undefined || t.iat === undefined || t.exp - t.iat !== bearerTtl) return;
   return managedConnectionGrant(dir, t.owner, t.act.actor, t.act.lifecycleUid);
+}
+
+export function pluginChannelStateResolver(recordsJsm: JetStreamManager, space: string, refuse: () => void = () => {}): CalloutAuthority["resolvePluginChannelState"] {
+  return async (requestedSpace) => {
+    refuse();
+    if (requestedSpace !== space) throw new EpEnvelopeError("permission-denied", "channel routing state belongs to a different space");
+    const { state } = await readPluginChannelSpaceState(recordsJsm, space);
+    refuse();
+    return state;
+  };
 }
 
 export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
@@ -156,7 +168,7 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
     refuse();
     await connectArm(t);
     renewableManagedGrant(dir, t, bearerTtl);
-    await authorizeConnectCredential(deps.reader(), t, Date.now);
+    await authorizeConnectCredential(await deps.reader(), t, Date.now);
     if (t.act.view === "session-caller") {
       await verifySessionRedemption({
         jsm: deps.recordsJsm, space,
@@ -169,6 +181,7 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
     }
   });
   return {
+    resolvePluginChannelState: pluginChannelStateResolver(deps.recordsJsm, space, refuse),
     resolveEndpointCaller: async (t) => {
       refuse();
       // A chat session is not an actor grant, so no caller policy can name it: it is minted no
@@ -193,7 +206,7 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
       refuse();
       await connectArm(t);
       const seat = renewableManagedGrant(dir, t, bearerTtl);
-      const rootExpiry = await readConnectCredentialExpiry(deps.reader(), t, Date.now);
+      const rootExpiry = await readConnectCredentialExpiry(await deps.reader(), t, Date.now);
       const exp = Math.min(rootExpiry, Math.floor(Date.now() / 1000) + managedTtl);
       if (seat && managedTtl > bearerTtl) return { exp, grant: managedGrantImage(seat) };
     },
@@ -204,7 +217,7 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
       await recordIssuance(i);
       if (i.managed !== undefined) {
         const seat = renewableManagedGrant(dir, i.token, bearerTtl);
-        if (!seat || managedGrantImage(seat) !== i.managed || await readConnectCredentialExpiry(deps.reader(), i.token, Date.now) < i.exp)
+        if (!seat || managedGrantImage(seat) !== i.managed || await readConnectCredentialExpiry(await deps.reader(), i.token, Date.now) < i.exp)
           throw new Error("managed connection authority changed before release");
       }
     },
@@ -295,6 +308,7 @@ export function serveCallout(nc: CalloutConnection, args: {
   dataAccount: ServiceKeys["dataAccount"];
   issuer: UserTokenIssuer;
   hooks: CalloutAuthority;
+  beforeRelease?: () => void;
   serviceAuthority?: NativeServiceCalloutAuthority;
   limits?: AuthCalloutLimits;
   /** The connect limits, shared with the exchange in the full service. Absent: the callout keeps
@@ -302,7 +316,9 @@ export function serveCallout(nc: CalloutConnection, args: {
   connectLimiter?: ConnectLimiter;
 }): { done: Promise<void> } {
   const { space, dir, callout, issuer, hooks } = args;
-  const resolveAcl = chatAwareAclResolver(dir, ledgerAclResolver(dir));
+  const resolveLedgerAcl = ledgerAclResolver(dir);
+  const resolveAcl = chatAwareAclResolver(dir, resolveLedgerAcl);
+  const resolveRoutedAcl = chatAwareAclResolver(dir, (token) => resolveLedgerAcl(token, true));
   return startAuthCallout(nc, {
     ...(args.serviceAuthority !== undefined ? { serviceAuthority: args.serviceAuthority } : {}),
     xkeySeed: callout.xkey.seed,
@@ -312,9 +328,18 @@ export function serveCallout(nc: CalloutConnection, args: {
     token: { key: issuer.localKeySet(), issuer: issuer.issuer },
     authorizeActor: hooks.authorizeConnect,
     recordIssuance: hooks.recordIssuance,
+    ...(args.beforeRelease ? { beforeRelease: args.beforeRelease } : {}),
     // A chat principal resolves from its closed row (the agent leaf, no role); every other
     // principal from the grant ledger.
-    permissionsFor: calloutPermissions((token) => ({ ...resolveAcl(token), ...(args.eventPayloadsWithheld === true ? { eventPayloads: false as const } : {}) }), hooks.authorizeManagerCaller, hooks.verifySession, hooks.issueUserCaller, hooks.resolveEndpointCaller, hooks.issueListing),
+    permissionsFor: calloutPermissions(
+      (token, enabled) => {
+        const acl = (enabled ? resolveRoutedAcl : resolveAcl)(token);
+        if (enabled && acl.kind === undefined)
+          assertChatListsContained(readChatParentRow(dir, token.owner), { read: acl.allowSubscribe ?? [], post: acl.allowPublish ?? [] }, true);
+        return args.eventPayloadsWithheld === true ? { ...acl, eventPayloads: false } : acl;
+      },
+      hooks.authorizeManagerCaller, hooks.verifySession, hooks.issueUserCaller, hooks.resolveEndpointCaller, hooks.issueListing, hooks.resolvePluginChannelState,
+    ),
     log: (l) => console.error(l),
     ...(args.limits !== undefined ? { limits: args.limits } : {}),
     ...(args.connectLimiter !== undefined ? { connectLimiter: args.connectLimiter } : {}),

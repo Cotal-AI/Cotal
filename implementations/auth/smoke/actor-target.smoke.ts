@@ -17,15 +17,17 @@
  * `cotal auth` fills its Next lines
  * with the named or resolved space. `auth retire` refuses UNSUPPORTED there too, and its help and
  * refusal name the lever that works, rotating the space identity. Broker-free; the mesh registry and
- * the prepared spaces are private to this run.
+ * the prepared spaces are private to this run. Both grant and revoke spellings name the managed
+ * grant and an applicable next step without changing the row.
  *
  * Run: pnpm smoke:actor-target
  */
 import { strict as nodeAssert } from "node:assert";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createSpaceAuth, mintLifecycleUid, registry, type Command, type ParsedArgs } from "@cotal-ai/core";
+import { createSpaceAuth, mintLifecycleUid, registry, type Command, type ManagedGrantCustody, type ParsedArgs } from "@cotal-ai/core";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { authDir, exitCode, findCotalRoot, hasUserAuthState, isCommandFailure, recordMesh, recordPreparedSpace, saveSpaceAuth, userAuthStateDir, workspaceSecretStore, type CommandFailure } from "@cotal-ai/workspace";
 import { deriveOwnerForIdpSubject, ensureOwnerSecret, ensurePinnedIdp, findInteractiveActor, findManagedActor, grantActor, grantManagedActor, newActorToken } from "../src/index.js";
@@ -84,6 +86,71 @@ const refusal = (failure?: CommandFailure) => [failure?.outcome, failure?.code, 
 /** The text of a report with styling removed and whitespace collapsed. */
 const flat = (out: string) => out.replace(/\x1b\[[0-9;]*m/g, "").replace(/\s+/g, " ");
 
+function checkManagedMutations(root: string, space: string, dir: string, owner: string): void {
+  const bin = join(import.meta.dirname, "../../../bin/dist/cotal.js");
+  const home = join(base, "child-home");
+  const paths = {
+    HOME: home, USERPROFILE: home, COTAL_HOME: join(base, "home"), TMPDIR: join(home, "tmp"),
+    XDG_CONFIG_HOME: join(home, "config"), XDG_STATE_HOME: join(home, "state"),
+    XDG_DATA_HOME: join(home, "data"), XDG_CACHE_HOME: join(home, "cache"),
+  };
+  for (const path of Object.values(paths)) mkdirSync(path, { recursive: true, mode: 0o700 });
+  const env = { ...paths, PATH: process.env.PATH ?? "/usr/bin:/bin", COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", NO_COLOR: "1", LANG: "C.UTF-8" };
+  const runCli = (...args: string[]) => spawnSync(process.execPath, [bin, ...args], { cwd: root, env, encoding: "utf8", timeout: 30_000 });
+  const worker = findManagedActor(dir, owner, "worker");
+  const grantMessage = `"${owner}/worker" is a managed agent, and its grant belongs to its spawn lifecycle. Nothing was written.`;
+  const grantRemedy = "Choose an unused actor name for the interactive grant.";
+  const grantArgs = ["--owner", owner, "--full", "--space", space];
+  const actorGrant = runCli("actor", "grant", "worker", ...grantArgs, "--plain");
+  const diagnostic = flat(actorGrant.stderr);
+  assert.equal(actorGrant.status, 2, `${actorGrant.error ?? diagnostic}`);
+  assert.ok(diagnostic.includes(grantMessage), diagnostic);
+  assert.equal(diagnostic.split("Next ").at(-1)?.trim(), grantRemedy);
+  const authGrant = runCli("auth", "grant", "worker", ...grantArgs, "--json");
+  assert.equal(authGrant.status, 2, `${authGrant.error ?? authGrant.stderr}`);
+  const grantFailure = JSON.parse(authGrant.stdout);
+  assert.deepEqual([grantFailure.outcome, grantFailure.error.code, grantFailure.target], ["refused", "CONFLICT", { space, owner, actor: "worker" }]);
+  assert.equal(grantFailure.error.message, grantMessage);
+  assert.equal(grantFailure.error.remedy, grantRemedy);
+  assert.equal(findInteractiveActor(dir, owner, "worker"), undefined);
+  assert.deepEqual(findManagedActor(dir, owner, "worker"), worker);
+  const unused = runCli("actor", "grant", "unused", ...grantArgs, "--plain");
+  assert.equal(unused.status, 0, `${unused.error ?? unused.stderr}`);
+  assert.ok(findInteractiveActor(dir, owner, "unused"), "the suggested unused name can be granted");
+
+  const localId = mintLifecycleUid(), remoteId = mintLifecycleUid();
+  const cases: Array<{ actor: string; custody: ManagedGrantCustody; remedy: RegExp }> = [
+    { actor: "worker", custody: { kind: "foreground" }, remedy: /^If this foreground launch is still running, exit it normally\. No command revokes a grant left by a killed foreground launch, and the grant does not expire\.$/ },
+    { actor: "local", custody: { kind: "local-manager", instanceId: localId }, remedy: /`cotal stop local --space 'user'\\''s space'`/ },
+    { actor: "remote", custody: { kind: "remote-manager", instanceId: remoteId }, remedy: new RegExp(`^\`cotal stop remote --on ${remoteId} --space 'user'\\\\''s space'\`$`) },
+  ];
+  for (const { actor, custody, remedy } of cases) {
+    if (actor !== "worker") grantManagedActor(dir, { custody, owner, actor, scope: [], parent: `${owner}.cli`, allowSubscribe: [], allowPublish: [], tokenHash: newActorToken().tokenHash, lifecycleUid: mintLifecycleUid() });
+    const before = findManagedActor(dir, owner, actor);
+    const message = `"${owner}/${actor}" is a managed agent, and its row belongs to its spawn lifecycle. Nothing was revoked.`;
+    const plain = runCli("actor", "revoke", actor, "--owner", owner, "--space", space, "--plain");
+    const diagnostic = flat(plain.stderr ?? "");
+    assert.equal(plain.status, 5, `${custody.kind} actor revoke keeps exit 5: ${plain.error ?? diagnostic}`);
+    assert.ok(diagnostic.includes(message), diagnostic);
+    assert.match(diagnostic.split("Next ").at(-1)!.trim(), remedy);
+    assert.doesNotMatch(diagnostic, /could not be read|respawn/);
+    const json = runCli("auth", "revoke", actor, "--owner", owner, "--space", space, "--json");
+    assert.equal(json.status, 5, `${custody.kind} auth revoke keeps exit 5: ${json.error ?? json.stderr}`);
+    const failure = JSON.parse(json.stdout);
+    assert.deepEqual([failure.outcome, failure.error.code, failure.target], ["failed", "OPERATION_FAILED", { space, actor }]);
+    assert.equal(failure.error.message, message);
+    assert.match(failure.error.remedy, remedy);
+    assert.deepEqual(findManagedActor(dir, owner, actor), before, "neither revoke spelling changes the managed row");
+  }
+
+  // A retained foreground grant with no process has no stop command or grant expiry to exercise.
+  const repeated = runCli("actor", "revoke", "worker", "--owner", owner, "--space", space, "--plain");
+  assert.equal(repeated.status, 5, "repeating revoke on the retained foreground grant still fails");
+  assert.match(flat(repeated.stderr), /No command revokes a grant left by a killed foreground launch, and the grant does not expire\./);
+  assert.doesNotMatch(repeated.stderr, /`|<new_name>/, "the retained grant diagnostic offers no command or placeholder");
+  assert.deepEqual(findManagedActor(dir, owner, "worker"), worker, "repeating revoke leaves the retained row unchanged");
+}
+
 try {
   // 1. No space anywhere: both spellings refuse alike, and actor list reports no assumed `main`.
   {
@@ -123,7 +190,7 @@ try {
 
   // 3. Control: a user-auth space lists its row under both spellings.
   {
-    const space = "user-space";
+    const space = "user's space";
     const root = join(base, "user");
     mkdirSync(join(root, ".cotal"), { recursive: true, mode: 0o700 });
     recordPreparedSpace({ space, root, ts: new Date().toISOString() });
@@ -199,7 +266,9 @@ try {
     grantManagedActor(dir, { custody: { kind: "foreground" }, owner, actor: "worker", scope: [], parent: `${owner}.cli`, allowSubscribe: ["general"], allowPublish: ["general"], tokenHash: newActorToken().tokenHash, lifecycleUid: mintLifecycleUid() });
     const managed = await run(actorCommand, root, { space, owner }, ["label", "worker", "x"]);
     assert.equal(managed.failure?.code, "UNSUPPORTED", `actor label of a managed agent refuses UNSUPPORTED: ${managed.failure?.message}`);
+    assert.equal(managed.failure?.message, `"${owner}/worker" is a managed agent, and its row belongs to its spawn lifecycle; no label was written`);
     assert.equal(findManagedActor(dir, owner, "worker")?.label, undefined, "a managed agent's row is not relabelled");
+    checkManagedMutations(root, space, dir, owner);
     for (const [words, values, why] of [
       [["label", "rev"], { space, owner }, "no label"],
       [["label", "rev", ""], { space, owner }, "an empty label"],

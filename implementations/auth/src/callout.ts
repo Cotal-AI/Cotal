@@ -260,6 +260,8 @@ export interface StartAuthCalloutOpts {
   limits?: AuthCalloutLimits;
   /** Audit hook for each successful mint: the minted broker JWT, principal and broker expiry. */
   onMint?: (info: { jwt: string; principal: string; exp: number }) => void;
+  /** Optional serving-lane fence immediately before sending an ordinary signed response. */
+  beforeRelease?: () => void;
 }
 
 type CalloutPhase = "verify" | "ledger" | "policy" | "sign";
@@ -547,6 +549,7 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
       }
       const sealed = await step(c, "sign", () => seal(c, { jwt: userJwt }));
       if ((seatExp === undefined ? exp : Math.min(exp, validated.exp)) <= Math.floor(Date.now() / 1000)) throw new Error("callout: authority expired before response release");
+      opts.beforeRelease?.();
       send(c, sealed, "minted", "", () => opts.onMint?.({ jwt: userJwt, principal: key, exp }));
     } catch (e) {
       if (e === ANSWERED || c.answered) return;

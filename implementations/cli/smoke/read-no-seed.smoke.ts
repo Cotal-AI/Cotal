@@ -9,12 +9,13 @@
  * Run: pnpm smoke:read-no-seed
  */
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { createSuite } from "@cotal-ai/smoke-kit";
+import { resolveComspec, resolveOnPath } from "@cotal-ai/workspace";
 import { displayCmd } from "../src/lib/self-exec.js";
 import { shellWord } from "../src/lib/endpoint-errors.js";
 
@@ -26,6 +27,7 @@ if (!existsSync(BIN)) {
 const VERSION = (JSON.parse(readFileSync(join(import.meta.dirname, "..", "..", "..", "bin", "package.json"), "utf8")) as { version: string }).version;
 const { check, finish } = createSuite();
 const HOST_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_") && k !== "FORCE_COLOR" && k !== "NO_COLOR"));
+HOST_ENV.DO_NOT_TRACK = "1";
 const roots: string[] = [];
 process.on("exit", () => {
   for (const dir of roots) rmSync(dir, { recursive: true, force: true });
@@ -47,6 +49,62 @@ function sandbox() {
     return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
   };
   return { home, xdg, run };
+}
+
+if (process.platform === "win32") {
+  const { home, xdg } = sandbox();
+  const system = process.env.SystemRoot ?? "C:\\Windows";
+  const cmd = resolveComspec(), powershell = join(system, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const env = {
+    ...Object.fromEntries(Object.entries(HOST_ENV).filter(([name]) => !/^(?:COTAL_.*|PATH|APPDATA|LOCALAPPDATA|TEMP|TMP)$/i.test(name))),
+    PATH: [join(system, "System32"), dirname(powershell)].join(";"),
+    USERPROFILE: home, HOME: home, APPDATA: home, LOCALAPPDATA: home, TEMP: home, TMP: home,
+    COTAL_HOME: join(home, ".cotal"), XDG_CONFIG_HOME: xdg, COTAL_SKIP_CONNECTOR_SEED: "1",
+    DO_NOT_TRACK: "1", NO_COLOR: "1",
+  };
+  const options = { cwd: home, env, encoding: "utf8" as const, timeout: 60_000, windowsHide: true };
+  const bin = dirname(dirname(BIN));
+  const manifest = readFileSync(join(bin, "package.json"), "utf8");
+  const dependencies = (JSON.parse(manifest) as { dependencies: Record<string, string> }).dependencies;
+  for (const prefix of ["npm's & ( [1] prefix", "npm $v %TEMP% !b `t 'q & ( [ caf\u00e9 prefix"]) {
+    const modules = join(home, prefix, "node_modules"), pkg = join(modules, "cotal-ai");
+    mkdirSync(pkg, { recursive: true });
+    writeFileSync(join(pkg, "package.json"), manifest);
+    cpSync(join(bin, "dist"), join(pkg, "dist"), { recursive: true });
+    for (const name of Object.keys(dependencies)) {
+      const link = join(modules, name);
+      mkdirSync(dirname(link), { recursive: true });
+      symlinkSync(realpathSync(join(bin, "node_modules", name)), link, "junction");
+    }
+    const entry = join(pkg, "dist", "cotal.js");
+    const root = spawnSync(process.execPath, [entry, "ext", "root"], options);
+    const safeRoot = root.status === 0 && root.stdout.trim() === join(xdg, "cotal", "extensions");
+    check(`installed ext root stays inside the sandbox for ${prefix}`, safeRoot, root);
+    if (!safeRoot) continue;
+    const status = spawnSync(process.execPath, [entry, "status"], options);
+    const command = /^  (.+? setup --help) +See setup flags for scripts\./m.exec(status.stdout)?.[1];
+    check(`installed status prints setup help for ${prefix} with Cotal off PATH`,
+      status.status === 0 && !resolveOnPath("cotal", env) && Boolean(command), status);
+    if (!command) continue;
+    const ps = spawnSync(powershell, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Restricted",
+      "-EncodedCommand", Buffer.from(`${command}\nexit $LASTEXITCODE`, "utf16le").toString("base64")], options);
+    const prompt = spawnSync(cmd, [`/d /s /c "${command}"`], { ...options, windowsVerbatimArguments: true });
+    for (const [shell, result] of [["Restricted PowerShell", ps], ["Command Prompt", prompt]] as const) {
+      check(`the command for ${prefix} opens setup help unchanged in ${shell}`,
+        result.status === 0 && /^cotal setup\r?$/m.test(result.stdout) && result.stderr === "", result);
+    }
+    const launcher = command.slice(0, -" setup --help".length);
+    const useDash = `${launcher} use --json -- -missing-space`;
+    const psUse = spawnSync(powershell, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Restricted",
+      "-EncodedCommand", Buffer.from(`${useDash}\nexit $LASTEXITCODE`, "utf16le").toString("base64")], options);
+    const cmdUse = spawnSync(cmd, [`/d /s /c "${useDash}"`], { ...options, windowsVerbatimArguments: true });
+    for (const [shell, result] of [["Restricted PowerShell", psUse], ["Command Prompt", cmdUse]] as const) {
+      const receipt = result.stdout ? JSON.parse(result.stdout) : undefined;
+      check(`the launcher for ${prefix} preserves -- and -missing-space in ${shell}`,
+        result.status === 2 && receipt?.command === "use" && receipt?.error?.code === "TARGET_NOT_FOUND" &&
+        receipt?.error?.message?.includes('"-missing-space"') === true, result);
+    }
+  }
 }
 const shown = (r: { status: number | null; stdout: string; stderr: string }) => ({ status: r.status, stdout: r.stdout.slice(0, 400), stderr: r.stderr.slice(0, 600) });
 const GATE = /refusing to reconcile the operator-global seed store/;
@@ -142,6 +200,42 @@ channels:
   check("topology view reports corrupt inventory without rewriting it",
     corrupt.status === 1 && corrupt.stdout === "" && /corrupt extensions manifest/.test(corrupt.stderr) &&
     corrupt.stderr.includes("cotal ext seed --repair") && readFileSync(inventory, "utf8") === "invalid manifest\n", shown(corrupt));
+}
+
+{
+  const { xdg, run } = sandbox();
+  const dir = join(xdg, "cotal", "extensions");
+  mkdirSync(dirname(dir), { recursive: true });
+  writeFileSync(dir, "blocking file");
+  const ino = lstatSync(dir).ino;
+  for (const [args, status, code] of [[["ext", "list", "--json"], 2, "CONFLICT"], [["version", "--json"], 4, "OPERATION_PARTIAL"], [["space", "--json"], 2, "CONFLICT"], [["persona", "--json"], 2, "CONFLICT"]] as const) {
+    const r = run([...args]);
+    const receipt = JSON.parse(r.stdout);
+    const diagnosis = receipt.warnings?.[0]?.message ?? receipt.error?.message;
+    check(`${args[0]} identifies a file occupying the extensions folder without treating the manifest as corrupt`,
+      r.status === status && receipt.error?.code === code && diagnosis?.includes("a file occupies the extensions folder") &&
+      receipt.error.remedy.includes(`move ${dir} aside to an unused name`) && receipt.error.remedy.includes("restore the original extensions folder") && !r.stdout.includes("ext seed --repair") &&
+      r.stderr === "" && lstatSync(dir).ino === ino && readFileSync(dir, "utf8") === "blocking file", shown(r));
+  }
+  const watch = run(["watch", "--space", "absent", "--json"]);
+  const records = watch.stdout.trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
+  check("a blocked inventory returns the watch setup error and end records", watch.status === 2 && watch.stderr === "" && records.length === 2 &&
+    records[0]?.type === "error" && records[0].data?.code === "CONFLICT" && records[0].data?.remedy?.includes(dir) &&
+    records[1]?.type === "end" && records[1].data?.reason === "setup-failed", shown(watch));
+  for (const args of [["space", "--plain"], ["help", "space"], ["missing-fixture-command"]]) {
+    const r = run(args);
+    check(`${args[0]} keeps the inventory conflict and recovery advice on stderr`, r.status === 2 && r.stdout === "" && r.stderr.includes("CONFLICT") && r.stderr.includes(dir), shown(r));
+  }
+  for (const args of [["config", "get", "harness", "--json"], ["completion", "--json"]]) {
+    const r = run(args);
+    check(`${args[0]} can read independent settings despite a blocked inventory`, r.status === 0 && r.stderr === "" && JSON.parse(r.stdout).outcome === "ok", shown(r));
+  }
+  const override = run(["config", "get", "harness", "--json"], { COTAL_DEFAULT_AGENT: "fixture-harness" });
+  check("a setting that needs the inventory still refuses", override.status === 2 && JSON.parse(override.stdout).error?.code === "CONFLICT", shown(override));
+  const status = run(["status", "--json"]);
+  check("status keeps its infrastructure report and names the inventory gap", status.status === 4 && status.stderr === "" &&
+    JSON.parse(status.stdout).warnings.some((w: { code: string; message: string }) => w.code === "EXTENSIONS_UNREADABLE" && w.message.includes(dir)), shown(status));
+  check("dispatch never replaces the blocking file or seeds connectors", lstatSync(dir).ino === ino && readFileSync(dir, "utf8") === "blocking file" && !existsSync(join(xdg, "cotal", "seed")));
 }
 
 {
@@ -260,6 +354,16 @@ channels:
       check(`space ${label} names the unreadable manifest and its read-access remedy`,
         r.status === 2 && r.stdout === "" && r.stderr.includes("PERMISSION_DENIED") && r.stderr.includes(manifest) && r.stderr.includes(remedy) && locked(), shown(r));
     }
+    const receipt = join(home, ".cotal", "update-recovery.json");
+    const pending = JSON.stringify({ v: 1, previous: "0.1.0", target: VERSION, installed: VERSION, phase: "replacing", reason: "fixture", recordedAt: "2026-11-23T08:00:00.000Z" });
+    writeFileSync(receipt, pending, { flag: "wx", mode: 0o600 });
+    for (const arg of ["version", "--version", "-V"]) {
+      const r = run([arg], offline);
+      check(`${arg} keeps update recovery and the separate inventory read-access remedy`,
+        r.status === 4 && r.stdout.startsWith(`cotal-ai ${VERSION}\n`) && r.stdout.includes("cotal update --self") &&
+        r.stderr.includes(remedy) && !r.stderr.includes("ext seed --repair") && locked() && readFileSync(receipt, "utf8") === pending, shown(r));
+    }
+    rmSync(receipt);
     chmodUnreadable(manifest, 0o600);
     const readableAgain = run(["space", "--json"], offline);
     check("space --json succeeds again once the manifest is readable",
@@ -271,7 +375,31 @@ channels:
   const repair = "run `cotal ext seed --repair` to preserve the damaged file and rebuild the built-in inventory";
   const entryFailure = (error: { code?: string; message?: string; remedy?: string } | undefined) =>
     error?.code === "SCHEMA_INVALID" && error.message?.includes(`corrupt extensions manifest ${manifest}: invalid extension inventory entry at index 0`) === true && error.remedy === repair;
-  for (const body of ['{"extensions":[null]}\n', '{"extensions":[{}]}\n', '{"extensions":[{"pkg":"example-extension"}]}\n', '{"extensions":[{"pkg":"example-extension","commands":[null]}]}\n']) {
+  const pkg = { pkg: "example-extension", version: "1.0.0" };
+  const row = { ...pkg, commands: [] };
+  const unicode = Buffer.from(JSON.stringify({ extensions: [{ ...row, commands: [{ name: "démo�" }] }] }));
+  writeFileSync(manifest, unicode);
+  const valid = run(["version"], offline);
+  check("version preserves a correctly encoded replacement character in a label", valid.status === 0 && valid.stdout.includes("démo�"), shown(valid));
+  for (const [label, bytes] of [
+    ["invalid UTF-8 in a package name", Buffer.from('{"extensions":[{"pkg":"tool-\xff","version":"1.0.0","commands":[]}]}', "latin1")],
+    ["invalid JSON syntax", Buffer.from("PRIVATE_FIXTURE invalid JSON")],
+    ["leading byte order mark", Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), unicode])],
+  ] as const) {
+    writeFileSync(manifest, bytes);
+    const r = run(["version", "--json"], offline);
+    const receipt = JSON.parse(r.stdout);
+    check(`version reports ${label} as unreadable without quoting the inventory`, r.status === 4 && r.stderr === "" && receipt.outcome === "partial" &&
+      receipt.result.extensions.length === 0 && receipt.error.remedy === repair && receipt.warnings[0]?.message.endsWith(": not valid UTF-8 JSON") &&
+      !r.stdout.includes("PRIVATE_FIXTURE") && readFileSync(manifest).equals(bytes), shown(r));
+  }
+  for (const entry of [
+    null, {}, pkg, { ...pkg, commands: [null] }, { pkg: pkg.pkg, commands: [] }, { ...row, version: "" }, { ...row, version: 1 },
+    { ...row, provides: {} }, { ...row, provides: [null] }, { ...row, provides: [{ kind: "command" }] },
+    { ...row, provides: [{ name: "inspect" }] }, { ...pkg, commands: [{ name: "" }] },
+    { ...row, version: " \t" }, { ...row, provides: [{ kind: "command", name: "  " }] },
+  ]) {
+    const body = `${JSON.stringify({ extensions: [entry] })}\n`;
     writeFileSync(manifest, body);
     for (const [command, args] of [["space", ["space", "--json"]], ["ext", ["ext", "list", "--json"]]] as const) {
       const r = run([...args], offline);

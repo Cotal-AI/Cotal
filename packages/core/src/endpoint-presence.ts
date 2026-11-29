@@ -1,29 +1,22 @@
 import type { LifecycleState } from "./endpoint-lifecycle-state.js";
 import type { ConnectionState } from "./endpoint-connection-state.js";
 import type { EndpointIdentity } from "./endpoint-identity.js";
+import type { EndpointParts } from "./endpoint-parts.js";
 import type { ConsumerInfo } from "@nats-io/jetstream";
 import type { KV, KvEntry } from "@nats-io/kv";
 import { TimeoutError } from "@nats-io/transport-node";
-import type { Presence, PresenceAgentEndpoint, PresenceStatus, PresenceCondition, PresencePrompts, AttentionMode, ChannelMode } from "./types.js";
+import type { Presence, PresenceAgentEndpoint, PresenceStatus, PresenceCondition, AttentionMode, ChannelMode } from "./types.js";
 import { processRuntime } from "./process-runtime.js";
 import { lastKvEntries } from "./kv-scan.js";
 import { TTL_RECONCILE_CANARY_KEY } from "./streams.js";
-import { presenceBucket } from "./subjects.js";
-import { isPresenceRow, assertPresenceRow } from "./subjects.js";
+import { presenceBucket, isPresenceRow, assertPresenceRow, unknownPresenceStatus } from "./subjects.js";
+import { validSleepAt } from "./presence-text.js";
 import { assertValidName } from "./resolve.js";
 import { AGENT_LABEL_META_KEY, AGENT_MODEL_SET_META_KEY, AGENT_NAMING_META_KEY } from "./agent-endpoint.js";
 
-type PresenceWatch = Awaited<ReturnType<KV["watch"]>>;
-
 /** Live connection dependencies shared with the endpoint's other broker readers. */
 export interface EndpointPresenceDeps {
-  /** The `prompts` field this process's presence carries now, or none (SPEC §6). */
-  prompts: () => PresencePrompts | undefined;
-  /** The `agentEndpoint` field this process's presence carries now, or none (SPEC §6). */
-  agentEndpoint: () => PresenceAgentEndpoint | undefined;
   notLiveMsg: () => string;
-  bindWatch: (kv: KV) => Promise<{ iter: PresenceWatch; info: ConsumerInfo } | undefined>;
-  retireWatch: (iter: PresenceWatch) => void;
   emit: (event: string, value: unknown) => boolean;
   recoverable: (error: Error) => void;
   isPublishPermissionDenied: (error: unknown) => boolean;
@@ -125,7 +118,7 @@ export class EndpointPresence {
    *  broker that keeps refusing the consumer create) is retried once per TTL, not per sweep tick. */
   private presenceRebindAt = 0;
 
-  private status: PresenceStatus = "idle";
+  private status: Exclude<PresenceStatus, "asleep"> = "idle";
 
   private activity?: string;
 
@@ -156,17 +149,19 @@ export class EndpointPresence {
    *  a field the observer computes with was malformed. */
   private presenceBindingDrops = 0;
 
+  /** Bound the diagnostic memory held for unrecognized wire values. */
+  private readonly warnedPresenceStatuses = new Set<string>();
+  private warnedPresenceLength = 0;
+
   /** The presence/channel-registry watches' own handles. Each is an ORDERED push consumer: its idle
    *  heartbeat monitor lives on a JS timer independent of the connection, so a drain that doesn't
    *  `.stop()` it first leaves the monitor to fire into a closing connection every 30s, throwing
    *  `DrainingConnectionError` out of `reset()` on a timer nothing awaits. */
   private presenceWatchIter?: Awaited<ReturnType<KV["watch"]>>;
 
-  constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: Readonly<ConnectionState>, private readonly lifecycle: Readonly<LifecycleState>, private readonly deps: EndpointPresenceDeps) {}
+  constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: Readonly<ConnectionState>, private readonly lifecycle: Readonly<LifecycleState>, private readonly deps: EndpointPresenceDeps, private readonly parts: Pick<EndpointParts, "connection" | "principalServe">) {}
 
   private notLiveMsg() { return this.deps.notLiveMsg(); }
-  private bindKvWatch(kv: KV) { return this.deps.bindWatch(kv); }
-  private retireKvWatch(iter: PresenceWatch) { this.deps.retireWatch(iter); }
   private emit(event: string, value: unknown) { return this.deps.emit(event, value); }
   private emitRecoverable(error: Error) { this.deps.recoverable(error); }
 
@@ -178,7 +173,7 @@ export class EndpointPresence {
   values(): IterableIterator<Presence> { return this.roster.values(); }
   cancelRebind(): void { this.presenceRebind = undefined; }
   retireWatch(): void {
-    if (this.presenceWatchIter) this.retireKvWatch(this.presenceWatchIter);
+    if (this.presenceWatchIter) this.parts.connection.retireKvWatch(this.presenceWatchIter);
     this.presenceWatchIter = undefined;
   }
   async publishOffline(): Promise<void> {
@@ -308,6 +303,7 @@ export class EndpointPresence {
   /** Set the status, and with `activity` the activity line too, in one presence write, so no peer sees
    *  the new activity beside the old status. */
   async setStatus(status: PresenceStatus, activity?: string): Promise<void> {
+    if (status === "asleep") throw new TypeError("invalid presence status");
     this.assertPresenceUpdate({ status, ...(activity === undefined ? {} : { activity }) });
     if (activity !== undefined && activity !== this.activity) this.statusSince = this.activitySince = Date.now();
     if (activity !== undefined) this.activity = activity;
@@ -435,8 +431,8 @@ export class EndpointPresence {
       activeAt: this.activeAt,
       attention: this.attentionMode,
       channelModes: this.channelModes,
-      prompts: this.deps.prompts(),
-      agentEndpoint: this.deps.agentEndpoint(),
+      prompts: this.parts.principalServe.servedPrompts(),
+      agentEndpoint: this.parts.principalServe.servedAgentEndpoint(),
       ts: Date.now(),
     };
     // Wire contract (SPEC §6): an OFFLINE record must not carry the advisory attention fields or
@@ -574,7 +570,7 @@ export class EndpointPresence {
 
   /** Bind a presence watch on the current connection. Resolves the bound consumer's info when
    *  the watch was installed, undefined when the endpoint stopped or rebuilt while the bind was
-   *  in flight: that bind's watch is retired by {@link bindKvWatch} and nothing is installed,
+   *  in flight: that bind's watch is retired by {@link EndpointConnection.bindKvWatch} and nothing is installed,
    *  because the epoch that asked for it is gone and the epoch that replaced it binds its own
    *  watch through the endpoint connection bind. Without this fence a bind that completes after
    *  endpoint shutdown would resurrect a watch on a stopped endpoint, and one that completes after a
@@ -583,7 +579,7 @@ export class EndpointPresence {
     if (!this.conn.kv) return undefined;
     let hydrated!: () => void;
     this.presenceSnapshot = new Promise<void>((resolve) => { hydrated = resolve; });
-    const bound = await this.bindKvWatch(this.conn.kv);
+    const bound = await this.parts.connection.bindKvWatch(this.conn.kv);
     if (!bound) {
       hydrated();
       return undefined;
@@ -660,7 +656,7 @@ export class EndpointPresence {
         if (!info) return;
         // The predecessor's consumer goes with it: left alone, every rebind of a silent bucket
         // would add one idle consumer to the presence stream per TTL (#3914).
-        if (old && old !== this.presenceWatchIter) this.retireKvWatch(old);
+        if (old && old !== this.presenceWatchIter) this.parts.connection.retireKvWatch(old);
         // A bucket with no keys replays nothing, so the new watch cannot refresh
         // `lastPresenceWatchAt` by delivering. It IS current knowledge: nobody is present. The
         // bind's consumer info carries the initial pending count for that one fact; nats.js's KV
@@ -758,13 +754,34 @@ export class EndpointPresence {
     }
     if (!isPresenceRow(p, e.key)) {
       this.presenceBindingDrops++;
-      this.emitRecoverable(new Error(`dropped presence entry for key ${JSON.stringify(e.key)}: not a usable presence row (a record with card.id equal to its KV key, a non-blank string card.name, a known status, a finite ts, string display fields and a condition with a string code)`));
+      if (this.shouldWarnPresenceStatus(e.key, unknownPresenceStatus(p, e.key))) {
+        this.emitRecoverable(new Error(`dropped presence entry for key ${JSON.stringify(e.key)}: not a usable presence row (a record with card.id equal to its KV key, a non-blank string card.name, a known status, a finite ts, string display fields and a condition with a string code)`));
+      }
       return undefined;
     }
     // isPresenceRow is the one gate: it refuses a row whose card.id disagrees with the KV key, so a
     // forged or mis-keyed record never surfaces a spoofed roster identity. The write-side scoping
     // ($KV.<presenceBucket>.<own-id>) is the primary guard.
-    return p;
+    if (p.status !== "asleep" && p.sleep === undefined) return p;
+    const { sleep, ...row } = p;
+    if (row.status !== "asleep") return row;
+    const { runtime, statusSince, activity, activitySince, activeAt, condition, environment, attention, channelModes, prompts, agentEndpoint, ...asleep } = row;
+    const at = sleep?.at;
+    return validSleepAt(at) ? { ...asleep, sleep: { at } } : asleep;
+  }
+
+  private shouldWarnPresenceStatus(key: string, status: string | undefined): boolean {
+    if (status === undefined) return true;
+    const diagnostic = JSON.stringify([key, status]);
+    if (this.warnedPresenceStatuses.has(diagnostic)) return false;
+    this.warnedPresenceStatuses.add(diagnostic);
+    this.warnedPresenceLength += diagnostic.length;
+    for (const oldest of this.warnedPresenceStatuses) {
+      if (this.warnedPresenceLength <= 512 * 1024 || this.warnedPresenceStatuses.size === 1) break;
+      this.warnedPresenceStatuses.delete(oldest);
+      this.warnedPresenceLength -= oldest.length;
+    }
+    return true;
   }
 
   private applyPresence(id: string, raw: Presence): void {
@@ -817,6 +834,7 @@ export class EndpointPresence {
       prev.lifecycleUid === p.lifecycleUid &&
       sameRuntime(prev.runtime, p.runtime) &&
       prev.status === p.status &&
+      prev.sleep?.at === p.sleep?.at &&
       prev.activity === p.activity &&
       sameCondition(prev.condition, p.condition) &&
       prev.environment === p.environment &&
@@ -834,7 +852,7 @@ export class EndpointPresence {
     const type: "join" | "update" | "offline" =
       p.status === "offline"
         ? "offline"
-        : !prev || prev.status === "offline"
+        : p.status !== "asleep" && (!prev || prev.status === "offline")
           ? "join"
           : "update";
     this.emit("presence", { type, presence: p });
@@ -847,7 +865,8 @@ export class EndpointPresence {
    *  that derives offline from a stale heartbeat does not know when the peer left. `prompts` goes as
    *  well, with `agentEndpoint`: an offline process serves nothing. card/activity/ts are kept. */
   private toOffline(p: Presence): Presence {
-    return { ...p, status: "offline", statusSince: undefined, attention: undefined, channelModes: undefined, prompts: undefined, agentEndpoint: undefined };
+    const { sleep, ...row } = p;
+    return { ...row, status: "offline", statusSince: undefined, attention: undefined, channelModes: undefined, prompts: undefined, agentEndpoint: undefined };
   }
 
   /** Mark a known peer offline (on KV delete/purge), keeping it in the roster. */

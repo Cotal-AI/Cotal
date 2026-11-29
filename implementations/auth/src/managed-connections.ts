@@ -77,7 +77,7 @@ async function stillAuthorized(opts: SweepOptions, row: Receipt, cache: PassCach
   let rootRead = cache.roots.get(credKey);
   if (!rootRead) {
     const token: ValidatedUserToken = { owner, space: opts.space, scope: [], ver: 1, exp: row.exp, act: { owner, actor, lifecycleUid, credentialId } };
-    rootRead = Promise.resolve().then(() => readConnectCredentialExpiry(opts.reader(), token, Date.now)).catch((error: unknown) => {
+    rootRead = Promise.resolve().then(async () => readConnectCredentialExpiry(await opts.reader(), token, Date.now)).catch((error: unknown) => {
       if (!connectReaderDefinitiveRefusal(error)) {
         cache.roots.delete(credKey);
         throw error;
@@ -98,7 +98,7 @@ export interface SweepOptions extends Custody {
   dir: string;
   kv: KV;
   jsm: JetStreamManager;
-  reader(): ConnectReader;
+  reader(): ConnectReader | Promise<ConnectReader>;
   releaseWindowMs: number;
   canSweep(): boolean;
   evict(principal: string, connections: KickTarget[]): Promise<EvictionResult>;

@@ -391,7 +391,7 @@ function startConnectionSweeps(opts: Parameters<typeof makeDeliveryAdminEvictor>
   dir: string;
   registry: LifecycleRegistry;
   recordsJsm: JetStreamManager;
-  reader: () => import("./connect-reader.js").ConnectReader;
+  reader: () => import("./connect-reader.js").ConnectReader | Promise<import("./connect-reader.js").ConnectReader>;
   calloutTimeoutMs?: number;
   canSweep: () => boolean;
 }): () => Promise<void> {
@@ -403,6 +403,13 @@ function startConnectionSweeps(opts: Parameters<typeof makeDeliveryAdminEvictor>
   const stopManaged = startManagedConnectionSweep({ ...common, dir: opts.dir, reader: opts.reader, releaseWindowMs,
     evict: makeDeliveryAdminEvictor({ ...opts, log: () => {} }) });
   return async () => { await Promise.all([stopSession(), stopManaged()]); };
+}
+
+function rootRepairCoordinates(dir: string, space: string, args: { owner: string; actor: string; lifecycleUid: string }) {
+  return () => {
+    const row = findActorUnified(dir, args.owner, args.actor);
+    return [row?.lifecycleUid === args.lifecycleUid ? row : undefined, space] as const;
+  };
 }
 
 /** The body of the plane opener, which owns the unwind of a failed construction. */
@@ -1063,7 +1070,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
     recordToolResultConsent,
     mintConnectCredential: (args) => {
       refuseIfFenced();
-      return ensureRootCredential(registry, { ...args, managerInstance: `auth-service:${space}` });
+      return ensureRootCredential(registry, { ...args, managerInstance: `auth-service:${space}` }, rootRepairCoordinates(opts.dir, space, args));
     },
     selectManagerInstance,
     listManagerInstances,
@@ -1112,7 +1119,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
       });
     },
     ...managerIssuanceAuthority({ server, space, dataAccount, log, standingTtl, remoteIssuer, scanner, authKv, managerIssuanceGate, observeManagerGate, observeLegacyManagerGate, registeredManagerCluster, refuseIfFenced, issuerAuth, onConnection, composedSourceIsLive }),
-    ...managedAgentAuthority({ server, space, dataAccount, observeLegacyManagerGate, refuseIfFenced, issuerAuth, takeObservedSpawnRequest, readRunStarterAdmission, deprovisionManagedFootprint, managedRetirement, serializedForAlias, opts, onConnection }),
+    ...managedAgentAuthority({ server, space, dataAccount, observeLegacyManagerGate, refuseIfFenced, issuerAuth, takeObservedSpawnRequest, readRunStarterAdmission, deprovisionManagedFootprint, managedRetirement, serializedForAlias, opts, onConnection, resolvePluginChannelState: callout.resolvePluginChannelState }),
     ...managerRunAuthority({ server, space, dataAccount, cancelObservations, standingTtl, remoteIssuer, recordsScanner, barrierReg, recordsJsm, observeManagerGate, observeLegacyManagerGate, registeredManagerCluster, refuseIfFenced, issuerAuth, composedSourceIsLive, ledgerDelegation, takeObservedRunRequest, opts, onConnection }),
     observeManagerInstance: async (instanceId) => {
       refuseIfFenced();
@@ -1299,6 +1306,7 @@ export interface HandlerCtx {
   /** The authority plane's root-credential ensure — the agent-exchange arm stamps from it (the
    *  human arm stamps inside the bridge). */
   mintConnectCredential: (args: { owner: string; actor: string; lifecycleUid: string }) => Promise<string>;
+  resolvePluginChannelState: AuthAuthorityPlane["resolvePluginChannelState"];
   selectManagerInstance: AuthAuthorityPlane["selectManagerInstance"];
   listManagerInstances: AuthAuthorityPlane["listManagerInstances"];
   verifySession: AuthAuthorityPlane["verifySession"];

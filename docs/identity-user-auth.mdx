@@ -64,6 +64,13 @@ written. Re-read `cotal actor list` before trying again. Old rows remain readabl
 custody, but a custody-pinned operation refuses them rather than adopting them. This field does
 not authorize recovery over another manager's or an unknown lifecycle.
 
+The actor ledger can read version 1 and version 2 managed grants side by side. A version 2
+managed row requires custody, a lifecycle UID, an `agentUid` (`ag_` followed by 26 lowercase
+base32 characters), and a `linkOperationId` (32 lowercase hexadecimal characters). Interactive
+grants remain version 1. A malformed or unsupported row fails the lookup and the full ledger
+listing rather than disappearing from the results. This release still writes only version 1
+grants and issues only version 1 bearers. It does not enable permanent agent linking.
+
 The auth ledger also reserves a closed `chat-sessions/` row space. An interactive or managed
 grant cannot reuse an alias present there, and a principal found in both spaces refuses.
 A pending chat row authorizes nothing.
@@ -310,6 +317,17 @@ material. Cleanup reports failures without deleting a successor's state. A crash
 leave a grant that needs operator recovery. Remote foreground launches remove their own local
 material but leave revocation to the issuer. Managed despawn follows the retirement sequence below.
 Manifest deploys (`up -f`) stamp the logged-in owner into the launch, so those agents are yours too.
+
+If the agent's root credential expires, its next bearer exchange reports the expiry in UTC.
+
+End this foreground launch. In the original `cotal spawn` command, change `--name` to
+`<new_name>`, or add `--name <new_name>` if it had none. Rerun the command to start a new agent.
+The old name stays taken, and no command in this release frees it. The old agent's permissions
+don't move. Messages to its old name and direct messages already queued for it won't reach the new agent.
+
+For a managed seat, use the reported manager to find and stop the exact seat before spawning it
+again. An interactive actor must be re-granted by the space operator with the same scope and
+channel lists. Signing in again does not replace an expired root.
 
 **Despawn tears the lifecycle down, then frees the name.** When you despawn an agent, the manager
 drives the *full* teardown of that lifecycle: it shreds the local credential files, revokes the

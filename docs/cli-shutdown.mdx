@@ -66,7 +66,7 @@ removed its credential. Duplicate names and `--instance` with multiple names are
 Bare `down --dry-run` reads local process records for one registered space at the current
 project root. A root with no `.cotal/` directory, or with no stack registered at it, refuses
 `TARGET_NOT_FOUND`, exit 2, because there is no stack there to preview. Its next step is the folder
-where `cotal up` started a stack, or, when this machine has no stack started or registered at all,
+where `cotal up` started the intended stack. Repeat your original command there with its options unchanged. When this machine has no stack started or registered at all, the next step is
 `cotal up` in a project, as `cotal status` says. A bare `down` in such a folder refuses the same
 way, including with `--json` or `--plain`. Its JSON target names the current root rather than
 replacing the missing-stack diagnosis with an unsupported-output refusal. A root whose stack is
@@ -109,8 +109,9 @@ that stack without requesting agent retirement, run `cotal down --yes`. Pending 
 stop. The refusal lists each blocker and its count and names `cotal ps` to inspect the agents before
 retrying. Another live service instance in the space
 refuses `LIFECYCLE_BLOCKED` before the first stop; the Next names the
-`cotal svc stop <name> --instance <id> --space <space> --yes` command for each one. So does a
-process record under the root that may front a process, such as a daemon an earlier release
+`cotal svc stop <name> --instance <id> --space <space> --yes` command for each one. Each stop keeps `--plain` or `--json` when requested. After those services stop, run the suggested retry from the same project folder.
+It names the stack’s space and keeps the requested confirmation, agent handling, preview and output flags.
+A stop also refuses for a process record under the root that may front a process, such as a daemon an earlier release
 started; the message and the Next name each record's path and pid. A record whose process is gone,
 or whose pid now runs another start than its identity pin records because the pid was reused, fronts
 nothing. It refuses neither bare `down` nor a stop of `stack-broker`, `down --dry-run` names it, and
@@ -144,8 +145,7 @@ they wait on, in the stack journal, where `reset store` lists them. A read that 
 with its reason and does not stop the `down`; the JSON receipt carries the record as
 `operation.runs`. When the manager is
 live but the broker is not, `down` cannot read the manager's agent impact and refuses before any
-stop, from a managed seat's shell too. Run `cotal up --space <space>` to restart the broker from its recorded inputs while the
-manager keeps running, then run `cotal down`. On Linux, when the owned broker is suspended by a
+stop, from a managed seat's shell too. From the stack's project folder, run the suggested startup command to restart the broker from its recorded inputs while the manager keeps running. Then run the suggested stop. It names the same space and keeps `--yes`, `--with-agents` and the requested output format. On Linux, when the owned broker is suspended by a
 signal such as SIGSTOP, `down --yes` rechecks its exact launch and process creation pin, sends
 SIGCONT, then continues the guarded stop. On an interactive terminal, `down` first asks permission
 to resume that broker so it can read the manager's impact, then asks for the usual stop confirmation.
@@ -222,7 +222,10 @@ own `.cotal` holds no stack, such as one a failed start left, answers for itself
 names another folder's stack. In a folder with its own controller stack, a `--space` that names
 another space refuses with `CONFLICT`, exit 2, and names this folder's stack. Each refusal names
 the space and, when this machine started it elsewhere, its root, and its next step runs the same
-`down` from that root. If the project folder or its stack record paths cannot be accessed, `down`
+`down` from that root. A preserve retry keeps the broker store and every transcript store you named.
+Relative store paths become absolute so changing folders selects the same directories. If a path cannot
+be quoted safely, the refusal asks you to supply the same absolute paths yourself.
+If the project folder or its stack record paths cannot be accessed, `down`
 leaves the stack and its records unchanged and asks you to restore access before retrying. If
 something other than a folder, such as a regular file, now sits at that root, the next step names
 it and asks you to move it aside and restore the original project folder there before running that
@@ -231,6 +234,7 @@ no stack of its own.
 
 A manual or catalog connection records the folder that uses it. If a named stop or preview finds
 only that connection in another folder, run the stop or preview in the project that started the stack.
+A preview retry keeps `--dry-run` and the requested output format. It does not suggest stopping a service.
 
 When the folder of a running controller stack is deleted, its stack journal and broker
 configuration go with it, so no member's own stop can run. A running broker writes `.cotal/nats`
@@ -286,12 +290,12 @@ its members. `status` reports missing member records rather than assuming anothe
 them. When the journal names the current home, `status` and `ps` point to the recovery preview
 instead of asking you to set `COTAL_HOME` again. For an open stack started with `--no-manager`,
 `status` can verify the broker is still running from the journal's process creation pin even when
-no pidfile or service record remains.
+no pidfile or service record remains. From the stack folder, `status --space <space>` reports the same verified processes when the name matches the journal. This local observation does not establish a mesh connection or verify an explicit server.
 Run `cotal down --dry-run` in that project to inspect the recovery stop, then
 `cotal down --yes`. This Linux recovery route requires the journal's launch-time Cotal home,
 machine, boot, account and each member's process creation pin. A different home, an older journal
 without these pins, partial record loss, an unresolved replacement or a maintenance operation
-refuses before any member stops. Restore the original records in those cases.
+refuses before any member stops. If the journal has no launching home, `up` and the folder status report direct you to the original member records. A refused recovery preview does not authorize a stop. Use the records in the home that started the stack, or restore them there from backup.
 A replacement is unresolved when its instance record does not carry the launch the journal
 recorded. When that record matches, `down` adopts it and stops it by the normal route, and
 this recovery is not used.
@@ -323,6 +327,7 @@ Before the first `up`,
 `down --space <name>` gives the same no-op when the name matches the space prepared in this folder.
 A stop with a different name refuses with `UNSUPPORTED`, exit 2, with or without `--json` or
 `--plain`. The refusal names the mismatch and directs you to the requested space's project root.
+For a running legacy stack, the local stop retry keeps an explicit `--yes` when this folder's sole startup registration matches the requested space.
 A controller stack
 counts as stopped when its last whole-stack operation was a completed `down` and no member and no
 other service instance of its space runs. That check reads no process record under the root; those
@@ -413,6 +418,8 @@ whole-stack target ownership, set exclusion, confirmed agent impact or schema
 reconciliation. The retained `down --preserve-state`
 route separately refuses a retained or unreadable additive record under its
 maintenance lock, without adopting its effects into the preserved set.
+If a legacy preserved stop is interrupted after the manager commits, run `cotal down --preserve-state`
+again from the same project. Once the stop finishes, `cotal up` resumes it.
 A validated completed restore in `active` for the registered space does not block ordinary
 bare `down`. The other root, ownership, sharing and native process guards still apply, and
 stopping leaves the restore journal and fallback store unchanged.
@@ -455,8 +462,7 @@ After those checks, a retained bare apply refuses `LIFECYCLE_BLOCKED`, exit 2, b
 sweep while a service instance in the selected space still runs or cannot be verified, because the
 service depends on the broker the sweep stops. It stops nothing. As on a controller stack, bare
 `down` does not stop a service itself: the refusal names each instance with the
-`cotal service stop <name> --instance <id> --space <space> --yes` that stops it, then `cotal down`
-again. An instance whose process is already gone is skipped, and saved definitions stay. An
+`cotal service stop <name> --instance <id> --space <space> --yes` that stops it. After stopping the service, repeat the original shutdown command in the same project folder with its original options. An instance whose process is already gone is skipped, and saved definitions stay. An
 unreadable service record keeps the code of its read refusal. A retained native attempt, an
 unsettled request, a process that cannot be observed, or a record from another host, which bare
 `down` does not touch, refuses too, and the remedy names the command that inspects or stops it.
@@ -558,7 +564,8 @@ you to confirm that no such component still runs for the folder, because cotal c
 that names no process and a manager that does not answer on the mesh may still be running. It then
 names `rm <pidfile>` and the same `cotal down`. A bare `down` or
 `down --dry-run` whose `--space` names a space whose stack is recorded in another folder refuses
-`TARGET_NOT_FOUND`, exit 2, naming that folder and the stop or preview to run there. The
+`TARGET_NOT_FOUND`, exit 2, naming that folder and the stop or preview to run there. The preview keeps
+`--json` or `--plain` when requested. The
 `-f` / `--run` forms tear down a [manifest deploy](cli-startup.mdx#manifest-deploys) without stopping the whole mesh
 and cannot be combined with service names or `--space`.
 
@@ -666,7 +673,10 @@ That handoff cannot be replayed by a later stop attempt. A pin that exists and d
 live process still refuses before signal.
 
 `--with-agents` performs the old destructive logical teardown: managed processes stop and their
-credentials, ACL rows, and delivery footprints are deprovisioned. `--preserve-state` is a different
+credentials, ACL rows, and delivery footprints are deprovisioned. The manager removes a version 2
+seat file only when it names that exact live, unlinked lifecycle and version 1 can represent all
+of its fields. A kept file does not prevent the stop. `down` names the kept file and advises
+upgrading the manager or starting a new agent under another name. `--preserve-state` is a different
 maintenance transition: it stops retained processes while suppressing leave/deprovision cleanup, persists the manager's
 same-principal resume inventory, stops the entire stack without removing run/auth artifacts, and
 publishes a stable inode-bound cut only after every recorded process is proven stopped and the exact
@@ -838,6 +848,8 @@ the intended real store path as `--store-dir`.
   Its dry run and its receipt say so, and a later `up` then
   needs `cotal up --user-auth --idp <auth base URL>` and each actor granted again with
   `cotal actor grant`.
+
+`clean store` and `clean all` leave `.cotal/seat-records` and its files unchanged.
 
 `store` and `all` move the store aside to a `.cotal-clean-<id>` folder beside it, then remove its
 entries there, as `reset store` and `reset space` do. A removal that stops partway, such as at a

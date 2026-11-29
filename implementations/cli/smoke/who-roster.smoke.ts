@@ -24,6 +24,7 @@ import type { AddressInfo } from "node:net";
 import {
   CotalEndpoint,
   createSpaceAuth,
+  credsClaims,
   isReachable,
   mintCreds,
   mintLifecycleUid,
@@ -36,7 +37,7 @@ import {
   setupSpaceStreams,
 } from "@cotal-ai/core";
 import { createSuite, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal, teardownPathOnSignal } from "@cotal-ai/smoke-kit";
-import { authDir, recordMesh, recordPreparedSpace, saveSpaceAuth, setCurrent, userAuthStateDir } from "@cotal-ai/workspace";
+import { agentGrants, authDir, recordMesh, recordPreparedSpace, saveSpaceAuth, setCurrent, userAuthStateDir } from "@cotal-ai/workspace";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 
 const BIN = join(import.meta.dirname, "..", "..", "..", "bin", "dist", "cotal.js");
@@ -236,7 +237,12 @@ try {
       observed?.fault === fault && observed.events.some((e) => e.startsWith("observed ")) && read.status === 4 &&
       read.envelope?.outcome === "partial" && read.envelope.completeness === "partial" &&
       read.envelope.warnings.some((w) => w.code === code), { observed, ...shown(read) });
+    const rows = Object.values(rowsOf(read));
+    check(`a ${fault} roster cannot rule out managers for the seats it saw`,
+      read.envelope?.result?.managers === "unread" && (fault === "unpopulated" ? rows.length === 0 : rows.length > 0 && rows.every((row) => row.managed === null)), shown(read));
   }
+  const partialPlain = await run(["who", "--plain"], { SMOKE_WHO_WATCH_FAULT: "unpopulated", SMOKE_WHO_WATCH_TRACE: join(home, "partial-plain.json") }, faultPreload);
+  check("a partial roster with no rows does not declare the space empty", partialPlain.status === 4 && partialPlain.stdout.includes("partial roster has no agent rows") && !partialPlain.stdout.includes("no agents present"), shown(partialPlain));
 
   const diagnosticMarker = "fixture: probe module failed";
   const diagnosticFailure = join(home, "probe-error.mjs");
@@ -431,6 +437,11 @@ try {
       trusted.envelope.warnings.some((w) => w.code === "BROKER_NOT_PROBED" && w.message.includes(`is not where ${space} is registered here`)) && trusted.envelope.error?.remedy?.includes(`cotal whoami --space ${space}`) === true, shown(trusted));
   const overridden = await run(["whoami", "--space", space, "--server", "nats://127.0.0.1:3", "--json"]);
   check("so is --space with a --server that space is not registered at", overridden.status === 4 && overridden.envelope?.warnings.some((w) => w.code === "BROKER_NOT_PROBED") === true, shown(overridden));
+  const retryWords = /`cotal (whoami --space [^` ]+ --json)`/.exec(overridden.envelope?.error?.remedy ?? "");
+  const retried = retryWords && await run(retryWords[1]!.split(" "));
+  check("the printed whoami retry reads the registered address in JSON", retried?.status === 0 && retried.envelope?.completeness === "complete" && retried.envelope.result?.identity?.kind === "space-signer", retried && shown(retried));
+  const plainOverride = await run(["whoami", "--space", space, "--server", "nats://127.0.0.1:3", "--plain"]);
+  check("the whoami retry keeps plain output when dropping the broker override", plainOverride.status === 4 && (plainOverride.stdout + plainOverride.stderr).includes(`whoami --space ${space} --plain`), shown(plainOverride));
   const atRegistered = await run(["whoami", "--server", servers, "--json"], {}, undefined, 120_000, meshRoot);
   check("control: --server at the space's registered address from its folder is complete", atRegistered.status === 0 && atRegistered.envelope?.completeness === "complete" && atRegistered.envelope.result?.identity?.kind === "space-signer", shown(atRegistered));
   const openByServer = await run(["whoami", "--server", openServer, "--json"]);
@@ -438,7 +449,14 @@ try {
   // ── whoami --creds: what a credential file's own claims permit, with no broker contacted ─────────
   const agentId = newIdentity(), agentUid = mintLifecycleUid();
   const agentFile = join(home, "whoami-agent.creds");
-  writeFileSync(agentFile, await mintCreds(auth, agentId, "agent", { lifecycleUid: agentUid, allowSubscribe: ["general", "team.>"], allowPublish: ["general"] }), { mode: 0o600 });
+  const agentCredential = await mintCreds(auth, agentId, "agent", { lifecycleUid: agentUid, allowSubscribe: ["general", "team.>"], allowPublish: ["general"] });
+  writeFileSync(agentFile, agentCredential, { mode: 0o600 });
+  const agentRows = credsClaims(agentCredential).nats;
+  const decodedGrants = agentGrants(agentRows ?? {}, space);
+  check("workspace agent grants decode the exact read and post subject rows",
+    agentRows?.sub?.allow?.includes(`cotal.${space}.chat.*.*.general`) === true && agentRows.sub.allow.includes(`cotal.${space}.chat.*.*.team.>`) &&
+      agentRows.pub?.allow?.includes(`cotal.${space}.chat.local.${agentId.id}.general`) === true &&
+      JSON.stringify(decodedGrants) === JSON.stringify({ read: ["general", "team.>"], post: ["general"], role: null }), decodedGrants);
   const asAgent = await run(["whoami", "--creds", agentFile, "--json"]);
   const agentResult = asAgent.envelope?.result;
   check("whoami --creds reports an agent credential's space, profile, principal, lifecycle and channel grants",
@@ -447,7 +465,11 @@ try {
       JSON.stringify(agentResult.post) === JSON.stringify(["general"]) && agentResult.dms === "own" && agentResult.expired === false, shown(asAgent));
   for (const [profile, dms] of [["observer", "none"], ["admin", "all"]] as const) {
     const file = join(home, `whoami-${profile}.creds`);
-    writeFileSync(file, await mintCreds(auth, newIdentity(), profile), { mode: 0o600 });
+    const credential = await mintCreds(auth, newIdentity(), profile);
+    writeFileSync(file, credential, { mode: 0o600 });
+    const rows = credsClaims(credential).nats?.sub?.allow ?? [];
+    check(`${profile} provisioning grants the exact chat wildcard`,
+      JSON.stringify(rows.filter((row) => row.includes(".chat."))) === JSON.stringify([`cotal.${space}.chat.>`]), rows);
     const r = await run(["whoami", "--creds", file, "--json"]);
     const result = r.envelope?.result;
     check(`whoami --creds on an ${profile} credential reads every channel, posts to none, has no lifecycle and DM history ${dms}`,

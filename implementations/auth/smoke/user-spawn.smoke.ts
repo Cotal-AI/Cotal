@@ -600,6 +600,18 @@ try {
   await observer.start();
   const seen = await until(() => observer!.getRoster().some((p) => p.card.id === alphaPrincipal && p.card.name === "alpha"));
   check("observer (operator user bearer) sees alpha join as the owner.actor principal", seen, observer.getRoster().map((p) => p.card.id));
+  const foregroundExpiryCheck = "expired foreground root refuses the same name and the named replacement joins";
+  try {
+    const { foregroundRootExpiry } = await import("./_foreground-root-expiry.js");
+    grantActor(dir, { ...cliRow0, allowPublish: [...cliRow0.allowPublish, eventChannel({ owner: OWNER, actor: "cli" })] });
+    try {
+      await foregroundRootExpiry({ root, dir, space: SPACE, server: SERVER, owner: OWNER, auth,
+        env: { ...cliEnv, NODE_EXTRA_CA_CERTS: cert, DO_NOT_TRACK: "1" }, observer, childProgram: CHILD });
+    } finally { grantActor(dir, cliRow0); }
+    check(foregroundExpiryCheck, true);
+  } catch (error) {
+    check(foregroundExpiryCheck, false, error);
+  }
 
   // ---- B1b. THE SECOND SPAWN OF THE SAME NAME (the arm nothing covered) ----------------------
   // Every other spawn in this suite uses a DISTINCT name — alpha, iota, kappa. That is exactly why
@@ -700,7 +712,8 @@ try {
   // the gate this branch exists to close. So the coverage below cannot silently fall behind the set
   // of values a row can carry, and the list is derived from it rather than written out twice.
   type PresenceStatus = import("@cotal-ai/core").PresenceStatus;
-  const STATUS_COVERAGE: Record<PresenceStatus, string> = {
+  // Add an asleep row here when the keeper can publish one on an authenticated mesh.
+  const STATUS_COVERAGE: Record<Exclude<PresenceStatus, "asleep">, string> = {
     idle: "alpha, the default a joined seat starts in",
     working: "kappa, signalled",
     waiting: "kappa, signalled",
@@ -771,13 +784,11 @@ try {
     quietListed && projection.length > 0 && projection.every((r) => r.mesh === r.expected),
     JSON.stringify(projection),
   );
-  // The closure this cell claims: every member of the union was observed on a row, plus the sentinel
-  // for a row with no roster entry at all, and the values are distinct. No constant satisfies that,
-  // and neither does a rewrite of any single status, whichever member it targets.
+  // The fixture observes every process-written status and the sentinel for a row with no roster entry.
   const observed = new Set([...Object.values(carried), meshOf("iota")]);
   const uncovered = Object.keys(STATUS_COVERAGE).filter((st) => !observed.has(st));
   check(
-    "the fixture carries every status the union can hold plus the absent sentinel, so no rewrite of any single status can hide in a value no row exercises",
+    "the fixture carries every status a connected process can publish plus the absent sentinel",
     uncovered.length === 0 && observed.has("absent") && observed.size === Object.keys(STATUS_COVERAGE).length + 1,
     JSON.stringify({ observed: [...observed], uncovered }),
   );
@@ -2083,7 +2094,7 @@ try {
   // These combined expectations still require an actual integrated run.
   // 148 -> 151: D2's spawn and admin views also read ps.
   // Eight hosted-enrollment checks include uncommitted attempts, changed authority and refused replay.
-  const EXPECTED = endpointCliFocus ? 75 : 164;
+  const EXPECTED = endpointCliFocus ? 76 : 165;
   check(`every cell ran - ${EXPECTED} expected`, cells === EXPECTED + 1, `${cells} cells reported`);
 
   console.log(`\n${endpointCliFocus ? "USER-ENDPOINT CLI SMOKE" : "USER-SPAWN SMOKE"} ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);

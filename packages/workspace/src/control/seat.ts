@@ -130,7 +130,7 @@ export async function locateSeat(
   client: ControlClient,
   v: ConnectFlags,
   name: string,
-  opts: { onRefusal?: "exit" | "throw" } = {},
+  opts: { onRefusal?: "exit" | "throw"; freshRelay?: boolean } = {},
 ): Promise<SeatLocation> {
   // User control authority selects one manager; it does not grant the registry reads needed
   // to scatter. Carry that selection into the targeted command's fresh credential.
@@ -159,11 +159,11 @@ export async function locateSeat(
   if (probe.auth.managerInstanceId !== undefined) return { kind: "pin", instanceId: probe.auth.managerInstanceId };
   if (probe.auth.bearer) return { kind: "unpinned" };
   const roster = await client.roster({ space: probe.space, server: probe.server });
-  try { return { kind: "pin", ...presenceSeat(roster, name) }; }
+  try { return { kind: "pin", ...presenceSeat(roster, name, { freshRelay: opts.freshRelay, space: probe.space }) }; }
   catch (error) {
     if (!isCommandFailure(error)) throw error;
     if (error.code === "TARGET_UNAVAILABLE") {
-      const live = roster.filter((peer) => peer.status !== "offline");
+      const live = roster.filter((peer) => peer.status !== "offline" && peer.status !== "asleep");
       const address = live.some((peer) => peer.card.id === `${DEV_OWNER}.${name}`) ? `${DEV_OWNER}.${name}` : name;
       const peer = resolvePeer(live, address);
       if (peer?.card.kind === "agent" && peer.lifecycleUid && peer.card.meta?.["ai.cotal.manager.instance"] === undefined) {
