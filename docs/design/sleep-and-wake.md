@@ -788,8 +788,10 @@ How this design uses the contract:
   `live` when it is linked.
 - An `ended` record written from a runtime report has no `sleep`. The report's time and reason go
   to the existing terminal diagnostic path.
-- `cotal down --preserve-state` writes an asleep seat into the `cotal-manager-resume/v3` inventory
-  as an asleep entry. Retained resume never starts it, and `up` restores it asleep.
+- The seat file is the one record of an asleep seat. The `cotal-manager-resume/v3` inventory
+  carries live entries only, so `cotal down --preserve-state` leaves an asleep seat out of it and
+  leaves its seat file and session copy where they are. Retained resume never starts it, and `up`
+  finds it asleep from its seat file (see "Across a Manager restart").
 - An updater restore below the reader floor is refused before install, reconcile or the old
   Manager's start, with "This Manager cannot resume this seat record. Upgrade the Manager. The
   record was kept."
@@ -806,9 +808,19 @@ them the same way. A sleeping seat holds no process, so a Manager stop or `updat
 stop or release for it. The legacy update report lists `ps` rows (`implementations/cli/src/commands/update-continuity.ts:434-450`).
 An asleep row will be listed under its own heading, "Asleep, kept", not as a seat that ends. The
 report adds: "While this Manager restarts, its sleeping agents read `offline` to others; they
-read `asleep` again once it is back." `cotal down --preserve-state` writes asleep seats into the
-resume inventory as asleep entries (rule 6 above). `up` restores them asleep, and retained resume
-never starts one.
+read `asleep` again once it is back."
+
+`cotal down --preserve-state` leaves asleep seats out of the resume inventory and does not touch
+their seat files, so retained resume never starts one. One change on main is required for `up`
+to find them asleep. On a static-auth mesh, `up` resumes and then runs the post-adoption sweep
+(`implementations/manager/src/preserved-resume.ts:354-355` calls `reconcileStaticLifecycles(true)`).
+That sweep terminalizes every active slot the inventory did not adopt
+(`implementations/manager/src/managed-static-lifecycle.ts:881-895`), and the seat-file check at
+`:888` runs only when `postAdoption` is false. Left as it is, it would retire every asleep seat at
+`up`. The post-adoption sweep therefore also holds an active slot whose seat file reads `asleep`
+for that exact lifecycle, with the same check the ordinary boot sweep makes. A seat file that reads
+`asleep` for a different lifecycle holds nothing, and the slot is handled as today. This keeps the
+seat file as the one record (step 5b, cells 23 and 24).
 
 ### Update from a release without sleep, and back
 
@@ -1098,7 +1110,8 @@ installed or started outside the cell.
 | 20 | Static auth: sleep, stop the Manager for longer than the seat credential's lifetime (shortened in the cell), start it, wake | the wake refused for an expired credential, or a credential not renewed before the probe |
 | 21 | User auth: sleep, re-grant the agent while asleep, wake | anything started, or a sentence other than the grant-changed refusal |
 | 22 | Sleep, then `cotal update` the Manager | the asleep record lost or retired, presence not `asleep` again after the restart, or the update report missing the "Asleep, kept" heading |
-| 23 | Sleep, `cotal down --preserve-state`, `cotal up` | the seat started by the retained resume, or not asleep after `up` |
+| 23 | Static-auth mesh, one asleep seat: `cotal down --preserve-state`, `cotal up` | the seat in the resume inventory, the seat started by the retained resume, the lifecycle not active after `up` (retired by the post-adoption sweep), or the seat not asleep after `up` |
+| 24 | Static-auth mesh: a seat file that reads `asleep` for a different lifecycle than the active slot, then `cotal down --preserve-state`, `cotal up` | the slot held (it must be handled as on main, with no hold) |
 
 ## 9. Pull requests, in order
 
@@ -1133,10 +1146,13 @@ others wait as marked.
      yet. **Can start now.**
    - **5b. Manager side and the command document** (about 500 lines). It adds the state machine,
      the asleep table, the keeper's lifetime, the `sleep` and `wake` commands, the CLI verbs, the
-     grants, and `sleepPolicy: "stop"` on `pty`. **Waits for** 1 (released one release earlier), 2,
-     4 and 5a, and 3 for user auth. It is held for the hosted deploy of the new command document
-     revision. That revision is the next free number when 5b or #10893's A4.1 lands, whichever is
-     first, and is not fixed here. Cells 1-5, 8, 9, 11, 12 and 18-23.
+     grants, and `sleepPolicy: "stop"` on `pty`. It also carries one required change of the
+     post-adoption sweep: it holds an active slot whose seat file reads `asleep` for that exact
+     lifecycle, with the boot sweep's check (section 5, "Across a Manager restart"). **Waits for**
+     1 (released one release earlier), 2, 4 and 5a, and 3 for user auth. It is held for the hosted
+     deploy of the new command document revision. That revision is the next free number when 5b
+     or #10893's A4.1 lands, whichever is first, and is not fixed here. Cells 1-5, 8, 9, 11, 12
+     and 18-24.
    - **5c. The two wake policies** (about 150 lines). It adds `wake.conversationGone` and
      `wake.conversationMoved` in the config, detection by digest under both values, and the
      sleep-time copy under `copy` only. **Follows 5b.** Cells 13 and 14.
