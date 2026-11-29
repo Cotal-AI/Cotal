@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { assertValidOwnerToken } from "@cotal-ai/core";
+import { EpEnvelopeError, assertValidOwnerToken } from "@cotal-ai/core";
 import { decodeJwt } from "jose";
 import { ConnectRateLimited } from "./connect-limit.js";
 import { checkConversationResumeExchange } from "./conversation-resume-exchange.js";
@@ -172,6 +172,14 @@ async function selectExchangeManagerInstance(
   }
 }
 
+function recheckManagedGrant(ctx: HandlerCtx, owner: string, actor: string, actorToken: string,
+  readRouting: () => Promise<{ enabled: boolean }>, grant: unknown): () => Promise<void> {
+  return async () => {
+    const latest = await ledgerAuthorizeAgentExchange(ctx.dir, owner, actor, actorToken, readRouting);
+    if (JSON.stringify(latest) !== JSON.stringify(grant)) throw new EpEnvelopeError("permission-denied", "the managed grant changed during credential renewal");
+  };
+}
+
 /** The exchange body, shared by every face; `policy` says how this face proves and attributes the
  *  caller, and whether authenticated manager-selection refusals use the public face's two
  *  per-principal class windows (`pinned` and `unpinned`) or the loopback face's existing
@@ -283,7 +291,7 @@ export async function handleExchange(req: IncomingMessage, res: ServerResponse, 
       // Credential-BIND the bearer (SPEC 13.1, R1): the incarnation's live root credential is
       // ensured (minted release-last on first exchange) BEFORE the bearer bytes are signed,
       // and rides act.credentialId — the connect arm requires it against the LIVE cred row.
-      const credentialId = await ctx.mintConnectCredential({ owner, actor, lifecycleUid: grant.lifecycleUid });
+      const credentialId = await ctx.mintConnectCredential({ owner, actor, lifecycleUid: grant.lifecycleUid }, recheckManagedGrant(ctx, owner, actor, actorToken, readRouting, grant));
       const token = await ctx.issuer.issue({
         owner,
         space: ctx.space,

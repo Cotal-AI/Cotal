@@ -16,8 +16,9 @@ and status, and its access bearer authorizes ready and status; neither is owner 
 sequence: the service registers and gets `approval-required`; you bind its name with an operator
 `name-bind`; the owner approves with `decide`; the service replays the same register and gets
 `registered` with its witness and snapshot; it activates and gets a `credential` with an access bearer
-of at most 60 s and a renewal proof of at most 24 h, neither outliving the native root or approval;
-it connects to the broker with the bearer through the composed native service callout, binds its
+of at most 60 s and a renewal proof of at most 24 h. Neither outlives the native root, the
+endpoint gate's copy of its expiry, or the approval. The service connects to the broker with
+the bearer through the composed native service callout, binds its
 responder, calls `ready`, and renews before the bearer expires. The auth provider's
 `serviceEndpointInfo` and `serviceEndpointAuthority` hooks are the client, and accept a service proof
 as well as the signed-in login.
@@ -46,6 +47,12 @@ material. The caller can distinguish this clock refusal from a transport failure
 error text. Expiry has no clock tolerance.
 
 ## Renewal source [#renewal-source]
+
+Authenticated activation and renewal can extend the same native root to 90 days from use when
+the gate's current root expiry is more than 7 days and at most 30 days away. The host writes the
+root first. Until it also updates the gate, fresh credentials use the earlier expiry. If the
+instance misses its renewal window, a fresh owner login cannot renew an expired root. A copied
+renewal proof that remains in use can sustain the root until the approval is revoked or expires.
 
 For a serving connection, the auth provider's `serviceEndpointRenewal({ store, dir, witness })` hook
 returns that loop as a bearer function. It is an `AuthProvider` method, not a package export. Pass

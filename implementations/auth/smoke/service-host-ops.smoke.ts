@@ -1886,7 +1886,9 @@ async function cell(f: Fixture, label: string, run: () => Promise<void>) {
     c.check("W0 the approved register replayed through serve registers natively and answers the witness", w !== undefined && w.registrationRequestId === registerId, registered);
     if (w === undefined) throw new Error("fixture registration failed");
     const activateId = rid(), activated = await serve("activate", activateId, w);
-    const root = await f.value(f.auth, credRowKey(approval.approval.assignment.lifecycleUid, w.rootCredentialId)) as { exp: number } | null;
+    const approvedBounds = approval.approval;
+    const rootKey = credRowKey(approvedBounds.assignment.lifecycleUid, w.rootCredentialId);
+    const root = await f.value(f.auth, rootKey) as { exp: number } | null;
     c.check("W0 activate preserves the exact expiry when the native root and approval gate agree",
       activated.state === "current" && serviceWitnessDigest(activated.witness) === serviceWitnessDigest(w)
       && root !== null && Math.floor(root.exp / 1000) === approval.approval.rootExpiresAt
@@ -1930,6 +1932,32 @@ async function cell(f: Fixture, label: string, run: () => Promise<void>) {
       const listed = await serve("renew", fresh[0]!, w), reused = await serve("renew", fresh[fresh.length - 1]!, w);
       c.check("W2 a listed request still replays from its intent record at the bound", current(listed) && current(reused) && (await indexOf()).length === S3_MAX_INTENTS_PER_INSTANCE,
         { listed: listed.state, reused: reused.state });
+    });
+
+    await cell(f, "W3", async () => {
+      const key = epgateKey(f.endpoint, instanceId);
+      const existing = (await f.auth.get(key))!;
+      const gate = JSON.parse(new TextDecoder().decode(existing.value));
+      const now = Math.floor(Date.now() / 1000), oldExpiry = now + 10 * 86_400;
+      // Fixture image of an interrupted pair. Reconciliation must not rewrite the root.
+      const rootBefore = (await f.auth.get(rootKey))!;
+      const setExpiry = async (exp: number) => await f.auth.update(key,
+        bytesOf({ ...gate, serviceAuthority: { ...gate.serviceAuthority, rootExpiresAt: exp } }), (await f.auth.get(key))!.revision);
+      const short = await setExpiry(now + 30);
+      const capped = await serve("activate", activateId, w);
+      c.check("W3 fresh service material keeps the earlier mirror when the pair cannot reconcile",
+        capped.state === "current" && capped.rootExpiresAt === now + 30 && (await f.auth.get(key))?.revision === short, capped);
+      await setExpiry(oldExpiry);
+      const after = await serve("activate", activateId, w);
+      const mirror = await f.value(f.auth, key) as { serviceAuthority: { rootExpiresAt: number } } | null;
+      c.check("W3 authenticated replay reconciles an interrupted expiry pair without rewriting the root or witness",
+        after.state === "current" && serviceWitnessDigest(after.witness) === serviceWitnessDigest(w)
+        && after.rootExpiresAt === approvedBounds.rootExpiresAt && mirror?.serviceAuthority.rootExpiresAt === after.rootExpiresAt
+        && (await f.auth.get(rootKey))?.revision === rootBefore.revision, after);
+      const expired = await setExpiry(now - 1);
+      const refused = await serve("activate", activateId, w);
+      c.check("W3 an expired mirror is never revived from a live native root",
+        refused.state === "denied" && refused.reason === "expired" && (await f.auth.get(key))?.revision === expired, refused);
     });
   } finally { await f.close(); }
 }

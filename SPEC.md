@@ -1400,6 +1400,16 @@ exclusively a lifecycle barrier's job, never a bare re-mint. A bearer MAY carry 
 **view** claim, selected only by the exchange and re-authorized against the live grant ledger at
 every connect. The callout then mints the connection as that closed profile instead of `agent`.
 
+Authenticated managed-agent exchange and service activation or renewal MAY extend the active
+root in place without changing its id. They may start a renewal only with more than 7 days and at
+most 30 days remaining and give that root 90 days from use. The host touches the observed open
+issuance gate before changing the root. The update checks both the observed root revision and the
+auth stream sequence acknowledged by the touch. It makes one bounded attempt and does not resend
+an ambiguous write. A broker write delayed beyond the margin could still land. Service renewal
+writes the native root before its endpoint gate expiry. Newly issued service and caller material
+must keep the earlier of those two expiries and any approval deadline. Neither an expired root
+nor an expired endpoint gate authorizes renewal. Chat lifetimes do not change.
+
 User bearer readers accept `ver: 1` and `ver: 2`. A version 2 bearer carries `act.agentUid`
 alongside `act.lifecycleUid` and MUST NOT carry `act.view`. The agent UID is `ag_` followed by 26
 lowercase base32 characters (`a-z2-7`). The agent UID is an identity reference, not proof of

@@ -391,6 +391,14 @@ function rootRepairCoordinates(dir: string, space: string, args: { owner: string
   };
 }
 
+function rootCredentialIssuer(registry: LifecycleRegistry, dir: string, space: string, refuseIfFenced: () => void): AuthAuthorityPlane["mintConnectCredential"] {
+  return (args, recheckUse) => {
+    refuseIfFenced();
+    return ensureRootCredential(registry, { ...args, managerInstance: `auth-service:${space}` }, rootRepairCoordinates(dir, space, args),
+      recheckUse === undefined ? undefined : async () => { refuseIfFenced(); await recheckUse(); refuseIfFenced(); });
+  };
+}
+
 /** The body of the plane opener, which owns the unwind of a failed construction. */
 async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwind: (() => Promise<unknown>)[], onConnection?: import("./authority-client.js").AuthorityClientOpts["onConnection"]): Promise<AuthAuthorityPlane> {
   const interactiveManagerSelection = runtimeSelection(opts);
@@ -1050,10 +1058,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
       return chat.retire(args);
     },
     recordToolResultConsent,
-    mintConnectCredential: (args) => {
-      refuseIfFenced();
-      return ensureRootCredential(registry, { ...args, managerInstance: `auth-service:${space}` }, rootRepairCoordinates(opts.dir, space, args));
-    },
+    mintConnectCredential: rootCredentialIssuer(registry, opts.dir, space, refuseIfFenced),
     selectManagerInstance,
     listManagerInstances,
     retireInteractiveLifecycle: async (args) => {
@@ -1286,7 +1291,7 @@ export interface HandlerCtx {
   dir: string;
   /** The authority plane's root-credential ensure — the agent-exchange arm stamps from it (the
    *  human arm stamps inside the bridge). */
-  mintConnectCredential: (args: { owner: string; actor: string; lifecycleUid: string }) => Promise<string>;
+  mintConnectCredential: AuthAuthorityPlane["mintConnectCredential"];
   resolvePluginChannelState: AuthAuthorityPlane["resolvePluginChannelState"];
   selectManagerInstance: AuthAuthorityPlane["selectManagerInstance"];
   listManagerInstances: AuthAuthorityPlane["listManagerInstances"];
