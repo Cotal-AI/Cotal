@@ -191,7 +191,7 @@ function stagePackedCli(assert: typeof strictAssert, repo: string, home: string,
 }
 
 function filesWithTimes(root: string): Array<[string, number, number]> {
-  return readdirSync(root, { recursive: true }).sort().flatMap(name => {
+  return readdirSync(root, { recursive: true, encoding: "utf8" }).sort().flatMap(name => {
     const stat = lstatSync(join(root, name));
     return stat.isDirectory() ? [] : [[name, stat.size, stat.mtimeMs]];
   });
