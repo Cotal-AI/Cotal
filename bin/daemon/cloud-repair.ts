@@ -14,11 +14,11 @@
  *   on the next poll.
  * - A run the service did not finish because it restarted is answered `interrupted` with a fresh
  *   plan, and never runs again.
- * - Only steps that are safe without the person at this computer run from Cloud: finding agent apps,
- *   setting up the agent app connectors again, starting stopped spaces and removing an old
- *   registration. A plan that needs any other change is
- *   refused `needs-this-computer`, and its steps show that change as `needs-you`. Reset is never
- *   accepted.
+ * - Every Repair step may run from Cloud. A step that asks for consent (moving the service to
+ *   this installation, starting a stopped service, removing an old registration) runs only when the
+ *   apply names that consent; Cloud asks the person for each one. A plan with a step whose consent
+ *   is missing is refused `needs-consent` and nothing runs. Reset is refused `needs-this-computer`,
+ *   because it removes the sign-in and computer identity the request comes through.
  * - The ack carries fixed plain words, booleans and space ids only: never a path, a person's or
  *   account's name, a command or what the service said.
  */
@@ -26,7 +26,7 @@ import { homedir, userInfo } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { readFileSync } from "node:fs";
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
-import type { AppliedStep, RepairConsent, RepairPlan, RepairResult, RepairStep } from "./repair.js";
+import { REPAIR_CONSENTS, type AppliedStep, type RepairConsent, type RepairPlan, type RepairResult, type RepairStep } from "./repair.js";
 
 export const REPAIR_CAPABILITY = "repair-v1";
 /** The bounds Cloud reads: at most this many steps, and characters in any string. */
@@ -38,6 +38,7 @@ export const ACK_MAX_BYTES = 6144;
 export type CloudRepairRequest =
   | { readonly revision: number; readonly request: "plan" }
   | { readonly revision: number; readonly request: "apply"; readonly digest: string; readonly consent: readonly RepairConsent[] }
+  | { readonly revision: number; readonly request: "reset" }
   | { readonly revision: number; readonly request: "unsupported" };
 
 export type AckState = "planned" | "applied" | "failed" | "refused" | "waiting" | "interrupted" | "unsupported";
@@ -69,42 +70,30 @@ export interface RepairAck {
   readonly steps?: readonly AckStep[];
 }
 
-/** The only consent Cloud can give. Moving or starting the service needs the person at this computer. */
-const REMOTE_CONSENTS: readonly RepairConsent[] = ["remove-old-registration"];
-/** The steps a Cloud request may run. Every other step changes the service itself. */
-const REMOTE_STEPS: ReadonlySet<string> = new Set(["agent-apps", "connectors", "spaces", "stale-registration"]);
-
-/** Read the request Cloud wrote. Undefined when there is none or it has no usable revision. */
+/** Read the request Cloud wrote. Undefined when there is none or it has no usable revision. Only the
+ *  consents the request names are kept; none is implied. */
 export function parseRepairRequest(raw: unknown): CloudRepairRequest | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const value = raw as Record<string, unknown>;
   if (!Number.isSafeInteger(value.revision) || Number(value.revision) < 1) return undefined;
   const revision = Number(value.revision);
   if (value.request === "plan") return { revision, request: "plan" };
+  if (value.request === "reset") return { revision, request: "reset" };
   if (value.request === "apply" && typeof value.digest === "string" && /^[0-9a-f]{64}$/.test(value.digest)
     && Array.isArray(value.consent) && value.consent.every(item => typeof item === "string"))
-    return { revision, request: "apply", digest: value.digest, consent: REMOTE_CONSENTS.filter(item => (value.consent as string[]).includes(item)) };
+    return { revision, request: "apply", digest: value.digest, consent: REPAIR_CONSENTS.filter(item => (value.consent as string[]).includes(item)) };
   return { revision, request: "unsupported" };
 }
 
-/** A fix step Cloud may not run shows as one that needs the person at this computer. */
-export function remoteStep(step: RepairStep): RepairStep {
-  if (step.outcome !== "fix" || REMOTE_STEPS.has(step.step)) return step;
-  const { change: _change, consent: _consent, ...rest } = step;
-  return { ...rest, outcome: "needs-you" };
-}
-
-/** Why a plan can't run from Cloud as asked, or undefined when it can. */
-export function remoteRefusal(plan: RepairPlan, consent: readonly RepairConsent[]): "needs-this-computer" | "needs-consent" | undefined {
-  const fixes = plan.steps.filter(step => step.outcome === "fix");
-  if (fixes.some(step => !REMOTE_STEPS.has(step.step))) return "needs-this-computer";
-  if (fixes.some(step => step.consent && !consent.includes(step.consent))) return "needs-consent";
-  return undefined;
+/** Why a plan can't run from Cloud as asked, or undefined when it can: a step asks for a consent the
+ *  apply did not name. */
+export function remoteRefusal(plan: RepairPlan, consent: readonly RepairConsent[]): "needs-consent" | undefined {
+  return plan.steps.some(step => step.outcome === "fix" && step.consent && !consent.includes(step.consent)) ? "needs-consent" : undefined;
 }
 
 const FALLBACK: Record<string, string> = {
-  "service-owner": "The background service needs a change made on this computer.",
-  "service-running": "The background service needs a change made on this computer.",
+  "service-owner": "The background service needs a change on this computer.",
+  "service-running": "The background service is not running this app's version.",
   "agent-apps": "The background service has not found your agent apps.",
   connectors: "Cotal couldn't set up the agent app connectors on this computer.",
   spaces: "Some spaces have stopped on this computer.",
@@ -129,7 +118,7 @@ function plain(text: string | undefined, secrets: readonly string[]): string | u
 
 /** One step as Cloud may store and show it. */
 export function ackStep(step: RepairStep | AppliedStep, spaceId: (slug: string) => string | undefined, secrets: readonly string[]): AckStep {
-  const shown = remoteStep(step);
+  const shown = step;
   const found = plain(shown.found, secrets) ?? FALLBACK[shown.step] ?? "Repair checked this computer.";
   const change = shown.outcome === "fix" ? plain(shown.change, secrets) : undefined;
   const space = shown.space === undefined ? undefined : spaceId(shown.space);
@@ -186,6 +175,32 @@ type Pending = CloudRepairRequest | { readonly revision: number; readonly reques
 type Outcome = { readonly ack: Omit<RepairAck, "revision" | "completedAt">; readonly keep: boolean };
 const applyKey = (request: Extract<CloudRepairRequest, { request: "apply" }>) => `${request.digest}:${[...request.consent].sort().join(",")}`;
 
+/** Each account's `repair.json`, read once and kept in memory. A run this service started and never
+ *  finished (it restarted) is handed to `interrupted` once, to be answered and never run again. */
+function repairRecords(log: ((line: string) => void) | undefined, interrupted: (key: string, revision: number) => void) {
+  const records = new Map<string, StoredRecord & { readonly file: string }>();
+  return {
+    get: (key: string) => records.get(key),
+    load(account: RepairAccount) {
+      let found = records.get(account.key);
+      if (!found) {
+        const file = join(account.dir, "repair.json");
+        found = { ...readRecord(file), file };
+        records.set(account.key, found);
+        if (found.inProgress !== undefined && found.inProgress > found.handled) interrupted(account.key, found.inProgress);
+      }
+      return found;
+    },
+    save(key: string, next: Omit<StoredRecord, "v">) {
+      const { file } = records.get(key)!;
+      const stored: StoredRecord = { v: 1, handled: next.handled, ...(next.inProgress !== undefined ? { inProgress: next.inProgress } : {}), ...(next.ack ? { ack: next.ack } : {}) };
+      records.set(key, { ...stored, file });
+      try { mkSecretDir(dirname(file)); writeSecretFileAtomic(file, JSON.stringify(stored)); }
+      catch { log?.("cloud repair: could not save the handled revision"); }
+    },
+  };
+}
+
 /** Answer Cloud's repair requests for every signed-in account, one run at a time. */
 export function createCloudRepair(runner: CloudRepairRunner, opts: {
   readonly log?: (line: string) => void;
@@ -196,32 +211,16 @@ export function createCloudRepair(runner: CloudRepairRunner, opts: {
   /** How long a request waits for other accounts' requests from the same poll. */
   readonly settleMs?: number;
 }) {
-  const records = new Map<string, StoredRecord & { readonly file: string }>();
   const pending = new Map<string, Pending>();
+  const store = repairRecords(opts.log, (key, revision) => pending.set(key, { revision, request: "interrupted" }));
+  const records = { get: store.get };
+  const record = store.load, save = store.save;
   const listeners = new Set<(key: string) => void>();
   let work: Promise<void> | undefined;
   let again = false;
   let stopped = false;
   const now = () => new Date().toISOString();
 
-  const record = (account: RepairAccount) => {
-    let found = records.get(account.key);
-    if (!found) {
-      const file = join(account.dir, "repair.json");
-      found = { ...readRecord(file), file };
-      records.set(account.key, found);
-      // A run this service started and never finished: it restarted. Answer it once, never run it again.
-      if (found.inProgress !== undefined && found.inProgress > found.handled) pending.set(account.key, { revision: found.inProgress, request: "interrupted" });
-    }
-    return found;
-  };
-  const save = (key: string, next: Omit<StoredRecord, "v">) => {
-    const { file } = records.get(key)!;
-    const stored: StoredRecord = { v: 1, handled: next.handled, ...(next.inProgress !== undefined ? { inProgress: next.inProgress } : {}), ...(next.ack ? { ack: next.ack } : {}) };
-    records.set(key, { ...stored, file });
-    try { mkSecretDir(dirname(file)); writeSecretFileAtomic(file, JSON.stringify(stored)); }
-    catch { opts.log?.("cloud repair: could not save the handled revision"); }
-  };
   const answer = (key: string, ack: RepairAck) => {
     const current = records.get(key)!;
     // A waiting apply that is still waiting sends nothing new.
@@ -270,14 +269,15 @@ export function createCloudRepair(runner: CloudRepairRunner, opts: {
     const applies = new Map<string, Outcome>();
     const batch = [...pending.entries()];
     for (const [key, request] of batch) {
-      if (stopped) return;
       // A newer request replaced this one; the next pass takes it.
+      if (stopped) return;
       if (pending.get(key) !== request) continue;
       const revision = request.revision;
-      if (request.request === "unsupported") {
+      if (request.request === "reset" || request.request === "unsupported") {
+        // Reset removes the sign-in and computer identity this request came through, so it runs only on this computer.
         pending.delete(key);
-        opts.log?.(`cloud repair: unsupported revision ${revision}`);
-        answer(key, { revision, state: "unsupported", completedAt: now() });
+        opts.log?.(`cloud repair: ${request.request === "reset" ? "reset refused" : "unsupported"} revision ${revision}`);
+        answer(key, request.request === "reset" ? { revision, state: "refused", reason: "needs-this-computer", completedAt: now() } : { revision, state: "unsupported", completedAt: now() });
         continue;
       }
       if (request.request === "plan" || request.request === "interrupted") {

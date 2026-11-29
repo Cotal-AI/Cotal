@@ -899,13 +899,13 @@ The service answers in the heartbeat's `repair` field, sent on the next poll rat
 - `planned`: the plan's `digest` and `steps`.
 - `applied` or `failed`: the steps as run, and `repaired`, a boolean that says whether a new check
   finds nothing left.
-- `refused`: `reason` is `plan-changed` when the computer no longer matches the digest,
-  `needs-this-computer` when the plan moves, sets up or starts the service, or `needs-consent` when
-  it removes an old registration without that consent. It carries a fresh `digest` and `steps`.
+- `refused`: `reason` is `plan-changed` when the computer no longer matches the digest, or
+  `needs-consent` when a step asks for a consent the apply did not name. Either carries a fresh
+  `digest` and `steps`. A `reset` request is refused `needs-this-computer`.
 - `waiting`: a local change holds the agent-app gate. The service tries again on its next poll.
 - `interrupted`: the service restarted during the run. It carries a fresh plan, and that revision
   never runs again.
-- `unsupported`: any other request, `reset` included. Nothing runs.
+- `unsupported`: any other request. Nothing runs.
 
 Each step has `step`, `outcome` and `found`, and may have `change`, `consent`, `space`, `spaces`,
 `changed: true` (it ran and finished) and `failed: true` (it ran and stopped, and the steps after it
@@ -914,10 +914,12 @@ characters. Repair's words are sent only when they carry no path, command, accou
 name, computer name or space name; otherwise the step carries fixed words for its kind. What the
 service said is never sent.
 
-Only finding agent apps, setting up the agent app connectors again, starting stopped spaces and
-removing an old registration run from the account. The only consent the host can give is
-`remove-old-registration`. Moving, setting up or starting the service needs the person at this
-computer.
+Every Repair step can run from the account. A step that asks first runs only when the apply names
+its consent: `takeover`, `start-stopped` or `remove-old-registration`, each one the person approved
+in the host's confirmation. The service keeps only the consents the request names, and implies none.
+Reset runs only on this computer, because it removes the sign-in and computer identity the request
+comes through. A move from the account runs inside this computer's service, so it moves the service
+to the installation that service runs from.
 
 Each account keeps the last revision it handled in `repair.json` beside its computer identity, so a
 repeated request, an unchanged poll or a service restart never runs a revision again. Once an

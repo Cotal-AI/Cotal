@@ -10,7 +10,7 @@
  *  C3  the same revision again runs nothing: after 3 more polls the ack is the same and still 1 plan ran;
  *  C4  an `apply` with a digest from no plan is refused plan-changed with a fresh digest;
  *  C5  an `apply` with the planned digest is applied, with repaired a boolean;
- *  C6  a `reset` request is answered unsupported, and nothing runs;
+ *  C6  a `reset` request is refused needs-this-computer, and nothing runs;
  *  C7  an `apply` while a local change holds the agent-app gate is answered waiting, then applied
  *      once the gate is free, still one apply for that revision;
  *  C8  after a service restart every heartbeat still carries the latest ack, and the handled
@@ -21,8 +21,8 @@
  * Then the repair door alone, with a recording runner:
  *  U1  one plan read answers two accounts' plan requests, and identical applies share one run, each acked;
  *  U2  a run the service started and never finished is answered interrupted with a fresh plan, and 0 applies run;
- *  U3  a plan that moves or starts the service is refused needs-this-computer and 0 applies run; a takeover
- *      consent from Cloud is dropped;
+ *  U3  a takeover plan applied without consent, or with another step's consent, is refused needs-consent
+ *      with 0 applies; with the takeover consent it applies once. Only named consents are kept;
  *  U4  a Windows path, a macOS home path, a command and the person's names in Repair's words never reach the ack;
  *  U5  an ack keeps at most 32 steps and 300 characters a string, and fits its share of the heartbeat;
  *  U6  a plan with a connectors fix applies from the account, and its found text with a seed path and
@@ -90,6 +90,8 @@ let daemon = await serve();
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const ack = (beat: Record<string, unknown> | undefined) => beat?.repair as Ack | undefined;
 const runs = (kind: string, revision: number) => log.filter(line => line === `cloud repair: ${kind} revision ${revision}`).length;
+/** Wait for `test`. A wait that only counts polls gets more room: the service polls every 5 seconds,
+ *  so three polls take 15 seconds before any load. */
 async function until(test: () => boolean, label: string, ms = 15_000) {
   const end = Date.now() + ms;
   while (!test() && Date.now() < end) await sleep(50);
@@ -123,7 +125,7 @@ try {
   await cell("C3 the same revision again runs nothing", async () => {
     const before = ack(heartbeats.at(-1));
     const polled = gets;
-    await until(() => gets >= polled + 3, "3 more polls");
+    await until(() => gets >= polled + 3, "3 more polls", 60_000);
     assert.equal(runs("plan", 1), 1, "still 1 plan ran");
     await until(() => heartbeats.length > 0, "a heartbeat");
     assert.deepEqual(ack(heartbeats.at(-1)), before, "the ack is unchanged");
@@ -145,11 +147,12 @@ try {
     assert.equal(typeof applied.repaired, "boolean");
     assert.equal(runs("apply", 3), 1, "1 apply ran");
   });
-  await cell("C6 a reset request is answered unsupported and runs nothing", async () => {
+  await cell("C6 a reset request is refused needs-this-computer and runs nothing", async () => {
     const from = heartbeats.length;
     request = { revision: 4, request: "reset" };
-    await until(() => ackAfter(from, 4, "unsupported") !== undefined, "an unsupported ack for revision 4");
-    assert.equal(log.filter(line => / revision 4$/.test(line) && !/unsupported/.test(line)).length, 0, "no plan or apply ran for it");
+    await until(() => ackAfter(from, 4, "refused") !== undefined, "a refused ack for revision 4");
+    assert.equal(ackAfter(from, 4, "refused")!.reason, "needs-this-computer");
+    assert.equal(log.filter(line => / revision 4$/.test(line) && !/reset refused/.test(line)).length, 0, "no plan or apply ran for it");
   });
   await cell("C7 an apply while a local change holds the gate waits, then applies once", async () => {
     ensureStateDir(paths);
@@ -175,7 +178,7 @@ try {
     const after = heartbeats.slice(from);
     assert.ok(after.length >= 1 && after.every(beat => JSON.stringify(ack(beat)) === JSON.stringify(latest)), `${after.length} heartbeat(s) after the restart carry the same ack`);
     const polled = gets;
-    await until(() => gets >= polled + 2, "2 more polls");
+    await until(() => gets >= polled + 2, "2 more polls", 60_000);
     assert.equal(runs("apply", 5), 0, "the handled revision did not run again");
   });
   await cell("C9 no ack string carries a path, the home folder name or the account's subject", async () => {
@@ -199,7 +202,7 @@ try {
       await until(() => ackAfter(from, 7, "planned") !== undefined, "the newer plan is answered while the gate is held");
     } finally { closeSync(gate); }
     const polled = gets;
-    await until(() => gets >= polled + 3, "3 more polls with the gate free");
+    await until(() => gets >= polled + 3, "3 more polls with the gate free", 60_000);
     assert.equal(runs("apply", 6), 0, "the withdrawn apply never ran");
     assert.equal(heartbeats.slice(from).map(ack).filter(item => item?.revision === 6 && item.state !== "waiting").length, 0, "revision 6 was never answered as run");
   });
@@ -264,19 +267,32 @@ await cell("U2 a run the service never finished is answered interrupted, and nev
   assert.equal(calls.apply, 0, "0 applies ran for the interrupted revision");
   await repair.close();
 });
-await cell("U3 a plan that changes the service is refused needs-this-computer; a takeover consent is dropped", async () => {
-  const takeover: RepairPlan = { digest: "b".repeat(64), steps: [step("service-owner", "fix", "Another copy of the Cotal app runs the background service.", { consent: "takeover", change: "Use this app for the background service." })] };
-  const parsed = parseRepairRequest({ revision: 1, request: "apply", digest: takeover.digest, consent: ["takeover", "start-stopped", "remove-old-registration"] });
-  assert.deepEqual(parsed && "consent" in parsed ? parsed.consent : undefined, ["remove-old-registration"], "only remove-old-registration survives");
+await cell("U3 a takeover with its consent applies; the same plan without it is refused needs-consent", async () => {
+  const takeover: RepairPlan = { digest: "b".repeat(64), steps: [step("service-owner", "fix", "Another copy of the Cotal app runs the background service.", { consent: "takeover", change: "Use this app for the background service." }), step("service-running", "unchecked", "Not checked yet: the background service must be set up first.")] };
+  const parsed = parseRepairRequest({ revision: 1, request: "apply", digest: takeover.digest, consent: ["takeover", "start-stopped", "remove-old-registration", "everything"] });
+  assert.deepEqual(parsed && "consent" in parsed ? parsed.consent : undefined, ["takeover", "start-stopped", "remove-old-registration"], "each named consent is kept, an unknown one is dropped");
+  const none = parseRepairRequest({ revision: 1, request: "apply", digest: takeover.digest, consent: [] });
+  assert.deepEqual(none && "consent" in none ? none.consent : undefined, [], "no consent is implied");
   const { repair, calls, account, settle } = door(takeover);
   const one = account("takeover");
-  repair.offer(one, { revision: 1, request: "apply", digest: takeover.digest, consent: ["takeover"] }, true);
-  await settle(() => repair.ack(one) !== undefined);
+  repair.offer(one, { revision: 1, request: "plan" }, true);
+  await settle(() => repair.ack(one)?.state === "planned");
+  assert.equal(repair.ack(one)?.steps?.[0]?.consent, "takeover", "the plan names the consent Cloud must ask for");
+  repair.offer(one, { revision: 2, request: "apply", digest: takeover.digest, consent: [] }, true);
+  await settle(() => repair.ack(one)?.revision === 2);
   assert.equal(repair.ack(one)?.state, "refused");
-  assert.equal(repair.ack(one)?.reason, "needs-this-computer");
-  assert.equal(repair.ack(one)?.steps?.[0]?.outcome, "needs-you", "the step shows it needs the person here");
-  assert.equal(repair.ack(one)?.steps?.[0]?.consent, undefined);
-  assert.equal(calls.apply, 0, "0 applies ran");
+  assert.equal(repair.ack(one)?.reason, "needs-consent");
+  assert.equal(repair.ack(one)?.digest, takeover.digest, "with the plan to ask again");
+  assert.equal(calls.apply, 0, "0 applies without consent");
+  repair.offer(one, { revision: 3, request: "apply", digest: takeover.digest, consent: ["start-stopped"] }, true);
+  await settle(() => repair.ack(one)?.revision === 3);
+  assert.equal(repair.ack(one)?.reason, "needs-consent", "another step's consent does not stand in for takeover");
+  assert.equal(calls.apply, 0);
+  repair.offer(one, { revision: 4, request: "apply", digest: takeover.digest, consent: ["takeover"] }, true);
+  await settle(() => repair.ack(one)?.revision === 4);
+  assert.equal(repair.ack(one)?.state, "applied");
+  assert.equal(repair.ack(one)?.steps?.[0]?.changed, true);
+  assert.equal(calls.apply, 1, "1 apply with consent");
   await repair.close();
 });
 await cell("U4 paths, commands and names in Repair's words never reach the ack", async () => {

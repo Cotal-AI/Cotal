@@ -27,6 +27,11 @@ async function recoverAccountSpace(home: string, reconciler: ReturnType<typeof c
   await withIdpSessionDir(home, () => reconciler.apply(account, snapshot, context.revision!, context.bindingRevisions!, true, context.abort.signal));
 }
 
+/** The heartbeat's repair fields: the capability, and the latest ack once there is one. */
+function repairMetadata(repair: CloudRepair | undefined, ack: ReturnType<CloudRepair["ack"]>) {
+  return repair ? { capabilities: [REPAIR_CAPABILITY], ...(ack ? { repair: ack } : {}) } : {};
+}
+
 /** A space's catalog id from its name, as the accounts' spaces documents give it. */
 function catalogSpaceId(contexts: ReadonlyMap<string, AccountContext>, slug: string): string | undefined {
   for (const context of contexts.values()) { const row = context.snapshot?.spaces.find(item => item.slug === slug); if (row) return row.id; }
@@ -85,11 +90,10 @@ export function createAccountComputer(home: string, version: string, reconciler:
     const managerStartFailures = reconciler.managerStartFailures(account.ownerKey, spaces);
     const hosting = { managers, managerStartFailures };
     const hostedKey = JSON.stringify(hosting);
-    const repairAccount = { key: account.ownerKey, dir: accountRecordDir(home, account) }, ack = repair?.ack(repairAccount);
+    const repairAccount = { key: account.ownerKey, dir: accountRecordDir(home, account) }, ack = repair?.ack(repairAccount), ackKey = JSON.stringify(ack ?? null);
     const call = (method: "PUT" | "GET") => requestAccountMachine({ dir: home, idpUrl: account.idpUrl, machineId, method, signal: AbortSignal.any([abort.signal, context.abort.signal]),
-      ...(method === "GET" ? { etag: context.etag } : { metadata: { name, platform: process.platform as "linux" | "darwin" | "win32", daemonVersion: version, ...hosting, ...(vitals && !vitalsError ? { vitals } : {}), ...(repair ? { capabilities: [REPAIR_CAPABILITY], ...(ack ? { repair: ack } : {}) } : {}) } }) });
+      ...(method === "GET" ? { etag: context.etag } : { metadata: { name, platform: process.platform as "linux" | "darwin" | "win32", daemonVersion: version, ...hosting, ...(vitals && !vitalsError ? { vitals } : {}), ...repairMetadata(repair, ack) } }) });
     // A new repair ack goes out on this poll, not at the next minute's heartbeat.
-    const ackKey = JSON.stringify(ack ?? null);
     if (Date.now() - context.lastHeartbeat >= 60_000 || hostedKey !== context.sentHosting || (repair && ackKey !== context.sentAck)) {
       context.abort.signal.throwIfAborted();
       const sentName = name;
