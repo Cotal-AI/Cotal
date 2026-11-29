@@ -973,6 +973,7 @@ async function prepareIdpSpaceCatalogsLocked(opts: PrepareCatalogOpts): Promise<
           ...(state.snapshot !== undefined ? { snapshot: state.snapshot } : {}),
           ...(state.fetchedAt ? { fetchedAt: state.fetchedAt } : {}),
           error: e instanceof Error ? e.message : String(e),
+          ...(e instanceof IdpSessionRejectedError ? { sessionRejected: true } : {}),
           ...(ongoing ? { ongoing: true } : {}),
         };
         opts.apply(result);
