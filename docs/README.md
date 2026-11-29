@@ -98,6 +98,8 @@ Task dispatch:
 
 ##### Embedding reference
 
+A plugin that an embedder offers runs as a service endpoint. The five service pages in this table define it.
+
 | Page | Covers |
 |---|---|
 | [Embedding package exports](embedding-exports.mdx) | Public package entry points, endpoint credentials, and Manager execution contracts. |
