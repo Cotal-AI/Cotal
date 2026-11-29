@@ -167,7 +167,7 @@ if (process.platform !== "linux") {
     mkdtempReady(meshDir);
     mkdtempReady(join(root, "space-root"));
     writeFileSync(join(meshDir, `${spaceSegment("s")}.json`), `${JSON.stringify({ space: "s", server: "nats://127.0.0.1:4222", root: join(root, "space-root"), mode: "open", ts: "2020-01-01T00:00:00.000Z", catalogName: "Acme" })}\n`, { mode: 0o600 });
-    const shown = ["Manager for Acme", "A space's Manager is starting", "ada in Acme"];
+    const shown = ["Acme's agent host", "A space's agent host is starting", "ada in Acme"];
     const running = await desktopLive({ op: "service" });
     check("a running agent is named with its space before restart", running.frame?.ok === true && running.frame.result?.availability === "running"
       && running.frame.result.own === true && JSON.stringify(running.frame.result.agents) === JSON.stringify(shown), running.frame ?? running.stderr);

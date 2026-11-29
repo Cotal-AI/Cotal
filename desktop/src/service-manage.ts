@@ -37,7 +37,7 @@ export function serviceSentence(error: unknown, fallback: string): string {
 }
 
 const ASK = {
-  restart: { title: "Restart the background service?", copy: "These agents stop, and you start them again:", confirm: "Restart" },
+  restart: { title: "Restart the background service?", copy: "These agents stop, and you'll need to start them again:", confirm: "Restart" },
   "remove-service": { title: "Remove the background service?", copy: "This stops the background service and every agent it runs, and disconnects this computer from your spaces. Your sign-in and your spaces stay in Cotal. After Set up again, you connect this computer to them again.", confirm: "Remove" },
 } as const;
 

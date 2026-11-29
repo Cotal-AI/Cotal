@@ -50,13 +50,13 @@ function recordedSpaceName(space: string): string | undefined {
   } catch { return undefined; }
 }
 
-/** Stop keeps `Manager for <id>`. The service screen uses the space's recorded name. */
+/** Stop keeps `Manager for <id>`. The service screen names that space's agent host. */
 function listedAgents(status: StatusBody, shown: boolean): string[] | null {
   const names: string[] = [];
   for (const manager of status.managers ?? []) {
     if (manager.state !== "starting" || typeof manager.space !== "string") continue;
     const title = shown ? recordedSpaceName(manager.space) : undefined;
-    names.push(!shown ? `Manager for ${manager.space}` : title ? `Manager for ${title}` : "A space's Manager is starting");
+    names.push(!shown ? `Manager for ${manager.space}` : title ? `${title}'s agent host` : "A space's agent host is starting");
   }
   for (const inventory of status.agents ?? []) {
     if (inventory.state !== "read" || !Array.isArray(inventory.agents)) return null;

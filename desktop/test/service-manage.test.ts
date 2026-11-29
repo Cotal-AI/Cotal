@@ -18,10 +18,10 @@ test("an unreadable service offers check again", () => {
 });
 
 test("this app's running service is one sentence and lists each agent line", () => {
-  const copy = servicePortraitCopy(own({ agents: ["alpha in Acme", "Manager for Acme"] }));
+  const copy = servicePortraitCopy(own({ agents: ["alpha in Acme", "Acme's agent host"] }));
   assert.equal(copy.line, "Running \u00b7 version 0.185.3 \u00b7 set up by this app.");
   assert.equal(copy.agents, "Agents running now:");
-  assert.deepEqual(copy.names, ["alpha in Acme", "Manager for Acme"]);
+  assert.deepEqual(copy.names, ["alpha in Acme", "Acme's agent host"]);
   assert.equal(copy.fix, null);
 });
 

@@ -1661,11 +1661,11 @@ export const scenarios = [
     assert.equal(await page.locator("#service-confirmation").isVisible(), false);
     await page.getByRole("button", { name: "Start service", exact: true }).waitFor();
   } },
-  { name: "service-portrait-running", state: { installed: true, connected: true, signedIn: true, serviceAgents: ["alpha in Acme", "Manager for Acme"] }, act: async page => {
+  { name: "service-portrait-running", state: { installed: true, connected: true, signedIn: true, serviceAgents: ["alpha in Acme", "Acme's agent host"] }, act: async page => {
     await page.click("#view-settings");
     await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "Running \u00b7 version 0.185.3 \u00b7 set up by this app.");
     assert.equal(await page.locator("#service-agents").textContent(), "Agents running now:");
-    assert.deepEqual(await page.locator("#service-agent-names li").allTextContents(), ["alpha in Acme", "Manager for Acme"]);
+    assert.deepEqual(await page.locator("#service-agent-names li").allTextContents(), ["alpha in Acme", "Acme's agent host"]);
     assert.equal(await page.locator("#stop-service").textContent(), "Stop");
     assert.equal(await page.locator("#start-service").textContent(), "Start");
     assert.equal(await page.locator("#stop-service").isVisible(), true);
@@ -1674,8 +1674,8 @@ export const scenarios = [
     await page.click("#restart-service");
     const ask = page.locator("#service-manage-confirmation");
     assert.equal(await ask.getByRole("heading", { name: "Restart the background service?", exact: true }).count(), 1);
-    assert.equal(await ask.locator("#service-manage-copy").textContent(), "These agents stop, and you start them again:");
-    assert.deepEqual(await ask.locator("li").allTextContents(), ["alpha in Acme", "Manager for Acme"]);
+    assert.equal(await ask.locator("#service-manage-copy").textContent(), "These agents stop, and you'll need to start them again:");
+    assert.deepEqual(await ask.locator("li").allTextContents(), ["alpha in Acme", "Acme's agent host"]);
     assert.deepEqual(await ask.getByRole("button").allTextContents(), ["Restart", "Cancel"]);
     await page.click("#service-manage-cancel");
     assert.equal(await ask.isVisible(), false);
@@ -1684,7 +1684,7 @@ export const scenarios = [
     await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "The background service restarted.");
   }, expect: async page => {
     const sent = await page.evaluate(() => window.__renderState.serviceRequests.filter(request => request.op === "restart"));
-    assert.deepEqual(sent, [{ op: "restart", confirm: true, agents: ["alpha in Acme", "Manager for Acme"] }]);
+    assert.deepEqual(sent, [{ op: "restart", confirm: true, agents: ["alpha in Acme", "Acme's agent host"] }]);
     assert.equal(await page.locator("#service-manage-confirmation").isVisible(), false);
     assert.equal(await page.locator("#service-portrait").textContent(), "The background service restarted.");
   } },
