@@ -9,6 +9,7 @@ export interface AppUpdate {
   downloaded?: number;
   total?: number;
   reason?: string;
+  moveRequired?: boolean;
 }
 
 export interface AppUpdateReceipt {
@@ -36,21 +37,35 @@ export function appliedUpdateSummary(receipt: AppUpdateReceipt | undefined, appV
   return `Updated to Cotal ${receipt.target}.`;
 }
 
+export type AutomaticUpdatePreference = boolean | "unreadable" | undefined;
+
 /** Only native manifest results supply a candidate. Registry availability cannot authorize installation. */
-export function appUpdateSummary(state: AppUpdate, automatic: boolean): string {
+export function appUpdateSummary(state: AppUpdate, automatic: AutomaticUpdatePreference): string {
+  const summary = appUpdateResult(state, automatic);
+  return automatic === "unreadable" && !["checking", "downloading", "installing", "unconfigured"].includes(state.phase)
+    ? `${summary} Could not read the automatic update preference.`
+    : summary;
+}
+function appUpdateResult(state: AppUpdate, automatic: AutomaticUpdatePreference): string {
+  if (state.moveRequired && state.phase !== "checking") {
+    const message = "This copy cannot update itself from a disk image or another temporary location. Move Cotal to Applications to update it.";
+    return state.version && ["available", "ready"].includes(state.phase)
+      ? `Version ${state.version} is available. ${message}`
+      : `${updatePhaseSummary(state, automatic)} ${message}`;
+  }
   const message = updatePhaseSummary(state, automatic);
   return state.reason && state.phase !== "failed" && state.phase !== "unconfigured" ? `${message} ${state.reason}` : message;
 }
-function updatePhaseSummary(state: AppUpdate, automatic: boolean): string {
+function updatePhaseSummary(state: AppUpdate, automatic: AutomaticUpdatePreference): string {
   switch (state.phase) {
     case "unconfigured": return state.reason ?? "This build cannot update itself. Use the installer to update Cotal.";
     case "idle": return "Updates have not been checked yet.";
     case "checking": return "Checking for desktop updates…";
-    case "current": return automatic ? "You are up to date." : "Automatic updates are off. You are up to date.";
+    case "current": return automatic === false ? "Automatic updates are off. You are up to date." : "You are up to date.";
     case "installing": return `Installing Cotal ${state.version} and restarting…`;
-    case "available": return `Version ${state.version} is available.${state.reason ? "" : automatic ? " Restart to update, or close the window to update automatically." : " Automatic updates are off."}`;
+    case "available": return `Version ${state.version} is available.${state.reason ? "" : automatic === true ? " Restart to update, or close the window to update automatically." : `${automatic === false ? " Automatic updates are off." : ""} Choose Restart to update.`}`;
     case "downloading": return `Downloading Cotal ${state.version}${state.total ? ` (${Math.min(100, Math.floor((state.downloaded ?? 0) / state.total * 100))}%)` : ""}…`;
-    case "ready": return `Cotal ${state.version} is downloaded and verified.${state.reason ? "" : " Restart to update, or close the window to update automatically."}`;
+    case "ready": return `Cotal ${state.version} is downloaded and verified.${state.reason ? "" : automatic === true ? " Restart to update, or close the window to update automatically." : " Choose Restart to update."}`;
     case "preparing": return "The newest release is still being prepared.";
     case "failed": return `Desktop update failed: ${state.reason ?? "Unknown failure"}. It will retry at the next check.`;
   }
@@ -61,7 +76,7 @@ export function appUpdateNotice(state: AppUpdate, dismissed?: string): string | 
   return state.version && state.version !== dismissed && ["available", "downloading", "ready", "preparing", "failed"].includes(state.phase) ? state.version : undefined;
 }
 
-export function renderAppUpdate(node: HTMLElement, state: AppUpdate, automatic: boolean): void {
+export function renderAppUpdate(node: HTMLElement, state: AppUpdate, automatic: AutomaticUpdatePreference): void {
   const message = appUpdateSummary(state, automatic);
   if (node.textContent !== message) node.textContent = message;
   node.dataset.updateState = state.phase;
