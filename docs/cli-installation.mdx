@@ -901,6 +901,9 @@ cotal ext seed [--repair|--reset|--force]
 leave the extension inventory unchanged.
 Give `add` a package name or a local package path such as `./example-extension`.
 If `add` cannot find npm on your PATH, it returns `DEPENDENCY_UNAVAILABLE` (exit 2) and leaves the installed extensions unchanged. Make `npm --version` work in the same shell and retry the original command.
+If npm completes without putting the package in the managed extensions folder, `add` reports
+`OPERATION_FAILED` (exit 5) and keeps the installed extensions unchanged. Check npm's
+`package-lock-only` and `dry-run` settings before retrying. Cotal does not change either setting.
 For a folder below the current directory, include the `./` prefix: `./plugins/example`.
 An unsupported source spelling returns `USAGE_INVALID` before installation.
 A package can declare its entry through a root `exports` entry such as

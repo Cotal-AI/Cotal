@@ -906,13 +906,13 @@ try {
       }
       check("the send whose block the broker cannot create exits 3 naming the logged permission failure, and its Next makes the store writable, not free disk",
         failed?.status === 3 && failed.env?.error?.code === "OPERATION_UNKNOWN" && /broker logged a store write failure at .*: permission denied/.test(failed.env.error.message) &&
-          failed.env.error.remedy === `Make ${store} writable by this account again, as chmod -R u+w ${store} does, then restart the broker with \`cotal down\` and \`cotal up\` before sending again. The broker disabled JetStream, so if \`cotal down\` refuses because the manager's stop cannot be recorded, it names the manager process to end on this host first.`, failed && shown(failed));
+          failed.env.error.remedy === `Make ${store} writable by this account again, as chmod -R u+w ${store} does, then restart the broker with \`cotal down\` and \`cotal up --no-manager\` before sending again. The broker disabled JetStream, so if \`cotal down\` refuses because the manager's stop cannot be recorded, it names the manager process to end on this host first.`, failed && shown(failed));
       const after = cli(root, "send", "-c", "general", "after the failure", "--json");
       const message = after.env?.error?.message ?? "";
       check("a later send refuses DEPENDENCY_UNAVAILABLE naming the write failure, and does not say the space was deleted",
         after.status === 2 && after.env?.error?.code === "DEPENDENCY_UNAVAILABLE" && message.startsWith(`the broker of ${space} has answered no JetStream request since it logged a store write failure at `) && message.includes(": permission denied") && !/deleted/.test(message), shown(after));
-      check("its Next makes the store writable and restarts the broker, which keeps the history, and creates nothing again empty",
-        after.env?.error?.remedy === `make ${store} writable by this account again, as chmod -R u+w ${store} does, then restart the broker with \`cotal down --yes\` and \`cotal up\` in ${root}, which keeps the history` && !/empty/.test(after.env.error.remedy), shown(after));
+      check("its Next makes the store writable and restarts the broker without a manager, keeping history",
+        after.env?.error?.remedy === `make ${store} writable by this account again, as chmod -R u+w ${store} does, then restart the broker with \`cotal down --yes\` and \`cotal up --no-manager\` in ${root}, which keeps the history`, shown(after));
       const status = cli(root, "status", "--json");
       const selected = status.env?.result?.selected as { spaceStreams?: { state: string } } | undefined;
       check("status names the write failure and does not report the streams absent", (status.env?.result?.store as { state?: string; cause?: string } | undefined)?.state === "write-failed" && selected?.spaceStreams?.state !== "absent", shown(status));
@@ -924,10 +924,12 @@ try {
         statusText.stdout.split("\n").some((line) => /cotal down +First make /.test(line) && line.includes(`${store} writable by this account again`)) && !statusText.stdout.includes("deleted under"), shown(statusText));
       spawnSync("chmod", ["-R", "u+w", join(store, "jetstream")]);
       const stopped = cli(root, "down", "--yes", "--json");
-      const restarted = cli(root, "up", "--json");
+      const restarted = cli(root, "up", "--no-manager", "--json");
+      const manager = readStackJournal(root)?.journal.members.find((member) => member.role === "manager");
+      check("the suggested restart leaves the manager unattempted", restarted.status === 0 && manager?.state === "not-attempted", shown(restarted));
       const kept = cli(root, "history", "general", "--limit", "100", "--json");
       const held = ((kept.env?.result?.items ?? []) as { text?: string }[]).map((m) => m.text);
-      check("with the store writable, down --yes and up bring back every message stored before the failure",
+      check("the broker-only restart brings back every message stored before the failure",
         stopped.status === 0 && restarted.status === 0 && kept.status === 0 && texts.every((text) => held.includes(text)) && held.length === texts.length + stored, { down: shown(stopped), up: shown(restarted), held: held.map((text) => text?.slice(0, 12)), stored });
     } finally {
       spawnSync("chmod", ["-R", "u+w", join(store, "jetstream")]);

@@ -1,5 +1,99 @@
 # cotal-ai
 
+## 0.186.0
+
+### Minor Changes
+
+- 6e3a21b: Your Cotal account can now ask a computer to run Repair. The background service reads a repair request from the account, checks the computer and answers in its next heartbeat with what it found, then runs that plan when the account asks with the same check. A request acts only on the spaces this computer holds for that account by its own records, whatever the account's list says. From the account, Repair starts stopped spaces and removes an old registration of this computer. Finding agent apps, moving the background service, setting it up or starting it still need you at the computer, because each one restarts or replaces the service that runs the request, and reset never runs from the account. The service takes the account's word that a step was approved, so anyone who can answer for the account can start these fixes with no one at the computer, and only the daemon log shows it happened; sign out of the account on that computer to turn this off. Each request runs at most once, including after a restart or a power cut, and nothing runs when the service can't record that it started. The answer carries fixed sentences and space ids only, never a file path, a command, Repair's own words or your account, computer or space names.
+
+### Patch Changes
+
+- 687589b: A short account-read refusal is asked again, and a computer whose session the token route confirms stays signed in. A rejected session or a removed computer asks for a sign-in and stops.
+- a002f33: Report why daemon account setup could not sign in, using the same error code and provider reason as `daemon login`. An expired approval is distinguishable from a denied approval or unavailable provider.
+- 4514d8b: Signing in to Cotal Cloud through cotal.cloud no longer treats your spaces from cloud.cotal.ai as someone else's. The same account on the old and the current Cloud address is now one owner, so a computer that used Cotal Cloud before keeps its spaces after you sign in again. Nothing is duplicated or disconnected, each space keeps its saved sign-in, and Repair from your account sees those spaces again. This applies only to the two Cotal Cloud addresses, and only when the account, its issuer and each space's id all match; any other provider or account still counts as a different owner. When a space name is genuinely taken by another registration on this computer, the app now names each such space in a notice and keeps going, instead of stopping with "That didn't finish" and a Try again that could only fail the same way.
+- b5fc479: `cotal daemon status` shows a Disk row and reports `diskFull: true` in JSON when the background service observes a write fail for lack of space. The status clears when the service can write to the affected directories again, without restarting. A failed computer name or update settings save leaves the previous record intact. A hosted Manager reports when a full disk stops its log writes and clears the log warning on its next successful append.
+- 05c7174: A default `cotal daemon install` or `cotal daemon setup` refuses before registration when this shell resolves a daemon home the background service will not use, and the next step changes the shell so it resolves the same directory.
+- 1e49dc4: On Linux, `cotal daemon status` tells you how to start or set up the daemon based on the available service manager and the selected daemon home.
+- 937b994: Fix the desktop daemon install smoke test so the recording systemd fixture reports the same Cotal home the test uses.
+- b457cb5: Stop and start the background service from the desktop app without removing the installation or losing your sign-in or spaces.
+  
+  When the service refuses Stop or Start, the app explains why and shows what you can do next.
+- a004048: Make `cotal daemon status` answer without waiting for the network, and report a lost connection separately from the state of a Manager that is still running.
+- 3f633ae: On Linux, `cotal update` can identify a running Manager after its npm installation is renamed and keeps that Manager running when updating the same installation.
+- fce92f9: When a local stack Manager is suspended, `ps` and `ps --slots` now suggest resuming it instead of force-killing it. Both reads still report that the Manager did not answer.
+- 792ec38: Preserve global npm registry access settings when Cotal supplies an install prefix for updates, rollbacks, or extensions.
+- 9e4951e: Read an open mesh's Manager roster on the same connection used to list registrations. Static-auth reads keep their separately scoped connection. A broker connection timeout before the read now reports the selected space as unavailable.
+- Updated dependencies [687589b]
+- Updated dependencies [66f04b1]
+- Updated dependencies [6ca1664]
+- Updated dependencies [8b4488e]
+- Updated dependencies [36e7ef0]
+- Updated dependencies [44b72ba]
+- Updated dependencies [8a98c6c]
+- Updated dependencies [b5fc479]
+- Updated dependencies [046d53b]
+- Updated dependencies [6119280]
+- Updated dependencies [dd33a67]
+- Updated dependencies [5282775]
+- Updated dependencies [e5985b3]
+- Updated dependencies [8e43f28]
+- Updated dependencies [a78d31e]
+- Updated dependencies [6820ea6]
+- Updated dependencies [6ee780a]
+- Updated dependencies [b7c064f]
+- Updated dependencies [f2d4acb]
+- Updated dependencies [b1224c9]
+- Updated dependencies [6986d3b]
+- Updated dependencies [93f8898]
+- Updated dependencies [ef9a371]
+- Updated dependencies [62ec794]
+- Updated dependencies [00ea785]
+- Updated dependencies [5c0e375]
+- Updated dependencies [9fe6fc4]
+- Updated dependencies [5eeda53]
+- Updated dependencies [04c782f]
+- Updated dependencies [a562e47]
+- Updated dependencies [89b5e7b]
+- Updated dependencies [1ac2be2]
+- Updated dependencies [323c567]
+- Updated dependencies [4911ab8]
+- Updated dependencies [3f633ae]
+- Updated dependencies [fce92f9]
+- Updated dependencies [792ec38]
+- Updated dependencies [6f6be2c]
+- Updated dependencies [9e4951e]
+- Updated dependencies [edbcc32]
+- Updated dependencies [1b62470]
+- Updated dependencies [4a8e741]
+- Updated dependencies [5bd417a]
+- Updated dependencies [734c6c0]
+- Updated dependencies [caec72d]
+- Updated dependencies [37e38cc]
+- Updated dependencies [c449ee1]
+- Updated dependencies [c6d2510]
+- Updated dependencies [7e343ea]
+- Updated dependencies [45478d3]
+- Updated dependencies [2e32f1c]
+- Updated dependencies [2d43343]
+- Updated dependencies [28c648d]
+- Updated dependencies [cd07ba6]
+- Updated dependencies [3aab6f5]
+- Updated dependencies [4c3e122]
+- Updated dependencies [a8d3c92]
+- Updated dependencies [d8565b6]
+- Updated dependencies [e03bb24]
+- Updated dependencies [08dfb0a]
+  - @cotal-ai/auth@0.186.0
+  - @cotal-ai/workspace@0.186.0
+  - @cotal-ai/cli@0.186.0
+  - @cotal-ai/runtime@0.186.0
+  - @cotal-ai/connector-core@0.186.0
+  - @cotal-ai/core@0.186.0
+  - @cotal-ai/manager@0.186.0
+  - @cotal-ai/delivery@0.186.0
+  - @cotal-ai/registry@0.186.0
+  - @cotal-ai/seat@0.186.0
+
 ## 0.185.4
 
 ### Patch Changes

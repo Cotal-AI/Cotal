@@ -1,4 +1,6 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import type { MeshEntry } from "./mesh-registry.js";
 
 /** Hosted deployment auth base. Custom providers retain their own auth URLs. */
 export const COTAL_CLOUD_IDP = "https://cotal.cloud/api/auth";
@@ -18,6 +20,40 @@ export function isCotalCloudIdp(url: string): boolean {
       && (parsed.hostname === "cotal.cloud" || parsed.hostname === "cloud.cotal.ai")
       && (parsed.pathname === "/api/auth" || parsed.pathname === "/api/auth/");
   } catch { return false; }
+}
+
+/** The owner keys one person had through the other Cotal Cloud addresses. An owner key is
+ *  sha256(origin, "\0", subject), so the same person signed in through cloud.cotal.ai and through
+ *  cotal.cloud gets two keys. Those keys are the same owner. Only the explicit Cloud alias list counts:
+ *  an account on any other provider gets none, so no provider asserting the same issuer and subject can
+ *  claim another account's registrations. The fold runs one way, from the old address to the current
+ *  one, so two saved sessions never trade the same registrations back and forth. */
+const OLD_CLOUD_ORIGIN = "https://cloud.cotal.ai", CURRENT_CLOUD_ORIGIN = "https://cotal.cloud";
+const cloudOwnerKey = (origin: string, sub: string) => createHash("sha256").update(`${origin}\0${sub}`).digest("hex");
+const cloudOrigin = (url: string): string | undefined => isCotalCloudIdp(url) ? new URL(url).origin : undefined;
+
+/** For an account on the current Cotal Cloud address: the key the same person had on the old one. */
+export function cloudAliasOwnerKeys(account: { idpUrl: string; sub?: string; ownerKey: string }): ReadonlySet<string> {
+  if (!account.sub || cloudOrigin(account.idpUrl) !== CURRENT_CLOUD_ORIGIN) return new Set();
+  const key = cloudOwnerKey(OLD_CLOUD_ORIGIN, account.sub);
+  return key === account.ownerKey ? new Set() : new Set([key]);
+}
+
+/** For an account on the old Cotal Cloud address: the key its registrations moved to. Such a
+ *  registration is still this person's, already up to date under the current address. */
+export function cloudSuccessorOwnerKey(account: { idpUrl: string; sub?: string; ownerKey: string }): string | undefined {
+  if (!account.sub || cloudOrigin(account.idpUrl) !== OLD_CLOUD_ORIGIN) return undefined;
+  const key = cloudOwnerKey(CURRENT_CLOUD_ORIGIN, account.sub);
+  return key === account.ownerKey ? undefined : key;
+}
+
+/** Whether a saved catalog registration is the same person's, for the Cloud fold. All of these must
+ *  hold: it is a catalog registration whose owner is one of `owners` (keys from the explicit Cloud
+ *  alias list above, or this account's own key once a refresh already moved it), its stable space id
+ *  is `row.id`, and its pinned issuer is this account's issuer. Anything else is a collision. */
+export function cloudAliasRegistration(entry: Pick<MeshEntry, "origin" | "catalogOwner" | "catalogId" | "userAuth"> | undefined, account: { issuer?: string }, row: { id: string }, owners: ReadonlySet<string>): boolean {
+  return entry?.origin === "catalog" && entry.catalogOwner !== undefined && owners.has(entry.catalogOwner)
+    && entry.catalogId === row.id && Boolean(account.issuer) && entry.userAuth?.idp.issuer === account.issuer;
 }
 
 /** The recovery command for a refused sign-in, without deployment details for Cloud. */

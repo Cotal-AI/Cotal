@@ -16,7 +16,7 @@ import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireLock } from "@cotal-ai/core";
-import { assertSmokeSandboxDown, createSuite, listenOn, onFreePort } from "@cotal-ai/smoke-kit";
+import { assertSmokeSandboxDown, createSuite, freePort, listenOn, onFreePort } from "@cotal-ai/smoke-kit";
 import { acquireMaintenanceLock, CommandFailure, releaseMaintenanceLock, spaceSegment, userAuthStateDir } from "@cotal-ai/workspace";
 import { telemetryErrorText } from "../src/telemetry.js";
 import { liveServicesRefusal } from "../src/commands/down-services.js";
@@ -95,6 +95,19 @@ const INSTALL = [...COMMON, "account", "osRelease", "packageManager", "installMe
     event?.outcome === "refused" && event.errorCode === "SCHEMA_INVALID" && event.errorMessage === null && event.errorStack === null && !JSON.stringify(r.sent).includes(file), shown(r));
 }
 
+{
+  const s = sandbox("private workflow root"), space = "stopped-workflow", dir = join(s.env.COTAL_HOME, "meshes");
+  const file = join(dir, `${spaceSegment(space)}.json`), server = `nats://127.0.0.1:${await freePort()}`;
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(file, JSON.stringify({ space, root: s.project, server, mode: "open", origin: "up", ts: new Date().toISOString() }), { mode: 0o600 });
+  writeFileSync(join(s.project, "test.cotal.js"), 'log("fixture");');
+  const r = await s.run(["run", "start", "test.cotal.js", "--space", space, "--json"]);
+  const event = r.sent.find(row => row.event === "command");
+  check("a refused workflow start masks the entire known project path in telemetry", r.status === 2 && r.stdout.includes(s.project.replaceAll("\\", "\\\\")) &&
+    event?.exitCode === 2 && event.errorCode === "TARGET_UNAVAILABLE" && typeof event.errorMessage === "string" &&
+    event.errorMessage.includes("recorded at <path> but not running") && !JSON.stringify(r.sent).includes("workflow root"), shown(r));
+}
+
 if (process.platform !== "win32") {
   const s = sandbox(), cfg = join(s.home, "fixture-update-config");
   mkdirSync(cfg);
@@ -102,6 +115,22 @@ if (process.platform !== "win32") {
   const r = await s.run(["update"], { XDG_CONFIG_HOME: cfg }), event = r.sent.find(row => row.event === "command");
   check("update reports a config folder permission refusal without collecting its path", r.status === 1 && r.stderr.includes("config folder protection:") && r.stderr.includes("chmod o-w") && r.stderr.includes("fixture-update-config") &&
     event?.outcome === "refused" && event.errorCode === "PERMISSION_DENIED" && event.errorMessage === null && event.errorStack === null && !JSON.stringify(r.sent).includes("fixture-update-config"), shown(r));
+}
+
+{
+  const s = sandbox(), dir = join(s.env.COTAL_HOME, "meshes"), name = "fixture private registration.json";
+  const file = join(dir, name), runtimeDir = join(s.home, "runtime");
+  mkdirSync(dir, { recursive: true });
+  mkdirSync(runtimeDir, { mode: 0o700 });
+  writeFileSync(file, "{", { mode: 0o600 });
+  const r = await s.run(["update"], { npm_config_offline: "true", XDG_RUNTIME_DIR: runtimeDir });
+  const event = r.sent.find(row => row.event === "command");
+  check("update reports a blocked Manager continuity check without collecting the registry path",
+    r.status === 1 && r.stderr.includes("running manager continuity check:") && r.stderr.includes(name) &&
+    !r.stdout.includes("Built-in connectors and extensions") && readFileSync(file, "utf8") === "{" &&
+    event?.outcome === "refused" && event.errorCode === "SCHEMA_INVALID" &&
+    event.errorMessage === "the mesh registry could not be read during the Manager continuity check" &&
+    event.errorStack === null && !JSON.stringify(r.sent).includes(name), shown(r));
 }
 
 // ---- regular: the first command of the day sends the install event, then its own ----
