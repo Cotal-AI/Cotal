@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1189,
-    "honest-text": 71,
+    "total": 1201,
+    "honest-text": 75,
     "presence-only-glyph/count": 142,
-    "command-ack": 13,
-    "non-render/control": 963
+    "command-ack": 24,
+    "non-render/control": 960
   },
   "classRationales": {
     "non-render/control": "This candidate handles presence state without making a human work-progress claim. Status tokens, routing, component inputs and presentation metadata are control data; exceptions that report a different kind of status carry an entry-specific reason."
@@ -3746,12 +3746,6 @@
       "class": "non-render/control"
     },
     {
-      "path": "implementations/cli/src/console/app.tsx",
-      "kind": "derived-output",
-      "anchor": "{compose ? (\n        <Prompt\n          label={composeLabel(compose)}\n          value={compose.value}\n          width={size.cols}\n          onChange={(v) => setCompose((c) => (c ? { ...c, value: v } : c))}\n          onSubmit={submitCompose}\n          onCancel={() => setCompose(null)}\n        />\n      ) : searchRow ? (\n        <Search\n          query={search.query}\n          active={search.active}\n          width={size.cols}\n          onChange={(q) => setSearch((s) => ({ ...s, query: q }))}\n          onSubmit={() => setSearch((s) => ({ ...s, active: false }))}\n          onCancel={() => setSearch({ active: false, query: \"\" })}\n        />\n      ) : null}",
-      "class": "non-render/control"
-    },
-    {
       "path": "implementations/cli/src/console/commands.ts",
       "kind": "derived-output",
       "anchor": "`${consoleLabel(a)} · ${a.agent} · ${a.mode} · ${a.status} · mesh ${meshWord(a)} · up ${Math.round(a.uptimeMs / 60000)}m`",
@@ -3822,17 +3816,6 @@
       "path": "implementations/cli/src/render.ts",
       "kind": "derived-output",
       "anchor": "`${ts(Date.now())} ${label} ${who(ev.presence.card)} ${statusBadge(ev.presence.status, !ascii)}${presenceDetail(ev.presence)}${activityDetail(ev.presence)}`",
-      "class": "honest-text",
-      "rationale": "Textual presence status; the cited output assertion or checked renderer makes working progress uncertainty explicit.",
-      "proof": {
-        "path": "implementations/cli/src/ui.ts",
-        "anchor": "return c.green(`${mark(\"●\")}working · progress unknown`);"
-      }
-    },
-    {
-      "path": "implementations/cli/src/render.ts",
-      "kind": "renderer-call",
-      "anchor": "statusBadge(ev.presence.status, !ascii)",
       "class": "honest-text",
       "rationale": "Textual presence status; the cited output assertion or checked renderer makes working progress uncertainty explicit.",
       "proof": {
@@ -4626,13 +4609,6 @@
     {
       "path": "packages/workspace/src/chat/compose.ts",
       "kind": "status-token",
-      "anchor": " draft, notice: { tone: \"waiting\", text: offlineRecipient",
-      "class": "non-render/control",
-      "rationale": "Chat offline-recipient notice: \"waiting\" is the notice's color tone; the notice text comes from offlineRecipientNotice."
-    },
-    {
-      "path": "packages/workspace/src/chat/compose.ts",
-      "kind": "status-token",
       "anchor": "...now, notice: { tone: \"waiting\", text: \"outcome unknown",
       "class": "non-render/control",
       "rationale": "Chat send-outcome notice: \"waiting\" is the color tone for an unknown publish outcome, not a peer's presence."
@@ -5168,13 +5144,6 @@
       "anchor": "target, native: { code: `HTTP_${response.status}` } });\n    const { messa",
       "class": "non-render/control",
       "rationale": "HTTP response plumbing: the feedback intake's status code as the native code of an unconfirmed outcome; no agent presence is rendered."
-    },
-    {
-      "path": "implementations/cli/src/commands/join.ts",
-      "kind": "status-token",
-      "anchor": "    if (peer.status === \"offline\") print(c.yellow(offline",
-      "class": "non-render/control",
-      "rationale": "Comparison that chooses whether the join DM echo adds the offline-recipient notice; the token itself is not rendered."
     },
     {
       "path": "implementations/cli/src/commands/models.ts",
@@ -5903,20 +5872,6 @@
       "anchor": "\"offline\"",
       "class": "non-render/control",
       "rationale": "Comparison that chooses whether the console DM label appends the offline-recipient notice; the token itself is not rendered."
-    },
-    {
-      "path": "implementations/cli/src/console/app.tsx",
-      "kind": "derived-output",
-      "anchor": "onSubmit={submitCompose}",
-      "class": "non-render/control",
-      "rationale": "Console compose wiring: passes the submit handler to the input box; no status text is rendered."
-    },
-    {
-      "path": "implementations/cli/src/console/app.tsx",
-      "kind": "derived-output",
-      "anchor": "{submitCompose}",
-      "class": "non-render/control",
-      "rationale": "Console compose wiring: the submit handler expression; no status text is rendered."
     },
     {
       "path": "implementations/cli/src/console/commands.ts",
@@ -7505,13 +7460,6 @@
       "rationale": "Command result or ambiguity guidance reports the status involved in that operation, not observed work progress."
     },
     {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "`Sent to ${who}.${unrostered}${offline} Other agents can't read it. If others could use it, post it on the task's channel.${dup}`",
-      "class": "command-ack",
-      "rationale": "Command result or ambiguity guidance reports the status involved in that operation, not observed work progress."
-    },
-    {
       "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
       "kind": "derived-output",
       "anchor": "joinedAgentRows(result)",
@@ -8086,12 +8034,6 @@
       "class": "non-render/control"
     },
     {
-      "path": "implementations/cli/src/commands/send.ts",
-      "kind": "status-token",
-      "anchor": "leep = peer?.status === \"asleep\";\n    let messageId: str",
-      "class": "non-render/control"
-    },
-    {
       "path": "implementations/cli/src/commands/who.ts",
       "kind": "status-token",
       "anchor": "working: \"ok\", waiting: \"waiting\", idle: undefined, aslee",
@@ -8318,12 +8260,6 @@
     {
       "path": "extensions/connector-core/src/tool-specs.ts",
       "kind": "status-token",
-      "anchor": "\"asleep\"",
-      "class": "non-render/control"
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "status-token",
       "anchor": "\"idle\"",
       "class": "non-render/control"
     },
@@ -8415,6 +8351,169 @@
       "anchor": "Object.hasOwn(counts, p.status)",
       "class": "non-render/control",
       "rationale": "Keeps an unrecognized state out of the numeric counts instead of rendering it."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs.ts",
+      "kind": "derived-output",
+      "anchor": "`Sent to ${who}.${unrostered}${offline}${asleep ? ` ${asleep}` : \"\"} Other agents can't read it. If others could use it, post it on the task's channel.${dup}`",
+      "class": "command-ack",
+      "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/join.ts",
+      "kind": "status-token",
+      "anchor": "\"asleep\"",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/cli/src/commands/join.ts",
+      "kind": "derived-output",
+      "anchor": "`${c.dim(\"•\")} ${who(ev.presence.card)} is asleep (${statusBadge(ev.presence.status)})`",
+      "class": "honest-text",
+      "rationale": "An asleep status event says the named peer is asleep, not that it joined or made work progress.",
+      "proof": {
+        "path": "implementations/cli/smoke/send-refusal-mesh.smoke.ts",
+        "anchor": "check(`${args[0]} prints a first-seen sleeper without claiming it joined`,"
+      }
+    },
+    {
+      "path": "implementations/cli/src/commands/join.ts",
+      "kind": "renderer-call",
+      "anchor": "nce.card)} is asleep (${statusBadge(ev.presence.status)})`);\n    else\n      pri",
+      "class": "honest-text",
+      "rationale": "An asleep status event says the named peer is asleep, not that it joined or made work progress.",
+      "proof": {
+        "path": "implementations/cli/smoke/send-refusal-mesh.smoke.ts",
+        "anchor": "check(`${args[0]} prints a first-seen sleeper without claiming it joined`,"
+      }
+    },
+    {
+      "path": "implementations/cli/src/commands/join.ts",
+      "kind": "derived-output",
+      "anchor": "sleepingDmNotice(peer.status)",
+      "class": "command-ack",
+      "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/join.ts",
+      "kind": "status-token",
+      "anchor": "us) ?? (peer.status === \"offline\" ? offlineRecipientNotic",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/cli/src/commands/join.ts",
+      "kind": "derived-output",
+      "anchor": "c.yellow(notice)",
+      "class": "command-ack",
+      "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/send.ts",
+      "kind": "derived-output",
+      "anchor": "sleepingDmNotice(peer.status)",
+      "class": "command-ack",
+      "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
+    },
+    {
+      "path": "implementations/cli/src/console/app.tsx",
+      "kind": "derived-output",
+      "anchor": "sleepingDmNotice(status)",
+      "class": "command-ack",
+      "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
+    },
+    {
+      "path": "implementations/cli/src/console/app.tsx",
+      "kind": "derived-output",
+      "anchor": "`${lead}${shown}  ${notice}`",
+      "class": "command-ack",
+      "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
+    },
+    {
+      "path": "implementations/cli/src/console/commands.ts",
+      "kind": "derived-output",
+      "anchor": ");\n      const notice = sleepingDmNotice(peer.status) ?? (peer.status === \"of",
+      "class": "command-ack",
+      "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
+    },
+    {
+      "path": "implementations/cli/src/console/commands.ts",
+      "kind": "derived-output",
+      "anchor": "`→ ${name}  ${notice}`",
+      "class": "command-ack",
+      "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
+    },
+    {
+      "path": "implementations/cli/src/console/commands.ts",
+      "kind": "derived-output",
+      "anchor": ");\n      const notice = sleepingDmNotice(peer.status);\n      ctx.notify(notic",
+      "class": "command-ack",
+      "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
+    },
+    {
+      "path": "implementations/cli/src/console/commands.ts",
+      "kind": "derived-output",
+      "anchor": "`called ${name}  ${notice}`",
+      "class": "command-ack",
+      "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
+    },
+    {
+      "path": "implementations/cli/src/render.ts",
+      "kind": "status-token",
+      "anchor": "\"asleep\"",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/cli/src/render.ts",
+      "kind": "derived-output",
+      "anchor": "`${ts(Date.now())} ${c.dim(\"status \")} ${who(ev.presence.card)} is asleep (${statusBadge(ev.presence.status, !ascii)})`",
+      "class": "honest-text",
+      "rationale": "An asleep status event says the named peer is asleep, not that it joined or made work progress.",
+      "proof": {
+        "path": "implementations/cli/smoke/send-refusal-mesh.smoke.ts",
+        "anchor": "check(`${args[0]} prints a first-seen sleeper without claiming it joined`,"
+      }
+    },
+    {
+      "path": "implementations/cli/src/render.ts",
+      "kind": "renderer-call",
+      "anchor": "nce.card)} is asleep (${statusBadge(ev.presence.status, !ascii)})`;\n  const label =\n   ",
+      "class": "honest-text",
+      "rationale": "An asleep status event says the named peer is asleep, not that it joined or made work progress.",
+      "proof": {
+        "path": "implementations/cli/smoke/send-refusal-mesh.smoke.ts",
+        "anchor": "check(`${args[0]} prints a first-seen sleeper without claiming it joined`,"
+      }
+    },
+    {
+      "path": "implementations/cli/src/render.ts",
+      "kind": "renderer-call",
+      "anchor": "ho(ev.presence.card)} ${statusBadge(ev.presence.status, !ascii)}${presenceDetail(ev.pre",
+      "class": "honest-text",
+      "rationale": "The shared status badge explicitly qualifies a working row with unknown progress.",
+      "proof": {
+        "path": "implementations/cli/src/ui.ts",
+        "anchor": "return c.green(`${mark(\"●\")}working · progress unknown`);"
+      }
+    },
+    {
+      "path": "packages/workspace/src/control/seat-presence.ts",
+      "kind": "derived-output",
+      "anchor": "freshRelaySleepRefusal(peer, peer?.card.name || name)",
+      "class": "command-ack",
+      "rationale": "Refuses a fresh input relay before execution and explains how to wake its target."
+    },
+    {
+      "path": "packages/workspace/src/chat/compose.ts",
+      "kind": "status-token",
+      "anchor": " draft, notice: { tone: \"waiting\", text: notice } } : { r",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/web/src/web-post.ts",
+      "kind": "derived-output",
+      "anchor": "sleepingDmNotice(peer.status)",
+      "class": "command-ack",
+      "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
     }
   ]
 }

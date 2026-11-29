@@ -31,6 +31,8 @@ export function presenceText(text: string): string {
 
 /** A sleeping agent remains present and is distinct from a down agent. */
 export const AGENT_ASLEEP_CODE = "L4030";
+/** Namespaced detail used by native Manager input refusals. */
+export const AGENT_ASLEEP_DETAIL = "ai.cotal.manager.agent-asleep";
 
 /** Describe when sleep started only if the record supplies a valid UTC instant. */
 export function freshRelaySleepRefusal(

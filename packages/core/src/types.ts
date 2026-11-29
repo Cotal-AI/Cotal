@@ -501,7 +501,7 @@ export type DmHistoryRead =
 
 export type PresenceEvent =
   | { type: "join"; presence: Presence }
-  /** Includes a previously unknown sleeper, so the receiving roster can insert the full row. */
+  /** Includes a first-seen sleeper, so the receiving roster can insert the full row. */
   | { type: "update"; presence: Presence }
   | { type: "offline"; presence: Presence };
 

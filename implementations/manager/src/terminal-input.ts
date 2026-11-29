@@ -1,4 +1,4 @@
-import { DEV_OWNER, EpEnvelopeError, freshRelaySleepRefusal, mintCreds, newIdentity, rejectionText } from "@cotal-ai/core";
+import { AGENT_ASLEEP_DETAIL, DEV_OWNER, EpEnvelopeError, freshRelaySleepRefusal, mintCreds, newIdentity, rejectionText } from "@cotal-ai/core";
 import type { ControlReply } from "@cotal-ai/core";
 import Headless from "@xterm/headless";
 import type { SessionEstablishment } from "./attach-endpoint.js";
@@ -194,7 +194,7 @@ export class TerminalInput {
   private refuseSleepingInput(a: ManagedAgent): void {
     const row = this.deps.roster().find((peer) => this.parts.seatStop.isOwnPresence(a, peer));
     const refusal = freshRelaySleepRefusal(row, a.name);
-    if (refusal) throw new EpEnvelopeError("failed-precondition", refusal.message, [{ kind: refusal.code }], "not-executed");
+    if (refusal) throw new EpEnvelopeError("failed-precondition", refusal.message, [{ kind: AGENT_ASLEEP_DETAIL, code: refusal.code }], "not-executed");
   }
 
   /** The post-authorization `interrupt` effect: write the seat's connector-declared interrupt key
