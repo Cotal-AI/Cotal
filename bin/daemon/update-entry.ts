@@ -210,6 +210,22 @@ function canDeferConnectorBootstrap(): boolean {
   return updateRuntime.canDeferConnectorBootstrap?.() === true;
 }
 
+async function repairUpdateDaemonProgram(): Promise<void> {
+  let paths: DaemonPaths | undefined;
+  try { paths = daemonPaths(); }
+  catch (error) {
+    if (process.platform !== "linux" || !(error instanceof EndpointRefusal) || error.code !== "NO_RUNTIME_DIR") throw error;
+    if (linuxMissingProgram({ state: join(homeCotalDir(), "daemon") })) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the recorded daemon program is missing and this session cannot reach the user service", { remedy: "run `cotal daemon install` from a logged-in session using the working Cotal installation" });
+  }
+  if (paths && await repairMissingInstalledProgram(paths, undefined, line => console.log(line))) console.log("The recorded service's missing program was replaced with this Cotal installation. An operator-disabled service remains stopped.");
+}
+
+async function preflightUpdateReplacement(): Promise<void> {
+  await updateRuntime.preflightReplacement?.();
+  const paths = { state: join(homeCotalDir(), "daemon") };
+  await withStartupReceiptForUpdate(paths, () => preflightInstalledDaemon(paths));
+}
+
 const command = registry.resolve<Command>("command", "update");
 registry.unregister("command", "update");
 const composed: Command = { ...command, async run(args) {
@@ -295,13 +311,7 @@ const composed: Command = { ...command, async run(args) {
   };
   try {
   if (args.values.self === true && args.values.check !== true && !args.values.auto && !args.values.notify && !process.env.COTAL_AUTO_UPDATE && !process.env.COTAL_UPDATE_PARENT && (process.platform === "darwin" || process.platform === "linux")) {
-    let paths: DaemonPaths | undefined;
-    try { paths = daemonPaths(); }
-    catch (error) {
-      if (process.platform !== "linux" || !(error instanceof EndpointRefusal) || error.code !== "NO_RUNTIME_DIR") throw error;
-      if (linuxMissingProgram({ state: join(homeCotalDir(), "daemon") })) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the recorded daemon program is missing and this session cannot reach the user service", { remedy: "run `cotal daemon install` from a logged-in session using the working Cotal installation" });
-    }
-    if (paths && await repairMissingInstalledProgram(paths, undefined, line => console.log(line))) console.log("The recorded service's missing program was replaced with this Cotal installation. An operator-disabled service remains stopped.");
+    await repairUpdateDaemonProgram();
   }
   if (process.platform === "linux" && args.values.self === true && process.env.COTAL_AUTO_UPDATE !== "1" && !process.env.COTAL_UPDATE_PARENT) {
     const prefix = updateRuntime.installPrefix();
@@ -462,9 +472,7 @@ const composed: Command = { ...command, async run(args) {
     }
   }, async preflightReplacement() {
     if (staged && args.values.self === true || admission) return;
-    await updateRuntime.preflightReplacement?.();
-    const paths = { state: join(homeCotalDir(), "daemon") };
-    await withStartupReceiptForUpdate(paths, () => preflightInstalledDaemon(paths));
+    await preflightUpdateReplacement();
   }, adoptUpdateChild: adoptAutomaticUpdateChild, preparedRestart: () => preparedRestart, async prepareReplacement() {
     const recovery = readUpdateRecovery(), restoring = recovery?.phase === "restoring";
     if (restoring) { preparedRestart = false; if (admission?.disposition !== "deferred") admission = undefined; }
