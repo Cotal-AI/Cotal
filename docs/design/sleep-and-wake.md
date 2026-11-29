@@ -55,9 +55,9 @@ wire shape, with one exception that the SPEC change allows: a presence reader th
 - One new connector control op pair. `quiesce` answers `{ ok: true, sessionId, sessionFile? }` or
   `{ ok: false, reason }`. `unquiesce` answers `{ ok: true }` or `{ ok: false, reason }`. They are
   sent only to a connector that declares `supportsSleep` (section 1).
-- A new optional `wake` object in the Cotal config file, with `conversationGone` (`refuse` |
-  `fresh`) and `conversationMoved` (`refuse` | `copy`). Both values are open for the project owner
-  (section 1).
+- A new optional `wake` object in the Cotal config file, with one key, `conversationMoved`
+  (`refuse` | `copy`). Its values are open for the project owner (section 1). A conversation that
+  is gone has no setting: wake starts a fresh conversation and says so (section 1).
 - SPEC text beyond §6:
   - §13.9: the revision prose gains the two commands. It still reads "revision is 57" at
     `SPEC.md:1168`, which this step corrects.
@@ -104,7 +104,6 @@ rolled back or stopped, which the table's `partial` and `failed` describe.
 | past the runtime bound | "`<name>` slept past its runtime's limit at `<UTC>`, so its runtime may no longer hold it; nothing was started. Stop it and start a new agent if its runtime reports it ended" | 2 `LIFECYCLE_BLOCKED` |
 | grant changed while asleep | "`<name>`'s grant changed while it slept (`<detail>`), so it did not wake; stop it and start a new agent" | 2 `PERMISSION_DENIED` |
 | at the seat cap or ceiling | the existing capacity sentence, then "`<name>` stays asleep and its messages stay kept" | 2 `CONFLICT` |
-| conversation gone, `refuse` | "the conversation `<sessionId>` that `<name>` slept in is gone, so it did not wake; stop it and start a new agent" | 2 `LIFECYCLE_BLOCKED` |
 | conversation moved, `refuse` | "the conversation `<sessionId>` that `<name>` slept in changed while it slept, so it did not wake; stop it and start a new agent" | 2 `LIFECYCLE_BLOCKED` |
 | woke into another conversation | "`<name>` woke into conversation `<got>`, not `<want>`; it was stopped and stays asleep" | 5 `OPERATION_FAILED` |
 | `resume` rejected | "`<name>` could not be resumed (`<error>`); it stays asleep" | 2 `DEPENDENCY_UNAVAILABLE` |
@@ -114,11 +113,15 @@ rolled back or stopped, which the table's `partial` and `failed` describe.
 | older Manager, v2 record (updater preflight) | "This Manager cannot resume this seat record. Upgrade the Manager. The record was kept." | 2 `UNSUPPORTED` |
 
 A completed sleep or wake exits 0, as does a `no-op` (already asleep, or already awake under the
-same lifecycle). An unconfirmed outcome exits 3 `OPERATION_UNKNOWN`, as for `stop` today.
+same lifecycle). A wake whose conversation was gone is a completed wake in a fresh conversation,
+not a refusal, so it also exits 0. An unconfirmed outcome exits 3 `OPERATION_UNKNOWN`, as for `stop` today.
 
 ### Other sentences
 
 - "`<name>` can stay asleep until `<UTC>`" (a successful `sleep`).
+- "`<name>` woke in a new conversation `<newSessionId>`, because the conversation `<sessionId>` it
+  slept in was gone" (a `wake` whose conversation was gone, with `conversation: "fresh"` in the
+  JSON result).
 - "`<name>` is asleep; the message is stored and waits until it is woken" (`cotal_dm`, `cotal send`).
 - "`<name>` was paused by its runtime (`<reason>`); it is asleep" (Manager log).
 - "`<name>` ended while asleep (`<reason>`); its runtime no longer holds it" (Manager log).
@@ -131,7 +134,7 @@ same lifecycle). An unconfirmed outcome exits 3 `OPERATION_UNKNOWN`, as for `sto
     posts may have been dropped. Channel history may still hold them: `cotal history <channel>`
     reads it."
   - "Your earlier conversation `<sessionId>` was gone when you woke, so this is a new one."
-    (`wake.conversationGone: fresh`)
+    (a conversation that was gone)
   - "Your conversation was changed while you slept, so you continue in a copy of it as it was when
     you fell asleep." (`wake.conversationMoved: copy`)
   - "Your runtime paused you during a turn at `<UTC>`; that turn did not finish."
@@ -316,10 +319,16 @@ shape sections 0 and 4 use.
      and its messages stay kept". The CLI maps this to `CONFLICT`, as it does for spawn
      (`implementations/cli/src/commands/spawn-managed-launch.ts:322-327`). The asleep seat itself
      does not count, because its hold is not a reservation (sleep step 8).
-   - The conversation is gone (Pi: `sessionDigest` is set and the session file is missing) or moved
-     (it no longer ends where it ended at sleep). The Manager does not decide these alone: the two
-     wake policies below decide them, and nothing else in this design depends on which value is
-     set.
+   - The conversation moved (Pi: `sessionDigest` is set and the session file exists but no longer
+     has that digest). The `wake.conversationMoved` policy below decides it, and nothing else in
+     this design depends on which value is set.
+
+   A conversation that is gone (Pi: `sessionDigest` is set and the session file is missing) is not
+   a refusal. If the saved conversation is gone, wake starts a fresh conversation under the same
+   lifecycle and tells both the caller and the agent. The two cases stay apart because a moved
+   conversation still has bytes to continue, and the open policy decides which, while a gone one
+   has none. A gone conversation takes the fresh path even when a sleep-time copy exists, because
+   that copy is only taken under the moved policy.
 3. **Relaunch through the existing resume launch.** That launch is `resumePreservedAgent`
    (`implementations/manager/src/preserved-resume.ts:892-1054`), and it already does every check a
    wake needs. It validates retained authority (`:667`), resolves the connector and refuses one
@@ -348,8 +357,21 @@ shape sections 0 and 4 use.
    copy's sha256 matches `sessionDigest`. That makes a Pi fork of the copy taken at sleep
    (`extensions/pi/src/connector.ts:194`). The record's `sessionId` then becomes the fork's new
    id, which the next sleep records.
+
+   For a conversation that is gone, wake sets none of `reopenSession`, `continueSession` and
+   `resume`. Pi then starts under a new session id it mints at launch
+   (`extensions/pi/src/connector.ts:192-198`), the same path as a fresh managed seat. It never
+   passes the old id to `continueSession`, which would recreate the deleted conversation empty
+   under that id (`--session-id`, `extensions/pi/src/connector.ts:196`; the contract at
+   `packages/core/src/connector.ts:134-145`). The wake result carries `conversation: "fresh"` and
+   the new id as `sessionId`. The CLI prints "`<name>` woke in a new conversation
+   `<newSessionId>`, because the conversation `<sessionId>` it slept in was gone". The first turn
+   carries "Your earlier conversation `<sessionId>` was gone when you woke, so this is a new one."
+   The record's `sessionId` becomes the new id, which the next sleep records.
 4. **Prove the session.** The relaunched process must report the recorded session id on its
-   control endpoint (`implementations/manager/src/session-recovery.ts:244-266`). Pi itself refuses
+   control endpoint (`implementations/manager/src/session-recovery.ts:244-266`). For a fresh
+   conversation the expected id is the one the new process writes to its session state file,
+   read with the existing readiness wait (`implementations/manager/src/session-recovery.ts:211-232`). Pi itself refuses
    a different one at start (`extensions/pi/src/extension.ts:233`, `:255`). A mismatch
    stops the new process and leaves the seat asleep: "`<name>` woke into conversation `<got>`, not
    `<want>`; it was stopped and stays asleep".
@@ -390,13 +412,21 @@ broker and real auth and delivery services. Not measured: a provider pause (it c
 connection at once rather than freezing them), a harness with a conversation, and delivery of a
 message sent while frozen. Cell 15 covers the last two with the test `pause` runtime.
 
-### The two wake policies (open for the project owner)
+### A conversation that is gone, and the moved-conversation policy
 
-Each is one value in the Manager's config. The `wake` result reports which one applied.
+If the saved conversation is gone, wake starts a fresh conversation under the same lifecycle and
+tells both the caller and the agent. That case has no setting and no refusal. The caller reads
+`conversation: "fresh"` and the new `sessionId` in the result, and the CLI prints "`<name>` woke in
+a new conversation `<newSessionId>`, because the conversation `<sessionId>` it slept in was gone".
+The agent reads "Your earlier conversation `<sessionId>` was gone when you woke, so this is a new
+one." in its first turn. Its lifecycle UID, credentials, durable consumers and waiting messages are
+the same as before the sleep. Only the conversation is new.
+
+A conversation that changed while the agent slept is still open for the project owner. It is one
+value in the Manager's config, and the `wake` result reports which value applied.
 
 | Policy | Values | Default built on |
 |---|---|---|
-| `wake.conversationGone` | `refuse`: "the conversation `<sessionId>` that `<name>` slept in is gone, so it did not wake; stop it and start a new agent". `fresh`: wake under the same lifecycle in a new conversation, with `conversation: "fresh"` in the result and "Your earlier conversation `<sessionId>` was gone when you woke, so this is a new one." in the first turn | `fresh` |
 | `wake.conversationMoved` | `refuse`: "the conversation `<sessionId>` that `<name>` slept in changed while it slept, so it did not wake; stop it and start a new agent". `copy`: wake in a copy of the conversation as it ended at sleep, with `conversation: "copy"` in the result and "Your conversation was changed while you slept, so you continue in a copy of it as it was when you fell asleep." in the first turn | `copy` |
 
 The `wake` result gains `conversation: "same" | "fresh" | "copy"`. `reopen` and `sessionDigest`
@@ -407,22 +437,23 @@ so a person can open the session by hand while the seat sleeps. To detect that, 
 answers the session file's path, from Pi's `getSessionFile()`
 (`extensions/pi/src/extension.ts:258`). Sleep records `sessionDigest`, the sha256 of that file,
 the same digest the fork record already uses (`implementations/manager/src/session-recovery.ts:148`).
-Wake compares the file with that digest before it relaunches. Detection runs under both values.
+Wake compares the file with that digest before it relaunches. A missing file is the gone case
+above. Detection of a changed file runs under both values.
 The `copy` value also needs the bytes as they were at sleep, and a digest alone cannot restore
 them, because Pi's fork by id would fork the changed file. So under `copy`, sleep takes a private
 copy of the session file at a derived path (sleep step 4), and wake forks that copy by path. Pi
 `--fork` takes a path or an id. Under `refuse` no copy is taken, so the owner's answer stays one
-setting. A `pause` runtime keeps the same process, so neither policy applies to it.
+setting. A `pause` runtime keeps the same process, so neither case applies to it.
 
-Where the values live: a new optional `wake` object in the Cotal config file that the Manager
-already reads, `{ "wake": { "conversationGone": "refuse" | "fresh", "conversationMoved": "refuse" | "copy" } }`.
+Where the value lives: a new optional `wake` object in the Cotal config file that the Manager
+already reads, `{ "wake": { "conversationMoved": "refuse" | "copy" } }`.
 That file is `<root>/.cotal/config.json` for the project, over the operator file
 `<XDG_CONFIG_HOME>/cotal/config.json` (`packages/core/src/connector-config.ts:87-94`). It is read by
 `loadCotalConfig` (`packages/core/src/connector-config.ts:252`), the loader the Manager uses for the
 model policy. `CotalConfig` gains `wake?` beside `connectors`, `spawn` and `modelPolicy` (`:69-73`).
-The values apply per Manager, to every seat it holds. When a key is absent, the default above
+The value applies per Manager, to every seat it holds. When the key is absent, the default above
 applies. A person edits the file. `cotal config set` writes the separate preferences file, not
-this one, so it does not set these values. A change applies at the next `wake`.
+this one, so it does not set this value. A change applies at the next `wake`.
 
 The `wake` reply is
 `{ name, lifecycleUid, sessionId, asleepForMs, conversation, interrupted?, storedCopiesFull?: { limit } }`.
@@ -773,7 +804,9 @@ How this design uses the contract:
 - `reopen` is true for a `stop` sleep and false for a `pause` sleep. On a `stop` wake,
   `sessionDigest` decides how Pi is relaunched. With a digest, the conversation was persisted, and
   wake uses `reopenSession`, which never recreates a missing conversation empty under the same
-  id. Without one, the seat never took a turn, and wake uses `continueSession`.
+  id. If the saved conversation is gone, wake starts a fresh conversation under the same
+  lifecycle and tells both the caller and the agent (section 1). Without a digest, the seat never
+  took a turn, and wake uses `continueSession`.
 - The sleep-time copy that `wake.conversationMoved: copy` needs is not a field. Its path is
   derived: `.cotal/seat-records/<space>/<name>.<lifecycleUid>.session`, beside the record, mode
   0600. Sleep writes it only under `copy`, and only when `sessionDigest` is set. Wake uses it only
@@ -964,8 +997,13 @@ session id is kept in a per-lifecycle state file (`extensions/pi/src/connector.t
 the extension writes it again at start.
 
 A `stop` wake uses `reopenSession` when `sleep.sessionDigest` is set, so Pi never recreates a
-deleted conversation empty under the old id. What wake does then is the `wake.conversationGone`
-policy (section 1). It uses `continueSession` when there is no digest, which is a seat that never
+deleted conversation empty under the old id. If the saved conversation is gone, wake starts a
+fresh conversation under the same lifecycle and tells both the caller and the agent: it launches
+Pi with none of `reopenSession`, `continueSession` and `resume`, so Pi mints a new session id
+(`extensions/pi/src/connector.ts:192-198`) (section 1). If the file disappears between the check
+and the launch, Pi's `--session` exits because there is no such session (`:190-195`). Wake then
+checks the file once more and, when it is gone, takes the same fresh path. It uses
+`continueSession` when there is no digest, which is a seat that never
 took a turn. `sleep.reopen` itself is true for every `stop` sleep and false for a `pause` sleep.
 Pi declares `supportsSleep: true`. The Pi extension serves `quiesce` from its driver state.
 
@@ -1100,7 +1138,7 @@ installed or started outside the cell.
 | 10 | Keeper credential writes another agent's key | the broker accepting the write |
 | 11 | `stop` a sleeping agent | an `asleep` record left behind, or the alias still held |
 | 12 | `sleep` against a Manager from the release before 5b | anything sent, or a sentence other than section 4's |
-| 13 | Delete the Pi session file while asleep, wake, once under each `wake.conversationGone` value | `fresh`: a different lifecycle, `conversation` not `"fresh"`, or the notice missing. `refuse`: a woken process |
+| 13 | Delete the Pi session file while asleep, DM the seat, wake | a different lifecycle, the old session id reused (a session file recreated under it), `conversation` not `"fresh"`, `sessionId` in the result not the new process's, an exit other than 0, the CLI sentence or the first-turn notice missing, or the DM missing from the first turn |
 | 14 | Change the Pi session file while asleep, wake, once under each `wake.conversationMoved` value | `copy`: the changed bytes continued, or `conversation` not `"copy"`. `refuse`: a woken process |
 | 15 | A test `pause` runtime in the cell: sleep, DM the seat while frozen, wake; then report `paused` while idle (pushed, and again from the runtime's own poll after a delay), report `paused` mid-turn, report `ended` | the DM missing from the first turn after wake, a turn taken before `unquiesce`, two writers on the key, presence not `asleep` after a report, the Manager acting before a delayed report arrives, a turn not stamped, a wake that relaunches, or `ended` leaving the alias held |
 | 16 | The test `pause` runtime's `resume` rejects | the seat started anywhere, or not still `asleep` |
@@ -1144,18 +1182,19 @@ others wait as marked.
    - **5a. Connector side** (about 150 lines). It adds `quiesce`/`unquiesce` in connector-core and
      the Pi extension, served from the driver state, plus `supportsSleep` on Pi. No Manager caller
      yet. **Can start now.**
-   - **5b. Manager side and the command document** (about 500 lines). It adds the state machine,
+   - **5b. Manager side and the command document** (about 530 lines). It adds the state machine,
      the asleep table, the keeper's lifetime, the `sleep` and `wake` commands, the CLI verbs, the
      grants, and `sleepPolicy: "stop"` on `pty`. It also carries one required change of the
      post-adoption sweep: it holds an active slot whose seat file reads `asleep` for that exact
      lifecycle, with the boot sweep's check (section 5, "Across a Manager restart"). **Waits for**
      1 (released one release earlier), 2, 4 and 5a, and 3 for user auth. It is held for the hosted
      deploy of the new command document revision. That revision is the next free number when 5b
-     or #10893's A4.1 lands, whichever is first, and is not fixed here. Cells 1-5, 8, 9, 11, 12
-     and 18-24.
-   - **5c. The two wake policies** (about 150 lines). It adds `wake.conversationGone` and
-     `wake.conversationMoved` in the config, detection by digest under both values, and the
-     sleep-time copy under `copy` only. **Follows 5b.** Cells 13 and 14.
+     or #10893's A4.1 lands, whichever is first, and is not fixed here. It also carries the fresh
+     conversation for a conversation that is gone, with its result value, CLI sentence and
+     first-turn notice. Cells 1-5, 8, 9, 11-13 and 18-24.
+   - **5c. The moved-conversation policy** (about 120 lines). It adds `wake.conversationMoved` in
+     the config, detection of a changed file by digest under both values, and the sleep-time copy
+     under `copy` only. **Follows 5b.** Cell 14.
 6. **Stored-copies notice on wake** (about 120 lines). It adds the keeper's DLV consumer-info row
    and the first-turn notice. Follows 5b. Cell 7.
 7. **The `pause` path** (about 300 lines). It adds `pause`, `resume`, `watchSleep` and the
@@ -1165,8 +1204,8 @@ others wait as marked.
    Follows 5b.
 
 Steps 1, 2, 4 (static half) and 5a can land in any order. Step 5b needs 1 one release earlier,
-plus 2, 4 and 5a. Steps 5c, 6, 7 and 8 need 5b. No step waits for the owner's answer on the two
-wake policies, because 5c builds both values.
+plus 2, 4 and 5a. Steps 5c, 6, 7 and 8 need 5b. No step waits for the owner's answer on the
+moved-conversation policy, because 5c builds both values.
 
 ## 10. Not in this step
 
