@@ -35,7 +35,7 @@ import {
 import { CLI_USER_ACTOR, CommandFailure, agentGrants, checkServer, codeSpan, connectOrThrow, connectSpace, endpointAuth, recordOperationSpace, jsonFlag, plainFlag, presentationOf, writeResult, targetFlags, userAuthStateDir, workspaceSecretStore, type Connection, type ConnectFlags, type OutputWarning, concreteChannelProblem, offlineRecipientNotice, payloadRefused, spaceStreamsExpected } from "@cotal-ai/workspace";
 import { DIAL_TIMEOUT_MS } from "@cotal-ai/workspace/control";
 import { completedFlagValue, completingFlagValue } from "../lib/completion.js";
-import { batchedRead, openTransient, streamGoneAt } from "../lib/transient.js";
+import { batchedRead, openTransient, streamStateAt } from "../lib/transient.js";
 import { streamsAbsent } from "../lib/space-streams.js";
 import { listDeclaredChannels, listDeclaredRoles } from "../lib/personas.js";
 import { personaCatalog } from "../lib/persona-files.js";
@@ -489,13 +489,16 @@ export async function send(args: ParsedArgs): Promise<void> {
   let failure: unknown;
   try {
     // A channel post is stored on the chat stream, a direct message on the DM stream, and a role
-    // send on the task stream. Confirmed absence of that stream refuses before publication. An
-    // unread check does not refuse, and a direct message is not refused because the chat stream is gone.
-    // An open space that runs elsewhere gets its streams from its first participant, and this send
-    // may be that participant, as a chat session is when it starts (#7045).
+    // send on the task stream. Refuse known blockers on that stream before publication. If the
+    // read failed, only the publish can establish storage. An open space that runs elsewhere
+    // gets its streams from its first participant, which may be this send (#7045).
     const storedOn = input.mode === "msg" ? chatStream(space) : input.mode === "dm" ? dmStream(space) : taskStream(space);
     if (spaceStreamsExpected(space, connection.mode)) {
-      if (await streamGoneAt(connection, storedOn)) throw streamsAbsent(connection);
+      const state = await streamStateAt(connection, storedOn);
+      if (state === "missing") throw streamsAbsent(connection);
+      if (state === "no-publish-ack") throw new CommandFailure("refused", "UNSUPPORTED", "the destination stream has publish acknowledgements disabled; no message was sent", {
+        target, remedy: "ask the broker operator to enable publish acknowledgements on the destination stream (`no_ack: false`), then retry the original send",
+      });
     } else if (!connection.creds && !connection.bearer) await ep.ensureOpenSpaceStreams();
     const rest = await bodyRest(body, ep.maxPayload, refusal);
     if ("over" in rest) throw tooLarge(ep.maxPayload, rest.over, target);

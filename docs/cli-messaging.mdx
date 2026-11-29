@@ -133,7 +133,10 @@ On an authenticated space, and on a space this machine started, `send` reads the
 that destination before it publishes. A channel post is stored on the chat stream, a direct message
 on the DM stream, and a role send on the task stream. When that stream is confirmed absent, `send`
 refuses `TARGET_UNAVAILABLE` (exit 2) and publishes nothing. A direct message is still stored when
-only the chat stream is absent. A read that fails does not count as absence.
+only the chat stream is absent. If the read confirms that the destination stream has publish
+acknowledgements disabled (`no_ack: true`), `send` refuses `UNSUPPORTED` (exit 2) before publishing.
+Ask the broker operator to enable acknowledgements on that stream before retrying. A failed stream
+read does not establish either condition.
 On an open space that runs elsewhere, the first participant creates the space's streams, and `send`
 creates them before it publishes, as a chat session does when it starts.
 A broker that cannot write its store sends no
