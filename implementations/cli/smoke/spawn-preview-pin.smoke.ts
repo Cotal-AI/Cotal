@@ -77,10 +77,9 @@ try {
   check.equal(bad.envelope.error?.code, "USAGE_INVALID");
   check.match(bad.envelope.error?.message ?? "", /instanceId "not-a-pin" is not a valid lifecycle token/);
   check.match(bad.envelope.error?.message ?? "", /A manager's name or host is taken only on a user-auth mesh/);
-  const roster = `\`cotal ps --space samplemesh --server ${server}\``;
-  check.ok(bad.envelope.error?.remedy?.includes(`${roster} prints each manager's instance id`));
-  const ps = ["ps", "--space", "samplemesh", "--server", server];
   const jsonRoster = `\`cotal ps --json --space samplemesh --server ${server}\``;
+  check.ok(bad.envelope.error?.remedy?.includes(`${jsonRoster} prints each manager's instance id`));
+  const ps = ["ps", "--space", "samplemesh", "--server", server];
   for (const pin of ["", "local.sample", "not-a-pin"]) {
     const read = preview([...ps, "--on", pin, "--json"]);
     check.equal(read.status, 1);
@@ -92,9 +91,12 @@ try {
   check.ok(["cotal", "pnpm cotal"].some((launcher) =>
     textRead.stderr.includes(`\`${launcher} ps --space samplemesh --server ${server}\``)), textRead.stderr);
 
-  const empty = preview([...base, "--on", ""]);
-  check.equal(empty.status, 1, JSON.stringify(empty.envelope));
-  check.equal(empty.envelope.error?.code, "USAGE_INVALID");
+  for (const pin of ["", "local.sample"]) {
+    const refused = preview([...base, "--on", pin]);
+    check.equal(refused.status, 1, JSON.stringify(refused.envelope));
+    check.equal(refused.envelope.error?.code, "USAGE_INVALID");
+    check.ok(refused.envelope.error?.message?.includes(jsonRoster), refused.envelope.error?.message);
+  }
 
   const pin = "a".repeat(26);
   const valid = preview([...base, "--on", pin]);

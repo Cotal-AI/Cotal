@@ -19,10 +19,10 @@
  */
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
-import { readdirSync } from "node:fs";
+import { lstatSync, readdirSync } from "node:fs";
 import { decodeJwt } from "jose";
 import { contractDigest, parseServiceRegistrationWitness, resolveAuthProvider, serviceWitnessDigest, ServiceAuthorityTransportError, singleDocumentClosure, VOID_SCHEMA_DIGEST, type ServiceAuthorityRequest, type ServiceAuthorityResult, type ServiceRegistrationWitness } from "@cotal-ai/core";
-import { claimIdentityRecord, codeSpan, findMesh, FsSecretStore, homeCotalDir, spaceSegment, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
+import { claimIdentityRecord, codeSpan, findMesh, FsSecretStore, homeCotalDir, readLocalRecordSource, spaceSegment, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { ACCOUNT_MISMATCH_MESSAGE, connectCheck, DAEMON_ENDPOINT, readDaemonServiceIdentity } from "./connect.js";
 import type { RegisterResult } from "./protocol.js";
 import { daemonCommandCopy } from "./guidance.js";
@@ -49,6 +49,19 @@ const parseRecord = (space: string) => (raw: unknown): RegisterRecord | undefine
   if (typeof o.requestId !== "string" || !/^[0-9a-f]{32}$/.test(o.requestId)) return undefined;
   return o as unknown as RegisterRecord;
 };
+
+/** Read the local request without creating or replaying one. Only a missing file means no request. */
+export function storedServiceState(space: string, home: string): "not-requested" | "disconnected" | "local-state-error" {
+  const file = daemonRegisterFile(space, home);
+  try {
+    if (!lstatSync(file).isFile()) return "local-state-error";
+    const bytes = readLocalRecordSource(file, 4096, true);
+    if (bytes === undefined) return "not-requested";
+    return parseRecord(space)(JSON.parse(bytes.toString("utf8"))) ? "disconnected" : "local-state-error";
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? "not-requested" : "local-state-error";
+  }
+}
 
 /** Fixed sentences for the stock register denial codes (`service-endpoint-authority.ts` register
  *  door and its host). Any other code is reported as {@link UNRECOGNIZED}, so no remote text crosses
