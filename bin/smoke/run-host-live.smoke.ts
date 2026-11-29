@@ -312,7 +312,7 @@ async function checkTurnScopeRecovery<T extends { runId: string; goalId: string;
   try {
     const id = await start(`const seat = await spawn("${name}", { events: false });
       await ${scope}({
-        seat: async () => { await turn(seat, { name: "ready", deadline: "45s" }); },
+        seat: async () => { await turn(seat, { name: "ready", deadline: "2m" }); },
         worker: async () => {
           await sleep("1s", { name: "${name}-gate" });
           ${scope === "parallel" ? `await sleep("1s", { name: "${name}-after" });` : ""}
@@ -334,6 +334,7 @@ async function checkTurnScopeRecovery<T extends { runId: string; goalId: string;
       const stillAway = !turnClient(turn.mediator).connected;
       const pendingWhileAway = (await readTurnState(id, turn.goalId)) === undefined;
       const refusal = pastBound ? await until(async () => append.refusal(), TURN_RECONNECT_GRACE_MS + 5_000) : undefined;
+      const pendingAtRelease = !pastBound || turnStillPending(await show(id));
       open();
       const reachedAfter = await until(async () => after > 0 ? true : undefined, 20_000);
       const beforeCompletion = await show(id);
@@ -344,14 +345,14 @@ async function checkTurnScopeRecovery<T extends { runId: string; goalId: string;
         const observed = await show(id);
         return observed?.status?.state === "completed" ? observed : undefined;
       }, 25_000);
-      passed = mediatorAway && stillAway && attempted !== undefined && append.status() === "cancelled" && pendingWhileAway
+      passed = mediatorAway && stillAway && attempted !== undefined && append.status() === "cancelled" && pendingWhileAway && pendingAtRelease
         && managerVerdict === "cancelled" && reachedAfter === true && beforeCompletion?.status?.state === "running"
         && (pastBound ? refusal?.message.startsWith("L5026 ") === true && done?.status === "released" && done.brokerInterrupted === true
           : append.refusal() === undefined && done?.status === "completed") && view?.status?.epoch === (pastBound ? 2 : 1)
         && view.journal.some(row => row.kind === "step" && row.effect === "turn" && row.status === "cancelled");
       c(pastBound ? "a race released at the reconnect bound withdraws its losing relay during replay"
         : "a race loser cancelled during mediator reconnect is withdrawn before its original run completes", passed,
-        { mediatorAway, stillAway, attempted, pendingWhileAway, managerVerdict, reachedAfter, done, status: view?.status });
+        { mediatorAway, stillAway, attempted, pendingWhileAway, pendingAtRelease, managerVerdict, reachedAfter, done, status: view?.status });
     } else {
       const yielded = await yieldSeat(turn);
       const refusal = await until(async () => append.refusal(), 85_000);

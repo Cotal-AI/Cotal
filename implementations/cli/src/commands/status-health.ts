@@ -585,11 +585,11 @@ async function webHealth(context: LocalProcessContext): Promise<ComponentHealth>
     } catch (e) {
       return { name: "web", verdict: "refused", facts: [`service instance records unreadable: ${(e as Error).message}`] };
     }
-    // An installation that cannot be read keeps the absent verdict rather than a clean zero.
-    let installed: boolean | undefined;
-    try { installed = webInstalled(); } catch { installed = undefined; }
-    if (installed === false) return { name: "web", verdict: "not-installed", facts: ["optional"] };
-    if (installed === true) return { name: "web", verdict: "not-started", facts: ["optional"] };
+    try {
+      return { name: "web", verdict: webInstalled() ? "not-started" : "not-installed", facts: ["optional"] };
+    } catch {
+      return { name: "web", verdict: "refused", facts: ["dashboard installation record unreadable"] };
+    }
   }
   if (stopped) {
     if (record.kind === "dead") facts.push("stale pidfile");

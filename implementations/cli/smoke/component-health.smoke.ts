@@ -25,7 +25,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -559,6 +559,21 @@ try {
     /manager\s+absent/.test(absentText) && !/manager\s+not-serving/.test(absentText), absentText);
   // The web extension is not installed yet, so the optional dashboard does not add its own failure.
   check("an uninstalled optional dashboard reads not-installed", /web\s+not-installed · optional/.test(absentText), absentText);
+
+  // Use a separate inventory so the real dashboard install below is never damaged.
+  const testConfig = join(home, "web-record-test"), prefix = join(testConfig, "cotal", "extensions");
+  const pkg = "fixture-dashboard", pkgDir = join(prefix, "node_modules", pkg);
+  mkdirSync(pkgDir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(prefix, "extensions.json"), JSON.stringify({ extensions: [{ pkg, version: "1.0.0", commands: [], servicePresets: [{ name: "web" }] }] }));
+  const meta = join(pkgDir, "package.json");
+  const inspect = () => cliIn(root, ["status", "--components", "--space", SPACE, "--server", server], 30_000, { ...env, XDG_CONFIG_HOME: testConfig });
+  writeFileSync(meta, "{}");
+  const damaged = inspect();
+  check("a damaged dashboard package record refuses its component check instead of declaring it absent",
+    damaged.status === 3 && /web\s+refused · dashboard installation record unreadable/.test(damaged.stdout) && readFileSync(meta, "utf8") === "{}", damaged.stdout);
+  writeFileSync(meta, JSON.stringify({ name: pkg, version: "1.0.0" }));
+  const restored = inspect();
+  check("restoring the package metadata returns the optional dashboard to not-started", restored.status === 1 && /web\s+not-started · optional/.test(restored.stdout), restored.stdout);
 
   // A live PID record with no recorded bound address must not be transformed into a green web
   // probe by a default-port guess.  The component has a record, but its own HTTP control surface
