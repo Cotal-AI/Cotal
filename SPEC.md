@@ -6454,6 +6454,24 @@ The reference emitter bounds the encoded frame by the live broker maximum and th
 does not fit, it replaces each whole payload value with a JSON cut marker containing
 `cotalPayloadCut: true`, `originalBytes` and a lowercase hexadecimal `sha256` digest of that value.
 It MUST NOT publish an opaque partial value. Metadata that still exceeds the limit fails loudly.
+
+**Tool call view.** A connector MAY add `cotal.view` to a `TOOL_CALL_ARGS` event on the payload
+rail: how that call reads to a person, so a client draws it without knowing the harness. It is the
+`ToolView` definition of `spec/cotal.schema.json` and is closed at every level: `kind` is one of
+`read`, `edit`, `delete`, `move`, `search`, `execute`, `think`, `fetch`, `switch_mode` and
+`other`; `title` is one line of 1 to 256 code points; `locations` holds at most 64 entries of
+`{ path, line? }`; `diffs` holds at most 64 entries of `{ path, oldText, newText }`, where
+`oldText` is null for a file the call writes whole. A path is 1 to 4096 code points, a `line` is a
+positive integer, no string holds a lone surrogate, and the whole view is at most 1 MiB as JSON. A
+connector builds the view from that call's own arguments only. A tool whose reading depends on its
+result gets no view, and Cotal's registered tools get none, as they get no payload. The view never
+appears on the ordinary event channel or on any other event. The emitter MUST drop a view that
+fails this shape and keep the event. The arguments and the view share the frame's limit: a frame
+that does not fit first loses every view, and if it still does not fit its values are cut as
+above, so a view never appears beside a cut or withheld value. A reader MUST treat a view as
+display data, never as the arguments, and MUST show a call that has no view, or a view that fails
+this shape, from its name, arguments and result.
+
 The payload stream starts with the chat stream's canonical retention configuration, independently
 of any operator changes to chat retention. A full space backup includes the payload stream and
 restores its retained frames without changing their owner and actor subjects or read grants.
