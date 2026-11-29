@@ -1,5 +1,6 @@
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { assertValidName, parseAgentUid, parsePersonaEndpoints, parseShareSelection, rejectionText, writeSecretFileAtomic } from "@cotal-ai/core";
 import { z } from "zod";
 import type { ManagerResumeInventory } from "./manager.js";
@@ -277,7 +278,9 @@ export function reportHeldSeatRecord(manager: object, error: HeldSeatRecordError
 function seatRecordHold(record: SeatRecord): string | undefined {
   if (record.state === "asleep") return "it describes an asleep seat";
   if (record.agentUid === undefined) return undefined;
-  return record.state === "ended" ? "its ended agent ID cannot be verified for compaction" : "its agent ID cannot be verified";
+  if (record.state !== "ended") return "its agent ID cannot be verified";
+  return "its ended agent ID cannot be verified for compaction. The record was kept and nothing was deleted. " +
+    "Upgrade this Manager to a release that can continue that agent, or start a new agent under another name.";
 }
 
 function sameSeatIdentity(left: SeatRecord["agent"]["identity"], right: SeatRecord["agent"]["identity"]): boolean {
@@ -302,8 +305,20 @@ export function writeSeatRecord(root: string, record: SeatRecordV1): void {
         (current.instanceId !== record.instanceId || !sameSeatIdentity(current.agent.identity, record.agent.identity)))
       throw new HeldSeatRecordError(path, "it describes a different live lifecycle");
   }
+  const next = seatRecordV1.safeParse(record);
+  if (!next.success) {
+    if (current?.version === "cotal-seat-record/v2" && current.state === "live")
+      throw new HeldSeatRecordError(path, "a version 1 refresh would change or drop a retained field");
+    throw next.error;
+  }
+  const bytes = `${JSON.stringify(next.data)}\n`;
+  if (current?.version === "cotal-seat-record/v2" && current.state === "live") {
+    const { state: _state, ...retained } = current;
+    if (!isDeepStrictEqual({ ...retained, version: "cotal-seat-record/v1" }, JSON.parse(bytes)))
+      throw new HeldSeatRecordError(path, "a version 1 refresh would change or drop a retained field");
+  }
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  writeSecretFileAtomic(path, `${JSON.stringify(seatRecordV1.parse(record))}\n`);
+  writeSecretFileAtomic(path, bytes);
 }
 
 /** Undefined when no record exists. An unreadable v1 record is damage; a suspect newer record is held. */

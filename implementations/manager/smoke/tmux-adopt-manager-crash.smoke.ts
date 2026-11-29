@@ -230,7 +230,9 @@ try {
     if (linked) {
       const reason = pinned.error?.message ?? pinned.message ?? "";
       check("a pinned launch refuses a linked ended record by path and keeps its bytes",
-        pinned.ok !== true && reason.includes(path) && reason.includes("ended agent ID") && readFileSync(path, "utf8") === bytes, pinned);
+        pinned.ok !== true && reason === `seat record ${path} is held: its ended agent ID cannot be verified for compaction. ` +
+          "The record was kept and nothing was deleted. Upgrade this Manager to a release that can continue that agent, " +
+          "or start a new agent under another name." && readFileSync(path, "utf8") === bytes, pinned);
       const unpinned = await launch("auto", false);
       check("an unpinned launch uses the next name and reports the held file once", unpinned.ok === true && unpinned.data?.name === `${name}_2` &&
         successor.stderr().split("\n").filter((line) => line.includes(path) && line.includes("ended agent ID")).length === 1 &&

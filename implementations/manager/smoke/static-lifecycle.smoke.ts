@@ -101,7 +101,7 @@ let ran = 0;
  * when a `check` is deliberately added or removed, because completeness is something only this
  * suite knows, so it has to be the thing that says it.
  */
-const EXPECTED_CHECKS = 68;
+const EXPECTED_CHECKS = 69;
 function check(label: string, cond: boolean, extra?: unknown): void {
   console.log(`${cond ? "✓" : "✗"} ${label}${cond ? "" : ` — ${JSON.stringify(extra) ?? ""}`}`);
   ran++;
@@ -386,7 +386,19 @@ async function seatRecordCases(): Promise<void> {
   check("cleanup leaves a contradictory seat record byte-for-byte", readFileSync(fileFor(held.cell.alias), "utf8") === held.bytes);
   let heldWrite = "";
   try { writeSeatRecord(workspaceRoot, held.v1); } catch (e) { heldWrite = String(e); }
-  check("the v1 writer cannot downgrade a contradictory v2 record", heldWrite.includes(fileFor(held.cell.alias)) && readFileSync(fileFor(held.cell.alias), "utf8") === held.bytes);
+  check("the v1 writer holds an unlinked v2 live record with a sleep member and keeps its bytes",
+    heldWrite.includes(fileFor(held.cell.alias)) && heldWrite.includes("sleep:") && readFileSync(fileFor(held.cell.alias), "utf8") === held.bytes);
+  const live = fixtures.find(({ cell }) => cell.alias === "seat-live")!;
+  const livePath = fileFor(live.cell.alias);
+  const liveBytes = JSON.stringify({ ...live.v1, version: "cotal-seat-record/v2", state: "live",
+    agent: { ...live.v1.agent, launch: { ...live.v1.agent.launch, eventPayloads: false } } });
+  writeFileSync(livePath, liveBytes);
+  const current = readSeatRecord(workspaceRoot, space, live.cell.alias);
+  let lossyWrite = "";
+  try { writeSeatRecord(workspaceRoot, live.v1); } catch (e) { lossyWrite = String(e); }
+  check("the v1 writer refuses to drop an explicit retained field from a valid unlinked live v2 record",
+    current?.version === "cotal-seat-record/v2" && current.state === "live" && current.agentUid === undefined && current.agent.launch.eventPayloads === false &&
+    lossyWrite.includes(livePath) && lossyWrite.includes("would change or drop a retained field") && readFileSync(livePath, "utf8") === liveBytes);
   check("post-adoption sweep still holds an unsupported version", (await readSlotOnly("seat-version"))?.phase === "active");
   check("post-adoption sweep still holds an unsupported state", (await readSlotOnly("seat-state"))?.phase === "active");
   check("post-adoption sweep still holds a live record with an unverified agent ID", (await readSlotOnly("seat-linked"))?.phase === "active");

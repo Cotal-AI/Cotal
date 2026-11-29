@@ -171,8 +171,10 @@ describes a live seat with no permanent agent ID. The static-auth startup and po
 leave an active slot alone when an asleep record names that exact lifecycle. An asleep seat does
 not start or appear in the preserved live-seat inventory. An ended record does not authorize a
 start for its lifecycle. A new launch can reuse the name of an unlinked ended seat. A linked ended
-record stays on disk because the manager cannot verify that it is safe to replace. The manager
-logs each held file's path and reason once. A launch pinned to that name is refused, while an
+record stays on disk because the manager cannot verify that it is safe to replace. Upgrade to a
+manager release that can continue that agent, or start a new agent under another name. A refresh
+writes an unlinked live record as version 1 only when it can preserve every retained field.
+The manager logs each held file's path and reason once. A launch pinned to that name is refused, while an
 unpinned launch selects the next available name. Resume reports a held entry and continues with
 the other entries. If a running seat has a held record during release, the manager leaves both
 alone.
