@@ -411,10 +411,10 @@ async function runAccountAction(): Promise<void> {
         for (const space of target.spaces) { connections.delete(space); instances.delete(space); applicationRefusals.delete(space); }
         signedOutSuccess = true;
       } catch (error) {
-        const out = logoutFailureOutcome(error, s => shownSpaceLabel(accountSpaces.get(s)?.label, s), a => `${shownAgentName(a.name)} (${applicationName(a.application)})`);
+        const out = logoutFailureOutcome(error, s => shownSpaceLabel(accountSpaces.get(s)?.label, s), a => `${shownAgentName(a.name)} (${applicationName(a.application)})`, appPlatform);
         outcomes.push(out.summary);
         logoutDetail = out.detail;
-        if (target.fixPermissions && out.action.kind === "fix-permissions") {
+        if ((target.fixPermissions && out.action.kind === "fix-permissions") || (target.localOnly && out.action.kind === "local-only")) {
           accountOutcomeAction = { kind: "none" };
           accountOutcomeRetryProvider = undefined;
           accountOutcomeDoneLabel = true;

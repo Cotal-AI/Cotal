@@ -1594,3 +1594,40 @@ test("sign-out damaged local files offer Sign out on this computer only with exp
     assert.equal(unknownPairApp.node("account-outcome-back").textContent, "Done");
   } finally { unknownPairApp.dom.window.close(); }
 });
+
+test("on Windows, unreadable local files never offer Fix and sign out and offer Sign out on this computer only", async () => {
+  for (const [file, expectedSummary, expectedConfirm] of [
+    ["account-spaces", "Cotal can't read Cotal's list of your spaces on this computer, so it couldn't sign out.", "Those spaces stay listed in Cotal Cloud until you remove this computer there."],
+    ["meshes", "Cotal can't read Cotal's saved space records on this computer, so it couldn't sign out.", "Those spaces stay listed in Cotal Cloud until you remove this computer there."],
+    ["daemon", "Cotal can't read Cotal's background service folder on this computer, so it couldn't sign out.", "Those spaces stay listed in Cotal Cloud until you remove this computer there."],
+    ["session", "Cotal can't read Cotal's saved sign-in on this computer, so it couldn't sign out.", "Your sign-in stays active in Cotal Cloud until you sign out there."],
+  ] as const) {
+    const a = await app({
+      platform: "win32",
+      installed: true,
+      connected: true,
+      account: { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "account", hostSupport: "supported", spaces: [{ space: "team", label: "My team", desired: true, observed: "connected" }] },
+      logoutError: r => r.localOnly ? undefined : { code: file === "session" ? "SCHEMA_INVALID" : "DEPENDENCY_UNAVAILABLE", message: expectedSummary, detail: { file, fix: "permissions" } },
+    });
+    try {
+      await a.click("view-settings");
+      await a.click("settings-signout");
+      await a.click("account-confirm");
+      assert.equal(a.node("account-outcome").textContent, expectedSummary);
+      assert.equal(a.node("account-outcome-retry").hidden, false);
+      assert.equal(a.node("account-outcome-retry").textContent, "Sign out on this computer only");
+      assert.ok(!a.dom.window.document.body.textContent?.includes("Fix and sign out"), "Windows never shows Fix and sign out");
+      await a.click("account-outcome-retry");
+      assert.equal(a.node("account-confirmation").hidden, false);
+      assert.equal(a.node("account-confirm-title").textContent, "Sign out on this computer only?");
+      assert.equal(a.node("account-confirm-copy").textContent, expectedConfirm);
+      assert.equal(a.node("account-confirm").textContent, "Sign out on this computer only");
+      await a.click("account-confirm");
+      const logouts = a.calls.filter(r => r.op === "logout") as (Request & Record<string, unknown>)[];
+      assert.equal(logouts.length, 2);
+      assert.equal(logouts[1]?.fixPermissions, undefined);
+      assert.equal(logouts[1]?.localOnly, true);
+      assert.equal(a.node("connection-title").textContent, "You signed out");
+    } finally { a.dom.window.close(); }
+  }
+});

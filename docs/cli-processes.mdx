@@ -631,11 +631,13 @@ a disconnect cannot finish), and then runs the same session revocation and cache
 `cotal logout` in the daemon's login directory (`local: true` skips provider revocation and remote
 Manager deregistration). Over the desktop bridge, `logout` also disconnects this computer's spaces
 and clears login in-process when the background service is stopped, without starting the service or
-clearing its stopped marker. When local permissions prevent reading sign-in or space state, `fixPermissions: true` restores
-only the current user's own access bits on that single unreadable entry inside `COTAL_HOME`
-before signing out once (or leaves everything unchanged if the state changed in between); when
-local records are damaged, `localOnly: true` clears this computer's saved sign-in after
-confirmation without moving files or contacting the provider. An active browser sign-in refuses the request. An unconfirmed provider
+clearing its stopped marker. On Linux and macOS, when local permissions prevent reading sign-in or
+space state, `fixPermissions: true` restores only the current user's own access bits on that single
+unreadable entry inside `COTAL_HOME` without following symlinks before signing out once (or leaves
+everything unchanged if the state changed in between). On Windows, where POSIX owner mode bits do
+not control access, `fixPermissions` makes no changes and the desktop app offers `localOnly: true`
+instead; when local records are damaged (or unreadable on Windows), `localOnly: true` clears this
+computer's saved sign-in after confirmation without moving files or contacting the provider. An active browser sign-in refuses the request. An unconfirmed provider
 response keeps the local login and reports an unknown outcome. Local cleanup failures report
 partial progress. The desktop's separate disconnect action uses `service-disconnect` for each
 named space and reports incomplete outcomes per space without signing out.

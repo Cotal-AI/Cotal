@@ -51,6 +51,7 @@ export type LogoutLocalStateFix = "permissions" | "damaged";
 export type LogoutLocalStateDetail = {
   readonly file: LogoutLocalStateFile;
   readonly fix?: LogoutLocalStateFix;
+  readonly canFixPermissions?: boolean;
   readonly fixFailed?: true;
   readonly stateChanged?: true;
 };
@@ -161,12 +162,24 @@ function verifyAncestorsInsideHome(resolvedHome: string, resolvedTarget: string)
 
 const LINUX_O_PATH = 0x200000;
 const DARWIN_O_SYMLINK = 0x200000;
+const DARWIN_O_EVTONLY = 0x8000;
 
-function fixSingleOwnedEntryMode(home: string, targetPath: string, addBits: number, expectDir: boolean): boolean {
+export function canFixOwnedEntryModeOnPlatform(platform: NodeJS.Platform = process.platform): boolean {
+  return platform === "linux" || platform === "darwin";
+}
+
+export function fixSingleOwnedEntryMode(
+  home: string,
+  targetPath: string,
+  addBits: number,
+  expectDir: boolean,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (!canFixOwnedEntryModeOnPlatform(platform)) return false;
   const resolvedHome = resolve(home);
   const resolvedTarget = resolve(targetPath);
   if (!verifyAncestorsInsideHome(resolvedHome, resolvedTarget)) return false;
-  const uid = process.platform !== "win32" && typeof process.getuid === "function" ? process.getuid() : undefined;
+  const uid = platform !== "win32" && typeof process.getuid === "function" ? process.getuid() : undefined;
   let st: ReturnType<typeof lstatSync>;
   try {
     st = lstatSync(resolvedTarget);
@@ -177,7 +190,7 @@ function fixSingleOwnedEntryMode(home: string, targetPath: string, addBits: numb
   if (expectDir ? !st.isDirectory() : !st.isFile()) return false;
   if (uid !== undefined && st.uid !== uid) return false;
   const newMode = (st.mode & 0o777) | (addBits & 0o700);
-  if (process.platform === "linux") {
+  if (platform === "linux") {
     let fd: number;
     try {
       fd = openSync(resolvedTarget, LINUX_O_PATH | (fsConstants.O_NOFOLLOW ?? 0));
@@ -197,11 +210,15 @@ function fixSingleOwnedEntryMode(home: string, targetPath: string, addBits: numb
       closeSync(fd);
     }
   }
-  if (process.platform === "darwin") {
+  if (platform === "darwin") {
     let fd: number | undefined;
     try {
-      fd = openSync(resolvedTarget, DARWIN_O_SYMLINK | (fsConstants.O_RDONLY ?? 0));
-    } catch {}
+      fd = openSync(resolvedTarget, DARWIN_O_SYMLINK | DARWIN_O_EVTONLY);
+    } catch {
+      try {
+        fd = openSync(resolvedTarget, DARWIN_O_SYMLINK | (fsConstants.O_RDONLY ?? 0));
+      } catch {}
+    }
     if (fd !== undefined) {
       try {
         const fst = fstatSync(fd);
@@ -217,12 +234,7 @@ function fixSingleOwnedEntryMode(home: string, targetPath: string, addBits: numb
       }
     }
   }
-  try {
-    chmodSync(resolvedTarget, newMode);
-    return true;
-  } catch {
-    return false;
-  }
+  return false;
 }
 
 function probeCurrentLogoutLocalStateFailure(home: string, normalized: string): {
@@ -274,7 +286,11 @@ function probeCurrentLogoutLocalStateFailure(home: string, normalized: string): 
   return undefined;
 }
 
-export function repairLogoutLocalPermissions(home: string, idp: string):
+export function repairLogoutLocalPermissions(
+  home: string,
+  idp: string,
+  platform: NodeJS.Platform = process.platform,
+):
   | { ok: true }
   | { ok: false; error: LogoutErrorEnvelope } {
   const normalized = normalizeIdpUrl(idp);
@@ -302,7 +318,7 @@ export function repairLogoutLocalPermissions(home: string, idp: string):
       },
     };
   }
-  const fixed = fixSingleOwnedEntryMode(home, current.targetPath, current.addBits, current.expectDir);
+  const fixed = fixSingleOwnedEntryMode(home, current.targetPath, current.addBits, current.expectDir, platform);
   if (!fixed) {
     return {
       ok: false,
@@ -876,15 +892,14 @@ async function executeLocalOnlyDaemonLogout(opts: {
       const out = forceClearLocalIdpLogin(home, normalized);
       cleared = out.cleared;
       sub ??= out.sub;
-    } catch (error) {
-      const classified = classifyLogoutSessionReadError(home, error);
+    } catch {
       return {
         ok: false,
         error: {
-          code: classified.detail.fix === "permissions" ? "DEPENDENCY_UNAVAILABLE" : "SCHEMA_INVALID",
+          code: "DEPENDENCY_UNAVAILABLE",
           outcome: "refused",
-          message: classified.message,
-          detail: classified.detail,
+          message: "local sign-in could not be cleared; nothing was changed",
+          detail: { file: "session", fixFailed: true },
         },
       };
     }
@@ -1098,15 +1113,14 @@ async function executeStoppedLocalOnlyLogout(home: string, normalized: string, v
     let cleared: boolean;
     try {
       cleared = forceClearLocalIdpLogin(home, normalized).cleared;
-    } catch (error) {
-      const classified = classifyLogoutSessionReadError(home, error);
+    } catch {
       return {
         ok: false,
         error: {
-          code: classified.detail.fix === "permissions" ? "DEPENDENCY_UNAVAILABLE" : "SCHEMA_INVALID",
+          code: "DEPENDENCY_UNAVAILABLE",
           outcome: "refused",
-          message: classified.message,
-          detail: classified.detail,
+          message: "local sign-in could not be cleared; nothing was changed",
+          detail: { file: "session", fixFailed: true },
         },
       };
     }

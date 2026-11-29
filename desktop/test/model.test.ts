@@ -268,13 +268,49 @@ test("computer sign-out confirmation, signed-out account detection, and failed-d
   assert.equal(out.summary, "You're still signed in. Cotal couldn't disconnect Research, so it stopped signing out.\nStill connected: Research, Ops.\nThese agents were stopped: writer-1 (codex).");
   assert.ok(!out.detail.includes("cotal "), "Details omits command lines");
   assert.deepEqual(out.action, { kind: "retry", label: "Try again" });
-  const permOut = logoutFailureOutcome(
-    new DaemonRefusal("DEPENDENCY_UNAVAILABLE", "Cotal can't read Cotal's list of your spaces on this computer, so it couldn't sign out.", undefined, undefined, { file: "account-spaces", fix: "permissions" }),
-    s => s,
-    a => a.name,
-  );
-  assert.deepEqual(permOut.action, { kind: "fix-permissions", label: "Fix and sign out" });
-  assert.equal(permOut.detail, "");
+  for (const posixPlatform of ["linux", "darwin"] as const) {
+    const permOut = logoutFailureOutcome(
+      new DaemonRefusal("DEPENDENCY_UNAVAILABLE", "Cotal can't read Cotal's list of your spaces on this computer, so it couldn't sign out.", undefined, undefined, { file: "account-spaces", fix: "permissions" }),
+      s => s,
+      a => a.name,
+      posixPlatform,
+    );
+    assert.deepEqual(permOut.action, { kind: "fix-permissions", label: "Fix and sign out" });
+    assert.equal(permOut.detail, "");
+  }
+  for (const [file, expectedSummary] of [
+    ["account-spaces", "Cotal can't read Cotal's list of your spaces on this computer, so it couldn't sign out."],
+    ["meshes", "Cotal can't read Cotal's saved space records on this computer, so it couldn't sign out."],
+    ["daemon", "Cotal can't read Cotal's background service folder on this computer, so it couldn't sign out."],
+    ["session", "Cotal can't read Cotal's saved sign-in on this computer, so it couldn't sign out."],
+  ] as const) {
+    for (const nonPosixPlatform of ["win32", "freebsd", ""] as const) {
+      const winPermOut = logoutFailureOutcome(
+        new DaemonRefusal("DEPENDENCY_UNAVAILABLE", "", undefined, undefined, { file, fix: "permissions" }),
+        s => s,
+        a => a.name,
+        nonPosixPlatform,
+      );
+      assert.equal(winPermOut.summary, expectedSummary);
+      assert.deepEqual(winPermOut.action, { kind: "local-only", label: "Sign out on this computer only", file });
+    }
+    const bridgeDisabledPermOut = logoutFailureOutcome(
+      new DaemonRefusal("DEPENDENCY_UNAVAILABLE", expectedSummary, undefined, undefined, { file, fix: "permissions", canFixPermissions: false }),
+      s => s,
+      a => a.name,
+      "linux",
+    );
+    assert.equal(bridgeDisabledPermOut.summary, expectedSummary);
+    assert.deepEqual(bridgeDisabledPermOut.action, { kind: "local-only", label: "Sign out on this computer only", file });
+    if (process.platform === "win32") {
+      const defaultWinOut = logoutFailureOutcome(
+        new DaemonRefusal("DEPENDENCY_UNAVAILABLE", expectedSummary, undefined, undefined, { file, fix: "permissions" }),
+        s => s,
+        a => a.name,
+      );
+      assert.deepEqual(defaultWinOut.action, { kind: "local-only", label: "Sign out on this computer only", file });
+    }
+  }
   const damagedOut = logoutFailureOutcome(
     new DaemonRefusal("DEPENDENCY_UNAVAILABLE", "Cotal's list of your spaces on this computer is damaged, so it can't disconnect them.", undefined, undefined, { file: "meshes", fix: "damaged" }),
     s => s,

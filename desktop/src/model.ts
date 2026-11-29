@@ -237,10 +237,15 @@ function cleanDetailText(text: string): string {
     .trim();
 }
 
+export function canFixLocalPermissions(platform: string | undefined): boolean {
+  return platform === "linux" || platform === "darwin";
+}
+
 export function logoutFailureOutcome(
   error: unknown,
   spaceLabel: (space: string) => string,
   agentLabel: (agent: { name: string; application: string }) => string,
+  platform: string | undefined = typeof process !== "undefined" ? process.platform : undefined,
 ): { summary: string; detail: string; action: LogoutRecoveryAction } {
   const raw = error instanceof Error ? error.message : String(error);
   const detailObj = error instanceof DaemonRefusal ? error.detail : undefined;
@@ -262,10 +267,19 @@ export function logoutFailureOutcome(
       };
     }
     if (detailObj?.fix === "permissions") {
+      const canFix = detailObj.canFixPermissions !== false && canFixLocalPermissions(platform);
       return {
-        summary: cleanMsg || "Cotal can't read one of its files on this computer, so it couldn't sign out.",
+        summary: cleanMsg || (file === "account-spaces"
+          ? "Cotal can't read Cotal's list of your spaces on this computer, so it couldn't sign out."
+          : file === "meshes"
+          ? "Cotal can't read Cotal's saved space records on this computer, so it couldn't sign out."
+          : file === "daemon"
+          ? "Cotal can't read Cotal's background service folder on this computer, so it couldn't sign out."
+          : "Cotal can't read Cotal's saved sign-in on this computer, so it couldn't sign out."),
         detail: "",
-        action: { kind: "fix-permissions", label: "Fix and sign out" },
+        action: canFix
+          ? { kind: "fix-permissions", label: "Fix and sign out" }
+          : { kind: "local-only", label: "Sign out on this computer only", file },
       };
     }
     if (detailObj?.fix === "damaged") {

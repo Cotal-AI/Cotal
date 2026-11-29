@@ -11,7 +11,7 @@ import { daemonConnectionLost, loginViaDaemon, updateViaDaemon, openVerified, qu
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal } from "./endpoint.js";
 import { applyInstall, applyUninstall, installationOwner, installedDaemonIdentity, personStopped, planUninstall, preflightInstalledDaemon, startInstalled, stopInstalled } from "./install.js";
 import { otherRuntimeRefusal } from "./guidance.js";
-import { runStoppedDaemonLogout, type LogoutErrorEnvelope, type LogoutLocalStateDetail, type LogoutLocalStateFile } from "./logout-computer.js";
+import { canFixOwnedEntryModeOnPlatform, runStoppedDaemonLogout, type LogoutErrorEnvelope, type LogoutLocalStateDetail, type LogoutLocalStateFile } from "./logout-computer.js";
 import { nativeDaemonLog, previousNativeDaemonLog } from "./native-log.js";
 import { encode, isAgentLifecycleUid, isDaemonSpaceName, type AgentRowRequest, type DaemonResponse } from "./protocol.js";
 import { runSetup } from "./setup.js";
@@ -331,7 +331,10 @@ function stripDesktopSensitiveText(text: string): string {
     .trim();
 }
 
-export function sanitizeDesktopLogoutError(err: LogoutErrorEnvelope | Extract<DaemonResponse, { readonly ok: false }>["error"]): Record<string, unknown> {
+export function sanitizeDesktopLogoutError(
+  err: LogoutErrorEnvelope | Extract<DaemonResponse, { readonly ok: false }>["error"],
+  targetPlatform: NodeJS.Platform = process.platform,
+): Record<string, unknown> {
   const detailRaw = "detail" in err && err.detail && typeof err.detail === "object" ? err.detail as Record<string, unknown> : undefined;
   const file = detailRaw?.file;
   if (file === "account-spaces" || file === "meshes" || file === "daemon" || file === "session") {
@@ -367,11 +370,16 @@ export function sanitizeDesktopLogoutError(err: LogoutErrorEnvelope | Extract<Da
       : file === "daemon"
       ? "The background service's records on this computer are damaged, so Cotal can't disconnect your spaces."
       : "Cotal's list of your spaces on this computer is damaged, so it can't disconnect them.";
+    const canFix = fix === "permissions" ? canFixOwnedEntryModeOnPlatform(targetPlatform) : undefined;
     return {
       code: err.code,
       ...("outcome" in err && err.outcome ? { outcome: err.outcome } : {}),
       message,
-      detail: { file, fix } satisfies LogoutLocalStateDetail,
+      detail: {
+        file,
+        fix,
+        ...(canFix === false ? { canFixPermissions: false } : {}),
+      } satisfies LogoutLocalStateDetail,
     };
   }
   if (detailRaw && ("file" in detailRaw || "fix" in detailRaw)) {

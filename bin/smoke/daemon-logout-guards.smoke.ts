@@ -28,6 +28,7 @@ import { skipSuite } from "@cotal-ai/smoke-kit";
 import { runDesktopBridge, sanitizeDesktopLogoutError } from "../daemon/desktop.js";
 import { daemonPaths } from "../daemon/endpoint.js";
 import { personStopped, unitReceiptFile } from "../daemon/install.js";
+import { fixSingleOwnedEntryMode, repairLogoutLocalPermissions } from "../daemon/logout-computer.js";
 import { serveDaemon } from "../daemon/server.js";
 
 if (process.platform !== "linux") skipSuite(`daemon-logout-guards smoke: Linux only; skipped on ${process.platform}`);
@@ -851,6 +852,52 @@ try {
     && !String(unknownFixSanitized.message).includes("/secret/path")
     && !String(unknownFileSanitized.message).includes("/secret/path"),
     { unknownFixSanitized, unknownFileSanitized });
+
+  // G10-win32: on win32 (and any non-linux/darwin platform), the permission fixer returns false without path chmod and changes nothing, and the bridge marks canFixPermissions: false with the true unreadable sentence.
+  seedMeshAndSession(true);
+  mkdirSync(daemonRoot, { recursive: true, mode: 0o700 });
+  writeFileSync(acctSpaces, JSON.stringify({ v: 1, spaces: {} }), { mode: 0o000 });
+  try {
+    const beforeSt = lstatSync(acctSpaces);
+    const winFixed = fixSingleOwnedEntryMode(home, acctSpaces, 0o400, false, "win32");
+    const otherFixed = fixSingleOwnedEntryMode(home, acctSpaces, 0o400, false, "freebsd");
+    const winRepair = repairLogoutLocalPermissions(home, idpUrl, "win32");
+    const afterSt = lstatSync(acctSpaces);
+    const winSanitized = ([
+      ["account-spaces", "Cotal can't read Cotal's list of your spaces on this computer, so it couldn't sign out."],
+      ["meshes", "Cotal can't read Cotal's saved space records on this computer, so it couldn't sign out."],
+      ["daemon", "Cotal can't read Cotal's background service folder on this computer, so it couldn't sign out."],
+      ["session", "Cotal can't read Cotal's saved sign-in on this computer, so it couldn't sign out."],
+    ] as const).map(([file, expectedMessage]) => ({
+      file,
+      expectedMessage,
+      out: sanitizeDesktopLogoutError({
+        code: "DEPENDENCY_UNAVAILABLE",
+        outcome: "refused",
+        message: "raw local error at C:\\Users\\alice\\.cotal\\daemon",
+        detail: { file, fix: "permissions" },
+      }, "win32"),
+    }));
+    check("G10-win32 on win32 (and non-linux/darwin) the permission fixer changes nothing and bridge marks canFixPermissions: false with exact unreadable sentence",
+      winFixed === false
+      && otherFixed === false
+      && winRepair.ok === false
+      && winRepair.error.detail?.file === "account-spaces"
+      && winRepair.error.detail?.fixFailed === true
+      && (afterSt.mode & 0o777) === 0
+      && afterSt.dev === beforeSt.dev
+      && afterSt.ino === beforeSt.ino
+      && loadIdpSession(home, idpUrl) !== undefined
+      && winSanitized.every(({ file, expectedMessage, out }) =>
+        out.message === expectedMessage
+        && (out.detail as { file?: unknown; fix?: unknown; canFixPermissions?: unknown })?.file === file
+        && (out.detail as { fix?: unknown })?.fix === "permissions"
+        && (out.detail as { canFixPermissions?: unknown })?.canFixPermissions === false),
+      { winFixed, otherFixed, winRepair, afterMode: afterSt.mode & 0o777, winSanitized });
+  } finally {
+    try { chmodSync(acctSpaces, 0o600); } catch {}
+    rmSync(acctSpaces, { force: true });
+  }
 } finally {
   await daemon?.close().catch(() => {});
   idpServer.close();
