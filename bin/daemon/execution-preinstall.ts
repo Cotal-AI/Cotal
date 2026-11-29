@@ -10,7 +10,6 @@ import { observeUpdateDaemon, sameUpdateDaemon } from "./update-lifetime.js";
 import { processBirth } from "./lifetime.js";
 import { HostedLaunchSettlementTimeout, readSettledHostedStatus } from "./update-launch-settlement.js";
 import { PREINSTALL_PROGRESS } from "./execution-preinstall-client.js";
-import { pendingLaunchDeferral } from "./pending-launch-deferral.js";
 
 export interface ExecutionPreinstallRequest {
   readonly v: 1;
@@ -28,8 +27,7 @@ export function stagedLaunchDeadline(request: Pick<ExecutionPreinstallRequest, "
 }
 
 export function stagedCustodyDeferral(error: unknown): Extract<UpdateAdmission, { disposition: "deferred" }> {
-  if (error instanceof HostedLaunchSettlementTimeout && error.pending === "held") throw error;
-  const reason = error instanceof HostedLaunchSettlementTimeout ? pendingLaunchDeferral : `machine daemon custody could not be checked: ${error instanceof Error ? error.message : String(error)}`;
+  const reason = error instanceof HostedLaunchSettlementTimeout ? error.message : `machine daemon custody could not be checked: ${error instanceof Error ? error.message : String(error)}`;
   return { disposition: "deferred", occupied: null, hostedSpaces: [], reason: reason.slice(0, 2000) };
 }
 

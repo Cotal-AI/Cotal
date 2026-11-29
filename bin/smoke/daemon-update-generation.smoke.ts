@@ -53,11 +53,16 @@ async function proveLaunchSettlementPolicy(): Promise<void> {
     if (value === undefined) assert.equal(settling.inspections(), 1, "old peers are not queried again");
   }
   const ordinaryDeadline = fixture(() => observation(1), t => t < 500 ? held : ordinary);
-  await assert.rejects(ordinaryDeadline.run, error => error instanceof HostedLaunchSettlementTimeout && /retry `(?:pnpm )?cotal update --self`/.test(error.message) && !error.message.includes(name));
+  await assert.rejects(ordinaryDeadline.run, error => error instanceof HostedLaunchSettlementTimeout && error.pending === "ordinary" && error.message === "a hosted spawn is still in progress; run `cotal update` after it settles and its agents finish");
   assert.equal(ordinaryDeadline.elapsed(), 180_000);
   assert.equal(ordinaryDeadline.lines.length, 1);
   const heldDeadline = fixture(() => observation(1), () => ({ ...held, reserved: 1 }));
-  await assert.rejects(heldDeadline.run, error => error instanceof HostedLaunchSettlementTimeout && error.message.includes(`"${name}"`) && /daemon service-disconnect --space example`/.test(error.message) && error.message.includes("No installed packages were changed"));
+  await assert.rejects(heldDeadline.run, error => {
+    if (!(error instanceof HostedLaunchSettlementTimeout)) return false;
+    const admission = stagedCustodyDeferral(error);
+    return admission.disposition === "deferred" && admission.occupied === null &&
+      /"_held-name_0123"; save work in this space before running `[^`]*cotal daemon service-disconnect --space example` to clear the hold because it stops the hosted Manager and its seats/.test(admission.reason);
+  });
   assert.equal(heldDeadline.elapsed(), 15_000);
   assert.equal(heldDeadline.lines.length, 1);
   let elapsed = 0;
@@ -269,6 +274,7 @@ if (process.platform === "linux") {
       await withPublicUpdateFixture(ctx, version, async run => {
         await proveUpdateDuringSpawn(ctx, instanceId, directory, run);
         await proveStagedPreinstallDuringSpawn(ctx, instanceId, directory, run);
+        await provePlainUpdateAtReservationDeadline(ctx, instanceId, directory, run);
         await proveHostedPtyFailures(ctx, run);
       });
       await start();
@@ -338,7 +344,7 @@ function addPtyFixture(entry: string, project: string, directory: string, env: N
   `);
   writeFileSync(join(fixture, "index.js"), `import { registry } from '@cotal-ai/core';
     import { join } from 'node:path';
-    registry.register({kind:'connector', name:'shared-pty-smoke', requires:['node'], waitsForOperator:()=> 'test terminal',
+    registry.register({kind:'connector', name:'shared-pty-smoke', requires:['node'], readinessTimeoutMs:250000, waitsForOperator:({name})=> name === 'update_reservation_deadline' ? undefined : 'test terminal',
     buildLaunch:({name})=>{
       if (['update_during_spawn', 'update_staged_spawn'].includes(name)) throw new Error('ordinary spawn fixture stopped before process launch');
       return {command:${JSON.stringify(process.execPath)},args:[${JSON.stringify(seat)},name,join(${JSON.stringify(directory)},name+'.json')],env:{PATH:'/usr/bin:/bin'}};
@@ -425,8 +431,38 @@ async function proveUpdateDuringSpawn(ctx: HostedPtyProof, manager: string, dire
   }
 }
 
-async function proveStagedPreinstallDuringSpawn(ctx: HostedPtyProof, manager: string, directory: string, run: PublicRun): Promise<void> {
-  const name = "update_staged_spawn", entered = join(directory, `${name}.entered`), release = join(directory, `${name}.release`);
+async function provePlainUpdateAtReservationDeadline(ctx: HostedPtyProof, instance: string, directory: string, run: PublicRun): Promise<void> {
+  const name = "update_reservation_deadline", proof = join(directory, `${name}.json`);
+  const manifest = join(dirname(ctx.entry), "../package.json"), bytes = readFileSync(manifest);
+  const before = await queryDaemon({ paths: ctx.paths });
+  assert.ok(before.ok);
+  const launch = run(["spawn", "--agent", "shared-pty-smoke", "--name", name, "--space", ctx.space, "--on", instance, "--detach", "--no-events"], 265_000);
+  let update: PublicCommand | undefined;
+  try {
+    for (let i = 0; i < 200 && !existsSync(proof) && launch.child.exitCode === null; i++) await briefly();
+    assert.ok(existsSync(proof), launch.text());
+    const seat = JSON.parse(readFileSync(proof, "utf8")) as HostedSeat;
+    assert.deepEqual(await inspectHostedLaunches(ctx.paths, ctx.space, instance, 3_000), { reserved: 1, held: 0, names: [] });
+    const started = performance.now();
+    update = run(["update", "--space", ctx.space], 215_000);
+    await waitForCommandText(update, "Waiting for a hosted spawn to settle");
+    assert.equal(await update.exited, 0, update.text());
+    assert.ok(performance.now() - started >= 180_000, update.text());
+    assert.match(update.text(), /^No new packages were installed and the background service was not restarted because a hosted spawn is still in progress; run `cotal update` after it settles and its agents finish\.$/m);
+    assert.doesNotMatch(update.text(), /Built-in connectors/);
+    assert.deepEqual(await inspectHostedLaunches(ctx.paths, ctx.space, instance, 3_000), { reserved: 1, held: 0, names: [] });
+    assert.ok(stillLive(seat.child), "the pending PTY stayed alive through deferral");
+    const after = await queryDaemon({ paths: ctx.paths });
+    assert.ok(after.ok && after.result.pid === before.result.pid);
+    assert.deepEqual(readFileSync(manifest), bytes);
+    hostedCli(ctx, ["stop", name, "--space", ctx.space, "--on", instance]);
+    await waitGone(seat.descendant ? [seat.child, seat.descendant] : [seat.child]);
+  } finally {
+    for (const command of [launch, update]) if (command && command.child.exitCode === null && command.child.signalCode === null) await killAndAwaitExit(command.child);
+  }
+}
+
+function stagedLaunchCheck(ctx: HostedPtyProof, directory: string) {
   const native = join(directory, "preinstall-unit-lookup"), config = join(native, "config"), unit = "cotal-daemon.service";
   const unitPath = join(config, "systemd", "user", unit), receipt = unitReceiptFile(ctx.paths);
   const daemonArgv = [process.execPath, ctx.entry, "daemon", "serve"];
@@ -437,13 +473,22 @@ async function proveStagedPreinstallDuringSpawn(ctx: HostedPtyProof, manager: st
   const source = `ExecStart=${daemonArgv.map(value => JSON.stringify(value)).join(" ")}\n`;
   writeFileSync(unitPath, source, { mode: 0o600 });
   writeFileSync(receipt, JSON.stringify({ v: 1, unit, unitPath, unitSha256: createHash("sha256").update(source).digest("hex"), installedAt: new Date().toISOString() }), { mode: 0o600, flag: "wx" });
+  const request = { v: 1, nonce: "e".repeat(32), installedEntry: ctx.entry, daemonArgv, flags: { space: ctx.space } };
+  return {
+    start: () => spawnProof(ctx, join(dirname(ctx.entry), "execution-preinstall.js"), [JSON.stringify(request)], { ...ctx.env, PATH: `${native}:${ctx.env.PATH}` }),
+    close: () => rmSync(receipt),
+  };
+}
+
+async function proveStagedPreinstallDuringSpawn(ctx: HostedPtyProof, manager: string, directory: string, run: PublicRun): Promise<void> {
+  const name = "update_staged_spawn", entered = join(directory, `${name}.entered`), release = join(directory, `${name}.release`);
+  const hook = stagedLaunchCheck(ctx, directory);
   const launch = run(["spawn", "--agent", "shared-pty-smoke", "--name", name, "--space", ctx.space, "--on", manager, "--detach", "--no-events"]);
   let stage: PublicCommand | undefined;
   try {
     for (let i = 0; i < 100 && !existsSync(entered) && launch.child.exitCode === null; i++) await briefly();
     assert.ok(existsSync(entered), launch.text());
-    const request = { v: 1, nonce: "e".repeat(32), installedEntry: ctx.entry, daemonArgv, flags: { space: ctx.space } };
-    stage = spawnProof(ctx, join(dirname(ctx.entry), "execution-preinstall.js"), [JSON.stringify(request)], { ...ctx.env, PATH: `${native}:${ctx.env.PATH}` });
+    stage = hook.start();
     const progress = `COTAL_PREINSTALL_PROGRESS Waiting for a hosted spawn to settle in space ${ctx.space}.`;
     await waitForCommandText(stage, progress);
     await new Promise(resolve => setTimeout(resolve, 16_000));
@@ -458,7 +503,7 @@ async function proveStagedPreinstallDuringSpawn(ctx: HostedPtyProof, manager: st
   } finally {
     writeFileSync(release, "release");
     for (const command of [launch, stage]) if (command && command.child.exitCode === null && command.child.signalCode === null) await killAndAwaitExit(command.child);
-    rmSync(receipt);
+    hook.close();
   }
 }
 
@@ -619,12 +664,24 @@ async function proveUpdateWithHeldPty(ctx: HostedPtyProof, { manager, host, rows
     assert.deepEqual(await inspectHostedLaunches(ctx.paths, ctx.space, manager.id, 3_000), { reserved: 1, held: 1, names: [name] });
     update = run(["update", "--space", ctx.space]);
     await waitForCommandText(update, "Waiting for a held hosted PTY launch to settle");
-    assert.equal(await update.exited, 1, update.text());
-    assert.ok(update.text().includes(`Hosted PTY launch still held in space ${ctx.space}: "${name}".`), update.text());
-    assert.match(update.text(), /No installed packages were changed\. Save work in this space before clearing the hold: `[^`]*cotal daemon service-disconnect --space [^`]+` stops its hosted Manager and seats/);
+    assert.equal(await update.exited, 0, update.text());
+    assert.ok(update.text().includes(`No new packages were installed and the background service was not restarted because a hosted PTY launch is still held in space ${ctx.space}: "${name}";`), update.text());
+    assert.match(update.text(), /save work in this space before running `[^`]*cotal daemon service-disconnect --space [^`]+` to clear the hold because it stops the hosted Manager and its seats, then retry `[^`]*cotal update`\./);
     assert.equal(update.text().split("Waiting for a held hosted PTY launch to settle").length, 2);
+    const hook = stagedLaunchCheck(ctx, dirname(ctx.project));
+    try {
+      const stage = hook.start();
+      assert.equal(await stage.exited, 0, stage.text());
+      const result = /^COTAL_PREINSTALL_RESULT (.+)$/m.exec(stage.text());
+      assert.ok(result, stage.text());
+      const { admission, occupied } = JSON.parse(result[1]!);
+      assert.equal(occupied, 0, "the released reader accepts the deferral receipt");
+      assert.equal(admission.disposition, "deferred");
+      assert.ok(admission.reason.includes(`space ${ctx.space}: "${name}";`), stage.text());
+      assert.match(admission.reason, /daemon service-disconnect --space [^`]+` to clear the hold because it stops the hosted Manager and its seats/);
+    } finally { hook.close(); }
     assert.deepEqual(readFileSync(manifest), bytes);
-    assert.ok(stillLive(manager) && stillLive(host) && rows.every(stillLive), "a refused update did not stop the Manager, host, or seats");
+    assert.ok(stillLive(manager) && stillLive(host) && rows.every(stillLive), "a deferred update did not stop the Manager, host, or seats");
   } finally {
     if (stillLive(host)) process.kill(host.pid, "SIGCONT");
     for (const command of [launch, update]) if (command && command.child.exitCode === null && command.child.signalCode === null) await killAndAwaitExit(command.child);

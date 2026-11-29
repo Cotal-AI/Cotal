@@ -3,6 +3,7 @@ import { operatorInstallDiffers } from "../seed/verify.js";
 import { c } from "../ui.js";
 import { installExtensionSet } from "./ext.js";
 import { message } from "./update-process.js";
+import { UpdateReconciliationDeferred } from "./update-continuity.js";
 import type { UpdateRuntime } from "./update.js";
 
 /** Repair only installed npm packages at this release, without activating a new generation. */
@@ -27,5 +28,8 @@ export async function repairOfflineExtensions(current: string, rt: UpdateRuntime
       packages = requests.map(entry => entry.spec).join(", ");
       await installExtensionSet(requests, line => rt.err(line), { offline: true });
     } finally { release(); }
-  } catch (error) { report(message(error)); }
+  } catch (error) {
+    if (error instanceof UpdateReconciliationDeferred) throw error;
+    report(message(error));
+  }
 }

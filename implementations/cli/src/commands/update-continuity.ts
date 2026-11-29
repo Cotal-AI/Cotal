@@ -117,6 +117,9 @@ export function reportUncheckedPreparedRecords(rt: UpdateRuntime, target: Record
   }
 }
 
+/** Internal control flow: stop before reconciliation without reporting a command failure. */
+export class UpdateReconciliationDeferred extends Error {}
+
 /** Establish Manager continuity and installation ownership before writing the extension prefix. */
 export async function admitReconciliation(current: string, rt: UpdateRuntime, target: Record<string, unknown>): Promise<boolean> {
   try { await rt.prepareReconciliation?.(target); }
@@ -130,6 +133,7 @@ export async function admitReconciliation(current: string, rt: UpdateRuntime, ta
       return false;
     }
   } catch (e) {
+    if (e instanceof UpdateReconciliationDeferred) throw e;
     if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateDeferral(current, "waiting for agents to stop");
     rt.err(c.red(`✗ running manager continuity check: ${refusal(e)}`));
     return false;

@@ -6,14 +6,15 @@ import { askManager } from "@cotal-ai/workspace/control";
 import { inspectHostedLaunches } from "./client.js";
 import type { DaemonPaths } from "./endpoint.js";
 import type { HostedLaunches } from "./protocol.js";
+import { heldLaunchDeferralPrefix, pendingLaunchDeferral } from "./pending-launch-deferral.js";
 
 export class HostedLaunchSettlementTimeout extends Error {
-  constructor(message: string, readonly pending: "ordinary" | "held") { super(message); }
+  constructor(message: string, readonly pending: "ordinary" | "held" | "unknown") { super(message); }
 }
 
 // No readiness field is needed on the Manager wire. Cover the longest shipped connector
 // readiness window (Jcode, three minutes), including against a Manager without inspection.
-const ORDINARY_LAUNCH_WAIT_MS = 180_000;
+export const ORDINARY_LAUNCH_WAIT_MS = 180_000;
 const HELD_LAUNCH_WAIT_MS = 15_000;
 
 type LaunchStatus = { instanceId?: unknown; agentCount?: number; custody?: string; stopImpact?: { reservedLaunches?: number } };
@@ -53,30 +54,37 @@ export async function waitForHostedLaunches(
   let reported = false;
   let launches: HostedLaunches | undefined;
   let privateSupported = true;
+  let pendingObserved = false;
   const remaining = () => Math.ceil(Math.min(deadline, heldDeadline) - clock.now());
   const cli = displayCmd();
   const retryCommand = `\`${cli} ${retry}\``;
   const timedOut = () => {
-    const named = launches?.held && launches.held === launches.reserved ? `${launches.names.map(name => JSON.stringify(name)).join(", ")}${launches.held > launches.names.length ? ` and ${launches.held - launches.names.length} more` : ""}` : undefined;
+    if (!pendingObserved) return new HostedLaunchSettlementTimeout(`the hosted launch custody check reached its deadline; retry ${retryCommand}`, "unknown");
+    const names = launches?.names.slice(0, 8) ?? [];
+    const named = launches?.held && launches.held === launches.reserved ? `${names.map(name => JSON.stringify(name)).join(", ")}${launches.held > names.length ? ` and ${launches.held - names.length} more` : ""}` : undefined;
     return new HostedLaunchSettlementTimeout(named
-      ? `Hosted PTY launch still held in space ${space}: ${named}. No installed packages were changed. Save work in this space before clearing the hold: \`${cli} daemon service-disconnect --space ${shellPath(space)}\` stops its hosted Manager and seats. Then retry ${retryCommand}.`
-      : `A hosted spawn in space ${space} is still in progress. No installed packages were changed. When it finishes, retry ${retryCommand}.`, named ? "held" : "ordinary");
+      ? `${heldLaunchDeferralPrefix}${space}: ${named}; save work in this space before running \`${cli} daemon service-disconnect --space ${shellPath(space)}\` to clear the hold because it stops the hosted Manager and its seats, then retry ${retryCommand}`
+      : pendingLaunchDeferral, named ? "held" : "ordinary");
   };
   for (;;) {
     if (remaining() <= 0) throw timedOut();
     if (!launches?.reserved) {
-      const status = await read(Math.min(3_000, remaining()));
+      const status = await read(Math.min(3_000, remaining())).catch(error => {
+        if (remaining() <= 0) throw timedOut();
+        throw error;
+      });
       if (remaining() <= 0) throw timedOut();
       if (status?.instanceId !== instanceId) throw new Error(`Manager ${space} identity changed while checking launch settlement`);
       const reserved = status.stopImpact?.reservedLaunches;
       if (reserved === undefined || reserved === 0) return status;
       if (!Number.isSafeInteger(reserved) || reserved < 0) throw new Error(`Manager ${space} returned an invalid launch reservation count`);
+      pendingObserved = true;
     }
     if (privateSupported && remaining() > 0) {
       try { launches = await inspect(Math.min(3_000, remaining())); }
       catch (error) {
-        // A reply that misses the deadline cannot invalidate a confirmed hold or authorize restart.
-        if (remaining() <= 0 && launches?.held && launches.held === launches.reserved) throw timedOut();
+        // A reply that misses the deadline cannot invalidate the last pending observation.
+        if (remaining() <= 0) throw timedOut();
         throw error;
       }
       privateSupported = launches !== undefined;
@@ -84,7 +92,7 @@ export async function waitForHostedLaunches(
         ? Math.min(heldDeadline, clock.now() + HELD_LAUNCH_WAIT_MS) : deadline;
       // The private observation is newer than the public status. Re-read the status for the
       // settled seat inventory rather than admitting from an older snapshot.
-      if (launches?.reserved === 0 && remaining() > 0) continue;
+      if (launches?.reserved === 0) { pendingObserved = false; continue; }
     }
     if (!reported) {
       report(launches?.held ? `Waiting for a held hosted PTY launch to settle in space ${space}.` : `Waiting for a hosted spawn to settle in space ${space}.`);

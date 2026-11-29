@@ -6,7 +6,7 @@ import { installedGenerationVersion } from "./generation.js";
 import { answeringAt, installedDaemonIdentity, restartInstalled } from "./install.js";
 import { observeUpdateDaemon } from "./update-lifetime.js";
 import { hostedLaunchesIdle } from "./update-launch-settlement.js";
-import { pendingLaunchDeferral } from "./pending-launch-deferral.js";
+import { isLaunchDeferral } from "./pending-launch-deferral.js";
 import type { DaemonStatus } from "./protocol.js";
 
 /** Prepared Manager status is fenced off. The daemon can still read each child's local IPC. */
@@ -24,7 +24,7 @@ function emptyPreparedRestart(status: DaemonStatus, fenced: DaemonStatus): boole
 
 /** Resume only a completed publication that named a pending launch. Failure leaves it deferred. */
 export async function activateDeferredLaunch(entry: string, version: string): Promise<void> {
-  const pending = () => !readUpdateRecovery() && !installationWriter() && deferredUpdateActivation(entry, version) === pendingLaunchDeferral;
+  const pending = () => !readUpdateRecovery() && !installationWriter() && isLaunchDeferral(deferredUpdateActivation(entry, version));
   const globalRoot = dirname(dirname(dirname(entry)));
   if (basename(globalRoot) !== "node_modules" || !pending() || installedGenerationVersion() !== version) return;
   const paths = daemonPaths();
