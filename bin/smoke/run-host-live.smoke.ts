@@ -285,7 +285,8 @@ async function turnOutageCells(manager: InstanceType<typeof Manager>, broker: ty
 }
 
 function turnStillPending(view: RunStatusViewT | undefined): boolean {
-  const turns = view?.journal.filter(row => row.kind === "step" && row.effect === "turn");
+  const turns = view?.journal.filter((row): row is Extract<RunJournalRowT, { kind: "step" }> =>
+    row.kind === "step" && row.effect === "turn");
   return turns?.some(row => row.state === "pending") === true && !turns.some(row => row.state === "settled");
 }
 
