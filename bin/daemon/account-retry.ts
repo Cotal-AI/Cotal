@@ -3,8 +3,10 @@
 import type { AuthSpaceCatalogAccount } from "@cotal-ai/core";
 import { fetchIdpJwt, IdpSessionRejectedError, loadIdpSession, requestAccountMachine } from "@cotal-ai/auth";
 import { validateCatalogSnapshot, type SpaceCatalogSnapshot } from "@cotal-ai/cli";
+import { accountRecordDir } from "./account-identity.js";
 import type { AccountComputerStatus } from "./account-state.js";
 import type { createAccountReconciler } from "./account-reconcile.js";
+import { REPAIR_CAPABILITY, type CloudRepair } from "./cloud-repair.js";
 
 const ACCOUNT_RETRY_EARLY_WINDOW_MS = 600_000;
 const ACCOUNT_RETRY_CEILING_MS = 300_000;
@@ -88,6 +90,7 @@ interface AccountPollContext {
   etag?: string;
   lastHeartbeat: number;
   sentHosting?: string;
+  sentAck?: string;
   snapshot?: SpaceCatalogSnapshot;
   revision?: number;
   bindingRevisions?: Record<string, number>;
@@ -116,8 +119,13 @@ async function accountSessionRejected(home: string, idpUrl: string, signal: Abor
   }
 }
 
+/** The heartbeat's repair fields: the capability, and the latest ack once there is one. */
+function repairMetadata(repair: CloudRepair | undefined, ack: ReturnType<CloudRepair["ack"]>) {
+  return repair ? { capabilities: [REPAIR_CAPABILITY], ...(ack ? { repair: ack } : {}) } : {};
+}
+
 /** One registration and one desired-spaces read. A refusal retries or asks for a sign-in, and never empties the desired set. */
-export async function pollAccountComputer(home: string, account: AuthSpaceCatalogAccount, machineId: string, name: string, version: string, vitals: { sampledAt: string } | undefined, vitalsError: string | undefined, reconciler: ReturnType<typeof createAccountReconciler>, context: AccountPollContext, signal: AbortSignal, hooks: AccountPollHooks): Promise<{ transient: boolean }> {
+export async function pollAccountComputer(home: string, account: AuthSpaceCatalogAccount, machineId: string, name: string, version: string, vitals: { sampledAt: string } | undefined, vitalsError: string | undefined, reconciler: ReturnType<typeof createAccountReconciler>, context: AccountPollContext, signal: AbortSignal, hooks: AccountPollHooks, repair?: CloudRepair): Promise<{ transient: boolean }> {
   const state = context.state;
   // The host can name a Manager after this computer only when the computer says which ones it hosts.
   const spaces = context.snapshot?.spaces ?? [];
@@ -125,9 +133,10 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
   const managerStartFailures = reconciler.managerStartFailures(account.ownerKey, spaces);
   const hosting = { managers, managerStartFailures };
   const hostedKey = JSON.stringify(hosting);
+  const repairAccount = { key: account.ownerKey, dir: accountRecordDir(home, account) }, ack = repair?.ack(repairAccount), ackKey = JSON.stringify(ack ?? null);
   const sampled = vitals;
   const call = (method: "PUT" | "GET") => requestAccountMachine({ dir: home, idpUrl: account.idpUrl, machineId, method, signal: AbortSignal.any([signal, context.abort.signal]),
-    ...(method === "GET" ? { etag: context.etag } : { metadata: { name, platform: process.platform as "linux" | "darwin" | "win32", daemonVersion: version, ...hosting, ...(sampled && !vitalsError ? { vitals: sampled as never } : {}) } }) });
+    ...(method === "GET" ? { etag: context.etag } : { metadata: { name, platform: process.platform as "linux" | "darwin" | "win32", daemonVersion: version, ...hosting, ...(sampled && !vitalsError ? { vitals: sampled as never } : {}), ...repairMetadata(repair, ack) } }) });
   const settle = async (result: { status: number; body?: unknown; retryAfterMs?: number }): Promise<AccountReadOutcome> => {
     const bareRefusal = result.status === 401 || result.status === 403;
     const rejected = bareRefusal && await accountSessionRejected(home, account.idpUrl, AbortSignal.any([signal, context.abort.signal]));
@@ -136,7 +145,8 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
     if (outcome.kind === "transient") hooks.beginRetry(context, outcome.reason, outcome.retryAfterMs);
     return outcome;
   };
-  if (Date.now() - context.lastHeartbeat >= 60_000 || hostedKey !== context.sentHosting) {
+  // A new repair ack goes out on this poll, not at the next minute's heartbeat.
+  if (Date.now() - context.lastHeartbeat >= 60_000 || hostedKey !== context.sentHosting || (repair && ackKey !== context.sentAck)) {
     context.abort.signal.throwIfAborted();
     const sentName = name;
     const result = await call("PUT");
@@ -146,13 +156,14 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
     if (result.status !== 200 && result.status !== 201) throw new Error("computer registration unavailable");
     const body = result.body as { v?: unknown; machine?: { id?: unknown; lastSeenAt?: unknown } } | undefined;
     if (body?.v !== 1 || body.machine?.id !== machineId || typeof body.machine.lastSeenAt !== "string" || !Number.isFinite(Date.parse(body.machine.lastSeenAt))) throw new Error("invalid computer registration response");
-    context.lastHeartbeat = sentName === name ? Date.now() : 0; context.sentHosting = hostedKey; state.lastRegistration = body.machine.lastSeenAt; state.hostSupport = "supported";
+    context.lastHeartbeat = sentName === name ? Date.now() : 0; context.sentHosting = hostedKey; context.sentAck = ackKey; state.lastRegistration = body.machine.lastSeenAt; state.hostSupport = "supported";
     if (context.cloud?.state !== "retrying") delete state.message;
   }
   context.abort.signal.throwIfAborted();
   const result = await call("GET");
   context.abort.signal.throwIfAborted();
   if (result.status === 304) {
+    repair?.offer(repairAccount, undefined, false);
     if (context.snapshot && context.revision !== undefined) await withSession(home, () => reconciler.apply(account, context.snapshot!, context.revision!, context.bindingRevisions!, false, context.abort.signal));
     // The host answered with the same snapshot, so this read is finished and its notice is cleared.
     hooks.finishRetry(context);
@@ -172,6 +183,7 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
   context.revision = Number(snapshot.revision);
   await withSession(home, () => reconciler.apply(account, context.snapshot!, context.revision!, context.bindingRevisions!, true, context.abort.signal));
   context.etag = result.etag;
+  repair?.offer(repairAccount, snapshot.repair, true);
   return { transient: false };
 }
 

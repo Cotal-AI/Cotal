@@ -1,5 +1,18 @@
 # @cotal-ai/workspace
 
+## 0.185.4
+
+### Patch Changes
+
+- bc98da9: Extension inventory reads now report a damaged record when a required name, version or contribution kind contains only whitespace. Version reporting keeps the CLI version and marks the extension list incomplete.
+- 276a45c: Start a local TLS broker with a DNS-only certificate by passing its locally resolving name in `cotal up --server`.
+  A single-host `tls://` address naming a DNS host now requires TLS on every client dial.
+- 9eab67e: When a named connector cannot load its package or read its model catalog, `cotal models` reports the cause and exits 5. Looking up an application that is not installed still exits 2.
+- Updated dependencies [276a45c]
+- Updated dependencies [ebec939]
+- Updated dependencies [6fd843a]
+  - @cotal-ai/core@0.185.4
+
 ## 0.185.3
 
 ### Patch Changes
