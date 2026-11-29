@@ -76,10 +76,12 @@ export function lostRecordsMembers(journal: StackJournal): { role: string; pid: 
 }
 
 /** Verified members when this folder's unresolved stack has lost its home records. */
-export function lostRecordsRecovery(journal: StackJournal | undefined, unresolved: unknown, root: string): { role: string; pid: number }[] | undefined {
-  if (!journal || !isWorkspaceTargetError(unresolved) || unresolved.code !== "not-started") return undefined;
-  const details = unresolved.details;
-  if (details.stackSpace !== journal.space || details.root !== root) return undefined;
+export function lostRecordsRecovery(journal: StackJournal, unresolved: unknown, root: string, namedSpace?: string): { role: string; pid: number }[] | undefined {
+  if (!isWorkspaceTargetError(unresolved)) return undefined;
+  const { code, details } = unresolved;
+  const matched = code === "not-started" && details.stackSpace === journal.space && details.root === root;
+  const named = code === "unknown-space" && namedSpace === journal.space && details.requested === namedSpace && journal.root === root;
+  if (!matched && !named) return undefined;
   const rows = lostRecordsMembers(journal);
   return rows.length > 0 ? rows : undefined;
 }

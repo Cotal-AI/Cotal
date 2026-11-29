@@ -81,6 +81,13 @@ try {
   assert.match(status.data.result?.selected?.message ?? "", /manager, delivery and broker processes are running/);
   assert.match(status.data.result?.selected?.message ?? "", /member records are missing/);
   assert.doesNotMatch(status.data.result?.selected?.message ?? "", /runs under another/);
+  const named = cli(["status", "--space", "losthome"]);
+  assert.equal(named.exit, 0);
+  assert.equal(named.data.completeness, "complete");
+  assert.deepEqual(named.data.result?.selected, status.data.result?.selected);
+  for (const args of [["--space", "unrelated"], ["--space", "losthome", "--server", `nats://127.0.0.1:${await freePort()}`]]) {
+    assert.doesNotMatch(cli(["status", ...args]).data.result?.selected?.message ?? "", /processes are running/);
+  }
   for (const [command, exit, cotalHome] of [["status", 0, home], ["ps", 2, home], ["ps", 2, `${home}/`]] as const) {
     const plain = run([command, "--plain"], cotalHome);
     const text = plain.stdout + plain.stderr;
