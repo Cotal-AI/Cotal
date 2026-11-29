@@ -502,7 +502,7 @@ cotal models [--json | --plain] [-H | --harness <connector>] [--refresh] [--on <
 | `--json` / `-j` | off | One JSON document: `result.items` holds each catalog as returned; the requested manager ID, answering ID and answering epoch are separate, and `result.notAskedManagerInstanceIds` lists the live managers an unpinned read did not ask, or is `null` when no registry was read |
 | `--plain` | off | The same report without color |
 
-If the manager ID is malformed, the suggested retry keeps the application filter, refresh request and output format.
+If the manager ID is malformed, the suggested retry keeps the application filter, refresh request and output format. The launch-defaults command in the report reads preferences for the space whose catalog you viewed. In a plain report, it and the catalog follow-up commands keep `--plain`.
 
 Asks the selected manager for each application's model catalog for connectors that expose one: model
 ids, their variants and modes, each model's default variant, and the model the application runs by
