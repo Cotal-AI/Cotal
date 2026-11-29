@@ -138,7 +138,10 @@ See [Setup internals](setup-internals.md) for installation and update checks.
 
 After an npm upgrade, the first regular command refreshes the plugin copies before accepting the new release.
 Setup, skill installation, and refresh share a machine-local lock through their final checks.
-A shadowing local or project install produces a warning with the uninstall command; failure to update the user-scope install remains an error.
+A shadowing local or project install produces a warning with the uninstall command.
+If `claude` is not on `PATH` and Desktop's bundled Code executable is unavailable, the update leaves the installed plugins unchanged.
+`cotal status` reports a stale installed plugin and how to refresh it. Run `cotal update` from a shell that has `claude`, then reopen Claude Code.
+If Claude Code can run but a user-scope plugin fails to update, the command still reports an error.
 `cotal status` checks loaded payload contents and manifest versions, rather than trusting older installation metadata alone.
 See [Plugin refresh](claude-connector-reference.mdx#plugin-refresh) for installation details.
 

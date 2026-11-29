@@ -276,6 +276,7 @@ In PowerShell or Command Prompt, use `cotal.cmd` in place of `cotal` in the foll
 Run `cotal daemon status` to check the machine daemon. A daemon that is not running can still have an installed service.
 If you installed the machine daemon, run `cotal daemon uninstall` from the installation that owns it before removing any CLI files.
 In a script, use `cotal daemon uninstall --yes`. If you installed with `--daemon-home`, pass the same option and directory to both daemon commands.
+If the daemon endpoint is busy, uninstall cannot confirm shutdown. Check the status for the same daemon home and retry from the owning installation if the service is still installed.
 If the daemon uninstall fails, resolve the error before continuing.
 
 For an npm installation on macOS or Linux, remove the package and any generation store created by `cotal update --self`:

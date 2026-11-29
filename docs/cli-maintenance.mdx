@@ -331,7 +331,7 @@ cotal manager stop [--with-agents] [--yes|--dry-run] [--space <s>]
 cotal manager restart [--with-agents] [--yes|--dry-run] [--space <s>]
 cotal manager status [--instance <full-id>] [--space <s>] [--json]
 cotal manager logs [--tail <n>] [--follow] [--space <s>]
-cotal manager install [--space <s>]
+cotal manager install [--dry-run] [--space <s>]
 cotal manager uninstall [--yes|--dry-run] [--space <s>]
 cotal manager reconcile ...
 cotal manager seats [--drain]
@@ -465,10 +465,12 @@ take their provider keys and harness folders from that environment, so one reach
 `--foreground` keeps the manager in this terminal until Ctrl-C, which stops it through its native
 stop. A unit or container you write that runs a manager uses `cotal manager start --foreground`.
 `cotal manager install` refuses `UNSUPPORTED` even with `--dry-run`, because a Cotal-written unit runs
-only a direct-process service. On Windows, run `cotal up` from the folder that hosts the local
-space to start its Manager. On Linux, the refusal names the `ExecStart=` line for a systemd user
-unit of your own. While a manager that `cotal up` started with no saved service runs, `install`
-refuses it as `stop` does and names `cotal down`.
+only a direct-process service. Without `--dry-run`, it names the `ExecStart=` line for a systemd user
+unit of your own on Linux, or `cotal up` from the folder that hosts the local space on Windows.
+With `--dry-run`, it points to the service inventory in the requested space and output format.
+Following that advice starts nothing and works after `cotal down` stops the stack. While a manager
+that `cotal up` started with no saved service is running, `install` names `cotal down` instead,
+or a `cotal down --dry-run` preview if you asked for a preview.
 
 A manager that fails while it starts writes one last line that names the cause:
 `the manager did not start`, then the failure's code and message, the error it wraps and its
