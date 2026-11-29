@@ -1,5 +1,5 @@
 ---
-"cotal-ai": patch
+"@cotal-ai/cli": patch
 ---
 
-An offline `cotal update --self` puts a missing or damaged bundled connector back from the copy shipped with this command, and leaves every other extension in place.
+An offline `cotal update --self` restores missing or damaged bundled connectors from the shipped payloads and repairs missing or empty first-party runtime entries at the running version from npm's cache.
