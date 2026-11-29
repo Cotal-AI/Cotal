@@ -11,6 +11,7 @@ import {
   BASELINE_LIFECYCLE_ENDPOINT,
   assertLifecycleToken,
   EpEnvelopeError,
+  EP_UNANSWERED,
   unansweredRequest,
   type EpAttributedReply,
   type RegistryEndpointsInput,
@@ -992,7 +993,8 @@ export class MeshAgent extends EventEmitter {
 
   /** Named seat reads use presence to select a manager, never the class queue. Presence confers
    *  no authority: an instance route or manager-call exchange the caller cannot obtain remains
-   *  permission-denied. Other user-auth invocations keep their existing credential path. */
+   *  permission-denied. On a user-auth mesh a pending pause also selects the manager that relayed
+   *  it to this seat. Other invocations keep their existing credential path. */
   async invokeEndpoint(
     endpoint: string,
     command: string,
@@ -1002,6 +1004,11 @@ export class MeshAgent extends EventEmitter {
     let ownerInstance = opts.instanceId;
     const seatRead = endpoint === BASELINE_LIFECYCLE_ENDPOINT &&
       command === "inspect" && typeof args?.name === "string";
+    const pauseAnswer = this.config.userAuth?.bearerCmd !== undefined && this.config.managerInstanceId !== undefined &&
+      endpoint === BASELINE_LIFECYCLE_ENDPOINT && command === "run-answer" && opts.target?.mode === "self" &&
+      opts.instanceId === undefined && opts.classInstanceId === undefined && args?.amend !== true &&
+      (args?.endpoint === undefined || args.endpoint === endpoint) && this.turns.hasPendingPause(args?.runId, args?.stepKey);
+    if (pauseAnswer) ownerInstance = this.config.managerInstanceId;
     let selected: Presence | undefined;
     let dropBearer: (() => void) | undefined;
     if (seatRead) {
@@ -1022,7 +1029,7 @@ export class MeshAgent extends EventEmitter {
     }
     try {
       let reply: EpAttributedReply;
-      if (seatRead && this.config.userAuth) {
+      if ((seatRead || pauseAnswer) && this.config.userAuth) {
         const bearerCmd = this.config.userAuth.bearerCmd;
         if (!bearerCmd)
           throw new EpEnvelopeError("failed-precondition", `${command}: this agent's bearer comes from its host, which issues no manager-call bearer, so manager operations are unavailable`, undefined, "not-executed");
@@ -1046,8 +1053,11 @@ export class MeshAgent extends EventEmitter {
       return reply;
     } catch (error) {
       dropBearer?.();
-      if (seatRead && ownerInstance !== undefined && unansweredRequest(error))
-        throw new EpEnvelopeError("unavailable", `TARGET_UNAVAILABLE: manager instance ${ownerInstance} did not answer ${endpoint}.${command}`, (error as EpEnvelopeError).details, (error as EpEnvelopeError).outcome);
+      if ((seatRead || pauseAnswer) && ownerInstance !== undefined && error instanceof EpEnvelopeError && unansweredRequest(error)) {
+        const discoveryUnanswered = error.details?.some((d) => d.kind === EP_UNANSWERED && d.command === "describe");
+        throw new EpEnvelopeError("unavailable", `TARGET_UNAVAILABLE: manager instance ${ownerInstance} did not answer ${endpoint}.${command}`,
+          error.details, pauseAnswer && discoveryUnanswered ? "not-executed" : error.outcome);
+      }
       throw error;
     }
   }

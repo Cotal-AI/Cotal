@@ -56,7 +56,7 @@ type Envelope = {
   warnings: { code: string; message: string; target?: unknown }[];
   error?: { code: string; message: string; remedy?: string };
 };
-const sandboxEnv = (extra: NodeJS.ProcessEnv) => ({ ...HOST_ENV, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: xdg, COTAL_HOME: cotalHome, COTAL_SKIP_CONNECTOR_SEED: "1", ...extra });
+const sandboxEnv = (extra: NodeJS.ProcessEnv) => ({ ...HOST_ENV, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: xdg, COTAL_HOME: cotalHome, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", ...extra });
 function run(args: string[], extra: NodeJS.ProcessEnv = {}, cwd = home) {
   const r = spawnSync(process.execPath, [BIN, ...args], { cwd, env: sandboxEnv(extra), encoding: "utf8", timeout: 60_000 });
   const stdout = r.stdout ?? "";

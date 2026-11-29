@@ -27,6 +27,7 @@ if (!existsSync(BIN)) {
 const VERSION = (JSON.parse(readFileSync(join(import.meta.dirname, "..", "..", "..", "bin", "package.json"), "utf8")) as { version: string }).version;
 const { check, finish } = createSuite();
 const HOST_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_") && k !== "FORCE_COLOR" && k !== "NO_COLOR"));
+HOST_ENV.DO_NOT_TRACK = "1";
 const roots: string[] = [];
 process.on("exit", () => {
   for (const dir of roots) rmSync(dir, { recursive: true, force: true });
@@ -339,7 +340,13 @@ channels:
   const entryFailure = (error: { code?: string; message?: string; remedy?: string } | undefined) =>
     error?.code === "SCHEMA_INVALID" && error.message?.includes(`corrupt extensions manifest ${manifest}: invalid extension inventory entry at index 0`) === true && error.remedy === repair;
   const pkg = { pkg: "example-extension", version: "1.0.0" };
-  for (const entry of [null, {}, pkg, { ...pkg, commands: [null] }, { pkg: pkg.pkg, commands: [] }, { ...pkg, commands: [], version: "" }, { ...pkg, commands: [], version: 1 }]) {
+  const row = { ...pkg, commands: [] };
+  for (const entry of [
+    null, {}, pkg, { ...pkg, commands: [null] }, { pkg: pkg.pkg, commands: [] }, { ...row, version: "" }, { ...row, version: 1 },
+    { ...row, provides: {} }, { ...row, provides: [null] }, { ...row, provides: [{ kind: "command" }] },
+    { ...row, provides: [{ name: "inspect" }] }, { ...pkg, commands: [{ name: "" }] },
+    { ...row, version: " \t" }, { ...row, provides: [{ kind: "command", name: "  " }] },
+  ]) {
     const body = `${JSON.stringify({ extensions: [entry] })}\n`;
     writeFileSync(manifest, body);
     for (const [command, args] of [["space", ["space", "--json"]], ["ext", ["ext", "list", "--json"]]] as const) {

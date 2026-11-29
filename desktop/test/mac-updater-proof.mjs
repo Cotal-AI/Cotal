@@ -250,7 +250,12 @@ try {
   await ax('settings');
   await until('Restart action', () => ax('text', 'settings-update-summary'), text => text.includes('Restart to update'));
   if (hiddenApply) await ax('close');
-  else await ax('click', 'restart-update');
+  else {
+    assert.ok((await run(node, [cli, 'update', '--auto', 'off'])).includes('Automatic updates: off'));
+    await ax('click', 'check-updates');
+    await until('manual update available with automatic updates off', () => ax('text', 'settings-update-summary'), text => text.includes('Automatic updates are off. Choose Restart to update.'));
+    await ax('click', 'restart-update');
+  }
   await until('target app bundle replaced', async () => installed(), version => version === '0.164.9');
   const held = await until('real launchd watcher holds old occupied service', () => call('daemon', 'status'), reply => reply.ok && reply.result.version === '0.164.8' && reply.result.generation?.waiting?.includes('seat'));
   assert.equal(held.result.pid, occupiedDaemon.pid);
@@ -261,6 +266,12 @@ try {
   await seat.stop(manager.instanceId); seat = undefined;
   await until('target service and ready Manager', () => call('daemon', 'status'), reply => reply.ok && reply.result.version === '0.164.9' && reply.result.managers?.every(item => item.state === 'answering' && item.connectors?.some(connector => connector.state === 'available')));
   await until('app confirms updated target', () => ax('text', 'applied-update'), text => text === 'Updated to Cotal 0.164.9.');
+  if (!hiddenApply) {
+    await ax('settings');
+    await ax('click', 'check-updates');
+    await until('updated app still reports automatic updates are off', () => ax('text', 'settings-update-summary'), text => text === 'Automatic updates are off. You are up to date.');
+    record('explicit replacement with automatic updates off', { version: installed() });
+  }
   await quitApp('first target app exited');
   await run('/usr/bin/open', ['-n', app]);
   await until('second target start visible', () => ax('describe'), value => value.visible);

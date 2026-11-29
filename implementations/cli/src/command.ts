@@ -770,6 +770,8 @@ function parseRefusal(error: Error & { code?: string }, cmd: Command, rest: read
       const value = flag.type === "string" ? " and its value, if any" : "";
       return { message: reason, remedy: `drop the unknown option${value}; --${flag.name} is already set` };
     }
+    if (cmd.name === "help" && !spellings && metadataPositionals(cmd, rest).positionals.length === 0)
+      return { message: reason, remedy: "drop the unknown option to list the commands" };
     const message = spellings ? `${reason} - did you mean ${spellings}?` : reason;
     const personaSeparator = cmd.name === "persona" && !operandsFull() ? personaSeparatorRemedy(cmd, rest) : undefined;
     const remedy = personaSeparator ?? (cmd.name === "completion" ? "drop the unknown option"

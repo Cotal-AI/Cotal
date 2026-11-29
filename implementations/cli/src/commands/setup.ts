@@ -302,7 +302,7 @@ async function runSkillsOnly(): Promise<void> {
 function destinationOf(value: string): Destination {
   if (value === "local" || value === "self-hosted") return value;
   if (value === "cloud")
-    throw new CommandFailure("refused", "UNSUPPORTED", "setup has no separate Cloud destination: a Cloud space is set up as a registered space", { remedy: "sign in with `cotal login`, which registers your Cloud spaces here (`cotal space` lists them), then run `cotal setup --destination self-hosted --space <name>`" });
+    throw new CommandFailure("refused", "UNSUPPORTED", "setup has no separate Cloud destination: a Cloud space is set up as a registered space", { remedy: "`cotal space` lists registered spaces. If your Cloud space is missing, sign in with `cotal login`. In your original setup command, replace `--destination cloud` with `--destination self-hosted`, use `--space <name>` for the registered space, and keep your other options. For scripted setup, include `--harness <connector>` and `--project <dir>` if missing" });
   throw localDiagnostic(usage(`--destination ${value} is not a destination: pass local or self-hosted`));
 }
 
