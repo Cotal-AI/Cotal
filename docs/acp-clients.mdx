@@ -50,11 +50,14 @@ An entry that already runs `cotal acp` for the space, such as one you added by h
 In T3 Code, setup uses a different provider ID if another provider already has the ID Cotal would use.
 Setup keeps your other settings, and in Zed it keeps your comments.
 Before it changes a settings file, it copies it next to the original as `settings.json.cotal-backup-<time>`.
+Setup and update refuse a settings file that is not valid UTF-8 and leave its bytes unchanged. Save it as UTF-8 before retrying.
 Both apps load the change without a restart.
 When a settings file cannot be read or written, setup says which one and why, saves the rest, and reports the run as partial.
 
 `cotal update` points every Cotal entry at the Cotal it installed, for example after Cotal moved to another folder.
 It leaves other Zed agents unchanged, even if they use the same `acp --space` arguments.
+If update refuses a client settings file, correct the reported problem and repeat the original update command. You do not need to set up the space again.
+When the client refreshes fail for the same classified reason, regular update telemetry records that code without the settings path or text. It assigns no common code to different failures.
 `cotal status` lists the spaces each client reaches, and shows an entry whose command is gone.
 
 To add an entry by hand, give the absolute path of `cotal` (`command -v cotal` prints it) and `acp --space <name>` as its arguments.
