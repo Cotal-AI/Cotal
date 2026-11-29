@@ -59,11 +59,8 @@ export function extensionVersions(): ExtensionVersion[] {
  *  report can say its list is incomplete rather than empty. */
 export function readExtensionVersions(): { versions: ExtensionVersion[]; unreadable?: string; unreadableSelection?: true; remedy?: string } {
   try {
-    const versions = loadExtensionsManifest().extensions.map((entry, index) => {
+    const versions = loadExtensionsManifest().extensions.map((entry) => {
       const refs = extensionProvides(entry);
-      if (!Array.isArray(refs) || refs.some((ref) => typeof ref?.name !== "string" || !ref.name)) {
-        throw new Error(`invalid extension inventory entry at index ${index}: expected named contributions`);
-      }
       return { label: [...new Set(refs.map((ref) => ref.name))].join(", ") || entry.pkg, version: entry.version, pkg: entry.pkg };
     });
     return { versions };
