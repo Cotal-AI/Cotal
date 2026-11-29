@@ -453,12 +453,13 @@ function jwtCacheUntil(jwt: string, now: number): number {
  *  The JWT is held in memory within the bounds above and never written anywhere; a failure is
  *  never held, so a rate-limited or unreachable IdP is retried on the next call. Concurrent
  *  callers without a cancel signal share one proof fetch; a cancellable call makes its own fetch,
- *  so one caller's abort rejects nobody else. */
-async function fetchIdpJwtResponse(idpUrl: string, sessionToken: string, cancel?: AbortSignal): Promise<IdpJwtResult> {
+ *  so one caller's abort rejects nobody else. `fresh` skips both the held JWT and a fetch another
+ *  caller already started, for a check that must see a revocation at once. */
+async function fetchIdpJwtResponse(idpUrl: string, sessionToken: string, cancel?: AbortSignal, fresh = false): Promise<IdpJwtResult> {
   const base = normalizeIdpUrl(idpUrl);
   const key = `${base}\0${sessionToken}`;
   const now = Date.now();
-  const hit = jwtCache.get(key);
+  const hit = fresh ? undefined : jwtCache.get(key);
   if (hit) {
     if ("inflight" in hit) {
       if (!cancel) return hit.inflight;
@@ -523,8 +524,8 @@ async function fetchIdpJwtUncached(base: string, sessionToken: string, cancel?: 
   }
 }
 
-export async function fetchIdpJwt(idpUrl: string, sessionToken: string, signal?: AbortSignal): Promise<string> {
-  return (await fetchIdpJwtResponse(idpUrl, sessionToken, signal)).jwt;
+export async function fetchIdpJwt(idpUrl: string, sessionToken: string, signal?: AbortSignal, fresh = false): Promise<string> {
+  return (await fetchIdpJwtResponse(idpUrl, sessionToken, signal, fresh)).jwt;
 }
 
 /** Optional expected identity claims checked before a staged login can be committed.
@@ -772,7 +773,7 @@ export async function requestAccountMachine(opts: {
   metadata?: { name: string; platform: "linux" | "darwin" | "win32"; daemonVersion: string; managers: readonly { spaceId: string; instanceId: string }[]; managerStartFailures?: readonly { spaceId: string; code: string; message?: string; action: "repair" | "sign-in" | "none" }[]; vitals?: { sampledAt: string; cpu: { logicalCount: number; utilisationPercent: number; intervalMs: number; load1?: number; load5?: number; load15?: number }; memory: { totalBytes: number; availableBytes: number }; filesystems: Array<{ mount: string; totalBytes: number; freeBytes: number }>; uptimeSeconds: number }; capabilities?: readonly string[]; repair?: object };
   etag?: string; signal?: AbortSignal;
   intent?: { spaceId: string; enabled: boolean; expectedRevision: number };
-}): Promise<{ status: number; etag?: string; body?: unknown }> {
+}): Promise<{ status: number; etag?: string; body?: unknown; retryAfterMs?: number }> {
   const idp = normalizeIdpUrl(opts.idpUrl);
   if (!/^[0-9a-f-]{36}$/.test(opts.machineId)) throw new Error("invalid computer identity");
   const session = requireIdpSession(opts.dir, idp);
@@ -795,7 +796,32 @@ export async function requestAccountMachine(opts: {
   if (body !== undefined && Buffer.byteLength(body, "utf8") > 16384) throw new Error("invalid computer registration exceeds 16384 bytes");
   const response = await idpFetch(url, { method: opts.method, headers, redirect: "manual", ...(opts.method === "PUT" ? { body } : {}) }, opts.signal);
   const etag = response.headers.get("etag");
-  return { status: response.status, ...(etag ? { etag } : {}), ...(response.ok ? { body: await idpJson<unknown>(url, response, opts.signal) } : {}) };
+  // A refusal can name a removed computer. Other error bodies stay unread.
+  const errorBody = !response.ok && (response.status === 401 || response.status === 403 || response.status === 404)
+    ? await readAccountRefusal(response) : undefined;
+  const retryAfterMs = response.status === 429 ? accountRetryAfterHeader(response.headers.get("retry-after")) : undefined;
+  return { status: response.status, ...(etag ? { etag } : {}), ...(response.ok ? { body: await idpJson<unknown>(url, response, opts.signal) } : {}), ...(errorBody ? { body: errorBody } : {}), ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) };
+}
+
+/** A delay in seconds, or an HTTP date, as milliseconds from now. Absent when the header is not usable. */
+function accountRetryAfterHeader(header: string | null): number | undefined {
+  const value = header?.trim();
+  if (!value) return undefined;
+  if (/^\d+$/.test(value)) return Number(value) * 1000;
+  const at = Date.parse(value);
+  return Number.isFinite(at) ? Math.max(0, at - Date.now()) : undefined;
+}
+
+/** A small JSON refusal, or nothing. A body that is not JSON, or is too large, is discarded. */
+async function readAccountRefusal(response: Response): Promise<unknown> {
+  const text = await response.text().catch(() => "");
+  if (!text || text.length > 4096) return undefined;
+  try {
+    const body: unknown = JSON.parse(text);
+    return body && typeof body === "object" && !Array.isArray(body) ? body : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 interface PrepareCatalogOpts {
