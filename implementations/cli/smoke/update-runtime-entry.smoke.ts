@@ -179,8 +179,8 @@ function stagePackedCli(assert: typeof strictAssert, repo: string, home: string,
       symlinkSync(join(src!, name), join(dest!, name), "dir");
   }
   const cliSource = join(repo, "implementations/cli");
-  cpSync(join(cliSource, "dist"), join(cliPkg, "dist"), { recursive: true });
-  cpSync(join(cliSource, "package.json"), join(cliPkg, "package.json"));
+  for (const name of ["dist", "package.json", "cotal-skills"])
+    cpSync(join(cliSource, name), join(cliPkg, name), { recursive: true });
   symlinkSync(join(cliSource, "node_modules"), join(cliPkg, "node_modules"), "dir");
   const entry = join(installed, "dist/cotal.js");
   const bin = join(home, "prefix/bin");
@@ -313,6 +313,7 @@ async function assertIndependentOfflineRepairs(assert: typeof strictAssert, fixt
 const { join } = require('node:path');
 const args = process.argv.slice(2);
 if (args[0] === '--version') console.log('2.1.295 (Claude Code)');
+if (args[0] === 'plugin' && args[1] === 'marketplace' && args[2] === 'list') console.log('[]');
 if (args[0] === 'plugin' && args[1] === 'list') console.log(JSON.stringify(['cotal', 'cotal-skills'].map(name => ({
   id: name + '@cotal-mesh', scope: 'user', enabled: true, readFromFolder: join(process.env.COTAL_HOME, 'claude-plugin', name),
 }))));
