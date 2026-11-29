@@ -726,7 +726,10 @@ if (process.argv[2] === "__daemon-auth-service") {
       check("an invalid manifest is reported and the live lanes are kept",
         host.out.join("").slice(mark).includes("keeping the 2 lane(s) already open"), host.out.join("").slice(mark).trim().slice(0, 200));
       const stillUp = await loadAll(spaces.slice(0, 2), 2, 4);
-      check("both lanes still answer after the invalid manifest", stillUp.ok === stillUp.attempts, stillUp.byReason);
+      const denials = stillUp.ok === stillUp.attempts ? [] : host.out.join("").slice(mark).split("\n")
+        .filter((line) => line.includes("outcome=denied")).slice(-16);
+      check("both lanes still answer after the invalid manifest", stillUp.ok === stillUp.attempts,
+        denials.length > 0 ? { byReason: stillUp.byReason, denials } : stillUp.byReason);
 
       // ---- the manifest grammar ---------------------------------------------------------------------
       for (const [why, text] of [
