@@ -80,6 +80,8 @@ const agentApps = new AgentApps({
 let updateStatus: UpdateStatus | undefined;
 let appUpdate: AppUpdate | undefined;
 let autoUpdates: boolean | undefined;
+const APP_CHECK_INTERVAL = 60 * 60_000;
+const APP_CHECK_RETRY = 5 * 60_000;
 let nextAppCheck = 0;
 let appCheckRunning = false;
 let manualCheckRunning = false;
@@ -158,17 +160,24 @@ function appUpdaterConfigured(): boolean { return appUpdate !== undefined && app
 async function checkAppUpdates(manual = false): Promise<void> {
   if (appCheckRunning || appApplyRunning || appMoveRunning || (!manual && (manualCheckRunning || Date.now() < nextAppCheck))) return;
   appCheckRunning = true;
-  nextAppCheck = Date.now() + 86_400_000;
   renderSettings();
+  let interval = APP_CHECK_RETRY;
   try {
     appUpdate = await invoke<AppUpdate>("app_update_check", { manual });
+    if (appUpdate.phase === "unconfigured") interval = 86_400_000;
+    else if (["current", "available", "ready"].includes(appUpdate.phase)) interval = APP_CHECK_INTERVAL;
     if (appUpdate.phase === "current" && (appliedUpdate?.phase === "failed" || appliedUpdate?.target !== appVersion)) appliedUpdate = undefined;
     if (appUpdaterConfigured()) await readAutoUpdates();
   } catch (error) {
     if (manual) throw error;
     text("settings-message", error instanceof Error ? error.message : String(error));
     return;
-  } finally { appCheckRunning = false; if (!manual) acknowledgedCheck = false; renderSettings(); }
+  } finally {
+    nextAppCheck = Date.now() + interval;
+    appCheckRunning = false;
+    if (!manual) acknowledgedCheck = false;
+    renderSettings();
+  }
   if (!manual && appUpdate?.phase === "available") await applyAppUpdate(false, appliedUpdate?.phase === "failed");
 }
 let daemonVersion = "Unavailable";

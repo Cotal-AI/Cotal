@@ -74,6 +74,7 @@ mod disabled_tests {
 #[cfg(all(cotal_updater, not(target_os = "linux")))]
 mod configured {
     use super::UpdateView;
+    use crate::update_check_time::{cached_success, last_success};
     use crate::{app::RequestSlots, app_activity::Activity, DesktopRequest};
     use std::{fs, io::{Read, Write}, sync::Mutex, time::{Duration, SystemTime, UNIX_EPOCH}};
     use serde::{Deserialize, Serialize};
@@ -82,7 +83,6 @@ mod configured {
     use tokio::sync::Mutex as AsyncMutex;
 
     use super::ENDPOINT;
-    const DAY: u64 = 86_400_000;
     struct Pending { view: UpdateView, update: Option<Update>, bytes: Option<Vec<u8>> }
     pub struct Updates { gate: AsyncMutex<()>, pending: Mutex<Pending>, receipt: Mutex<Option<Result<Receipt, String>>> }
     impl Default for Updates {
@@ -107,7 +107,7 @@ mod configured {
         file.take(262_145).read_to_end(&mut bytes).map_err(|error| error.to_string())?;
         if bytes.len() > 262_144 { return Err("Desktop update cache is too large.".into()); }
         let cache: Cache = serde_json::from_slice(&bytes).map_err(|_| "Desktop update cache is invalid.")?;
-        if cache.v != 1 || cache.checked_at > now() { return Err("Desktop update cache is unsupported.".into()); }
+        if !matches!(cache.v, 1 | 2) || cache.checked_at > now() { return Err("Desktop update cache is unsupported.".into()); }
         let updater = app.updater_builder().endpoints(vec![ENDPOINT.parse().map_err(|_| "Invalid compiled updater endpoint.")?])
             .map_err(|error| error.to_string())?.build().map_err(|error| error.to_string())?;
         let restored = cache.release.map(|release| updater.restore_update(release)).transpose().map_err(|error| error.to_string())?.flatten();
@@ -121,7 +121,7 @@ mod configured {
             };
             pending.view.reason = cache.reason;
             pending.view.version = restored.as_ref().map(|update| update.version.clone());
-            pending.view.checked_at = Some(cache.checked_at);
+            pending.view.checked_at = cached_success(cache.v, &cache.phase, cache.checked_at);
             pending.update = restored;
         })?;
         Ok(state)
@@ -159,7 +159,6 @@ mod configured {
                             if receipt.phase == "installed" {
                                 pending.view.phase = "current";
                                 pending.view.version = None;
-                                pending.view.checked_at = Some(now());
                                 pending.update = None;
                                 pending.bytes = None;
                             }
@@ -183,7 +182,7 @@ mod configured {
         state
     }
     fn save(app: &AppHandle, state: &Updates) -> Result<(), String> {
-        let cache = with_pending(state, |pending| Cache { v: 1, checked_at: pending.view.checked_at.unwrap_or(0), phase: pending.view.phase.into(), reason: pending.view.reason.clone(), release: pending.update.as_ref().map(|update| update.raw_json.clone()) })?;
+        let cache = with_pending(state, |pending| Cache { v: 2, checked_at: pending.view.checked_at.unwrap_or(0), phase: pending.view.phase.into(), reason: pending.view.reason.clone(), release: pending.update.as_ref().map(|update| update.raw_json.clone()) })?;
         let path = app.path().app_config_dir().map_err(|error| error.to_string())?.join("desktop-update.json");
         fs::create_dir_all(path.parent().ok_or("Desktop update cache directory is unavailable.")?).map_err(|error| error.to_string())?;
         let temporary = path.with_extension(format!("{}.{}.new", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).map_err(|error| error.to_string())?.as_nanos()));
@@ -208,10 +207,8 @@ mod configured {
         Ok(view)
     }
 
-    pub async fn check(app: AppHandle, state: &Updates, manual: bool) -> Result<UpdateView, String> {
+    pub async fn check(app: AppHandle, state: &Updates) -> Result<UpdateView, String> {
         let _guard = state.gate.try_lock().map_err(|_| "A desktop update check or download is already running.")?;
-        let previous = with_pending(&state, |pending| pending.view.clone())?;
-        if !manual && previous.checked_at.is_some_and(|checked| now().saturating_sub(checked) < DAY) { return Ok(previous); }
         with_pending(&state, |pending| { pending.view.phase = "checking"; pending.view.reason = None; })?;
         publish(&app, &state)?;
         let result = match app.updater_builder().endpoints(vec![ENDPOINT.parse().map_err(|_| "Invalid compiled updater endpoint.")?]) {
@@ -222,7 +219,7 @@ mod configured {
             Err(error) => Err(error),
         };
         with_pending(&state, |pending| {
-            pending.view.checked_at = Some(now());
+            pending.view.checked_at = last_success(pending.view.checked_at, result.is_ok().then(now));
             match result {
                 Ok(Some(update)) => {
                     let same = pending.update.as_ref().is_some_and(|held| held.version == update.version && held.signature == update.signature && held.download_url == update.download_url);
@@ -495,7 +492,9 @@ pub use configured::{load, reopen};
 #[cfg(all(cotal_updater, not(target_os = "linux")))]
 #[tauri::command]
 pub async fn app_update_check(app: tauri::AppHandle, state: tauri::State<'_, configured::Updates>, manual: bool) -> Result<UpdateView, String> {
-    configured::check(app, &state, manual).await
+    // The renderer schedules automatic requests. Both request kinds check the manifest here.
+    let _ = manual;
+    configured::check(app, &state).await
 }
 
 #[cfg(all(cotal_updater, not(target_os = "linux")))]
