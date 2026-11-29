@@ -650,6 +650,27 @@ export const scenarios = [
     expect: async page => { assert.deepEqual(await page.evaluate(() => window.__renderState.appChecks), [{ manual: false }, { manual: true }]); },
   })),
 
+  { name: "app-updater-unreadable-preference", state: { installed: true, signedIn: true, connected: true, policyError: true,
+      appUpdate: { phase: "available", version: "0.161.0" } },
+    act: page => page.getByRole("tab", { name: "Settings" }).click(),
+    expect: async page => {
+      const summary = page.locator("#settings-update-summary");
+      const retry = page.getByRole("button", { name: "Check again", exact: true });
+      await retry.waitFor();
+      assert.match(await summary.textContent(), /Version 0\.161\.0 is available.*Could not read the automatic update preference/);
+      assert.doesNotMatch(await summary.textContent(), /Automatic updates are off/);
+      assert.equal(await page.locator("#update-preference-switch").isVisible(), false);
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies ?? []), []);
+      await page.getByRole("button", { name: "Restart to update" }).click();
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies), [{ explicit: true }]);
+      await page.evaluate(() => { window.__renderState.policyError = false; });
+      await retry.click();
+      await page.getByRole("button", { name: "Check now", exact: true }).waitFor();
+      assert.doesNotMatch(await summary.textContent(), /Could not read/);
+      assert.equal(await page.locator("#update-preference").isChecked(), true);
+      assert.equal(await page.evaluate(() => window.__renderState.appChecks.at(-1).manual), true);
+    } },
+
   ...["checking", "current", "downloading", "ready", "preparing", "unconfigured", "failed", "off"].map(phase => ({
     name: `app-updater-${phase}`,
     state: { installed: true, signedIn: true, connected: true, autoUpdates: phase !== "off", update,

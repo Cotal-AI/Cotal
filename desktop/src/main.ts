@@ -1,4 +1,4 @@
-import { renderAppUpdate, appUpdateNotice, appliedUpdateSummary, type AppUpdate, type AppUpdateReceipt } from "./app-update";
+import { renderAppUpdate, appUpdateNotice, appliedUpdateSummary, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference } from "./app-update";
 import { listen } from "@tauri-apps/api/event";
 import { renderAgents, runningAgentNamesInSpaces, shownAgentName, applicationName, type AgentAction, type LocalAgent } from "./agents";
 import { AgentApps } from "./agent-apps";
@@ -79,7 +79,7 @@ const agentApps = new AgentApps({
 });
 let updateStatus: UpdateStatus | undefined;
 let appUpdate: AppUpdate | undefined;
-let autoUpdates: boolean | undefined;
+let autoUpdates: AutomaticUpdatePreference;
 const APP_CHECK_INTERVAL = 60 * 60_000;
 const APP_CHECK_RETRY = 5 * 60_000;
 let nextAppCheck = 0;
@@ -90,7 +90,6 @@ let appApplyRunning = false;
 let appMoveRunning = false;
 const busyCheckMessage = "Finish the current operation, then check for updates again.";
 const updatingCheckMessage = "An app update or move is already in progress.";
-const updatePolicyUnavailable = "Could not read the automatic update preference.";
 let nextAppApplyTick = 0;
 let appliedUpdate: AppUpdateReceipt | undefined;
 let serviceStatus: Record<string, unknown> | undefined;
@@ -137,7 +136,7 @@ function renderConnectionTitle(title: string, surface: SurfaceState): void {
 }
 async function applyAppUpdate(explicit = false, tick = false): Promise<void> {
   if (tick && Date.now() < nextAppApplyTick) return;
-  if (appApplyRunning || appCheckRunning || manualCheckRunning || appMoveRunning || busy || loginActive || setupActive || !["darwin", "win32"].includes(appPlatform) || (!explicit && !autoUpdates) || !appUpdate?.version || appUpdate.moveRequired) return;
+  if (appApplyRunning || appCheckRunning || manualCheckRunning || appMoveRunning || busy || loginActive || setupActive || !["darwin", "win32"].includes(appPlatform) || (!explicit && autoUpdates !== true) || !appUpdate?.version || appUpdate.moveRequired) return;
   appApplyRunning = true;
   if (explicit) { appliedUpdate = undefined; text("settings-message", ""); }
   renderSettings();
@@ -150,10 +149,8 @@ async function readAutoUpdates(): Promise<void> {
     const policy = await request({ op: "update-policy" });
     if (typeof policy.auto !== "boolean") throw new Error("The automatic update preference is unavailable.");
     autoUpdates = policy.auto;
-    if (el("settings-message").textContent === updatePolicyUnavailable) text("settings-message", "");
   } catch {
-    autoUpdates = undefined;
-    if (!el("settings-message").textContent) text("settings-message", updatePolicyUnavailable);
+    autoUpdates = "unreadable";
   }
 }
 function appUpdaterConfigured(): boolean { return appUpdate !== undefined && appUpdate.phase !== "unconfigured"; }
@@ -243,7 +240,7 @@ function renderSettings(): void {
   if (checking) {
     text("settings-update-summary", acknowledgedCheck ? "Already checking for updates…" : "Checking for updates…");
     el("settings-update-summary").dataset.updateState = "checking";
-  } else if (appUpdaterConfigured()) renderAppUpdate(el("settings-update-summary"), appUpdate!, autoUpdates === true);
+  } else if (appUpdaterConfigured()) renderAppUpdate(el("settings-update-summary"), appUpdate!, autoUpdates);
   else {
     text("settings-update-summary", updateStatus ? updateSummary(updateStatus, appVersion ?? "") : appVersion ? `Version ${appVersion}` : "");
     delete el("settings-update-summary").dataset.updateState;
@@ -256,8 +253,12 @@ function renderSettings(): void {
   const policy = updatePolicy(updateStatus?.channel, appPlatform, appUpdaterConfigured());
   text("update-preference-label", policy.label);
   text("update-policy", appUpdate?.phase === "unconfigured" ? updateStatus?.channel === "npm" ? `${policy.description} This build updates through the installer.` : "Cotal tells you here when a new version is out. This build updates through the installer." : policy.description);
-  el<HTMLInputElement>("update-preference").checked = appUpdaterConfigured() ? autoUpdates !== false : policy.label === "Install updates automatically" ? updateStatus?.automatic === true : updateStatus?.notify !== false;
-  el<HTMLInputElement>("update-preference").disabled = busy || (appUpdaterConfigured() && autoUpdates === undefined);
+  const preference = el<HTMLInputElement>("update-preference");
+  const unknownPreference = appUpdaterConfigured() && typeof autoUpdates !== "boolean";
+  preference.checked = appUpdaterConfigured() ? autoUpdates === true : policy.label === "Install updates automatically" ? updateStatus?.automatic === true : updateStatus?.notify !== false;
+  preference.disabled = busy || unknownPreference;
+  el("update-preference-switch").hidden = unknownPreference;
+  text("check-updates", appUpdaterConfigured() && autoUpdates === "unreadable" ? "Check again" : "Check now");
   const offered = offeredVersion();
   const available = appVersion && newerVersion(offered, appVersion);
   if (available && offered && (!el("update-banner").hidden || (!moveRequired && !canRestart)) && releaseVersion !== offered && releaseLoading !== offered && releaseFailed !== offered) void loadRelease(offered);
@@ -1504,7 +1505,9 @@ el("move-update").addEventListener("click", async () => {
 });
 el("check-updates").addEventListener("click", () => void manualUpdateCheck());
 el("update-preference").addEventListener("change", () => {
-  const enabled = el<HTMLInputElement>("update-preference").checked;
+  const preference = el<HTMLInputElement>("update-preference");
+  if (preference.disabled) return;
+  const enabled = preference.checked;
   const policy = updatePolicy(updateStatus?.channel, appPlatform, appUpdaterConfigured());
   void settingsAction(appUpdaterConfigured() ? { op: "update-policy", auto: enabled } : { op: "update-settings", ...(policy.label === "Install updates automatically" ? { auto: enabled } : { notify: enabled }) });
 });
