@@ -974,6 +974,16 @@ try {
       check(`${label} in an empty folder names the selected legacy stack's space, its root and \`${again}\` there`,
         r.error?.code === "TARGET_NOT_FOUND" && Boolean(r.error.message?.includes(`the selected space "lgs" is a stack rooted at ${lg}`)) && [again, `pnpm ${again}`].some((command) => r.error?.remedy === `run \`${command}\` from ${lg}`), r);
     }
+    // The parser supplies an array for a repeatable flag even though ParsedArgs types values as scalars.
+    const preserve = await bareDownIn(empty, { space: "lgs", "preserve-state": true, "store-dir": "broker", "session-store": ["first store", "second"] } as unknown as Record<string, string | boolean>);
+    const quote = process.platform === "win32" ? '"' : "'";
+    check("a preserved stop from another folder keeps the broker and both transcript stores at their original paths",
+      preserve.error?.code === "TARGET_NOT_FOUND" && ["broker", "first store", "second"].every((name, i) => {
+        const path = join(empty, name), flag = i ? "session-store" : "store-dir";
+        return preserve.error?.remedy?.includes(`--${flag}=${path}`) || preserve.error?.remedy?.includes(`--${flag}=${quote}${path}${quote}`);
+      }), preserve);
+    const unsafe = await bareDownIn(empty, { space: "lgs", "preserve-state": true, "store-dir": "line\nbreak" });
+    check("a path that cannot be shown on one line never yields a reduced stop command", unsafe.error?.code === "TARGET_NOT_FOUND" && unsafe.error.remedy?.includes("same store selections") === true && !unsafe.error.remedy.includes(" down"), unsafe);
     // A regular file now at the recorded root cannot be the folder to run `down` from: the remedy
     // names it and the step to restore the original folder, from a folder with no stack and from one
     // with its own.
