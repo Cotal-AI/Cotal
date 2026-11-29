@@ -8,6 +8,7 @@ pub mod app;
 mod native_presence;
 #[cfg(feature = "desktop")]
 pub mod updater;
+pub mod linux_package;
 #[cfg(any(test, all(feature = "desktop", cotal_updater, not(target_os = "linux"))))]
 mod update_check_time;
 pub mod app_activity;
@@ -35,6 +36,9 @@ pub enum DesktopRequest {
     UpdateCheck {},
     #[serde(rename = "update-release")]
     UpdateRelease { version: String },
+    /// The newest released desktop version, read from the release feed without the background service (#11267).
+    #[serde(rename = "update-latest")]
+    UpdateLatest {},
     #[serde(rename = "update-settings")]
     UpdateSettings {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -360,6 +364,9 @@ mod tests {
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"update-check","force":true}"#).is_err());
         assert!(DesktopRequest::UpdateRelease { version: "0.160.5".into() }.validate().is_ok());
         assert!(DesktopRequest::UpdateRelease { version: "../latest".into() }.validate().is_err());
+        let latest: DesktopRequest = serde_json::from_str(r#"{"op":"update-latest"}"#).unwrap();
+        assert!(latest.validate().is_ok());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"update-latest","url":"https://evil.example"}"#).is_err(), "the feed address is never supplied by the window");
         // Names are stdin JSON values, never concatenated into argv or interpreted by a shell.
     }
     #[test]

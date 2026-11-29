@@ -479,6 +479,11 @@ jobs:
             grep -E 'share/applications/.*\.desktop' "$manifest"
             grep -E 'share/icons/.*\.png' "$manifest"
           done
+          # Each package names its own format, so Check now offers the matching download (#11267).
+          deb_format=$(dpkg-deb --fsys-tarfile "$deb" | tar -xO ./usr/lib/Cotal/package-format)
+          rpm_format=$(rpm2cpio "$rpm" | cpio -i --quiet --to-stdout ./usr/lib/Cotal/package-format)
+          echo "deb marker: $deb_format, rpm marker: $rpm_format"
+          test "$deb_format" = deb && test "$rpm_format" = rpm
       - name: Verify the cotal command from the Linux deb
         if: runner.os == 'Linux'
         run: |

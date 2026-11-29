@@ -361,7 +361,8 @@ pub fn run() {
             crate::updater::app_update_check,
             crate::updater::app_update_download,
             crate::updater::app_update_apply,
-            crate::updater::app_update_receipt
+            crate::updater::app_update_receipt,
+            crate::linux_package::linux_package_format
         ])
         .setup(|app| {
             #[cfg(all(cotal_updater, not(target_os = "linux")))]
