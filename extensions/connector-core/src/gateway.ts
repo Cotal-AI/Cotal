@@ -82,9 +82,9 @@ export interface GatewayHost {
    *  only their approved selection within their current access. Pass that error the space this
    *  connection is bound to when the caller cannot name it. `approvalId` is an untrusted resume
    *  handle, never proof of approval. Bind it to this account, name and unchanged request, and do not
-   *  reuse an issued approval for another connection. `space`, when the native schema offers it, is
-   *  the registered mesh the caller named. Omit it to keep the embedder's default resolution. A
-   *  present value is already a non-blank token; resolve that mesh or refuse, and never substitute
+   *  reuse an issued approval for another connection. `space`, when the schema offers it, is the
+   *  mesh the caller named. When omitted, use the embedder's default resolution. A present value
+   *  is already a non-blank token. Resolve that mesh or refuse, and never substitute
    *  another space's pending or live identity. */
   open(account: string, name: string, context?: string, selection?: ConversationSelection, approvalId?: string, space?: string): Promise<GatewayConnection>;
   /** The connection `id` if `account` owns it, otherwise undefined. Never a default. Throw, with the
@@ -233,8 +233,8 @@ export interface GatewayOptions {
   /** `cotal_connect` takes the channels, role and capabilities a connection requests
    *  within the person's own access, and hands the canonical selection to {@link GatewayHost.open}. */
   selection?: boolean;
-  /** A native embedder accepts an optional registered space name and passes it to
-   *  {@link GatewayHost.open}. Hosted OAuth is bound to one space, so this stays off there. */
+  /** Let `cotal_connect` name a space and pass it to {@link GatewayHost.open}. A hosted embedder
+   *  may enable this when it checks membership and approval for the chosen space. */
   space?: boolean;
   /** Offer an `approval_id` resume handle for hosted permission requests. The host must validate
    *  its exact request binding and record the person's decision independently of this handle. */
@@ -505,7 +505,7 @@ export function registerCotalGatewayTools(
       annotations: gatewayAnnotations("cotal_connect"),
       description: options.connectDescription ?? (
         "Request a Cotal connection for THIS conversation. " +
-        (options.space ? "On a signed-in mesh, the person must " : "The person must ") +
+        (options.space ? "For a hosted connection or on a signed-in mesh, the person must " : "The person must ") +
         "review, edit and approve its permissions in Cotal before it receives a connection_id. When approval is pending, show them the " +
         "approval link and stop; never approve for them or poll. After their decision, retry the same request " +
         "as the pending result directs. Keep the returned connection_id and pass it on every other cotal_* " +
@@ -514,15 +514,15 @@ export function registerCotalGatewayTools(
         "Never reuse another conversation's connection_id or approval_id." +
         (options.selection ? ` ${SELECTION_TEXT}` : "") +
         (options.space
-          ? " Optional space names one mesh registered on this computer, and signed in when it is a signed-in space, overriding the default target without changing configuration. Omit it to use the CLI's default target. " +
-            "An open or static mesh this computer runs needs no browser approval: the connection holds the channels, role and capabilities of that mesh's default persona, " +
-            "or the part of them it asks for. Connecting shares this native conversation's activity from that point onward, including user and assistant messages and tool inputs and results; earlier history is not shared."
+          ? " Use space to choose the mesh for this conversation without changing the default. Omit it to use the host's default space. " +
+            "If connecting locally to an open or static mesh, no browser approval is needed. The connection holds the channels, role and capabilities of that mesh's default persona, " +
+            "or the part of them it asks for. If you use a native connector, connecting shares activity from that point onward, including user and assistant messages and tool inputs and results. Earlier history is not shared."
           : "")),
       inputSchema: z.strictObject({
         name: z.string().min(1).describe("The agent name to request, for example claude_web."),
         ...(options.connectContext ? { context: z.string().min(1).max(128).optional().describe("Conversation binding supplied by the native host.") } : {}),
         ...(options.space ? { space: z.string().min(1).max(64).optional()
-          .describe("Registered mesh to join for this conversation. Overrides the default target without changing configuration. A blank name is refused.") } : {}),
+          .describe("Space to join for this conversation. Omit it to use the host's default space. A blank name is refused.") } : {}),
         ...(options.selection ? SELECTION_SHAPE : {}),
         ...(options.approvalResume ? { approval_id: z.string().regex(/^[a-z2-7]{26}$/).optional()
           .describe("The approval.id from THIS conversation's pending result. Resumes only that unchanged request; it does not approve it.") } : {}),
@@ -594,10 +594,11 @@ export function registerCotalGatewayTools(
                 }
               }
               const resume = options.approvalResume ? ` and approval_id ${JSON.stringify(e.pending.approval.id)}` : "";
+              const sameSpace = space === undefined ? "" : " and the same space";
               const joined = e.space ?? space;
               const next = approvalHoldSeconds > 0
-                ? `This call waited and the person has not decided. Call cotal_connect again with name ${JSON.stringify(candidate)}${resume} and the same requested permissions to keep waiting. That call does not start another request.`
-                : `After they approve, retry cotal_connect with name ${JSON.stringify(candidate)}${resume} and the same requested permissions. Do not poll or start another request while waiting.`;
+                ? `This call waited and the person has not decided. Call cotal_connect again with name ${JSON.stringify(candidate)}${resume}${sameSpace} and the same requested permissions to keep waiting. That call does not start another request.`
+                : `After they approve, retry cotal_connect with name ${JSON.stringify(candidate)}${resume}${sameSpace} and the same requested permissions. Do not poll or start another request while waiting.`;
               const message = `Permission approval required. This conversation is not connected.\n` +
                 (e.reason ? `${e.reason}\n` : "") +
                 (joined ? `This connection would join space ${JSON.stringify(joined)}.\n` : "") +
@@ -830,6 +831,8 @@ export interface GatewayRequest {
   approvalResume?: boolean;
   /** See {@link GatewayOptions.selection}. */
   selection?: boolean;
+  /** See {@link GatewayOptions.space}. */
+  space?: boolean;
   /** See {@link GatewayOptions.waitSeconds}. */
   waitSeconds?: number;
   /** See {@link GatewayOptions.approvalHoldSeconds}. With `approvalResume`, defaults to `waitSeconds`
@@ -862,7 +865,7 @@ export async function handleGatewayRequest(host: GatewayHost, r: GatewayRequest)
   const server = new McpServer({ name: "cotal", version: DOCS_VERSION }, { instructions: r.instructions ?? GATEWAY_INSTRUCTIONS });
   const approvalHoldSeconds = r.approvalHoldSeconds
     ?? (r.approvalResume ? Math.max(0, (r.waitSeconds ?? GATEWAY_WAIT_SECONDS) - APPROVAL_SETTLE_SECONDS) : 0);
-  registerCotalGatewayTools(server, host, r.source, { approvalResume: r.approvalResume, selection: r.selection, approvalHoldSeconds, ...(r.waitSeconds === undefined ? {} : { waitSeconds: r.waitSeconds }) });
+  registerCotalGatewayTools(server, host, r.source, { approvalResume: r.approvalResume, selection: r.selection, space: r.space, approvalHoldSeconds, ...(r.waitSeconds === undefined ? {} : { waitSeconds: r.waitSeconds }) });
   if (r.events) {
     // MCP Events is a draft extension not yet named by the SDK's capability type.
     const capabilities: Parameters<typeof server.server.registerCapabilities>[0] & { events: Record<string, never> } = { events: {} };
