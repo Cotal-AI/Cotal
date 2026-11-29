@@ -12,7 +12,7 @@ import { icon, type Icon } from "./icons";
 import { consents, failedDetail, readPlan, reinstallNeeded, renderRepair, resultNotice, resultSteps, signInNeeded, updateNeeded, type RepairPlanView, type RepairResultView } from "./repair";
 import { reportFirstPaint } from "./first-paint";
 import { servicePowerUnconfirmed, stopOutcomeView } from "./model";
-import { bindServiceManagement, clearServiceReview, renderServiceManagement } from "./service-manage";
+import { bindServiceManagement, clearServiceReview, renderServiceManagement, servicePowerShown } from "./service-manage";
 import "./style.css";
 import "./components.css";
 
@@ -258,14 +258,18 @@ function clearStopReview(): void {
 function renderServiceControls(): void {
   const canStop = serviceStatus?.state === "ready";
   const disabled = busy || loginActive || setupActive || appApplyRunning;
-  el("service-controls").hidden = servicePowerUnknown === "stop" || !canStop && !stopNames;
-  el("stop-service").hidden = !!stopNames || !!stopRefusal;
+  const shown = servicePowerShown();
+  const reviewing = !!stopNames || !!stopRefusal;
+  el("service-controls").hidden = servicePowerUnknown === "stop" || !reviewing;
+  el("stop-service").hidden = servicePowerUnknown === "stop" || reviewing || (shown ? !shown.stop : !canStop);
+  el("start-service").hidden = servicePowerUnknown !== undefined || reviewing || (shown ? !shown.start : true);
   el("service-stop-refusal").hidden = !stopRefusal;
   text("service-stop-refusal-copy", stopRefusal?.description ?? "");
   text("stop-service-retry", stopRefusal?.label ?? "");
   el<HTMLButtonElement>("stop-service-retry").disabled = disabled || !canStop;
   el("service-confirmation").hidden = !stopNames;
   el<HTMLButtonElement>("stop-service").disabled = disabled || !canStop;
+  el<HTMLButtonElement>("start-service").disabled = disabled;
   el<HTMLButtonElement>("service-confirm").disabled = disabled;
   el<HTMLButtonElement>("service-cancel").disabled = disabled;
   el("service-stop-result").hidden = servicePowerUnknown !== "stop";
@@ -1348,23 +1352,7 @@ el("recover").addEventListener("click", () => {
   else if (recovery === "connect") el<HTMLButtonElement>("connect").click();
   else if (recovery === "spaces") void action(async () => { await spaces(true); nextAfterSignIn(); });
   else if (recovery === "disk") void action(async () => { clearDetails(); await refresh(); });
-  else if (recovery === "start") void action(async () => {
-    clearDetails();
-    const result = await request(SERVICE_START).catch((error: unknown) => {
-      if (error instanceof DaemonRefusal && !servicePowerUnconfirmed(error)) {
-        if (error.message) throw error;
-        const code = error.native ?? error.code;
-        const message = code === "TARGET_NOT_FOUND" ? "Cotal couldn't find the installed background service to start it."
-          : code === "TARGET_UNAVAILABLE" ? "Cotal couldn't verify that the background service could start."
-          : code === "CONFLICT" ? "The recorded background service could not be started by this installation."
-          : refusalView(code).description;
-        throw new DaemonRefusal(error.code, message, error.native);
-      }
-      return undefined;
-    });
-    if (result?.state === "start-requested") { await refresh(); if (ready) return; }
-    await recheckServicePower("start");
-  });
+  else if (recovery === "start") void action(startStoppedService);
   else if (recovery === "install") void action(async () => {
     clearDetails();
     await startService();
@@ -1374,6 +1362,23 @@ el("recover").addEventListener("click", () => {
   });
   else void action(async () => { if (!keepNotAnswering) clearDetails(); await refresh(); });
 });
+async function startStoppedService(): Promise<void> {
+  clearDetails();
+  const result = await request(SERVICE_START).catch((error: unknown) => {
+    if (error instanceof DaemonRefusal && !servicePowerUnconfirmed(error)) {
+      if (error.message) throw error;
+      const code = error.native ?? error.code;
+      const message = code === "TARGET_NOT_FOUND" ? "Cotal couldn't find the installed background service to start it."
+        : code === "TARGET_UNAVAILABLE" ? "Cotal couldn't verify that the background service could start."
+        : code === "CONFLICT" ? "The recorded background service could not be started by this installation."
+        : refusalView(code).description;
+      throw new DaemonRefusal(error.code, message, error.native);
+    }
+    return undefined;
+  });
+  if (result?.state === "start-requested") { await refresh(); if (ready) return; }
+  await recheckServicePower("start");
+}
 async function recheckServicePower(operation: "stop" | "start", review = stopReviewGeneration): Promise<void> {
   clearDetails();
   servicePowerUnknown = operation;
@@ -1594,8 +1599,9 @@ el("stop-service").addEventListener("click", () => void stopBackgroundService())
 el("stop-service-retry").addEventListener("click", () => { if (settingsOpen && stopRefusal?.action === "stop") void stopBackgroundService(); });
 bindServiceManagement({
   request, action, busy: () => busy || loginActive || setupActive || appApplyRunning,
-  start: async () => { const result = await request(SERVICE_START); if (result.state === "start-requested") await refresh(); },
-  setup: startService, repair: openRepair, clearStop: clearStopReview,
+  start: startStoppedService,
+  setup: startService, repair: async () => { selectView("view-connection"); await openRepair(); }, clearStop: clearStopReview,
+  disconnected: () => { connections.clear(); computerRows.clear(); renderConnections(); },
 });
 el("service-confirm").addEventListener("click", () => { if (settingsOpen && stopNames) void stopBackgroundService(stopNames); });
 el("service-cancel").addEventListener("click", () => {

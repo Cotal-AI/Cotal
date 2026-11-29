@@ -137,7 +137,14 @@ export function nativeStub(scenario) {
         if (request.op === "service") return ok(portrait);
         const names = portrait.agents ?? [];
         if (request.op === "restart") {
+          if (state.restartDropsAgents && request.confirm === true) {
+            state.restartDropsAgents = false;
+            state.serviceAgents = [];
+            return ok({ state: "needs-confirm", agents: [] });
+          }
           if ((names.length || request.confirm === true) && (request.confirm !== true || JSON.stringify(request.agents) !== JSON.stringify(names))) return ok({ state: "needs-confirm", agents: names === null ? [] : [...names] });
+          state.serviceStopped = false;
+          state.stoppedByYou = false;
           return ok({ state: "restarted", unit: "test-service" });
         }
         if (request.confirm === true && JSON.stringify(request.agents) !== JSON.stringify(names)) return ok({ state: "needs-confirm", agents: [...names] });
@@ -1653,53 +1660,78 @@ export const scenarios = [
     assert.equal(await page.locator("#service-confirmation").isVisible(), false);
     await page.getByRole("button", { name: "Start service", exact: true }).waitFor();
   } },
-  { name: "service-portrait-running", state: { installed: true, connected: true, signedIn: true, serviceAgents: ["alpha", "Manager for acme"] }, act: async page => {
+  { name: "service-portrait-running", state: { installed: true, connected: true, signedIn: true, serviceAgents: ["alpha in Acme", "Manager for Acme"] }, act: async page => {
     await page.click("#view-settings");
-    await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "Version 0.185.3. This app. Running.");
+    await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "Running \u00b7 version 0.185.3 \u00b7 set up by this app.");
     assert.equal(await page.locator("#service-agents").textContent(), "Agents running now:");
-    assert.deepEqual(await page.locator("#service-agent-names li").allTextContents(), ["alpha", "Manager for acme"]);
+    assert.deepEqual(await page.locator("#service-agent-names li").allTextContents(), ["alpha in Acme", "Manager for Acme"]);
+    assert.equal(await page.locator("#stop-service").isVisible(), true);
+    assert.equal(await page.locator("#start-service").count(), 1);
+    assert.equal(await page.locator("#start-service").isVisible(), false);
     await page.click("#restart-service");
     const ask = page.locator("#service-manage-confirmation");
     assert.equal(await ask.getByRole("heading", { name: "Restart the background service?", exact: true }).count(), 1);
-    assert.equal(await ask.locator("#service-manage-copy").textContent(), "Restarting the background service stops these agents:");
-    assert.deepEqual(await ask.locator("li").allTextContents(), ["alpha", "Manager for acme"]);
+    assert.equal(await ask.locator("#service-manage-copy").textContent(), "These agents stop, and you start them again:");
+    assert.deepEqual(await ask.locator("li").allTextContents(), ["alpha in Acme", "Manager for Acme"]);
     assert.deepEqual(await ask.getByRole("button").allTextContents(), ["Restart", "Cancel"]);
     await page.click("#service-manage-cancel");
     assert.equal(await ask.isVisible(), false);
     await page.click("#restart-service");
     await page.click("#service-manage-confirm");
-    await page.waitForFunction(() => window.__renderState.serviceRequests?.some(request => request.op === "restart" && request.confirm === true));
+    await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "The background service restarted.");
   }, expect: async page => {
     const sent = await page.evaluate(() => window.__renderState.serviceRequests.filter(request => request.op === "restart"));
-    assert.deepEqual(sent, [{ op: "restart", confirm: true, agents: ["alpha", "Manager for acme"] }]);
+    assert.deepEqual(sent, [{ op: "restart", confirm: true, agents: ["alpha in Acme", "Manager for Acme"] }]);
     assert.equal(await page.locator("#service-manage-confirmation").isVisible(), false);
+    assert.equal(await page.locator("#service-portrait").textContent(), "The background service restarted.");
   } },
-  { name: "service-restart-no-agents", state: { installed: true, connected: true, signedIn: true, serviceStopped: true }, act: async page => {
+  { name: "service-restart-no-agents", state: { installed: true, connected: true, signedIn: true, serviceStopped: true, explicitStop: true }, act: async page => {
     await page.click("#view-settings");
-    await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "Version 0.185.3. This app. Stopped.");
+    await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "Stopped \u00b7 version 0.185.3 \u00b7 set up by this app.");
     assert.equal(await page.locator("#service-agents").textContent(), "No agents are running.");
+    assert.equal(await page.locator("#start-service").isVisible(), true);
+    assert.equal(await page.locator("#stop-service").isVisible(), false);
     await page.click("#restart-service");
-    await page.waitForFunction(() => window.__renderState.serviceRequests?.some(request => request.op === "restart"));
+    await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "The background service restarted.");
   }, expect: async page => {
     assert.equal(await page.locator("#service-manage-confirmation").isVisible(), false);
     assert.deepEqual(await page.evaluate(() => window.__renderState.serviceRequests.filter(request => request.op === "restart")), [{ op: "restart" }]);
   } },
-  { name: "service-remove-ask", state: { installed: true, connected: true, signedIn: true }, act: async page => {
+  { name: "service-restart-emptied", state: { installed: true, connected: true, signedIn: true, serviceAgents: ["alpha in Acme"], restartDropsAgents: true }, act: async page => {
     await page.click("#view-settings");
-    await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "Version 0.185.3. This app. Running.");
+    await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "Running \u00b7 version 0.185.3 \u00b7 set up by this app.");
+    await page.click("#restart-service");
+    await page.click("#service-manage-confirm");
+    await page.waitForFunction(() => window.__renderState.serviceRequests?.filter(request => request.op === "restart").length === 2 && document.querySelector("#service-portrait")?.textContent === "The background service restarted.");
+  }, expect: async page => {
+    assert.deepEqual(await page.evaluate(() => window.__renderState.serviceRequests.filter(request => request.op === "restart")), [
+      { op: "restart", confirm: true, agents: ["alpha in Acme"] },
+      { op: "restart" },
+    ]);
+    assert.equal(await page.locator("#service-portrait").textContent(), "The background service restarted.");
+  } },
+  { name: "service-remove-ask", state: { installed: true, connected: true, signedIn: true, account: { mode: "account", hostSupport: "supported", spaces: [{ space: "acme-team", desired: true, observed: "connected" }] } }, act: async page => {
+    await page.click("#view-settings");
+    await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "Running \u00b7 version 0.185.3 \u00b7 set up by this app.");
+    assert.equal(await page.locator("#spaces-heading").textContent(), "Spaces using this computer (1)");
     await page.click("#remove-service");
     const ask = page.locator("#service-manage-confirmation");
     assert.equal(await ask.getByRole("heading", { name: "Remove the background service?", exact: true }).count(), 1);
-    assert.equal(await ask.locator("#service-manage-copy").textContent(), "This stops the background service and every agent it runs. The app, your sign-in and your spaces stay.");
+    assert.equal(await ask.locator("#service-manage-copy").textContent(), "This stops the background service and every agent it runs, and disconnects this computer from your spaces. Your sign-in and your spaces stay in Cotal. After Set up again, you connect this computer to them again.");
     assert.equal(await ask.locator("li").count(), 0);
     assert.deepEqual(await ask.getByRole("button").allTextContents(), ["Remove", "Cancel"]);
     await page.click("#service-manage-confirm");
-    await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "The background service is removed.");
+    await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "The background service is removed. Agents won't run on this computer until you set it up again.");
   }, expect: async page => {
     assert.deepEqual(await page.evaluate(() => window.__renderState.serviceRequests.filter(request => request.op === "remove-service")), [{ op: "remove-service", confirm: true, agents: [] }]);
     await page.getByRole("button", { name: "Set up again", exact: true }).waitFor();
     assert.equal(await page.locator("#restart-service").isHidden(), true);
     assert.equal(await page.locator("#remove-service").isHidden(), true);
+    assert.equal(await page.locator("#spaces-heading").textContent(), "Spaces using this computer (0)");
+    await page.click("#service-manage-action");
+    await page.waitForFunction(() => (window.__renderState.installRequests ?? 0) >= 1);
+    assert.equal(await page.locator("#spaces-heading").textContent(), "Spaces using this computer (0)");
+    assert.equal(await page.locator('[data-testid="connected-space-row"]').count(), 0);
   } },
   { name: "service-portrait-absent", state: { installed: true, connected: true, signedIn: true, servicePortrait: { availability: "absent", version: null, kind: null, own: false, agents: [] } }, act: page => page.click("#view-settings"), expect: async page => {
     await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "No background service is set up.");
@@ -1708,13 +1740,33 @@ export const scenarios = [
     assert.equal(await page.locator("#remove-service").isHidden(), true);
   } },
   { name: "service-portrait-other", state: { installed: true, connected: true, signedIn: true, servicePortrait: { availability: "running", version: "0.185.3", kind: "app", own: false, agents: [] } }, act: page => page.click("#view-settings"), expect: async page => {
-    await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "Version 0.185.3. Another app. Running. This app can't restart or remove it.");
+    await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "Running \u00b7 version 0.185.3 \u00b7 set up by another copy of Cotal. This app can't restart or remove it.");
     assert.equal(await page.locator("#service-agents").textContent(), "No agents are running.");
     assert.equal(await page.locator("#service-manage-action").textContent(), "Repair");
     assert.equal(await page.locator("#service-manage-action").isVisible(), true);
     assert.equal(await page.locator("#restart-service").isHidden(), true);
     assert.equal(await page.locator("#remove-service").isHidden(), true);
+    assert.equal(await page.locator("#stop-service").isVisible(), false);
   } },
+  ...[
+    ["takeover", { step: "service-owner", outcome: "fix", consent: "takeover", owner: { kind: "app" }, found: "Another copy of the Cotal app runs the background service.", change: "Use this app for the background service." }, "Use this app", "Another copy of the Cotal app runs the background service."],
+    ["newer", { step: "service-owner", outcome: "cannot", action: "update", found: "A newer copy of Cotal runs the background service. Update this app, then repair again." }, "Check for updates", "Update this app"],
+    ["unverified", { step: "service-owner", outcome: "cannot", action: "reinstall", found: "Cotal can't confirm the background service on this computer is the one it set up, so Repair won't change it. Download Cotal and install it again to replace the service." }, "Download installer", "Download Cotal and install it again"],
+  ].map(([name, step, label, sentence], index) => ({ name: `service-repair-${name}`, state: {
+    installed: true, connected: true, signedIn: true,
+    servicePortrait: { availability: "running", version: "0.185.3", kind: "app", own: false, agents: [] },
+    repairPlan: { digest: String(index + 1).repeat(64), steps: [step] },
+  }, act: async page => {
+    await page.click("#view-settings");
+    await page.locator("#service-manage-action", { hasText: "Repair" }).click();
+    await page.locator("#repair-panel:not([hidden])").waitFor();
+  }, expect: async page => {
+    assert.match(await page.locator("#repair-steps").textContent(), new RegExp(sentence.replace(/[.*+?^${}()|[\]\\]/g, (ch) => `\\${ch}`)));
+    assert.equal(await page.locator("#repair-apply").textContent(), label);
+    assert.deepEqual(await page.evaluate(() => window.__renderState.powerRequests ?? []), []);
+    assert.deepEqual(await page.evaluate(() => (window.__renderState.serviceRequests ?? []).filter(request => request.op !== "service")), []);
+    if (name === "takeover") assert.match(await page.locator("#repair-consent").textContent(), /moves it to this app/);
+  } })),
   { name: "surface-service-stopped", state: { installed: true, signedIn: true, serviceStopped: true, stoppedByYou: true, account: { mode: "account", hostSupport: "supported", spaces: [] } }, expect: async page => {
     assert.equal(await page.locator("#sidebar-status-word").textContent(), "Service stopped");
     assert.equal(await page.locator("#connection-description").textContent(), "You stopped the background service. Start it to run agents on this computer again.");

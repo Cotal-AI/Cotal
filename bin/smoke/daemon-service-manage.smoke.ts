@@ -8,12 +8,14 @@
  */
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createSuite } from "@cotal-ai/smoke-kit";
+import { lockExclusiveNb } from "@cotal-ai/seat";
+import { spaceSegment } from "@cotal-ai/workspace";
 import { daemonPathsFor } from "../daemon/endpoint.js";
 import { processBirth } from "../daemon/lifetime.js";
 
@@ -125,6 +127,19 @@ if (process.platform !== "linux") {
       && restartOps.indexOf("disable") >= 0 && restartOps.indexOf("disable") < restartOps.indexOf("stop")
       && restartOps.indexOf("enable") > restartOps.indexOf("stop") && restartOps.indexOf("enable") < restartOps.lastIndexOf("start")
       && readFileSync(unitPath, "utf8") === unitBytes && existsSync(receiptPath), { frame: restarted.frame, restartOps, stderr: restarted.stderr });
+    const unitState = JSON.parse(readFileSync(contextFile, "utf8")) as { unitFileState?: string };
+    check("restart leaves automatic start on and clears the stopped marker", !existsSync(join(home, "service-stopped-by-you")) && unitState.unitFileState === "enabled", unitState);
+
+    const gate = openSync(join(home, "agent-app.lock"), constants.O_RDWR | constants.O_CREAT, 0o600);
+    const beforeBlocked = operations().length;
+    let blocked: ReturnType<typeof desktop> | undefined;
+    try {
+      check("the smoke can hold the agent-app gate", lockExclusiveNb(gate) === true);
+      blocked = desktop({ op: "restart" });
+    } finally { closeSync(gate); }
+    const blockedOps = operations().slice(beforeBlocked);
+    check("restart during an agent-app change stops nothing", blocked?.frame?.ok === false && blocked.frame.error?.code === "LIFECYCLE_BLOCKED"
+      && blockedOps.every((op) => op !== "disable" && op !== "stop" && op !== "start" && op !== "enable"), { frame: blocked?.frame, blockedOps, stderr: blocked?.stderr });
 
     const livePaths = daemonPathsFor(resolvedHome, env);
     mkdtempReady(livePaths.parent!);
@@ -139,7 +154,8 @@ if (process.platform !== "linux") {
         const request = JSON.parse(buffer.slice(0, end)) as { id?: string };
         buffer = buffer.slice(end + 1);
         const result = {
-          state: "ready", protocol: 1, version: "0.185.3", pid: process.pid, startedAt: "t", uptimeMs: 1, managers: [],
+          state: "ready", protocol: 1, version: "0.185.3", pid: process.pid, startedAt: "t", uptimeMs: 1,
+          managers: [{ space: "s", state: "starting" }, { space: "ghost", state: "starting" }],
           agents: [{ space: "s", state: "read", observedAt: "t", agents: [{ name: "ada", application: "app", cwd: "/", startedAt: "t", state: "running" }] }],
         };
         socket.write(`${JSON.stringify({ v: 1, id: request.id ?? null, ok: true, result })}\n`);
@@ -147,13 +163,18 @@ if (process.platform !== "linux") {
     });
     await new Promise<void>((resolve) => server!.listen(livePaths.socket, resolve));
     chmodSync(livePaths.socket, 0o600);
+    const meshDir = join(cotal, "meshes");
+    mkdtempReady(meshDir);
+    mkdtempReady(join(root, "space-root"));
+    writeFileSync(join(meshDir, `${spaceSegment("s")}.json`), `${JSON.stringify({ space: "s", server: "nats://127.0.0.1:4222", root: join(root, "space-root"), mode: "open", ts: "2020-01-01T00:00:00.000Z", catalogName: "Acme" })}\n`, { mode: 0o600 });
+    const shown = ["Manager for Acme", "A space's Manager is starting", "ada in Acme"];
     const running = await desktopLive({ op: "service" });
-    check("a running agent is named before restart", running.frame?.ok === true && running.frame.result?.availability === "running"
-      && running.frame.result.own === true && JSON.stringify(running.frame.result.agents) === JSON.stringify(["ada"]), running.frame ?? running.stderr);
+    check("a running agent is named with its space before restart", running.frame?.ok === true && running.frame.result?.availability === "running"
+      && running.frame.result.own === true && JSON.stringify(running.frame.result.agents) === JSON.stringify(shown), running.frame ?? running.stderr);
     const asked = operations().length;
     const held = await desktopLive({ op: "restart" });
     check("restart without that agent list does not restart", held.frame?.ok === true && held.frame.result?.state === "needs-confirm"
-      && JSON.stringify(held.frame.result.agents) === JSON.stringify(["ada"])
+      && JSON.stringify(held.frame.result.agents) === JSON.stringify(shown)
       && !operations().slice(asked).some((op) => op === "disable" || op === "stop" || op === "start"), held.frame ?? held.stderr);
     await new Promise<void>((resolve) => server!.close(() => resolve()));
     server = undefined;
@@ -163,10 +184,21 @@ if (process.platform !== "linux") {
     const kept = desktop({ op: "remove-service", confirm: true, agents: ["someone-else"] });
     check("a different agent list does not remove the service", kept.frame?.ok === true && kept.frame.result?.state === "needs-confirm"
       && existsSync(unitPath) && existsSync(receiptPath), kept.frame ?? kept.stderr);
+    const recordDir = join(home, "daemon", spaceSegment("team"));
+    const store = join(recordDir, "service-store");
+    mkdtempReady(recordDir);
+    mkdtempReady(store);
+    for (const name of ["service-connect.json", "register-request.json", "service-identity.json"]) writeFileSync(join(recordDir, name), "private fixture record", { mode: 0o600 });
+    writeFileSync(join(store, "store.id"), "private fixture store", { mode: 0o600 });
+    const keptLog = join(recordDir, "manager.log");
+    writeFileSync(keptLog, "preserve Manager log", { mode: 0o600 });
     const removed = desktop({ op: "remove-service", confirm: true, agents: [] });
     const after = desktop({ op: "service" });
-    check("remove with the shown empty list deletes the unit and the receipt", removed.frame?.ok === true && removed.frame.result?.state === "removed"
+    check("remove deletes the unit, the receipt, and the local service records", removed.frame?.ok === true && removed.frame.result?.state === "removed"
+      && !("deregistered" in (removed.frame.result ?? {}))
       && !existsSync(unitPath) && !existsSync(receiptPath)
+      && ["service-connect.json", "service-store", "register-request.json", "service-identity.json"].every((name) => !existsSync(join(recordDir, name)))
+      && readFileSync(keptLog, "utf8") === "preserve Manager log"
       && after.frame?.ok === true && after.frame.result?.availability === "absent", { removed: removed.frame, after: after.frame, stderr: removed.stderr || after.stderr });
   } finally {
     server?.close();

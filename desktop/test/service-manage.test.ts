@@ -17,39 +17,40 @@ test("an unreadable service offers check again", () => {
   });
 });
 
-test("this app's running service names its version, kind, and agents", () => {
-  const copy = servicePortraitCopy(own({ agents: ["alpha", "Manager for acme"] }));
-  assert.equal(copy.line, "Version 0.185.3. This app. Running.");
+test("this app's running service is one sentence and lists each agent line", () => {
+  const copy = servicePortraitCopy(own({ agents: ["alpha in Acme", "Manager for Acme"] }));
+  assert.equal(copy.line, "Running \u00b7 version 0.185.3 \u00b7 set up by this app.");
   assert.equal(copy.agents, "Agents running now:");
-  assert.deepEqual(copy.names, ["alpha", "Manager for acme"]);
+  assert.deepEqual(copy.names, ["alpha in Acme", "Manager for Acme"]);
   assert.equal(copy.fix, null);
 });
 
-test("a stopped service with no agents says so and still offers restart and remove", () => {
+test("a stopped command-line install is one sentence and still offers restart and remove", () => {
   const copy = servicePortraitCopy(own({ availability: "stopped", kind: "cli", agents: [] }));
-  assert.equal(copy.line, "Version 0.185.3. A command-line install. Stopped.");
+  assert.equal(copy.line, "Stopped \u00b7 version 0.185.3 \u00b7 set up by the command-line install.");
   assert.equal(copy.agents, "No agents are running.");
   assert.equal(copy.fix, null);
 });
 
-test("a missing version or installation kind is said in the same sentence", () => {
-  assert.equal(servicePortraitCopy(own({ version: null, kind: null })).line, "The version could not be read. The installation could not be read. Running. This app can't restart or remove it.");
+test("a missing version or installation kind stays one sentence", () => {
+  assert.equal(servicePortraitCopy(own({ version: null, kind: null })).line, "Running \u00b7 the version could not be read \u00b7 We couldn't tell what set it up. This app can't restart or remove it.");
   assert.equal(servicePortraitCopy(own({ version: null, kind: null })).fix, "repair");
 });
 
 test("another installation is named and cannot be restarted or removed here", () => {
-  const copy = servicePortraitCopy(own({ kind: "app", own: false, agents: ["alpha"] }));
-  assert.equal(copy.line, "Version 0.185.3. Another app. Running. This app can't restart or remove it.");
+  const copy = servicePortraitCopy(own({ kind: "app", own: false, agents: ["alpha in Acme"] }));
+  assert.equal(copy.line, "Running \u00b7 version 0.185.3 \u00b7 set up by another copy of Cotal. This app can't restart or remove it.");
   assert.equal(copy.agents, "Agents running now:");
   assert.equal(copy.fix, "repair");
   const quiet = servicePortraitCopy(own({ kind: "cli", own: false }));
-  assert.equal(quiet.line, "Version 0.185.3. A command-line install. Running. This app can't restart or remove it.");
+  assert.equal(quiet.line, "Running \u00b7 version 0.185.3 \u00b7 set up by the command-line install. This app can't restart or remove it.");
   assert.equal(quiet.agents, "No agents are running.");
+  assert.equal(quiet.fix, "repair");
 });
 
 test("unreadable agents keep the portrait and offer check again", () => {
   const copy = servicePortraitCopy(own({ agents: null }));
-  assert.equal(copy.line, "Version 0.185.3. This app. Running.");
+  assert.equal(copy.line, "Running \u00b7 version 0.185.3 \u00b7 set up by this app.");
   assert.equal(copy.agents, "The agents could not be read.");
   assert.equal(copy.fix, "check");
 });
