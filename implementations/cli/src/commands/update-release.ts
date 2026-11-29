@@ -7,7 +7,7 @@ import { isReleaseExtension, oneLine, processStartToken, recordUpdateDeferral, t
 import { displayRemedy } from "../lib/self-exec.js";
 import { c } from "../ui.js";
 import { updateCacheInstallKey } from "./update-caches.js";
-import { type CommandResult, RegistryUnavailable, StagingTimeout, parseNpmVersion, failure, message } from "./update-process.js";
+import { type CommandResult, RegistryUnavailable, StagingTimeout, parseNpmVersion, failure, message, rawStagingDiagnostic } from "./update-process.js";
 import type { UpdateRuntime } from "./update.js";
 
 export const MISSING_NPM_REMEDY = "Install npm or add it to this command's PATH, then retry.";
@@ -144,7 +144,8 @@ async function npmProxyRefusal(result: CommandResult, rt: UpdateRuntime): Promis
   }
 }
 
-/** Resolve installed first-party surfaces in a disposable prefix, including their npm dependencies. */
+/** Resolve installed first-party surfaces in a disposable prefix, including their npm dependencies.
+ *  Await npm asynchronously so an interrupt can remove the private configuration while npm runs. */
 async function checkInstalledClosure(version: string, releasePackages: ReadonlySet<string>, rt: UpdateRuntime): Promise<void> {
   const names = [...new Set(rt.extensions().filter(isReleaseExtension).map(entry => entry.pkg))];
   if (!names.length) return;
@@ -166,7 +167,7 @@ async function checkInstalledClosure(version: string, releasePackages: ReadonlyS
         recorded = true;
       }
     } catch { /* Without a readable owner record, a retry must leave this project alone. */ }
-    const result = recorded ? await rt.npmAsync(args, staging, true) : rt.npm(args);
+    const result = await rt.npmAsync(args, recorded ? staging : undefined, recorded);
     if (result.signal) throw new DependencyCheckInterrupted(`npm dependency check was terminated by ${result.signal}`);
     if (result.status !== 0) {
       const detail = `installed extension dependency closure is unavailable: ${failure(result.stderr.trim() ? { ...result, stdout: "" } : result)}`;
@@ -257,7 +258,7 @@ function registryFetchTimeout(code: unknown, text: unknown): boolean {
 
 export function registryNetworkFailure(error: unknown): boolean {
   if (error instanceof RegistryUnavailable) return true;
-  const detail = error instanceof StagingTimeout ? error.npmOutput : message(error);
+  const detail = rawStagingDiagnostic(error);
   const code = /(?:^|\n|^target staging failed: )npm (?:error|ERR!) code ([A-Z_]+)(?:\s|$)/.exec(detail)?.[1];
   return code !== undefined && (NETWORK_ERROR_CODE.test(code) || !detail.startsWith("target staging failed: ") && registryFetchTimeout(code, detail));
 }
@@ -267,7 +268,7 @@ export function offlineUpdateMessage(repaired: boolean): string {
 }
 
 export function deferStagingFailure(error: unknown, version: string, rt: UpdateRuntime, repaired: boolean): boolean {
-  const detail = message(error);
+  const detail = rawStagingDiagnostic(error);
   const fetchTimedOut = /^target staging failed: npm (?:error|ERR!) code FETCH_ERROR\r?\n/.test(detail) &&
     registryFetchTimeout("FETCH_ERROR", detail);
   if (fetchTimedOut || (error instanceof RegistryUnavailable || error instanceof StagingTimeout || detail.startsWith("target staging failed: ")) && registryNetworkFailure(error)) {
@@ -291,7 +292,8 @@ export function releaseReadError(result: CommandResult, detail: string, { instal
       // A timeout means the registry accepted the connection and never answered, including a
       // first-party scoped read. A refusal, a 4xx, or a TLS or authentication error on a scoped
       // read can still happen while the public registry answers, so those keep the scoped remedy.
-      if (registryFetchTimeout(error?.code, error?.summary) || (!detail.includes("@cotal-ai/") && typeof error?.code === "string" && NETWORK_ERROR_CODE.test(error.code))) return new RegistryUnavailable(detail);
+      const registryDetail = installedSpecs ? failure(result.stderr.trim() ? { ...result, stdout: "" } : result, true) : detail;
+      if (registryFetchTimeout(error?.code, error?.summary) || (!registryDetail.includes("@cotal-ai/") && typeof error?.code === "string" && NETWORK_ERROR_CODE.test(error.code))) return new RegistryUnavailable(detail);
       if (error?.code === "E404" || error?.code === "ETARGET") {
         if (error.code === "E404" && metadataSpec?.startsWith("@cotal-ai/")) {
           const request = typeof error.summary === "string" ? /\bGET (https?:\/\/\S+) - /.exec(error.summary)?.[1] : undefined;
@@ -311,10 +313,13 @@ export function releaseReadError(result: CommandResult, detail: string, { instal
       }
     } catch { /* An unstructured failure is not evidence of registry propagation. */ }
   }
-  if (result.error?.startsWith("missing POSIX update gate helper ")) return new Error(`${detail}: ${result.error}`);
+  if (result.error?.startsWith("missing POSIX update gate helper ")) return new Error(`${detail}: ${result.scrub?.(result.error) ?? result.error}`);
   const gateError = result.stderr.trim();
-  if (/^[^\r\n]+: gate environment unreadable$/.test(gateError) && !detail.endsWith(gateError)) return new Error(`${detail}: ${gateError}`);
-  return registryNetworkFailure(new Error(failure(result))) ? new RegistryUnavailable(detail) : new Error(detail);
+  if (/^[^\r\n]+: gate environment unreadable$/.test(gateError)) {
+    const shown = result.scrub?.(gateError) ?? gateError;
+    if (!detail.endsWith(shown)) return new Error(`${detail}: ${shown}`);
+  }
+  return registryNetworkFailure(new Error(failure(result, true))) ? new RegistryUnavailable(detail) : new Error(detail);
 }
 
 export async function waitForReleasePreflight(version: string, current: string, rt: UpdateRuntime, prepareExtensions: () => boolean): Promise<"ready" | "deferred" | "refused"> {

@@ -8,7 +8,7 @@ import {
   commandFailureReport,
   cachedPreferences,
   withProjectTrustMigration,
-  CorruptExtensionsManifestError,
+  BlockedExtensionsDirectoryError, CorruptExtensionsManifestError,
   cotalDirProblem,
   cotalHomeProblem,
   findCotalRoot,
@@ -498,14 +498,19 @@ function streamRefusalArgs(cmd: Command, words: readonly string[]): ParsedArgs |
 
 /** An unreadable extension surface refuses dispatch, using the known built-in output mode if available. */
 function overlayFailureExit(error: unknown, builtin: Command | undefined, words: readonly string[], wantsHelp: boolean, scope: OperationScope): never {
-  const denied = isCommandFailure(error) && error.code === "PERMISSION_DENIED" ? error : undefined;
+  const classified = error instanceof BlockedExtensionsDirectoryError || (isCommandFailure(error) && error.code === "PERMISSION_DENIED") ? error : undefined;
   const corrupt = error instanceof CorruptExtensionsManifestError
     ? new CommandFailure("refused", "SCHEMA_INVALID", error.diagnosis, { remedy: error.remedy, cause: error }) : undefined;
-  const failure = denied ?? corrupt;
+  const failure = classified ?? corrupt;
   if (failure && builtin && !wantsHelp && !takesWordsRaw(builtin)) {
     const end = words.indexOf("--");
     const plain = (end === -1 ? words : words.slice(0, end)).includes("--plain");
-    if (asksForJson(builtin, words) || plain || denied) failureExit(builtin, failure, asksForJson(builtin, words), plain, scope, words, streamRefusalArgs(builtin, words));
+    if (asksForJson(builtin, words) || plain || classified) failureExit(builtin, failure, asksForJson(builtin, words), plain, scope, words, streamRefusalArgs(builtin, words));
+  }
+  if (error instanceof BlockedExtensionsDirectoryError) {
+    recordTelemetryFailure(error.outcome, error.code, error);
+    writeSync(2, `${renderReport(commandFailureReport(error), "rich", process.stderr)}\n`);
+    process.exit(exitCode(error.outcome, error.code));
   }
   stderrLine("✗ ", (error as Error).message, c.red);
   process.exit(1);
@@ -764,11 +769,15 @@ function parseRefusal(error: Error & { code?: string }, cmd: Command, rest: read
     const nearest = cmd.name === "channel" && flagNames?.includes("desc") && option === "--description" ? ["--desc"]
       : option ? nearestWords(option, [...(flagNames ?? (cmd.flags ?? []).map((flag) => flag.name)).map((name) => `--${name}`), "--no-color", "--no-input", "--help"]) : [];
     const spellings = nearest.join(" or ");
+    // Dropping an unrecognized condition (such as --dry-run) could turn the retry into a real stop.
+    if (cmd.name === "stop" && !spellings) return { message: reason, remedy: `${option === "--dry-run" ? "stop has no dry run; " : ""}no agent was stopped. Run stop with only --help to see its options` };
     const flag = cmd.flags?.find((item) => `--${item.name}` === spellings);
     if (flag && !flag.multiple && typeof parseArgs({ args: [...rest], options: parserOptions(cmd), strict: false, allowPositionals: true }).values[flag.name] === flag.type) {
       const value = flag.type === "string" ? " and its value, if any" : "";
       return { message: reason, remedy: `drop the unknown option${value}; --${flag.name} is already set` };
     }
+    if (cmd.name === "help" && !spellings && metadataPositionals(cmd, rest).positionals.length === 0)
+      return { message: reason, remedy: "drop the unknown option to list the commands" };
     const message = spellings ? `${reason} - did you mean ${spellings}?` : reason;
     const personaSeparator = cmd.name === "persona" && !operandsFull() ? personaSeparatorRemedy(cmd, rest) : undefined;
     const remedy = personaSeparator ?? (cmd.name === "completion" ? "drop the unknown option"
@@ -1271,7 +1280,7 @@ function prepareDispatchSurface(
     } catch (e) {
       const infrastructureStatus = builtin?.name === "status" && !wantsHelp && !words.includes("--components")
         && metadataPositionals(builtin, words).positionals.length === 0;
-      if (((configRead || completionStatus || infrastructureStatus) && e instanceof CorruptExtensionsManifestError)
+      if (((configRead || completionStatus || infrastructureStatus) && (e instanceof CorruptExtensionsManifestError || e instanceof BlockedExtensionsDirectoryError))
         || (infrastructureStatus && isCommandFailure(e) && e.code === "PERMISSION_DENIED") || skipUnreadableConnectorOverlay(e)) {
         // The infrastructure report reads the manifest itself and can name the gap.
         if (infrastructureStatus) setInstalledExtensionsEnabled(false);

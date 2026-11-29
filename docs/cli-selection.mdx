@@ -152,7 +152,7 @@ When the name belongs to a registration this machine started or a catalog lists,
 and adds a `--server` space without checking its broker, which suits a
 space that is down right now; a user-auth space is always checked. Such a registration records that
 its mode was not checked: `space` and `space show` show the mode as not checked, with
-`modeChecked: false` in `--json`. `whoami` reports conditional access and points to `cotal space show <name>`.
+`modeChecked: false` in `--json`. `whoami` reports conditional access. Its `space show` command inspects that registration and keeps `--json` or `--plain` when requested.
 If its broker does not answer, `space show` tells you to wait and check again. Once the broker
 answers, `space show` prints a `space add` command without `--force` that checks the recorded broker,
 root, mode and transport settings in place. A trailing slash on a NATS URL or another path to the
@@ -555,7 +555,7 @@ A command run without `--space` targets the selection. When the selected space's
 refuses with `TARGET_UNAVAILABLE`, exit 2, and when the selection names a space no longer registered
 it refuses with `TARGET_NOT_FOUND`. Neither reaches another mesh.
 
-Commands that rely on an empty or unreadable selection refuse before connecting. Restore read access if permissions were denied. If the file is empty, clear it with `cotal use --clear` or select a known space again. To target a space for one command, use `--space <name>`.
+Commands that rely on an empty or unreadable selection refuse before connecting. This also applies when `--on` names a Manager or its host: the CLI must read the selection to determine whether the space accepts names. Restore read access if permissions were denied. If the file is empty, clear it with `cotal use --clear` or select a known space again. To target a space for one command, use `--space <name>`.
 
 A selection made with `cotal use` wins over every folder state, including a running, stopped,
 prepared or copied project. The note under `Mesh:` names that choice, including native `spawn`.
@@ -940,9 +940,11 @@ as an `up`, so the warning calls either one a stack start.
 A running `stack-manager` gets one
 probe of its manager endpoint, and the selected space's `Manager` row reads `answering`,
 `not answering · stack-manager pid <pid>`, or `endpoint not checked` when the probe could not be
-made or another manager instance answered. A manager that does not answer puts `kill -KILL <pid>`
-first in Next, because `cotal down` cannot stop it; once that process is gone, `cotal down --yes`
-records it stopped. If this account cannot read a folder, `status` skips its contents and names it
+made or another manager instance answered. If the operating system reports that the local manager
+is suspended and it does not answer, Next suggests `kill -CONT <pid>` to resume it. The JSON report
+includes `stackManager.suspended: true` in that case. For an unresponsive manager with no observed
+suspension, Next suggests `kill -KILL <pid>` if it stays unresponsive. Once that process is gone,
+`cotal down --yes` records it stopped. If this account cannot read a folder, `status` skips its contents and names it
 in one warning. The suggested `chmod u+rx` command quotes the folder path when it contains spaces. Unreadable
 service record families make the report partial instead of becoming empty lists. Warnings retain
 a classified cause code, such as unsupported host observation, without native diagnostic bodies. These reads
@@ -1446,6 +1448,7 @@ That exit replaces the report's own, so a partial report followed by a clean pas
   its responder is bound. Bare status reports the same finding and exits partial rather than healthy.
 - **web**: `not-installed` when the dashboard extension is not installed and no PID record exists.
   An installed dashboard with no PID record or unsettled owned instance is `not-started`, which does not fail the check.
+  If the dashboard package record cannot be read in that state, the web check reports `refused` and the command exits `3`.
   A dead PID with a stale record is still `absent` and exits `1`.
   An owned dashboard instance that exited without a confirmed stop is also `absent`, even if
   its shutdown removed the PID file. Confirm its stop with `cotal service stop web --yes`.
@@ -1494,6 +1497,7 @@ When `--server` matches several registered spaces, add `--space <name>` to choos
 Selecting a default with `cotal use <name>` applies only after removing `--server`.
 `whoami` recognizes equivalent registered URL spellings, including a trailing slash or
 scheme case, without treating another transport as the same registered address.
+If `--server` points elsewhere, the suggested `whoami` command drops the override and keeps the registered space and the requested output format.
 
 An unreadable component PID file is `refused`, and its row names the file path and read error.
 A malformed PID file is not a stopped process. Bare status names the uncertain record and exits
