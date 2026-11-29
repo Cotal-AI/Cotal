@@ -252,7 +252,9 @@ const composed: Command = { ...command, async run(args) {
   const retainsExecution = () => targetReceipt !== undefined || readUpdateRecovery()?.execution !== undefined;
   const reportsRetainedExecution = () => retainedReconciliation || retainsExecution();
   const retainedReads = (flags: Record<string, unknown>) => readManagerContinuity(flags, { readOnly: true, retainGraph: true, installedEntry: logicalExecutionEntry() });
-  const retainedReport = (flags: Record<string, unknown>) => reportRunningManagers(flags, retainedReads, selected => localUpdateManagers(selected, logicalExecutionEntry()), { retainGraph: true });
+  const unreadMapped = new Map<number, string>();
+  const reconcileCustody = { retainGraph: true, ...(standaloneReconcile ? { unreadMapped } : {}) };
+  const retainedReport = (flags: Record<string, unknown>) => reportRunningManagers(flags, retainedReads, selected => localUpdateManagers(selected, logicalExecutionEntry()), reconcileCustody);
   /** Target admission covers the daemon and the Managers it hosts. Every other local Manager keeps
    *  the generation it loaded, so it is named here and a failed read never refuses the update. */
   const nameRetainedManagers = async (flags: Record<string, unknown>): Promise<void> => {
@@ -398,13 +400,13 @@ const composed: Command = { ...command, async run(args) {
     if (!managers.length) return;
     for (const manager of managers) {
       if (!manager.process || assertRecordIdentity(manager.process).kind !== "match") throw new Error(`local Manager ${manager.instanceId} changed before reconciliation admission`);
-      await readUpdateManagerContinuity(manager, flags, retainedReads, { retainGraph: true });
+      await readUpdateManagerContinuity(manager, flags, retainedReads, reconcileCustody);
       if (assertRecordIdentity(manager.process).kind !== "match") throw new Error(`local Manager ${manager.instanceId} changed during reconciliation admission`);
     }
     retainConnectorConfig();
     retainedReconciliation = true;
     for (const manager of managers) {
-      if (manager.ownership === "foreign") continue;
+      if (manager.ownership === "foreign" || unreadMapped.has(manager.pid)) continue;
       const command = findMesh(manager.space)?.userAuth?.remote
         ? `\`cd ${shellPath(manager.root)} && cotal manager restart --with-agents --yes --space ${shellPath(manager.space)}\``
         : `\`cd ${shellPath(manager.root)} && cotal down --with-agents --yes --space ${shellPath(manager.space)} && cotal up --space ${shellPath(manager.space)}\``;
@@ -634,7 +636,7 @@ const composed: Command = { ...command, async run(args) {
         if (typeof flags.space === "string" && flags.space !== manager.space) continue;
         if (typeof flags.server === "string" && brokerAddressKey(flags.server) !== brokerAddressKey(manager.server)) continue;
         if (on !== undefined && on !== manager.instanceId) continue;
-        if (await readUpdateManagerContinuity(manager, flags, reportsRetainedExecution() ? retainedReads : readManagerContinuity, { retainGraph: reportsRetainedExecution() }) === "legacy") localVerdict = "legacy";
+        if (await readUpdateManagerContinuity(manager, flags, reportsRetainedExecution() ? retainedReads : readManagerContinuity, reportsRetainedExecution() ? reconcileCustody : {}) === "legacy") localVerdict = "legacy";
       }
     }
     if (process.platform !== "linux" && typeof flags.space !== "string") {

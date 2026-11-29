@@ -7,6 +7,7 @@ import { readUpdateManagerContinuity, reportRunningManagers } from "../src/comma
 
 const counted = countedAssert(strictAssert);
 const assert: typeof strictAssert = counted.assert as typeof strictAssert;
+const bindAliasCount = { passed: 0, skipped: 0 };
 const seen: Record<string, unknown>[] = [];
 const ownProcess = identityRecord(process.pid);
 assert.ok("token" in ownProcess);
@@ -41,6 +42,13 @@ try {
   await assert.rejects(readUpdateManagerContinuity(manager, { creds: "/explicit.creds" }, async () => { throw missing; }, retained), actual => actual === missing);
   await assert.rejects(readUpdateManagerContinuity(manager, {}, async () => { throw missing; }), actual => actual === missing, "nonretained reads still refuse");
   await assert.rejects(readUpdateManagerContinuity({ ...manager, process: undefined }, {}, async () => { throw missing; }, retained), actual => actual === missing, "missing native pin still refuses");
+  const mapped = { ...manager, mappedInstall: true as const };
+  const reconciliation = { retainGraph: true, unreadMapped: new Map<number, string>() };
+  const unavailable = new Error("fixture Manager did not answer");
+  const refuseRead = async () => { throw unavailable; };
+  await assert.rejects(readUpdateManagerContinuity(manager, {}, refuseRead, reconciliation), actual => actual === unavailable, "an ordinary Manager's read still refuses");
+  await assert.rejects(readUpdateManagerContinuity(mapped, { on: manager.instanceId }, refuseRead, reconciliation), actual => actual === unavailable, "an explicitly pinned mapped Manager's read still refuses");
+  await assert.rejects(readUpdateManagerContinuity(mapped, {}, refuseRead, retained), actual => actual === unavailable, "outside ordinary reconciliation the mapped Manager's read still refuses");
   await assert.rejects(reportRunningManagers({}, async () => { throw missing; }, () => [manager]), actual => actual === missing, "generic report cannot absorb missing credentials");
   assert.equal(await reportRunningManagers({}, async () => { throw missing; }, () => [manager], retained), "none", "retained report uses known local Manager boundary");
   const foreign = { ownership: "foreign" as const, pid: process.pid, root: "/foreign", space: "foreign", process: ownProcess };
@@ -268,6 +276,8 @@ async function checkRenamedManagerInstall(): Promise<void> {
     mkdirSync(join(root, "links"), { mode: 0o700 });
     const alias = join(root, "links", "alias"), aliasEntry = join(alias, "lib/node_modules/cotal-ai/dist/cotal.js");
     symlinkSync(own.prefix, alias);
+    const sibling = join(root, "sibling"), siblingEntry = join(sibling, "lib/node_modules/cotal-ai/dist/cotal.js");
+    symlinkSync(own.prefix, sibling);
     const space = `mapped-manager-install-${process.pid}`, port = await freePort(), server = `nats://127.0.0.1:${port}`;
     const project = join(root, "project");
     mkdirSync(join(project, ".cotal"), { mode: 0o700 });
@@ -279,16 +289,20 @@ async function checkRenamedManagerInstall(): Promise<void> {
     const releaseBroker = teardownOnSignal(broker, store);
     try {
       await awaitBrokerReady(() => isReachable(server), { servers: server, attempts: 50, delayMs: 100 });
-      const probe = spawnSync("unshare", ["-Ur", "-m", "true"], { stdio: "ignore", timeout: 5000 });
+      const probe = spawnSync("unshare", ["-Ur", "-m", "true"], { encoding: "utf8", timeout: 5000 });
       if (probe.status === 0) {
         const source = dirname(generated.prefix), target = join(root, "bind-alias");
         mkdirSync(target, { mode: 0o700 });
         await checkBindMountedManager({ source, target, env, project, space, server, prefix: generated.prefix,
           manifestEntry: generated.entry, currentEntry: join(current, "dist/cotal.js"), mapping: generatedMapping });
-      } else console.log("update custody: rootless mount namespace unavailable; bind alias cell skipped");
+        bindAliasCount.passed++;
+      } else {
+        bindAliasCount.skipped++;
+        console.log(`update custody: bind alias cell skipped because rootless user and mount namespaces are unavailable (${probe.error?.code ?? (probe.stderr.trim() || probe.status)})`);
+      }
       for (const [entry, mapping, mode] of [
-        [foreign.entry, foreign.mapping, "plain"], [generated.entry, generatedMapping, "generation"],
-        [aliasEntry, own.mapping, "alias"], [nodeOptions.entry, nodeOptions.mapping, "node-options"],
+        [generated.entry, generatedMapping, "generation"], [aliasEntry, own.mapping, "alias"],
+        [siblingEntry, own.mapping, "sibling"], [nodeOptions.entry, nodeOptions.mapping, "node-options"], [foreign.entry, foreign.mapping, "plain"],
       ] as const) {
         const childEnv = mode === "node-options" ? { ...env, NODE_OPTIONS: "--no-warnings" } : env;
         const child = spawn(process.execPath, [entry, "supervise", "--space", space, "--server", server], { cwd: project, env: childEnv, stdio: ["ignore", "pipe", "pipe"] });
@@ -342,7 +356,11 @@ async function checkRenamedManagerInstall(): Promise<void> {
               const updater = join(movedPrefix, "lib/.cotal-generations", generationId, "cotal-ai");
               mkdirSync(dirname(updater), { recursive: true });
               cpSync(installed, updater, { recursive: true, verbatimSymlinks: true });
-              await checkRenamedPlainUpdate({ entry: join(updater, "dist/cotal.js"), space, project, env, pid: child.pid! });
+              const retainedEntry = join(updater, "dist/cotal.js");
+              const update = { entry: retainedEntry, space, project, env, pid: child.pid! };
+              await checkRenamedPlainUpdate(update);
+              await checkRenamedPlainUpdate({ ...update, entry: join(installed, "dist/cotal.js") });
+              await checkUnansweredMappedUpdate(update, port, server, root, child, broker);
             } else {
               mkdirSync(prefix);
               assert.throws(() => localUpdateManagers({ space }, own.entry), new RegExp(`local Manager continuity cannot be established: Manager pid ${child.pid}`), "a directory at the old prefix is not inferred as a rename");
@@ -360,6 +378,9 @@ async function checkRenamedManagerInstall(): Promise<void> {
             assert.ok(localUpdateManagers({ space }, own.entry).some(manager => manager.pid === child.pid), "a resolvable symlink into the installation retains Manager custody");
             renameSync(alias, `${alias}.moved`);
             assert.throws(() => localUpdateManagers({ space }, own.entry), new RegExp(`Manager pid ${child.pid}.*has no proven CLI entry`));
+          } else if (mode === "sibling") {
+            renameSync(sibling, `${sibling}.moved`);
+            await checkRenamedPlainUpdate({ entry: own.entry, space, project, env, pid: child.pid! });
           } else {
             renameSync(nodeOptions.prefix, `${nodeOptions.prefix}.moved`);
             assert.throws(() => supervisorMayServe(space, own.entry), new RegExp(`supervise pid ${child.pid}.*has no proven CLI entry`), "NODE_OPTIONS leaves the mapped supervisor unproven");
@@ -411,14 +432,35 @@ async function checkRenamedGeneration({ space, pid, otherEntry, entries }: {
   }
 }
 
-async function checkRenamedPlainUpdate({ entry, space, project, env, pid }: {
-  entry: string; space: string; project: string; env: NodeJS.ProcessEnv; pid: number;
-}): Promise<void> {
+interface MappedUpdateFixture { entry: string; space: string; project: string; env: NodeJS.ProcessEnv; pid: number }
+
+async function checkUnansweredMappedUpdate(update: MappedUpdateFixture, port: number, server: string, root: string,
+  manager: import("node:child_process").ChildProcess, broker: import("node:child_process").ChildProcess): Promise<void> {
+  const { spawn } = await import("node:child_process");
+  manager.kill("SIGSTOP");
+  try {
+    const deadline = Date.now() + 5000;
+    while (!/\) T /.test(readFileSync(`/proc/${update.pid}/stat`, "utf8"))) {
+      assert.ok(Date.now() < deadline, "the supervisor is paused before replacing its broker");
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    await killAndAwaitExit(broker);
+    const store = mkdtempSync(join(root, SMOKE_BROKER_TOKEN));
+    const fresh = spawn("nats-server", ["-js", "-a", "127.0.0.1", "-p", String(port), "-sd", store], { env: update.env, stdio: "ignore" });
+    const release = teardownOnSignal(fresh, store);
+    try {
+      await awaitBrokerReady(() => isReachable(server), { servers: server, attempts: 50, delayMs: 100 });
+      await checkRenamedPlainUpdate(update, true);
+    } finally { await killAndAwaitExit(fresh); release(); }
+  } finally { manager.kill("SIGCONT"); }
+}
+
+async function checkRenamedPlainUpdate({ entry, space, project, env, pid }: MappedUpdateFixture, unanswered = false): Promise<void> {
   const { spawn } = await import("node:child_process");
   const { localUpdateManagers } = await import("../src/lib/update-managers.js");
   const { supervisorMayServe } = await import("../src/lib/manager-proc.js");
   const pin = identityRecord(pid);
-  assert.equal(supervisorMayServe(space, entry), true, "a plain package in the renamed prefix belongs to its retained updater");
+  assert.equal(supervisorMayServe(space, entry), true, "the built updater and the plain supervisor share the npm prefix");
   const priorHome = process.env.COTAL_HOME;
   process.env.COTAL_HOME = env.COTAL_HOME;
   try {
@@ -434,6 +476,10 @@ async function checkRenamedPlainUpdate({ entry, space, project, env, pid }: {
     try {
       const [code] = await once(child, "close");
       assert.equal(code, 0, output);
+      if (unanswered) {
+        const notice = `Check the connection to Manager ${manager.instanceId} because update could not read its custody and is keeping its loaded connectors.`;
+        assert.equal(output.split(notice).length, 2, output);
+      } else assert.ok(output.includes(`Manager ${manager.instanceId} keeps its agents on the previous version`), output);
       assert.equal(localUpdateManagers({ space }, entry).find(manager => manager.pid === pid)?.instanceId, manager.instanceId, "update leaves the same Manager in custody");
       assert.deepEqual(identityRecord(pid), pin, "update leaves the same process running");
     } finally { clearTimeout(timeout); await killAndAwaitExit(child); release(); }
@@ -577,4 +623,5 @@ async function checkCoordinatesRace(): Promise<void> {
   }
 }
 
+console.log(`update custody bind alias: passed=${bindAliasCount.passed} skipped=${bindAliasCount.skipped}`);
 emitSentinel({ passed: counted.cells(), failed: 0 });

@@ -169,7 +169,7 @@ export async function reportRunningManagers(
   flags: Record<string, unknown>,
   readOne: (flags: Record<string, unknown>) => Promise<"none" | "legacy"> = readManagerContinuity,
   census: (flags: Record<string, unknown>) => readonly UpdateManager[] = localUpdateManagers,
-  options: { retainGraph?: boolean } = {},
+  options: { retainGraph?: boolean; unreadMapped?: Map<number, string> } = {},
 ): Promise<"none" | "legacy"> {
   // Raw credentials are an explicit off-registry target, not an install-wide discovery request.
   if (typeof flags.creds === "string") return readOne(flags);
@@ -215,7 +215,7 @@ export async function readUpdateManagerContinuity(
   manager: UpdateManager,
   flags: Record<string, unknown>,
   readOne: (flags: Record<string, unknown>) => Promise<"none" | "legacy"> = readManagerContinuity,
-  options: { retainGraph?: boolean } = {},
+  options: { retainGraph?: boolean; unreadMapped?: Map<number, string> } = {},
 ): Promise<"none" | "legacy"> {
   if (typeof flags.creds === "string") return readOne(flags);
   const pin = () => {
@@ -227,6 +227,10 @@ export async function readUpdateManagerContinuity(
     pin();
     return "none";
   }
+  const token = manager.process?.token;
+  const optionalMappedRead = options.retainGraph && manager.mappedInstall && token !== undefined && flags.on === undefined
+    ? options.unreadMapped : undefined;
+  if (optionalMappedRead && optionalMappedRead.get(manager.pid) === token) return "none";
   try {
     const verdict = await readOne({ ...flags, space: manager.space, server: manager.server, on: manager.instanceId });
     pin();
@@ -235,7 +239,12 @@ export async function readUpdateManagerContinuity(
     pin();
     const cause = isConnectRefusal(error) ? error.cause as { code?: unknown } | undefined : undefined;
     if (!options.retainGraph || !manager.process || typeof flags.creds === "string" || !isConnectRefusal(error) || error.code !== "AUTH_REQUIRED" ||
-        (error.native?.code !== "CREDENTIALS_MISSING" && cause?.code !== "signed-out")) throw error;
+        (error.native?.code !== "CREDENTIALS_MISSING" && cause?.code !== "signed-out")) {
+      if (!optionalMappedRead || token === undefined) throw error;
+      optionalMappedRead.set(manager.pid, token);
+      console.log(`Check the connection to Manager ${manager.instanceId} because update could not read its custody and is keeping its loaded connectors.`);
+      return "none";
+    }
     console.log(`Manager ${manager.instanceId} in space ${JSON.stringify(manager.space)} at ${JSON.stringify(manager.root)} keeps running the version it loaded until it is restarted from its own home; this home has no credentials for its space.`);
     return "none";
   }

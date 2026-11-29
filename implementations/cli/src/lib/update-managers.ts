@@ -31,6 +31,7 @@ export function skipUpdateStack(root: string, space: string): boolean {
 
 export interface OwnUpdateManager {
   readonly ownership?: "own";
+  readonly mappedInstall?: true;
   readonly pid: number;
   readonly root: string;
   readonly space: string;
@@ -348,7 +349,7 @@ export function localUpdateManagers(
     if (!("token" in pin) || assertRecordIdentity(pin).kind !== "match") blocked(`Manager pid ${pid} changed or has no process creation identity`);
     const instanceId = readUpdateManagerIdentity(root, space);
     if (typeof flags.on === "string" && instanceId !== flags.on) continue;
-    const candidate = { pid, root, space, server, instanceId, process: pin };
+    const candidate: OwnUpdateManager = { pid, root, space, server, instanceId, process: pin, ...(!loaded ? { mappedInstall: true } : {}) };
     result.set(JSON.stringify([pid, pin.token]), candidate);
   }
   return [...result.values()];
