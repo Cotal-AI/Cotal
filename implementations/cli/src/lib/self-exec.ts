@@ -312,10 +312,13 @@ export function serviceHiddenApplicationSuffix(name: string): string {
 }
 
 /** The setup application cell, with the service sentence when this command may name it. */
-export function applyServiceHiddenApplication<T extends string | { text: string }>(show: boolean, name: string, application: T): T {
-  if (!show) return application;
-  const hidden = serviceHiddenApplicationSuffix(name);
+export function applyServiceHiddenApplication(
+  show: boolean,
+  name: string,
+  application: string | { readonly text: string },
+): string | { readonly text: string } {
+  const hidden = show ? serviceHiddenApplicationSuffix(name) : "";
   if (hidden === "") return application;
-  if (typeof application === "string") return `${application}${hidden}` as T;
-  return { ...application, text: `${application.text}${hidden}` } as T;
+  if (typeof application === "string") return `${application}${hidden}`;
+  return { ...application, text: `${application.text}${hidden}` };
 }
