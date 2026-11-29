@@ -114,8 +114,8 @@ const statusOnSelection = (text: ReturnType<typeof run>, json: ReturnType<typeof
     !/^This folder$/m.test(text.stdout) && json.envelope?.target?.space === "sel07" &&
     json.envelope.result?.selected?.space === "sel07" && json.envelope.result.selected.resolved === true;
 const selectedRefusal = (r: ReturnType<typeof run>) => refusedWith(r, "TARGET_UNAVAILABLE",
-  'no broker answered at nats://127.0.0.1:24712; "sel07" is registered here but its mesh is not up',
-  `start it where it runs, or \`${launcher} space forget sel07\` to unregister it`) && r.envelope?.target?.space === "sel07";
+  'no broker answered at nats://127.0.0.1:24712 from this machine; "sel07" is still registered here',
+  `check the address and connection to the host; start the broker there if it is stopped. To unregister this space, run \`${launcher} space forget sel07\``) && r.envelope?.target?.space === "sel07";
 
 const before = run(["whoami", "--json"]);
 check("control: with nothing recorded, the root names no space and borrows none", before.status === 2 && before.envelope?.error?.code === "TARGET_NOT_FOUND" && before.envelope.error.message === `no space is registered or prepared here for ${root}`, shown(before));
@@ -361,13 +361,20 @@ mkdirSync(linked);
 symlinkSync(linkTarget, linkPath);
 sandbox(home);
 const linkedUp = run(["up", "--json"], linked), linkedDown = runLinkedDown(["down", "--yes", "--json"], linked);
-const linkRefused = (r: ReturnType<typeof run>, command: "up" | "down", effect: string, here: string) => r.status === 2 && r.envelope?.error?.code === "CONFLICT"
+const linkRefused = (r: ReturnType<typeof run>, command: "up" | "down", effect: string, here: string, retry: string = command) => r.status === 2 && r.envelope?.error?.code === "CONFLICT"
   && r.envelope.error.message === `${linkPath} is a link to ${linkTarget}, and a stack runs only from a folder whose .cotal is its own directory; nothing was ${effect}`
-  && r.envelope.error.remedy === `run \`cotal ${command}\` from ${root}, whose .cotal this links to, or ${here}`;
+  && r.envelope.error.remedy === `run \`cotal ${retry}\` from ${root}, whose .cotal this links to, or ${here}`;
 check("up in a folder whose .cotal is a link refuses CONFLICT, naming the link, where it leads and that project",
   linkRefused(linkedUp, "up", "started", `remove the link and prepare this folder with \`cotal space create <space> --root '${linked}'\``), shown(linkedUp));
 check("down --yes --json there refuses the same way, with no stack trace",
-  linkRefused(linkedDown, "down", "stopped", "remove the link, then run `cotal down` again") && !linkedDown.stderr.includes("    at "), shown(linkedDown));
+  linkRefused(linkedDown, "down", "stopped", "remove the link, then run `cotal down` again", "down --yes --json") && !linkedDown.stderr.includes("    at "), shown(linkedDown));
+{
+  const store = join(linked, "custom 'store'");
+  const requested = runLinkedDown(["down", "--dry-run", "--store-dir", "custom 'store'"], linked);
+  const next = /Next\n  run `([^`]+)` from (.*), whose \.cotal this links to, or /.exec(requested.stderr);
+  check("down --dry-run --store-dir there keeps the preview and prints the store as an absolute path",
+    requested.status === 2 && /Code:\s+CONFLICT/.test(requested.stderr) && next?.[2] === root && next[1]?.endsWith(` down --store-dir '${store.replaceAll("'", `'\\''`)}' --dry-run`) === true && readlinkSync(linkPath) === linkTarget && !existsSync(store), shown(requested));
+}
 const linkedStatus = run(["status", "--json"], linked);
 const linkedCodes = (linkedStatus.envelope?.warnings ?? []).map((w) => w.code);
 check("status there warns once that it did not read the attempt inventories through the link, with the next step",
@@ -681,7 +688,7 @@ for (const command of ["whoami", "ps", "who", "endpoints"]) {
     check("ps in a legacy copy targets the explicit selection",
       selectedRefusal(r), shown(r));
     check("who there names no stopped space of this folder and no cotal up that would restart it",
-      refusedWith(text, "TARGET_UNAVAILABLE", 'no broker answered at nats://127.0.0.1:24712; "sel07" is registered here but its mesh is not up', 'start it where it runs, or `cotal space forget sel07` to unregister it') && !/this folder holds|restart it with `cotal up`/.test(text.stdout + text.stderr), shown(text));
+      refusedWith(text, "TARGET_UNAVAILABLE", 'no broker answered at nats://127.0.0.1:24712 from this machine; "sel07" is still registered here', 'check the address and connection to the host; start the broker there if it is stopped. To unregister this space, run `cotal space forget sel07`') && !/this folder holds|restart it with `cotal up`/.test(text.stdout + text.stderr), shown(text));
     check("space show there shows the selection, not \"lg01\" as this folder's stopped space",
       shownHere.status === 0 && /^ {2}space: +sel07 \(selected\)$/m.test(shownHere.stdout) && !/lg01/.test(shownHere.stdout), shown(shownHere));
     // A copy and a folder whose name a later `up` took over hold the same records, so both are named

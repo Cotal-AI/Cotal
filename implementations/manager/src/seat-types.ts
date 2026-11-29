@@ -1,4 +1,4 @@
-import type { ControlEndpoint, EpErrorCode, FirstCommand, GoalRef, Identity, InlinePersona, IssuedBinding, LaunchOpts, MeshLaunchAgent, PersonaEndpoint } from "@cotal-ai/core";
+import type { ControlEndpoint, EpErrorCode, FirstCommand, GoalRef, Identity, InlinePersona, IssuedBinding, LaunchModes, LaunchOpts, MeshLaunchAgent, PersonaEndpoint } from "@cotal-ai/core";
 import type { AgentHandle } from "./runtime/index.js";
 import type { ContinuityAssignment } from "./launch.js";
 import type { FreeSlotCause, ForkProvenance, ManagerResumeAgent } from "./manager.js";
@@ -34,6 +34,8 @@ export interface StartAgentOpts {
   model?: string;
   /** Model variant override (the `--variant` flag). Takes precedence over the agent file's `variant:`. */
   variant?: string;
+  /** Mode choices (the `--mode` flags), checked against the connector's catalog before launch. */
+  modes?: LaunchModes;
   /** Opaque connector launch options (the `--opt k=v` flags). Merged per key over the agent file's
    *  `launchOptions:` (imperative wins); forwarded verbatim to the connector, which validates them. */
   launchOptions?: Record<string, unknown>;
@@ -116,8 +118,8 @@ export interface StartAgentOpts {
   cwd?: string;
   /** Internal resolved-manifest provenance used by the preservation inventory. */
   launchRef?: { runId: string; requested: string; hash: string };
-  /** The §13.2 rail this spawn rode. Class-rail harness refusals name `--on`; instance-pinned
-   *  refusals stay local. Direct `startAgent` (roster / `--spawn`) is not a class request. */
+  /** The §13.2 rail this spawn rode. Wire harness refusals name `--on`; direct in-process
+   *  `startAgent` (roster / `--spawn`, `route` undefined) keeps the local reason only. */
   route?: "one" | "all" | "inst";
   /** The terminal runtime this one seat launches on. Absent uses this manager's own runtime, the
    *  same choice `cotal up --runtime` made. A named runtime is resolved once and reused for every
@@ -136,6 +138,7 @@ export interface ManagedLaunch {
   cwd: string;
   model?: string;
   variant?: string;
+  modes?: LaunchModes;
   prompt?: string;
   subscribe?: string[];
   allowSubscribe: string[];

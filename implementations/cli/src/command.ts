@@ -34,6 +34,7 @@ import {
   outputDeclarationProblems,
   oneLine,
   paintFor,
+  plainFlag,
   preferencesFolderWarning,
   recordOperationWarning,
   renderReport,
@@ -65,6 +66,7 @@ import {
 import { recoverExtensionPromotion } from "./lib/extension-stage.js";
 import { SeedChildFailure, deferredSeedRefusal, reconcileSeededConnectors, seedDowngradeRefusal } from "./seed/reconcile.js";
 import { deferSeedToLaunch } from "./seed/launch.js";
+import { isLocalManagedLaunch } from "./seed/local-launch.js";
 import { isAuthenticSeedChild } from "./seed/lock.js";
 import { printHelpPath, printEntry } from "./help.js";
 import { historySetupFailureRecords, membershipSetupFailureRecords, watchSetupFailureRecords } from "./lib/stream-setup-failure.js";
@@ -77,14 +79,14 @@ import { registryFailure } from "./lib/registry-errors.js";
 import { FlagValueRefusal } from "./lib/flag-value-refusal.js";
 import { workingFolderRemoved } from "./lib/paths.js";
 import { npmProjectDirectory, preserveUpdatePath } from "./lib/npm-invocation.js";
-import { reportLostOutput, writeAllSync } from "./lib/stdout-owner.js";
+import { reportLostOutput, writeWholeSync } from "./lib/stdout-owner.js";
 import { shellWord } from "./lib/endpoint-errors.js";
 import { displayProjectTrustFailure, displayRemedy, hasMovedStackRemedy } from "./lib/self-exec.js";
 import { asksForHelp, GLOBAL_FLAG_WORDS, leadingInvocation, OUTPUT_FLAG_WORDS, TYPOGRAPHIC_OPTION } from "./lib/leading-flags.js";
 import { takeManagedHandoffCustody } from "./managed-handoff.js";
 import { nearestWords, LEADING_FLAGS, unknownCommandMessage, unknownSubcommandMessage } from "./lib/nearest-word.js";
 import { UnusableFile } from "./lib/unusable-file.js";
-import { armTelemetry, recordTelemetryError, recordTelemetryFailure } from "./telemetry.js";
+import { armTelemetry, localDiagnostic, recordTelemetryError, recordTelemetryFailure } from "./telemetry.js";
 
 // The service surfaces, the manager choice and the gone-stack refusal are imported where a command
 // or a failure needs them, so a process that runs one daemon command never loads them.
@@ -268,7 +270,7 @@ function failureExit(cmd: Command, failure: CommandFailure, json: boolean, plain
       }, failure)
       : cmd.name === "watch" && validationArgs && !plain ? watchSetupFailureRecords(validationArgs, failure) : undefined;
     const lines = records ? records.map((record) => `${JSON.stringify(record)}\n`).join("") : envelopeLine(failureEnvelope(command, failure, warnings, scope));
-    writeAllSync(1, Buffer.from(lines));
+    writeWholeSync(1, Buffer.from(lines));
   } catch (error) {
     const writeError = error as NodeJS.ErrnoException;
     if (writeError.code !== "EPIPE") {
@@ -284,7 +286,7 @@ type ConfigFolderProblem = NonNullable<ReturnType<typeof globalConfigDirProblem>
 
 /** The refusal of a command that would read or write a config folder that is a file. */
 function configFolderRefusal(problem: ConfigFolderProblem): CommandFailure {
-  return new CommandFailure("refused", "SCHEMA_INVALID", `${problem.message}; Cotal keeps your preferences, config and extensions there, so the command did not run`, { remedy: problem.remedy });
+  return localDiagnostic(new CommandFailure("refused", "SCHEMA_INVALID", `${problem.message}; Cotal keeps your preferences, config and extensions there, so the command did not run`, { remedy: problem.remedy }));
 }
 
 /**
@@ -461,7 +463,7 @@ function usageRefusal(failure: CommandFailure, plain: boolean, cmd?: Command, wo
   }
   if (!cmd) return;
   if (report) console.error("");
-  paintFor(process.stderr, () => printHelpPath(cmd, helpPath(cmd, words).path, (line) => console.error(line), terminalWidth(process.stderr), plain ? "plain" : "rich"));
+  paintFor(process.stderr, () => printHelpPath(cmd, helpPath(cmd, words).path, (line) => console.error(line), terminalWidth(process.stderr), plain ? "plain" : "rich", words));
 }
 
 /** Recover the requested stream output and target for a refusal, without running the command. */
@@ -496,9 +498,14 @@ function streamRefusalArgs(cmd: Command, words: readonly string[]): ParsedArgs |
 
 /** An unreadable extension surface refuses dispatch, using the known built-in output mode if available. */
 function overlayFailureExit(error: unknown, builtin: Command | undefined, words: readonly string[], wantsHelp: boolean, scope: OperationScope): never {
-  if (error instanceof CorruptExtensionsManifestError && builtin && !wantsHelp && !takesWordsRaw(builtin) && asksForJson(builtin, words)) {
-    const failure = new CommandFailure("refused", "SCHEMA_INVALID", error.diagnosis, { remedy: error.remedy, cause: error });
-    failureExit(builtin, failure, true, false, scope, words, streamRefusalArgs(builtin, words));
+  const denied = isCommandFailure(error) && error.code === "PERMISSION_DENIED" ? error : undefined;
+  const corrupt = error instanceof CorruptExtensionsManifestError
+    ? new CommandFailure("refused", "SCHEMA_INVALID", error.diagnosis, { remedy: error.remedy, cause: error }) : undefined;
+  const failure = denied ?? corrupt;
+  if (failure && builtin && !wantsHelp && !takesWordsRaw(builtin)) {
+    const end = words.indexOf("--");
+    const plain = (end === -1 ? words : words.slice(0, end)).includes("--plain");
+    if (asksForJson(builtin, words) || plain || denied) failureExit(builtin, failure, asksForJson(builtin, words), plain, scope, words, streamRefusalArgs(builtin, words));
   }
   stderrLine("✗ ", (error as Error).message, c.red);
   process.exit(1);
@@ -571,13 +578,26 @@ function misspelledOption(cmd: Command, rest: readonly string[], flagNames: read
       return { message: `${word} gives -${short[1]} the value "=${value}"`, remedy: `write ${correction}${windows && common === undefined ? " in PowerShell" : ""}` };
     }
     const typed = positionals.has(index) ? recognize(word) : undefined;
-    if (typed && (cmd.name === "ext" || cmd.name === "endpoint") && typed.flagName && typed.flagName !== "help") {
-      const first = metadataPositionals(cmd, rest, { optionSpelling: (arg) => recognize(arg)?.spelling }).positionals[0]?.value;
-      const sub = findSubcommand(cmd, first);
-      const accepted = sub ? sub.flagNames : cmd.flagNames;
-      if ((cmd.name === "ext" || sub?.name === "check") && accepted && !accepted.includes(typed.flagName))
-        return { message: typed.message, remedy: `omit this option; \`cotal ${cmd.name}${sub ? ` ${sub.name}` : ""}\` does not take --${typed.flagName}` };
+    if (typed?.flagName && typed.flagName !== "help" && (cmd.name === "ext" || cmd.name === "endpoint" || cmd.name === "history" || cmd.name === "service")) {
+      const { positionals: modes } = metadataPositionals(cmd, rest, { optionSpelling: (arg) => recognize(arg)?.spelling });
+      const sub = findSubcommand(cmd, modes[0]?.value);
+      const nested = cmd.name === "endpoint" && sub ? findSubcommand(sub, modes[1]?.value) : undefined;
+      const selected = nested ?? sub;
+      const accepted = selected ? selected.flagNames : cmd.flagNames;
+      if (cmd.name === "history" && sub?.name === "clear" && HISTORY_LIMIT_FLAGS.some((name) => name === typed.flagName))
+        return { message: typed.message, remedy: `omit --${typed.flagName} from \`history clear\` and keep the other arguments. Use it with \`history limit\` to change retention` };
+      if (accepted && !accepted.includes(typed.flagName)) {
+        if (cmd.name === "ext" || (cmd.name === "endpoint" && sub?.name === "check"))
+          return { message: typed.message, remedy: `omit this option; \`cotal ${cmd.name}${sub ? ` ${sub.name}` : ""}\` does not take --${typed.flagName}` };
+        // Dropping a target or read limit can change the operation. Point to scoped help instead.
+        if ((cmd.name === "endpoint" && (sub || !modes.length)) || (cmd.name === "history" && sub) || (cmd.name === "service" && sub?.name === "status")) {
+          const path = [cmd.name, sub?.hidden ? undefined : sub?.name, nested?.name].filter(Boolean).join(" ");
+          return { message: typed.message, remedy: `see the options for this operation with \`cotal help ${path}\`` };
+        }
+      }
     }
+    if (typed && typed.flagName === "plain" && asksForJson(cmd, rest))
+      return { message: typed.message, remedy: "omit the mistyped plain option" };
     if (typed) return typed;
   }
   return undefined;
@@ -597,8 +617,8 @@ function stripGlobalFlags(cmd: Command, words: string[]): string[] {
 function missingValue(cmd: Command, words: readonly string[], flag: FlagSpec, beforeSeparator = false) {
   if (cmd.name === "run" && (flag.name === "adopt" || flag.name === "release") && helpPath(cmd, words).path[0] === "check")
     return { message: `\`run check\` does not take --${flag.name}`, remedy: `run the check without --${flag.name}` };
-  if (cmd.name === "endpoint" && flag.name === "file" && helpPath(cmd, words).path[0] === "check")
-    return { message: "`endpoint check` does not take --file", remedy: "omit --file and keep the contract path" };
+  if (cmd.name === "endpoint" && helpPath(cmd, words).path[0] === "check" && findSubcommand(cmd, "check")?.flagNames?.includes(flag.name) === false)
+    return { message: `\`endpoint check\` does not take --${flag.name}`, remedy: `omit --${flag.name} and keep the contract path` };
   if (cmd.name === "service" && flag.name === "exec" && helpPath(cmd, words).path[0] === "status")
     return { message: "`service status` does not take --exec", remedy: "omit --exec" };
   if (cmd.name === "history") {
@@ -619,6 +639,11 @@ function switchValueRefusal(flag: string, cmd?: Command, rest: readonly string[]
     ? !json && (findSubcommand(cmd, first) ?? cmd).outputs?.includes("plain")
     : structured(cmd, first)));
   return { message: `${flag} takes no value`, remedy: `omit ${flag}${acceptsFlag ? " or pass it without a value" : ""}` };
+}
+
+/** `--help` takes no value. Name the bare switch, not a positional that starts with `-`. */
+function helpSwitchValueRefusal(cmd: Command) {
+  return { message: "--help takes no value", remedy: displayRemedy(`run \`cotal ${cmd.name} --help\``) };
 }
 
 /** Positional word limit for the separator remedy only, counting subcommand words. Commands with
@@ -684,6 +709,42 @@ function operandLimit(cmd: Command, selected: Command | Subcommand, first: strin
   }
 }
 
+/** A persona invocation whose unknown word starts with `-`. Flags stay before `--` and only that
+ *  word follows it, which is the form the command can parse. Undefined when there is no such word. */
+function personaSeparatorRemedy(cmd: Command, rest: readonly string[]): string | undefined {
+  const end = rest.indexOf("--");
+  const head = end === -1 ? rest : rest.slice(0, end);
+  const flags: string[] = [];
+  const names: string[] = [];
+  for (let index = 0; index < head.length; index++) {
+    const word = head[index]!;
+    if (word === "--") continue;
+    const inline = /^--([^=]+)=/.exec(word)?.[1];
+    const long = inline ?? (/^--([^=]+)$/.exec(word)?.[1]);
+    const letter = /^-([^-])$/.exec(word)?.[1];
+    const flag = long !== undefined ? cmd.flags?.find((item) => item.name === long)
+      : letter === undefined ? undefined : cmd.flags?.find((item) => item.short === letter);
+    if (flag) {
+      flags.push(word);
+      const next = head[index + 1];
+      if (!inline && flag.type === "string" && next !== undefined && !next.startsWith("--") && (next === "-" || /^-\d/.test(next) || !next.startsWith("-"))) {
+        flags.push(shellWord(next));
+        index++;
+      }
+      continue;
+    }
+    names.push(word);
+  }
+  const dashed = names.find((word) => word.startsWith("-") && word !== "-");
+  if (dashed === undefined) return undefined;
+  const kept = names.filter((word) => word !== dashed);
+  const line = `cotal persona ${[...kept, ...flags].join(" ")}`;
+  // A catalog name cannot start with `-`, so reprinting one would refuse again.
+  if (names[0] === "create" || names[0] === "edit" || names[0] === "remove")
+    return `choose a catalog name that starts with a letter, digit or _, then repeat \`${line} <name>\``;
+  return `repeat it as \`${line} -- ${shellWord(dashed)}\``;
+}
+
 /** A parse error as a refusal. A mistyped option names its spelling. A word that starts with `-`
  *  goes after `--` only where the command has room for an operand and there is no spelling suggestion.
  *  An option value that starts with `-` is written `--name=value`, and an option given with no value,
@@ -693,6 +754,8 @@ function parseRefusal(error: Error & { code?: string }, cmd: Command, rest: read
     const reason = error.message.replace(/'\. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- "(?:[^"\\]|\\.)*"$/u, "'");
     const option = /^Unknown option '(--.+)'$/su.exec(reason)?.[1];
     if (option && GLOBAL_FLAG_WORDS.has(option) && !takesWordsRaw(cmd)) return switchValueRefusal(option);
+    // `--help` is a switch, not a command flag, so a value on it is not an unknown option.
+    if (option === "--help" && !takesWordsRaw(cmd)) return helpSwitchValueRefusal(cmd);
     if (cmd.name === "help" && option === "--preset") {
       const [service, verb] = metadataPositionals(cmd, rest).positionals;
       if (findCommand(commandSurface(), service?.value)?.name === "service" && verb?.value === "add")
@@ -707,9 +770,10 @@ function parseRefusal(error: Error & { code?: string }, cmd: Command, rest: read
       return { message: reason, remedy: `drop the unknown option${value}; --${flag.name} is already set` };
     }
     const message = spellings ? `${reason} - did you mean ${spellings}?` : reason;
-    const remedy = cmd.name === "completion" ? "drop the unknown option"
+    const personaSeparator = cmd.name === "persona" && !operandsFull() ? personaSeparatorRemedy(cmd, rest) : undefined;
+    const remedy = personaSeparator ?? (cmd.name === "completion" ? "drop the unknown option"
       : !takesOperands ? undefined : spellings ? `use ${spellings}`
-      : operandsFull() ? "drop the unknown option" : "to pass a word that starts with \"-\", put -- before it";
+      : operandsFull() ? "drop the unknown option" : "to pass a word that starts with \"-\", put -- before it");
     return { message, remedy };
   }
   if (error.code === "ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL") {
@@ -842,7 +906,7 @@ function serverFlagFailure(cmd: Command, parsed: ParsedArgs): CommandFailure | u
 function storeDirRefusal(value: string): CommandFailure {
   if (!value.trim()) return new CommandFailure("refused", "USAGE_INVALID", "--store-dir is empty; the command did not run", { remedy: "name the store directory, or omit --store-dir to use the default store", selfContained: true });
   const home = value === "~" || value.startsWith("~/") ? join(homedir(), value.slice(2)) : undefined;
-  return new CommandFailure("refused", "USAGE_INVALID", `--store-dir ${JSON.stringify(value)} starts with ~, which no shell expanded, so it names a folder called ${value.split("/")[0]} in ${process.cwd()}; the command did not run`, { target: { storeDir: value }, remedy: home ? `name the absolute path: --store-dir ${shellWord(home)}` : "name the store directory by its absolute path", selfContained: true });
+  return localDiagnostic(new CommandFailure("refused", "USAGE_INVALID", `--store-dir ${JSON.stringify(value)} starts with ~, which no shell expanded, so it names a folder called ${value.split("/")[0]} in ${process.cwd()}; the command did not run`, { target: { storeDir: value }, remedy: home ? `name the absolute path: --store-dir ${shellWord(home)}` : "name the store directory by its absolute path", selfContained: true }));
 }
 
 /** The commands that never read the working folder, so they run from one that was removed. */
@@ -935,7 +999,7 @@ async function serviceSurface(found: Command | undefined, words: string[], forRe
 /** Recover the command and output mode for a malformed leading switch without dispatching it. */
 async function unknownInvocationExit(commands: readonly Command[], word: string, args: string[], output: string[], beforeSeparator: boolean, warnings: OutputWarning[]): Promise<never> {
   const typed = typographicOption(word, new Set(LEADING_FLAGS.map((flag) => flag.slice(2))), [
-    jsonFlag, { name: "help", short: "h", type: "boolean" }, { name: "version", short: "V", type: "boolean" },
+    jsonFlag, plainFlag, { name: "help", short: "h", type: "boolean" }, { name: "version", short: "V", type: "boolean" },
   ]);
   const equals = word.indexOf("=");
   const flag = equals === -1 ? word : word.slice(0, equals);
@@ -950,11 +1014,16 @@ async function unknownInvocationExit(commands: readonly Command[], word: string,
   const words = [...output, ...retry.leading.filter((item) => OUTPUT_FLAG_WORDS.has(item)), ...retry.args];
   const { cmd, rest } = await serviceSurface(takesWordsRaw(found) ? undefined : found, words, true);
   const json = cmd !== undefined && asksForJson(cmd, rest);
+  // With JSON chosen, correcting a mistyped `--plain` would ask for both outputs at once, so the
+  // remedy drops the word instead of retyping it.
+  const plainRefusal = typed?.flagName === "plain" && json
+    ? { ...typed, remedy: "omit the mistyped plain option" }
+    : typed;
   if (typed && !json) return textExit();
   routeCollisionWarnings(warnings, cmd, rest, false);
   const end = rest.indexOf("--");
   const plain = (end === -1 ? rest : rest.slice(0, end)).includes("--plain");
-  const refusal = typed ?? switchValueRefusal(flag, cmd, rest, json);
+  const refusal = plainRefusal ?? switchValueRefusal(flag, cmd, rest, json);
   return usageExit(refusal.message, cmd, json, plain, refusal.remedy, rest);
 }
 
@@ -1120,7 +1189,11 @@ async function dispatchCli(registry: Registry, argv: string[], opts: RunCliOptio
     const deferred = cmd?.name === "up" || (cmd?.name === "backup" && parsed?.positionals[0] === "restore");
     try {
       if (deferred) deferStartupSeed(parsed);
-      else await reconcileSeededConnectors(cmd?.name === "setup");
+      else {
+        const retryFailed = ["manager", "supervise", "__daemon-manager"].includes(cmd?.name ?? "");
+        const launch = cmd?.name === "spawn" ? parsed?.values : undefined;
+        await reconcileSeededConnectors(cmd?.name === "setup", retryFailed, launch && (() => isLocalManagedLaunch(launch)));
+      }
     } catch (e) {
       dispatchSeedRefusal(e, cmd, parsed, rest);
     }
@@ -1241,7 +1314,7 @@ function dispatchSeedRefusal(e: unknown, cmd: Command | undefined, parsed: Parse
   if (cmd && structured(cmd, sub)) {
     const message = e instanceof Error ? e.message : String(e);
     const failure = isCommandFailure(e) ? e : new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", displayRemedy(message),
-      e instanceof SeedChildFailure ? { remedy: displayRemedy("fix that, then run `cotal ext seed --repair`") } : {});
+      { cause: e, ...(e instanceof SeedChildFailure ? { remedy: displayRemedy("fix that, then run `cotal ext seed --repair`") } : {}) });
     const end = rest.indexOf("--");
     const plain = parsed?.values.plain === true || (!parsed && (end === -1 ? rest : rest.slice(0, end)).includes("--plain"));
     failureExit(cmd, failure, asksForJson(cmd, rest), plain, undefined, rest);
@@ -1277,6 +1350,7 @@ async function executeDispatchedCommand(
       }
       if (cmd.prepare) await cmd.prepare(parsed);
       await cmd.run(parsed);
+      if (scope.reportedFailure) recordTelemetryFailure(scope.reportedFailure.outcome, scope.reportedFailure.code);
     });
   });
   if (opts.startupNotice && cmd.keepsStartupNotice) keepStartupNotice(opts.startupNotice);

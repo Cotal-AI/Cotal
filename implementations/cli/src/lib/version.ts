@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { c, cachedUpdateSummary, exitCode, isCommandFailure, logicalExecutionEntry, extensionProvides, loadExtensionsManifest, stderrLine, UnreadableConnectorSelection } from "@cotal-ai/workspace";
+import { c, cachedUpdateSummary, CorruptExtensionsManifestError, exitCode, isCommandFailure, logicalExecutionEntry, extensionProvides, loadExtensionsManifest, stderrLine, UnreadableConnectorSelection } from "@cotal-ai/workspace";
 import { cliPackageRoot, cliVersion, installedCliVersion } from "../seed/paths.js";
 import { isNpx } from "./self-exec.js";
 import { readUpdatePending } from "./update-pending.js";
@@ -59,25 +59,19 @@ export function extensionVersions(): ExtensionVersion[] {
  *  report can say its list is incomplete rather than empty. */
 export function readExtensionVersions(): { versions: ExtensionVersion[]; unreadable?: string; unreadableSelection?: true; remedy?: string } {
   try {
-    const versions = loadExtensionsManifest().extensions.map((entry, index) => {
-      if (!entry || typeof entry.pkg !== "string" || !entry.pkg || typeof entry.version !== "string" || !entry.version || !Array.isArray(entry.commands)) {
-        throw new Error(`invalid extension inventory entry at index ${index}`);
-      }
+    const versions = loadExtensionsManifest().extensions.map((entry) => {
       const refs = extensionProvides(entry);
-      if (!Array.isArray(refs) || refs.some((ref) => typeof ref?.name !== "string" || !ref.name)) {
-        throw new Error(`invalid extension inventory entry at index ${index}: expected named contributions`);
-      }
       return { label: [...new Set(refs.map((ref) => ref.name))].join(", ") || entry.pkg, version: entry.version, pkg: entry.pkg };
     });
     return { versions };
   } catch (e) {
-    return { versions: [], unreadable: e instanceof Error ? e.message : String(e), remedy: isCommandFailure(e) ? e.remedy : undefined, ...(e instanceof UnreadableConnectorSelection ? { unreadableSelection: true } : {}) };
+    return { versions: [], unreadable: e instanceof CorruptExtensionsManifestError ? e.diagnosis : e instanceof Error ? e.message : String(e), remedy: e instanceof CorruptExtensionsManifestError ? e.remedy : isCommandFailure(e) ? e.remedy : undefined, ...(e instanceof UnreadableConnectorSelection ? { unreadableSelection: true } : {}) };
   }
 }
 
 /** Print the same metadata for the version command and the standalone flags. */
 export function printVersion(exts?: ExtensionVersion[]): void {
-  const { versions, unreadable, unreadableSelection } = exts === undefined ? readExtensionVersions() : { versions: exts };
+  const { versions, unreadable, unreadableSelection, remedy } = exts === undefined ? readExtensionVersions() : { versions: exts };
   const current = cliVersion();
   const update = cachedUpdateSummary(current);
   const pending = readUpdatePending(current);
@@ -89,6 +83,8 @@ export function printVersion(exts?: ExtensionVersion[]): void {
   console.log(lines.join("\n"));
   if (unreadable !== undefined && !unreadableSelection) {
     stderrLine("✗ ", unreadable, c.red);
+    if (remedy && (pending.kind === "receipt" || (pending.kind === "unreadable" && pending.source === "receipt")))
+      stderrLine("  ", `If the inventory is still unreadable after update recovery: ${remedy}`, c.dim);
     process.exitCode = exitCode("partial", "OPERATION_PARTIAL");
   }
 }

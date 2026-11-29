@@ -131,6 +131,16 @@ if (!brokerDisplayOnly && !pidfileOnly) {
   const mixed = run(["status", "--space", "nosuch", "--json"]);
   check("a recorded failure remains visible when another read makes status partial", mixed.status === 4 && mixed.envelope?.outcome === "partial" && mixed.envelope.completeness === "partial" && mixed.envelope.warnings.some(w => w.code === "PERSONAS_UNREADABLE") && mixed.envelope.result?.hints[0]?.includes(cause) === true && mixed.envelope.result.hints[1]?.includes("cotal ext seed --repair") === true, shown(mixed));
   rmSync(personas);
+  const prefs = join(home, ".config", "cotal", "preferences.json");
+  writeFileSync(prefs, "{broken", { flag: "wx", mode: 0o600 });
+  for (const flags of [["--json"], ["--plain"]]) {
+    const report = run(["status", ...flags], { NO_COLOR: "1" });
+    const next = flags[0] === "--json" ? report.envelope?.result?.hints.join("\n") ?? "" : report.stdout.split("\nNext\n").at(-1) ?? "";
+    const fix = next.indexOf(`fix or remove ${prefs}`);
+    check(`status ${flags[0]} names the blocked preferences before seed repair`, report.status === 4 && next.includes(cause.split("\n")[0]!) &&
+      fix >= 0 && fix < next.indexOf("ext seed --repair") && readFileSync(prefs, "utf8") === "{broken", shown(report));
+  }
+  rmSync(prefs);
   check("all diagnostic forms leave the seed cursor unchanged", readFileSync(cursor, "utf8") === original);
   writeFileSync(cursor, "{broken\n");
   const corrupt = run(["status", "--json"]);
@@ -364,7 +374,7 @@ if (!brokerDisplayOnly) {
   const plain = run(["status", "--space", "alpha", "--plain"]);
   const next = plain.stdout.split("\nNext\n")[1] ?? "";
   check("an unreachable manual registration names its broker recovery instead of a live roster",
-    plain.status === 0 && next.includes(`start it where it runs, or \`${displayCmd()} space forget alpha\` to unregister it`) && !next.includes("See the live roster"), { status: plain.status, next, stderr: plain.stderr });
+    plain.status === 0 && next.includes(`To unregister this space, run \`${displayCmd()} space forget alpha\``) && next.includes("check the address and connection to the host") && !next.includes("See the live roster"), { status: plain.status, next, stderr: plain.stderr });
   const NOT_DIALED = `Unselected spaces are not dialed - \`${displayCmd()} status --all\` dials each`;
   check("the other registration carries no connection state, and one note says why, once",
     /^ {2}beta +open, not checked$/m.test(plain.stdout) && !/^ {2}\S+ +not checked/m.test(plain.stdout) &&
@@ -549,7 +559,20 @@ if (!brokerDisplayOnly) {
   check("control: alpha is registered", add.status === 0, shown(add));
   const clean = run(["status", "--space", "alpha", "--json"]);
   check("control: with every registry file readable the run is complete", clean.status === 0 && clean.envelope?.completeness === "complete", shown(clean));
-  const record = join(home, ".cotal-home", "meshes", "space.dead.json");
+  const dir = join(home, ".cotal-home", "meshes");
+  if (process.platform !== "win32" && process.getuid?.() !== 0) {
+    const mode = statSync(dir).mode & 0o777;
+    chmodSync(dir, 0o300);
+    try {
+      const listed = run(["space", "--json"]), error = listed.envelope?.error;
+      check("a registry directory this account cannot list needs access, not record removal", listed.status === 2 && error?.code === "PERMISSION_DENIED" && error.message.includes(dir) && error.remedy?.includes("access to list and enter") === true && !error.remedy.includes("remove"), shown(listed));
+      const components = run(["status", "--components", "--space", "alpha"]);
+      check("component health names the directory access refusal", components.status === 3 && /target\s+refused/.test(components.stdout) && components.stdout.includes("PERMISSION_DENIED") && components.stdout.includes(dir), shown(components));
+    } finally { chmodSync(dir, mode); }
+    const restored = run(["status", "--space", "alpha", "--json"]);
+    check("restoring directory access returns the original registration", restored.status === 0 && restored.envelope?.result?.selected.space === "alpha", shown(restored));
+  }
+  const record = join(dir, "space.dead.json");
   writeFileSync(record, "{not json");
   const json = run(["status", "--space", "alpha", "--json"]);
   const env = json.envelope;

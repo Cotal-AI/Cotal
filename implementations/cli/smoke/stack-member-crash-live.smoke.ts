@@ -35,13 +35,16 @@
  *     with that refusal. Once that service stops, `down` stops the stack and removes the record.
  *  7. Started again with its delivery member stopped with SIGSTOP, as a hang, `down --yes` sends
  *     SIGKILL once 15 seconds pass after SIGTERM, and a `STOP_ESCALATED` warning names the member
- *     and its pid. It keeps the delivery credential, since that daemon never released its lease, so
- *     an `up` right after waits the lease out and starts the stack.
+ *     and its pid. When the lease has expired before the stop, the receipt reports that the delivery
+ *     credential was removed, and the next `up` starts the stack.
  *  8. With the delivery member stopped with SIGSTOP again, once its lease expires `status` names
  *     its pid as alive with no lease, starting or not responding, never `cotal up`, and its Next
  *     names `cotal service status stack-delivery`, then `cotal down --yes` and `cotal up`.
  *  9. An independent read-only dashboard keeps its process and browser session when the same
  *     broker is recovered.
+ * 10. After a full stop the next up reuses that stack's websocket port. When another process holds
+ *     the port, up starts on a new one and names both. A second space on the same machine takes its
+ *     own port and does not take the first space's.
  *
  * Sandboxes COTAL_HOME and a temp project root, and stops the stack with `cotal down`; it signals
  * only the members its own `up` started and the process it started itself. Needs `nats-server` on PATH.
@@ -53,7 +56,7 @@ import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
-import { canonicalLocalProcessPath, DELIVERY_PIDFILE, identityRecord, readProcessCommand } from "@cotal-ai/workspace";
+import { canonicalLocalProcessPath, deliveryCredsKey, DELIVERY_PIDFILE, identityRecord, readProcessCommand } from "@cotal-ai/workspace";
 
 const PORT = await freePort();
 const WT = resolve(import.meta.dirname, "..", "..", "..");
@@ -314,7 +317,7 @@ try {
   const silentPs = cli("ps");
   check("ps names the running manager that did not answer, by pid, with the way out", silentPs.status === 2 && silentPs.out.includes("TARGET_UNAVAILABLE") && silentPs.out.includes(`this space's stack manager (pid ${hung}) is running but did not answer`) && silentPs.out.includes(`end that process with kill -KILL ${hung}; then bare \`cotal up\` starts the manager again`), silentPs.out);
   const silentRun = cli("run", "ps");
-  check("run ps refuses TARGET_UNAVAILABLE, exit 2, and points to status", silentRun.status === 2 && silentRun.out.includes("TARGET_UNAVAILABLE") && silentRun.out.includes("cotal status shows whether this space's manager answers"), silentRun.out);
+  check("run ps refuses TARGET_UNAVAILABLE, exit 2, and points to status for the same space", silentRun.status === 2 && silentRun.out.includes("TARGET_UNAVAILABLE") && silentRun.out.includes("`cotal status --space crash`"), silentRun.out);
   if (hung !== undefined) process.kill(hung, "SIGKILL");
   for (let i = 0; i < 50 && hung !== undefined && alive(hung); i++) await sleep(100);
 
@@ -381,6 +384,11 @@ try {
     managerPreview.status === 0 && doc(managerPreview)?.warnings?.length === 1 && doc(managerPreview)?.warnings?.[0]?.message === `the real stop would refuse: ${refusal?.message}; ${refusal?.remedy}`, managerPreview.out);
   check("...whose Next names the added service's stop first, then bare down, or the manager's stop and the broker stop again",
     refusal?.remedy === `stop the services outside the stack first with \`cotal service stop idle --instance ${idle} --space crash --yes\`, then stop the whole stack with bare \`cotal down\`, or also run \`cotal service stop stack-manager --instance ${managerId} --space crash --yes\` and then stop the broker again`, managerBlocked.out);
+  const blockedStack = cli("down", "--space", "crash", "--yes", "--with-agents", "--json");
+  check("the blocked stack stop keeps its space, agent policy, confirmation and format for the retry",
+    blockedStack.status === 2 && doc(blockedStack)?.error?.code === "LIFECYCLE_BLOCKED" &&
+      doc(blockedStack)?.error?.remedy?.includes(`svc stop idle --instance ${idle} --space crash --yes --json\``) === true &&
+      /`(?:pnpm )?cotal down --with-agents --yes --space crash --json`/.test(doc(blockedStack)?.error?.remedy ?? ""), blockedStack.out);
   const idleStop = cli("service", "stop", "idle", "--instance", String(idle), "--space", "crash", "--yes", "--json");
   check("the named service stop stops it", idleStop.status === 0, idleStop.out);
   const idleRemoved = cli("service", "remove", "idle", "--space", "crash", "--yes", "--json");
@@ -392,14 +400,25 @@ try {
   const once = cli("up");
   check("up starts the stack once more", once.status === 0, once.out);
   const frozen = Number(readFileSync(record, "utf8").trim());
+  const credential = join(root, ".cotal", deliveryCredsKey("crash", { injected: false, root }));
+  const credentialBefore = existsSync(credential);
   process.kill(frozen, "SIGSTOP");
+  // A frozen daemon cannot renew. Establish that the lease row is absent, not merely unready.
+  let leaseProbe = "";
+  const leaseAbsent = () => /^\s*delivery\s+not-serving[^\n]* · ready lease absent(?: ·|$)/m.test(leaseProbe);
+  for (const deadline = Date.now() + 60_000; Date.now() < deadline && !leaseAbsent();) {
+    leaseProbe = cli("status", "--components").out;
+    if (!leaseAbsent()) await sleep(1_000);
+  }
   const killed = cli("down", "--yes", "--json");
   const escalated = doc(killed)?.warnings?.find((w) => w.code === "STOP_ESCALATED");
   check("down --yes stops a hung delivery member with SIGKILL and names it in a STOP_ESCALATED warning",
     killed.status === 0 && escalated?.message === `the delivery member, pid ${frozen}, did not exit within 15 s of SIGTERM, so it was stopped with SIGKILL` && !alive(frozen), killed.out);
-  check("...and keeps the delivery credential, as for a daemon already gone", (doc(killed)?.result as { cleanup?: string } | undefined)?.cleanup === "registration-removed-delivery-credential-kept", killed.out);
-  const waited = cli("up");
-  check("up right after waits out the killed daemon's lease and starts the stack", waited.status === 0, waited.out);
+  check("the escalated stop removes the delivery credential when its lease has expired",
+    leaseAbsent() && credentialBefore && !existsSync(credential) &&
+    (doc(killed)?.result as { cleanup?: string } | undefined)?.cleanup === "delivery-credential-and-registration-removed", { leaseProbe, credentialBefore, stop: killed.out });
+  const afterExpiry = cli("up");
+  check("up starts the stack after the expired lease and credential removal", afterExpiry.status === 0, afterExpiry.out);
 
   // 8. A delivery member that runs but holds no lease: status names its pid and the way out.
   const silent = Number(readFileSync(record, "utf8").trim());
@@ -415,6 +434,54 @@ try {
     /cotal service status stack-delivery +Read the delivery member's record/.test(next[0] ?? "") && /cotal down --yes +If it stays that way/.test(next[1] ?? "") && /cotal up +Then start the stack again/.test(next[2] ?? ""), next.slice(0, 4));
   const final = cli("down", "--yes");
   check("down --yes stops it", final.status === 0, final.out);
+
+  // A full stop leaves the websocket port on the saved manager definition. The next up uses it when
+  // it is free, and the existing taken-port notice covers a port another process holds.
+  const reusedStart = cli("up");
+  const reusedPort = receiptWsPort(reusedStart.out);
+  check("the stack starts again after its hung member was stopped", reusedStart.status === 0 && reusedPort !== undefined, reusedStart.out);
+  const reusedStop = cli("down", "--yes");
+  check("down --yes stops that stack before the restart", reusedStop.status === 0, reusedStop.out);
+  const restartedUp = cli("up");
+  check("a full restart reuses the stopped stack's websocket port", restartedUp.status === 0 && receiptWsPort(restartedUp.out) === reusedPort, restartedUp.out);
+  const restartedStop = cli("down", "--yes");
+  check("down --yes stops the reused stack", restartedStop.status === 0, restartedStop.out);
+  const portHolder = createServer();
+  await new Promise<void>((done, fail) => portHolder.once("error", fail).listen(Number(reusedPort), "127.0.0.1", done));
+  try {
+    const moved = cli("up");
+    const movedPort = receiptWsPort(moved.out);
+    check("a recorded websocket port held by another process is replaced, and the notice names both ports",
+      moved.status === 0 && movedPort !== undefined && movedPort !== reusedPort
+      && moved.out.includes(`another process took the broker's websocket port ${reusedPort} before the broker bound it; launching the broker again with port ${movedPort}`),
+      moved.out);
+    const otherRoot = join(base, "other-port");
+    mkdirSync(otherRoot, { mode: 0o700 });
+    const otherAnchor = recordSmokeSandbox({ root: otherRoot, cotalHome: home, xdgConfigHome: configDir });
+    const otherCli = (...args: string[]) => {
+      const options = { cwd: otherRoot, env, encoding: "utf8" as const, timeout: 120_000 };
+      assertSmokeSandboxDown(otherAnchor, args, options);
+      const r = spawnSync(TSX, [CLI, ...args], options);
+      return { status: r.status, out: plain(`${r.stdout}${r.stderr}`) };
+    };
+    const otherClient = await freePort();
+    const otherCreated = cli("space", "create", "otherport", "--root", otherRoot);
+    const otherUp = otherCli("up", "--server", `nats://127.0.0.1:${otherClient}`);
+    const otherWs = receiptWsPort(otherUp.out);
+    check("a second space takes its own websocket port and does not take the first space's",
+      otherCreated.status === 0 && otherUp.status === 0 && otherWs !== undefined && otherWs !== reusedPort
+      && !otherUp.out.includes("another process took the broker's websocket port"),
+      otherUp.out);
+    const otherDown = otherCli("down", "--yes");
+    check("down --yes stops the second space", otherDown.status === 0, otherDown.out);
+    const forgotOther = cli("space", "forget", "otherport");
+    const selected = cli("use", "crash");
+    check("the second space is forgotten and the first space is selected again", forgotOther.status === 0 && selected.status === 0, `${forgotOther.out}\n${selected.out}`);
+  } finally {
+    await new Promise<void>((done) => portHolder.close(() => done()));
+  }
+  const movedDown = cli("down", "--yes");
+  check("down --yes stops the stack that replaced its websocket port", movedDown.status === 0, movedDown.out);
 
   const dashboardStack = cli("up", "--space", "crash");
   const dashboardBroker = runningMember("stack-broker");

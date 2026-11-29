@@ -219,6 +219,9 @@ word. The refusal names the first mistyped flag.
 For extension commands, the correction depends on the subcommand. `ext list` accepts `--json`;
 `ext root` prints a path, so the refusal asks you to omit that option.
 For `endpoint check`, the refusal asks you to omit a pasted `--file` option. Pass the contract file as an argument.
+For other endpoint operations, a pasted option that belongs to a different operation points to the selected subcommand's help, including `endpoint work lease`.
+For `history clear`, the refusal asks you to omit a pasted retention option such as `--per-sender` and points to `history limit` to change retention.
+If you paste a read limit on `history clear`, a server address on `history limit`, or an executable on `service status`, the refusal points to that subcommand's help.
 `cotal ext seed` takes no operands. An invalid seed option or extra word shows seed help instead
 of suggesting `--` to pass an operand.
 
@@ -306,6 +309,7 @@ still print the running CLI version on stdout, explain the inventory failure on 
 `cotal version --json` also exits 4 and includes the running version and an `EXTENSIONS_UNREADABLE`
 warning in a partial report. For a corrupt manifest, both output forms point to `cotal ext seed --repair`.
 If permissions block the read, restore the account's read access and retry. The inventory stays in place.
+When an update recovery notice also appears, the text report keeps that notice and gives the inventory remedy on stderr.
 If a file occupies the config folder and blocks the inventory read, the report names that file
 and tells you to move it aside instead.
 The version command does not repair the manifest itself.
@@ -325,7 +329,8 @@ The version command does not repair the manifest itself.
 Diagnostics stay on stderr. A command with finite JSON output reports a refusal or failure with the
 envelope alone and writes no text report on stderr. If the reader closes stdout early, the command
 keeps its exit code without printing a text report. Other failures to write the envelope send the
-text report to stderr and keep the same exit code. A usage error under
+text report to stderr and keep the same exit code. If that write stops partway into a regular file,
+the file is restored to its prior size so no partial JSON document remains. A usage error under
 finite `--json` output is a `refused` envelope with code `USAGE_INVALID`, and the help it names stays off stdout.
 This also applies when `-j` comes before a short option that is unknown or needs a value, as in
 `cotal config get harness -jZ` or `cotal config get harness -js`.
@@ -339,6 +344,9 @@ If a corrupt extension manifest blocks a built-in before it runs, finite JSON re
 `SCHEMA_INVALID` refusal. The streams for `history --follow`, `channel members --follow`, and
 `watch` report an `error` record with that code followed by an `end` record. The refusal points to
 `cotal ext seed --repair`, exits 1, and leaves the manifest in place.
+Each recorded extension needs a nonempty version string. Each contribution needs a kind and a name.
+Older inventories can omit the contribution list and supply command names instead. If these fields
+are malformed, `cotal ext list --json` reports the corrupt manifest and `cotal version --json` returns a partial version report.
 
 When a retained extension command collides with a built-in, the built-in wins. A finite JSON
 envelope from a built-in carries `EXTENSION_COMMAND_COLLISION` in `warnings` rather than printing

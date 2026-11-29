@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { lstatSync, readdirSync, readFileSync, realpathSync, statSync, type Dirent } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { SEEDED_EXTENSIONS, extensionPackageDir, extensionsDir, hostPackageDir, installedExtensionPackage, isExtensionPathSpec, resolveExtensionEntry, type InstalledExtension } from "@cotal-ai/workspace";
+import { SEEDED_EXTENSIONS, extensionPackageDir, extensionsDir, hostPackageDir, installedExtensionPackage, isExtensionPathSpec, isReleaseExtension, resolveExtensionEntry, type InstalledExtension } from "@cotal-ai/workspace";
 import { seedStorePath, shippedSourceDir } from "./paths.js";
 import { sharedPlacements, type SharedPlacement } from "./shared.js";
 
@@ -12,6 +12,15 @@ export function seededPeerLinksCurrent(pkg: string): boolean {
   return installed !== undefined && Object.keys(installed.peerDependencies ?? {}).every(peer =>
     !peer.startsWith("@cotal-ai/") ||
     realpathSync(join(extensionPackageDir(pkg), "node_modules", peer)) === realpathSync(hostPackageDir(peer)));
+}
+
+const claudeTypesDir = join(".claude-plugin", "types");
+
+/** Claude writes editor metadata here at launch. The plugin manifest, hooks and Node entry points
+ * live outside this directory. The caller still verifies shipped files and rejects all symlinks. */
+function isGeneratedClaudeMetadata(file: string): boolean {
+  return file === "tsconfig.json" || file === join(claudeTypesDir, ".gitignore") ||
+    (file.startsWith(claudeTypesDir + sep) && /(?:\.d\.[cm]?ts|\.json)$/.test(file));
 }
 
 /**
@@ -61,7 +70,9 @@ export function seededInstallDiffers(name: string, generation: string, entry: In
   for (const [copy, label] of [[store, "the seed store copy"], [installed, "the installed copy"]] as const) {
     const listed = payloadFiles(copy);
     if (typeof listed === "string") return `${label} ${listed}`;
-    const have = [...listed].sort();
+    const have = (name === "claude" && copy === installed
+      ? listed.filter(file => sources.has(file) || !isGeneratedClaudeMetadata(file))
+      : listed).sort();
     if (have.length !== files.length) return `${label} holds ${have.length} files, the shipped payload ${files.length}`;
     for (let i = 0; i < files.length; i++) {
       if (have[i] !== files[i]) return `${label} has ${have[i]} where the shipped payload has ${files[i]}`;
@@ -71,9 +82,18 @@ export function seededInstallDiffers(name: string, generation: string, entry: In
   return undefined;
 }
 
+function matchingOperatorPath(entry: InstalledExtension, generation: string): string | undefined {
+  if (entry.version === generation && typeof entry.spec === "string" && isExtensionPathSpec(entry.spec)) return entry.spec;
+}
+
+/** Registry packages reconcile to the running generation. A scoped path can only repair its own generation. */
+export function reconcilesOperatorExtension(entry: InstalledExtension, generation: string): boolean {
+  return isReleaseExtension(entry) || (entry.pkg.startsWith("@cotal-ai/") && matchingOperatorPath(entry, generation) !== undefined);
+}
+
 /** The source for a matching-generation repair is the operator's path, if one was recorded. */
 export function operatorUpdateSpec(entry: InstalledExtension, generation: string): string {
-  return entry.version === generation && typeof entry.spec === "string" && isExtensionPathSpec(entry.spec) ? entry.spec : `${entry.pkg}@${generation}`;
+  return matchingOperatorPath(entry, generation) ?? `${entry.pkg}@${generation}`;
 }
 
 /**

@@ -41,10 +41,12 @@ When a single manager returns an empty list, Next checks the local default harne
 
 ### Control credentials
 
-When `ps` refuses an invalid `--on`, its suggested lookup lists managers on the same target
-in the requested output format. The retry keeps `--wide` or `--slots` if you supplied it.
+When a named agent command refuses an invalid `--on`, its suggested roster lookup keeps the selected space, broker and JSON or plain output. A `ps` retry also keeps `--wide` or `--slots` if you supplied it.
+If `stop` or `attach` refuses multiple agent names, keep just one name in your original command so its space and Manager selector stay the same.
 If `stop`, `attach`, `input` or named `status` refuses an empty pin or a roster principal ID, look up
 the manager in the space and on the broker you selected. The refusal identifies that roster.
+When `stop` or `input` cannot find a named agent, its suggested roster keeps your space, broker,
+explicit manager pin and requested output format.
 
 Without an agent name or an interactive terminal, `attach` refuses and suggests a roster command
 and an attach command with a name. Both keep the explicit `--space` and `--server`, and the attach
@@ -54,7 +56,12 @@ to put in the attach retry. When you name the agent and mistype the manager ID, 
 also keeps `--no-reconnect`.
 
 On a controller stack started with `--no-manager`, `ps` refuses `TARGET_UNAVAILABLE`: no manager
-runs, so there are no managed agents to list. Bare `cotal up` adds the manager. A `manager` preset
+runs, so there are no managed agents to list. Bare `cotal up` adds the manager when the running
+broker's `--max-payload` is at least 263168 bytes. If the running broker's limit is below 263168
+bytes, the limit is fixed while the broker runs: `ps` directs you to stop and restart the stack, and
+bare `cotal up` refuses `USAGE_INVALID` without starting a manager. Stop the stack with
+`cotal down --yes` and restart it from the project root with a higher limit, such as
+`cotal up --max-payload 1048576`, as the [startup reference](cli-startup.mdx#up) describes. A `manager` preset
 service started at the root answers instead, and `status` names it on its Manager row. Bare `up`
 then refuses `LIFECYCLE_BLOCKED`, exit 2, naming that service and the
 `cotal svc stop <name> --instance <id> --space <space> --yes` that stops it; once it is stopped,
@@ -235,8 +242,9 @@ On a user-auth mesh `ps` also renders each managed agent's last credential-refre
   instance's rail is reported as refused by the broker, not as an unresponsive manager. A manager
   that answers with a refusal is shown with its own cause; "no manager reachable" is said only when
   nothing answered at all. If the scatter's own registry read fails (the freeze or the reconcile),
-  `ps` says the manager registry could not be read rather than pronouncing on the managers, which
-  may all be up. When nothing answered and this root's stack manager process still runs, as a hung
+  `ps` reports the registry error. If the registry stream is missing, the read refuses with
+  `LIFECYCLE_BLOCKED` (exit 2) and keeps `failed-precondition` as the cause. It returns no roster;
+  the managers may still be running. When nothing answered and this root's stack manager process still runs, as a hung
   one does, `ps` refuses `TARGET_UNAVAILABLE` naming its pid, and its Next ends that process so bare
   `cotal up` starts the manager again.
 
@@ -627,7 +635,7 @@ its message.
 `graceful:false` contract; it does not grant authority or bypass incarnation checks.
 A retry for a malformed manager ID keeps `--force` if you requested it.
 Without an agent name, `stop` refuses before contacting the space. The suggested roster and stop
-commands keep the explicit `--space` and `--server`, and the stop retry keeps the output format.
+commands keep the explicit `--space`, `--server` and output format. If you selected a manager, the roster lists only that manager's agents.
 On an open or static space, if `--on` is not a valid manager instance ID, the retry asks for both
 the agent name and the manager instance ID from the roster.
 `stop --self` uses only a verified managed seat caller and its attributed manager. It accepts no

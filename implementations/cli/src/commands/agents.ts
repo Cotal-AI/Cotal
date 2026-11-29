@@ -1,22 +1,30 @@
 import { DEV_OWNER, assertLifecycleToken, peerLabel, type CompletionResult, type FlagSpec, type FlagValues, type ParsedArgs, type Presence } from "@cotal-ai/core";
 import {
+  authDir,
   brokerAddressForDisplay,
   brokerUrlKey,
   cachedPreferences,
+  canonicalRoot,
   checkServer,
   codeSpan,
   CommandFailure,
+  findCotalRoot,
   findMesh,
   instanceIdShaped,
   isCommandFailure,
   isConnectRefusal,
+  isGenuineSpace,
   isWorkspaceTargetError,
   jsonFlag,
+  legacyStackOtherHome,
+  meshesForRoot,
   oneLine,
   renderReport,
   plainFlag,
   preparedNeverStarted,
+  preparedSpaceAt,
   presentationOf,
+  projectRootProblem,
   resolveSeatControlTarget,
   targetFlags,
   writeResult,
@@ -33,6 +41,7 @@ import {
   resolveMeshTarget,
   resolvePreference,
   retainedLegacyBroker,
+  soleSpaceOf,
   spaceRootTarget,
   stoppedStack,
   workspaceErrorParts,
@@ -55,7 +64,9 @@ import { defaultPersonaPin, directPersonaPath } from "../lib/spawn-defaults.js";
 import { channelSeedRestartBlock } from "../lib/channel-seed.js";
 import { preparedRootWriteProblem } from "../lib/paths.js";
 import { legacyRestartAddressProblem } from "../lib/broker-service.js";
+import { retainedOpenSpace } from "../lib/legacy-start.js";
 import { rootStoreProblem } from "../lib/store-dir.js";
+import { localDiagnostic } from "../telemetry.js";
 import { askManager, scatterManager, managerFailure, readFailure, refuseUnregisteredManager, startStackManagerRemedy, unansweredDescribeRefusal, type ScatterInstanceLiveness, type ScatterInstanceReply, type ScatterReply, type ManagerPin, managersByInstance, type ManagerCandidate, askYourManagers, locateSeat, managerReadFailure, refusedManagers, seatMissRefusal } from "@cotal-ai/workspace/control";
 
 /**
@@ -105,12 +116,16 @@ export function managedAgentComplete(argv: string[]): CompletionResult {
   return { items: [], directive: "nofiles" };
 }
 
+function checkAgentNameCount(args: ParsedArgs, operation: "stop" | "attach"): void {
+  if (args.positionals.length > 1 || (args.positionals.length && typeof args.values.name === "string"))
+    throw new CommandFailure("refused", "USAGE_INVALID", `choose one agent to ${operation}`, { remedy: "in the original command, keep one positional name or one --name <name>, leaving the other options unchanged", selfContained: true });
+}
+
 /** The named target grammar, checked before any command preparation. */
 export function managedTarget(args: ParsedArgs, operation: "stop" | "attach", allowPicker = false): string | undefined {
+  checkAgentNameCount(args, operation);
   const v = args.values;
   const named = typeof v.name === "string" ? v.name : undefined;
-  if (args.positionals.length > 1 || (args.positionals.length && named !== undefined))
-    throw new CommandFailure("refused", "USAGE_INVALID", `choose one agent: \`cotal ${operation} <name>\``);
   const name = args.positionals[0] ?? named;
   const { server, on } = v;
   if (typeof server === "string" && (typeof on === "string" || !name?.trim())) {
@@ -127,7 +142,7 @@ export function managedTarget(args: ParsedArgs, operation: "stop" | "attach", al
     try { mode = resolveMeshTarget(process.cwd(), { space: typeof v.space === "string" ? v.space : undefined, server: typeof server === "string" ? server : undefined, readOnly: true }).mode; }
     catch { /* an unresolved target does not establish support for manager names or hosts */ }
     if (mode !== "user") {
-      const roster = codeSpan(onRerun("cotal ps", v));
+      const roster = codeSpan(rosterCommand(v));
       const retry = codeSpan(onRerun(`${verb} <name> --on <instance>`, v, options));
       throw new CommandFailure("refused", "USAGE_INVALID", `--on ${JSON.stringify(on)} is not a valid manager instance id. A manager's name or host is taken only on a user-auth mesh`, { remedy: `run ${roster}, then ${retry}`, selfContained: true });
     }
@@ -142,7 +157,7 @@ export function managedTarget(args: ParsedArgs, operation: "stop" | "attach", al
   }
   if (name !== undefined && /[\u0000-\u001f\u007f]/u.test(name)) throw new CommandFailure("refused", "USAGE_INVALID", "the agent name contains terminal control characters");
   if (!name?.trim()) {
-    const roster = codeSpan(onRerun("cotal ps", v));
+    const roster = codeSpan(rosterCommand(v, pin));
     const retry = codeSpan(onRerun(`${verb} <name>`, v, [...pin, ...options]));
     throw new CommandFailure("refused", "USAGE_INVALID", `name the agent to ${operation}`, { remedy: `run ${roster}, then ${retry}` });
   }
@@ -197,7 +212,7 @@ export async function stop(args: ParsedArgs): Promise<void> {
   recordOperationSpace(t.space);
   const reply = await askManager(cliControl, t.space, t.server, v.self ? "stopSelf" : "stop", { ...(name ? { name } : {}), graceful: v.force !== true }, t.auth, t.auth.bearer ? "owner" : "any", undefined, { ...pin, instanceId: on });
   const target = { space: t.space, managerInstanceId: reply.managerInstanceId ?? on ?? null, selection: v.self ? "verified-self" : "named", ...(name ? { agent: name } : {}) };
-  if (!reply.ok) throw unansweredDescribeRefusal(reply, "agent stop", target) ?? managerFailure(reply, "agent stop", target, onRerun("cotal ps", v, v.on !== undefined && on ? ["--on", on] : []));
+  if (!reply.ok) throw unansweredDescribeRefusal(reply, "agent stop", target) ?? managerFailure(reply, "agent stop", target, rosterCommand(v, v.on !== undefined && on ? ["--on", on] : []));
   const data = reply.data as { name?: unknown; stopped?: unknown; graceful?: unknown } | undefined;
   if (!data || typeof data.name !== "string" || typeof data.stopped !== "boolean" || typeof data.graceful !== "boolean")
     throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the manager answered, but the stop receipt could not be read; the request was not repeated", { target, ...(reply.request ? { native: { detail: { request: reply.request } } } : {}) });
@@ -347,7 +362,7 @@ async function pinForTarget(v: FlagValues<typeof stopFlags>, verb: string, rest:
   if (loc.kind === "absent" && verb === "cotal status" && loc.instances.includes(agent))
     throw new CommandFailure("refused", "TARGET_NOT_FOUND", "the answering managers report no agent with that name or identity", { target: { space: loc.space ?? null, name: agent }, remedy: managerItselfRemedy(agent, options.openMesh === true, v) });
   if (loc.kind === "absent")
-    throw new CommandFailure("refused", "TARGET_NOT_FOUND", message, { target: { space: loc.space ?? null, agent, managerInstanceIds: loc.instances }, remedy: `run ${codeSpan(onRerun("cotal ps", v))} to see the agents each manager runs` });
+    throw localDiagnostic(new CommandFailure("refused", "TARGET_NOT_FOUND", message, { target: { space: loc.space ?? null, agent, managerInstanceIds: loc.instances }, remedy: `run ${codeSpan(rosterCommand(v))} to see the agents each manager runs` }));
   const shown = oneLine(agent);
   if (loc.kind === "several")
     throw new AgentManagerUnsettled(`"${shown}" is held on each of these ${loc.instances.length} managers. Which one should run this?`, managersByInstance(loc.instances, loc.managers), "TARGET_AMBIGUOUS", message, { space: loc.space ?? null, agent, managerInstanceIds: loc.instances });
@@ -646,10 +661,14 @@ function psLaunchNext(scope: { space?: string; server?: string }, command?: stri
   }
 }
 
+function rosterCommand(v: FlagValues<typeof psFlags>, words: readonly string[] = []): string {
+  const server = v.server !== undefined && brokerAddressForDisplay(v.server) !== v.server ? "<original-server>" : v.server;
+  return onRerun("cotal ps", { space: v.space, server }, [...words, ...(v.json ? ["--json"] : v.plain ? ["--plain"] : [])]);
+}
+
 function psCommand(v: FlagValues<typeof psFlags>, slots = false): string | undefined {
   if (v.server !== undefined && brokerAddressForDisplay(v.server) !== v.server) return undefined;
-  const words = [...(slots ? ["--slots"] : []), ...(v.on === undefined ? [] : ["--on", v.on]), ...(v.wide ? ["--wide"] : []), ...(v.json ? ["--json"] : []), ...(v.plain ? ["--plain"] : [])];
-  return onRerun("cotal ps", v, words);
+  return rosterCommand(v, [...(slots ? ["--slots"] : []), ...(v.on === undefined ? [] : ["--on", v.on]), ...(v.wide ? ["--wide"] : [])]);
 }
 
 function psRerun(v: FlagValues<typeof psFlags>, slots = false): string {
@@ -659,6 +678,47 @@ function psRerun(v: FlagValues<typeof psFlags>, slots = false): string {
 
 function liveSeatsRemedy(v: FlagValues<typeof psFlags>): string {
   return `run ${psRerun(v)} without --slots to list live agents`;
+}
+
+/** Surface an unusable local stack journal when `ps` fails against the local stack or its saved broker address. */
+function psUnusableJournalRefusal(e: unknown, v: FlagValues<typeof psFlags>): CommandFailure | undefined {
+  if (isWorkspaceTargetError(e) && e.code === "not-started" && e.details.root !== undefined && !e.details.rootMissing) {
+    const saved = v.server === undefined ? undefined : e.details.server ?? retainedLegacyBroker(e.details.root)?.server;
+    if (v.server === undefined || (saved !== undefined && brokerUrlKey(v.server) === brokerUrlKey(saved))) {
+      const journal = unusableStackJournal(e.details.root);
+      if (journal) return new CommandFailure("refused", journal.code, journal.message, { target: spaceRootTarget(e.details), remedy: journal.remedy });
+    }
+  }
+  if (v.server === undefined || v.creds !== undefined || !isConnectRefusal(e) || e.code !== "TARGET_UNAVAILABLE") return undefined;
+  if (typeof e.target?.root === "string") {
+    const { root, space } = e.target;
+    if (projectRootProblem(root) !== undefined) return undefined;
+    const entry = typeof space === "string" ? findMesh(space) : undefined;
+    const sameServer = entry
+      ? entry.origin === "up" && canonicalRoot(entry.root) === canonicalRoot(root) && brokerUrlKey(entry.server) === brokerUrlKey(v.server)
+      : isGenuineSpace(root) && (() => {
+          const saved = retainedLegacyBroker(root)?.server;
+          return saved !== undefined && brokerUrlKey(v.server) === brokerUrlKey(saved);
+        })();
+    if (!sameServer) return undefined;
+    const journal = unusableStackJournal(root);
+    if (!journal) return undefined;
+    const targetSpace = entry ? entry.space : v.space ?? preparedSpaceAt(root)?.space;
+    return new CommandFailure("refused", journal.code, journal.message, { target: spaceRootTarget({ space: targetSpace, root }), remedy: journal.remedy });
+  }
+  if (e.target?.root === undefined && v.space !== undefined) {
+    const root = findCotalRoot(process.cwd());
+    if (!isGenuineSpace(root) || projectRootProblem(root) !== undefined || meshesForRoot(root).length > 0 || preparedSpaceAt(root) !== undefined) return undefined;
+    try { if (legacyStackOtherHome(root) !== undefined) return undefined; } catch { return undefined; }
+    const retained = retainedLegacyBroker(root);
+    if (!retained || brokerUrlKey(v.server) !== brokerUrlKey(retained.server)) return undefined;
+    let space: string | undefined;
+    try { space = retained.open ? retainedOpenSpace(root) : soleSpaceOf(authDir(root)); } catch { space = undefined; }
+    if (space !== v.space) return undefined;
+    const journal = unusableStackJournal(root);
+    if (journal) return new CommandFailure("refused", journal.code, journal.message, { target: spaceRootTarget({ space: v.space, root }), remedy: journal.remedy });
+  }
+  return undefined;
 }
 
 export async function ps(args: ParsedArgs): Promise<void> {
@@ -686,13 +746,8 @@ export async function ps(args: ParsedArgs): Promise<void> {
     }
     census = await readSeats(v, command, on);
   } catch (e) {
-    if (isWorkspaceTargetError(e) && e.code === "not-started" && e.details.root !== undefined && !e.details.rootMissing) {
-      const saved = v.server === undefined ? undefined : e.details.server ?? retainedLegacyBroker(e.details.root)?.server;
-      if (v.server === undefined || (saved !== undefined && brokerUrlKey(v.server) === brokerUrlKey(saved))) {
-        const journal = unusableStackJournal(e.details.root);
-        if (journal) throw new CommandFailure("refused", journal.code, journal.message, { target: spaceRootTarget(e.details), remedy: journal.remedy });
-      }
-    }
+    const journalRefusal = psUnusableJournalRefusal(e, v);
+    if (journalRefusal) throw journalRefusal;
     const parts = isConnectRefusal(e) ? e.parts : isWorkspaceTargetError(e) && e.code === "not-started" ? workspaceErrorParts({ kind: "target", error: e }) : undefined;
     if (parts?.restartRoot !== undefined) {
       const cause = isConnectRefusal(e) ? e.cause : e;
@@ -923,7 +978,7 @@ export async function readSeats(v: ConnectFlags & FlagValues<typeof psFlags>, co
       const { root, space } = e.details;
       const sameServer = v.server === undefined || (typeof space === "string" && stoppedStack(root, space, v.server) !== undefined);
       const store = sameServer ? rootStoreProblem(root) : undefined;
-      if (store) throw new CommandFailure("refused", "PERMISSION_DENIED", store.message, { target: { space: space ?? null, root }, remedy: store.remedy });
+      if (store) throw localDiagnostic(new CommandFailure("refused", "PERMISSION_DENIED", store.message, { target: { space: space ?? null, root }, remedy: store.remedy }));
     }
     if (isConnectRefusal(e) && e.code === "TARGET_UNAVAILABLE" && typeof e.target?.root === "string") {
       const { root, space } = e.target;
@@ -933,7 +988,7 @@ export async function readSeats(v: ConnectFlags & FlagValues<typeof psFlags>, co
         ? entry.root === root && brokerUrlKey(entry.server) === brokerUrlKey(v.server)
         : stopped && typeof space === "string" && stoppedStack(root, space, v.server) !== undefined);
       const store = sameServer && (stopped || entry?.origin === "up") ? rootStoreProblem(root) : undefined;
-      if (store) throw new CommandFailure("refused", "PERMISSION_DENIED", store.message, { target: e.target, remedy: store.remedy });
+      if (store) throw localDiagnostic(new CommandFailure("refused", "PERMISSION_DENIED", store.message, { target: e.target, remedy: store.remedy }));
     }
     if (isConnectRefusal(e) && e.code === "TARGET_UNAVAILABLE" && e.target?.root === undefined && v.space !== undefined && v.server !== undefined) {
       // The explicit broker did not answer. Check the named local stack's retained address without dialing again.
@@ -942,7 +997,7 @@ export async function readSeats(v: ConnectFlags & FlagValues<typeof psFlags>, co
       if (isWorkspaceTargetError(local) && local.code === "not-started" && local.details.lastRun && local.details.root !== undefined
         && local.details.server !== undefined && brokerUrlKey(local.details.server) === brokerUrlKey(v.server)) {
         const store = rootStoreProblem(local.details.root);
-        if (store) throw new CommandFailure("refused", "PERMISSION_DENIED", store.message, { target: e.target, remedy: store.remedy });
+        if (store) throw localDiagnostic(new CommandFailure("refused", "PERMISSION_DENIED", store.message, { target: e.target, remedy: store.remedy }));
       }
     }
     // The exchange refused to pick one of your several live managers and named them, so each is
@@ -1180,8 +1235,7 @@ async function pickAttach(values: FlagValues<typeof attachFlags>): Promise<{ nam
 
 export async function attach(args: ParsedArgs): Promise<void> {
   if (args.values.creds !== undefined) {
-    if (args.positionals.length > 1 || (args.positionals.length && typeof args.values.name === "string"))
-      throw new CommandFailure("refused", "USAGE_INVALID", "choose one agent: `cotal attach <name>`");
+    checkAgentNameCount(args, "attach");
     refuseControlCreds(args.values.creds, args.values.space);
   }
   const name = managedTarget(args, "attach", true);
@@ -1236,7 +1290,7 @@ export function inputArguments(args: ParsedArgs): { name: string; text: string }
   const name = positionalName ?? values.name;
   const text = positionalText ?? values.text;
   if (!name?.trim() || /[\u0000-\u001f\u007f]/u.test(name)) throw new CommandFailure("refused", "USAGE_INVALID", "input needs one concrete agent name without terminal control characters");
-  if (!text) throw new CommandFailure("refused", "USAGE_INVALID", "input needs nonempty text; use --text for a value beginning with a dash");
+  if (!text) throw new CommandFailure("refused", "USAGE_INVALID", "input needs nonempty text; use --text=<value> for a value beginning with a dash");
   if (values.on !== undefined) onInstance(values.on, onRemedyVerb("cotal input", { ...values, name }, inputRetryWords(text, values)), managerRosterHint(values));
   return { name, text };
 }
@@ -1257,7 +1311,7 @@ export async function input(args: ParsedArgs): Promise<void> {
   const reach = t.auth.bearer ? "owner" : "any";
   const reply = await askManager(cliControl, t.space, t.server, "input", { name: v.name, text: v.text, enter: v["no-enter"] !== true }, t.auth, reach, undefined, pin);
   const target = { space: t.space, managerInstanceId: reply.managerInstanceId ?? on ?? null, agent: v.name };
-  if (!reply.ok) throw unansweredDescribeRefusal(reply, "terminal input", target) ?? managerFailure(reply, "terminal input", target);
+  if (!reply.ok) throw unansweredDescribeRefusal(reply, "terminal input", target) ?? managerFailure(reply, "terminal input", target, rosterCommand(v, v.on !== undefined && on ? ["--on", on] : []));
   const data = reply.data as { name?: unknown; bytes?: unknown } | undefined;
   if (!data || typeof data.name !== "string" || typeof data.bytes !== "number" || !Number.isSafeInteger(data.bytes) || data.bytes < 0)
     throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the manager answered, but the terminal-input receipt was unreadable; the text was not sent again", { target, ...(reply.request ? { native: { detail: { request: reply.request } } } : {}) });

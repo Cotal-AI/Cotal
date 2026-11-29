@@ -11,6 +11,7 @@
  * Another cell cuts a ready stack's stop as a closed terminal
  * does. A third shows that a second foreground `up` refuses while one holds the stack, and that one
  * over a stack whose holder was killed says it takes the running stack over before a signal stops it.
+ * A session-ceiling cell follows the refused command's printed retry and checks the manager it records.
  * A hangup cell sends SIGHUP to a ready foreground `up`: it exits 129, names `cotal down`, leaves the
  * broker running and removes its hold record, and the next `down --yes` stops the stack.
  * After a root is moved, SIGHUP names a stop by space from another folder, and SIGTERM stops it.
@@ -29,14 +30,15 @@ import { createConnection, createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { recordsBucket } from "@cotal-ai/core";
+import { CotalEndpoint, deliveryLeaseHolderFor, mintCreds, mintLifecycleUid, newIdentity, recordsBucket } from "@cotal-ai/core";
 import { connect } from "@nats-io/transport-node";
-import { canonicalLocalProcessPath, DELIVERY_PIDFILE, isCommandFailure, MANAGER_PIDFILE, MANAGER_SPARE_CAPABILITY, readManagerName, shellPath, spaceKey, userAuthStateDir, verifyIdentityPin, type ProcessIdentityRecord } from "@cotal-ai/workspace";
+import { canonicalLocalProcessPath, deliveryCredsKey, DELIVERY_PIDFILE, getSpaceAuth, isCommandFailure, MANAGER_PIDFILE, MANAGER_SPARE_CAPABILITY, readManagerName, shellPath, spaceKey, userAuthStateDir, verifyIdentityPin, workspaceSecretStore, type ProcessIdentityRecord } from "@cotal-ai/workspace";
 import { finishOwnedChild, observeOwnedChild, ownedBirthLive as live, waitForOwnedChild } from "./_foreground-owned-child.js";
 import { foregroundCliProbe } from "./_foreground-cli-probe.js";
 import { shellWord } from "../src/lib/endpoint-errors.js";
 import { observeServiceProcess, serviceInstances } from "../src/lib/service-instances.js";
 import { readStackJournal } from "../src/lib/stack-journal.js";
+import { serviceDefinitionStore } from "../src/lib/service-definitions.js";
 import { checkInheritedPipeCleanup } from "./_foreground-pipe-fixture.js";
 import { assertSmokeSandboxDown, emitSentinel, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 
@@ -130,11 +132,15 @@ function token(path: string): ProcessIdentityRecord | undefined {
   return pin.kind === "match" ? pin.record : undefined;
 }
 
-function controllerBroker(space: string, machine: string) {
+function controllerMember(space: string, machine: string, definition: "stack-broker" | "stack-auth" | "stack-delivery") {
   const previousHome = process.env.COTAL_HOME;
   process.env.COTAL_HOME = machine;
-  try { return serviceInstances(space, "stack-broker")[0]?.record.value; }
+  try { return serviceInstances(space, definition)[0]?.record.value; }
   finally { if (previousHome === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = previousHome; }
+}
+
+function controllerBroker(space: string, machine: string) {
+  return controllerMember(space, machine, "stack-broker");
 }
 
 async function checkStoppedPreview(mesh: string, env: NodeJS.ProcessEnv, space: string, port: number): Promise<void> {
@@ -536,6 +542,7 @@ async function cell(name: string, options: { auth?: boolean; ready?: boolean; re
     if (options.crash) {
       assert.notEqual(state.code, 0, "unexpected broker loss remains a nonzero CLI exit"); passed++;
       assert.match(err, /exited unexpectedly/); passed++;
+      assert.ok(err.includes(`repair: \`cotal up --foreground --no-manager --server nats://127.0.0.1:${port} --space ${space}\``), err); passed++;
     } else {
       const signalExit = options.signal === "SIGTERM" ? 143 : 130;
       assert.equal(state.code, signalExit, `guarded shutdown exits ${signalExit} (${state.signal ?? "no signal"}): ${err}`); passed++;
@@ -1211,9 +1218,50 @@ async function checkForegroundBrokerLimitsRetry(mesh: string, env: NodeJS.Proces
   await stop(restarted);
 }
 
-async function controllerHoldCell(kind: "takeover" | "other-home" | "broker-crash" | "broker-only-crash" | "moved-broker-crash" | "time-wait" | "moved-root" | "payload-retry" = "takeover"): Promise<void> {
+async function checkForegroundSessionCeilingRetry(space: string, mesh: string, env: NodeJS.ProcessEnv, sandbox: ReturnType<typeof recordSmokeSandbox>, holder: ForegroundRun, foreground: (args: string[]) => ForegroundRun): Promise<void> {
+  const savedCeiling = (): number | undefined => {
+    const previous = process.env.COTAL_HOME;
+    process.env.COTAL_HOME = env.COTAL_HOME;
+    try {
+      const launch = serviceDefinitionStore(space).read("stack-manager")?.record.value.launch;
+      const ceiling = launch?.type === "adapter" ? launch.options["max-sessions"] : undefined;
+      return typeof ceiling === "number" ? ceiling : undefined;
+    } finally {
+      if (previous === undefined) delete process.env.COTAL_HOME;
+      else process.env.COTAL_HOME = previous;
+    }
+  };
+  const downArgs = ["down", "--yes"];
+  const stop = async (run: ForegroundRun) => {
+    assertSmokeSandboxDown(sandbox, downArgs, { cwd: mesh, env });
+    const down = await foregroundCliProbe(cliEntry, tsx, mesh, env, downArgs, 120_000);
+    assert.equal(down.code, 0, down.out + down.err);
+    await waitForOwnedChild(() => run.state.closed, 10_000, run.io.err);
+    assert.equal(run.state.code, 0, run.io.err);
+  };
+  assert.equal(savedCeiling(), 5);
+  const conflict = await foregroundCliProbe(cliEntry, tsx, mesh, env, ["up", "--foreground", "--max-sessions", "3"]);
+  assert.equal(conflict.code, 2, conflict.out + conflict.err);
+  assert.match(conflict.err, /Code:\s+CONFLICT/);
+  assert.ok(!holder.state.exited, "the refusal leaves the foreground holder running");
+  assert.equal(savedCeiling(), 5, "the refusal leaves the saved manager ceiling unchanged");
+  const retry = /run `(?:pnpm )?cotal up --foreground (--max-sessions[^`]*)` again/.exec(conflict.err)?.[1];
+  assert.equal(retry, "--max-sessions 3", conflict.err);
+  await stop(holder);
+  const restarted = foreground(retry.split(" "));
+  await until(() => {
+    if (restarted.state.error) throw restarted.state.error;
+    if (restarted.state.exited) throw new Error(restarted.io.out + restarted.io.err);
+    return /Operation: +up completed/.test(restarted.io.out);
+  }, 120_000, () => restarted.io.out + restarted.io.err);
+  assert.equal(savedCeiling(), 3, "following the printed retry records the requested manager session ceiling"); passed++;
+  await stop(restarted);
+}
+
+async function controllerHoldCell(kind: "takeover" | "other-home" | "broker-crash" | "broker-only-crash" | "moved-broker-crash" | "time-wait" | "moved-root" | "payload-retry" | "session-retry" = "takeover"): Promise<void> {
   const otherHome = kind === "other-home";
   const brokerOnly = kind === "broker-only-crash" || kind === "time-wait" || kind === "payload-retry";
+  const sessionRetry = kind === "session-retry";
   const name = kind === "takeover" ? "controller-hold" : `controller-hold-${kind}`;
   const root = join(base, name), home = join(root, "home"), mesh = join(root, brokerOnly ? "broker only" : "mesh");
   const machine = join(home, otherHome ? "launching home's machine" : "machine");
@@ -1233,7 +1281,7 @@ async function controllerHoldCell(kind: "takeover" | "other-home" | "broker-cras
     child.stderr?.on("data", (b: Buffer) => { io.err += b.toString(); });
     return { child, io, state: observeOwnedChild(child) };
   };
-  const holder = foreground(["--server", `nats://127.0.0.1:${port}`, ...(brokerOnly ? ["--open", "--no-manager", "--max-payload", "131072"] : [])]);
+  const holder = foreground(["--server", `nats://127.0.0.1:${port}`, ...(brokerOnly ? ["--open", "--no-manager", "--max-payload", "131072"] : []), ...(sessionRetry ? ["--open", "--max-sessions", "5"] : [])]);
   let taker: ReturnType<typeof foreground> | undefined;
   let brokerKilled = false;
   try {
@@ -1245,6 +1293,11 @@ async function controllerHoldCell(kind: "takeover" | "other-home" | "broker-cras
     assert.ok(holder.child.pid);
     if (kind === "payload-retry") {
       await checkForegroundBrokerLimitsRetry(mesh, env, port, sandbox, holder, (args) => taker = foreground(args));
+      console.log(`PASS foreground-up-signals ${name}`);
+      return;
+    }
+    if (kind === "session-retry") {
+      await checkForegroundSessionCeilingRetry(space, mesh, env, sandbox, holder, (args) => taker = foreground(args));
       console.log(`PASS foreground-up-signals ${name}`);
       return;
     }
@@ -1617,11 +1670,119 @@ async function userAuthRestartCell(): Promise<void> {
   }
 }
 
+async function userAuthControllerBrokerCrashCell(): Promise<void> {
+  const root = join(base, "controller-user-auth-broker-crash"), home = join(root, "home"), mesh = join(root, "project"), machine = join(home, "machine");
+  for (const dir of [root, home, mesh, join(home, "xdg"), machine]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const sandbox = recordSmokeSandbox({ root: mesh, cotalHome: machine, xdgConfigHome: join(home, "xdg") });
+  const env = { ...cleanEnv, HOME: home, COTAL_HOME: machine, XDG_CONFIG_HOME: join(home, "xdg"), XDG_DATA_HOME: join(home, "data"), XDG_CACHE_HOME: join(home, "cache"), XDG_STATE_HOME: join(home, "state"), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" };
+  const key = generateKeyPairSync("ed25519").publicKey.export({ format: "jwk" });
+  const idp = createHttpServer((req, res) => {
+    if (req.url !== "/auth/jwks") { res.writeHead(404).end(); return; }
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ keys: [{ ...key, kid: "fixture", use: "sig", alg: "EdDSA" }] }));
+  });
+  const listening = once(idp, "listening");
+  idp.listen(0, "127.0.0.1");
+  await listening;
+  const port = await freePort(), server = `nats://127.0.0.1:${port}`, space = "foreground-user-auth-crash";
+  const idpUrl = `http://127.0.0.1:${(idp.address() as AddressInfo).port}/auth`;
+  const foreground = (args: string[]) => {
+    const child: ChildProcess = spawn(process.execPath, ["--import", tsx, cliEntry, "up", "--foreground", ...args], { cwd: mesh, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    const io = { out: "", err: "" };
+    child.stdout?.on("data", (chunk: Buffer) => { io.out += chunk.toString(); });
+    child.stderr?.on("data", (chunk: Buffer) => { io.err += chunk.toString(); });
+    return { child, io, state: observeOwnedChild(child) };
+  };
+  let holder: ReturnType<typeof foreground> | undefined, taker: ReturnType<typeof foreground> | undefined, brokerKilled = false;
+  try {
+    const created = await foregroundCliProbe(cliEntry, tsx, mesh, env, ["space", "create", space, "--root", mesh]);
+    assert.equal(created.code, 0, created.out + created.err);
+    holder = foreground(["--no-manager", "--user-auth", "--idp", idpUrl, "--space", space, "--server", server]);
+    await until(() => {
+      if (holder!.state.error) throw holder!.state.error;
+      if (holder!.state.exited) throw new Error(holder!.io.out + holder!.io.err);
+      return /Operation: +up completed/.test(holder!.io.out);
+    }, 120_000, () => holder!.io.err.slice(-3000));
+    const broker = controllerBroker(space, machine), auth = controllerMember(space, machine, "stack-auth"), delivery = controllerMember(space, machine, "stack-delivery");
+    assert.ok(broker?.process && observeServiceProcess(broker) === "running" && auth?.process && observeServiceProcess(auth) === "running" && delivery?.process && observeServiceProcess(delivery) === "running");
+    const firstDeliveryStart = holder.io.err.indexOf("Starting stack-delivery;"), firstAuthStart = holder.io.err.indexOf("Starting stack-auth;");
+    assert.ok(firstDeliveryStart >= 0 && firstAuthStart > firstDeliveryStart, holder.io.err); passed++;
+    assert.ok(delivery.adapterReadiness?.observedAt && Date.parse(delivery.adapterReadiness.observedAt) <= Date.parse(auth.createdAt), JSON.stringify({ deliveryReadyAt: delivery.adapterReadiness?.observedAt, authCreatedAt: auth.createdAt })); passed++;
+    console.log("PASS foreground-up-signals controller user-auth first start readies delivery before auth starts");
+    process.kill(broker.process.pid, "SIGKILL");
+    brokerKilled = true;
+    await until(() => holder!.state.exited, 10_000, () => holder!.io.err.slice(-3000));
+    await waitForOwnedChild(() => holder!.state.closed, 3_000, `${root}: holder streams drained`);
+    assert.equal(holder.state.code, 5, holder.io.err); passed++;
+    assert.equal(existsSync(join(mesh, ".cotal", "stack-foreground.hold")), false); passed++;
+    assert.ok(holder.io.err.includes(`up --foreground --no-manager --root ${shellPath(mesh)}\` to repair the stack.`), holder.io.err); passed++;
+    await until(() => observeServiceProcess(auth!) !== "running", 15_000, () => "crashed broker fences stack-auth");
+    assert.equal(observeServiceProcess(delivery), "running", "the prior delivery daemon is still running when repair begins"); passed++;
+    taker = foreground(["--no-manager", "--root", mesh]);
+    await until(() => {
+      if (taker!.state.error) throw taker!.state.error;
+      if (taker!.state.exited) throw new Error(taker!.io.out + taker!.io.err);
+      return /Operation: +up completed/.test(taker!.io.out);
+    }, 120_000, () => taker!.io.err.slice(-3000));
+    assert.match(taker.io.out, /^\s*auth\s+stack-auth\s+\S+\s+started$/m, taker.io.out); passed++;
+    assert.match(taker.io.out, /^\s*delivery\s+stack-delivery\s+\S+\s+started$/m, taker.io.out); passed++;
+    assert.notEqual(observeServiceProcess(delivery), "running", "broker repair stops the prior delivery process"); passed++;
+    const repairedAuth = controllerMember(space, machine, "stack-auth"), repaired = controllerMember(space, machine, "stack-delivery");
+    assert.ok(repairedAuth?.process && repairedAuth.process.pid !== auth.process.pid && observeServiceProcess(repairedAuth) === "running"); passed++;
+    assert.ok(repaired?.process && repaired.process.pid !== delivery.process.pid && observeServiceProcess(repaired) === "running"); passed++;
+    const store = workspaceSecretStore(mesh), spaceAuth = await getSpaceAuth(store, space), probeId = newIdentity(), probeUid = mintLifecycleUid();
+    const credsKey = deliveryCredsKey(space, { injected: false, root: mesh }), credsPath = join(mesh, ".cotal", credsKey);
+    const ep = new CotalEndpoint({ space, servers: server, creds: await mintCreds(spaceAuth!, probeId, "deployer", { lifecycleUid: probeUid }), lifecycleUid: probeUid, channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false, card: { id: probeId.id, name: "lease-probe", kind: "endpoint" } });
+    ep.on("error", () => {});
+    await ep.start();
+    try {
+      const lease = await ep.readDeliveryLease(0), creds = await store.get(credsKey);
+      assert.ok(creds && lease?.ready === true && lease.holder === deliveryLeaseHolderFor(creds), JSON.stringify(lease)); passed++;
+    } finally { await ep.stop().catch(() => {}); }
+    // SIGHUP releases the foreground hold while the stack keeps running. Stopping both stack-auth and
+    // stack-delivery under the running broker must still refuse LIFECYCLE_BLOCKED (exit 2) before any
+    // delivery credential write or delivery launch.
+    if (taker.child.pid) process.kill(-taker.child.pid, "SIGHUP");
+    await until(() => taker!.state.exited, 10_000, () => taker!.io.err.slice(-3000));
+    await waitForOwnedChild(() => taker!.state.closed, 3_000, `${root}: taker streams drained`);
+    assert.equal(taker.state.code, 129, taker.io.err); passed++;
+    assert.equal(existsSync(join(mesh, ".cotal", "stack-foreground.hold")), false); passed++;
+    process.kill(repairedAuth.process.pid, "SIGKILL");
+    process.kill(repaired.process.pid, "SIGKILL");
+    await until(() => observeServiceProcess(repairedAuth) !== "running" && observeServiceProcess(repaired) !== "running", 10_000, () => "stopped auth and delivery");
+    rmSync(credsPath, { force: true });
+    const refused = await foregroundCliProbe(cliEntry, tsx, mesh, env, ["up", "--no-manager", "--json"], 60_000);
+    assert.equal(refused.code, 2, refused.out + refused.err); passed++;
+    const refusedJson = JSON.parse(refused.out);
+    assert.equal(refusedJson.outcome, "refused", refused.out);
+    assert.equal(refusedJson.error?.code, "LIFECYCLE_BLOCKED", refused.out);
+    assert.deepEqual(refusedJson.changed, [], refused.out); passed++;
+    assert.equal(existsSync(credsPath), false, "stopped-auth refusal writes no new delivery credential"); passed++;
+    const deliveryAfterRefusal = controllerMember(space, machine, "stack-delivery");
+    assert.ok(!deliveryAfterRefusal || observeServiceProcess(deliveryAfterRefusal) !== "running", "stopped-auth refusal starts no delivery process"); passed++;
+    console.log("PASS foreground-up-signals controller stopped-auth under reused broker refuses before delivery");
+    assertSmokeSandboxDown(sandbox, ["down", "--yes"], { cwd: mesh, env });
+    const down = await foregroundCliProbe(cliEntry, tsx, mesh, env, ["down", "--yes"], 120_000);
+    assert.equal(down.code, 0, down.out + down.err); passed++;
+    console.log("PASS foreground-up-signals controller user-auth broker crash restarts delivery");
+  } finally {
+    try {
+      for (const run of [holder, taker]) if (run && !run.state.exited && run.child.pid) process.kill(-run.child.pid, "SIGKILL");
+      if (brokerKilled && !(await portOpen(port)) && existsSync(join(mesh, ".cotal", "stack-controller.json")) && (!taker || (taker.state.code !== 0 && taker.state.code !== 129)))
+        await foregroundCliProbe(cliEntry, tsx, mesh, env, ["up", "--no-manager"], 120_000);
+      assertSmokeSandboxDown(sandbox, ["down", "--yes"], { cwd: mesh, env });
+      if (await portOpen(port)) await foregroundCliProbe(cliEntry, tsx, mesh, env, ["down", "--yes"], 120_000);
+    } finally {
+      await new Promise<void>(resolve => idp.close(() => resolve()));
+    }
+  }
+}
+
 console.log(`foreground-up-signals retained evidence: ${base}`);
 await manifestBrokerRetryCell();
 await openBrokerOnlyRestartCell();
 await managerNameCell();
 await userAuthRestartCell();
+await userAuthControllerBrokerCrashCell();
 await cell("external-named", { auth: true, ready: true, externalDown: "named" });
 await cell("external-folder", { auth: true, ready: true, externalDown: "folder" });
 await cell("external-open", { externalDown: "named" });
@@ -1659,6 +1820,7 @@ await controllerHoldCell("other-home");
 await controllerHoldCell("broker-crash");
 await controllerHoldCell("broker-only-crash");
 await controllerHoldCell("payload-retry");
+await controllerHoldCell("session-retry");
 await controllerHoldCell("moved-broker-crash");
 if (process.platform === "linux") await controllerHoldCell("time-wait");
 await controllerHoldCell("moved-root");
