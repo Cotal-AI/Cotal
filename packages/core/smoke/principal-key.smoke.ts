@@ -137,7 +137,8 @@ for (const [o, a] of pairs) {
   const otherUid = `ag_${"z".repeat(26)}`;
   const key = agentIdentityKey(agentUid);
   assert.equal(key, `agentid.${agentUid}`);
-  for (const row of [record, launched, revoked]) {
+  const widest = { ...record, firstLaunchRegistrationId: "a".repeat(64) };
+  for (const row of [record, launched, widest, revoked]) {
     assert.deepEqual(parseAgentIdentityRecord(key, JSON.parse(JSON.stringify(row))), row);
   }
   for (const invalid of [null, [], missingRequired, { ...record, v: 2 }, { ...record, v: "1" },
@@ -149,7 +150,7 @@ for (const [o, a] of pairs) {
     { ...revoked, revokedAt: undefined }, { ...revoked, revokedAt: 2.5 },
     { ...record, firstLaunchRegistrationId: undefined }, { ...record, firstLaunchRegistrationId: "" },
     { ...record, firstLaunchRegistrationId: "has\n" }, { ...record, firstLaunchRegistrationId: {} },
-    { ...record, firstLaunchRegistrationId: "a".repeat(33) }, { ...record, launcherRegistrationId: "first_launcher-1" }]) {
+    { ...record, firstLaunchRegistrationId: "a".repeat(65) }, { ...record, launcherRegistrationId: "first_launcher-1" }]) {
     assert.throws(() => parseAgentIdentityRecord(key, invalid), TypeError);
   }
   assert.throws(() => parseAgentIdentityRecord(agentIdentityKey(otherUid), record), TypeError);

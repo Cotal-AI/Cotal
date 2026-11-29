@@ -61,7 +61,7 @@ function closed(value: unknown, required: string[], optional: string[] = []): va
 
 const positiveInt = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n > 0;
 const registrationId = (s: unknown): s is string =>
-  typeof s === "string" && s.length > 0 && s.length <= 32 && !/[^A-Za-z0-9_-]/.test(s);
+  typeof s === "string" && s.length > 0 && s.length <= 64 && !/[^A-Za-z0-9_-]/.test(s);
 
 function validRun(run: { lifecycleUid: unknown; actor: unknown }): boolean {
   if (typeof run.lifecycleUid !== "string" || typeof run.actor !== "string") return false;

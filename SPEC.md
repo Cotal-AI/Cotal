@@ -2857,7 +2857,7 @@ a derived owner token (§2); `current` names the last committed link using a lif
 an actor token. `via` is `mint`, `owner` or `launcher`. The link sequence and timestamps are
 positive safe integers. `state` is `active` or `revoked`; `revokedAt` is required only when
 revoked and forbidden when active. If present, `firstLaunchRegistrationId` is a string of 1 to
-32 ASCII letters, digits, underscores or hyphens. It names the registration that authenticated
+64 ASCII letters, digits, underscores or hyphens. It names the registration that authenticated
 the first committed launch, not the registration for the current lifecycle. A reader MUST reject
 unknown versions, unknown fields at either level, and malformed records. This record definition
 does not enable any writer, linked launch, credential change or wire field.
