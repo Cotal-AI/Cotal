@@ -38,6 +38,7 @@ import { renewAgentRoot } from "../src/agent-root-renewal.js";
 import { authorizeConnectCredential, openConnectReader } from "../src/connect-reader.js";
 import type { ValidatedUserToken } from "../src/token.js";
 import { isCasLoss } from "@cotal-ai/core";
+import { grantActor, grantManagedActor, ledgerAuthorizeAgentExchange, newActorToken, revokeActor } from "../src/ledger.js";
 import { observeGate, openLifecycleRegistry, readLifecycleHeadForOperation, registryStores, type LifecycleRegistry } from "../src/lifecycle-registry.js";
 import { credRowKey, enumerateOperationIntents, markLedgerRowRevoked, parseLedgerRow, runAgentTakeoverBarrier, type EvictPrincipal } from "../src/credential-ledger.js";
 import { runAgentRetirementBarrier, type RetirementDeps } from "../src/retirement-barrier.js";
@@ -156,6 +157,27 @@ async function checkRootRenewalAgainstRowMovement(wreg: LifecycleRegistry) {
         isCasLoss(error) && current.state === "revoked" && current.exp === original.exp, error);
     }
   }
+}
+
+async function checkRootRenewalAfterParentLoss(wreg: LifecycleRegistry) {
+  const day = 86_400_000, lifecycleUid = mintLifecycleUid();
+  const args = { owner: OWNER, actor: "renewal_parent_change", lifecycleUid, managerInstance: "smoke" };
+  const parent = "renewal_parent", { actorToken, tokenHash } = newActorToken();
+  grantActor(dir, { owner: OWNER, actor: parent, scope: ["admin"], allowSubscribe: [], allowPublish: [] });
+  grantManagedActor(dir, { owner: OWNER, actor: args.actor, lifecycleUid, parent: `${OWNER}.${parent}`,
+    scope: [], allowSubscribe: [], allowPublish: [], tokenHash, custody: { kind: "foreground" } });
+  const credentialId = await ensureRootCredential(wreg, { ...args, now: () => Date.now() - 70 * day });
+  const key = credRowKey(lifecycleUid, credentialId), { authKv } = registryStores(wreg);
+  const before = (await authKv.get(key))!;
+  const gate = (await observeGate(wreg, lifecycleUid))!;
+  let reads = 0;
+  const refusal = await rejects(() => renewAgentRoot(wreg, { ...args, credentialId }, 90 * day, async () => {
+    if (++reads === 2) assert.equal(revokeActor(dir, OWNER, parent), true);
+    ledgerAuthorizeAgentExchange(dir, OWNER, args.actor, actorToken);
+  }));
+  check("a parent revoke after the gate touch refuses renewal without changing the root",
+    reads === 2 && refusal.includes("no longer granted") && (await observeGate(wreg, lifecycleUid))!.revision > gate.revision
+    && (await authKv.get(key))!.revision === before.revision, refusal);
 }
 
 async function checkRootMintRetryGuards(wreg: LifecycleRegistry, breg: LifecycleRegistry, retirementDeps: RetirementDeps) {
@@ -600,6 +622,7 @@ try {
   await checkRootMintAcrossTakeover(wreg, breg);
   await checkRootRenewalAcrossTakeover(wreg, breg, await openConnectReader(writer.nc, space));
   await checkRootRenewalAgainstRowMovement(wreg);
+  await checkRootRenewalAfterParentLoss(wreg);
   await checkRootMintRetryGuards(wreg, breg, wedgeDeps(okEvictor([])));
 
   // ---- E3. a garbled intent poisons the store LOUDLY (last: it breaks later enumerations) ----

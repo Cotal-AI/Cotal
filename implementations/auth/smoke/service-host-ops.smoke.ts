@@ -1860,7 +1860,20 @@ async function cell(f: Fixture, label: string, run: () => Promise<void>) {
       if (!bytes) throw new Error(`fixture: the contract artifact ${digest} is not readable`);
       return JSON.parse(new TextDecoder().decode(bytes));
     };
-    const e = await engine(f, dir, { serving: { readContractArtifact } });
+    let beforeRootRenewal: (() => Promise<void>) | undefined;
+    const e = await engine(f, dir, { serving: { readContractArtifact }, openEffect: async (scope) => {
+      const effect = await f.effect(scope.keys, scope.deadlineMs, undefined, scope.reads);
+      const { js } = registryStores(effect.registry), publish = js.publish.bind(js);
+      js.publish = async (subject, data, options) => {
+        if (beforeRootRenewal && subject.startsWith(`$KV.${epAuthBucket(f.space)}.cred.`) && options?.expect?.lastSequence !== undefined) {
+          const race = beforeRootRenewal;
+          beforeRootRenewal = undefined;
+          await race();
+        }
+        return publish(subject, data, options);
+      };
+      return effect;
+    } });
     // One self-contained cluster document, its closure, and the surface compiled as the door compiles it.
     const document = { urn: f.endpoint, revision: 1, attributes: [], events: [],
       commands: [{ name: "lookup", class: "ephemeral", targeted: false, capability: "read", inputDigest: VOID_SCHEMA_DIGEST, outputDigest: VOID_SCHEMA_DIGEST }] };
@@ -1958,6 +1971,23 @@ async function cell(f: Fixture, label: string, run: () => Promise<void>) {
       const refused = await serve("activate", activateId, w);
       c.check("W3 an expired mirror is never revived from a live native root",
         refused.state === "denied" && refused.reason === "expired" && (await f.auth.get(key))?.revision === expired, refused);
+
+      // Give both fixture rows the same eligible deadline, then run the real owner revoke at
+      // the root-publish boundary. The competing publish still goes through the real broker.
+      const rootRecord = JSON.parse(new TextDecoder().decode(rootBefore.value));
+      const oldRootRevision = await f.auth.update(rootKey, bytesOf({ ...rootRecord, exp: oldExpiry * 1000 }), rootBefore.revision);
+      await setExpiry(oldExpiry);
+      const cancelling = await engine(f, dir, { serving: { readContractArtifact } });
+      let ran = false;
+      beforeRootRenewal = async () => {
+        await cancelling.handle(revoke(f.endpoint, instanceId, approvedBounds.assignment.assignmentDigest, "owner-request", { kind: "owner", owner: f.owner }));
+        ran = true;
+      };
+      try {
+        const lost = await serve("activate", activateId, w);
+        c.check("W3 owner cancellation that wins before the root publish cannot extend the service root",
+          ran && lost.state === "denied" && lost.reason === "approval-revoked" && (await f.auth.get(rootKey))?.revision === oldRootRevision, lost);
+      } finally { beforeRootRenewal = undefined; }
     });
   } finally { await f.close(); }
 }
