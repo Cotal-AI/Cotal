@@ -16,7 +16,9 @@ export function daemonServiceRequirement(home?: string): CommandFailure | undefi
  *  service environment changes nothing: the install keeps the refusal it already had. */
 export function serviceHomeMismatch(env: NodeJS.ProcessEnv = process.env): CommandFailure | undefined {
   if (process.platform !== "linux" && process.platform !== "win32") return undefined;
-  if (!env.COTAL_HOME && !(process.platform === "win32" && env.LOCALAPPDATA)) return undefined;
+  // Linux checks only a shell COTAL_HOME. Windows always checks: clearing LOCALAPPDATA still
+  // leaves the service on the account value, which is the reported mismatch.
+  if (process.platform === "linux" && !env.COTAL_HOME) return undefined;
   const environment = readServiceEnvironment(env);
   if (environment === undefined) return undefined;
   const serviceHome = serviceResolvedHome(environment);
@@ -82,7 +84,7 @@ function windowsServiceEnvironment(env: NodeJS.ProcessEnv): Map<string, string> 
       values.set(name, match[2]!.trim());
     }
   } else if (!/ERROR:\s+The system was unable to find the specified registry key or value/i.test(listed.detail)) return undefined;
-  return windowsValuesResolved(values) ? values : undefined;
+  return windowsAccountValuesKnown(values) ? values : undefined;
 }
 
 /** ProfileImagePath with only its `%SystemDrive%` prefix expanded. Anything else is uncertain. */
@@ -97,39 +99,16 @@ function windowsProfile(system: string, sid: string, env: NodeJS.ProcessEnv): st
   return expanded.includes("%") || !/^[A-Za-z]:\\/.test(expanded) ? undefined : expanded;
 }
 
-/** Account values Windows expands before creating the service process. A value that still names a
- *  variable, or that would expand to a rootless path, cannot be resolved with certainty. */
-function windowsValuesResolved(values: Map<string, string>): boolean {
-  const profile = values.get("USERPROFILE");
-  if (!profile) return false;
-  const variables = new Map<string, string>([
-    ["USERPROFILE", profile],
-    ["HOMEDRIVE", profile.slice(0, 2)],
-    ["HOMEPATH", profile.slice(2)],
-    ["SYSTEMDRIVE", profile.slice(0, 2)],
-    ["SYSTEMROOT", `${profile.slice(0, 2)}\\Windows`],
-  ]);
+/** An account `COTAL_HOME` or `LOCALAPPDATA` is used only as a literal absolute path.
+ *  A value that still names a variable is not expanded: the account's own variables are not
+ *  guessed, so the service home stays unknown and this check adds no refusal. */
+function windowsAccountValuesKnown(values: Map<string, string>): boolean {
   for (const name of ["COTAL_HOME", "LOCALAPPDATA"]) {
     const raw = values.get(name);
     if (raw === undefined) continue;
-    const expanded = expandWindowsAccountValue(raw, variables);
-    if (expanded === undefined || !/^[A-Za-z]:\\/.test(expanded)) return false;
-    values.set(name, expanded);
-    variables.set(name, expanded);
+    if (raw.includes("%") || raw.length > 4096 || /[\u0000-\u001f\u007f]/u.test(raw) || !/^[A-Za-z]:\\/.test(raw)) return false;
   }
   return true;
-}
-
-/** One Windows expansion pass, in the order the process environment block uses. */
-function expandWindowsAccountValue(value: string, variables: ReadonlyMap<string, string>): string | undefined {
-  if (value.length > 4096 || /[\u0000-\u001f\u007f]/u.test(value)) return undefined;
-  let unresolved = false;
-  const expanded = value.replace(/%[^%\r\n]+%/g, (token) => {
-    const replacement = variables.get(token.slice(1, -1).toUpperCase());
-    if (replacement === undefined) unresolved = true;
-    return replacement ?? "";
-  });
-  return unresolved || expanded.includes("%") ? undefined : expanded;
 }
 
 /** The Cotal directory a default service resolves from the environment it will actually start with. */
@@ -196,15 +175,13 @@ function sameDirectory(left: string, right: string): boolean {
   catch { return resolve(left) === resolve(right); }
 }
 
-/** A remedy the person can run in the shell that then installs. A shell-only override is cleared in
- *  that shell. An account value needs the explicit daemon home, which works in PowerShell and cmd. */
+/** A remedy the person can run and that then installs. A shell `COTAL_HOME` is cleared in that
+ *  shell. Clearing `LOCALAPPDATA` leaves the service on the account value, so that override names
+ *  `--daemon-home`, which works in PowerShell and in cmd. */
 function serviceHomeRemedy(environment: ReadonlyMap<string, string>): string {
   if (process.env.COTAL_HOME && !environment.has("COTAL_HOME")) return process.platform === "win32"
     ? "Remove-Item Env:COTAL_HOME; or pass --daemon-home <directory>"
     : "unset COTAL_HOME, or pass --daemon-home <directory>";
-  if (process.platform === "win32" && process.env.LOCALAPPDATA && !process.env.COTAL_HOME && !environment.has("LOCALAPPDATA")) {
-    return "Remove-Item Env:LOCALAPPDATA; or pass --daemon-home <directory>";
-  }
   return "pass --daemon-home <directory>";
 }
 

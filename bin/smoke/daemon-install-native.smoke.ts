@@ -36,6 +36,8 @@
  *     plain and JSON refuse CONFLICT before any unit, task or receipt, and name both directories.
  *     No override, a service environment that resolves the same home, and `--daemon-home` stay
  *     allowed. A Windows shell that overrides only `LOCALAPPDATA` is refused the same way.
+ *     That refusal names `--daemon-home`. Clearing a shell `COTAL_HOME` is run again and then installs.
+ *     A reaches-registration cell requires `would-install`.
  *
  * Real supervisor lifecycle acceptance belongs to daemon-install-real.smoke.mjs on disposable hosts.
  *
@@ -1461,6 +1463,10 @@ try {
       // account reads are replaced, and those executables answer from the fixture file.
       const powershell = join(realSystem, "WindowsPowerShell");
       if (existsSync(powershell)) symlinkSync(powershell, join(system, "WindowsPowerShell"), "junction");
+      // Node seeds its random source from SystemRoot\System32\bcryptprimitives.dll. The scratch
+      // system directory has to carry that file or the child aborts before it prints JSON.
+      const cryptoProvider = join(realSystem, "bcryptprimitives.dll");
+      if (existsSync(cryptoProvider)) copyFileSync(cryptoProvider, join(system, "bcryptprimitives.dll"));
       const built = join(base, "daemon-account.exe");
       const source = fileURLToPath(new URL("fixtures/daemon-account-fixture.go", import.meta.url));
       const prebuilt = process.env.N10_ACCOUNT_FIXTURE;
@@ -1490,27 +1496,32 @@ try {
     };
     try {
       for (const cell of [
-        { name: "no override", args: ["--dry-run", "--json"], env: shared },
+        { name: "no override", args: ["--dry-run", "--json"], env: process.platform === "win32" ? { ...shared, LOCALAPPDATA: profileLocal } : shared },
         { name: "equal home", args: ["--dry-run", "--json"], env: { ...shared, COTAL_HOME: join(fixtureHome, ".cotal"), DAEMON_UNIT_FIXTURE: join(base, "equal-context.json") } },
         { name: "explicit home", args: ["--daemon-home", explicitHome, "--dry-run", "--json"], env: { ...shared, COTAL_HOME: shellHome } },
         ...(process.platform === "win32" ? [{ name: "expandable account home", args: ["--dry-run", "--json"], env: { ...shared, COTAL_HOME: shellHome, DAEMON_UNIT_FIXTURE: join(base, "expand-context.json") } }] : []),
       ]) {
         const allowed = invoke(cell.name, cell.args, cell.env);
         const registered = allowed.status === 0 && allowed.doc?.outcome === "ok" && allowed.doc.result?.state === "would-install";
-        const laterRefusal = process.platform === "win32" && (allowed.doc?.error?.code === "PERMISSION_DENIED" || allowed.doc?.error?.code === "TARGET_UNAVAILABLE") && allowed.doc.error.message?.includes("background service resolves") !== true;
-        check(`N10 ${cell.name} reaches registration`, registered || laterRefusal, allowed);
+        check(`N10 ${cell.name} reaches registration`, registered, allowed);
       }
       const cases: Array<{ name: string; args: string[]; env: NodeJS.ProcessEnv; json: boolean; shell: string; remedy: string }> = [
-        { name: "mismatched home", args: ["--json"], env: { ...shared, COTAL_HOME: shellHome }, json: true, shell: shellHome, remedy: process.platform === "win32" ? "Remove-Item Env:COTAL_HOME; or pass --daemon-home <directory>" : "unset COTAL_HOME, or pass --daemon-home <directory>" },
-        { name: "mismatched preview", args: ["--dry-run", "--plain"], env: { ...shared, COTAL_HOME: shellHome }, json: false, shell: shellHome, remedy: process.platform === "win32" ? "Remove-Item Env:COTAL_HOME; or pass --daemon-home <directory>" : "unset COTAL_HOME, or pass --daemon-home <directory>" },
+        { name: "mismatched home", args: ["--json"], env: { ...shared, COTAL_HOME: shellHome, ...(process.platform === "win32" ? { LOCALAPPDATA: profileLocal } : {}) }, json: true, shell: shellHome, remedy: process.platform === "win32" ? "Remove-Item Env:COTAL_HOME; or pass --daemon-home <directory>" : "unset COTAL_HOME, or pass --daemon-home <directory>" },
+        { name: "mismatched preview", args: ["--dry-run", "--plain"], env: { ...shared, COTAL_HOME: shellHome, ...(process.platform === "win32" ? { LOCALAPPDATA: profileLocal } : {}) }, json: false, shell: shellHome, remedy: process.platform === "win32" ? "Remove-Item Env:COTAL_HOME; or pass --daemon-home <directory>" : "unset COTAL_HOME, or pass --daemon-home <directory>" },
       ];
-      if (process.platform === "win32") cases.push({ name: "local app data only", args: ["--json"], env: { ...shared, LOCALAPPDATA: base }, json: true, shell: join(base, "Cotal"), remedy: "Remove-Item Env:LOCALAPPDATA; or pass --daemon-home <directory>" });
+      if (process.platform === "win32") cases.push({ name: "local app data only", args: ["--json"], env: { ...shared, LOCALAPPDATA: base }, json: true, shell: join(base, "Cotal"), remedy: "pass --daemon-home <directory>" });
       for (const cell of cases) {
         const refused = invoke(cell.name, cell.args, cell.env);
         const expected = cell.json
           ? refused.doc?.outcome === "refused" && refused.doc.error?.code === "CONFLICT" && refused.doc.error.message?.includes(cell.shell) === true && refused.doc.error.message.includes(serviceHome) && refused.doc.error.message.endsWith("Nothing was registered.") && refused.doc.error.remedy === cell.remedy
           : refused.output.includes("CONFLICT") && refused.output.includes(cell.shell) && refused.output.includes(serviceHome) && refused.output.includes("Nothing was registered.");
         check(`N10 ${cell.name} refuses before registration`, refused.status === 2 && expected, { status: refused.status, output: refused.output });
+      }
+      if (process.platform === "win32") {
+        const cleared = invoke("cleared shell home", ["--dry-run", "--json"], { ...shared, LOCALAPPDATA: profileLocal });
+        check("N10 cleared shell home reaches registration", cleared.status === 0 && cleared.doc?.outcome === "ok" && cleared.doc.result?.state === "would-install", cleared);
+        const remedied = invoke("local app data remedy", ["--daemon-home", explicitHome, "--dry-run", "--json"], { ...shared, LOCALAPPDATA: base });
+        check("N10 local app data remedy reaches registration", remedied.status === 0 && remedied.doc?.outcome === "ok" && remedied.doc.result?.state === "would-install", remedied);
       }
     } finally {
       if (existsSync(serviceHome)) rmSync(join(inside(serviceHome), "daemon"), { recursive: true, force: true });
