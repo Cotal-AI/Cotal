@@ -7,8 +7,8 @@
  *  Cell 2: `withNativeStartupRecoveryReconcile` and `restoreParkedStartupReceipt` unit and crash-safety
  *          matrix: Linux-only (`darwin` and `win32` never park `service-unit.json`); parks
  *          `<state>/service-unit.json` at `<state>/service-startup-recovery.json` under
- *          `service-repair.lock` only when `COTAL_DAEMON_NATIVE_SERVICE === "1"` and `daemonHome` is
- *          absent; leaves child environment completely untouched; restores `service-unit.json` after
+ *          `service-startup-recovery.lock` only for native startup of the default daemon; leaves
+ *          `service-repair.lock` free and the child environment untouched; restores the receipt after
  *          both child success and child throw; and automatically restores an orphaned parked receipt
  *          on subsequent `preflightInstalledDaemon` / `planInstall` / `startInstalled` calls.
  *  Cell 3: Built-CLI reconcile child spawned through `withNativeStartupRecoveryReconcile` on native
@@ -26,8 +26,8 @@
  *          versions), and returns `{ recoveredVersion: previous }`.
  *  Cell 7: Refusal surface preservation across both styles:
  *          - `"unit-control"` (`startInstalled` / `startEnabledInstalled`) preserves exact
- *            `submitSystemdUnitControl` `OPERATION_UNKNOWN` message, `target: { unit, operation: "start" }`,
- *            `remedy: undefined`, and exit code `3` on non-zero exit AND on timeout/signal.
+ *            the underlying unit-control refusal, including exit `3` on nonzero exit or timeout.
+ *            The public `daemon start` resume path keeps its own message and `target: null` (Cell 9).
  *          - `"daemon-restart"` (`restartInstalled`) preserves exact `OPERATION_UNKNOWN` message,
  *            `target: { unit }`, and remedy on non-zero exit across all 6 missing-proof cases, plus
  *            wrong-version timeout.
@@ -46,7 +46,8 @@
  *          (a) Startup recovery exit (`status !== 0` + `"null\n"` tombstone) followed by `Restart=always`
  *              spawning a real `daemon serve` succeeds with non-enumerable `recoveredVersion` (unchanged
  *              JSON result keys).
- *          (b) Non-recovery `systemctl start` failure preserves `main`'s exact JSON envelope and exit `3`.
+ *          (b) A killed restoring owner leaves a record that permits a bounded, announced start.
+ *          (c) Non-recovery `systemctl start` failure preserves the public JSON envelope and exit `3`.
  *  Cell 10: Built-CLI `cotal daemon setup --json` PATH-refresh (`restartInstalled`) + version-pin proofs:
  *          (a) PATH-refresh restart taking ~35s (exceeding the old 30s `nativeRun` timeout) + startup
  *              recovery to `previous` version (`"0.182.1"` while CLI is `version`) rewrites unit `PATH`,
@@ -58,13 +59,10 @@
  *              a PATH refresh (`c10d-vm-path`).
  *          (c) `refreshServiceForApplication` (desktop agent-app install path) pins post-recovery
  *              `waitForDaemon` to `recoveredVersion`.
- *  Cell 11: Interrupted upgrade from stock previous release (`0.184.1` with unmodified `update-entry.ts`)
- *           to current head across BOTH record shapes (`preparedRestart: true` and deferred-admission
- *           `preparedRestart: false`): starting native `daemon serve` from head restores `0.184.1` onto
- *           disk, parks `service-unit.json` during the restored `0.184.1` reconcile child without
- *           modifying its environment, verifies `daemon lifetime proves no live host` for
- *           `preparedRestart: true`, restores `service-unit.json`, and clears `update-recovery.json` to
- *           `"null\n"` without self-waiting 120s or invoking `systemctl start`.
+ *  Cell 11: Offline interrupted upgrades for prepared restart and deferred admission. A locally
+ *           built `0.185.3` fixture has the parked-receipt preflight hooks removed from `install.js`.
+ *           Native startup restores that fixture, preserves the receipt and clears the recovery record
+ *           without waiting on its own service or invoking `systemctl start` from the reconcile child.
  */
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
@@ -171,6 +169,28 @@ function writeSeedState(configDir: string, ver: string): void {
   }
   writeFileSync(join(seed, "witness.json"), JSON.stringify({ initialized: true, firstGeneration: ver }), { mode: 0o600 });
   writeFileSync(join(seed, "stamp.json"), JSON.stringify({ generation: ver }), { mode: 0o600 });
+}
+
+/** Update children can start separate groups. Identify only this fixture's groups by their private temporary directory. */
+function killRecoveryGroups(servePid: number | undefined, tmp: string): void {
+  const killGroup = (group: number): void => {
+    try { process.kill(-group, "SIGKILL"); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+  };
+  const groups = new Set<number>();
+  if (servePid !== undefined) killGroup(servePid);
+  for (const entry of readdirSync("/proc")) {
+    if (!/^\d+$/.test(entry)) continue;
+    try {
+      const status = readFileSync(`/proc/${entry}/stat`, "utf8");
+      const group = Number(status.slice(status.lastIndexOf(")") + 2).split(" ")[2]);
+      if (group <= 1 || groups.has(group) || !Number.isSafeInteger(group)) continue;
+      if (readFileSync(`/proc/${entry}/environ`, "utf8").split("\0").includes(`TMPDIR=${tmp}`)) groups.add(group);
+    } catch (error) {
+      if (!["ENOENT", "ESRCH", "EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+    }
+  }
+  for (const group of groups) killGroup(group);
 }
 
 try {
@@ -747,13 +767,13 @@ process.exit(code ?? 1);
           onStart: () => clearUpdateRecovery(),
         },
         {
-          name: "live active owner before start",
+          name: "live restoring owner before start",
           setup: () => {
             writeUpdateRecovery({
               previous: "0.182.1",
               target: version,
               installed: version,
-              phase: "replacing",
+              phase: "restoring",
               reason: "active updater",
               owner: { pid: process.pid, start: processStartToken(process.pid)!, nonce: "n2" },
               snapshot,
@@ -1333,7 +1353,7 @@ process.exit(code ?? 1);
     let serviceRepairLockFreeDuringStart = false;
     let mode: "recover" | "recover-contended-lock" | "fail" = "recover";
     const workspaceHref9 = new URL("../../packages/workspace/dist/index.js", import.meta.url).href;
-    const control = createServer((req, res) => {
+    const control = createServer(async (req, res) => {
       if (req.url === "/start") {
         startCalls++;
         serviceRepairLockFreeDuringStart = inspectLock(join(paths.state, "service-repair.lock")).state === "absent";
@@ -1351,6 +1371,8 @@ process.exit(code ?? 1);
               ],
               { cwd: dir, env, stdio: "ignore", timeout: 15_000, killSignal: "SIGKILL" },
             );
+            const deadline = performance.now() + 2500;
+            while (performance.now() < deadline && inspectLock(join(paths.state, "service-repair.lock")).state !== "active") await delay(25);
           }
           setTimeout(() => {
             replacement = spawn(process.execPath, [cli, "daemon", "serve"], {
@@ -1444,28 +1466,21 @@ if (args.includes("show") && args.includes("cotal-daemon.service")) {
         mainPid = 0;
       }
 
-      // Verify real built-CLI contended service-repair.lock re-acquisition prints stderr wait sentence and succeeds once released
+      // A killed recovery leaves a restoring record. The next start must release the service
+      // lock during recovery and announce contention when it takes the lock back.
       mode = "recover-contended-lock";
-      const savedCotalHome9b = process.env.COTAL_HOME;
-      const savedXdgConfig9b = process.env.XDG_CONFIG_HOME;
-      process.env.COTAL_HOME = env.COTAL_HOME;
-      process.env.XDG_CONFIG_HOME = env.XDG_CONFIG_HOME;
-      try {
-        writeUpdateRecovery({
-          previous: version,
-          target: version,
-          installed: version,
-          phase: "replacing",
-          reason: "global replacement in progress",
-          owner: { pid: 2_147_483_644, start: "dead-token-2", nonce: "dead-cell9b" },
-          snapshot,
-        });
-      } finally {
-        if (savedCotalHome9b === undefined) delete process.env.COTAL_HOME;
-        else process.env.COTAL_HOME = savedCotalHome9b;
-        if (savedXdgConfig9b === undefined) delete process.env.XDG_CONFIG_HOME;
-        else process.env.XDG_CONFIG_HOME = savedXdgConfig9b;
-      }
+      const killedRecovery = spawnSync(process.execPath, ["--input-type=module", "-e", `
+        const { processStartToken, writeUpdateRecovery } = await import(${JSON.stringify(workspaceHref9)});
+        const version = ${JSON.stringify(version)};
+        writeUpdateRecovery({ previous: version, target: version, installed: version, phase: "restoring",
+          reason: "restoring the previous installation",
+          owner: { pid: process.pid, start: processStartToken(process.pid), nonce: "killed-owner" },
+          snapshot: ${JSON.stringify(snapshot)} });
+        process.kill(process.pid, "SIGKILL");
+      `], { cwd: dir, env, encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+      check("killed recovery leaves a restoring record with a dead owner", killedRecovery.signal === "SIGKILL" &&
+        JSON.parse(readFileSync(join(env.COTAL_HOME!, "update-recovery.json"), "utf8")).phase === "restoring", killedRecovery.stderr);
+      const contendedStarted = performance.now();
       const contendedCliCmd = spawn(process.execPath, [cli, "daemon", "start", "--json"], {
         cwd: dir,
         env,
@@ -1483,10 +1498,10 @@ if (args.includes("show") && args.includes("cotal-daemon.service")) {
       });
       const contendedCliCode = await new Promise<number | null>((resolve) => contendedCliCmd.once("close", resolve));
       check(
-        "built-CLI daemon start prints 'waiting for another daemon service operation to finish' on stderr during contended service-repair.lock re-acquire and succeeds once released",
-        contendedCliCode === 0 &&
-          contendedCliErr.includes("waiting for another daemon service operation to finish"),
-        { contendedCliCode, contendedCliOut, contendedCliErr },
+        "daemon start after a killed recovery releases the service lock and announces one bounded wait on reacquisition",
+        contendedCliCode === 0 && serviceRepairLockFreeDuringStart && performance.now() - contendedStarted < 15_000 &&
+          contendedCliErr.split("waiting for another daemon service operation to finish").length === 2,
+        { contendedCliCode, contendedCliOut, contendedCliErr, serviceRepairLockFreeDuringStart, elapsed: performance.now() - contendedStarted },
       );
       if (lockContender) {
         await killAndAwaitExit(lockContender, "SIGKILL");
@@ -2016,10 +2031,13 @@ console.log(JSON.stringify({ result, lines }));
     const baseInstallSrc = readFileSync(baseInstallPath, "utf8");
     const strippedBaseInstall = baseInstallSrc
       .replace(/if\s*\(!otherOwner\s*&&\s*process\.platform\s*===\s*"linux"\)\s*restoreParkedStartupReceipt\([^)]*\);/g, "")
-      .replace(/const startupReconcileChild\s*=\s*[^;]+;\s*assertNoServiceRepair\(paths,\s*undefined,\s*startupReconcileChild\);/g, "assertNoServiceRepair(paths);");
+      .replace(/(function preflightInstalledDaemon\([^\n]+\)\s*\{)[\s\S]*?(\n\s*if \(expectedArgv\) \{)/, `$1
+        try { lstatSync(unitReceiptFile(paths)); }
+        catch (error) { if (error.code === "ENOENT") return false; throw error; }$2`);
     check(
-      `Cell 11 baseTree stripped of branch startup-recovery helpers to match published ${baselineVersion}`,
-      strippedBaseInstall !== baseInstallSrc && !strippedBaseInstall.includes("restoreParkedStartupReceipt("),
+      "offline baseline preflight does not recognize parked receipts",
+      strippedBaseInstall !== baseInstallSrc && !strippedBaseInstall.includes("restoreParkedStartupReceipt(") &&
+        !strippedBaseInstall.includes("startupRecoveryParkedReceiptFile("),
     );
     writeFileSync(baseInstallPath, strippedBaseInstall);
     const headTree = join(fixtureRoot, "hoisted-fix2-0.151.3");
@@ -2172,9 +2190,11 @@ process.exit(0);
         cwd: dir,
         env: { ...env, COTAL_DAEMON_NATIVE_SERVICE: "1" },
         stdio: ["ignore", "pipe", "pipe"],
-        timeout: 45_000,
+        detached: true,
+        timeout: 50_000,
         killSignal: "SIGKILL",
       });
+      const groupTimeout = setTimeout(() => killRecoveryGroups(serveChild.pid, env.TMPDIR!), 45_000);
       let serveOut = "";
       serveChild.stdout.on("data", (chunk) => {
         serveOut += String(chunk);
@@ -2182,9 +2202,10 @@ process.exit(0);
       serveChild.stderr.on("data", (chunk) => {
         serveOut += String(chunk);
       });
-      const serveClosed = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
-        serveChild.once("close", (code, signal) => resolve({ code, signal })),
-      );
+      const serveClosed = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
+        serveChild.once("error", reject);
+        serveChild.once("close", (code, signal) => resolve({ code, signal }));
+      }).finally(() => clearTimeout(groupTimeout));
       const recoveryElapsed = Date.now() - recoveryStarted;
 
       check(

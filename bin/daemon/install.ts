@@ -57,7 +57,7 @@ import { assertDesktopSetupComplete } from "./desktop-setup.js";
 import { serviceApplicationPath } from "./desktop-path.js";
 import { removeAllServiceRecords } from "./service-records.js";
 import { assertServiceRepairPair, readServiceRepair, repairReplies, repairReplyResult, servicePolicyRepairFile, serviceRepairFile, sourceDigest } from "./service-repair.js";
-import { claimSuspendableServiceRepairLock, DAEMON_SYSTEMD_START_TIMEOUT_SEC, restoreParkedStartupReceipt, startSystemdDaemonUnit } from "./startup-recovery.js";
+import { claimSuspendableServiceRepairLock, DAEMON_SYSTEMD_START_TIMEOUT_SEC, restoreParkedStartupReceipt, startSystemdDaemonUnit, startupRecoveryParkedReceiptFile } from "./startup-recovery.js";
 
 /** The native supervisor that runs the daemon: one per desktop OS. */
 export type ServiceMechanism = "systemd-user" | "launchd-agent" | "scheduled-task";
@@ -625,10 +625,14 @@ export async function startEnabledInstalled(paths: DaemonPaths, daemonHome: stri
 
 /** Validate a present service receipt from persistent state without runtime discovery. Return false only when absent. */
 export function preflightInstalledDaemon(paths: Pick<DaemonPaths, "state">, daemonHome?: string, expectedArgv?: readonly string[]): boolean {
-  const startupReconcileChild = process.platform === "linux" && process.env.COTAL_UPDATE_PARENT === String(process.ppid) && readUpdateRecovery()?.phase === "restoring";
-  assertNoServiceRepair(paths, undefined, startupReconcileChild);
   try { lstatSync(unitReceiptFile(paths)); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    if (process.platform !== "linux" || !existsSync(startupRecoveryParkedReceiptFile(paths))) return false;
+    const startupReconcileChild = process.env.COTAL_UPDATE_PARENT === String(process.ppid) && readUpdateRecovery()?.phase === "restoring";
+    assertNoServiceRepair(paths, undefined, startupReconcileChild);
+    if (!lstatSync(unitReceiptFile(paths), { throwIfNoEntry: false })) return false;
+  }
   if (expectedArgv) {
     const { receipt, plan } = recordedUnit(paths, daemonHome);
     recordedSourceIdentity(receipt, plan.mechanism, () => [...expectedArgv]);

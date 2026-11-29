@@ -247,6 +247,10 @@ export interface SuspendServiceLockDeps {
   readonly onWait?: () => void;
 }
 
+function announceServiceLockWait(): void {
+  console.error("waiting for another daemon service operation to finish");
+}
+
 /**
  * Acquire `service-repair.lock` with a `suspend` helper that releases the lock around a proven
  * recovery wait, announces contended re-acquires, bounds re-acquisition to the remaining recovery
@@ -259,9 +263,7 @@ export async function claimSuspendableServiceRepairLock(
 ): Promise<{ suspend<T>(fn: () => Promise<T>, remainingBudgetMs?: () => number): Promise<T>; release(): void }> {
   const acquire = deps.acquire ?? acquireLockAsync;
   const fallbackWaitMs = deps.defaultReacquireWaitMs ?? DAEMON_SYSTEMD_RECOVERY_WAIT_MS;
-  const onWait = deps.onWait ?? (() => {
-    console.error("waiting for another daemon service operation to finish");
-  });
+  const onWait = deps.onWait ?? announceServiceLockWait;
   let lock: HeldLock | undefined = enabled ? await acquire(lockPath) : undefined;
   return {
     async suspend<T>(fn: () => Promise<T>, remainingBudgetMs?: () => number): Promise<T> {
@@ -405,12 +407,14 @@ export async function withNativeStartupRecoveryReconcile<T>(
   const parkLock = await acquire(startupRecoveryReceiptLockFile({ state }), {
     label: "the daemon startup recovery lock",
     waitMs: DAEMON_SYSTEMD_RECOVERY_WAIT_MS,
+    onWait: announceServiceLockWait,
   });
   let moved = false;
   try {
     const repairLock = await acquire(join(state, "service-repair.lock"), {
       label: "the daemon service lock",
-      waitMs: DAEMON_SYSTEMD_RECOVERY_WAIT_MS,
+      waitMs: 5_000,
+      onWait: announceServiceLockWait,
     });
     try {
       restoreParkedStartupReceiptUnlocked({ state });
@@ -433,6 +437,7 @@ export async function withNativeStartupRecoveryReconcile<T>(
           repairLock = await acquire(join(state, "service-repair.lock"), {
             label: "the daemon service lock",
             waitMs: 5_000,
+            onWait: announceServiceLockWait,
           });
         } catch {
           /* Restore parked receipt even if another caller is waiting on service-repair.lock. */
@@ -481,8 +486,9 @@ function parseSystemdMainPid(run: NativeRun, unit: string, env: NodeJS.ProcessEn
 
 /**
  * Inspect `<home>/update-recovery.json` before `systemctl --user start` to establish whether a
- * restorable interrupted update (`replacing` or `verified-ready`, valid local snapshot, dead owner)
- * is pending for the default machine daemon. Any ambiguity returns `undefined`.
+ * restorable interrupted update is pending for the default machine daemon. A `restoring` record
+ * is eligible too: startup resumes it when the snapshot is valid and its recorded owner is gone.
+ * Any ambiguity returns `undefined`.
  */
 export function capturePreStartRestorableProof(
   paths: Pick<DaemonPaths, "lock">,
@@ -507,7 +513,7 @@ export function capturePreStartRestorableProof(
   catch { return undefined; }
   if (!parsed || typeof parsed !== "object") return undefined;
   const candidate = parsed as UpdateRecovery;
-  if (candidate.v !== 1 || (candidate.phase !== "replacing" && candidate.phase !== "verified-ready")) return undefined;
+  if (candidate.v !== 1 || (candidate.phase !== "replacing" && candidate.phase !== "verified-ready" && candidate.phase !== "restoring")) return undefined;
   if (typeof candidate.previous !== "string" || !candidate.previous) return undefined;
   if (typeof candidate.snapshot !== "string" || !candidate.snapshot) return undefined;
   if (!recoveryOwner(candidate)) return undefined;
