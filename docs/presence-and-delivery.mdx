@@ -18,7 +18,10 @@ The normative contracts are in [SPEC §4](../SPEC.md#4-delivery-modes), [§6](..
 
 Presence is a per-space directory keyed by instance ID.
 Each peer writes its own identity card and state. The card describes its name, role, kind, tags, and capabilities.
-The state reports whether the peer is `idle`, `waiting`, `working`, or `offline`.
+The state reports whether the peer is `idle`, `waiting`, `working`, `asleep`, or `offline`.
+An asleep agent keeps its name and can receive stored messages, but is not running or ready to take a turn.
+A fresh workflow turn to an asleep agent fails without submitting the turn. Ask the Manager that holds the agent to wake it.
+An expired heartbeat reads as offline, not asleep. Presence alone does not tell you whether an offline agent crashed or is updating.
 
 A connector publishes a changed status and its activity in one record, so readers never combine the new activity with the old status.
 `waiting` can mean that the agent needs input, approval, or another peer.

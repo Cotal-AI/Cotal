@@ -313,6 +313,7 @@ export async function provisionUserForeground(
       store,
       dir,
       space,
+      broker: { server, ...(target.tlsRequired ? { tlsRequired: true } : {}) },
       owner,
       actor: name,
       scope: (opts.capabilities ?? []).filter(isDelegableCapability),

@@ -44,8 +44,12 @@ can carry, such as one holding `\` or longer than 128 characters, is refused wit
 before any presence lookup. A name collision refuses
 with `TARGET_AMBIGUOUS` and lists the full identities that carry the name, each with its display
 name, its kind (`agent`, `endpoint` or `chat session`) and the local time its process started, and a target that is not
-present refuses with `TARGET_NOT_FOUND`. The suggested `cotal who --all` command uses the resolved
-space and keeps any explicit broker and credential file so it lists the same roster. No fuzzy match
+present refuses with `TARGET_NOT_FOUND`. When `send` reads the roster once, a missing recipient or
+mention is reported from that snapshot. With a live roster watch it still waits briefly for a participant to appear.
+The suggested `cotal who --all` command uses the resolved
+space and keeps any explicit broker and credential file so it lists the same roster. When `cotal`
+is not on your PATH, the command uses the current CLI launcher. It keeps `--json` or `--plain`
+when you requested that format. No fuzzy match
 selects an agent for you.
 
 ### Send piped text from Windows PowerShell 5.1
@@ -68,6 +72,9 @@ For a channel post, repeat `--mention <agent>` to add explicit wake hints withou
 destination. Each one resolves like a direct target and is sent as that agent's name, which is what
 a receiving session compares. An instance id is refused when its name also resolves to another
 participant, and a shared name refuses with the full identities to send to with `--to` instead.
+If a direct recipient or explicit mention does not appear in a stale or unpopulated live roster,
+`send` refuses with `TARGET_UNAVAILABLE` and sends nothing. Check the roster using the suggested
+`who` command before retrying. A miss in a current roster still returns `TARGET_NOT_FOUND`.
 Direct and role sends have no native mention field and refuse that option as `USAGE_INVALID`
 (exit 1), before connecting.
 A direct or channel send may use `--reply-to <message-id>` to identify the message it answers,
@@ -93,7 +100,9 @@ or completion. A direct send to an agent the roster shows offline also warns on 
 A name that is only whitespace is not used. The warning then starts `This participant is offline.` and does not name a new session.
 An offline presence card can outlive a retired session's inbox. Opening another chat under the same
 name creates a new lifecycle and does not recover that message.
-`--json` lists it as the `RECIPIENT_OFFLINE` warning. Use `--json/-j` for the same receipt as one versioned envelope, `--plain` for a text report, or
+`--json` lists it as the `RECIPIENT_OFFLINE` warning. A direct send to an asleep agent warns that
+delivery is not confirmed. `--json` lists this as `RECIPIENT_ASLEEP`.
+Use `--json/-j` for the same receipt as one versioned envelope, `--plain` for a text report, or
 `--verbose/-v` to show the actual sending principal. A post to an unregistered channel warns
 `CHANNEL_UNREGISTERED`: it says whether the channel already has messages or this message starts it,
 and lists the space's registered channels, so a mistyped name stands out. It reads that count as
@@ -116,9 +125,7 @@ authorized for the destination. For a missing channel grant, the remedy shows ho
 credential with `--allow-publish <channel>` on the machine that signs the space's credentials.
 A broker whose JetStream store holds more
 than its cap refuses every write with JetStream error 10023 and stores nothing, so `send` refuses
-`DEPENDENCY_UNAVAILABLE` (exit 2), naming the store and the `--max-file-store` cap this machine
-recorded for it. Its Next is `cotal history clear --yes`, which purges the space's channel history;
-a larger cap applies after that through `cotal down` and `cotal up --max-file-store <bytes>`. Any other unconfirmed publish outcome is
+`DEPENDENCY_UNAVAILABLE` (exit 2). It names the local store and `--max-file-store` cap only if the local start record matches the broker that refused the send. Increase JetStream storage capacity on the selected broker, or ask its operator to do so, then retry the original send. Any other unconfirmed publish outcome is
 unknown and never retried automatically. A lost acknowledgement stays `OPERATION_UNKNOWN` (exit 3)
 even if the stream is later found missing: the message may have been stored before deletion.
 A missing space confirmed while opening the sender still refuses before publishing.
@@ -296,8 +303,9 @@ holds for `Done.@rover` too, so put a space before the `@`. A `--stdio` `send` c
 `mentions` its request lists.
 
 A direct message to an agent the roster shows offline is stored, and the view adds the same
-lifecycle and inbox limits as [`send`](#send). `--stdio` carries that roster
-status as `recipientStatusAtSend` in the stored result.
+lifecycle and inbox limits as [`send`](#send). The view warns that delivery to an asleep agent is
+not confirmed. `--stdio` carries the roster status as `recipientStatusAtSend` in the stored result
+and adds a `warning` string for an asleep recipient.
 
 Message times show in local time, with the date when it is not today, the same way `history`
 shows them.
@@ -454,7 +462,9 @@ The session also writes these records on its own:
 | `end` | `reason`, `close` | The session ended. Nothing follows it |
 
 A `presence` record's `joined` is a member coming online and `left` one going offline. `updated`
-means a field the row shows changed, such as `status` or `activity`. A presence change the row does
+means a field the row shows changed, such as `status` or `activity`. A member first seen asleep
+also arrives as `updated` with its full row. A known member waking from sleep arrives as `updated`,
+not `joined`. A presence change the row does
 not show, such as a member's attention or channel modes, writes no record. `cotal who --all --json`
 shows attention.
 

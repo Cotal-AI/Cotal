@@ -13,7 +13,6 @@ import {
   inspectCredHealth,
   instancePinnedInstrumentCapabilities,
   isReachable,
-  isStreamNotFound,
   jwtFromCreds,
   managerCallerBinding,
   mintCreds,
@@ -51,7 +50,7 @@ import { PREFLIGHT_CONFIRM_TIMEOUT_MS, preflightTarget, pruneStaleMeshes } from 
 import { preparedRootRemedy, renderWorkspaceError, workspaceErrorParts, type WorkspaceError, type WorkspaceErrorParts } from "./render.js";
 import { CommandFailure, type NativeCause, type RefusalCode } from "./output.js";
 import { credentialFileExposure, localRecordAccess, protectedLocalDirectory } from "./protected-records.js";
-import { localStackRoot, spaceStreamsAbsent, spaceStreamsExpected } from "./space-streams.js";
+import { controlPreparationError } from "./control/preparation-error.js";
 import { stoppedLoopbackListener } from "./pid.js";
 import type { MeshTargetErrorCode } from "./mesh-target.js";
 import type { PreflightFailure } from "./preflight.js";
@@ -313,7 +312,7 @@ export async function userViewAuthOrThrow(conn: Connection, view: string, opts: 
   } catch (e) {
     const code = (e as { code?: unknown } | undefined)?.code;
     if (code !== "refused" && code !== "signed-out" && code !== "unavailable" && code !== "rate-limited") throw e;
-    throw credentialRefusal(e, code === "signed-out" ? "permanent" : "transient");
+    throw credentialRefusal(e, code === "signed-out" ? "permanent" : "transient", conn.space);
   }
 }
 
@@ -531,14 +530,15 @@ export function credentialFailure(code: CredentialFailure, message: string, reme
 /** A provider failure as a refusal: its message, and its remedy apart when it named one. A rate
  *  limit keeps its seconds and bucket in the native detail, so a structured caller knows when to try
  *  again and whether its other actors can. */
-function credentialRefusal(e: unknown, kind: ConnectRefusalKind): ConnectRefusal {
+function credentialRefusal(e: unknown, kind: ConnectRefusalKind, space: string): ConnectRefusal {
   const message = e instanceof Error ? e.message : String(e);
   const remedy = (e as { remedy?: unknown } | undefined)?.remedy;
   const rateLimit = (e as { rateLimit?: RateLimit } | undefined)?.rateLimit;
   const native = rateLimit !== undefined ? { native: { code: "RATE_LIMITED", detail: { ...rateLimit } } } : {};
+  const options = { cause: e, kind, code: credentialCode(e), target: { space }, ...native };
   return typeof remedy === "string"
-    ? new ConnectRefusal(`✗ ${message} - ${remedy}`, undefined, { cause: e, kind, code: credentialCode(e), parts: { message, remedy }, ...native })
-    : new ConnectRefusal(`✗ ${message}`, undefined, { cause: e, kind, code: credentialCode(e), ...native });
+    ? new ConnectRefusal(`✗ ${message} - ${remedy}`, undefined, { ...options, parts: { message, remedy } })
+    : new ConnectRefusal(`✗ ${message}`, undefined, options);
 }
 
 /** The provider's own sentence when it answered and refused this actor, such as the scope an elevated
@@ -822,9 +822,7 @@ export async function connectTargetOrThrow(target: MeshTarget, role: Profile, op
         // stale entry as before), not as the raw transport error the dial throws. Anything the
         // preflight does not explain is the issuer's own fault and surfaces as such.
         await preflightOrThrow(target, undefined, opts.readOnly === true);
-        // The issuer reads the space's issuance buckets, which a space delete removes.
-        if (isStreamNotFound(e) && spaceStreamsExpected(target.space, target.mode)) throw spaceStreamsAbsent(target.space, localStackRoot(target.space));
-        throw e;
+        throw controlPreparationError(e, target);
       }
     } else {
       // Keep each connection's nkey and lifetime fresh. Only its signed sender principal is stable.
@@ -929,7 +927,7 @@ async function userConnectOrThrow(target: MeshTarget): Promise<Connection> {
   } catch (e) {
     const code = (e as { code?: unknown } | undefined)?.code;
     const kind = code === "unavailable" || code === "rate-limited" ? "transient" : "permanent";
-    throw credentialRefusal(e, kind);
+    throw credentialRefusal(e, kind, target.space);
   }
 }
 

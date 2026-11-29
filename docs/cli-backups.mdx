@@ -97,7 +97,7 @@ address refuses `CONFLICT` (exit 2), as `backup restore` and a resuming `up` ref
 says to stop the process that listens there and run the same `backup create` again. Retry commands
 quote the destination and any `--store-dir` path for POSIX shells, or for PowerShell and `cmd.exe`
 on Windows, when both paths can be displayed and copied unchanged. Otherwise, Next asks you to
-rerun your original command. Run either from the same project folder. Any other refusal or failure
+rerun your original command. The retry keeps `--json` or `--plain` if you requested it. Run it from the same project folder. Any other refusal or failure
 shows the check's own sentence as its native detail.
 A failure that removed what it wrote leaves the preserved cut ready, and its Next names the same
 `backup create` to run again once that cause is fixed.
@@ -146,7 +146,7 @@ such as one with `../` or an absolute path, has the fault `invalid-name` and is 
 A `manifest.json` that is not a regular file, is larger than 1 MiB or is not a valid manifest
 has the fault `manifest-not-regular`, `manifest-too-large` or
 `manifest-invalid`. `backup restore` and `up --restore` refuse these schema and integrity faults
-with `SCHEMA_INVALID` and the same file and fault as `backup verify`.
+with `SCHEMA_INVALID` and the same file and fault as `backup verify`. The suggested verification command keeps the requested JSON or plain output. File diagnostics stay local; command telemetry keeps the refusal code without the diagnostic message or stack.
 For a ready cut, these permission, schema and integrity refusals do not claim or move the
 preserved store. Restore removes any partial stage it made. If restore finds a stale earlier
 attempt, it can roll that attempt back before checking the artifact contents. This can move the

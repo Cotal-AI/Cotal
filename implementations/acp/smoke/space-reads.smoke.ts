@@ -20,7 +20,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AGENT_LABEL_META_KEY, AGUI_FRAME_KIND, chatSubject, CotalEndpoint, createSpaceAuth, DEV_OWNER, eventChannel, eventPayloadStream, eventPayloadSubject, isReachable, mintCreds, mintLifecycleUid, newIdentity, principalKey, serverConfig, setupSpaceStreams, spacePrefix, type SpaceAuth } from "@cotal-ai/core";
+import { AGENT_LABEL_META_KEY, AGUI_FRAME_KIND, chatSubject, CotalEndpoint, createSpaceAuth, DEV_OWNER, eventChannel, eventPayloadStream, eventPayloadSubject, isReachable, mintCreds, mintLifecycleUid, newIdentity, presenceKeySubject, principalKey, serverConfig, setupSpaceStreams, spacePrefix, type SpaceAuth } from "@cotal-ai/core";
 import { authDir, recordMesh, saveSpaceAuth } from "@cotal-ai/workspace";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, killAndAwaitExit, teardownOnSignal } from "../../../packages/smoke-kit/src/index.js";
 import { openLiveMesh } from "../src/live-mesh.js";
@@ -157,6 +157,25 @@ async function checkShownName(s: Space): Promise<void> {
   }
 }
 
+async function checkSleepPresence(s: Space): Promise<void> {
+  const mesh = await openLiveMesh({ space: s.name, log: () => {}, stop: () => {} });
+  const nc = await dial(s, "seat");
+  try {
+    const otherRun = { ...seat, lifecycleUid: mintLifecycleUid() };
+    const at = Date.now() - 60_000;
+    const card = { id: principalKey(seat.owner, seat.actor).key, name: seat.name, kind: "agent" };
+    const subject = presenceKeySubject(s.name, seat.owner, seat.actor);
+    await jetstream(nc).publish(subject, new TextEncoder().encode(JSON.stringify({ card, lifecycleUid: seat.lifecycleUid, status: "asleep", ts: Date.now(), sleep: { at } })));
+    for (let i = 0; i < 50 && mesh.presence(seat)?.status !== "asleep"; i++) await tick(100);
+    const live = mesh.presence(seat);
+    check("open space: ACP reads the matching sleeper's sleep time, distinct from the heartbeat", live?.status === "asleep" && live.sleep?.at === at, live);
+    check("open space: ACP does not read another lifecycle as asleep", mesh.presence(otherRun) === undefined, mesh.presence(otherRun));
+  } finally {
+    await nc.close();
+    await mesh.close();
+  }
+}
+
 const spaces: Space[] = [];
 try {
   spaces.push(await startSpace("acpstatic", await createSpaceAuth("acpstatic")));
@@ -164,6 +183,7 @@ try {
   spaces.push(await startSpace("acpopen", undefined));
   await checkSpace("open space", spaces[1]!);
   await checkShownName(spaces[1]!);
+  await checkSleepPresence(spaces[1]!);
 } finally {
   for (const s of spaces) {
     await killAndAwaitExit(s.broker, "SIGTERM");

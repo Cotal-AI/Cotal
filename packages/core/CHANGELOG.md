@@ -1,5 +1,41 @@
 # @cotal-ai/core
 
+## 0.185.4
+
+### Patch Changes
+
+- 276a45c: Start a local TLS broker with a DNS-only certificate by passing its locally resolving name in `cotal up --server`.
+  A single-host `tls://` address naming a DNS host now requires TLS on every client dial.
+- ebec939: Let history maintenance continue when the records bucket was never created, without relaxing full backup inventory checks.
+- 6fd843a: Add permanent agent ID validation and link decision helpers without changing how agents launch or connect.
+
+## 0.185.3
+
+No changes in this release.
+
+## 0.185.2
+
+### Patch Changes
+
+- 003db70: `cotal run` lists the runs recorded in a space without reading the rest of that space's record store, so a store that has grown for days still answers inside the list budget. A list that still misses its budget says it may miss it again and names `cotal run --page --on <instance>`, which needs a manager at contract revision 29 or later. `--creds` prints as `<file>`, and a server address that carries credentials is left out.
+
+## 0.185.1
+
+### Patch Changes
+
+- 8ffcff5: Prepare backup, restore, retention, and deletion for isolated plugin channel history without enabling it in any space.
+- 8ffcff5: Prepare isolated plugin channel permissions without changing grants in existing spaces.
+
+## 0.185.0
+
+No changes in this release.
+
+## 0.184.1
+
+### Patch Changes
+
+- 7c5c7ff: Keep channel joins responsive by streaming retained history in bounded pages and let interrupted joins resume without repeating posts already replayed.
+
 ## 0.184.0
 
 ### Minor Changes

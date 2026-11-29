@@ -22,6 +22,7 @@ import {
 import {
   type SeatCap,
   CommandFailure,
+  readNatsInfoGreeting,
   assertUserAuthInfo,
   authDir,
   soleSpaceOf,
@@ -82,7 +83,7 @@ import { brokerAddressConflict } from "../lib/broker-service.js";
 import { pendingOrdinaryResumes } from "./up-pending.js";
 import { authTimeoutArgs, commitTransportPolicy, assertServesDialHost } from "./up-transport.js";
 import { postStart, recreateMemoryBuckets } from "./up-stores.js";
-import { type BrokerFacts, brokerVersion, writeOpenBrokerConf, authSetup } from "./up-broker-auth.js";
+import { type BrokerFacts, brokerVersion, dnsListenerMismatch, writeOpenBrokerConf, authSetup } from "./up-broker-auth.js";
 import { folderSpace } from "./up-args.js";
 
 function waitForChildExit(child: ChildProcess, timeoutMs: number): Promise<boolean> {
@@ -287,6 +288,8 @@ export async function awaitSpawnedListener(l: {
   creds?: string;
   /** The listener serves TLS, so a certificate this client refuses ends the wait. */
   tls: boolean;
+  /** A fresh DNS-addressed start checks that the TLS connection reached this launch. */
+  dnsProof?: { endpoint: string; name: string };
   /** Where the listener's output goes, named when it never answers. */
   log: string;
   boundListener?: DetachOpts["boundListener"];
@@ -296,8 +299,20 @@ export async function awaitSpawnedListener(l: {
   const { child, server, space } = l;
   let facts: BrokerFacts;
   try {
-    if (!(await waitReady(server, l.creds, l.tls, l.log))) throw exitedBeforeReady(l) ?? new Error(`nats-server did not become reachable at ${server} - see ${l.log}`);
-    facts = await brokerVersion(server, space, l.creds);
+    let proof = l.dnsProof;
+    const ready = await waitReady(child, l.log, async () => {
+      if (proof) {
+        const info = await readNatsInfoGreeting(proof.endpoint);
+        if (!info) return false;
+        if (info.server_name !== proof.name || info.tls_required !== true) throw exitedBeforeReady(l) ?? dnsListenerMismatch(server);
+        proof = undefined;
+      }
+      const reachable = await isReachable(server, l.creds ? { creds: l.creds } : undefined);
+      if (l.tls) await refuseUntrustedListener(server, l.creds);
+      return reachable;
+    });
+    if (!ready) throw exitedBeforeReady(l) ?? new Error(`nats-server did not become reachable at ${server} - see ${l.log}`);
+    facts = await brokerVersion(server, space, l.creds, l.dnsProof?.name);
   } catch (e) {
     await stopFailedListener(child, true, l.heldLock);
     throw e;
@@ -327,7 +342,8 @@ function exitedBeforeReady(l: { child: ChildProcess; executable: NatsServer; ser
 /** The next step for a listener that exited before it answered: read its output, then fix a
  *  nats-server found on PATH or take it off PATH, and start again. */
 export function listenerExitRemedy(executable: NatsServer, log: string): string {
-  return executable.source === "path" ? `read ${log}, then fix ${executable.path} or take it off PATH so cotal uses its bundled nats-server, and run \`cotal up\` again` : `read ${log}, then run \`cotal up\` again`;
+  const fix = executable.source === "path" ? `, then fix ${executable.path} or take it off PATH so cotal uses its bundled nats-server` : "";
+  return `read ${log}${fix}, then repeat the original \`cotal up\` command with all its options`;
 }
 
 /**
@@ -454,6 +470,7 @@ export async function serveReadyListener(l: {
 }
 
 export interface DetachOpts {
+  dnsProof?: { endpoint: string; name: string };
   /**
    * The listener's transport, resolved and validated by the CALLER.
    *
@@ -578,9 +595,10 @@ export async function prepareBrokerStart(opts: DetachOpts) {
   const confPath = setup ? setup.confPath : writeOpenBrokerConf(storeDir, space, { brokerVersion: renderingBinary.version, port, host, transport, maxFileStore: opts.maxFileStore, maxPayload, logFile, logfileSizeLimit: opts.logfileSizeLimit, logfileMaxNum: opts.logfileMaxNum });
   // Trust preparation awaits; the pinned store is checked again before its config is handed back.
   if (opts.existingStore) recheckExistingStore(opts.existingStore, { space, storeDir });
+  const serverName = opts.boundListener?.serverName ?? opts.dnsProof?.name;
   const args = [
     "-c", confPath,
-    ...(opts.boundListener ? ["--name", opts.boundListener.serverName] : []),
+    ...(serverName ? ["--name", serverName] : []),
   ];
   const { path: bin, source, version } = renderingBinary;
   return { root, server, space, useAuth, storeDir, host, transport, setup, maxPayload, confPath, args, bin, source, version };
@@ -611,7 +629,7 @@ export async function startMeshDetached(
   await recordSpawnedListener(child, listenerStartedAt, opts.boundListener, opts.heldLock);
   child.unref();
 
-  await awaitSpawnedListener({ child, executable: { path: bin, source, version }, server, space, creds: setup?.creds, tls: transport.kind === "tls-required", log: logPath, boundListener: opts.boundListener, heldLock: opts.heldLock });
+  await awaitSpawnedListener({ child, executable: { path: bin, source, version }, server, space, creds: setup?.creds, tls: transport.kind === "tls-required", log: logPath, boundListener: opts.boundListener, heldLock: opts.heldLock, dnsProof: opts.dnsProof });
   const { authService, controlPlane } = await serveReadyListener({
     child, server, space, storeDir, setup, seedFile: opts.seed, transport, maxPayload,
     ...(opts.recreateIssuedStores !== undefined ? { recreateIssuedStores: opts.recreateIssuedStores } : {}),
@@ -652,10 +670,10 @@ export async function startMeshDetached(
 /** Refuse a broker address another program holds without answering NATS, such as a web server, as
  *  the controller stack refuses it. nats-server would exit on its bind with only a log line, and the
  *  readiness probe would wait on that program instead. `command` is the start the remedy reruns. */
-export async function assertBrokerAddressFree(server: string, command: Parameters<typeof brokerAddressConflict>[1], bindHost?: string, waitForTimeWait = false): Promise<void> {
+export async function assertBrokerAddressFree(server: string, command: Parameters<typeof brokerAddressConflict>[1], bindHost?: string, waitForTimeWait = false, bindEndpoint?: string): Promise<void> {
   const conflict = await brokerAddressConflict(server, command, bindHost, waitForTimeWait ? (address, seconds) => {
     process.stderr.write(`Waiting up to ${seconds} seconds for TIME-WAIT to clear on the broker address ${address}\n`);
-  } : undefined);
+  } : undefined, bindEndpoint);
   if (!conflict) return;
   throw new CommandFailure("refused", "CONFLICT", `${conflict.message} (bind failed: address already in use); no broker was launched`, {
     target: { root: cotalRoot(), server, bindError: "EADDRINUSE" }, remedy: conflict.remedy,
@@ -671,10 +689,10 @@ export async function assertBrokerAddressFree(server: string, command: Parameter
 export function refuseStartOverUserState(open: boolean, userAuth: boolean, space: string): void {
   if (userAuth || !hasUserAuthState(cotalRoot(), space)) return;
   const stateDir = userAuthStateDir(cotalRoot(), space);
-  throw new CommandFailure("refused", "CONFLICT", `space "${space}" has user auth enabled (state under ${stateDir})${open ? ", and --open would serve its streams without auth" : ""}; nothing was started`, {
+  throw localDiagnostic(new CommandFailure("refused", "CONFLICT", `space "${space}" has user auth enabled (state under ${stateDir})${open ? ", and --open would serve its streams without auth" : ""}; nothing was started`, {
     target: { root: cotalRoot(), space },
     remedy: `${open ? "replace --open with --user-auth" : "add --user-auth"} to start it with user auth, or remove ${shellWord(stateDir)} deliberately to disable user auth (existing logins and grants die with it)`,
-  });
+  }));
 }
 
 /** Pin cwd as its own mesh root when the nearest ancestor root already belongs to a DIFFERENT
@@ -953,16 +971,15 @@ export function seedPersonaAfterUp(root: string, quiet = false): void {
   if (written && !quiet) for (const line of hang("  ", `wrote ${written.what}: ${written.path}`, terminalWidth(process.stdout))) console.log(c.dim(line));
 }
 
-async function waitReady(server: string, creds?: string, tls = false, log?: string): Promise<boolean> {
+async function waitReady(child: ChildProcess, log: string, probe: () => Promise<boolean>): Promise<boolean> {
   // Fifty silent probes is the bound for a broker that is not advancing. A listener that is up, or a
   // broker log that keeps growing or recording a JetStream restore, is evidence the process is still
   // recovering, so the wait continues instead of stopping it at a fixed count.
   let evidence = 0;
   let silent = 0;
   for (let i = 0; silent < 50; i++) {
-    const reachable = await isReachable(server, creds ? { creds } : undefined);
-    if (tls) await refuseUntrustedListener(server, creds);
-    if (reachable) return true;
+    if (child.exitCode !== null || child.signalCode !== null) return false;
+    if (await probe()) return true;
     const { evidence: next, restoring } = brokerRecoveryEvidence(log);
     // Any restore evidence seen during the wait is progress, including evidence already present on
     // the first probe. A restore that has started and not finished is progress on every probe, since
