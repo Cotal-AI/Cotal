@@ -211,6 +211,11 @@ async function staleCleanupDeps(home: string, space: string, live: {
   };
 }
 
+function hasRunningHostedChild(live: ReadonlyMap<string, Live>, space: string): boolean {
+  const child = live.get(space)?.child;
+  return Boolean(child?.pid && child.exitCode === null && child.signalCode === null);
+}
+
 export function createHostedManagers(home = homeCotalDir(), version = installedGenerationVersion(), daemonHome?: string, onChange?: () => void, writes?: ManagerWriteObserver) {
   const notify = () => { try { onChange?.(); } catch {} };
   const install = process.platform === "linux" ? logicalExecutionEntry() : undefined;
@@ -848,9 +853,8 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     return l.starting;
   };
   return {
-    start, status, refresh, repairConnectors, startupFailure, hasLiveChild: (space: string) => { const child = live.get(space)?.child; return !!child?.pid && child.exitCode === null && child.signalCode === null; },
-    serviceStatus: localServiceStatus({ live, status, refresh, describeLoss, generationPending: () => generationPending }),
-    ...hostedAgentActions(home, live),
+    start, status, refresh, repairConnectors, startupFailure, hasLiveChild: (space: string) => hasRunningHostedChild(live, space),
+    serviceStatus: localServiceStatus({ live, status, refresh, describeLoss, generationPending: () => generationPending }), ...hostedAgentActions(home, live),
     inspectLaunches: (space: string): Promise<HostedLaunchInspection> => inspectManagerLaunches(live, space, generationCall),
     async agents(cachedOnly = false): Promise<HostedAgents[]> {
       const observations = await Promise.all([...live.values()].filter(l => l.view.state !== "stopped").map(async l => {
