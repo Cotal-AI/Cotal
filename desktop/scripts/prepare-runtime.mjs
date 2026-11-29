@@ -98,6 +98,19 @@ function prune(dir) {
 }
 prune(deploy);
 
+// The package writers keep each file's mode, and the RPM writer does not normalize it. A build host can hold the npm
+// of its Node world-writable, and a packaged file that another account can write is refused when it runs.
+function protectModes(dir) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isSymbolicLink()) continue;
+    const abs = join(dir, entry.name);
+    const mode = statSync(abs).mode & 0o777;
+    if (mode & 0o022) chmodSync(abs, mode & ~0o022);
+    if (entry.isDirectory()) protectModes(abs);
+  }
+}
+if (process.platform !== 'win32') protectModes(deploy);
+
 // A release build signs every Mach-O file of the runtime with the Developer ID before the inventory below hashes
 // it: Tauri signs only Contents/MacOS and the bundle, and notarization refuses unsigned nested code.
 function isMachO(path) {
@@ -133,6 +146,7 @@ const hashes = [];
 function inspect(dir) {
   for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
     const path = join(dir, entry.name);
+    if (process.platform !== 'win32' && !entry.isSymbolicLink() && (statSync(path).mode & 0o022)) throw new Error(`Deployed runtime entry is writable by another account: ${relative(deploy, path)}`);
     if (entry.isSymbolicLink()) {
       if (isAbsolute(readlinkSync(path)) || !contained(realpathSync(path))) throw new Error(`Deployed dependency escapes its packaged closure: ${relative(deploy, path)}`);
     } else if (entry.isDirectory()) inspect(path);

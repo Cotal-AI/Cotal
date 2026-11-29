@@ -1,5 +1,26 @@
 # @cotal-ai/cli
 
+## 0.185.3
+
+### Patch Changes
+
+- 5f4a039: Component health reports a registration file it cannot read as a permission failure. Malformed registration data still reports a schema failure.
+- d8ecbea: Report malformed extension contributions as damaged inventory instead of listing unnamed contributions or returning an unknown error. Older inventories that record only command names remain supported.
+- 93503d4: Report a missing or invalid extension version as a damaged inventory entry. Listing extensions no longer blames the installed package for a missing version in the inventory.
+- 8cfdf7a: Show the extension inventory remedy in text version reports even when an update recovery notice is also present.
+- c7dc5ee: When this account cannot read its saved preferences, the CLI tells you to restore read access instead of suggesting you remove the file. The diagnostic stays local.
+- 1dae1e6: When connector setup has failed and invalid preferences block its repair, status names the preferences file to fix before running the repair command.
+- 219c962: On Windows, `cotal completion` reports missing bash, zsh, and fish files without returning a partial result.
+- Updated dependencies [d8ecbea]
+- Updated dependencies [93503d4]
+- Updated dependencies [c7dc5ee]
+- Updated dependencies [d302c96]
+- Updated dependencies [23179fa]
+- Updated dependencies [d9833df]
+  - @cotal-ai/workspace@0.185.3
+  - @cotal-ai/core@0.185.3
+  - @cotal-ai/seat@0.185.3
+
 ## 0.185.2
 
 ### Patch Changes
