@@ -1,7 +1,8 @@
 /** Repair's plan asks before anything that stops or starts what the person may be using, never
  *  downgrades the service, acts only on what the plan named, and reports a step that fails partway. */
 import assert from "node:assert/strict";
-import { dirname, sep } from "node:path";
+import { dirname, join, sep } from "node:path";
+import { homedir } from "node:os";
 import { failedCopy, pickupOutcome, planFrom, probeFailure, runSteps, startSpaces, type RepairProbe, type RepairStep } from "../daemon/repair.js";
 import { parseDarwinMounts, readMounts, temporaryCopy } from "../daemon/temporary-copy.js";
 import type { DaemonStatus, HostedManager } from "../daemon/protocol.js";
@@ -176,7 +177,6 @@ await cell("W8: a rolled-back move and a failed restore each get their own next 
 
 await cell("a recorded service that can't run (gone, under App Translocation or on a read-only disk image) is moved whatever its version; a Downloads or writable-disk copy keeps the version guard", () => {
   const native = (posix: string) => posix.split("/").join(sep);
-  const home = native("/Users/ada");
   // The probe decides `temporary` with `temporaryCopy` against this Mac's mounts, as `readProbe` does.
   const at = (entry: string, version?: string): RepairProbe => ({ status: undefined, statusUnknown: false, service: { kind: "other", installed: dirname(dirname(entry)), entry, ...(version ? { version } : {}), ...(temporaryCopy(entry, MOUNTS) ? { temporary: true } : {}) } });
   const owner = (probe: RepairProbe) => planFrom(probe, VERSION).steps.find(item => item.step === "service-owner")!;
@@ -193,7 +193,8 @@ await cell("a recorded service that can't run (gone, under App Translocation or 
   const gone = owner({ status: undefined, statusUnknown: false, service: { kind: "other", installed: "/opt/cotal", entry: "/opt/cotal/dist/cotal.js", missing: true } });
   assert.equal(gone.consent, "takeover", "a recorded program that no longer exists moves too");
   for (const entry of [
-    native(`${home}/Downloads/Cotal.app/Contents/Resources/runtime/dist/cotal.js`),
+    // The real home's Downloads, which main's Repair treated as temporary.
+    join(homedir(), "Downloads", "Cotal.app", "Contents", "Resources", "runtime", "dist", "cotal.js"),
     "/Volumes/Work/Cotal.app/Contents/Resources/runtime/dist/cotal.js",
     "/opt/cotal/dist/cotal.js",
   ]) {
