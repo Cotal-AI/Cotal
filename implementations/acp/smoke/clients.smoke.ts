@@ -132,6 +132,14 @@ check("rerunning setup uses the newly added provider", t3Run("acp-audit").includ
 check("refresh does not rewrite unrelated ACP providers", t3Provider.refresh!.run({ cotal }) === "providers for acp-audit are current" && readFileSync(t3, "utf8") === audit);
 writeFileSync(t3, "{ not json");
 check("a file that does not parse is refused and left as it was", throws(() => t3Run("demo"))?.includes("is not valid T3 Code settings") === true && readFileSync(t3, "utf8") === "{ not json");
+for (const [cause, text] of [["invalid JSON", "{ not json"], ["non-object settings", "[]"], ["non-object providers", '{"providerInstances":false}']] as const) {
+  writeFileSync(t3, text);
+  const error = throws(() => t3Provider.refresh!.run({ cotal }));
+  check(`after ${cause}, refresh directs the operator back to the original command`, !!error && error.includes("retry the original command") &&
+    !error.includes("cotal setup") && readFileSync(t3, "utf8") === text);
+}
+writeFileSync(t3, audit);
+check("refresh succeeds after repairing the settings without another setup", t3Provider.refresh!.run({ cotal }) === "providers for acp-audit are current" && readFileSync(t3, "utf8") === audit);
 const long = "s".repeat(64);
 check("a long space name still makes a valid T3 id", /^[a-zA-Z][a-zA-Z0-9_-]*$/.test(t3InstanceId(long)) && t3InstanceId(long).length === 64 && t3InstanceId(long) !== t3InstanceId(`${long.slice(0, 63)}t`));
 rmSync(t3);
