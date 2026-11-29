@@ -81,7 +81,7 @@ function sh(cmd: string, args: string[], cwd?: string): void {
 /** A throwaway CA plus a leaf it signs. The CA is what makes the admission leg a real verification
  *  rather than a disabled one: it is handed to `tls.connect` as `ca`, so `rejectUnauthorized` stays
  *  on and the chain and hostname are genuinely checked. */
-function mintPki(): { ca: string; cert: string; key: string; ipCert: string; ipKey: string; expiredCert: string; expiredKey: string; otherCert: string; otherKey: string } {
+function mintPki(): { ca: string; cert: string; key: string; ipCert: string; ipKey: string; dnsCert: string; dnsKey: string; expiredCert: string; expiredKey: string; otherCert: string; otherKey: string } {
   sh("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", join(pki, "ca.key"),
     "-out", join(pki, "ca.pem"), "-days", "2", "-subj", "/CN=cotal-smoke-ca",
     "-addext", "basicConstraints=critical,CA:TRUE"]);
@@ -102,6 +102,13 @@ function mintPki(): { ca: string; cert: string; key: string; ipCert: string; ipK
   sh("openssl", ["x509", "-req", "-in", join(pki, "ip.csr"), "-CA", join(pki, "ca.pem"),
     "-CAkey", join(pki, "ca.key"), "-CAcreateserial", "-out", join(pki, "ip.pem"),
     "-days", "2", "-extfile", join(pki, "ip.ext")]);
+
+  sh("openssl", ["req", "-newkey", "rsa:2048", "-nodes", "-keyout", join(pki, "dns.key"),
+    "-out", join(pki, "dns.csr"), "-subj", "/CN=localhost"]);
+  writeFileSync(join(pki, "dns.ext"), "subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\n");
+  sh("openssl", ["x509", "-req", "-in", join(pki, "dns.csr"), "-CA", join(pki, "ca.pem"),
+    "-CAkey", join(pki, "ca.key"), "-CAcreateserial", "-out", join(pki, "dns.pem"),
+    "-days", "2", "-extfile", join(pki, "dns.ext")]);
 
   // EXPIRED. OpenSSL 3.4+ accepts absolute `-not_before`/`-not_after`; 3.0.x does not (and 3.6+
   // rejects `-days -1`). Try absolute dates first, fall back to `-days -1` which yields an
@@ -128,6 +135,7 @@ function mintPki(): { ca: string; cert: string; key: string; ipCert: string; ipK
     ipCert: join(pki, "ip.pem"), ipKey: join(pki, "ip.key"),
     expiredCert: join(pki, "expired.pem"), expiredKey: join(pki, "expired.key"),
     otherCert: join(pki, "other.pem"), otherKey: join(pki, "other.key"),
+    dnsCert: join(pki, "dns.pem"), dnsKey: join(pki, "dns.key"),
   };
 }
 
@@ -326,11 +334,11 @@ function deliveryArgv(port: number): string {
   return (ps.stdout ?? "").trim().split("\n").filter(Boolean)[0] ?? "";
 }
 
-function sandbox(): { home: string; cwd: string } {
+function sandbox(privateHome = false): { home: string; cwd: string } {
   const home = join(root, `home-${homes.length}`);
   const cwd = join(root, `proj-${homes.length}`);
   mkdirSync(join(cwd, ".cotal"), { recursive: true });
-  mkdirSync(home, { recursive: true });
+  mkdirSync(home, { recursive: true, ...(privateHome ? { mode: 0o700 } : {}) });
   return { home, cwd };
 }
 
@@ -356,6 +364,37 @@ async function route(name: string, fn: () => Promise<void>): Promise<void> {
     outcomes.push({ route: name, ok: false, err: e instanceof Error ? e.message : String(e) });
     console.log(`  ✗ ${name}: FAILED`);
   }
+}
+
+function checkRecoveryBroker(server: string, expected?: string): void {
+  const check = `
+    import assert from "node:assert/strict";
+    import { brokerVersion } from ${JSON.stringify(new URL("../../implementations/cli/src/commands/up-broker-auth.ts", import.meta.url).href)};
+    import { connect } from ${JSON.stringify(import.meta.resolve("@nats-io/transport-node"))};
+    import { jetstream, jetstreamManager } from ${JSON.stringify(import.meta.resolve("@nats-io/jetstream"))};
+    const server = ${JSON.stringify(server)}, expected = ${JSON.stringify(expected) ?? "undefined"};
+    const nc = await connect({ servers: server, tls: {}, resolve: false, reconnect: false, timeout: 3000 });
+    try {
+      const manager = await jetstreamManager(nc);
+      if (expected === undefined) {
+        await manager.streams.add({ name: "DNS_RESTORE_TEST", subjects: ["dns.restore.test"], storage: "file" });
+        await jetstream(nc).publish("dns.restore.test", new TextEncoder().encode("before restart"));
+      } else {
+        assert.equal((await manager.streams.getMessage("DNS_RESTORE_TEST", { seq: 1 })).string(), "before restart");
+      }
+    } finally { await nc.close(); }
+    if (expected !== undefined) {
+      assert.ok((await brokerVersion(server, "dnsrestore", undefined, expected)).version);
+      await assert.rejects(() => brokerVersion(server, "dnsrestore", undefined, expected + "-other"), {
+        code: "OPERATION_FAILED",
+        message: "the TLS address " + server + " did not reach the nats-server this start launched",
+      });
+    }
+  `;
+  const result = spawnSync(process.execPath, ["--dns-result-order=ipv4first", "--import", import.meta.resolve("tsx"), "--input-type=module", "-e", check], {
+    encoding: "utf8", timeout: 15_000, env: { ...process.env, NODE_EXTRA_CA_CERTS: caFile },
+  });
+  assert.equal(result.status, 0, `file-backed recovery and verified broker name check:\n${result.stdout}${result.stderr}`);
 }
 
 async function main(): Promise<void> {
@@ -503,6 +542,177 @@ async function main(): Promise<void> {
     assert.equal(await serverInfo(port), undefined, "nothing may be listening after a hostname refusal");
     absentStacks.add(cwd);
     console.log("  ✓ wrong-host cert: refused before launch, naming the mismatch, no listener");
+  });
+
+  await route("dns-only-certificate", async () => {
+    const { home, cwd } = sandbox();
+    const port = await freePort();
+    rememberSandbox(home, port, cwd);
+    const args = ["up", "--no-manager", "--host", "0.0.0.0", "--store-dir", "./store",
+      "--tls-cert", pkiFiles.dnsCert, "--tls-key", pkiFiles.dnsKey, "--server"];
+    const wrong = cotal([...args, `tls://127.0.0.1:${port}`], home, cwd);
+    assert.notEqual(wrong.status, 0, `an IP URL cannot use the DNS-only leaf:\n${wrong.out}`);
+    assert.match(wrong.out, /would fail IP address verification/);
+    assert.equal(await serverInfo(port), undefined);
+
+    const server = `tls://localhost:${port}`;
+    const up = cotal([...args, server], home, cwd);
+    assert.equal(up.status, 0, `the DNS URL must start the authenticated broker and delivery daemon:\n${up.out}`);
+    const meshes = cotal(["meshes", "--json"], home, cwd);
+    assert.ok(meshes.out.includes(`"server":"${server}"`), `the recorded URL must keep the certificate name:\n${meshes.out}`);
+    const send = cotal(["send", "-c", "general", "DNS-only TLS probe"], home, cwd);
+    assert.equal(send.status, 0, `a later process must reach the broker over verified TLS:\n${send.out}`);
+    down(home, cwd);
+  });
+
+  for (const [routeName, answer] of [["dns-nonlocal", "192.0.2.55"], ["dns-unresolved", undefined]] as const) {
+    await route(routeName, async () => {
+      const { home, cwd } = sandbox(true);
+      const port = await freePort();
+      rememberSandbox(home, port, cwd);
+      absentStacks.add(cwd);
+      const fixture = join(cwd, "lookup.cjs");
+      writeFileSync(fixture, `const dns = require('node:dns/promises');
+const original = dns.lookup;
+dns.lookup = async (host, options) => {
+  if (host !== 'localhost') return original(host, options);
+  ${answer ? `return [{ address: ${JSON.stringify(answer)}, family: 4 }];` : `throw Object.assign(new Error('not found'), { code: 'ENOTFOUND' });`}
+};
+require('node:module').syncBuiltinESMExports();\n`);
+      const result = cotal(["up", "--no-manager", "--host", "0.0.0.0", "--server", `tls://localhost:${port}`,
+        "--tls-cert", pkiFiles.dnsCert, "--tls-key", pkiFiles.dnsKey], home, cwd, { NODE_OPTIONS: `--require=${JSON.stringify(fixture)}` });
+      assert.equal(result.status, 1, result.out);
+      assert.match(result.out, /does not resolve exclusively to local addresses/);
+      assert.equal(await serverInfo(port), undefined);
+      assert.equal(existsSync(join(cwd, ".cotal", "auth")), false);
+    });
+  }
+
+  await route("dns-bootstrap-pin", async () => {
+    const { home, cwd } = sandbox();
+    const port = await freePort();
+    rememberSandbox(home, port, cwd);
+    const fixture = join(cwd, "pin.cjs");
+    writeFileSync(fixture, `const dns = require('node:dns');
+const promises = require('node:dns/promises');
+const original = dns.lookup, originalAsync = promises.lookup;
+const name = 'localhost';
+promises.lookup = async (host, options) => host === name ? [{ address: '127.0.0.1', family: 4 }] : originalAsync(host, options);
+dns.lookup = (host, options, done) => {
+  if (host !== name) return original(host, options, done);
+  if (typeof options === 'function') { done = options; options = {}; }
+  queueMicrotask(() => options?.all ? done(null, [{ address: '127.0.0.2', family: 4 }]) : done(null, '127.0.0.2', 4));
+};
+require('node:module').syncBuiltinESMExports();\n`);
+    const result = cotal(["up", "--open", "--no-manager", "--server", `tls://localhost:${port}`,
+      "--tls-cert", pkiFiles.dnsCert, "--tls-key", pkiFiles.dnsKey], home, cwd, { NODE_OPTIONS: `--require=${JSON.stringify(fixture)}` });
+    assert.equal(result.status, 0, `bootstrap must dial the checked address without another lookup:\n${result.out}`);
+    assert.equal((await serverInfo(port))?.tls_required, true);
+    down(home, cwd);
+  });
+
+  if (process.platform !== "win32") for (const exits of [false, true]) await route(exits ? "dns-restore-exit" : "dns-restore-delay", async () => {
+    const { home, cwd } = sandbox(exits);
+    const port = await freePort();
+    rememberSandbox(home, port, cwd);
+    if (exits) absentStacks.add(cwd);
+    const bin = join(cwd, "bin");
+    mkdirSync(bin);
+    const server = `tls://localhost:${port}`;
+    const args = ["up", "--open", "--no-manager", "--space", "dnsrestore", "--server", server, "--store-dir", "./store",
+      "--tls-cert", pkiFiles.dnsCert, "--tls-key", pkiFiles.dnsKey];
+    if (!exits) {
+      const initial = cotal(args, home, cwd);
+      assert.equal(initial.status, 0, initial.out);
+      checkRecoveryBroker(server);
+      down(home, cwd);
+    }
+    // Model the quiet recovery interval, then hand off to the real broker with the CLI's arguments.
+    writeFileSync(join(bin, "nats-server"), `#!/bin/sh
+if [ "$1" = --version ]; then exec "$SMOKE_REAL_NATS" "$@"; fi
+echo 'Starting restore for stream smoke'
+${exits ? "sleep 1\nexit 42" : "sleep 12\necho 'Restored 1 messages'\nexec \"$SMOKE_REAL_NATS\" \"$@\""}
+`, { mode: 0o755 });
+    const realBroker = spawnSync("sh", ["-c", "command -v nats-server"], { encoding: "utf8" }).stdout.trim();
+    assert.ok(realBroker, "the recovery fixture needs a real nats-server");
+    const started = Date.now();
+    const result = cotal(args, home, cwd, { PATH: `${bin}:${process.env.PATH}`, SMOKE_REAL_NATS: realBroker });
+    if (exits) {
+      assert.equal(result.status, 5, result.out);
+      assert.match(result.out, /exited with code 42 before it answered/);
+      assert.match(result.out, /Code:\s+OPERATION_FAILED/);
+      assert.equal(existsSync(join(cwd, ".cotal", "nats.pid")), false);
+      assert.equal(await serverInfo(port), undefined);
+    } else {
+      assert.equal(result.status, 0, result.out);
+      assert.ok(Date.now() - started >= 12_000, "the recovery interval must exceed the old proof budget");
+      const live = await serverInfo(port);
+      assert.match(String(live?.server_name), /^cotal-/);
+      assert.equal(live?.tls_required, true);
+      checkRecoveryBroker(server, String(live?.server_name));
+      down(home, cwd);
+    }
+  });
+
+  await route("dns-manifest-refusal", async () => {
+    const { home, cwd } = sandbox(true);
+    const port = await freePort();
+    rememberSandbox(home, port, cwd);
+    absentStacks.add(cwd);
+    writeFileSync(join(cwd, "cotal.yaml"), `apiVersion: cotal/v1\nkind: Mesh\nspace: dnsmanifest\nbroker:\n  servers: tls://localhost:${port}\n  auth: false\nchannels: {}\nagents: {}\n`);
+    const result = cotal(["up", "-f", "cotal.yaml", "--no-manager", "--tls-cert", pkiFiles.dnsCert, "--tls-key", pkiFiles.dnsKey], home, cwd);
+    assert.equal(result.status, 2, result.out);
+    assert.match(result.out, /concrete IP literal/);
+    assert.equal(await serverInfo(port), undefined);
+    assert.equal(existsSync(join(cwd, ".cotal", "broker-policy.json")), false);
+  });
+
+  await route("dns-occupied-wildcard", async () => {
+    const { home, cwd } = sandbox(true);
+    const port = await freePort();
+    rememberSandbox(home, port, cwd);
+    absentStacks.add(cwd);
+    const listener = net.createServer((socket) => { socket.end(); });
+    await new Promise<void>((resolve) => listener.listen(port, "127.0.0.1", resolve));
+    try {
+      const result = cotal(["up", "--no-manager", "--host", "0.0.0.0", "--server", `tls://localhost:${port}`,
+        "--tls-cert", pkiFiles.dnsCert, "--tls-key", pkiFiles.dnsKey], home, cwd);
+      assert.equal(result.status, 2, result.out);
+      assert.match(result.out, /bind failed: address already in use/);
+      assert.equal(existsSync(join(cwd, ".cotal", "nats.pid")), false);
+    } finally { await new Promise<void>((resolve) => listener.close(() => resolve())); }
+  });
+
+  if (process.platform !== "win32") await route("dns-foreign-listener", async () => {
+    const { home, cwd } = sandbox(true);
+    const port = await freePort();
+    rememberSandbox(home, port, cwd);
+    absentStacks.add(cwd);
+    const bin = join(cwd, "bin"), marker = join(cwd, "received-connect");
+    mkdirSync(bin);
+    const peer = join(cwd, "peer.cjs");
+    writeFileSync(peer, `const fs = require('node:fs');
+const net = require('node:net');
+const tls = require('node:tls');
+const secureContext = tls.createSecureContext({ cert: fs.readFileSync(${JSON.stringify(pkiFiles.dnsCert)}), key: fs.readFileSync(${JSON.stringify(pkiFiles.dnsKey)}) });
+net.createServer(socket => {
+  socket.write('INFO {"server_name":"foreign","version":"2.14.0","tls_required":true}\\r\\n');
+  const secure = new tls.TLSSocket(socket, { isServer: true, secureContext });
+  secure.on('error', () => {});
+  secure.on('data', () => {
+    fs.writeFileSync(${JSON.stringify(marker)}, 'received');
+    secure.write('PONG\\r\\n');
+  });
+}).listen(${port}, '127.0.0.1');\n`);
+    writeFileSync(join(bin, "nats-server"), `#!/bin/sh\nif [ "$1" = --version ]; then echo 'nats-server: v2.14.0'; exit 0; fi\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(peer)}\n`, { mode: 0o755 });
+    const result = cotal(["up", "--no-manager", "--host", "0.0.0.0", "--server", `tls://localhost:${port}`,
+      "--tls-cert", pkiFiles.dnsCert, "--tls-key", pkiFiles.dnsKey], home, cwd, { PATH: `${bin}:${process.env.PATH}` });
+    assert.equal(result.status, 5, result.out);
+    assert.match(result.out, /Code:\s+OPERATION_FAILED/);
+    assert.match(result.out, /did not reach the nats-server this start launched/);
+    assert.match(result.out, /Next\s+free the broker port, check that the TLS name resolves to the local bind address, then run/);
+    assert.equal(existsSync(marker), false, "the substituted listener must receive no CONNECT");
+    assert.equal(existsSync(join(cwd, ".cotal", "nats.pid")), false);
   });
 
 
@@ -1155,10 +1365,11 @@ async function main(): Promise<void> {
     if (!o.ok) console.log((o.err ?? "").split("\n").map((l) => `        ${l}`).join("\n"));
   }
   const failed = outcomes.filter((o) => !o.ok);
-  if (outcomes.length !== 20)
-    throw new Error(`HARNESS: expected 20 routes, recorded ${outcomes.length} — a route did not run at all`);
+  const expected = process.platform === "win32" ? 26 : 29;
+  if (outcomes.length !== expected)
+    throw new Error(`HARNESS: expected ${expected} routes, recorded ${outcomes.length} — a route did not run at all`);
   if (failed.length > 0)
-    throw new Error(`${failed.length}/20 routes FAILED: ${failed.map((f) => f.route).join(", ")}`);
+    throw new Error(`${failed.length}/${expected} routes FAILED: ${failed.map((f) => f.route).join(", ")}`);
 }
 
 const failures: unknown[] = [];
@@ -1185,4 +1396,4 @@ try {
   }
 }
 if (failures.length > 0) throw new AggregateError(failures, "up-tls-routes failed");
-console.log("✓ up-tls-routes: 20/20 routes encrypt or refuse; admission proved on each, one variable apart");
+console.log(`✓ up-tls-routes: ${outcomes.length}/${outcomes.length} routes encrypt or refuse; admission proved on each, one variable apart`);

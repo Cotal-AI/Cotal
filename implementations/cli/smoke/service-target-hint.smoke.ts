@@ -31,6 +31,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
 import { createSuite } from "@cotal-ai/smoke-kit";
+import { canonicalLocalProcessPath, MANAGER_PIDFILE } from "@cotal-ai/workspace";
 
 const BIN = join(import.meta.dirname, "..", "..", "..", "bin", "dist", "cotal.js");
 if (!existsSync(BIN)) {
@@ -88,6 +89,20 @@ check("help service remove lists --instance <full-id> in its usage and options",
   const [forA, forB] = [definition("sa", a), definition("sb", b)];
   check("rig: prepare sa with a service tick, prepare sb, select sa",
     run(["space", "create", "sa"], a).status === 0 && run(["service", "add", "tick", "--file", forA], a).status === 0 && run(["space", "create", "sb"], b).status === 0 && run(["use", "sa"], b).status === 0);
+  const pidfile = canonicalLocalProcessPath(MANAGER_PIDFILE, { root: b, space: "sb" });
+  const badRecords: [string, string][] = [["", "is empty"], ["private-record-marker", "valid PID"]];
+  if (process.platform === "linux") badRecords.push([String(process.pid), "not the Manager"]);
+  for (const [content, reason] of badRecords) {
+    writeFileSync(pidfile, content, { flag: "wx", mode: 0o600 });
+    for (const mode of ["status", "start"]) {
+      const response = run(["manager", mode, "--space", "sb", "--json"], a);
+      const receipt = JSON.parse(response.stdout);
+      check(`manager ${mode} refuses an unattributed PID record (${reason})`,
+        response.status === 2 && receipt.outcome === "refused" && receipt.error?.code === "LIFECYCLE_BLOCKED" && receipt.error.message.includes(reason) &&
+        receipt.target?.space === "sb" && receipt.result === null && !response.stdout.includes("private-record-marker") && readFileSync(pidfile, "utf8") === content);
+    }
+    rmSync(pidfile);
+  }
   // From a folder that is no space's project, where the selection applies; in b, b's own space is the
   // target, and the file names it.
   const other = run(["service", "add", "tick", "--file", forB, "--json"]);
@@ -97,9 +112,18 @@ check("help service remove lists --instance <full-id> in its usage and options",
     other.status === 1 && refusal?.error?.code === "SCHEMA_INVALID" && refusal.error.message === 'service definition: the definition names space "sb", and the selected space is "sa"' && refusal.error.remedy === undefined, shown(other));
   const list = run(["service", "--space", "sa", "--json"], b);
   check("sa keeps its service tick", list.status === 0 && list.stdout.includes('"name":"tick"'), shown(list));
+  const extraName = run(["service", "list", "tick", "--space", "sa", "--json"], b);
+  const error = JSON.parse(extraName.stdout).error;
+  const retry = /^cotal (service list --space sa --json)$/.exec(error?.remedy ?? "");
+  const inventory = retry && run(retry[1]!.split(" "), b);
+  check("list with a definition name keeps the explicit space and JSON output in its inventory retry",
+    extraName.status === 1 && error?.code === "USAGE_INVALID" && inventory?.status === 0 &&
+    JSON.parse(inventory.stdout).result.definitions.some((row: { name: string }) => row.name === "tick"), shown(extraName));
   const again = run(["service", "add", "tick", "--file", forA, "--json"], a);
-  check("control: a file for sa under its existing name is still refused as already existing",
-    again.status === 2 && again.stdout.includes('"code":"CONFLICT"') && again.stdout.includes("this service definition already exists"), shown(again));
+  check("a duplicate definition is refused and its removal command keeps the space and JSON output",
+    again.status === 2 && again.stdout.includes('"code":"CONFLICT"') && again.stdout.includes("this service definition already exists") && again.stdout.includes("`cotal svc remove tick --space sa --yes --json`"), shown(again));
+  const duplicatePlain = run(["service", "add", "tick", "--file", forA, "--space", "sa", "--plain"], b);
+  check("the removal command for a duplicate keeps plain output", duplicatePlain.status === 2 && duplicatePlain.stderr.includes("svc remove tick --space sa --yes --plain`"), shown(duplicatePlain));
 
   for (const [flag, value, location] of [["--file", "", []], ["-f", "  ", ["--space", "missing-space"]]] as const) {
     const empty = run(["service", "add", "blank-file", flag, value, ...location, "--json"], a);
@@ -183,6 +207,14 @@ check("help service remove lists --instance <full-id> in its usage and options",
     run(["service", "show", "retry", "--json"]).status === 2, retried && shown(retried));
 
   for (const verb of ["show", "remove"]) {
+    if (process.platform !== "win32") {
+      const noLauncher = { ...env, PATH: neutral };
+      const refused = spawnSync(process.execPath, [BIN, "service", verb, "tick", "--space", "sb", "--plain"], { cwd: a, env: noLauncher, encoding: "utf8" });
+      const command = /see the saved definitions with `([^`\n]+)`/.exec(refused.stderr)?.[1];
+      const copied = command && spawnSync("/bin/sh", ["-c", command], { cwd: neutral, env: noLauncher, encoding: "utf8", timeout: 120_000 });
+      check(`${verb} from an absolute CLI offers a runnable plain inventory even without a launcher on PATH`,
+        refused.status === 2 && Boolean(copied && copied.status === 0 && copied.stdout.includes("retry") && !copied.stdout.includes("tick")));
+    }
     for (const [flags, cwd, space, saved, absent] of [[["--space", "sb"], neutral, "sb", "retry", "tick"], [[], b, "sa", "tick", "retry"]] as const) {
       const missing = run(["service", verb, absent, ...flags, "--json"], cwd);
       const receipt = JSON.parse(missing.stdout);

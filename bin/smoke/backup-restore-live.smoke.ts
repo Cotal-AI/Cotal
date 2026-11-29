@@ -7,10 +7,12 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { hostname } from "node:os";
 import { aclBucket, channelBucket, chatStream, commitAcl, createSpaceAuth, dmDurableConfig, dmStream, eventPayloadStream, mintCreds, mintLifecycleUid, newIdentity, openAclRegistry, probeConnect, readAcl, rotateSystemAccount, standaloneConnectOpts, taskStream, type PersistentConsumerCheckpoint, type SpaceAuth } from "@cotal-ai/core";
+import { canonicalBackupStreamConfig, downloadStreamSnapshot, openRecordsBucket, pluginFanoutDurableConfig, recordsBucket, spacePluginStreams } from "@cotal-ai/core";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { DeliverPolicy, jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
-import { connect } from "@nats-io/transport-node";
+import { DeliverPolicy, jetstream, jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
+import { connect, type NatsConnection } from "@nats-io/transport-node";
+import { openTelemetryIntake } from "../../implementations/cli/smoke/_telemetry-intake.js";
 import type { BackupManifest } from "../../implementations/cli/src/lib/backup-artifact.js";
 import {
   acquireMaintenanceLock,
@@ -38,6 +40,9 @@ import {
   startIsolatedBroker,
 } from "../../implementations/cli/src/lib/isolated-broker.js";
 import { assertSmokeSandboxDown, freePort, recordSmokeSandbox, SMOKE_BROKER_TOKEN, teardownOnSignal, type SmokeSandboxAnchor } from "@cotal-ai/smoke-kit";
+import { openSigned } from "../../packages/core/smoke/_snapshot-ack.js";
+import { PLUGIN_CHANNEL_ROOT, PLUGIN_FANOUT_DURABLE, pluginChannelSubject } from "../../packages/core/src/plugin-channel-route.js";
+import { PLUGIN_CHANNEL_SPACE_STATE_KEY, pluginChannelSpaceStateSubject } from "../../packages/core/src/plugin-channel-space-state.js";
 
 process.env.DO_NOT_TRACK = "1";
 
@@ -184,6 +189,20 @@ function assertOverlappingRestoreTarget(root: string, artifact: string, run: Ret
   assert.deepEqual(readdirSync(attempts).sort(), attemptsBefore);
 }
 
+async function checkRestoreTelemetry(root: string, env: NodeJS.ProcessEnv, cases: [string[], number, string][]): Promise<void> {
+  const intake = await openTelemetryIntake();
+  try {
+    for (const [args, status, code] of cases) {
+      const before = intake.received.length;
+      const child = spawn(tsx, [cliPath, ...args], { cwd: root, stdio: "ignore", timeout: 30_000,
+        env: { ...env, DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url } });
+      const exit = await new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("close", resolve); });
+      const events = intake.received.slice(before).filter(body => body.event === "command");
+      assert.deepEqual([exit, events.map(body => [body.command, body.errorCode, body.errorMessage === null, body.errorStack === null])], [status, [[args[0], code, true, true]]]);
+    }
+  } finally { intake.server.close(); }
+}
+
 async function scenario(mode: "open" | "auth"): Promise<void> {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), `cotal-backup-restore-${mode}-root-`)));
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), `cotal-backup-restore-${mode}-home-`)));
@@ -258,6 +277,26 @@ async function scenario(mode: "open" | "auth"): Promise<void> {
     must("registry backup", run("backup", "create", registryArtifact, "--only", "registry"));
     if (mode === "open") {
       must("verify registry backup inside maintenance", run("backup", "verify", registryArtifact, "--plain"));
+      const existing = mkdtempSync(join(root, "existing restore target "));
+      await checkRestoreTelemetry(root, env, [
+        [["backup", "restore", registryArtifact, "--json", "--store-dir", existing], 1, "USAGE_INVALID"],
+        [["backup", "restore", registryArtifact, "--json", "--store-dir", join(existing, "missing parent", "target")], 1, "USAGE_INVALID"],
+      ]);
+      assert.deepEqual(readdirSync(existing), []);
+      const copy = join(root, "backup copy");
+      cpSync(registryArtifact, copy, { recursive: true });
+      if (process.getuid?.() !== 0) {
+        const member = join(copy, readdirSync(copy).find(name => name.endsWith(".snap"))!);
+        chmodSync(member, 0);
+        try { await checkRestoreTelemetry(root, env, [[["backup", "verify", copy, "--json"], 2, "PERMISSION_DENIED"]]); }
+        finally { chmodSync(member, 0o600); }
+      }
+      writeFileSync(join(copy, "operator-note.txt"), "kept");
+      await checkRestoreTelemetry(root, env, [
+        [["backup", "inspect", copy, "--json"], 1, "SCHEMA_INVALID"],
+        [["backup", "restore", copy, "--json"], 1, "SCHEMA_INVALID"],
+      ]);
+      assert.equal(readFileSync(join(copy, "operator-note.txt"), "utf8"), "kept");
       const cold = mkdtempSync(join(tmpdir(), "cotal-backup-restore-cold-"));
       try {
         const project = join(cold, "project"), config = join(cold, "config");
@@ -353,7 +392,7 @@ async function scenario(mode: "open" | "auth"): Promise<void> {
           const remedy = JSON.parse(refused.stdout).error?.remedy as string;
           const commandText = /`(cotal backup verify .*?)`/.exec(remedy)?.[1];
           assert.ok(commandText, "restore verification remedy includes the artifact directory");
-          const verified = spawnSync("sh", ["-c", commandText.replace(/^cotal /, '"$COTAL_TEST_TSX" "$COTAL_TEST_CLI" ') + " --json"], { cwd: root, env: { ...env, COTAL_TEST_TSX: tsx, COTAL_TEST_CLI: cliPath }, encoding: "utf8" });
+          const verified = spawnSync("sh", ["-c", commandText.replace(/^cotal /, '"$COTAL_TEST_TSX" "$COTAL_TEST_CLI" ')], { cwd: root, env: { ...env, COTAL_TEST_TSX: tsx, COTAL_TEST_CLI: cliPath }, encoding: "utf8" });
           assert.equal(verified.status, 1, "the printed verify command reports damaged integrity");
           assert.equal(JSON.parse(verified.stdout).target?.fault, "mismatch", "the printed command checks the quoted artifact, not usage");
         }
@@ -550,6 +589,10 @@ async function scenario(mode: "open" | "auth"): Promise<void> {
     // above. The registry restore leaves out the payload stream and the full restore leaves out
     // the post sent after the legacy restore.
     assert.equal(active.launch?.previousCutNewer, true, `${mode} restore journals that the cut it replaced is newer than its artifact`);
+    if (mode === "open") await checkRestoreTelemetry(root, env, [
+      [["up", "--space", space, "--server", server, "--detach"], 2, "CONFLICT"],
+      [["backup", "cleanup-fallback", active.restore.attemptId, "--json"], 1, "USAGE_INVALID"],
+    ]);
     const leftOut = restoreArtifact === registryArtifact ? "chat and DM history and workflow runs" : "newer space state";
     // The receipt previews cleanup and names the separate consent that deletion needs.
     assert.ok(restored.stdout.includes(`✓ restored the backup ${restoreArtifact === registryArtifact ? "registry" : "in full"} as restore attempt ${active.restore.attemptId}`), `${mode} up --restore names its attempt\n${restored.stdout}`);
@@ -648,6 +691,7 @@ async function scenario(mode: "open" | "auth"): Promise<void> {
       // A file put into the previous store after the restore is no store's, so neither cleanup deletes
       // that store until it is moved out.
       writeFileSync(join(previous, "notes.txt"), "kept");
+      if (mode === "open") await checkRestoreTelemetry(root, env, [[["backup", "cleanup-fallback", active.restore.attemptId, "--json"], 2, "CONFLICT"]]);
       const cleanupRetry = `backup cleanup-fallback ${active.restore.attemptId} --yes`;
       const foreignWithoutConsent = run("backup", "cleanup-fallback", active.restore.attemptId, "--yes", "--plain");
       assert.equal(foreignWithoutConsent.status, 2, foreignWithoutConsent.stderr);
@@ -1699,7 +1743,15 @@ async function preservationCommitCrashScenario(): Promise<void> {
     assertSmokeSandboxDown(sandbox, ["down", "--preserve-state"], interruptOptions);
     const interrupted = spawnSync(tsx, [cliPath, "down", "--preserve-state"], interruptOptions);
     assert.equal(interrupted.status, 90);
-    assert.equal((JSON.parse(readFileSync(journalPath, "utf8")) as { state: string }).state, "cut-committed");
+    const committed = readFileSync(journalPath, "utf8");
+    assert.equal(JSON.parse(committed).state, "cut-committed");
+    for (const flags of [[], ["--no-manager"]]) {
+      const blocked = run("up", ...flags);
+      assert.equal(blocked.status, 2, blocked.stderr);
+      assert.match(blocked.stderr, /LIFECYCLE_BLOCKED/);
+      assert.match(blocked.stderr, /finish the stop with `cotal down --preserve-state`/);
+      assert.equal(readFileSync(journalPath, "utf8"), committed);
+    }
     const recovered = run("down", "--preserve-state");
     assert.equal(recovered.status, 0, `post-manager-commit cut recovery\nstdout:\n${recovered.stdout}\nstderr:\n${recovered.stderr}`);
     assert.equal((JSON.parse(readFileSync(journalPath, "utf8")) as { state: string }).state, "ready");
@@ -2185,6 +2237,268 @@ function preparedBackupGuidance(): void {
   }
 }
 
+async function addPluginSnapshot(nc: NatsConnection, history: string, original: string, artifact: string): Promise<void> {
+  cpSync(original, artifact, { recursive: true });
+  const manifestPath = join(artifact, "manifest.json");
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as BackupManifest;
+  const chunks: Buffer[] = [];
+  const { config, state } = await downloadStreamSnapshot(nc, history, {
+    deliverSubject: "_INBOX_plugin_backup_fixture.snapshot",
+    onChunk: (chunk) => { chunks.push(Buffer.from(chunk)); },
+  });
+  const path = "plugin-history.snap";
+  const bytes = Buffer.concat(chunks);
+  writeFileSync(join(artifact, path), bytes, { mode: 0o600 });
+  manifest.streams.push({ stream: history, snapshot: path, config, state });
+  manifest.files.push({ path, kind: "snapshot", stream: history, size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") });
+  writeFileSync(manifestPath, JSON.stringify(manifest));
+}
+
+async function pluginHistoryScenario(): Promise<void> {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "cotal-plugin-backup-root-")));
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), "cotal-plugin-backup-home-")));
+  const { env, sandbox } = sandboxRun(root, home);
+  const server = `nats://127.0.0.1:${await freePort()}`;
+  const space = "plugin_history_backup";
+  const [history] = spacePluginStreams(space);
+  const artifact = join(root, "plugin-backup");
+  const run = (...args: string[]) => {
+    const options = { cwd: root, env, encoding: "utf8" as const, timeout: 240_000 };
+    assertSmokeSandboxDown(sandbox, args, options);
+    return spawnSync(process.execPath, [join(worktree, "bin", "dist", "cotal.js"), ...args], options);
+  };
+  const must = (...args: string[]) => {
+    const result = run(...args);
+    assert.equal(result.status, 0, `${args.join(" ")}\n${result.stdout}\n${result.stderr}`);
+    return result;
+  };
+  try {
+    must("up", "--detach", "--server", server, "--space", space);
+    const older = join(root, "before-plugin-history");
+    must("down", "--preserve-state");
+    must("backup", "create", older, "--json");
+    must("up", "--detach");
+    const auth = loadSoleSpaceAuth(authDir(root));
+    assert.ok(auth);
+    must("send", "-c", "general", "keep this chat post", "--json");
+    const provisioner = newIdentity(), author = newIdentity();
+    const subject = pluginChannelSubject(space, provisioner.id, author.id, `${PLUGIN_CHANNEL_ROOT}.alpha.work`);
+    const records = recordsBucket(space);
+    const bearing = join(root, "artifact-with-plugin-history");
+    const fixture = () => openSigned(server, auth, "plugin_backup_fixture", {
+      pub: { allow: ["$JS.API.INFO", `$JS.API.STREAM.CREATE.${history}`, `$JS.API.STREAM.INFO.${history}`,
+        `$JS.API.STREAM.INFO.KV_${records}`, `$JS.API.STREAM.INFO.${chatStream(space)}`, `$JS.API.CONSUMER.CREATE.${history}.>`,
+        `$JS.API.CONSUMER.INFO.${history}.${PLUGIN_FANOUT_DURABLE}`, `$JS.API.STREAM.SNAPSHOT.${history}`, `$JS.SNAPSHOT.ACK.${history}.>`, pluginChannelSpaceStateSubject(space), subject] },
+      sub: { allow: ["_INBOX_plugin_backup_fixture.>"] },
+    });
+    const seed = await fixture();
+    try {
+      const manager = await jetstreamManager(seed);
+      await manager.streams.add(canonicalBackupStreamConfig(space, history!));
+      await manager.consumers.add(history!, pluginFanoutDurableConfig(space));
+      const published = await jetstream(seed).publish(subject, new Uint8Array([42]));
+      assert.equal(published.stream, history);
+      await addPluginSnapshot(seed, history!, older, bearing);
+    } finally { await seed.close(); }
+    const refusesWith = (reason: RegExp, ...args: string[]) => {
+      const result = run(...args);
+      assert.notEqual(result.status, 0, `${args.join(" ")} unexpectedly succeeded`);
+      assert.match(`${result.stdout}\n${result.stderr}`, reason);
+    };
+    must("down", "--preserve-state");
+    const journal = join(root, ".cotal", "maintenance", "v1", "journal.json");
+    const attempts = join(root, ".cotal", "maintenance", "attempts");
+    const readAttempts = () => existsSync(attempts) ? readdirSync(attempts).sort() : null;
+    const stamp = (path: string) => {
+      if (!existsSync(path)) return null;
+      const { dev, ino, mtimeNs } = lstatSync(path, { bigint: true });
+      return { dev, ino, mtimeNs };
+    };
+    const before = readFileSync(journal), beforeJournalStamp = stamp(journal);
+    const beforeAttempts = readAttempts(), beforeAttemptsStamp = stamp(attempts);
+    const assertUnchanged = () => {
+      assert.deepEqual(readFileSync(journal), before, "the preserved journal is byte-identical");
+      assert.deepEqual(stamp(journal), beforeJournalStamp, "the journal was not written or replaced");
+      assert.deepEqual(readAttempts(), beforeAttempts, "restore refusal leaves no new clone or staging file");
+      assert.deepEqual(stamp(attempts), beforeAttemptsStamp, "restore refusal never creates scratch entries");
+    };
+    const refusedArtifact = /the backup contains plugin channel history, but the destination does not have plugin channels enabled/;
+    refusesWith(refusedArtifact, "backup", "restore", bearing, "--plain");
+    assertUnchanged();
+    refusesWith(refusedArtifact, "backup", "restore", bearing, "--only", "registry", "--plain");
+    assertUnchanged();
+    must("up", "--detach");
+    const stateWriter = await fixture();
+    try {
+      const recordsKv = await openRecordsBucket(stateWriter, space);
+      await recordsKv.put(PLUGIN_CHANNEL_SPACE_STATE_KEY, JSON.stringify({ version: 1, epoch: "invalid", enabled: false }));
+      refusesWith(/could not read plugin channel state in records store .*invalid or unsupported plugin channel space state/s, "history", "clear", "--yes", "--plain");
+      await recordsKv.put(PLUGIN_CHANNEL_SPACE_STATE_KEY, JSON.stringify({ version: 1, epoch: 1, enabled: true }));
+    } finally { await stateWriter.close(); }
+    const refuses = (...args: string[]) => {
+      const result = run(...args);
+      const output = result.stdout + result.stderr;
+      assert.notEqual(result.status, 0, `${args.join(" ")} unexpectedly succeeded`);
+      assert.match(output, /this release does not support enabled plugin channels/);
+      assert.doesNotMatch(output, /could not read plugin channel state/);
+    };
+    refuses("history", "limit", "--plain");
+    refuses("history", "limit", "--per-sender", "50", "--yes", "--plain");
+    refuses("history", "clear", "--yes", "--plain");
+    refuses("clean", "history", "--force");
+    refusesWith(/plugin channel state is unsupported or could not be verified.*no delete request was submitted/s, "space", "delete", space, "--dry-run", "--plain");
+    const reader = await fixture();
+    try {
+      const manager = await jetstreamManager(reader);
+      assert.equal((await manager.streams.info(history!)).state.messages, 1);
+      assert.equal((await manager.streams.info(chatStream(space))).state.messages, 1);
+    } finally { await reader.close(); }
+    must("down", "--preserve-state");
+    const preserved = readMaintenanceJournal(root);
+    assert.ok(preserved?.state === "ready");
+    refuses("backup", "create", artifact, "--plain");
+    assert.equal(existsSync(artifact), false);
+    refuses("backup", "restore", older, "--plain");
+    const rolledBack = readMaintenanceJournal(root);
+    assert.ok(rolledBack?.state === "ready");
+    assert.deepEqual(rolledBack.source, preserved.source);
+    assert.ok(!readdirSync(attempts).some((name) => name.endsWith("-clone")), "the previous-store inspection clone was removed");
+    must("up", "--detach");
+    const afterRestore = await fixture();
+    try {
+      const manager = await jetstreamManager(afterRestore);
+      assert.equal((await manager.streams.info(history!)).state.messages, 1);
+      assert.equal((await manager.streams.info(chatStream(space))).state.messages, 1);
+    } finally { await afterRestore.close(); }
+    console.log("plugin history: enabled state was refused and the previous store reopened with both posts after rollback");
+  } finally {
+    run("down", "--yes");
+    rmSync(root, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
+async function legacyMissingRecordsScenario(): Promise<void> {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "cotal-legacy-records-root-")));
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), "cotal-legacy-records-home-")));
+  const { env, sandbox } = sandboxRun(root, home);
+  const space = "legacy_missing_records";
+  const server = `nats://127.0.0.1:${await freePort()}`;
+  const run = (...args: string[]) => {
+    const options = { cwd: root, env, encoding: "utf8" as const, timeout: 240_000 };
+    assertSmokeSandboxDown(sandbox, args, options);
+    return spawnSync(process.execPath, [join(worktree, "bin", "dist", "cotal.js"), ...args], options);
+  };
+  const must = (...args: string[]) => {
+    const result = run(...args);
+    assert.equal(result.status, 0, `${args.join(" ")}\n${result.stdout}\n${result.stderr}`);
+    return result;
+  };
+  try {
+    must("up", "--detach", "--server", server, "--space", space);
+    const auth = loadSoleSpaceAuth(authDir(root));
+    assert.ok(auth);
+    const records = `KV_${recordsBucket(space)}`;
+    const fixture = await openSigned(server, auth, "legacy_records_fixture", {
+      pub: { allow: ["$JS.API.INFO", `$JS.API.STREAM.DELETE.${records}`] },
+      sub: { allow: ["_INBOX_legacy_records_fixture.>"] },
+    });
+    try { assert.equal(await (await jetstreamManager(fixture)).streams.delete(records), true); }
+    finally { await fixture.close(); }
+    must("history", "limit", "--json");
+    must("history", "clear", "--yes", "--json");
+    must("clean", "history", "--force");
+    must("down", "--preserve-state");
+    const artifact = join(root, "missing-records-backup");
+    const backup = run("backup", "create", artifact, "--plain");
+    assert.notEqual(backup.status, 0);
+    assert.ok(`${backup.stdout}\n${backup.stderr}`.includes(`space backup inventory mismatch: missing [${records}]`), backup.stderr);
+    assert.equal(existsSync(artifact), false);
+    assert.equal(readMaintenanceJournal(root)?.state, "ready");
+    console.log("plugin history: a missing legacy records store still allows local retention and both chat purges");
+  } finally {
+    try { run("down", "--yes"); }
+    finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+}
+
+// BEGIN authenticated restore resource parity cell
+async function authenticatedRestoreResourceParity(): Promise<void> {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "cotal-restore-resources-root-")));
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), "cotal-restore-resources-home-")));
+  const { env, sandbox } = sandboxRun(root, home);
+  const server = `nats://127.0.0.1:${await freePort()}`;
+  const space = "restore_resource_parity";
+  const artifact = join(root, "backup");
+  const preload = join(home, "restore-resources.cjs");
+  const trace = join(home, "restore-resources.log");
+  writeFileSync(preload, `
+const fs = require('node:fs');
+const cp = require('node:child_process');
+const { basename, dirname } = require('node:path');
+const attempts = ${JSON.stringify(join(root, ".cotal", "maintenance", "attempts"))};
+const emit = event => fs.appendFileSync(${JSON.stringify(trace)}, event + '\\n');
+const mkdir = fs.mkdirSync;
+fs.mkdirSync = function(path, ...args) {
+  const result = mkdir.call(this, path, ...args);
+  if (typeof path === 'string' && dirname(path) === attempts && path.endsWith('-clone')) emit('clone');
+  return result;
+};
+const spawn = cp.spawn;
+cp.spawn = function(file, args, ...options) {
+  const child = spawn.call(this, file, args, ...options);
+  if (child.pid && /^nats-server(?:\\.exe)?$/.test(basename(file))) {
+    const config = Array.isArray(args) && args.includes('-c') ? args[args.indexOf('-c') + 1] : undefined;
+    emit(config && dirname(config) === attempts ? 'isolated' : 'listener');
+  }
+  return child;
+};
+require('node:module').syncBuiltinESMExports();
+`);
+  const run = (args: string[], observe = false) => {
+    const options = { cwd: root, env: observe ? { ...env, NODE_OPTIONS: `--require=${preload}` } : env, encoding: "utf8" as const, timeout: 240_000 };
+    assertSmokeSandboxDown(sandbox, args, options);
+    return spawnSync(process.execPath, [join(worktree, "bin", "dist", "cotal.js"), ...args], options);
+  };
+  const must = (args: string[], observe = false) => {
+    const result = run(args, observe);
+    assert.equal(result.status, 0, `${args.join(" ")}\n${result.stdout}\n${result.stderr}`);
+  };
+  const restore = (label: string, clones: number, isolated: number) => {
+    writeFileSync(trace, "");
+    must(["backup", "restore", artifact, "--plain"], true);
+    const events = readFileSync(trace, "utf8").trim().split("\n");
+    const counts = { clones: events.filter((event) => event === "clone").length, isolated: events.filter((event) => event === "isolated").length, listeners: events.filter((event) => event === "listener").length };
+    console.log(`AUTH_RESTORE_RESOURCES ${label} ${JSON.stringify(counts)}`);
+    assert.deepEqual(counts, { clones, isolated, listeners: 1 });
+    const active = readMaintenanceJournal(root);
+    assert.ok(active?.state === "active");
+    return active.restore.attemptId;
+  };
+  try {
+    must(["up", "--detach", "--server", server, "--space", space]);
+    must(["down", "--preserve-state"]);
+    must(["backup", "create", artifact, "--plain"]);
+    const first = restore("same-cut", 0, 2);
+    must(["backup", "cleanup-fallback", first, "--yes"]);
+    must(["down", "--preserve-state"]);
+    restore("newer-cut", 1, 3);
+  } finally {
+    run(["down", "--yes"]);
+    rmSync(root, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+// END authenticated restore resource parity cell
+
+await authenticatedRestoreResourceParity();
+if (process.argv.includes("--restore-resource-parity-only")) process.exit(0);
+await pluginHistoryScenario();
+await legacyMissingRecordsScenario();
+if (process.argv.includes("--plugin-history-only")) process.exit(0);
 preparedBackupGuidance();
 await missingPidfileListenerScenario();
 await undisplayableBackupRetryScenario();

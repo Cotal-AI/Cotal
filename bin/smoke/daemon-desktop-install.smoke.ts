@@ -54,7 +54,7 @@ interface Frame {
   ok?: boolean;
   line?: string;
   progress?: { step: string; outcome: string; detail: string };
-  error?: { code: string; message: string; remedy?: string; native?: { code: string; detail?: unknown }; detail?: { installed?: boolean } };
+  error?: { code: string; message?: string; remedy?: string; native?: { code: string; detail?: unknown }; detail?: { installed?: boolean } };
   result?: { installed: boolean; status: { state: string; pid: number }; omittedRelativePathEntries?: string[]; text?: string };
 }
 async function requestFrames(target: Isolated, body: string | Record<string, unknown>, timeoutMs = 35_000): Promise<Frame[]> {
@@ -129,6 +129,17 @@ async function checkRestartLog(): Promise<void> {
 }
 
 await checkRestartLog();
+
+const powerRefused = isolated("power-refused");
+assert.deepEqual((await request(powerRefused, "stop")).error, { code: "TARGET_NOT_FOUND" });
+assert.deepEqual((await request(powerRefused, "start")).error, { code: "TARGET_NOT_FOUND" });
+const powerPaths = daemonPaths(powerRefused.env, powerRefused.env.COTAL_HOME);
+mkdirSync(powerPaths.dir!, { mode: 0o700 });
+writeFileSync(powerPaths.socket, "not a daemon socket", { mode: 0o600 });
+assert.deepEqual((await request(powerRefused, "stop")).error, {
+  code: "TARGET_UNAVAILABLE", message: "The running agents could not be read, so the background service was not stopped.",
+});
+assert.deepEqual(operations(powerRefused.calls), [], "the refusals do not touch the service manager");
 
 // A real account-shell failure must remain actionable before any service operation: the refusal names the shell,
 // how it ended and its last error output, so the person can fix that startup file.
@@ -360,14 +371,14 @@ for (const target of [isolated("timeout"), control]) {
   assert.ok(Date.now() - started >= 15_000, "real readiness window elapsed");
   checkInstallation(target);
   assert.deepEqual(operations(target.calls).slice(before.length), target === control
-    // A recorded start validates the receipt twice; a fresh install searches for recovery then plans.
+    // A recorded start validates the receipt twice and reads automatic startup before starting.
     // Unlike the control above, this fresh target has no preceding status recovery lookup.
-    ? ["directory-read", "directory-read", "start"] : ["directory-read", "directory-read", "linger-read", "daemon-reload", "enable", "start"]);
+    ? ["directory-read", "directory-read", "autostart-read", "start"] : ["directory-read", "directory-read", "linger-read", "daemon-reload", "enable", "start"]);
   assert.equal(timedOut.ok, false);
   assert.equal(timedOut.error?.code, "DEPENDENCY_UNAVAILABLE");
   assert.equal(timedOut.error?.native?.code, "NOT_ANSWERING");
   assert.equal(timedOut.error?.message, "Cotal asked the background service on this computer to start, and it did not answer within 15 seconds.");
-  assert.equal(timedOut.error?.remedy, "choose Check status.");
+  assert.equal(timedOut.error?.remedy, "choose Repair.");
   assert.ok(!JSON.stringify(timedOut).includes(target.dir), "fixed app guidance contains no private path or stale launch refusal");
   console.log(`${target === control ? "recorded start (stale log ignored)" : "fresh install"}: readiness timeout passed`);
 }
@@ -387,7 +398,7 @@ try {
     timedOut.error?.message,
     `Cotal asked the background service on this computer to start, and it did not answer within 15 seconds. It refused to start: ${join(refusedStart.dir, "cotal", "daemon", "daemon.lock")} is held by a live process: this daemon is already being served. Nothing was changed`,
   );
-  assert.equal(timedOut.error?.remedy, "choose Check status.");
+  assert.equal(timedOut.error?.remedy, "choose Repair.");
   console.log("refused start: current-attempt daemon.log refusal included");
 } finally {
   heldLock.release();
@@ -417,7 +428,7 @@ try {
     setupTimedOut.error?.message,
     `Cotal asked the background service on this computer to start, and it did not answer within 60 seconds. It refused to start: ${join(setupNonAnswerTarget.dir, "cotal", "daemon", "daemon.lock")} is held by a live process: this daemon is already being served. Nothing was changed`,
   );
-  assert.equal(setupTimedOut.error?.remedy, "choose Check status.");
+  assert.equal(setupTimedOut.error?.remedy, "choose Repair.");
   console.log("setup non-answer: real 60s window, app wording and current-attempt refusal included");
 
   assert.equal(oldVersionReply.ok, false);

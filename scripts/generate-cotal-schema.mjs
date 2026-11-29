@@ -70,4 +70,10 @@ for (const field of ["open", "seq"]) {
   presencePrompts.properties[field].minimum = 0;
 }
 
+const sleepAt = definitions.Presence?.properties?.sleep?.properties?.at;
+if (!sleepAt) throw new Error("expected Presence.sleep.at");
+sleepAt.type = "integer";
+sleepAt.minimum = 0;
+sleepAt.maximum = 8_640_000_000_000_000;
+
 writeFileSync("spec/cotal.schema.json", `${JSON.stringify(schema, null, 2)}\n`);

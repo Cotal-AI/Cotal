@@ -758,7 +758,7 @@ export function createController(store: Store<DashboardState>, api: Api, opts: C
         operatorId: st.operatorId ?? answer.operatorId,
         drafts: {
           ...st.drafts,
-          [key]: { ...(st.drafts[key] ?? BLANK), outgoing: (st.drafts[key] ?? BLANK).outgoing.map((o) => (o === mine ? { ...o, id: answer.id } : o)) },
+          [key]: { ...(st.drafts[key] ?? BLANK), ...(answer.warning ? { warning: answer.warning } : {}), outgoing: (st.drafts[key] ?? BLANK).outgoing.map((o) => (o === mine ? { ...o, id: answer.id } : o)) },
         },
       }));
       // The feed may have delivered the post before the answer came, and then its row shows it.

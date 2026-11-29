@@ -39,12 +39,7 @@ export interface FeedEntry {
 
 type ThreadFields = Pick<FeedEntry, "replyTo" | "mentions" | "contextId">;
 
-export interface StatusCounts {
-  working: number;
-  waiting: number;
-  idle: number;
-  offline: number;
-}
+export type StatusCounts = Record<PresenceStatus, number>;
 
 /** One message inside a DM thread (un-coalesced). */
 export interface DmMessage {
@@ -127,7 +122,7 @@ export interface MeshViewOptions {
 
 // ---- internals -------------------------------------------------------------
 
-const STATUS_ORDER: Record<string, number> = { working: 0, waiting: 1, idle: 2, offline: 3 };
+const STATUS_ORDER: Record<PresenceStatus, number> = { working: 0, waiting: 1, idle: 2, asleep: 3, offline: 4 };
 const BURST_MS = 400; // unicast burst-coalescing window
 const TICK_MS = 75; // batch every source into one "change"
 const CHANNELS_MS = 2000; // listChannels() refresh
@@ -629,14 +624,14 @@ export class MeshView extends EventEmitter {
 
   private signals(): MeshSignals {
     const agents = this.roster.filter((p) => p.card.kind === "agent");
-    const counts: StatusCounts = { working: 0, waiting: 0, idle: 0, offline: 0 };
-    for (const p of agents) if (p.status in counts) counts[p.status as keyof StatusCounts]++;
+    const counts: StatusCounts = { working: 0, waiting: 0, idle: 0, asleep: 0, offline: 0 };
+    for (const p of agents) if (Object.hasOwn(counts, p.status)) counts[p.status]++;
     // Name-ordered, deliberately not by `ts`: that is the last heartbeat, so sorting by it and
     // presenting the result as a priority queue would imply an age we cannot compute.
     const waiting = agents
       .filter((p) => p.status === "waiting")
       .sort((a, b) => a.card.name.localeCompare(b.card.name) || a.card.id.localeCompare(b.card.id));
-    const live = agents.filter((p) => p.status !== "offline");
+    const live = agents.filter((p) => p.status !== "offline" && p.status !== "asleep");
     return {
       counts,
       waiting,

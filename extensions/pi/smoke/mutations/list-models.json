@@ -82,10 +82,10 @@
     {
       "name": "LM10 an empty catalog is reported as supported",
       "file": "extensions/pi/src/connector.ts",
-      "find": "  if (models.length === 0)\n    return unavailable(",
-      "replace": "  if (models.length < 0)\n    return unavailable(",
-      "expectRed": "a pi with no credentials is unavailable, saying it holds no provider credentials",
-      "cell": "a pi with no credentials is unavailable, saying it holds no provider credentials"
+      "find": "  if (models.length === 0)\n    throw new Error(",
+      "replace": "  if (models.length < 0)\n    throw new Error(",
+      "expectRed": "an empty model list fails the read without inferring whether credentials exist",
+      "cell": "an empty model list fails the read without inferring whether credentials exist"
     },
     {
       "name": "LM11 a pi that cannot start reads as an empty catalog",
