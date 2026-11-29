@@ -300,7 +300,7 @@ async function checkTurnScopeRecovery<T extends { runId: string; mediator: HostC
   let mediatorAway = false;
   MeshHandler.prototype.sleep = async function (req, ctx) {
     if (ctx.key.name === `${name}-gate`) { sleeping = true; await gate; return null; }
-    if (ctx.key.name === `${name}-after`) after++;
+    if (ctx.key.name === `${name}-after`) { after++; return null; }
     return sleep.call(this, req, ctx);
   };
   let open = () => {};
@@ -348,11 +348,13 @@ async function checkTurnScopeRecovery<T extends { runId: string; mediator: HostC
         return observed?.status?.state === "completed" ? observed : undefined;
       }, 40_000);
       const activation = view?.journal.find(row => row.kind === "activation" && row.epoch === 2);
-      const next = view?.journal.find(row => row.kind === "step" && row.name === `${name}-after`);
+      const next = view?.journal.filter((row): row is Extract<RunJournalRowT, { kind: "step" }> =>
+        row.kind === "step" && row.name === `${name}-after`);
       passed = mediatorAway && yielded.succeeded && stillAway && refusal?.message.startsWith("L5026 ") === true
         && released?.status === "released" && released.reason.name === "TurnSettlementReleased" && released.brokerInterrupted === true
         && view?.status?.epoch === 2 && stoppedBeforeNext && after === 1
-        && activation !== undefined && next !== undefined && next.n > activation.n;
+        && activation !== undefined && next?.some(row => row.state === "settled" && row.outcome === "ok") === true
+        && next.every(row => row.n > activation.n);
       c("L5026 stops a parallel sibling at its next effect and the recovered attempt completes", passed,
         { mediatorAway, yielded, stillAway, refusal: refusal?.message, released, stoppedBeforeNext, after, status: view?.status });
     }
