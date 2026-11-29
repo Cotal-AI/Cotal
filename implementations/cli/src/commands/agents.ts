@@ -1107,7 +1107,7 @@ function psManagerStartRemedy(t: { root?: string; space: string; server: string 
 /** A census from the slots of a scatter: each answered instance's rows as it returned them, every
  *  instance's answer, a warning for each one that did not return its rows, and the partial notice
  *  when any did not. */
-function seatCensus(target: SeatCensus["target"], slots: readonly ScatterInstanceReply[], command: "ps" | "slots", mode: string | undefined, flags: ConnectFlags): SeatCensus {
+function seatCensus(target: SeatCensus["target"], slots: readonly ScatterInstanceReply[], command: "ps" | "slots", mode: string | undefined, flags: FlagValues<typeof psFlags>): SeatCensus {
   // Stable ordering: reachable instances first, then by instance id.
   const instances = [...slots].sort(
     (a, b) => Number(b.reachable) - Number(a.reachable) || a.instanceId.localeCompare(b.instanceId),
@@ -1148,6 +1148,7 @@ function seatCensus(target: SeatCensus["target"], slots: readonly ScatterInstanc
   const unread = managers.filter((m) => m.state !== "answered").length;
   const silent = managers.filter((m) => m.state === "silent").map((m) => m.instanceId);
   const kind = command === "slots" ? "slots" : "seats";
+  const pinnedRead = unread ? psCommand({ ...flags, on: "<instance>" }, command === "slots") : undefined;
   const partial = unread
     ? {
         message: `Incomplete manager census: ${unread} of ${managers.length} instances did not return ${kind}. Rows above are partial, not a complete list.`,
@@ -1155,7 +1156,7 @@ function seatCensus(target: SeatCensus["target"], slots: readonly ScatterInstanc
           ? `Managers in this space serve different ps contracts. ${mismatches.join("; ")}. Align the manager versions and retry.`
           : target.scope === "your-managers" && silent.length
             ? silentManagersNext(silent, target.space)
-            : `retry, or read one manager with ${codeSpan(onRerun("cotal ps --on <instance>", flags, command === "slots" ? ["--slots"] : []))}`,
+            : pinnedRead ? `retry, or read one manager with ${codeSpan(pinnedRead)}` : "retry, or add --on <instance> to the original read to ask one manager",
       }
     : undefined;
   return { target, items, managers, warnings, rowsOf, mode, ...(partial ? { partial } : {}) };
