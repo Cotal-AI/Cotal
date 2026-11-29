@@ -643,9 +643,11 @@ const rig = (hash: string) => {
   // its name to pick. Picking opens the Agent tab, and the tab holds engine's work while it shows.
   localStorage.clear();
   const f = fake();
+  const ready = entry("working", "on");
+  const stopped = { ...ready, card: { ...ready.card, meta: { ...ready.card.meta, "ai.cotal.eventPayloadStop": "broker-storage" } } };
   const store = seed({
     connection: "connected",
-    roster: [entry("working", "on")],
+    roster: [stopped],
     channels: [{ channel: "team", messages: 1 }],
     open: { channel: "team", messages: [posted("m-1", "app/chess.js is ready")] },
   } as Partial<DashboardState>);
@@ -654,6 +656,13 @@ const rig = (hash: string) => {
   const before = sessionCalls();
   await m.run(() => click(all(m.container, "main [data-slot=message-header] button").find((b) => text(b) === "engine")));
   const picked = sessionCalls();
+  const pane = () => m.container.querySelector("section.ui-pane");
+  const warning = "Transcript recording stopped: the broker could not store a tool payload.";
+  ok("Agent peek shows the broker-storage warning before any turn arrives", text(pane()).includes(warning));
+  await m.run(() => store.set({ sessions: { [ENGINE]: session({ frames: [started("peek", T), said("peek-reply", "Retained turn in the peek", T + 1)] }) } }));
+  ok("Agent peek keeps displaying the warning alongside retained work", text(pane()).includes(warning) && text(pane()).includes("Retained turn in the peek"));
+  await m.run(() => store.set({ roster: [ready] }));
+  ok("Agent peek removes the warning on recovery without hiding retained work", !text(pane()).includes(warning) && text(pane()).includes("Retained turn in the peek"));
   await m.run(() => click(m.container.querySelector("section.ui-pane button[aria-label='Close panel']")));
   same("9.1 picking an agent opens its work once with the Agent tab, and closing the panel closes it, so a closed panel holds nothing",
     { before, picked, closed: sessionCalls(), pane: m.container.querySelector("section.ui-pane") === null },
