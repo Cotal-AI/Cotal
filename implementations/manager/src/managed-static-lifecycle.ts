@@ -72,7 +72,7 @@ export interface ManagedStaticLifecycleDeps {
   withRetirementSlot: <T>(run: () => Promise<T>) => Promise<T>;
   refreshSeatRecord: (a: ManagedAgent) => void;
   dial: (opts: Parameters<ReturnType<typeof dialerFor>>[0]) => Promise<NatsConnection>;
-  seatRecordFor: (row: StaticManagedSlotRow) => SeatRecord | undefined;
+  seatRecordFor: (row: StaticManagedSlotRow, recoverLive: boolean) => SeatRecord | "held" | undefined;
   restartSupervisedSeat: (row: StaticManagedSlotRow, record: SeatRecord) => Promise<string | undefined>;
   adoptSeat: (row: StaticManagedSlotRow, record: SeatRecord) => Promise<string | undefined>;
   dropSeatRecord: (a: { name: string; lifecycleUid: string }) => void;
@@ -102,7 +102,7 @@ export function managedStaticLifecycleDeps(m: Manager): ManagedStaticLifecycleDe
     withRetirementSlot: (run) => m["withRetirementSlot"](run),
     refreshSeatRecord: (a) => m["refreshSeatRecord"](a),
     dial: (opts) => m["dial"](opts),
-    seatRecordFor: (row) => m["seatRecordFor"](row),
+    seatRecordFor: (row, recoverLive) => m["seatRecordFor"](row, recoverLive),
     restartSupervisedSeat: (row, record) => m["restartSupervisedSeat"](row, record),
     adoptSeat: (row, record) => m["adoptSeat"](row, record),
     dropSeatRecord: (a) => m["dropSeatRecord"](a),
@@ -574,13 +574,13 @@ export class ManagedStaticLifecycle {
 
   /** The static-slot reconciliation ("no active orphan"): ensure the authority stores, then sweep
    *  every durable slot row and act by the TOTAL resume table - `provisioning`/`terminalizing`
-   *  re-drive the exact-op terminal; an `active` row survives ONLY when a LIVE managed agent this
-   *  manager process owns backs it at the same uid (`adopted`), else no managed owner claimed it and
-   *  its broker authority is contained and terminalized; `retired` rows seed the retired-principal refusal index. Two call sites: the BOOT sweep
+   *  re-drive the exact-op terminal. An exact live managed agent or asleep seat record keeps its
+   *  active slot. Unsupported or contradictory records suspend reconciliation. Other unclaimed
+   *  rows are terminalized; `retired` rows seed the retired-principal refusal index. Two call sites: the BOOT sweep
    *  (`postAdoption=false`, under the lease before control serving) DEFERS active-non-adopted
    *  slots while a resume is still pending (adoption runs after it); the POST-ADOPTION sweep
    *  (`postAdoption=true`, inside finalizeResume while `resumeRequired` still fences ordinary
-   *  spawns) terminalizes any active slot the resume did not claim. */
+   *  spawns) terminalizes active slots not claimed by the resume or held by a seat record. */
   staticReconcileKey(row: Pick<StaticManagedSlotRow, "owner" | "alias" | "lifecycleUid">): string {
     return JSON.stringify([row.owner, row.alias, row.lifecycleUid]);
   }
@@ -690,12 +690,13 @@ export class ManagedStaticLifecycle {
     }
     const live = this.deps.agentFor(row.alias);
     const adopted = live !== undefined && live.lifecycleUid === row.lifecycleUid;
-    if (planStaticSlotResume(row, adopted) !== "drive-terminal") {
+    const terminal = planStaticSlotResume(row, adopted) === "drive-terminal";
+    if (!terminal || this.deps.seatRecordFor(row, false) === "held") {
       item.disposition = "refused";
       item.remedy = adopted ? "leave the adopted live lifecycle running" : "inspect the fresh durable slot state";
       item.lastError = adopted
         ? "the durable lifecycle is now backed by an adopted live managed agent"
-        : `the fresh durable phase ${row.phase} is not terminal-plannable`;
+        : terminal ? "the seat record holds the durable slot" : `the fresh durable phase ${row.phase} is not terminal-plannable`;
       console.error(`! static reconcile refused alias=${item.alias} phase=${item.phase} uid=${item.lifecycleUid}: ${item.lastError}`);
       return;
     }
@@ -874,25 +875,23 @@ export class ManagedStaticLifecycle {
         if (adopted) {
           preservedAdopted++;
         }
+        if (planStaticSlotResume(row, adopted) === "none") continue;
+        const awaitingResume = !postAdoption && row.phase === "active" && this.deps.resumeRequired();
+        const record = this.deps.seatRecordFor(row, !postAdoption && row.phase === "active" && !awaitingResume);
+        if (record === "held") continue;
         // Boot sweep with a resume PENDING: an active slot may yet be adopted (the resume path runs
         // AFTER this boot sweep), so DEFER it - the post-adoption sweep terminalizes any the resume
         // did not claim. provisioning/terminalizing NEVER defer (they are crashed operations, never
         // an agent to adopt). At `postAdoption` (or a non-resume boot) nothing defers.
-        if (!postAdoption && row.phase === "active" && !adopted && this.deps.resumeRequired()) {
+        if (awaitingResume) {
           deferredSlots++;
           continue;
         }
         // A boot after this instance's manager ended without stopping its seats: a seat with a record
         // is taken back instead of retired, restarted under its policy when supervised (#4094) and
         // adopted while it still runs otherwise (#4095).
-        if (!postAdoption && row.phase === "active" && !adopted) {
-          const record = this.deps.seatRecordFor(row);
-          if (record) {
-            restartRows.push({ row, record });
-            continue;
-          }
-        }
-        if (planStaticSlotResume(row, adopted) !== "none") terminalRows.push(row);
+        if (record) restartRows.push({ row, record });
+        else terminalRows.push(row);
       }
       try {
         // Mark the complete planned set before the first terminal awaits. A timer owns only its own

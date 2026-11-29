@@ -7,7 +7,7 @@ import { optInLaunchFields } from "./harness-resolution.js";
 import { inlineSnapshotPath } from "./launch.js";
 import { withTimeout } from "./manager-timeout.js";
 import type { Manager, ManagerPreservationPlan, ManagerPreserveFailure, ManagerPreserveOptions, ManagerPreserveResult, ManagerResumeAgent, ManagerResumeInventory } from "./manager.js";
-import { parseResumeControlArgs, readReleasedSeatReference, readSeatRecord, writeReleasedSeatReference, writeSeatRecord } from "./resume.js";
+import { parseResumeControlArgs, readReleasedSeatReference, readSeatRecord, seatRecordPath, writeReleasedSeatReference, writeSeatRecord } from "./resume.js";
 import { requireRuntimeReap } from "./runtime/index.js";
 import type { AgentHandle } from "./runtime/index.js";
 import type { ManagedAgent } from "./seat-types.js";
@@ -572,6 +572,12 @@ export class Preservation {
     const record = reference ? readSeatRecord(this.config.workspaceRoot, this.config.space, name) : undefined;
     const identity = record?.agent.identity;
     if (!reference || !record || identity?.mode !== "user" || identity.lifecycleUid !== reference.lifecycleUid) return;
+    if (record.state !== "live") return;
+    if (record.version === "cotal-seat-record/v2" && record.instanceId !== this.managerInstanceId) return;
+    if (record.agentUid !== undefined) {
+      console.error(`! seat record ${seatRecordPath(this.config.workspaceRoot, this.config.space, name)} is held: its agent ID cannot be verified`);
+      return;
+    }
     try {
       await this.validateRetainedAuthority(record.agent);
     } catch (e) {

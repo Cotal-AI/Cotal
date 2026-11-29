@@ -81,6 +81,7 @@ import {
 } from "../src/static-lifecycle.js";
 import { bootBroker } from "./_boot-broker.js";
 import { requestDeliveryAdminZeroMemberships } from "./_fake-delivery-admin.js";
+import { readSeatRecord, removeSeatRecord, seatRecordPath, writeSeatRecord } from "../src/resume.js";
 
 let failures = 0;
 let ran = 0;
@@ -99,7 +100,7 @@ let ran = 0;
  * when a `check` is deliberately added or removed, because completeness is something only this
  * suite knows, so it has to be the thing that says it.
  */
-const EXPECTED_CHECKS = 46;
+const EXPECTED_CHECKS = 67;
 function check(label: string, cond: boolean, extra?: unknown): void {
   console.log(`${cond ? "✓" : "✗"} ${label}${cond ? "" : ` — ${JSON.stringify(extra) ?? ""}`}`);
   ran++;
@@ -167,7 +168,7 @@ const M = mgr as unknown as {
   agents: Map<string, { id: string; name: string; lifecycleUid: string; terminalizing?: boolean; secretPaths?: { creds?: string }; seed?: string; seatHome?: string }>;
   lifecycleMembershipRefusal: (caller: string) => string | undefined;
   renewManagedStaticCred: (a: unknown) => Promise<void>;
-  reconcileStaticLifecycles: () => Promise<void>;
+  reconcileStaticLifecycles: (postAdoption?: boolean) => Promise<void>;
   retirement: {
     retiring: Map<string, { target: { lifecycleUid: string } }>;
     retiredPrincipals: Set<string>;
@@ -302,6 +303,86 @@ async function driveTerminalDirect(
   } finally {
     await nc.drain().catch(() => nc.close());
   }
+}
+
+async function seatRecordCases(): Promise<void> {
+  const fileFor = (name: string) => seatRecordPath(workspaceRoot, space, name);
+  mkdirSync(join(fileFor("fixture"), ".."), { recursive: true });
+  const sleep = { at: 1000, sessionId: "session", reopen: true };
+  const cases = [
+    { alias: "seat-v1", fields: { version: "cotal-seat-record/v1" }, phase: "retired", remove: true },
+    { alias: "seat-v1-damaged", fields: { version: "cotal-seat-record/v1", crashes: ["bad"] }, phase: "retired", invalid: "crashes.0:" },
+    { alias: "seat-live", fields: { state: "live" }, phase: "retired", remove: true },
+    { alias: "seat-asleep", fields: { state: "asleep", sleep }, phase: "active" },
+    { alias: "seat-ended", fields: { state: "ended" }, phase: "retired" },
+    { alias: "seat-version", fields: { version: "cotal-seat-record/v3", state: "asleep", sleep }, phase: "active", invalid: "unsupported version" },
+    { alias: "seat-state", fields: { state: "waking" }, phase: "active", invalid: "state:" },
+    { alias: "seat-contradiction", fields: { state: "live", sleep }, phase: "active", invalid: "sleep:" },
+    { alias: "seat-nested", fields: { state: "live" }, phase: "active", invalid: "agent.identity:" },
+    { alias: "seat-paused-digest", fields: { state: "asleep", sleep: { ...sleep, reopen: false, sessionDigest: "a".repeat(64) } }, phase: "active", invalid: "sleep.sessionDigest:" },
+    { alias: "seat-linked", fields: { state: "live", agentUid: `ag_${"a".repeat(26)}` }, phase: "active" },
+    { alias: "seat-other", fields: { state: "asleep", sleep }, phase: "retired" },
+  ] as const;
+  const fixtures = [];
+  for (const cell of cases) {
+    const actor = newIdentity().id;
+    const uid = mintLifecycleUid();
+    await plantActiveOrphan(cell.alias, actor, uid, false);
+    const agentUid = `ag_${"a".repeat(26)}`;
+    const agent = {
+      space, name: cell.alias,
+      identity: { mode: "static" as const, id: actor, lifecycleUid: cell.alias === "seat-other" ? mintLifecycleUid() : uid,
+        credential: { kind: "file" as const, path: "/unused", sha256: "a".repeat(64) },
+        ...(cell.alias === "seat-nested" ? { agentUid } : {}) },
+      launch: { connector: "smoke-sl", runtime: "fake", cwd: workspaceRoot,
+        source: { kind: "persona" as const, ref: cell.alias, configPath: "/unused", configSha256: "a".repeat(64) }, allowSubscribe: [], events: false },
+      dependencies: [], spawner: "operator", startedAt: "2026-01-01T00:00:00Z",
+    };
+    const v1 = { version: "cotal-seat-record/v1" as const, instanceId: M.managerInstanceId, crashes: [], agent };
+    const bytes = JSON.stringify({ ...v1, version: "cotal-seat-record/v2", ...cell.fields });
+    if (cell.alias === "seat-v1") {
+      writeSeatRecord(workspaceRoot, v1);
+      check("v1 writer emits the same bytes as the v1 fixture and does not serialize state", readFileSync(fileFor(cell.alias), "utf8") === `${bytes}\n`);
+    } else {
+      writeFileSync(fileFor(cell.alias), bytes);
+    }
+    fixtures.push({ cell, uid, bytes, v1 });
+  }
+  await M.reconcileStaticLifecycles();
+  for (const { cell, uid, bytes } of fixtures) {
+    const slot = await readSlotOnly(cell.alias);
+    let parsed: ReturnType<typeof readSeatRecord>;
+    let error = "";
+    try { parsed = readSeatRecord(workspaceRoot, space, cell.alias); } catch (e) { error = String(e); }
+    const invalid = "invalid" in cell ? cell.invalid : undefined;
+    check(`${cell.alias} decodes or holds as specified, never starts a child, and leaves the expected slot phase`,
+      slot?.phase === cell.phase && slot.lifecycleUid === uid && !M.agents.has(cell.alias) &&
+      (invalid ? error.includes(invalid) && error.includes(fileFor(cell.alias)) : !error && (parsed === undefined ? "remove" in cell : parsed.state === ("state" in cell.fields ? cell.fields.state : "live"))) &&
+      (cell.phase !== "active" || readFileSync(fileFor(cell.alias), "utf8") === bytes), { slot, error });
+  }
+  const asleep = fixtures.find(({ cell }) => cell.alias === "seat-asleep")!;
+  const foreign = fixtures.find(({ cell }) => cell.alias === "seat-other")!;
+  const alias = "seat-post-other";
+  const actor = newIdentity().id;
+  const uid = mintLifecycleUid();
+  await plantActiveOrphan(alias, actor, uid, false);
+  const record = JSON.parse(foreign.bytes);
+  writeFileSync(fileFor(alias), JSON.stringify({ ...record, agent: { ...record.agent, name: alias, identity: { ...record.agent.identity, id: actor } } }));
+  await M.reconcileStaticLifecycles(true);
+  check("post-adoption sweep keeps the exact asleep lifecycle active", (await readSlotOnly(asleep.cell.alias))?.phase === "active" && !M.agents.has(asleep.cell.alias));
+  check("post-adoption sweep retires a slot despite an asleep record for another lifecycle", (await readSlotOnly(alias))?.phase === "retired" && !M.agents.has(alias));
+  const held = fixtures.find(({ cell }) => cell.alias === "seat-contradiction")!;
+  try { removeSeatRecord(workspaceRoot, space, held.cell.alias, held.uid); } catch { /* held */ }
+  check("cleanup leaves a contradictory seat record byte-for-byte", readFileSync(fileFor(held.cell.alias), "utf8") === held.bytes);
+  let heldWrite = "";
+  try { writeSeatRecord(workspaceRoot, held.v1); } catch (e) { heldWrite = String(e); }
+  check("the v1 writer cannot downgrade a contradictory v2 record", heldWrite.includes(fileFor(held.cell.alias)) && readFileSync(fileFor(held.cell.alias), "utf8") === held.bytes);
+  check("post-adoption sweep still holds an unsupported version", (await readSlotOnly("seat-version"))?.phase === "active");
+  check("post-adoption sweep still holds an unsupported state", (await readSlotOnly("seat-state"))?.phase === "active");
+  check("post-adoption sweep still holds a live record with an unverified agent ID", (await readSlotOnly("seat-linked"))?.phase === "active");
+  const damaged = fixtures.find(({ cell }) => cell.alias === "seat-v1-damaged")!;
+  removeSeatRecord(workspaceRoot, space, damaged.cell.alias, damaged.uid);
+  check("cleanup removes a malformed v1 seat record", !existsSync(fileFor(damaged.cell.alias)));
 }
 
 try {
@@ -487,6 +568,8 @@ try {
   check("POST-ADOPTION sweep terminalized the unadopted active orphan (F3 resume-path fix)", rSettled);
   check("the resume-path orphan's principal now REFUSES at the control surface (F5(a) closed on resume)", typeof M.lifecycleMembershipRefusal(principalKey(DEV_OWNER, resOrphanId.id).key) === "string");
   check("worker B STILL survived both resume-path sweeps (live membership adopted)", M.agents.get("worker")?.lifecycleUid === uidB && (await readSlotOnly("worker"))?.phase === "active");
+
+  await seatRecordCases();
 
   // ── 7c. #1274 durable cleanup-complete marker (crash between cleanup and the retired CAS) ──
   // A `terminalizing` row whose `cleanupComplete` is already set models world 3: cleanup finished,

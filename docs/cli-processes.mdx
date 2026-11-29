@@ -166,6 +166,13 @@ terminalizing, and so does a runtime that cannot reap by reference. While the na
 same-name spawn or a resume re-drives that teardown with the same recorded reference, so it reaps
 the seat again or keeps the name held.
 
+The manager reads seat record versions 1 and 2 and writes only version 1. A version 1 record
+describes a live seat with no permanent agent ID. The static-auth startup and post-resume sweeps
+leave an active slot alone when an asleep record names that exact lifecycle. An asleep seat does
+not start or appear in the preserved live-seat inventory. An ended record does not authorize a
+start. The manager logs the path and reason when it holds a record with an unsupported version,
+unknown state or contradictory fields. It does not adopt, retire or replace that record.
+
 
 ### Participant manager authority
 

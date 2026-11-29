@@ -10,7 +10,7 @@ import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
 import { withTimeout } from "./manager-timeout.js";
 import { enrolledAcl } from "./remote-authority.js";
-import { MAX_AGENTS, supervisePolicy } from "./resume.js";
+import { checkSeatRecordLaunch, MAX_AGENTS, supervisePolicy } from "./resume.js";
 import type { TeardownTarget } from "./retirement.js";
 import type { AgentHandle, Runtime } from "./runtime/index.js";
 import { watchConnectorHolder } from "./seat-custody.js";
@@ -578,6 +578,14 @@ export class SeatStart {
         } catch (e) {
           return { ok: false, error: rejectionText(e) };
         }
+      }
+      try {
+        checkSeatRecordLaunch(this.config.workspaceRoot, this.config.space, name);
+      } catch (error) {
+        if (hardPinned) return { ok: false, code: "already-exists", error: rejectionText(error) };
+        console.error(`! ${rejectionText(error)}`);
+        unavailable.add(name);
+        continue;
       }
       // In user mode the name is the principal's actor. A fresh nkey in static/open mode
       // cannot collide with an earlier transcript. Use the connector's own startup proof.

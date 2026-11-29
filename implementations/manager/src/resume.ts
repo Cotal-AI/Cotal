@@ -216,7 +216,7 @@ export const supervisePolicy = z.strictObject({ restarts: z.number().int().min(1
  *  policy its spawn carried and the deaths already counted against it (#4094). One file per seat,
  *  written by the manager that runs it. The entry carries file references and digests only, never a
  *  secret value. */
-const seatRecord = z.strictObject({
+const seatRecordV1 = z.strictObject({
   version: z.literal("cotal-seat-record/v1"),
   instanceId: z.string().min(1).max(256),
   supervise: supervisePolicy.optional(),
@@ -224,21 +224,52 @@ const seatRecord = z.strictObject({
   agent,
 });
 
-export type SeatRecord = Omit<z.infer<typeof seatRecord>, "agent"> & { agent: ManagerResumeInventory["agents"][number] };
+const seatSleep = z.strictObject({
+  at: z.number(),
+  sessionId: z.string(),
+  reopen: z.boolean(),
+  sessionDigest: digest.optional(),
+  wakeBy: z.number().optional(),
+  keptUntil: z.number().optional(),
+  reason: z.string().optional(),
+}).refine((sleep) => sleep.reopen || sleep.sessionDigest === undefined, {
+  path: ["sessionDigest"], message: "requires reopen to be true",
+}).refine((sleep) => sleep.wakeBy === undefined || sleep.keptUntil === undefined || sleep.wakeBy <= sleep.keptUntil, {
+  path: ["wakeBy"], message: "must not be later than keptUntil",
+});
+const seatRecordV2 = seatRecordV1.extend({
+  version: z.literal("cotal-seat-record/v2"),
+  state: z.enum(["live", "asleep", "ended"]),
+  agentUid: z.string().regex(/^ag_[a-z2-7]{26}$/).optional(),
+  sleep: seatSleep.optional(),
+}).refine((record) => (record.state === "asleep") === (record.sleep !== undefined), {
+  path: ["sleep"], message: "required on an asleep seat and forbidden on a live or ended seat",
+}).refine((record) => record.agent.identity.mode !== "static" || record.sleep?.wakeBy === record.sleep?.keptUntil, {
+  path: ["sleep", "wakeBy"], message: "must equal keptUntil for a static-auth seat",
+});
+
+type SeatRecordV1 = Omit<z.infer<typeof seatRecordV1>, "agent"> & { agent: ManagerResumeInventory["agents"][number] };
+export type SeatRecord = (SeatRecordV1 & { state: "live"; agentUid?: undefined }) |
+  (Omit<z.infer<typeof seatRecordV2>, "agent"> & { agent: ManagerResumeInventory["agents"][number] });
+
+export class HeldSeatRecordError extends Error {}
 
 export function seatRecordPath(root: string, space: string, name: string): string {
   return join(root, ".cotal", "seat-records", space, `${name}.json`);
 }
 
 /** Replace the record atomically, so a crash mid-write leaves the previous one. */
-export function writeSeatRecord(root: string, record: SeatRecord): void {
+export function writeSeatRecord(root: string, record: SeatRecordV1): void {
   const path = seatRecordPath(root, record.agent.space, record.agent.name);
+  const current = readSeatRecordIgnoringDamagedV1(root, record.agent.space, record.agent.name);
+  if (current?.version === "cotal-seat-record/v2" && (current.state === "asleep" ||
+      (current.state === "live" && current.agentUid !== undefined)))
+    throw new HeldSeatRecordError(`seat record ${path} is held: it describes a ${current.state} seat${current.agentUid ? " with an agent ID" : ""}`);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  writeSecretFileAtomic(path, `${JSON.stringify(seatRecord.parse(record))}\n`);
+  writeSecretFileAtomic(path, `${JSON.stringify(seatRecordV1.parse(record))}\n`);
 }
 
-/** Undefined when no record exists. A record that does not parse throws: it was written by this
- *  code, so a malformed one is damage to report, never a seat to skip silently. */
+/** Undefined when no record exists. An unreadable v1 record is damage; a suspect newer record is held. */
 export function readSeatRecord(root: string, space: string, name: string): SeatRecord | undefined {
   const path = seatRecordPath(root, space, name);
   let text: string;
@@ -248,24 +279,53 @@ export function readSeatRecord(root: string, space: string, name: string): SeatR
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw e;
   }
-  const parsed = seatRecord.safeParse(JSON.parse(text));
+  const value: unknown = JSON.parse(text);
+  const version = value && typeof value === "object" && "version" in value ? value.version : undefined;
+  if (version !== undefined && version !== "cotal-seat-record/v1") {
+    if (version !== "cotal-seat-record/v2")
+      throw new HeldSeatRecordError(`seat record ${path} is held: unsupported version`);
+    const parsed = seatRecordV2.safeParse(value);
+    if (!parsed.success)
+      throw new HeldSeatRecordError(`seat record ${path} is held: ${parsed.error.issues.map((issue) => `${issue.path.join(".") || "<root>"}: ${issue.message}`).join("; ")}`);
+    if (parsed.data.agent.space !== space || parsed.data.agent.name !== name)
+      throw new HeldSeatRecordError(`seat record ${path} is held: its agent space or name does not match the path`);
+    return parsed.data as SeatRecord;
+  }
+  const parsed = seatRecordV1.safeParse(value);
   if (!parsed.success)
     throw new Error(`seat record ${path}: ${parsed.error.issues.map((issue) => `${issue.path.join(".") || "<root>"}: ${issue.message}`).join("; ")}`);
-  return parsed.data as SeatRecord;
+  return { ...parsed.data, state: "live" } as SeatRecord;
+}
+
+/** A seat cannot start from an unsupported record or replace a sleeping or unverified linked seat. */
+export function checkSeatRecordLaunch(root: string, space: string, name: string, lifecycleUid?: string): void {
+  const record = readSeatRecordIgnoringDamagedV1(root, space, name);
+  if (record?.version !== "cotal-seat-record/v2") return;
+  const exact = record.agent.identity.lifecycleUid === lifecycleUid;
+  const reason = record.state === "asleep" || (exact && record.state === "ended") ? `it describes an ${record.state} lifecycle` :
+    record.state === "live" && record.agentUid !== undefined ? "its agent ID cannot be verified" : undefined;
+  if (reason) throw new HeldSeatRecordError(`seat record ${seatRecordPath(root, space, name)} blocks the launch: ${reason}`);
+}
+
+function readSeatRecordIgnoringDamagedV1(root: string, space: string, name: string): SeatRecord | undefined {
+  try {
+    return readSeatRecord(root, space, name);
+  } catch (error) {
+    if (error instanceof HeldSeatRecordError) throw error;
+    return undefined;
+  }
 }
 
 /** Remove the record of one incarnation. A record of another incarnation under the same name is left. */
 export function removeSeatRecord(root: string, space: string, name: string, lifecycleUid: string): void {
   const path = seatRecordPath(root, space, name);
-  let current: SeatRecord | undefined;
-  try {
-    current = readSeatRecord(root, space, name);
-  } catch {
+  const current = readSeatRecordIgnoringDamagedV1(root, space, name);
+  if (current === undefined) {
     // An unreadable record names no incarnation, so it cannot be another one's: remove it.
     rmSync(path, { force: true });
     return;
   }
-  if (current?.agent.identity.lifecycleUid === lifecycleUid) rmSync(path, { force: true });
+  if (current.state === "live" && current.agentUid === undefined && current.agent.identity.lifecycleUid === lifecycleUid) rmSync(path, { force: true });
 }
 
 /** The runtime reference of a seat a default stop released while it was still running. The seat

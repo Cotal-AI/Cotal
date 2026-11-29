@@ -7,7 +7,7 @@ import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, retainConnectorSe
 import { isCustodialRuntime, requireRuntimeReap, RuntimeReapUnproven, watchProvedExit, type AgentHandle, type Runtime } from "./runtime/index.js";
 import type { RuntimeReference } from "@cotal-ai/core";
 import type { ManagedAgent, ManagerResumeAgent, SupervisedRestart } from "./manager.js";
-import { readSeatRecord, removeReleasedSeatReference, removeSeatRecord, writeSeatRecord, type SeatRecord } from "./resume.js";
+import { HeldSeatRecordError, readSeatRecord, removeReleasedSeatReference, removeSeatRecord, seatRecordPath, writeSeatRecord, type SeatRecord } from "./resume.js";
 import { optInLaunchFields } from "./harness-resolution.js";
 import { casStaticSlot, readStaticSlot } from "./static-lifecycle.js";
 import { RESTART_WORK_EXIT_MS, withTimeout } from "./manager-timeout.js";
@@ -172,6 +172,10 @@ export class SeatCustody {
     try {
       this.recordSeat(a);
     } catch (error) {
+      if (error instanceof HeldSeatRecordError) {
+        console.error(`! ${a.name}: ${rejectionText(error)}`);
+        return;
+      }
       console.error(`! ${a.name}: its seat record could not be updated (${rejectionText(error)}); a manager restart now retires it`);
       this.dropSeatRecord(a);
     }
@@ -186,20 +190,33 @@ export class SeatCustody {
     }
   }
 
-  /** The seat record behind one active slot this instance owns, when it describes that exact
-   *  incarnation on this runtime. Anything else is left to the ordinary terminal. */
-  seatRecordFor(row: StaticManagedSlotRow): SeatRecord | undefined {
+  /** An exact asleep record holds the active slot. Only an unlinked live record can authorize recovery. */
+  seatRecordFor(row: StaticManagedSlotRow, recoverLive: boolean): SeatRecord | "held" | undefined {
     let record: SeatRecord | undefined;
     try {
       record = readSeatRecord(this.config.workspaceRoot, this.config.space, row.alias);
     } catch (error) {
-      console.error(`! ${row.alias}: ${rejectionText(error)}; the lifecycle is retired, not restarted`);
+      if (error instanceof HeldSeatRecordError) {
+        console.error(`! ${row.alias}: ${rejectionText(error)}`);
+        return "held";
+      }
+      if (recoverLive) console.error(`! ${row.alias}: ${rejectionText(error)}; the lifecycle is retired, not restarted`);
       return undefined;
     }
     if (record === undefined) return undefined;
     const identity = record.agent.identity;
     if (identity.mode !== "static" || identity.id !== row.actor || identity.lifecycleUid !== row.lifecycleUid) return undefined;
     if (record.instanceId !== this.managerInstanceId || record.agent.space !== this.config.space) return undefined;
+    if (row.phase === "active" && record.state === "asleep") {
+      console.error(`! seat record ${seatRecordPath(this.config.workspaceRoot, this.config.space, row.alias)} describes an asleep seat. Leaving its lifecycle active.`);
+      return "held";
+    }
+    if (record.state !== "live") return undefined;
+    if (record.agentUid !== undefined) {
+      console.error(`! seat record ${seatRecordPath(this.config.workspaceRoot, this.config.space, row.alias)} is held: its agent ID cannot be verified`);
+      return "held";
+    }
+    if (!recoverLive) return undefined;
     let runtimeMatches = record.agent.launch.runtime === row.runtime?.kind;
     if (row.runtime === undefined) {
       // Non-custodial backends such as pty record no slot reference. A custodial backend still
