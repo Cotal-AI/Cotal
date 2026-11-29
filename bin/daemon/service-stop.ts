@@ -15,13 +15,13 @@ import { processBirth, readLifetimeRecord } from "./lifetime.js";
 import { nativeRun } from "./install-native-run.js";
 import { scheduledTaskService } from "./install-win32.js";
 import { assertDesktopSetupComplete } from "./desktop-setup.js";
-import { recordedUnit, requestInstalledDaemon, restartWindowsInstalled, withRecoveredVersion, type DaemonStartPlan, type NativeService, type UninstallPlan } from "./install.js";
+import { prepareLinuxAccountResume, recordedUnit, requestInstalledDaemon, restartWindowsInstalled, withRecoveredVersion, type DaemonStartPlan, type NativeService, type UninstallPlan } from "./install.js";
 import { claimSuspendableServiceRepairLock, startSystemdDaemonUnit } from "./startup-recovery.js";
 
 /** Start only the recorded, unchanged service. This does not restart an already-running daemon.
  *  `resume` turns automatic start back on. `cotal daemon start`, setup and the app's Start pass it,
  *  so a service the person stopped starts again and stays set to start on its own. */
-export async function startInstalled(paths: DaemonPaths, daemonHome: string | undefined, expectedVersion?: string, report?: (detail: string) => void, resume = false, probe?: { service?: NativeService; windowsFailure?: unknown | (() => unknown); enabled?: () => boolean; setEnabled?: (enabled: boolean) => void }): Promise<DaemonStartPlan> {
+export async function startInstalled(paths: DaemonPaths, daemonHome: string | undefined, expectedVersion?: string, report?: (detail: string) => void, resume = false, probe?: { service?: NativeService; windowsFailure?: unknown | (() => unknown); enabled?: () => boolean; setEnabled?: (enabled: boolean) => void }, resumeAccountInstall?: boolean): Promise<DaemonStartPlan> {
   const lock = process.platform === "darwin" || process.platform === "linux" ? await claimSuspendableServiceRepairLock(join(paths.state, "service-repair.lock")) : undefined;
   try {
   assertDesktopSetupComplete();
@@ -61,9 +61,12 @@ export async function startInstalled(paths: DaemonPaths, daemonHome: string | un
   const service = probe?.service ?? recorded.service;
   let automaticOn = false;
   if (!service && resume && process.platform === "linux") {
-    const read = nativeRun("systemctl", ["--user", "--no-ask-password", "--no-pager", "show", plan.unit, "--property=UnitFileState", "--value"], daemonUserServiceEnv());
-    if (read.status !== 0) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `systemctl --user show ${plan.unit} did not confirm UnitFileState (${read.detail}); nothing was started`);
-    const state = read.stdout.trim();
+    let state = resumeAccountInstall ? prepareLinuxAccountResume(recorded) : undefined;
+    if (state === undefined) {
+      const read = nativeRun("systemctl", ["--user", "--no-ask-password", "--no-pager", "show", plan.unit, "--property=UnitFileState", "--value"], daemonUserServiceEnv());
+      if (read.status !== 0) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `systemctl --user show ${plan.unit} did not confirm UnitFileState (${read.detail}); nothing was started`);
+      state = read.stdout.trim();
+    }
     if (state === "disabled") submitSystemdUnitRegistration("enable", plan.unit);
     else if (state !== "enabled" && state !== "static") throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `the recorded service ${plan.unit} is ${state || "unreadable"}; automatic start was not changed and it was not started`);
     automaticOn = true;

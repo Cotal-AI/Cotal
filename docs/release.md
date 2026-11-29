@@ -112,6 +112,11 @@ requests. The summaries cover versions since the previous Release, including ver
 received a Release, and are deduplicated across packages. Both layers keep whole changes within
 the remaining release-body byte budget and name any omissions.
 
+The GitHub Release is public as soon as the notes are ready. GitHub Latest still points to the
+previous release until the desktop workflow verifies that all six installers and the app update
+manifest are attached. If an installer build or upload fails, that run does not change GitHub
+Latest. npm publishing and its `latest` tag are independent of installer publication.
+
 The job installs the Markdown parser from the workspace lockfile. If that installation fails, a
 version has no changelog section or summaries, or the detail script fails otherwise, the job keeps
 the diagnostic, emits a warning, and creates the release without the optional summaries. These

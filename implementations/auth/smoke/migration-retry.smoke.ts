@@ -29,7 +29,7 @@ if (process.argv[2] === "child") {
     requests.push(`${old ? "old" : "new"}:${req.url}`);
     res.setHeader("content-type", "application/json");
     if (req.url === "/.well-known/cotal-mesh") res.end(JSON.stringify({ ...bundle(old ? oldUrl : nextUrl), ...(old ? { nativeMigration: { version: 1, origin: new URL(nextUrl).origin } } : {}) }));
-    else if (req.url === "/api/auth/device/code") res.end(JSON.stringify({ device_code: "local-device", user_code: "LOCAL", verification_uri: `${issuer}/approve`, verification_uri_complete: `${issuer}/approve`, expires_in: mode === "deadline" ? 0.05 : 5, interval: 1 }));
+    else if (req.url === "/api/auth/device/code") res.end(JSON.stringify({ device_code: "local-device", user_code: "LOCAL", verification_uri: `${issuer}/approve`, verification_uri_complete: `${issuer}/approve`, expires_in: mode === "deadline" ? 1 : 5, interval: mode === "deadline" ? 60 : 1 }));
     else if (req.url === "/api/auth/device/token") { res.statusCode = 400; res.end(JSON.stringify({ error: "expired_token" })); }
     else { res.statusCode = 404; res.end("{}"); }
   });
@@ -70,7 +70,8 @@ if (process.argv[2] === "child") {
       else {
         assert.equal(result.code, 1);
         assert.match(output, /device code expired/);
-        assert.ok(output.includes(cell === "ordinary" ? "run `cotal login` again" : `run \`cotal login --migrate-from ${oldUrl}\` again`), output);
+        assert.ok(output.includes(cell === "ordinary" ? "repeat your original login command with the same provider and options" : `run \`cotal login --migrate-from ${oldUrl}\` again`), output);
+        if (cell === "ordinary") assert.doesNotMatch(output, /run `cotal login` again/);
       }
     }
   } finally {

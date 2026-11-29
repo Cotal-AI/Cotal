@@ -258,11 +258,26 @@ async function stop(target: ChildProcess | undefined): Promise<void> {
 async function writeDeliveryHolder(): Promise<ChildProcess> {
   const script = join(WT, "implementations", "cli", "smoke", "component-health-delivery-holder.mjs");
   const child = spawn(process.execPath, [script, server, SPACE], { cwd: root, stdio: ["ignore", "pipe", "pipe"] });
+  teardownOnSignal(child);
   child.stderr?.on("data", (chunk) => process.stderr.write(`delivery fixture: ${chunk}`));
-  assert.ok(child.pid, "delivery holder received a pid");
-  writeFileSync(join(root, ".cotal", "delivery.pid"), String(child.pid));
-  await sleep(300);
-  return child;
+  try {
+    // The holder prints its PID after the broker acknowledges the not-ready lease.
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("delivery holder did not report its lease")), 60_000);
+      child.once("error", (error) => { clearTimeout(timer); reject(error); });
+      child.once("close", (code, signal) => {
+        clearTimeout(timer);
+        reject(new Error(`delivery holder exited before reporting its lease (${signal ?? code})`));
+      });
+      child.stdout.once("data", () => { clearTimeout(timer); resolve(); });
+    });
+    assert.ok(child.pid, "delivery holder received a pid");
+    writeFileSync(join(root, ".cotal", "delivery.pid"), String(child.pid));
+    return child;
+  } catch (error) {
+    await stop(child);
+    throw error;
+  }
 }
 
 const SERVED_INSTANCE = "s".repeat(26);
@@ -449,6 +464,25 @@ try {
   }
   const add = cli("meshes", "add", SPACE, "--server", server, "--root", root, "--mode", "open");
   check("fixture mesh registered", add.status === 0, `${add.stdout}${add.stderr}`);
+
+  if (process.platform !== "win32") {
+    const worker = join(root, "ordinary-worker");
+    writeFileSync(worker, "#!/bin/sh\nexec sleep 2\n", { mode: 0o700 });
+    check("save an ordinary service named web", cli("service", "add", "web", "--space", SPACE, "--exec", JSON.stringify(worker)).status === 0);
+    check("start the ordinary service", cli("service", "start", "web", "--space", SPACE).status === 0);
+    let gone = false;
+    for (let i = 0; i < 10 && !gone; i++) {
+      const observed = cli("service", "status", "web", "--space", SPACE, "--json");
+      const row = JSON.parse(observed.stdout).result;
+      gone = observed.status === 0 && row.observedProcess === "gone" && row.adapter === null;
+      if (!gone) await sleep(100);
+    }
+    check("the service's own status sees its exit", gone);
+    const health = cli("status", "--components", "--space", SPACE, "--server", server);
+    check("an exited ordinary service named web is not an absent dashboard", /web\s+not-installed · optional/.test(health.stdout));
+    check("settle the exited fixture service", cli("service", "stop", "web", "--space", SPACE, "--yes").status === 0);
+    check("remove the stopped fixture definition", cli("service", "remove", "web", "--space", SPACE, "--yes").status === 0);
+  }
 
   const ready = join(root, "holder.json");
   holder = spawn(process.execPath, ["--import", TSX_LOADER, HOLDER, server, SPACE, INSTANCE], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
@@ -913,6 +947,17 @@ try {
     ts: "2026-08-21T00:00:00.000Z", owner: "fixture", results: [],
     adoption: { ok: false, error: "fixture broker refusal" },
   });
+  if (process.platform !== "win32") {
+    const path = renewalRecordPath(root, SPACE);
+    chmodSync(path, 0o644);
+    try {
+      const exposed = cli("status", "--components", "--space", SPACE, "--server", server);
+      const row = exposed.stdout.split("Component Health")[1]?.split("\n").find(line => /^\s*delivery\s+refused/.test(line));
+      check("a non-private renewal record names its mode repair without reading its adoption or suggesting a backup",
+        exposed.status === 3 && row?.includes(`chmod 600 ${path}`) === true && !exposed.stdout.includes("from backup") &&
+        !exposed.stdout.includes("fixture broker refusal") && (statSync(path).mode & 0o777) === 0o644, exposed.stdout);
+    } finally { chmodSync(path, 0o600); }
+  }
   const deliveryNotReady = cli("status", "--components", "--space", SPACE, "--server", server);
   const deliveryNotReadyText = `${deliveryNotReady.stdout}${deliveryNotReady.stderr}`;
   check("a recorded renewal refusal wins the verdict while independent delivery readiness stays visible",

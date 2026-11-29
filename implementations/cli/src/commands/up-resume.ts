@@ -1,4 +1,5 @@
 import { drainAndClose, dialerFor, DEFAULT_SERVER, mintCreds, mintLifecycleUid, DEV_OWNER, newIdentity, standaloneConnectOpts } from "@cotal-ai/core";
+import { reportHeldResumeEntries } from "../lib/held-seat-records.js";
 import { randomUUID } from "node:crypto";
 import { localDiagnostic } from "../telemetry.js";
 import { createConnection } from "node:net";
@@ -101,7 +102,7 @@ import { pendingRestores, type PendingOrdinaryResume, pendingOrdinaryResumes } f
 import { adoptedTlsRequired } from "./up-transport.js";
 import { reconcileHostAndServer } from "./up-host.js";
 import { recreateAdoptedMemoryBuckets } from "./up-stores.js";
-import { startUserAuthService, startDeliveryWithBroker, attachHostFor, maxSessionsFor, recordOurMesh } from "./up-detach.js";
+import { startUserAuthService, startDeliveryWithBroker, attachHostFor, maxSessionsFor, serveFor, recordOurMesh } from "./up-detach.js";
 import type { RestoreStartupResult } from "./up.js";
 
 /** The human receipt for a completed `up --restore`. `backup restore` prints its own receipt. */
@@ -504,13 +505,13 @@ export async function resumeControllerStack(lock: MaintenanceLock, root: string,
     if (restoreSink) restoreSink(result);
     else writeResult(presentationOf(values), { command: "up", target: { root, space, server: launch.server }, result: { kind: "controller-stack-restore", root, space, server: launch.server, attemptId, targetPath, selection: result.selection, restored: composition.restored, recreatedEmpty: composition.recreatedEmpty, retiredBrokerRemoved: attempt.brokerRequired } }, (row) => ({ sections: [{ title: "Controller stack restored", blocks: [
       { kind: "fields", rows: [["Space", row.space], ["Root", row.root], ["Broker", row.server], ["Attempt", row.attemptId], ["Store", row.targetPath], ["Selection", row.selection], ["Restored", composition.restoredWords], ["Recreated empty", composition.emptyWords]] },
-      { kind: "lines", lines: ["Each recorded member was started or adopted for this attempt, and the retained agents were resumed under the same principals. The restore journal stays active until its fallback is cleaned up. This is not agent or task readiness.", ...(composition.note ? [composition.note] : []), ...(emptyNote ? [emptyNote] : []), ...leftOutNotes(attemptId, result.selection, onlyCopy)] },
+      { kind: "lines", lines: ["Each recorded member was started or adopted for this attempt. Agents that resumed kept their original principals. The restore journal stays active until its fallback is cleaned up. This is not agent or task readiness.", ...(composition.note ? [composition.note] : []), ...(emptyNote ? [emptyNote] : []), ...leftOutNotes(attemptId, result.selection, onlyCopy)] },
     ] }] }));
     return values.foreground === true && !restoreSink;
   }
   writeResult(presentationOf(values), { command: "up", target: { root, space, server: launch.server }, result: { kind: "controller-stack-resume", root, space, server: launch.server, attemptId, seatResume: agents.length ? "requested" : "not-requested" } }, (row) => ({ sections: [{ title: "Controller stack resumed", blocks: [
     { kind: "fields", rows: [["Space", row.space], ["Root", row.root], ["Broker", row.server], ["Attempt", row.attemptId], ["Retained agents", row.seatResume]] },
-    { kind: "lines", lines: ["Each recorded member was started or adopted from its own recorded instance, and the retained agents were resumed under the same principals. This is not agent or task readiness."] },
+    { kind: "lines", lines: ["Each recorded member was started or adopted from its own recorded instance. Agents that resumed kept their original principals. This is not agent or task readiness."] },
   ] }] }));
   return values.foreground === true;
 }
@@ -597,6 +598,7 @@ export async function adoptProvenListener(
   // below would then be launched loopback-only from an entry that no longer remembers otherwise.
   const attachHost = attachHostFor(attempt.space);
   const maxSessions = maxSessionsFor(attempt.space);
+  const serve = serveFor(attempt.space);
   // Adopted from the recorded policy: an adopted listener was started from it, never from a default.
   const tlsRequired = adoptedTlsRequired(attempt.root);
   recordOurMesh({
@@ -608,6 +610,7 @@ export async function adoptProvenListener(
     ...(svc.userAuth ? { userAuth: svc.userAuth } : {}),
     ...(attachHost ? { attachHost } : {}),
     ...(maxSessions !== undefined ? { maxSessions } : {}),
+    ...(serve ? { serve } : {}),
     ...(attempt.maxFileStore !== undefined ? { maxFileStore: attempt.maxFileStore } : {}),
     storeDir: resolve(storeDir),
     ts: new Date().toISOString(),
@@ -616,6 +619,7 @@ export async function adoptProvenListener(
     runtime: attempt.runtime,
     attachHost,
     maxSessions,
+    ...(serve ? { serve } : {}),
     resumeAttempt: attempt.attemptId,
     resumeCommit: commitTokenHandoff(attempt.root, attempt.managerCommit !== undefined, heldLock),
   });
@@ -751,6 +755,7 @@ export async function completeResumeActivation(
     markPendingResumeDegraded(attemptId, message, heldLock);
     throw new Error(message);
   }
+  reportHeldResumeEntries(pending, resumed.data);
   if (restored && process.env.COTAL_SMOKE_EXIT_AFTER_RESUME_PRESERVED === "1") process.exit(88);
   if (ordinary && !managerCommit) {
     const lock = heldLock ?? acquireMaintenanceLock(ordinary.root);

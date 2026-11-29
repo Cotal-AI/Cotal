@@ -100,6 +100,11 @@ import {
   spaceStreamsExpected,
   connectOrThrow,
   isConnectRefusal,
+  isWorkspaceTargetError,
+  spaceRootTarget,
+  targetErrorCode,
+  targetErrorSpace,
+  workspaceErrorParts,
   SHOWN_VALUE_MAX,
   shellPath,
 } from "@cotal-ai/workspace";
@@ -491,8 +496,9 @@ async function drive(
       // first line is shown, and the report escapes its control characters.
       const code = status.failure?.code;
       const why = code !== undefined && Object.hasOwn(CATALOG, code) ? `: ${code} ${CATALOG[code as keyof typeof CATALOG]}` : `${code !== undefined ? ` (${code})` : ""}: ${(status.failure?.message ?? (e as Error).message).split("\n")[0]}`;
-      const show = `cotal run show ${runId} --local${endpoint === "manager" ? "" : ` --endpoint ${endpoint}`}`;
-      throw new CommandFailure("failed", "OPERATION_FAILED", `run ${runId} failed${why}`, { target: { space: planes.space, endpoint, run: runId }, remedy: `read its recorded failure with ${show}` });
+      const server = values.server === undefined ? undefined : brokerAddressForDisplay(values.server);
+      const show = `cotal run show ${runId} --local${retryFlag("space", planes.space)}${retryFlag("endpoint", values.endpoint)}${retryFlag("server", server)}`;
+      throw new CommandFailure("failed", "OPERATION_FAILED", `run ${runId} failed${why}`, { target: { space: planes.space, endpoint, run: runId }, remedy: `read its recorded failure with ${codeSpan(show)}` });
     }
     reportOutcome(runId, out);
   } finally {
@@ -837,7 +843,17 @@ const OPEN_READ_WITHOUT_MANAGER = Symbol();
  *  ({@link invokeRepairingSplit}). The reply's data on success; a refusal throws as
  *  {@link managerRefusal} classifies it. */
 async function askHost(values: RunValues, command: string, args: Record<string, unknown> | undefined, resolved: (target: ControlTarget) => void, firstJournalRun?: string): Promise<unknown> {
-  const { target: t, seat } = await resolveRunControlTarget(values);
+  const { target: t, seat } = await resolveRunControlTarget(values).catch((error: unknown) => {
+    const cause = isConnectRefusal(error) ? error.cause : error;
+    if (command !== "run-start" || !isWorkspaceTargetError(cause) || cause.code !== "not-started" ||
+        !cause.details.stopped?.noManager || cause.details.unsettled) throw error;
+    const hosting = (remedy: string) => `${remedy}. This restarts only the broker. Before retrying the hosted workflow start, make sure a Manager can host runs in this space`;
+    if (isConnectRefusal(error)) throw error.failure(hosting);
+    const { message, remedy } = workspaceErrorParts({ kind: "target", error: cause });
+    if (!remedy) throw error;
+    const target = spaceRootTarget({ root: cause.details.root, space: targetErrorSpace(cause.details) });
+    throw new CommandFailure("refused", targetErrorCode(cause.code), message, { target, remedy: hosting(remedy) });
+  });
   resolved(t);
   const who = controlCaller(t.auth);
   // A raw --creds file carries no endpoint-caller triple, and this route cannot mint one. Without
@@ -1204,9 +1220,11 @@ const ANSWER_VALUE_DEPTH = 1000;
 /** `--value` as the answer record carries it, refused before anything is sent when the record
  *  would differ from what was typed: JSON keeps only the last of two equal names, writes a number
  *  past the double range as null, and cannot send a value nested past the serializer's stack. */
-function checkAnswerValue(text: string, usage: (message: string) => never): void {
+function checkAnswerValue(text: string, usage: (message: string, remedy?: string) => never): void {
   let value: unknown;
-  try { value = JSON.parse(text); } catch { usage("--value must be valid JSON"); }
+  try { value = JSON.parse(text); } catch {
+    usage("--value must be valid JSON", 'replace only the value of --value and rerun the original command. For text, pass a JSON string with its double quotes, such as `"yes"`');
+  }
   const refuse = (message: string): never => { throw new CommandFailure("refused", "SCHEMA_INVALID", `${message}; nothing was sent`); };
   const duplicate = hasDuplicateNames(text);
   if (duplicate.duplicate) refuse(`--value names "${duplicate.name}" twice in one object, and JSON keeps only the last`);
@@ -1401,7 +1419,8 @@ export function workflowArguments(args: ParsedArgs): { values: RunValues; verb: 
     }
     if (verb === "revoke" || (verb === "migrate" && values.server !== undefined && brokerAddressForDisplay(values.server) !== oneLine(values.server)))
       usage(`run ${raw} prints no ${flag} output`, `remove ${flag} from the original command and rerun it`);
-    const retry = codeSpan(`cotal run check ${a}${(["file", "space", "server", "creds", "endpoint"] as const).map((key) => retryFlag(key, values[key])).join("")}${args.values.local === true ? " --local" : ""}`);
+    const flags = (["file", "space", "server", "creds", "endpoint"] as const).map((key) => retryFlag(key, values[key])).join("") + (args.values.local === true ? " --local" : "");
+    const retry = codeSpan(a?.startsWith("-") ? `cotal run check${flags} -- ${a}` : `cotal run check ${a}${flags}`);
     usage(`run ${raw} prints no ${flag} output`, `run it without ${flag}: ${retry}`);
   }
   return { values, verb, ...(a === undefined ? {} : { a }), ...(b === undefined ? {} : { b }) };

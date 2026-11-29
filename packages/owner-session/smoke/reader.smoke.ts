@@ -1,0 +1,159 @@
+/**
+ * The session reader's pure rules, from source, with no broker and no transport.
+ *
+ *  - `decodeFrame` keeps thread, run, epoch, sequence and plane, reads only the agent's own frames on
+ *    its own event channel, and drops a malformed part;
+ *  - `FrameLog` orders frames by epoch and sequence whatever order they arrive in, keeps a frame seen
+ *    twice once, puts a payload frame right before its event frame whichever came first, holds a
+ *    payload frame back until its event frame arrives, and reports a gap;
+ *  - `joinHistory` keeps the event transcript when the payload read failed and says why, and fails
+ *    when the event read failed;
+ *  - the prompt reader rules of SPEC 13.22: the digest check and the duplicate option id, the state
+ *    ranking that never goes back from `closed`, the dirty list by `(runtime.id, seq)` that a failed
+ *    read leaves stale and never empty, an older list or another runtime's dropped, option classes,
+ *    and hidden characters made visible;
+ *  - the sent tracker: forward-only states, a final state never replaced, and an item no process
+ *    answered for marked lost unless it already ended.
+ *
+ * Run: pnpm --filter @cotal-ai/owner-session test
+ */
+import { agentPromptDigestAsync, type AgentPrompt, type PromptContent, type PromptsOutput, type PromptState, type PromptSummary } from "@cotal-ai/core/agent-contract";
+import { createSuite } from "@cotal-ai/smoke-kit";
+import { decodeFrame, FrameLog, joinHistory, type AguiEventLike, type SessionFrame } from "../src/frames.js";
+import { classifyOption, laterState, neutralise, plainOptions, promptRefusal, PromptList } from "../src/prompts.js";
+import { SentTracker } from "../src/sent.js";
+import { toolViewOf, toolViews } from "../src/tool-views.js";
+
+const { check, finish } = createSuite();
+
+// ── frames ──
+const msg = (channel: string, from: string, parts: unknown[], ts = 7) => ({ channel, from: { id: from }, parts, ts });
+const part = (over: Record<string, unknown> = {}) => ({ kind: "ag-ui.frame", protocol: "ag-ui/0.0.57", threadId: "t", runId: "r", epoch: "e", seq: 3, events: [{ type: "RUN_STARTED" }, { nope: 1 }], ...over });
+const read = decodeFrame(msg("events.u_alice.coder", "u_alice.coder", [{ kind: "text", text: "x" }, part()]));
+check("decodeFrame keeps thread, run, epoch, sequence, plane and the channel's principal, and drops a malformed event",
+  read?.threadId === "t" && read.runId === "r" && read.epoch === "e" && read.seq === 3 && read.plane === "events" && read.owner === "u_alice" && read.actor === "coder" && read.events.length === 1 && read.ts === 7, read);
+check("decodeFrame reads a payload frame as one", decodeFrame(msg("events.u_alice.coder", "u_alice.coder", [part()]), "payloads")?.plane === "payloads");
+check("decodeFrame drops a frame another sender put on an agent's event channel", decodeFrame(msg("events.u_alice.coder", "u_alice.other", [part()])) === undefined);
+check("decodeFrame drops a message off an event channel", decodeFrame(msg("general", "u_alice.coder", [part()])) === undefined);
+check("decodeFrame drops a part with a non-integer sequence", decodeFrame(msg("events.u_alice.coder", "u_alice.coder", [part({ seq: 1.5 })])) === undefined);
+check("decodeFrame drops a message with no frame part", decodeFrame(msg("events.u_alice.coder", "u_alice.coder", [{ kind: "text", text: "x" }])) === undefined);
+
+const f = (plane: SessionFrame["plane"], epoch: string, seq: number, events: AguiEventLike[] = [{ type: "CUSTOM" }]): SessionFrame =>
+  ({ plane, owner: "u_alice", actor: "coder", threadId: "t", runId: "r", epoch, seq, events, ts: seq });
+const id = (x: SessionFrame) => `${x.plane[0]}${x.epoch}${x.seq}`;
+{
+  const log = new FrameLog();
+  // Live arrivals out of order: a payload before its event frame, a later frame before an earlier one, a duplicate.
+  const arrivals = [f("events", "e1", 2), f("payloads", "e1", 3), f("events", "e1", 1), f("events", "e1", 3), f("events", "e1", 2), f("payloads", "e1", 3)];
+  const added = arrivals.map((a) => log.add(a));
+  check("a frame seen twice is kept once", JSON.stringify(added) === JSON.stringify([true, true, true, true, false, false]), added);
+  check("frames come out in sequence order, the payload frame right before its event frame",
+    log.frames().map(id).join(",") === "ee11,ee12,pe13,ee13", log.frames().map(id));
+  check("no gap in 1..3", log.gaps().length === 0, log.gaps());
+}
+{
+  const log = new FrameLog();
+  log.add(f("payloads", "e1", 5));
+  check("a payload frame whose event frame has not arrived is held back", log.frames().length === 0);
+  log.addAll([f("events", "e1", 5), f("events", "e1", 1), f("events", "e2", 1)]);
+  check("it shows once its event frame arrives, and a second epoch follows the first", log.frames().map(id).join(",") === "ee11,pe15,ee15,ee21", log.frames().map(id));
+  check("the missing sequences 2..4 of the first epoch are a gap", JSON.stringify(log.gaps()) === JSON.stringify([{ epoch: "e1", from: 2, to: 4 }]), log.gaps());
+}
+{
+  const events = { frames: [f("events", "e1", 1), f("events", "e1", 2)] };
+  const kept = joinHistory(events, { error: "this sign-in may not read the payload rail" });
+  check("a failed payload read keeps the whole event transcript and says why",
+    kept.frames.length === 2 && kept.payloadsUnread === "this sign-in may not read the payload rail", kept);
+  const both = joinHistory(events, { frames: [f("payloads", "e1", 2)] });
+  check("a payload read that worked is paired in", both.frames.map(id).join(",") === "ee11,pe12,ee12" && both.payloadsUnread === undefined, both.frames.map(id));
+  let threw = "";
+  try { joinHistory({ error: "event history unreadable" }, { frames: [] }); } catch (e) { threw = (e as Error).message; }
+  check("a failed event read is the history's own failure", threw === "event history unreadable", threw);
+}
+
+// ── prompts ──
+const content: PromptContent = {
+  kind: "permission", title: "Allow Bash: rm\u202E -rf?",
+  options: [{ id: "allow", label: "Allow", effect: "proceed" }, { id: "always", label: "Always", effect: "proceed", persists: "allow Bash here" },
+    { id: "deny", label: "Deny", effect: "refuse", note: "required" }, { id: "send", label: "Send", effect: "proceed", form: "required" }],
+};
+const ts = "2026-11-29T00:00:00.000Z";
+const prompt = async (over: Partial<AgentPrompt> = {}): Promise<AgentPrompt> =>
+  ({ id: "a".repeat(26), digest: await agentPromptDigestAsync(content), openedAt: ts, expiresAt: ts, state: { kind: "open" }, content, ...over });
+check("a prompt whose digest matches its content may be shown", (await promptRefusal(await prompt())) === undefined);
+check("a prompt whose digest does not match is refused", (await promptRefusal(await prompt({ digest: `sha256:${"0".repeat(64)}` }))) === "its content does not match its digest");
+const dup = await prompt({ content: { ...content, options: [content.options[0]!, { ...content.options[1]!, id: "allow" }] } });
+check("a prompt with two options sharing an id is refused", (await promptRefusal(dup)) === "two of its options share an id");
+check("hidden characters show as visible code points", neutralise(content.title) === "Allow Bash: rm<U+202E> -rf?", neutralise(content.title));
+const classes = content.options.map(classifyOption);
+check("options classify as proceed, persists, needs a note and submits a form",
+  classes[0]!.effect === "proceed" && !classes[0]!.persists && classes[1]!.persists && classes[2]!.needsNote && classes[2]!.effect === "refuse" && classes[3]!.submitsForm, classes);
+check("plain options leave out the ones that need a note or a form", plainOptions(await prompt()).map((o) => o.id).join(",") === "allow,always");
+
+const by = { id: "u_alice.web", uid: "c".repeat(26), authority: "owner" as const };
+const answerRef = { by, option: "allow", effect: "proceed" as const, at: ts };
+const sentU: PromptState = { kind: "sent", answer: answerRef, delivery: "unconfirmed" };
+const sentD: PromptState = { kind: "sent", answer: answerRef, delivery: "delivered" };
+const closedS: PromptState = { kind: "closed", at: ts, outcome: { kind: "expired" } };
+check("states rank open, sent unconfirmed, sent delivered, closed",
+  laterState({ kind: "open" }, sentU) === sentU && laterState(sentU, sentD) === sentD && laterState(sentD, closedS) === closedS);
+check("a later snapshot never moves a state back, and closed is never replaced",
+  laterState(sentD, sentU) === sentD && laterState(closedS, { kind: "open" }) === closedS && laterState(closedS, sentD) === closedS);
+
+const summary = (pid: string, state: PromptState): PromptSummary =>
+  ({ id: pid, digest: `sha256:${"1".repeat(64)}`, openedAt: ts, expiresAt: ts, state, kind: "permission", title: pid, contentBytes: 10 });
+const reply = (runtime: string, seq: number, open: PromptSummary[]): PromptsOutput => ({ runtime: { id: runtime, startedAt: 1 }, seq, open, closed: [] });
+{
+  const list = new PromptList();
+  check("with no presence the list is not dirty", !list.dirty);
+  list.presence({ runtime: "rt1", seq: 2 });
+  check("presence that moved past the last read makes it dirty", list.dirty);
+  list.failed("unavailable: the agent did not answer");
+  check("a failed read leaves it dirty and stale, with nothing listed rather than an empty list taken", list.dirty && list.stale === "unavailable: the agent did not answer" && list.runtime === undefined);
+  check("a reply at the presence cursor is taken and clears it", list.take(reply("rt1", 2, [summary("p1", { kind: "open" })])) && !list.dirty && list.stale === undefined);
+  list.presence({ runtime: "rt1", seq: 4 });
+  check("a reply older than one taken for the runtime is dropped", !list.take(reply("rt1", 1, [])) && list.open().length === 1);
+  check("a reply from a runtime presence no longer shows is dropped", !list.take(reply("rt0", 9, [])));
+  list.observe("p1", closedS);
+  check("a closed state from another reply hides the prompt from the open list", list.open().length === 0);
+  list.take(reply("rt1", 4, [summary("p1", { kind: "open" })]));
+  check("and a later list that still says open does not bring it back", list.open().length === 0 && !list.dirty);
+  list.presence({ runtime: "rt2", seq: 1 });
+  check("a new runtime drops the old list and is dirty", list.dirty && list.open().length === 0 && list.runtime === undefined);
+}
+
+// ── sent ──
+{
+  const sent = new SentTracker();
+  sent.sent("q1", "turn", "hello", 1);
+  check("an item starts queued", sent.get("q1")?.state.kind === "queued");
+  sent.update("q1", { kind: "taken" });
+  sent.update("q1", { kind: "queued" });
+  check("a state further back is dropped", sent.get("q1")?.state.kind === "taken");
+  sent.update("q1", { kind: "started" });
+  sent.update("q1", { kind: "cancelled" });
+  check("a final state is never replaced", sent.get("q1")?.state.kind === "started");
+  sent.sent("q2", "command", "/review", 2);
+  sent.unanswered("q2", "no process answered");
+  check("an item no process answered for, never seen to end, is lost", sent.get("q2")?.state.kind === "lost");
+  sent.unanswered("q1", "no process answered");
+  check("one already final keeps its state", sent.get("q1")?.state.kind === "started");
+  check("the list keeps send order and nothing is pending", sent.list().map((i) => i.id).join(",") === "q1,q2" && sent.pending().length === 0);
+}
+
+// ── tool views (SPEC 13.19) ──
+{
+  const view = { kind: "edit", title: "Edit a.ts", diffs: [{ path: "a.ts", oldText: "x", newText: "y" }] };
+  const args = (id: string, cotal?: unknown): AguiEventLike => ({ type: "TOOL_CALL_ARGS", toolCallId: id, delta: "{}", ...(cotal === undefined ? {} : { cotal }) });
+  check("toolViewOf reads a valid view off TOOL_CALL_ARGS", JSON.stringify(toolViewOf(args("c1", { view }))) === JSON.stringify(view));
+  check("toolViewOf answers nothing for no view, a view outside the closed shape, or another event",
+    toolViewOf(args("c2")) === undefined && toolViewOf(args("c3", { view: { ...view, rawInput: 1 } })) === undefined &&
+      toolViewOf({ type: "TOOL_CALL_START", toolCallId: "c4", cotal: { view } }) === undefined);
+  const views = toolViews([
+    f("events", "e", 1, [{ type: "TOOL_CALL_ARGS", toolCallId: "on-events", cotal: { view } }]),
+    f("payloads", "e", 2, [args("p1", { view }), args("p2"), args("p3", { view: { kind: "nope", title: "t" } })]),
+  ]);
+  check("toolViews keys the payload rail's valid views by call id and skips the rest", JSON.stringify([...views.keys()]) === JSON.stringify(["p1"]), [...views.keys()]);
+}
+
+finish();
