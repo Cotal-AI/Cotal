@@ -520,15 +520,17 @@ keys in a placement record are not projected, and key order never matters (§4.4
   The host cannot observe presence death while disconnected, and missing presence storage after
   reconnect is not evidence of death. Only unanswered reads on a connected client count toward L4026.
   The host waits up to 30 seconds past the accepted deadline for its turn client to reconnect, or
-  up to 30 seconds if the turn has no accepted deadline yet. A disconnected mediator or journal
-  connection can delay a settling append for up to 30 seconds. Within that same bound, the host
-  confirms that a cancelled branch's turn relay is withdrawn or already terminal before recording
-  `cancelled`. A final refusal of withdrawal records an L4000 failure for the losing turn only,
-  without releasing the run or changing which branch won. At the bound, or if the run itself is
-  cancelled while disconnected, the host releases the attempt with L5026 without recording a
-  turn outcome. Siblings stop at their next effect boundary. The host records the release when it
-  can reach the journal and automatically resumes from it unless the run was cancelled or the host
-  is stopping. On resume, cancellation settles a pending loser using the same withdrawal rule.
+  up to 30 seconds if the turn has no accepted deadline yet. In a Manager-hosted run, a
+  disconnected mediator or journal connection can delay a settling append for up to 30 seconds.
+  Within that same bound, the host confirms that a cancelled branch's turn relay is withdrawn or
+  already terminal before recording `cancelled`. A final refusal of withdrawal records an L4000
+  failure for the losing turn only, without releasing the run or changing which branch won.
+  For a Manager-hosted run, reaching the bound or cancelling the run while disconnected releases
+  the attempt with L5026 without recording a turn outcome. Siblings stop at their next effect
+  boundary. The host records the release when it can reach the journal and automatically resumes
+  from it unless the run was cancelled or the host is stopping. On resume, cancellation settles a
+  pending loser using the same withdrawal rule. A `--local` run records an L4000 turn failure if
+  its reconnect wait reaches the bound, rather than releasing and automatically resuming.
   A permanently closed turn client raises L4000 and names the closure.
   Two concurrent `turn`s on one handle (two
   branches turning the same agent) MUST be serialized at the dispatch: the second begins when the

@@ -240,13 +240,15 @@ cannot observe presence death while disconnected. Missing presence storage after
 evidence that the seat died.
 
 The host waits for its turn client to reconnect up to 30 seconds past the accepted deadline, or
-up to 30 seconds if the turn has no accepted deadline yet. A disconnected mediator or journal
-connection can delay a settling append for up to 30 seconds. Before recording a branch's turn as
-`cancelled`, the host confirms withdrawal or an existing terminal verdict within the same bound.
-At the bound, the host releases the attempt with L5026 without recording a turn outcome. Other branches stop at their next effect
-boundary. The host records the release when the journal is reachable and automatically resumes
-from it unless the run was cancelled or the host is stopping. A permanently closed turn client
-raises L4000 and names the closure.
+up to 30 seconds if the turn has no accepted deadline yet. In a Manager-hosted run, a disconnected
+mediator or journal connection can delay a settling append for up to 30 seconds. Before recording
+a branch's turn as `cancelled`, the host confirms withdrawal or an existing terminal verdict within
+the same bound. For a Manager-hosted run, reaching the bound releases the attempt with L5026
+without recording a turn outcome. Other branches stop at their next effect boundary. The host
+records the release when the journal is reachable and automatically resumes from it unless the
+run was cancelled or the host is stopping. A `--local` run records an L4000 turn failure if its
+reconnect wait reaches the bound, rather than releasing and automatically resuming. A permanently
+closed turn client raises L4000 and names the closure.
 
 A NATS client timeout reading the result, deadline or presence on a connected client is retried
 with bounded backoff. The diagnostic names `readGoalResult`, `expired`, `presenceDeath`,
@@ -309,10 +311,10 @@ at once on a refusal that retrying cannot change: a manager that serves no `canc
 `failed-precondition`. The run reads the relay's deadline from its goal and retries a failed
 read, since the relay may still be served until the deadline is known. A goal record
 that can never yield a deadline, such as one that is not JSON, fails the branch's step at once,
-and so does a refusal that lasts past the deadline. If a turn is waiting for its mediator or journal
-connection to reconnect, cancelling the run releases the attempt with L5026 without settling the
-turn or automatically resuming the run. The host does not withdraw the relay, which stays until
-its own deadline unless it becomes terminal first.
+and so does a refusal that lasts past the deadline. If a Manager-hosted turn is waiting for its
+mediator or journal connection to reconnect, cancelling the run releases the attempt with L5026
+without settling the turn or automatically resuming the run. The host does not withdraw the relay,
+which stays until its own deadline unless it becomes terminal first.
 
 
 ## Placement [#worktrees-and-placement]

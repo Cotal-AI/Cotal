@@ -177,9 +177,9 @@ export class TurnAsk {
     return this.deps.relayToSeat(seat, goalId, payload, deadlineAt, kind, step);
   }
   private withdrawCancelledRelay(goalId: string, deadlineAt?: number) { return this.deps.withdrawCancelledRelay(goalId, deadlineAt); }
-
   private recordTurnGoal(handle: string, goalId: string): void { this.deps.recordTurnGoal(handle, goalId); }
   private recordHandoffMemo(scope: string, to: string, fromGoalId: string): void { this.deps.recordHandoffMemo(scope, to, fromGoalId); }
+
   /**
    * `turn` wakes ONE AGENT for one turn, over the manager's relay (a seat is not an endpoint):
    * the manager accepts the goal, parks the rendered context durably, the seat pulls and yields
