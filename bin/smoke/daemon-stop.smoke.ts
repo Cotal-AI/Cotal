@@ -270,7 +270,7 @@ if (process.platform === "linux") {
     const child = spawn(process.execPath, [daemon, "daemon", "desktop", "--daemon-home", home], { cwd: root, env: liveEnv });
     let stdout = "";
     child.stdout.on("data", (chunk) => { stdout += chunk.toString("utf8"); });
-    child.stdin.end(`${JSON.stringify({ op: "stop", confirm: true, agents: ["ada", "bev"] })}\n`);
+    child.stdin.end(`${JSON.stringify({ op: "stop", confirm: true, agents: ["ada in s", "bev in s"] })}\n`);
     child.on("close", () => { const frames = stdout.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as { result?: { state?: string } }); resolve({ frame: frames.at(-1) }); });
   });
   check("the app stop with the matching list stops", confirmed.frame?.result?.state === "stopped" && disables() === beforeDisables + 2, confirmed.frame);
@@ -280,10 +280,10 @@ if (process.platform === "linux") {
     const child = spawn(process.execPath, [daemon, "daemon", "desktop", "--daemon-home", home], { cwd: root, env: liveEnv });
     let stdout = "";
     child.stdout.on("data", (chunk) => { stdout += chunk.toString("utf8"); });
-    child.stdin.end(`${JSON.stringify({ op: "stop", confirm: true, agents: ["Manager for acme"] })}\n`);
+    child.stdin.end(`${JSON.stringify({ op: "stop", confirm: true, agents: ["A space's agent host is starting"] })}\n`);
     child.on("close", () => { const frames = stdout.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as { result?: { state?: string; agents?: string[] }; error?: { native?: { code?: string } } }); resolve({ frame: frames.at(-1) }); });
   });
-  check("a list that changes under the lock is not stopped", changedUnderLock.frame?.result?.state === "needs-confirm" && changedUnderLock.frame.result.agents?.includes("ada") === true && changedUnderLock.frame.result.agents?.includes("bev") === true && disables() === beforeDisables + 2, changedUnderLock.frame);
+  check("a list that changes under the lock is not stopped", changedUnderLock.frame?.result?.state === "needs-confirm" && changedUnderLock.frame.result.agents?.includes("ada in s") === true && changedUnderLock.frame.result.agents?.includes("bev in s") === true && disables() === beforeDisables + 2, changedUnderLock.frame);
   thirdChanges = false;
   answers = 0;
   const confirmedYes = await new Promise<{ code: number; text: string }>((resolve) => {

@@ -116,7 +116,7 @@ if (process.platform !== "linux") {
 
     const portrait = desktop({ op: "service" });
     check("a stopped service names this command-line install and no agents", portrait.frame?.ok === true
-      && portrait.frame.result?.availability === "stopped" && portrait.frame.result.version === "0.185.3"
+      && portrait.frame.result?.availability === "stopped" && portrait.frame.result.version === "0.185.4"
       && portrait.frame.result.kind === "cli" && portrait.frame.result.own === true
       && JSON.stringify(portrait.frame.result.agents) === "[]", portrait.frame ?? portrait.stderr);
 
@@ -176,6 +176,11 @@ if (process.platform !== "linux") {
     check("restart without that agent list does not restart", held.frame?.ok === true && held.frame.result?.state === "needs-confirm"
       && JSON.stringify(held.frame.result.agents) === JSON.stringify(shown)
       && !operations().slice(asked).some((op) => op === "disable" || op === "stop" || op === "start"), held.frame ?? held.stderr);
+    const beforeStop = operations().length;
+    const askedStop = await desktopLive({ op: "stop" });
+    check("stop names the agent host and does not stop", askedStop.frame?.ok === true && askedStop.frame.result?.state === "needs-confirm"
+      && JSON.stringify(askedStop.frame.result.agents) === JSON.stringify(shown)
+      && !operations().slice(beforeStop).some((op) => op === "disable" || op === "stop" || op === "start"), askedStop.frame ?? askedStop.stderr);
     await new Promise<void>((resolve) => server!.close(() => resolve()));
     server = undefined;
     rmSync(livePaths.socket, { force: true });

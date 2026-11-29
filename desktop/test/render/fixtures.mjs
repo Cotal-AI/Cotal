@@ -58,6 +58,10 @@ export function nativeStub(scenario) {
       if (command !== "daemon_request") throw new Error(`Unexpected native command: ${command}`);
       const request = args.request; let index = 0;
       if (request.op === "status" && state.powerRequests?.length) state.powerStatusReads = (state.powerStatusReads ?? 0) + 1;
+      if (request.op === "status" && state.stopReadyForMs && state.stopRequestedAt && Date.now() - state.stopRequestedAt >= state.stopReadyForMs) {
+        state.serviceStopped = true;
+        state.stoppedByYou = true;
+      }
       if (request.op === "status" && state.powerStatusUnavailable) return fail("UNREACHABLE", "The background service did not answer.");
       if (request.op === "status" && state.startStatusHold && state.powerRequests?.some(body => body.op === "start")) await new Promise(resolve => { window.__releaseStartStatus = resolve; });
       if (state.trackAppNavigation && ["install", "login", "setup"].includes(request.op)) {
@@ -112,11 +116,13 @@ export function nativeStub(scenario) {
       }
       if (request.op === "stop") {
         (state.powerRequests ??= []).push(request);
+        state.stopRequestedAt ??= Date.now();
         if (state.stopNoReply) throw new Error("The daemon client exited without a result.");
         if (state.stopRefusal) return { v: 1, event: "result", ok: false, error: state.stopRefusal };
         if (state.emptyStopReview) return ok({ state: "needs-confirm", agents: [] });
         const names = state.confirmNames ?? [];
         if ((names.length || request.confirm === true) && (request.confirm !== true || JSON.stringify(request.agents) !== JSON.stringify(names))) return ok({ state: "needs-confirm", agents: [...names] });
+        if (state.stopReadyForMs) return ok({ state: "unconfirmed" });
         state.serviceStopped = true;
         state.stoppedByYou = true;
         return ok({ state: "stopped", unit: "test-service", agents: names });
@@ -1555,7 +1561,7 @@ export const scenarios = [
     const confirmation = page.locator("#service-confirmation");
     const names = page.locator("#service-confirm-agents li");
     const requests = () => page.evaluate(() => window.__renderState.powerRequests);
-    assert.equal(await confirmation.getByRole("heading", { name: "Stop background service?", exact: true }).count(), 1);
+    assert.equal(await confirmation.getByRole("heading", { name: "Stop the background service?", exact: true }).count(), 1);
     assert.equal(await confirmation.locator("p").textContent(), "Stopping the background service stops these agents:");
     assert.deepEqual(await confirmation.getByRole("button").allTextContents(), ["Stop", "Cancel"]);
     assert.deepEqual(await names.allTextContents(), ["alpha", "beta"]);
@@ -1590,7 +1596,7 @@ export const scenarios = [
   ...[
     ["agents", { code: "TARGET_UNAVAILABLE", message: "The running agents could not be read, so the background service was not stopped." }],
     ["not-sent", { code: "OPERATION_UNKNOWN", native: { code: "STOP_NOT_SENT" }, message: "The background service was not stopped. Automatic start is still on." }],
-    ["private-detail", { code: "CONFLICT", message: "Run `cotal daemon stop` for /private/unit" }, "The background service didn't match this installation, so it wasn't stopped."],
+    ["lock-held", { code: "LOCK_HELD", message: "Another operation is changing the background service. It wasn't stopped." }],
   ].map(([name, stopRefusal, fallback]) => ({ name: `service-stop-coded-${name}`, state: { installed: true, connected: true, signedIn: true, ...(name === "not-sent" ? { confirmNames: ["old agent"] } : { stopRefusal }) }, act: async page => {
     await page.click("#view-settings");
     await page.click("#stop-service");
@@ -1612,7 +1618,7 @@ export const scenarios = [
     assert.equal(await page.evaluate(() => window.__renderState.powerStatusReads ?? 0), 0);
     await page.evaluate(() => { delete window.__renderState.stopRefusal; window.__renderState.confirmNames = ["new agent"]; });
     await retry.click();
-    await page.getByRole("heading", { name: "Stop background service?" }).waitFor();
+    await page.getByRole("heading", { name: "Stop the background service?" }).waitFor();
     assert.deepEqual(await page.locator("#service-confirm-agents li").allTextContents(), ["new agent"]);
     const before = name === "not-sent" ? [{ op: "stop" }, { op: "stop", confirm: true, agents: ["old agent"] }] : [{ op: "stop" }];
     assert.deepEqual(await page.evaluate(() => window.__renderState.powerRequests), [...before, { op: "stop" }]);
@@ -1620,18 +1626,20 @@ export const scenarios = [
   ...["running", "stopped", "unreadable", "empty-review", "no-reply", "windows-disable"].map(outcome => ({ name: outcome === "running" ? "service-stop-refused" : `service-stop-unconfirmed-${outcome}`, state: { installed: true, connected: true, signedIn: true, ...(outcome === "empty-review" ? { emptyStopReview: true } : outcome === "no-reply" ? { stopNoReply: true } : { stopRefusal: { code: outcome === "windows-disable" ? "OPERATION_UNKNOWN" : "DAEMON_LOST" } }) }, act: async page => {
     await page.evaluate(() => window.__emitTauri("desktop-stop-service", null));
     await page.locator("#service-stop-result").waitFor({ timeout: 3500 });
-  }, expect: async page => {
-    assert.equal(await page.locator("#service-confirmation").isHidden(), true);
-    assert.equal(await page.locator("#stop-service").isHidden(), true);
-    assert.equal(await page.locator("#service-stop-result p").textContent(), "Cotal couldn't confirm that the background service stopped.");
-    assert.equal(await page.getByRole("button", { name: "Check again", exact: true }).count(), 0);
     assert.equal(await page.evaluate(() => window.__renderState.powerStatusReads ?? 0), 0);
     await page.evaluate(value => {
       if (value === "stopped") Object.assign(window.__renderState, { serviceStopped: true, stoppedByYou: true });
       if (value === "unreadable") window.__renderState.powerStatusUnavailable = true;
     }, outcome);
-    await page.locator("#service-stop-result").waitFor({ state: "hidden", timeout: 6000 });
-    assert.equal(await page.evaluate(() => window.__renderState.powerStatusReads), 1);
+  }, expect: async page => {
+    assert.equal(await page.locator("#service-confirmation").isHidden(), true);
+    assert.equal(await page.locator("#stop-service").isHidden(), true);
+    assert.equal(await page.locator("#service-stop-result p").textContent(), "Cotal couldn't confirm that the background service stopped.");
+    assert.equal(await page.getByRole("button", { name: "Check again", exact: true }).count(), 0);
+    const settles = ["stopped", "unreadable"].includes(outcome);
+    await page.locator("#service-stop-result").waitFor({ state: "hidden", timeout: settles ? 6000 : 15000 });
+    const reads = await page.evaluate(() => window.__renderState.powerStatusReads);
+    assert.equal(settles ? reads === 1 : reads > 1, true);
     assert.deepEqual(await page.evaluate(() => window.__renderState.powerRequests), [{ op: "stop" }]);
     if (!["stopped", "unreadable"].includes(outcome)) {
       assert.equal(await page.locator("#settings-panel").isVisible(), true);
@@ -1650,6 +1658,35 @@ export const scenarios = [
     if (outcome === "stopped") await page.getByRole("button", { name: "Start service", exact: true }).waitFor();
     if (outcome === "unreadable") await page.getByRole("button", { name: "Repair", exact: true }).waitFor();
   } })),
+  ...[
+    ["conflict", "CONFLICT", "Repair", "Something on this computer needs fixing", "Run `cotal daemon stop` for /private/unit"],
+    ["missing", "TARGET_NOT_FOUND", "Repair", "Something on this computer needs fixing"],
+    ["permission", "PERMISSION_DENIED", "Repair", "Something on this computer needs fixing"],
+    ["other-account", "PEER_UID_MISMATCH", "", "The background service can't be used"],
+  ].map(([name, code, label, title, leak]) => ({ name: `service-stop-coded-${name}`, state: { installed: true, connected: true, signedIn: true, stopRefusal: { code, message: leak ?? "The background service was not stopped." } }, act: async page => {
+    await page.click("#view-settings");
+    await page.click("#stop-service");
+  }, expect: async page => {
+    await page.getByRole("heading", { name: title, exact: true }).waitFor({ timeout: 3500 });
+    assert.equal(await page.locator("#settings-panel").isHidden(), true);
+    assert.equal(await page.getByRole("button", { name: "Stop again", exact: true }).count(), 0);
+    assert.equal(label ? await page.locator("#recover").textContent() : await page.locator("#recover").isHidden(), label || true);
+    assert.equal(await page.evaluate(() => window.__renderState.powerStatusReads ?? 0), 0);
+    assert.deepEqual(await page.evaluate(() => window.__renderState.powerRequests), [{ op: "stop" }]);
+    assert.match(await page.locator("#refusal-detail").innerText(), new RegExp(`^${code}\\b`));
+    if (leak) assert.doesNotMatch(await page.locator("#connection-view").innerText(), /`|cotal daemon stop|\/private\/unit/);
+  } })),
+  { name: "service-stop-slow", state: { installed: true, connected: true, signedIn: true, stopReadyForMs: 3500 }, act: async page => {
+    await page.evaluate(() => window.__emitTauri("desktop-stop-service", null));
+    await page.locator("#service-stop-result").waitFor({ timeout: 3500 });
+    assert.equal(await page.evaluate(() => window.__renderState.powerStatusReads ?? 0), 0);
+  }, expect: async page => {
+    await page.locator("#settings-panel").waitFor({ state: "hidden", timeout: 12000 });
+    assert.equal(await page.getByRole("button", { name: "Stop again", exact: true }).count(), 0);
+    assert.equal((await page.evaluate(() => window.__renderState.powerStatusReads)) > 1, true);
+    assert.deepEqual(await page.evaluate(() => window.__renderState.powerRequests), [{ op: "stop" }]);
+    await page.getByRole("button", { name: "Start service", exact: true }).waitFor();
+  } },
   { name: "service-stop-no-agents", state: { installed: true, connected: true, signedIn: true }, act: async page => {
     await page.click("#view-settings");
     assert.equal(await page.locator("#stop-service").textContent(), "Stop");

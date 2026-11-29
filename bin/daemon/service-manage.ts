@@ -50,27 +50,27 @@ function recordedSpaceName(space: string): string | undefined {
   } catch { return undefined; }
 }
 
-/** Stop keeps `Manager for <id>`. The service screen names that space's agent host. */
-function listedAgents(status: StatusBody, shown: boolean): string[] | null {
+/** Stop and the service screen name a starting agent host, and each running agent with its space. */
+function listedAgents(status: StatusBody): string[] | null {
   const names: string[] = [];
   for (const manager of status.managers ?? []) {
     if (manager.state !== "starting" || typeof manager.space !== "string") continue;
-    const title = shown ? recordedSpaceName(manager.space) : undefined;
-    names.push(!shown ? `Manager for ${manager.space}` : title ? `${title}'s agent host` : "A space's agent host is starting");
+    const title = recordedSpaceName(manager.space);
+    names.push(title ? `${title}'s agent host` : "A space's agent host is starting");
   }
   for (const inventory of status.agents ?? []) {
     if (inventory.state !== "read" || !Array.isArray(inventory.agents)) return null;
-    const title = shown && typeof inventory.space === "string" ? recordedSpaceName(inventory.space) ?? inventory.space : undefined;
+    const title = typeof inventory.space === "string" ? recordedSpaceName(inventory.space) ?? inventory.space : undefined;
     for (const agent of inventory.agents) if (agent.state === "running" && typeof agent.name === "string") names.push(title ? `${agent.name} in ${title}` : agent.name);
   }
   return names;
 }
 
-async function readAgentLines(paths: DaemonPaths, opts: Peer, shown: boolean): Promise<string[] | undefined> {
+async function readAgentLines(paths: DaemonPaths, opts: Peer): Promise<string[] | undefined> {
   try {
     const reply = await queryDaemon({ paths, peerUid: opts.peerUid, peerPid: opts.peerPid });
     if (!reply.ok) return undefined;
-    const names = listedAgents(reply.result, shown);
+    const names = listedAgents(reply.result);
     return names === null ? undefined : names;
   } catch (error) {
     if (error instanceof EndpointRefusal && error.code === "NOT_RUNNING") return [];
@@ -78,9 +78,9 @@ async function readAgentLines(paths: DaemonPaths, opts: Peer, shown: boolean): P
   }
 }
 
-/** Names of agents the daemon reports as running, plus a space whose Manager is still launching. Undefined when that list cannot be read. */
+/** Names Stop shows: running agents with their spaces, plus a space whose agent host is still starting. Undefined when that list cannot be read. */
 export async function runningAgentNames(paths: DaemonPaths, opts: Peer): Promise<string[] | undefined> {
-  return readAgentLines(paths, opts, false);
+  return readAgentLines(paths, opts);
 }
 
 function sameNames(expected: readonly string[], named: readonly string[] | undefined): boolean {
@@ -110,7 +110,7 @@ export async function servicePortrait(paths: DaemonPaths, home: string | undefin
   try {
     const reply = await queryDaemon({ paths, peerUid: opts.peerUid, peerPid: opts.peerPid });
     if (!reply.ok) return { availability: "unknown", version: installed, kind, own: identity.same, agents: null };
-    const names = listedAgents(reply.result, true);
+    const names = listedAgents(reply.result);
     return { availability: "running", version: versionOf(reply.result.version) ?? installed, kind, own: identity.same, agents: names };
   } catch (error) {
     if (error instanceof EndpointRefusal && error.code === "NOT_RUNNING") return { availability: "stopped", version: installed, kind, own: identity.same, agents: [] };
@@ -133,7 +133,7 @@ export async function restartDesktopService(req: Confirmed, paths: DaemonPaths, 
 
 /** Stop and start under the app lock. `startInstalled` is called with resume, so automatic start is on and a person's stop is cleared. */
 async function restartHeld(paths: DaemonPaths, home: string | undefined, opts: Peer, agents: readonly string[]): Promise<{ state: "needs-confirm"; agents: readonly string[] } | { state: "restarted"; unit: string }> {
-  try { await stopInstalled(paths, home, agents, () => readAgentLines(paths, opts, true)); }
+  try { await stopInstalled(paths, home, agents, () => readAgentLines(paths, opts)); }
   catch (error) {
     const next = changedAgents(error);
     if (next) return { state: "needs-confirm", agents: next };
@@ -166,7 +166,7 @@ export async function removeDesktopService(req: Confirmed, paths: DaemonPaths, h
   if (portrait.availability === "unknown" || portrait.agents === null) throw unread("removed");
   if (!sameNames(portrait.agents, req.agents)) return { state: "needs-confirm", agents: portrait.agents };
   return withAppMutation(paths, async () => {
-    const fresh = await readAgentLines(paths, opts, true);
+    const fresh = await readAgentLines(paths, opts);
     if (fresh === undefined) throw unread("removed");
     if (!sameNames(fresh, req.agents)) return { state: "needs-confirm", agents: fresh };
     try {

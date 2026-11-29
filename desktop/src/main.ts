@@ -1383,10 +1383,21 @@ async function recheckServicePower(operation: "stop" | "start", review = stopRev
   clearDetails();
   servicePowerUnknown = operation;
   showStage(stage);
-  await new Promise<void>(resolve => setTimeout(resolve, 2000));
   try {
-    const observedReady = await refresh(true);
-    if (operation === "stop" && settingsOpen && review === stopReviewGeneration) {
+    if (operation === "start") {
+      await new Promise<void>(resolve => setTimeout(resolve, 2000));
+      await refresh(true);
+      return;
+    }
+    const deadline = Date.now() + 10_000;
+    let observedReady = true;
+    while (Date.now() < deadline) {
+      await new Promise<void>(resolve => setTimeout(resolve, Math.min(1_000, deadline - Date.now())));
+      if (!settingsOpen || review !== stopReviewGeneration) return;
+      observedReady = (await refresh(true)) === true;
+      if (!observedReady) break;
+    }
+    if (settingsOpen && review === stopReviewGeneration) {
       if (observedReady) {
         el<HTMLDetailsElement>("service-log").open = false;
         stopRefusal = { description: "The background service is still running. It wasn't stopped.", action: "stop", label: "Stop again" };
@@ -1571,6 +1582,13 @@ async function stopBackgroundService(names?: readonly string[]): Promise<void> {
         if (review === stopReviewGeneration) {
           stopRefusal = view;
           el<HTMLDetailsElement>("service-log").open = false;
+        }
+        return;
+      }
+      if (!servicePowerUnconfirmed(error)) {
+        if (review === stopReviewGeneration) {
+          selectView("view-connection");
+          refusal(error);
         }
         return;
       }

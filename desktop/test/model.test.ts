@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { COTAL_CLOUD_IDP, isCotalCloudIdp, initialSpace, approvalUrl, connectionView, refusalView, requireResult, onboardingLink, launchReady, machinesUrl, keptCredentialsNotice, shownSpaceLabel, shownSpaceKind, shownAccountLabel, surfaceState } from "../src/model.ts";
+import { COTAL_CLOUD_IDP, isCotalCloudIdp, initialSpace, approvalUrl, connectionView, refusalView, requireResult, onboardingLink, launchReady, machinesUrl, keptCredentialsNotice, shownSpaceLabel, shownSpaceKind, shownAccountLabel, surfaceState, DaemonRefusal, stopOutcomeView } from "../src/model.ts";
 
 test("a blank space label is the space id and a label with a character stays", () => {
   assert.equal(shownSpaceLabel(" ", "team"), "team");
@@ -217,4 +217,15 @@ test("kept credential notice names each well-formed file and is empty otherwise"
   const two = keptCredentialsNotice({ credentialsKept: [{ space: "a", path: "/p/a", reason: "EACCES" }, { space: "b", path: "/p/b", reason: "it is a symbolic link" }, { path: 1 }] });
   assert.match(two, /^Signed in, but 2 credential files of the previous account's spaces could not be deleted: \/p\/a \(a: EACCES\), \/p\/b \(b: it is a symbolic link\)\. Delete each file named\./);
   assert.match(keptCredentialsNotice({ credentialsKept: [{ space: "a", path: "/p/a", reason: "EACCES" }] }), /^Signed in, but a credential file /);
+});
+
+test("Stop again is only for a stop that was not sent, a service that could not be checked, or a held lock", () => {
+  const again = (code: string, native?: string, message = "") => stopOutcomeView(new DaemonRefusal(code, message, native));
+  assert.equal(again("OPERATION_UNKNOWN", "STOP_NOT_SENT")?.label, "Stop again");
+  assert.equal(again("TARGET_UNAVAILABLE")?.label, "Stop again");
+  assert.equal(again("LOCK_HELD", undefined, "Another operation is changing the background service. It wasn't stopped.")?.description, "Another operation is changing the background service. It wasn't stopped.");
+  assert.equal(again("TARGET_UNAVAILABLE", undefined, "Run `cotal daemon stop`")?.description, "Cotal couldn't check the background service, so it wasn't stopped.");
+  assert.equal(again("DAEMON_LOST"), undefined);
+  assert.equal(again("OPERATION_UNKNOWN"), undefined);
+  for (const code of ["CONFLICT", "TARGET_NOT_FOUND", "PERMISSION_DENIED", "PEER_UID_MISMATCH"]) assert.equal(again(code, undefined, "The background service was not stopped."), undefined, code);
 });
