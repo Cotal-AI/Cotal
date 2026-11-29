@@ -4,7 +4,6 @@ import { isAbsolute, join, parse, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { commandDeclarationProblems, findCommand, findSubcommand, parseCommandArgs, type Command, type FlagSpec, type ParsedArgs, type Registry, type Subcommand } from "@cotal-ai/core";
 import {
-  assertPreferencesFolderProtected,
   CommandFailure,
   commandFailureReport,
   cachedPreferences,
@@ -1185,7 +1184,6 @@ async function dispatchCli(registry: Registry, argv: string[], opts: RunCliOptio
   // Help, shell completion, version and docs use none of them.
   if (configFolder && cmd && parsed && !cmd.name.startsWith("__") && !["help", "completion", "version", "docs"].includes(cmd.name))
     failureExit(cmd, configFolderRefusal(configFolder), structured(cmd, parsed.positionals[0]) && parsed.values.json === true, parsed.values.plain === true, undefined, rest, parsed);
-  if (cmd?.name === "setup" && parsed) await checkScriptedSetupPreferences(cmd, parsed, rest);
   // The seed can install or upgrade an extension package, so the surface is read again after it and
   // an extension stub resolves against the manifest the seed left.
   const controlOnlyManager = parsed?.values.execution === "none" && (cmd?.name === "supervise" || cmd?.name === "__daemon-manager");
@@ -1309,16 +1307,6 @@ function deferStartupSeed(parsed: ParsedArgs | undefined): void {
   const refusal = brokerOnly ? seedDowngradeRefusal() : deferredSeedRefusal();
   if (refusal) throw refusal;
   if (!brokerOnly) deferSeedToLaunch();
-}
-
-async function checkScriptedSetupPreferences(cmd: Command, parsed: ParsedArgs, rest: string[]): Promise<void> {
-  const { skills, json, plain, yes } = parsed.values;
-  if (skills === true || (await import("./commands/setup-input.js")).setupCanPrompt({ json, plain, yes })) return;
-  try { assertPreferencesFolderProtected(); }
-  catch (error) {
-    if (!isCommandFailure(error)) throw error;
-    failureExit(cmd, error, parsed.values.json === true, parsed.values.plain === true, undefined, rest, parsed);
-  }
 }
 
 function dispatchSeedRefusal(e: unknown, cmd: Command | undefined, parsed: ParsedArgs | undefined, rest: string[]): never {

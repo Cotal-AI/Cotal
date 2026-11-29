@@ -70,6 +70,58 @@ const fileText = () => (existsSync(file) ? readFileSync(file, "utf8") : null);
 const saved = () => JSON.parse(readFileSync(file, "utf8")) as { schemaVersion: number; revision: number; defaults: Record<string, string>; spaces: Record<string, Record<string, string>> };
 const ansi = /\x1b\[/;
 
+function checkSetupRefusalOrder(): void {
+  const root = mkdtempSync(join(home, "setup-refusal-order-"));
+  const config = join(root, "xdg");
+  mkdirSync(config, { mode: 0o700 });
+  const env = { XDG_CONFIG_HOME: config };
+  const args = (space: string) => ["setup", "--destination", "local", "--harness", "codex", "--project", project, "--space", space, "--configure-only", "--yes", "--json"];
+  const blocked = join(root, "blocked");
+  mkdirSync(blocked, { mode: 0o700 });
+  writeFileSync(join(blocked, ".cotal"), "keep", { mode: 0o600 });
+  const local = run(args("bad name"), env, blocked);
+  check("setup with a bad space name keeps the working folder conflict, exit 2",
+    local.status === 2 && local.envelope?.error?.code === "CONFLICT" && local.envelope.error.message.includes(join(blocked, ".cotal")), shown(local));
+
+  const seed = run(args("bad name"), { ...env, COTAL_SKIP_CONNECTOR_SEED: undefined });
+  check("setup with a bad space name keeps the checkout seed refusal, exit 2",
+    seed.status === 2 && seed.envelope?.error?.code === "DEPENDENCY_UNAVAILABLE" && seed.envelope.error.message.includes("operator-global seed store"), shown(seed));
+
+  const leaf = join(config, "cotal");
+  writeFileSync(leaf, "keep", { mode: 0o600 });
+  const configFile = run(args("bad name"), env);
+  check("setup with a bad space name keeps the config-folder-file refusal, exit 1",
+    configFile.status === 1 && configFile.envelope?.error?.code === "SCHEMA_INVALID" && configFile.envelope.error.message.includes(leaf), shown(configFile));
+  rmSync(leaf);
+  mkdirSync(leaf, { mode: 0o700 });
+
+  if (process.platform === "win32") return;
+  chmodSync(leaf, 0o777);
+  const relativeHome = run(args("valid"), { ...env, COTAL_HOME: "relative-record-home" });
+  check("setup with unsafe preferences keeps the relative Cotal home refusal, exit 1",
+    relativeHome.status === 1 && relativeHome.envelope?.error?.code === "USAGE_INVALID" && relativeHome.envelope.error.message.includes("is a relative path"), shown(relativeHome));
+
+  const invalid = join(leaf, "preferences.json");
+  writeFileSync(invalid, "{", { mode: 0o600 });
+  for (const space of ["valid", "bad name"]) {
+    const result = run(args(space), env);
+    check(`setup with space ${JSON.stringify(space)} keeps the malformed preferences refusal, exit 1`,
+      result.status === 1 && result.envelope?.error?.code === "SCHEMA_INVALID" && result.envelope.error.message.includes(invalid) && readFileSync(invalid, "utf8") === "{", shown(result));
+  }
+
+  writeFileSync(invalid, JSON.stringify({ schemaVersion: 1, revision: 1, defaults: { editor: "vi" }, spaces: {} }));
+  const badSpace = run(args("bad name"), env);
+  check("setup reports a bad space name with exit 1 and retains the unsafe preferences warning",
+    badSpace.status === 1 && badSpace.envelope?.error?.code === "USAGE_INVALID" && badSpace.envelope.error.message.includes("not a space name") &&
+    badSpace.envelope.warnings.some((warning) => warning.code === "PREFERENCES_FOLDER_UNPROTECTED"), shown(badSpace));
+}
+
+checkSetupRefusalOrder();
+if (process.argv.includes("--setup-refusal-order-only")) {
+  finish();
+  process.exit(process.exitCode ?? 0);
+}
+
 // ── no file: every key at its default, nothing written ───────────────────────────────────────────
 {
   const r = run(["config", "--json"]);
@@ -798,9 +850,8 @@ else if (args.join(" ") === "plugin marketplace list --json") {
   symlinkSync(missingTarget, missingFolder);
   for (const [link, target] of [[dangling, join(home, "missing-config-target")], [missingFolder, missingTarget]] as const) {
     const setupMissing = run(setupArgs, { XDG_CONFIG_HOME: link, COTAL_SKIP_CONNECTOR_SEED: undefined, COTAL_ALLOW_CHECKOUT_SEED: "1" });
-    check(`setup refuses ${basename(link)} before seeding, with exit 2 and the missing target`,
-      setupMissing.status === 2 && setupMissing.envelope?.error?.code === "PERMISSION_DENIED" &&
-      setupMissing.envelope.error.message.includes(`${link} is a symbolic link to ${target}, which does not exist`) &&
+    check(`setup retains the seed refusal for ${basename(link)}, with exit 2 and no target created`,
+      setupMissing.status === 2 && setupMissing.envelope?.error?.code === "DEPENDENCY_UNAVAILABLE" &&
       !existsSync(target), shown(setupMissing));
   }
   const unsafeXdg = mkdtempSync(join(home, "unsafe-setup-"));
@@ -810,11 +861,6 @@ else if (args.join(" ") === "plugin marketplace list --json") {
   check("setup reports an invalid space name before unsafe preferences, with exit 1 and no writes",
     setupBadSpace.status === 1 && setupBadSpace.envelope?.error?.code === "USAGE_INVALID" &&
     setupBadSpace.envelope.error.message.includes("not a space name") && readdirSync(unsafeXdg).length === 0, shown(setupBadSpace));
-  const setupUnsafe = run(setupArgs, { XDG_CONFIG_HOME: unsafeXdg, COTAL_SKIP_CONNECTOR_SEED: undefined, COTAL_ALLOW_CHECKOUT_SEED: "1" });
-  check("setup refuses an unsafe non-link config path before seeding with a preferences-folder diagnostic",
-    setupUnsafe.status === 2 && setupUnsafe.envelope?.error?.code === "PERMISSION_DENIED" &&
-    setupUnsafe.envelope.error.message.startsWith(`the preferences folder is not protected against other local writers: ${unsafeXdg}`) &&
-    readdirSync(unsafeXdg).length === 0, shown(setupUnsafe));
 }
 
 // The library must protect writes even without the CLI's earlier platform check.

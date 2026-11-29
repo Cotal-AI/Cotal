@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import * as p from "../lib/prompts.js";
-import { parseCommandArgs, registry, writePrivateRecord, type ClientSetupProvider, type Command, type Connector, type ConnectorAssist, type ConnectorSetupAction, type ConnectorSetupProvider, type ConnectorShareSetupInput, type ConnectorSkillsSetupInput, type FlagSpec, type FlagValues, type ParsedArgs, type RuntimeProvider } from "@cotal-ai/core";
+import { parseCommandArgs, registry, token, writePrivateRecord, type ClientSetupProvider, type Command, type Connector, type ConnectorAssist, type ConnectorSetupAction, type ConnectorSetupProvider, type ConnectorShareSetupInput, type ConnectorSkillsSetupInput, type FlagSpec, type FlagValues, type ParsedArgs, type RuntimeProvider } from "@cotal-ai/core";
 import {
   CommandFailure,
   OFFICIAL_CONNECTORS,
@@ -38,6 +38,7 @@ import {
   recordMesh,
   resolveOnPath,
   seedConnectorServers,
+  spaceNameTooLong,
   writePreference,
   writeResult,
   type Cell,
@@ -65,7 +66,7 @@ import { seedDefaultPersona } from "../lib/default-persona.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { cotalOnPath, displayCmd, displayRemedy, isNpx, isPnpmDlx, selfArgv } from "../lib/self-exec.js";
 import { addExtension, ExtensionAddInterrupted, exitOnInterruptedAdd } from "./ext.js";
-import { setupCanPrompt, validateSetupSpaceName } from "./setup-input.js";
+import { canPrompt } from "./meshes-wizard.js";
 import type { ManagedLaunchResult } from "@cotal-ai/workspace/launch";
 import { joinedAgentRows } from "./agents.js";
 import type { SetupStackStartResult } from "./setup-start.js";
@@ -239,7 +240,7 @@ export function validateSetupArguments(args: ParsedArgs): void {
   if (values.project === "") throw usage("--project cannot be empty", "pass a project directory, or use --project . for the current directory");
   if (values.start && values["configure-only"]) throw usage("choose --start or --configure-only, not both");
   if (values.detach && !values.start) throw usage("--detach requires an explicit --start");
-  const interactive = setupCanPrompt(values);
+  const interactive = presentationOf(values) === "rich" && !values.yes && canPrompt();
   if (values.on !== undefined) {
     onInstanceId(values.on, "cotal setup");
     if (values.destination === "local") throw usage("--on selects a self-hosted manager; local startup pins the manager this root starts");
@@ -251,7 +252,6 @@ export function validateSetupArguments(args: ParsedArgs): void {
     const known = knownHarnesses(extensionNames("connector"));
     if (!known.includes(values.harness)) throw usage(`no harness ${JSON.stringify(values.harness)}; known harnesses: ${known.join(", ")}`, HARNESS_REMEDY);
   }
-  if (!interactive && values.space !== undefined) validateSetupSpaceName(values.space);
 }
 
 /**
@@ -278,7 +278,7 @@ export async function setup(args: ParsedArgs): Promise<void> {
   }
   const presentation = presentationOf(values);
   if (values.destination !== undefined) destinationOf(values.destination);
-  const interactive = setupCanPrompt(values);
+  const interactive = presentation === "rich" && !values.yes && canPrompt();
   const runtimes = runtimeChoices();
   const inputs = interactive ? await askInputs(values, runtimes) : scriptedInputs(values, runtimes);
   if (inputs === undefined) return cancelled(presentation, values.space);
@@ -606,7 +606,13 @@ interface SetupPlan {
  *  invocation explicitly requests local startup. */
 async function planSetup(inputs: SetupInputs, runtimes: readonly RuntimeChoice[], start: boolean, presentation: Presentation): Promise<SetupPlan> {
   const target = { space: inputs.space };
-  validateSetupSpaceName(inputs.space);
+  const problem = preferenceSpaceProblem(inputs.space);
+  if (problem) {
+    const spelled = token(inputs.space).replace(/^-+/, "");
+    throw usage(problem, /[A-Za-z0-9]/.test(spelled) && !spaceNameTooLong(spelled)
+      ? `pass --space ${spelled}, or another name of letters, digits, - and _`
+      : "choose a name that starts with a letter, digit or underscore and has only letters, digits, - and _");
+  }
   const candidates = await harnessCandidates(inputs.harness);
   const candidate = candidates.find((c) => c.value === inputs.harness);
   if (!candidate) throw usage(`no harness ${JSON.stringify(inputs.harness)}; known harnesses: ${candidates.map((c) => c.value).join(", ")}`, HARNESS_REMEDY);
