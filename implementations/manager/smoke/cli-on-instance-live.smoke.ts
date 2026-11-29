@@ -784,6 +784,9 @@ try {
   });
   m1 = new Manager({ space, servers: SERVERS, runtime: "pty", workspaceRoot: mkRoot("ws4"), installedExtensions: true });
   await m1.start();
+  const unreadable = await modelsJson("models-unloadable");
+  check("naming a connector whose package cannot load fails with its load reason", unreadable.run.status === 5 && unreadable.env?.outcome === "failed" &&
+    unreadable.env.error?.code === "OPERATION_FAILED" && /not installed at/.test(unreadable.run.stdout), { status: unreadable.run.status });
   const installed = await modelsJson();
   const installedRow = (agent: string) => installed.env?.result?.items.find((row) => row.agent === agent);
   check("an installed connector that cannot load is partial, exit 4, with MODEL_CATALOG_UNREADABLE naming only that one",
