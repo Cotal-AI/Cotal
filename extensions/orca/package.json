@@ -44,7 +44,7 @@
   ],
   "cotal": {
     "contract": 1,
-    "core": "0.185.4",
+    "core": "0.186.0",
     "provides": [
       {
         "kind": "runtime",
