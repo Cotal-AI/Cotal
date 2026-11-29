@@ -444,7 +444,7 @@ Presence is a per-space directory keyed by instance id. NATS binding: JetStream 
 | --- | --- | --- | --- |
 | `card` | `AgentCard` | MUST | identity record |
 | `status` | `PresenceStatus` | MUST | `idle`, `waiting`, `working`, `asleep`, or `offline` |
-| `sleep` | object | MAY | `{ at }`, the start of the current sleep as in the seat record. `at` is a non-negative integer in epoch milliseconds that can be formatted as a UTC timestamp. `sleep` is present only when `status` is `asleep`. A reader MUST omit a malformed `sleep` field without dropping the record |
+| `sleep` | object | MAY | `{ at }`. `at` is the time the agent went to sleep, in epoch milliseconds. It is a non-negative integer that can be formatted as a UTC timestamp. `sleep` is present only when `status` is `asleep`. A reader MUST omit a malformed `sleep` field without dropping the record |
 | `condition` | `PresenceCondition` | MAY | harness-reported structured condition. Missing means nothing was reported. A connector relays the harness signal and MUST NOT infer a condition itself |
 | `environment` | string | MAY | opaque reference whose meaning belongs to the provider that issued it. Core MUST NOT parse it |
 | `activity` | string | MAY | freeform current activity |
