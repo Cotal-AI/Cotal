@@ -17,7 +17,7 @@ const bundle = build({ root: fileURLToPath(new URL("..", import.meta.url)), logL
   const entry = output.output.find(file => file.type === "chunk" && file.isEntry);
   assert.ok(entry && "code" in entry); return entry.code;
 });
-async function app(options: { relocated?: string; moveFails?: string; repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean; interrupted?: boolean; interruptedAbout?: boolean; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}) {
+async function app(options: { relocated?: string; moveFails?: string; openFails?: string; repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean; interrupted?: boolean; interruptedAbout?: boolean; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}) {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8").replace(/<script\b[^>]*><\/script>/g, "");
   const dom = new JSDOM(html, { url: "http://localhost/", pretendToBeVisual: true, runScripts: "outside-only" });
   const win = dom.window, doc = win.document as Document;
@@ -65,6 +65,7 @@ async function app(options: { relocated?: string; moveFails?: string; repairPlan
       if (cmd === "app_update_receipt") return options.appReceipt;
       if (cmd === "app_update_apply") { applyArgs.push({ explicit: args.explicit }); return options.appUpdate ?? { phase: "unconfigured" }; }
       if (cmd === "move_to_applications") { moveArgs.push(args as Record<string, unknown>); if (options.moveFails) throw options.moveFails; return; }
+      if (cmd === "open_installed_app") { if (options.openFails) throw options.openFails; return; }
       if (cmd === "app_update_download") return { phase: "ready", version: options.appUpdate?.version };
       if (cmd === "open_browser") {
         urls.push(args.url!);
@@ -396,7 +397,7 @@ test("manual updater offers Move to Applications for a disk-image copy", async (
   } finally { a.dom.window.close(); }
 });
 
-for (const [code, button] of [["MOVE_DESTINATION_EXISTS", false], ["MOVE_NOT_PERMITTED", false], ["MOVE_REOPEN_FAILED", false], ["MOVE_COPY_FAILED", true], ["MOVE_COPY_INCOMPLETE", true]] as const) test(`a Settings move that fails with ${code} shows its own sentence and ${button ? "keeps" : "hides"} Move`, async () => {
+for (const [code, button] of [["MOVE_DESTINATION_EXISTS", "Open Cotal from Applications"], ["MOVE_NOT_PERMITTED", undefined], ["MOVE_REOPEN_FAILED", "Open Cotal from Applications"], ["MOVE_COPY_FAILED", "Move to Applications"], ["MOVE_COPY_INCOMPLETE", "Move to Applications"]] as const) test(`a Settings move that fails with ${code} shows its own sentence and ${button ?? "no button"}`, async () => {
   const a = await app({ installed: true, connected: true, platform: "darwin", autoUpdates: false, appUpdate: { phase: "current" }, moveFails: `${code}: native sentence` });
   try {
     await a.emit("desktop-open-settings");
@@ -404,7 +405,12 @@ for (const [code, button] of [["MOVE_DESTINATION_EXISTS", false], ["MOVE_NOT_PER
     await a.click("check-updates");
     await a.click("move-update");
     assert.equal(a.node("settings-message").textContent, refusalView(code).description, "the code's own sentence, not the native text");
-    assert.equal(a.node("move-update").hidden, !button, button ? "trying again can work" : "no button that cannot work");
+    assert.equal(a.node("move-update").hidden, !button, button ? "one step that can work" : "no button that cannot work");
+    if (button) {
+      assert.equal(a.node("move-update").textContent, button);
+      await a.click("move-update");
+      assert.equal(a.nativeCalls.filter(call => call === "open_installed_app").length, button === "Open Cotal from Applications" ? 1 : 0);
+    }
   } finally { a.dom.window.close(); }
 });
 
@@ -1424,16 +1430,38 @@ test("a relocated reopen continues the setup the person chose", async () => {
     assert.equal(a.node("connection-title").textContent, "This computer is connected");
   } finally { a.dom.window.close(); }
 });
-test("a move that fails shows that failure's own sentence and step, not the generic retry", async () => {
-  const a = await app({ installed: true, setupCode: "TRANSIENT_LOCATION", moveFails: "MOVE_DESTINATION_EXISTS: Cotal is already in Applications. Quit this copy and open Cotal from Applications." });
+for (const code of ["MOVE_DESTINATION_EXISTS", "MOVE_REOPEN_FAILED"]) test(`a move that fails with ${code} offers one Open Cotal from Applications, which opens that copy once`, async () => {
+  const a = await app({ installed: true, setupCode: "TRANSIENT_LOCATION", moveFails: `${code}: native sentence` });
   try {
     await a.click("connect");
     await a.setup();
     await a.click("recover");
-    assert.equal(a.node("connection-title").textContent, "Cotal is already in Applications");
-    assert.match(a.node("connection-description").textContent ?? "", /^Quit this copy and open Cotal from Applications\./);
-    assert.equal(a.node("recover").hidden, true, "nothing in this app replaces the copy in Applications, so no button is offered");
+    assert.equal(a.node("connection-title").textContent, refusalView(code).title, "the code's own screen, not the generic retry");
+    assert.equal(a.node("recover").hidden, false);
+    assert.equal(a.node("recover").textContent, "Open Cotal from Applications");
+    const moves = a.nativeCalls.filter(call => call === "move_to_applications").length;
+    await a.click("recover");
+    assert.equal(a.nativeCalls.filter(call => call === "open_installed_app").length, 1, "the copy in Applications is opened once");
+    assert.equal(a.nativeCalls.filter(call => call === "move_to_applications").length, moves, "nothing is copied or replaced");
   } finally { a.dom.window.close(); }
+});
+test("Open Cotal from Applications with nothing there says so and offers Move, never Open again", async () => {
+  const a = await app({ installed: true, setupCode: "TRANSIENT_LOCATION", moveFails: "MOVE_REOPEN_FAILED: x", openFails: "MOVE_INSTALLED_MISSING: x" });
+  try {
+    await a.click("connect"); await a.setup();
+    await a.click("recover");
+    await a.click("recover");
+    assert.equal(a.node("connection-title").textContent, "Cotal isn't in Applications");
+    assert.equal(a.node("recover").textContent, "Move to Applications");
+  } finally { a.dom.window.close(); }
+  const stuck = await app({ installed: true, setupCode: "TRANSIENT_LOCATION", moveFails: "MOVE_DESTINATION_EXISTS: x", openFails: "MOVE_OPEN_FAILED: x" });
+  try {
+    await stuck.click("connect"); await stuck.setup();
+    await stuck.click("recover");
+    await stuck.click("recover");
+    assert.match(stuck.node("connection-description").textContent ?? "", /Open it from Applications in Finder\./);
+    assert.equal(stuck.node("recover").hidden, true, "no button that cannot work");
+  } finally { stuck.dom.window.close(); }
 });
 test("a reopen without setup's record (the launch offer's move, or --relocated typed by hand) waits for Connect", async () => {
   const a = await app({ installed: false });

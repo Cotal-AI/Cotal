@@ -236,7 +236,7 @@ export function connectionView(state: string): { title: string; description: str
 }
 
 /** The codes `move_to_applications` refuses with, as `CODE: sentence`. */
-export const MOVE_FAILURES = ["MOVE_DESTINATION_EXISTS", "MOVE_NOT_PERMITTED", "MOVE_COPY_FAILED", "MOVE_COPY_INCOMPLETE", "MOVE_REOPEN_FAILED", "MOVE_NOT_NEEDED"] as const;
+export const MOVE_FAILURES = ["MOVE_DESTINATION_EXISTS", "MOVE_NOT_PERMITTED", "MOVE_COPY_FAILED", "MOVE_COPY_INCOMPLETE", "MOVE_REOPEN_FAILED", "MOVE_NOT_NEEDED", "MOVE_INSTALLED_MISSING", "MOVE_OPEN_FAILED"] as const;
 /** A move refusal becomes a coded DaemonRefusal, so it gets its own RefusalView rather than the generic retry. */
 export function moveFailure(error: unknown): unknown {
   const message = error instanceof Error ? error.message : String(error);
@@ -244,7 +244,7 @@ export function moveFailure(error: unknown): unknown {
   return match && (MOVE_FAILURES as readonly string[]).includes(match[1]!) ? new DaemonRefusal(match[1]!, match[2]!, match[1]!) : error;
 }
 
-export interface RefusalView { title: string; description: string; action: "login" | "connect" | "apps" | "refresh" | "spaces" | "install" | "start" | "disk" | "repair" | "installer" | "move" | "none"; label: string }
+export interface RefusalView { title: string; description: string; action: "login" | "connect" | "apps" | "refresh" | "spaces" | "install" | "start" | "disk" | "repair" | "installer" | "move" | "open" | "none"; label: string }
 /** Rule 0: every screen offers one button that fixes the cause here. A cause no button can fix
  *  directly gets Repair, which checks the background service and fixes what it finds. */
 export function refusalView(code: string, applications: readonly string[] = []): RefusalView {
@@ -261,13 +261,15 @@ export function refusalView(code: string, applications: readonly string[] = []):
     case "SERVICE_STOPPED": return { title: "The background service is stopped", description: "You stopped the background service. Start it to run agents on this computer again.", action: "start", label: "Start" };
     case "DISK_FULL": return { title: "Your disk is full", description: "Free up space on this computer. Cotal continues by itself once there is room.", action: "disk", label: "Check again" };
     case "TRANSIENT_LOCATION": return { title: "Move Cotal to Applications", description: `${TEMPORARY_COPY} Move it to Applications to set it up. Its background service was not registered.`, action: "move", label: "Move to Applications" };
-    // The move's own failures. Only a copy that failed partway can be tried again here; the rest are
-    // fixed outside this app, so they offer no button that cannot work.
-    case "MOVE_DESTINATION_EXISTS": return { title: "Cotal is already in Applications", description: "Quit this copy and open Cotal from Applications. The copy there was not replaced.", action: "none", label: "" };
+    // The move's own failures. Each offers the one step this app can take, or none when only the
+    // person or an administrator can fix it.
+    case "MOVE_DESTINATION_EXISTS": return { title: "Cotal is already in Applications", description: "Open Cotal from Applications. The copy there was not replaced, and this copy quits.", action: "open", label: "Open Cotal from Applications" };
     case "MOVE_NOT_PERMITTED": return { title: "This account can't add apps to Applications", description: "Ask an administrator to install Cotal in Applications, then open it from there.", action: "none", label: "" };
     case "MOVE_COPY_FAILED": return { title: "Cotal could not be copied", description: "Nothing was added to Applications. Try the move again.", action: "move", label: "Try again" };
     case "MOVE_COPY_INCOMPLETE": return { title: "Cotal was only partly copied", description: "A partial copy remains in Applications. Remove it in Finder, then move Cotal again.", action: "move", label: "Move to Applications" };
-    case "MOVE_REOPEN_FAILED": return { title: "Open Cotal from Applications", description: "Cotal was copied to Applications but could not reopen by itself. Open it from Applications to continue.", action: "none", label: "" };
+    case "MOVE_REOPEN_FAILED": return { title: "Open Cotal from Applications", description: "Cotal was copied to Applications but could not reopen by itself. Open it from Applications to continue.", action: "open", label: "Open Cotal from Applications" };
+    case "MOVE_OPEN_FAILED": return { title: "Open Cotal from Applications", description: "Cotal is in Applications but could not be opened from here. Open it from Applications in Finder.", action: "none", label: "" };
+    case "MOVE_INSTALLED_MISSING": return { title: "Cotal isn't in Applications", description: "There is no copy of Cotal in Applications to open. Move this copy there first.", action: "move", label: "Move to Applications" };
     case "MOVE_NOT_NEEDED": return { title: "Cotal doesn't need moving", description: "This copy isn't on a disk image or in a temporary App Translocation folder. Check again to continue.", action: "refresh", label: "Check again" };
     case "DAEMON_LOST": return repair("The background service stopped", "The background service stopped before Cotal could confirm the result. Repair checks what changed and starts the service again if needed.");
     case "NOT_ANSWERING": return repair("The background service has not started", "Cotal asked the background service on this computer to start, and it has not answered. Repair checks why and fixes what it can.");

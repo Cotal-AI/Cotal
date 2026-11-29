@@ -351,6 +351,24 @@ pub async fn move_to_applications(app: AppHandle, for_update: Option<bool>, for_
     { let _ = (app, for_update, for_setup); Err("Moving to Applications is available only on macOS.".into()) }
 }
 
+/// Open the copy already in Applications, then quit this one. It never replaces or touches that copy.
+/// When nothing is there, it says so and this copy keeps running.
+#[tauri::command]
+pub fn open_installed_app(app: AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let installed = PathBuf::from("/Applications/Cotal.app");
+        if !installed.join("Contents").is_dir() { return Err("MOVE_INSTALLED_MISSING: Cotal isn't in Applications. Move this copy there first.".into()); }
+        tauri_plugin_single_instance::destroy(&app);
+        let opened = std::process::Command::new("/usr/bin/open").args(["-n", "/Applications/Cotal.app"]).status().is_ok_and(|status| status.success());
+        if !opened { return Err("MOVE_OPEN_FAILED: Cotal is in Applications but could not be opened from here. Open it from Applications.".into()); }
+        app.exit(0);
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    { let _ = app; Err("Opening Cotal from Applications is available only on macOS.".into()) }
+}
+
 pub fn explain_close(app: &AppHandle) -> Result<bool, String> {
     let state = app.state::<Presence>();
     let mut p = state.0.lock().map_err(|_| "Desktop preferences are busy.")?;

@@ -88,8 +88,9 @@ let manualCheckRunning = false;
 let acknowledgedCheck = false;
 let appApplyRunning = false;
 let appMoveRunning = false;
-/** The last move from Settings failed in a way no button here can fix, so Move is not offered again. */
-let moveDeadEnd = false;
+/** After a Settings move fails, the one step that screen offers: Move again, Open the copy in
+ *  Applications, or nothing when only the person or an administrator can fix it. */
+let moveNext: "move" | "open" | "none" = "move";
 const busyCheckMessage = "Finish the current operation, then check for updates again.";
 const updatingCheckMessage = "An app update or move is already in progress.";
 let nextAppApplyTick = 0;
@@ -235,7 +236,8 @@ function renderSettings(): void {
   const moveRequired = appPlatform === "darwin" && appUpdaterConfigured() && appUpdate?.moveRequired === true;
   const canRestart = !moveRequired && ["darwin", "win32"].includes(appPlatform) && appUpdate?.version && ["available", "ready", "failed"].includes(appUpdate.phase);
   el("restart-update").hidden = !canRestart;
-  el("move-update").hidden = !moveRequired || moveDeadEnd;
+  el("move-update").hidden = !moveRequired || moveNext === "none";
+  text("move-update", moveNext === "open" ? "Open Cotal from Applications" : "Move to Applications");
   const updateActionBusy = busy || loginActive || setupActive || appApplyRunning || appMoveRunning || appCheckRunning || manualCheckRunning;
   el<HTMLButtonElement>("restart-update").disabled = updateActionBusy;
   el<HTMLButtonElement>("move-update").disabled = updateActionBusy;
@@ -1282,6 +1284,8 @@ el("recover").addEventListener("click", () => {
   });
   // The space rides along so the copy reopened from Applications continues the setup the person chose.
   else if (recovery === "move") void invoke("move_to_applications", { forSetup: selectedSpace() || undefined }).catch(error => refusal(moveFailure(error)));
+  // Opens the copy already in Applications and quits this one; that copy is never replaced.
+  else if (recovery === "open") void invoke("open_installed_app").catch(error => refusal(moveFailure(error)));
   else void action(async () => { if (!keepNotAnswering) clearDetails(); await refresh(); });
 });
 /** The install request's progress lines all say "running"; only its result ends them, so the list resets. */
@@ -1505,12 +1509,14 @@ el("move-update").addEventListener("click", async () => {
   appMoveRunning = true;
   text("settings-message", "Moving Cotal to Applications…");
   renderSettings();
-  try { await invoke("move_to_applications", { forUpdate: true }); text("settings-message", ""); }
+  try { await invoke(moveNext === "open" ? "open_installed_app" : "move_to_applications", moveNext === "open" ? {} : { forUpdate: true }); text("settings-message", ""); }
   catch (error) {
     const failure = moveFailure(error);
-    // A failure no button here can fix (Cotal already in Applications, no permission, a copy that
-    // could not reopen) hides Move rather than offer a button that cannot work.
-    if (failure instanceof DaemonRefusal) { moveDeadEnd = refusalView(failure.code).action === "none"; text("settings-message", refusalView(failure.code).description); }
+    if (failure instanceof DaemonRefusal) {
+      const view = refusalView(failure.code);
+      moveNext = view.action === "open" ? "open" : view.action === "move" ? "move" : "none";
+      text("settings-message", view.description);
+    }
     else text("settings-message", error instanceof Error ? error.message : String(error));
   }
   finally { appMoveRunning = false; renderSettings(); }
