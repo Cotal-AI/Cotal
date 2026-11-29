@@ -64,11 +64,13 @@ type Reply = { ok: true; env: Record<string, string>; retire?: { dir: string }; 
   | ({ ok: false; pending: true; error?: string } & ConversationPending)
   | { ok: false; pending?: false; taken?: true; error?: string; refused?: "denied" | "expired" | "refused"; retryable?: boolean };
 
-async function savedApprovalFor(bindings: ReadonlyMap<string, NativeBinding>, plumbing: (args: string[]) => Promise<Reply>): Promise<string | undefined> {
+async function savedApprovalFor(bindings: ReadonlyMap<string, NativeBinding>, held: ReadonlyMap<string, Held>, plumbing: (args: string[]) => Promise<Reply>): Promise<string | undefined> {
   if (bindings.size !== 1) return undefined;
   const session = bindings.keys().next().value!;
+  const connected = () => [...held.values()].some((h) => h.session === session && !h.stopped);
+  if (connected()) return undefined;
   const reply = await plumbing(["saved-approval", "--session", session]);
-  return reply.ok && bindings.size === 1 && bindings.has(session) ? reply.savedApproval : undefined;
+  return reply.ok && bindings.size === 1 && bindings.has(session) && !connected() ? reply.savedApproval : undefined;
 }
 
 /** A bound session's request the person has not decided. The host replays it until the authority
@@ -348,7 +350,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
       if (h?.stopped) throw new Error(h.closing ? "This conversation is disconnecting from the mesh." : unfinished(id, h.unfinished ?? "it was interrupted"));
       return h?.conn;
     },
-    savedApproval: () => savedApprovalFor(bindings, plumbing),
+    savedApproval: () => savedApprovalFor(bindings, held, plumbing),
     close: (_account, id) => close(id),
     ...(o.participate ? { participate: (_account: string, connection: GatewayConnection) => o.participate!(connection) } : {}),
     sessionFor: (id) => held.get(id)?.session,

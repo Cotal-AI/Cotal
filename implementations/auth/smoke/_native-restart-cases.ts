@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import type { ChildProcess } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as wait } from "node:timers/promises";
@@ -9,16 +9,17 @@ import type { ApprovalAuthority } from "./_approval-authority.js";
 
 type Native = "claude" | "codex";
 type Reply = { text: string; error: boolean };
+type Gateway = { child: ChildProcess; call(name: string, args: Record<string, unknown>): Promise<Reply> };
 interface Observation {
   home: string;
   space: string;
   foreign: string;
+  openSpace: string;
   deviceHome: string;
   sessions: Map<string, string>;
-  gateway(names: string[], userHome: string, native: Native, cli?: string[]): Promise<{
-    child: ChildProcess;
-    call(name: string, args: Record<string, unknown>): Promise<Reply>;
-  }>;
+  gateway(names: string[], userHome: string, native: Native, cli?: string[]): Promise<Gateway>;
+  withCorruptRecord(enabled: boolean): void;
+  withChangedPins(enabled: boolean): void;
   stopped(child: ChildProcess, signal?: NodeJS.Signals): Promise<void>;
   record(session: string): { state: string; requestId: string; proof?: unknown; remote: { material?: { actor: string; lifecycleUid: string } } } | undefined;
   granted(actor: string): Promise<boolean>;
@@ -43,26 +44,82 @@ const cases = [
   { label: "explicit empty selection", next: { channels: [], capabilities: [] } },
   { label: "expired sign-in", expired: true, next: permissions },
   { label: "different native session", fork: true, next: permissions },
+  { label: "local mesh when saved space loses resume", unavailable: "resume", open: true, next: {} },
+  { label: "local mesh with expired sign-in and corrupt unrelated record", unavailable: "discovery", open: true, expired: true, corrupt: true, next: {} },
+  { label: "another signed-in space when saved space loses resume", unavailable: "resume", move: true, newRequest: true, next: {} },
+  { label: "another signed-in space when saved authority is unreachable", unavailable: "discovery", move: true, newRequest: true, next: {} },
+  { label: "saved space changed its event policy", unavailable: "policy", next: {} },
+  { label: "another signed-in space after saved policy changed", unavailable: "policy", move: true, newRequest: true, next: {} },
+  { label: "another signed-in space after saved pins changed", unavailable: "pins", move: true, newRequest: true, next: {} },
 ] as const;
 const connectionId = (reply: Reply) => /^connection_id: (\S+)$/m.exec(reply.text)?.[1];
 const modelReply = (reply: Reply) => reply.text.split("\n").filter((line) => !line.startsWith('{"v":1,"status":"pending"')).slice(0, 8);
 const build = [process.execPath, fileURLToPath(new URL("../../../bin/dist/cotal.js", import.meta.url))];
 
-async function observe(o: Observation, native: Native, test: {
+interface RestartCase {
   label: string; signal?: NodeJS.Signals; next: object; expired?: boolean; fork?: boolean;
-  rename?: boolean; move?: boolean; approvedLess?: boolean; resumes?: boolean;
-}, index: number, previousCli = build): Promise<void> {
+  rename?: boolean; move?: boolean; approvedLess?: boolean; resumes?: boolean; open?: boolean;
+  unavailable?: "resume" | "discovery" | "policy" | "pins"; corrupt?: boolean; newRequest?: boolean; proofless?: boolean;
+}
+
+function bindFixtureSession(o: Observation, id: string): void {
+  const path = join(o.home, `${id}.jsonl`);
+  writeFileSync(path, JSON.stringify({ type: "user", uuid: `before-${id}`, message: { role: "user", content: "before approval" }, timestamp: new Date().toISOString() }) + "\n");
+  o.sessions.set(id, path);
+}
+
+function observeReleaseSweep(home: string, cli: string): { argv: string[]; finished(): Promise<void> } {
+  const marker = join(home, "reap-finished"), wrapper = join(home, "observe-reap.sh");
+  // Preserve the CLI's parent for provision. Only the background reap needs its completion marked.
+  writeFileSync(wrapper, `marker=$1\ncli=$2\nshift 2\nif [ "$1 $2" = "app-identity reap" ]; then\n  "$cli" "$@"\n  result=$?\n  touch "$marker"\n  exit "$result"\nfi\nexec "$cli" "$@"\n`);
+  return { argv: ["sh", wrapper, marker, cli], async finished() {
+    const deadline = Date.now() + 60_000;
+    while (!existsSync(marker) && Date.now() < deadline) await wait(50);
+    assert(existsSync(marker), "the released CLI's background orphan sweep finished before restart");
+  } };
+}
+
+async function checkChangeAccess(g: Gateway, name: string, space: string, o: Observation): Promise<void> {
+  const resumed = await g.call("cotal_connect", { name, space });
+  const id = connectionId(resumed);
+  assert(id, resumed.text);
+  const departed = await g.call("cotal_disconnect", { connection_id: id });
+  assert(!departed.error, departed.text);
+  const changed = await g.call("cotal_connect", { name: `${name}_new`, space, capabilities: ["run"] });
+  assert(o.pendingOf(changed.text), changed.text);
+}
+
+function checkRestartReply(o: Observation, test: RestartCase, reply: Reply, id: string | undefined, oldId: string, live: boolean): void {
+  if (test.open) {
+    assert(id && id !== oldId && live && reply.text.includes(o.openSpace), reply.text);
+  } else if (test.resumes) {
+    assert(id && id !== oldId && live, reply.text);
+    if (test.approvedLess) {
+      assert.match(reply.text, /may join none/);
+      assert.doesNotMatch(reply.text, /#team\.>/);
+      assert.match(reply.text, /• capabilities: run$/m);
+      assert.doesNotMatch(reply.text, /• display: .*\/default$/m);
+    }
+  } else {
+    assert(reply.error && !o.pendingOf(reply.text), reply.text);
+    const reason = test.expired ? "Sign in again" : test.unavailable === "policy" ? "response changed the selected event policy"
+      : test.label === "explicit empty selection" ? "an explicit empty selection selects no permissions" : "This request differs from the saved approval.";
+    assert(reply.text.includes(reason), reply.text);
+    if (test.rename) assert(reply.text.includes("call `cotal_disconnect` with the returned connection ID"), reply.text);
+  }
+}
+
+async function observe(o: Observation, native: Native, test: RestartCase, index: number, previousCli = build, release?: string): Promise<void> {
   const { authority, space } = o;
   const session = `restart-${native}-${index}`;
   const name = `restart_${native}_${index}`;
   const fork = test.fork ? `${session}-fork` : session;
-  for (const id of new Set([session, fork])) {
-    const path = join(o.home, `${id}.jsonl`);
-    writeFileSync(path, JSON.stringify({ type: "user", uuid: `before-${id}`, message: { role: "user", content: "before approval" }, timestamp: new Date().toISOString() }) + "\n");
-    o.sessions.set(id, path);
-  }
+  for (const id of new Set([session, fork])) bindFixtureSession(o, id);
   const request = { name, space, ...permissions };
-  const first = await o.gateway([session], o.deviceHome, native, previousCli);
+  const originalLogin = loadIdpSession(o.home, o.idpUrl)!;
+  if (test.proofless) saveIdpSession(o.home, o.idpUrl, { token: originalLogin.token, expiresAt: originalLogin.expiresAt });
+  const sweep = release ? observeReleaseSweep(o.home, previousCli[0]!) : undefined;
+  const first = await o.gateway([session], o.deviceHome, native, sweep?.argv ?? previousCli);
   const asked = await first.call("cotal_connect", request);
   const pending = o.pendingOf(asked.text);
   assert(pending && !asked.error, asked.text);
@@ -74,20 +131,26 @@ async function observe(o: Observation, native: Native, test: {
   assert(before?.remote.material && oldId, opened.text);
   const { actor } = before.remote.material;
   assert(await o.granted(actor), opened.text);
-  if (previousCli !== build) {
-    assert(!before.proof, "the approval came from the release that writes no proof");
-    // Let the connector's background orphan sweep finish while its current consumer is alive.
-    await wait(1500);
+  if (release) {
+    assert.equal(!!before.proof, release !== "0.180.0" && !test.proofless, "the released CLI wrote the expected approval record");
+    await sweep?.finished();
   }
   await o.stopped(first.child, test.signal);
   const savedAfterExit = o.record(session)?.requestId === before.requestId;
+  if (test.proofless) saveIdpSession(o.home, o.idpUrl, originalLogin);
   const login = loadIdpSession(o.home, o.idpUrl)!;
   if (test.expired) saveIdpSession(o.home, o.idpUrl, { ...login, expiresAt: 1 });
+  if (test.unavailable === "resume") authority.availability.resume = false;
+  if (test.unavailable === "discovery") authority.availability.unavailableSpace = space;
+  if (test.unavailable === "policy") authority.availability.withheldSpace = space;
+  if (test.unavailable === "pins") o.withChangedPins(true);
+  if (test.corrupt) o.withCorruptRecord(true);
   try {
-    const second = await o.gateway([fork], o.deviceHome, native, build);
-    const requests = authority.requests.size, deletes = authority.counts.deletes, probes = authority.counts.resumeProbes;
+    const comparison = process.env.NATIVE_RESTART_COMPARISON_CLI;
+    const second = await o.gateway([fork], o.deviceHome, native, comparison ? [comparison] : build);
+    const requests = authority.requests.size, probes = authority.counts.resumeProbes;
     const previous = await second.call("cotal_connection_status", { connection_id: oldId });
-    const reply = await second.call("cotal_connect", { name: test.rename ? `${name}_new` : name, space: test.move ? o.foreign : space, ...test.next });
+    const reply = await second.call("cotal_connect", { name: test.rename ? `${name}_new` : name, space: test.open ? o.openSpace : test.move ? o.foreign : space, ...test.next });
     const id = connectionId(reply);
     const saved = o.record(session);
     const retained = await o.granted(actor);
@@ -99,54 +162,87 @@ async function observe(o: Observation, native: Native, test: {
       originalGrantRetained: retained, proofBeforeExit: !!before.proof,
     }));
     assert(previous.error && previous.text.startsWith("CONNECTION_REQUIRED"), previous.text);
-    if (previousCli !== build) {
-      assert(o.pendingOf(reply.text) && !retained && !id, reply.text);
-      if (savedAfterExit) assert(reply.text.includes("The previous approval has no resume proof."), reply.text);
+    if (release) {
+      assert.doesNotMatch(reply.text, /no resume proof/);
+      if (release === "0.180.0" && test.signal === "SIGTERM") {
+        assert(!savedAfterExit && o.pendingOf(reply.text) && !retained && !id, reply.text);
+      } else {
+        assert(savedAfterExit && id && id !== oldId && live && retained && saved?.requestId === before.requestId, reply.text);
+        assert.deepEqual(saved.remote.material, before.remote.material);
+        assert.equal(authority.requests.size, requests);
+      }
     } else {
       const expectedChannels = test.approvedLess ? "none" : "#team.> (read-post)";
       const expectedCapabilities = test.approvedLess ? "run" : "run, spawn";
-      if (test.fork || test.expired) assert(!previous.text.includes("Saved approval:"), previous.text);
+      if (test.fork || test.expired || test.unavailable) assert(!previous.text.includes("Saved approval:"), previous.text);
       else {
         for (const expected of [`name "${name}", space "${space}"`, `Channels: ${expectedChannels}.`,
           `Role: ${test.approvedLess ? "none" : "default"}.`, `Capabilities: ${expectedCapabilities}.`]) assert(previous.text.includes(expected), previous.text);
       }
       assert(savedAfterExit && saved?.requestId === before.requestId && retained, reply.text);
       assert.deepEqual(saved.remote.material, before.remote.material);
-      assert.equal(authority.counts.deletes, deletes, "a reconnect must never retire a valid approval");
-      if (test.fork) assert(!id && o.pendingOf(reply.text) && authority.requests.size === requests + 1, reply.text);
+      if (test.fork || test.newRequest) {
+        assert(!id && o.pendingOf(reply.text) && authority.requests.size === requests + 1, reply.text);
+        if (test.newRequest) {
+          assert(reply.text.includes(o.foreign), reply.text);
+          authority.availability.resume = true;
+          delete authority.availability.withheldSpace;
+          delete authority.availability.unavailableSpace;
+          if (test.unavailable === "pins") o.withChangedPins(false);
+          const replay = await second.call("cotal_connect", { name, space: o.foreign });
+          assert.equal(o.pendingOf(replay.text)?.requestId, o.pendingOf(reply.text)?.requestId, replay.text);
+        }
+      }
       else {
         assert.equal(authority.requests.size, requests, "a reconnect must not create another approval request");
-        if (test.resumes) {
-          assert(id && id !== oldId && live, reply.text);
-          assert(authority.counts.resumeProbes > probes, "the authority verified the saved approval");
-          if (test.approvedLess) assert(reply.text.includes("may join none") && !reply.text.includes("#team.>"), reply.text);
-        } else {
-          assert(reply.error && !o.pendingOf(reply.text), reply.text);
-          const reason = test.expired ? "Sign in again" : test.label === "explicit empty selection" ? "an explicit empty selection is not a reconnect request" : "This request differs from the saved approval.";
-          assert(reply.text.includes(reason), reply.text);
-        }
+        checkRestartReply(o, test, reply, id, oldId, live);
+        if (test.resumes) assert(authority.counts.resumeProbes > probes, "the authority verified the saved approval");
       }
     }
     if (id) {
+      const wrong = await second.call("cotal_connection_status", { connection_id: oldId });
+      assert(wrong.error && !wrong.text.includes("Saved approval:"), wrong.text);
       const departed = await second.call("cotal_disconnect", { connection_id: id });
       assert(!departed.error, departed.text);
     }
+    if (test.rename) await checkChangeAccess(second, name, space, o);
     await o.stopped(second.child);
   } finally {
     if (test.expired) saveIdpSession(o.home, o.idpUrl, login);
+    authority.availability.resume = true;
+    delete authority.availability.withheldSpace;
+    delete authority.availability.unavailableSpace;
+    if (test.corrupt) o.withCorruptRecord(false);
+    if (test.unavailable === "pins") o.withChangedPins(false);
   }
 }
 
-export async function observeNativeRestarts(o: Observation): Promise<void> {
+export async function observeNativeRestarts(o: Observation, host?: string, group?: string): Promise<void> {
   const release = process.env.NATIVE_RESTART_LEGACY_CLI;
   if (!release) {
-    for (const native of ["claude", "codex"] as const)
-      for (const [index, test] of cases.entries()) await observe(o, native, test, index);
+    assert(host === "claude" || host === "codex");
+    if (group === "reconnect") {
+      const session = `fresh-empty-${host}`;
+      bindFixtureSession(o, session);
+      const g = await o.gateway([session], o.deviceHome, host, build);
+      for (const space of [o.space, o.openSpace]) {
+        const empty = await g.call("cotal_connect", { name: "first_connection", space, channels: [] });
+        assert(empty.error && empty.text.includes("target's default selection") && !o.pendingOf(empty.text), empty.text);
+      }
+      await o.stopped(g.child);
+    }
+    for (const [index, test] of cases.entries()) {
+      if ((group === "availability") !== ("unavailable" in test)) continue;
+      await observe(o, host, test, index);
+    }
     return;
   }
   const native = process.env.NATIVE_RESTART_HOST;
   const signal = process.env.NATIVE_RESTART_SIGNAL;
   assert(native === "claude" || native === "codex");
   assert(signal === "SIGTERM" || signal === "SIGKILL");
-  await observe(o, native, { label: `0.180.0 approval then main after ${signal}`, signal, next: permissions }, cases.length, [release]);
+  const version = process.env.NATIVE_RESTART_RELEASE ?? "0.180.0";
+  const proofless = process.env.NATIVE_RESTART_PROOFLESS === "1";
+  await observe(o, native, { label: `${version} ${proofless ? "proofless " : ""}approval then current CLI after ${signal}`,
+    signal, proofless, next: version === "0.180.0" || proofless ? permissions : {} }, cases.length, [release], version);
 }

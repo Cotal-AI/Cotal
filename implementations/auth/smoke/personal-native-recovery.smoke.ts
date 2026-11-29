@@ -41,10 +41,12 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
   process.stdin.on("end", end);
   process.on("SIGTERM", end);
 } else {
-  const modes = process.argv.includes("--restart-matrix") ? ["restart"]
-    : process.argv.includes("--resume-approval") ? ["resume"] : ["basic", "resume", "restart"];
+  const restartModes = process.env.NATIVE_RESTART_LEGACY_CLI ? ["restart"] : ["claude", "codex"].flatMap((host) =>
+    ["reconnect", "availability"].map((group) => `restart:${host}:${group}`));
+  const modes = process.argv.includes("--restart-matrix") ? restartModes
+    : process.argv.includes("--resume-approval") ? ["resume"] : ["basic", "resume", ...restartModes];
   for (const mode of modes) {
-  const resumeCases = mode !== "basic", restartMatrix = mode === "restart";
+  const resumeCases = mode !== "basic", restartMatrix = mode.startsWith("restart");
   const { spawn } = await import("node:child_process");
   const { createHash, generateKeyPairSync } = await import("node:crypto");
   const { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } = await import("node:fs");
@@ -107,6 +109,8 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
   await new Promise<void>((resolve) => idp.listen(0, "127.0.0.1", resolve));
   const idpUrl = `http://127.0.0.1:${(idp.address() as import("node:net").AddressInfo).port}/auth`;
   let broker: Child | undefined;
+  let openBroker: Child | undefined;
+  let releaseOpenBroker: (() => void) | undefined;
   let authService: Child | undefined;
   let releaseBroker: (() => void) | undefined;
   const gateways: Child[] = [];
@@ -272,7 +276,28 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
     if (restartMatrix) {
       retirement.driverRan = true;
       const { observeNativeRestarts } = await import("./_native-restart-cases.js");
-      await observeNativeRestarts({ home, space, foreign, deviceHome, sessions, gateway, stopped, record, granted, pendingOf, authority, idpUrl });
+      const openSpace = `recovery-open-${process.pid}`;
+      if (!process.env.NATIVE_RESTART_LEGACY_CLI) {
+        const openRoot = join(home, "open-workspace"), openPort = await pickFreePort();
+        const openServers = `nats://127.0.0.1:${openPort}`;
+        mkdirSync(join(openRoot, ".cotal", "agents"), { recursive: true });
+        writeFileSync(join(openRoot, ".cotal", "agents", "default.md"), "---\nname: default\nsubscribe: []\n---\nLocal fixture.\n");
+        openBroker = spawn("nats-server", ["-js", "-a", "127.0.0.1", "-p", String(openPort), "-sd", join(home, "open-js")], { stdio: "ignore" });
+        releaseOpenBroker = teardownOnSignal(openBroker, home);
+        await until(() => isReachable(openServers), "owned open broker did not bind");
+        await setupSpaceStreams({ servers: openServers, space: openSpace });
+        recordMesh({ space: openSpace, server: openServers, root: openRoot, mode: "open", origin: "manual", ts: new Date().toISOString() });
+      }
+      const corrupt = recordDir("corrupt-unrelated-session");
+      const originalPins = findMesh(space)!;
+      const withChangedPins = (enabled: boolean) => recordMesh(enabled ? { ...originalPins, server: "nats://127.0.0.1:1" } : originalPins);
+      const withCorruptRecord = (enabled: boolean) => {
+        if (!enabled) return rmSync(corrupt, { recursive: true, force: true });
+        mkdirSync(corrupt, { mode: 0o700 });
+        writeFileSync(join(corrupt, "identity.json"), "not a conversation record", { mode: 0o600 });
+      };
+      const [, native, group] = mode.split(":");
+      await observeNativeRestarts({ home, space, foreign, openSpace, deviceHome, sessions, gateway, stopped, record, granted, pendingOf, authority, idpUrl, withCorruptRecord, withChangedPins }, native, group);
       continue;
     }
 
@@ -643,6 +668,8 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
     for (const child of [...gateways, ...holders]) await stopped(child, "SIGKILL");
     for (const endpoint of endpoints.reverse()) await endpoint.stop().catch(() => {});
     await stopped(authService);
+    await stopped(openBroker);
+    releaseOpenBroker?.();
     await stopped(broker);
     releaseBroker?.();
     await authority.close();

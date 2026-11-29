@@ -297,10 +297,11 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
       if (h?.stopped) throw new Error(h.closing ? "This conversation is disconnecting from the mesh." : unfinished(id, h.unfinished ?? "it was interrupted"));
       return h?.conn;
     },
-    async savedApproval(thread) {
+    savedApproval: (thread) => serial(async () => {
+      if ([...held.values()].some((h) => h.thread === thread && !h.stopped)) return undefined;
       const reply = await plumbing(["saved-approval", "--session", thread], lastCwd);
       return reply.ok ? reply.savedApproval : undefined;
-    },
+    }),
     close: (account, id) => (owned(account, id) ? close(id) : Promise.resolve(false)),
     threadFor: (id) => held.get(id)?.thread,
     async closeAll() {

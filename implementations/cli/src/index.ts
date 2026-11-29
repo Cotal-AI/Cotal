@@ -663,10 +663,10 @@ const baseCommands: Command[] = [
     kind: "command",
     name: "app-identity",
     group: "Agents",
-    // Machine-facing: the Claude connector's local server runs it; nobody types it.
+    // Machine-facing: the native connectors' local servers run it.
     hidden: true,
-    summary: "open or retire one Claude app conversation's identity on a local mesh (plumbing)",
-    positionals: "<provision|retire>",
+    summary: "Manage or inspect a native conversation identity (plumbing).",
+    positionals: "<provision|retire|reap|saved-approval>",
     flags: appIdentityFlags,
     run: appIdentity,
   },

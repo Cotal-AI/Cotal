@@ -549,7 +549,7 @@ export function registerCotalGatewayTools(
       } catch (e) {
         const lists = [input.channels, input.capabilities].filter(Array.isArray);
         const empty = host.savedApproval && options.space && input.role === undefined && lists.length > 0 && lists.every((list) => list.length === 0);
-        const message = empty ? "an explicit empty selection is not a reconnect request. Omit the permission arguments to take back a saved approval" : errorText(e);
+        const message = empty ? "an explicit empty selection selects no permissions. Omit the permission arguments to use the target's default selection or this conversation's saved approval, if one applies" : errorText(e);
         return refuse(`cotal_connect: ${message}. Nothing was connected.`);
       }
       const rawSpace = "space" in input && typeof input.space === "string" ? input.space : undefined;

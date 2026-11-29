@@ -353,15 +353,18 @@ If the signed-in space supports conversation approval resume, reopen the same na
 and call `cotal_connect` with the saved name and space. Omit `channels`, `role` and `capabilities`
 to take back only what the person approved, even if they edited the original proposal. The
 original proposal and an exact restatement of the approved selection also work. An explicitly
-empty selection is refused, as is a different name, space or selection. Those calls keep the
-approval and do not ask the person again. Disconnect first if you intend to change it.
+empty selection is refused. A different name or selection is refused without removing the saved
+approval. If the saved space can still resume it, a request to join another signed-in space is
+also refused. To change access, reconnect, call `cotal_disconnect` with the returned ID, then
+connect with the new request. If the saved space cannot resume, you can request a separate
+approval in another signed-in space. A saved approval does not block a connection to a local mesh.
 An old `connection_id` is refused. When the connector can identify this conversation's saved approval,
 the refusal names its approved access and how to reconnect. Use the new ID that `cotal_connect` returns.
 The connector keeps an owner-private proof on this computer and requires an unexpired local sign-in
 for the account that requested the approval. The authority checks that the approval is still valid
-each time the conversation resumes. An approval made before 0.183.0 has no resume proof and needs
-one fresh approval after upgrading and restarting. If the old server retired it on exit, there is
-no saved approval to describe.
+each time the conversation resumes. An approval made before 0.183.0 has no resume proof. If its
+record and grant survive a crash, an identical request can still reconnect. A clean exit on an
+older release can retire the grant and leave no approval to reuse.
 The connector does not carry approval to a fork with a new native session ID or use a copied proof
 on another computer. With the default layout, a copy of the Cotal home
 includes both the proof and the device key. Anyone who also has the original computer's public OS

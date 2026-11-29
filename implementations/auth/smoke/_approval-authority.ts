@@ -57,7 +57,7 @@ export interface ApprovalAuthority {
   /** `slow` retirements each answer after 35 s, past the client's own request deadline. */
   readonly retirement: { driverRan: boolean; slow: number; served: number };
   /** Temporarily stop advertising resume or answering retirement for a live test. */
-  readonly availability: { resume: boolean; retirement: boolean; humanSession: boolean; resumeReply?: { status: 429 | 503; retryAfter?: string } };
+  readonly availability: { resume: boolean; retirement: boolean; humanSession: boolean; withheldSpace?: string; unavailableSpace?: string; resumeReply?: { status: 429 | 503; retryAfter?: string } };
   /** Serve a mesh's discovery and identities, and record it in the workspace as a signed-in mesh.
    *  `exchange` is the auth service's public exchange URL; `local` issues into a real ledger. */
   addMesh(mesh: {
@@ -134,6 +134,8 @@ export async function startApprovalAuthority(o: { home: string; human: string })
       const discovery = /^\/s\/([^/]+)\/\.well-known\/cotal-mesh$/.exec(url.pathname);
       if (req.method === "GET" && discovery && meshes.has(discovery[1]!)) {
         const bundle = meshes.get(discovery[1]!)!.bundle;
+        if (availability.unavailableSpace === discovery[1]) return send(503, {});
+        if (availability.withheldSpace === discovery[1]) return send(200, { ...bundle, policy: { events: "required", eventPayloads: "withheld" } });
         if (availability.resume) return send(200, bundle);
         const capabilities = { ...bundle.cloudCapabilities as Record<string, unknown> };
         delete capabilities.conversationResume;

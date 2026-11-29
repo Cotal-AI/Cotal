@@ -3,7 +3,7 @@ import { closeSync, existsSync, fsyncSync, lstatSync, openSync, readFileSync, re
 import { basename, dirname, join, resolve } from "node:path";
 import {
   acquireLock, assertLifecycleToken, canonicalJson, checkConversationApprovalDecision, checkConversationApprovalPending, checkConversationPendingAnswer,
-  checkConversationSelection, conversationApprovalRefusal, conversationGrant, deprovisionAgent, mintCreds, mkSecretDir, newIdentity,
+  checkConversationSelection, conversationApprovalRefusal, conversationGrant, deprovisionAgent, isReachable, mintCreds, mkSecretDir, newIdentity,
   principalKey, provisionAgentDurables, processStartToken, registry, resolveAuthProvider, writeSecretFileAtomic, type AuthProvider,
   type ConversationApprovalPending, type ConversationApprovalRefusal, type ConversationGrant, type ConversationPending, type ConversationSelection,
 } from "@cotal-ai/core";
@@ -216,21 +216,31 @@ export async function provisionUserApp(
   // hosts cannot open different identities for the same native conversation at the same time.
   const sessionLock = acquireLock(join(root, `session-${hash(session)}.lock`), { waitMs: 0 });
   try {
-    for (const entry of readdirSync(root)) {
-      const dir = join(root, entry);
-      if (!isUserAppDir(dir) || !existsSync(join(dir, RECORD))) continue;
-      const previous = read(dir);
-      if (previous.session !== session || previous.space === target.space) continue;
-      if (previous.proof && !matchesResumeBinding(previous, previous.proof)) continue;
-      assertSavedApprovalSpace(previous, target.space);
-      if (previous.consumer.pid !== process.ppid && !consumerGone(previous.consumer))
-        throw new Error("this native conversation still has a live consumer on another space; disconnect it before choosing another");
-      // A pending request or a dead consumer must finish its exact retirement before a new target
-      // receives a request. Failure keeps the old record and sends nothing to the new authority.
-      await retireUserApp(dir);
-    }
+    await prepareOtherSpaces(session, target.space);
     return await provisionOnSpace(target, name, session, events, selection);
   } finally { sessionLock.release(); }
+}
+
+/** Check all conflicts before retiring pending or non-resumable records. Keep ready proofs when
+ * their own space cannot confirm resume. A connection elsewhere still needs its own approval. */
+async function prepareOtherSpaces(session: string, space: string): Promise<void> {
+  const records = [...savedSessionRecords(session)];
+  const targetHasRequest = records.some(({ record }) => record.space === space && record.state !== "retiring");
+  const retire: string[] = [];
+  for (const { dir, record } of records) {
+    if (record.space === space) continue;
+    if (record.consumer.pid !== process.ppid && !consumerGone(record.consumer))
+      throw new Error("this native conversation still has a live consumer on another space; disconnect it before choosing another");
+    if (record.state === "ready" && record.proof && record.remote?.material?.approval) {
+      if (!targetHasRequest && await savedSpaceCanResume(record)) {
+        requireResumeLogin(record);
+        throw savedApprovalMismatch(record);
+      }
+    } else {
+      retire.push(dir);
+    }
+  }
+  for (const dir of retire) await retireUserApp(dir);
 }
 
 async function provisionOnSpace(
@@ -415,10 +425,6 @@ async function prepareSavedIdentity(dir: string, expected: {
     }
   }
   if (previous.session !== expected.session || previous.trust !== expected.trust) return {};
-  if (authority?.resume && authority.approval && !previous.proof && previous.state === "ready" && previous.remote?.material?.approval && consumerGone(previous.consumer)) {
-    await retireUserApp(dir);
-    return { reason: "The previous approval has no resume proof. The person needs to approve this connection once more." };
-  }
   // Resolve the old request before replacing it. If approval raced us, retire the exact identity.
   if (changed && previous.state === "creating" && previous.remote && !previous.remote.material) {
     if (previous.consumer.pid !== process.ppid && !consumerGone(previous.consumer))
@@ -442,16 +448,22 @@ function savedApprovalDescription(record: SavedIdentity): string | undefined {
 }
 
 function savedApprovalMismatch(record: SavedIdentity): Error {
-  return new Error(`This request differs from the saved approval. Nothing was connected or changed. ${savedApprovalDescription(record) ?? "The saved identity was retained."}`);
+  return new Error(`This request differs from the saved approval. Nothing was connected. The saved approval was retained. ${savedApprovalDescription(record) ?? ""} ` +
+    "To change access or identity, reconnect with the saved approval, call `cotal_disconnect` with the returned connection ID, then connect with the new request.");
 }
 
-function assertSavedApprovalSpace(record: SavedIdentity, space?: string): void {
-  if (record.space === space || record.state !== "ready" || !record.proof || !record.remote?.material?.approval || !matchesResumeBinding(record, record.proof)) return;
-  requireResumeLogin(record);
-  throw savedApprovalMismatch(record);
+async function savedSpaceCanResume(record: SavedIdentity): Promise<boolean> {
+  if (!record.accountKey || !record.proof || !record.remote?.material || !resumeToken({ ...record, proof: record.proof })) return false;
+  try {
+    const target = await resolveTargetOrThrow({ space: record.space, readOnly: true });
+    if (trust(target) !== record.trust || !await isReachable(target.server)) return false;
+    const authority = requireResumeAuthority(record, await discoverConversationAuthority(target));
+    checkConversationMaterial(record.remote.material, authority, record.requestId, record.selection, approvalExpectation(record.remote));
+    return true;
+  } catch { return false; }
 }
 
-function* savedSessionApprovals(session: string | undefined): Iterable<SavedIdentity> {
+function* savedSessionRecords(session: string | undefined): Iterable<{ dir: string; record: SavedIdentity }> {
   if (!session || !/^[A-Za-z0-9_-]{1,128}$/.test(session)) return;
   const root = identityRoot();
   if (!existsSync(root)) return;
@@ -459,21 +471,19 @@ function* savedSessionApprovals(session: string | undefined): Iterable<SavedIden
   for (const entry of readdirSync(root)) {
     const dir = join(root, entry);
     if (!isUserAppDir(dir) || !existsSync(join(dir, RECORD))) continue;
-    const record = read(dir);
-    if (record.session === session && entry === hash(`${record.space}\0${session}`) && record.state === "ready" && record.proof && matchesResumeBinding(record, record.proof)) yield record;
+    let record: SavedIdentity;
+    try { record = read(dir); } catch { continue; }
+    if (record.session === session && entry === hash(`${record.space}\0${session}`) && (!record.proof || matchesResumeBinding(record, record.proof))) yield { dir, record };
   }
 }
 
 /** Return guidance only for the bound native session on the approving account and device. */
-export function savedUserAppApproval(session: string | undefined): string | undefined {
-  const [record, other] = savedSessionApprovals(session);
+export async function savedUserAppApproval(session: string | undefined): Promise<string | undefined> {
+  const [record, other] = [...savedSessionRecords(session)].map(({ record }) => record)
+    .filter((record) => record.state === "ready" && record.proof && record.remote?.material?.approval);
   if (!record?.proof || !record.accountKey || other) return undefined;
   requireResumeLogin(record);
-  return resumeToken({ ...record, proof: record.proof }) ? savedApprovalDescription(record) : undefined;
-}
-
-export function assertNoSavedUserAppApproval(session: string | undefined): void {
-  for (const record of savedSessionApprovals(session)) assertSavedApprovalSpace(record);
+  return await savedSpaceCanResume(record) ? savedApprovalDescription(record) : undefined;
 }
 
 function requireResumeLogin(record: SavedIdentity): void {
