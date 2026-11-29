@@ -354,6 +354,8 @@ async function recoverInterruptedRun(
       assert.match(recoveryLogs[0]!, /retrying automatic recovery/);
       assert.equal(resumedLogs.length, 0, resumedLogs.join("\n"));
       await remote!.manager.stop();
+      // An issuance already on the wire still has to be refused. The loop then sees the stop and leaves the note.
+      await wait(1_000);
       const noted = readInterruptedRunRecovery(interruptedRunRecoveryDir(recoveryRoot, a.space));
       const row = noted.notes.find((item) => item.runId === runId);
       if (row === undefined) throw new Error("the stop left no note of the released run");
