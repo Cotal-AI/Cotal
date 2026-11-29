@@ -340,7 +340,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       emit({ v: 1, event: "result", ok: true, result: { version: opts.version, machine: defaultComputerName(), platform: platform(), arch: arch(), release: release(), memoryBytes: totalmem() } });
       return;
     }
-    // Answered here, before the service is looked up, so Check now works with it stopped or not set up (#11267).
+    // Answered here, before the service is looked up, so Check now works with it stopped or not set up.
     if (req.op === "update-latest") {
       emit({ v: 1, event: "result", ok: true, result: await readLatestRelease() });
       return;

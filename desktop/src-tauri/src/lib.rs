@@ -36,7 +36,7 @@ pub enum DesktopRequest {
     UpdateCheck {},
     #[serde(rename = "update-release")]
     UpdateRelease { version: String },
-    /// The newest released desktop version, read from the release feed without the background service (#11267).
+    /// The newest released desktop version, read from the release feed without the background service.
     #[serde(rename = "update-latest")]
     UpdateLatest {},
     #[serde(rename = "update-settings")]

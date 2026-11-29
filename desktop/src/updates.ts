@@ -68,7 +68,7 @@ export function updatePolicy(channel: UpdateStatus["channel"], platform: string,
   return { label: "Notify me about updates", description: "Automatic installation is unavailable for this installation. Install a new version yourself." };
 }
 
-/** The Linux Updates row (#11267), from the app's own feed read. The failure, when there is one, sits in the
+/** The Linux Updates row, from the app's own feed read. The failure, when there is one, sits in the
  *  row and replaces the last-check time, so it is next to Check now and never at the bottom of the page. */
 export function linuxUpdateRow(release: { version?: string; failure?: string; checkedAt: number } | undefined, current: string, now = new Date()): { summary: string; lastCheck: string; available?: string } {
   if (!release) return { summary: `Version ${current}`, lastCheck: "Not checked yet" };

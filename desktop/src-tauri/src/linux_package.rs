@@ -1,4 +1,4 @@
-//! How this Linux install was packaged (#11267), so Check now's download button names the right file.
+//! How this Linux install was packaged, so Check now's download button names the right file.
 //! Each package carries its own marker, written at build time: the deb installs
 //! `/usr/lib/Cotal/package-format` containing `deb`, the rpm the same path containing `rpm`
 //! (tauri.linux.conf.json). Nothing asks dpkg or rpm at run time.

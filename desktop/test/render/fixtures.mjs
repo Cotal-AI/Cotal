@@ -73,6 +73,7 @@ export function nativeStub(scenario) {
       // The bridge answers update-latest before it looks for the service, as bin/daemon/desktop.ts does.
       if (request.op === "update-latest") {
         state.linuxChecks = (state.linuxChecks ?? 0) + 1;
+        if (state.latestBridgeError) return fail("OPERATION_FAILED", state.latestBridgeError);
         return ok(state.linuxFeedFailure ? { failure: state.linuxFeedFailure, checkedAt: Date.now() } : { version: state.linuxFeedVersion ?? "0.156.0", checkedAt: Date.now() });
       }
       if (request.op === "update-release") return ok({ assets: state.missingAsset ? [] : state.releaseAssets ?? [{ name: "Cotal_0.161.0_aarch64.dmg", url: "https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/Cotal_0.161.0_aarch64.dmg" }] });
@@ -139,7 +140,7 @@ export function nativeStub(scenario) {
       }
       if (state.serviceStopped && request.op === "status") state.stoppedStatusChecks = (state.stoppedStatusChecks ?? 0) + 1;
       if (state.serviceStopped) return { v: 1, event: "result", ok: false, error: { code: "NOT_RUNNING", message: "The background service is installed but stopped. Choose Start service to start it.", detail: { installed: true, ...(state.stoppedByYou || state.explicitStop ? { stopped: "by-you" } : {}) } } };
-      if (!state.installed) return fail("NOT_RUNNING", "The daemon is not running. Install its background service first.");
+      if (!state.installed) return fail("NOT_RUNNING", "The background service is not running on this computer. Choose Start service to set it up and start it.");
       const statusPayload = () => ({ state: "ready", version: state.version ?? "0.156.0", managers: state.managers ?? (state.accountAction || state.readyAccountSpaces ? state.account.spaces.filter(row => row.desired).map(row => ({ ...manager(), space: row.space })) : state.connected ? [manager()] : []), ...(state.omitAgents ? {} : { agents: state.agents ?? [] }), ...(state.agentTerminal ? { agentTerminal: true } : {}), ...(state.update ? { update: state.update } : {}), ...(state.account && !state.signedOut ? { account: state.account } : {}), ...(state.signedOut ? { account: { mode: "signed-out", hostSupport: "unknown", spaces: [] } } : {}), ...(state.diskFull ? { diskFull: true } : {}), ...(state.generation ? { generation: state.generation } : {}), ...(state.recovery ? { recovery: state.recovery } : {}), ...state.statusFields, ...(!state.recovery && state.serviceOwner && state.appManagement === "other-copy" ? { recovery: { reason: "another-installation", owner: { kind: state.serviceOwner.kind } } } : {}) });
       if ((request.op === "status" || request.op === "status-watch") && state.offline) return fail(state.offlineCode ?? "UNREACHABLE", "The background service did not answer. Check the host connection before retrying.");
       if (request.op === "status") { state.statusRequests = (state.statusRequests ?? 0) + 1; if (state.missingAfterSignIn && state.signedIn && state.statusRequests > 1) state.installed = false; return ok(statusPayload()); }
@@ -670,6 +671,7 @@ export const scenarios = [
       assert.equal(await read("#settings-message"), "");
       await page.waitForFunction(() => document.querySelector("#settings-download").textContent === "Download update");
       assert.equal(await page.locator("#settings-download-row").isVisible(), true);
+      assert.equal(await page.locator("#settings-download-copy").isVisible(), false, "a known format needs no reason beside the button");
       const state = await page.evaluate(() => window.__renderState);
       assert.equal(state.linuxChecks, 1);
       assert.equal(state.serviceUpdateChecks ?? 0, 0, "Check now never asks the stopped service");
@@ -699,6 +701,31 @@ export const scenarios = [
       assert.equal(await page.locator("#settings-download-row").isVisible(), false);
       assert.equal(await page.evaluate(() => window.__renderState.serviceUpdateChecks ?? 0), 0);
     } },
+  // The bridge itself can't answer: still a failed check in the Updates row, never only at the bottom of the page.
+  { name: "linux-check-now-bridge-fails", state: { installed: true, signedIn: true, connected: true, platform: "linux", arch: "x64", update: undefined,
+      latestBridgeError: "The operation could not be completed, and no success is assumed. Settings shows the background service log." },
+    act: async page => { await page.click("#view-settings"); await page.click("#check-updates"); },
+    expect: async page => {
+      await page.waitForFunction(() => !document.querySelector("#check-updates").disabled);
+      const read = id => page.locator(id).textContent();
+      assert.equal(await read("#settings-update-summary"), "The update check failed.");
+      assert.equal(await read("#settings-last-check"), "Cotal could not check for updates. The operation could not be completed, and no success is assumed. Settings shows the background service log.");
+      assert.equal(await page.locator("#settings-download-row").isVisible(), false);
+    } },
+  // A service the system stopped (not you) is NOT_RUNNING: Settings says so and its one button starts it.
+  { name: "linux-settings-service-not-running", state: { installed: true, signedIn: true, connected: true, serviceStopped: true, platform: "linux", arch: "x64", update: undefined },
+    act: async page => { await page.click("#view-settings"); },
+    expect: async page => {
+      await page.waitForFunction(() => !document.querySelector("#settings-service-row").hidden);
+      const read = id => page.locator(id).textContent();
+      const copy = await read("#settings-service-copy");
+      assert.equal(copy, "The background service is not running, so agents can't run on this computer.");
+      assert.equal(await read("#settings-service-fix"), await read("#recover"), "the same one button the main window offers");
+      assert.doesNotMatch(await page.locator("#settings-panel").innerText(), /daemon/i);
+      await page.click("#settings-service-fix");
+      await page.waitForFunction(() => (window.__renderState.powerRequests ?? []).length > 0 || (window.__renderState.installRequests ?? 0) > 0);
+      assert.equal(await page.locator("#connection-view").isVisible(), true);
+    } },
   // A copy whose package carries no format marker (an AppImage, a build folder) is never offered a guessed file.
   { name: "linux-check-now-format-unknown", state: { installed: true, signedIn: true, connected: true, serviceStopped: true, realUpdateCheckGate: true, platform: "linux", arch: "x64", update: undefined,
       linuxFeedVersion: "0.161.0", releaseAssets: ["Cotal_0.161.0_amd64.deb", "Cotal-0.161.0-1.x86_64.rpm"].map(name => ({ name, url: `https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/${name}` })) },
@@ -708,7 +735,8 @@ export const scenarios = [
       const read = id => page.locator(id).textContent();
       assert.equal(await read("#settings-update-summary"), "Version 0.161.0 is available.");
       assert.equal(await read("#settings-download"), "Open release page");
-      assert.equal(await read("#settings-download-copy"), "Version 0.161.0. Cotal couldn't tell how it was installed, so the release page lists every download.");
+      assert.equal(await read("#settings-download-copy"), "Cotal couldn't tell how it was installed, so the release page lists every download.");
+      assert.equal(await page.locator("#settings-download-copy").isVisible(), true, "the reason is shown, not only in the DOM");
       await page.click("#settings-download");
       await page.waitForFunction(() => window.__renderState.browserOpens === 1);
       assert.equal(await page.evaluate(() => window.__renderState.openedUrls.at(-1)), "https://github.com/Cotal-AI/Cotal/releases/tag/v0.161.0");

@@ -187,13 +187,17 @@ let releaseVersion: string | undefined;
 let releaseLoading: string | undefined;
 let releaseFailed: string | undefined;
 let installerMessage: string | undefined;
-/** Linux has no built-in updater, so Check now reads the release feed directly (#11267): the newest version
+/** Linux has no built-in updater, so Check now reads the release feed directly: the newest version
  *  and the failure or the time of the last check. The background service is never asked. */
 let linuxRelease: { version?: string; failure?: string; checkedAt: number } | undefined;
 /** How this Linux copy was installed, from the marker its own package carries. Undefined when it can't be told. */
 let linuxPackage: "deb" | "rpm" | undefined;
 async function linuxReleaseCheck(): Promise<void> {
-  const [latest, format] = await Promise.all([request({ op: "update-latest" }), invoke<string | null>("linux_package_format").catch(() => null)]);
+  const [latest, format] = await Promise.all([
+    // A bridge that can't answer at all is still a failed check, shown in the Updates row like any other.
+    request({ op: "update-latest" }).catch((error: unknown) => ({ failure: `Cotal could not check for updates. ${error instanceof Error ? error.message : String(error)}`, checkedAt: Date.now() })),
+    invoke<string | null>("linux_package_format").catch(() => null),
+  ]);
   linuxRelease = latest as NonNullable<typeof linuxRelease>;
   linuxPackage = format === "deb" || format === "rpm" ? format : undefined;
 }
@@ -310,7 +314,9 @@ function renderSettings(): void {
   const download = offered && releaseVersion === offered ? installerLink(offered, appPlatform, appArch, releaseAssets, linuxPackage) : undefined;
   for (const id of ["update-download", "settings-download"]) { text(id, download?.label ?? "Checking release…"); el<HTMLButtonElement>(id).disabled = !download; }
   el("settings-download-row").hidden = moveRequired || !!canRestart || !available;
-  text("settings-download-copy", !available ? "" : linuxFormatUnknown() ? `Version ${offered}. ${UNKNOWN_INSTALL}, so the release page lists every download.` : `Version ${offered}. Installer availability is checked when opened.`);
+  text("settings-download-copy", !available ? "" : linuxFormatUnknown() ? `${UNKNOWN_INSTALL}, so the release page lists every download.` : `Version ${offered}. Installer availability is checked when opened.`);
+  // Only a reason the person needs is shown beside the button; the version is already in the row above.
+  el("settings-download-copy").toggleAttribute("data-reason", Boolean(available) && linuxFormatUnknown());
   text("settings-account", [accountHost(accountProvider()), shownAccountLabel(computerAccount?.label, computerAccount?.sub)].filter(Boolean).join(" · "));
   renderAccountActions();
   el("settings-panel").classList.toggle("confirming-account", !!pendingAccountAction);
@@ -642,7 +648,7 @@ function showStage(next: Stage, focus = false): void {
       text("refusal-detail", `App version ${appVersion ?? "unknown"} · background service ${daemonVersion === "Unavailable" ? "unknown" : daemonVersion}.`); el("details").hidden = false;
     }
   }
-  // #11267: Settings says a stopped or missing service in plain words, with the same one button the main
+  // Settings says a stopped or missing service in plain words, with the same one button the main
   // window offers. The button runs it there, where its progress and result are shown.
   const serviceDown = !!recovery && (issue === "SERVICE_STOPPED" || issue === "NOT_RUNNING") && recovery.action !== "none";
   el("settings-service-row").hidden = !serviceDown;
@@ -1306,7 +1312,7 @@ el("login-form").addEventListener("submit", (event) => {
     }
   });
 });
-// The Settings copy of the service button (#11267) runs the main window's recovery, then shows it there.
+// The Settings copy of the service button runs the main window's recovery, then shows it there.
 el("settings-service-fix").addEventListener("click", () => {
   if (el<HTMLButtonElement>("recover").disabled || el("recovery-panel").hidden) return;
   selectView("view-connection");

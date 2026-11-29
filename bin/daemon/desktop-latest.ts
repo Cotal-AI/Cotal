@@ -1,5 +1,5 @@
 /**
- * The newest released desktop version, read straight from the release feed (#11267). Linux has no
+ * The newest released desktop version, read straight from the release feed. Linux has no
  * built-in updater, so the window asks for this instead of the background service's update check, and
  * it works with the service stopped or not set up. It reads the same `desktop-latest.json` the macOS and
  * Windows updater reads and uses only its `version`. Nothing is downloaded or installed.
@@ -16,6 +16,9 @@ export const FEED_FAILURE = {
 } as const;
 
 const MAX_FEED_BYTES = 256 * 1024;
+/** GitHub answers the feed from github.com and redirects to its asset store. No other host is ever read. */
+export const FEED_HOSTS: readonly string[] = ["github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"];
+const MAX_REDIRECTS = 3;
 
 /** The feed's version, or undefined when the body is not a feed naming a plain x.y.z version. */
 export function feedVersion(body: string): string | undefined {
@@ -26,16 +29,26 @@ export function feedVersion(body: string): string | undefined {
 }
 
 /**
- * Reads the feed. GitHub answers `latest/download` with a redirect to its asset store, so redirects are
- * followed, but only over https. The read is bounded in time and size, and every failure is a sentence.
+ * Reads the feed. The address is fixed; GitHub answers it with redirects to its asset store, which are
+ * followed by hand: at most three, each over https to a host on FEED_HOSTS, never anywhere else. The read
+ * is bounded in time and size, and every failure is a sentence.
  */
 export async function readLatestRelease(fetchImpl: typeof fetch = fetch, now = () => Date.now(), timeoutMs = 15_000): Promise<LatestRelease> {
-  let response: Response;
+  const signal = AbortSignal.timeout(timeoutMs);
+  let response: Response | undefined;
+  let address = DESKTOP_FEED;
   try {
-    response = await fetchImpl(DESKTOP_FEED, { headers: { Accept: "application/json", "User-Agent": "Cotal-desktop" }, signal: AbortSignal.timeout(timeoutMs), redirect: "follow" });
+    for (let hop = 0; ; hop++) {
+      const url = new URL(address);
+      if (url.protocol !== "https:" || !FEED_HOSTS.includes(url.hostname) || url.username || url.password || url.port) return { failure: FEED_FAILURE.unreadable, checkedAt: now() };
+      response = await fetchImpl(url, { headers: { Accept: "application/json", "User-Agent": "Cotal-desktop" }, signal, redirect: "manual" });
+      if (response.status < 300 || response.status > 399) break;
+      await response.body?.cancel().catch(() => {});
+      const location = response.headers.get("location");
+      if (!location || hop >= MAX_REDIRECTS) return { failure: FEED_FAILURE.unreadable, checkedAt: now() };
+      address = new URL(location, url).href;
+    }
   } catch { return { failure: FEED_FAILURE.unreachable, checkedAt: now() }; }
-  // A redirect may only land on https: never a downgrade to plain http.
-  if (response.redirected && !response.url.startsWith("https://")) { await response.body?.cancel().catch(() => {}); return { failure: FEED_FAILURE.unreadable, checkedAt: now() }; }
   if (!response.ok) { await response.body?.cancel().catch(() => {}); return { failure: FEED_FAILURE.answered, checkedAt: now() }; }
   let body = "";
   try {
