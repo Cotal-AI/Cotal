@@ -182,7 +182,12 @@ function stagePackedCli(assert: typeof strictAssert, repo: string, home: string,
   cpSync(join(cliSource, "dist"), join(cliPkg, "dist"), { recursive: true });
   cpSync(join(cliSource, "package.json"), join(cliPkg, "package.json"));
   symlinkSync(join(cliSource, "node_modules"), join(cliPkg, "node_modules"), "dir");
-  return join(installed, "dist/cotal.js");
+  const entry = join(installed, "dist/cotal.js");
+  const bin = join(home, "prefix/bin");
+  mkdirSync(bin);
+  symlinkSync(entry, join(bin, "cotal"));
+  env.PATH = `${bin}:${env.PATH ?? ""}`;
+  return entry;
 }
 
 function filesWithTimes(root: string): Array<[string, number, number]> {
