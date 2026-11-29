@@ -39,8 +39,8 @@ export function readSettings(path: string, app: string): SettingsFile {
   const errors: ParseError[] = [];
   const value: unknown = text.trim() ? parse(text, errors, { allowTrailingComma: true }) : {};
   const first = errors[0];
-  if (first) throw new Error(`${path} is not valid ${app} settings (${printParseErrorCode(first.error)} at offset ${first.offset}), so Cotal left it alone. Fix it, then run \`cotal setup\` again.`);
-  if (!isObject(value)) throw new Error(`${path} does not hold a settings object, so Cotal left it alone. Fix it, then run \`cotal setup\` again.`);
+  if (first) throw new Error(`${path} is not valid ${app} settings (${printParseErrorCode(first.error)} at offset ${first.offset}), so Cotal left it alone. Fix it, then retry the original command.`);
+  if (!isObject(value)) throw new Error(`${path} does not hold a settings object, so Cotal left it alone. Fix it, then retry the original command.`);
   return { path, text, value };
 }
 
@@ -48,7 +48,7 @@ export function readSettings(path: string, app: string): SettingsFile {
 export function objectAt(file: SettingsFile, key: string): Record<string, unknown> {
   const found = file.value[key];
   if (found === undefined) return {};
-  if (!isObject(found)) throw new Error(`${file.path} has a "${key}" that is not an object, so Cotal left it alone. Fix it, then run \`cotal setup\` again.`);
+  if (!isObject(found)) throw new Error(`${file.path} has a "${key}" that is not an object, so Cotal left it alone. Fix it, then retry the original command.`);
   return found;
 }
 
@@ -115,12 +115,12 @@ export function writeSettings(file: SettingsFile, changes: readonly SettingsChan
       closeSync(fd);
     }
     const now = existsSync(target) ? readSettingsText(target) : undefined;
-    if (now !== file.text) throw new Error(`${file.path} changed while Cotal was editing it, so Cotal left the new version alone. Run \`cotal setup\` again.`);
+    if (now !== file.text) throw new Error(`${file.path} changed while Cotal was editing it, so Cotal left the new version alone. Review the changes, then retry the original command.`);
     renameSync(tmp, target);
   } catch (e) {
     rmSync(tmp, { force: true });
     const code = (e as NodeJS.ErrnoException).code;
-    if (code === "EACCES" || code === "EPERM" || code === "EROFS") throw new Error(`Cotal may not write ${file.path} (${code}). Make it writable, then run \`cotal setup\` again.`);
+    if (code === "EACCES" || code === "EPERM" || code === "EROFS") throw new Error(`Cotal may not write ${file.path} (${code}). Check write access to the settings file and its folder, then retry the original command.`);
     throw e;
   }
   return { changed: true, ...(backup ? { backup } : {}) };
