@@ -2,7 +2,8 @@
  * The first command a launch hands its agent (SPEC 13.22), with no broker. The launch file is read
  * once and removed. The command lane queues the command before any other under the id its spawn
  * named, holds it while the harness runs no commands yet, and ends it refused with the harness's
- * cause when the harness cannot run it.
+ * cause when the harness cannot run it. The held command counts against the queue's cap, and the
+ * lane takes one command at a time however many calls the connector makes.
  *
  * Run: pnpm smoke:first-command
  */
@@ -10,7 +11,7 @@ import { existsSync, statSync, writeFileSync } from "node:fs";
 import { mock } from "node:test";
 import { discardLaunchArtifacts, firstCommandId, type CommandState, type FirstCommand } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { CommandRefused, FIRST_COMMAND_READY_MS, createCommandLane, type AgentCommand, type CommandDispatcher, type CommandLane } from "../src/agent-commands.js";
+import { CommandRefused, FIRST_COMMAND_READY_MS, MAX_QUEUED_COMMANDS, createCommandLane, type AgentCommand, type CommandDispatcher, type CommandLane } from "../src/agent-commands.js";
 import { firstCommandEnv, takeFirstCommand } from "../src/first-command.js";
 
 const { check, finish } = createSuite();
@@ -129,6 +130,67 @@ mock.timers.enable({ apis: ["setInterval", "Date"] });
   const s = await stateOf(lane);
   check("closing the lane refuses a held first command as unavailable", s.kind === "refused" && s.code === "unavailable", s);
 }
+{
+  // The held first command counts against the cap, also in the moment the harness becomes ready and
+  // before the lane's poll releases it, so the agent never holds more than the cap waiting.
+  let cause: string | undefined = "not yet";
+  const h = harness({ unsupported: () => cause });
+  const lane = createCommandLane(h.dispatcher, () => {}, FIRST);
+  cause = undefined;
+  const accepted: string[] = [];
+  let refusal: unknown;
+  for (let i = 0; i < MAX_QUEUED_COMMANDS + 2; i++) {
+    try { accepted.push(((await call(lane, "command", { target: "command", name: `c${i}` })) as { id: string }).id); }
+    catch (e) { refusal = e; break; }
+  }
+  const states = await Promise.all([FIRST.id, ...accepted].map((id) => stateOf(lane, id)));
+  check(`with the first command held, the cap admits ${MAX_QUEUED_COMMANDS - 1} more and refuses the next as resource-exhausted`,
+    accepted.length === MAX_QUEUED_COMMANDS - 1 && (refusal as { code?: string })?.code === "resource-exhausted"
+    && states.length === MAX_QUEUED_COMMANDS && states.every((st) => st.kind === "queued"), { accepted: accepted.length, refusal: String(refusal) });
+  lane.close();
+}
 mock.timers.reset();
+
+// ---- one take at a time -------------------------------------------------------------------------
+{
+  // A harness that answers only when told: every call the connector makes while one is taken waits.
+  const gates: (() => void)[] = [];
+  const started: string[] = [];
+  const dispatcher: CommandDispatcher = {
+    targets: new Set(["command"]),
+    async list() { return []; },
+    dispatch: (c) => new Promise<void>((resolve) => { started.push(c.name); gates.push(resolve); }),
+  };
+  const lane = createCommandLane(dispatcher, () => {});
+  const ids: string[] = [];
+  for (let i = 0; i < 3; i++) ids.push(((await call(lane, "command", { target: "command", name: `n${i}` })) as { id: string }).id);
+  const outcomes = [lane.dispatchNext(), lane.dispatchNext(), lane.dispatchNext(), lane.dispatchNext()];
+  await new Promise((r) => setImmediate(r));
+  const kinds = async () => (await Promise.all(ids.map((id) => stateOf(lane, id)))).map((st) => st.kind);
+  check("four calls at once take one command: one is taken, two still wait", started.length === 1 && same(await kinds(), ["taken", "queued", "queued"]), { started, kinds: await kinds() });
+  gates.shift()!();
+  await new Promise((r) => setImmediate(r));
+  check("once the harness answers, the next call takes the next command, and still only one is taken", started.length === 2 && same(await kinds(), ["started", "taken", "queued"]), { started, kinds: await kinds() });
+  gates.shift()!();
+  await new Promise((r) => setImmediate(r));
+  gates.shift()!();
+  const settled = await Promise.all(outcomes);
+  check("each command ran once, in order, and the call left over answers empty", same(started, ["n0", "n1", "n2"]) && same(settled, ["dispatched", "dispatched", "dispatched", "empty"]), { started, settled });
+  check("with nothing queued, dispatchNext answers empty at once", (await Promise.race([lane.dispatchNext(), new Promise((r) => setTimeout(() => r("waited"), 50))])) === "empty");
+}
+{
+  // A take that fails does not stop the next one.
+  let first = true;
+  const ran: string[] = [];
+  const dispatcher: CommandDispatcher = {
+    targets: new Set(["command"]),
+    async list() { return []; },
+    async dispatch(c) { ran.push(c.name); if (first) { first = false; throw new Error("the harness dropped the call"); } },
+  };
+  const lane = createCommandLane(dispatcher, () => {});
+  for (const name of ["a", "b"]) await call(lane, "command", { target: "command", name });
+  const both = await Promise.all([lane.dispatchNext(), lane.dispatchNext()]);
+  check("a take that fails ends its command unknown, and the next call still takes the next one", same(both, ["failed", "dispatched"]) && same(ran, ["a", "b"]), { both, ran });
+}
 
 finish();

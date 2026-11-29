@@ -17,7 +17,8 @@ import {
 
 /** A `commands` or `usage` reply waits at most this long for the harness. */
 export const COMMAND_LIST_MS = 10_000;
-/** How many commands and turns may be queued at once. */
+/** How many commands and turns may wait at once. The first command a launch handed the agent counts
+ *  while it is held, so at most this many plus the one taken are not ended. */
 export const MAX_QUEUED_COMMANDS = 8;
 /** How many ended commands the agent remembers. An older id is `not-found`. */
 export const ENDED_COMMANDS_KEPT = 32;
@@ -102,8 +103,9 @@ export type CommandDispatch = "empty" | "dispatched" | "failed";
 export interface CommandQueue {
   /** How many commands are queued. */
   readonly queued: number;
-  /** Take the oldest queued command and hand it to the dispatcher. It is taken before the dispatch is
-   *  awaited, so two calls never take one command. */
+  /** Take the oldest queued command and hand it to the dispatcher. One command is taken at a time:
+   *  a call made while one is taken waits until it ends, then takes the next, so two calls never take
+   *  one command and at most one is taken. With nothing queued it answers `empty` at once. */
   dispatchNext(): Promise<CommandDispatch>;
 }
 
@@ -127,6 +129,25 @@ const what = (e: Entry) => ("turn" in e.job ? "the turn" : `the ${e.job.command.
 function cut(text: string, max: number): string {
   const chars = [...text];
   return chars.length <= max ? text : `${chars.slice(0, max - 1).join("")}…`;
+}
+
+/** Mark `e` taken, hand it to the dispatcher, and end it with what the harness did: started when it
+ *  accepted, refused when it refused, unknown when it failed in another way. */
+async function runEntry(e: Entry | undefined, dispatcher: CommandDispatcher | undefined, end: (e: Entry, state: CommandState) => void): Promise<CommandDispatch> {
+  if (!e) return "empty";
+  e.state = { kind: "taken" };
+  try {
+    if ("turn" in e.job) await dispatcher!.turn!(e.job.turn);
+    else await dispatcher!.dispatch(e.job.command);
+    end(e, { kind: "started" });
+    return "dispatched";
+  } catch (err) {
+    const message = String((err as Error)?.message ?? err);
+    end(e, err instanceof CommandRefused
+      ? { kind: "refused", code: err.code, message: cut(message, AGENT_COMMAND_MESSAGE_MAX) }
+      : { kind: "unknown", code: "internal", message: cut(`the harness failed, so ${what(e)} may have started: ${message}`, AGENT_COMMAND_MESSAGE_MAX) });
+    return "failed";
+  }
 }
 
 function within<T>(work: () => Promise<T>, ms: number): Promise<T> {
@@ -191,6 +212,8 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
   let held: Entry | undefined;
 
   const queued = (): Entry[] => [...entries.values()].filter((e) => e.state.kind === "queued" && e !== held);
+  // What the cap counts: every entry waiting, the held first command included.
+  const waiting = (): number => [...entries.values()].filter((e) => e.state.kind === "queued").length;
   const known = (id: string): Entry => {
     const e = entries.get(id);
     if (!e) throw refused("not-found", `command ${id} is not known to this agent`);
@@ -226,7 +249,7 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
 
   function enqueue(job: Entry["job"]): CommandOutput {
     if (closed) throw refused("unavailable", "this agent is stopping");
-    if (queued().length >= MAX_QUEUED_COMMANDS) throw refused("resource-exhausted", `${MAX_QUEUED_COMMANDS} commands and turns are already queued`);
+    if (waiting() >= MAX_QUEUED_COMMANDS) throw refused("resource-exhausted", `${MAX_QUEUED_COMMANDS} commands and turns are already queued`);
     let id: string;
     do id = Array.from(randomBytes(26), (b) => B32[b & 31]).join(""); while (entries.has(id));
     entries.set(id, { id, job, state: { kind: "queued" } });
@@ -269,6 +292,12 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
     }
   }
 
+  /** Take the oldest queued entry, hand it to the dispatcher, and end it with what the harness did. */
+  const take = (): Promise<CommandDispatch> => runEntry(queued()[0], dispatcher, end);
+  // The last call to dispatchNext, which the next one waits for, and how many calls have not settled.
+  let taking: Promise<unknown> = Promise.resolve();
+  let inFlight = 0;
+
   function cancel({ id }: CommandIdInput): CommandStateOutput {
     const e = known(id);
     if (e.state.kind === "queued") end(e, { kind: "cancelled" });
@@ -292,21 +321,14 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
       return queued().length;
     },
     async dispatchNext() {
-      const e = queued()[0];
-      if (!e) return "empty";
-      e.state = { kind: "taken" };
-      try {
-        if ("turn" in e.job) await dispatcher!.turn!(e.job.turn);
-        else await dispatcher!.dispatch(e.job.command);
-        end(e, { kind: "started" });
-        return "dispatched";
-      } catch (err) {
-        const message = String((err as Error)?.message ?? err);
-        end(e, err instanceof CommandRefused
-          ? { kind: "refused", code: err.code, message: cut(message, AGENT_COMMAND_MESSAGE_MAX) }
-          : { kind: "unknown", code: "internal", message: cut(`the harness failed, so ${what(e)} may have started: ${message}`, AGENT_COMMAND_MESSAGE_MAX) });
-        return "failed";
-      }
+      // Nothing queued answers `empty` at once, whatever is in flight. A call with no other in flight
+      // takes the oldest entry before it returns, as a connector closing the lane right after expects.
+      // Any other call waits for the calls before it to settle, so at most one entry is taken.
+      if (queued().length === 0) return "empty";
+      const next = inFlight === 0 ? take() : taking.then(take);
+      inFlight++;
+      taking = next.catch(() => undefined).finally(() => { inFlight--; });
+      return next;
     },
     close() {
       closed = true;
