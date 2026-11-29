@@ -43,10 +43,11 @@ import { drainAndClose } from "@cotal-ai/core";
 import { randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import {
-  readInterruptedRunRecovery, recoveryHttpStatus, recoveryRetryAfterSeconds, updateInterruptedRunRecovery,
+  readInterruptedRunRecovery, recoveryHttpStatus, updateInterruptedRunRecovery,
   type InterruptedRunRecovery, type InterruptedRunRecoveryRead,
 } from "./interrupted-run-recovery.js";
-import { ClosedConnectionError, ConnectionError, credsAuthenticator, RequestError, TimeoutError, type NatsConnection } from "@nats-io/transport-node";
+import { interruptedRunRetryWaitMs, retryInterruptedRun } from "./interrupted-run-retry.js";
+import { credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
 import {
@@ -200,8 +201,6 @@ const TAKE_BACK_RETRY_DELAYS_MS = [1_000, 5_000, 30_000] as const;
 const INTERRUPTED_RUN_RETRY_DELAYS_MS = [0, ...TAKE_BACK_RETRY_DELAYS_MS, ...Array<number>(32).fill(60_000)];
 /** How long automatic recovery of one released run may keep trying, matching the retry schedule. */
 const INTERRUPTED_RUN_RETRY_WINDOW_MS = 30 * 60 * 1000;
-/** A rate-limit answer names its own wait. Recovery never waits longer than one ordinary gap. */
-const INTERRUPTED_RUN_RATE_LIMIT_WAIT_MS = 60_000;
 /** How many launches (start or resume) may be in their activation wait at once. Each holds a
  *  standing connection and a minted credential; past this a caller is refused `resource-exhausted`
  *  before anything is written, rather than letting a burst of starts pin unbounded connections for
@@ -1467,28 +1466,6 @@ export class RunHosting {
       await drainAndClose(nc);
     }
   }
-}
-
-function retryInterruptedRun(error: unknown): boolean {
-  const request = error instanceof RequestError ? error : error instanceof Error ? error.cause : undefined;
-  if (recoveryHttpStatus(error) === 501) return false;
-  return error instanceof TimeoutError || error instanceof ConnectionError || error instanceof ClosedConnectionError
-    || (request instanceof RequestError && request.isNoResponders())
-    || (error instanceof EpEnvelopeError && (error.code === "unavailable" || error.code === "resource-exhausted"))
-    || recoveryHttpStatus(error) === 429;
-}
-
-/** How long a retry may sleep before the window ends. A rate-limit answer waits for the time it
- *  named, never longer than one ordinary gap and never past the window. Anything else returns the
- *  time left, so the caller can tell a closed window from a retry. */
-function interruptedRunRetryWaitMs(error: unknown, until: number): number {
-  const left = until - Date.now();
-  if (left <= 0) return 0;
-  if (recoveryHttpStatus(error) !== 429) return left;
-  const seconds = recoveryRetryAfterSeconds(error);
-  const asked = seconds !== undefined && seconds >= 1
-    ? Math.min(seconds * 1000, INTERRUPTED_RUN_RATE_LIMIT_WAIT_MS) : INTERRUPTED_RUN_RATE_LIMIT_WAIT_MS;
-  return Math.min(asked, left);
 }
 
 /** A validation problem without its rendered source frame (the caller holds the source). */
