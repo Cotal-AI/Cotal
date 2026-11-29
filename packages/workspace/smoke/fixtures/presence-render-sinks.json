@@ -36,6 +36,7 @@
       "kind": "derived-output",
       "anchor": "`${name}: ${status}${activity ? `. ${activity}` : \"\"}`",
       "class": "honest-text",
+      "rationale": "The overview names a working status, unknown progress, and the reported activity separately.",
       "proof": {
         "path": "extensions/connector-core/smoke/gateway.smoke.ts",
         "anchor": "check(\"overview names a working agent with unknown progress and its reported activity\""
@@ -52,7 +53,8 @@
       "path": "extensions/connector-core/src/tool-overview.ts",
       "kind": "derived-output",
       "anchor": "`${lastKnown}${present.length} ${present.length === 1 ? \"agent\" : \"agents\"} present.`",
-      "class": "presence-only-glyph/count"
+      "class": "presence-only-glyph/count",
+      "rationale": "Counts present agents and labels a last-known snapshot without making a progress claim."
     },
     {
       "path": "extensions/connector-core/src/tool-overview.ts",
@@ -66,6 +68,7 @@
       "kind": "derived-output",
       "anchor": "`${lastKnown}${peerLine(candidates[0], true)}`",
       "class": "honest-text",
+      "rationale": "The targeted read uses the same honest status wording and discloses last-known data.",
       "proof": {
         "path": "extensions/connector-core/smoke/gateway.smoke.ts",
         "anchor": "check(\"the agent filter reports only the matching agent's presence and activity\""
