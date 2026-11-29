@@ -51,6 +51,7 @@ let runRecovery: "idp" | "idp-unsupported" | "idp-rate" | "connection" | "issuer
 let recoveryRunId: string | undefined;
 let recoveryRoot = "";
 const recoveryFailures: string[] = [];
+let recoveryRetryNoted = false;
 let permanentRefusals = 0;
 const idp = createServer(async (req, res) => {
   if (req.url === "/api/auth/token" && runRecovery === "idp") {
@@ -60,9 +61,15 @@ const idp = createServer(async (req, res) => {
     return;
   }
   if (req.url === "/api/auth/token" && runRecovery === "idp-unsupported") {
-    recoveryFailures.push(recoveryFailures.length ? `retried at ${Date.now()}` : "IdP HTTP 501");
-    if (recoveryFailures.length > 1) runRecovery = undefined;
-    else { res.writeHead(501).end("plain"); return; }
+    // A token read is shared by every run still recovering. Answer 501 until this run
+    // logs its retry, so an earlier run cannot spend the one refusal.
+    if (!recoveryRetryNoted) {
+      recoveryFailures.push(`IdP HTTP 501 at ${Date.now()}`);
+      res.writeHead(501).end("plain");
+      return;
+    }
+    recoveryFailures.push(`retried at ${Date.now()}`);
+    runRecovery = undefined;
   }
   if (req.url === "/api/auth/token" && runRecovery === "idp-rate") {
     // The identity provider retries a 429 once itself. The third read is recovery's.
@@ -213,6 +220,7 @@ async function recoverInterruptedRun(
   onWait?: () => Promise<void>,
 ) {
   recoveryFailures.length = 0;
+  recoveryRetryNoted = false;
   saveIdpSession(homeCotalDir(), `${origin}/api/auth`, { token: "fixture-session", expiresAt: Math.floor(Date.now() / 1000) + 600, sub: "keyed-human" });
   async function until<T>(description: string, observe: () => Promise<T | undefined>, ms: number): Promise<T> {
     const end = Date.now() + ms;
@@ -249,6 +257,7 @@ async function recoverInterruptedRun(
       || line.includes(`the "released" status was recorded after the broker became available`)
       || line.includes("released - JournalAppendRejected"));
     if (line.includes(runId) && /retrying automatic recovery|could not resume after the broker interruption/.test(line)) recoveryLogs.push(line);
+    if (line.includes(runId) && line.includes("retrying automatic recovery") && line.includes("HTTP 501")) recoveryRetryNoted = true;
     if (line.includes(runId) && line.includes("resumed on endpoint")) resumedLogs.push(line);
     log(...args);
   };
@@ -317,7 +326,8 @@ async function recoverInterruptedRun(
       return;
     }
     if (outcome === "idp-unsupported") {
-      await until("the identity-provider server error was not retried", async () => recoveryFailures.length >= 2 ? true : undefined, 40_000);
+      await until("the identity-provider server error was not retried", async () =>
+        recoveryLogs[0] && recoveryFailures.some((row) => row.startsWith("retried")) ? true : undefined, 40_000);
       assert.match(recoveryLogs[0]!, /retrying automatic recovery/);
       console.log("PASS one HTTP 501 from the identity provider was retried as a server error");
       return;
