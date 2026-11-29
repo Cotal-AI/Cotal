@@ -1111,6 +1111,19 @@ importers:
         specifier: workspace:*
         version: link:../smoke-kit
 
+  packages/owner-session:
+    dependencies:
+      '@cotal-ai/core':
+        specifier: workspace:*
+        version: link:../core
+    devDependencies:
+      '@cotal-ai/smoke-kit':
+        specifier: workspace:*
+        version: link:../smoke-kit
+      esbuild:
+        specifier: ^0.28.1
+        version: 0.28.1
+
   packages/seat:
     dependencies:
       '@lydell/node-pty':
