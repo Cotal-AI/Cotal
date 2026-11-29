@@ -42,6 +42,8 @@ import { serviceDefinitionStore } from "../src/lib/service-definitions.js";
 import { checkInheritedPipeCleanup } from "./_foreground-pipe-fixture.js";
 import { assertSmokeSandboxDown, emitSentinel, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 
+process.env.DO_NOT_TRACK = "1";
+
 if (process.platform === "win32") {
   await windowsHangupCell();
   emitSentinel({ passed: 1, failed: 0 });
