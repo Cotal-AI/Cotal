@@ -173,6 +173,9 @@ At `regular` the event also carries:
 | `shell` | string or `null` | The basename of `SHELL`. |
 | `terminal` | string or `null` | `TERM_PROGRAM` as set. |
 
+When `chat` exits 3 from its close report, regular telemetry says whether the report was missing or
+whether connection closure or retirement was not confirmed. It omits the local close text.
+
 ## The `install` event
 
 Sent at `regular` only, at most once per UTC day, before that day's first `command` event. It
