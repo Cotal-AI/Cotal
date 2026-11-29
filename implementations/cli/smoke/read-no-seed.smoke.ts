@@ -203,6 +203,23 @@ channels:
 }
 
 {
+  const { xdg, run } = sandbox();
+  const dir = join(xdg, "cotal", "extensions");
+  mkdirSync(dirname(dir), { recursive: true });
+  writeFileSync(dir, "blocking file");
+  const ino = lstatSync(dir).ino;
+  for (const [args, status, code] of [[["ext", "list", "--json"], 2, "CONFLICT"], [["version", "--json"], 4, "OPERATION_PARTIAL"]] as const) {
+    const r = run([...args]);
+    const receipt = JSON.parse(r.stdout);
+    const diagnosis = receipt.warnings?.[0]?.message ?? receipt.error?.message;
+    check(`${args[0]} identifies a file occupying the extensions folder without treating the manifest as corrupt`,
+      r.status === status && receipt.error?.code === code && diagnosis?.includes("a file occupies the extensions folder") &&
+      receipt.error.remedy.includes(`move ${dir} aside to an unused name`) && receipt.error.remedy.includes("restore the original extensions folder") && !r.stdout.includes("ext seed --repair") &&
+      lstatSync(dir).ino === ino && readFileSync(dir, "utf8") === "blocking file", shown(r));
+  }
+}
+
+{
   const { home, xdg, run } = sandbox();
   const root = join(xdg, "cotal", "extensions");
   const manifest = join(root, "extensions.json");

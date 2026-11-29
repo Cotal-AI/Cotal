@@ -435,9 +435,12 @@ the next connect with no restart, and evicts the principal's live connections. I
 takes no `--yes`, because a later grant gives the actor access again under a new lifecycle. It reports
 `verified gone` only when the delivery daemon's eviction result names the principal and shows a
 complete scan with no connection left; any other result prints `live-connection eviction INCOMPLETE`
-with its counts, or with the reason the result was not accepted. Managed-agent rows
-(written by the spawn path) live in a disjoint row space this command never touches. See
-[identity & auth](identity-and-auth.mdx).
+with its counts, or with the reason the result was not accepted. The spawn path writes managed-agent
+rows separately from interactive rows. `actor revoke` and `auth revoke` leave managed grants unchanged
+and name the step for the agent's launch. For a Manager seat, run the printed `cotal stop` command.
+For a remote Manager seat, that command names its Manager with `--on`. Exit a running foreground
+agent normally to remove its grant. No command revokes a grant left by a killed foreground launch,
+and the grant does not expire. See [identity & auth](identity-and-auth.mdx).
 
 
 ## doctor [#doctor]
@@ -561,6 +564,7 @@ A run with no findings says so in its heading only when nothing else is printed.
 file needs attention, or a credential is unbounded by request, the heading starts `No findings;` and
 names each, such as `2 exported credential files need attention`. The exit code stays 0.
 If doctor cannot list the selected space's agent credential directory, it names the directory and reports how to check access. It does not report an empty inventory.
+If a regular file occupies that directory, doctor reports `CONFLICT`. Move the file aside and restore the original directory if there was one before rerunning the check.
 Missing local signing trust is not inferred to mean an open or healthy mesh. An unreadable renewal
 record prevents a complete healthy verdict. Locally ordered older incarnation files are labeled as
 file observations, never proof of a live successor or permission to delete or respawn an agent.

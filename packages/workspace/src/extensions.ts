@@ -5,7 +5,7 @@ import { shellPath } from "./local-record-source.js";
 import { codeSpan, windowsShellWord } from "./text-wrap.js";
 import { CommandFailure } from "./output.js";
 import { fileURLToPath } from "node:url";
-import type { Command, CommandExample, Connector, Extension, ExtensionRef, FlagSpec, HarnessInstall, OutputMode, Subcommand } from "@cotal-ai/core";
+import { oneLine, type Command, type CommandExample, type Connector, type Extension, type ExtensionRef, type FlagSpec, type HarnessInstall, type OutputMode, type Subcommand } from "@cotal-ai/core";
 import { checkedHarnessInstall } from "./harness-install.js";
 import { connectorConfigDir } from "./connector-retention.js";
 import { inspectLock } from "./advisory-lock.js";
@@ -206,8 +206,14 @@ export function loadExtensionsManifest(): ExtensionsManifest {
     if (code === "EACCES" || code === "EPERM") throw new CommandFailure("refused", "PERMISSION_DENIED", `cannot read the extensions manifest at ${p} (${code})`, {
       target: { path: p }, remedy: "restore this account's read access to the extensions manifest and its path, then retry", cause: e,
     });
-    if (code === "ENOENT" && !lstatSync(p, { throwIfNoEntry: false })) return { extensions: [] };
     if (code === "ENOTDIR" && globalConfigDirProblem()) return { extensions: [] };
+    if (code === "ENOTDIR" || code === "ENOENT") {
+      const dir = dirname(p);
+      if (lstatSync(dir, { throwIfNoEntry: false })?.isFile()) throw new CommandFailure("refused", "CONFLICT", "a file occupies the extensions folder", {
+        target: { path: dir }, remedy: `move ${oneLine(dir)} aside to an unused name, restore the original extensions folder if one existed, then retry`,
+      });
+      if (code === "ENOENT" && !lstatSync(p, { throwIfNoEntry: false })) return { extensions: [] };
+    }
     throw new CorruptExtensionsManifestError(p, (e as Error).message);
   }
   const m = parsed as ExtensionsManifest | null;
