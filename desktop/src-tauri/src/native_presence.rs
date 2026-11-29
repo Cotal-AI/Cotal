@@ -9,7 +9,7 @@ pub struct Presence(pub Mutex<Preferences>, pub Option<String>);
 
 /// The one sentence family for a Mac copy that runs from a temporary place. The webview's
 /// TEMPORARY_COPY in desktop/src/model.ts says the same.
-#[cfg(target_os = "macos")]
+#[cfg(all(cotal_updater, target_os = "macos"))]
 const TEMPORARY_COPY: &str = "This copy is running from a disk image or a temporary App Translocation folder.";
 
 fn preference_path(app: &AppHandle) -> Result<PathBuf, String> {

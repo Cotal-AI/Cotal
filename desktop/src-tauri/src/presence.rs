@@ -305,12 +305,13 @@ mod tests {
         let now = 10 * RELOCATED_SETUP_TTL_MS;
         let record = |space: &str, written_ms: u64| serde_json::to_vec(&RelocatedSetup { space: space.into(), written_ms }).unwrap();
         let fresh = record("team", now - 1000);
-        assert_eq!(relocated_setup(["--relocated"], Some(&fresh), now), Some("team".into()));
+        let fresh = fresh.as_slice();
+        assert_eq!(relocated_setup(["--relocated"], Some(fresh), now), Some("team".into()));
         assert_eq!(relocated_setup(["--relocated"], None, now), None, "--relocated typed by hand has no record");
-        assert_eq!(relocated_setup(std::iter::empty::<&str>(), Some(&fresh), now), None, "a record alone is not a reopen");
-        assert_eq!(relocated_setup(["--relocated"], Some(&record("team", now - RELOCATED_SETUP_TTL_MS - 1)), now), None, "a stale record");
-        assert_eq!(relocated_setup(["--relocated"], Some(&record("team", now + 1)), now), None, "a record from the future");
-        assert_eq!(relocated_setup(["--relocated"], Some(&record("", now)), now), None);
-        assert_eq!(relocated_setup(["--relocated"], Some(b"{"), now), None);
+        assert_eq!(relocated_setup(std::iter::empty::<&str>(), Some(fresh), now), None, "a record alone is not a reopen");
+        assert_eq!(relocated_setup(["--relocated"], Some(record("team", now - RELOCATED_SETUP_TTL_MS - 1).as_slice()), now), None, "a stale record");
+        assert_eq!(relocated_setup(["--relocated"], Some(record("team", now + 1).as_slice()), now), None, "a record from the future");
+        assert_eq!(relocated_setup(["--relocated"], Some(record("", now).as_slice()), now), None);
+        assert_eq!(relocated_setup(["--relocated"], Some(&b"{"[..]), now), None);
     }
 }
