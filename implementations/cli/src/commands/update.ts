@@ -691,11 +691,12 @@ async function reconcileCurrent(
 ): Promise<number> {
   if (!await admitReconciliation(current, rt, target)) return finish(false, true);
 
-  rt.out(c.bold("Built-in connectors"));
+  rt.out(c.bold("Built-in connectors and extensions"));
   try {
     await rt.reconcile(selfUpdate);
   } catch (e) {
-    rt.err(c.red(`✗ built-in connectors: ${message(e)}`));
+    rt.err(c.red(`✗ connector and extension reconciliation: ${refusal(e)}`));
+    if (isCommandFailure(e)) recordOperationContext({ reportedFailure: { outcome: e.outcome, code: e.code } });
     return finish(false);
   }
   try {
