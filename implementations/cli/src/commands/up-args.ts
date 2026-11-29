@@ -361,8 +361,7 @@ export function inheritedMachineHomeRoot(): string | undefined {
 }
 
 /** The root this `up` resolves when it is the machine home, whose `.cotal` holds this machine's own records. */
-function machineHomeRoot(): string | undefined {
-  const root = cotalRoot();
+export function machineHomeRoot(root = cotalRoot()): string | undefined {
   return canonicalRoot(root) === canonicalRoot(homedir()) || canonicalRoot(join(root, ".cotal")) === canonicalRoot(homeCotalDir()) ? root : undefined;
 }
 
