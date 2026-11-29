@@ -208,8 +208,10 @@ export async function enterStep(
       if (verdict.entry.endedAt !== undefined) frame.clock.advance(verdict.entry.endedAt);
       return verdict.entry.result;
     case "replay-failed": {
-      if (verdict.entry.endedAt !== undefined) frame.clock.advance(verdict.entry.endedAt);
       const e = verdict.entry.error as EntryError;
+      // A failure while withdrawing a loser is journalled, but cannot decide the race on replay.
+      if (kind === "turn" && e.kind === "turn-withdrawal") throw new Cancelled(e.message);
+      if (verdict.entry.endedAt !== undefined) frame.clock.advance(verdict.entry.endedAt);
       throw new EffectError(e.code, e.kind, e.message, e.detail);
     }
     case "replay-cancelled":

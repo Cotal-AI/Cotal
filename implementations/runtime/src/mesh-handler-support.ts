@@ -37,6 +37,7 @@ export interface RunMeshServices {
    */
   readonly admission: () => Promise<RunAdmissionView>;
   readonly cancellationObserved?: () => string | undefined;
+  readonly settleTurnWithdrawal?: true;
 }
 
 /** Who this handler acts as, and where. All of it is the DRIVER's identity, not the program's. */

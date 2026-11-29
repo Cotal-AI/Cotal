@@ -439,7 +439,9 @@ export class MeshHandler {
       await this.endPause(e);
       // A relay to a seat rides its step's pause token (a turn's goal, an ask's attempt, an
       // escalation), and a decision the run withdrew must not reach the seat afterwards.
-      if (e.kind === "turn" || e.kind === "ask" || e.kind === "checkpoint")
+      // A turn already recorded a final refusal, so repeating that withdrawal cannot finish it.
+      const finalTurnRefusal = e.kind === "turn" && e.status === "failed" && e.error?.kind === "turn-withdrawal";
+      if (!finalTurnRefusal && (e.kind === "turn" || e.kind === "ask" || e.kind === "checkpoint"))
         for (const token of pauseTokens(e)) await this.withdrawRelay(token);
       if (e.kind === "spawn") {
         await this.dischargeSpawn(e);
@@ -1182,13 +1184,20 @@ export class MeshHandler {
   private async relayToSeat(seat: SeatAddress, goalId: string, payload: string, deadlineAt: number, kind: "ask" | "checkpoint", step: string): Promise<void> { return this.seatWatch.relayToSeat(seat, goalId, payload, deadlineAt, kind, step); }
   private async withdrawRelay(goalId: string): Promise<void> { return this.seatWatch.withdrawRelay(goalId); }
   async [withdrawSettlingTurn](entry: JournalEntry & { readonly requestId: string }, signal: AbortSignal): Promise<void> {
-    await this.seatWatch.withdrawRelay(entry.requestId, signal);
+    let refusal: EffectError | undefined;
+    try { await this.seatWatch.withdrawRelay(entry.requestId, signal); }
+    catch (error) {
+      if (!(error instanceof EpEnvelopeError) || unansweredRequest(error)
+        || error.code === "unavailable" || error.code === "deadline-exceeded") throw error;
+      refusal = new EffectError("L4000", "turn-withdrawal", error.message, { code: error.code });
+    }
     signal.throwIfAborted();
     await this.cancelTimer({ endpoint: this.binding.endpoint, token: entry.requestId });
     signal.throwIfAborted();
     const bound = entry.external;
     if (typeof bound?.name === "string" && typeof bound.uid === "string")
       this.turnGoals.get(`${bound.name}#${bound.uid}`)?.delete(entry.requestId);
+    if (refusal !== undefined) throw refusal;
   }
   private async withdrawCancelledRelay(goalId: string, deadlineAt?: number): Promise<void> { return this.seatWatch.withdrawCancelledRelay(goalId, deadlineAt); }
   private async presenceRows(): Promise<Presence[]> { return this.seatWatch.presenceRows(); }

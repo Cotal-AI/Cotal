@@ -291,8 +291,8 @@ under the same name has the same principal, so its messages still match.
 
 ## Cancellation [#cancellation]
 
-A cancelled branch also withdraws what it relayed to a seat before its cancellation completes: its
-turn, its ask attempt or its escalation ends `cancelled` through the manager's reserved `cancel`
+A cancelled branch also withdraws what it relayed to a seat before its cancellation completes.
+Unless the manager refuses, its turn, ask attempt or escalation ends `cancelled` through `cancel`
 (SPEC §13.6), so the seat is not shown it after the branch's scope settles and the next turn to
 that seat does not wait behind it. Only the manager that accepted the relay holds it, so in a
 space with more than one manager the run sends the cancel again while another manager refuses it.
@@ -300,7 +300,9 @@ A cancel refused as `unavailable`, such as by a manager still reconciling at boo
 reply is lost (`deadline-exceeded`) is sent again. For a hosted `turn`, reconnecting and
 confirming withdrawal share a 30-second bound. If confirmation does not arrive in time, the host
 releases the attempt with L5026, leaving the turn pending. The next attempt confirms withdrawal or
-an existing terminal verdict before it records the branch cancellation and continues. Ask attempts
+an existing terminal verdict before it records the branch cancellation and continues. A final
+withdrawal refusal records L4000 on the losing hosted turn without releasing the run. A local
+run withdraws the relay from the turn handler before settling the cancelled turn. Ask attempts
 and escalations retry until the withdrawal lands or the relay's deadline passes. Those steps fail
 at once on a refusal that retrying cannot change: a manager that serves no `cancel` is refused
 `not-found` before anything is sent, and an accepting manager with no such relay pending refuses
@@ -309,7 +311,8 @@ read, since the relay may still be served until the deadline is known. A goal re
 that can never yield a deadline, such as one that is not JSON, fails the branch's step at once,
 and so does a refusal that lasts past the deadline. If a turn is waiting for its mediator or journal
 connection to reconnect, cancelling the run releases the attempt with L5026 without settling the
-turn or automatically resuming the run. It does not confirm that the manager withdrew the relay.
+turn or automatically resuming the run. The host does not withdraw the relay, which stays until
+its own deadline unless it becomes terminal first.
 
 
 ## Placement [#worktrees-and-placement]

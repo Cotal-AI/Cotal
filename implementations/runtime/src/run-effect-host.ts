@@ -23,11 +23,16 @@ export function createRunEffectHost(
   admission: () => Promise<RunAdmissionView>,
   cancellationObserved?: () => string | undefined,
   interrupted?: (requestId: string, reason: TurnTransportInterrupted) => void,
+  settleTurnWithdrawal?: true,
 ): RunEffectHost {
   const pinned = structuredClone(binding);
   const pauses = createRunPauseHost(broker, pinned, authority);
   const waits = createRunWaitHost(broker, authority, admission, cancellationObserved);
-  const handler = new MeshHandler(broker.nc, broker.kv, broker.js, broker.jsm, pinned, new EpfSettleWatcher((ref) => pauses.pollSettle(ref.token)), Date.now, { pauses, waits, authority, admission, ...(cancellationObserved !== undefined ? { cancellationObserved } : {}) });
+  const handler = new MeshHandler(broker.nc, broker.kv, broker.js, broker.jsm, pinned, new EpfSettleWatcher((ref) => pauses.pollSettle(ref.token)), Date.now, {
+    pauses, waits, authority, admission,
+    ...(cancellationObserved !== undefined ? { cancellationObserved } : {}),
+    ...(settleTurnWithdrawal === true ? { settleTurnWithdrawal } : {}),
+  });
 
   async function dispatch<R, T>(kind: string, req: R, ctx: EffectContext, call: (request: R, context: EffectContext) => Promise<T>): Promise<T> {
     const request = structuredClone(req);

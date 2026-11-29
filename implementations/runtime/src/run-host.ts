@@ -337,7 +337,7 @@ export const cotalLangRunHost: RunHost = {
       space: planes.space, endpoint: req.endpoint, runId: req.runId,
       caller: runDriverCaller(req.runId, admitted.caller.owner), instanceId: req.instanceId, epoch: req.epoch,
       holder: req.holder, defaultCheckpointTimeout: req.defaultCheckpointTimeout,
-    }, authority, admission, cancellationObserved, (id, error) => { interruptedTurns.set(id, error); });
+    }, authority, admission, cancellationObserved, (id, error) => { interruptedTurns.set(id, error); }, true);
     const records = createRunRecordHost(mediator, req.endpoint, req.runId);
     const journalTransport = watchTurnTransport(planes.nc);
     const recordsTransport = watchTurnTransport(mediator.nc);

@@ -523,12 +523,13 @@ keys in a placement record are not projected, and key order never matters (§4.4
   up to 30 seconds if the turn has no accepted deadline yet. A disconnected mediator or journal
   connection can delay a settling append for up to 30 seconds. Within that same bound, the host
   confirms that a cancelled branch's turn relay is withdrawn or already terminal before recording
-  `cancelled`. At the bound, or if the run itself is cancelled while disconnected, the host
-  releases the attempt with L5026 without recording a turn outcome. Siblings stop at their next
-  effect boundary. The host records the release when it can reach the journal and automatically
-  resumes from it unless the run was cancelled or the host is stopping. On resume, cancellation
-  settles a pending loser only after its relay is withdrawn or already terminal. A permanently
-  closed turn client raises L4000 and names the closure.
+  `cancelled`. A final refusal of withdrawal records an L4000 failure for the losing turn only,
+  without releasing the run or changing which branch won. At the bound, or if the run itself is
+  cancelled while disconnected, the host releases the attempt with L5026 without recording a
+  turn outcome. Siblings stop at their next effect boundary. The host records the release when it
+  can reach the journal and automatically resumes from it unless the run was cancelled or the host
+  is stopping. On resume, cancellation settles a pending loser using the same withdrawal rule.
+  A permanently closed turn client raises L4000 and names the closure.
   Two concurrent `turn`s on one handle (two
   branches turning the same agent) MUST be serialized at the dispatch: the second begins when the
   first settles, in dispatch order, so an agent is never asked to take two turns at once and no
@@ -1125,8 +1126,9 @@ failure domain: a handler that completed and a store that refused to record the 
 **durability failure** (L5010), never a recorded `failed` step. A journal belongs to one run; an
 entry from another run is refused (L5011).
 
-A hosted turn's settling boundary has one exception (§6.5): the host can leave the entry pending
-and release with L5026. This is not a journal append failure and does not record a turn outcome.
+A hosted turn's settling boundary can determine the outcome before the append (§6.5). A final
+relay withdrawal refusal is a turn failure, not an append failure. The host can instead leave the
+entry pending and release with L5026 without recording an outcome.
 
 ### 10.6 Scope entries
 
