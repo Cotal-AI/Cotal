@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import { sameStrings } from "./credential-renewal.js";
 import { launchSpecForRun } from "./launch.js";
 import type { Manager, FreeSlotCause, ManagerResumeAgent, ManagerResumeIdentity, ManagerResumeInventory, ManagerResumeResult, SupervisedRestart } from "./manager.js";
-import { checkSeatRecordLaunch, MAX_AGENTS, parseResumeCommitArgs, parseResumeControlArgs, parseResumeFinalizeArgs } from "./resume.js";
+import { checkSeatRecordLaunch, HeldSeatRecordError, MAX_AGENTS, parseResumeCommitArgs, parseResumeControlArgs, parseResumeFinalizeArgs, reportHeldSeatRecord } from "./resume.js";
 import { requireRuntimeReap } from "./runtime/index.js";
 import type { CustodialRuntime } from "./runtime/index.js";
 import type { ManagerParts } from "./manager-parts.js";
@@ -409,6 +409,10 @@ export class PreservedResume {
         if (!this.resumeTask && !this.resumeResult) {
           this.resumeTask = this.resumePreserved(args.inventory).then((result) => {
             if (result.ok || this.resumedAgentNames.size > 0) this.resumeResult = result;
+            if (result.ok) {
+              const resumed = new Set(result.agents.filter(({ reply }) => reply.ok).map(({ name }) => name));
+              this.resumeInventory = { ...args.inventory, agents: args.inventory.agents.filter((entry) => resumed.has(entry.name)) };
+            }
             return result;
           }).finally(() => {
             this.resumeTask = undefined;
@@ -554,8 +558,9 @@ export class PreservedResume {
         return { ok: false, agents: [], error: `resume inventory belongs to space "${inventory.space}", not "${this.config.space}"` };
       // The caller keeps its inventory, so it is copied before the first await: a later write to it
       // cannot change what a resumed seat launches with or what the next preservation retains.
-      const entries = structuredClone(inventory.agents);
-      const seen = new Set<string>();
+      const original = structuredClone(inventory.agents);
+      const { entries, heldReplies } = this.resumeSeatRecords(original);
+      const duplicates = new Set<string>();
       const principals = new Set<string>();
       const orphans: Array<{ principal: string; reference: RuntimeReference }> = [];
       await this.ep.waitForPresenceSnapshot();
@@ -563,15 +568,11 @@ export class PreservedResume {
       const occupancy = this.occupancy();
       if (occupancy.used + entries.length > MAX_AGENTS)
         return { ok: false, agents: [], error: `resume inventory of ${entries.length} would exceed manager capacity (${this.parts.namesCapacity.occupancyText(occupancy)})` };
+      for (const { name } of original) {
+        if (duplicates.has(name)) return { ok: false, agents: [], error: `resume inventory contains duplicate agent name "${name}"` };
+        duplicates.add(name);
+      }
       for (const entry of entries) {
-        if (seen.has(entry.name))
-          return { ok: false, agents: [], error: `resume inventory contains duplicate agent name "${entry.name}"` };
-        seen.add(entry.name);
-        try {
-          checkSeatRecordLaunch(this.config.workspaceRoot, this.config.space, entry.name, entry.identity.lifecycleUid);
-        } catch (error) {
-          return { ok: false, agents: [], error: rejectionText(error) };
-        }
         // A manager-local retirement hold is stronger and more precise than presence. The stopped
         // predecessor can remain roster-live until its TTL/offline update lands, but that stale row
         // must not hide the durable teardown state the manager already owns. Refuse and re-drive the
@@ -636,7 +637,7 @@ export class PreservedResume {
         const refusal = await this.reapOrphanedResumeSeat(principal, reference);
         if (refusal) return { ok: false, agents: [], error: refusal };
       }
-      const agents: Array<{ name: string; reply: ControlReply }> = [];
+      const agents: ManagerResumeResult["agents"] = [...heldReplies];
       for (let i = 0; i < entries.length; i++) {
         const entry = entries[i];
         const reply = await this.resumePreservedAgent(entry, false, true, prepared);
@@ -648,7 +649,8 @@ export class PreservedResume {
         }
       }
       if (this.config.resumeAttemptId) this.resumeAwaitingCommit = true;
-      return { ok: true, agents };
+      const byName = new Map(agents.map((row) => [row.name, row]));
+      return { ok: true, agents: original.map(({ name }) => byName.get(name)!) };
     } finally {
       for (const name of batchReservations) {
         this.namesCapacity.release(name);
@@ -665,6 +667,22 @@ export class PreservedResume {
       }
       release();
     }
+  }
+
+  private resumeSeatRecords(inventory: ManagerResumeAgent[]): { entries: ManagerResumeAgent[]; heldReplies: ManagerResumeResult["agents"] } {
+    const entries: ManagerResumeAgent[] = [];
+    const heldReplies: ManagerResumeResult["agents"] = [];
+    for (const entry of inventory) {
+      try {
+        checkSeatRecordLaunch(this.config.workspaceRoot, this.config.space, entry.name, entry.identity.lifecycleUid);
+        entries.push(entry);
+      } catch (error) {
+        if (!(error instanceof HeldSeatRecordError)) throw error;
+        reportHeldSeatRecord(this.state, error);
+        heldReplies.push({ name: entry.name, reply: { ok: false, error: error.message } });
+      }
+    }
+    return { entries, heldReplies };
   }
 
   /** Re-read every retained identity input and its current authority without provisioning. This runs

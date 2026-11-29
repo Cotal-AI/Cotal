@@ -33,6 +33,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { connect } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
 import { Manager } from "../src/manager.js";
@@ -100,7 +101,7 @@ let ran = 0;
  * when a `check` is deliberately added or removed, because completeness is something only this
  * suite knows, so it has to be the thing that says it.
  */
-const EXPECTED_CHECKS = 67;
+const EXPECTED_CHECKS = 68;
 function check(label: string, cond: boolean, extra?: unknown): void {
   console.log(`${cond ? "✓" : "✗"} ${label}${cond ? "" : ` — ${JSON.stringify(extra) ?? ""}`}`);
   ran++;
@@ -308,6 +309,19 @@ async function driveTerminalDirect(
 async function seatRecordCases(): Promise<void> {
   const fileFor = (name: string) => seatRecordPath(workspaceRoot, space, name);
   mkdirSync(join(fileFor("fixture"), ".."), { recursive: true });
+  const released = readFileSync(new URL("./fixtures/seat-record-v1-0.185.3.json", import.meta.url), "utf8");
+  const releasedRecord = JSON.parse(released);
+  const releasedPath = seatRecordPath(workspaceRoot, releasedRecord.agent.space, releasedRecord.agent.name);
+  mkdirSync(join(releasedPath, ".."), { recursive: true });
+  writeFileSync(releasedPath, released);
+  const upgraded = readSeatRecord(workspaceRoot, releasedRecord.agent.space, releasedRecord.agent.name);
+  if (upgraded?.version !== "cotal-seat-record/v1") throw new Error("released fixture must read as v1");
+  const { state, ...v1Fields } = upgraded;
+  writeSeatRecord(workspaceRoot, v1Fields);
+  const downgraded = readFileSync(releasedPath, "utf8");
+  check("a v1-only store from v0.185.3 reads as live and unlinked and rewrites the released form unchanged",
+    state === "live" && upgraded.agentUid === undefined && isDeepStrictEqual(v1Fields, releasedRecord) &&
+    isDeepStrictEqual(JSON.parse(downgraded), releasedRecord) && downgraded === released);
   const sleep = { at: 1000, sessionId: "session", reopen: true };
   const cases = [
     { alias: "seat-v1", fields: { version: "cotal-seat-record/v1" }, phase: "retired", remove: true },
@@ -319,6 +333,7 @@ async function seatRecordCases(): Promise<void> {
     { alias: "seat-state", fields: { state: "waking" }, phase: "active", invalid: "state:" },
     { alias: "seat-contradiction", fields: { state: "live", sleep }, phase: "active", invalid: "sleep:" },
     { alias: "seat-nested", fields: { state: "live" }, phase: "active", invalid: "agent.identity:" },
+    { alias: "seat-extra", fields: { state: "live", unexpected: true }, phase: "active", invalid: "unexpected" },
     { alias: "seat-paused-digest", fields: { state: "asleep", sleep: { ...sleep, reopen: false, sessionDigest: "a".repeat(64) } }, phase: "active", invalid: "sleep.sessionDigest:" },
     { alias: "seat-linked", fields: { state: "live", agentUid: `ag_${"a".repeat(26)}` }, phase: "active" },
     { alias: "seat-other", fields: { state: "asleep", sleep }, phase: "retired" },
@@ -340,12 +355,7 @@ async function seatRecordCases(): Promise<void> {
     };
     const v1 = { version: "cotal-seat-record/v1" as const, instanceId: M.managerInstanceId, crashes: [], agent };
     const bytes = JSON.stringify({ ...v1, version: "cotal-seat-record/v2", ...cell.fields });
-    if (cell.alias === "seat-v1") {
-      writeSeatRecord(workspaceRoot, v1);
-      check("v1 writer emits the same bytes as the v1 fixture and does not serialize state", readFileSync(fileFor(cell.alias), "utf8") === `${bytes}\n`);
-    } else {
-      writeFileSync(fileFor(cell.alias), bytes);
-    }
+    writeFileSync(fileFor(cell.alias), bytes);
     fixtures.push({ cell, uid, bytes, v1 });
   }
   await M.reconcileStaticLifecycles();
@@ -358,7 +368,7 @@ async function seatRecordCases(): Promise<void> {
     check(`${cell.alias} decodes or holds as specified, never starts a child, and leaves the expected slot phase`,
       slot?.phase === cell.phase && slot.lifecycleUid === uid && !M.agents.has(cell.alias) &&
       (invalid ? error.includes(invalid) && error.includes(fileFor(cell.alias)) : !error && (parsed === undefined ? "remove" in cell : parsed.state === ("state" in cell.fields ? cell.fields.state : "live"))) &&
-      (cell.phase !== "active" || readFileSync(fileFor(cell.alias), "utf8") === bytes), { slot, error });
+      ("remove" in cell ? !existsSync(fileFor(cell.alias)) : readFileSync(fileFor(cell.alias), "utf8") === bytes), { slot, error });
   }
   const asleep = fixtures.find(({ cell }) => cell.alias === "seat-asleep")!;
   const foreign = fixtures.find(({ cell }) => cell.alias === "seat-other")!;

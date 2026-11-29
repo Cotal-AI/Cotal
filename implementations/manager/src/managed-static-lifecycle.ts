@@ -32,6 +32,7 @@ import type { ManagerStartState } from "./manager-start-state.js";
 export const STATIC_RECONCILE_RETRY_DELAYS_MS = [1_000, 5_000, 30_000] as const;
 
 const STATIC_RECONCILE_MAX_ATTEMPTS = STATIC_RECONCILE_RETRY_DELAYS_MS.length + 1;
+const SEAT_RECORD_HOLDS_SLOT = "the seat record holds the durable slot";
 
 
 type StaticReconcileItem = ManagerStaticReconciliationFailure & {
@@ -585,6 +586,38 @@ export class ManagedStaticLifecycle {
     return JSON.stringify([row.owner, row.alias, row.lifecycleUid]);
   }
 
+  private holdStaticReconcileSlot(row: StaticManagedSlotRow): void {
+    const key = this.staticReconcileKey(row);
+    const item: StaticReconcileItem = this.staticReconcileItems.get(key) ?? {
+      owner: row.owner, alias: row.alias, actor: row.actor, lifecycleUid: row.lifecycleUid,
+      phase: row.phase, attempts: 0, maxAttempts: STATIC_RECONCILE_MAX_ATTEMPTS,
+      disposition: "refused",
+    };
+    if (item.timer) clearTimeout(item.timer);
+    this.staticReconcileItems.set(key, Object.assign(item, {
+      phase: row.phase, disposition: "refused" as const, lastError: SEAT_RECORD_HOLDS_SLOT,
+      remedy: "inspect the held seat record", timer: undefined, nextRetryAt: undefined,
+    }));
+  }
+
+  private planSeatRecord(row: StaticManagedSlotRow, recoverLive: boolean): SeatRecord | "held" | undefined {
+    const record = this.deps.seatRecordFor(row, recoverLive);
+    if (record === "held") this.holdStaticReconcileSlot(row);
+    else {
+      const key = this.staticReconcileKey(row);
+      const item = this.staticReconcileItems.get(key);
+      if (item?.lastError === SEAT_RECORD_HOLDS_SLOT) {
+        if (item.attempts === 0) this.staticReconcileItems.delete(key);
+        else if (item.attempts >= item.maxAttempts) {
+          item.disposition = "retry-exhausted";
+          item.lastError = "the static reconciliation retry budget is exhausted";
+          item.remedy = "restart this manager for a fresh per-process retry budget";
+        } else item.lastError = undefined;
+      }
+    }
+    return record;
+  }
+
   /** Read one retry coordinate from the durable slot store. The status snapshot never authorizes a
    *  re-drive: every timer comes through this fresh read before the planner and exact terminal. */
   async readStaticReconcileSlot(alias: string): Promise<StaticManagedSlotRow | undefined> {
@@ -643,17 +676,15 @@ export class ManagedStaticLifecycle {
   async driveStaticReconcileRetry(key: string, item: StaticReconcileItem): Promise<void> {
     if (item.flight) await item.flight;
     if (this.staticReconcileStopping || item.disposition === "recovered") return;
-    // A retry trigger consumes one finite budget entry even if the authoritative re-read itself
-    // fails. Otherwise a broker outage before the planner could reschedule forever without ever
-    // incrementing `attempts`, violating the bounded-retry guarantee.
-    item.attempts++;
-    item.disposition = "retrying";
-    item.remedy = undefined;
-    console.error(`static reconcile retrying alias=${item.alias} phase=${item.phase} uid=${item.lifecycleUid} attempt=${item.attempts}/${item.maxAttempts}`);
+    // A retry trigger consumes one budget entry even if its broker re-read fails. An existing
+    // seat-record hold is not a terminal retry and stays reported until fresh evidence clears it.
+    const heldBeforeRead = item.lastError === SEAT_RECORD_HOLDS_SLOT;
+    if (!heldBeforeRead) this.beginStaticRetry(item);
     let row: StaticManagedSlotRow | undefined;
     try {
       row = await this.readStaticReconcileSlot(item.alias);
     } catch (error) {
+      if (heldBeforeRead) return;
       item.lastError = `durable slot re-read failed: ${rejectionText(error)}`;
       if (item.attempts >= item.maxAttempts) {
         item.disposition = "retry-exhausted";
@@ -691,16 +722,31 @@ export class ManagedStaticLifecycle {
     const live = this.deps.agentFor(row.alias);
     const adopted = live !== undefined && live.lifecycleUid === row.lifecycleUid;
     const terminal = planStaticSlotResume(row, adopted) === "drive-terminal";
-    if (!terminal || this.deps.seatRecordFor(row, false) === "held") {
+    if (terminal && this.deps.seatRecordFor(row, false) === "held") {
+      this.holdStaticReconcileSlot(row);
+      return;
+    }
+    if (heldBeforeRead) {
+      if (item.attempts >= item.maxAttempts) return;
+      this.beginStaticRetry(item);
+    }
+    if (!terminal) {
       item.disposition = "refused";
       item.remedy = adopted ? "leave the adopted live lifecycle running" : "inspect the fresh durable slot state";
       item.lastError = adopted
         ? "the durable lifecycle is now backed by an adopted live managed agent"
-        : terminal ? "the seat record holds the durable slot" : `the fresh durable phase ${row.phase} is not terminal-plannable`;
+        : `the fresh durable phase ${row.phase} is not terminal-plannable`;
       console.error(`! static reconcile refused alias=${item.alias} phase=${item.phase} uid=${item.lifecycleUid}: ${item.lastError}`);
       return;
     }
     await this.attemptStaticReconcile(key, item, row, false);
+  }
+
+  private beginStaticRetry(item: StaticReconcileItem): void {
+    item.attempts++;
+    item.disposition = "retrying";
+    item.remedy = undefined;
+    console.error(`static reconcile retrying alias=${item.alias} phase=${item.phase} uid=${item.lifecycleUid} attempt=${item.attempts}/${item.maxAttempts}`);
   }
 
   /** Enter one exact terminal at most once per coordinate. Sweep and timer triggers join the same
@@ -877,7 +923,7 @@ export class ManagedStaticLifecycle {
         }
         if (planStaticSlotResume(row, adopted) === "none") continue;
         const awaitingResume = !postAdoption && row.phase === "active" && this.deps.resumeRequired();
-        const record = this.deps.seatRecordFor(row, !postAdoption && row.phase === "active" && !awaitingResume);
+        const record = this.planSeatRecord(row, !postAdoption && row.phase === "active" && !awaitingResume);
         if (record === "held") continue;
         // Boot sweep with a resume PENDING: an active slot may yet be adopted (the resume path runs
         // AFTER this boot sweep), so DEFER it - the post-adoption sweep terminalizes any the resume

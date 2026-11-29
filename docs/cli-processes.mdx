@@ -170,8 +170,12 @@ The manager reads seat record versions 1 and 2 and writes only version 1. A vers
 describes a live seat with no permanent agent ID. The static-auth startup and post-resume sweeps
 leave an active slot alone when an asleep record names that exact lifecycle. An asleep seat does
 not start or appear in the preserved live-seat inventory. An ended record does not authorize a
-start. The manager logs the path and reason when it holds a record with an unsupported version,
-unknown state or contradictory fields. It does not adopt, retire or replace that record.
+start for its lifecycle. A new launch can reuse the name of an unlinked ended seat. A linked ended
+record stays on disk because the manager cannot verify that it is safe to replace. The manager
+logs each held file's path and reason once. A launch pinned to that name is refused, while an
+unpinned launch selects the next available name. Resume reports a held entry and continues with
+the other entries. If a running seat has a held record during release, the manager leaves both
+alone.
 
 
 ### Participant manager authority
