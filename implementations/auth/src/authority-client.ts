@@ -26,10 +26,10 @@
  * only when the old credential eventually expires. A downed reader never comes back without a
  * service restart; there is no file-only fallback.
  */
-import { jwtAuthenticator, type NatsConnection } from "@nats-io/transport-node";
+import { AuthorizationError, UserAuthenticationExpiredError, jwtAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { decode, encodeUser } from "@nats-io/jwt";
 import { fromPublic } from "@nats-io/nkeys";
-import { requestSafeReconnect } from "@cotal-ai/core";
+import { ReconnectBusyError, requestSafeReconnect } from "@cotal-ai/core";
 import { armRenewal, jitteredBackoffMs, nativeNkeySigner, epRequestObservationFilter, EpEnvelopeError, admissionBucket, dialerFor, sessionsBucket, assertInboxConnId, endpointToken, epAuthBucket, epcStreamName, epfStreamName, newIdentity, recordsBucket, retirementFrontierStreams, spacePrefix, assertPoolToken, principalTags, principalKey, remoteManagerRegistrationProof, assertLifecycleToken, epcredFamilyPrefix, epgateKey, eprepairKey, GOVERN_HEAD, RECORD_KINDS, recordAtomicKey, recordSpecKey, recordStatusKey, BASELINE_LIFECYCLE_ENDPOINT, epCallerGrantRows, instanceOnlyManagerCapabilities, type EpCaller, type PlaneConnTuple } from "@cotal-ai/core";
 import { chatAuthorityWriteSubjects } from "./chat-session-store.js";
 import { authConnectReaderGrants, openConnectReader, type ConnectReader } from "./connect-reader.js";
@@ -510,21 +510,17 @@ export interface AuthorityClientOpts {
    *  kill it. Omit for connections that are only ever torn down by close/TTL (writer/barrier/reader). */
   principal?: { owner: string; actor: string };
   log: (line: string) => void;
-  /** Fired the moment a renewal mint REJECTS (after the loud log). The supervised reader wires
-   *  this to down itself immediately — renewal failure is a fail-closed boundary NOW, never
-   *  "at the old credential's eventual expiry". */
-  onRenewalFailure?: () => void;
-  /** Keep new requests queued until a planned renewal reconnect has finished. */
-  requestSafeRenewal?: boolean;
+  /** Fired when a renewal fails. Callout custody supplies its own terminal diagnostic. */
+  onRenewalFailure?: (error: unknown) => void;
+  /** Package-internal callout custody for a request-safe renewal and its store-loss boundary. */
+  calloutRenewal?: { lost: () => void; unbound?: () => void; prove?: (nc: NatsConnection) => Promise<void> };
   /** Renew by REPLACEMENT: at the renewal point the client calls this instead of re-minting and
    *  reconnecting, and its owner opens and proves a successor before it retires this one. The
    *  supervised reader uses it, because an in-place reconnect leaves the reader unproved, and every
    *  connect is denied, until the rebind shape proof passes again. */
   onRenewalDue?: () => void;
-  /** SMOKE-ONLY renewal probe: renew at this fixed interval and/or force every renewal mint
-   *  to reject deterministically (the mint is a local signing operation with no natural failure
-   *  to inject). Production compositions never set this. */
-  probeRenewal?: { intervalMs: number; fail?: boolean };
+  /** SMOKE-ONLY renewal interval, credential lifetime and failure controls. */
+  probeRenewal?: { intervalMs: number; fail?: boolean; expireRenewedJwt?: boolean; ttlSeconds?: number; onAttempt?: () => void };
   /** NO auto-reconnect (`reconnect:false`, `maxReconnectAttempts:0`) for a PER-CALL connection that
    *  mints, does ONE write, and closes (the drain-repair applier/reconciler/canceller, #4). The
    *  default authority connection reconnects INFINITELY (`maxReconnectAttempts:-1`) so a standing
@@ -631,7 +627,7 @@ export async function openAuthorityClient(opts: AuthorityClientOpts): Promise<Au
   const identity = newIdentity();
   const grants = opts.grants(identity.id);
   const signer = nativeNkeySigner(new TextEncoder().encode(opts.dataAccount.signingSeed));
-  const mint = async (): Promise<string> =>
+  const mint = async (expiry = Math.floor(Date.now() / 1000) + (opts.probeRenewal?.ttlSeconds ?? AUTHORITY_CLIENT_TTL_SEC)): Promise<string> =>
     encodeUser(
       opts.label,
       fromPublic(identity.id),
@@ -641,12 +637,12 @@ export async function openAuthorityClient(opts: AuthorityClientOpts): Promise<Au
       // Plane scanners and the separate custody profile require uninterrupted identities. A
       // service host effect expires at its invocation's original deadline. Every other authority
       // connection keeps short expiry and renews before it.
-      uninterrupted ? { signer } : { signer, exp: invocation ? invocation.exp : Math.floor(Date.now() / 1000) + AUTHORITY_CLIENT_TTL_SEC },
+      uninterrupted ? { signer } : { signer, exp: invocation?.exp ?? expiry },
     );
   let currentJwt = await mint().catch((e: unknown) => { throw new AuthorityMintFailure(e instanceof Error ? e.message : String(e), { cause: e }); });
   const renew = async (): Promise<string> => {
     if (opts.probeRenewal?.fail) throw new Error("probe-forced renewal failure");
-    return mint();
+    return opts.probeRenewal?.expireRenewedJwt ? mint(Math.floor(Date.now() / 1000) - 1) : mint();
   };
   // No uninterrupted profile can present renewal without its forbidden reconnect, and a service
   // host effect never outlives its one fixed expiry.
@@ -659,23 +655,34 @@ export async function openAuthorityClient(opts: AuthorityClientOpts): Promise<Au
   let nc: NatsConnection;
   let cancelRenewal: (() => void) | undefined;
   let renewing = !(uninterrupted || invocation);
+  const refreshCallout = opts.calloutRenewal && calloutCredentialRefresh(opts.calloutRenewal);
   const renewalFailed = (e: unknown): void => {
     if (!renewing) return;
+    if (refreshCallout) {
+      opts.onRenewalFailure?.(e);
+      return;
+    }
     opts.log(`${opts.label}: credential renewal FAILED (${(e as Error)?.message ?? String(e)}) - failing closed NOW (fail-closed renewal boundary)`);
-    opts.onRenewalFailure?.();
+    opts.onRenewalFailure?.(e);
   };
   const armRenewalFor = (jwt: string): void => {
     if (!renewing) return;
     const fire = opts.onRenewalDue ?? ((): void => void renew().then(
       (fresh) => {
         if (!renewing) return;
+        if (refreshCallout) {
+          opts.probeRenewal?.onAttempt?.();
+          const expiresAt = decode(currentJwt).exp! * 1000;
+          void refreshCallout.refresh(nc, expiresAt, () => { currentJwt = fresh; }).then(() => armRenewalFor(fresh), renewalFailed);
+          return;
+        }
         currentJwt = fresh;
-        if (!opts.noReconnect && nc) void swapWhenQuiet(nc, opts.requestSafeRenewal).catch(renewalFailed);
+        if (!opts.noReconnect && nc) void swapWhenQuiet(nc).catch(renewalFailed);
         armRenewalFor(fresh);
       },
       (e) => {
         renewalFailed(e);
-        armRenewalFor(currentJwt);
+        if (!refreshCallout) armRenewalFor(currentJwt);
       },
     ));
     if (opts.probeRenewal) {
@@ -690,7 +697,6 @@ export async function openAuthorityClient(opts: AuthorityClientOpts): Promise<Au
     renewing = false;
     cancelRenewal?.();
   };
-  armRenewalFor(currentJwt);
   try {
     nc = await dialerFor(opts.server)({
       servers: opts.server,
@@ -711,6 +717,8 @@ export async function openAuthorityClient(opts: AuthorityClientOpts): Promise<Au
   // Read once here, so a nats-core whose request multiplexer moved fails this open rather than
   // a renewal minutes later.
   requestsInFlight(nc);
+  refreshCallout?.watch(nc);
+  armRenewalFor(currentJwt);
   opts.onConnection?.(nc, opts.label);
   let tuple: PlaneConnTuple | undefined;
   let gone: Promise<void> | undefined;
@@ -754,16 +762,63 @@ function requestsInFlight(nc: NatsConnection): number {
 /** How long a live credential swap waits for a moment with no request in flight. */
 const QUIET_SWAP_WAIT_MS = 30_000;
 
-/** Move a reconnecting connection onto its freshest JWT once no request is in flight. A reply that is
- *  still on the wire when the transport closes is lost, and its caller (a connect's issuance record,
- *  a cleanup read) waits out its whole timeout; requests made during the reconnect are queued and
- *  sent on the new connection. A connection that is never idle inside the wait is swapped anyway:
- *  the broker would otherwise close it at expiry with every request in flight. */
-async function swapWhenQuiet(nc: NatsConnection, requestSafe = false): Promise<void> {
+/** For clients without callout custody, wait for a lull before asking NATS to reconnect.
+ * At the wait limit an in-flight reply or a publish buffered before NATS resets its outbound
+ * queue can be lost. Callout clients drain and gate requests instead. */
+async function swapWhenQuiet(nc: NatsConnection): Promise<void> {
   const until = Date.now() + QUIET_SWAP_WAIT_MS;
   while (requestsInFlight(nc) > 0 && Date.now() < until) await new Promise((r) => setTimeout(r, 10));
-  if (requestSafe) await requestSafeReconnect(nc);
-  else await nc.reconnect().catch(() => {});
+  await nc.reconnect().catch(() => {});
+}
+
+function calloutCredentialRefresh(hooks: NonNullable<AuthorityClientOpts["calloutRenewal"]>) {
+  let own: { forced: boolean; disconnected: boolean; refused: boolean } | undefined;
+  const watch = (nc: NatsConnection) => {
+    void (async () => {
+      for await (const s of nc.status()) {
+        if (s.type === "forceReconnect" && own && !own.forced) {
+          own.forced = true;
+        }
+        if (own?.forced && s.type === "error" && (s.error instanceof AuthorizationError || s.error instanceof UserAuthenticationExpiredError))
+          own.refused = true;
+        if (s.type === "reconnect" && own) own.forced = false;
+        if (s.type !== "disconnect") continue;
+        if (own?.refused) continue;
+        if (own?.forced && !own.disconnected) own.disconnected = true;
+        else {
+          hooks.unbound?.();
+          hooks.lost();
+          break;
+        }
+      }
+    })();
+    void nc.closed().then(() => { if (!own?.forced && !own?.refused) hooks.lost(); });
+  };
+  const refresh = async (nc: NatsConnection, expiresAt: number, useFresh: () => void) => {
+    const deadline = expiresAt - 5_000;
+    for (;;) {
+      // A loss while waiting for outstanding replies is not a planned disconnect. Only the
+      // native forceReconnect emitted after this callback can own the first disconnect.
+      const beforeReconnect = () => {
+        own = { forced: false, disconnected: false, refused: false };
+        hooks.unbound?.();
+        useFresh();
+      };
+      try {
+        await requestSafeReconnect(nc, undefined, {
+          drain: Date.now() + 10_000 >= deadline, deadline, failOnAuthError: true, beforeReconnect,
+        });
+        await hooks.prove?.(nc);
+        return;
+      } catch (e) {
+        if (!(e instanceof ReconnectBusyError) || Date.now() + 250 >= deadline) throw e;
+      } finally {
+        own = undefined;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+  };
+  return { watch, refresh };
 }
 
 export interface SupervisedConnectReader {

@@ -31,17 +31,7 @@
 import assert from "node:assert/strict";
 import { SMOKE_BROKER_TOKEN, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
-if (process.argv[2] === "__daemon-auth-service" || process.argv[2] === "renewal-probe") {
-  if (process.argv[2] === "renewal-probe") {
-    // Advance only the 15-minute authority credentials' renewal timers in this child. The real
-    // mint, broker reconnect and request paths run with their normal timeouts.
-    const setTimer = globalThis.setTimeout;
-    let timers = 0;
-    globalThis.setTimeout = ((fn: () => void, ms = 0, ...args: unknown[]) => {
-      const renewal = ms > 440_000 && ms < 730_000 && new Error().stack?.includes("armRenewal");
-      return setTimer(fn, renewal ? (timers++ % 2 === 0 ? 1500 : 2400) : ms, ...args);
-    }) as typeof setTimeout;
-  }
+if (process.argv[2] === "__daemon-auth-service") {
   await import("@cotal-ai/auth");
   const { parseCommandArgs, registry } = await import("@cotal-ai/core");
   type Command = import("@cotal-ai/core").Command;
@@ -85,6 +75,12 @@ if (process.argv[2] === "__daemon-auth-service" || process.argv[2] === "renewal-
   const SPACE_COUNT = MEASURE ? Math.max(...MEASURE_LANES) : 3;
 
   const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+  function latch<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (reason: unknown) => void;
+    const promise = new Promise<T>((ok, fail) => { resolve = ok; reject = fail; });
+    return { promise, resolve, reject };
+  }
   const until = async (test: () => boolean | Promise<boolean>, message: string, ms = 60_000) => {
     const end = Date.now() + ms;
     while (Date.now() < end) { if (await test()) return; await wait(100); }
@@ -145,8 +141,8 @@ if (process.argv[2] === "__daemon-auth-service" || process.argv[2] === "renewal-
   });
 
   /** Start one auth-service daemon process. `nodeArgs` go to node ahead of the script. */
-  const startDaemon = (label: string, args: string[], nodeArgs: string[] = [], entry = "__daemon-auth-service") => {
-    const child = spawn(process.execPath, [...process.execArgv, ...nodeArgs, import.meta.filename, entry, "--server", servers, ...args],
+  const startDaemon = (label: string, args: string[], nodeArgs: string[] = []) => {
+    const child = spawn(process.execPath, [...process.execArgv, ...nodeArgs, import.meta.filename, "__daemon-auth-service", "--server", servers, ...args],
       { cwd: root, env: childEnv, stdio: ["ignore", "pipe", "pipe"] });
     const out: string[] = [];
     child.stdout!.setEncoding("utf8").on("data", (d: string) => out.push(d));
@@ -161,7 +157,7 @@ if (process.argv[2] === "__daemon-auth-service" || process.argv[2] === "renewal-
   };
 
   // ---- callouts per callout connection, from the broker's subscription counters -------------------
-  interface Connz { connections: Array<{ cid: number; port: number; name?: string; account?: string; reason?: string; subscriptions_list_detail?: Array<{ subject: string; qgroup?: string; msgs: number }> }> }
+  interface Connz { server_id: string; connections: Array<{ cid: number; port: number; name?: string; account?: string; reason?: string; subscriptions_list_detail?: Array<{ subject: string; qgroup?: string; msgs: number }> }> }
   const connz = async (): Promise<Connz> =>
     await (await fetch(`http://127.0.0.1:${monPort}/connz?subs=detail&auth=1&limit=8192`)).json() as Connz;
   /** Every connection the broker has seen with this name, open or already closed. A connect the
@@ -237,30 +233,105 @@ if (process.argv[2] === "__daemon-auth-service" || process.argv[2] === "renewal-
     renameSync(tmp, manifestPath);
   };
 
-  const proveRenewal = async (space: Space): Promise<void> => {
-    writeManifest([space.name]);
-    const host = startDaemon("renewal", ["--callout-only", "--spaces", manifestPath], [], "renewal-probe");
+  const proveRenewal = async (space: Space, auth: Parameters<typeof mintCreds>[0]): Promise<void> => {
+    const { openCalloutLane } = await import("@cotal-ai/auth");
+    const { encodeUser, fmtCreds } = await import("@nats-io/jwt");
+    const { createUser, fromPublic, fromSeed } = await import("@nats-io/nkeys");
+    const enc = (s: string) => new TextEncoder().encode(s);
+    const options = { space: space.name, server: servers, root, secrets: store };
+    const label = (role: string) => `cotal:auth-${role}:${space.name}`;
+    const cid = (view: Connz, role: string) => view.connections.find((c) => c.name === label(role))?.cid;
+    const signOn = async () => assert.equal((await connectOnce(space, space.bearers[0]!)).account, space.dataAccountPub);
+    const proofStarted = latch<void>();
+    const releaseProof = latch<void>();
+    const attempt = latch<void>();
+    const probeSubject = `smoke.renewal.${space.name}` as const;
+    const responderUser = createUser();
+    const { account: data, sys } = auth;
+    const responderJwt = await encodeUser("renewal-reply", responderUser, fromPublic(data.pub), { sub: { allow: [probeSubject] }, resp: { max: 1, ttl: 20_000_000_000 } }, { signer: fromSeed(enc(data.signingSeed)) });
+    const responder = await connect({ servers, authenticator: credsAuthenticator(fmtCreds(responderJwt, responderUser)) });
+    const reply = latch<import("@nats-io/transport-node").Msg>();
+    responder.subscribe(probeSubject, { callback: (error, msg) => error ? reply.reject(error) : reply.resolve(msg) });
+    await responder.flush();
+    let storeNc: Awaited<ReturnType<typeof connect>> | undefined;
+    const lane = await openCalloutLane(options, {
+      store: { intervalMs: 1500, ttlSeconds: 24, onAttempt: attempt.resolve },
+      reader: { intervalMs: 2200 },
+      onConnection: (nc, name) => { if (name === label("replica-store")) storeNc = nc; },
+      beforeReaderProof: async () => { proofStarted.resolve(); await releaseProof.promise; },
+      holdReplySubject: probeSubject,
+    });
     try {
-      const cid = (view: Connz, name: string) => view.connections.find((c) => c.name === `cotal:auth-${name}:${space.name}`)?.cid;
-      const logs = () => host.out.join("");
-      await until(() => logs().includes("✓ auth callout host up") || host.child.exitCode !== null, "renewal host did not start");
       const initial = await connz();
-      const lane = cid(initial, "callout-replica");
-      const roles = ["replica-store", "replica-reader"];
-      assert.ok(lane && roles.every((role) => cid(initial, role)), logs());
-      let signOns = 0;
+      const laneCid = cid(initial, "callout-replica");
+      const originalStore = cid(initial, "replica-store");
+      const originalReader = cid(initial, "replica-reader");
+      assert.ok(laneCid && originalStore && originalReader && storeNc);
+      // Keep a real mux request in flight past the first quiet wait without delaying unrelated
+      // store traffic. The responder sends its one reply on the original broker transport.
+      const held = storeNc.request(probeSubject, "busy", { timeout: 13_000 });
+      void held.catch(() => {});
+      const request = await Promise.race([reply.promise, held.then(() => { throw new Error("held request replied before release"); })]);
+      await Promise.race([attempt.promise, lane.lost.then((why) => { throw new Error(why); })]);
+      const attemptedAt = Date.now();
+      await Promise.race([proofStarted.promise, lane.lost.then((why) => { throw new Error(why); })]);
+      let completed = false;
+      const gap = signOn().then(() => { completed = true; });
+      void gap.catch(() => {});
+      const requests = (view: Connz) => view.connections.find((c) => c.cid === laneCid)?.subscriptions_list_detail?.find((s) => s.subject === "$SYS.REQ.USER.AUTH")?.msgs ?? 0;
+      const before = requests(initial);
+      await until(async () => requests(await connz()) > before, "broker did not submit the proof-gap sign-on", 1200);
+      assert.equal(completed, false, "sign-on completed before the new reader proved its stores");
+      releaseProof.resolve();
+      await gap;
+      while (Date.now() - attemptedAt < 5500) {
+        await signOn();
+        assert.equal(cid(await connz(), "replica-store"), originalStore, "a busy store must remain available during the first renewal attempt");
+        await wait(100);
+      }
+      request.respond(enc("ok"));
+      assert.equal((await held).string(), "ok");
+      let signOns = 1;
       await until(async () => {
-        const attempt = await connectOnce(space, space.bearers[0]!);
-        assert.equal(attempt.account, space.dataAccountPub);
+        await signOn();
         signOns++;
         const view = await connz();
-        assert.equal(cid(view, "callout-replica"), lane, logs());
-        return roles.every((role) => cid(view, role) !== undefined && cid(view, role) !== cid(initial, role));
+        assert.equal(cid(view, "callout-replica"), laneCid);
+        return !!cid(view, "replica-store") && cid(view, "replica-store") !== originalStore && cid(view, "replica-reader") !== originalReader;
       }, "both store credentials must renew", 15_000);
-      check("both store credentials renewed on the same callout lane while sign-ons succeeded",
-        !logs().includes(`space "${space.name}" lost `), { signOns, lane });
+      assert.ok(Date.now() - attemptedAt < 18_000, "the store must renew before its original 24-second credential expires");
+      check("both store credentials renewed on the same callout lane and the sign-on in the proof gap waited", true, { signOns, laneCid });
     } finally {
-      await stopDaemon("renewal");
+      releaseProof.resolve();
+      await lane.close();
+      await responder.close();
+    }
+    const refused = await openCalloutLane(options, { store: { intervalMs: 1200, expireRenewedJwt: true } });
+    try {
+      const reason = await Promise.race([refused.lost, wait(10_000).then(() => "still serving")]);
+      check("a broker-refused renewal ends the lane with one renewal reason, not a store loss", /^its store credential renewal \(.*(expired|authorization)/i.test(reason), reason);
+    } finally {
+      await refused.close();
+    }
+    const rebinding = latch<void>();
+    const releaseLost = latch<void>();
+    const cut = await openCalloutLane(options, {
+      reader: { intervalMs: 1200 },
+      beforeReaderProof: async () => { rebinding.resolve(); await releaseLost.promise; },
+    });
+    const sysUser = createUser();
+    const sysJwt = await encodeUser("renewal-kick", sysUser, fromPublic(sys.pub), { pub: { allow: ["$SYS.REQ.SERVER.*.KICK"] }, sub: { allow: ["_INBOX.>"] } }, { signer: fromSeed(enc(sys.signingSeed!)) });
+    const sysNc = await connect({ servers, authenticator: credsAuthenticator(fmtCreds(sysJwt, sysUser)) });
+    try {
+      await Promise.race([rebinding.promise, cut.lost.then((why) => { throw new Error(why); })]);
+      const view = await connz();
+      await sysNc.request(`$SYS.REQ.SERVER.${view.server_id}.KICK`, enc(JSON.stringify({ cid: cid(view, "replica-reader") })), { timeout: 5000 });
+      const reason = await Promise.race([cut.lost, wait(10_000).then(() => "still serving")]);
+      check("a real reader loss during renewal is still a store loss", reason === "its store connection", reason);
+    } finally {
+      releaseLost.resolve();
+      await sysNc.close();
+      await cut.close();
     }
   };
 
@@ -380,7 +451,7 @@ if (process.argv[2] === "__daemon-auth-service" || process.argv[2] === "renewal-
         console.log(`  note: connects were lost under load (one process ${one16.ok}/${one16.attempts}, ${many16.procs} processes ${many16.ok}/${many16.attempts}); this host's loadavg was ${one16.loadavg} and ${many16.loadavg}`);
       complete = true;
     } else {
-      await proveRenewal(spaces[0]!);
+      await proveRenewal(spaces[0]!, spaceAuths[0]!);
       // ---- startup refusals -----------------------------------------------------------------------
       writeManifest([spaces[0].name, spaces[1].name]);
       for (const [why, args, expect] of [
