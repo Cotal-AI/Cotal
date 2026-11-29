@@ -1184,7 +1184,7 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
   space.onInput = () => { inputAttempts++; };
   const refused = await within(errorOf(prompt("already asleep")));
   check("an already-asleep ACP seat refuses the prompt before input and points to its Manager",
-    refused?.code === -32603 && refused.message === `${name} is asleep. Ask the Manager that holds it to wake it.` && inputAttempts === 0 && !space.agentCalls.some(({ command }) => command === "turn"), refused);
+    refused?.code === -32603 && refused.message === `Internal error: ${name} is asleep. Ask the Manager that holds it to wake it.` && refused.data === undefined && inputAttempts === 0 && !space.agentCalls.some(({ command }) => command === "turn"), refused);
 
   space.present.set(actor, "working");
   space.onInput = (seat) => {

@@ -712,6 +712,7 @@ try {
   // the gate this branch exists to close. So the coverage below cannot silently fall behind the set
   // of values a row can carry, and the list is derived from it rather than written out twice.
   type PresenceStatus = import("@cotal-ai/core").PresenceStatus;
+  // Add an asleep row here when the keeper can publish one on an authenticated mesh.
   const STATUS_COVERAGE: Record<Exclude<PresenceStatus, "asleep">, string> = {
     idle: "alpha, the default a joined seat starts in",
     working: "kappa, signalled",
