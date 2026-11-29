@@ -2,7 +2,8 @@ import { renderAppUpdate, appUpdateNotice, appliedUpdateSummary, type AppUpdate,
 import { listen } from "@tauri-apps/api/event";
 import { agentInventory, renderAgents, shownAgentName, type AgentAction, type LocalAgent } from "./agents";
 import { AgentApps } from "./agent-apps";
-import { computerName } from "./computer-name";
+import { bindNameEditor } from "./name-editor";
+import { bindHostEditor } from "./host-editor";
 import { updateNotice, updatePolicy, updateSummary, newerVersion, releaseUrl, installerLink, lastChecked, accountHost, type UpdateStatus } from "./updates";
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
@@ -39,27 +40,9 @@ function renderComputerName(value: string): void {
   text("settings-computer", value);
   el("connection-status").title = `${el("sidebar-status-word").textContent} · ${value}`;
 }
-function closeNameEditor(): void {
-  el("computer-name-form").hidden = true;
-  el("settings-computer").hidden = false; el("settings-name").hidden = false;
-  el("settings-name").focus();
-}
-el("settings-name").addEventListener("click", () => {
-  el("settings-computer").hidden = true; el("settings-name").hidden = true;
-  el("computer-name-form").hidden = false; text("computer-name-error", "");
-  el<HTMLInputElement>("computer-name-input").value = savedComputerName; el("computer-name-input").focus();
-});
-el("cancel-computer-name").addEventListener("click", closeNameEditor);
-el("computer-name-form").addEventListener("keydown", event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); closeNameEditor(); } });
-el("computer-name-form").addEventListener("submit", event => {
-  event.preventDefault();
-  let name: string;
-  try { name = computerName(el<HTMLInputElement>("computer-name-input").value); }
-  catch (error) { text("computer-name-error", (error as Error).message); return; }
-  void action(async () => {
-    try { const result = await request({ op: "name", name }); renderComputerName(String(result.computer)); closeNameEditor(); }
-    catch (error) { text("computer-name-error", (error as Error).message); }
-  });
+bindNameEditor(el, () => savedComputerName, async name => {
+  if (busy) throw new Error("Finish the current operation, then rename this computer.");
+  await action(async () => renderComputerName(String((await request({ op: "name", name })).computer)), error => { throw error; });
 });
 let initialized = false;
 let retrySignIn = false;
@@ -587,6 +570,7 @@ function showStage(next: Stage, focus = false): void {
   el("refresh").hidden = needsSignIn || signIn || busy || (finished && !pending);
   text("refresh", pending ? "Check approval" : "Refresh status");
   el("custom-host").hidden = !customHost || loginActive;
+  hostEditor.render();
   el("login-actions").hidden = loginActive;
   el("service-explanation").hidden = loginActive;
   text("step-caption", finished ? "Ready for your next agent" : `Step ${["welcome", "sign-in", "connect", "finished"].indexOf(next) + 1} of 4`);
@@ -765,6 +749,7 @@ function buttons(): void {
   renderServiceControls();
   el<HTMLButtonElement>("login").disabled = busy || loginActive || !isTauri();
   el<HTMLButtonElement>("other-host").disabled = busy;
+  el<HTMLButtonElement>("edit-host").disabled = busy;
   const offline = networkState(computerSummary(computerAccount ? computerSpaces(computerAccount) : [], false)) === "offline";
   el<HTMLButtonElement>("connect").disabled = busy || !ready || !selectedSpace() || connected() || selectionPending || addingSpace && connections.has(selectedSpace()) || offline;
   text("connect", addingSpace ? `Add to ${shownSpaceLabel(accountSpaces.get(selectedSpace())?.label, selectedSpace() || "space")}` : el("notice").classList.contains("error") ? "Check again" : "Connect this computer");
@@ -1233,9 +1218,9 @@ async function spaces(refreshCatalog: boolean): Promise<void> {
   if (message) notice(message);
   buttons();
 }
-async function action(fn: () => Promise<unknown>): Promise<void> {
+async function action(fn: () => Promise<unknown>, onError: (error: unknown) => void = refusal): Promise<void> {
   if (busy) return; busy = true; refreshGeneration++; buttons();
-  try { await fn(); } catch (error) { refusal(error); }
+  try { await fn(); } catch (error) { onError(error); }
   finally {
     refreshGeneration++; busy = false; showStage(stage);
     if (retrySignIn) { retrySignIn = false; beginSignIn(); el<HTMLFormElement>("login-form").requestSubmit(); }
@@ -1251,11 +1236,10 @@ function nextAfterSignIn(): void {
     else if (!el<HTMLSelectElement>("space").options[1]) { problem = "NO_SPACES"; showStage("connect", true); }
   }
 }
-el<HTMLInputElement>("provider").value = COTAL_CLOUD_IDP;
-el("other-host").addEventListener("click", () => { customHost = true; el<HTMLInputElement>("provider").value = ""; showStage(stage); el("provider").focus(); });
-el("cloud-host").addEventListener("click", () => { customHost = false; el<HTMLInputElement>("provider").value = COTAL_CLOUD_IDP; showStage(stage); el("login").focus(); });
+const hostEditor = bindHostEditor(el, custom => { customHost = custom; showStage(stage); });
 el("login-form").addEventListener("submit", (event) => {
   event.preventDefault();
+  if (hostEditor.editing()) return;
   void action(async () => {
     loginActive = true; editing = true; clearDetails(); notice(""); showStage("sign-in", true);
     try {

@@ -17,7 +17,7 @@ required-features = ["desktop"]
 [features]
 default = ["desktop"]
 updater-e2e = []
-desktop = ["dep:tauri", "dep:tauri-build", "dep:tauri-plugin-shell", "dep:tauri-plugin-opener", "dep:tauri-plugin-autostart", "dep:tauri-plugin-single-instance", "dep:tauri-plugin-deep-link", "dep:tokio", "dep:windows", "dep:tauri-plugin-updater", "dep:rustls"]
+desktop = ["dep:tauri", "dep:tauri-build", "dep:tauri-plugin-shell", "dep:tauri-plugin-opener", "dep:tauri-plugin-autostart", "dep:tauri-plugin-single-instance", "dep:tauri-plugin-deep-link", "dep:tokio", "dep:windows", "dep:tauri-plugin-updater", "dep:rustls", "dep:gtk"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [], optional = true }
@@ -35,6 +35,9 @@ tauri-plugin-deep-link = { version = "2", optional = true }
 tauri-plugin-updater = { version = "=2.14.1", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring"], optional = true }
 tokio = { version = "1", features = ["time", "sync"], optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = { version = "0.18", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = ["UI_Shell", "Win32_Foundation", "Win32_Security", "Win32_UI_Shell", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Environment", "Win32_System_JobObjects", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"], optional = true }

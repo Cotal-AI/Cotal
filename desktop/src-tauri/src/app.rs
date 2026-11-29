@@ -335,7 +335,12 @@ pub fn run() {
     let autostart = tauri_plugin_autostart::Builder::new().app_name("Cotal").args(["--background"]);
     #[cfg(target_os = "macos")]
     let autostart = autostart.macos_launcher(tauri_plugin_autostart::MacosLauncher::LaunchAgent);
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "linux")]
+    let builder = builder
+        .manage(crate::native_text_entry::TextEntry::default())
+        .append_invoke_initialization_script("window.__COTAL_NATIVE_TEXT_ENTRY__ = true;");
+    builder
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
             if !args.iter().any(|arg| arg == "--background") { show(app); }
         }))
@@ -349,6 +354,8 @@ pub fn run() {
         .plugin(autostart.build())
         .invoke_handler(tauri::generate_handler![
             daemon_request,
+            #[cfg(target_os = "linux")]
+            crate::native_text_entry::edit_desktop_text,
             open_browser,
             set_connection_state,
             first_paint,
