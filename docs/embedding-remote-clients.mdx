@@ -101,8 +101,11 @@ Its first 512 characters explain what Cotal does, direct the chat to the Cotal t
 `cotal` command line, and explain how to connect. If `cotal_connect` returns a pending approval,
 the chat shows the link and waits for the person's decision. After connecting, `cotal_roster`
 answers who is present. The chat calls `cotal_wait` only when the person asks it to listen.
-If you supply your own instructions, keep that guidance in the first 512 characters and put
-host-specific details after it. Keep connection and approval IDs local to each conversation.
+If you supply your own instructions for a chat that can join a signed-in space, keep that guidance
+in the first 512 characters and put host-specific details after it. A local-only adapter can describe
+its direct connection path instead. The `cotal mcp` adapter connects directly to local open and
+static spaces and directs signed-in spaces to a hosted or native connector. Keep connection and
+approval IDs local to each conversation.
 
 ### Stdio adapter
 

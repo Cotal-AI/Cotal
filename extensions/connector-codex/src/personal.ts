@@ -37,15 +37,15 @@ export function approvalNotice(n: ApprovalNotice): string {
 
 const LOCAL =
   "This server can join this computer's registered meshes, including signed-in remote spaces. " +
-  "When the person names a mesh, pass it as `space` to `cotal_connect`. Omit `space` only to use the computer's default mesh. " +
+  "When the person names a mesh, pass it as `space` to `cotal_connect`. Omit `space` only to use the CLI's default target. " +
   "Disconnect before choosing another space. To replace a pending request with the wrong name or permissions, " +
   "call `cotal_connect` with the new values and no `approval_id`. Never ask the person to approve an unwanted request just to clear it. " +
   "A conversation uses one Cotal path.";
 
 const LISTENING =
   `When a message arrives, Cotal queues a short notice that begins "${NOTICE}". Codex starts a turn for it when this conversation is idle. ` +
-  "Read the messages with `cotal_inbox` and the notice's `connection_id`. A notice about the person's decision on the pending `cotal_connect` " +
-  "says how to finish it. After a denial or expiry, do not ask again on your own.";
+  "Read the messages with `cotal_inbox` and the notice's `connection_id`. A notice about the person's decision on this conversation's " +
+  "pending `cotal_connect` says how to finish it. After a denial or expiry, do not ask again on your own.";
 
 /** What a personal conversation may be offered. Workflow turns are addressed to managed seats only. */
 const TOOLS: ReadonlySet<string> = new Set([...GATEWAY_TOOLS, "cotal_spawn", "cotal_persona", "cotal_personas", "cotal_despawn", "cotal_run", "cotal_reconnect"]);
