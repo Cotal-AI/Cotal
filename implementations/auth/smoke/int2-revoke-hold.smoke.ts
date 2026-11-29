@@ -210,7 +210,7 @@ const CHILD = [
   "const ep=new m.CotalEndpoint({space:process.env.COTAL_SPACE,servers:process.env.COTAL_SERVERS,bearer:()=>m.runAgentBearer(argv),sentinelCreds:sentinel,lifecycleUid:process.env.COTAL_LIFECYCLE_UID,channels:[],consume:!!f,registerPresence:true,watchPresence:false,card:{name:process.env.COTAL_NAME,owner:process.env.COTAL_OWNER,actor:process.env.COTAL_ACTOR,kind:'agent'}});",
   "if(f)ep.on('message',(msg,delivery,meta)=>{if(meta?.kind!=='dm')return;fs.appendFileSync(f+'.dm',JSON.stringify({id:msg.id,durable:delivery.durable})+'\\n');delivery.ack();});",
   "ep.on('error',()=>{});await ep.start();",
-  "if(f){const tick=setInterval(async()=>{if(!fs.existsSync(f+'.go'))return;clearInterval(tick);try{const subject=fs.readFileSync(f+'.go','utf8');const r=await ep.requestBoundReply(ep.conn.nc,subject,'',subject+'.reply.'+require('node:crypto').randomUUID(),15000);fs.writeFileSync(f+'.result',r.string());}catch(e){fs.writeFileSync(f+'.result','error: '+e.message);}},50);}",
+  "if(f){const tick=setInterval(async()=>{if(!fs.existsSync(f+'.go'))return;const subject=fs.readFileSync(f+'.go','utf8').trim();if(!subject)return;clearInterval(tick);try{const r=await ep.requestBoundReply(ep.conn.nc,subject,'',subject+'.reply.'+require('node:crypto').randomUUID(),15000);fs.writeFileSync(f+'.result',r.string());}catch(e){fs.writeFileSync(f+'.result','error: '+e.message);}},50);}",
   "if(process.env.FSB_READY)fs.writeFileSync(process.env.FSB_READY,'1');",
   "setInterval(()=>{},1000);",
   "}).catch((e)=>{console.error(e&&e.message||String(e));process.exit(1);});",
@@ -638,9 +638,10 @@ async function verifyHalfLifeRenewal(owner: string, original: BrokerSeat[], read
   const subject = livenessSubject(SPACE, "delivery", owner, AGENT);
   const f = join(root, "renewal-request");
   await wait(Math.max(0, midpoint - Date.now() - 2500));
-  const sub = nc.subscribe(subject, { max: 1, timeout: 5000 });
+  const sub = nc.subscribe(subject, { max: 1, timeout: 15_000 });
   await nc.flush();
-  writeFileSync(`${f}.go`, subject);
+  writeFileSync(`${f}.go.tmp`, subject);
+  renameSync(`${f}.go.tmp`, `${f}.go`);
   const msg = (await sub[Symbol.asyncIterator]().next()).value;
   assert(msg?.reply, "the managed seat must send the live request before renewal");
   const jitterCeiling = Math.ceil(connectionSec * 550);
