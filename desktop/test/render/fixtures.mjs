@@ -1774,6 +1774,17 @@ export const scenarios = [
     assert.equal(await page.locator("#spaces-heading").textContent(), "Spaces using this computer (0)");
     assert.equal(await page.locator('[data-testid="connected-space-row"]').count(), 0);
   } },
+  { name: "service-remove-not-set-up", state: { installed: true, connected: true, signedIn: true, account: { mode: "account", hostSupport: "supported", spaces: [{ space: "acme-team", desired: true, observed: "connected" }] } }, act: async page => {
+    await page.click("#view-settings");
+    await page.waitForFunction(() => document.querySelector("#sidebar-status-word")?.textContent === "Connected");
+    await page.click("#remove-service");
+    await page.click("#service-manage-confirm");
+    await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "The background service is removed. Agents won't run on this computer until you set it up again." && document.querySelector("#service-manage-action")?.disabled === false);
+  }, expect: async page => {
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Not set up", "right after Remove the pill says Not set up");
+    assert.notEqual(await page.locator("#sidebar-status-word").textContent(), "Starting");
+    assert.notEqual(await page.locator("#sidebar-status-word").textContent(), "Connected");
+  } },
   { name: "service-portrait-absent", state: { installed: true, connected: true, signedIn: true, servicePortrait: { availability: "absent", version: null, kind: null, own: false, agents: [] } }, act: page => page.click("#view-settings"), expect: async page => {
     await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "No background service is set up.");
     await page.getByRole("button", { name: "Set up again", exact: true }).waitFor();

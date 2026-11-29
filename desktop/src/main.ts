@@ -1159,6 +1159,14 @@ function observeMissingService(error: unknown): void {
   if (!(error instanceof DaemonRefusal) || error.code !== "NOT_RUNNING") { serviceAvailability = undefined; return; }
   serviceAvailability = error.detail?.installed === true && error.detail?.stopped === "by-you" ? "stopped" : error.detail?.installed !== true ? "not-set-up" : undefined;
 }
+/** The window already knows a removed service is gone, so the pill says Not set up before the next status read. */
+function markServiceRemoved(): void {
+  serviceAvailability = "not-set-up";
+  connections.clear();
+  computerRows.clear();
+  renderConnections();
+  showStage(stage);
+}
 function showServiceWord(): boolean {
   if (problem === "NOT_ANSWERING" || problem && !statusProblem) return false;
   return Boolean(serviceAvailability && (serviceAvailability === "stopped" || listOpened));
@@ -1619,7 +1627,7 @@ bindServiceManagement({
   request, action, busy: () => busy || loginActive || setupActive || appApplyRunning,
   start: startStoppedService,
   setup: startService, repair: async () => { selectView("view-connection"); await openRepair(); }, clearStop: clearStopReview,
-  disconnected: () => { connections.clear(); computerRows.clear(); renderConnections(); },
+  disconnected: markServiceRemoved,
 });
 el("service-confirm").addEventListener("click", () => { if (settingsOpen && stopNames) void stopBackgroundService(stopNames); });
 el("service-cancel").addEventListener("click", () => {
