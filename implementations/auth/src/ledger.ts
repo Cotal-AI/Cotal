@@ -45,6 +45,7 @@ import {
   assertValidOwnerToken,
   capabilityWithin,
   eventChannel,
+  isLinkOperationId,
   mintLifecycleUid,
   mkSecretDir,
   parseActorLedgerSource,
@@ -61,7 +62,7 @@ import { chatSessionAliasPresent } from "./chat-session-row.js";
 import type { ActorGrant } from "./idp.js";
 import type { ValidatedUserToken } from "./token.js";
 import type { AclResolver } from "./permissions.js";
-import { isAgentUid, isLinkOperationId } from "./linked-agent-uid.js";
+import { isAgentUid } from "./agent-uid-check.js";
 
 const ACTORS_DIR = "actors";
 const MANAGED_DIR = "managed-actors";

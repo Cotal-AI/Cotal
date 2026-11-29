@@ -20,7 +20,7 @@
 import { decodeProtectedHeader, errors, jwtVerify } from "jose";
 import type { CryptoKey, JWTVerifyGetKey } from "jose";
 import { assertDerivedOwnerToken, assertLifecycleToken, assertValidOwnerToken, credentialLifetime, SERVICE_ACCESS_TTL_SECONDS, parseServiceRegistrationWitness, type ServiceRegistrationWitness } from "@cotal-ai/core";
-import { isAgentUid } from "./linked-agent-uid.js";
+import { isAgentUid } from "./agent-uid-check.js";
 
 /** Token-shape version used for minting. */
 export const USER_TOKEN_VER = 1;
