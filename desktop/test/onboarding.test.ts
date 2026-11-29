@@ -332,6 +332,33 @@ test("manual updater offers one explicit install even when automatic updates are
   } finally { a.dom.window.close(); }
 });
 
+test("an unreadable automatic update preference is not off and does not block explicit installation", async () => {
+  const a = await app({ installed: true, connected: true, appUpdate: { phase: "available", version: "0.165.0" }, policyError: true });
+  try {
+    await a.emit("desktop-open-settings");
+    const summary = a.node("settings-update-summary");
+    assert.match(summary.textContent!, /Version 0\.165\.0 is available/);
+    assert.doesNotMatch(summary.textContent!, /Automatic updates are off/, "an unreadable setting is being presented as off");
+    assert.match(summary.textContent!, /Could not read the automatic update preference/);
+    assert.equal(a.node("check-updates").textContent, "Check again");
+    assert.ok(a.node("update-preference").closest("label")?.hidden, "the unavailable switch does not display a value");
+    assert.equal(a.node("restart-update").hidden, false);
+    await a.emit("desktop-hidden");
+    assert.deepEqual(a.applyArgs, [], "unknown never grants unattended consent");
+    await a.click("restart-update");
+    assert.deepEqual(a.applyArgs, [{ explicit: true }]);
+
+    a.options.policyError = false;
+    await a.click("check-updates");
+    assert.equal(a.checkArgs.at(-1)?.manual, true);
+    assert.doesNotMatch(summary.textContent!, /Could not read/);
+    assert.match(summary.textContent!, /close the window to update automatically/);
+    assert.equal(a.node("check-updates").textContent, "Check now");
+    assert.equal(a.node<HTMLInputElement>("update-preference").checked, true);
+    assert.equal(a.node("update-preference").closest("label")?.hidden, false);
+  } finally { a.dom.window.close(); }
+});
+
 test("manual updater puts a failed check beside the check button and recovers on retry", async () => {
   const a = await app({ installed: true, connected: true, appUpdate: { phase: "current" } });
   try {

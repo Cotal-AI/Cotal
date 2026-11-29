@@ -457,6 +457,8 @@ const QUESTION = "Which one?";
         try {
           const denied = run(["who", "--json"]), error = envelope(denied)?.error;
           check(`permission denial on the ${file === pointer ? "selection" : "adoption marker"} preserves the target instead of offering to clear it`, denied.status === 2 && error?.code === "PERMISSION_DENIED" && error.remedy?.includes("read access") && error.remedy.includes(file) && !error.remedy.includes("--clear") && envelope(denied)?.target?.file === file, shown(denied));
+          const pinned = run(["models", "--on", "fixture-host", "--harness", "pi", "--json"]), pinError = envelope(pinned)?.error;
+          check("a named Manager reports the unreadable selection before judging the pin", pinned.status === 2 && pinError?.code === "PERMISSION_DENIED" && pinError.remedy === error?.remedy && envelope(pinned)?.target?.file === file, shown(pinned));
         } finally { chmodSync(file, 0o600); }
         check("restoring selection access recovers the intended space", readFileSync(file, "utf8").trim() === "planned" && getCurrent() === "planned");
       }
@@ -467,6 +469,8 @@ const QUESTION = "Which one?";
     check("bare who and use give the same refusal for an empty selection, without a roster",
       use.status === 1 && who.status === 1 && who.stdout === "" && who.stderr === use.stderr &&
       who.stderr.includes(`${pointer} is empty`) && who.stderr.includes("SCHEMA_INVALID") && who.stderr.includes("`cotal use --clear`"), shown(who));
+    const pinnedEmpty = run(["models", "--on", "fixture-host", "--json"]);
+    check("a named Manager lookup reports an empty selection as damaged", pinnedEmpty.status === 1 && envelope(pinnedEmpty)?.error?.code === "SCHEMA_INVALID" && envelope(pinnedEmpty)?.target?.file === pointer, shown(pinnedEmpty));
     const show = run(["space", "show", "--plain"]);
     check("bare space show outside a project gives the same refusal as use for an empty selection",
       show.status === 1 && show.stdout === "" && show.stderr === use.stderr, shown(show));
