@@ -131,11 +131,15 @@ async function checkRestartLog(): Promise<void> {
 await checkRestartLog();
 
 const powerRefused = isolated("power-refused");
+assert.deepEqual((await request(powerRefused, "stop")).error, { code: "TARGET_NOT_FOUND" });
+assert.deepEqual((await request(powerRefused, "start")).error, { code: "TARGET_NOT_FOUND" });
+const powerPaths = daemonPaths(powerRefused.env, powerRefused.env.COTAL_HOME);
+mkdirSync(powerPaths.dir!, { mode: 0o700 });
+writeFileSync(powerPaths.socket, "not a daemon socket", { mode: 0o600 });
 assert.deepEqual((await request(powerRefused, "stop")).error, {
   code: "TARGET_UNAVAILABLE", message: "The running agents could not be read, so the background service was not stopped.",
 });
-assert.deepEqual((await request(powerRefused, "start")).error, { code: "TARGET_NOT_FOUND" });
-assert.deepEqual(operations(powerRefused.calls), [], "neither refusal touches the service manager");
+assert.deepEqual(operations(powerRefused.calls), [], "the refusals do not touch the service manager");
 
 // A real account-shell failure must remain actionable before any service operation: the refusal names the shell,
 // how it ended and its last error output, so the person can fix that startup file.
