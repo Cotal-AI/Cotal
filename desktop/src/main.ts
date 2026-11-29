@@ -1329,8 +1329,10 @@ async function recheckServicePower(operation: "stop" | "start", review = stopRev
   try {
     const observedReady = await refresh(true);
     if (operation === "stop" && settingsOpen && review === stopReviewGeneration) {
-      if (observedReady) stopRefusal = { description: "The background service is still running. It wasn't stopped.", action: "stop", label: "Stop again" };
-      else selectView("view-connection");
+      if (observedReady) {
+        el<HTMLDetailsElement>("service-log").open = false;
+        stopRefusal = { description: "The background service is still running. It wasn't stopped.", action: "stop", label: "Stop again" };
+      } else selectView("view-connection");
     }
   } finally { servicePowerUnknown = undefined; }
 }
