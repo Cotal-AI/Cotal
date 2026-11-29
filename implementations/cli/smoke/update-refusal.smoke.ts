@@ -18,6 +18,8 @@ for (const [self, latest] of [[false, "0.13.2"], [true, "0.13.2"], [true, "0.13.
       env: {},
       version: () => "0.13.1",
       checkout: () => false,
+      isCurrent: () => false,
+      canDeferConnectorBootstrap: () => false,
       reportRunningManager: async () => {
         if (outcome === "classified") throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "running agents block update", { remedy });
         if (outcome === "error") throw new Error("status did not answer");
