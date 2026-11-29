@@ -12,6 +12,7 @@ import { icon, type Icon } from "./icons";
 import { consents, failedDetail, readPlan, reinstallNeeded, renderRepair, resultNotice, resultSteps, signInNeeded, updateNeeded, type RepairPlanView, type RepairResultView } from "./repair";
 import { reportFirstPaint } from "./first-paint";
 import { servicePowerUnconfirmed, stopOutcomeView } from "./model";
+import { bindServiceManagement, clearServiceReview, renderServiceManagement } from "./service-manage";
 import "./style.css";
 import "./components.css";
 
@@ -277,6 +278,7 @@ function renderSettings(): void {
   syncViewTabs();
   renderApps();
   renderServiceControls();
+  renderServiceManagement(settingsOpen);
   const ownLinux = linuxOwnCheck() && linuxRelease!.version && newerVersion(linuxRelease!.version, appVersion ?? "") && updateStatus?.notify !== false && linuxRelease!.version !== dismissedUpdate ? linuxRelease!.version : undefined;
   const latest = appVersion ? appUpdaterConfigured() ? appUpdateNotice(appUpdate!, dismissedUpdate) : linuxOwnCheck() ? ownLinux : updateNotice(updateStatus, appVersion, dismissedUpdate) : undefined;
   const nextTray = configured ? latest : undefined;
@@ -1539,7 +1541,7 @@ function syncViewTabs(): void {
 }
 function selectView(id: typeof viewTabs[number]): void {
   const changed = appsOpen !== (id === "view-apps") || settingsOpen !== (id === "view-settings");
-  if (settingsOpen && id !== "view-settings") { stopReviewGeneration++; clearStopReview(); }
+  if (settingsOpen && id !== "view-settings") { stopReviewGeneration++; clearStopReview(); clearServiceReview(); }
   appsOpen = id === "view-apps";
   settingsOpen = id === "view-settings";
   renderSettings();
@@ -1550,6 +1552,7 @@ function selectView(id: typeof viewTabs[number]): void {
 }
 async function stopBackgroundService(names?: readonly string[]): Promise<void> {
   if (busy || loginActive || setupActive || appApplyRunning || servicePowerUnknown === "stop" || !names && serviceStatus?.state !== "ready") return;
+  clearServiceReview();
   selectView("view-settings");
   const review = stopReviewGeneration;
   await action(async () => {
@@ -1589,6 +1592,11 @@ async function stopBackgroundService(names?: readonly string[]): Promise<void> {
 }
 el("stop-service").addEventListener("click", () => void stopBackgroundService());
 el("stop-service-retry").addEventListener("click", () => { if (settingsOpen && stopRefusal?.action === "stop") void stopBackgroundService(); });
+bindServiceManagement({
+  request, action, busy: () => busy || loginActive || setupActive || appApplyRunning,
+  start: async () => { const result = await request(SERVICE_START); if (result.state === "start-requested") await refresh(); },
+  setup: startService, repair: openRepair, clearStop: clearStopReview,
+});
 el("service-confirm").addEventListener("click", () => { if (settingsOpen && stopNames) void stopBackgroundService(stopNames); });
 el("service-cancel").addEventListener("click", () => {
   clearStopReview(); renderServiceControls(); el("stop-service").focus();
