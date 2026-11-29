@@ -34,7 +34,6 @@ import { findInteractiveActor, findManagedActor, loadActorLedger, withManagedGra
 import { INTERACTIVE_RETIRE_PATH } from "./service.js";
 import { runAuthService } from "./service-host.js";
 import { loadAuthServiceInfo, loadOwnerSecret, loadPinnedIdp } from "./store.js";
-import { FOREGROUND_REPLACEMENT, managerSeatRepair } from "./root-credential.js";
 
 import { isDiscoveryName, resolveDiscoveryLogin, resolveNativeMigration, COTAL_CLOUD_IDP, cloudAuthUrl, openLoginBrowser, readCurrent, setAdoptedCurrent } from "@cotal-ai/workspace";
 
@@ -510,8 +509,8 @@ function managedRevokeRemedy(row: ActorRow, space: string): string {
   const spaceArg = `--space${space.startsWith("-") ? "=" : " "}'${space.replaceAll("'", "'\\''")}'`;
   switch (row.custody?.kind) {
     case "local-manager": return codeSpan(`cotal stop ${row.actor} ${spaceArg}`);
-    case "remote-manager": return managerSeatRepair(row.custody.instanceId, spaceArg);
-    case "foreground": return `If this foreground launch is still running, exit it normally. If its grant remains, in ${FOREGROUND_REPLACEMENT}`;
+    case "remote-manager": return codeSpan(`cotal stop ${row.actor} --on ${row.custody.instanceId} ${spaceArg}`);
+    case "foreground": return "If this foreground launch is still running, exit it normally. No command revokes a grant left by a killed foreground launch, and the grant does not expire.";
     default: return "Ask the space operator to identify the launch that owns this grant.";
   }
 }

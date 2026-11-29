@@ -33,7 +33,6 @@
  * never-exported row). Rotation of the incarnation's root remains exclusively a barrier's job.
  */
 import { EpEnvelopeError, mintLifecycleUid } from "@cotal-ai/core";
-import { codeSpan } from "@cotal-ai/workspace";
 import { grantCommandLine } from "./grant-command.js";
 import type { ActorKind, ActorRow } from "./ledger.js";
 import {
@@ -62,11 +61,6 @@ import {
 export const ROOT_CREDENTIAL_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 
 const NO_REPAIR_COORDINATES = "Ask the operator who granted this identity to provision a fresh lifecycle with the same access.";
-export const FOREGROUND_REPLACEMENT = "the original `cotal spawn` command, change `--name` to `<new_name>`, or add `--name <new_name>` if it had none. Rerun the command to start a new agent. The old name stays taken, and no command in this release frees it. The old agent's permissions don't move. Messages to its old name and direct messages already queued for it won't reach the new agent.";
-
-export function managerSeatRepair(instanceId: string, spaceFlag: string): string {
-  return `Find this lifecycle's seat with ${codeSpan(`cotal ps --wide --on ${instanceId} ${spaceFlag}`)} and stop that seat on the same manager. Then rerun its original \`cotal spawn\` command.`;
-}
 
 function rootRepair(row: (ActorRow & { kind: ActorKind }) | undefined, space: string): string {
   const spaceFlag = `--space '${space.replaceAll("'", "'\\''")}'`;
@@ -75,8 +69,8 @@ function rootRepair(row: (ActorRow & { kind: ActorKind }) | undefined, space: st
     return `Ask the space operator to re-grant exactly the same access with \`${grantCommandLine(row.owner, row.actor, row)}${parent} ${spaceFlag}\` on the machine that holds the grant.`;
   }
   if (row?.kind === "interactive") return "Ask the space operator to re-grant this actor with the same access and event payload restriction.";
-  if (row?.custody?.kind === "foreground") return `End this foreground launch. In ${FOREGROUND_REPLACEMENT}`;
-  if (row?.custody) return managerSeatRepair(row.custody.instanceId, spaceFlag);
+  if (row?.custody?.kind === "foreground") return "End this foreground launch. In the original `cotal spawn` command, change `--name` to `<new_name>`, or add `--name <new_name>` if it had none. Rerun the command to start a new agent. The old name stays taken, and no command in this release frees it. The old agent's permissions don't move. Messages to its old name and direct messages already queued for it won't reach the new agent.";
+  if (row?.custody) return `Find this lifecycle's seat with \`cotal ps --wide --on ${row.custody.instanceId} ${spaceFlag}\` and stop that seat on the same manager. Then rerun its original \`cotal spawn\` command.`;
   return NO_REPAIR_COORDINATES;
 }
 
