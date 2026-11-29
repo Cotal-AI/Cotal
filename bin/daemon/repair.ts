@@ -24,7 +24,7 @@ import { answeringAt, applyInstall, applyMove, installationOwner, installedDaemo
 import { unitReceiptFile } from "./install-receipt.js";
 import { desktopAppRequest } from "./desktop-app-routing.js";
 import type { AgentAppResult } from "./desktop-agent-apps.js";
-import { CONNECTOR_SETUP_REFUSAL, type DaemonStatus, type HostedManager } from "./protocol.js";
+import type { DaemonStatus, HostedManager } from "./protocol.js";
 import { withAppMutation } from "./agent-app-admission.js";
 
 /** Which Cotal copy runs the background service. Only its kind is public, never its path. */
@@ -230,11 +230,11 @@ function appsStep(status: DaemonStatus | undefined): RepairStep {
   return { step: "agent-apps", outcome: "ok", found: "The background service finds your agent apps." };
 }
 
-/** A hosted Manager refused because this home's agent app connectors could not be set up. A
- *  replaced installation is not one: the service-running step restarts it with this version. */
+/** A hosted Manager refused because this home's agent app connectors could not be set up, as the
+ *  service classifies it (`connector-setup-failed`, the code the account report carries too). The
+ *  wording is never read: a replaced installation is `update-pending`, which the service-running step owns. */
 export const connectorSetupFailed = (manager: HostedManager): boolean =>
-  manager.state === "refused" && `${manager.reason ?? ""}`.startsWith(CONNECTOR_SETUP_REFUSAL) &&
-  !/refusing to launch a hosted Manager from the replaced installation/.test(manager.reason ?? "");
+  manager.state === "refused" && manager.startupFailure === "connector-setup-failed";
 
 /** The connectors step: set up the agent app connectors again when a space this computer still hosts
  *  stopped on them. The spaces step after it starts those spaces again. It stops nothing, so it asks nothing. */

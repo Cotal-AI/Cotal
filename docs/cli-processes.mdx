@@ -679,7 +679,9 @@ installation), `start-stopped` (starting a service that is not running, which th
 stopped) and `remove-old-registration`. `--yes` approves all three. The spaces step starts only the
 spaces the plan named, and only those this computer still hosts: a space with a hosting intent and no
 registration removal pending or unconfirmed. A space the person disconnected is never started again.
-Each space's `manager-status` reply carries `hostingIntent`. The spaces step reports each space's
+Each space's `manager-status` reply carries `hostingIntent`, and a refused Manager's carries
+`startupFailure`, the stable code from the heartbeat's `managerStartFailures` (for example
+`connector-setup-failed` or `sign-in-required`). The spaces step reports each space's
 result; a space that stays stopped fails the step with cause `SPACE_NOT_STARTED` and what its agent
 host said.
 
@@ -688,11 +690,12 @@ removal) runs while Repair holds the agent-app admission lock (`agent-app.lock`)
 install, sign-in or pickup runs across it. A held lock fails the first such step with
 `LIFECYCLE_BLOCKED` and changes nothing.
 
-When a hosted Manager refused because its connector setup failed (its reason starts "hosted
-connector reconciliation failed"), the `connectors` step sets the connectors up again before the
-spaces step starts that space. The service runs its own installed CLI's `ext seed --repair`, so no
-terminal is needed, and a running connector setup finishes first. A refusal from a replaced
-installation is not this step's: the service-running step restarts the service with this version.
+When a hosted Manager refused because its connector setup failed, the `connectors` step sets the
+connectors up again before the spaces step starts that space. The step reads the Manager's
+`startupFailure` code, `connector-setup-failed`, the same code the account report carries, and never
+the refusal's wording. The service runs its own installed CLI's `ext seed --repair`, so no terminal is
+needed, and a running connector setup finishes first. A refusal from a replaced installation is
+`update-pending`, not this step's: the service-running step restarts the service with this version.
 The step stops nothing, so it asks nothing. The daemon request is `connectors-repair`, with no
 fields. A failed step's `detail` that names a command or a path stays out of the desktop app's
 Details, which shows the step's plain words instead.
