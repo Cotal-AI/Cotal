@@ -169,6 +169,7 @@ export const LEGACY_ARTIFACT_STORE_MAX_BYTES = 4 * 1024 * 1024 * 1024;
 
 export interface ClearSpaceHistoryResult {
   chat: number;
+  payloads?: number;
   dm?: number;
 }
 
@@ -1022,6 +1023,8 @@ export async function clearSpaceHistory(opts: {
   bearer?: string;
   sentinelCreds?: string;
   includeDms?: boolean;
+  /** Only callers that disclose the expanded deletion scope may opt in. */
+  includePayloads?: boolean;
 }): Promise<ClearSpaceHistoryResult> {
   const nc = await dialerFor(opts.servers)({ servers: opts.servers, ...standaloneConnectOpts({ ...opts, /* not yet wired to a recorded transport - see broker-policy/MeshEntry work */ tls: false }) });
   try {
@@ -1029,16 +1032,19 @@ export async function clearSpaceHistory(opts: {
     // A missing stream holds no retained messages. Keep going so a later stream is still purged.
     const purgedOrZero = async (name: string): Promise<number> => {
       try {
-        return (await jsm.streams.purge(name)).purged;
+        const reply = await jsm.streams.purge(name);
+        if (reply.success !== true || !Number.isSafeInteger(reply.purged) || reply.purged < 0)
+          throw new Error(`unconfirmed history purge on ${name}`);
+        return reply.purged;
       } catch (error) {
         if (!isStreamNotFound(error)) throw error;
         return 0;
       }
     };
-    const chat = await purgedOrZero(chatStream(opts.space));
-    if (!opts.includeDms) return { chat };
-    const dm = await purgedOrZero(dmStream(opts.space));
-    return { chat, dm };
+    const result: ClearSpaceHistoryResult = { chat: await purgedOrZero(chatStream(opts.space)) };
+    if (opts.includePayloads) result.payloads = await purgedOrZero(eventPayloadStream(opts.space));
+    if (opts.includeDms) result.dm = await purgedOrZero(dmStream(opts.space));
+    return result;
   } finally {
     await drainAndClose(nc);
   }

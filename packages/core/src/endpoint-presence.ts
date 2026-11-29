@@ -13,6 +13,7 @@ import { presenceBucket, isPresenceRow, assertPresenceRow, unknownPresenceStatus
 import { validSleepAt } from "./presence-text.js";
 import { assertValidName } from "./resolve.js";
 import { AGENT_LABEL_META_KEY, AGENT_MODEL_SET_META_KEY, AGENT_NAMING_META_KEY } from "./agent-endpoint.js";
+import { EVENT_PAYLOAD_STOP_META_KEY } from "./event-payloads.js";
 
 /** Live connection dependencies shared with the endpoint's other broker readers. */
 export interface EndpointPresenceDeps {
@@ -840,6 +841,7 @@ export class EndpointPresence {
       prev.card.name === p.card.name &&
       prev.card.meta?.[AGENT_LABEL_META_KEY] === p.card.meta?.[AGENT_LABEL_META_KEY] &&
       prev.card.meta?.[AGENT_NAMING_META_KEY] === p.card.meta?.[AGENT_NAMING_META_KEY] &&
+      prev.card.meta?.[EVENT_PAYLOAD_STOP_META_KEY] === p.card.meta?.[EVENT_PAYLOAD_STOP_META_KEY] &&
       sameMetaValue(prev.card.meta?.[AGENT_MODEL_SET_META_KEY], p.card.meta?.[AGENT_MODEL_SET_META_KEY]) &&
       prev.lifecycleUid === p.lifecycleUid &&
       sameRuntime(prev.runtime, p.runtime) &&

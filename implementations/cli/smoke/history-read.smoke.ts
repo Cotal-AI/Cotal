@@ -40,6 +40,7 @@ import {
   credsFromJwt,
   dialerFor,
   dmStream,
+  eventPayloadStream,
   idFromCreds,
   isReachable,
   mintCreds,
@@ -471,9 +472,9 @@ try {
     empty.status === 0 && empty.stdout.includes("0 messages purged") && empty.stderr.includes(chatStream("main")), shown(empty));
   const emptyDms = await run(["history", "clear", "--server", openServers, "--yes", "--dms", "--json"]);
   const emptyReceipt = emptyDms.envelope?.result as { acknowledged?: unknown[] } | null | undefined;
-  check("history clear --dms on a fresh open broker reports a complete no-op with both stream names",
+  check("history clear --dms on a fresh open broker reports a complete no-op with all three stream names",
     emptyDms.status === 0 && emptyDms.envelope?.outcome === "no-op" && emptyDms.envelope.completeness === "complete"
-      && emptyReceipt?.acknowledged?.length === 0 && emptyDms.envelope.warnings.some((w) => w.code === "HISTORY_STREAM_ABSENT" && w.message.includes(chatStream("main")) && w.message.includes(dmStream("main"))), shown(emptyDms));
+      && emptyReceipt?.acknowledged?.length === 0 && emptyDms.envelope.warnings.some((w) => w.code === "HISTORY_STREAM_ABSENT" && [chatStream("main"), eventPayloadStream("main"), dmStream("main")].every(name => w.message.includes(name))), shown(emptyDms));
 
   // A provisioner credential lives five minutes by default and this one stays connected for the
   // whole suite, which runs longer than that on a loaded machine.
@@ -1604,8 +1605,10 @@ try {
     await drop(chatStream(space));
     const chatOnly = await run(["history", "clear", "--yes", "--json"]);
     const dmKept = await messages(dmStream(space));
-    check("history clear with only the chat stream gone is a no-op and leaves direct messages",
-      chatOnly.status === 0 && chatOnly.envelope?.outcome === "no-op" && chatOnly.envelope.warnings.some((w) => w.code === "HISTORY_STREAM_ABSENT" && w.message.includes(chatStream(space))) && before > 0 && dmKept === before,
+    const payloadAck = (chatOnly.envelope?.result as { acknowledged?: { stream: string; purged: number }[] } | null)?.acknowledged;
+    check("history clear acknowledges EVP with the chat stream gone and leaves direct messages",
+      chatOnly.status === 0 && chatOnly.envelope?.outcome === "ok" && payloadAck?.some(row => row.stream === eventPayloadStream(space) && row.purged === 0)
+        && chatOnly.envelope.warnings.some((w) => w.code === "HISTORY_STREAM_ABSENT" && w.message.includes(chatStream(space))) && before > 0 && dmKept === before,
       { chatOnly: shown(chatOnly), before, dmKept });
     const cleared = await run(["history", "clear", "--yes", "--dms", "--json"]);
     const dmAfter = await messages(dmStream(space));
@@ -1614,9 +1617,10 @@ try {
       cleared.status === 0 && cleared.envelope?.outcome === "ok" && cleared.envelope.warnings.some((w) => w.code === "HISTORY_STREAM_ABSENT" && w.message.includes(chatStream(space))) && dmAfter === 0 && acked.some((row) => row.stream === dmStream(space) && row.purged === before),
       { cleared: shown(cleared), before, dmAfter });
     await drop(dmStream(space));
+    await drop(eventPayloadStream(space));
     const none = await run(["history", "clear", "--yes", "--dms", "--json"]);
-    check("history clear --dms is a no-op when the chat and direct-message streams are both gone",
-      none.status === 0 && none.envelope?.outcome === "no-op" && none.envelope.warnings.some((w) => w.code === "HISTORY_STREAM_ABSENT" && w.message.includes(chatStream(space)) && w.message.includes(dmStream(space))),
+    check("history clear --dms is a no-op when all three requested streams are gone",
+      none.status === 0 && none.envelope?.outcome === "no-op" && none.envelope.warnings.some((w) => w.code === "HISTORY_STREAM_ABSENT" && [chatStream(space), eventPayloadStream(space), dmStream(space)].every(name => w.message.includes(name))),
       shown(none));
   }
 

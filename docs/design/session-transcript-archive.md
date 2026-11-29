@@ -71,10 +71,36 @@ Define these policies before enabling capture to the archive:
 
 ## Decision and rollout options
 
+### Tool payload storage on JetStream
+
+The draft recommends a durable 64 MiB default per space, adjustable by the space operator.
+At capacity, refuse new payload appends, preserve the frames already recorded, and show why
+recording stopped. A byte ceiling is not itself storage isolation. With a 16 MiB server limit,
+a 4 MiB EVP limit, `discard: new` and 53 × 256 KiB CHAT messages already retained, the next
+payload append failed after 11 writes even though EVP held only 2,884,255 bytes. The broker then
+refused CHAT, DM and issuance KV writes with JetStream error `10023`.
+
+Prefer native JetStream isolation. A distinct JetStream server and storage budget can keep
+payload bytes out of the primary server's budget. If both servers share a host, use separate
+volumes or filesystem quotas to prevent physical disk exhaustion from crossing the boundary.
+An unbounded primary account sharing a single server cap is not a partition. Disjoint account
+budgets on the same server also require capping every participating account and leaving headroom;
+they cannot transparently preserve the primary account's existing capacity.
+
+Do not deploy the split by copying data into a second stream while both accept appends on the
+same subject. There must be one authoritative stream for a payload append and its acknowledgement.
+A migration must either preserve the next sequence and the per-subject expectation or stop writers
+and make the epoch break explicit. Preserve payload read filters and never widen the CLI clear
+credential into a stream reader. Backup, restore, clear and schema inspection must use the same
+stream routing as the writers. Per-space quotas protect other spaces and the control plane, but a
+shared space quota does not guarantee every writer a share of its own space's payload storage.
+
+### Public event retention and archive
+
 1. **Continue on CHAT temporarily.** An operator can set the whole chat count to `none`, but that
    also changes ordinary chat retention and does not recover evicted messages. Cotal should not
-   change a space's chat policy implicitly. The independent payload rail can remove its stock count
-   on creation and full restore without affecting CHAT, its subjects, or existing read grants.
+   change a space's chat policy implicitly. Remove the payload rail's stock count only once its
+   storage is isolated. Keep its subjects and read grants.
 2. **Move metadata to a dedicated rail.** Keep the event channel name where callers use it and
    preserve the meaning of existing grants and clear operations. JetStream's per-subject limit is
    a stream setting. CHAT's wildcard cannot overlap a second stream capturing the same subjects.

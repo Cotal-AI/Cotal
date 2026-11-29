@@ -6,6 +6,7 @@ import { authorityStreamShapeIssue } from "./authority-store-config.js";
 import { assertArtifactIndexStoreConfig } from "./artifact-index-stores.js";
 import { assertArtifactStoreConfig, LEGACY_ARTIFACT_STORE_MAX_BYTES } from "./streams.js";
 import { historyLimitStreamOf, streamReadPolicyBaseline, validateCanonicalBackupStreamConfig } from "./backup-config.js";
+import { eventPayloadStream } from "./event-payloads.js";
 import { canonicalJson } from "./canonical.js";
 import { DiscardPolicy, type StreamConfig } from "@nats-io/jetstream";
 import type { SpaceSchemaObservation } from "./space-schema-observation.js";
@@ -13,7 +14,7 @@ import { diffDeclaredStreamConfigs, type StreamSchemaObservation, type StreamSch
 
 export interface SpaceSchemaDiffRow extends Omit<StreamSchemaRow, "state" | "uninspectedFields"> {
   kind: SpaceResourceDefinition["kind"];
-  state: StreamSchemaRow["state"] | "native-store-verification-required" | "native-store-invariants-match" | "native-store-verification-unconfirmed" | "unclassified-stream-settings" | "creation-options-policy-required" | "operator-set-history-limit";
+  state: StreamSchemaRow["state"] | "native-store-verification-required" | "native-store-invariants-match" | "native-store-verification-unconfirmed" | "unclassified-stream-settings" | "creation-options-policy-required" | "operator-set-history-limit" | "legacy-payload-retention";
   /** Outside the declarative field comparison; a separate native check can inspect more fields. */
   uncomparedFields: string[];
   /** A match covers that native check, not complete effective schema or connection authority. */
@@ -175,7 +176,11 @@ export function diffSpaceResources(space: string, observations: readonly SpaceSc
     const verification = checked.status;
     const extras = observation?.state === "present" && row.state !== "target-mismatch" && row.state !== "observation-failed"
       ? observedExtraFields(resource, observation.config, desired) : { status: "not-modeled" as const, matchesPolicy: [], nondefaultUndeclared: [], unmodeled: [] };
-    const state = row.state === "declared-fields-match"
+    const legacyPayload = resource.stream === eventPayloadStream(space) && verification === "invariants-match"
+      && observation?.state === "present" && observation.config.max_msgs_per_subject === 1000
+      && row.differences.length === 1 && row.differences[0]?.field === "max_msgs_per_subject"
+      && extras.status === "checked" && !extras.nondefaultUndeclared.length && !extras.unmodeled.length;
+    const state = legacyPayload ? "legacy-payload-retention" : row.state === "declared-fields-match"
       ? fields.unexpanded.length ? "creation-options-policy-required"
         : extras.status === "failed" ? "observation-failed"
           : extras.nondefaultUndeclared.length || extras.unmodeled.length ? "unclassified-stream-settings"
@@ -185,7 +190,9 @@ export function diffSpaceResources(space: string, observations: readonly SpaceSc
       : row.state === "incompatible-or-drifted" && !fields.unexpanded.length && extras.status === "checked" && !extras.nondefaultUndeclared.length && !extras.unmodeled.length
           && isOperatorSetHistoryLimit(resource, observation, row.differences.map((difference) => difference.field), space) ? "operator-set-history-limit"
         : row.state;
-    const reconciliation = reconciliationPolicy(resource, observation, row, extras, fields.unexpanded, space);
+    const reconciliation = legacyPayload
+      ? { state: "no-declared-change" as const, nativeGuard: null, fields: [], nonAllowlistedFields: [] }
+      : reconciliationPolicy(resource, observation, row, extras, fields.unexpanded, space);
     const { uninspectedFields, ...comparison } = row;
     return { ...comparison, kind: resource.kind, state, uncomparedFields: uninspectedFields, nativeVerification: verification, nativeInvariantFields: checked.fields, unexpandedCreationOptions: fields.unexpanded, observedExtraFields: extras, reconciliation };
   });

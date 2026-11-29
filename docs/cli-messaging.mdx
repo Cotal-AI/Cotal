@@ -889,8 +889,8 @@ skips every message at that time. The overlap replays those messages. Skip only 
 processed, comparing `id` in the snapshot's `data.items` and `data.id` in live events.
 Raise `--limit` if the snapshot's window may omit retained messages after the cutoff.
 
-`history clear` purges retained history from every channel in the space it targets; `--dms` extends
-it to direct-message history. It refuses extra channel names, read filters and `--follow` before
+`history clear` purges retained chat history and tool payloads in the space it targets. `--dms` adds
+direct-message history. It refuses extra channel names, read filters and `--follow` before
 purging. These inputs cannot narrow a clear operation. It is the same operation as [`clean history`](cli-shutdown.mdx#clean). On a user-auth mesh the purge rides a short-lived
 purger view over your login, which needs ledger scope `admin` ([Identity & auth](identity-and-auth.mdx)).
 A purge the broker refuses for the credential's grant purged nothing, so it is refused with
@@ -940,8 +940,9 @@ candidate IDs and refusals in one receipt. Without `--json`, it keeps its earlie
 
 ## Clearing retained history [#clearing-retained-history]
 
-`history clear` purges all retained channel history in the space it targets: `--space`, else this
-folder's space, else the selected one. It takes no channel argument. `--dms` also requests DM
+`history clear` purges retained chat history and tool payloads in the space it targets: `--space`,
+else this folder's space, else the selected one. It does not purge plugin channel history and
+takes no channel argument. `--dms` also requests DM
 history under the existing purger authority. In a terminal, confirmation names the space, broker
 and space-wide scope and defaults to cancellation. Scripts and `--json` require `--yes`. The refusal
 for a missing `--yes` keeps your target, scope and output format in both suggested commands. If
@@ -970,8 +971,9 @@ JSON receipt has an empty `acknowledged` list. The warning names the missing str
 A later refusal after an acknowledged purge is partial. An unconfirmed submitted purge is unknown and is
 not retried. A confirmed clear interrupted by SIGINT, SIGTERM or SIGHUP exits 130, 143 or 129 and
 says which purges were acknowledged or submitted, or that none was submitted and no history was
-cleared. Clearing history does not stop agents, remove stream definitions or reset identity;
-new messages may arrive after the acknowledged purge.
+cleared. Clearing history does not stop agents, remove stream definitions or reset identity.
+New messages may arrive after the acknowledged purge. An active transcript writer with a frozen
+sequence expectation may still refuse to append until a fresh recording starts.
 
 
 ### History window [#history-window]

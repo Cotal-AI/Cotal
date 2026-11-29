@@ -1,5 +1,5 @@
 import * as prompts from "../lib/prompts.js";
-import { chatStream, dmStream, dialerFor, isPublishPermissionDenied, isStreamNotFound, mintCreds, newIdentity, readPluginMaintenanceState, standaloneConnectOpts } from "@cotal-ai/core";
+import { chatStream, dmStream, eventPayloadStream, dialerFor, isPublishPermissionDenied, isStreamNotFound, mintCreds, newIdentity, readPluginMaintenanceState, standaloneConnectOpts } from "@cotal-ai/core";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { ConfirmationRequired, CommandFailure, recordOperationSpace, brokerAddressForDisplay, codeSpan, connectOrThrow, credentialRefusalMessage, findCotalRoot, findMesh, hasUserAuthState, isConnectRefusal, isWorkspaceTargetError, oneLine, presentationOf, resolveMeshTarget, userViewAuth, writeResult, type Connection, type Presentation, type Report } from "@cotal-ai/workspace";
 import { canPrompt } from "./meshes-wizard.js";
@@ -12,6 +12,9 @@ interface Values { space?: string; server?: string; creds?: string; dms?: boolea
 interface PurgeReceipt { stream: string; purged: number }
 
 const brokerLabel = (server: string): string => brokerAddressForDisplay(server) ?? "selected broker (address unavailable)";
+const scope = "retained chat history and tool payloads";
+const historyStreams = (space: string, includeDms?: boolean): string[] =>
+  [chatStream(space), eventPayloadStream(space), ...(includeDms ? [dmStream(space)] : [])];
 
 function clearRemedy(values: Values, presentation: Presentation): string {
   const command = `cotal history clear${targetWords(values)}${values.dms ? " --dms" : ""}`;
@@ -55,8 +58,8 @@ export async function historyClear(values: Values): Promise<void> {
         selected = { space, server: values.server ?? journal.server };
       }
     }
-    const streams = [chatStream(selected.space), ...(values.dms ? [dmStream(selected.space)] : [])];
-    writeResult(presentation, { command: "history", target: { space: selected.space, broker: brokerLabel(selected.server) }, result: { kind: "history-clear-preview", dryRun: true, streams, includeDms: values.dms === true, authorization: "not-checked", retainedCounts: "not-checked", purged: false } }, (result): Report => ({ sections: [{ title: "History clear preview", blocks: [{ kind: "fields", rows: [["Space", selected.space], ["Broker", brokerLabel(selected.server)], ["Scope", "all retained channel history"], ["DM history", result.includeDms ? "included" : "not included"], ["Streams", result.streams.join(", ")], ["Authorization and counts", "not checked"]] }, { kind: "lines", lines: ["Offline target preview only. No connection, purge, agent stop, identity reset or caller issuance was attempted."] }] }] }));
+    const streams = historyStreams(selected.space, values.dms);
+    writeResult(presentation, { command: "history", target: { space: selected.space, broker: brokerLabel(selected.server) }, result: { kind: "history-clear-preview", dryRun: true, streams, includeDms: values.dms === true, authorization: "not-checked", retainedCounts: "not-checked", purged: false } }, (result): Report => ({ sections: [{ title: "History clear preview", blocks: [{ kind: "fields", rows: [["Space", selected.space], ["Broker", brokerLabel(selected.server)], ["Scope", scope], ["DM history", result.includeDms ? "included" : "not included"], ["Streams", result.streams.join(", ")], ["Authorization and counts", "not checked"]] }, { kind: "lines", lines: ["Offline target preview only. No connection, purge, agent stop, identity reset or caller issuance was attempted."] }] }] }));
     return;
   }
   if (!values.yes && (!canPrompt() || presentation === "json")) {
@@ -74,7 +77,6 @@ export async function historyClear(values: Values): Promise<void> {
   try {
     const conn = await connectOrThrow(values, "purger");
     const pluginChannels = await hasLocalPluginHistory(conn);
-    const scope = pluginChannels ? "retained chat history" : "all retained channel history";
     const target = { space: conn.space, broker: brokerLabel(conn.server), includeDms: values.dms === true };
     recordOperationSpace(conn.space);
     if (!values.yes) {
@@ -94,7 +96,7 @@ export async function historyClear(values: Values): Promise<void> {
     }
     const material = user ? { bearer: user.bearer, sentinelCreds: user.sentinelCreds } : conn.creds ? { creds: conn.creds } : {};
     const nc = await dialerFor(conn.server)({ servers: conn.server, ...standaloneConnectOpts({ ...material, tls: conn.tls }), maxReconnectAttempts: 0 });
-    const streams = [chatStream(conn.space), ...(values.dms ? [dmStream(conn.space)] : [])];
+    const streams = historyStreams(conn.space, values.dms);
     const absent: string[] = [];
     try {
       const jsm = await jetstreamManager(nc, { checkAPI: false });

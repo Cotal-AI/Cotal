@@ -5,8 +5,8 @@ import type { EndpointIdentity } from "./endpoint-identity.js";
 import type { EndpointParts } from "./endpoint-parts.js";
 import { randomUUID } from "node:crypto";
 import { headers, PermissionViolationError, TimeoutError } from "@nats-io/transport-node";
-import { JetStreamApiCodes } from "@nats-io/jetstream";
-import { eventPayloadSubject, eventPayloadStream } from "./event-payloads.js";
+import { JetStreamApiCodes, JetStreamApiError } from "@nats-io/jetstream";
+import { EVENT_PAYLOAD_STOP_META_KEY, eventPayloadSubject, eventPayloadStream, type EventPayloadStop } from "./event-payloads.js";
 import { assertIdToken } from "./endpoint-subjects.js";
 import { isCasLoss } from "./endpoint-records.js";
 import { isJetStreamMissing } from "./jetstream-missing.js";
@@ -38,7 +38,7 @@ export interface EndpointMessagingDeps {
 /** The messaging verbs of one endpoint: multicast (plain and serialized), unicast, anycast, and the
  *  event-payload channel. Internal: `CotalEndpoint` keeps the public methods and forwards to it. */
 export class EndpointMessaging {
-  constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: Readonly<ConnectionState>, private readonly deps: EndpointMessagingDeps, private readonly parts: Pick<EndpointParts, "history">) {}
+  constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: Readonly<ConnectionState>, private readonly deps: EndpointMessagingDeps, private readonly parts: Pick<EndpointParts, "history" | "presence">) {}
 
   private notLiveMsg() { return this.deps.notLiveMsg(); }
   private ref() { return this.deps.ref(); }
@@ -305,8 +305,22 @@ export class EndpointMessaging {
     const message = this.casEnvelope({ ...opts, channel: `events.${this.identity.owner}.${this.identity.actor}` });
     assertPartsSerializable(message.parts);
     const ack = await this.conn.js.publish(eventPayloadSubject(this.identity.space, this.identity.owner, this.identity.actor), JSON.stringify(message),
-      { msgID: opts.id, expect: { lastSubjectSequence: opts.expectedLastSubjectSeq } });
+      { msgID: opts.id, expect: { lastSubjectSequence: opts.expectedLastSubjectSeq } }).catch((error: unknown) => {
+      if (error instanceof JetStreamApiError) {
+        if (error.code === 10023) this.notePayloadStop("broker-storage");
+        else if (error.code === 10077) this.notePayloadStop(/maximum bytes exceeded/i.test(error.message) ? "payload-capacity" : "broker-storage");
+        else if (isCasLoss(error)) this.notePayloadStop("sequence");
+      }
+      throw error;
+    });
+    this.notePayloadStop(ack.duplicate ? "sequence" : undefined);
     return { ack: { seq: ack.seq, duplicate: ack.duplicate === true } };
+  }
+
+  /** An advisory write must not delay or change how the WAL settles a payload acknowledgement. */
+  private notePayloadStop(stop: EventPayloadStop | undefined): void {
+    if (this.identity.card.meta?.[EVENT_PAYLOAD_STOP_META_KEY] === stop) return;
+    void this.parts.presence.setCardMeta({ [EVENT_PAYLOAD_STOP_META_KEY]: stop }).catch((error: Error) => this.emitRecoverable(error));
   }
 
   /** Read payload history through a single native-filtered consumer, never through CHAT. */

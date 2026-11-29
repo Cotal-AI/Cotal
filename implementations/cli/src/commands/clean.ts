@@ -110,8 +110,8 @@ export function validateCleanArguments(args: ParsedArgs): void {
 }
 
 /** `cotal clean <history|store|all>` - one configurable cleanup verb.
- *   - `history`: purge the retained message backlog on the RUNNING broker (CHAT, plus DMs with
- *     `--dms`) via the least-privilege purger cred. `cotal history clear` is a thin alias.
+ *   - `history`: purge chat and tool payloads on the running broker (plus DMs with `--dms`)
+ *     via the least-privilege purger credential. `cotal history clear` has the same scope.
  *   - `store`: delete the STOPPED mesh's JetStream store (`.cotal/nats` or `--store-dir`) - streams,
  *     durables, and messages. The reset for stale on-disk state (e.g. durables minted by an older,
  *     incompatible protocol generation). A store directory that holds anything else is refused.
@@ -127,7 +127,7 @@ export async function clean(args: ParsedArgs): Promise<void> {
   if (!target || !TARGETS.includes(target))
     throw new CommandFailure("refused", "USAGE_INVALID", target ? `clean has no target "${target}"; it takes ${TARGETS.join(", ")}` : `clean needs a target: ${TARGETS.join(", ")}`);
   if (args.positionals.length > 1)
-    throw new CommandFailure("refused", "USAGE_INVALID", target === "history" ? "clean history takes no channel name; it clears all retained channel history, so nothing was purged" : `clean ${target} takes no extra positional arguments; nothing was removed`);
+    throw new CommandFailure("refused", "USAGE_INVALID", target === "history" ? "clean history takes no channel name. It clears retained chat history and tool payloads. Nothing was purged" : `clean ${target} takes no extra positional arguments; nothing was removed`);
   validateCleanArguments(args);
   const dryRun = values["dry-run"] === true;
   if (dryRun && target !== "store" && target !== "all")
@@ -385,7 +385,7 @@ function checkCleanStorePath(root: string, requested: string): void {
 
 /** The live-purge half, shared with the `cotal history clear` alias. Resolves the running mesh (from
  *  any dir) + a least-privilege PURGER cred - `--creds` is a raw off-registry connect. Purge-only and
- *  destructive, so it mints exactly the purge grant (STREAM.PURGE on CHAT + DM), not the broad
+ *  destructive, so it mints exactly the purge grant (STREAM.PURGE on CHAT, EVP and DM), not the broad
  *  operator cred. In USER MODE the purge rides a one-shot "purger" VIEW bearer, exchange-gated on
  *  ledger scope "admin" (the refusal names the exact re-grant). */
 export async function purgeHistory(values: { server?: string; space?: string; creds?: string; dms?: boolean }): Promise<void> {
@@ -398,9 +398,11 @@ export async function purgeHistory(values: { server?: string; space?: string; cr
     space,
     ...(user ? { bearer: user.bearer, sentinelCreds: user.sentinelCreds } : { creds }),
     includeDms: values.dms,
+    includePayloads: true,
   });
   const dm = result.dm === undefined ? "" : `, ${result.dm} DM message${result.dm === 1 ? "" : "s"}`;
   console.log(c.green(`✓ cleared ${result.chat} channel message${result.chat === 1 ? "" : "s"}${dm} from "${space}"`));
+  console.log(`Tool payload frames cleared: ${result.payloads}`);
   if (pluginChannels) console.log("Plugin channel history was not purged.");
 }
 

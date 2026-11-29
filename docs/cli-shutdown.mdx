@@ -157,7 +157,7 @@ The manager's stop rides a control credential whose issuance record the broker s
 and a store over its cap refuses that write. With a live manager, `down` then refuses
 `DEPENDENCY_UNAVAILABLE`, exit 2, before any stop, naming the store and the `--max-file-store` cap
 this machine recorded. Make room with `cotal history clear --yes`, then run `cotal down`. That
-purges all of the space's channel history. To keep it, end the manager on the stack's host with
+purges the space's chat history and tool payloads. To keep them, end the manager on the stack's host with
 `kill -TERM <pid>`, using the pid the refusal names. A plain SIGTERM stops every agent that manager
 runs by its default policy, as [supervise](cli-processes.mdx#supervise) describes, and it needs no credential. Then
 `cotal down` stops the other members, and `cotal up --max-file-store <bytes>` with a larger cap
@@ -812,8 +812,8 @@ If a parent has a symbolic-link loop or the path follows too many links, both `-
 `--force` refuse with `USAGE_INVALID` (exit 1) and remove nothing. Correct the links or retry with
 the intended real store path as `--store-dir`.
 
-- `history` purges the retained message backlog on the **running** broker (channels, plus DMs
-  with `--dms`). A stream that is not on the broker is already clear: the command purges the streams
+- `history` purges retained chat history and tool payloads on the **running** broker. `--dms` adds
+  direct-message history. A stream that is not on the broker is already clear: the command purges the streams
   that are there, and a missing one counts as 0 messages. The same operation as [`history clear`](cli-messaging.mdx#history), which stays as an alias.
 - `store` deletes the **stopped** mesh's JetStream store (`.cotal/nats`): streams, durable
   consumers, and messages. This is the reset for stale on-disk broker state, e.g. durables

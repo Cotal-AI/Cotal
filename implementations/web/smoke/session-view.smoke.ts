@@ -150,6 +150,17 @@ const work = (root: ParentNode) => root.querySelector('[role=tabpanel][data-stat
 
 // ── 2. Work's states ────────────────────────────────────────────────────────────────────────────
 {
+  const ready = entry("working", "on");
+  const stopped = { ...ready, card: { ...ready.card, meta: { ...ready.card.meta, "ai.cotal.eventPayloadStop": "payload-capacity" } } };
+  const { root, store, m } = await open({ roster: [stopped], sessions: { [ENGINE]: session({ frames: [said("prior", "Earlier work is still here")] }) } });
+  const warning = "Transcript recording stopped: tool payload storage is full.";
+  ok("Work shows that recording stopped without hiding retained work",
+    all(work(root) ?? root, '[role="note"]').some(el => text(el) === warning) && text(work(root)).includes("Earlier work is still here"));
+  await m.run(() => store.set(() => ({ roster: [ready] })));
+  ok("Work clears the warning on a fresh roster update", !text(work(root)).includes(warning));
+  await m.unmount();
+}
+{
   const { root, m } = await open({ roster: [entry("working", "on")], sessions: { [ENGINE]: session({ load: "loading" }) } });
   const busy = root.querySelector('[aria-busy="true"]');
   ok("2.1 loading draws the skeleton rows, busy, under the real header and tabs",

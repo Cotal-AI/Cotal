@@ -2,7 +2,7 @@ import { CancelCircleIcon } from "@hugeicons/core-free-icons";
 import { useMemo } from "react";
 import { Icon } from "../../icons/Icon.tsx";
 import { displayNameOf, nameIndex } from "../../lib/names.js";
-import { rosterRows, type RosterRow } from "../../lib/roster.js";
+import { payloadRecordingWarning, rosterRows, type RosterRow } from "../../lib/roster.js";
 import { foldWork, turnTitle, type SessionFrame, type Turn, type WorkItem } from "../../lib/session.js";
 import { useStore } from "../../state/hooks.js";
 import type { Store } from "../../state/store.js";
@@ -80,14 +80,16 @@ export function SessionPreview({ store, id }: { store: Store<DashboardState>; id
   }, [roster, self]);
   const work = useMemo(() => foldWork(frames, posts), [frames, posts]);
   if (!row) return null;
+  const warning = payloadRecordingWarning(entry);
   if (row.events === "off") return <PlaneNote>{`${row.name} publishes no work events.`}</PlaneNote>;
   const turns = work.items.filter((i: WorkItem): i is Turn => i.kind === "turn");
   const open = turns.findLast((t) => t.outcome === "open" && !t.superseded);
   const current = open !== undefined && (row.status === "working" || row.status === "waiting");
   const turn = current ? open : turns.at(-1);
-  if (!turn) return null;
+  if (!turn) return warning ? <PlaneNote>{warning}</PlaneNote> : null;
   return (
     <>
+      {warning && <PlaneNote>{warning}</PlaneNote>}
       <NowHead turn={turn} current={current} row={row} />
       <WorkList payloadRead={payloadRead} work={{ items: [lastSteps(turn, PEEK_STEPS)], toolStatus: work.toolStatus }} row={row} compact condition={condition} nameOf={nameOf} />
     </>

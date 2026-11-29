@@ -508,7 +508,7 @@ try {
       catch (error) { extraRefusals.push(error as { code?: string; message?: string }); }
     }
     check("every cleanup target refuses extra words before acting", extraRefusals.length === 5 && extraRefusals.every((r) => r.code === "USAGE_INVALID"), extraRefusals);
-    check("history's refusal explains that a channel name does not narrow its purge", extraRefusals[0]?.message?.includes("clears all retained channel history") === true, extraRefusals[0]);
+    check("history's refusal explains that a channel name does not narrow its purge", extraRefusals[0]?.message?.includes("clears retained chat history and tool payloads") === true, extraRefusals[0]);
     check("extra words leave the local store and identity intact", existsSync(join(argsRoot, ".cotal", "nats", "jetstream", "stream.dat")) && existsSync(join(argsRoot, ".cotal", "auth", "auth.json")));
     const customStore = join(argsRoot, "store ü with spaces"), preview: string[] = [];
     mkdirSync(join(customStore, "jetstream"), { recursive: true });
