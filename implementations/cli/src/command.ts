@@ -8,7 +8,7 @@ import {
   commandFailureReport,
   cachedPreferences,
   withProjectTrustMigration,
-  CorruptExtensionsManifestError,
+  BlockedExtensionsDirectoryError, CorruptExtensionsManifestError,
   cotalDirProblem,
   cotalHomeProblem,
   findCotalRoot,
@@ -498,14 +498,19 @@ function streamRefusalArgs(cmd: Command, words: readonly string[]): ParsedArgs |
 
 /** An unreadable extension surface refuses dispatch, using the known built-in output mode if available. */
 function overlayFailureExit(error: unknown, builtin: Command | undefined, words: readonly string[], wantsHelp: boolean, scope: OperationScope): never {
-  const denied = isCommandFailure(error) && error.code === "PERMISSION_DENIED" ? error : undefined;
+  const classified = error instanceof BlockedExtensionsDirectoryError || (isCommandFailure(error) && error.code === "PERMISSION_DENIED") ? error : undefined;
   const corrupt = error instanceof CorruptExtensionsManifestError
     ? new CommandFailure("refused", "SCHEMA_INVALID", error.diagnosis, { remedy: error.remedy, cause: error }) : undefined;
-  const failure = denied ?? corrupt;
+  const failure = classified ?? corrupt;
   if (failure && builtin && !wantsHelp && !takesWordsRaw(builtin)) {
     const end = words.indexOf("--");
     const plain = (end === -1 ? words : words.slice(0, end)).includes("--plain");
-    if (asksForJson(builtin, words) || plain || denied) failureExit(builtin, failure, asksForJson(builtin, words), plain, scope, words, streamRefusalArgs(builtin, words));
+    if (asksForJson(builtin, words) || plain || classified) failureExit(builtin, failure, asksForJson(builtin, words), plain, scope, words, streamRefusalArgs(builtin, words));
+  }
+  if (error instanceof BlockedExtensionsDirectoryError) {
+    recordTelemetryFailure(error.outcome, error.code, error);
+    writeSync(2, `${renderReport(commandFailureReport(error), "rich", process.stderr)}\n`);
+    process.exit(exitCode(error.outcome, error.code));
   }
   stderrLine("✗ ", (error as Error).message, c.red);
   process.exit(1);
@@ -1275,7 +1280,7 @@ function prepareDispatchSurface(
     } catch (e) {
       const infrastructureStatus = builtin?.name === "status" && !wantsHelp && !words.includes("--components")
         && metadataPositionals(builtin, words).positionals.length === 0;
-      if (((configRead || completionStatus || infrastructureStatus) && e instanceof CorruptExtensionsManifestError)
+      if (((configRead || completionStatus || infrastructureStatus) && (e instanceof CorruptExtensionsManifestError || e instanceof BlockedExtensionsDirectoryError))
         || (infrastructureStatus && isCommandFailure(e) && e.code === "PERMISSION_DENIED") || skipUnreadableConnectorOverlay(e)) {
         // The infrastructure report reads the manifest itself and can name the gap.
         if (infrastructureStatus) setInstalledExtensionsEnabled(false);

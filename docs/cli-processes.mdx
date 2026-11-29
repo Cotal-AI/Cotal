@@ -642,7 +642,7 @@ cotal daemon service-status --space <s> [--daemon-home <dir>] [--json|--plain]
 `service-connect`, `service-disconnect` and `service-status` reject malformed space names with
 `USAGE_INVALID` before contacting the daemon. Use 1 to 64 ASCII letters, digits, underscores or hyphens.
 
-`cotal daemon stop` turns automatic start off and then stops the recorded service. The service, its sign-in and its spaces stay in place. `cotal daemon start`, setup and the app's Start turn automatic start back on and start it. A fresh `cotal daemon install` does the same. Install on a service that is already installed leaves it as it is, including a stop you made. While agents are running, or a Manager is still starting, stop names the agents and names a starting Manager as `Manager for <space>`, asks first, then reads the list again and stops only when it is unchanged. `--yes` confirms whatever is running. Without a terminal, it changes nothing unless `--yes` is given, and with names it prints that list to stderr before the stop. A declined answer says nothing was stopped. `cotal daemon status` says you stopped it, on Linux, macOS and Windows, and names `cotal daemon start`. `--dry-run` changes nothing.
+`cotal daemon stop` turns automatic start off and then stops the recorded service. The service, its sign-in and its spaces stay in place. `cotal daemon start`, setup and the app's Start turn automatic start back on and start it. A fresh `cotal daemon install` does the same. Install on a service that is already installed leaves it as it is, including a stop you made. While agents are running, or a Manager is still starting, stop names the agents and names a starting Manager as `Manager for <space>`, asks first, then reads the list again and stops only when it is unchanged. `--yes` confirms whatever is running. Without a terminal, it changes nothing unless `--yes` is given, and with names it prints that list to stderr before the stop. A declined answer says nothing was stopped. When `cotal daemon status` reports that you stopped the service, it names `cotal daemon start`. On Linux, if the systemd user manager does not answer, it points you to a logged-in session instead. `--dry-run` changes nothing.
 
 The app uses the same two actions through `cotal daemon desktop`, one request each way. `{"op":"stop"}` stops when no agent is running. While agents are running, or a Manager is still starting, it changes nothing and answers `{"state":"needs-confirm","agents":[...]}`. Stopping them takes `{"op":"stop","confirm":true,"agents":[...]}` with that same list. A list that changes under the stop answers `needs-confirm` again. `{"op":"start"}` turns automatic start back on and starts the service. Neither request removes the installation. After a person's stop, the window shows **Start**. There is no Stop button in the window.
 
@@ -774,10 +774,15 @@ such as a version manager's per-shell directory, use the resolved runtime instea
 Changing a same-directory link to the next supported Node version does
 not require reinstalling the service. An older unit can still pin a removed versioned Node file.
 In that case, `daemon install` refuses without rewriting it and names the selected daemon's
-uninstall and install commands to replace it explicitly. When an installed Linux daemon is not
-answering, `daemon status` points to its recorded systemd service and installation check rather
-than a foreground daemon. It retains the absent-endpoint refusal even when the unit file is gone
-or the user manager cannot answer; the recorded service name is guidance, not verified ownership.
+uninstall and install commands to replace it explicitly. On Linux, when no daemon answers,
+`cotal daemon status` checks whether the systemd user manager answers. It points to
+`cotal daemon start` for a service recorded for this daemon, or `cotal daemon setup` if no service
+is recorded. A receipt for another home or service mechanism points to the receipt for inspection.
+If `status` confirms an autostart problem, Next describes how to fix it instead. If the user
+manager does not answer, retry from a logged-in session of that user. Without systemd
+or `systemctl` on PATH, `status` names `cotal daemon serve` as a foreground option. If a recorded
+service does not start, inspect it with the `systemctl --user status` command shown in Next.
+A service receipt does not prove its unit file exists.
 
 On Linux, `daemon install` and `daemon uninstall` can recover after the daemon's local home was deleted when the surviving service source matches this installation. They verify the protected unit file and the user manager's loaded fragment, and refuse modified sources or drop-ins. A missing explicit `--daemon-home` leaf can also recover when its parent resolves and the surviving service verifies that same home; other daemon commands still require the directory. Installation restarts that verified service to rebuild its local state.
 For a first install with `--daemon-home`, create the directory with mode 0700 first. If the directory is absent and no unit survives for it, `daemon install` points to the missing directory.
@@ -1508,8 +1513,8 @@ Cotal home does not shorten the socket path. On both platforms, the daemon refus
 `PERMISSION_DENIED` for a daemon socket directory that is a symlink, not a directory, not owned by
 you, or not mode `0700`. `status` also refuses
 `PERMISSION_DENIED` for an endpoint entry that is not a socket, not yours, or not mode `0600`. For
-a socket of another mode (`SOCKET_WRONG_MODE`), Next says to find the process listening there with
-`ss -xlp` and stop it, then start the daemon with `cotal daemon serve`.
+a socket of another mode (`SOCKET_WRONG_MODE`), Next says to inspect its owner and protections
+with your operating system. The daemon does not repair the socket's permissions.
 On Windows the endpoint is the named pipe `\\.\pipe\cotal-daemon-<SID>`, where `<SID>` is your
 account's security identifier. Every instance of it grants access to your account only and refuses
 network clients. `serve` creates the first instance only when no process serves that name yet, and
@@ -1577,7 +1582,7 @@ A relative path or the Cotal home refuses `USAGE_INVALID`, a missing
 directory `TARGET_NOT_FOUND`, and a symlinked, foreign or loose one `PERMISSION_DENIED`. Nothing is
 created or repaired. Bash and Zsh completion offer file paths for `--daemon-home`, including
 existing directories; the directory checks still apply when the command runs.
-On Linux, when a foreground daemon is stopped, the suggested `cotal daemon serve` command keeps the selected `--daemon-home`.
+On Linux, when no daemon answers, suggested daemon commands keep the selected `--daemon-home`.
 If the daemon is running in a different runtime directory, `status`, `name`, `spaces`, `connect-check`, `register`, the service connection commands and a second `serve` direct you to check status with the running daemon's `XDG_RUNTIME_DIR`.
 
 `serve` holds the lifetime lock `<dir>/daemon.lock` while it runs. The default daemon holds the
