@@ -353,7 +353,8 @@ A foreground `up` on the retained launcher stops its members when the broker exi
 has answered and exits 0, as it does after an external `down`, `up` exits 0 without reporting a
 crash or claiming the mesh is still registered. An abnormal exit makes `up` exit 5. Its diagnostic
 names the exit code or signal and says the mesh stays recorded only when the registry holds that
-broker's record. The repair command restarts the same space and broker address in the foreground.
+broker's record. If `cotal` is not on PATH, the inspection and repair commands include the CLI launcher.
+The repair command restarts the same space and broker address in the foreground.
 It keeps `--no-manager` for a broker-only stack. For a project stack it names the original project with `--root`, even if you started the broker without that flag. For a legacy stack in the machine home, run the repair from the folder shown.
 If the broker exits before it answers, startup fails and leaves the mesh
 unrecorded. Read the terminal output and fix the file or take it off PATH. Repeat the original command with its foreground option so this terminal still owns the stack.

@@ -620,6 +620,7 @@ async function runActor(args: ParsedArgs, target: AuthTarget, command: "auth" | 
         retired = await retireInteractiveActorLifecycle(dir, space, current, "re-grant");
       }
       mutationAttempted = true;
+      const managed = current === undefined ? findManagedActor(dir, owner, actor) : undefined;
       const grantRow = {
         owner,
         actor,
@@ -630,12 +631,17 @@ async function runActor(args: ParsedArgs, target: AuthTarget, command: "auth" | 
         ...(values.label ? { label: values.label } : {}),
         ...(values.parent ? { parent: values.parent } : {}),
       };
-      // The re-read, the decision and the write are one transaction. The row read before the lock
-      // must still be there: the one whose lifecycle just retired, or no row at all. A grant that
-      // landed while this one waited for the lock is never overwritten.
+      // The re-read, the decision and the write are one transaction. A first grant needs an empty
+      // name, and a re-grant needs the interactive row whose lifecycle just retired. Neither can
+      // overwrite a grant that landed while it waited for the lock.
       const row = withManagedGrantTransaction(dir, (tx) => {
         const read = tx.read(owner, actor);
         if (current === undefined) {
+          if (managed && read?.kind === "managed-agent" && read.lifecycleUid === managed.lifecycleUid
+            && read.tokenHash === managed.tokenHash && read.grantedAt === managed.grantedAt)
+            throw new CommandFailure("refused", "CONFLICT", `"${owner}/${actor}" is a managed agent, and its grant belongs to its spawn lifecycle. Nothing was written.`, {
+              target: { space, owner, actor }, remedy: "Choose an unused actor name for the interactive grant.",
+            });
           if (read !== undefined)
             throw new CommandFailure("refused", "CONFLICT", `cannot grant "${owner}/${actor}": another grant for this actor landed while this one waited; nothing was written`, { target: { space, owner, actor }, remedy: "re-read `cotal actor list`, then retry" });
         } else {

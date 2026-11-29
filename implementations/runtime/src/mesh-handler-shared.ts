@@ -115,6 +115,11 @@ export const GOAL_POLL_MS = 2_000;
  *  broker, not the spawn itself — the spawn's own outcome rides the goal terminal. */
 export const SPAWN_ACCEPT_DEADLINE_MS = 30_000;
 
+export const SPAWN_CWD_DESCRIBE_DEADLINE_MS = 10_000;
+export const SPAWN_CWD_LOOKUP_ATTEMPTS = 2;
+/** Combined budget for describing the pinned manager and timing out on every directory lookup. */
+export const SPAWN_CWD_TIMEOUT_BUDGET_MS = SPAWN_CWD_DESCRIBE_DEADLINE_MS + SPAWN_CWD_LOOKUP_ATTEMPTS * SPAWN_ACCEPT_DEADLINE_MS;
+
 /** Bound on the manager's synchronous `turn` ACCEPT reply (the relay registration, not the yield). */
 export const TURN_ACCEPT_DEADLINE_MS = 30_000;
 

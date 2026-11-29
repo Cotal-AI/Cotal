@@ -26,10 +26,11 @@ import { spawnSync } from "node:child_process";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { registry, type Command, type FlagSpec, type ParsedArgs } from "@cotal-ai/core";
+import { systemdUserUnitDirectory } from "@cotal-ai/cli";
 import { CommandFailure, logicalExecutionEntry, codeSpan, homeCotalDir, keptCatalogCredentials, jsonFlag, plainFlag, presentationOf, recordOperationContext, renderReport, writeResult, type Report } from "@cotal-ai/workspace";
 import { cloudAuthUrl, isCotalCloudIdp, openLoginBrowser, isDiscoveryName, resolveDiscoveryLogin } from "@cotal-ai/workspace";
 import { chooseAccountChoice, IdpConfigurationError, normalizeIdpUrl } from "@cotal-ai/auth";
-import { EndpointRefusal, defaultPeerUid, defaultPeerPid, checkDir, daemonPaths, daemonPathsFor, ensureStateDir, type DaemonPaths, type EndpointProblemCode } from "./endpoint.js";
+import { EndpointRefusal, defaultPeerUid, defaultPeerPid, checkDir, daemonPaths, daemonPathsFor, daemonUserServiceEnv, ensureStateDir, type DaemonPaths, type EndpointProblemCode } from "./endpoint.js";
 import { serveDaemon } from "./server.js";
 import { loginFailure, loginFromCli } from "./cli-login.js";
 import { connectCheckViaDaemon, managerViaDaemon, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
@@ -43,7 +44,7 @@ import { automaticUpdates } from "./auto-update.js";
 import { watchDaemonGeneration } from "./generation.js";
 import { isDaemonSpaceName, SPACE_PATTERN } from "./protocol.js";
 import { nativeDaemonLog } from "./native-log.js";
-import { readReceipt } from "./install-receipt.js";
+import { readReceipt, unitReceiptFile } from "./install-receipt.js";
 import type { DaemonPeerLifetime } from "./lifetime.js";
 import { liveUpdateClosureOwner, readUpdateRecovery } from "@cotal-ai/workspace";
 import type { ConnectCheckResult, DaemonStatus, RegisterResult, ServiceConnectionResult } from "./protocol.js";
@@ -170,6 +171,28 @@ function statusView(s: DaemonStatus): Report {
   ] };
 }
 
+function stoppedLinuxDaemonFailure(error: EndpointRefusal, paths: DaemonPaths, home?: string): CommandFailure {
+  const failure = (remedy: string, message = error.message) => new CommandFailure("refused", "TARGET_UNAVAILABLE", message, { remedy, native: { code: error.code } });
+  if (daemonServiceRequirement(home)) {
+    return failure(`The background service requires a running systemd and systemctl on PATH. To run the daemon in the foreground, use ${codeSpan(daemonCommandCopy("serve", home))}.`);
+  }
+  const receipt = readReceipt(paths);
+  if (receipt && (receipt.daemonHome !== home || (receipt.mechanism ?? "systemd-user") !== "systemd-user" || !/^cotal-daemon(?:-[a-f0-9]{16})?\.service$/.test(receipt.unit))) {
+    return failure(`The service receipt does not match this daemon home or a Linux systemd user service. Check ${codeSpan(unitReceiptFile(paths))} and use the home or platform where the service was installed.`);
+  }
+  const stoppedMessage = receipt && personStopped(paths) ? "You stopped the background service. It stays installed." : undefined;
+  try {
+    systemdUserUnitDirectory(daemonUserServiceEnv());
+  } catch (cause) {
+    if (!(cause instanceof CommandFailure)) throw cause;
+    return failure(cause.remedy ? `The systemd user manager is not reachable: ${cause.remedy}` : cause.message, stoppedMessage);
+  }
+  if (stoppedMessage) return failure(`start it again with ${codeSpan(daemonCommandCopy("start", home))}`, stoppedMessage);
+  return failure(receipt
+    ? linuxAutostartWarning(paths, home) ?? `Start the recorded service with ${codeSpan(daemonCommandCopy("start", home))}. If it does not start, inspect it with ${codeSpan(`systemctl --user status ${receipt.unit}`)}.`
+    : `Set up the background service with ${codeSpan(daemonCommandCopy("setup", home))}.`);
+}
+
 async function runningAgentNames(paths: DaemonPaths): Promise<string[] | undefined> {
   let reply;
   try { reply = await queryDaemon({ paths, peerUid, peerPid }); }
@@ -249,15 +272,8 @@ async function status(args: ParsedArgs): Promise<void> {
   } catch (e) {
     const refusal = otherRuntimeRefusal(e, paths, home);
     if (refusal !== e) throw asFailure(refusal, home);
-    const installed = process.platform === "linux" && e instanceof EndpointRefusal && e.code === "NOT_RUNNING" ? readReceipt(paths) : undefined;
-    if (e instanceof EndpointRefusal && installed && /^cotal-daemon(?:-[a-f0-9]{16})?\.service$/.test(installed.unit)) {
-      const stoppedByYou = personStopped(paths);
-      throw new CommandFailure("refused", "TARGET_UNAVAILABLE", stoppedByYou ? "You stopped the background service. It stays installed." : e.message, {
-        remedy: stoppedByYou
-          ? `start it again with ${codeSpan(daemonCommandCopy("start", home))}`
-          : linuxAutostartWarning(paths, home) ?? `inspect the recorded service with ${codeSpan(`systemctl --user status ${installed.unit}`)}; run ${codeSpan(daemonCommandCopy("install", home))} to verify its installation and read its repair guidance, then ${codeSpan(daemonCommandCopy("start", home))}`,
-        native: { code: e.code },
-      });
+    if (process.platform === "linux" && e instanceof EndpointRefusal && e.code === "NOT_RUNNING") {
+      throw stoppedLinuxDaemonFailure(e, paths, home);
     }
     if (process.platform === "win32" && e instanceof EndpointRefusal && e.code === "NOT_RUNNING") {
       const receipt = readReceipt(paths);
