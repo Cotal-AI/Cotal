@@ -1435,7 +1435,9 @@ try {
     const profileLocal = join(profile, "AppData", "Local");
     const serviceHome = process.platform === "win32" ? join(profileLocal, "Cotal") : join(fixtureHome, ".cotal");
     const explicitHome = join(base, "explicit");
-    mkdirSync(explicitHome, { mode: 0o700 });
+    // Windows refuses an existing home that still grants Authenticated Users. mode 0700 does not
+    // remove that inherited ACE, so the directory is hardened the way a real home is.
+    mkSecretDir(explicitHome);
     const inside = (dir: string): string => {
       const rootPath = realpathSync(base);
       const target = realpathSync(dir);
