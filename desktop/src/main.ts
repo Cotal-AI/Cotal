@@ -82,7 +82,13 @@ let appUpdate: AppUpdate | undefined;
 let autoUpdates: boolean | undefined;
 let nextAppCheck = 0;
 let appCheckRunning = false;
+let manualCheckRunning = false;
+let acknowledgedCheck = false;
 let appApplyRunning = false;
+let appMoveRunning = false;
+const busyCheckMessage = "Finish the current operation, then check for updates again.";
+const updatingCheckMessage = "An app update or move is already in progress.";
+const updatePolicyUnavailable = "Could not read the automatic update preference.";
 let nextAppApplyTick = 0;
 let appliedUpdate: AppUpdateReceipt | undefined;
 let serviceStatus: Record<string, unknown> | undefined;
@@ -129,33 +135,41 @@ function renderConnectionTitle(title: string, surface: SurfaceState): void {
 }
 async function applyAppUpdate(explicit = false, tick = false): Promise<void> {
   if (tick && Date.now() < nextAppApplyTick) return;
-  if (appApplyRunning || busy || loginActive || setupActive || !["darwin", "win32"].includes(appPlatform) || !autoUpdates || !appUpdate?.version) return;
+  if (appApplyRunning || appCheckRunning || manualCheckRunning || appMoveRunning || busy || loginActive || setupActive || !["darwin", "win32"].includes(appPlatform) || (!explicit && !autoUpdates) || !appUpdate?.version || appUpdate.moveRequired) return;
   appApplyRunning = true;
-  if (explicit) { appliedUpdate = undefined; renderSettings(); }
+  if (explicit) { appliedUpdate = undefined; text("settings-message", ""); }
+  renderSettings();
   try { appUpdate = await invoke<AppUpdate>("app_update_apply", { explicit }); }
   catch (error) { text("settings-message", error instanceof Error ? error.message : String(error)); }
   finally { if (!explicit) nextAppApplyTick = Date.now() + 600_000; appApplyRunning = false; renderSettings(); }
 }
 async function readAutoUpdates(): Promise<void> {
-  const policy = await request({ op: "update-policy" });
-  if (typeof policy.auto !== "boolean") throw new Error("The automatic update preference is unavailable.");
-  autoUpdates = policy.auto;
+  try {
+    const policy = await request({ op: "update-policy" });
+    if (typeof policy.auto !== "boolean") throw new Error("The automatic update preference is unavailable.");
+    autoUpdates = policy.auto;
+    if (el("settings-message").textContent === updatePolicyUnavailable) text("settings-message", "");
+  } catch {
+    autoUpdates = undefined;
+    if (!el("settings-message").textContent) text("settings-message", updatePolicyUnavailable);
+  }
 }
 function appUpdaterConfigured(): boolean { return appUpdate !== undefined && appUpdate.phase !== "unconfigured"; }
 async function checkAppUpdates(manual = false): Promise<void> {
-  if (appCheckRunning || (!manual && Date.now() < nextAppCheck)) return;
+  if (appCheckRunning || appApplyRunning || appMoveRunning || (!manual && (manualCheckRunning || Date.now() < nextAppCheck))) return;
   appCheckRunning = true;
   nextAppCheck = Date.now() + 86_400_000;
+  renderSettings();
   try {
     appUpdate = await invoke<AppUpdate>("app_update_check", { manual });
     if (appUpdate.phase === "current" && (appliedUpdate?.phase === "failed" || appliedUpdate?.target !== appVersion)) appliedUpdate = undefined;
     if (appUpdaterConfigured()) await readAutoUpdates();
-    renderSettings();
-    if (autoUpdates && appUpdate.phase === "available") await applyAppUpdate(false, !manual && appliedUpdate?.phase === "failed");
   } catch (error) {
-    text("settings-message", error instanceof Error ? error.message : String(error));
     if (manual) throw error;
-  } finally { appCheckRunning = false; renderSettings(); }
+    text("settings-message", error instanceof Error ? error.message : String(error));
+    return;
+  } finally { appCheckRunning = false; if (!manual) acknowledgedCheck = false; renderSettings(); }
+  if (!manual && appUpdate?.phase === "available") await applyAppUpdate(false, appliedUpdate?.phase === "failed");
 }
 let daemonVersion = "Unavailable";
 let appPlatform = "";
@@ -209,16 +223,27 @@ function renderSettings(): void {
   const applied = appliedUpdateSummary(appliedUpdate, appVersion, serviceStatus);
   el("applied-update").hidden = !applied;
   text("applied-update", applied ?? "");
-  const canRestart = ["darwin", "win32"].includes(appPlatform) && autoUpdates === true && appUpdate?.version && ["available", "ready", "failed"].includes(appUpdate.phase);
+  const checking = manualCheckRunning || (appCheckRunning && acknowledgedCheck);
+  const moveRequired = appPlatform === "darwin" && appUpdaterConfigured() && appUpdate?.moveRequired === true;
+  const canRestart = !moveRequired && ["darwin", "win32"].includes(appPlatform) && appUpdate?.version && ["available", "ready", "failed"].includes(appUpdate.phase);
   el("restart-update").hidden = !canRestart;
-  el<HTMLButtonElement>("restart-update").disabled = busy || loginActive || setupActive || appApplyRunning;
-  if (appUpdaterConfigured()) renderAppUpdate(el("settings-update-summary"), appUpdate!, autoUpdates !== false);
+  el("move-update").hidden = !moveRequired;
+  const updateActionBusy = busy || loginActive || setupActive || appApplyRunning || appMoveRunning || appCheckRunning || manualCheckRunning;
+  el<HTMLButtonElement>("restart-update").disabled = updateActionBusy;
+  el<HTMLButtonElement>("move-update").disabled = updateActionBusy;
+  if (checking) {
+    text("settings-update-summary", acknowledgedCheck ? "Already checking for updates…" : "Checking for updates…");
+    el("settings-update-summary").dataset.updateState = "checking";
+  } else if (appUpdaterConfigured()) renderAppUpdate(el("settings-update-summary"), appUpdate!, autoUpdates === true);
   else {
     text("settings-update-summary", updateStatus ? updateSummary(updateStatus, appVersion ?? "") : appVersion ? `Version ${appVersion}` : "");
     delete el("settings-update-summary").dataset.updateState;
   }
   const checkedAt = appUpdaterConfigured() ? appUpdate?.checkedAt === undefined ? undefined : new Date(appUpdate.checkedAt).toISOString() : updateStatus?.lastCheck;
   text("settings-last-check", installerMessage ?? lastChecked(checkedAt));
+  const settingsMessage = el("settings-message").textContent;
+  if ((!busy && !loginActive && !setupActive && settingsMessage === busyCheckMessage) ||
+      (!appApplyRunning && !appMoveRunning && settingsMessage === updatingCheckMessage)) text("settings-message", "");
   const policy = updatePolicy(updateStatus?.channel, appPlatform, appUpdaterConfigured());
   text("update-preference-label", policy.label);
   text("update-policy", appUpdate?.phase === "unconfigured" ? updateStatus?.channel === "npm" ? `${policy.description} This build updates through the installer.` : "Cotal tells you here when a new version is out. This build updates through the installer." : policy.description);
@@ -226,10 +251,10 @@ function renderSettings(): void {
   el<HTMLInputElement>("update-preference").disabled = busy || (appUpdaterConfigured() && autoUpdates === undefined);
   const offered = offeredVersion();
   const available = appVersion && newerVersion(offered, appVersion);
-  if (available && offered && releaseVersion !== offered && releaseLoading !== offered && releaseFailed !== offered) void loadRelease(offered);
+  if (available && offered && (!el("update-banner").hidden || (!moveRequired && !canRestart)) && releaseVersion !== offered && releaseLoading !== offered && releaseFailed !== offered) void loadRelease(offered);
   const download = offered && releaseVersion === offered ? installerLink(offered, appPlatform, appArch, releaseAssets) : undefined;
   for (const id of ["update-download", "settings-download"]) { text(id, download?.label ?? "Checking release…"); el<HTMLButtonElement>(id).disabled = !download; }
-  el("settings-download-row").hidden = !available;
+  el("settings-download-row").hidden = moveRequired || !!canRestart || !available;
   text("settings-download-copy", available ? `Version ${offered}. Installer availability is checked when opened.` : "");
   text("settings-account", [accountHost(accountProvider()), shownAccountLabel(computerAccount?.label, computerAccount?.sub)].filter(Boolean).join(" · "));
   renderAccountActions();
@@ -1401,7 +1426,7 @@ function selectView(id: typeof viewTabs[number]): void {
   if (changed) document.querySelector("main")!.scrollTop = 0;
   if (appsOpen && !agentApps.busy) void agentApps.load();
   if (changed && id === "view-connection" && !busy && (problem === "NO_AVAILABLE_CONNECTOR" || applicationRefusals.has(selectedSpace()))) void refresh();
-  if (settingsOpen && appUpdaterConfigured()) void readAutoUpdates().then(renderSettings).catch(error => text("settings-message", error instanceof Error ? error.message : String(error)));
+  if (settingsOpen && appUpdaterConfigured()) void readAutoUpdates().then(renderSettings);
 }
 for (const [index, id] of viewTabs.entries()) {
   el(id).addEventListener("click", () => { selectView(id); el(id).focus(); });
@@ -1413,32 +1438,62 @@ for (const [index, id] of viewTabs.entries()) {
     el(viewTabs[target]!).focus();
   });
 }
+async function manualUpdateCheck(): Promise<void> {
+  if (manualCheckRunning || appCheckRunning) {
+    acknowledgedCheck = true;
+    renderSettings();
+    return;
+  }
+  if (busy || loginActive || setupActive) { text("settings-message", busyCheckMessage); return; }
+  if (appApplyRunning || appMoveRunning) { text("settings-message", updatingCheckMessage); return; }
+  manualCheckRunning = true;
+  busy = true; refreshGeneration++;
+  installerMessage = undefined;
+  text("settings-message", "");
+  renderSettings();
+  let completed = false;
+  try {
+    if (!appUpdaterConfigured()) {
+      const result = await request({ op: "update-check" });
+      updateStatus = result.update as UpdateStatus | undefined;
+    }
+    await checkAppUpdates(true);
+    completed = true;
+    if (!appUpdaterConfigured()) text("settings-message", "Update check complete. Cached results may be used.");
+  } catch (error) { text("settings-message", `Could not check for updates. ${error instanceof Error ? error.message : String(error)}`); }
+  finally {
+    manualCheckRunning = false; acknowledgedCheck = false;
+    busy = false; refreshGeneration++; renderSettings();
+    if (completed && appUpdate && ["available", "ready"].includes(appUpdate.phase)) void applyAppUpdate();
+  }
+}
 async function settingsAction(body: Request): Promise<void> {
   if (busy) return;
   busy = true; refreshGeneration++;
   installerMessage = undefined;
-  el<HTMLButtonElement>("check-updates").disabled = true;
   el<HTMLInputElement>("update-preference").disabled = true;
   try {
-    if (body.op === "update-check" && appUpdaterConfigured()) await checkAppUpdates(true);
-    else {
-      const result = await request(body);
-      if (body.op === "update-policy") {
-        if (typeof result.auto !== "boolean") throw new Error("The automatic update preference is unavailable.");
-        autoUpdates = result.auto;
-      } else updateStatus = result.update as UpdateStatus | undefined;
-      if (body.op === "update-check") await checkAppUpdates(true);
-    }
-    announce(body.op === "update-check" ? appUpdaterConfigured() ? "Update check complete." : "Update check complete. Cached results may be used." : "Update preference saved.");
+    const result = await request(body);
+    if (body.op === "update-policy") {
+      if (typeof result.auto !== "boolean") throw new Error("The automatic update preference is unavailable.");
+      autoUpdates = result.auto;
+    } else updateStatus = result.update as UpdateStatus | undefined;
+    announce("Update preference saved.");
     text("settings-message", "");
   } catch (error) { text("settings-message", error instanceof Error ? error.message : String(error)); }
-  finally {
-    busy = false; refreshGeneration++; renderSettings(); el<HTMLButtonElement>("check-updates").disabled = false;
-    if (body.op === "update-check" && appUpdate && ["available", "ready"].includes(appUpdate.phase)) void applyAppUpdate();
-  }
+  finally { busy = false; refreshGeneration++; renderSettings(); }
 }
 el("restart-update").addEventListener("click", () => void applyAppUpdate(true));
-el("check-updates").addEventListener("click", () => void settingsAction({ op: "update-check" }));
+el("move-update").addEventListener("click", async () => {
+  if (el<HTMLButtonElement>("move-update").disabled || !appUpdate?.moveRequired) return;
+  appMoveRunning = true;
+  text("settings-message", "Moving Cotal to Applications…");
+  renderSettings();
+  try { await invoke("move_to_applications", { forUpdate: true }); text("settings-message", ""); }
+  catch (error) { text("settings-message", error instanceof Error ? error.message : String(error)); }
+  finally { appMoveRunning = false; renderSettings(); }
+});
+el("check-updates").addEventListener("click", () => void manualUpdateCheck());
 el("update-preference").addEventListener("change", () => {
   const enabled = el<HTMLInputElement>("update-preference").checked;
   const policy = updatePolicy(updateStatus?.channel, appPlatform, appUpdaterConfigured());

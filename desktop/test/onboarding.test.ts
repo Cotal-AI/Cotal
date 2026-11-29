@@ -27,6 +27,8 @@ async function app(options: { repairPlan?: Record<string, unknown>; repairApply?
   const listeners = new Map<string, number>();
   let installed = options.installed ?? false, stopped = false, connected = options.connected ?? false;
   let releaseLogin: (() => void) | undefined, releaseSetup: (() => void) | undefined;
+  let holdManualCheck = false;
+  let releaseManualCheck: (() => void) | undefined;
   let closeWatch: ((frame: Frame) => void) | undefined;
   let pushWatchStatus: (() => void) | undefined;
   const manager = { space: "team", state: "answering", instanceId: "instance", connectors: [{ state: "available" }] };
@@ -53,10 +55,12 @@ async function app(options: { repairPlan?: Record<string, unknown>; repairApply?
         checkArgs.push({ manual: args.manual });
         if (options.nativeCheckError) throw new Error("Native check unavailable");
         if (options.nativeCheckPending) await new Promise(() => {});
+        if (args.manual && holdManualCheck) await new Promise<void>(resolve => { releaseManualCheck = resolve; });
         return options.appUpdate ?? { phase: "unconfigured" };
       }
       if (cmd === "app_update_receipt") return options.appReceipt;
       if (cmd === "app_update_apply") { applyArgs.push({ explicit: args.explicit }); return options.appUpdate ?? { phase: "unconfigured" }; }
+      if (cmd === "move_to_applications") return;
       if (cmd === "app_update_download") return { phase: "ready", version: options.appUpdate?.version };
       if (cmd === "open_browser") {
         urls.push(args.url!);
@@ -174,7 +178,9 @@ async function app(options: { repairPlan?: Record<string, unknown>; repairApply?
   win.eval(await bundle); await settle();
   const node = <T extends HTMLElement = HTMLElement>(id: string) => doc.getElementById(id) as T;
   const click = async (id: string) => { node<HTMLButtonElement>(id).click(); await settle(); };
-  return { push: async () => { pushWatchStatus?.(); await settle(); }, dom, doc, node, click, calls, urls, nativeCalls, checkArgs, applyArgs, options, arm: () => { installed = true; stopped = false; }, stop: () => { stopped = true; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, emit: async (event: string, payload: unknown = null) => { const handler = listeners.get(event); assert.ok(handler); callbacks.get(handler)!({ event, payload }); await settle(); }, copied: () => copied, advance: (ms: number) => { now += ms; clock?.(); }, tick: async () => { pushWatchStatus?.(); await tick?.(); await settle(); }, login: async () => { assert.ok(releaseLogin); releaseLogin(); await settle(); }, setup: async () => { assert.ok(releaseSetup); releaseSetup(); await settle(); } };
+  const pauseCheck = () => { holdManualCheck = true; };
+  const finishCheck = async () => { assert.ok(releaseManualCheck); holdManualCheck = false; releaseManualCheck(); await settle(); };
+  return { pauseCheck, finishCheck, push: async () => { pushWatchStatus?.(); await settle(); }, dom, doc, node, click, calls, urls, nativeCalls, checkArgs, applyArgs, options, arm: () => { installed = true; stopped = false; }, stop: () => { stopped = true; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, emit: async (event: string, payload: unknown = null) => { const handler = listeners.get(event); assert.ok(handler); callbacks.get(handler)!({ event, payload }); await settle(); }, copied: () => copied, advance: (ms: number) => { now += ms; clock?.(); }, tick: async () => { pushWatchStatus?.(); await tick?.(); await settle(); }, login: async () => { assert.ok(releaseLogin); releaseLogin(); await settle(); }, setup: async () => { assert.ok(releaseSetup); releaseSetup(); await settle(); } };
 }
 
 const installerStatus: UpdateStatus = { channel: "desktop", current: "0.164.7", latest: "0.165.0", lastCheck: "2026-11-14T07:00:00Z", lastResult: "available", automatic: false, notify: true };
@@ -223,6 +229,98 @@ for (const phase of ["current", "failed"] as const) {
     } finally { a.dom.window.close(); }
   });
 }
+
+test("manual updater explains why a busy app cannot check", async () => {
+  const a = await app({ installed: true, appUpdate: { phase: "current" } });
+  try {
+    await a.click("connect");
+    assert.equal(a.calls.filter(call => call.op === "setup").length, 1);
+    await a.emit("desktop-open-settings");
+    await a.click("check-updates");
+    assert.match(a.node("settings-message").textContent!, /Finish the current operation.*check for updates/, "busy Check now is not silent");
+    assert.equal(a.checkArgs.length, 1, "does not start a second operation while busy");
+    await a.setup();
+    assert.equal(a.node("settings-message").textContent, "", "the refusal clears after the operation finishes");
+    await a.click("check-updates");
+    assert.deepEqual(a.checkArgs, [{ manual: false }, { manual: true }]);
+    assert.match(a.node("settings-update-summary").textContent!, /up to date/);
+  } finally { a.dom.window.close(); }
+});
+
+test("manual updater visibly repeats a check for the same version in the same minute", async () => {
+  const checkedAt = Date.UTC(2026, 10, 28, 22, 14, 1);
+  const a = await app({ installed: true, connected: true, appUpdate: { phase: "available", version: "0.165.0", checkedAt } });
+  try {
+    await a.emit("desktop-open-settings");
+    const previous = a.node("settings-last-check").textContent;
+    const summary = a.node("settings-update-summary");
+    assert.match(summary.textContent!, /0\.165\.0/);
+    a.pauseCheck();
+    a.advance(2000);
+    a.options.appUpdate = { phase: "available", version: "0.165.0", checkedAt: checkedAt + 2000 };
+    await a.click("check-updates");
+    assert.deepEqual(a.checkArgs, [{ manual: false }, { manual: true }]);
+    assert.match(summary.textContent!, /Checking.*updates/, "the old summary gives way to a visible check before IPC returns");
+    assert.equal(a.node<HTMLButtonElement>("check-updates").disabled, false, "another click can get a visible already-checking answer");
+    await a.click("check-updates");
+    assert.match(summary.textContent!, /Already checking.*updates/i);
+    assert.equal(a.checkArgs.length, 2, "does not duplicate an in-flight check");
+    await a.finishCheck();
+    assert.match(summary.textContent!, /0\.165\.0/);
+    assert.notEqual(a.node("settings-last-check").textContent, previous, "a same-minute refresh visibly updates the check time");
+  } finally { a.dom.window.close(); }
+});
+
+test("manual updater offers one explicit install even when automatic updates are off", async () => {
+  const a = await app({ installed: true, connected: true, platform: "darwin", autoUpdates: false, appUpdate: { phase: "current" } });
+  try {
+    await a.emit("desktop-open-settings");
+    a.options.appUpdate = { phase: "available", version: "0.165.0" };
+    await a.click("check-updates");
+    assert.match(a.node("settings-update-summary").textContent!, /0\.165\.0/);
+    assert.equal(a.node("restart-update").hidden, false, "the found update has a manual install button");
+    assert.equal(a.node("settings-download-row").hidden, true, "there is no competing installer button");
+    await a.emit("desktop-hidden");
+    assert.deepEqual(a.applyArgs, [], "the off setting still blocks automatic installation");
+    await a.click("restart-update");
+    assert.deepEqual(a.applyArgs, [{ explicit: true }]);
+    assert.equal(a.node<HTMLInputElement>("update-preference").checked, false);
+  } finally { a.dom.window.close(); }
+});
+
+test("manual updater puts a failed check beside the check button and recovers on retry", async () => {
+  const a = await app({ installed: true, connected: true, appUpdate: { phase: "current" } });
+  try {
+    await a.emit("desktop-open-settings");
+    a.options.nativeCheckError = true;
+    await a.click("check-updates");
+    assert.match(a.node("settings-message").textContent!, /Could not check for updates.*Native check unavailable/);
+    assert.ok(a.node("settings-message").closest('section[aria-labelledby="updates-heading"]'));
+    a.options.nativeCheckError = false;
+    await a.click("check-updates");
+    assert.equal(a.node("settings-message").textContent, "");
+    assert.match(a.node("settings-update-summary").textContent!, /up to date/);
+  } finally { a.dom.window.close(); }
+});
+
+test("manual updater offers Move to Applications for a disk-image copy", async () => {
+  const a = await app({ installed: true, connected: true, platform: "darwin", autoUpdates: false, appUpdate: { phase: "current" } });
+  const update = { phase: "available", version: "0.165.0", moveRequired: true,
+    reason: "Move Cotal to Applications before updating it. Disk image and Downloads copies cannot update themselves." } satisfies AppUpdate & { moveRequired: boolean };
+  try {
+    await a.emit("desktop-open-settings");
+    a.options.appUpdate = update;
+    await a.click("check-updates");
+    const move = [...a.doc.querySelectorAll<HTMLButtonElement>('section[aria-labelledby="updates-heading"] button')].filter(button => !button.hidden && button.textContent === "Move to Applications");
+    assert.equal(move.length, 1, "a disk-image check offers a Settings move action even without a launch offer");
+    assert.equal(a.node("restart-update").hidden, true);
+    assert.equal(a.node("settings-download-row").hidden, true);
+    await a.click(move[0]!.id);
+    assert.equal(a.nativeCalls.filter(call => call === "move_to_applications").length, 1);
+    assert.deepEqual(a.applyArgs, []);
+    assert.ok(!a.calls.some(call => ["login", "install", "setup"].includes(call.op)));
+  } finally { a.dom.window.close(); }
+});
 
 test("desktop updates wait while visible and use the manifest answer", async () => {
   const a = await app({ installed: true, connected: true, registryLatest: "0.166.0", appUpdate: { phase: "available", version: "0.165.0" } });
@@ -294,16 +392,14 @@ test("relaunch after a refused Windows setup shows code 20 in Settings without i
   } finally { a.dom.window.close(); }
 });
 
-test("auto off and Linux deb/rpm builds never request app replacement", async () => {
-  for (const options of [{ autoUpdates: false }, { platform: "linux" }]) {
-    const a = await app({ installed: true, connected: true, appUpdate: { phase: "available", version: "0.165.0" }, ...options });
-    try {
-      await a.emit("desktop-open-settings");
-      await a.emit("desktop-hidden");
-      assert.equal(a.node("restart-update").hidden, true);
-      assert.equal(a.applyArgs.length, 0);
-    } finally { a.dom.window.close(); }
-  }
+test("Linux deb/rpm builds never request app replacement", async () => {
+  const a = await app({ installed: true, connected: true, platform: "linux", appUpdate: { phase: "available", version: "0.165.0" } });
+  try {
+    await a.emit("desktop-open-settings");
+    await a.emit("desktop-hidden");
+    assert.equal(a.node("restart-update").hidden, true);
+    assert.equal(a.applyArgs.length, 0);
+  } finally { a.dom.window.close(); }
 });
 
 test("desktop auto off reports the manifest version and does not download", async () => {

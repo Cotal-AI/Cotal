@@ -26,10 +26,12 @@ pub struct UpdateView {
     pub total: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub move_required: Option<bool>,
 }
 impl UpdateView {
     pub fn disabled() -> Self {
-        Self { phase: "unconfigured", version: None, checked_at: None, downloaded: None, total: None,
+        Self { phase: "unconfigured", version: None, checked_at: None, downloaded: None, total: None, move_required: None,
             reason: Some(if cfg!(target_os = "linux") { "This Linux build cannot update itself because installing a deb or rpm requires administrator rights. Use the matching package installer." } else { "This build cannot update itself. Use the installer to update Cotal." }.into()) }
     }
 }
@@ -137,6 +139,11 @@ mod configured {
                 state
             }
         };
+        // The executable cannot change location during this process. This is
+        // independent of a dismissed move offer and never grants admission.
+        if matches!(crate::native_presence::transient(app), Ok(true)) {
+            if let Ok(mut pending) = state.pending.lock() { pending.view.move_required = Some(true); }
+        }
         let saved = match receipt_path(app).and_then(|path| crate::update_receipt::take_session(&path)) {
             Ok(Some(receipt)) => {
                 #[cfg(target_os = "windows")]
@@ -389,7 +396,7 @@ mod configured {
         if !explicit && !unprivileged_replacement(&app)? {
             return waiting(&app, state, "This app needs administrator permission to update. Use Restart to update or the installer.");
         }
-        if !automatic(&app).await? { return waiting(&app, state, "Automatic updates are off. No app files were changed."); }
+        if !explicit && !automatic(&app).await? { return waiting(&app, state, "Automatic updates are off. No app files were changed."); }
         #[cfg(target_os = "windows")]
         if !explicit {
             if let Some(reason) = windows_active_agents(&app).await? {
@@ -419,9 +426,11 @@ mod configured {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
             if !explicit && windows(&app, false).await? { return publish(&app, state); }
-            let enabled = tokio::time::timeout(Duration::from_secs(5), automatic(&app)).await
-                .map_err(|_| "The automatic update preference did not answer within five seconds. No app files were changed.".to_string())??;
-            if !enabled { return waiting(&app, state, "Automatic updates are off. No app files were changed."); }
+            if !explicit {
+                let enabled = tokio::time::timeout(Duration::from_secs(5), automatic(&app)).await
+                    .map_err(|_| "The automatic update preference did not answer within five seconds. No app files were changed.".to_string())??;
+                if !enabled { return waiting(&app, state, "Automatic updates are off. No app files were changed."); }
+            }
             #[cfg(target_os = "windows")]
             if !explicit {
                 let reason = tokio::time::timeout(Duration::from_secs(5), windows_active_agents(&app)).await
