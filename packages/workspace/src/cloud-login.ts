@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import type { MeshEntry } from "./mesh-registry.js";
 
 /** Hosted deployment auth base. Custom providers retain their own auth URLs. */
 export const COTAL_CLOUD_IDP = "https://cotal.cloud/api/auth";
@@ -44,6 +45,15 @@ export function cloudSuccessorOwnerKey(account: { idpUrl: string; sub?: string; 
   if (!account.sub || cloudOrigin(account.idpUrl) !== OLD_CLOUD_ORIGIN) return undefined;
   const key = cloudOwnerKey(CURRENT_CLOUD_ORIGIN, account.sub);
   return key === account.ownerKey ? undefined : key;
+}
+
+/** Whether a saved catalog registration is the same person's, for the Cloud fold. All of these must
+ *  hold: it is a catalog registration whose owner is one of `owners` (keys from the explicit Cloud
+ *  alias list above, or this account's own key once a refresh already moved it), its stable space id
+ *  is `row.id`, and its pinned issuer is this account's issuer. Anything else is a collision. */
+export function cloudAliasRegistration(entry: Pick<MeshEntry, "origin" | "catalogOwner" | "catalogId" | "userAuth"> | undefined, account: { issuer?: string }, row: { id: string }, owners: ReadonlySet<string>): boolean {
+  return entry?.origin === "catalog" && entry.catalogOwner !== undefined && owners.has(entry.catalogOwner)
+    && entry.catalogId === row.id && Boolean(account.issuer) && entry.userAuth?.idp.issuer === account.issuer;
 }
 
 /** The recovery command for a refused sign-in, without deployment details for Cloud. */

@@ -8,6 +8,7 @@ import {
   getCurrent,
   homeCotalDir,
   cloudAliasOwnerKeys,
+  cloudAliasRegistration,
   cloudSuccessorOwnerKey,
   jsonFlag,
   plainFlag,
@@ -295,8 +296,7 @@ function consume(result: AuthSpaceCatalogResult, force: boolean): CatalogDiff {
 /** The same person's registration from an earlier Cotal Cloud address: its owner key is one of this
  *  account's Cloud alias keys, with the same issuer and stable space id. */
 function sameCloudOwner(existing: MeshEntry, account: AuthSpaceCatalogAccount, row: { id: string }, aliases: ReadonlySet<string>): boolean {
-  return existing.origin === "catalog" && existing.catalogOwner !== undefined && aliases.has(existing.catalogOwner)
-    && existing.catalogId === row.id && Boolean(account.issuer) && existing.userAuth?.idp.issuer === account.issuer;
+  return cloudAliasRegistration(existing, account, row, aliases);
 }
 
 function applyResult(result: AuthSpaceCatalogResult): CatalogDiff {

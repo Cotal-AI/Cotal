@@ -3,7 +3,7 @@
  *  refresh through the current address must not count that person's own spaces as collisions.
  *  A real collision (a manual registration with a listed name) is still reported, by name. */
 import { createHash } from "node:crypto";
-import { mkdtempSync, realpathSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { registry } from "@cotal-ai/core";
@@ -110,6 +110,16 @@ try {
   check("a stored owner key that doesn't recompute is a collision", unrelated.diffs.flatMap(diff => diff.collisions).includes("epsilon"), unrelated.diffs);
   check("that registration keeps its own owner", readMesh("epsilon")?.catalogOwner === "0".repeat(64), readMesh("epsilon")?.catalogOwner);
 
+  // The issuer alone differs: the same person's alias key, the same Cloud address and stable id, but
+  // the registration pins another issuer. It is not this account's, so it is a collision.
+  importAccountComputerSpace(account(OLD), row(OLD, "zeta"));
+  const pinned = readMesh("zeta")!;
+  recordMesh({ ...pinned, userAuth: { ...pinned.userAuth!, idp: { ...pinned.userAuth!.idp, issuer: "https://issuer.other.example" } } });
+  current = { account: account(CURRENT), state: "updated", fetchedAt: new Date().toISOString(), snapshot: { v: 1, account: account(CURRENT), spaces: [row(CURRENT, "zeta")] } } as typeof current;
+  const issuerOnly = await prepareCatalogTargets({ force: true });
+  check("a registration pinning another issuer is a collision", issuerOnly.diffs.flatMap(diff => diff.collisions).includes("zeta"), issuerOnly.diffs);
+  check("that registration keeps the old owner", readMesh("zeta")?.catalogOwner === keyOf(OLD), readMesh("zeta")?.catalogOwner);
+
   // Both sessions are still signed in, so the old address refreshes too. The step above refreshed the
   // current address with only epsilon listed, which correctly removed the others; restore them first.
   current = { account: account(CURRENT), state: "updated", fetchedAt: new Date().toISOString(), snapshot: snapshotFor(CURRENT) };
@@ -120,10 +130,11 @@ try {
   const oldRefresh = await prepareCatalogTargets({ force: true });
   check("the old address's refresh counts the moved spaces as no collision", oldRefresh.diffs.flatMap(diff => diff.collisions).length === 0, oldRefresh.diffs);
   check("the old address's refresh never moves them back", SLUGS.every(slug => readMesh(slug)?.catalogOwner === keyOf(CURRENT)), SLUGS.map(slug => readMesh(slug)?.catalogOwner));
-  check("the old address's refresh removes none of them", SLUGS.every(slug => readMesh(slug) !== undefined) && oldRefresh.diffs.every(diff => diff.removed.length === 0), oldRefresh.diffs);
+  check("the old address's refresh removes none of them", SLUGS.every(slug => readMesh(slug) !== undefined) && oldRefresh.diffs.every(diff => !diff.removed.some(space => SLUGS.includes(space))), oldRefresh.diffs);
 } finally {
   registry.unregister("auth-provider", "one-owner-smoke");
   if (previousHome === undefined) delete process.env.COTAL_HOME;
   else process.env.COTAL_HOME = previousHome;
+  rmSync(home, { recursive: true, force: true });
 }
 console.log(`${checks} checks, ${process.exitCode ? "FAILED" : "passed"}`);

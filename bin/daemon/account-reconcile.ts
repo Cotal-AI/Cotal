@@ -4,7 +4,7 @@ import { mkSecretDir, writeSecretFileAtomic, type AuthSpaceCatalogAccount } from
 import { importAccountComputerSpace, type SpaceCatalogSnapshot } from "@cotal-ai/cli";
 import type { ServiceConnections } from "./service.js";
 import type { HostedManager } from "./protocol.js";
-import { cloudAliasOwnerKeys, cloudSuccessorOwnerKey, findMesh, meshesDir, readMeshRegistry, recordMeshes } from "@cotal-ai/workspace";
+import { cloudAliasOwnerKeys, cloudAliasRegistration, cloudSuccessorOwnerKey, findMesh, meshesDir, readMeshRegistry, recordMeshes } from "@cotal-ai/workspace";
 import { observeWrite, writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { knownMachineAccounts } from "@cotal-ai/auth";
 import { checkHostingPrerequisite, ensureHostedManager } from "./hosting.js";
@@ -55,9 +55,16 @@ function moveCatalogOwner(slug: string, from: string, to: string, observe?: Obse
 
 /** Re-key a space saved under the same person's other Cotal Cloud address, and its catalog
  *  registration, to this account, the way a transfer does: never held against them, nothing
- *  disconnected or duplicated. Only for the explicit Cloud alias with the same stable id. */
+ *  disconnected or duplicated. Custody (which holds no issuer) and the registration must both pass:
+ *  the custody owner is this account's explicit Cloud alias key with the same stable id, and the
+ *  registration is that same owner's, with the same id and this account's issuer. Either alone, or a
+ *  registration that is missing or another provider's, folds nothing. */
 function rekeyCloudAlias(prior: ManagedSpace, account: AuthSpaceCatalogAccount, row: { slug: string; id: string }, observe?: ObserveWrite): boolean {
-  if (prior.id !== row.id || !cloudAliasOwnerKeys(account).has(prior.owner)) return false;
+  const aliases = cloudAliasOwnerKeys(account);
+  if (prior.id !== row.id || !aliases.has(prior.owner)) return false;
+  // The registration may already carry this account's key: a run that re-keyed it was stopped before
+  // custody was saved. That registration passes the same checks, and this run finishes the move.
+  if (!cloudAliasRegistration(findMesh(row.slug), account, row, new Set([prior.owner, account.ownerKey]))) return false;
   moveCatalogOwner(row.slug, prior.owner, account.ownerKey, observe, row.id);
   prior.owner = account.ownerKey;
   return true;
@@ -66,9 +73,10 @@ function rekeyCloudAlias(prior: ManagedSpace, account: AuthSpaceCatalogAccount, 
 /** The old Cloud address's own snapshot, while the same person is also signed in through the current
  *  one: a space already re-keyed to the current address is theirs and served there. It is never a
  *  space held by someone else, so no refusal, conflict or move back is recorded for it. */
-function movedToCurrentCloud(prior: ManagedSpace, account: AuthSpaceCatalogAccount, row: { id: string }): boolean {
+function movedToCurrentCloud(prior: ManagedSpace, account: AuthSpaceCatalogAccount, row: { slug: string; id: string }): boolean {
   const successor = cloudSuccessorOwnerKey(account);
-  return successor !== undefined && prior.id === row.id && prior.owner === successor;
+  return successor !== undefined && prior.id === row.id && prior.owner === successor
+    && cloudAliasRegistration(findMesh(row.slug), account, row, new Set([successor]));
 }
 
 function saveAccountSpaces(file: string, saved: Saved, observe?: ObserveWrite): void {

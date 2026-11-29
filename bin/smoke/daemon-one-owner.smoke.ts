@@ -3,7 +3,7 @@
  *  Drives the real createAccountReconciler with stub services and Managers, so nothing is hosted:
  *  only the owner decisions made before any hosting step are asserted. */
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -92,8 +92,43 @@ try {
   check("the old address reports no start failure for a space served under the current one", oldFailures.length === 0, oldFailures);
   const foreignFailures = reconciler.managerStartFailures(account(FOREIGN) as never, [row(FOREIGN, "alpha")]);
   check("any other account still sees that space as held elsewhere", foreignFailures.length === 1, foreignFailures);
+
+  // Each fold condition failing alone folds nothing, in custody or in the registry. Each space is
+  // saved under the person's old Cloud key; only one thing about it differs from the real fold.
+  const { recordMesh } = await import("@cotal-ai/workspace");
+  const seed = (slug: string, custody: { owner?: string; id?: string } = {}) => {
+    importAccountComputerSpace(account(OLD), row(OLD, slug));
+    const file = JSON.parse(readFileSync(join(home, "daemon", "account-spaces.json"), "utf8"));
+    file.spaces[slug] = { owner: custody.owner ?? keyOf(OLD), id: custody.id ?? `stable-${slug}`, revision: 1 };
+    writeFileSync(join(home, "daemon", "account-spaces.json"), JSON.stringify(file));
+  };
+  // Another issuer pinned in the registration (custody holds no issuer, so only the registry shows it).
+  seed("issuer-only");
+  const pinned = readMesh("issuer-only")!;
+  recordMesh({ ...pinned, userAuth: { ...pinned.userAuth!, idp: { ...pinned.userAuth!.idp, issuer: "https://issuer.other.example" } } });
+  // A different stable id under the same name, in custody and in the registration.
+  seed("id-only", { id: "stable-someone-else" });
+  recordMesh({ ...readMesh("id-only")!, catalogId: "stable-someone-else" });
+  // Custody and registration under an owner key that doesn't recompute from the old Cloud origin.
+  seed("key-only", { owner: "0".repeat(64) });
+  recordMesh({ ...readMesh("key-only")!, catalogOwner: "0".repeat(64) });
+  // A run stopped between the two writes: the registration already moved, custody did not.
+  seed("half-moved");
+  recordMesh({ ...readMesh("half-moved")!, catalogOwner: keyOf(CURRENT) });
+  const negatives = ["issuer-only", "id-only", "key-only"];
+  const fresh = createAccountReconciler(home, services as never, managers as never);
+  const rows = [...negatives, "half-moved"].map(slug => row(CURRENT, slug));
+  await fresh.apply(account(CURRENT) as never, { v: 1, account: account(CURRENT), spaces: rows } as never, 2, Object.fromEntries(rows.map(item => [item.id, 1]))).catch(() => undefined);
+  const negative = owners();
+  check("another issuer in the registration folds nothing", negative["issuer-only"]?.owner === keyOf(OLD) && readMesh("issuer-only")?.catalogOwner === keyOf(OLD), { saved: negative["issuer-only"], reg: readMesh("issuer-only")?.catalogOwner });
+  check("a different stable id folds nothing", negative["id-only"]?.owner === keyOf(OLD) && readMesh("id-only")?.catalogOwner === keyOf(OLD), { saved: negative["id-only"], reg: readMesh("id-only")?.catalogOwner });
+  check("an owner key that doesn't recompute folds nothing", negative["key-only"]?.owner === "0".repeat(64) && readMesh("key-only")?.catalogOwner === "0".repeat(64), { saved: negative["key-only"], reg: readMesh("key-only")?.catalogOwner });
+  const negativeScope = fresh.custody(keyOf(CURRENT));
+  check("none of them joins this account's repair scope", negatives.every(slug => !negativeScope.has(slug)), [...negativeScope]);
+  check("a re-key stopped between its two writes is finished by the next run", negative["half-moved"]?.owner === keyOf(CURRENT) && readMesh("half-moved")?.catalogOwner === keyOf(CURRENT), { saved: negative["half-moved"], reg: readMesh("half-moved")?.catalogOwner });
 } finally {
   if (previousHome === undefined) delete process.env.COTAL_HOME;
   else process.env.COTAL_HOME = previousHome;
+  rmSync(home, { recursive: true, force: true });
 }
 console.log(`${checks} checks, ${process.exitCode ? "FAILED" : "passed"}`);
