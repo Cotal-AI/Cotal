@@ -20,8 +20,8 @@
 "@cotal-ai/tmux": minor
 ---
 
-Cotal installs connectors and other plugins as npm packages without linking them to the CLI's copy of core.
+Cotal installs plugins with a `cotal` declaration without linking them to the CLI's copy of core.
 
-Third-party plugins need a default registration factory and a `cotal` package declaration. Use
-`cotal ext manifest` to generate the declaration and `cotal ext add <package>@latest` to install
-a compatible release. ACP, Linear and the web dashboard ship with the CLI.
+Existing third-party plugins without a declaration keep their shared-peer links and self-registration.
+To opt into the factory contract, export a default registration factory and generate the declaration
+with `cotal ext manifest`. ACP, Linear and the web dashboard ship with the CLI.

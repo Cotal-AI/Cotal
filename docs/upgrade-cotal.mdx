@@ -417,9 +417,10 @@ would remove them. An incomplete rollback still requires guarded snapshot restor
 Before replacing the global binary, `cotal update --self` checks the release's first-party
 package archives through npm. Metadata reads run in bounded parallel batches and npm verifies each archive's integrity.
 First-party plugins bundle core. Reconciliation checks that installed first-party plugins match
-the CLI release and reinstalls those that fail verification. Plugins are installed without links
-to the CLI's own core copy.
-For third-party packages that register on import, see the [extension package migration](UPGRADING.md#extension-package-migration).
+the CLI release and reinstalls those that fail verification. Plugins with a `cotal` declaration do
+not link to the CLI's own core copy. Third-party extensions without a declaration keep their
+shared-peer links. See [extension package migration](UPGRADING.md#extension-package-migration)
+for the optional switch to the factory contract.
 The command prints progress before release checks, the recovery snapshot, package installation,
 connector reconciliation and cleanup, and reports elapsed seconds to one decimal place for completed steps. Connector reconciliation installs changed built-ins and first-party operator extensions into one
 private copy of the extension prefix. It checks every package before promoting the complete prefix.

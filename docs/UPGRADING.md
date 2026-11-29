@@ -9,12 +9,11 @@ retire the old package safely. Keep the existing client, account and service con
 First-party connectors and optional runtimes remain separately installed packages. Reconciliation
 brings installed first-party plugins to the CLI version and preserves deliberate connector removals.
 
-Third-party plugins that registered on import need a release with a default factory and a `cotal`
-declaration. When the author publishes a compatible release, install it with
-`cotal ext add <package>@latest`. If you no longer need the plugin, remove its entry with
-`cotal ext remove <package>`. For local packages, follow the
-[connector packaging guide](authoring-a-connector.mdx#packaging-rules-enforced-at-ext-add), then
-rerun `cotal ext add` with the local path.
+Third-party plugins without a `cotal` declaration keep their shared-peer links and register on
+import. They do not need to migrate for this upgrade. To switch to the factory contract when the
+author publishes a compatible release, run `cotal ext add <package>@latest`. For local packages,
+follow the [connector packaging guide](authoring-a-connector.mdx#packaging-rules-enforced-at-ext-add),
+then rerun `cotal ext add` with the local path.
 
 ## Ended terminal sessions on user-auth spaces
 
