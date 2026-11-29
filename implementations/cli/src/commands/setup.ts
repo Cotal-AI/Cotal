@@ -226,8 +226,8 @@ function setupLauncher(): string {
   return launcher;
 }
 
-export function setupCanPrompt(values: ParsedArgs["values"]): boolean {
-  return presentationOf(values) === "rich" && !values.yes && canPrompt();
+export function setupCanPrompt(values: ParsedArgs["values"] | SetupValues): boolean {
+  return presentationOf({ json: values.json, plain: values.plain }) === "rich" && !values.yes && canPrompt();
 }
 
 /** Input-only validation before connector seeding or preparation writes. */
