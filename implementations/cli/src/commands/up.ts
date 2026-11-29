@@ -1963,7 +1963,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
     spawnBroker(bin, natsArgs, { cwd: cotalRoot(), stdio: "inherit", detached: process.platform !== "win32", windowsHide: false }), startupLock);
   freezeSmokeRestoreListener(child);
   await recordSpawnedListener(child, listenerStartedAt, boundListener, startupLock);
-  const foreground = holdForegroundListener({ child, server, space, noManager, executable: natsServer, log: brokerOutput, resuming: resumeAttempt !== undefined, restored, releaseStartupLock });
+  const foreground = holdForegroundListener({ child, server, space, root: values.root, noManager, executable: natsServer, log: brokerOutput, resuming: resumeAttempt !== undefined, restored, releaseStartupLock });
   try {
     await awaitSpawnedListener({ child, executable: natsServer, server, space, creds: setup?.creds, tls: transport.kind === "tls-required", log: brokerOutput, boundListener, heldLock: startupLock });
     foreground.listenerReady();
