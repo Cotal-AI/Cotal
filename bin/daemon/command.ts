@@ -38,7 +38,7 @@ import { admitWindowsNativeDaemon, applyInstall, applyUninstall, linuxAutostartU
 import { exchangeDesktopRequest, runDesktopBridge } from "./desktop.js";
 import { installedUnitForSetup, runAccountSetup, runSetup } from "./setup.js";
 import { applyRepair, planRepair, REPAIR_CONSENTS } from "./repair.js";
-import { daemonCommandCopy, daemonServiceRequirement, missingSpaceRemedy, serviceHomeMismatch, windowsDaemonFirstStart, windowsDaemonHomeAccess, windowsDaemonRemedy } from "./guidance.js";
+import { daemonCommandCopy, daemonServiceRequirement, missingSpaceRemedy, serviceHomeMismatch, unhostedManagerStatusRefusal, windowsDaemonFirstStart, windowsDaemonHomeAccess, windowsDaemonRemedy } from "./guidance.js";
 import { forgetHostedManagerIntents } from "./manager.js";
 import { automaticUpdates } from "./auto-update.js";
 import { watchDaemonGeneration } from "./generation.js";
@@ -305,12 +305,23 @@ async function status(args: ParsedArgs): Promise<void> {
     }
     throw asFailure(e, home);
   }
-  if (!reply.ok) throw new CommandFailure("failed", "OPERATION_FAILED", `the daemon refused the status request: ${reply.error.code} ${reply.error.message}`);
-  const result: DaemonStatus = space ? {
-    ...reply.result,
-    agents: reply.result.agents?.filter(row => row.space === space),
-    managers: [reply.result.managers?.find(row => row.space === space) ?? { space, state: "stopped", restarts: 0 }],
-  } : reply.result;
+  if (!reply.ok) {
+    recordOperationContext({ target: null });
+    const { code, file, message, remedy } = reply.error;
+    if (code === "DEPENDENCY_UNAVAILABLE" && typeof file === "string" && file.length > 0) {
+      throw new CommandFailure("refused", code, message, { target: { file }, remedy, native: { code: "UNAVAILABLE" } });
+    }
+    throw new CommandFailure("failed", "OPERATION_FAILED", typeof message === "string" && message.trim()
+      ? `The background service could not complete the status request: ${message}`
+      : "The background service did not answer the status request.");
+  }
+  let result = reply.result;
+  if (space !== undefined) {
+    const managers = result.managers ?? [];
+    const manager = managers.find(row => row.space === space);
+    if (!manager) throw unhostedManagerStatusRefusal(space, managers.map(row => row.space), home, result.account);
+    result = { ...result, agents: result.agents?.filter(row => row.space === space), managers: [manager] };
+  }
   const warning = linuxAutostartWarning(paths, home);
   writeResult(presentation, { command: "daemon status", target: space ? { space } : null, result, ...(warning ? { warnings: [{ code: "TARGET_UNAVAILABLE", target: null, message: warning }] } : {}) }, statusView);
 }
