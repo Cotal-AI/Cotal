@@ -1,5 +1,5 @@
-// Dialing, auth options, bearer lifetimes and the reachability probes, moved verbatim from endpoint.ts.
-// endpoint.ts re-exports the names it exported before, so the package's export set is unchanged.
+// Dialing, auth options, bearer lifetimes and reachability probes.
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createConnection, isIP } from "node:net";
 import {
   connect,
@@ -198,6 +198,19 @@ export function defaultProbeTimeoutMs(servers: string): number {
   return wsServers(servers) ? 5000 : 1000;
 }
 
+type StartupDial = { server: string; endpoint: string; name: string };
+const startupDial = new AsyncLocalStorage<StartupDial | undefined>();
+
+/** Use a checked numeric peer for this local startup's own dials, without changing the recorded URL. */
+export function withBrokerStartupDial<T>(pin: StartupDial | undefined, run: () => T): T {
+  return startupDial.run(pin, run);
+}
+
+function startupPin(server: string) {
+  const pin = startupDial.getStore();
+  return pin?.server === server ? pin : undefined;
+}
+
 /** Pick the dial function by SCHEME: `ws://`/`wss://` servers go through nats-core's
  *  `wsconnect` (the websocket transport - e.g. a broker published through an HTTPS edge at
  *  `wss://host/path`), everything else through the TCP transport. The websocket dial OWNS its
@@ -209,6 +222,9 @@ export function defaultProbeTimeoutMs(servers: string): number {
  *  A TCP dial that requires TLS to one IP address names that address as the host its certificate
  *  must cover (see {@link withDialedTlsHost}). */
 export function dialerFor(servers: string): typeof connect {
+  const pin = startupPin(servers);
+  if (pin) return (opts) => connect({ ...opts, servers: pin.endpoint,
+    tls: { servername: pin.name } as NonNullable<NonNullable<typeof opts>["tls"]>, reconnect: false, ignoreClusterUpdates: true });
   if (!wsServers(servers)) return ((opts?: Parameters<typeof connect>[0]) => connect(withDialedTlsHost(servers, opts))) as typeof connect;
   return ((opts: Parameters<typeof connect>[0]) => {
     const { tls, ...rest } = (opts ?? {}) as Record<string, unknown>;
@@ -232,7 +248,7 @@ function withDialedTlsHost(servers: string, opts: Parameters<typeof connect>[0])
   let host: string;
   try { ({ host } = hostPort(urls[0]!)); } catch { return opts; }
   // Node checks an upgraded socket's certificate against `host` when no server name is set.
-  return isIP(host) ? { ...opts, tls: { host, ...tls } as NonNullable<typeof tls> } : opts;
+  return { ...opts, tls: { ...(isIP(host) ? { host } : {}), ...tls } as NonNullable<typeof tls> };
 }
 
 /** Parse a NATS server URL (`nats://host:port`, `host:port`, a bare host, or a comma list — the
@@ -357,6 +373,7 @@ export async function isReachable(
   servers: string = DEFAULT_SERVER,
   opts: AuthOpts & { timeoutMs?: number } = {},
 ): Promise<boolean> {
+  const endpoint = startupPin(servers)?.endpoint ?? servers;
   const timeoutMs = opts.timeoutMs ?? defaultProbeTimeoutMs(servers);
   if (!opts.creds && !opts.token && !opts.user && !opts.pass && !opts.tls) {
     // A websocket broker rides an HTTPS edge: the plaintext INFO probe reads TLS bytes and
@@ -374,7 +391,7 @@ export async function isReachable(
         return e instanceof AuthorizationError || e instanceof UserAuthenticationExpiredError;
       }
     }
-    return typeof (await tcpInfoProbe(servers, timeoutMs)) === "object";
+    return typeof (await tcpInfoProbe(endpoint, timeoutMs)) === "object";
   }
   // The credless branch above already owns its socket. This one reaches `connect()`, so it carries
   // the same orphaned-socket defects probeConnect did (#389, and the slow-greeting case #2156) and
@@ -387,7 +404,7 @@ export async function isReachable(
   // address that never completed a handshake.
   const started = Date.now();
   const gate = opts.tls || wsServers(servers) ? tcpDialable : tcpInfoProbe;
-  const reached = await gate(servers, timeoutMs);
+  const reached = await gate(endpoint, timeoutMs);
   if (!reached || reached === "silent") return false;
   try {
     const nc = await dialerFor(servers)({
@@ -452,7 +469,7 @@ export async function probeConnect(
   // off TLS/ws, one extra greeting read) on the reachable path; the deadline below is the
   // REMAINDER of the budget, because `connect()`'s own `timeout` always covered its handshake too.
   const gate = opts.tls || wsServers(server) ? tcpDialable : tcpInfoProbe;
-  const greeting = await gate(server, timeoutMs);
+  const greeting = await gate(startupPin(server)?.endpoint ?? server, timeoutMs);
   if (!greeting) return classifyProbeFailure(undefined, opts);
   // A peer that took the connection and never greeted is there but not answering, as a stopped or
   // overloaded broker is. That is the same latency verdict as a dial that ran out of its budget.

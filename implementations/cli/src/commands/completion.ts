@@ -342,7 +342,7 @@ function statusView(status: CompletionStatus, unsafe: readonly UnsafeFolder[], r
   const fileRepairs = selected && !selectedBlocked ? repairs.filter((repair) => repair.shell === selected.shell) : [];
   const fileChmods = [...new Set(fileRepairs.flatMap((repair) => repair.chmod ? [repair.chmod] : []))];
   const unowned = selected?.ownership === "unrecorded" && (selected.state === "current" || selected.state === "differs");
-  const changeable = !selectedBlocked && !unowned && selected?.ownership !== "unreadable" && blocking.every((folder) => folder.chmod) && fileRepairs.every((repair) => repair.chmod);
+  const changeable = process.platform !== "win32" && !selectedBlocked && !unowned && selected?.ownership !== "unreadable" && blocking.every((folder) => folder.chmod) && fileRepairs.every((repair) => repair.chmod);
   const installed = !selected || selected.state !== "missing" || selected.wiredIn !== null || selected.ownership === "managed" || selected.ownership === "modified";
   const dangling = status.shells.filter((shell) => shell.state === "missing" && shell.wiredIn !== null);
   return {
