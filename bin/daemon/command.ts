@@ -38,7 +38,7 @@ import { admitWindowsNativeDaemon, applyInstall, applyUninstall, linuxAutostartU
 import { exchangeDesktopRequest, runDesktopBridge } from "./desktop.js";
 import { installedUnitForSetup, runAccountSetup, runSetup } from "./setup.js";
 import { applyRepair, planRepair, REPAIR_CONSENTS } from "./repair.js";
-import { daemonCommandCopy, daemonServiceRequirement, missingSpaceRemedy, otherRuntimeRefusal, windowsDaemonFirstStart, windowsDaemonHomeAccess, windowsDaemonRemedy } from "./guidance.js";
+import { daemonCommandCopy, daemonServiceRequirement, missingSpaceRemedy, otherRuntimeRefusal, serviceHomeMismatch, windowsDaemonFirstStart, windowsDaemonHomeAccess, windowsDaemonRemedy } from "./guidance.js";
 import { forgetHostedManagerIntents } from "./manager.js";
 import { automaticUpdates } from "./auto-update.js";
 import { watchDaemonGeneration } from "./generation.js";
@@ -476,6 +476,10 @@ async function unitCommand(args: ParsedArgs, op: "install" | "uninstall"): Promi
   if (op === "install" && (values["daemon-home"] === undefined || isAbsolute(values["daemon-home"]))) {
     const requirement = daemonServiceRequirement(values["daemon-home"]);
     if (requirement) throw requirement;
+    if (values["daemon-home"] === undefined) {
+      const mismatch = serviceHomeMismatch(process.env);
+      if (mismatch) throw mismatch;
+    }
   }
   const { paths, home } = resolveTarget(args, op);
   if (op === "install") {
@@ -563,6 +567,10 @@ async function setupCommand(args: ParsedArgs): Promise<void> {
   if (values["daemon-home"] === undefined || isAbsolute(values["daemon-home"])) {
     const requirement = daemonServiceRequirement(values["daemon-home"]);
     if (requirement) throw requirement;
+    if (values["daemon-home"] === undefined) {
+      const mismatch = serviceHomeMismatch(process.env);
+      if (mismatch) throw mismatch;
+    }
   }
   let choice = values.idp !== undefined || args.values.cloud === true ? await daemonAccountChoice(args) : undefined;
   let idp = choice?.url;
