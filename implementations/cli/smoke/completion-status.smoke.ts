@@ -13,7 +13,7 @@
  */
 import { spawnSync } from "node:child_process";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { platform, tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { assertSmokeSandboxDown, createSuite } from "@cotal-ai/smoke-kit";
 import { privateGroupGap } from "@cotal-ai/workspace";
@@ -114,6 +114,33 @@ function pathWithoutAclReaders(): string | undefined {
   return bin;
 }
 const strip = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+
+if (platform() === "win32") {
+  const s = sandbox();
+  const fresh = s.run(["completion", "-j"]);
+  const report = fresh.stdout ? JSON.parse(fresh.stdout) : undefined;
+  check("Windows completion -j succeeds without warnings in a fresh home", fresh.status === 0 && report?.outcome === "ok" && report.warnings.length === 0 && fresh.stderr === "", shown(fresh));
+  for (const shell of ["bash", "zsh", "fish"]) {
+    const row = s.shellOf(report, shell);
+    check(`Windows reports missing ${shell} files without claiming ownership`, row?.state === "missing" && row.ownership === "unrecorded" && row.wiredIn === null, row);
+  }
+  const human = s.run(["completion"]);
+  check("Windows completion succeeds and offers the script instead of managed changes", human.status === 0 && human.stderr === "" && human.stdout.includes("completion script") && !/completion (?:install|uninstall)/.test(human.stdout) && !existsSync(s.xdg), shown(human));
+
+  const folder = join(s.xdg, "cotal");
+  const stub = join(folder, "completion.bash");
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(stub, "# custom stub\n");
+  const existing = s.run(["completion", "-j"]);
+  const partial = existing.stdout ? JSON.parse(existing.stdout) : undefined;
+  check("An existing Windows completion file stays unreadable, with exit 4", existing.status === 4 && partial?.outcome === "partial" && s.shellOf(partial, "bash")?.state === "unreadable", shown(existing));
+  for (const operation of ["install", "uninstall"]) {
+    const r = s.run(["completion", operation, "bash", "-j"]);
+    check(`Windows completion ${operation} still refuses without changing the stub`, r.status === 2 && codeOf(r.stdout) === "UNSUPPORTED" && readFileSync(stub, "utf8") === "# custom stub\n", shown(r));
+  }
+  finish();
+  process.exit(process.exitCode ?? 0);
+}
 
 // ── Status on a fresh machine ─────────────────────────────────────────────────────────────────────
 {
