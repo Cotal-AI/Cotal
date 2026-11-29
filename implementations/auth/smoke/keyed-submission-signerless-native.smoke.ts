@@ -262,7 +262,7 @@ async function recoverInterruptedRun(
       await onWait!();
       await until("the rate-limit wait did not finish", async () => Date.now() - limitedAt >= 18_000 ? true : undefined, 22_000);
       assert.equal(recoveryFailures.length, 1, recoveryFailures.join("\n"));
-      assert.ok(!recoveryLogs.some((line) => /could not resume|was revoked/.test(line)), recoveryLogs);
+      assert.ok(!recoveryLogs.some((line) => /could not resume|was revoked/.test(line)), recoveryLogs.join("\n"));
       const view = await show(runId);
       assert.notEqual(view?.status?.epoch, 2);
       console.log("PASS a cancel during the rate-limit wait ended recovery with no new failure line");
