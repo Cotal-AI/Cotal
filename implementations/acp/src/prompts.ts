@@ -11,24 +11,19 @@
  * Options that need a note cannot be answered from ACP, which carries none, so they are not offered.
  * A prompt that leaves no option to offer stays at the seat's terminal, and the thread says so.
  */
-import { AGENT_CMD_PROMPT, AGENT_CMD_PROMPT_ANSWER, AGENT_CMD_PROMPTS, agentPromptDigest, type AgentPrompt, type PromptOption, type PromptsOutput } from "@cotal-ai/core";
+import { AGENT_CMD_PROMPT, AGENT_CMD_PROMPT_ANSWER, AGENT_CMD_PROMPTS, type AgentPrompt, type PromptOption, type PromptsOutput } from "@cotal-ai/core";
+import { neutralise as shown, plainOptions, promptRefusal } from "@cotal-ai/owner-session";
 import type { PermissionOption, RequestPermissionRequest, ToolKind } from "@agentclientprotocol/sdk";
 import { AgentCallFailed, type Mesh, type SeatRef } from "@cotal-ai/workspace/owner-session";
 import { describeTool } from "./tools.js";
 
-/** Direction overrides, isolates and invisible format characters, which SPEC 13.22 has a renderer
- *  neutralise. The digest covers the exact content, so only the shown text changes. */
-const HIDDEN = /[\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF]/g;
-const shown = (text: string): string => text.replace(HIDDEN, (c) => `<U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}>`);
+/** The options ACP can answer, from the shared reader: none that needs a note, and none that submits
+ *  a form, since ACP carries neither. */
+export { plainOptions };
 
 export function permissionKind(option: PromptOption): PermissionOption["kind"] {
   if (option.effect === "proceed") return option.persists ? "allow_always" : "allow_once";
   return option.persists ? "reject_always" : "reject_once";
-}
-
-/** The options ACP can answer: none that needs a note, and none that submits a form. */
-export function plainOptions(prompt: AgentPrompt): PromptOption[] {
-  return prompt.content.options.filter((o) => o.note !== "required" && o.form !== "required");
 }
 
 /** The `session/request_permission` a prompt reads as. `toolCallId` is the call the prompt is about,
@@ -132,10 +127,11 @@ export class PromptFollower {
       this.log(`${this.seat.name}: prompt ${id} not read: ${(e as Error).message}`);
       return false;
     }
-    // SPEC 13.22: never render or answer content whose digest does not match.
-    if (agentPromptDigest(prompt.content) !== prompt.digest) {
+    // SPEC 13.22: never render or answer content whose digest does not match, or whose options share an id.
+    const refused = await promptRefusal(prompt);
+    if (refused) {
       this.asked.add(id);
-      this.log(`${this.seat.name}: prompt ${id} dropped: its content does not match its digest`);
+      this.log(`${this.seat.name}: prompt ${id} dropped: ${refused}`);
       return true;
     }
     this.held.set(id, prompt);

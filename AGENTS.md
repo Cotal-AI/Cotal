@@ -77,7 +77,7 @@ built `dist/`, so run `pnpm build` after `pnpm install` and after editing a pack
 Dependencies flow one way: `examples → implementations → workspace → owner-session → core ← (peer) extensions`
 (`packages/*` is core, owner-session and workspace; extensions peer-depend core only).
 `@cotal-ai/owner-session` depends on `@cotal-ai/core/agent-contract` and nothing else, so it bundles
-for a browser. While it is private, no published package may import it, type-only included
+for a browser. No published package may import a private one, type-only included
 (enforced by `pnpm smoke:core-boundary`). `@cotal-ai/smoke-kit` sits
 outside that flow entirely: it is a test-only devDependency of the packages whose smokes use it, and
 no shipped file may import it.
@@ -99,7 +99,7 @@ Depends on core; not part of the wire standard.
 and browser-safe: it decodes and pairs the frames of a seat's event channel and payload rail,
 applies the prompt reader rules of SPEC 13.22, follows what the owner sent, and composes them into
 one session over a transport the host implements. Depends on `@cotal-ai/core/agent-contract` only.
-Private until its first publication.
+The ACP bridge, the CLI console and `@cotal-ai/workspace/owner-session` read sessions through it.
 - `**@cotal-ai/smoke-kit**` (`packages/smoke-kit`): private test-only helpers shared by the smoke
 suites — the broker ownership that kills a spawned `nats-server` when a suite is
 *signalled* rather than only when it returns, and the spawn-site census behind

@@ -1332,6 +1332,12 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
   space.counters.set(seat.actor, { runtime: "rt", open: 2, seq });
   await tick(600);
   check("a prompt whose content does not match its digest is not asked", c.asked.length === 1 && callsOf("prompt").some((x) => x.args.id === "p2"), c.asked.length);
+  const twins = { ...content, options: [content.options[0]!, { ...content.options[2]!, id: "yes" }] };
+  prompts.set("p3", { id: "p3", digest: agentPromptDigest(twins), openedAt: at, expiresAt: at, state: { kind: "open" }, content: twins });
+  seq = 4;
+  space.counters.set(seat.actor, { runtime: "rt", open: 3, seq });
+  await tick(600);
+  check("a prompt whose options share an id is not asked, though its digest matches", c.asked.length === 1 && callsOf("prompt").some((x) => x.args.id === "p3"), c.asked.length);
   space.present.set(seat.actor, "idle");
   space.emit(seat, [{ type: "RUN_FINISHED", runId: "r1" }]);
   check("the turn still ends on its run", (await first)?.stopReason === "end_turn");
