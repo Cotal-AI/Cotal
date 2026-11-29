@@ -213,7 +213,7 @@ if (process.platform === "linux") {
 }
 
 async function checkRenamedManagerInstall(): Promise<void> {
-  const { spawn } = await import("node:child_process");
+  const { spawn, spawnSync } = await import("node:child_process");
   const { copyFileSync, cpSync, existsSync, readdirSync, realpathSync, renameSync, rmdirSync, statSync, symlinkSync } = await import("node:fs");
   const { createRequire } = await import("node:module");
   const { dirname, relative } = await import("node:path");
@@ -254,7 +254,7 @@ async function checkRenamedManagerInstall(): Promise<void> {
   const priorHome = process.env.COTAL_HOME;
   process.env.COTAL_HOME = join(root, "updater");
   try {
-    const own = stage("own"), foreign = stage("foreign"), generated = stage("generated"), nodeOptions = stage("node-options");
+    const own = stage("own"), foreign = stage("foreign"), generated = stage("bind-source/generated"), nodeOptions = stage("node-options");
     const generationId = "0123456789abcdef0123456789abcdef";
     const logicalPkg = join(generated.prefix, "lib/node_modules/cotal-ai");
     const retained = join(generated.prefix, "lib/.cotal-generations", generationId, "cotal-ai");
@@ -279,6 +279,13 @@ async function checkRenamedManagerInstall(): Promise<void> {
     const releaseBroker = teardownOnSignal(broker, store);
     try {
       await awaitBrokerReady(() => isReachable(server), { servers: server, attempts: 50, delayMs: 100 });
+      const probe = spawnSync("unshare", ["-Ur", "-m", "true"], { stdio: "ignore", timeout: 5000 });
+      if (probe.status === 0) {
+        const source = dirname(generated.prefix), target = join(root, "bind-alias");
+        mkdirSync(target, { mode: 0o700 });
+        await checkBindMountedManager({ source, target, env, project, space, server, prefix: generated.prefix,
+          manifestEntry: generated.entry, currentEntry: join(current, "dist/cotal.js"), mapping: generatedMapping });
+      } else console.log("update custody: rootless mount namespace unavailable; bind alias cell skipped");
       for (const [entry, mapping, mode] of [
         [foreign.entry, foreign.mapping, "plain"], [generated.entry, generatedMapping, "generation"],
         [aliasEntry, own.mapping, "alias"], [nodeOptions.entry, nodeOptions.mapping, "node-options"],
@@ -367,6 +374,28 @@ async function checkRenamedManagerInstall(): Promise<void> {
     else process.env.COTAL_HOME = priorHome;
     rmSync(root, { recursive: true, force: true });
   }
+}
+
+async function checkBindMountedManager({ source, target, env, project, space, server, prefix, manifestEntry, currentEntry, mapping }: {
+  source: string; target: string; env: NodeJS.ProcessEnv; project: string; space: string; server: string;
+  prefix: string; manifestEntry: string; currentEntry: string; mapping: string;
+}): Promise<void> {
+  const { spawn } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const file = fileURLToPath(new URL("./fixtures/update-bind-mount.ts", import.meta.url));
+  const child = spawn("unshare", ["-Ur", "-m", "--fork", "--kill-child=TERM", "sh", "-c",
+    'mount --bind "$1" "$2" && shift 2 && exec "$@"', "bind-fixture", source, target,
+    process.execPath, "--import", "tsx", file, source, target, project, space, server, prefix, manifestEntry, currentEntry, mapping],
+  { env, stdio: ["ignore", "pipe", "pipe"] });
+  const release = teardownOnSignal(child);
+  const timeout = setTimeout(() => child.kill(), 45_000);
+  let output = "";
+  for (const pipe of [child.stdout, child.stderr]) pipe.on("data", chunk => { output += chunk; });
+  try {
+    const [code] = await once(child, "close");
+    assert.equal(code, 0, output);
+    assert.match(output, /bind alias retains Manager custody/);
+  } finally { clearTimeout(timeout); await killAndAwaitExit(child); release(); }
 }
 
 async function checkRenamedGeneration({ space, pid, otherEntry, entries }: {
