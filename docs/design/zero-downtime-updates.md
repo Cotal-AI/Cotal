@@ -25,7 +25,11 @@ A broker-inclusive deployment reportedly had about 178 seconds without a healthy
 
 ### Linux release-to-main observations
 
-On Linux, public 0.185.4 seeded seven built-ins and started a static-auth stack with NATS 2.14.0, delivery and a standalone Manager. A managed stock PTY loaded the released connector core, connected and appeared to its peer as working. A foreground daemon, dashboard, feedback intake and executable endpoint also started. The initial fixture run stopped before the update when its observer attempted to register without a provisioned durable inbox. The corrected observer does not register. This baseline establishes that the processes can run in isolation, not that they remain available or reach the target during update. Native service scheduling and stock model-provider conversations require separate isolated runners. Desktop observations are a separate platform collection.
+On Linux, public 0.185.4 seeded seven built-ins and started a static-auth stack with NATS 2.14.0, delivery and a standalone Manager. A managed stock PTY loaded the released connector core, connected and appeared to its peer as working. A foreground daemon, dashboard, feedback intake and executable endpoint also started. The foreground daemon is not a native scheduler measurement. The seat uses a fixture workload, not a stock model-provider conversation. Desktop observations are separate.
+
+On the released CLI, `cotal ext seed --repair` against a healthy graph exited successfully in 6.538 seconds and did not change the sampled connector selection. Seven observed service processes retained their PID and start-time pairs. The dashboard and feedback HTTP listeners answered all six samples, but no browser stream or in-flight submission was observed. The same standalone Manager answered and launched a new, connected fixture seat. The original fixture seat had gone offline before repair, during guarded candidate preparation. This run does not establish continuity of that seat or a graph rewrite. Candidate preparation hit its build timeout before the release-to-main update command could run. That is not a failure of the updater.
+
+On the same stock stack, `cotal manager start --new-instance` returned `UNSUPPORTED` while the original Manager continued to answer. That confirms this service route cannot demonstrate a parallel first hop. It does not show that separate authenticated worker coordination is impossible.
 
 ## Handoff mechanics
 
