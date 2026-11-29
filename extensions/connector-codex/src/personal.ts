@@ -36,16 +36,16 @@ export function approvalNotice(n: ApprovalNotice): string {
 }
 
 const LOCAL =
-  "This is the Cotal server for this Codex conversation on this computer. It can join this computer's registered meshes, including signed-in remote spaces. " +
-  "When the person names a mesh, pass it as space to cotal_connect. Omit space only to use the CLI's default target. " +
-  "Disconnect an existing connection before choosing another space. Before connecting, replace an unwanted pending name or permissions " +
-  "by calling cotal_connect with the new values and no approval_id; never ask the person to approve an unwanted request just to clear it. " +
-  "A conversation uses one Cotal path. ";
+  "This server can join this computer's registered meshes, including signed-in remote spaces. " +
+  "When the person names a mesh, pass it as `space` to `cotal_connect`. Omit `space` only to use the CLI's default target. " +
+  "Disconnect before choosing another space. To replace a pending request with the wrong name or permissions, " +
+  "call `cotal_connect` with the new values and no `approval_id`. Never ask the person to approve an unwanted request just to clear it. " +
+  "A conversation uses one Cotal path.";
 
 const LISTENING =
-  `When a message arrives, Cotal queues a short notice in this conversation that begins "${NOTICE}". Codex starts it as a turn when the conversation is idle. ` +
-  "The notice names the connection_id; read the messages with cotal_inbox. A notice about the person's decision on this conversation's pending cotal_connect " +
-  "says how to finish it; after a denial or expiry do not ask again on your own.";
+  `When a message arrives, Cotal queues a short notice that begins "${NOTICE}". Codex starts a turn for it when this conversation is idle. ` +
+  "Read the messages with `cotal_inbox` and the notice's `connection_id`. A notice about the person's decision on this conversation's " +
+  "pending `cotal_connect` says how to finish it. After a denial or expiry, do not ask again on your own.";
 
 /** What a personal conversation may be offered. Workflow turns are addressed to managed seats only. */
 const TOOLS: ReadonlySet<string> = new Set([...GATEWAY_TOOLS, "cotal_spawn", "cotal_persona", "cotal_personas", "cotal_despawn", "cotal_run", "cotal_reconnect"]);
@@ -85,7 +85,7 @@ export async function serveCodexPersonal(): Promise<void> {
     selection: true,
     approvalResume: true,
     tools: TOOLS,
-    instructions: `${LOCAL}${GATEWAY_CONNECTING} ${LISTENING}`,
+    instructions: `${GATEWAY_CONNECTING} ${LOCAL} ${LISTENING}`,
     wake: {
       signal(c) {
         const thread = host.threadFor(c.id);

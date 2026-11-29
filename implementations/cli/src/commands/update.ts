@@ -723,6 +723,8 @@ async function reconcileCurrent(
     rt.out(`✓ connector integrations refreshed (${((Date.now() - refreshStarted) / 1000).toFixed(1)} s)`);
   } catch (e) {
     rt.err(c.red(`✗ connector installs: ${message(e)}`));
+    if (isCommandFailure(e)) recordOperationContext({ reportedFailure: { outcome: e.outcome, code: e.code } });
+    else recordTelemetryFailure("failed", "OPERATION_FAILED", "could not refresh connector integrations");
     return finish(false);
   }
 

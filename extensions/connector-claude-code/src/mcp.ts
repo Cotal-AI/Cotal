@@ -25,7 +25,6 @@ import {
   orientationCard,
   controlFromEnv,
   GATEWAY_CONNECTING,
-  GATEWAY_INSTRUCTIONS,
   GATEWAY_LISTENING,
   NATIVE_GATEWAY_TOOLS,
   serveGatewayStdio,
@@ -49,7 +48,7 @@ import { TURN_IMAGES_ENV } from "./turn-images.js";
 import { endHost, recordHost } from "./once-exit.js";
 import { holdAdvice, holdCommand, markNeeded, sdkHosted } from "./sdk-hold.js";
 
-/** What a plain session's local server tells the model ahead of the gateway's own steps. */
+/** Mesh selection and approval details for a plain Claude Code session. */
 const LOCAL =
   "This is the Cotal server on this computer. It can join this computer's registered meshes, including signed-in remote spaces. " +
   "When the person names a mesh, pass it as space to cotal_connect. Omit space only to use the CLI's default target. " +
@@ -57,7 +56,7 @@ const LOCAL =
   "Disconnect an existing connection before choosing another space. Before connecting, replace an unwanted pending name or permissions " +
   "by calling cotal_connect with the new values and no approval_id; never ask the person to approve an unwanted request just to clear it. If a hosted " +
   "Cotal connector is also available, use this one unless the person asks for the hosted one: a " +
-  "conversation uses one Cotal path. ";
+  "conversation uses one Cotal path.";
 
 /** What Desktop chat's local server tells the model instead. Desktop chat supplies no native session,
  *  so this server cannot join a signed-in space. */
@@ -66,7 +65,7 @@ const DESKTOP =
   "signed-in Cotal space, such as one on Cotal Cloud, from this chat. For a signed-in space, if the cotal " +
   "plugin server is present in this session, use that server. Otherwise, or if the person asks for it, " +
   "use the space's hosted Cotal connector, which the person adds under Settings > Connectors > Add custom connector with the URL " +
-  "cotal_connect names. A conversation uses one Cotal path. ";
+  "cotal_connect names. A conversation uses one Cotal path.";
 
 /** How a Claude Code conversation hears messages through its native hooks module. */
 const CODE_LISTENING =
@@ -127,7 +126,7 @@ async function serveLocal(desktop: boolean): Promise<void> {
     ...(desktop ? {} : { tools: NATIVE_GATEWAY_TOOLS, selection: true }),
     ...(feed
       ? {
-          instructions: `${LOCAL}${GATEWAY_CONNECTING} ${CODE_LISTENING}`,
+          instructions: `${GATEWAY_CONNECTING} ${LOCAL} ${CODE_LISTENING}`,
           // The decision notice names the approval_id the conversation finishes with.
           approvalResume: true,
           wake: {
@@ -167,7 +166,7 @@ async function serveLocal(desktop: boolean): Promise<void> {
             },
           },
         }
-      : { instructions: `${DESKTOP}${GATEWAY_INSTRUCTIONS}` }),
+      : { instructions: `${GATEWAY_CONNECTING} ${DESKTOP} ${GATEWAY_LISTENING}` }),
   });
   let ending: Promise<void> | undefined;
   const end = () =>
