@@ -703,8 +703,10 @@ export async function printComponentHealth(selected: Selected, store: StoreWrite
     const refusal = journal ?? (isCommandFailure(e) && (e.code === "SCHEMA_INVALID" || e.code === "PERMISSION_DENIED") ? e : undefined);
     if (refusal)
       return printComponents([{ name: "target", verdict: "refused", facts: [refusal.code, refusal.message, ...(refusal.remedy ? [refusal.remedy] : [])] }], refusal.code);
-    if (isMeshRegistryError(e))
-      return printComponents([{ name: "target", verdict: "refused", facts: ["SCHEMA_INVALID", e.message] }], "SCHEMA_INVALID");
+    if (isMeshRegistryError(e)) {
+      const code = e.refusal ?? "SCHEMA_INVALID";
+      return printComponents([{ name: "target", verdict: "refused", facts: [code, e.message] }], code);
+    }
     if (isWorkspaceTargetError(e)) {
       const moved = e.code === "not-started" ? await movedStackTargetHealth(report, meshes, e.details.server) : undefined;
       if (moved) {
