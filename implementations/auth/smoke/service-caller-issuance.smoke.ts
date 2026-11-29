@@ -10,9 +10,9 @@ import { mkdirSync } from "node:fs";
 import { generateKeyPair, exportJWK, SignJWT } from "jose";
 import { connect, credsAuthenticator, tokenAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
-import { authorizeServeGrant, compileContract, contractArtifactCanonicalBytes, contractDigest, contractStoreContext, epAuthBucket,
+import { authorizeServeGrant, compileContract, contractArtifactCanonicalBytes, contractDigest, contractStoreContext, credRowKey, epAuthBucket, epgateKey,
   invokeCommand, mintCreds, newIdentity, publishContractArtifact, recordSpecKey, RECORD_KINDS, resolveService, serveEndpoint,
-  setupSpaceStreams, singleDocumentClosure, type ServiceAuthorityRequest, type ServiceAuthorityResult, type ServiceRegistrationWitness } from "@cotal-ai/core";
+  setupSpaceStreams, singleDocumentClosure, SERVICE_ACCESS_TTL_SECONDS, type ServiceAuthorityRequest, type ServiceAuthorityResult, type ServiceRegistrationWitness } from "@cotal-ai/core";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { mintServiceCallerPayloadObserverCreds } from "../src/service-caller-payload-bootstrap.js";
 import { SERVICE_CALLER_PAYLOAD_FLOOR } from "../src/service-caller-payload.js";
@@ -24,6 +24,7 @@ import { serviceEndpointHostCall, type ServiceEndpointValues } from "../src/serv
 import { deriveOwnerForIdpSubject } from "../src/derive.js";
 import { startAuthService, type AuthServiceHandle } from "../src/service-host.js";
 import { openAuthorityClient } from "../src/authority-client.js";
+import { readNativeIssuance } from "../src/native-issuance.js";
 import { checks } from "./_service-custody-fixture.js";
 
 const baseline = process.argv.includes("--baseline"), second = process.argv.includes("--second"), cli = process.argv.includes("--cli"), c = checks(), rid = () => randomBytes(16).toString("hex");
@@ -209,13 +210,13 @@ try {
       assert.equal(managedGrant.state, "denied");
     }
   }
-  const dial = async (actor: string) => {
-    const exchange = await post("/exchange", actor === "managed" ? { owner, actor, actorToken: managedToken } : { idpToken, actor }); const nonce = rid();
+  const dial = async (actor: string, nonce = rid()) => {
+    const exchange = await post("/exchange", actor === "managed" ? { owner, actor, actorToken: managedToken } : { idpToken, actor });
     const nc = await connect({ servers: fx.servers, name: nonce, inboxPrefix: `_INBOX_${nonce}`, maxReconnectAttempts: 0, timeout: 5000,
       authenticator: [credsAuthenticator(enc.encode(a.sentinelCreds)), tokenAuthenticator(exchange.token)] }); connections.push(nc); return nc;
   };
-  const invoke = async (actor: string, uid: string) => {
-    const nc = await dial(actor); const target = await resolveService(nc, a.space, endpoint, { owner, actor, uid }, { instanceId, deadlineMs: 3000 });
+  const invoke = async (actor: string, uid: string, nonce?: string) => {
+    const nc = await dial(actor, nonce); const target = await resolveService(nc, a.space, endpoint, { owner, actor, uid }, { instanceId, deadlineMs: 3000 });
     const reply = await invokeCommand(nc, a.space, target, command, second ? { n: 7 } : {}, { deadlineMs: 3000 });
     if (reply.reply.ok && second) assert.deepEqual(reply.reply.data, { squared: 49 });
     return reply;
@@ -265,14 +266,44 @@ try {
       await closeFlight;
       c.check(`${boundary} during final actual SYS observation denies native JWT release`, observations >= 2 && refused && runs === expectedRuns);
     } else {
+    if (process.argv.includes("--split-pair")) {
+      const key = epgateKey(endpoint, instanceId), initial = (await authKv.get(key))!;
+      const row = JSON.parse(new TextDecoder().decode(initial.value));
+      const rootKey = credRowKey(witness.principal.lifecycleUid, witness.rootCredentialId);
+      const root = (await authKv.get(rootKey))!, policy = (await authKv.get(`servicepolicy.${grantee.lifecycleUid}`))!;
+      const mirror = Math.floor(Date.now() / 1000) + 30;
+      assert.ok(mirror < row.serviceAuthority.rootExpiresAt);
+      assert.ok(mirror * 1000 < JSON.parse(new TextDecoder().decode(root.value)).exp);
+      // Load the persisted image of an interrupted pair. Keep the already admitted responder up.
+      const split = await authKv.update(key, enc.encode(JSON.stringify({ ...row, serviceAuthority: { ...row.serviceAuthority, rootExpiresAt: mirror } })), initial.revision);
+      const nonce = rid();
+      try {
+        assert.equal((await invoke("caller", grantee.lifecycleUid, nonce)).reply.ok, true);
+        const matched = [];
+        for await (const k of await authKv.keys("natkey.>")) {
+          const issued = await readNativeIssuance(authKv, k.slice("natkey.".length));
+          if (issued?.connId === nonce) matched.push(issued);
+        }
+        const [record] = matched;
+        c.check("a fresh caller on a split service pair invokes once and its native JWT ends at the earlier mirror",
+          matched.length === 1 && record?.lifecycleUid === grantee.lifecycleUid && record.exp === mirror
+          && record.iat + SERVICE_ACCESS_TTL_SECONDS > mirror && runs === expectedRuns + 1
+          && (await authKv.get(rootKey))?.revision === root.revision && (await authKv.get(key))?.revision === split
+          && (await authKv.get(`servicepolicy.${grantee.lifecycleUid}`))?.revision === policy.revision,
+          { mirror, jwtExpiresAt: record?.exp, runs });
+      } finally {
+        await authKv.update(key, initial.value, split);
+      }
+    }
+    const runsBeforeRevoke = runs;
     const revision = (await authKv.get(`servicepolicy.${grantee.lifecycleUid}`))!.revision;
     const revoked = cli ? (await ownerCli(["revoke", grantId], { to: `${owner}.caller`, lifecycle: grantee.lifecycleUid })).answer
       : await host({ v: 1, kind: "service-endpoint-host", requestId: rid(), operation: "caller-revoke", granter: { kind: "owner", owner }, input: { grantee, grantId, expectedPolicyRevision: revision } });
     c.check("controlled revoke confirms deny-new without claiming retirement", "denyNew" in revoked && revoked.denyNew === "landed", revoked);
     refused = false; try { await invoke("caller", callerRow.lifecycleUid!); } catch { refused = true; }
-    c.check("revoked new issuance cannot invoke and handler count unchanged", refused && runs === expectedRuns);
+    c.check("revoked new issuance cannot invoke and handler count unchanged", refused && runs === runsBeforeRevoke);
     refused = false; try { await invoke("managed", managedRow.lifecycleUid!); } catch { refused = true; }
-    c.check("revoked parent grant denies descendant managed issuance", refused && runs === expectedRuns);
+    c.check("revoked parent grant denies descendant managed issuance", refused && runs === runsBeforeRevoke);
     // A fresh actor lifecycle cannot inherit a predecessor policy. This is an ordinary ledger replacement, not a source mutation.
     const previous = findInteractiveActor(stateDir, owner, "caller")!;
     assert.equal(previous.lifecycleUid, grantee.lifecycleUid);
@@ -280,7 +311,7 @@ try {
     const successor = grantActor(stateDir, { owner, actor: "caller", scope: [], allowSubscribe: [], allowPublish: [] });
     assert.notEqual(successor.lifecycleUid, grantee.lifecycleUid);
     refused = false; try { await invoke("caller", successor.lifecycleUid!); } catch { refused = true; }
-    c.check("same-alias successor lifecycle does not inherit predecessor policy", refused && runs === expectedRuns);
+    c.check("same-alias successor lifecycle does not inherit predecessor policy", refused && runs === runsBeforeRevoke);
     }
   }
 } finally {
