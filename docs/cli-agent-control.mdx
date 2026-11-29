@@ -82,9 +82,9 @@ The refusal does not show that no manager process runs, because a manager that i
 The registry's own answer stays under `error.cause`. A registry that could not be read is reported
 as it was. When a default local stack's manager PID record proves its process died, `ps` and
 `ps --slots` instead say no manager runs and name bare `cotal up`. When that recorded process is
-still alive but does not answer, they name its PID and, if it stays unresponsive, the step to end
-that process with `kill -KILL <pid>` before starting it again with bare `cotal up`. Neither command
-stops or restarts the manager.
+still alive but does not answer, they name its PID. If the operating system reports that the manager
+is suspended, resume it with `kill -CONT <pid>` when ready and repeat the read. Otherwise, if it stays
+unresponsive, they suggest ending it before starting it again. Neither read sends a signal.
 
 When managers answer but the `attach` picker has no agents to offer, its suggested `cotal ps` and
 `cotal spawn` commands keep the explicit space, broker and manager selectors.
