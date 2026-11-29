@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1191,
+    "total": 1181,
     "honest-text": 71,
-    "presence-only-glyph/count": 141,
+    "presence-only-glyph/count": 142,
     "command-ack": 13,
-    "non-render/control": 966
+    "non-render/control": 955
   },
   "classRationales": {
     "non-render/control": "This candidate handles presence state without making a human work-progress claim. Status tokens, routing, component inputs and presentation metadata are control data; exceptions that report a different kind of status carry an entry-specific reason."
@@ -227,18 +227,6 @@
     {
       "path": "extensions/connector-core/src/tool-specs.ts",
       "kind": "status-token",
-      "anchor": "string {\n  return s === \"working\" ? \"●\" : s === \"waiting\"",
-      "class": "non-render/control"
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "status-token",
-      "anchor": "\"working\" ? \"●\" : s === \"waiting\" ? \"◐\" : s === \"idle\" ? ",
-      "class": "non-render/control"
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "status-token",
       "anchor": "progress = p.status === \"working\" ? `working${condition} ",
       "class": "non-render/control"
     },
@@ -281,12 +269,6 @@
       "path": "extensions/connector-core/src/tool-specs.ts",
       "kind": "derived-output",
       "anchor": "`Re-send cotal_dm with the exact instance id as \"to\":\\n${who}`",
-      "class": "non-render/control"
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "status-token",
-      "anchor": "tus: z\n          .enum([\"idle\", \"working\", \"waiting\"])",
       "class": "non-render/control"
     },
     {
@@ -1014,30 +996,6 @@
       "class": "non-render/control"
     },
     {
-      "path": "implementations/cli/src/console/ui/Tiles.tsx",
-      "kind": "status-token",
-      "anchor": "\"working\"",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/cli/src/console/ui/Tiles.tsx",
-      "kind": "status-token",
-      "anchor": "\"waiting\"",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/cli/src/console/ui/Tiles.tsx",
-      "kind": "status-token",
-      "anchor": "\"idle\"",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/cli/src/console/ui/Tiles.tsx",
-      "kind": "status-token",
-      "anchor": "\"offline\"",
-      "class": "non-render/control"
-    },
-    {
       "path": "implementations/cli/src/console/ui/theme.ts",
       "kind": "status-token",
       "anchor": "\"working\"",
@@ -1170,12 +1128,6 @@
       "path": "implementations/cli/src/console/ui/topo/model.ts",
       "kind": "derived-output",
       "anchor": "src.key + \"→\" + dst.key",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/cli/src/lib/manifest/spawn-plan.ts",
-      "kind": "status-token",
-      "anchor": "ter((p) => p.status !== \"offline\").map((p) => p.card.name",
       "class": "non-render/control"
     },
     {
@@ -1542,12 +1494,6 @@
     {
       "path": "implementations/web/client/src/lib/roster.ts",
       "kind": "status-token",
-      "anchor": ";\n\nexport type Status = \"working\" | \"waiting\" | \"idle\" | ",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/web/client/src/lib/roster.ts",
-      "kind": "status-token",
       "anchor": "Offline || p.status !== \"offline\")\n    .sort((a, b) => ra",
       "class": "non-render/control"
     },
@@ -1571,12 +1517,6 @@
       "anchor": "counts[r.status]",
       "class": "presence-only-glyph/count",
       "rationale": "Narrow presence glyph, color, or aggregate count; it makes no textual progress claim."
-    },
-    {
-      "path": "implementations/web/client/src/lib/roster.ts",
-      "kind": "status-token",
-      "anchor": "ter((r) => r.status === \"waiting\");\n\n/** Stalest heartbea",
-      "class": "non-render/control"
     },
     {
       "path": "implementations/web/client/src/lib/snapshot.ts",
@@ -3854,12 +3794,6 @@
       "path": "packages/workspace/src/view/mesh-view.ts",
       "kind": "indexed-map",
       "anchor": "STATUS_ORDER[b.status]",
-      "class": "non-render/control"
-    },
-    {
-      "path": "packages/workspace/src/view/mesh-view.ts",
-      "kind": "indexed-map",
-      "anchor": "counts[p.status as keyof StatusCounts]",
       "class": "non-render/control"
     },
     {
@@ -6699,13 +6633,6 @@
       "rationale": "Status extensions row: \"waiting\" is the color tone for an extension version skew, not any peer's presence."
     },
     {
-      "path": "implementations/cli/src/lib/manager-choice.ts",
-      "kind": "status-token",
-      "anchor": "== name && p.status !== \"offline\");\n}\n\n/** `argv` with `-",
-      "class": "non-render/control",
-      "rationale": "Manager choice: tests whether a live peer holds the name; the status is a filter predicate, not rendered."
-    },
-    {
       "path": "packages/workspace/src/control/seat.ts",
       "kind": "status-token",
       "anchor": "visor}` && p.status !== \"offline\")));\n  return { managers",
@@ -8085,24 +8012,6 @@
       "class": "non-render/control"
     },
     {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "status-token",
-      "anchor": "\"waiting\" ? \"◐\" : s === \"idle\" ? \"○\" : s === \"asleep\" ",
-      "class": "non-render/control"
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "status-token",
-      "anchor": "== \"idle\" ? \"○\" : s === \"asleep\" ? \"☾\" : \"·\";\n}\n\n/** The",
-      "class": "non-render/control"
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "status-token",
-      "anchor": "cipientStatusAtSend === \"asleep\" ? \" The recipient is as",
-      "class": "non-render/control"
-    },
-    {
       "path": "implementations/cli/src/commands/send.ts",
       "kind": "status-token",
       "anchor": "Map((p) => p.status !== \"offline\" && p.status !== \"asleep",
@@ -8201,67 +8110,7 @@
     {
       "path": "implementations/web/client/src/lib/roster.ts",
       "kind": "status-token",
-      "anchor": "pe Status = \"working\" | \"waiting\" | \"idle\" | \"asleep\" | \"",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/web/client/src/lib/roster.ts",
-      "kind": "status-token",
-      "anchor": "\"working\" | \"waiting\" | \"idle\" | \"asleep\" | \"offline\";",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/web/client/src/lib/roster.ts",
-      "kind": "status-token",
-      "anchor": " | \"waiting\" | \"idle\" | \"asleep\" | \"offline\";\n\n/** Waiti",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/web/client/src/lib/roster.ts",
-      "kind": "status-token",
-      "anchor": "\" | \"idle\" | \"asleep\" | \"offline\";\n\n/** Waiting first: th",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/web/client/src/lib/roster.ts",
-      "kind": "status-token",
-      "anchor": "ATUS_ORDER: Status[] = [\"waiting\", \"working\", \"idle\", \"as",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/web/client/src/lib/roster.ts",
-      "kind": "status-token",
-      "anchor": " Status[] = [\"waiting\", \"working\", \"idle\", \"asleep\", \"off",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/web/client/src/lib/roster.ts",
-      "kind": "status-token",
-      "anchor": " [\"waiting\", \"working\", \"idle\", \"asleep\", \"offline\"];\n",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/web/client/src/lib/roster.ts",
-      "kind": "status-token",
-      "anchor": "ng\", \"working\", \"idle\", \"asleep\", \"offline\"];\n\nexport in",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/web/client/src/lib/roster.ts",
-      "kind": "status-token",
-      "anchor": "ing\", \"idle\", \"asleep\", \"offline\"];\n\nexport interface Ros",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/web/client/src/lib/roster.ts",
-      "kind": "status-token",
       "anchor": "ter((r) => r.status !== \"offline\" && r.status !== \"asleep",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/web/client/src/lib/roster.ts",
-      "kind": "status-token",
-      "anchor": "ffline\" && r.status !== \"asleep\" && typeof r.ts === \"num",
       "class": "non-render/control"
     },
     {
@@ -8409,6 +8258,107 @@
       "kind": "status-token",
       "anchor": "ffline\" && p.status !== \"asleep\" && p.runtime\n      ? du",
       "class": "non-render/control"
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs.ts",
+      "kind": "status-token",
+      "anchor": "\"asleep\"",
+      "class": "non-render/control"
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs.ts",
+      "kind": "status-token",
+      "anchor": "\"idle\"",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/cli/src/commands/personas.ts",
+      "kind": "status-token",
+      "anchor": "\"asleep\"",
+      "class": "non-render/control",
+      "rationale": "Excludes sleepers from running status without changing the seat's name occupancy."
+    },
+    {
+      "path": "implementations/cli/src/lib/held-name.ts",
+      "kind": "status-token",
+      "anchor": "\"asleep\"",
+      "class": "non-render/control",
+      "rationale": "Distinguishes an occupied sleeping name from an online seat without releasing its lifecycle."
+    },
+    {
+      "path": "implementations/cli/src/lib/manager-choice.ts",
+      "kind": "status-token",
+      "anchor": " lifecycleUid))) return \"asleep\";\n    if (p.card.name ==",
+      "class": "non-render/control",
+      "rationale": "Distinguishes an occupied sleeping name from an online seat without releasing its lifecycle."
+    },
+    {
+      "path": "implementations/cli/src/lib/manager-choice.ts",
+      "kind": "status-token",
+      "anchor": " {\n    if (p.status === \"offline\") continue;\n    if (p.st",
+      "class": "non-render/control",
+      "rationale": "Distinguishes an occupied sleeping name from an online seat without releasing its lifecycle."
+    },
+    {
+      "path": "implementations/cli/src/lib/manager-choice.ts",
+      "kind": "status-token",
+      "anchor": "== name && p.status !== \"asleep\") online = true;\n  }\n  r",
+      "class": "non-render/control",
+      "rationale": "Distinguishes an occupied sleeping name from an online seat without releasing its lifecycle."
+    },
+    {
+      "path": "implementations/cli/src/lib/manager-choice.ts",
+      "kind": "status-token",
+      "anchor": "e;\n    if (p.status === \"asleep\" && (p.card.name === nam",
+      "class": "non-render/control",
+      "rationale": "Distinguishes an occupied sleeping name from an online seat without releasing its lifecycle."
+    },
+    {
+      "path": "implementations/cli/src/lib/manager-choice.ts",
+      "kind": "status-token",
+      "anchor": "ng): Promise<\"online\" | \"asleep\" | undefined> {\n  let on",
+      "class": "non-render/control",
+      "rationale": "Distinguishes an occupied sleeping name from an online seat without releasing its lifecycle."
+    },
+    {
+      "path": "implementations/cli/src/lib/manifest/spawn-plan.ts",
+      "kind": "status-token",
+      "anchor": "\"asleep\"",
+      "class": "non-render/control",
+      "rationale": "Excludes sleepers from running status without changing the seat's name occupancy."
+    },
+    {
+      "path": "implementations/cli/src/lib/manifest/spawn-plan.ts",
+      "kind": "status-token",
+      "anchor": "ter((p) => p.status !== \"offline\" && p.status !== \"asleep",
+      "class": "non-render/control",
+      "rationale": "Excludes sleepers from running status without changing the seat's name occupancy."
+    },
+    {
+      "path": "implementations/web/client/src/lib/roster.ts",
+      "kind": "status-token",
+      "anchor": "\"asleep\"",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/web/client/src/lib/roster.ts",
+      "kind": "status-token",
+      "anchor": "\"waiting\"",
+      "class": "non-render/control"
+    },
+    {
+      "path": "packages/workspace/src/view/mesh-view.ts",
+      "kind": "indexed-map",
+      "anchor": "counts[p.status]",
+      "class": "presence-only-glyph/count",
+      "rationale": "Counts each decoded presence state, including asleep, without claiming work progress."
+    },
+    {
+      "path": "packages/workspace/src/view/mesh-view.ts",
+      "kind": "derived-output",
+      "anchor": "Object.hasOwn(counts, p.status)",
+      "class": "non-render/control",
+      "rationale": "Keeps an unrecognized state out of the numeric counts instead of rendering it."
     }
   ]
 }
