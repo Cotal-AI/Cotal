@@ -100,7 +100,8 @@ function readWindowsAccount(env: NodeJS.ProcessEnv): WindowsAccountValues | unde
   const profileRead = parseWindowsRegQuery(profileListed.stdout, profileListed.detail, profileListed.status, env.SystemDrive);
   if (!profileRead?.profile) return undefined;
   const listed = serviceRead(system32("reg.exe"), ["query", "HKCU\\Environment"], env);
-  if (listed === undefined) return undefined;
+  // A missing exit code is a hang or a signal, not a registry answer, so the account stays unknown.
+  if (listed === undefined || listed.status === null) return undefined;
   const environmentRead = parseWindowsRegQuery(listed.stdout, listed.detail, listed.status, env.SystemDrive);
   if (!environmentRead) return undefined;
   if (environmentRead.missing === true) return { profile: profileRead.profile };
