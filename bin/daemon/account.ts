@@ -9,7 +9,8 @@ import { accountComputerId } from "./account-identity.js";
 import type { AccountComputerStatus } from "./account-state.js";
 import type { createAccountReconciler } from "./account-reconcile.js";
 
-type AccountContext = { state: AccountComputerStatus; etag?: string; lastHeartbeat: number; sentHosting?: string; snapshot?: SpaceCatalogSnapshot; revision?: number; bindingRevisions?: Record<string, number>; abort: AbortController; work?: Promise<void>; failures: number; retryAt: number; logged?: string; cloud?: AccountCloud };
+const ACCOUNT_POLL_MS = 5_000;
+type AccountContext = { state: AccountComputerStatus; etag?: string; lastHeartbeat: number; sentHosting?: string; snapshot?: SpaceCatalogSnapshot; revision?: number; bindingRevisions?: Record<string, number>; abort: AbortController; work?: Promise<void>; failures: number; retryAt: number; pollAt?: number; logged?: string; cloud?: AccountCloud };
 
 async function recoverAccountSpace(home: string, reconciler: ReturnType<typeof createAccountReconciler>, contexts: Map<string, AccountContext>, tick: () => Promise<void>, space: string, candidate: string, holder: string) {
   await tick();
@@ -85,7 +86,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
     context.retryAt = 0;
     noteCloud(context, next.logged);
   };
-  const tick = async () => {
+  const tick = async (scheduled = false) => {
     void sample();
     const accounts = signedInMachineAccounts(home);
     reconciler.retainAccounts(accounts.map(account => account.ownerKey));
@@ -104,16 +105,17 @@ export function createAccountComputer(home: string, version: string, reconciler:
       contexts.set(account.ownerKey, context);
       state = context.state;
       if (context.work || context.state.mode === "per-space" || context.state.mode === "sign-in-required") return;
-      if (context.retryAt > Date.now()) return;
+      const now = Date.now();
+      if (context.retryAt > now || (scheduled && !context.retryAt && (context.pollAt ?? 0) > now)) return;
       const hooks = { beginRetry, finishRetry, requireSignIn };
       context.work = pollAccountComputer(home, account, machineId, name, version, vitals, vitalsError, reconciler, context, abort.signal, hooks).then((polled) => { reconciler.accountHealth(account.ownerKey, !polled.transient && context.state.mode !== "sign-in-required"); }).catch((error: unknown) => {
         if (context.abort.signal.aborted || abort.signal.aborted) return;
         if (error instanceof IdpSessionRejectedError) { requireSignIn(context); reconciler.accountHealth(account.ownerKey, false); return; }
         reconciler.accountHealth(account.ownerKey, false);
-        if (error instanceof Error && error.message.startsWith("invalid computer")) { context.state.message = error.message; return; }
+        if (error instanceof Error && error.message.startsWith("invalid computer")) { context.retryAt = Date.now() + ACCOUNT_POLL_MS; context.state.message = error.message; return; }
         const reason: AccountCloudReason = error instanceof IdpUnreachableError ? "unreachable" : "refused";
         beginRetry(context, reason);
-      }).finally(() => { tasks.delete(context.work!); context.work = undefined; notify(); if (!stopped && pendingNames.delete(account.ownerKey)) void tick().catch(() => {}); arm(); });
+      }).finally(() => { tasks.delete(context.work!); context.work = undefined; context.pollAt = Date.now() + ACCOUNT_POLL_MS; notify(); if (!stopped && pendingNames.delete(account.ownerKey)) void tick().catch(() => {}); arm(); });
       tasks.add(context.work);
     });
   };
@@ -122,18 +124,18 @@ export function createAccountComputer(home: string, version: string, reconciler:
     if (timer) clearTimeout(timer);
     const now = Date.now();
     const waits = [...contexts.values()].flatMap(context => {
-      if (context.state.mode !== "account" || context.retryAt <= 0) return [];
-      const due = [Math.max(0, context.retryAt - now)];
+      if (context.work || context.state.mode !== "account" || context.abort.signal.aborted) return [];
+      const due = [(context.retryAt || context.pollAt || now + ACCOUNT_POLL_MS) - now];
       const since = context.cloud?.state === "retrying" && context.cloud.since ? Date.parse(context.cloud.since) : NaN;
       if (Number.isFinite(since) && since + ACCOUNT_CLOUD_QUIET_MS > now && !accountCloudNotice(context.cloud, now, runningAgents())) due.push(since + ACCOUNT_CLOUD_QUIET_MS - now);
       return due;
     });
-    timer = setTimeout(run, waits.length ? Math.min(...waits) : 5000);
+    timer = setTimeout(run, Math.max(1, Math.min(ACCOUNT_POLL_MS, ...waits)));
     timer.unref();
   }
   function run() {
     if (stopped || work) return;
-    work = tick().catch(() => { if (!stopped) { for (const context of contexts.values()) if (context.state.mode === "account") beginRetry(context, "unreachable"); } }).finally(() => {
+    work = tick(true).catch(() => { if (!stopped) { for (const context of contexts.values()) if (context.state.mode === "account") beginRetry(context, "unreachable"); } }).finally(() => {
       work = undefined;
       notify();
       arm();

@@ -1,4 +1,5 @@
 /** Real daemon endpoint against account-computer HTTP routes, in a private machine home. */
+import { createHook } from "node:async_hooks";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import assert from "node:assert/strict";
@@ -41,6 +42,7 @@ const machineHome = process.env.COTAL_HOME;
 const runtime = join(root, "rt"); mkdirSync(runtime, { mode: 0o700 });
 let registration: (Record<string, unknown> & { vitals?: ComputerVitals }) | undefined;
 let malformed = false;
+let wrongComputer = false;
 let mode = 200, puts = 0, gets = 0, tokens = 0;
 let tokenStatus = 200;
 let refusal: Record<string, unknown> | undefined;
@@ -73,7 +75,7 @@ const fixture = createServer((req, res) => {
   if (holdNext) { heldReply = res; return; }
   if (mode !== 200) { if (retryAfter) res.setHeader("retry-after", retryAfter); res.writeHead(mode); res.end(mode === 304 ? undefined : JSON.stringify(refusal ?? {})); return; }
   res.setHeader("etag", etag);
-  res.end(JSON.stringify({ v: 1, machineId: machine[1], revision, ...(malformed ? {} : { bindingRevisions: {} }), account: { idpUrl, issuer, sub: "owner" }, spaces: [] }));
+  res.end(JSON.stringify({ v: 1, machineId: wrongComputer ? "another-computer" : machine[1], revision, ...(malformed ? {} : { bindingRevisions: {} }), account: { idpUrl, issuer, sub: "owner" }, spaces: [] }));
 });
 await new Promise<void>(resolve => fixture.listen(0, "127.0.0.1", resolve));
 const issuer = `http://127.0.0.1:${(fixture.address() as { port: number }).port}`;
@@ -88,12 +90,58 @@ async function until(test: () => boolean, label: string, timeoutMs = 12_000) {
   assert.ok(test(), label);
   console.log(`ok ${label}`);
 }
+async function checkRetryTimers() {
+  const startRetry = async () => {
+    const before = gets;
+    mode = 503;
+    await until(() => gets > before && daemon.status().account?.cloud?.state === "retrying", "503 starts a live retry");
+  };
+  await startRetry();
+  holdNext = true;
+  await until(() => heldReply !== undefined, "the fixture holds the retry read");
+  let timers = 0;
+  const hook = createHook({ init(_id, type) {
+    if (type === "Timeout" && new Error().stack?.includes("/daemon/account.ts:")) timers++;
+  } });
+  const heldGets = gets;
+  hook.enable();
+  try { await sleep(6_000); } finally { hook.disable(); }
+  holdNext = false;
+  const response = heldReply!; heldReply = undefined;
+  response.writeHead(304); response.end();
+  const overlappingReads = gets - heldGets;
+  await until(() => daemon.status().account?.cloud === undefined, "releasing the held read clears the retry");
+  console.log(`held retry in 6 seconds: ${timers} account timers, ${overlappingReads} overlapping reads`);
+
+  const invalidReadCounts: number[] = [];
+  revision = 2;
+  for (const message of ["invalid computer desired spaces response", "invalid computer binding revisions"]) {
+    await startRetry();
+    wrongComputer = message === "invalid computer desired spaces response";
+    malformed = !wrongComputer;
+    mode = 200;
+    await until(() => daemon.status().account?.message === message, message);
+    const first = gets;
+    await sleep(6_000);
+    const reads = gets - first;
+    invalidReadCounts.push(reads);
+    console.log(`${message} after a 503: ${reads} additional reads in 6 seconds`);
+    assert.equal(daemon.status().account?.desiredRevision, 1, "invalid replies do not apply a revision");
+    mode = 304; malformed = false; wrongComputer = false;
+    await until(() => daemon.status().account?.cloud === undefined && daemon.status().account?.message === undefined, "a valid read recovers after the invalid reply");
+  }
+  assert.equal(overlappingReads, 0, "a held retry has no overlapping read");
+  assert.ok(timers <= 2 && invalidReadCounts.every(count => count === 1), `expected at most 2 account timers and one read per invalid reply window, got ${timers} timers and ${invalidReadCounts.join(", ")} reads`);
+  mode = 200; revision = 1;
+  console.log("ok live retry timers stay bounded during a held read and after invalid computer replies");
+}
 try {
   await until(() => gets > 0 && daemon.status().account?.desiredRevision === 1, "registered and applied complete desired set");
   assert.ok(persistedBeforePut);
   const initialRegistration = registration;
   assert.equal(initialRegistration?.vitals, undefined, "initial registration does not wait for sampling");
   assert.deepEqual(initialRegistration?.managerStartFailures, [], "no failure is an explicit empty list");
+  await checkRetryTimers();
   await until(() => !!daemon.status().vitals, "background sample becomes available");
   const beforeVitals = daemon.status().vitals;
   assert.ok(beforeVitals);
@@ -218,13 +266,15 @@ try {
   }
   const schedule = (await import("../daemon/account-retry.js")).accountRetryDelayMs;
   const varied = (samples: number[], low: number, high: number) => samples.every(wait => wait >= low && wait < high) && new Set(samples).size > 1;
-  assert.ok(varied(Array.from({ length: 80 }, () => schedule(1, undefined, 0)), 0, 5_000), "the first retry waits a random time up to 5 seconds");
+  assert.ok(varied(Array.from({ length: 80 }, () => schedule(1, undefined, 0)), 1, 5_000), "the first retry waits a random time up to 5 seconds");
   assert.ok(varied(Array.from({ length: 80 }, () => schedule(2, undefined, 0)), 2_500, 7_500), "the second retry is 5 seconds plus or minus half");
   assert.ok(varied(Array.from({ length: 80 }, () => schedule(3, undefined, 0)), 5_000, 15_000), "the third retry is 10 seconds plus or minus half");
   assert.ok(varied(Array.from({ length: 80 }, () => schedule(4, undefined, 0)), 10_000, 30_000), "the fourth retry is 20 seconds plus or minus half");
   assert.ok(varied(Array.from({ length: 80 }, () => schedule(6, undefined, 0)), 15_000, 45_000), "the first ten minutes wait 15 to 45 seconds");
   assert.ok(varied(Array.from({ length: 80 }, () => schedule(6, undefined, 10 * 60_000)), 150_000, 450_000), "after ten minutes the wait is 150 to 450 seconds");
   assert.ok(varied(Array.from({ length: 80 }, () => schedule(2, 9_000, 0)), 9_000, 14_000), "a rate limit waits at least the host's time plus a share of the base");
+  assert.equal(schedule(6, 900_000, 599_999), 45_000, "a long Retry-After is capped at 45 seconds during the first ten minutes");
+  assert.equal(schedule(6, 900_000, 600_000), 450_000, "a long Retry-After is capped at 450 seconds after ten minutes");
   assert.ok(Array.from({ length: 20 }, () => schedule(6, 400_000, 10 * 60_000)).every(wait => wait >= 400_000 && wait <= 450_000), "a rate limit never waits longer than 450 seconds");
   console.log("ok the schedule is read from the product function");
   const { validAccountComputerStatus } = await import("../daemon/account-state.js");

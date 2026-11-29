@@ -41,13 +41,13 @@ function accountRemoval(body: unknown): boolean {
   return code === "computer-removed";
 }
 
-/** Delay before the next attempt, read from this function by the account smoke. The first retry waits a random time up to 5 seconds. The next three waits are 5, 10 and 20 seconds, each plus or minus half. For the first ten minutes each later wait is a random 15 to 45 seconds. After ten minutes each wait is a random 150 to 450 seconds. A rate limit waits at least as long as the host asks, plus a random share of that step, and never longer than 450 seconds. */
+/** The first retry waits up to 5 seconds. The next three waits are 5, 10 and 20 seconds, each plus or minus half. Later waits are 15 to 45 seconds for the first ten minutes and 150 to 450 seconds after that. A rate limit uses the host's wait plus a random share of the base, capped at 45 or 450 seconds in the same windows. */
 export function accountRetryDelayMs(failures: number, retryAfterMs?: number, elapsedMs = 0): number {
   const early = elapsedMs < ACCOUNT_RETRY_EARLY_WINDOW_MS;
   const base = failures <= 1 ? 5_000 : failures === 2 ? 5_000 : failures === 3 ? 10_000 : failures === 4 ? 20_000 : early ? 30_000 : ACCOUNT_RETRY_CEILING_MS;
-  const ceiling = ACCOUNT_RETRY_CEILING_MS + ACCOUNT_RETRY_CEILING_MS / 2;
-  if (retryAfterMs !== undefined) return Math.min(retryAfterMs + Math.floor(Math.random() * base), ceiling);
-  if (failures <= 1) return Math.floor(Math.random() * base);
+  const ceiling = early ? 45_000 : ACCOUNT_RETRY_CEILING_MS * 1.5;
+  if (retryAfterMs !== undefined) return Math.max(1, Math.min(retryAfterMs + Math.floor(Math.random() * base), ceiling));
+  if (failures <= 1) return Math.max(1, Math.floor(Math.random() * base));
   return base + Math.floor((Math.random() - 0.5) * base);
 }
 
