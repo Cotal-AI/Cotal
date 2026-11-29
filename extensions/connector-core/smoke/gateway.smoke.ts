@@ -193,19 +193,20 @@ const call = async (client: Client, name: string, args: Record<string, unknown>)
 
 async function sleepingTools(client: Client, connectionId: string): Promise<void> {
   const nc = await connect({ servers });
-  const id = "local.sleeper";
+  const name = "a-sleeper";
+  const id = `local.${name}`;
   const key = `$KV.${presenceBucket(space)}.${id}`;
   const lifecycleUid = mintLifecycleUid();
-  const row = () => JSON.stringify({ card: { id, name: "sleeper", kind: "agent" }, status: "asleep", lifecycleUid, ts: Date.now() });
+  const row = () => JSON.stringify({ card: { id, name, kind: "agent" }, status: "asleep", lifecycleUid, ts: Date.now() });
   try {
     await nc.request(key, row(), { timeout: 2_000 });
     const roster = await call(client, "cotal_roster", { connection_id: connectionId });
-    check("the roster tool shows a sleeping agent with a moon and its own word", !roster.isError && roster.text.includes("☾ sleeper — asleep"), roster);
+    check("the roster tool shows a sleeping agent with a moon and its own word", !roster.isError && roster.text.includes(`☾ ${name} — asleep`), roster);
     await nc.request(key, row(), { timeout: 2_000 });
     const orientation = await call(client, "cotal_orientation", { connection_id: connectionId });
-    check("the orientation card names the sleeping peer and its status", !orientation.isError && orientation.text.includes("sleeper (asleep)"), orientation);
+    check("the orientation card names the sleeping peer and its status", !orientation.isError && orientation.text.includes(`${name} (asleep)`), orientation);
     await nc.request(key, row(), { timeout: 2_000 });
-    const dm = await call(client, "cotal_dm", { connection_id: connectionId, to: "sleeper", text: "a message for after wake" });
+    const dm = await call(client, "cotal_dm", { connection_id: connectionId, to: name, text: "a message for after wake" });
     check("the DM tool resolves a sleeping agent without claiming delivery", !dm.isError && dm.text.includes("The recipient is asleep. Delivery is not confirmed."), dm);
   } finally {
     const tombstone = headers();
