@@ -44,7 +44,9 @@ can carry, such as one holding `\` or longer than 128 characters, is refused wit
 before any presence lookup. A name collision refuses
 with `TARGET_AMBIGUOUS` and lists the full identities that carry the name, each with its display
 name, its kind (`agent`, `endpoint` or `chat session`) and the local time its process started, and a target that is not
-present refuses with `TARGET_NOT_FOUND`. The suggested `cotal who --all` command uses the resolved
+present refuses with `TARGET_NOT_FOUND`. When `send` reads the roster once, a missing recipient or
+mention is reported from that snapshot. With a live roster watch it still waits briefly for a participant to appear.
+The suggested `cotal who --all` command uses the resolved
 space and keeps any explicit broker and credential file so it lists the same roster. It also keeps
 `--json` or `--plain` when you requested that format. No fuzzy match
 selects an agent for you.
