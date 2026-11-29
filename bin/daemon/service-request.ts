@@ -58,7 +58,7 @@ export async function serviceRequest({ op, space }: Request, { home, services, m
     return { space, state: "unavailable", message: error instanceof Error ? error.message : "The connection could not be changed. Check daemon status and try again." };
   });
   if (op === "service-connect" && result.state === "not-registered") return result;
-  const manager = op === "service-status" ? await managers.refresh(space) : managers.status(space);
+  const manager = op === "service-status" ? await managers.serviceStatus(space) : managers.status(space);
   if (!manager.registrationCleanup && ((op === "service-status" && (result.state === "not-requested" || result.state === "unsupported")) ||
       (op === "service-disconnect" && result.state === "disconnected"))) {
     let damaged = false;

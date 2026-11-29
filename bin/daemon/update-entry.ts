@@ -22,7 +22,7 @@ import type { ExecutionPreinstallReceipt } from "./execution-preinstall-client.j
 import { isLaunchDeferral } from "./pending-launch-deferral.js";
 import { HostedLaunchSettlementTimeout, ORDINARY_LAUNCH_WAIT_MS, readSettledHostedStatus } from "./update-launch-settlement.js";
 import { findMesh, logicalExecutionEntry, pruneRetainedConnectorConfig, recordUpdateDeferral, retainConnectorConfig, shellPath } from "@cotal-ai/workspace";
-import { reportRunningManagers, UpdateReconciliationDeferred } from "@cotal-ai/cli/update";
+import { hasUnreadMappedUpdateManager, reportRunningManagers, UpdateReconciliationDeferred } from "@cotal-ai/cli/update";
 import { adoptAutomaticUpdateChild } from "./update-scope.js";
 import { captureWindowsGeneration, closeWindowsGeneration, windowsGenerationLifecycle } from "./update-generation-win32.js";
 import { hasUpdateDaemonLifetime, observeUpdateDaemon, sameUpdateDaemon } from "./update-lifetime.js";
@@ -207,6 +207,13 @@ function deferUnboundLaunch(error: unknown, bound: boolean): never {
   throw new UpdateReconciliationDeferred(error.message);
 }
 
+function reportLaunchReconciliationDeferral(error: unknown): true {
+  if (!(error instanceof UpdateReconciliationDeferred)) throw error;
+  recordUpdateDeferral(updateRuntime.version(), error.message);
+  console.log(`No new packages were installed and the background service was not restarted because ${error.message}.`);
+  return true;
+}
+
 const command = registry.resolve<Command>("command", "update");
 registry.unregister("command", "update");
 const composed: Command = { ...command, async run(args) {
@@ -267,7 +274,8 @@ const composed: Command = { ...command, async run(args) {
   const retainsExecution = () => targetReceipt !== undefined || readUpdateRecovery()?.execution !== undefined;
   const reportsRetainedExecution = () => retainedReconciliation || retainsExecution();
   const retainedReads = (flags: Record<string, unknown>) => readManagerContinuity(flags, { readOnly: true, retainGraph: true, installedEntry: logicalExecutionEntry() });
-  const retainedReport = (flags: Record<string, unknown>) => reportRunningManagers(flags, retainedReads, selected => localUpdateManagers(selected, logicalExecutionEntry()), { retainGraph: true });
+  const reconcileCustody = { retainGraph: true };
+  const retainedReport = (flags: Record<string, unknown>) => reportRunningManagers(flags, retainedReads, selected => localUpdateManagers(selected, logicalExecutionEntry()), reconcileCustody);
   /** Target admission covers the daemon and the Managers it hosts. Every other local Manager keeps
    *  the generation it loaded, so it is named here and a failed read never refuses the update. */
   const nameRetainedManagers = async (flags: Record<string, unknown>): Promise<void> => {
@@ -413,13 +421,13 @@ const composed: Command = { ...command, async run(args) {
     if (!managers.length) return;
     for (const manager of managers) {
       if (!manager.process || assertRecordIdentity(manager.process).kind !== "match") throw new Error(`local Manager ${manager.instanceId} changed before reconciliation admission`);
-      await readUpdateManagerContinuity(manager, flags, retainedReads, { retainGraph: true });
+      await readUpdateManagerContinuity(manager, flags, retainedReads, reconcileCustody);
       if (assertRecordIdentity(manager.process).kind !== "match") throw new Error(`local Manager ${manager.instanceId} changed during reconciliation admission`);
     }
     retainConnectorConfig();
     retainedReconciliation = true;
     for (const manager of managers) {
-      if (manager.ownership === "foreign") continue;
+      if (manager.ownership === "foreign" || hasUnreadMappedUpdateManager(flags, manager)) continue;
       const command = findMesh(manager.space)?.userAuth?.remote
         ? `\`cd ${shellPath(manager.root)} && cotal manager restart --with-agents --yes --space ${shellPath(manager.space)}\``
         : `\`cd ${shellPath(manager.root)} && cotal down --with-agents --yes --space ${shellPath(manager.space)} && cotal up --space ${shellPath(manager.space)}\``;
@@ -649,7 +657,7 @@ const composed: Command = { ...command, async run(args) {
         if (typeof flags.space === "string" && flags.space !== manager.space) continue;
         if (typeof flags.server === "string" && brokerAddressKey(flags.server) !== brokerAddressKey(manager.server)) continue;
         if (on !== undefined && on !== manager.instanceId) continue;
-        if (await readUpdateManagerContinuity(manager, flags, reportsRetainedExecution() ? retainedReads : readManagerContinuity, { retainGraph: reportsRetainedExecution() }) === "legacy") localVerdict = "legacy";
+        if (await readUpdateManagerContinuity(manager, flags, reportsRetainedExecution() ? retainedReads : readManagerContinuity, reportsRetainedExecution() ? reconcileCustody : {}) === "legacy") localVerdict = "legacy";
       }
     }
     if (process.platform !== "linux" && typeof flags.space !== "string") {
@@ -685,16 +693,10 @@ const composed: Command = { ...command, async run(args) {
     release();
   }
   if (!(staged && args.values.self === true) && logicalExecutionEntry() && !updateRuntime.checkout() && args.values.check !== true && !args.values.auto && !args.values.notify && !process.env.COTAL_UPDATE_PARENT) cleanupExecutionStore(executionInstallRoot());
-  try { await update(args, runtime); }
-  catch (error) {
-    if (!(error instanceof UpdateReconciliationDeferred)) throw error;
-    recordUpdateDeferral(updateRuntime.version(), error.message);
-    console.log(`No new packages were installed and the background service was not restarted because ${error.message}.`);
-    return;
-  }
+  if (await update(args, runtime).catch(reportLaunchReconciliationDeferral)) return;
   if (args.values.check === true || args.values.auto || args.values.notify || process.exitCode || packageCheck === "offline") return;
   reconcileInstalledLinuxPolicy();
-  if (packageCheck !== "current") await collectConnectorSets();
+  if (packageCheck !== "current" && !hasUnreadMappedUpdateManager(args.values)) await collectConnectorSets();
   if (admission && recoveryAdmission?.execution && recoveryAdmission.phase !== "restoring" && process.env.COTAL_UPDATE_PARENT === String(process.ppid)) refreshPinnedLauncher();
   // The daemon started this update and restarts itself once this process has exited. A restart
   // asked for from here would stop this process with the rest of the service.

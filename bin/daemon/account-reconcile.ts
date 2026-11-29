@@ -4,7 +4,7 @@ import { mkSecretDir, writeSecretFileAtomic, type AuthSpaceCatalogAccount } from
 import { importAccountComputerSpace, type SpaceCatalogSnapshot } from "@cotal-ai/cli";
 import type { ServiceConnections } from "./service.js";
 import type { HostedManager } from "./protocol.js";
-import { findMesh, meshesDir, readMeshRegistry, recordMeshes } from "@cotal-ai/workspace";
+import { cloudAliasOwnerKeys, cloudAliasRegistration, cloudSuccessorOwnerKey, findMesh, meshesDir, readMeshRegistry, recordMeshes } from "@cotal-ai/workspace";
 import { observeWrite, writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { knownMachineAccounts } from "@cotal-ai/auth";
 import { checkHostingPrerequisite, ensureHostedManager } from "./hosting.js";
@@ -46,6 +46,39 @@ function catalogWrite(observe: ObserveWrite | undefined, write: () => void): voi
   catch (error) { observe?.(error, writeDirectory(error, meshesDir())); throw error; }
 }
 
+/** Move a space's catalog registration from one owner to another, as custody moves with it. */
+function moveCatalogOwner(slug: string, from: string, to: string, observe?: ObserveWrite, catalogId?: string): void {
+  const registered = findMesh(slug);
+  if (registered?.origin === "catalog" && registered.catalogOwner === from && (catalogId === undefined || registered.catalogId === catalogId))
+    catalogWrite(observe, () => recordMeshes([{ ...registered, catalogOwner: to }]));
+}
+
+/** Re-key a space saved under the same person's other Cotal Cloud address, and its catalog
+ *  registration, to this account, the way a transfer does: never held against them, nothing
+ *  disconnected or duplicated. Custody (which holds no issuer) and the registration must both pass:
+ *  the custody owner is this account's explicit Cloud alias key with the same stable id, and the
+ *  registration is that same owner's, with the same id and this account's issuer. Either alone, or a
+ *  registration that is missing or another provider's, folds nothing. */
+function rekeyCloudAlias(prior: ManagedSpace, account: AuthSpaceCatalogAccount, row: { slug: string; id: string }, observe?: ObserveWrite): boolean {
+  const aliases = cloudAliasOwnerKeys(account);
+  if (prior.id !== row.id || !aliases.has(prior.owner)) return false;
+  // The registration may already carry this account's key: a run that re-keyed it was stopped before
+  // custody was saved. That registration passes the same checks, and this run finishes the move.
+  if (!cloudAliasRegistration(findMesh(row.slug), account, row, new Set([prior.owner, account.ownerKey]))) return false;
+  moveCatalogOwner(row.slug, prior.owner, account.ownerKey, observe, row.id);
+  prior.owner = account.ownerKey;
+  return true;
+}
+
+/** The old Cloud address's own snapshot, while the same person is also signed in through the current
+ *  one: a space already re-keyed to the current address is theirs and served there. It is never a
+ *  space held by someone else, so no refusal, conflict or move back is recorded for it. */
+function movedToCurrentCloud(prior: ManagedSpace, account: AuthSpaceCatalogAccount, row: { slug: string; id: string }): boolean {
+  const successor = cloudSuccessorOwnerKey(account);
+  return successor !== undefined && prior.id === row.id && prior.owner === successor
+    && cloudAliasRegistration(findMesh(row.slug), account, row, new Set([successor]));
+}
+
 function saveAccountSpaces(file: string, saved: Saved, observe?: ObserveWrite): void {
   const directory = join(file, "..");
   observeWrite(observe, directory, () => { mkSecretDir(directory); writeSecretFileAtomic(file, JSON.stringify(saved)); });
@@ -71,10 +104,12 @@ function createHostingReport(saved: Saved, managers: Managers) {
       return current;
     },
     forget(owner: string) { failures.delete(owner); },
-    managerStartFailures(owner: string, rows: readonly ReportSpace[]) {
+    managerStartFailures(owner: string, rows: readonly ReportSpace[], movedOwner?: string) {
       const byId = new Map<string, ManagerStartFailureCode>();
       for (const row of rows) {
         const savedSpace = saved.spaces[row.slug];
+        // Served under the same person's current Cloud address: nothing failed to start for this one.
+        if (movedOwner !== undefined && savedSpace?.owner === movedOwner && savedSpace.id === row.id) continue;
         if (savedSpace?.removedAt !== undefined || managers.status(row.slug).state === "answering") continue;
         const observed = savedSpace?.owner === owner && savedSpace.id === row.id ? managers.startupFailure(row.slug) : undefined;
         const code = managers.hasLiveChild(row.slug) ? observed : savedSpace && savedSpace.owner !== owner ? "space-unavailable" :
@@ -148,6 +183,8 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     for (const row of snapshot.spaces) {
       signal?.throwIfAborted();
       const prior = saved.spaces[row.slug];
+      if (prior && prior.owner !== account.ownerKey && rekeyCloudAlias(prior, account, row, observe)) { persist(); conflicts.delete(row.slug); refusals.delete(row.slug); }
+      if (prior && movedToCurrentCloud(prior, account, row)) { failures.delete(row.id); continue; }
       if (prior && prior.owner !== account.ownerKey) {
         const holder = knownMachineAccounts(home).find(item => item.ownerKey === prior.owner);
         if (holder && account.issuer && account.sub && !("unavailable" in row)) conflicts.set(row.slug, { owner: prior.owner, candidate: account.ownerKey, holder: holder.idpUrl });
@@ -225,12 +262,10 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
           throw new Error("The holding account changed. Refresh the space and confirm again.");
         if (!recoverable(prior.owner)) throw new Error("The holding account is still answering. Its connection was not moved.");
         if (!signedIn.has(account.ownerKey) || !account.issuer || !account.sub || !desiredByOwner.get(account.ownerKey)?.has(space)) throw new Error("Sign in again and refresh your spaces before moving this connection.");
-        const registered = findMesh(space);
-        if (registered?.origin === "catalog" && registered.catalogOwner === prior.owner)
-          catalogWrite(observe, () => recordMeshes([{ ...registered, catalogOwner: account.ownerKey }]));
+        moveCatalogOwner(space, prior.owner, account.ownerKey, observe);
         prior.owner = account.ownerKey; persist(); conflicts.delete(space); refusals.delete(space); retryAt.delete(space);
     }),
-    hostedManagers: (rows: readonly ReportSpace[]) => answeringManagers(managers, rows), managerStartFailures: report.managerStartFailures,
+    hostedManagers: (rows: readonly ReportSpace[]) => answeringManagers(managers, rows), managerStartFailures: (account: AuthSpaceCatalogAccount, rows: readonly ReportSpace[]) => report.managerStartFailures(account.ownerKey, rows, cloudSuccessorOwnerKey(account)),
     custody: (owner: string) => accountCustody(saved, owner),
     retainAccounts(owners: string[]) { signedIn = new Set(owners); for (const key of desiredByOwner.keys()) if (!signedIn.has(key)) { desiredByOwner.delete(key); report.forget(key); } },
     view: () => [...new Set([...desiredAll(), ...Object.keys(saved.spaces), ...readMeshRegistry().entries.filter(entry => connectedHere(entry.space)).map(entry => entry.space)])].map(space => ({ space, desired: desiredAll().has(space), observed: observedState(space), ...(machineService(space) ? { machineService: machineService(space)! } : {}), ...(refusals.has(space) ? { lastRefusal: refusals.get(space)! } : {}), custodyRecovery: recoveryFor(space) })),

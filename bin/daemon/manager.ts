@@ -83,6 +83,24 @@ export interface Live {
   rereadAt?: number;
 }
 
+function localServiceStatus({ live, status, refresh, describeLoss, generationPending }: {
+  live: ReadonlyMap<string, Live>;
+  status: (space: string) => HostedManager;
+  refresh: (space: string) => Promise<HostedManager>;
+  describeLoss: (space: string) => Promise<ManagerConnection>;
+  generationPending: () => boolean;
+}) {
+  return async (space: string): Promise<HostedManager> => {
+    const l = live.get(space), child = l?.child;
+    if (!l || !child || l.view.state !== "answering" || generationPending() || l.stopping || l.starting) return refresh(space);
+    const bound = await readServeBound(child).catch(() => undefined);
+    const view = status(space);
+    // An older child does not answer this question. A pinned probe still tests its readiness.
+    if (bound === undefined || child !== l.child || view.state !== "answering" || generationPending() || l.stopping) return refresh(space);
+    return { ...view, connection: bound ? undefined : view.connection ?? await describeLoss(space) };
+  };
+}
+
 async function selectRunningAgent(local: Live | undefined, lifecycleUid: string) {
   const child = local?.child;
   const instanceId = local?.view.instanceId;
@@ -831,6 +849,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   };
   return {
     start, status, refresh, repairConnectors, startupFailure, hasLiveChild: (space: string) => { const child = live.get(space)?.child; return !!child?.pid && child.exitCode === null && child.signalCode === null; },
+    serviceStatus: localServiceStatus({ live, status, refresh, describeLoss, generationPending: () => generationPending }),
     ...hostedAgentActions(home, live),
     inspectLaunches: (space: string): Promise<HostedLaunchInspection> => inspectManagerLaunches(live, space, generationCall),
     async agents(cachedOnly = false): Promise<HostedAgents[]> {

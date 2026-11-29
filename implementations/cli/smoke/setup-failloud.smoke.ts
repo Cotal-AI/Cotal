@@ -90,11 +90,12 @@ try {
   assert.deepEqual(reported, ["Refresh working-refresh: repaired"], "a later provider still refreshes and reports its result");
 
   const calls: string[] = [], problems: string[] = [];
+  const invalid = new Error("invalid settings");
   for (const name of ["client-a", "client-b", "client-c"]) {
     const provider: ClientSetupProvider = { kind: "client-setup", name, refresh: {
       name: "refresh", title: name, explain: "Refresh client settings", run: () => {
         calls.push(name);
-        if (name !== "client-b") throw new Error("invalid settings");
+        if (name !== "client-b") throw invalid;
         return "refreshed";
       },
     } };
@@ -102,7 +103,7 @@ try {
   }
   await assert.rejects(refreshClientInstalls(), { message: "invalid settings" });
   assert.deepEqual(calls.splice(0), ["client-a"], "a caller without a failure handler stops at the first failure");
-  assert.deepEqual(await refreshClientInstalls(problem => problems.push(problem)), ["client-b: refreshed"]);
+  assert.deepEqual(await refreshClientInstalls((problem, error) => { assert.equal(error, invalid); problems.push(problem); }), ["client-b: refreshed"]);
   assert.deepEqual(calls, ["client-a", "client-b", "client-c"], "each client refresh runs once");
   assert.deepEqual(problems, ["client-a: invalid settings", "client-c: invalid settings"]);
 

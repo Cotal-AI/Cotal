@@ -8,6 +8,7 @@ import { isUtf8 } from "node:buffer";
 import { randomBytes } from "node:crypto";
 import { chmodSync, closeSync, constants, copyFileSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
 import { dirname } from "node:path";
+import { CommandFailure } from "@cotal-ai/workspace";
 import { applyEdits, modify, parse, printParseErrorCode, type JSONPath, type ParseError } from "jsonc-parser";
 
 export interface SettingsFile {
@@ -28,7 +29,7 @@ const isObject = (value: unknown): value is Record<string, unknown> => typeof va
 
 function readSettingsText(path: string): string {
   const bytes = readFileSync(path);
-  if (!isUtf8(bytes)) throw new Error(`${path} is not valid UTF-8, so Cotal left it alone. Save the settings as UTF-8, then retry.`);
+  if (!isUtf8(bytes)) throw new CommandFailure("refused", "SCHEMA_INVALID", `${path} is not valid UTF-8, so Cotal left it alone. Save the settings as UTF-8, then retry.`);
   return bytes.toString("utf8");
 }
 
@@ -39,8 +40,8 @@ export function readSettings(path: string, app: string): SettingsFile {
   const errors: ParseError[] = [];
   const value: unknown = text.trim() ? parse(text, errors, { allowTrailingComma: true }) : {};
   const first = errors[0];
-  if (first) throw new Error(`${path} is not valid ${app} settings (${printParseErrorCode(first.error)} at offset ${first.offset}), so Cotal left it alone. Fix it, then retry the original command.`);
-  if (!isObject(value)) throw new Error(`${path} does not hold a settings object, so Cotal left it alone. Fix it, then retry the original command.`);
+  if (first) throw new CommandFailure("refused", "SCHEMA_INVALID", `${path} is not valid ${app} settings (${printParseErrorCode(first.error)} at offset ${first.offset}), so Cotal left it alone. Fix it, then retry the original command.`);
+  if (!isObject(value)) throw new CommandFailure("refused", "SCHEMA_INVALID", `${path} does not hold a settings object, so Cotal left it alone. Fix it, then retry the original command.`);
   return { path, text, value };
 }
 
@@ -48,7 +49,7 @@ export function readSettings(path: string, app: string): SettingsFile {
 export function objectAt(file: SettingsFile, key: string): Record<string, unknown> {
   const found = file.value[key];
   if (found === undefined) return {};
-  if (!isObject(found)) throw new Error(`${file.path} has a "${key}" that is not an object, so Cotal left it alone. Fix it, then retry the original command.`);
+  if (!isObject(found)) throw new CommandFailure("refused", "SCHEMA_INVALID", `${file.path} has a "${key}" that is not an object, so Cotal left it alone. Fix it, then retry the original command.`);
   return found;
 }
 
@@ -120,7 +121,7 @@ export function writeSettings(file: SettingsFile, changes: readonly SettingsChan
   } catch (e) {
     rmSync(tmp, { force: true });
     const code = (e as NodeJS.ErrnoException).code;
-    if (code === "EACCES" || code === "EPERM" || code === "EROFS") throw new Error(`Cotal may not write ${file.path} (${code}). Check write access to the settings file and its folder, then retry the original command.`);
+    if (code === "EACCES" || code === "EPERM" || code === "EROFS") throw new CommandFailure("refused", "PERMISSION_DENIED", `Cotal may not write ${file.path} (${code}). Check write access to the settings file and its folder, then retry the original command.`);
     throw e;
   }
   return { changed: true, ...(backup ? { backup } : {}) };
