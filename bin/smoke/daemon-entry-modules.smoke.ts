@@ -66,6 +66,9 @@ const ENTRIES: [string, Surface[]][] = [
   ["feedback-intake", ["delivery", "auth"]], ["__service-feedback-intake", ["delivery", "auth"]],
   ["auth-service", ["auth"]], ["__daemon-auth-service", ["auth"]], ["__service-auth", ["auth"]],
   ["__service-unit", ["unit"]],
+  // A status read has to answer inside the caller's deadline. `run` loads its own surface and the
+  // auth provider, not the rest of the CLI.
+  ["run", ["runtime", "auth"]],
 ];
 
 const whole = loads("version");
