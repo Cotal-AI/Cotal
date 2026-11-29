@@ -1,10 +1,10 @@
 import { registry } from "@cotal-ai/core";
 import { CommandFailure, COTAL_CLOUD_IDP, loginRecoveryCommand, removeCatalogMeshes, type ConversationSignOut, type UnconfirmedConversation } from "@cotal-ai/workspace";
 import { clearSharedServiceSessions } from "./service-sessions.js";
-import { conversationAccountKey, deleteIdpSession, deleteIdpSpaceCatalog, loadIdpSession, normalizeIdpUrl, revokeIdpSession, withIdpSessionLock } from "./login.js";
+import { conversationAccountKey, deleteIdpSession, deleteIdpSpaceCatalog, loadIdpSession, normalizeIdpUrl, revokeIdpSession, withIdpSessionLock, type IdpSession } from "./login.js";
 import { withConversationLogoutSession, withIdpSessionDir } from "./session-context.js";
 
-type ConversationCleanupResult = {
+export type ConversationCleanupResult = {
   unconfirmedConversations?: readonly UnconfirmedConversation[];
   conversationCheck?: "unavailable";
 };
@@ -13,7 +13,7 @@ export type SignOutIdpSessionResult =
   | { kind: "logout"; localLogin: "absent"; serverRevoked: null }
   | ({ kind: "logout"; serverRevoked: boolean; localLoginCleared: true; removedRegistrations: string[]; skippedServices: string[] } & ConversationCleanupResult);
 
-async function retireConversations(dir: string, idp: string, session: NonNullable<ReturnType<typeof loadIdpSession>>): Promise<ConversationCleanupResult> {
+export async function retireConversations(dir: string, idp: string, session: IdpSession): Promise<ConversationCleanupResult> {
   const hooks = registry.all<ConversationSignOut>("conversation-sign-out");
   const unconfirmedConversations: UnconfirmedConversation[] = [];
   let unavailable = hooks.length === 0;

@@ -323,12 +323,41 @@ function stripDesktopSensitiveText(text: string): string {
   return text
     .replace(/\n*Next:\s*[\s\S]*$/i, "")
     .replace(/`[^`]*`/g, "")
-    .replace(/\b(?:cotal|chmod|mv|pnpm|npm)\s+[^\n.]*/g, "")
+    .replace(/\b(?:cotal|chmod|mv|pnpm|npm|journalctl|systemctl|launchctl|schtasks)\s+[^\n.]*/g, "")
     .replace(/https?:\/\/\S+/gi, "the account provider")
-    .replace(/(?:^|[\s(])(?:\/|~\/|[A-Za-z]:\\)\S+/g, " ")
+    .replace(/(^|[\s(])(?:"(?:\/|~\/|[A-Za-z]:\\)[^"\n]*"|'(?:\/|~\/|[A-Za-z]:\\)[^'\n]*'|(?:\/|~\/|[A-Za-z]:\\)(?:[^\s"'\n);,]| (?=[A-Za-z0-9._~-]*[\\/]))+)/g, "$1")
     .replace(/\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/gi, "")
     .replace(/\s{2,}/g, " ")
     .trim();
+}
+
+export function sanitizeDesktopLogoutResult(raw: unknown): Record<string, unknown> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { kind: "logout" };
+  const r = raw as Record<string, unknown>;
+  const disconnectedSpaces = Array.isArray(r.disconnectedSpaces)
+    ? r.disconnectedSpaces.filter((s): s is string => typeof s === "string")
+    : undefined;
+  const removedRegistrations = Array.isArray(r.removedRegistrations)
+    ? r.removedRegistrations.filter((s): s is string => typeof s === "string")
+    : undefined;
+  if (r.localLogin === "absent") {
+    return {
+      kind: "logout",
+      localLogin: "absent",
+      serverRevoked: null,
+      ...(disconnectedSpaces?.length ? { disconnectedSpaces } : {}),
+    };
+  }
+  const unconfirmedCount = Array.isArray(r.unconfirmedConversations) ? r.unconfirmedConversations.length : 0;
+  return {
+    kind: "logout",
+    ...(typeof r.serverRevoked === "boolean" || r.serverRevoked === null ? { serverRevoked: r.serverRevoked } : {}),
+    ...(r.localLoginCleared === true ? { localLoginCleared: true } : {}),
+    removedRegistrations: removedRegistrations ?? [],
+    ...(disconnectedSpaces?.length ? { disconnectedSpaces } : {}),
+    ...(r.conversationCheck === "unavailable" ? { conversationCheck: "unavailable" } : {}),
+    ...(unconfirmedCount > 0 ? { unconfirmedConversationCount: unconfirmedCount } : {}),
+  };
 }
 
 export function sanitizeDesktopLogoutError(
@@ -336,15 +365,41 @@ export function sanitizeDesktopLogoutError(
   targetPlatform: NodeJS.Platform = process.platform,
 ): Record<string, unknown> {
   const detailRaw = "detail" in err && err.detail && typeof err.detail === "object" ? err.detail as Record<string, unknown> : undefined;
+  if (detailRaw?.stateChanged === true && !("fix" in detailRaw) && !("fixFailed" in detailRaw) && !("localOnlyFailed" in detailRaw)) {
+    const optFile = detailRaw.file;
+    if (optFile !== undefined && optFile !== "account-spaces" && optFile !== "meshes" && optFile !== "daemon" && optFile !== "session") {
+      return {
+        code: "UNSUPPORTED",
+        outcome: "refused",
+        message: "Cotal received an unsupported local-state recovery response, so you're still signed in.",
+      };
+    }
+    return {
+      code: err.code,
+      ...("outcome" in err && err.outcome ? { outcome: err.outcome } : {}),
+      message: "The local files can now be read, so nothing was changed. Sign out again if you still want to sign out.",
+      detail: { ...(optFile ? { file: optFile } : {}), stateChanged: true },
+    };
+  }
   const file = detailRaw?.file;
   if (file === "account-spaces" || file === "meshes" || file === "daemon" || file === "session") {
     const noun = desktopLocalStateNoun(file);
-    if (detailRaw?.stateChanged === true) {
+    if (detailRaw?.localOnlyFailed === true) {
+      const disconnectedSpaces = Array.isArray(detailRaw.disconnectedSpaces)
+        ? detailRaw.disconnectedSpaces.filter((s): s is string => typeof s === "string")
+        : [];
+      const message = disconnectedSpaces.length > 0
+        ? `Cotal disconnected ${disconnectedSpaces.join(", ")}, though it couldn't clear your saved sign-in on this computer, so you're still signed in.`
+        : "Cotal couldn't clear its saved sign-in on this computer, so you're still signed in.";
       return {
         code: err.code,
         ...("outcome" in err && err.outcome ? { outcome: err.outcome } : {}),
-        message: "The local files can now be read, so nothing was changed. Sign out again if you still want to sign out.",
-        detail: { file, stateChanged: true } satisfies LogoutLocalStateDetail,
+        message,
+        detail: {
+          file,
+          localOnlyFailed: true,
+          ...(disconnectedSpaces.length ? { disconnectedSpaces } : {}),
+        } satisfies LogoutLocalStateDetail,
       };
     }
     if (detailRaw?.fixFailed === true) {
@@ -455,7 +510,7 @@ async function desktopLogout(
         localOnly: req.localOnly,
       });
       return outcome.ok
-        ? { v: 1, event: "result", ok: true, result: outcome.result }
+        ? { v: 1, event: "result", ok: true, result: sanitizeDesktopLogoutResult(outcome.result) }
         : { v: 1, event: "result", ok: false, error: sanitizeDesktopLogoutError(outcome.error) };
     }
     throw mapped;
@@ -468,7 +523,9 @@ async function desktopLogout(
   if (!reply.ok) {
     return { v: 1, event: "result", ok: false, error: sanitizeDesktopLogoutError(reply.error) };
   }
-  return { ...reply, event: "result" };
+  return "result" in reply
+    ? { v: 1, event: "result", ok: true, result: sanitizeDesktopLogoutResult(reply.result) }
+    : { ...reply, event: "result" };
 }
 
 /** Only fixed text belongs in a window. Native diagnostics can contain commands, paths and task IDs. */

@@ -222,16 +222,16 @@ export function localOnlyLogoutConfirmationCopy(provider: string | undefined, fi
   if (file === "session") {
     return `Your sign-in stays active in ${hostName} until you sign out there.`;
   }
-  return `Those spaces stay listed in ${hostName} until you remove this computer there.`;
+  return `Those spaces stay listed in ${hostName} until you remove this computer there, and your sign-in stays active in ${hostName} until you sign out there.`;
 }
 
 function cleanDetailText(text: string): string {
   return text
     .replace(/\n*Next:\s*[\s\S]*$/i, "")
     .replace(/`[^`]*`/g, "")
-    .replace(/\b(?:cotal|chmod|mv|pnpm|npm)\s+[^\n.]*/g, "")
+    .replace(/\b(?:cotal|chmod|mv|pnpm|npm|journalctl|systemctl|launchctl|schtasks)\s+[^\n.]*/g, "")
     .replace(/https?:\/\/\S+/gi, "the account provider")
-    .replace(/(?:^|[\s(])(?:\/|~\/|[A-Za-z]:\\)\S+/g, " ")
+    .replace(/(^|[\s(])(?:"(?:\/|~\/|[A-Za-z]:\\)[^"\n]*"|'(?:\/|~\/|[A-Za-z]:\\)[^'\n]*'|(?:\/|~\/|[A-Za-z]:\\)(?:[^\s"'\n);,]| (?=[A-Za-z0-9._~-]*[\\/]))+)/g, "$1")
     .replace(/\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/gi, "")
     .replace(/\s{2,}/g, " ")
     .trim();
@@ -250,11 +250,26 @@ export function logoutFailureOutcome(
   const raw = error instanceof Error ? error.message : String(error);
   const detailObj = error instanceof DaemonRefusal ? error.detail : undefined;
   const file = detailObj?.file;
+  if (detailObj?.stateChanged === true && !("fix" in detailObj) && !("fixFailed" in detailObj) && !("localOnlyFailed" in detailObj)
+    && (file === undefined || file === "account-spaces" || file === "meshes" || file === "daemon" || file === "session")) {
+    const cleanMsg = cleanDetailText(raw);
+    return {
+      summary: cleanMsg || "The local files can now be read, so nothing was changed. Sign out again if you still want to sign out.",
+      detail: "",
+      action: { kind: "none" },
+    };
+  }
   if (file === "account-spaces" || file === "meshes" || file === "daemon" || file === "session") {
     const cleanMsg = cleanDetailText(raw);
-    if (detailObj?.stateChanged === true) {
+    if (detailObj?.localOnlyFailed === true) {
+      const disconnected = Array.isArray(detailObj.disconnectedSpaces)
+        ? detailObj.disconnectedSpaces.filter((s): s is string => typeof s === "string").map(spaceLabel)
+        : [];
+      const fallback = disconnected.length > 0
+        ? `Cotal disconnected ${disconnected.join(", ")}, though it couldn't clear your saved sign-in on this computer, so you're still signed in.`
+        : "Cotal couldn't clear its saved sign-in on this computer, so you're still signed in.";
       return {
-        summary: cleanMsg || "The local files can now be read, so nothing was changed. Sign out again if you still want to sign out.",
+        summary: disconnected.length > 0 ? fallback : (cleanMsg || fallback),
         detail: "",
         action: { kind: "none" },
       };

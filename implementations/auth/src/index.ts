@@ -1,7 +1,8 @@
 /** @module index */
 export { observeSpaceQuiescence, type SpaceQuiescenceOptions, type SpaceQuiescenceObservation } from "./space-quiescence.js";
 export { preflightManagerAuthorityRoute, retainManagerAuthorityRoute } from "./provider.js";
-export { signOutIdpSession, type SignOutIdpSessionResult } from "./logout.js";
+export { retireConversations, signOutIdpSession, type ConversationCleanupResult, type SignOutIdpSessionResult } from "./logout.js";
+export { clearSharedServiceSessions } from "./service-sessions.js";
 export { mintServiceCallerPayloadObserverCreds, type ServiceCallerPayloadBootstrap } from "./service-caller-payload-bootstrap.js";
 export { deriveOwnerToken, deriveOwnerForIdpSubject, platformControlOwner } from "./derive.js";
 export { parsePlatformControlAuthorityRequest, type ManagerAuthorityHolder } from "./platform-control.js";

@@ -10,13 +10,27 @@ import { createHash } from "node:crypto";
 import { chmodSync, closeSync, constants as fsConstants, existsSync, fchmodSync, fstatSync, lstatSync, openSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
-import { deleteIdpSpaceCatalog, loadIdpSession, normalizeIdpUrl, signOutIdpSession, withIdpSessionDir } from "@cotal-ai/auth";
+import {
+  clearSharedServiceSessions,
+  deleteIdpSpaceCatalog,
+  loadIdpSession,
+  normalizeIdpUrl,
+  retireConversations,
+  signOutIdpSession,
+  withIdpSessionDir,
+  type ConversationCleanupResult,
+  type IdpSession,
+} from "@cotal-ai/auth";
 import {
   acquireLock,
+  clearCurrent,
   COTAL_CLOUD_IDP,
+  getCurrent,
   isCommandFailure,
   isMeshRegistryError,
+  meshFile,
   readMeshRegistry,
+  removeCatalogMeshes,
   shellPath,
   spaceFromSegment,
   spaceSegment,
@@ -53,6 +67,8 @@ export type LogoutLocalStateDetail = {
   readonly fix?: LogoutLocalStateFix;
   readonly canFixPermissions?: boolean;
   readonly fixFailed?: true;
+  readonly localOnlyFailed?: true;
+  readonly disconnectedSpaces?: readonly string[];
   readonly stateChanged?: true;
 };
 
@@ -238,7 +254,7 @@ export function fixSingleOwnedEntryMode(
 }
 
 function probeCurrentLogoutLocalStateFailure(home: string, normalized: string): {
-  readonly code: "DEPENDENCY_UNAVAILABLE" | "SCHEMA_INVALID";
+  readonly code: "DEPENDENCY_UNAVAILABLE" | "SCHEMA_INVALID" | "MANAGER_UNAVAILABLE";
   readonly message: string;
   readonly remedy?: string;
   readonly detail: LogoutLocalStateDetail;
@@ -246,8 +262,9 @@ function probeCurrentLogoutLocalStateFailure(home: string, normalized: string): 
   readonly addBits: number;
   readonly expectDir: boolean;
 } | undefined {
+  let session: ReturnType<typeof loadIdpSession>;
   try {
-    loadIdpSession(home, normalized);
+    session = loadIdpSession(home, normalized);
   } catch (error) {
     const classified = classifyLogoutSessionReadError(home, error);
     const isHome = resolve(classified.targetPath) === resolve(home);
@@ -260,8 +277,9 @@ function probeCurrentLogoutLocalStateFailure(home: string, normalized: string): 
       expectDir: isHome,
     };
   }
+  let inputs: ReturnType<typeof readLogoutLocalInputs>;
   try {
-    readLogoutLocalInputs(home, normalized);
+    inputs = readLogoutLocalInputs(home, normalized);
   } catch (error) {
     if (error instanceof LogoutLocalStateError) {
       const targetPath = error.targetPath ?? (
@@ -283,6 +301,52 @@ function probeCurrentLogoutLocalStateFailure(home: string, normalized: string): 
     }
     throw error;
   }
+  return probeAccountManagerRecordFailure(home, normalized, session?.sub, inputs);
+}
+
+function probeAccountManagerRecordFailure(
+  home: string,
+  normalized: string,
+  sub: string | undefined,
+  inputs: ReturnType<typeof readLogoutLocalInputs>,
+): {
+  readonly code: "MANAGER_UNAVAILABLE";
+  readonly message: string;
+  readonly remedy?: string;
+  readonly detail: LogoutLocalStateDetail;
+  readonly targetPath: string;
+  readonly addBits: number;
+  readonly expectDir: boolean;
+} | undefined {
+  const owner = sub ? ownerKeyFor(normalized, sub) : undefined;
+  const candidateSpaces = new Set<string>();
+  if (owner) {
+    for (const [space, row] of Object.entries(inputs.savedSpaces)) {
+      if (row.owner === owner) candidateSpaces.add(space);
+    }
+    for (const entry of inputs.entries) {
+      if (entry.catalogOwner === owner) candidateSpaces.add(entry.space);
+    }
+  }
+  for (const entry of inputs.entries) {
+    if (entry.mode === "user" && entry.userAuth?.idp.url && normalizeIdpUrl(entry.userAuth.idp.url) === normalized) {
+      candidateSpaces.add(entry.space);
+    }
+  }
+  for (const space of [...candidateSpaces].sort()) {
+    const recordFailure = inspectHostedSpaceRecordsForLogout(home, space, normalized);
+    if (recordFailure) {
+      return {
+        code: "MANAGER_UNAVAILABLE",
+        message: recordFailure.envelope.message,
+        remedy: recordFailure.envelope.remedy,
+        detail: recordFailure.envelope.detail as LogoutLocalStateDetail,
+        targetPath: recordFailure.targetPath,
+        addBits: recordFailure.expectDir ? 0o700 : 0o600,
+        expectDir: recordFailure.expectDir,
+      };
+    }
+  }
   return undefined;
 }
 
@@ -301,8 +365,8 @@ export function repairLogoutLocalPermissions(
       error: {
         code: "DEPENDENCY_UNAVAILABLE",
         outcome: "refused",
-        message: "this file can now be read; nothing was changed",
-        detail: { file: "account-spaces", stateChanged: true },
+        message: "the local files can now be read; nothing was changed",
+        detail: { stateChanged: true } as unknown as LogoutLocalStateDetail,
       },
     };
   }
@@ -345,7 +409,73 @@ export function repairLogoutLocalPermissions(
   return { ok: true };
 }
 
-function forceClearLocalIdpLogin(home: string, normalized: string): { cleared: boolean; sub?: string } {
+function parseSalvagedIdpSession(raw: Record<string, unknown>): IdpSession | undefined {
+  if (typeof raw.token !== "string" || !raw.token || typeof raw.expiresAt !== "number" || !Number.isFinite(raw.expiresAt)) return undefined;
+  return {
+    token: raw.token,
+    expiresAt: raw.expiresAt,
+    ...(typeof raw.sub === "string" && raw.sub ? { sub: raw.sub } : {}),
+    ...(typeof raw.label === "string" && raw.label ? { label: raw.label } : {}),
+    ...(typeof raw.name === "string" && raw.name ? { name: raw.name } : {}),
+  };
+}
+
+function salvageDamagedIdpSessionsText(
+  rawText: string,
+  normalized: string,
+): { matchedSession?: IdpSession; matchedSub?: string; retained: Record<string, IdpSession> } {
+  const retained: Record<string, IdpSession> = {};
+  let matchedSession: IdpSession | undefined;
+  let matchedSub: string | undefined;
+  const considerEntry = (key: string, val: unknown) => {
+    let normKey: string | undefined;
+    try { normKey = normalizeIdpUrl(key); } catch { normKey = undefined; }
+    if (!normKey || !val || typeof val !== "object" || Array.isArray(val)) return;
+    const rec = val as Record<string, unknown>;
+    if (normKey === normalized) {
+      if (typeof rec.sub === "string" && rec.sub) matchedSub ??= rec.sub;
+      matchedSession ??= parseSalvagedIdpSession(rec);
+      return;
+    }
+    if (normKey === key) {
+      const intact = parseSalvagedIdpSession(rec);
+      if (intact) retained[key] = intact;
+    }
+  };
+  try {
+    const parsed = JSON.parse(rawText) as { sessions?: unknown };
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && parsed.sessions && typeof parsed.sessions === "object" && !Array.isArray(parsed.sessions)) {
+      for (const [key, val] of Object.entries(parsed.sessions as Record<string, unknown>)) considerEntry(key, val);
+      return { ...(matchedSession ? { matchedSession } : {}), ...(matchedSub ? { matchedSub } : {}), retained };
+    }
+  } catch {
+    const re = /("(?:\\.|[^"\\])*")\s*:\s*(\{[^{}]*\})/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(rawText)) !== null) {
+      try {
+        considerEntry(JSON.parse(m[1]!) as string, JSON.parse(m[2]!));
+      } catch {}
+    }
+  }
+  return { ...(matchedSession ? { matchedSession } : {}), ...(matchedSub ? { matchedSub } : {}), retained };
+}
+
+function inspectLocalIdpLogin(home: string, normalized: string): { session?: IdpSession; sub?: string } {
+  try {
+    const loaded = loadIdpSession(home, normalized);
+    if (loaded) return { session: loaded, ...(loaded.sub ? { sub: loaded.sub } : {}) };
+  } catch {}
+  try {
+    const rawText = readFileSync(join(home, "idp-sessions.json"), "utf8");
+    const salvaged = salvageDamagedIdpSessionsText(rawText, normalized);
+    const sub = salvaged.matchedSession?.sub ?? salvaged.matchedSub;
+    return { ...(salvaged.matchedSession ? { session: salvaged.matchedSession } : {}), ...(sub ? { sub } : {}) };
+  } catch {
+    return {};
+  }
+}
+
+function forceClearLocalIdpLogin(home: string, normalized: string): { cleared: boolean; session?: IdpSession; sub?: string } {
   mkSecretDir(home);
   const lock = acquireLock(resolve(home, "idp-sessions.lock"), { label: "IdP session cache", waitMs: 5000 });
   try {
@@ -357,56 +487,41 @@ function forceClearLocalIdpLogin(home: string, normalized: string): { cleared: b
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return { cleared: false };
       throw error;
     }
-    let sub: string | undefined;
-    const retained: Record<string, { token: string; expiresAt: number; sub?: string; label?: string; name?: string }> = {};
-    try {
-      const parsed = JSON.parse(rawText) as { sessions?: unknown };
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && parsed.sessions && typeof parsed.sessions === "object" && !Array.isArray(parsed.sessions)) {
-        for (const [key, val] of Object.entries(parsed.sessions as Record<string, unknown>)) {
-          let normKey: string | undefined;
-          try { normKey = normalizeIdpUrl(key); } catch { normKey = undefined; }
-          if (normKey === normalized) {
-            if (val && typeof val === "object" && typeof (val as { sub?: unknown }).sub === "string" && (val as { sub: string }).sub) {
-              sub = (val as { sub: string }).sub;
-            }
-            continue;
-          }
-          if (normKey === key && val && typeof val === "object" && !Array.isArray(val)) {
-            const s = val as Record<string, unknown>;
-            if (typeof s.token === "string" && s.token && typeof s.expiresAt === "number" && Number.isFinite(s.expiresAt)) {
-              retained[key] = {
-                token: s.token,
-                expiresAt: s.expiresAt,
-                ...(typeof s.sub === "string" && s.sub ? { sub: s.sub } : {}),
-                ...(typeof s.label === "string" && s.label ? { label: s.label } : {}),
-                ...(typeof s.name === "string" && s.name ? { name: s.name } : {}),
-              };
-            }
-          }
-        }
-      }
-    } catch {
-      // Whole file is corrupt JSON; rewrite with only intact entries (none) without moving or creating .bak.
-    }
-    if (Object.keys(retained).length > 0) {
-      writeSecretFileAtomic(sessionFile, JSON.stringify({ ver: 1, sessions: retained }, null, 2));
+    const salvaged = salvageDamagedIdpSessionsText(rawText, normalized);
+    const sub = salvaged.matchedSession?.sub ?? salvaged.matchedSub;
+    if (Object.keys(salvaged.retained).length > 0) {
+      writeSecretFileAtomic(sessionFile, JSON.stringify({ ver: 1, sessions: salvaged.retained }, null, 2));
     } else {
       rmSync(sessionFile, { force: true });
     }
-    if (sub) {
-      try { deleteIdpSpaceCatalog(home, normalized, sub); } catch {}
-    }
-    return { cleared: true, ...(sub ? { sub } : {}) };
+    return {
+      cleared: true,
+      ...(salvaged.matchedSession ? { session: salvaged.matchedSession } : {}),
+      ...(sub ? { sub } : {}),
+    };
   } finally {
     lock.release();
   }
 }
 
-function localOnlyLogoutResult(cleared: boolean, disconnectedSpaces: readonly string[]): { ok: true; result: LogoutResult } {
+function localOnlyLogoutResult(opts: {
+  cleared: boolean;
+  disconnectedSpaces: readonly string[];
+  removedRegistrations: readonly string[];
+  skippedServices: readonly string[];
+  conversations: ConversationCleanupResult;
+}): { ok: true; result: LogoutResult } {
+  const { cleared, disconnectedSpaces, removedRegistrations, skippedServices, conversations } = opts;
   if (!cleared) {
     return {
       ok: true,
-      result: { kind: "logout", localLogin: "absent", serverRevoked: null, ...(disconnectedSpaces.length ? { disconnectedSpaces } : {}) },
+      result: {
+        kind: "logout",
+        localLogin: "absent",
+        serverRevoked: null,
+        ...(disconnectedSpaces.length ? { disconnectedSpaces } : {}),
+        ...(skippedServices.length ? { skippedServices } : {}),
+      },
     };
   }
   return {
@@ -415,9 +530,10 @@ function localOnlyLogoutResult(cleared: boolean, disconnectedSpaces: readonly st
       kind: "logout",
       serverRevoked: false,
       localLoginCleared: true,
-      removedRegistrations: [],
-      skippedServices: [],
+      removedRegistrations,
+      skippedServices,
       ...(disconnectedSpaces.length ? { disconnectedSpaces } : {}),
+      ...conversations,
     },
   };
 }
@@ -585,33 +701,85 @@ export function readStoppedLogoutHoldings(home: string, idp: string, sub: string
   return { heldSpaces: held.sort(), hasOwnerSavedRows };
 }
 
-function classifyManagerSpaceRecordError(home: string, space: string, normalized: string, error: unknown): LogoutErrorEnvelope {
+function classifyManagerSpaceRecordFailure(
+  home: string,
+  space: string,
+  normalized: string,
+  error: unknown,
+): { readonly envelope: LogoutErrorEnvelope; readonly targetPath: string; readonly expectDir: boolean } {
   const retryCmd = logoutRetryCommand(normalized);
+  const spaceDir = join(home, "daemon", spaceSegment(space));
   const cleanupPath = managerCleanupFile(home, space);
-  const intentPath = join(home, "daemon", spaceSegment(space), "manager-host.json");
-  const refusalPath = join(home, "daemon", spaceSegment(space), "manager-refusal.json");
+  const intentPath = join(spaceDir, "manager-host.json");
+  const refusalPath = join(spaceDir, "manager-refusal.json");
   const msg = error instanceof Error ? error.message : String(error);
   const targetFile = msg.includes(intentPath) ? intentPath : (msg.includes(refusalPath) || msg.includes("refusal record")) ? refusalPath : cleanupPath;
   const causeCode = ((error as { cause?: NodeJS.ErrnoException })?.cause?.code ?? (error as NodeJS.ErrnoException)?.code);
-  const perm = causeCode === "EACCES" || causeCode === "EPERM";
+  let perm = causeCode === "EACCES" || causeCode === "EPERM";
+  let targetPath = targetFile;
+  let expectDir = false;
+  if (!perm) {
+    try {
+      readdirSync(spaceDir);
+    } catch (dirErr) {
+      const dirCode = (dirErr as NodeJS.ErrnoException).code;
+      if (dirCode === "EACCES" || dirCode === "EPERM") {
+        perm = true;
+        targetPath = spaceDir;
+        expectDir = true;
+      }
+    }
+  } else {
+    try {
+      readdirSync(spaceDir);
+    } catch (dirErr) {
+      const dirCode = (dirErr as NodeJS.ErrnoException).code;
+      if (dirCode === "EACCES" || dirCode === "EPERM") {
+        targetPath = spaceDir;
+        expectDir = true;
+      }
+    }
+  }
   const backup = perm ? undefined : unusedBackupPath(targetFile);
   return {
-    code: "MANAGER_UNAVAILABLE",
-    outcome: "refused",
-    message: `this computer's hosted Manager record for ${space} at ${targetFile} could not be read before sign-out; nothing was disconnected or cleared`,
-    remedy: perm
-      ? `run \`chmod u+r ${shellPath(targetFile)}\`, then retry \`${retryCmd}\``
-      : `move ${targetFile} aside with \`mv ${shellPath(targetFile)} ${shellPath(backup!)}\` (or restore it from backup), then retry \`${retryCmd}\``,
+    targetPath,
+    expectDir,
+    envelope: {
+      code: "MANAGER_UNAVAILABLE",
+      outcome: "refused",
+      message: `this computer's hosted Manager record for ${space} at ${targetFile} could not be read before sign-out; nothing was disconnected or cleared`,
+      remedy: perm
+        ? `run \`chmod ${expectDir ? "u+rwx" : "u+r"} ${shellPath(targetPath)}\`, then retry \`${retryCmd}\``
+        : `move ${targetFile} aside with \`mv ${shellPath(targetFile)} ${shellPath(backup!)}\` (or restore it from backup), then retry \`${retryCmd}\``,
+      detail: { file: "daemon", fix: perm ? "permissions" : "damaged" } satisfies LogoutLocalStateDetail,
+    },
   };
 }
 
-function validateHostedSpaceRecordsForLogout(home: string, space: string, normalized: string): LogoutErrorEnvelope | undefined {
+function classifyManagerSpaceRecordError(home: string, space: string, normalized: string, error: unknown): LogoutErrorEnvelope {
+  return classifyManagerSpaceRecordFailure(home, space, normalized, error).envelope;
+}
+
+function inspectHostedSpaceRecordsForLogout(
+  home: string,
+  space: string,
+  normalized: string,
+): { readonly envelope: LogoutErrorEnvelope; readonly targetPath: string; readonly expectDir: boolean } | undefined {
+  const spaceDir = join(home, "daemon", spaceSegment(space));
+  try {
+    const dirStat = lstatSync(spaceDir, { throwIfNoEntry: false });
+    if (dirStat && !dirStat.isDirectory()) {
+      return classifyManagerSpaceRecordFailure(home, space, normalized, new Error(`invalid hosted Manager directory: ${spaceDir}`));
+    }
+    if (dirStat) readdirSync(spaceDir);
+  } catch (error) {
+    return classifyManagerSpaceRecordFailure(home, space, normalized, error);
+  }
   try {
     readManagerCleanup(home, space);
   } catch (error) {
-    return classifyManagerSpaceRecordError(home, space, normalized, error);
+    return classifyManagerSpaceRecordFailure(home, space, normalized, error);
   }
-  const spaceDir = join(home, "daemon", spaceSegment(space));
   for (const [name, isRefusal] of [["manager-host.json", false], ["manager-refusal.json", true]] as const) {
     const file = join(spaceDir, name);
     if (!existsSync(file)) continue;
@@ -621,10 +789,14 @@ function validateHostedSpaceRecordsForLogout(home: string, space: string, normal
         throw new Error(`invalid hosted Manager record: ${file}`);
       }
     } catch (error) {
-      return classifyManagerSpaceRecordError(home, space, normalized, new Error(`invalid hosted Manager record: ${file}`, { cause: error }));
+      return classifyManagerSpaceRecordFailure(home, space, normalized, new Error(`invalid hosted Manager record: ${file}`, { cause: error }));
     }
   }
   return undefined;
+}
+
+function validateHostedSpaceRecordsForLogout(home: string, space: string, normalized: string): LogoutErrorEnvelope | undefined {
+  return inspectHostedSpaceRecordsForLogout(home, space, normalized)?.envelope;
 }
 
 function targetSpacesForLogout(
@@ -756,7 +928,10 @@ function formatPriorEffects(disconnectedSpaces: readonly string[], stoppedAgents
 function adaptRemedyForDaemonState(remedy: string | undefined, normalized: string, serviceStopped: boolean): string | undefined {
   if (!remedy || !serviceStopped) return remedy;
   const retryCmd = logoutRetryCommand(normalized);
-  return remedy.replace(/cotal daemon (?:service-disconnect|setup|status)(?: --daemon-home (?:"[^"]*"|\S+))? --space \S+/g, retryCmd);
+  return remedy
+    .replace(/(?:,\s*then\s+run|(?:\s+to)?\s+run)\s+`cotal daemon setup(?: --daemon-home (?:"[^"]*"|\S+))? --space \S+`(?:\s+to repair its hosting records)?/g, `, then retry \`${retryCmd}\``)
+    .replace(/^run `cotal daemon setup(?: --daemon-home (?:"[^"]*"|\S+))? --space \S+` to repair its hosting records$/g, `repair its hosting records, then retry \`${retryCmd}\``)
+    .replace(/cotal daemon (?:service-disconnect|setup|status)(?: --daemon-home (?:"[^"]*"|\S+))? --space \S+/g, retryCmd);
 }
 
 async function disconnectSpacesForLogout(
@@ -866,6 +1041,242 @@ async function disconnectSpacesForLogout(
 
 type DaemonLogoutOutcome = { ok: true; result: LogoutResult } | { ok: false; error: LogoutErrorEnvelope };
 
+function collectLocalOnlyAccountSpaces(opts: {
+  home: string;
+  normalized: string;
+  sub: string | undefined;
+  reconciler?: ReturnType<typeof createAccountReconciler>;
+}): string[] {
+  const { home, normalized, sub, reconciler } = opts;
+  const owner = sub ? ownerKeyFor(normalized, sub) : undefined;
+  const spaces = new Set<string>();
+  const foreignSpaces = new Set<string>();
+  if (owner && reconciler) {
+    try {
+      for (const sp of reconciler.spacesForOwner(owner)) spaces.add(sp);
+    } catch {}
+  }
+  try {
+    const rawSaved = JSON.parse(readFileSync(join(home, "daemon", "account-spaces.json"), "utf8")) as { spaces?: unknown };
+    if (rawSaved && typeof rawSaved === "object" && !Array.isArray(rawSaved) && rawSaved.spaces && typeof rawSaved.spaces === "object" && !Array.isArray(rawSaved.spaces)) {
+      for (const [sp, row] of Object.entries(rawSaved.spaces as Record<string, unknown>)) {
+        if (!row || typeof row !== "object") continue;
+        const rowOwner = (row as { owner?: unknown }).owner;
+        if (typeof rowOwner !== "string" || !rowOwner) continue;
+        if (owner && rowOwner === owner) spaces.add(sp);
+        else if (owner && rowOwner !== owner) foreignSpaces.add(sp);
+      }
+    }
+  } catch {}
+  if (owner) {
+    try {
+      const rawCatalogs = JSON.parse(readFileSync(join(home, "space-catalogs.json"), "utf8")) as { accounts?: Record<string, { snapshot?: { spaces?: unknown } }> };
+      const snapSpaces = rawCatalogs?.accounts?.[owner]?.snapshot?.spaces;
+      if (Array.isArray(snapSpaces)) {
+        for (const item of snapSpaces) {
+          const slug = item && typeof item === "object" ? (item as { slug?: unknown }).slug : undefined;
+          if (typeof slug === "string" && slug && !foreignSpaces.has(slug)) spaces.add(slug);
+        }
+      }
+    } catch {}
+  }
+  try {
+    const { entries } = withScopedCotalHome(home, () => readMeshRegistry());
+    for (const entry of entries) {
+      if (owner && entry.catalogOwner && entry.catalogOwner !== owner) {
+        foreignSpaces.add(entry.space);
+        continue;
+      }
+      if (owner && entry.catalogOwner === owner) {
+        spaces.add(entry.space);
+        continue;
+      }
+      if (entry.mode === "user" && entry.userAuth?.idp.url) {
+        let entryIdp: string | undefined;
+        try { entryIdp = normalizeIdpUrl(entry.userAuth.idp.url); } catch { entryIdp = undefined; }
+        if (entryIdp === normalized && !foreignSpaces.has(entry.space)) spaces.add(entry.space);
+      }
+    }
+  } catch {}
+  return [...spaces].sort();
+}
+
+function removeCatalogMeshesBestEffort(home: string, owner: string): string[] {
+  try {
+    return withScopedCotalHome(home, () => removeCatalogMeshes(owner));
+  } catch {
+    const removed: string[] = [];
+    try {
+      const { entries } = withScopedCotalHome(home, () => readMeshRegistry());
+      for (const entry of entries) {
+        if (entry.origin === "catalog" && entry.catalogOwner === owner) {
+          try {
+            withScopedCotalHome(home, () => {
+              rmSync(meshFile(entry.space), { force: true });
+              if (getCurrent() === entry.space) clearCurrent();
+            });
+            removed.push(entry.space);
+          } catch {}
+        }
+      }
+    } catch {}
+    return removed.sort();
+  }
+}
+
+async function disconnectAccountSpacesBestEffort(opts: {
+  home: string;
+  spaces: readonly string[];
+  managers?: ReturnType<typeof createHostedManagers>;
+  services?: ReturnType<typeof createServiceConnections>;
+}): Promise<{ disconnectedSpaces: string[]; skippedManagerServices: string[] }> {
+  const { home, spaces, managers, services } = opts;
+  const disconnectedSpaces: string[] = [];
+  const skippedManagerServices: string[] = [];
+  const spaceArtifacts = [
+    "manager-host.json",
+    "manager-cleanup.json",
+    "manager-refusal.json",
+    "service-connect.json",
+    "service-store",
+    "register-request.json",
+    "service-identity.json",
+  ];
+  for (const space of spaces) {
+    const spaceDir = join(home, "daemon", spaceSegment(space));
+    let hadArtifacts = false;
+    try { hadArtifacts = spaceArtifacts.some(name => existsSync(join(spaceDir, name))); } catch {}
+    let hadLiveManager = false;
+    try { hadLiveManager = Boolean(managers && (managers.hasLiveChild(space) || managers.status(space).state !== "stopped")); } catch {}
+    let hadService = false;
+    try { hadService = Boolean(services && hasServiceArtifacts(home, space, services)); } catch {}
+    let spaceTouched = false;
+    if (managers) {
+      try {
+        const out = await managers.disconnect(space, { account: true, local: true });
+        if (out?.skippedRemoteInstanceId) {
+          skippedManagerServices.push(`${space}: local Manager stopped; remote registration ${out.skippedRemoteInstanceId} stays at the space authority (--local)`);
+        }
+        if (hadLiveManager || hadArtifacts) spaceTouched = true;
+      } catch {
+        for (const name of ["manager-host.json", "manager-cleanup.json", "manager-refusal.json"]) {
+          try {
+            const p = join(spaceDir, name);
+            if (existsSync(p)) { rmSync(p, { force: true }); spaceTouched = true; }
+          } catch {}
+        }
+      }
+    }
+    if (services && (hadService || hadArtifacts)) {
+      try {
+        const svc = await services.disconnect(space);
+        if (svc.state === "disconnected" && (hadService || (svc.removedRecords?.length ?? 0) > 0)) {
+          spaceTouched = true;
+        }
+      } catch {}
+    }
+    if (spaceTouched) disconnectedSpaces.push(space);
+  }
+  return { disconnectedSpaces, skippedManagerServices };
+}
+
+function localOnlyLoginClearFailure(disconnectedSpaces: readonly string[]): DaemonLogoutOutcome {
+  if (disconnectedSpaces.length > 0) {
+    return {
+      ok: false,
+      error: {
+        code: "OPERATION_PARTIAL",
+        outcome: "partial",
+        message: `disconnected spaces: ${disconnectedSpaces.join(", ")}; local sign-in could not be cleared, so you're still signed in`,
+        detail: { file: "session", localOnlyFailed: true, disconnectedSpaces } satisfies LogoutLocalStateDetail,
+      },
+    };
+  }
+  return {
+    ok: false,
+    error: {
+      code: "DEPENDENCY_UNAVAILABLE",
+      outcome: "refused",
+      message: "local sign-in could not be cleared; nothing was changed",
+      detail: { file: "session", localOnlyFailed: true } satisfies LogoutLocalStateDetail,
+    },
+  };
+}
+
+async function performLocalOnlyLogoutSteps(opts: {
+  home: string;
+  normalized: string;
+  managers?: ReturnType<typeof createHostedManagers>;
+  services?: ReturnType<typeof createServiceConnections>;
+  reconciler?: ReturnType<typeof createAccountReconciler>;
+}): Promise<
+  | {
+      ok: true;
+      cleared: boolean;
+      owner?: string;
+      disconnectedSpaces: string[];
+      removedRegistrations: string[];
+      skippedServices: string[];
+      conversations: ConversationCleanupResult;
+    }
+  | { ok: false; error: LogoutErrorEnvelope }
+> {
+  const { home, normalized, managers, services, reconciler } = opts;
+  const currentFailure = probeCurrentLogoutLocalStateFailure(home, normalized);
+  if (!currentFailure) {
+    return {
+      ok: false,
+      error: {
+        code: "DEPENDENCY_UNAVAILABLE",
+        outcome: "refused",
+        message: "the local files can now be read; nothing was changed",
+        detail: { stateChanged: true } as unknown as LogoutLocalStateDetail,
+      },
+    };
+  }
+  const initialLogin = inspectLocalIdpLogin(home, normalized);
+  let session = initialLogin.session;
+  let sub = initialLogin.sub;
+  const targetSpaces = collectLocalOnlyAccountSpaces({ home, normalized, sub, reconciler });
+  const disconnectRun = () => disconnectAccountSpacesBestEffort({ home, spaces: targetSpaces, managers, services });
+  const { disconnectedSpaces, skippedManagerServices } = reconciler
+    ? await reconciler.serial(disconnectRun)
+    : await disconnectRun();
+  let conversations: ConversationCleanupResult = {};
+  if (session) {
+    try { conversations = await withScopedCotalHome(home, () => retireConversations(home, normalized, session!)); } catch {}
+  }
+  const skippedServices: string[] = [];
+  if (session) {
+    try { withScopedCotalHome(home, () => clearSharedServiceSessions(home, normalized, session!, skippedServices)); } catch {}
+  }
+  skippedServices.push(...skippedManagerServices);
+  let cleared: boolean;
+  try {
+    const out = forceClearLocalIdpLogin(home, normalized);
+    cleared = out.cleared;
+    session ??= out.session;
+    sub ??= out.sub;
+  } catch {
+    return localOnlyLoginClearFailure(disconnectedSpaces) as { ok: false; error: LogoutErrorEnvelope };
+  }
+  const owner = sub ? ownerKeyFor(normalized, sub) : undefined;
+  let removedRegistrations: string[] = [];
+  if (owner) {
+    try { deleteIdpSpaceCatalog(home, normalized, sub!); } catch {}
+    removedRegistrations = removeCatalogMeshesBestEffort(home, owner);
+  }
+  return {
+    ok: true,
+    cleared,
+    ...(owner ? { owner } : {}),
+    disconnectedSpaces,
+    removedRegistrations,
+    skippedServices,
+    conversations,
+  };
+}
+
 async function executeLocalOnlyDaemonLogout(opts: {
   home: string;
   normalized: string;
@@ -878,36 +1289,15 @@ async function executeLocalOnlyDaemonLogout(opts: {
   const { home, normalized, managers, services, reconciler, account, notifyStatusWatchers } = opts;
   const releaseAccountLogout = await account.beginLogout(normalized);
   try {
-    let sub: string | undefined;
-    try { sub = loadIdpSession(home, normalized)?.sub; } catch {}
-    const disconnectedSpaces: string[] = [];
-    let knownManagers: ReturnType<typeof managers.all> = [];
-    try { knownManagers = managers.all(); } catch {}
-    for (const m of knownManagers) {
-      try { await managers.disconnect(m.space, { account: true, local: true }); disconnectedSpaces.push(m.space); } catch {}
-      try { await services.disconnect(m.space); } catch {}
+    const step = await performLocalOnlyLogoutSteps({ home, normalized, managers, services, reconciler });
+    if (!step.ok) {
+      if (step.error.detail?.disconnectedSpaces) notifyStatusWatchers();
+      return step;
     }
-    let cleared: boolean;
-    try {
-      const out = forceClearLocalIdpLogin(home, normalized);
-      cleared = out.cleared;
-      sub ??= out.sub;
-    } catch {
-      return {
-        ok: false,
-        error: {
-          code: "DEPENDENCY_UNAVAILABLE",
-          outcome: "refused",
-          message: "local sign-in could not be cleared; nothing was changed",
-          detail: { file: "session", fixFailed: true },
-        },
-      };
-    }
-    const owner = sub ? ownerKeyFor(normalized, sub) : undefined;
-    if (cleared && owner) { try { reconciler.logoutOwner(owner); } catch {} }
-    try { account.signedIn(cleared ? normalized : undefined); } catch { account.signedIn(undefined); }
+    if (step.cleared && step.owner) { try { reconciler.logoutOwner(step.owner); } catch {} }
+    try { account.signedIn(step.cleared ? normalized : undefined); } catch { account.signedIn(undefined); }
     notifyStatusWatchers();
-    return localOnlyLogoutResult(cleared, disconnectedSpaces);
+    return localOnlyLogoutResult(step);
   } finally {
     releaseAccountLogout();
   }
@@ -1098,34 +1488,20 @@ async function verifyStoppedDaemonQuiescence(paths: DaemonPaths, daemonHome: str
 }
 
 async function executeStoppedLocalOnlyLogout(home: string, normalized: string, version: string, daemonHome: string | undefined): Promise<DaemonLogoutOutcome> {
-  const disconnectedSpaces: string[] = [];
   let services: ReturnType<typeof createServiceConnections> | undefined;
   let managers: ReturnType<typeof createHostedManagers> | undefined;
+  let reconciler: ReturnType<typeof createAccountReconciler> | undefined;
   try {
     try { services = createServiceConnections(home); } catch {}
     try { managers = createHostedManagers(home, version, daemonHome); } catch {}
-    let knownManagers: ReturnType<NonNullable<typeof managers>["all"]> = [];
-    try { knownManagers = managers?.all() ?? []; } catch {}
-    for (const m of knownManagers) {
-      try { await managers!.disconnect(m.space, { account: true, local: true }); disconnectedSpaces.push(m.space); } catch {}
-      try { await services?.disconnect(m.space); } catch {}
+    if (services && managers) {
+      try { reconciler = withScopedCotalHome(home, () => createAccountReconciler(home, services!, managers!)); } catch {}
     }
-    let cleared: boolean;
-    try {
-      cleared = forceClearLocalIdpLogin(home, normalized).cleared;
-    } catch {
-      return {
-        ok: false,
-        error: {
-          code: "DEPENDENCY_UNAVAILABLE",
-          outcome: "refused",
-          message: "local sign-in could not be cleared; nothing was changed",
-          detail: { file: "session", fixFailed: true },
-        },
-      };
-    }
-    if (cleared) { try { saveSignedOutIdp(home, normalized); } catch {} }
-    return localOnlyLogoutResult(cleared, disconnectedSpaces);
+    const step = await performLocalOnlyLogoutSteps({ home, normalized, managers, services, reconciler });
+    if (!step.ok) return step;
+    if (step.cleared && step.owner && reconciler) { try { reconciler.logoutOwner(step.owner); } catch {} }
+    if (step.cleared) { try { saveSignedOutIdp(home, normalized); } catch {} }
+    return localOnlyLogoutResult(step);
   } finally {
     await managers?.close().catch(() => {});
     await services?.close().catch(() => {});

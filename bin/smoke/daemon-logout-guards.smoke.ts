@@ -23,9 +23,9 @@ import { PassThrough, Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { peerCredentials } from "@cotal-ai/seat";
 import { loadIdpSession, normalizeIdpUrl, saveIdpSession } from "@cotal-ai/auth";
-import { meshFile, recordMesh, spaceSegment } from "@cotal-ai/workspace";
+import { meshFile, recordMesh, spaceKey, spaceSegment } from "@cotal-ai/workspace";
 import { skipSuite } from "@cotal-ai/smoke-kit";
-import { runDesktopBridge, sanitizeDesktopLogoutError } from "../daemon/desktop.js";
+import { runDesktopBridge, sanitizeDesktopLogoutError, sanitizeDesktopLogoutResult } from "../daemon/desktop.js";
 import { daemonPaths } from "../daemon/endpoint.js";
 import { personStopped, unitReceiptFile } from "../daemon/install.js";
 import { fixSingleOwnedEntryMode, repairLogoutLocalPermissions } from "../daemon/logout-computer.js";
@@ -203,7 +203,7 @@ try {
   seedMeshAndSession();
 
   // Running daemon checks (G7, G6, G1, G1b, G1c, G8).
-  daemon = await serveDaemon({ paths, sessionDir: home, version: "0.185.2", peerUid });
+  daemon = await serveDaemon({ paths, sessionDir: home, version: "0.186.0", peerUid });
 
   for (const [id, payload] of [
     ["bad-local", { v: 1, id: "bad-local", op: "logout", idp: idpUrl, local: "yes" }],
@@ -310,7 +310,7 @@ try {
     out.setEncoding("utf8");
     out.on("data", chunk => { raw += chunk; });
     await runDesktopBridge({
-      version: "0.185.2",
+      version: "0.186.0",
       peerUid,
       resolveTarget: () => ({ paths }),
       input: Readable.from([`${JSON.stringify(req)}\n`]),
@@ -553,7 +553,7 @@ try {
   bridgeOut.setEncoding("utf8");
   bridgeOut.on("data", chunk => { bridgeRaw += chunk; });
   await runDesktopBridge({
-    version: "0.185.2",
+    version: "0.186.0",
     resolveTarget: () => ({ paths }),
     input: Readable.from([`${JSON.stringify({ op: "logout", idp: idpUrl, stopAgents: true })}\n`]),
     output: bridgeOut,
@@ -703,6 +703,7 @@ try {
     check("G10d-readable state changed to readable before fixPermissions changes nothing and does not sign out",
       stateNowReadable.ok === false
       && stateNowReadable.error?.detail?.stateChanged === true
+      && !("file" in (stateNowReadable.error?.detail ?? {}))
       && signOutRequests === beforeReadableStateReqs
       && bridgeReplyClean(stateNowReadable)
       && loadIdpSession(home, idpUrl) !== undefined,
@@ -899,6 +900,235 @@ try {
     try { chmodSync(winAcctSpaces, 0o600); } catch {}
     rmSync(winAcctSpaces, { force: true });
   }
+
+  // G14 (N2 state recheck): localOnly when local state is already readable refuses with stateChanged: true, omits file, and leaves session + spaces untouched.
+  seedMeshAndSession(true);
+  const beforeG14Reqs = signOutRequests;
+  const g14Readable = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true, localOnly: true });
+  check("G14 localOnly when local state is already readable refuses with stateChanged: true without file and changes nothing",
+    g14Readable.ok === false
+    && g14Readable.error?.detail?.stateChanged === true
+    && !("file" in (g14Readable.error?.detail ?? {}))
+    && signOutRequests === beforeG14Reqs
+    && existsSync(join(daemonSpaceDir, "service-connect.json"))
+    && loadIdpSession(home, idpUrl) !== undefined,
+    g14Readable);
+
+  // G15 (N1 & N2): localOnly with a second signed-in account's Manager/space, shared/separate service sign-in stores, a service-only space, and a damaged session cache preserves the second account and completes full local sign-out for the requested account.
+  const otherIdpUrl = "https://second-provider.example.test/api/auth";
+  const otherSub = "second-owner";
+  const otherOwnerKey = createHash("sha256").update(`${new URL(otherIdpUrl).origin}\0${otherSub}`).digest("hex");
+  const otherSpace = "second-acct-space";
+  const otherSpaceDir = join(daemonRoot, spaceSegment(otherSpace));
+  const serviceOnlySpace = "service-only-space";
+  const serviceOnlyDir = join(daemonRoot, spaceSegment(serviceOnlySpace));
+  const sharedSvcStore = join(root, "svc-shared-store");
+  const independentSvcStore = join(root, "svc-independent-store");
+  const systemdUserUnits = join(home, ".config", "systemd", "user");
+  const sharedSvcUnit = join(systemdUserUnits, `cotal-manager@${spaceKey("svc-shared")}.service`);
+  const independentSvcUnit = join(systemdUserUnits, `cotal-manager@${spaceKey("svc-indep")}.service`);
+  try {
+    seedMeshAndSession(true);
+    recordMesh({
+      space: serviceOnlySpace,
+      server: "nats://127.0.0.1:1",
+      root,
+      mode: "user",
+      origin: "catalog",
+      catalogOwner: ownerKey,
+      userAuth: { provider: "cotal", idp: { url: idpUrl, issuer: idpUrl, audience: "cotal" } },
+      ts: new Date().toISOString(),
+    });
+    mkdirSync(serviceOnlyDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(serviceOnlyDir, "service-connect.json"), JSON.stringify({ v: 1, space: serviceOnlySpace }), { mode: 0o600 });
+
+    recordMesh({
+      space: otherSpace,
+      server: "nats://127.0.0.1:1",
+      root,
+      mode: "user",
+      origin: "catalog",
+      catalogOwner: otherOwnerKey,
+      userAuth: { provider: "cotal", idp: { url: otherIdpUrl, issuer: otherIdpUrl, audience: "cotal" } },
+      ts: new Date().toISOString(),
+    });
+    mkdirSync(otherSpaceDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(otherSpaceDir, "manager-host.json"), JSON.stringify({ v: 1, space: otherSpace }), { mode: 0o600 });
+    writeFileSync(join(otherSpaceDir, "service-connect.json"), JSON.stringify({ v: 1, space: otherSpace }), { mode: 0o600 });
+    writeFileSync(accountSpacesFile, JSON.stringify({
+      v: 1,
+      spaces: {
+        [space]: { owner: ownerKey, id: "sp-id-1", revision: 1 },
+        [serviceOnlySpace]: { owner: ownerKey, id: "sp-id-svc", revision: 1 },
+        [otherSpace]: { owner: otherOwnerKey, id: "sp-id-2", revision: 1 },
+      },
+    }), { mode: 0o600 });
+    writeFileSync(join(home, "space-catalogs.json"), JSON.stringify({
+      ver: 1,
+      accounts: {
+        [ownerKey]: { idpUrl: normalized, issuer: normalized, sub, ownerKey, advertised: true, snapshot: { spaces: [{ id: "sp-id-1", slug: space }, { id: "sp-id-svc", slug: serviceOnlySpace }] } },
+        [otherOwnerKey]: { idpUrl: otherIdpUrl, issuer: otherIdpUrl, sub: otherSub, ownerKey: otherOwnerKey, advertised: true, snapshot: { spaces: [{ id: "sp-id-2", slug: otherSpace }] } },
+      },
+    }, null, 2), { mode: 0o600 });
+
+    mkdirSync(sharedSvcStore, { recursive: true, mode: 0o700 });
+    mkdirSync(independentSvcStore, { recursive: true, mode: 0o700 });
+    mkdirSync(systemdUserUnits, { recursive: true, mode: 0o700 });
+    const renderFixture = (name: string, values: Record<string, string>) =>
+      readFileSync(join(here, "fixtures", name), "utf8").replace(/@([A-Z_]+)@/g, (_, k: string) => values[k]!);
+    const sharedEnv = join(root, "svc-shared.env");
+    const indepEnv = join(root, "svc-indep.env");
+    writeFileSync(sharedEnv, renderFixture("pre-cut-manager-unit.env", { PATH: "/usr/bin", SPACE: "svc-shared", SERVER: "nats://127.0.0.1:4222", STATE_DIR: sharedSvcStore }), { mode: 0o600 });
+    writeFileSync(indepEnv, renderFixture("pre-cut-manager-unit.env", { PATH: "/usr/bin", SPACE: "svc-indep", SERVER: "nats://127.0.0.1:4222", STATE_DIR: independentSvcStore }), { mode: 0o600 });
+    writeFileSync(sharedSvcUnit, renderFixture("pre-cut-manager-unit.service", { MESH: "svc-shared", ROOT: root, WORKING_DIRECTORY: root, ENVIRONMENT_FILE: sharedEnv, ENTRY: `${process.execPath} --import tsx /fixture/bin/cotal.ts` }), { mode: 0o600 });
+    writeFileSync(independentSvcUnit, renderFixture("pre-cut-manager-unit.service", { MESH: "svc-indep", ROOT: root, WORKING_DIRECTORY: root, ENVIRONMENT_FILE: indepEnv, ENTRY: `${process.execPath} --import tsx /fixture/bin/cotal.ts` }), { mode: 0o600 });
+
+    saveIdpSession(sharedSvcStore, idpUrl, { token: SESSION, sub, expiresAt: Math.floor(Date.now() / 1000) + 3600 });
+    saveIdpSession(sharedSvcStore, otherIdpUrl, { token: "other-svc-session", sub: otherSub, expiresAt: Math.floor(Date.now() / 1000) + 3600 });
+    saveIdpSession(independentSvcStore, idpUrl, { token: "independent-svc-token", sub, expiresAt: Math.floor(Date.now() / 1000) + 3600 });
+
+    // Write a truncated/damaged multi-provider idp-sessions.json where both provider entries are salvageable, plus a broken mesh so meshes are also damaged.
+    const damagedMultiSession = `{"ver":1,"sessions":{${JSON.stringify(normalized)}:{"token":${JSON.stringify(SESSION)},"expiresAt":${Math.floor(Date.now() / 1000) + 3600},"sub":${JSON.stringify(sub)}},${JSON.stringify(otherIdpUrl)}:{"token":"other-main-session","expiresAt":${Math.floor(Date.now() / 1000) + 3600},"sub":${JSON.stringify(otherSub)}}`;
+    writeFileSync(join(home, "idp-sessions.json"), damagedMultiSession, { mode: 0o600 });
+
+    const beforeG15Reqs = signOutRequests;
+    const g15Out = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true, localOnly: true });
+    const g15CatalogsAfter = JSON.parse(readFileSync(join(home, "space-catalogs.json"), "utf8")) as { accounts: Record<string, unknown> };
+    const bridgeResultJson = JSON.stringify(g15Out.result ?? {});
+    check("G15 localOnly isolates second account's Manager/space/session, disconnects service-only space, clears shared service store, removes catalog + meshes, and sanitizes result",
+      g15Out.ok === true
+      && g15Out.result?.localLoginCleared === true
+      && signOutRequests === beforeG15Reqs
+      && Array.isArray(g15Out.result?.disconnectedSpaces)
+      && g15Out.result.disconnectedSpaces.includes(space)
+      && g15Out.result.disconnectedSpaces.includes(serviceOnlySpace)
+      && !g15Out.result.disconnectedSpaces.includes(otherSpace)
+      && !existsSync(join(daemonSpaceDir, "service-connect.json"))
+      && !existsSync(join(serviceOnlyDir, "service-connect.json"))
+      && existsSync(join(otherSpaceDir, "manager-host.json"))
+      && existsSync(join(otherSpaceDir, "service-connect.json"))
+      && existsSync(meshFile(otherSpace))
+      && !existsSync(meshFile(space))
+      && !existsSync(meshFile(serviceOnlySpace))
+      && !(ownerKey in g15CatalogsAfter.accounts)
+      && otherOwnerKey in g15CatalogsAfter.accounts
+      && loadIdpSession(home, idpUrl) === undefined
+      && loadIdpSession(home, otherIdpUrl)?.token === "other-main-session"
+      && loadIdpSession(sharedSvcStore, idpUrl) === undefined
+      && loadIdpSession(sharedSvcStore, otherIdpUrl)?.token === "other-svc-session"
+      && loadIdpSession(independentSvcStore, idpUrl)?.token === "independent-svc-token"
+      && !("skippedServices" in (g15Out.result ?? {}))
+      && !/[`]|journalctl|cotal\s/.test(bridgeResultJson),
+      { g15Out, g15CatalogsAfter });
+  } finally {
+    rmSync(otherSpaceDir, { recursive: true, force: true });
+    rmSync(serviceOnlyDir, { recursive: true, force: true });
+    rmSync(meshFile(otherSpace), { force: true });
+    rmSync(meshFile(serviceOnlySpace), { force: true });
+    rmSync(accountSpacesFile, { force: true });
+    rmSync(join(home, "space-catalogs.json"), { force: true });
+    rmSync(sharedSvcStore, { recursive: true, force: true });
+    rmSync(independentSvcStore, { recursive: true, force: true });
+    rmSync(sharedSvcUnit, { force: true });
+    rmSync(independentSvcUnit, { force: true });
+  }
+
+  // G16 (N1 failure truth): if spaces are disconnected before local sign-in clearing fails, localOnly reports the disconnected spaces and never claims nothing was changed.
+  seedMeshAndSession(true);
+  writeFileSync(brokenMesh, "{broken-for-g16", { mode: 0o600 });
+  const sessionsDirBlocker = join(home, "idp-sessions.json");
+  rmSync(sessionsDirBlocker, { force: true });
+  mkdirSync(sessionsDirBlocker, { recursive: true, mode: 0o700 });
+  try {
+    const g16Fail = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true, localOnly: true });
+    check("G16 localOnly login-clear failure after disconnecting spaces reports the disconnected spaces and never claims nothing was changed",
+      g16Fail.ok === false
+      && g16Fail.error?.code === "OPERATION_PARTIAL"
+      && g16Fail.error?.detail?.localOnlyFailed === true
+      && Array.isArray(g16Fail.error?.detail?.disconnectedSpaces)
+      && g16Fail.error.detail.disconnectedSpaces.includes(space)
+      && String(g16Fail.error?.message ?? "").includes(space)
+      && !String(g16Fail.error?.message ?? "").includes("nothing was changed")
+      && !String(g16Fail.error?.message ?? "").includes("restore access")
+      && bridgeReplyClean(g16Fail),
+      g16Fail);
+  } finally {
+    rmSync(sessionsDirBlocker, { recursive: true, force: true });
+    rmSync(brokenMesh, { force: true });
+  }
+
+  // G17 (N3): own space's damaged or unreadable manager-cleanup.json over the Desktop bridge returns {file:'daemon', fix:'damaged'|'permissions'}, fixPermissions repairs mode and signs out, and localOnly signs out without moving files.
+  seedMeshAndSession(true);
+  const g17Cleanup = join(daemonSpaceDir, "manager-cleanup.json");
+  writeFileSync(g17Cleanup, "{damaged-cleanup", { mode: 0o600 });
+  try {
+    const g17DamagedRefused = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true });
+    const beforeG17Local = signOutRequests;
+    const g17LocalOut = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true, localOnly: true });
+    check("G17a Desktop bridge own damaged manager-cleanup.json returns {file:'daemon', fix:'damaged'} and localOnly signs out cleanly",
+      g17DamagedRefused.ok === false
+      && g17DamagedRefused.error?.detail?.file === "daemon"
+      && g17DamagedRefused.error?.detail?.fix === "damaged"
+      && g17DamagedRefused.error?.message === "The background service's records on this computer are damaged, so Cotal can't disconnect your spaces."
+      && bridgeReplyClean(g17DamagedRefused)
+      && g17LocalOut.ok === true
+      && g17LocalOut.result?.localLoginCleared === true
+      && signOutRequests === beforeG17Local
+      && !existsSync(`${g17Cleanup}.bak`)
+      && loadIdpSession(home, idpUrl) === undefined,
+      { g17DamagedRefused, g17LocalOut });
+  } finally {
+    rmSync(g17Cleanup, { force: true });
+  }
+
+  seedMeshAndSession(true);
+  const validCleanupDoc = {
+    version: 1,
+    space,
+    provider: "cotal",
+    root,
+    storeIdentity: { kind: "fs", root, id: "123e4567-e89b-12d3-a456-426614174000" },
+    phase: "hosted",
+  };
+  writeFileSync(g17Cleanup, `${JSON.stringify(validCleanupDoc)}\n`, { mode: 0o000 });
+  try {
+    const g17PermRefused = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true });
+    const beforeG17Fix = signOutRequests;
+    const g17Fixed = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true, fixPermissions: true });
+    check("G17b Desktop bridge own unreadable manager-cleanup.json returns {file:'daemon', fix:'permissions'} and fixPermissions restores mode and signs out",
+      g17PermRefused.ok === false
+      && g17PermRefused.error?.detail?.file === "daemon"
+      && g17PermRefused.error?.detail?.fix === "permissions"
+      && g17PermRefused.error?.message === "Cotal can't read Cotal's background service folder on this computer, so it couldn't sign out."
+      && bridgeReplyClean(g17PermRefused)
+      && g17Fixed.ok === true
+      && g17Fixed.result?.localLoginCleared === true
+      && signOutRequests === beforeG17Fix + 1
+      && loadIdpSession(home, idpUrl) === undefined,
+      { g17PermRefused, g17Fixed });
+  } finally {
+    try { chmodSync(g17Cleanup, 0o600); } catch {}
+    rmSync(g17Cleanup, { force: true });
+  }
+
+  // G18 (Desktop success sanitization): sanitizeDesktopLogoutResult strips skippedServices CLI strings and conversation labels.
+  const sanitizedSuccess = sanitizeDesktopLogoutResult({
+    kind: "logout",
+    serverRevoked: true,
+    localLoginCleared: true,
+    removedRegistrations: ["team"],
+    disconnectedSpaces: ["team"],
+    skippedServices: ["Skipped Manager service cotal-manager@abc.service: Read `journalctl --user -u cotal-manager@abc.service`"],
+    unconfirmedConversations: [{ label: "secret-chat", space: "team" }],
+    conversationCheck: "unavailable",
+  });
+  check("G18 sanitizeDesktopLogoutResult strips CLI-bearing skippedServices and raw conversation labels",
+    !("skippedServices" in sanitizedSuccess)
+    && !("unconfirmedConversations" in sanitizedSuccess)
+    && sanitizedSuccess.unconfirmedConversationCount === 1
+    && !JSON.stringify(sanitizedSuccess).includes("journalctl")
+    && !JSON.stringify(sanitizedSuccess).includes("secret-chat"),
+    sanitizedSuccess);
 } finally {
   await daemon?.close().catch(() => {});
   idpServer.close();

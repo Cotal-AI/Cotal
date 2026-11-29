@@ -325,11 +325,25 @@ test("computer sign-out confirmation, signed-out account detection, and failed-d
   assert.equal(daemonDamagedOut.summary, "The background service's records on this computer are damaged, so Cotal can't disconnect your spaces.");
   assert.deepEqual(daemonDamagedOut.action, { kind: "local-only", label: "Sign out on this computer only", file: "daemon" });
   const stateChangedOut = logoutFailureOutcome(
-    new DaemonRefusal("DEPENDENCY_UNAVAILABLE", "The local files can now be read, so nothing was changed. Sign out again if you still want to sign out.", undefined, undefined, { file: "account-spaces", stateChanged: true }),
+    new DaemonRefusal("DEPENDENCY_UNAVAILABLE", "The local files can now be read, so nothing was changed. Sign out again if you still want to sign out.", undefined, undefined, { stateChanged: true }),
     s => s,
     a => a.name,
   );
   assert.deepEqual(stateChangedOut.action, { kind: "none" });
+  const localOnlyFailedNoneOut = logoutFailureOutcome(
+    new DaemonRefusal("DEPENDENCY_UNAVAILABLE", "Cotal couldn't clear its saved sign-in on this computer, so you're still signed in.", undefined, undefined, { file: "session", localOnlyFailed: true }),
+    s => s,
+    a => a.name,
+  );
+  assert.equal(localOnlyFailedNoneOut.summary, "Cotal couldn't clear its saved sign-in on this computer, so you're still signed in.");
+  assert.deepEqual(localOnlyFailedNoneOut.action, { kind: "none" });
+  const localOnlyFailedPartialOut = logoutFailureOutcome(
+    new DaemonRefusal("OPERATION_PARTIAL", "Cotal disconnected team, though it couldn't clear your saved sign-in on this computer, so you're still signed in.", undefined, undefined, { file: "session", localOnlyFailed: true, disconnectedSpaces: ["team"] }),
+    s => ({ team: "My team" }[s] ?? s),
+    a => a.name,
+  );
+  assert.equal(localOnlyFailedPartialOut.summary, "Cotal disconnected My team, though it couldn't clear your saved sign-in on this computer, so you're still signed in.");
+  assert.deepEqual(localOnlyFailedPartialOut.action, { kind: "none" });
   const unknownPairOut = logoutFailureOutcome(
     new DaemonRefusal("DEPENDENCY_UNAVAILABLE", "generic text at /home/alice/.cotal/daemon", undefined, undefined, { file: "daemon", fix: "unknown-fix" }),
     s => s,
@@ -345,12 +359,12 @@ test("computer sign-out confirmation, signed-out account detection, and failed-d
   assert.equal(unknownFileOut.summary, "Cotal received an unsupported local-state recovery response, so you're still signed in.");
   assert.deepEqual(unknownFileOut.action, { kind: "none" });
   const pathStripped = logoutFailureOutcome(
-    new DaemonRefusal("DEPENDENCY_UNAVAILABLE", "failed reading /home/alice/.cotal/daemon/account-spaces.json for 123e4567-e89b-12d3-a456-426614174000"),
+    new DaemonRefusal("DEPENDENCY_UNAVAILABLE", "failed reading /Users/Alice Smith/Library/Application Support/Cotal/daemon/account-spaces.json and C:\\Users\\Alice Smith\\AppData\\Local\\Cotal\\daemon for 123e4567-e89b-12d3-a456-426614174000"),
     s => s,
     a => a.name,
   );
-  assert.ok(!pathStripped.detail.includes("/home/alice") && !pathStripped.detail.includes("123e4567"), "Details strips paths and UUIDs");
-  assert.equal(localOnlyLogoutConfirmationCopy("https://cotal.cloud/api/auth", "meshes"), "Those spaces stay listed in Cotal Cloud until you remove this computer there.");
-  assert.equal(localOnlyLogoutConfirmationCopy("https://cotal.cloud/api/auth", "daemon"), "Those spaces stay listed in Cotal Cloud until you remove this computer there.");
+  assert.ok(!pathStripped.detail.includes("Alice Smith") && !pathStripped.detail.includes("Application Support") && !pathStripped.detail.includes("123e4567"), "Details strips spaced paths and UUIDs");
+  assert.equal(localOnlyLogoutConfirmationCopy("https://cotal.cloud/api/auth", "meshes"), "Those spaces stay listed in Cotal Cloud until you remove this computer there, and your sign-in stays active in Cotal Cloud until you sign out there.");
+  assert.equal(localOnlyLogoutConfirmationCopy("https://cotal.cloud/api/auth", "daemon"), "Those spaces stay listed in Cotal Cloud until you remove this computer there, and your sign-in stays active in Cotal Cloud until you sign out there.");
   assert.equal(localOnlyLogoutConfirmationCopy("https://example.com/api/auth", "session"), "Your sign-in stays active in example.com until you sign out there.");
 });
