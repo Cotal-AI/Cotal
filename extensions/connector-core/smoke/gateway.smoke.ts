@@ -364,7 +364,7 @@ async function overviewTools(client: Client, foreign: Client): Promise<void> {
 
 async function hostedOverviewTools(noViewer: Client): Promise<void> {
   const absent = await call(noViewer, "cotal_overview", {});
-  check("a host without a viewer requires an overview connection", absent.isError && absent.text.startsWith("CONNECTION_REQUIRED"), absent);
+  check("a host without a viewer requires an overview connection", absent.isError && absent.text.includes("connection_id") && absent.text.includes("expected string"), absent);
   const at = new URL("/mcp-viewer", url);
   const a = await clientFor("tok-a", at);
   const b = await clientFor("tok-b", at);
