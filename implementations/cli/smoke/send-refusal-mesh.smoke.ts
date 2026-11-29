@@ -21,10 +21,10 @@
  *
  * Run: pnpm smoke:send-refusal-mesh
  */
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { chatStream, CotalEndpoint, createSpaceAuth, DEFAULT_SPACE, dmStream, isReachable, mintCreds, mintLifecycleUid, newIdentity, presenceBucket, provisionAgent, seedChannelRegistry, serverConfig, setupSpaceStreams, taskStream } from "@cotal-ai/core";
@@ -164,6 +164,26 @@ try {
   ] as const) {
     const r = run(["auth", "mint", label, "--space", space, ...flags, "--out", credsPath(label), "--json"]);
     if (r.status !== 0) throw new Error(`auth mint ${label} failed: ${JSON.stringify(shown(r))}`);
+  }
+  // Keep alice heartbeating while the sender waits on a real KV watch.
+  await recipient.setActivity("fixture ready");
+  for (const fault of ["unpopulated", "stale"]) {
+    const name = fault === "unpopulated" ? "alice" : absent;
+    for (const [flags, stream] of [[["-t", name], dmStream(space)], [["-c", "general", "--mention", name], chatStream(space)]] as const) {
+      const trace = join(dir, `${fault}-${stream}.json`);
+      const faultEnv = { ...env, SMOKE_WATCH_ENDPOINT: `${userInfo().username}@${hostname()}`, SMOKE_WHO_WATCH_FAULT: fault, SMOKE_WHO_WATCH_TRACE: trace };
+      const args = ["--import", new URL("./fixtures/who-watch-fault.mjs", import.meta.url).href, BIN, "send", ...flags, "hello", "--space", space, "--server", servers, "--creds", credsPath("observer"), "--json"];
+      const before = await state(stream);
+      const { status, stdout } = await new Promise<{ status: number | string; stdout: string }>((resolve) =>
+        execFile(process.execPath, args, { env: faultEnv, cwd: root, timeout: 60_000 }, (error, stdout) => resolve({ status: error ? error.code ?? "failed" : 0, stdout })));
+      const reply = JSON.parse(stdout) as Envelope;
+      const after = await state(stream);
+      check(`${fault} roster ${flags[0]}: report that the recipient could not be confirmed and store nothing`,
+        JSON.parse(readFileSync(trace, "utf8")).events.includes(`observed ${fault}`) && status === 2 && reply.error?.code === "TARGET_UNAVAILABLE"
+        && reply.target?.name === name && reply.target.space === space && reply.error.message?.includes(fault) === true
+        && reply.error.remedy?.includes(`cotal who --all --space ${space} --server ${servers} --creds `) === true && reply.error.remedy.includes("observer.creds") && reply.error.remedy.includes(" --json`")
+        && before.messages === after.messages && before.last_seq === after.last_seq, { status, reply, before, after });
+    }
   }
   // Count actual lookups without making a slow machine fail a wall-clock assertion.
   const preload = join(dir, "count-roster.mjs"), reads = join(dir, "roster-reads");
