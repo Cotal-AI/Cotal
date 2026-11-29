@@ -18,7 +18,7 @@ Commands and flags
 - `cotal wake <name> [--on <instance>] [--json|--plain]`, with the same flags.
 - No new flags on any existing command.
 
-Exit statuses (all from the existing table, `docs/cli-usage.mdx:468-476`)
+Exit statuses (all from the existing table, `docs/cli-usage.mdx:474-482`)
 
 - 0 for a completed sleep or wake, and for `no-op` (the agent was already asleep, or already
   awake under the same lifecycle).
@@ -145,8 +145,28 @@ its alias.
    - The connector does not declare `supportsSleep`: "`<connector>` cannot continue the same
      conversation after a restart, so `<name>` cannot sleep; stop it instead if it should end".
      This is the by-name refusal. No fork and no fresh start.
-   - The runtime declares no `sleepPolicy`: "runtime `<kind>` cannot stop a seat and start it
-     again later, so `<name>` cannot sleep".
+   - The runtime declares no `sleepPolicy`: "runtime `<kind>` does not support sleep in this
+     release, so `<name>` cannot sleep; stop it instead if it should end". This sentence is true
+     of every runtime that lacks the declaration. It does not claim the runtime cannot stop and
+     relaunch: tmux, cmux and herdr can (section 7, "Runtimes in this step and the next").
+   - The mesh is open (no auth). An open mesh keeps a seat's direct messages in a consumer the
+     seat creates itself, with a 600 s inactive threshold
+     (`packages/core/src/endpoint-options.ts:43`, `:367`, `packages/core/src/endpoint-consumers.ts:82-89`).
+     After 600 s with no process bound, the broker deletes the consumer, and the next start
+     creates a new one at the stream's current sequence
+     (`packages/core/src/endpoint-provisioning.ts:75-93`). So every direct message sent during a
+     longer sleep would be lost without notice. Open-mesh channel posts are live-only already
+     (`packages/core/src/endpoint-consumers.ts:106-119`). Sleep refuses with: "`<name>` cannot
+     sleep on an open mesh: its direct messages would be lost after ten minutes asleep; stop it
+     instead, or run the mesh with authentication". Section 2, "Messages to a sleeping agent",
+     gives the reasoning.
+   - The seat has live children, meaning managed agents whose `spawner` is this seat's principal
+     (`implementations/manager/src/seat-stop.ts:421-428`): "`<name>` has running agents it started
+     (`<child names>`); put them to sleep or stop them first". On main the exit watcher reaps
+     every child of an exiting seat (`implementations/manager/src/seat-stop.ts:460-461`), so a
+     sleep that let the process exit would end its children's lifecycles. Refusing keeps sleep
+     from ending anything. The children can be put to sleep one by one first, and then the parent
+     can sleep. Step 6 changes the code so that a sleeping seat's exit never reaps.
    - The seat holds a workflow turn. `pendingForSeat` returns one
      (`implementations/manager/src/turn-relay.ts:267-269`): "`<name>` holds workflow turn
      `<goalId>`; it can sleep after it yields the turn".
@@ -174,14 +194,24 @@ its alias.
    status `working` from presence is not enough, because a batch can be dispatched between the
    read and the stop. The connector holds the gate itself.
 4. **Record the sleep.** Write the v2 seat record with `state: "asleep"` and
-   `sleep: { at, sessionId, reopen, sessionDigest?, wakeBy?, keptUntil? }` before the process is
-   touched (`keptUntil` is filled in once `pause` answers, step 6). `sessionId` is the
+   `sleep: { at, sessionId, reopen, sessionDigest?, sessionCopy?, wakeBy?, keptUntil? }` before
+   the process is touched. The shape is the one shared with #10893 (section 5). For `pause`,
+   `keptUntil` is not known yet. The record is rewritten with it once `pause` resolves (step 6).
+   If the Manager crashes in between, the next start finds an `asleep` record with no
+   `keptUntil` and a seat the runtime holds paused. It asks the runtime by `watchSleep` and keeps
+   the seat asleep. It never resumes the seat by itself. `sessionId` is the
    one `quiesce` returned, and it must equal `readManagedSession`
    (`implementations/manager/src/session-recovery.ts:187-192`). `reopen` is true when the session
    file already exists (Pi wrote a turn). It is the same distinction the code draws between
    `continueSession` and `reopenSession` (`packages/core/src/connector.ts:134-145`). The write is
    atomic (`implementations/manager/src/resume.ts:233-238`). If the write fails, the sleep stops
-   here and the seat stays live.
+   here and the seat stays live. When `wake.conversationMoved` is `copy` and `reopen` is true, the
+   Manager first copies the session file named by `quiesce` (`sessionFile`) to
+   `.cotal/seat-records/<space>/<name>.<lifecycleUid>.session`, mode 0600, and records that path
+   as `sessionCopy`. Pi's `--fork` takes a file path (Pi CLI, `--fork <path|id>`), so a wake can
+   fork that copy and not the changed original. Under `refuse` no copy is taken. The copy sits
+   beside the seat record, which this design treats as the record's own file and not as a third
+   store. It is removed at wake, at stop, and when the record is removed.
 5. **Open the keeper.** The Manager obtains the keeper credential for the seat (section 2), but
    does not write with it yet. If it cannot obtain one, the sleep stops here, the seat record
    goes back to `live`, and the error reads "`<name>` cannot sleep: this Manager could not get the
@@ -198,20 +228,34 @@ its alias.
    does not restart the seat (`implementations/manager/src/seat-stop.ts:446`). Sleep also moves the
    seat from `agents` to the `asleep` table before the stop, so the watcher's `freeSlot` call
    (`implementations/manager/src/seat-stop.ts:460`) returns at its guard
-   (`implementations/manager/src/names-capacity.ts:194`). Sleep then stops the handle gracefully.
+   (`implementations/manager/src/names-capacity.ts:194`). The watcher's next line still reaps the
+   seat's children (`implementations/manager/src/seat-stop.ts:461`), outside `freeSlot`. Step 2
+   refuses a seat with live children, but a child spawned between that check and the exit would
+   still be reaped. So the change moves `reapChildrenOf` behind the same guard: `onAgentExit`
+   returns before the reap when the seat is in the `asleep` table. Sleep then stops the handle
+   gracefully.
    The connector's graceful stop publishes a final `offline` record
-   (`packages/core/src/endpoint-connection.ts:923-926`). The runtime's `waitForExit` must prove the
+   (`packages/core/src/endpoint-connection.ts:927-929`). The runtime's `waitForExit` must prove the
    exit (`packages/core/src/runtime.ts:61`), as the preservation stop does today
    (`implementations/manager/src/preservation.ts:474-484`). An exit the runtime cannot prove
    leaves the seat `live`, with the error "`<name>` did not stop within `<ms>`; it is still
-   running and is not asleep".
+   running and is not asleep". The `pty` runtime cannot prove that detached tools ended: no
+   runtime implements `waitForWorkExit`, which an automatic restart now requires
+   (`implementations/manager/src/session-recovery.ts:309-314`). A requested sleep is treated like
+   `cotal down --preserve-state`, which stops the seat process and proves only its exit. A tool
+   process the agent detached may outlive the sleep, as it outlives a preserving stop today. The
+   design says so. It does not claim closure.
 7. **Presence.** Only after the exit is proved (for `stop`) or `pause` resolves (for `pause`) does
    the keeper write `asleep` and start its heartbeat. Before that point the agent's own process may
    still write, so writing earlier could let a late heartbeat of the agent land after `asleep`.
    What a peer sees in that gap is in section 2, "Before the record is written".
-8. **Hold the name.** The `asleep` table reserves the alias against a spawn under the same name
-   (section 5). If the exit could not be proved, the seat goes back into `agents` as live, with
-   both flags cleared, and the keeper is closed without writing.
+8. **Hold the name.** The `asleep` table holds the alias against a spawn under the same name. It
+   is its own table and not a `NamesCapacity` reservation, because reservations count in
+   `occupancy().used` (`implementations/manager/src/names-capacity.ts:273-291`), and an asleep
+   seat does not count against the ceiling. `nameInUse` and `nameError` consult the asleep table
+   beside reservations, so a spawn under that name is refused with "`<name>` is asleep on this
+   Manager; wake it or stop it first". If the exit could not be proved, the seat goes back into
+   `agents` as live, with both flags cleared, and the keeper is closed without writing.
 
 The reply is `{ name, lifecycleUid, sessionId, asleepAt, wakeBy? }`.
 
@@ -221,33 +265,67 @@ The reply is `{ name, lifecycleUid, sessionId, asleepAt, wakeBy? }`.
 2. **Refuse when the seat cannot wake:**
    - Not asleep. If it is live under the same lifecycle, the answer is `no-op`. If the name is
      unknown: "no sleeping agent `<name>` on this Manager".
-   - Past `wakeBy`: "`<name>` slept past its credential's expiry at `<UTC>`, so it cannot wake
-     without a new grant; stop it and start a new agent. Its waiting messages stay with the old
-     agent and are not carried over". Nothing is started. The record stays until `stop`.
+   - Past `sleep.wakeBy`, the credential bound: "`<name>` slept past its credential's expiry at
+     `<UTC>`, so it cannot wake without a new grant; stop it and start a new agent. Its waiting
+     messages stay with the old agent and are not carried over". Nothing is started. The record
+     stays until `stop`.
+   - Past `sleep.keptUntil`, the runtime bound, with no `ended` report yet: "`<name>` slept past
+     its runtime's limit at `<UTC>`, so its runtime may no longer hold it; nothing was started.
+     Stop it and start a new agent if its runtime reports it ended". Nothing is started. The
+     Manager asks the runtime by `watchSleep`, and an `ended` report runs the terminal (section 7).
+     When both bounds have passed, the earlier one is named.
+   - The owner's grant was revoked, or re-granted at another lifecycle, while the seat slept. The
+     wake's authority check refuses it before anything starts, as a resume does today
+     (`implementations/manager/src/preserved-resume.ts:667`): "`<name>`'s grant changed while it
+     slept (`<detail>`), so it did not wake; stop it and start a new agent". A wake does not need
+     the owner's sign-in. The check reads the ledger, not the IdP
+     (`implementations/auth/src/continuity.ts:137-167`), and the remote check runs on the
+     Manager's standing credentials (`implementations/manager/src/preserved-resume.ts:779-786`).
    - At the seat cap (`implementations/manager/src/names-capacity.ts:350`) or the Manager ceiling
      (`MAX_AGENTS`, `implementations/manager/src/resume.ts:13`): the existing capacity sentence
      (`implementations/manager/src/names-capacity.ts:300-307`), followed by "`<name>` stays asleep
      and its messages stay kept". The CLI maps this to `CONFLICT`, as it does for spawn
-     (`implementations/cli/src/commands/spawn-managed-launch.ts:321-326`).
+     (`implementations/cli/src/commands/spawn-managed-launch.ts:322-327`). The asleep seat itself
+     does not count, because its hold is not a reservation (sleep step 8).
    - The conversation is gone (Pi: `reopen` is true and the session file is missing) or moved
      (it no longer ends where it ended at sleep). The Manager does not decide these alone: the two
      wake policies below decide them, and nothing else in this design depends on which value is
      set.
 3. **Relaunch through the existing resume launch.** That launch is `resumePreservedAgent`
-   (`implementations/manager/src/preserved-resume.ts:877-1043`), and it already does every check a
+   (`implementations/manager/src/preserved-resume.ts:892-1054`), and it already does every check a
    wake needs. It validates retained authority (`:667`), resolves the connector and refuses one
-   that cannot continue (`:948-949`), and launches with `continueSession` or `reopenSession`
-   (`:1019-1020`). The supervised restart already enters it the same way
-   (`implementations/manager/src/seat-custody.ts:62`, `:324`). Wake passes the entry from the
-   seat record and sets `reopenSession` when `sleep.reopen` is true.
+   that cannot continue (`:959-960`), and launches with `continueSession` or `reopenSession`
+   (`:1030-1031`). The supervised restart already enters it the same way
+   (`implementations/manager/src/seat-custody.ts:62`, `:324`). Two changes make it fit a wake:
+   - It refuses a name that is managed or reserved unless `batchReserved` is passed, and
+     `batchReserved` also skips the capacity check
+     (`implementations/manager/src/preserved-resume.ts:914-918`). The asleep hold is neither in
+     `agents` nor a reservation (sleep step 8), so it does not trip that refusal. Wake passes
+     `batchReserved` false, so the capacity check runs. Wake removes the name from the asleep
+     table only once the relaunch is ready (step 5). On a failure the hold stays and the seat
+     stays asleep.
+   - A static seat's credential lasts 24 h (`packages/core/src/provision-jwt.ts:74`, used as
+     `MANAGED_STATIC_TTL_SEC` at `implementations/manager/src/seat-start.ts:4`), and the
+     authority check probes it against the broker, refusing one the broker does not accept
+     (`implementations/manager/src/preserved-resume.ts:744-746`). The renewal loop includes asleep
+     seats (section 6), but a Manager that was down for more than a day leaves an expired
+     credential. Wake therefore renews it before the probe, as adoption does
+     (`implementations/manager/src/seat-custody.ts:288-292`, through
+     `implementations/manager/src/managed-static-lifecycle.ts:487`).
+
+   Wake passes the entry from the seat record and sets `reopenSession` when `sleep.reopen` is
+   true. Under `wake.conversationMoved: copy` with a changed conversation, it sets `resume` to
+   `sleep.sessionCopy` instead. That makes a Pi fork of the copy taken at sleep
+   (`extensions/pi/src/connector.ts:194`). The record's `sessionId` then becomes the fork's new
+   id, which the next sleep records.
 4. **Prove the session.** The relaunched process must report the recorded session id on its
    control endpoint (`implementations/manager/src/session-recovery.ts:244-266`). Pi itself refuses
-   a different one at start (`extensions/pi/src/extension.ts:232-233`, `:253-254`). A mismatch
+   a different one at start (`extensions/pi/src/extension.ts:233`, `:255`). A mismatch
    stops the new process and leaves the seat asleep: "`<name>` woke into conversation `<got>`, not
    `<want>`; it was stopped and stays asleep".
 5. **Record the seat as live.** Rewrite the seat record with `state: "live"` and no `sleep`
-   object. The agent's own connection then takes over its presence key, and the Manager stops
-   writing it.
+   object, remove `sessionCopy` if any, and drop the name from the asleep table. The agent's own
+   connection then takes over its presence key, and the Manager stops writing it.
 
 For a `pause` runtime, steps 3 and 4 are the runtime's `resume`, which thaws the same process,
 with no relaunch and no session proof. A wake from a freeze runs in this order:
@@ -259,8 +337,8 @@ with no relaunch and no session proof. A wake from a freeze runs in this order:
    (`packages/core/src/endpoint-presence.ts:891`). If the thaw takes longer, peers read `offline`
    until the agent writes again.
 3. The agent rebuilds its connection under the same lifecycle
-   (`packages/core/src/endpoint-connection.ts:485-533`), and each reconnect re-reads its bearer
-   (`:155-158`). It then writes its own presence again. The freeze measured from the hosted side
+   (`packages/core/src/endpoint-connection.ts:492-543`), and each reconnect re-reads its bearer
+   (`:156-159`). It then writes its own presence again. The freeze measured from the hosted side
    shows this path. After a 540 s freeze, the agent was idle on the roster again 2.5 s after it
    continued, with the same process and the same lifecycle UID, after one new bearer exchange and
    no person. A 20 s freeze came back in 0.5 s with no exchange.
@@ -300,24 +378,42 @@ so a person can open the session by hand while the seat sleeps. To detect that, 
 answers the session file's path, from Pi's `getSessionFile()`
 (`extensions/pi/src/extension.ts:258`). Sleep records `sessionDigest`, the sha256 of that file,
 the same digest the fork record already uses (`implementations/manager/src/session-recovery.ts:148`).
-Wake compares the file with that digest before it relaunches. A copy is a Pi fork of the recorded
-bytes, which the connector already supports (`extensions/pi/src/connector.ts:194`). A `pause`
-runtime keeps the same process, so neither policy applies to it.
+Wake compares the file with that digest before it relaunches. Detection runs under both values.
+The `copy` value also needs the bytes as they were at sleep, and a digest alone cannot restore
+them, because Pi's fork by id would fork the changed file. So under `copy`, sleep takes a private
+copy of the session file (`sleep.sessionCopy`, sleep step 4), and wake forks that copy by path. Pi
+`--fork` takes a path or an id. Under `refuse` no copy is taken, so the owner's answer stays one
+setting. A `pause` runtime keeps the same process, so neither policy applies to it.
 
-The reply is `{ name, lifecycleUid, sessionId, asleepForMs, storedCopiesFull?: { limit } }`.
+Where the values live: a new optional `wake` object in the Cotal config file that the Manager
+already reads, `{ "wake": { "conversationGone": "refuse" | "fresh", "conversationMoved": "refuse" | "copy" } }`.
+That file is `<root>/.cotal/config.json` for the project, over the operator file
+`<XDG_CONFIG_HOME>/cotal/config.json` (`packages/core/src/connector-config.ts:87-94`). It is read by
+`loadCotalConfig` (`packages/core/src/connector-config.ts:252`), the loader the Manager uses for the
+model policy. `CotalConfig` gains `wake?` beside `connectors`, `spawn` and `modelPolicy` (`:69-73`).
+The values apply per Manager, to every seat it holds. When a key is absent, the default above
+applies. A person edits the file. `cotal config set` writes the separate preferences file, not
+this one, so it does not set these values. A change applies at the next `wake`.
+
+The `wake` reply is
+`{ name, lifecycleUid, sessionId, asleepForMs, conversation, interrupted?, storedCopiesFull?: { limit } }`.
+This one shape is used in sections 0, 4 and 6.
 
 ### `stop` of a sleeping agent
 
 `despawn` will accept a sleeping target. It runs the ordinary terminal (`freeSlot` with
-`suppressCleanup` false), with no process to stop, and deletes the `asleep` presence record. An
+`suppressCleanup` false), with no process to stop. It deletes the `asleep` presence record,
+removes `sessionCopy`, and drops the name from the asleep table once the retirement frees the
+alias. Its reply is the existing stop reply, `{ name, stopped: true, graceful }`
+(`implementations/manager/src/seat-stop.ts:501`). `cotal stop` exits 0, as for a live seat. An
 explicit stop still ends the lifecycle for good.
 
 ## 2. Who writes `asleep`, and the grant
 
 Today only the seat's own credential may write its presence key
-(`packages/core/src/provision-permissions.ts:579`), and the supervisor may write only its own key
-(`packages/core/src/provision-permission-builders.ts:127`). The
-presence bucket has a 6 s TTL (`packages/core/src/streams.ts:75`, `:615`). A peer ages a record
+(`packages/core/src/provision-permissions.ts:589`), and the supervisor may write only its own key
+(`packages/core/src/provision-permission-builders.ts:159`). The
+presence bucket has a 6 s TTL (`packages/core/src/streams.ts:79`, `:626`). A peer ages a record
 out after 6 s (`packages/core/src/endpoint-presence.ts:891`).
 
 Two options:
@@ -325,7 +421,7 @@ Two options:
 | | Manager writes it | The record outlives the process |
 |---|---|---|
 | Liveness | Heartbeat every 2 s like any record | Needs a per-key TTL longer than the bucket's, or no TTL on that key |
-| Broker change | One grant row | A per-message TTL on a bucket created without `allow_msg_ttl`, which every existing space would have to recreate (`packages/core/src/streams.ts:599-624` drives creation from one list) |
+| Broker change | One grant row | A per-message TTL on a bucket created without `allow_msg_ttl`, which every existing space would have to recreate (`packages/core/src/streams.ts:610-635` drives creation from one list) |
 | Manager down | Record ages out to `offline`, and peers see the truth: nobody can wake it | Record says `asleep` while nobody can wake it |
 | Stop or crash | Manager stops writing, the key ages out | A stale `asleep` lingers until the TTL |
 
@@ -334,9 +430,10 @@ does not have to change.
 
 ### The grant row
 
-The supervisor's credential (`packages/core/src/provision-permission-builders.ts:104-176`) is not
-widened. Each sleeping seat gets its own short-lived keeper credential, held by the Manager, with
-one publish row that covers only that seat's presence key, only while the seat sleeps:
+The supervisor's credential (`packages/core/src/provision-permission-builders.ts:136-208`) is not
+widened. Each sleeping seat gets its own short-lived keeper credential, held by the Manager. Apart
+from `$JS.API` reads, its only publish row covers only that seat's presence key, only while the
+seat sleeps:
 
 ```
 $KV.cotal_presence_<space>.<owner>.<actor>
@@ -344,20 +441,50 @@ $KV.cotal_presence_<space>.<owner>.<actor>
 
 That one subject cannot reach any other key. A KV put is a publish to the key's own subject, so a
 grant on that subject is an exact-key grant, the same shape as the seat's own row
-(`packages/core/src/subjects.ts:534-536`).
+(`packages/core/src/subjects.ts:551-553`). The keeper's other publish rows are `$JS.API.INFO`
+and, from step 6, one `$JS.API.CONSUMER.INFO.DLV_<space>.dlv_<owner>-<actor>-<uid>` read (section
+6). Both are JetStream API reads, and neither writes.
 
 A standing wildcard such as `$KV.cotal_presence_<space>.>` on the supervisor would let the Manager
-forge every agent's presence, so the row is never standing and never on the supervisor. How the
-keeper credential is minted:
+forge every agent's presence, so the row is never standing and never on the supervisor.
 
-- **User-auth mesh (the Manager's view is minted per request).** The auth callout already mints
-  rows on request, pinned to a target. The precedent for a one-row consumer-info grant is
-  `activatorGrants` (`packages/core/src/endpoint-virtual.ts:126-136`). A `sleep` mints a short-lived
-  "presence-keeper" credential whose only publish row is that key, plus its inbox and `$JS.API.INFO`.
-  The minting decision checks that the requesting Manager holds the seat in its seat record for
-  that lifecycle. That is the same authority `despawn` checks, so no new permission.
-- **Static-auth mesh.** The Manager signs credentials itself. It mints the same one-row credential
-  from its own signing key for the seat it holds.
+### The keeper mint, per mesh
+
+The keeper is a one-shot profile, `presence-keeper`, built like `retirement-requester`. That
+profile is one per-operation credential with request rows only and a five-minute default
+(`packages/core/src/provision-jwt.ts:96`, `packages/core/src/provision-permissions.ts:239`). The
+keeper's default lifetime is one hour. The Manager mints a new one before each expires, for as long
+as the seat sleeps. The Manager already mints the retirement requester in two ways
+(`implementations/manager/src/retirement.ts:409-413`), and the keeper follows the same two:
+
+- **Static auth, and a user-auth Manager that holds the space's issuer locally.** The Manager calls
+  `mintCreds(this.auth, keeperIdentity, "presence-keeper", { presenceKeeper: { owner, actor,
+  lifecycleUid } })`. That is the same call shape as the retirement requester
+  (`implementations/manager/src/retirement.ts:411-413`). No auth service is involved. The profile
+  builder refuses a target whose lifecycle is not one this Manager holds, so it reads the asleep
+  table, as the retirement path reads `agents`.
+- **A remote or pooled Manager (the hosted side).** The Manager holds no signing key, so it asks
+  the host. `manager-service-authority` gains one operation, `keepPresence`, beside `retire` in
+  `REMOTE_MANAGER_AUTHORITY_OPERATIONS` (`packages/core/src/remote-manager-authority.ts:9`):
+  - **Input:** the same envelope as `retire`, `{ registrationProof, serveEpoch, keeper: { id,
+    target: { owner, actor, lifecycleUid } } }`, where `id` is the keeper's fresh public key.
+  - **Host checks**, as for `retire` (`implementations/auth/src/service-manager-issuance.ts:211-235`):
+    the registration proof, the serve gate at that epoch, and the target owner against the
+    Manager's owner, with one addition: the target lifecycle is the current head for that
+    actor. The host does not read the Manager's asleep table. It trusts the serve gate, as
+    `retire` does.
+  - **Output:** `{ credentials: { presenceKeeper: <jwt> } }`, signed for `id` with the
+    `presence-keeper` profile.
+  - **Older host:** an older hosted side does not know the operation and refuses it as an
+    unknown operation. The sleep then stops at step 5 with "`<name>` cannot sleep: this Manager
+    could not get the right to keep its `asleep` record (`<error>`); it is still running". Nothing
+    else changes.
+- **The platform control door** (`implementations/auth/src/platform-control.ts:40-49`) admits
+  `manager-service-authority`, so a pooled Manager reaches `keepPresence` through it with no new
+  inner kind.
+
+The keeper credential is not bound to the agent's lifecycle and cannot consume, reply or read a
+DM. It is not an agent credential, and no second party holds the seat's own credential.
 
 The keeper is a separate connection with `registerPresence: false`, `consume: false` and
 `watchPresence: false` (options at `packages/core/src/endpoint-options.ts:341-344`), so it cannot
@@ -365,11 +492,11 @@ read, consume or reply as the agent. It writes one record every 2 s: the seat's 
 seat record, `status: "asleep"`, `asleepSince`, `wakeBy`, the seat's `lifecycleUid`, and no
 `runtime` (no process holds the connection; `runtime` is optional, SPEC §6 line 455).
 
-What stops the keeper writing another agent's record: the broker. Its credential carries one
-publish row, and SPEC §6 line 482 ("An instance MUST write only its own presence key") is held by
-the grant rather than by the writer's good behavior. A record it wrote for the wrong key would also
-be dropped by every reader, because `card.id` must equal the key
-(`packages/core/src/subjects.ts:569`).
+What stops the keeper writing another agent's record: the broker. Apart from `$JS.API` reads, its
+credential carries one publish row, and SPEC §6 ("An instance MUST write only its own presence
+key") is held by the grant rather than by the writer's good behavior. A record it wrote for the
+wrong key would also be dropped by every reader, because `card.id` must equal the key
+(`packages/core/src/subjects.ts:586`).
 
 On wake, the keeper is closed and its credential revoked before the agent's process runs again.
 For `stop`, that is before the relaunch. For `pause`, it is before `resume` (section 1, "A wake
@@ -383,13 +510,44 @@ each case, a peer sees the following:
 
 | Case | Who writes `asleep` | What a peer sees before it |
 |---|---|---|
-| Stopped seat (`stop`) | the keeper, after the exit is proved | the agent's last live record, then its graceful `offline` (`packages/core/src/endpoint-connection.ts:923-926`), for under one heartbeat (2 s) |
+| Stopped seat (`stop`) | the keeper, after the exit is proved | the agent's last live record, then its graceful `offline` (`packages/core/src/endpoint-connection.ts:927-929`), for under one heartbeat (2 s) |
 | Frozen seat the Manager paused (`pause`) | the keeper, once `pause` resolves | the agent's last live record, still inside the 6 s window, so no `offline` |
 | Frozen seat the runtime paused by itself | the keeper, once the runtime reports it (section 7). The report may come from the runtime's own polling, so its timing is not bounded by this design | `offline` from 6 s after the last heartbeat (`packages/core/src/endpoint-presence.ts:891`) until the report arrives. The hosted freeze measured `offline` 8 s after the freeze |
 | Frozen seat, at wake | the thawed agent itself, once it reconnects | the keeper's last `asleep` for up to 6 s, then `offline` if the reconnect takes longer. The hosted freeze measured idle again 2.5 s after the thaw |
+| Any sleeping seat while its Manager is down or being updated | nobody | `offline` from 6 s after the keeper's last write until the new Manager starts the keeper again (section 5). An ordinary `cotal update` of the Manager therefore shows every sleeping agent as `offline` for the length of the restart. The update report says so (section 5) |
 
 A frozen process cannot write its own record, the same as a stopped one. While the seat sleeps,
 the keeper is the only writer in every case, and after wake the agent is.
+
+### Messages to a sleeping agent
+
+Nothing about how messages are kept changes in this step. Each kind of message waits where it
+waits today for an offline lifecycle:
+
+| | Where it waits | For how long | Guarantee |
+|---|---|---|---|
+| DM, authenticated mesh | the lifecycle's `dm_<o>-<a>-<uid>` consumer, created by the provisioner with no `inactive_threshold` (`packages/core/src/streams.ts:388-394`, `packages/core/src/provision-resources.ts:99`). The DM stream keeps everything by default (`packages/core/src/backup-config.ts:240`) | until the lifecycle ends | at-least-once, acked when the agent surfaces it (`extensions/connector-core/src/agent.ts:742-756`) |
+| Durable-channel post or mention, authenticated mesh | the lifecycle's DLV subject (`packages/core/src/streams.ts:478-486`). Fan-out reads the members registry, not presence (`packages/core/src/endpoint-delivery-plane.ts:869-885`) | the newest 1,000 copies (`packages/core/src/backup-config.ts:208`, `:238`) | the same, with the stored-copies notice on wake (section 6) |
+| DM, open mesh | a consumer the seat creates itself, with a 600 s inactive threshold (`packages/core/src/endpoint-options.ts:43`, `:367`) | 600 s with no process bound. Then the next start creates a new one at the current sequence (`packages/core/src/endpoint-provisioning.ts:75-93`) | lost after ten minutes. **Sleep refuses on an open mesh** (section 1, step 2) |
+| Channel post, open mesh | nowhere: open mode is live-only (`packages/core/src/endpoint-consumers.ts:106-119`) | none | lost, as for any offline agent |
+
+On an open mesh sleep refuses rather than lose DMs. That is the smaller change. The alternative,
+a Manager-owned DM consumer with no threshold, would change open-mesh provisioning for every
+seat, and the open mesh has no provisioner today. A later step can take that alternative if
+open-mesh sleep is wanted.
+
+On the pause path a copy the frozen process received but had not surfaced passes its 60 s
+`ack_wait` (`packages/core/src/streams.ts:416`) and is redelivered after the thaw. The connector
+drops a copy whose id it has already ingested (`extensions/connector-core/src/agent.ts:240`).
+Whether that id cache covers a long freeze is checked by cell 15. A copy is never delivered to
+another run, because the DM frontier is per lifecycle (`packages/core/src/streams.ts:402-419`),
+DLV subjects are lifecycle-scoped (`:480-482`), and wake keeps the lifecycle UID.
+
+A sender is told the recipient is asleep. A new reader's `dm` returns the roster status as
+`recipientStatusAtSend` (`extensions/connector-core/src/agent-messaging.ts:392-415`), which then
+reads `asleep`, and `cotal_dm` and `cotal send` say "`<name>` is asleep; the message is stored and
+waits until it is woken". In this step nothing wakes an agent by itself. Only an explicit `wake`
+does.
 
 ## 3. Older readers, and the SPEC text
 
@@ -397,7 +555,7 @@ the keeper is the only writer in every case, and after wake the agent is.
 
 - **Older client (a reader from 0.113.0 on, where the shared row check landed in `29c67fee8e`;
   earlier readers were not checked).** `isPresenceRow` rejects an unknown status
-  (`packages/core/src/subjects.ts:538`, `:572`). The watch and the on-demand read drop the record
+  (`packages/core/src/subjects.ts:555`, `:589`). The watch and the on-demand read drop the record
   and emit a warning (`packages/core/src/endpoint-presence.ts:750-753`). A peer that had seen the
   agent keeps its last row until the sweep marks it `offline` after 6 s
   (`packages/core/src/endpoint-presence.ts:884-894`). A new peer never sees it, which is exactly
@@ -436,10 +594,10 @@ must decide which it means:
 | Meaning | Sites | `asleep` counts as |
 |---|---|---|
 | addressable: a DM, a mention, a name lookup | `extensions/connector-core/src/agent-messaging.ts:251-264`, `:360-414`; `packages/core/src/resolve.ts:91`, `:115`; `packages/core/src/endpoint-durable-backstop.ts:322-325` | present |
-| reachable now: a turn, an anycast holder, a seat read | `implementations/manager/src/manager.ts:1501`; `extensions/connector-core/src/agent.ts:981`, `:1009`; `packages/workspace/src/control/seat-presence.ts:9` | not live |
+| reachable now: a turn, an anycast holder, a seat read | `implementations/manager/src/manager.ts:1500`; `extensions/connector-core/src/agent.ts:981`, `:1009`; `packages/workspace/src/control/seat-presence.ts:9` | not live |
 | name occupancy | `implementations/manager/src/names-capacity.ts:144` | occupied |
-| readiness and resume proofs | `implementations/manager/src/readiness-wait.ts:99`; `implementations/manager/src/preserved-resume.ts:531`, `:562`, `:866`, `:1249` | not live (a process must prove itself) |
-| display | `implementations/cli/src/commands/who.ts`, `implementations/cli/src/commands/send.ts:553`, `packages/workspace/src/view/mesh-view.ts:639` | its own word |
+| readiness and resume proofs | `implementations/manager/src/readiness-wait.ts:99`; `implementations/manager/src/preserved-resume.ts:531`, `:562`, `:866`, `:1260` | not live (a process must prove itself) |
+| display | `implementations/cli/src/commands/who.ts`, `implementations/cli/src/commands/send.ts:554`, `packages/workspace/src/view/mesh-view.ts:639` | its own word |
 
 `toOffline` already drops the process-only fields (`packages/core/src/endpoint-presence.ts:840-842`).
 An `asleep` record carries none of them. A new reader treats an `asleep` record past the TTL as
@@ -582,7 +740,7 @@ An asleep row will be listed under its own heading as kept, not as a seat that e
 ### Dropped channel posts on wake
 
 Channel delivery keeps 1,000 copies per lifecycle and drops the oldest
-(`packages/core/src/backup-config.ts:205`, `:234`, measured in #10943). A seat already learns that a
+(`packages/core/src/backup-config.ts:208`, `:238`, measured in #10943). A seat already learns that a
 copy arrived on a full store: the delivery header carries the limit, and
 `m.info.pending >= limit - 1` raises `stored-copies-full`
 (`packages/core/src/endpoint-delivery-plane.ts:1126-1133`). That note is shown in `cotal_inbox`
@@ -615,9 +773,9 @@ The credential a wake depends on is the seat's own incarnation root. A user-auth
 delegated seat (SPEC 13.16) connect through 300 s bearers that they exchange themselves from their
 actor token. A delegated child receives that token in its handoff
 (`packages/core/src/managed-handoff.ts:21-34`). Every agent exchange stamps the incarnation's root
-on the bearer before signing it (`implementations/auth/src/service-exchange-routes.ts:282-285`,
+on the bearer before signing it (`implementations/auth/src/service-exchange-routes.ts:283-286`,
 through `implementations/auth/src/service.ts:1052-1054`). The bearer itself lasts 300 s at most
-(`implementations/auth/src/ledger.ts:798`). The root is not the owner's ledger grant, which carries
+(`implementations/auth/src/ledger.ts:807`). The root is not the owner's ledger grant, which carries
 no expiry and only admits or revokes. It is not the Manager's standing family either: those
 credentials last at most 24 h (`implementations/auth/src/service.ts:403-405`), and the Manager
 renews them for itself (`implementations/manager/src/credential-renewal.ts:667-700`). If that
@@ -632,7 +790,7 @@ spawn it again, so a new lifecycle starts. Until #10836 lands:
 
 - `sleep` reads the root's expiry and records `wakeBy` = expiry minus one hour. The Manager has no
   read of the root's expiry today (the exchange answer is `{ bearer, sentinelCreds, authority? }`,
-  `packages/core/src/auth-provider.ts:586-590`). The reader release adds an optional `rootExpiresAt`
+  `packages/core/src/auth-provider.ts:588-592`). The reader release adds an optional `rootExpiresAt`
   to the agent bearer exchange answer. An older auth service omits it, and `sleep` then refuses:
   "this Manager cannot tell when `<name>`'s credential expires, so it cannot sleep it safely;
   update the auth service".
