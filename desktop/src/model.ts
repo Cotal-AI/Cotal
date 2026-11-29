@@ -226,7 +226,15 @@ export function localOnlyLogoutConfirmationCopy(provider: string | undefined, fi
 }
 
 function cleanDetailText(text: string): string {
-  return text.replace(/\n*Next:\s*[\s\S]*$/i, "").replace(/`[^`]*`/g, "").replace(/\b(?:cotal|chmod|mv|pnpm|npm)\s+[^\n.]*/g, "").replace(/\s{2,}/g, " ").trim();
+  return text
+    .replace(/\n*Next:\s*[\s\S]*$/i, "")
+    .replace(/`[^`]*`/g, "")
+    .replace(/\b(?:cotal|chmod|mv|pnpm|npm)\s+[^\n.]*/g, "")
+    .replace(/https?:\/\/\S+/gi, "the account provider")
+    .replace(/(?:^|[\s(])(?:\/|~\/|[A-Za-z]:\\)\S+/g, " ")
+    .replace(/\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/gi, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
 }
 
 export function logoutFailureOutcome(
@@ -239,6 +247,13 @@ export function logoutFailureOutcome(
   const file = detailObj?.file;
   if (file === "account-spaces" || file === "meshes" || file === "daemon" || file === "session") {
     const cleanMsg = cleanDetailText(raw);
+    if (detailObj?.stateChanged === true) {
+      return {
+        summary: cleanMsg || "The local files can now be read, so nothing was changed. Sign out again if you still want to sign out.",
+        detail: "",
+        action: { kind: "none" },
+      };
+    }
     if (detailObj?.fixFailed === true) {
       return {
         summary: cleanMsg || "Cotal couldn't restore access to its files on this computer, so you're still signed in.",
@@ -253,12 +268,28 @@ export function logoutFailureOutcome(
         action: { kind: "fix-permissions", label: "Fix and sign out" },
       };
     }
+    if (detailObj?.fix === "damaged") {
+      return {
+        summary: cleanMsg || (file === "session"
+          ? "Cotal's saved sign-in on this computer is damaged, so it can't sign you out of your account."
+          : file === "daemon"
+          ? "The background service's records on this computer are damaged, so Cotal can't disconnect your spaces."
+          : "Cotal's list of your spaces on this computer is damaged, so it can't disconnect them."),
+        detail: "",
+        action: { kind: "local-only", label: "Sign out on this computer only", file },
+      };
+    }
     return {
-      summary: cleanMsg || (file === "session"
-        ? "Cotal's saved sign-in on this computer is damaged, so it can't sign you out of your account."
-        : "Cotal's list of your spaces on this computer is damaged, so it can't disconnect them."),
+      summary: "Cotal received an unsupported local-state recovery response, so you're still signed in.",
       detail: "",
-      action: { kind: "local-only", label: "Sign out on this computer only", file },
+      action: { kind: "none" },
+    };
+  }
+  if (detailObj && ("file" in detailObj || "fix" in detailObj) || (error instanceof DaemonRefusal && error.code === "UNSUPPORTED")) {
+    return {
+      summary: cleanDetailText(raw) || "Cotal received an unsupported local-state recovery response, so you're still signed in.",
+      detail: "",
+      action: { kind: "none" },
     };
   }
   const failedSpace = typeof detailObj?.failedSpace === "string" ? detailObj.failedSpace : undefined;

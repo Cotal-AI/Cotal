@@ -281,6 +281,40 @@ test("computer sign-out confirmation, signed-out account detection, and failed-d
     a => a.name,
   );
   assert.deepEqual(damagedOut.action, { kind: "local-only", label: "Sign out on this computer only", file: "meshes" });
+  const daemonDamagedOut = logoutFailureOutcome(
+    new DaemonRefusal("DEPENDENCY_UNAVAILABLE", "", undefined, undefined, { file: "daemon", fix: "damaged" }),
+    s => s,
+    a => a.name,
+  );
+  assert.equal(daemonDamagedOut.summary, "The background service's records on this computer are damaged, so Cotal can't disconnect your spaces.");
+  assert.deepEqual(daemonDamagedOut.action, { kind: "local-only", label: "Sign out on this computer only", file: "daemon" });
+  const stateChangedOut = logoutFailureOutcome(
+    new DaemonRefusal("DEPENDENCY_UNAVAILABLE", "The local files can now be read, so nothing was changed. Sign out again if you still want to sign out.", undefined, undefined, { file: "account-spaces", stateChanged: true }),
+    s => s,
+    a => a.name,
+  );
+  assert.deepEqual(stateChangedOut.action, { kind: "none" });
+  const unknownPairOut = logoutFailureOutcome(
+    new DaemonRefusal("DEPENDENCY_UNAVAILABLE", "generic text at /home/alice/.cotal/daemon", undefined, undefined, { file: "daemon", fix: "unknown-fix" }),
+    s => s,
+    a => a.name,
+  );
+  assert.equal(unknownPairOut.summary, "Cotal received an unsupported local-state recovery response, so you're still signed in.");
+  assert.deepEqual(unknownPairOut.action, { kind: "none" });
+  const unknownFileOut = logoutFailureOutcome(
+    new DaemonRefusal("UNSUPPORTED", "Cotal received an unsupported local-state recovery response, so you're still signed in.", undefined, undefined, { file: "other-file", fix: "permissions" }),
+    s => s,
+    a => a.name,
+  );
+  assert.equal(unknownFileOut.summary, "Cotal received an unsupported local-state recovery response, so you're still signed in.");
+  assert.deepEqual(unknownFileOut.action, { kind: "none" });
+  const pathStripped = logoutFailureOutcome(
+    new DaemonRefusal("DEPENDENCY_UNAVAILABLE", "failed reading /home/alice/.cotal/daemon/account-spaces.json for 123e4567-e89b-12d3-a456-426614174000"),
+    s => s,
+    a => a.name,
+  );
+  assert.ok(!pathStripped.detail.includes("/home/alice") && !pathStripped.detail.includes("123e4567"), "Details strips paths and UUIDs");
   assert.equal(localOnlyLogoutConfirmationCopy("https://cotal.cloud/api/auth", "meshes"), "Those spaces stay listed in Cotal Cloud until you remove this computer there.");
+  assert.equal(localOnlyLogoutConfirmationCopy("https://cotal.cloud/api/auth", "daemon"), "Those spaces stay listed in Cotal Cloud until you remove this computer there.");
   assert.equal(localOnlyLogoutConfirmationCopy("https://example.com/api/auth", "session"), "Your sign-in stays active in example.com until you sign out there.");
 });

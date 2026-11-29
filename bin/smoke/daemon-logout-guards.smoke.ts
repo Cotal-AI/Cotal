@@ -15,7 +15,7 @@
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { connect as netConnect, type AddressInfo, type Socket } from "node:net";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
@@ -25,7 +25,7 @@ import { peerCredentials } from "@cotal-ai/seat";
 import { loadIdpSession, normalizeIdpUrl, saveIdpSession } from "@cotal-ai/auth";
 import { meshFile, recordMesh, spaceSegment } from "@cotal-ai/workspace";
 import { skipSuite } from "@cotal-ai/smoke-kit";
-import { runDesktopBridge } from "../daemon/desktop.js";
+import { runDesktopBridge, sanitizeDesktopLogoutError } from "../daemon/desktop.js";
 import { daemonPaths } from "../daemon/endpoint.js";
 import { personStopped, unitReceiptFile } from "../daemon/install.js";
 import { serveDaemon } from "../daemon/server.js";
@@ -363,6 +363,49 @@ try {
   } finally {
     rmSync(brokenMesh, { force: true });
   }
+  // G8d (B4a & B4b): another account's damaged manager-cleanup.json never blocks this account's sign-out; this account's own damaged manager-cleanup.json names that file (never daemon directory + chmod) and its printed step lets retry sign out.
+  const foreignDir = join(daemonRoot, spaceSegment("foreign-acct-space"));
+  mkdirSync(foreignDir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(foreignDir, "manager-cleanup.json"), "{foreign-corrupt-cleanup", { mode: 0o600 });
+  try {
+    seedMeshAndSession(true);
+    const beforeB4a = signOutRequests;
+    const g8dForeign = await runLogoutCli(["--idp", idpUrl, "--json"]);
+    check("G8d-foreign another account's damaged manager-cleanup.json does not block this account's sign-out",
+      g8dForeign.code === 0
+      && signOutRequests === beforeB4a + 1
+      && loadIdpSession(home, idpUrl) === undefined
+      && readFileSync(join(foreignDir, "manager-cleanup.json"), "utf8") === "{foreign-corrupt-cleanup",
+      g8dForeign);
+  } finally {
+    rmSync(foreignDir, { recursive: true, force: true });
+  }
+
+  seedMeshAndSession(true);
+  // Remove space from savedSpaces so targetSpacesForLogout enters the user-auth status check on this account's space.
+  rmSync(accountSpacesFile, { force: true });
+  const ownCleanupFile = join(daemonSpaceDir, "manager-cleanup.json");
+  writeFileSync(ownCleanupFile, "{own-corrupt-cleanup", { mode: 0o600 });
+  try {
+    const g8dOwn = await runLogoutCli(["--idp", idpUrl, "--json"]);
+    const msgOwn = String(g8dOwn.doc?.error?.message ?? "");
+    const remOwn = String(g8dOwn.doc?.error?.remedy ?? "");
+    check("G8d-own own space's damaged manager-cleanup.json names that file with mv remedy and never blames daemon directory",
+      g8dOwn.code === 2
+      && msgOwn.includes(ownCleanupFile)
+      && !msgOwn.includes("daemon directory")
+      && !remOwn.includes("chmod u+rwx")
+      && remOwn.includes("mv "),
+      g8dOwn);
+    const fixOwn = runPrintedRemedyStep(remOwn);
+    const retryOwn = await runLogoutCli(["--idp", idpUrl, "--json"]);
+    check("G8d-own-retry running printed manager-cleanup remedy lets retry sign out",
+      fixOwn.status === 0 && retryOwn.code === 0 && loadIdpSession(home, idpUrl) === undefined,
+      { fixOwn, retryOwn });
+  } finally {
+    rmSync(ownCleanupFile, { force: true });
+    rmSync(`${ownCleanupFile}.bak`, { force: true });
+  }
   seedMeshAndSession(true);
 
   await daemon.close();
@@ -627,7 +670,7 @@ try {
     }
   }
 
-  // G10c: When fixPermissions cannot fix the file (e.g. symlink at account-spaces.json refused), bridge returns fixFailed: true with plain words and no command/path.
+  // G10c: When fixPermissions encounters a symlink pointing outside COTAL_HOME, it refuses without changing target mode or clearing login.
   seedMeshAndSession(true);
   mkdirSync(daemonRoot, { recursive: true, mode: 0o700 });
   rmSync(accountSpacesFile, { force: true });
@@ -636,17 +679,64 @@ try {
   symlinkSync(targetUnreadable, accountSpacesFile);
   try {
     const failedFix = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true, fixPermissions: true });
-    check("G10c Desktop bridge failed permission fix reports fixFailed in plain words with no command or path",
+    const outsideMode = lstatSync(targetUnreadable).mode & 0o777;
+    check("G10c Desktop bridge symlink outside home refuses fixPermissions without touching target mode or login",
       failedFix.ok === false
       && failedFix.error?.detail?.file === "account-spaces"
       && failedFix.error?.detail?.fixFailed === true
+      && outsideMode === 0o000
       && bridgeReplyClean(failedFix)
       && loadIdpSession(home, idpUrl) !== undefined,
-      failedFix);
+      { failedFix, outsideMode });
   } finally {
     try { chmodSync(targetUnreadable, 0o600); } catch {}
     rmSync(accountSpacesFile, { force: true });
     rmSync(targetUnreadable, { force: true });
+  }
+
+  // G10d: When the local state changed before fixPermissions was pressed (either now readable, or now damaged), nothing is changed and the new state is shown without signing out.
+  seedMeshAndSession(true);
+  try {
+    const beforeReadableStateReqs = signOutRequests;
+    const stateNowReadable = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true, fixPermissions: true });
+    check("G10d-readable state changed to readable before fixPermissions changes nothing and does not sign out",
+      stateNowReadable.ok === false
+      && stateNowReadable.error?.detail?.stateChanged === true
+      && signOutRequests === beforeReadableStateReqs
+      && bridgeReplyClean(stateNowReadable)
+      && loadIdpSession(home, idpUrl) !== undefined,
+      stateNowReadable);
+
+    writeFileSync(accountSpacesFile, "{became-damaged", { mode: 0o600 });
+    const stateNowDamaged = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true, fixPermissions: true });
+    check("G10d-damaged state changed to damaged before fixPermissions changes nothing and returns the new damaged state",
+      stateNowDamaged.ok === false
+      && stateNowDamaged.error?.detail?.file === "account-spaces"
+      && stateNowDamaged.error?.detail?.fix === "damaged"
+      && signOutRequests === beforeReadableStateReqs
+      && readFileSync(accountSpacesFile, "utf8") === "{became-damaged"
+      && bridgeReplyClean(stateNowDamaged)
+      && loadIdpSession(home, idpUrl) !== undefined,
+      stateNowDamaged);
+  } finally {
+    rmSync(accountSpacesFile, { force: true });
+  }
+
+  // G10e (B5): stopped-service disconnect failure never prints daemon service-disconnect/setup/status and includes --idp on non-Cloud retry.
+  seedMeshAndSession(true);
+  chmodSync(daemonSpaceDir, 0o500);
+  try {
+    const g10e = await runLogoutCli(["--idp", idpUrl, "--json"]);
+    const rem10e = String(g10e.doc?.error?.remedy ?? "");
+    check("G10e stopped-service disconnect failure remedy omits daemon service-disconnect and includes --idp",
+      g10e.code === 2
+      && !rem10e.includes("service-disconnect")
+      && !rem10e.includes("daemon setup")
+      && rem10e.includes(`cotal logout --idp ${idpUrl}`)
+      && loadIdpSession(home, idpUrl) !== undefined,
+      g10e);
+  } finally {
+    chmodSync(daemonSpaceDir, 0o700);
   }
 
   // G11: Desktop bridge damaged account-spaces, meshes, and daemon -> structured {file, fix:"damaged"}, never moves the file, and localOnly signs out on this computer without moving .bak or contacting IdP.
@@ -707,10 +797,11 @@ try {
     const beforeDaemonDamagedReqs = signOutRequests;
     const refusedDaemonDamaged = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true });
     const localDaemonOut = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true, localOnly: true });
-    check("G11d Desktop bridge damaged daemon folder returns {file:'daemon', fix:'damaged'} and localOnly clears login without moving daemon file",
+    check("G11d Desktop bridge damaged daemon folder returns {file:'daemon', fix:'damaged'} with exact sentence and localOnly clears login without moving daemon file",
       refusedDaemonDamaged.ok === false
       && refusedDaemonDamaged.error?.detail?.file === "daemon"
       && refusedDaemonDamaged.error?.detail?.fix === "damaged"
+      && refusedDaemonDamaged.error?.message === "The background service's records on this computer are damaged, so Cotal can't disconnect your spaces."
       && bridgeReplyClean(refusedDaemonDamaged)
       && localDaemonOut.ok === true
       && localDaemonOut.result?.localLoginCleared === true
@@ -740,6 +831,26 @@ try {
     && !existsSync(join(home, "idp-sessions.json.bak"))
     && loadIdpSession(home, idpUrl) === undefined,
     localSessOut);
+
+  // G13 (9th pair): unknown {file, fix} pair refuses as UNSUPPORTED rather than falling back to the generic sentence.
+  const unknownFixSanitized = sanitizeDesktopLogoutError({
+    code: "DEPENDENCY_UNAVAILABLE",
+    outcome: "refused",
+    message: "raw local error at /secret/path",
+    detail: { file: "daemon", fix: "unknown-fix" },
+  });
+  const unknownFileSanitized = sanitizeDesktopLogoutError({
+    code: "DEPENDENCY_UNAVAILABLE",
+    outcome: "refused",
+    message: "raw local error at /secret/path",
+    detail: { file: "unknown-file", fix: "permissions" },
+  });
+  check("G13 unknown {file, fix} pair refuses as UNSUPPORTED rather than falling back to the generic sentence",
+    unknownFixSanitized.code === "UNSUPPORTED"
+    && unknownFileSanitized.code === "UNSUPPORTED"
+    && !String(unknownFixSanitized.message).includes("/secret/path")
+    && !String(unknownFileSanitized.message).includes("/secret/path"),
+    { unknownFixSanitized, unknownFileSanitized });
 } finally {
   await daemon?.close().catch(() => {});
   idpServer.close();

@@ -6,7 +6,7 @@ import { computerName } from "./name-validation.js";
 import { arch, platform, release, totalmem } from "node:os";
 import type { Readable, Writable } from "node:stream";
 import { CommandFailure, homeCotalDir, readLocalRecordSource, readUpdateSettings, setUpdateSetting } from "@cotal-ai/workspace";
-import { normalizeIdpUrl, signedInMachineAccounts } from "@cotal-ai/auth";
+import { loadIdpSession, normalizeIdpUrl, signedInMachineAccounts } from "@cotal-ai/auth";
 import { daemonConnectionLost, loginViaDaemon, updateViaDaemon, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal } from "./endpoint.js";
 import { applyInstall, applyUninstall, installationOwner, installedDaemonIdentity, personStopped, planUninstall, preflightInstalledDaemon, startInstalled, stopInstalled } from "./install.js";
@@ -299,10 +299,14 @@ async function servicePower(req: Extract<DesktopRequest, { op: "stop" | "start" 
   }
 }
 
-function stoppedServiceAccountDetail(home: string | undefined): { readonly idpUrl: string; readonly sub: string } | undefined {
+function stoppedServiceAccountDetail(home: string | undefined): { readonly idpUrl: string; readonly label?: string } | undefined {
   try {
-    const accounts = signedInMachineAccounts(home ?? homeCotalDir());
-    return accounts.length === 1 ? { idpUrl: accounts[0]!.idpUrl, sub: accounts[0]!.sub } : undefined;
+    const resolved = home ?? homeCotalDir();
+    const accounts = signedInMachineAccounts(resolved);
+    if (accounts.length !== 1) return undefined;
+    const idpUrl = accounts[0]!.idpUrl;
+    const label = loadIdpSession(resolved, idpUrl)?.label;
+    return { idpUrl, ...(label && label.trim() ? { label: label.trim() } : {}) };
   } catch { return undefined; }
 }
 
@@ -327,11 +331,19 @@ function stripDesktopSensitiveText(text: string): string {
     .trim();
 }
 
-function sanitizeDesktopLogoutError(err: LogoutErrorEnvelope | Extract<DaemonResponse, { readonly ok: false }>["error"]): Record<string, unknown> {
+export function sanitizeDesktopLogoutError(err: LogoutErrorEnvelope | Extract<DaemonResponse, { readonly ok: false }>["error"]): Record<string, unknown> {
   const detailRaw = "detail" in err && err.detail && typeof err.detail === "object" ? err.detail as Record<string, unknown> : undefined;
   const file = detailRaw?.file;
   if (file === "account-spaces" || file === "meshes" || file === "daemon" || file === "session") {
     const noun = desktopLocalStateNoun(file);
+    if (detailRaw?.stateChanged === true) {
+      return {
+        code: err.code,
+        ...("outcome" in err && err.outcome ? { outcome: err.outcome } : {}),
+        message: "The local files can now be read, so nothing was changed. Sign out again if you still want to sign out.",
+        detail: { file, stateChanged: true } satisfies LogoutLocalStateDetail,
+      };
+    }
     if (detailRaw?.fixFailed === true) {
       return {
         code: err.code,
@@ -340,17 +352,33 @@ function sanitizeDesktopLogoutError(err: LogoutErrorEnvelope | Extract<DaemonRes
         detail: { file, fixFailed: true } satisfies LogoutLocalStateDetail,
       };
     }
-    const fix = detailRaw?.fix === "permissions" ? "permissions" : "damaged";
+    const fix = detailRaw?.fix;
+    if (fix !== "permissions" && fix !== "damaged") {
+      return {
+        code: "UNSUPPORTED",
+        outcome: "refused",
+        message: "Cotal received an unsupported local-state recovery response, so you're still signed in.",
+      };
+    }
     const message = fix === "permissions"
       ? `Cotal can't read ${noun}, so it couldn't sign out.`
       : file === "session"
       ? "Cotal's saved sign-in on this computer is damaged, so it can't sign you out of your account."
+      : file === "daemon"
+      ? "The background service's records on this computer are damaged, so Cotal can't disconnect your spaces."
       : "Cotal's list of your spaces on this computer is damaged, so it can't disconnect them.";
     return {
       code: err.code,
       ...("outcome" in err && err.outcome ? { outcome: err.outcome } : {}),
       message,
       detail: { file, fix } satisfies LogoutLocalStateDetail,
+    };
+  }
+  if (detailRaw && ("file" in detailRaw || "fix" in detailRaw)) {
+    return {
+      code: "UNSUPPORTED",
+      outcome: "refused",
+      message: "Cotal received an unsupported local-state recovery response, so you're still signed in.",
     };
   }
   if (typeof detailRaw?.failedSpace === "string") {

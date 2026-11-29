@@ -147,7 +147,7 @@ async function app(options: { logoutError?: Frame["error"] | ((r: Request & Reco
         options.account = { idpUrl: r.idp ?? COTAL_CLOUD_IDP, mode: "signed-out", hostSupport: "unknown", spaces: [] };
         return ok({ idp: r.idp ?? COTAL_CLOUD_IDP, localLoginCleared: true, idpSessionRevoked: !(r as Record<string, unknown>).localOnly, disconnectedSpaces: ["team"] });
       }
-      if (stopped) return { v: 1, event: "result", ok: false, error: { code: "NOT_RUNNING", message: "The background service is installed but stopped. Choose Start service to start it.", ...(stoppedByYou ? { detail: { installed: true, stopped: "by-you", ...(options.account?.mode !== "signed-out" ? { account: { idpUrl: String(options.account?.idpUrl ?? COTAL_CLOUD_IDP), sub: String(options.account?.sub ?? "user-1") } } : {}) } } : {}) } } satisfies Frame;
+      if (stopped) return { v: 1, event: "result", ok: false, error: { code: "NOT_RUNNING", message: "The background service is installed but stopped. Choose Start service to start it.", ...(stoppedByYou ? { detail: { installed: true, stopped: "by-you", ...(options.account?.mode !== "signed-out" ? { account: { idpUrl: String(options.account?.idpUrl ?? COTAL_CLOUD_IDP) } } : {}) } } : {}) } } satisfies Frame;
       const statusPayload = () => ({ ...(options.recovery ? { recovery: { reason: "another-installation", owner: { kind: "cli" } } } : {}), account: options.account ? { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "static", hostSupport: "none", spaces: [], ...options.account } : undefined, state: "ready", version: options.mismatch ? "old" : (options.appVersion ?? "test"), update: update ?? (options.registryLatest ? { channel: "desktop", current: options.appVersion ?? "test", latest: options.registryLatest, automatic: false, notify: true, lastResult: "available" } : undefined), managers: options.seedFailed ? [{ space: "team", state: "refused", restarts: 0, hostingIntent: true, reason: SEED_REASON, next: "correct the connector cause, run `cotal ext seed --repair` with the daemon's installed CLI, then retry setup; the daemon will retry automatically" }] : options.managerRefused ? [{ space: "team", state: "refused", restarts: 3, reason: "Manager cleanup identity differs from its recorded instance", next: "inspect the registration, then run `cotal endpoint deregister manager i-old --space team --yes`" }] : options.managerStarting ? [{ space: "team", state: "starting", reason: options.managerStarting.reason, observedAt: new Date(now - options.managerStarting.startedAgoMs).toISOString() }] : connected ? [manager] : [] });
       if (r.op === "status-watch") {
         if (options.interrupted) return { v: 1, event: "result", ok: false, error: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." } };
@@ -1551,7 +1551,7 @@ test("sign-out damaged local files offer Sign out on this computer only with exp
   for (const [file, expectedSummary, expectedConfirm] of [
     ["account-spaces", "Cotal's list of your spaces on this computer is damaged, so it can't disconnect them.", "Those spaces stay listed in Cotal Cloud until you remove this computer there."],
     ["meshes", "Cotal's list of your spaces on this computer is damaged, so it can't disconnect them.", "Those spaces stay listed in Cotal Cloud until you remove this computer there."],
-    ["daemon", "Cotal's list of your spaces on this computer is damaged, so it can't disconnect them.", "Those spaces stay listed in Cotal Cloud until you remove this computer there."],
+    ["daemon", "The background service's records on this computer are damaged, so Cotal can't disconnect your spaces.", "Those spaces stay listed in Cotal Cloud until you remove this computer there."],
     ["session", "Cotal's saved sign-in on this computer is damaged, so it can't sign you out of your account.", "Your sign-in stays active in Cotal Cloud until you sign out there."],
   ] as const) {
     const a = await app({
@@ -1578,4 +1578,19 @@ test("sign-out damaged local files offer Sign out on this computer only with exp
       assert.equal(a.node("connection-title").textContent, "You signed out");
     } finally { a.dom.window.close(); }
   }
+  const unknownPairApp = await app({
+    installed: true,
+    connected: true,
+    account: { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "account", hostSupport: "supported", spaces: [{ space: "team", label: "My team", desired: true, observed: "connected" }] },
+    logoutError: () => ({ code: "UNSUPPORTED", message: "Cotal received an unsupported local-state recovery response, so you're still signed in.", detail: { file: "unknown-file", fix: "unknown-fix" } }),
+  });
+  try {
+    await unknownPairApp.click("view-settings");
+    await unknownPairApp.click("settings-signout");
+    await unknownPairApp.click("account-confirm");
+    assert.equal(unknownPairApp.node("account-outcome").textContent, "Cotal received an unsupported local-state recovery response, so you're still signed in.");
+    assert.equal(unknownPairApp.node("account-outcome-retry").hidden, true);
+    assert.equal(unknownPairApp.node("account-outcome-back").hidden, false);
+    assert.equal(unknownPairApp.node("account-outcome-back").textContent, "Done");
+  } finally { unknownPairApp.dom.window.close(); }
 });
