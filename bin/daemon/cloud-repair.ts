@@ -6,12 +6,14 @@
  * runs the same Repair plan the app and `cotal daemon repair` run, in two phases: `plan` answers the
  * steps and a digest, and `apply` runs that plan only while its digest still matches.
  *
- * - A request acts for the account it came from: its own spaces and its own sign-in. Steps about the
- *   background service itself are shared by every account on this computer.
- * - Only the steps in `REMOTE_STEPS` run from the account. Any other step, including one added to
- *   Repair later, is answered `needs-this-computer` until it is listed here. Moving, setting up or
- *   starting the service are not listed: they would stop or replace the process that runs the
- *   request. Reset is never accepted.
+ * - A request acts for the account it came from: the spaces this computer holds for it by its own
+ *   custody records, and its own sign-in. What the account's document lists never widens that.
+ *   Steps about the background service itself are shared by every account on this computer.
+ * - Only the steps in `REMOTE_STEPS` run from the account: starting stopped spaces and removing an
+ *   old registration. Any other step, including one added to Repair later, is answered
+ *   `needs-this-computer` until it is listed here. Moving, setting up, starting or refreshing the
+ *   service are not listed: each one stops or replaces the process that runs the request. Reset is
+ *   never accepted.
  * - The service takes the account's word for a consent. It does not see a person agree.
  * - Each account keeps the last revision it handled (`repair.json` beside its computer identity).
  *   The run in progress is saved before it starts, and nothing runs when that save fails. With no
@@ -25,7 +27,7 @@
  *   own words never leave this computer.
  */
 import { dirname, join } from "node:path";
-import { readFileSync } from "node:fs";
+import { closeSync, constants, fsyncSync, openSync, readFileSync } from "node:fs";
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
 import { REPAIR_CONSENTS, scopePlan, type AppliedStep, type RepairConsent, type RepairPlan, type RepairResult, type RepairScope, type RepairStep } from "./repair.js";
 
@@ -36,8 +38,10 @@ export const ACK_MAX_CHARS = 300;
 /** The ack's share of the heartbeat, whose whole body must stay under 16384 bytes. */
 export const ACK_MAX_BYTES = 6144;
 
-/** The steps a request from the account may run. A step is local-only until it is listed here. */
-export const REMOTE_STEPS: ReadonlySet<string> = new Set(["agent-apps", "spaces", "stale-registration"]);
+/** The steps a request from the account may run. A step is local-only until it is listed here.
+ *  `agent-apps` is not listed: its fix is a service refresh that rewrites the unit and restarts the
+ *  service, which from inside the service stops the process running the request. */
+export const REMOTE_STEPS: ReadonlySet<string> = new Set(["spaces", "stale-registration"]);
 
 export type CloudRepairRequest =
   | { readonly revision: number; readonly request: "plan" }
@@ -110,13 +114,13 @@ const HERE = "The background service needs a change made on this computer.";
 const FOUND: Record<string, Partial<Record<string, string>> & { readonly other: string }> = {
   "service-owner": { ok: "This copy of Cotal runs the background service.", other: HERE },
   "service-running": { ok: "The background service is running.", other: HERE },
-  "agent-apps": { ok: "The background service finds your agent apps.", fix: "The background service has not found your agent apps.", other: "The background service could not check your agent apps." },
+  "agent-apps": { ok: "The background service finds your agent apps.", other: "The background service has not found your agent apps." },
+  connectors: { ok: "The agent app connections on this computer are set up.", other: "The agent app connections on this computer need setting up again." },
   spaces: { ok: "Every space on this computer is running.", other: "Some spaces have stopped on this computer." },
   "stale-registration": { other: "An old registration of this computer is still in this space." },
   account: { other: "Sign in again on this computer to keep using it from your spaces." },
 };
 const CHANGE: Record<string, string> = {
-  "agent-apps": "Let the background service find your agent apps.",
   spaces: "Start those spaces again.",
   "stale-registration": "Remove the old registration.",
 };
@@ -133,8 +137,9 @@ function foundWords(step: RepairStep): string {
 export function ackStep(step: RepairStep | AppliedStep, spaceId: (slug: string) => string | undefined): AckStep {
   const shown = remoteStep(step);
   const change = shown.outcome === "fix" ? (shown.step === "stale-registration" && shown.disconnected ? "Remove the old registration. This space stays disconnected from this computer." : CHANGE[shown.step]) : undefined;
-  const space = shown.space === undefined ? undefined : spaceId(shown.space);
-  const spaces = shown.spaces?.flatMap(slug => { const id = spaceId(slug); return id ? [id] : []; });
+  const known = (id: string | undefined) => id !== undefined && id.length <= ACK_MAX_CHARS ? id : undefined;
+  const space = shown.space === undefined ? undefined : known(spaceId(shown.space));
+  const spaces = shown.spaces?.flatMap(slug => { const id = known(spaceId(slug)); return id ? [id] : []; });
   const applied = step as AppliedStep;
   return {
     step: shown.step, outcome: shown.outcome, found: foundWords(shown),
@@ -192,6 +197,14 @@ type Pending = CloudRepairRequest | { readonly revision: number; readonly reques
 type Outcome = { readonly ack: Omit<RepairAck, "revision" | "completedAt">; readonly keep: boolean };
 const applyKey = (request: Extract<CloudRepairRequest, { request: "apply" }>) => `${request.digest}:${[...request.consent].sort().join(",")}`;
 
+/** Flush a written record and its folder, so a power cut can't bring back the record before it. */
+function flush(file: string): void {
+  const sync = (path: string, flags: number) => { const fd = openSync(path, flags); try { fsyncSync(fd); } finally { closeSync(fd); } };
+  sync(file, constants.O_RDONLY);
+  // Windows can't open a folder to flush it; its rename is already written through.
+  if (process.platform !== "win32") sync(dirname(file), constants.O_RDONLY);
+}
+
 /** Each account's `repair.json`, read once and kept in memory. A run this service started and never
  *  finished (it restarted) is handed to `interrupted` once, to be answered and never run again. */
 function repairRecords(log: ((line: string) => void) | undefined, interrupted: (key: string, revision: number) => void) {
@@ -209,11 +222,12 @@ function repairRecords(log: ((line: string) => void) | undefined, interrupted: (
       }
       return found;
     },
-    /** Save the record. False when it could not be written, so the caller runs nothing. */
+    /** Save the record, flushed to disk with its folder. False when it could not be written, so the
+     *  caller runs nothing. */
     save(key: string, next: Omit<StoredRecord, "v">): boolean {
       const { file } = records.get(key)!;
       const stored: StoredRecord = { v: 1, handled: next.handled, ...(next.inProgress !== undefined ? { inProgress: next.inProgress } : {}), ...(next.ack ? { ack: next.ack } : {}) };
-      try { mkSecretDir(dirname(file)); writeSecretFileAtomic(file, JSON.stringify(stored)); }
+      try { mkSecretDir(dirname(file)); writeSecretFileAtomic(file, JSON.stringify(stored)); flush(file); }
       catch { log?.("cloud repair: could not save the handled revision"); records.set(key, { ...records.get(key)!, ...stored }); return false; }
       records.set(key, { ...stored, file, known: true });
       return true;

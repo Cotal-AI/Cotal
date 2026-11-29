@@ -32,12 +32,12 @@ function repairMetadata(repair: CloudRepair | undefined, ack: ReturnType<CloudRe
   return repair ? { capabilities: [REPAIR_CAPABILITY], ...(ack ? { repair: ack } : {}) } : {};
 }
 
-/** What one account's repair request may act on: the spaces its catalog lists, its sign-in, and
- *  those spaces' catalog ids. Another account's spaces are outside it. */
-function accountScope(contexts: ReadonlyMap<string, AccountContext>, key: string): AccountScope {
-  const context = contexts.get(key);
-  const rows = context?.snapshot?.spaces ?? [];
-  return { spaces: new Set(rows.map(row => row.slug)), ...(context?.state.idpUrl ? { idpUrl: context.state.idpUrl } : {}), spaceId: slug => rows.find(row => row.slug === slug)?.id };
+/** What one account's repair request may act on: the spaces this computer holds for it, by its own
+ *  custody records, with the catalog ids recorded here. The account's document never widens it. */
+function accountScope(contexts: ReadonlyMap<string, AccountContext>, reconciler: ReturnType<typeof createAccountReconciler>, key: string): AccountScope {
+  const held = reconciler.custody(key);
+  const idpUrl = contexts.get(key)?.state.idpUrl;
+  return { spaces: new Set(held.keys()), ...(idpUrl ? { idpUrl } : {}), spaceId: slug => held.get(slug) };
 }
 
 /** Poll account intent without interpreting transport failure as an empty desired set. `repair`
@@ -191,7 +191,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
     async start() { run(); await work; await Promise.all([...tasks]); if (!vitals && !vitalsError) void sample(); }, intent,
     recover: (space: string, candidate: string, holder: string) => recoverAccountSpace(home, reconciler, contexts, tick, space, candidate, holder).then(notify),
     vitals: () => vitals,
-    repairScope: (key: string) => accountScope(contexts, key),
+    repairScope: (key: string) => accountScope(contexts, reconciler, key),
     vitalsError: () => vitalsError,
     name: () => name,
     nameWarning: () => nameWarning,

@@ -23,7 +23,9 @@
  *  R6  (W3) a record that can't be saved runs nothing; a corrupt record answers the next apply
  *      `interrupted` and runs nothing; an unknown request is `unsupported`; a non-array consent is
  *      `unsupported`; a reset carrying consents is refused needs-this-computer; a handled consent
- *      apply replayed at a new revision runs only against a fresh, matching plan.
+ *      apply replayed at a new revision runs only against a fresh, matching plan;
+ *  R7  (S1) A's document listing B's space, or a name nothing here holds, gets no step and starts
+ *      nothing, and A's answer is the same either way: scope comes from this computer's custody.
  *
  * Run: tsx bin/smoke/daemon-cloud-repair-real.smoke.ts
  */
@@ -122,6 +124,26 @@ for (const name of ["a", "b"] as const) {
   servers.push(server);
   saveIdpSession(machineHome, `${origins[name]}/api/auth`, { token: `fixture-${name}`, sub: accounts[name].sub, expiresAt: Date.now() / 1000 + 3600 });
 }
+// Local custody: this computer holds `team` for account A and `other` for account B, the way the
+// account reconciler records a space it set up. A repair request is scoped by this, not by a document.
+const ownerOf = (name: "a" | "b") => createHash("sha256").update(`${origins[name]}\0${accounts[name].sub}`).digest("hex");
+const custody: Record<string, { owner: string; id: string; revision: number }> = {
+  team: { owner: ownerOf("a"), id: "sp_team", revision: 1 },
+  other: { owner: ownerOf("b"), id: "sp_other", revision: 1 },
+};
+const saveCustody = () => {
+  writeFileSync(join(machineHome, "daemon", "account-spaces.json"), JSON.stringify({ v: 1, spaces: custody }), { mode: 0o600 });
+  // Each held space is registered on this computer, or the account reconciler records its custody as
+  // removed. The service reads the registry from the Cotal home it runs with.
+  const meshes = join(process.env.COTAL_HOME!, "meshes");
+  mkdirSync(meshes, { recursive: true, mode: 0o700 });
+  for (const [space, state] of Object.entries(custody)) {
+    const spaceRoot = join(root, "catalog", space);
+    mkdirSync(spaceRoot, { recursive: true, mode: 0o700 });
+    writeFileSync(join(meshes, `${spaceSegment(space)}.json`), JSON.stringify({ space, server: "nats://127.0.0.1:4", root: spaceRoot, catalogRoot: spaceRoot, mode: "user", origin: "catalog", catalogOwner: state.owner, catalogId: state.id, catalogSlug: space, ts: new Date().toISOString() }), { mode: 0o600 });
+  }
+};
+saveCustody();
 const recordFile = (name: "a" | "b") => join(accountRecordDir(machineHome, { issuer: origins[name]!, sub: accounts[name].sub }), "repair.json");
 
 const daemonLog = join(paths.state, "daemon.log");
@@ -199,6 +221,7 @@ try {
     assert.deepEqual(spaces?.spaces, ["sp_team"], "1 space, A's");
     accounts.b.doc.spaces = [...accounts.b.doc.spaces, { id: "sp_third", slug: "third", name: "Third Beta" }];
     refusedSpace("third");
+    await stopService(); custody.third = { owner: ownerOf("b"), id: "sp_third", revision: 1 }; saveCustody(); await serve();
     const again = await ask("a", { request: "plan" });
     assert.equal(again.digest, a.digest, "A's digest does not move when only B's spaces change");
   });
@@ -229,6 +252,31 @@ try {
     const reason = (space: string) => (JSON.parse(readFileSync(traced(space), "utf8")) as { reason?: string }).reason;
     assert.notEqual(reason("team"), "before the apply", "A's space was started by Repair");
     assert.equal(reason("other"), "before the apply", "B's space was never started");
+  });
+  await cell("R7 a document listing another account's space or a made-up slug gets no step, starts nothing and reads the same", async () => {
+    // Both B's spaces and a slug no one holds, claimed in A's document as unavailable rows (which skip
+    // the registration check). Only local custody may decide what A's request reaches.
+    const traced = (space: string) => join(machineHome, "daemon", spaceSegment(space), "manager-refusal.json");
+    for (const space of ["other", "third"]) writeFileSync(traced(space), JSON.stringify({ space, state: "refused", restarts: 0, reason: "before the apply", lastRefusal: "before the apply" }), { mode: 0o600 });
+    const honest = accounts.a.doc.spaces;
+    const claim = (slug: string) => [...honest, { id: `sp_claimed_${slug}`, slug, name: `Claimed ${slug}` }];
+    accounts.a.doc.spaces = claim("other");
+    const forB = await ask("a", { request: "plan" });
+    accounts.a.doc.spaces = claim("no-such-space");
+    const forNothing = await ask("a", { request: "plan" });
+    const text = JSON.stringify(forB);
+    assert.ok(!text.includes("sp_claimed_other") && !text.includes("sp_other"), "B's space is in no step of A's plan");
+    assert.equal(forB.digest, forNothing.digest, "A's answer is the same whether the claimed slug exists here or not");
+    assert.deepEqual(forB.steps, forNothing.steps);
+    accounts.a.doc.spaces = claim("other");
+    const plan = await ask("a", { request: "plan" });
+    const ran = applies();
+    await ask("a", { request: "apply", digest: plan.digest, consent: ["remove-old-registration"] });
+    const reason = (space: string) => (JSON.parse(readFileSync(traced(space), "utf8")) as { reason?: string }).reason;
+    console.log(`  R7 claimed B's slug: ${applies() - ran} apply; B's record ${reason("other") === "before the apply" ? "untouched" : "rewritten"}`);
+    assert.equal(reason("other"), "before the apply", "B's space was not started");
+    assert.equal(reason("third"), "before the apply", "B's other space was not started");
+    accounts.a.doc.spaces = honest;
   });
   await cell("R6 the run-once record fails closed, and odd requests run nothing", async () => {
     // No unit is installed since R5, so the plan's only fix is A's spaces step and an apply reaches the record.
@@ -273,6 +321,7 @@ try {
     // A consent replayed at a new revision against an old digest: the computer changed, so it is refused.
     refusedSpace("team-second");
     accounts.a.doc.spaces = [...accounts.a.doc.spaces, { id: "sp_team_second", slug: "team-second", name: "Team Second" }];
+    await stopService(); custody["team-second"] = { owner: ownerOf("a"), id: "sp_team_second", revision: 1 }; saveCustody(); await serve();
     await until(() => accounts.a.gets > 0, "a poll");
     await sleep(6000);
     ran = applies();

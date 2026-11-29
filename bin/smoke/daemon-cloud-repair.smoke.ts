@@ -29,7 +29,10 @@
  *  U4  Repair's own words (a Windows path, a macOS home path, a command, names, another account's IdP
  *      host) never reach the ack, and another account's sign-in step is left out;
  *  U5  an ack keeps at most 32 steps and 300 characters a string, and fits its share of the heartbeat;
- *  U6  a step Repair adds later is local-only: needs-you in the plan, needs-this-computer on apply.
+ *  U6  a step Repair adds later is local-only: needs-you in the plan, needs-this-computer on apply;
+ *  U7  the planner's `agent-apps` fix (a pickup that refreshes and restarts the service) is needs-you
+ *      for a request from the account, and an apply with every consent runs nothing;
+ *  U8  a space id over 300 characters is left out of the ack.
  *
  * Run: tsx bin/smoke/daemon-cloud-repair.smoke.ts   (Linux and macOS)
  */
@@ -43,8 +46,9 @@ import { saveIdpSession } from "@cotal-ai/auth";
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { daemonPathsFor, ensureStateDir } from "../daemon/endpoint.js";
 import { serveDaemon } from "../daemon/server.js";
-import { ACK_MAX_BYTES, createCloudRepair, parseRepairRequest, type CloudRepairRunner, type RepairAck } from "../daemon/cloud-repair.js";
-import type { RepairPlan, RepairStep } from "../daemon/repair.js";
+import { ACK_MAX_BYTES, ACK_MAX_CHARS, createCloudRepair, parseRepairRequest, remoteRefusal, type CloudRepairRunner, type RepairAck } from "../daemon/cloud-repair.js";
+import { planFrom, scopePlan, type RepairPlan, type RepairStep } from "../daemon/repair.js";
+import type { DaemonStatus } from "../daemon/protocol.js";
 
 if (process.platform === "win32") skipSuite("daemon cloud repair: unix socket fixture");
 const root = mkdtempSync(join(tmpdir(), "dcr-"));
@@ -354,6 +358,39 @@ await cell("U6 a step Repair adds later is local-only until the door lists it", 
   assert.equal(repair.ack(one)?.reason, "needs-this-computer");
   assert.equal(repair.ack(one)?.steps?.[1]?.outcome, "needs-you");
   assert.equal(calls.apply, 0, "0 applies");
+  await repair.close();
+});
+await cell("U7 finding agent apps never runs from the account: the pickup would restart the service", async () => {
+  // The planner's own steps for a service that runs this version and has an answering Manager with no
+  // available connector, the state that makes `agent-apps` a fix (and its pickup refresh the service).
+  const status = { version: "9.9.9", managers: [{ space: "team", state: "answering", restarts: 0, hostingIntent: true, connectors: [{ agent: "claude", state: "missing" }] }], agents: [] } as unknown as DaemonStatus;
+  const local = planFrom({ status, statusUnknown: false, service: { kind: "this" } }, "9.9.9");
+  assert.equal(local.steps.find(item => item.step === "agent-apps")?.outcome, "fix", "on this computer, Repair offers the pickup");
+  assert.equal(remoteRefusal(scopePlan(local, { spaces: new Set(["team"]) }), ["takeover", "start-stopped", "remove-old-registration"]), "needs-this-computer", "for a request from the account, it needs the person here");
+  const { repair, calls, account, settle } = door(local);
+  const one = account("one");
+  repair.offer(one, { revision: 1, request: "plan" }, true);
+  await settle(() => repair.ack(one)?.state === "planned");
+  const row = repair.ack(one)?.steps?.find(item => item.step === "agent-apps");
+  assert.equal(row?.outcome, "needs-you");
+  assert.equal(row?.change, undefined, "no change is offered");
+  repair.offer(one, { revision: 2, request: "apply", digest: repair.ack(one)!.digest!, consent: ["takeover", "start-stopped", "remove-old-registration"] }, true);
+  await settle(() => repair.ack(one)?.revision === 2);
+  assert.equal(repair.ack(one)?.reason, "needs-this-computer", "the apply is refused");
+  assert.equal(calls.apply, 0, "0 applies, so no pickup and no restart");
+  await repair.close();
+});
+await cell("U8 a space id over the character bound is left out of the ack", async () => {
+  const long = "s".repeat(ACK_MAX_CHARS + 1);
+  SCOPES.long = { spaces: new Set(["team"]), ids: { team: long } };
+  const plan: RepairPlan = { digest: "f".repeat(64), steps: [step("spaces", "fix", "1 space has stopped on this computer.", { spaces: ["team"] })] };
+  const { repair, account, settle } = door(plan);
+  const one = account("long");
+  repair.offer(one, { revision: 1, request: "plan" }, true);
+  await settle(() => repair.ack(one) !== undefined);
+  const strings = JSON.stringify(repair.ack(one)).match(/"(?:[^"\\]|\\.)*"/g) ?? [];
+  assert.equal(strings.filter(item => item.length - 2 > ACK_MAX_CHARS).length, 0, `no string over ${ACK_MAX_CHARS} characters`);
+  assert.equal(repair.ack(one)?.steps?.[0]?.spaces, undefined, "the over-long id is dropped");
   await repair.close();
 });
 console.log(`${passed} of ${passed + failures.length} cells passed${failures.length ? `; failed: ${failures.join(", ")}` : ""}. Fixture kept at ${root}`);
