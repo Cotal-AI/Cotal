@@ -25,7 +25,7 @@ A terminal that reports 0 columns gets the splash, questions and notes drawn for
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--destination` | asked | `local`: a space this machine starts. `self-hosted`: a space registered here that runs on a server, including a Cloud space `cotal login` discovered. The flag value `cloud` is refused before anything is written or contacted, because the Cloud sign-in needs a terminal. The refusal names the scripted route: `cotal login`, then `--destination self-hosted --space <name>`. |
+| `--destination` | asked | `local`: a space this machine starts. `self-hosted`: a space registered here that runs on a server, including a Cloud space `cotal login` discovered. The flag value `cloud` is refused before anything is written or contacted, because the Cloud sign-in needs a terminal. If the space is missing from `cotal space`, sign in with `cotal login`. In the original setup command, change the destination to `self-hosted`, name the registered space with `--space`, and keep the other options. |
 | `--harness`, `-H` | asked | The connector your agents run in. Setup runs its own setup actions and records it as the space's `harness` preference, so `cotal spawn` in the space launches it. When you have no `harness` preference of your own, it becomes yours too. |
 | `--runtime` | asked; none in a script | A runtime to set up besides the built-in `pty`: `tmux`, `cmux`, `orca`, `herdr` or an installed third-party one. Repeat it for each. |
 | `--project` | asked | The project folder: the space's root, whose `.cotal/agents` holds its personas. For a local space, `--yes` creates missing directories with private permissions. Otherwise a script's folder must exist. A terminal offers to create it. |
@@ -237,6 +237,8 @@ control. Settings explains that this build updates through the installer. Config
 request the manifest again on **Check now** rather than using the automatic daily cache.
 They download and replace the installation only before a window appears, with all windows hidden,
 or after **Restart to update**. Sign-in, setup and connection operations hold that work back.
+Turning off **Install updates automatically** does not remove **Restart to update**. If you
+opened Cotal from a Mac disk image, choose **Move to Applications** in Settings before updating.
 The app relaunches after replacement, then waits for the target background service and ready
 inventories before reporting success. Linux deb/rpm builds still use the [package installer](installation.mdx#install-the-desktop-app-on-linux).
 There is no automatic rollback.
