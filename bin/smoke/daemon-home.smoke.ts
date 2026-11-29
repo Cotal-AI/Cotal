@@ -222,6 +222,11 @@ const hits: Array<{ method: string; url: string }> = [];
 const authority = createHttpServer(async (req: IncomingMessage, res: ServerResponse) => {
   for await (const _ of req) { /* drain */ }
   if (req.url === "/api/auth/token") {
+    if (req.headers.authorization === "Bearer g1-expired-token") {
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end("{}");
+      return;
+    }
     res.writeHead(200, { "content-type": "application/json" });
     const token = [JSON.stringify({ alg: "EdDSA" }), JSON.stringify({ sub: "fixture", exp: Date.now() / 1000 + 30 })].map((s) => Buffer.from(s).toString("base64url")).join(".") + ".fixture";
     res.end(JSON.stringify({ token }));
