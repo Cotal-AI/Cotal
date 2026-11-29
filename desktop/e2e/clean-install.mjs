@@ -17,7 +17,9 @@ const windows = process.platform === 'win32';
 const mac = process.platform === 'darwin';
 const [candidate, oldPath, broker] = process.argv.slice(2);
 const old = oldPath === '-' ? '' : oldPath;
+const recovery = process.env.DESKTOP_JOURNEY === 'recovery';
 assert.ok(process.env.DESKTOP_DISPOSABLE === '1' && candidate && broker, 'Use a disposable native release test session.');
+assert.ok(!recovery || (process.platform === 'linux' && candidate.endsWith('.rpm') && old?.endsWith('.rpm') && process.env.OLD_VERSION === '0.177.0'), 'Use the published 0.177.0 RPM for the recovery journey.');
 const root = mkdtempSync(join(tmpdir(), 'desktop-acceptance-'));
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(PATH|HOME|USER|LOGNAME|LANG|LC_.*|XDG_.*|DBUS_SESSION_BUS_ADDRESS|DISPLAY|WAYLAND_DISPLAY|XAUTHORITY|GTK_A11Y|SYSTEMROOT|WINDIR|USERPROFILE|USERNAME|LOCALAPPDATA|APPDATA|TEMP|TMP|TMPDIR|COMSPEC|PATHEXT|NUMBER_OF_PROCESSORS|PROCESSOR_ARCHITECTURE)$/i.test(key)));
 env.DO_NOT_TRACK = '1';
@@ -148,6 +150,43 @@ async function signin(fixture) {
   await until(() => ui('fill', 'provider', fixture.idpUrl), Boolean, 'The app did not expose an editable sign-in URL.');
   await until(() => ui('click', 'login'), Boolean, 'The app did not accept the loopback sign-in URL.');
 }
+const bridgeFailure = /The daemon client exited unsuccessfully/;
+async function recoverBrokenRpm() {
+  await step('the older RPM shows its runtime failure before sign-in', async () => {
+    await until(() => ui('visible', 'recover'), Boolean, 'The older RPM did not show its recovery controls.');
+    const shown = await refusal();
+    assert.match(shown, bridgeFailure, 'The older RPM did not show the expected bridge refusal.');
+    const { node, runtime } = packaged();
+    const probe = spawnSync(node, [join(runtime, 'dist/cotal.js'), 'daemon', 'desktop'], {
+      cwd: root, env, input: '{"op":"about"}\n', encoding: 'utf8', timeout: 5000,
+    });
+    assert.equal(probe.status, 1, 'The older RPM did not exit with its expected runtime failure.');
+    assert.match(probe.stderr ?? '', /ERR_INVALID_PACKAGE_CONFIG/, 'The older RPM did not reproduce its invalid runtime manifest.');
+    assert.match(probe.stderr ?? '', /@nats-io\/jwt\/esm\/package\.json/, 'The older RPM did not reproduce its corrupt JWT package manifest.');
+  });
+  await step('install the candidate RPM over the broken package without clearing state', async () => {
+    const previous = packaged().version;
+    await quit();
+    await install(resolve(candidate));
+    assert.notEqual(packaged().version, previous, 'The candidate did not replace the older RPM.');
+    await launch();
+  });
+  let onboarding;
+  await step('the candidate opens onboarding or its normal window', async () => {
+    const view = async () => {
+      if (await ui('visible', 'other-host')) return 'onboarding';
+      if (await ui('visible', 'dashboard')) return 'dashboard';
+    };
+    onboarding = await until(view, Boolean, 'The candidate did not offer onboarding or its dashboard.').catch(async error => { throw new Error(await refusal() || error.message); }) === 'onboarding';
+  });
+  if (onboarding) await startServiceThroughApp();
+  await step('the candidate service answers and the old failure is gone', async () => {
+    await until(service, answering, 'The app background service did not answer at the candidate version.');
+    const detail = await ui('visible', 'refusal-detail') ? await ui('text', 'refusal-detail') : '';
+    assert.doesNotMatch(detail, bridgeFailure, 'The candidate still shows the old bridge refusal.');
+    assert.equal(await ui('visible', 'recover'), false, 'The candidate still shows a recovery action.');
+  });
+}
 async function observeClean() {
   assert.ok(!existsSync(app) && !existsSync(machine) && !existsSync(config), 'The session already contains Cotal files.');
   if (windows) assert.equal(existsSync(join(env.LOCALAPPDATA, 'CotalSetup')), false, 'The Windows test account already has Cotal Setup state.');
@@ -166,13 +205,7 @@ async function observeClean() {
 }
 
 let fixture;
-try {
-  await step('no external Node, npm, package manager shims or Cotal state', observeClean);
-  await step(`install ${old ? 'the published older package' : 'the candidate package'}`, async () => {
-    await install(resolve(old || candidate));
-    if (old && process.env.OLD_VERSION) assert.equal(packaged().version, process.env.OLD_VERSION, 'The installer did not install the requested older build.');
-  });
-  await step('open the packaged desktop app', launch);
+async function startServiceThroughApp() {
   await step('start the disposable loopback authority', async () => {
     fixture = await startFixtureAuthority({ root: join(root, 'authority'), brokerBinary: resolve(broker), deviceSignIn: true });
   });
@@ -180,6 +213,9 @@ try {
     await signin(fixture);
     await until(service, answering, 'The app background service did not answer at the installed version.').catch(async error => { throw new Error(await refusal() || error.message); });
   });
+}
+async function runManagerJourney() {
+  await startServiceThroughApp();
   let status, upgradeStarted;
   if (old) {
     await step('older app records its own missing npm failure', async () => {
@@ -215,6 +251,16 @@ try {
     const stamp = JSON.parse(readFileSync(join(seed, 'stamp.json'), 'utf8'));
     assert.equal(stamp.generation, packaged().version, 'Connector reconciliation did not finish for the installed generation.');
   });
+}
+try {
+  await step('no external Node, npm, package manager shims or Cotal state', observeClean);
+  await step(`install ${old ? 'the published older package' : 'the candidate package'}`, async () => {
+    await install(resolve(old || candidate));
+    if (old && process.env.OLD_VERSION) assert.equal(packaged().version, process.env.OLD_VERSION, 'The installer did not install the requested older build.');
+  });
+  await step('open the packaged desktop app', launch);
+  if (recovery) await recoverBrokenRpm();
+  else await runManagerJourney();
 } catch (error) {
   if (error.message !== 'Desktop acceptance failed.') report.error(sanitized(error.message));
   process.exitCode = 1;

@@ -532,6 +532,16 @@ jobs:
       matrix:
         format: [deb, rpm]
         cell: [first-install, upgrade]
+        include:
+          - format: deb
+            cell: upgrade
+            old_version: '0.177.0'
+          - format: rpm
+            cell: upgrade
+            old_version: '0.184.1'
+          - format: rpm
+            cell: recovery
+            old_version: '0.177.0'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -550,7 +560,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           FORMAT: ${{ matrix.format }}
-          OLD_VERSION: ${{ matrix.cell == 'upgrade' && '0.177.0' || '' }}
+          OLD_VERSION: ${{ matrix.old_version }}
+          DESKTOP_JOURNEY: ${{ matrix.cell }}
         run: |
           set -euo pipefail
           downloads="$RUNNER_TEMP/downloads"

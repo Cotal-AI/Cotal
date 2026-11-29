@@ -4,6 +4,7 @@ format=$1
 candidate=$2
 old=$3
 broker=$4
+journey=${DESKTOP_JOURNEY:-}
 image=ubuntu:24.04
 [[ $format != rpm ]] || image=fedora:45
 [[ ${RUNNER_ENVIRONMENT:-} == github-hosted ]] || { echo 'Use a disposable hosted runner for native container services.' >&2; exit 1; }
@@ -51,6 +52,6 @@ docker exec "$container" /bin/bash -ec '
   exec runuser -u desktop-test -- env -i HOME=/home/desktop-test USER=desktop-test LOGNAME=desktop-test \
     PATH=/usr/bin:/bin:/usr/sbin:/sbin XDG_RUNTIME_DIR="/run/user/$uid" \
     DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" LANG=C.UTF-8 \
-    DO_NOT_TRACK=1 DESKTOP_DISPOSABLE=1 GTK_A11Y=1 OLD_VERSION="$4" \
+    DO_NOT_TRACK=1 DESKTOP_DISPOSABLE=1 GTK_A11Y=1 OLD_VERSION="$4" DESKTOP_JOURNEY="$5" \
     xvfb-run -a /bin/bash -ec "xdg-mime default fixture-browser.desktop x-scheme-handler/http; cd /source; exec /acceptance/test-driver --import tsx desktop/e2e/clean-install.mjs \"\$1\" \"\$2\" \"\$3\"" -- "$@"
-' -- "/acceptance/candidate.$format" "$old" /acceptance/broker "${OLD_VERSION:-}"
+' -- "/acceptance/candidate.$format" "$old" /acceptance/broker "${OLD_VERSION:-}" "$journey"

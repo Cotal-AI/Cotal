@@ -68,6 +68,10 @@ def main():
     matches = [node for node in available if attributes(node).get('id') == target]
     if not matches and target in labels:
         matches = [node for node in available if node.name == labels[target]]
+    if operation == 'visible':
+        assert len(matches) <= 1, f'Expected at most one visible {target} control; found {len(matches)}.'
+        print(json.dumps(bool(matches)))
+        return
     assert len(matches) == 1, f'Expected one visible {target} control; found {len(matches)}.'
     node = matches[0]
     if operation == 'click':

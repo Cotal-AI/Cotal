@@ -69,6 +69,14 @@ test("desktop release waits for native first-install and upgrade acceptance", ()
   }
   assert.deepEqual(jobs[checks[0]!].strategy.matrix.format, ["deb", "rpm"]);
   assert.deepEqual(jobs[checks[0]!].strategy.matrix.cell, ["first-install", "upgrade"]);
+  assert.deepEqual(jobs[checks[0]!].strategy.matrix.include, [
+    { format: "deb", cell: "upgrade", old_version: "0.177.0" },
+    { format: "rpm", cell: "upgrade", old_version: "0.184.1" },
+    { format: "rpm", cell: "recovery", old_version: "0.177.0" },
+  ]);
+  const linux = jobs[checks[0]!].steps.find((step: { name?: string }) => step.name === "Run the packaged desktop journey in a clean container");
+  assert.equal(linux?.env?.OLD_VERSION, "${{ matrix.old_version }}");
+  assert.equal(linux?.env?.DESKTOP_JOURNEY, "${{ matrix.cell }}");
   assert.deepEqual(jobs[checks[1]!].strategy.matrix.runner, ["macos-15", "macos-15-intel"]);
   assert.deepEqual(jobs[checks[1]!].strategy.matrix.cell, ["first-install", "upgrade"]);
   assert.deepEqual(jobs[checks[2]!].strategy.matrix.cell, ["first-install", "0.162.0", "0.177.0"]);
