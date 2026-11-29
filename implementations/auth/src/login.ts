@@ -331,8 +331,8 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
     (grant.interval !== undefined && !sane(grant.interval, 300))
   )
     throw new Error(`idp login: ${base} returned a malformed device grant - refusing to poll on it`);
-  const retry = opts.migrationFrom === undefined ? "cotal login" : `cotal login --migrate-from ${normalizeIdpUrl(opts.migrationFrom)}`;
-  const expired = `idp login: the device code expired after ${grant.expires_in}s without approval - run \`${retry}\` again`;
+  const retry = opts.migrationFrom === undefined ? "repeat your original login command with the same provider and options" : `run \`cotal login --migrate-from ${normalizeIdpUrl(opts.migrationFrom)}\` again`;
+  const expired = `idp login: the device code expired after ${grant.expires_in}s without approval - ${retry}`;
   // The code's lifetime runs from the grant, so a prompt that never settles fails the login at
   // expiry instead of holding it open.
   const deadline = Date.now() + grant.expires_in * 1000;
@@ -361,8 +361,10 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
   let intervalSec = Math.max(1, grant.interval || 5);
   let unanswered: IdpUnreachableError | undefined;
   for (;;) {
-    await sleepUnlessCancelled(intervalSec * 1000, opts.signal);
-    if (Date.now() > deadline) throw unanswered ?? new Error(expired);
+    const remaining = Math.max(0, deadline - Date.now());
+    const interval = intervalSec * 1000;
+    await sleepUnlessCancelled(Math.min(interval, remaining), opts.signal);
+    if (remaining <= interval || Date.now() >= deadline) throw unanswered ?? new Error(expired);
     let poll: Response;
     try {
       poll = await idpFetch(`${base}/device/token`, {
@@ -382,7 +384,7 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
     if (poll.status >= 500) {
       await poll.body?.cancel().catch(() => {});
       throwIfCancelled(opts.signal);
-      unanswered = new IdpUnreachableError(`idp login: ${base} answered HTTP ${poll.status} while waiting for approval, and the device code expired - run \`${retry}\` again once it answers`);
+      unanswered = new IdpUnreachableError(`idp login: ${base} answered HTTP ${poll.status} while waiting for approval, and the device code expired - ${retry} once it answers`);
       continue;
     }
     unanswered = undefined;
@@ -415,7 +417,7 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
     }
     if (e.error === "access_denied") throw new Error("idp login: the sign-in was denied at the verification page");
     if (e.error === "expired_token")
-      throw new Error(`idp login: the device code expired before the sign-in was approved - run \`${retry}\` again`);
+      throw new Error(`idp login: the device code expired before the sign-in was approved - ${retry}`);
     throw new Error(
       `idp login: ${base} rejected the poll (${e.error ?? `HTTP ${poll.status}`}: ${e.error_description ?? "no detail"})`,
     );
