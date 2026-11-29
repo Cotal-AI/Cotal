@@ -1,12 +1,13 @@
 // After building, run with pnpm exec tsx implementations/cli/smoke/update-runtime-entry.smoke.ts.
 import strictAssert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import type { ExtensionsManifest } from "@cotal-ai/workspace";
 import { countedAssert, emitSentinel } from "../../../bin/smoke/sentinel.mjs";
 import { SEED_BUILTINS } from "../src/seed/paths.js";
 
@@ -249,7 +250,11 @@ async function repairPackedOffline(assert: typeof strictAssert, repo: string, ve
     const modules = join(root, "node_modules");
     const claude = join(modules, "@cotal-ai/connector-claude-code");
     const tmux = join(modules, pkg, "dist/index.js");
-    assert.match(readFileSync(join(root, "extensions.json"), "utf8"), /"spec":\s*"@cotal-ai\/tmux@latest"/);
+    const manifestPath = join(root, "extensions.json");
+    const manifest = (): ExtensionsManifest => JSON.parse(readFileSync(manifestPath, "utf8"));
+    const recordedSpec = () => manifest().extensions.find(entry => entry.pkg === pkg)?.spec;
+    const exact = `${pkg}@${version}`;
+    assert.equal(recordedSpec(), `${pkg}@latest`);
     const original = readFileSync(tmux);
     const local = join(home, "saved-extension");
     mkdirSync(local);
@@ -283,6 +288,7 @@ process.exit(result.status ?? 1);
     const repaired = await update();
     assert.doesNotMatch(repaired.output, /Offline extension repair.*did not finish/);
     assert.deepEqual(readFileSync(tmux), original);
+    assert.equal(recordedSpec(), exact);
     for (const file of docs) assert.ok(readFileSync(join(claude, "dist", file)).length > 0);
     assert.equal(readFileSync(marker, "utf8"), "keep me");
     assert.equal(readlinkSync(peer), peerTarget);
@@ -294,6 +300,33 @@ process.exit(result.status ?? 1);
     assert.equal(healthy.output.trim(), "npm is in offline mode. The latest-version check was skipped.");
     assert.deepEqual(filesWithTimes(config), before);
     assert.equal(installs().length, 2);
+    if (process.getuid?.() !== 0) {
+      const prepared = join(env.COTAL_HOME!, "prepared");
+      mkdirSync(prepared, { recursive: true });
+      const record = join(prepared, `space.${Buffer.from("offline-admission").toString("hex")}.json`);
+      writeFileSync(record, "{}", { mode: 0o000 });
+      try {
+        assert.throws(() => readFileSync(record), { code: "EACCES" });
+        // The preceding repair pinned tmux, so this update has work in both repair paths.
+        rmSync(claude, { recursive: true });
+        truncateSync(tmux, 0);
+        const combined = await update();
+        const admissions = combined.stdout.match(/leaving its records and processes untouched, continuity not checked/g) ?? [];
+        assert.equal(admissions.length, 1, combined.output);
+        assert.deepEqual(readFileSync(tmux), original);
+        assert.ok(existsSync(join(claude, "dist/index.js")), combined.output);
+      } finally { chmodSync(record, 0o600); rmSync(record); }
+    }
+    for (const spec of [undefined, `${pkg}@^${version}`]) {
+      const entries = manifest().extensions.map(entry => entry.pkg === pkg ? { ...entry, spec } : entry);
+      writeFileSync(manifestPath, JSON.stringify({ extensions: entries }));
+      assert.equal(recordedSpec(), spec);
+      truncateSync(tmux, 0);
+      const result = await update();
+      assert.doesNotMatch(result.output, /Offline extension repair.*did not finish/);
+      assert.deepEqual(readFileSync(tmux), original);
+      assert.equal(recordedSpec(), exact);
+    }
     await assertIndependentOfflineRepairs(assert, { root, claude, update, env, waiting, resume, home, cliEntry });
   } finally {
     if (registry.listening) await new Promise<void>(close => registry.close(() => close()));
@@ -306,7 +339,8 @@ async function assertIndependentOfflineRepairs(assert: typeof strictAssert, fixt
   waiting: string; resume: string; home: string; cliEntry: string;
 }): Promise<void> {
   const { root, claude, update, env, waiting, resume, home, cliEntry } = fixture;
-  const jcode = join(root, "node_modules/@cotal-ai/connector-jcode");
+  const jcodePkg = "@cotal-ai/connector-jcode", piPkg = "@cotal-ai/pi";
+  const jcode = join(root, "node_modules", jcodePkg), pi = join(root, "node_modules", piPkg);
   const cli = (...args: string[]) => run([cliEntry, ...args], home, env);
   const tools = join(home, "tools");
   writeFileSync(join(tools, "claude"), `#!${process.execPath}
@@ -347,15 +381,19 @@ if (args[0] === 'mcp' && args[1] === 'add') {
   assert.doesNotMatch(retry.output, /Offline extension repair.*did not finish/);
   assert.ok(readFileSync(join(claude, "dist/index.js")).length > 0);
 
+  const inventory: ExtensionsManifest = JSON.parse(readFileSync(join(root, "extensions.json"), "utf8"));
+  const packages = inventory.extensions.map(entry => entry.pkg);
+  assert.ok(packages.includes(jcodePkg) && packages.indexOf(jcodePkg) < packages.indexOf(piPkg), packages.join(", "));
   rmSync(jcode, { recursive: true });
   rmSync(join(root, "node_modules/@1jehuang/jcode-sdk"), { recursive: true });
-  rmSync(claude, { recursive: true });
+  rmSync(pi, { recursive: true });
   env.npm_config_cache = join(home, "empty-cache");
   const partial = await update();
   const failures = partial.output.split("\n").filter(line => line.includes("Offline extension repair"));
   assert.equal(failures.length, 1, partial.output);
   assert.match(failures[0]!, /for @cotal-ai\/connector-jcode@\S+ did not finish:.*ENOTCACHED.*ext seed --repair/);
-  assert.ok(existsSync(join(claude, "dist/index.js")), partial.output);
+  const piEntry = join(pi, "dist/index.js");
+  assert.ok(existsSync(piEntry) && readFileSync(piEntry).length > 0, partial.output);
   assert.ok(!existsSync(jcode));
 }
 

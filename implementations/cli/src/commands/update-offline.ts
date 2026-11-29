@@ -58,6 +58,8 @@ async function repairBundledAndUnpinned(current: string, rt: UpdateRuntime, admi
 
 /** Repair damaged bundled connectors and first-party npm packages without activating a new generation. */
 export async function repairOfflineExtensions(current: string, rt: UpdateRuntime, admit: () => Promise<boolean>): Promise<void> {
+  let admission: Promise<boolean> | undefined;
+  const admitOnce = () => admission ??= admit();
   const repairs = () => rt.extensions().flatMap(entry => {
     const spec = `${entry.pkg}@${current}`;
     return isReleaseExtension(entry) && !builtIns.has(entry.pkg) && entry.version === current && entry.spec === spec
@@ -66,7 +68,7 @@ export async function repairOfflineExtensions(current: string, rt: UpdateRuntime
   let packages: string | undefined;
   const report = (detail: string) => rt.err(c.yellow(`Offline extension repair${packages ? ` for ${packages}` : ""} did not finish: ${detail}`));
   try {
-    await repairBundledAndUnpinned(current, rt, admit);
+    await repairBundledAndUnpinned(current, rt, admitOnce);
   } catch (error) {
     if (error instanceof ExtensionAddInterrupted) return exitOnInterruptedAdd(error);
     report(message(error));
@@ -75,7 +77,7 @@ export async function repairOfflineExtensions(current: string, rt: UpdateRuntime
     let requests = repairs();
     if (!requests.length) return;
     packages = requests.map(entry => entry.spec).join(", ");
-    if (!await admit()) return report("continuity or installation checks did not permit changes.");
+    if (!await admitOnce()) return report("continuity or installation checks did not permit changes.");
     const release = claimExtensionMutationLock();
     try {
       requests = repairs();
