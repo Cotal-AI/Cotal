@@ -30,7 +30,7 @@
  * Run: pnpm smoke:target-resolution
  */
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { jetstreamManager } from "@nats-io/jetstream";
@@ -230,8 +230,8 @@ const QUESTION = "Which one?";
     }
     const typo = run(["endpoint", "describe", "manager", "--space", "space-typo", "--json"], root);
     const typoError = envelope(typo)?.error;
-    check("endpoint describe names an unknown explicit space and points to the space list",
-      typo.status === 2 && typoError?.code === "TARGET_NOT_FOUND" && typoError.message.includes('"space-typo"') && typoError.remedy?.includes("`cotal space`"), shown(typo));
+    check("endpoint describe names an unknown explicit space and keeps JSON on the space-list retry",
+      typo.status === 2 && typoError?.code === "TARGET_NOT_FOUND" && typoError.message.includes('"space-typo"') && typoError.remedy?.includes("`cotal space --json`"), shown(typo));
     for (const space of ["beta", "gamma"]) {
       const picked = run(["who", "--plain", "--space", space], root);
       check(`the exact roster read for ${space} succeeds without choosing a default`, picked.status === 0 && picked.stdout.startsWith(`Mesh: ${space}\n`) && getCurrent() === undefined, shown(picked));
@@ -449,6 +449,19 @@ const QUESTION = "Which one?";
     check("an intact selection names the prepared space and refuses instead of reading the running one",
       selected.status === 0 && stopped.status === 2 && envelope(stopped)?.error?.code === "TARGET_UNAVAILABLE" && envelope(stopped)?.target?.space === "planned", shown(stopped));
 
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      const adopted = `${pointer}.adopted`;
+      for (const file of [pointer, adopted]) {
+        if (file === adopted) writeFileSync(adopted, "planned", { mode: 0o600, flag: "wx" });
+        chmodSync(file, 0);
+        try {
+          const denied = run(["who", "--json"]), error = envelope(denied)?.error;
+          check(`permission denial on the ${file === pointer ? "selection" : "adoption marker"} preserves the target instead of offering to clear it`, denied.status === 2 && error?.code === "PERMISSION_DENIED" && error.remedy?.includes("read access") && error.remedy.includes(file) && !error.remedy.includes("--clear") && envelope(denied)?.target?.file === file, shown(denied));
+        } finally { chmodSync(file, 0o600); }
+        check("restoring selection access recovers the intended space", readFileSync(file, "utf8").trim() === "planned" && getCurrent() === "planned");
+      }
+      rmSync(adopted);
+    }
     writeFileSync(pointer, "");
     const use = run(["use", "--plain"]), who = run(["who", "--plain"]);
     check("bare who and use give the same refusal for an empty selection, without a roster",

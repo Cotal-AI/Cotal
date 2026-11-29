@@ -621,6 +621,15 @@ recordMesh({ space: "gamma", server: CATALOG, root, mode: "user", origin: "catal
       && getCurrent() === undefined, { cleared: shown(cleared), clearedAgain: shown(clearedAgain) });
     setCurrent("alpha");
     const preparedDir = join(cotalHome, "prepared");
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      chmodSync(preparedDir, 0o300);
+      try {
+        const denied = json(["space", "show", "hint-live"], project), error = denied.env?.error;
+        check("an unlistable prepared directory needs access, not removal", denied.status === 2 && error?.code === "PERMISSION_DENIED" && error.message.includes(preparedDir) && error.remedy?.includes("access to list and enter") === true && !error.remedy.includes("remove"), shown(denied));
+      } finally { chmodSync(preparedDir, 0o700); }
+      const restored = json(["space", "show", "hint-live"], project);
+      check("restoring directory access recovers the prepared space without changing the selection", restored.status === 0 && restored.env?.result?.space === "hint-live" && getCurrent() === "alpha", shown(restored));
+    }
     renameSync(preparedDir, `${preparedDir}.saved`);
     try {
       writeFileSync(preparedDir, "not a directory\n");
