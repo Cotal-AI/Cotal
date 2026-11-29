@@ -1,5 +1,12 @@
 # @cotal-ai/example-05-scale-showcase
 
+## 0.0.96
+
+### Patch Changes
+
+- Updated dependencies [fe5fd90]
+  - @cotal-ai/core@0.186.1
+
 ## 0.0.95
 
 ### Patch Changes

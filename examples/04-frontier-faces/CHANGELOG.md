@@ -1,5 +1,14 @@
 # @cotal-ai/example-04-frontier-faces
 
+## 0.0.138
+
+### Patch Changes
+
+- Updated dependencies [fe5fd90]
+- Updated dependencies [c3ca69b]
+  - @cotal-ai/core@0.186.1
+  - @cotal-ai/workspace@0.186.1
+
 ## 0.0.137
 
 ### Patch Changes
