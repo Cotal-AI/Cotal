@@ -136,6 +136,24 @@ function shellPreservesNonIdentifiers(shell: string): boolean {
   return preserves;
 }
 
+/** Keep native progress line-oriented in both the updater and its child processes. */
+export async function withPlainUpdateOutput<T>(plain: boolean, env: NodeJS.ProcessEnv, run: () => Promise<T>): Promise<T> {
+  if (!plain) return run();
+  const output = { FORCE_COLOR: "0", npm_config_color: "false", npm_config_progress: "false" };
+  const previous = [...new Set([process.env, env])].map(env => [env, Object.entries(output).map(([key, value]) => {
+    const saved = env[key];
+    env[key] = value;
+    return [key, saved] as const;
+  })] as const);
+  try { return await run(); }
+  finally {
+    for (const [env, entries] of previous) for (const [key, value] of entries) {
+      if (value === undefined) delete env[key];
+      else env[key] = value;
+    }
+  }
+}
+
 export async function withPosixGateScratch<T>(scratchDir: string | undefined, run: () => Promise<T>): Promise<T> {
   if (pinnedPosixGate.getStore()) return run();
   const ownDir = scratchDir === undefined ? mkdtempSync(join(tmpdir(), "cotal-update-")) : undefined;
