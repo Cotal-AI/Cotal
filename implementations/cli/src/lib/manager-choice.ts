@@ -1,6 +1,6 @@
 import type { Readable, Writable } from "node:stream";
 import { BASELINE_LIFECYCLE_ENDPOINT, findCommand, invokeCommand, registry, resolveService, type Command, type Presence } from "@cotal-ai/core";
-import { CommandFailure, DEFAULT_MANAGER_NAME, brokerAddressForDisplay, codeSpan, instanceIdShaped, isCommandFailure, isConnectRefusal, isWorkspaceTargetError, renderReport, resolveMeshTarget, type Connection, resolveControlTarget, type ControlAuth } from "@cotal-ai/workspace";
+import { CommandFailure, DEFAULT_MANAGER_NAME, brokerAddressForDisplay, codeSpan, instanceIdShaped, isCommandFailure, isConnectRefusal, isMeshRegistryError, isWorkspaceTargetError, renderReport, resolveMeshTarget, type Connection, resolveControlTarget, type ControlAuth } from "@cotal-ai/workspace";
 import { cliControl, onInstance, onInstanceId, onRetry, type ManagerRetry } from "./control.js";
 import { targetWords } from "./confirmation-required.js";
 import { openEndpointConnection } from "./endpoint-client.js";
@@ -104,7 +104,8 @@ export async function managerPin(values: RosterOptions & { on?: unknown }, verb:
   const on = onInstance(String(values.on), verb, roster);
   if (on === undefined || instanceIdShaped(on)) return on;
   let mode: string | undefined;
-  try { mode = resolveMeshTarget(process.cwd(), flags).mode; } catch { /* not a registered mesh: only an instance id can pin */ }
+  try { mode = resolveMeshTarget(process.cwd(), flags).mode; }
+  catch (error) { if (isMeshRegistryError(error)) throw error; }
   if (mode !== "user") {
     try { onInstanceId(on, verb, roster); } catch (error) {
       throw new CommandFailure("refused", "USAGE_INVALID", `${(error as Error).message}. A manager's name or host is taken only on a user-auth mesh`, {

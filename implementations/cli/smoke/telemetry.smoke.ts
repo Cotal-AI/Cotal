@@ -17,7 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireLock } from "@cotal-ai/core";
 import { assertSmokeSandboxDown, createSuite, listenOn, onFreePort } from "@cotal-ai/smoke-kit";
-import { acquireMaintenanceLock, CommandFailure, releaseMaintenanceLock, userAuthStateDir } from "@cotal-ai/workspace";
+import { acquireMaintenanceLock, CommandFailure, releaseMaintenanceLock, spaceSegment, userAuthStateDir } from "@cotal-ai/workspace";
 import { telemetryErrorText } from "../src/telemetry.js";
 import { liveServicesRefusal } from "../src/commands/down-services.js";
 import { recordedProcessRefusal } from "../src/commands/service-registry.js";
@@ -527,6 +527,22 @@ for (const level of ["regular", "minimal"]) {
   check(`a refused component target reports refused at ${level}`, r.status === 3 && /target\s+refused/.test(r.stdout) && events.length === 1 && event?.outcome === "refused" && event.exitCode === 3);
   check(`component facts stay local at ${level}`, !JSON.stringify(events).includes("missing-fixture-space") && (level === "regular"
     ? sameKeys(event, REGULAR) && event?.errorCode === null && event.errorMessage === null && event.errorStack === null : sameKeys(event, MINIMAL)));
+}
+
+if (process.platform !== "win32" && process.getuid?.() !== 0) {
+  const s = sandbox(), space = "private-registration", dir = join(s.env.COTAL_HOME, "meshes");
+  const file = join(dir, `${spaceSegment(space)}.json`);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(file, JSON.stringify({ space, root: s.project, server: "nats://127.0.0.1:1", mode: "open", ts: new Date().toISOString() }), { mode: 0o600 });
+  for (const code of ["PERMISSION_DENIED", "SCHEMA_INVALID"] as const) {
+    if (code === "PERMISSION_DENIED") chmodSync(file, 0);
+    else writeFileSync(file, "{broken");
+    try {
+      const r = await s.run(["status", "--components", "--space", space]), event = r.sent.find(body => body.event === "command");
+      check(`component health distinguishes a registry ${code} locally and in telemetry`, r.status === 3 && /target\s+refused/.test(r.stdout) && r.stdout.includes(code) && r.stdout.includes(file) &&
+        event?.outcome === "refused" && event.errorCode === code && event.errorMessage === null && event.errorStack === null && !JSON.stringify(r.sent).includes(file), shown(r));
+    } finally { chmodSync(file, 0o600); }
+  }
 }
 
 {
