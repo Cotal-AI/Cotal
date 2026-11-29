@@ -7,8 +7,8 @@
  *  - a space with no payload stream, as one set up before the payload rail, still replays the event
  *    frames;
  *  - a credential without the payload history row is refused the read the bridge makes;
- *  - when the payload history cannot be read, the thread fails to replay, saying that the seat's
- *    earlier tool inputs and results cannot be read, and why;
+ *  - when the payload history cannot be read, the history keeps the event frames and says that the
+ *    seat's earlier tool inputs and results cannot be read, and why;
  *  - on the open space, a seat shows the label it took in place of its name, a rename that drops the
  *    label shows the new name and reaches the roster follower, and another run of the seat shows none.
  *  - with no manager registered, the agent list rejects with the error that names it.
@@ -23,8 +23,8 @@ import { join } from "node:path";
 import { AGENT_LABEL_META_KEY, AGUI_FRAME_KIND, chatSubject, CotalEndpoint, createSpaceAuth, DEV_OWNER, eventChannel, eventPayloadStream, eventPayloadSubject, isReachable, mintCreds, mintLifecycleUid, newIdentity, presenceKeySubject, principalKey, serverConfig, setupSpaceStreams, spacePrefix, type SpaceAuth } from "@cotal-ai/core";
 import { authDir, recordMesh, saveSpaceAuth } from "@cotal-ai/workspace";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, killAndAwaitExit, teardownOnSignal } from "../../../packages/smoke-kit/src/index.js";
-import { openLiveMesh } from "../src/live-mesh.js";
-import type { Mesh, SeatFrame, SeatRef } from "../src/mesh.js";
+import { openLiveMesh, type Mesh, type SeatFrame, type SeatRef } from "@cotal-ai/workspace/owner-session";
+import { recordedManager, startManager } from "../src/manager-start.js";
 
 // The seat publishes and the space's streams change through the raw client core depends on.
 const coreRequire = createRequire(new URL("../../../packages/core/package.json", import.meta.url));
@@ -101,7 +101,7 @@ async function refusedRead(s: Space): Promise<Error | undefined> {
 }
 
 async function checkSpace(label: string, s: Space): Promise<void> {
-  const mesh: Mesh = await openLiveMesh({ space: s.name, log: () => {}, stop: () => {} });
+  const mesh: Mesh = await openLiveMesh({ space: s.name, log: () => {}, stop: () => {}, startManager, recordedManager });
   const frames: SeatFrame[] = [];
   mesh.followFrames((f) => frames.push(f));
   await tick(300);
@@ -112,19 +112,21 @@ async function checkSpace(label: string, s: Space): Promise<void> {
     check(`${label}: the live tap gets the seat's payload frame`, frames.some((f) => f.plane === "payloads" && f.seq === 1), frames.map((f) => [f.plane, f.seq]));
     check(`${label}: the live tap gets the seat's event frame`, frames.some((f) => f.plane === "events" && f.seq === 1), frames.map((f) => [f.plane, f.seq]));
     const history = await mesh.frameHistory(seat).catch((e: Error) => e);
-    check(`${label}: history returns the payload frame before its event frame`, Array.isArray(history) && JSON.stringify(history.map((f) => f.plane)) === '["payloads","events"]', history);
+    check(`${label}: history returns the payload frame before its event frame`, !(history instanceof Error) && JSON.stringify(history.frames.map((f) => f.plane)) === '["payloads","events"]' && history.payloadsUnread === undefined, history);
     if (s.auth) {
       const refused = await refusedRead(s);
       check(`${label}: a credential without the payload history row is refused the read`, /permissions? violation/i.test(refused?.message ?? ""), refused?.message);
     }
     await withStreams(s, "teardown", (jsm) => jsm.streams.delete(eventPayloadStream(s.name)));
     const bare = await mesh.frameHistory(seat).catch((e: Error) => e);
-    check(`${label} with no payload stream: history still returns the event frame`, Array.isArray(bare) && JSON.stringify(bare.map((f) => f.plane)) === '["events"]', bare instanceof Error ? bare.message : bare);
+    check(`${label} with no payload stream: history still returns the event frame`, !(bare instanceof Error) && JSON.stringify(bare.frames.map((f) => f.plane)) === '["events"]', bare instanceof Error ? bare.message : bare);
     // A work-queue payload stream takes no reader that does not acknowledge, so it refuses the bridge's read.
     await withStreams(s, "provisioner", (jsm) => jsm.streams.add({ name: eventPayloadStream(s.name), subjects: [`${spacePrefix(s.name)}.evp.>`], retention: "workqueue" }));
-    const unread = await mesh.frameHistory(seat).then(() => undefined, (e: Error) => e);
-    check(`${label} when the payload history cannot be read: replay fails, saying the earlier tool inputs and results cannot be read, and why`,
-      unread?.message.startsWith("seat's earlier tool inputs and results cannot be read from its payload history: ") === true && unread.message.length > 80, unread?.message);
+    const unread = await mesh.frameHistory(seat).catch((e: Error) => e);
+    check(`${label} when the payload history cannot be read: the event frames are all still returned`,
+      !(unread instanceof Error) && JSON.stringify(unread.frames.map((f) => [f.plane, f.seq])) === '[["events",1]]', unread instanceof Error ? unread.message : unread.frames);
+    check(`${label} ...and it says the earlier tool inputs and results cannot be read, and why`,
+      !(unread instanceof Error) && unread.payloadsUnread?.startsWith("seat's earlier tool inputs and results cannot be read from its payload history: ") === true && unread.payloadsUnread.length > 80, unread instanceof Error ? unread.message : unread.payloadsUnread);
     const none = await mesh.seats().then(() => undefined, (e: Error) => e);
     check(`${label} with no manager registered: the agent list rejects saying so, as NoManagerRegistered`,
       none?.name === "NoManagerRegistered" && none.message === `No live manager is registered for ${s.name}`, none && { name: none.name, message: none.message });
@@ -137,7 +139,7 @@ async function checkSpace(label: string, s: Space): Promise<void> {
 /** The name a seat shows, as the thread's title follows it. */
 async function checkShownName(s: Space): Promise<void> {
   const run: SeatRef = { name: "namer", owner: DEV_OWNER, actor: "namer", lifecycleUid: mintLifecycleUid() };
-  const mesh = await openLiveMesh({ space: s.name, log: () => {}, stop: () => {} });
+  const mesh = await openLiveMesh({ space: s.name, log: () => {}, stop: () => {}, startManager, recordedManager });
   let changes = 0;
   mesh.followRoster(() => changes++);
   const ep = new CotalEndpoint({ space: s.name, servers: s.server, lifecycleUid: run.lifecycleUid, channels: [], consume: false, watchPresence: false, watchChannels: false,
@@ -158,7 +160,7 @@ async function checkShownName(s: Space): Promise<void> {
 }
 
 async function checkSleepPresence(s: Space): Promise<void> {
-  const mesh = await openLiveMesh({ space: s.name, log: () => {}, stop: () => {} });
+  const mesh = await openLiveMesh({ space: s.name, log: () => {}, stop: () => {}, startManager, recordedManager });
   const nc = await dial(s, "seat");
   try {
     const otherRun = { ...seat, lifecycleUid: mintLifecycleUid() };

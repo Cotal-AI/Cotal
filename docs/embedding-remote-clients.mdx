@@ -21,7 +21,7 @@ The host implements `GatewayHost`:
 
 - `account(auth)` returns the account the request authenticated as, read from the SDK's `AuthInfo`.
   It throws when the request has none, and the tool then runs nothing.
-- `open(account, name, context?, selection?, approvalId?)` starts a connection only after the person
+- `open(account, name, context?, selection?, approvalId?, space?)` starts a connection only after the person
   approves its permissions. `selection` is a proposal. Throw `ApprovalRequired` with the request ID,
   approval page, expiry and proposal while they decide. The tool returns a structured pending result
   and a readable link, with no connection handle. `approvalId` resumes one unchanged request when
@@ -31,6 +31,9 @@ The host implements `GatewayHost`:
   variants up to `GATEWAY_NAME_ATTEMPTS`, shortening the base as needed to fit the suffix within
   the name limit. A resumed approval never renames. The collision check and issue must be atomic.
   Other errors reach the caller without renaming and must not carry secrets.
+  When `options.space` is enabled, `open` receives the requested space. Use the host's default when
+  the argument is omitted. Check membership and require permission approval for the resolved space
+  before issuing a connection. If the requested space is not available to the account, refuse the call.
 - `find(account, id)` and `close(account, id)` act only on a connection that account owns.
 
 `cotal_connect` refuses a name `assertValidName` rejects before it calls `open`. Its reply names
@@ -84,12 +87,15 @@ except `cotal_inbox` adds a line to its result when wake-worthy messages are wai
 
 ### HTTP adapter
 
-`handleGatewayRequest(host, { req, res, body?, auth?, source?, instructions?, approvalResume?, selection?, waitSeconds? })`
+`handleGatewayRequest(host, { req, res, body?, auth?, source?, instructions?, approvalResume?, selection?, space?, waitSeconds? })`
 serves one HTTP request to the endpoint with the package's own MCP server, so the embedding service
 never imports an MCP SDK or a zod version of its own. The service authenticates the request, answers
 401 itself when that fails, and passes the result as `auth`. A framework that already parsed the JSON body passes it
-as `body`. `selection` turns on the permission request described above for a hosted endpoint. The endpoint is stateless: each POST gets a fresh server and a JSON response, and every
-other method answers 405. A `cotal_wait` call holds its POST open for up to `waitSeconds`.
+as `body`. `selection` turns on the permission request described above for a hosted endpoint.
+Set `space: true` to offer the optional `space` argument on `cotal_connect`. Otherwise the tool
+does not accept it. The argument selects a target for this connection without changing the default.
+The endpoint is stateless: each POST gets a fresh server and a JSON response, and every other method
+answers 405. A `cotal_wait` call holds its POST open for up to `waitSeconds`.
 `GATEWAY_INSTRUCTIONS` is the server instructions text sent when `instructions` is omitted.
 
 ### Stdio adapter
@@ -222,6 +228,21 @@ the returned fact, including its outcome digest, through Web Crypto. Nothing her
 outcomes stay distinct: an error reply is a refusal; a goal accepted but not seen to finish answers
 outcome `unknown` and is read back, never submitted again; a request no instance answered throws
 the stock unanswered error (`unansweredRequest`).
+
+### Agent contract in a browser [#agent-contract-in-a-browser]
+
+`@cotal-ai/core/agent-contract` is what a page needs to read an agent's own endpoint
+([SPEC §13.22](../SPEC.md#1322-the-agent-endpoint)) with no Node built-in: the command names and
+bounds, the input and output types, the closed schemas as data and the command rows
+(`AGENT_COMMANDS`), the AG-UI frame kind, and `eventChannel`, `eventChannelPrincipal` and
+`isEventChannel`, which check the sender of a frame on an agent's event channel. Loading it
+computes no digest. `agentPromptDigestAsync(content)` recomputes a prompt's digest with Web Crypto
+and equals the package root's synchronous `agentPromptDigest` on every input. The compiled
+contracts, the cluster document and the synchronous digest stay on the package root.
+
+A host generates the agent cluster's validators at its build as it does the Manager's: pass
+`agentBrowserContractSource()` from `@cotal-ai/core` to `generateBrowserContracts`. It returns the
+cluster document, its closure digest and each distinct schema root.
 
 ### Manager instance list
 

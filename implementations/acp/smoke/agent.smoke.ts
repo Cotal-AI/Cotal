@@ -94,7 +94,8 @@ import { cotalAgent, defaultName, type HiddenSessions, type ThreadLink, type Thr
 import { MAX_CHOICES } from "../src/options.js";
 import { promptParts } from "../src/turns.js";
 import { recordedInstance, startFailure, startLine } from "../src/manager-start.js";
-import { AgentCallFailed, LaunchListsRefused, NoLaunchManager, NoManagerRegistered, SignInRequired, type AgentCatalog, type AgentEndpointServes, type AguiEventLike, type ManagerChoice, type Mesh, type PromptCounter, type SeatFrame, type SeatRef, type SeatRow, type SpawnRequest } from "../src/mesh.js";
+import { AgentCallFailed, LaunchListsRefused, NoLaunchManager, NoManagerRegistered, SignInRequired, type AgentCatalog, type AguiEventLike, type ManagerChoice, type Mesh, type PromptCounter, type SeatFrame, type SeatRef, type SeatRow, type SpawnRequest } from "@cotal-ai/workspace/owner-session";
+import type { PresenceAgentEndpoint } from "@cotal-ai/core";
 
 let pass = 0, fail = 0;
 const check = (n: string, c: boolean, x?: unknown): void => { if (c) { pass++; console.log(`  ✓ ${n}`); } else { fail++; console.log(`  ✗ FAIL: ${n}`, x ?? ""); } };
@@ -124,6 +125,8 @@ class FakeMesh implements Mesh {
   despawned: string[] = [];
   rows: SeatRow[] = [];
   history = new Map<string, SeatFrame[]>();
+  /** Why each seat's payload history could not be read, by name. */
+  payloadsUnread = new Map<string, string>();
   /** Presence status by actor. */
   present = new Map<string, Presence["status"]>();
   sleeps = new Map<string, NonNullable<Presence["sleep"]>>();
@@ -152,8 +155,8 @@ class FakeMesh implements Mesh {
   counters = new Map<string, PromptCounter>();
   /** What a seat's presence says its agent endpoint serves, shown with its prompt counter as presence
    *  shows both under one gate: by actor, else `serving`. */
-  serves = new Map<string, AgentEndpointServes>();
-  serving: AgentEndpointServes | undefined;
+  serves = new Map<string, PresenceAgentEndpoint>();
+  serving: PresenceAgentEndpoint | undefined;
   /** Frames a spawned seat publishes: `before` ahead of the spawn reply, `after` once it answered. */
   script: { before: AguiEventLike[][]; after: AguiEventLike[][] } = { before: [], after: [] };
   /** The condition each seat's presence carries, by actor, with when this process saw it arrive. */
@@ -257,7 +260,10 @@ class FakeMesh implements Mesh {
     this.typedTo.push(seat.managerInstanceId);
   }
   followFrames(on: (f: SeatFrame) => void) { this.listeners.push(on); return () => (this.listeners = this.listeners.filter((l) => l !== on)); }
-  async frameHistory(seat: SeatRef) { return this.history.get(seat.name) ?? []; }
+  async frameHistory(seat: SeatRef) {
+    const unread = this.payloadsUnread.get(seat.name);
+    return { frames: this.history.get(seat.name) ?? [], ...(unread ? { payloadsUnread: unread } : {}) };
+  }
   presence(seat: SeatRef): ReturnType<Mesh["presence"]> {
     const status = this.present.get(seat.actor);
     const sleep = this.sleeps.get(seat.actor);
@@ -837,6 +843,21 @@ const refused = await errorOf(agent.request(methods.agent.session.load, { sessio
 check("loading a seat without an event plane is refused", refused?.code === -32602, refused);
 const missing = await errorOf(agent.request(methods.agent.session.load, { sessionId: "ghost", cwd: dir, mcpServers: [] }));
 check("loading an unknown seat is resource-not-found", missing?.code === -32002, missing);
+
+// The payload history cannot be read: the transcript still replays, and the thread says what is missing.
+{
+  mesh.payloadsUnread.set("outside", "outside's earlier tool inputs and results cannot be read from its payload history: this sign-in may not read it");
+  updates.length = 0;
+  const reloaded = await agent.request(methods.agent.session.load, { sessionId: "outside", cwd: dir, mcpServers: [] }).then(() => true, (e: unknown) => e);
+  const again = updates.filter((u) => u.sessionId === "outside");
+  check("with the payload history unreadable, session/load still answers and replays the transcript",
+    reloaded === true && again.some((u) => u.update.sessionUpdate === "agent_message_chunk" && JSON.stringify(u.update).includes("earlier") && u._meta?.isReplay === true), { reloaded, again });
+  check("...closes the replayed tool call, which shows by name and status only",
+    again.some((u) => u.update.sessionUpdate === "tool_call_update" && (u.update as { toolCallId: string }).toolCallId === "old"), again);
+  check("...and the thread says why its earlier tool inputs and results are not shown",
+    again.some((u) => u.update.sessionUpdate === "agent_message_chunk" && JSON.stringify(u.update).includes("Its earlier tool calls show by name and status only. Outside's earlier tool inputs and results cannot be read")), again);
+  mesh.payloadsUnread.delete("outside");
+}
 
 // A manager that did not answer may hold the seat, so a miss is not called missing.
 mesh.silent = ["m9"];

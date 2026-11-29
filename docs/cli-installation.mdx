@@ -353,7 +353,7 @@ repaired connector state.
 
 
 ```bash
-cotal update [--self] [--space <s>] [--server <url>] [--creds <path>] [--on <instance>]
+cotal update [--self [--stop-agents]] [--plain] [--space <s>] [--server <url>] [--creds <path>] [--on <instance>]
 cotal update --check [-j|--json|--plain]
 cotal update (--auto | --notify) [off|on] [-j|--json|--plain]
 ```
@@ -364,7 +364,8 @@ cotal update (--auto | --notify) [off|on] [-j|--json|--plain]
 | `--space`, `--server`, `--creds` | resolved mesh | Select the running manager whose continuity state is reported |
 | `--on` | none | Name the manager whose continuity state is reported, by the instance id `cotal ps` prints or, on a user-auth mesh, by its name or host. The reconcile the new binary runs inherits it. |
 | `--check` | off | Read version availability and recorded extensions without installation or restart; takes no mesh selector or `--self` |
-| `--json`, `-j`, `--plain` | off | Choose the finite report for `--check`, `--auto` or `--notify` |
+| `--plain` | off | Print update progress as lines without color, or print the text report for `--check`, `--auto` or `--notify` |
+| `--json`, `-j` | off | Print a JSON report for `--check`, `--auto` or `--notify` only. Installation and reconciliation do not produce a JSON result. |
 
 On a user-auth mesh where you run several managers, the exchange refuses to pick one and names `--on`; pass this machine's manager.
 Update reads the recorded mesh inventory without refreshing account space catalogues. An expired
@@ -601,9 +602,11 @@ neither prints the proxy URL nor bypasses it. An unavailable registry without a 
 refusal remains a no-op.
 If npm is in offline mode and the latest-version lookup misses Cotal's temporary cache,
 `cotal update --self` reports that the check was skipped and exits 0. It does not retry with network
-access or replace the CLI. A manual run can repair damaged first-party extensions installed from npm
-at the running CLI's version, using npm's existing cache and the usual continuity checks. It names
-any extensions it could not repair and does not stop agents or restart the daemon for this repair.
+access or replace the CLI. A manual run can restore missing or damaged bundled connectors from the
+shipped payloads. It can also repair first-party extensions at the running CLI's version from npm's
+existing cache. If the recorded spec is a tag or range, or is absent, a missing or empty entry file
+also qualifies for repair. The run uses the usual continuity checks, names any extensions it could
+not repair and does not stop agents or restart the daemon for this repair.
 Before the lookup, the updater can still recover an interrupted update or finish a pending
 extension promotion. It reports a completed promotion separately. Run the command with npm offline
 mode disabled to check for a newer release.
@@ -901,6 +904,9 @@ cotal ext seed [--repair|--reset|--force]
 leave the extension inventory unchanged.
 Give `add` a package name or a local package path such as `./example-extension`.
 If `add` cannot find npm on your PATH, it returns `DEPENDENCY_UNAVAILABLE` (exit 2) and leaves the installed extensions unchanged. Make `npm --version` work in the same shell and retry the original command.
+If npm completes without putting the package in the managed extensions folder, `add` reports
+`OPERATION_FAILED` (exit 5) and keeps the installed extensions unchanged. Check npm's
+`package-lock-only` and `dry-run` settings before retrying. Cotal does not change either setting.
 For a folder below the current directory, include the `./` prefix: `./plugins/example`.
 An unsupported source spelling returns `USAGE_INVALID` before installation.
 A package can declare its entry through a root `exports` entry such as

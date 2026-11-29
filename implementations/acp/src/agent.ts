@@ -37,7 +37,7 @@ import { TERMINAL_AUTH } from "./auth-method.js";
 import { FrameMapper, type RunSignal } from "./frames.js";
 import { switchSeat } from "./model-switch.js";
 import { answer, permissionRequest, plainOptions, PromptFollower } from "./prompts.js";
-import { deregisterRemedy, LaunchListsRefused, NoLaunchManager, NoManagerRegistered, SignInRequired, type ManagerChoice, type Mesh, type SeatFrame, type SeatList, type SeatRef, type SeatRow } from "./mesh.js";
+import { deregisterRemedy, LaunchListsRefused, NoLaunchManager, NoManagerRegistered, SignInRequired, type ManagerChoice, type Mesh, type SeatFrame, type SeatList, type SeatRef, type SeatRow } from "@cotal-ai/workspace/owner-session";
 import { launchManagers } from "./manager-start.js";
 import type { ClientTitle } from "./thread-title.js";
 import { Titles } from "./titles.js";
@@ -821,6 +821,11 @@ function chooseCommand(b: Bridge) {
   };
 }
 
+/** What a thread shows when it replayed a seat's transcript but not its tool inputs and results. */
+function unreadNote(why: string): string {
+  return `Its earlier tool calls show by name and status only. ${why.charAt(0).toUpperCase()}${why.slice(1)}.`;
+}
+
 /** `/open <name>`: in a thread with no agent, drive the running seat with that name or display name.
  *  The thread shows what the space retains of the seat, then follows it live, and its link is stored
  *  so the thread reopens on that seat. Answers with the line the thread shows. */
@@ -842,14 +847,17 @@ function openCommand(b: Bridge, offers: Offers) {
     if (other && other !== session) unbind(other);
     Object.assign(session, opened, { mapper: new FrameMapper(row.agent, row.cwd), open: new Map() });
     await send(session, { sessionUpdate: "config_option_update", configOptions: configOptions(session.offer, session.selection) });
-    const replay = [...(await m.frameHistory(row)).flatMap((frame) => session.mapper.map(frame).updates), ...session.mapper.closeOpen("completed")];
+    const history = await m.frameHistory(row);
+    if (history.payloadsUnread) options.log(`session ${session.id}: ${history.payloadsUnread}`);
+    const replay = [...history.frames.flatMap((frame) => session.mapper.map(frame).updates), ...session.mapper.closeOpen("completed")];
     for (const update of replay) await send(session, update);
     bind(session, row, m);
     options.links.add(m.space, { thread: session.id, lifecycleUid: row.lifecycleUid });
     void b.announce(session).catch(() => {});
     void b.reportUsage(session, m);
     // A client joins consecutive message chunks into one message, so the line keeps clear of the replay.
-    return `${replay.length > 0 ? "\n\n" : ""}This session now drives ${row.display ?? row.name} (${row.agent}${row.model ? ` ${row.model}` : ""}). A prompt here reaches it as your own words.`;
+    const unread = history.payloadsUnread ? ` ${unreadNote(history.payloadsUnread)}` : "";
+    return `${replay.length > 0 ? "\n\n" : ""}This session now drives ${row.display ?? row.name} (${row.agent}${row.model ? ` ${row.model}` : ""}). A prompt here reaches it as your own words.${unread}`;
   };
 }
 
@@ -1023,11 +1031,17 @@ function historyHandlers(b: Bridge, offers: Offers) {
       if (other && other !== previous) unbind(other);
       sessions.set(params.sessionId, session);
       // Replay what the space still holds, then follow live. The mapper drops a frame it already sent.
-      for (const frame of await m.frameHistory(row)) {
+      // A payload history that cannot be read leaves the transcript, and the thread says what is missing.
+      const history = await m.frameHistory(row);
+      for (const frame of history.frames) {
         const { updates } = session.mapper.map(frame);
         for (const update of updates) await send(session, update, true);
       }
       for (const update of session.mapper.closeOpen("completed")) await send(session, update, true);
+      if (history.payloadsUnread) {
+        options.log(`session ${session.id}: ${history.payloadsUnread}`);
+        await send(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `\n\n${unreadNote(history.payloadsUnread)}\n\n` } }, true);
+      }
       // The title the client's thread carried when a bridge last saw it, when the link names this run.
       const linked = linksIn(options.links, m.space);
       bind(session, row, m, linked.byThread.get(params.sessionId) === row.lifecycleUid ? linked.titles.get(params.sessionId) : undefined);

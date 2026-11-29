@@ -1,5 +1,15 @@
 # @cotal-ai/connector-opencode
 
+## 0.187.0
+
+### Patch Changes
+
+- da3cbc9: An OpenCode seat, 1.x and 2.x, now publishes a view with the arguments of its shell, file, patch, search and web tool calls, so a client shows the command, the file and each edit's diff without knowing OpenCode's tools. `todowrite` and MCP tools carry no view.
+
+## 0.186.0
+
+No changes in this release.
+
 ## 0.185.4
 
 No changes in this release.

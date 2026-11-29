@@ -125,8 +125,7 @@ authorized for the destination. For a missing channel grant, the remedy shows ho
 credential with `--allow-publish <channel>` on the machine that signs the space's credentials.
 A broker whose JetStream store holds more
 than its cap refuses every write with JetStream error 10023 and stores nothing, so `send` refuses
-`DEPENDENCY_UNAVAILABLE` (exit 2), naming the store and the `--max-file-store` cap this machine
-recorded for it. Increase JetStream storage capacity on the selected broker, or ask its operator to do so, then retry the original send. Any other unconfirmed publish outcome is
+`DEPENDENCY_UNAVAILABLE` (exit 2). It names the local store and `--max-file-store` cap only if the local start record matches the broker that refused the send. That path stays in the local diagnostic and is omitted from regular telemetry. Increase JetStream storage capacity on the selected broker, or ask its operator to do so, then retry the original send. Any other unconfirmed publish outcome is
 unknown and never retried automatically. A lost acknowledgement stays `OPERATION_UNKNOWN` (exit 3)
 even if the stream is later found missing: the message may have been stored before deletion.
 A missing space confirmed while opening the sender still refuses before publishing.
@@ -134,7 +133,10 @@ On an authenticated space, and on a space this machine started, `send` reads the
 that destination before it publishes. A channel post is stored on the chat stream, a direct message
 on the DM stream, and a role send on the task stream. When that stream is confirmed absent, `send`
 refuses `TARGET_UNAVAILABLE` (exit 2) and publishes nothing. A direct message is still stored when
-only the chat stream is absent. A read that fails does not count as absence.
+only the chat stream is absent. If the read confirms that the destination stream has publish
+acknowledgements disabled (`no_ack: true`), `send` refuses `UNSUPPORTED` (exit 2) before publishing.
+Ask the broker operator to enable acknowledgements on that stream before retrying. A failed stream
+read does not establish either condition.
 On an open space that runs elsewhere, the first participant creates the space's streams, and `send`
 creates them before it publishes, as a chat session does when it starts.
 A broker that cannot write its store sends no
@@ -142,7 +144,8 @@ acknowledgement at all, so when such a publish times out and the space's broker 
 records a store write failure, the `OPERATION_UNKNOWN` message names its time, cause and file and
 says the message was probably not stored. Its Next names the fix for that cause, write access to
 the store for a permission error or free space for a full disk, and restarts the broker before the
-message is sent again. When the broker disabled JetStream, it adds that `cotal down` names the
+message is sent again. If the stack was started without a Manager, the suggested restart keeps
+`--no-manager`. When the broker disabled JetStream, it adds that `cotal down` names the
 manager's process to end first if the manager's stop cannot be recorded.
 The command sends once and exits. It does not wait for an answer, retain an inbox
 or transfer replies to a later chat session.
