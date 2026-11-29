@@ -83,6 +83,10 @@
     "./contract-validator": {
       "types": "./dist/contract-validator.d.ts",
       "import": "./dist/contract-validator.js"
+    },
+    "./agent-contract": {
+      "types": "./dist/agent-contract.d.ts",
+      "import": "./dist/agent-contract.js"
     }
   },
   "scripts": {
