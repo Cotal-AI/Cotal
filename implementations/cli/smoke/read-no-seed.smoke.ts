@@ -338,7 +338,9 @@ channels:
   const repair = "run `cotal ext seed --repair` to preserve the damaged file and rebuild the built-in inventory";
   const entryFailure = (error: { code?: string; message?: string; remedy?: string } | undefined) =>
     error?.code === "SCHEMA_INVALID" && error.message?.includes(`corrupt extensions manifest ${manifest}: invalid extension inventory entry at index 0`) === true && error.remedy === repair;
-  for (const body of ['{"extensions":[null]}\n', '{"extensions":[{}]}\n', '{"extensions":[{"pkg":"example-extension"}]}\n', '{"extensions":[{"pkg":"example-extension","commands":[null]}]}\n']) {
+  const pkg = { pkg: "example-extension", version: "1.0.0" };
+  for (const entry of [null, {}, pkg, { ...pkg, commands: [null] }, { pkg: pkg.pkg, commands: [] }, { ...pkg, commands: [], version: "" }, { ...pkg, commands: [], version: 1 }]) {
+    const body = `${JSON.stringify({ extensions: [entry] })}\n`;
     writeFileSync(manifest, body);
     for (const [command, args] of [["space", ["space", "--json"]], ["ext", ["ext", "list", "--json"]]] as const) {
       const r = run([...args], offline);
