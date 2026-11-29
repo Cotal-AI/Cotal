@@ -60,9 +60,6 @@ export function extensionVersions(): ExtensionVersion[] {
 export function readExtensionVersions(): { versions: ExtensionVersion[]; unreadable?: string; unreadableSelection?: true; remedy?: string } {
   try {
     const versions = loadExtensionsManifest().extensions.map((entry, index) => {
-      if (!entry || typeof entry.pkg !== "string" || !entry.pkg || typeof entry.version !== "string" || !entry.version || !Array.isArray(entry.commands)) {
-        throw new Error(`invalid extension inventory entry at index ${index}`);
-      }
       const refs = extensionProvides(entry);
       if (!Array.isArray(refs) || refs.some((ref) => typeof ref?.name !== "string" || !ref.name)) {
         throw new Error(`invalid extension inventory entry at index ${index}: expected named contributions`);
