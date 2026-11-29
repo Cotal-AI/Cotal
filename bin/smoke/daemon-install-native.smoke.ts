@@ -226,9 +226,14 @@ try {
     };
     const imageMounts = [...mounts, { at: join(fixture, "image"), readOnly: true }, { at: join(fixture, "work"), readOnly: false }];
     const registration = (entry: string) => nativeCode(() => refuseTemporaryRegistration(entry, imageMounts));
-    check("a new registration from an app on a read-only image refuses TRANSIENT_LOCATION", registration(copyAt("image", true)) === "TRANSIENT_LOCATION");
+    // The mount table holds Mac (POSIX) mount points, and a Mac path never has a backslash. A Windows
+    // fixture path does, so the two cells that need a mount to hold the entry run on POSIX hosts only.
+    // Windows reads no mounts at all (`readMounts`), so the rule never applies there.
+    if (process.platform !== "win32") {
+      check("a new registration from an app on a read-only image refuses TRANSIENT_LOCATION", registration(copyAt("image", true)) === "TRANSIENT_LOCATION");
+      check("an app on a writable external disk registers", registration(copyAt("work", true)) === "none");
+    }
     check("a new registration from a translocated app refuses TRANSIENT_LOCATION", registration(copyAt("AppTranslocation/C0FFEE/d", true)) === "TRANSIENT_LOCATION");
-    check("an app on a writable external disk registers", registration(copyAt("work", true)) === "none");
     check("an app in Downloads registers", registration(copyAt("Downloads", true)) === "none");
     check("a terminal install on a read-only volume is left as on main", registration(copyAt("image", false)) === "none");
     check("a terminal install under AppTranslocation is left as on main", registration(copyAt("AppTranslocation/C0FFEE/e", false)) === "none");
