@@ -175,9 +175,8 @@ export interface ClearSpaceHistoryResult {
 /** Native message-stream creation fields shared by bootstrap and schema planning. */
 export function spaceMessageStreamConfigs(space: string, pluginChannels = false) {
   return [
-    ...[chatStream(space), dmStream(space), taskStream(space), inboxStream(space), dlvStream(space)]
+    ...[chatStream(space), dmStream(space), taskStream(space), inboxStream(space), dlvStream(space), eventPayloadStream(space)]
       .map((stream) => canonicalBackupStreamConfig(space, stream)),
-    { ...canonicalBackupStreamConfig(space, chatStream(space)), name: eventPayloadStream(space), subjects: [`${spacePrefix(space)}.evp.>`] },
     ...(pluginChannels ? spacePluginStreams(space).map((stream) => canonicalBackupStreamConfig(space, stream)) : []),
   ];
 }

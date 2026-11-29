@@ -6472,9 +6472,12 @@ above, so a view never appears beside a cut or withheld value. A reader MUST tre
 display data, never as the arguments, and MUST show a call that has no view, or a view that fails
 this shape, from its name, arguments and result.
 
-The payload stream starts with the chat stream's canonical retention configuration, independently
-of any operator changes to chat retention. A full space backup includes the payload stream and
-restores its retained frames without changing their owner and actor subjects or read grants.
+The payload stream has no entry count or age limit at creation. The broker's file-store limit
+bounds it; at capacity the broker refuses new writes. Chat history settings do not apply to the
+payload stream. Setup leaves an existing payload stream in place. A full space backup includes the
+payload stream and restores its retained frames to a stream without an entry count limit, without
+changing their owner and actor subjects or read grants. Restore accepts backups from spaces whose
+payload stream kept only the newest 1,000 frames per subject. It cannot recover frames already evicted.
 A registry-only backup excludes payload frames and restores an empty payload stream. Combined
 channel history coverage is not established by this revision.
 

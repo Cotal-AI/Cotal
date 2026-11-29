@@ -358,7 +358,7 @@ export function canonicalBackupStreamConfig(
   const limits = target && { max_age: nanos((limit ?? historyLimitDefault(target)).maxAgeMs), max_msgs_per_subject: (limit ?? historyLimitDefault(target)).perSubject };
   if (target === "chat") return { ...baseConfig(stream, [chatWildcard(space)]), ...limits, allow_direct: true };
   if (stream === eventPayloadStream(space))
-    return { ...baseConfig(stream, [`${p}.evp.>`]), max_msgs_per_subject: CHAT_HISTORY_DEFAULT.perSubject, allow_direct: true };
+    return { ...baseConfig(stream, [`${p}.evp.>`]), allow_direct: true };
   if (target === "dm") return { ...baseConfig(stream, [`${p}.inst.>`]), ...limits };
   if (stream === taskStream(space)) {
     return { ...baseConfig(stream, [`${p}.svc.>`]), retention: RetentionPolicy.Workqueue };
@@ -455,7 +455,10 @@ export function validateCanonicalBackupStreamConfig(
       throw new Error(`${stream} config is not canonical: max_age=${JSON.stringify(actual.max_age)}, max_msgs_per_subject=${JSON.stringify(actual.max_msgs_per_subject)} is not a history limit it may hold`);
   }
   const expected = canonicalBackupStreamConfig(space, stream, limit);
-  validateStreamReadConfig(stream, actual, { ...expected, ...INERT_CONFIG_DEFAULTS });
+  // Accept the original stock payload cap in existing streams and backups. Restoration still
+  // uses the count-free canonical configuration rather than carrying the old cap forward.
+  const payloadLegacy = stream === eventPayloadStream(space) && actual.max_msgs_per_subject === 1000;
+  validateStreamReadConfig(stream, actual, { ...expected, ...(payloadLegacy ? { max_msgs_per_subject: 1000 } : {}), ...INERT_CONFIG_DEFAULTS });
   return expected;
 }
 

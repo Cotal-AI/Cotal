@@ -40,7 +40,13 @@ try {
 const nc = await connect({ servers, ...(creds ? standaloneConnectOpts({ creds, tls: false }) : {}) });
 try {
   const manager = await jetstreamManager(nc);
-  const info = await manager.streams.info(eventPayloadStream(space));
+  const stream = eventPayloadStream(space);
+  if (mode === "open" && action === "seed") {
+    const { config } = await manager.streams.info(stream);
+    await manager.streams.update(stream, { ...config, max_msgs_per_subject: 1000 });
+  }
+  const info = await manager.streams.info(stream);
+  assert.equal(info.config.max_msgs_per_subject, mode === "open" && action === "seed" ? 1000 : -1);
   assert.equal(info.state.messages, action === "empty" ? 0 : 1);
   if (action !== "empty") {
     // The per-subject state comes from the native stream, not the envelope's channel claim.

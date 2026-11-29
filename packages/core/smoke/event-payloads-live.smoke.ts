@@ -65,11 +65,27 @@ try {
   const observer = new CotalEndpoint({ space, servers, creds: observerCreds, channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false, card: { name: "observer", kind: "endpoint" } });
   writer.publish(subject, new TextEncoder().encode(JSON.stringify({ id: "history-probe", space, ts: Date.now(), from: { id: `${owner}.seat`, name: "seat" }, parts: [{ kind: "text", text: "history-payload-canary" }] })));
   await writer.flush();
+  const ids = Array.from({ length: 1001 }, (_, i) => `frame-${i}`);
+  const longUid = mintLifecycleUid();
+  const longPrincipal = { owner, actor: "long" };
+  const longCreds = await mintCreds(auth, newIdentity(), "agent", { principal: longPrincipal, lifecycleUid: longUid, allowSubscribe: [] });
+  const longWriter = new CotalEndpoint({ space, servers, creds: longCreds, lifecycleUid: longUid, channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false, card: { name: "long", kind: "endpoint", ...longPrincipal } });
+  try {
+    await longWriter.start();
+    let expected = 0;
+    for (const id of ids) {
+      const { ack } = await longWriter.publishEventPayload({ id, parts: [{ kind: "text", text: id }], expectedLastSubjectSeq: expected });
+      expected = ack.seq;
+    }
+  } finally { await longWriter.stop(); }
   try {
     await observer.start();
     const rows = await observer.eventPayloadHistory(owner, "seat", { limit: 10, signal: AbortSignal.timeout(5000) });
     assert.ok(rows.some(row => row.id === "history-probe"), "owner observer reads retained payload using scoped consumer create");
     console.log("PASS real observer retained payload history");
+    const longRows = await observer.eventPayloadHistory(owner, "long", { limit: ids.length, signal: AbortSignal.timeout(15_000) });
+    assert.deepEqual(longRows.map(row => row.id), ids, "the first payload frame survives more than 1,000 acknowledged writes");
+    console.log("PASS all 1,001 payload frames retained and read in order");
   } finally { await observer.stop(); }
   const participantUid = mintLifecycleUid();
   const participant = new CotalEndpoint({ space, servers, creds: await mintCreds(auth, newIdentity(), "agent", { principal: { owner, actor: "reader" }, lifecycleUid: participantUid, allowSubscribe: [] }), lifecycleUid: participantUid, channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false, card: { name: "reader", kind: "endpoint" } });
