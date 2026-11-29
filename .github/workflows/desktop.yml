@@ -458,6 +458,9 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           set -euo pipefail
+          # Runner-only: a throwaway hosted Mac. This deliberately clears the copy the earlier steps
+          # installed, which defeats the script's own refusal when Cotal.app already exists. Never on
+          # a machine where a person's Cotal is installed.
           rm -rf /Applications/Cotal.app
           bash desktop/scripts/check-temporary-copy-macos.sh "$(find desktop/src-tauri/target/release/bundle/dmg -name '*.dmg' -print -quit)"
       - name: Verify installed Windows shortcuts and taskbar presence

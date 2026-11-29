@@ -18,13 +18,18 @@ out="${RUNNER_TEMP:-$work}/desktop-temporary-copy"
 mkdir -p "$out"
 mount="$work/image"
 mkdir -p "$mount"
+# Set only once this run has made /Applications/Cotal.app, so cleanup never removes a copy it didn't make.
+created=
+# The processes this run started. Any other Cotal on the machine is never quit or killed.
+opened=
 cleanup() {
-  /usr/bin/osascript -e 'tell application id "ai.cotal.desktop" to quit' 2>/dev/null || true
-  pkill -f '/Contents/MacOS/cotal-desktop' 2>/dev/null || true
+  [ -z "$opened" ] || kill $opened 2>/dev/null || true
   hdiutil detach "$mount" -quiet 2>/dev/null || true
-  rm -rf "$app"
+  [ -z "$created" ] || rm -rf "$app"
 }
 trap cleanup EXIT
+# Matched by process name, so a shell whose command line mentions the path is never counted.
+cotal_pids() { pgrep -x cotal-desktop | sort || true; }
 
 checks=0 failures=0
 check() { checks=$((checks + 1)); if [ "$2" = "$3" ]; then echo "ok   $1"; else failures=$((failures + 1)); echo "FAIL $1: expected [$3], got [$2]"; fi; }
@@ -43,6 +48,7 @@ judge() {
 }
 check "the copy on the mounted disk image is temporary" "$(judge "$mount/Cotal.app/Contents/Resources/runtime/dist/cotal.js")" temporary
 /usr/bin/ditto "$mount/Cotal.app" "$app"
+created=1
 check "the copy in /Applications is ordinary" "$(judge "$app/Contents/Resources/runtime/dist/cotal.js")" ordinary
 check "the app runtime marker is present, so a new registration from the image is refused" "$([ -f "$mount/Cotal.app/Contents/Resources/runtime/desktop-runtime.json" ] && echo yes || echo no)" yes
 hdiutil detach "$mount" -quiet
@@ -56,16 +62,18 @@ hdiutil attach "$dmg" -readonly -mountpoint "$mount" -nobrowse -quiet
 hdiutil detach "$mount" -quiet
 xattr -w com.apple.quarantine "0083;$(printf '%x' "$(date +%s)");Safari;" "$staged"
 /usr/bin/ditto "$staged" "$app"
+created=1
 xattr -p com.apple.quarantine "$app" > "$out/quarantine-after-ditto.txt" 2>&1 || echo "(none)" > "$out/quarantine-after-ditto.txt"
 echo "quarantine on the moved copy: $(cat "$out/quarantine-after-ditto.txt")"
-pkill -f '/Contents/MacOS/cotal-desktop' 2>/dev/null || true
-sleep 1
+# A translocated copy runs from a randomized path, not from $app, so the reopened instance is the
+# cotal-desktop process that is new since just before `open`.
+before=$(cotal_pids)
 /usr/bin/open -n "$app" --args --relocated
 running=
 for _ in $(seq 1 40); do
-  # Only the instance just opened: nothing else may run while it starts (pkill above).
-  running=$(pgrep -fl '/Contents/MacOS/cotal-desktop' | head -1 || true)
-  [ -n "$running" ] && break
+  opened=$(comm -13 <(echo "$before") <(cotal_pids) | tr '\n' ' ')
+  [ -n "${opened// /}" ] && { running=$(ps -o command= -p "${opened%% *}" || true); break; }
+  opened=
   sleep 1
 done
 echo "$running" | tee "$out/reopened.txt"
