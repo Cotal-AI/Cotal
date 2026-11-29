@@ -37,7 +37,7 @@ const {
   issuedPermitsSubject, issuedPermitsPattern, chatSubject, registry, eventChannel, LEASE_TTL_MS,
   instanceOnlyManagerCapabilities, runCallerCapabilities, createRunAdmission, admissionBucket,
   activateRun, createRunSpec, recordRunProgram, readRunRecord, startTimerWriter, writeRunStatus,
-  epfStreamName, goalResultSubject, actionContext, readGoalResult,
+  epfStreamName, goalResultSubject, actionContext, readGoalResult, EpEnvelopeError,
 } = await import("../../packages/core/dist/index.js");
 const { jetstream, jetstreamManager } = await import("@nats-io/jetstream");
 type EpCallerT = import("@cotal-ai/core").EpCaller;
@@ -1776,31 +1776,150 @@ async function checkHostedTurnOutages(): Promise<void> {
     mkdirSync(join(root, ".cotal", "agents"), { recursive: true });
     saveSpaceAuth(authDir(root), turnAuth);
     recordMesh({ space, server: broker.servers, root, mode: "auth", ts: new Date().toISOString() });
-    for (const name of ["turn-unanswered", "turn-reconnect", "turn-expires", "turn-control", "turn-ordered", "turn-closed", "turn-cancelled", "turn-late", "turn-bounded", "turn-journal-restore", "turn-journal-cancel", "turn-journal-timeout", "turn-race", "turn-race-bound", "turn-parallel"])
+    for (const name of ["turn-unanswered", "turn-reconnect", "turn-expires", "turn-control", "turn-ordered", "turn-closed", "turn-cancelled", "turn-late", "turn-bounded", "turn-journal-restore", "turn-journal-cancel", "turn-journal-timeout", "turn-race", "turn-race-bound", "turn-parallel", "turn-local-race", "turn-refused-race"])
       writeFileSync(join(root, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nrole: worker\nagent: run-answer-stub\ncapabilities: []\n---\n`);
     daemon = await bootDeliveryDaemon({ space, servers: broker.servers, auth: turnAuth, reloadStoreIdentity: workspaceSecretStore(root).identity });
-    host = new Manager({ space, servers: broker.servers, runtime: "pty", workspaceRoot: root });
+    const manager = new RefusingTurnCancelManager({ space, servers: broker.servers, runtime: "pty", workspaceRoot: root });
+    host = manager;
     await host.start();
     const cli = async (...args: string[]) => JSON.parse((await execFile(process.execPath,
       [resolve("bin/dist/cotal.js"), "run", ...args, "--space", space, "--server", broker.servers, "--json"],
       { cwd: root, env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1" }, timeout: 15_000 })).stdout);
     const goalReader = await mintCreds(turnAuth, newIdentity(), "goal-writer", { goalWriter: { endpoint: "manager" } });
-    await turnOutageCells(host, broker, space, root, async (runId, goalId) => {
+    const readTurnState = async (runId: string, goalId: string) => {
       const nc = await dialBroker(broker.servers, goalReader, 0);
       try { return (await readGoalResult(await actionContext(nc, space), { endpoint: "manager", caller: runDriverCaller(runId), goalId }))?.state; }
       finally { await nc.close(); }
-    }, async source => {
+    };
+    const start = async (source: string) => {
       const file = join(root, "turn-outage.cotal.js");
       writeFileSync(file, source);
       return (await cli("start", "--file", file)).result.result.runId as string;
-    }, async runId => {
+    };
+    const show = async (runId: string) => {
       try { return (await cli("show", runId)).result.view as RunStatusViewT; }
       catch { return undefined; }
-    });
+    };
+    await checkTurnCancelRefusal(manager, start, show);
+    await checkLocalTurnCancellation(manager, root, broker.servers, space, readTurnState);
+    await turnOutageCells(host, broker, space, root, readTurnState, start, show);
   } finally {
     try { await host?.stop({ withAgents: true }); } finally {
       try { await daemon?.stop(); } finally { await broker.stop(); }
     }
+  }
+}
+
+class RefusingTurnCancelManager extends Manager {
+  refuseGoal?: string;
+  refusals = 0;
+
+  protected override async serveTurnCancel(ctx: EpServeContextT): Promise<{ goalId: string; state: string }> {
+    if (this.refuseGoal !== undefined && (ctx.request.args as { goalId?: string } | undefined)?.goalId === this.refuseGoal) {
+      this.refusals++;
+      throw new EpEnvelopeError("failed-precondition", "fixture refuses withdrawal of this turn");
+    }
+    return super.serveTurnCancel(ctx);
+  }
+}
+
+function turnCancellationRace(name: string, local = false) {
+  const sleep = MeshHandler.prototype.sleep;
+  const append = RunJournalStore.prototype.append;
+  let openWinner!: () => void, openAfter!: () => void;
+  const winner = new Promise<void>(resolve => { openWinner = resolve; });
+  const after = new Promise<void>(resolve => { openAfter = resolve; });
+  let atAfter = false;
+  let bound: { runId: string; goalId: string } | undefined;
+  let errorMessage: string | undefined;
+  MeshHandler.prototype.sleep = async function (req, ctx) {
+    if (ctx.key.name === `${name}-winner`) { await winner; return null; }
+    if (ctx.key.name === `${name}-after`) { atAfter = true; await after; return null; }
+    return sleep.call(this, req, ctx);
+  };
+  RunJournalStore.prototype.append = async function (entry) {
+    await append.call(this, entry);
+    if (entry.kind !== "turn" || entry.name !== name) return;
+    if (entry.state === "pending" && typeof entry.external?.goalId === "string")
+      bound = { runId: entry.run, goalId: entry.external.goalId };
+    if (entry.status === "failed") errorMessage = entry.error?.message;
+  };
+  return {
+    source: `const seat = await spawn(${local ? `{ name: "${name}", prompt: "Wait for a turn." }` : JSON.stringify(name)}, { events: false });
+      await race({ winner: async () => { await sleep("1s", { name: "${name}-winner" }); return "winner"; },
+        loser: async () => { await turn(seat, { name: "${name}", deadline: "2m" }); } }, { name: "scope" });
+      await sleep("1s", { name: "${name}-after" });`,
+    bound: () => bound, errorMessage: () => errorMessage, atAfter: () => atAfter, openWinner, openAfter,
+    close() { openWinner(); openAfter(); MeshHandler.prototype.sleep = sleep; RunJournalStore.prototype.append = append; },
+  };
+}
+
+function recordTurnRaceSeat(manager: InstanceType<typeof Manager>, name: string) {
+  const pid = (manager as unknown as HostedTurnHarness).agents.get(name)?.handle.pid;
+  if (pid === undefined) throw new Error(`${name}: bound turn has no live seat process`);
+  ownedSeats.push(recordOwnedSeat(name, pid));
+}
+
+async function checkTurnCancelRefusal(manager: RefusingTurnCancelManager, start: (source: string) => Promise<string>,
+  show: (id: string) => Promise<RunStatusViewT | undefined>,
+): Promise<void> {
+  const name = "turn-refused-race";
+  const race = turnCancellationRace(name);
+  try {
+    const runId = await start(race.source);
+    const turn = await until(async () => race.bound(), 20_000);
+    const slot = (manager as unknown as HostedTurnHarness).runHosting.runs.get(runId);
+    if (turn === undefined || slot === undefined) throw new Error(`${name}: loser did not park`);
+    recordTurnRaceSeat(manager, name);
+    manager.refuseGoal = turn.goalId;
+    race.openWinner();
+    const reachedAfter = await Promise.race([slot.drive.done.then(() => false), until(async () => race.atAfter() ? true : undefined, 10_000)]);
+    const beforeCompletion = await show(runId);
+    race.openAfter();
+    const outcome = await outcomeWithin(slot.drive, 15_000);
+    const view = await show(runId);
+    const loser = beforeCompletion?.journal.find(row => row.kind === "step" && row.effect === "turn" && row.state === "settled");
+    c("a final Manager refusal fails only the losing turn and the hosted race continues without release",
+      manager.refusals === 1 && reachedAfter === true && beforeCompletion?.status?.state === "running"
+        && loser?.kind === "step" && loser.status === "failed" && loser.errorCode === "L4000"
+        && race.errorMessage()?.includes("fixture refuses withdrawal of this turn") === true
+        && outcome?.status === "completed" && view?.status?.state === "completed" && view.status.epoch === 1
+        && view.journal.filter(row => row.kind === "step" && row.status === "failed").length === 1,
+      { refusals: manager.refusals, reachedAfter, loser, errorMessage: race.errorMessage(), outcome, status: view?.status });
+  } finally { delete manager.refuseGoal; race.close(); }
+}
+
+async function checkLocalTurnCancellation(manager: InstanceType<typeof Manager>, root: string, server: string, space: string,
+  readTurnState: (runId: string, goalId: string) => Promise<string | undefined>,
+): Promise<void> {
+  const name = "turn-local-race";
+  const race = turnCancellationRace(name, true);
+  const file = join(root, `${name}.cotal.js`);
+  writeFileSync(file, race.source);
+  const defaultAgent = process.env.COTAL_DEFAULT_AGENT;
+  process.env.COTAL_DEFAULT_AGENT = "run-answer-stub";
+  const driven = runWorkflow({ values: { server, space, local: true, file, "admit-read": "none", "admit-publish": "none" },
+    positionals: ["start"], raw: [] }).then(() => "returned", (e: Error) => e.message);
+  try {
+    const turn = await Promise.race([driven.then(() => undefined), until(async () => race.bound(), 20_000)]);
+    if (turn === undefined) throw new Error(`${name}: local loser did not park`);
+    recordTurnRaceSeat(manager, name);
+    const beforeWinner = await readTurnState(turn.runId, turn.goalId);
+    race.openWinner();
+    const reachedAfter = await Promise.race([driven.then(() => false), until(async () => race.atAfter() ? true : undefined, 10_000)]);
+    const beforeCompletion = await readTurnState(turn.runId, turn.goalId);
+    race.openAfter();
+    const result = await driven;
+    const afterCompletion = await readTurnState(turn.runId, turn.goalId);
+    c("a local race withdraws the losing turn at the Manager before the run completes",
+      beforeWinner === undefined && reachedAfter === true && beforeCompletion === "cancelled" && result === "returned" && process.exitCode === undefined,
+      { beforeWinner: beforeWinner ?? "pending", reachedAfter, beforeCompletion: beforeCompletion ?? "pending", afterCompletion, result, exitCode: process.exitCode });
+  } finally {
+    race.close();
+    await driven;
+    if (defaultAgent === undefined) delete process.env.COTAL_DEFAULT_AGENT;
+    else process.env.COTAL_DEFAULT_AGENT = defaultAgent;
+    process.exitCode = undefined;
   }
 }
 
@@ -1832,7 +1951,7 @@ try { await checkHostedTurnOutages(); } catch (e) {
   if (stillUp.running.length) console.log(`  ! seat processes still running after SIGKILL: ${stillUp.running.join(", ")}`);
 }
 
-const EXPECTED_CELLS = 137;
+const EXPECTED_CELLS = 139;
 if (pass + fail !== EXPECTED_CELLS) {
   console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);
   fail += 1;
