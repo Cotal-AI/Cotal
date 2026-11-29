@@ -310,14 +310,16 @@ try {
   if (hung !== undefined) process.kill(hung, "SIGSTOP");
   const hungStatus = cli("status");
   check("status reports a stopped stack manager as not answering, by pid", hung !== undefined && hungStatus.out.includes(`not answering · stack-manager pid ${hung}`), hungStatus.out);
-  check("...and leads its Next with ending that process", (hungStatus.out.split("\nNext\n")[1]?.split("\n")[0] ?? "").includes(`kill -KILL ${hung}`), hungStatus.out);
+  check("...and suggests resuming the suspended process", (hungStatus.out.split("\nNext\n")[1]?.split("\n")[0] ?? "").includes(`kill -CONT ${hung}`) && !hungStatus.out.includes(`kill -KILL ${hung}`), hungStatus.out);
   const refused = cli("down", "--yes");
   check("down refuses a manager that does not answer, naming its pid", refused.status === 2 && refused.out.includes("LIFECYCLE_BLOCKED") && refused.out.includes(`the manager process ${hung} is running but did not answer its endpoint`) && refused.out.includes("no stop was submitted"), refused.out);
   check("...and its Next ends that process", refused.out.includes(`end that process with kill -KILL ${hung}; the same command then finds it gone and goes on`), refused.out);
   const silentPs = cli("ps");
-  check("ps names the running manager that did not answer, by pid, with the way out", silentPs.status === 2 && silentPs.out.includes("TARGET_UNAVAILABLE") && silentPs.out.includes(`this space's stack manager (pid ${hung}) is running but did not answer`) && silentPs.out.includes(`end that process with kill -KILL ${hung}; then bare \`cotal up\` starts the manager again`), silentPs.out);
+  check("ps identifies the suspended manager and suggests resuming it", silentPs.status === 2 && silentPs.out.includes("TARGET_UNAVAILABLE") && silentPs.out.includes(`this space's stack manager (pid ${hung}) is suspended`) && silentPs.out.includes(`kill -CONT ${hung}`) && !silentPs.out.includes("kill -KILL"), silentPs.out);
   const silentRun = cli("run", "ps");
-  check("run ps refuses TARGET_UNAVAILABLE, exit 2, and points to status", silentRun.status === 2 && silentRun.out.includes("TARGET_UNAVAILABLE") && silentRun.out.includes("cotal status shows whether this space's manager answers"), silentRun.out);
+  check("run ps refuses TARGET_UNAVAILABLE, exit 2, and points to status for the same space", silentRun.status === 2 && silentRun.out.includes("TARGET_UNAVAILABLE") && silentRun.out.includes("`cotal status --space crash`"), silentRun.out);
+  if (hung !== undefined) process.kill(hung, "SIGCONT");
+  check("the same manager answers ps after resume", hung !== undefined && cli("ps").status === 0 && managerPid() === hung);
   if (hung !== undefined) process.kill(hung, "SIGKILL");
   for (let i = 0; i < 50 && hung !== undefined && alive(hung); i++) await sleep(100);
 

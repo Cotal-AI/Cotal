@@ -72,8 +72,8 @@ interface Section {
   rows: RosterRow[];
 }
 
-/** The rows grouped by status: the four statuses in `STATUS_ORDER` (Waiting first), then one section
- *  for each other status the wire carries, so a status outside the four is listed, never dropped.
+/** The rows grouped by status: the statuses in `STATUS_ORDER` (Waiting first), then one section
+ *  for each other status received by the dashboard.
  *  A status with no rows has no section. */
 function sectionsByStatus(rows: RosterRow[]): Section[] {
   const others = [...new Set(rows.map((r) => r.status).filter((s) => !STATUS_ORDER.includes(s)))].sort();
@@ -294,7 +294,8 @@ export function AgentsView({ store, controller = null, group, focusWaiting = fal
     saveGrouping(next);
   };
 
-  const live = agents.filter((r) => r.status !== "offline").length;
+  const live = agents.filter((r) => r.status !== "offline" && r.status !== "asleep").length;
+  const asleep = agents.filter((r) => r.status === "asleep").length;
   const lastSeen = stale.some((m) => m.name === "roster");
   // A roster the page only last saw cannot say who works now, so no row reads its agent's work then.
   const reading = new Set(lastSeen ? [] : sections.flatMap((s) => s.rows).filter((r) => r.status === "working").slice(0, LIVE_STEPS).map((r) => r.id));
@@ -309,7 +310,7 @@ export function AgentsView({ store, controller = null, group, focusWaiting = fal
             {lastSeen ? (
               <><span className="ui-num">{live}</span> last seen</>
             ) : (
-              <><span className="ui-num">{live}</span> live, <span className="ui-num">{agents.length - live}</span> offline{space === null ? "" : ` on ${space}`}</>
+              <><span className="ui-num">{live}</span> live, {asleep > 0 && <><span className="ui-num">{asleep}</span> asleep, </>}<span className="ui-num">{agents.length - live - asleep}</span> offline{space === null ? "" : ` on ${space}`}</>
             )}
           </span>
         )}

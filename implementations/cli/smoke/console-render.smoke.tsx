@@ -21,6 +21,7 @@ import { chatSubject, peerLabel, type AgentCard, type CotalEndpoint, type Presen
 import { displayWidth } from "@cotal-ai/workspace";
 import { App } from "../src/console/app.js";
 import { StatusBar } from "../src/console/ui/StatusBar.js";
+import { Tiles } from "../src/console/ui/Tiles.js";
 import { Detail, type DetailTarget } from "../src/console/ui/Detail.js";
 import { Topo, type TopoVariant } from "../src/console/ui/topo/Topo.js";
 import { MEMBERSHIP_STALE_MS, nodeLabel } from "../src/console/ui/topo/model.js";
@@ -103,6 +104,16 @@ console.log("2. the participant roster claim reaches the status bar");
   );
   check("on roster is shown when the operator's peer is up", on.includes("on roster"), on.slice(0, 160));
   check("...and is absent when it is not, so the indicator tracks the peer", !off.includes("on roster"), off.slice(0, 160));
+}
+
+{
+  const counts = { working: 1, waiting: 2, idle: 3, asleep: 0, offline: 4 };
+  const legacy = await paint(<Tiles counts={counts} width={120} />, 120);
+  check("Tiles preserve the four original tiles and heartbeat with no sleepers",
+    legacy.includes("● 1 working   ◐ 2 waiting   ○ 3 idle   ⨯ 4 offline      stalest live heartbeat -"), legacy);
+  const mixed = await paint(<Tiles counts={{ ...counts, asleep: 5 }} width={120} />, 120);
+  check("Tiles paint a separate moon and asleep count without changing the offline count",
+    mixed.includes("● 1 working   ◐ 2 waiting   ○ 3 idle   ☾ 5 asleep   ⨯ 4 offline      stalest live heartbeat -"), mixed);
 }
 
 console.log("3. the topology header draws the membership pill, in each of its four states");
@@ -305,6 +316,8 @@ console.log("7. short detail overlays clip the tail without squeezing any rows")
     card: { id: "local.probe", name: "probe-seat", kind: "agent", role: "reviewer" },
     status: "waiting", activity: "checking the detail overlay", ts: now - 86_400_000,
   };
+  const asleep = await paint(<Detail target={{ kind: "agent", agent: { ...agent, status: "asleep", activity: undefined } }} feed={[]} width={120} height={24} />, 120, 24);
+  check("the console inspector renders asleep with its own mark", asleep.includes("☾ asleep"));
   const entry: FeedEntry = {
     id: "detail-message", ts: now, from: agent.card, delivery: "multicast", channel: "general",
     text: Array.from({ length: 12 }, (_, i) => `body line ${i + 1}`).join("\n"),

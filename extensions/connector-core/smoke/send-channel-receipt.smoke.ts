@@ -355,10 +355,8 @@ const proto = MeshAgent.prototype as unknown as {
     check("1229:h dm passes through the attributed ack sequence", ack.seq === 7, ack);
   }
 
-  // (i) M3 proof: recipientStatusAtSend reflects the roster snapshot at send for both an offline
-  //     and an idle card, the ack sequence passes through, and the cotal_dm tool text says where the
-  //     DM went for both.
-  for (const status of ["offline", "idle"] as const) {
+  // The receipt uses the status from the roster snapshot at send and keeps the broker sequence.
+  for (const status of ["offline", "idle", "asleep"] as const) {
     const peerCard = { card: { id: "OTTOID0000000000000000000000000000000000000", name: "otto", role: "worker" }, status };
     const agent = agentOverEp({
       card: { id: "ALICEID0000000000000000000000000000000000000", name: "alice" },
@@ -379,6 +377,8 @@ const proto = MeshAgent.prototype as unknown as {
     const dmTool = specsDm.find((s) => s.name === "cotal_dm")!;
     (agent as unknown as { dm: MeshAgentType["dm"] }).dm = async () => dmResult;
     const dmText = await Promise.resolve(dmTool.run(agent, cfgDm, { to: "otto", text: "x" }));
+    check(`cotal_dm warns of unconfirmed delivery to a sleeper only (${status})`,
+      dmText.text.includes("The recipient is asleep. Delivery is not confirmed.") === (status === "asleep"), dmText.text);
     // #5490: where the DM went, who can't read it, and when the channel is the better place.
     check(
       `1229:i cotal_dm text for a ${status} recipient says where it went and points shared facts at the channel`,

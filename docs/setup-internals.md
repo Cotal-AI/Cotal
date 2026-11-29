@@ -40,8 +40,7 @@ the project folder when the space is not bound to one. The answer is saved as a 
 destination, so the rest of setup is the same as for any registered space.
 
 Setup refuses the flag value `--destination cloud` before anything else, because a script cannot
-approve a sign-in. The refusal gives the scripted route. `cotal login` registers the space, and
-setup then runs with `--destination self-hosted`.
+approve a sign-in. The refusal directs the operator to sign in if the space is not registered, then change the destination to `self-hosted` in the original command. The other setup options still apply.
 
 `runtimeChoices` lists `pty`, every official runtime with its host tools from
 `OFFICIAL_RUNTIME_TOOLS`, and each installed third-party runtime. A script's runtimes are its
@@ -474,9 +473,11 @@ record:
 - It compares the prefix tree with its lock once. An optional entry can leave this host out through
   its `os`, `cpu`, or `libc` list, under npm's own `checkPlatform` rule with negations and `any`
   included. Such an entry is absent by design, and verify mode does not count it as missing.
-- Extension installs and removals explicitly include optional dependencies, even when npm configuration
-  sets `omit=optional`. Host-compatible native packages are installed, and npm still excludes packages
-  for other platforms. The operator's npm configuration is not rewritten.
+- Extension installs and removals explicitly include optional dependencies and enable the prefix
+  lockfile, even when npm configuration sets `omit=optional` or `package-lock=false`. Host-compatible
+  native packages are installed, npm still excludes packages for other platforms, and
+  `package-lock.json` stays current in the extensions prefix. The operator's npm configuration is
+  not rewritten.
 - It reinstalls a built-in only when something differs, so a current install pays no reinstall. An
   operator-managed entry always counts as a difference.
 

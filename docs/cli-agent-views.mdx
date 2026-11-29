@@ -81,7 +81,11 @@ readiness result, when that manager's runtime streams a terminal. The attachment
 not a second display-name guess. `--detach/-d` returns a finite JSON/plain-capable receipt after
 the same readiness result. While it waits, it prints the launch it asked for, with the space as a
 field, and says the manager answers when it refuses the launch or when the agent joins or exits.
-The receipt or refusal that follows names the mesh in its `Mesh:` heading. A launch the manager
+The receipt or refusal that follows names the mesh in its `Mesh:` heading.
+If the Manager pin is empty or names a roster principal, the refusal points to the Manager list for
+the requested space and broker and keeps the requested output format. If the pinned Manager is gone
+and only one remains, an attached spawn suggests that Manager's ID. Keep `--on` so the retry still
+launches through a Manager. A launch the manager
 reports failed, such as an agent whose process exits at once,
 fails `OPERATION_FAILED`, exit 5, with the manager's reason. The terminal receipt shows the full lifecycle, original request, accepted goal where reported,
 role and model request separately from any provider acceptance claim. When the host granted the

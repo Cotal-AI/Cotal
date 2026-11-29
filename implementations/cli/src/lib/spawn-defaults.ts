@@ -4,6 +4,7 @@ import { agentFilePath, oneLine, personaDir, personaLinkTarget } from "@cotal-ai
 import { cachedPreferences, canonicalRoot, codeSpan, CommandFailure, describeLayer, isWorkspaceTargetError, loadLaunchPersonaFile, OFFICIAL_CONNECTORS, preparedNeverStarted, pruneStaleMeshes, resolveMeshTarget, resolveOnPath, resolvePreference, resolveReadsLiveness, shellPath, type MeshTarget, type PreferenceContext, type Presentation } from "@cotal-ai/workspace";
 import { localDiagnostic } from "../telemetry.js";
 import { defaultPersonaFix } from "./default-persona.js";
+import { displayCmd } from "./self-exec.js";
 
 /** Persona selection shared by foreground and detached spawn: `--config`, then the positional, then
  *  the `persona` preference (`COTAL_DEFAULT_PERSONA`, the space's saved value, the user's, then
@@ -161,6 +162,7 @@ export function missingPersona(site: PersonaSite, ref: string, from: string | un
   // An unregistered raw address or unnamed folder need not have a catalog reachable by --space.
   if (!site.origin && (!site.source || site.source === "flag-server" || site.source === "local-space"))
     return { message, remedy: "pass a catalog name, or a persona file elsewhere with `--file <persona.md>`" };
-  const inspect = codeSpan(`cotal persona --space${site.space.startsWith("-") ? "=" : " "}${shellPath(site.space)}${presentation === "rich" ? "" : ` --${presentation}`}`);
+  const cli = presentation === "json" ? "cotal" : displayCmd({ fromAnyFolder: true });
+  const inspect = codeSpan(`${cli} persona --space${site.space.startsWith("-") ? "=" : " "}${shellPath(site.space)}${presentation === "rich" ? "" : ` --${presentation}`}`);
   return { message, remedy: `list the catalog with ${inspect}, then pass a name from it, or a persona file with \`--file <persona.md>\`` };
 }

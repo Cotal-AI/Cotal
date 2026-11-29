@@ -288,8 +288,8 @@ those instances' logs and sidecar receipts, lists each log file it deleted, and 
 space's service folder when no definitions or instance records remain.
 With `--instance <id>` it forgets only that stopped instance record and its sidecar receipts, and keeps the definition,
 its other instances and its logs. A command that names no instance while several records exist refuses
-`TARGET_AMBIGUOUS`; its Next lists each instance with its state and the `remove --instance` command
-for each stopped one, so a finished record stops blocking the bare form. A `start` that selects a
+`TARGET_AMBIGUOUS`. Pass the ID of the instance you want. To forget a stopped record instead,
+choose its `remove --instance` command. Each command applies to one record. A `start` that selects a
 record of an earlier revision of its definition, as a definition moved aside and added again leaves,
 refuses `CONFLICT` (exit 2) and launches nothing. Its Next names
 `cotal service remove <name> --instance <id> --space <space> --yes` and then `start` again, after a
@@ -323,8 +323,9 @@ process observations and each recorded supervisor; a record count is not a count
 Retained native install, uninstall and unit-action attempts appear with their full instance ID,
 step, position and whether an instance record still exists. They mark the inventory partial:
 a submitted or unknown step may have changed the original unit even if its instance record
-is absent. A legacy PID record is not adopted into the new instance controller. Unreadable
-component records make the inventory partial. Reads do not start, repair or install a service.
+is absent. A legacy PID record is not adopted into the new instance controller. When `manager start` or `manager status` checks that record, an empty or malformed PID does not establish a running Manager. If the PID identifies a different live program, the command refuses instead of reporting that program as the Manager. Leave the record and process in place until you establish ownership.
+A saved Manager service also refuses to launch if its PID record cannot be checked. It reports `PERMISSION_DENIED` when the account cannot read the record, and `SCHEMA_INVALID` when a directory occupies the PID file location. No child is launched in either case.
+Unreadable component records make the inventory partial. Reads do not start, repair or install a service.
 
 `service add <name> --file <definition.json>` imports the version-1 service object described under
 [Adding a service](#adding-a-service). A declared preset uses
@@ -348,7 +349,7 @@ are not publisher signatures or a proof of every executable file. No remote sche
 adapter option values and credential contents. Missing launch paths do not prevent reading the
 saved declaration. Records live under the workstation store's case-safe per-space service path.
 If no definition has that name, `show` and `remove` refuse with `TARGET_NOT_FOUND` (exit 2) and suggest
-`cotal service --space <space>` for the space each checked. If you asked for JSON or plain text, the suggested command keeps that output format.
+an inventory command for the same space. You can run the terminal suggestion from another folder even if `cotal` is not on PATH. The command keeps the requested output format.
 
 Adding a definition with an existing name refuses to overwrite it. The suggested removal command keeps the space and the requested output format.
 `service remove <name> --yes` removes the unchanged definition and its stopped instances' records

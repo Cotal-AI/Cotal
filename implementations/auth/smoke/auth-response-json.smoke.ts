@@ -9,7 +9,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { createSpaceAuth, registry, type Command, type SecretStore } from "@cotal-ai/core";
-import { isCommandFailure, recordMesh, recordPreparedSpace, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
+import { connectUserControlOrThrow, isCommandFailure, isConnectRefusal, recordMesh, recordPreparedSpace, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { cotalAuthProvider, ensureCalloutAuth, ensureOwnerSecret, ensurePinnedIdp, findInteractiveActor, grantActor, saveAuthServiceInfo, saveIdpSession } from "../dist/index.js";
 
 const counted = countedAssert(nodeAssert);
@@ -91,6 +91,16 @@ try {
     set(403, { error: "fixture-denial" });
     await assert.rejects(credentials(), (error: unknown) => error instanceof Error && error.message.includes("fixture-denial") && (error as { code?: string }).code === "refused", `${face} preserves authenticated refusal classification`);
     set(403, {}); await assert.rejects(credentials(), local ? /HTTP 403/ : /withheld the reason \(HTTP 403\)/, `${face} preserves readable refusal without reason`);
+  }
+
+  for (const code of [502, 503, 504]) {
+    for (const body of ["<html>private gateway text</html>", { error: "private gateway text" }]) {
+      set(code, body);
+      await assert.rejects(connectUserControlOrThrow({ space: remoteSpace }), (e: unknown) => isConnectRefusal(e) &&
+        e.kind === "transient" && e.code === "DEPENDENCY_UNAVAILABLE" && e.target?.space === remoteSpace &&
+        e.parts?.message.includes(`HTTP ${code}`) === true && !!e.parts.remedy && !e.message.includes("private gateway text"),
+      `remote exchange reports HTTP ${code} as unavailable regardless of body format`);
+    }
   }
 
   // The manager list carries the login proof in its body, so neither arm follows a redirect.
