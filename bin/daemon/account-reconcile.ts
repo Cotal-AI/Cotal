@@ -20,6 +20,17 @@ interface Managers {
   disconnect(space: string, options?: { account?: boolean }): Promise<unknown>;
 }
 
+/** The spaces this computer holds for an account, each with the catalog id recorded here: its own
+ *  saved custody record, or a catalog registration naming it as owner. Never what an account's
+ *  document lists. */
+function accountCustody(saved: Saved, owner: string): Map<string, string> {
+  const held = new Map<string, string>();
+  for (const [space, state] of Object.entries(saved.spaces)) if (state.owner === owner && state.removedAt === undefined) held.set(space, state.id);
+  for (const entry of readMeshRegistry().entries)
+    if (entry.origin === "catalog" && entry.catalogOwner === owner && entry.catalogId && !held.has(entry.space) && !saved.spaces[entry.space]) held.set(entry.space, entry.catalogId);
+  return held;
+}
+
 function readSavedSpaces(file: string): Saved {
   if (!existsSync(file)) return { v: 1, spaces: {} };
   const raw = JSON.parse(readFileSync(file, "utf8")) as Saved;
@@ -245,6 +256,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
       transferSpaceCustody(space, account, expectedHolder, signal, saved, conflicts, recoverable, signedIn, desiredByOwner, refusals, retryAt, persist);
     }),
     hostedManagers: (rows: readonly ReportSpace[]) => answeringManagers(managers, rows), managerStartFailures: report.managerStartFailures,
+    custody: (owner: string) => accountCustody(saved, owner),
     retainAccounts(owners: string[]) { signedIn = new Set(owners); for (const key of desiredByOwner.keys()) if (!signedIn.has(key)) { desiredByOwner.delete(key); report.forget(key); } },
     logoutOwner: (owner: string) => { clearOwnerState(owner, saved, refusals, retryAt, managerOnly, desiredByOwner, persist); report.forget(owner); },
     spacesForOwner: (owner: string): string[] => Object.entries(saved.spaces).filter(([, state]) => state.owner === owner && state.removedAt === undefined).map(([space]) => space),

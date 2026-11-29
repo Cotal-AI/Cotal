@@ -31,7 +31,7 @@ import { cloudAuthUrl, isCotalCloudIdp, openLoginBrowser, isDiscoveryName, resol
 import { chooseAccountChoice, IdpConfigurationError, normalizeIdpUrl } from "@cotal-ai/auth";
 import { EndpointRefusal, defaultPeerUid, defaultPeerPid, checkDir, daemonPaths, daemonPathsFor, ensureStateDir, type DaemonPaths, type EndpointProblemCode } from "./endpoint.js";
 import { serveDaemon } from "./server.js";
-import { loginFromCli } from "./cli-login.js";
+import { loginFailure, loginFromCli } from "./cli-login.js";
 import { connectCheckViaDaemon, managerViaDaemon, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
 import { admitWindowsNativeDaemon, applyInstall, applyUninstall, linuxAutostartUnverified, linuxAutostartWarning, observeDaemonOwnedService, personStopped, type DaemonOwnershipObservation, planInstall, planUninstall, repairMissingInstalledProgram, startInstalled, stopInstalled } from "./install.js";
 import { exchangeDesktopRequest, runDesktopBridge } from "./desktop.js";
@@ -333,16 +333,7 @@ async function login(args: ParsedArgs): Promise<void> {
     throw new CommandFailure("failed", "OPERATION_FAILED", `the daemon refused the sign-in: ${reply.code} ${reply.message}`, { native: { code: reply.code } });
   }
   const r = reply.result;
-  if (r.outcome === "failed") {
-    if (r.reason === "local-state-error") throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", r.message, { native: { code: r.reason.toUpperCase() }, remedy: r.remedy });
-    const native = { native: { code: r.reason.toUpperCase().replaceAll("-", "_") } };
-    // Typed provider refusals end before stock writes anything, at the provider's
-    // boundary. Any other failure can come after stock saved the session, so it claims nothing about
-    // what was saved; `cotal daemon login` again replaces whatever is there.
-    if (r.reason === "unreachable" || r.reason === "authorization-refused") throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `${r.message}; no session was saved`, native);
-    if (r.reason === "denied" || r.reason === "expired") throw new CommandFailure("refused", "PERMISSION_DENIED", `${r.message}; no session was saved`, native);
-    throw new CommandFailure("failed", "OPERATION_FAILED", `${r.message}; a session may have been saved before the failure, so sign in again`, native);
-  }
+  if (r.outcome === "failed") throw loginFailure(r);
   // The switch is done; a credential file it could not delete leaves the run partial.
   const partial = r.credentialsKept?.length ? keptCatalogCredentials(r.credentialsKept) : undefined;
   writeResult(presentation, { command: "daemon login", target: { idp }, result: { attempt: reply.attempt, ...r }, ...(partial ? { partial } : {}) }, () => ({ sections: [

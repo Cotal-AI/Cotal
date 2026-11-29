@@ -197,8 +197,8 @@ try {
     const pi = fakePi("reply", { FAKE_PI_REPLY: fixture("pi-models-none.jsonl") });
     const read = await failure(pi.bin);
     check(
-      "a pi with no credentials fails the read, saying it holds no provider credentials and how to sign in",
-      read.catalog === undefined && /holds no provider credentials; sign in with \/login in pi/.test(read.error),
+      "an empty model list fails the read without inferring whether credentials exist",
+      read.catalog === undefined && read.error === "pi returned no models; check the model definitions and sign-in for the intended provider on the machine running pi",
       read,
     );
   }

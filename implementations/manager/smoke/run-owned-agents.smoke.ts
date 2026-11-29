@@ -594,6 +594,27 @@ try {
   // Its persona leaves the catalog, which a cell below reads as empty; the running seat stays.
   rmSync(join(rootB, ".cotal", "agents", "despawnee.md"));
   const runsOnB = (name: string) => (managerB as unknown as { agents: Map<string, unknown> }).agents.has(name);
+  const revokeSeat = "revokeseat";
+  const revokePersona = join(rootB, ".cotal", "agents", `${revokeSeat}.md`);
+  writeFileSync(revokePersona, `---\nname: ${revokeSeat}\nagent: u4-seat\nsubscribe: []\nallowSubscribe: []\nallowPublish: []\n---\nSeat for the printed revoke remedy.\n`);
+  assert.equal((await managerB.startAgent({ name: revokeSeat }, `${owner}.cli`)).ok, true);
+  rmSync(revokePersona);
+  const managedRow = findActorUnified(hostDir, owner, revokeSeat);
+  assert.deepEqual(managedRow?.custody, { kind: "remote-manager", instanceId: stateB.instanceId });
+  const revokeArgs = ["actor", "revoke", revokeSeat, "--owner", owner, "--space", space, "--json"];
+  const refused = await cli(revokeArgs);
+  assert.equal(refused.code, 5, refused.stderr);
+  const remedy = /^`([^`]+)`$/.exec(JSON.parse(refused.stdout).error.remedy)?.[1];
+  assert.equal(remedy, `cotal stop ${revokeSeat} --on ${stateB.instanceId} --space '${space}'`);
+  const stopped = await new Promise<{ code: number; stdout: string; stderr: string }>((done) => execFile("sh",
+    ["-c", `node=$1; entry=$2; cotal() { "$node" "$entry" "$@"; }; ${remedy}`, "sh", process.execPath, join(here, "../../../bin/dist/cotal.js")],
+    { cwd: hostRoot, env: { ...cliEnv, COTAL_HOME: cliHome, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1" }, timeout: 60_000 },
+    (error, stdout, stderr) => done({ code: error ? (typeof error.code === "number" ? error.code : -1) : 0, stdout, stderr })));
+  assert.equal(stopped.code, 0, `${stopped.stdout}\n${stopped.stderr}`);
+  await until(() => !runsOnB(revokeSeat) && findActorUnified(hostDir, owner, revokeSeat) === undefined, "printed remote stop removes its seat and grant");
+  const revokedAgain = await cli(revokeArgs);
+  cell("printed remote stop removes the grant so repeating revoke is a no-op",
+    revokedAgain.code === 0 && JSON.parse(revokedAgain.stdout).result.revoked === false && runsOnB("despawnee"), revokedAgain);
   // A seat the first manager spawns, beside both managers.
   writeFileSync(join(root, ".cotal", "agents", "toolpin.md"), "---\nname: toolpin\nagent: u4-seat\ncapabilities: [spawn, run]\nsubscribe: []\nallowSubscribe: []\nallowPublish: []\n---\nManaged seat beside two live managers.\n");
   assert.equal((await manager.startAgent({ name: "toolpin" }, `${owner}.cli`)).ok, true);
@@ -824,7 +845,7 @@ try {
   check("MC-6 missing child run hides tool and broker-refuses MeshAgent.run", missingRun.hidden === true && missingRun.ok === false && drives.size === beforeMissingRun && await runCount() === recordsBeforeMissingRun);
   successful(await endpoint.invokeService("manager", "run-answer", { runId: toolParent, stepKey: "/checkpoint:tool-parent#0", value: "release" }));
   await until(async () => ((await status(toolParent)).status as { state?: string }).state === "completed", "tool parent released");
-  const program = `const seat = await spawn("owned"); await turn(seat, { name: "work", deadline: "20s" }); const answer = await ask(seat, { name: "estimate", schema: { estimate: "number", ready: "boolean" }, deadline: "20s" }); log("estimate", answer.estimate); await checkpoint("hold", "Inspect the native seat", { timeout: "1m" });`;
+  const program = `const seat = await spawn("owned"); await turn(seat, { name: "work", deadline: "20s" }); const answer = await ask(seat, { name: "estimate", schema: { estimate: "number", ready: "boolean" }, deadline: "20s" }); log("estimate", answer.estimate); await checkpoint("hold", "Inspect the native seat", { timeout: "5m" });`;
   mainRun = await start(program);
   await until(() => trace().some((e) => e.kind === "answer" && e.ok === true && e.run === mainRun), "native turn/ask answer", 40_000);
   const derived = runDriverCaller(mainRun, owner);
