@@ -25,6 +25,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock } from "node:test";
+import { TimeoutError } from "@nats-io/transport-node";
 import type { MeshTarget, PreflightFailure } from "@cotal-ai/workspace"; // erased at runtime — safe before the COTAL_HOME sandbox
 
 // Sandbox the registry BEFORE importing core — homeCotalDir() reads COTAL_HOME per call, so the
@@ -49,6 +50,7 @@ const {
   renderWorkspaceError,
   reachableOrThrow,
   ConnectRefusal,
+  isCommandFailure,
   isWorkspaceTargetError,
   resolveControlTarget,
   resolveTargetOrThrow,
@@ -67,6 +69,16 @@ const check = (name: string, cond: boolean, extra?: unknown) => {
   pass++;
   console.log(`  ✓ ${name}`);
 };
+
+const { controlPreparationError } = await import("../src/control/preparation-error.js");
+const controlTarget = { space: "alpha", mode: "auth" } as const;
+const timeout = new TimeoutError();
+const preparation = controlPreparationError(timeout, controlTarget);
+check("a transport timeout preparing manager access identifies the unsent request and selected space",
+  isCommandFailure(preparation) && preparation.outcome === "refused" && preparation.code === "TARGET_UNAVAILABLE" && preparation.cause === timeout &&
+  preparation.message.includes("the request was not sent") && preparation.remedy?.includes("JetStream") === true && (preparation.target as { space?: string })?.space === "alpha");
+const other = new Error("timeout");
+check("an error with timeout wording alone keeps its original classification", controlPreparationError(other, controlTarget) === other);
 
 // Spy on the builtin the built workspace imports, while retaining real filesystem operations.
 async function registryListings<T>(run: () => Promise<T>): Promise<{ value: T; listings: number }> {

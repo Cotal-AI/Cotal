@@ -157,7 +157,7 @@ test("expired credentials and pending approval refusals map to their recovery ac
     title: "The background service is stopped",
     description: "You stopped the background service. Start it to run agents on this computer again.",
     action: "start",
-    label: "Start",
+    label: "Start service",
   });
   assert.deepEqual(refusalView("DISK_FULL"), {
     title: "Your disk is full",
