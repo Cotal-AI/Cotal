@@ -45,6 +45,7 @@ import {
   PREFERENCE_KEYS,
   preparedNeverStarted,
   presentationOf,
+  processStopped,
   stackJournalPath,
   readRenewalRecord,
   recordOperationSpace,
@@ -208,7 +209,9 @@ export async function status(args: ParsedArgs): Promise<void> {
   // Every command warns about a preferences folder another account could write; status also lists its fix.
   const preferencesFolder = preferencesFolderWarning();
   if (preferencesFolder) hints.push(`protect the preferences folder: ${preferencesFolder.remedy}`);
-  const machine = await readMachine(selected, gaps, hints);
+  const machineHints: string[] = [];
+  const machine = await readMachine(selected, gaps, machineHints);
+  hints.push(...machineHints);
   const installationChanging = gaps.warnings.some((warning) => warning.code === "INSTALLATION_CHANGING");
   const extensions = readExtensions(gaps);
   let seed: ReturnType<typeof readCursor>;
@@ -298,7 +301,7 @@ export async function status(args: ParsedArgs): Promise<void> {
     : undefined;
   // Two readers can name the same unreadable record, so each hint is listed once.
   const result: StatusResult = { kind: "infrastructure", machine, extensions, folder, meshes, selected: target, services, bootAttempts, maintenance, ...(store ? { store } : {}), ...(stackManager ? { stackManager } : {}), ...(outsideStackManager ? { outsideStackManager } : {}), hints: seed?.failed !== undefined
-    ? [`Fix the recorded cause first:\n${seed.failed}`, `Then run \`${displayCmd()} ext seed --repair\` before starting a space`, ...(recovery ? [recovery] : [])]
+    ? [`Fix the recorded cause first:\n${seed.failed}`, ...machineHints, `Then run \`${displayCmd()} ext seed --repair\` before starting a space`, ...(recovery ? [recovery] : [])]
     : [...new Set(hints)] };
   const parts = gaps.warnings.length;
   // A preference variable `config set` would refuse is named, but it was read, so the run stays complete.
@@ -478,6 +481,7 @@ async function readMachine(selected: Selected, gaps: Gaps, hints: string[]): Pro
   } catch (e) {
     installedError = (e as Error).message;
     gaps.add("WEB_UNREADABLE", `the web extension's record could not be read: ${installedError}`);
+    if (isCommandFailure(e) && e.remedy) hints.push(e.remedy);
   }
   let url: string | null = null;
   let urlError: string | null = null;
@@ -952,8 +956,9 @@ async function readStackManager(target: MeshTarget, services: OwnedServiceStatus
   if (!row?.pid) return undefined;
   const pin = target.mode === "user" ? localManagerInstanceId(target.root, target.space) : row.nativeEndpoint?.instanceId;
   if (target.mode === "user" && pin === undefined) return { instanceId: row.instanceId, pid: row.pid, endpoint: "unchecked" };
+  const suspended = processStopped(row.pid);
   const { endpoint } = await managerEndpoint(target, pin);
-  return { instanceId: row.instanceId, pid: row.pid, endpoint };
+  return { instanceId: row.instanceId, pid: row.pid, endpoint, ...(suspended && endpoint === "not-answering" && processStopped(row.pid) ? { suspended: true } : {}) };
 }
 
 /** The delivery row's responder detail (#1576). An unbound responder is not a footnote about a

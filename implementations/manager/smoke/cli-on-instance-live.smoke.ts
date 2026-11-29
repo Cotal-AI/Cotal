@@ -745,6 +745,14 @@ try {
       rowOf("models-unlisted")?.supported === false &&
       every.env.warnings.filter((w) => w.code === "MODEL_CATALOG_UNREADABLE").map((w) => w.target.agent).join() === "models-broken",
     { status: every.run.status, stdout: every.run.stdout.slice(-900) });
+  const partialPlain = await cotal(["models", "--plain", "--space", space, "--server", SERVERS], root1);
+  const answer = /Answering manager: +(\S+)/.exec(partialPlain.stdout)?.[1];
+  const other = /Not asked: +(\S+)/.exec(partialPlain.stdout)?.[1];
+  check("a partial plain catalog keeps its presentation on both manager follow-ups", partialPlain.status === 4 &&
+    (answer === IID1 || answer === mixedManagerId) && other === (answer === IID1 ? mixedManagerId : IID1) &&
+    partialPlain.stdout.includes(`cotal models --space ${space} --plain --server ${SERVERS} --on ${other}`) &&
+    partialPlain.stdout.includes(`cotal models --space ${space} --plain -H <application> --refresh --server ${SERVERS} --on ${answer}`), strip(partialPlain.stdout).slice(-900));
+  check("the plain launch-defaults command reads the catalog's space", partialPlain.stdout.includes(`cotal cfg --space ${space} --plain`), strip(partialPlain.stdout).slice(-900));
   const unlistedHuman = await cotal(["models", "--harness", "models-unlisted", "--refresh", "--space", space, "--server", SERVERS], root1);
   mustHaveRun(unlistedHuman, "`models --harness models-unlisted`");
   const otherManager = /Not asked: +(\S+)/.exec(strip(unlistedHuman.out))?.[1];
@@ -776,6 +784,9 @@ try {
   });
   m1 = new Manager({ space, servers: SERVERS, runtime: "pty", workspaceRoot: mkRoot("ws4"), installedExtensions: true });
   await m1.start();
+  const unreadable = await modelsJson("models-unloadable");
+  check("naming a connector whose package cannot load fails with its load reason", unreadable.run.status === 5 && unreadable.env?.outcome === "failed" &&
+    unreadable.env.error?.code === "OPERATION_FAILED" && /not installed at/.test(unreadable.run.stdout), { status: unreadable.run.status });
   const installed = await modelsJson();
   const installedRow = (agent: string) => installed.env?.result?.items.find((row) => row.agent === agent);
   check("an installed connector that cannot load is partial, exit 4, with MODEL_CATALOG_UNREADABLE naming only that one",

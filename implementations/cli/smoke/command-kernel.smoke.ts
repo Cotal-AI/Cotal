@@ -17,6 +17,7 @@ import { writePluginFixture } from "../../../scripts/plugin-fixture.mjs";
 import "../src/index.js"; // self-register the CLI commands (for the completion check)
 import { complete } from "../src/commands/completion.js";
 import { scaffoldCheckCommand } from "../src/commands/endpoint-authoring.js";
+import { displayCmd } from "../src/lib/self-exec.js";
 import { EXT_UPDATE_PARENT_ENV, ext } from "../src/commands/ext.js";
 import { isCommandFailure, MeshTargetError, seededCommandsMismatch, telemetrySettingsPath, writeUpdateRecovery, readUpdateRecovery, clearUpdateRecovery } from "@cotal-ai/workspace";
 import { executeUpdate, installedUpdatePrefix, parseNpmVersion, printLegacyReport, reportRunningManagers, update, validateUpdateArguments, verifyCurrentExtension, verifyGlobalEntry, type UpdateRuntime } from "../src/commands/update.js";
@@ -743,6 +744,9 @@ async function completionOut(positionals: string[]): Promise<string> {
   assert.deepEqual(denied.native, { code: "permission-denied" }, "a refused read keeps the endpoint's code as its cause");
   assert.equal(readFailure({ error: "x", code: "unauthenticated" }).code, "AUTH_REQUIRED", "an unauthenticated read needs a sign-in");
   assert.equal(readFailure({ error: "x", code: "contract-mismatch" }).code, "UNSUPPORTED", "a read the manager's contract does not serve is UNSUPPORTED");
+  const unreadable = readFailure({ error: "the registry could not be read", code: "failed-precondition" });
+  assert.equal(`${unreadable.outcome}/${unreadable.code}`, "refused/LIFECYCLE_BLOCKED", "a failed read precondition is a refusal, not an internal error or an empty roster");
+  assert.equal(unreadable.native?.code, "failed-precondition", "the registry refusal keeps the endpoint code");
   const internal = readFailure({ error: "boom", code: "internal" });
   assert.equal(`${internal.outcome}/${internal.code}`, "failed/OPERATION_FAILED", "a read that failed for an unclassified reason is failed, not unknown");
   assert.equal(readFailure({ error: "boom" }).code, "OPERATION_FAILED", "a read failure with no code is failed");
@@ -875,8 +879,9 @@ async function completionOut(positionals: string[]): Promise<string> {
 
 // --- endpoint init's Next is the check command for the contract it created ------------------------
 if (process.platform !== "win32") {
-  assert.equal(scaffoldCheckCommand("/run/ep/reviews"), "cotal endpoint check /run/ep/reviews/contract.json", "the scaffold's Next names its own contract, not a placeholder");
-  assert.equal(scaffoldCheckCommand("/run/it's here"), "cotal endpoint check '/run/it'\\''s here/contract.json'", "a scaffold path a shell would split is quoted");
+  const cli = displayCmd({ fromAnyFolder: true });
+  assert.equal(scaffoldCheckCommand("/run/ep/reviews"), `${cli} endpoint check /run/ep/reviews/contract.json`, "the scaffold's Next names its own contract, not a placeholder");
+  assert.equal(scaffoldCheckCommand("/run/it's here"), `${cli} endpoint check '/run/it'\\''s here/contract.json'`, "a scaffold path a shell would split is quoted");
   const { runCli } = await import("../src/command.js");
   const priorXdg = process.env.XDG_CONFIG_HOME;
   const scaffold = realpathSync(mkdtempSync(join(tmpdir(), "cotal-ep-init-")));
@@ -891,8 +896,8 @@ if (process.platform !== "win32") {
     } finally {
       process.stdout.write = real;
     }
-    const expected = scaffoldCheckCommand(dir);
-    assert.ok(expected && [expected, `pnpm ${expected}`].some((command) => out.includes(command)), "endpoint init's Next is the check command for the contract it created");
+    const expected = scaffoldCheckCommand(dir, "plain");
+    assert.ok(expected?.endsWith(" --plain") && out.includes(expected), "endpoint init's Next is the check command for the contract it created");
   } finally {
     if (priorXdg === undefined) delete process.env.XDG_CONFIG_HOME;
     else process.env.XDG_CONFIG_HOME = priorXdg;

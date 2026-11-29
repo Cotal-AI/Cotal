@@ -13,19 +13,20 @@
  *  - the docs data every connector reads ships once, in `seeded-connectors/_shared`; the seed puts it
  *    back in each installed connector, and `cotal update` verifies those copies against it
  *
- * Broker-free and deterministic. Needs `npm` + `pnpm` on PATH and network for third-party deps.
+ * Needs `npm` + `pnpm` on PATH and network for third-party deps. The Linux release-upgrade cell
+ * also starts an isolated foreground broker and dashboard on loopback.
  * Run: pnpm smoke:seed-tarball:live
  */
-import { execFile, execFileSync, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
-import { resolveOnPath } from "@cotal-ai/workspace";
+import { canonicalLocalProcessPath, DELIVERY_PIDFILE, resolveOnPath } from "@cotal-ai/workspace";
 import { platformExcludesHost } from "../../implementations/cli/src/seed/verify.js";
-import { createSuite } from "@cotal-ai/smoke-kit";
+import { createSuite, freePort, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { writePluginFixture } from "../../scripts/plugin-fixture.mjs";
 
 const REPO = join(import.meta.dirname, "..", "..");
@@ -46,14 +47,109 @@ appendFileSync(${JSON.stringify(invocations)}, process.argv[2] + " " + process.e
 if (process.argv[2] === "view" && process.argv[3] === "cotal-ai@latest") console.log(${JSON.stringify(JSON.stringify(version))});
 else process.exit(spawnSync(${JSON.stringify(npm)}, process.argv.slice(2), { stdio: "inherit" }).status ?? 1);
 `, { mode: 0o755 });
-  const result = spawnSync(process.execPath, [entry, "update", "--self"], {
-    cwd, encoding: "utf8", env: { ...env, PATH: `${tools}${delimiter}${env.PATH}` },
+  const runWith = (overrides: NodeJS.ProcessEnv, ...args: string[]) => spawnSync(process.execPath, [entry, ...args], {
+    cwd, encoding: "utf8", env: { ...env, PATH: `${tools}${delimiter}${env.PATH}`, NO_COLOR: "1", ...overrides },
   });
+  const run = (...args: string[]) => runWith({}, ...args);
+  const before = run("update", "--check");
+  check("a fresh install has no recorded extensions and matches the latest tag", before.status === 0 &&
+    /CLI update:\s+matches latest tag/.test(before.stdout) && before.stdout.includes("No extensions in the recorded inventory."), before.stdout + before.stderr);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const update = run("update", "--self");
+    const output = update.stdout + update.stderr;
+    check("a fresh current self-update does not initialize any built-in connectors", update.status === 0 &&
+      /Update:\s+no newer latest tag/.test(output) && /set up by the first command that needs them/.test(output) && !/wrote operator-global seed store payload/.test(output) &&
+      !existsSync(join(env.XDG_CONFIG_HOME!, "cotal")), output);
+  }
+  const result = run("ext", "remove", "@fixture/absent");
+  const output = result.stdout + result.stderr;
   const calls = existsSync(invocations) ? readFileSync(invocations, "utf8").trim().split("\n") : [];
-  check("self-update uses the running Node with PATH's npm for both the version check and connector install",
+  check("the version check and first-use connector seed use the running Node with PATH's npm",
     calls.includes(`view ${process.execPath}`) && calls.includes(`install ${process.execPath}`), calls);
-  check("self-update reconciles the built-ins with an unsupported Node first on PATH",
-    result.status === 0 && /connectors reconciled.*seeded/.test(result.stdout), result.stdout + result.stderr);
+  const builtins = ["claude", "opencode", "codex", "hermes", "jcode", "pi"];
+  check("the first command that needs seeding installs all six connectors without printing their store paths",
+    result.status === 0 && builtins.every(name => output.includes(`built-in ${name} reconciled`)) &&
+    !/built-in web reconciled|operator-global seed store payload|[/\\]seed[/\\]store[/\\]/.test(output), output);
+
+  const disabled = runWith({ COTAL_SKIP_CONNECTOR_SEED: "1", XDG_CONFIG_HOME: join(env.HOME!, "config-seed-disabled") }, "update", "--self");
+  const explicit = disabled.stdout + disabled.stderr;
+  check("a fresh current self-update still installs all six connectors when automatic seeding is disabled",
+    disabled.status === 0 && builtins.every(name => explicit.includes(`operator-global seed store payload (${name})`)) &&
+    !/operator-global seed store payload \(web\)|set up by the first command that needs them/.test(explicit), explicit);
+}
+
+function checkNewPrefixRefresh(entry: string, cwd: string, env: NodeJS.ProcessEnv, tarballs: string[]): void {
+  const next = join(dirname(cwd), "second-prefix");
+  mkdirSync(next);
+  writeFileSync(join(next, "package.json"), JSON.stringify({ name: "tb-second-host", private: true }));
+  const install = spawnSync("npm", ["install", "--no-audit", "--no-fund", ...tarballs], { cwd: next, env, encoding: "utf8" });
+  check("npm installs the same release in a second prefix", install.status === 0, install.stderr);
+  const nextEntry = join(next, "node_modules", "cotal-ai", "dist", "cotal.js");
+  if (!existsSync(nextEntry)) return;
+
+  const tools = join(env.HOME!, "tools"), codexHome = join(env.HOME!, "codex-fixture");
+  const market = join(env.COTAL_HOME!, "codex-plugin"), plugin = join(market, "plugins/cotal");
+  const cache = join(codexHome, "plugins/cache/cotal-mesh/cotal");
+  writeFileSync(join(tools, "codex"), `#!${process.execPath}
+const fs = require("node:fs"), path = require("node:path");
+const market = ${JSON.stringify(market)}, plugin = ${JSON.stringify(plugin)}, cache = ${JSON.stringify(cache)};
+const version = () => JSON.parse(fs.readFileSync(path.join(plugin, ".codex-plugin/plugin.json"), "utf8")).version;
+const [area, noun, verb, flag] = process.argv.slice(2);
+if (area === "--version") console.log("codex-cli 0.1.0");
+else if (area === "plugin" && noun === "marketplace" && verb === "list") {
+  const marketplaces = fs.existsSync(path.join(market, "registered")) ? [{ name: "cotal-mesh", root: market }] : [];
+  console.log(flag === "--json" ? JSON.stringify({ marketplaces }) : marketplaces.map(row => row.name).join("\\n"));
+} else if (area === "plugin" && noun === "marketplace" && verb === "add") {
+  fs.writeFileSync(path.join(market, "registered"), "yes");
+} else if (area === "plugin" && noun === "add") {
+  fs.mkdirSync(cache, { recursive: true });
+  fs.cpSync(plugin, path.join(cache, version()), { recursive: true });
+} else if (area === "plugin" && noun === "list") {
+  for (const name of fs.readdirSync(cache)) console.log("cotal@cotal-mesh  installed, enabled  " + name);
+} else process.exit(2);
+`, { mode: 0o700 });
+  const run = (bin: string, root: string, ...args: string[]) => spawnSync(process.execPath, [bin, ...args], {
+    cwd: root, encoding: "utf8", env: { ...env, CODEX_HOME: codexHome, PATH: `${tools}${delimiter}${env.PATH}` },
+  });
+  const project = join(env.HOME!, "codex-project");
+  mkdirSync(project);
+  const setup = run(entry, cwd, "setup", "--destination", "local", "--harness", "codex", "--project", project, "--space", "prefix-smoke", "--yes");
+  const registration = join(plugin, "dist/cli.json");
+  const argv = (record: string): string[] => existsSync(record) ? JSON.parse(readFileSync(record, "utf8")).argv : [];
+  check("the Codex registration initially names the first npm installation",
+    setup.status === 0 && argv(registration).some(path => path === entry || path === realpathSync(entry)), setup.stdout + setup.stderr);
+  const before = run(nextEntry, next, "update", "--check");
+  check("the second npm installation starts with an empty selected connector inventory",
+    before.status === 0 && before.stdout.includes("No extensions in the recorded inventory."), before.stdout + before.stderr);
+  const update = run(nextEntry, next, "update", "--self");
+  const cached = existsSync(cache) ? readdirSync(cache) : [];
+  check("a current self-update in a second prefix refreshes both Codex CLI records", update.status === 0 &&
+    /Built-in connectors/.test(update.stdout) && argv(registration).includes(nextEntry) &&
+    cached.length === 1 && argv(join(cache, cached[0]!, "dist/cli.json")).includes(nextEntry), update.stdout + update.stderr);
+}
+
+function checkLaterAutomaticWrites(entry: string, cwd: string, env: NodeJS.ProcessEnv, root: string, version: string): void {
+  const manifest = join(root, "extensions", "extensions.json");
+  const seed = join(root, "seed");
+  const run = () => spawnSync(process.execPath, [entry, "ext", "remove", "@fixture/absent"], {
+    cwd, encoding: "utf8", env: { ...env, NO_COLOR: "1" },
+  });
+  const inventory = JSON.parse(readFileSync(manifest, "utf8"));
+  const claude = inventory.extensions.find((row: { pkg: string }) => row.pkg === "@cotal-ai/connector-claude-code");
+  claude.version = "0.0.1";
+  writeFileSync(manifest, JSON.stringify(inventory));
+  const refresh = run();
+  const provenance = `operator-global seed store payload (claude): ${join(seed, "store", version, "claude")}`;
+  check("automatic refresh of a stale installed connector reports the rewritten payload destination",
+    refresh.status === 0 && refresh.stderr.includes(provenance), refresh.stdout + refresh.stderr);
+
+  const stamp = join(seed, "stamp.json"), cursor = join(seed, "reconcile.cursor.json");
+  writeFileSync(stamp, JSON.stringify({ ...JSON.parse(readFileSync(stamp, "utf8")), generation: "0.0.1" }));
+  writeFileSync(cursor, JSON.stringify({ nonce: "deadbeef", package: "claude", phase: "add" }));
+  const repair = run();
+  check("automatic repair of an interrupted connector upgrade reports the rewritten payload destination",
+    repair.status === 0 && repair.stderr.includes(provenance) && !existsSync(cursor) &&
+    JSON.parse(readFileSync(stamp, "utf8")).generation === version, repair.stdout + repair.stderr);
 }
 
 async function checkLocalOperatorUpdate(entry: string, cwd: string, env: NodeJS.ProcessEnv, version: string, extensions: string, contract: "legacy" | "declared"): Promise<void> {
@@ -417,7 +513,8 @@ async function checkPackageLockCellsAndUpgrade(
         { defaultCount: Object.keys(defaultLock.packages).length, controlCount: Object.keys(controlLock.packages).length });
     }
 
-    // Start with the packed candidate and a seeded prefix whose lock is missing.
+    // Start with the packed candidate so a published build at the same version cannot substitute
+    // its extension layout. The separate published-release upgrade below still covers migration.
     {
       const staleCase = makeCase("stale-prefix-without-lock");
       writeFileSync(staleCase.userNpmrc, "package-lock=false\n");
@@ -509,18 +606,103 @@ async function checkPackageLockCellsAndUpgrade(
         npm_config_registry: overlayUrl,
         PATH: `${globalBinDir}${delimiter}${upgradeCase.env.PATH ?? ""}`,
       };
-      const upgraded = await runGlobalCli(upgradeCase.globalPrefix, ["update", "--self"], { cwd: upgradeCase.dir, env: upgradeEnv, timeout: 300_000 });
-      const afterVer = (await runGlobalCli(upgradeCase.globalPrefix, ["--version"], { cwd: upgradeCase.dir, env: upgradeEnv })).stdout.trim();
-      console.log("=== versions after self-update ===\n" + afterVer);
-      const upgradedExtDir = await queryGlobalExtRoot(upgradeCase.globalPrefix, upgradeCase.dir, upgradeEnv);
-      const upgradedLockPath = join(upgradedExtDir, "package-lock.json");
-      check(`self-update from 0.183.0 with package-lock=false reaches ${targetVer}, writes current package-lock.json, and leaves .npmrc untouched`,
-        afterVer.split("\n")[0] === `cotal-ai ${targetVer}`
-        && afterVer.split("\n").slice(1).every(line => line.trim().endsWith(` ${targetVer}`))
-        && /connectors reconciled/.test(upgraded.stdout + upgraded.stderr)
-        && lockHasAllBuiltIns(upgradedLockPath, targetVer)
-        && readFileSync(upgradeCase.userNpmrc).equals(npmrcBefore),
-        { afterVer, out: upgraded.stdout + upgraded.stderr });
+      const dashboardRoot = join(upgradeCase.dir, "dashboard-project");
+      mkdirSync(dashboardRoot, { mode: 0o700 });
+      const dashboardSpace = "upgrade-dashboard";
+      const webPkg = "@cotal-ai/web";
+      const oldExtDir = await queryGlobalExtRoot(upgradeCase.globalPrefix, upgradeCase.dir, upgradeCase.env);
+      const webEntry = (extDir: string): { pkg: string; source?: string; version?: string } | undefined =>
+        JSON.parse(readFileSync(join(extDir, "extensions.json"), "utf8")).extensions.find((row: { pkg: string }) => row.pkg === webPkg);
+      const installedWeb = (extDir: string) => join(extDir, "node_modules", webPkg, "package.json");
+      const seededWeb = webEntry(oldExtDir);
+      const hasSeededWeb = seededWeb?.source === "seeded" && seededWeb.version === "0.183.0" && existsSync(installedWeb(oldExtDir));
+      check("published 0.183.0 records and installs web as a seeded extension", hasSeededWeb, seededWeb);
+      if (!hasSeededWeb) throw new Error("cannot test retirement without published seeded web");
+
+      const webPort = await freePort();
+      const server = `nats://127.0.0.1:${await freePort()}`;
+      const dashboardOpts = { cwd: dashboardRoot, env: { ...upgradeEnv, NO_COLOR: "1" }, timeout: 60_000 };
+      const dashboardCli = (args: string[]) => runGlobalCli(upgradeCase.globalPrefix, args, dashboardOpts);
+      const startForeground = (args: string[]) => {
+        const child = spawn(process.execPath, [globalCliEntry(upgradeCase.globalPrefix), ...args], {
+          cwd: dashboardOpts.cwd, env: dashboardOpts.env, stdio: ["ignore", "pipe", "pipe"],
+        });
+        let output = "";
+        let launchError: Error | undefined;
+        child.on("error", error => { launchError = error; });
+        for (const stream of [child.stdout, child.stderr]) stream.on("data", chunk => { output = (output + chunk).slice(-16_384); });
+        const release = teardownOnSignal(child);
+        return {
+          async ready(predicate: (text: string) => boolean) {
+            const deadline = Date.now() + 60_000;
+            while (!launchError && child.exitCode === null && child.signalCode === null && Date.now() < deadline) {
+              if (predicate(output)) return;
+              await new Promise(resolve => setTimeout(resolve, 100));
+            }
+            throw new Error(`Foreground ${args.slice(0, 3).join(" ")} did not become ready: ${launchError?.message ?? output}`);
+          },
+          async stop() {
+            try { if (child.pid !== undefined) await killAndAwaitExit(child, "SIGTERM", 30_000); }
+            finally { release(); }
+          },
+        };
+      };
+      const checkDashboardInstalled = async (generation: string) => {
+        const status = await dashboardCli(["status", "--json", "--space", dashboardSpace]);
+        check(`${generation} dashboard is reported installed before it starts`, JSON.parse(status.stdout).result?.machine?.web?.installed === true, status.stdout);
+      };
+      const creds = join(dashboardRoot, "dashboard.creds");
+      const addDashboard = () => dashboardCli(["service", "add", "web", "--preset", "web", "--space", dashboardSpace,
+        "--host", "127.0.0.1", "--port", String(webPort), "--creds", creds, "--read-only"]);
+      const checkDashboard = async (generation: string) => {
+        const dashboard = startForeground(["service", "start", "web", "--space", dashboardSpace, "--foreground", "--no-open", "--plain"]);
+        try {
+          await dashboard.ready(output => output.includes("Owned service process running") && output.includes("Private browser bootstrap file:"));
+          const response = await fetch(`http://127.0.0.1:${webPort}/`, { signal: AbortSignal.timeout(10_000) });
+          await response.body?.cancel();
+          check(`${generation} dashboard starts and its loopback listener enforces browser authentication`, response.status === 401, response.status);
+          const status = await dashboardCli(["status", "--json", "--space", dashboardSpace]);
+          check(`${generation} dashboard is reported installed, never missing`, JSON.parse(status.stdout).result?.machine?.web?.installed === true, status.stdout);
+        } finally {
+          await dashboard.stop();
+        }
+      };
+      const broker = startForeground(["up", "--foreground", "--no-manager", "--space", dashboardSpace, "--server", server]);
+      try {
+        const deliveryPid = canonicalLocalProcessPath(DELIVERY_PIDFILE, { root: dashboardRoot, space: dashboardSpace });
+        await broker.ready(() => existsSync(deliveryPid));
+        await dashboardCli(["auth", "mint", "dashweb", "--space", dashboardSpace, "--profile", "admin", "--out", creds]);
+        await checkDashboardInstalled("Published seeded");
+        await addDashboard();
+        await checkDashboard("Published seeded");
+        // The old instance pins a different adapter provider. Remove its stopped definition,
+        // not the seeded package, so the upgrade owns package retirement.
+        await dashboardCli(["service", "remove", "web", "--space", dashboardSpace, "--yes"]);
+
+        const upgraded = await runGlobalCli(upgradeCase.globalPrefix, ["update", "--self"], { cwd: upgradeCase.dir, env: upgradeEnv, timeout: 300_000 });
+        const afterVer = (await runGlobalCli(upgradeCase.globalPrefix, ["--version"], { cwd: upgradeCase.dir, env: upgradeEnv })).stdout.trim();
+        console.log("=== versions after self-update ===\n" + afterVer);
+        const upgradedExtDir = await queryGlobalExtRoot(upgradeCase.globalPrefix, upgradeCase.dir, upgradeEnv);
+        const upgradedLockPath = join(upgradedExtDir, "package-lock.json");
+        check(`self-update from 0.183.0 with package-lock=false reaches ${targetVer}, writes current package-lock.json, and leaves .npmrc untouched`,
+          afterVer.split("\n")[0] === `cotal-ai ${targetVer}`
+          && afterVer.split("\n").slice(1).every(line => line.trim().endsWith(` ${targetVer}`))
+          && /connectors reconciled/.test(upgraded.stdout + upgraded.stderr)
+          && lockHasAllBuiltIns(upgradedLockPath, targetVer)
+          && readFileSync(upgradeCase.userNpmrc).equals(npmrcBefore),
+          { afterVer, out: upgraded.stdout + upgraded.stderr });
+
+        const upgradedPkg = JSON.parse(readFileSync(join(upgradedExtDir, "package.json"), "utf8"));
+        const retirementPath = join(dirname(upgradedExtDir), "seed", "builtin-retire.json");
+        check("self-update retires stopped seeded web from the selected manifest, npm prefix and lock, with no pending retirement",
+          !webEntry(upgradedExtDir) && !existsSync(installedWeb(upgradedExtDir)) && upgradedPkg.dependencies?.[webPkg] === undefined
+          && lockHasAllBuiltIns(upgradedLockPath, targetVer) && !existsSync(retirementPath));
+        await checkDashboardInstalled("Packed built-in");
+        await addDashboard();
+        await checkDashboard("Packed built-in");
+      } finally {
+        await broker.stop();
+      }
 
       const repeatSelf = await runGlobalCli(upgradeCase.globalPrefix, ["update", "--self"], { cwd: upgradeCase.dir, env: upgradeEnv, timeout: 180_000 });
       check("repeat update --self after self-update is current without reinstalling",
@@ -692,7 +874,7 @@ try {
   if (process.platform !== "win32") {
     check("npm installed cotal through a bin symlink", existsSync(npmBin) && lstatSync(npmBin).isSymbolicLink());
   }
-  // Seed explicitly before reading the installed inventory.
+  // Seed before reading the installed inventory.
   const home = join(base, "home");
   mkdirSync(home, { recursive: true });
   mkdirSync(join(prefix, ".cotal"));
@@ -857,6 +1039,8 @@ try {
   if (process.platform === "linux") {
     await checkLocalOperatorUpdate(invokedBin, prefix, seedEnv, umbrellaVersion, extensionPrefix, "legacy");
     await checkLocalOperatorUpdate(invokedBin, prefix, seedEnv, umbrellaVersion, extensionPrefix, "declared");
+    checkNewPrefixRefresh(invokedBin, prefix, seedEnv, tarballs.map(file => join(tgz, file)));
+    checkLaterAutomaticWrites(invokedBin, prefix, seedEnv, connectorRoot, umbrellaVersion);
     await checkPackageLockCellsAndUpgrade(invokedBin, umbrellaVersion, seatClone, tgz);
   }
 } finally {

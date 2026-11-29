@@ -180,7 +180,8 @@ const ambiguous = run(["service", "status", "worker", "--space", "b1"]);
 const ambiguousNext = ambiguous.envelope?.error?.remedy ?? "";
 check("a bare status with two records is TARGET_AMBIGUOUS, exit 2, naming each with its state",
   ambiguous.status === 2 && ambiguous.envelope?.error?.code === "TARGET_AMBIGUOUS" && [one, two].every((id) => new RegExp(`${id} \\(\\w+\\)`).test(ambiguousNext)), shown(ambiguous));
-check("its Next names the remove --instance command for each stopped record", [one, two].every((id) => ambiguousNext.includes(`cotal service remove worker --instance ${id} --space b1 --yes`)), ambiguous.envelope?.error);
+const choices = ambiguousNext.match(/`cotal service remove [^`]+`/g) ?? [];
+check("each stopped record has its own removal choice, never a chain of confirmed removals", choices.length === 2 && ambiguousNext.includes(choices.join(" or ")) && [one, two].every((id) => choices.includes(`\`cotal service remove worker --instance ${id} --space b1 --yes\``)), ambiguous.envelope?.error);
 const unconfirmed = run(["service", "remove", "worker", "--instance", String(two), "--space", "b1"]);
 const confirm = unconfirmed.envelope?.error?.remedy?.match(/^confirm with `cotal (.+)`$/)?.[1];
 check("remove --instance in a script needs --yes and its confirmation keeps --json", unconfirmed.status === 1 && unconfirmed.envelope?.error?.code === "USAGE_INVALID" && confirm === `svc remove worker --space b1 --instance ${two} --yes --json`, shown(unconfirmed));

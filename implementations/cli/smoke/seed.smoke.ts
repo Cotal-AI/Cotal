@@ -164,8 +164,9 @@ try {
     const passed = unit.passed + result.results.reduce((sum, row) => sum + row.cells, 0);
     // The manifest-repair and store-cleanup permission cells run only for a non-root user.
     const permissionChecks = process.getuid && process.getuid() !== 0 ? 5 : 0;
-    // Native Unix also runs the absent-extension and failed-seed scenarios.
-    const expected = (process.platform === "win32" ? 122 : process.platform === "linux" ? 203 : 197) + permissionChecks;
+    // The lane already counts both Unix retry checks. Main adds one provenance check
+    // and one additional five-check manifest-repair case on every platform.
+    const expected = (process.platform === "win32" ? 128 : process.platform === "linux" ? 209 : 203) + permissionChecks;
     if (passed !== expected) throw new Error(`seed smoke: expected ${expected} checks, observed ${passed}`);
     console.log(`seed smoke: ${passed} passed, 0 failed`);
     emitSentinel({ passed, failed: 0 });

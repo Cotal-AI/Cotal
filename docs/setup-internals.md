@@ -40,8 +40,7 @@ the project folder when the space is not bound to one. The answer is saved as a 
 destination, so the rest of setup is the same as for any registered space.
 
 Setup refuses the flag value `--destination cloud` before anything else, because a script cannot
-approve a sign-in. The refusal gives the scripted route. `cotal login` registers the space, and
-setup then runs with `--destination self-hosted`.
+approve a sign-in. The refusal directs the operator to sign in if the space is not registered, then change the destination to `self-hosted` in the original command. The other setup options still apply.
 
 `runtimeChoices` lists `pty`, every official runtime with its host tools from
 `OFFICIAL_RUNTIME_TOOLS`, and each installed third-party runtime. A script's runtimes are its

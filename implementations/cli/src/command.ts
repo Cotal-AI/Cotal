@@ -8,7 +8,7 @@ import {
   commandFailureReport,
   cachedPreferences,
   withProjectTrustMigration,
-  CorruptExtensionsManifestError,
+  BlockedExtensionsDirectoryError, CorruptExtensionsManifestError,
   cotalDirProblem,
   cotalHomeProblem,
   findCotalRoot,
@@ -54,7 +54,7 @@ import {
 } from "@cotal-ai/workspace";
 import { c, stderrLine } from "./ui.js";
 import { debugFlag } from "./lib/debug-flag.js";
-import { builtInExtension } from "./lib/built-in-extension.js";
+import { builtInExtension, builtInWebAdd } from "./lib/built-in-extension.js";
 import {
   commandSurface,
   isExtensionStub,
@@ -67,6 +67,7 @@ import {
 import { recoverExtensionPromotion } from "./lib/extension-stage.js";
 import { SeedChildFailure, deferredSeedRefusal, reconcileSeededConnectors, seedDowngradeRefusal } from "./seed/reconcile.js";
 import { deferSeedToLaunch } from "./seed/launch.js";
+import { isLocalManagedLaunch } from "./seed/local-launch.js";
 import { isAuthenticSeedChild } from "./seed/lock.js";
 import { printHelpPath, printEntry } from "./help.js";
 import { historySetupFailureRecords, membershipSetupFailureRecords, watchSetupFailureRecords } from "./lib/stream-setup-failure.js";
@@ -320,7 +321,7 @@ async function extSeedGate(extCmd: Command | undefined, words: string[], configF
  * `COTAL_EXT_SEEDING` nonce + parent PID match the live reconcile lock (a forged marker no longer
  * skips, so it can't bypass the recursive-reconcile guard or the lock).
  */
-function skipsSeed(name: string, sub: string | undefined, argv: readonly string[], cmd?: Command, values?: ParsedArgs["values"]): boolean {
+function skipsSeed(name: string, sub: string | undefined, argv: readonly string[], cmd?: Command, parsed?: ParsedArgs): boolean {
   if (name === "help" || name === "version" || name === "__complete" || name === "completion") return true;
   if (cmd && readsOnly(cmd, sub)) return true;
   if (name === "login") return true; // device approval does not launch or install a connector
@@ -354,6 +355,7 @@ function skipsSeed(name: string, sub: string | undefined, argv: readonly string[
   if (process.env.COTAL_SKIP_CONNECTOR_SEED === "1") return true;
   if (name === "ext" && (sub === "seed" || sub === "manifest")) return true;
   if (name === "ext" && (sub === "add" || sub === "remove") && argv.some((word) => builtInExtension(word))) return true;
+  if (name === "ext" && sub === "add" && builtInWebAdd(parsed?.positionals[1])) return true;
   if (name === "ext" && sub === "add" && isAuthenticSeedChild()) return true; // a seed child must not recurse
   // `agent-bearer` is machine-facing: a spawned seat execs it on EVERY bearer refresh to read one 0600
   // token file, exchange it, print the bearer and exit. It must not depend on or mutate the
@@ -362,7 +364,7 @@ function skipsSeed(name: string, sub: string | undefined, argv: readonly string[
   // connector as a side effect of a credential exchange. The seat's env carries no
   // COTAL_SKIP_CONNECTOR_SEED (only an operator-set one is forwarded), so the skip is by name.
   if (name === "history" && sub === "clear") return true; // purge authority does not require installing connectors
-  if (name === "history" && sub === "limit" && values && HISTORY_LIMIT_FLAGS.every((flag) => values[flag] === undefined)) return true;
+  if (name === "history" && sub === "limit" && parsed && HISTORY_LIMIT_FLAGS.every((flag) => parsed.values[flag] === undefined)) return true;
   if (name === "agent-bearer") return true;
   // `app-identity` is machine-facing too: the Claude connector's local server runs it on every
   // connection, so, like a credential exchange, it must not seed the store under a running connector.
@@ -499,14 +501,19 @@ function streamRefusalArgs(cmd: Command, words: readonly string[]): ParsedArgs |
 
 /** An unreadable extension surface refuses dispatch, using the known built-in output mode if available. */
 function overlayFailureExit(error: unknown, builtin: Command | undefined, words: readonly string[], wantsHelp: boolean, scope: OperationScope): never {
-  const denied = isCommandFailure(error) && error.code === "PERMISSION_DENIED" ? error : undefined;
+  const classified = error instanceof BlockedExtensionsDirectoryError || (isCommandFailure(error) && error.code === "PERMISSION_DENIED") ? error : undefined;
   const corrupt = error instanceof CorruptExtensionsManifestError
     ? new CommandFailure("refused", "SCHEMA_INVALID", error.diagnosis, { remedy: error.remedy, cause: error }) : undefined;
-  const failure = denied ?? corrupt;
+  const failure = classified ?? corrupt;
   if (failure && builtin && !wantsHelp && !takesWordsRaw(builtin)) {
     const end = words.indexOf("--");
     const plain = (end === -1 ? words : words.slice(0, end)).includes("--plain");
-    if (asksForJson(builtin, words) || plain || denied) failureExit(builtin, failure, asksForJson(builtin, words), plain, scope, words, streamRefusalArgs(builtin, words));
+    if (asksForJson(builtin, words) || plain || classified) failureExit(builtin, failure, asksForJson(builtin, words), plain, scope, words, streamRefusalArgs(builtin, words));
+  }
+  if (error instanceof BlockedExtensionsDirectoryError) {
+    recordTelemetryFailure(error.outcome, error.code, error);
+    writeSync(2, `${renderReport(commandFailureReport(error), "rich", process.stderr)}\n`);
+    process.exit(exitCode(error.outcome, error.code));
   }
   stderrLine("✗ ", (error as Error).message, c.red);
   process.exit(1);
@@ -765,11 +772,15 @@ function parseRefusal(error: Error & { code?: string }, cmd: Command, rest: read
     const nearest = cmd.name === "channel" && flagNames?.includes("desc") && option === "--description" ? ["--desc"]
       : option ? nearestWords(option, [...(flagNames ?? (cmd.flags ?? []).map((flag) => flag.name)).map((name) => `--${name}`), "--no-color", "--no-input", "--help"]) : [];
     const spellings = nearest.join(" or ");
+    // Dropping an unrecognized condition (such as --dry-run) could turn the retry into a real stop.
+    if (cmd.name === "stop" && !spellings) return { message: reason, remedy: `${option === "--dry-run" ? "stop has no dry run; " : ""}no agent was stopped. Run stop with only --help to see its options` };
     const flag = cmd.flags?.find((item) => `--${item.name}` === spellings);
     if (flag && !flag.multiple && typeof parseArgs({ args: [...rest], options: parserOptions(cmd), strict: false, allowPositionals: true }).values[flag.name] === flag.type) {
       const value = flag.type === "string" ? " and its value, if any" : "";
       return { message: reason, remedy: `drop the unknown option${value}; --${flag.name} is already set` };
     }
+    if (cmd.name === "help" && !spellings && metadataPositionals(cmd, rest).positionals.length === 0)
+      return { message: reason, remedy: "drop the unknown option to list the commands" };
     const message = spellings ? `${reason} - did you mean ${spellings}?` : reason;
     const personaSeparator = cmd.name === "persona" && !operandsFull() ? personaSeparatorRemedy(cmd, rest) : undefined;
     const remedy = personaSeparator ?? (cmd.name === "completion" ? "drop the unknown option"
@@ -1186,11 +1197,15 @@ async function dispatchCli(registry: Registry, argv: string[], opts: RunCliOptio
   // The seed can install or upgrade an extension package, so the surface is read again after it and
   // an extension stub resolves against the manifest the seed left.
   const controlOnlyManager = parsed?.values.execution === "none" && (cmd?.name === "supervise" || cmd?.name === "__daemon-manager");
-  if (opts.extensions && !controlOnlyManager && !skipsSeed(cmd?.name ?? word, parsed ? parsed.positionals[0] : rest[0], rest, cmd, parsed?.values)) {
+  if (opts.extensions && !controlOnlyManager && !skipsSeed(cmd?.name ?? word, parsed ? parsed.positionals[0] : rest[0], rest, cmd, parsed)) {
     const deferred = cmd?.name === "up" || (cmd?.name === "backup" && parsed?.positionals[0] === "restore");
     try {
       if (deferred) deferStartupSeed(parsed);
-      else await reconcileSeededConnectors(cmd?.name === "setup", ["manager", "supervise", "__daemon-manager"].includes(cmd?.name ?? ""));
+      else {
+        const retryFailed = ["manager", "supervise", "__daemon-manager"].includes(cmd?.name ?? "");
+        const launch = cmd?.name === "spawn" ? parsed?.values : undefined;
+        await reconcileSeededConnectors(cmd?.name === "setup", retryFailed, launch && (() => isLocalManagedLaunch(launch)));
+      }
     } catch (e) {
       dispatchSeedRefusal(e, cmd, parsed, rest);
     }
@@ -1268,7 +1283,7 @@ function prepareDispatchSurface(
     } catch (e) {
       const infrastructureStatus = builtin?.name === "status" && !wantsHelp && !words.includes("--components")
         && metadataPositionals(builtin, words).positionals.length === 0;
-      if (((configRead || completionStatus || infrastructureStatus) && e instanceof CorruptExtensionsManifestError)
+      if (((configRead || completionStatus || infrastructureStatus) && (e instanceof CorruptExtensionsManifestError || e instanceof BlockedExtensionsDirectoryError))
         || (infrastructureStatus && isCommandFailure(e) && e.code === "PERMISSION_DENIED") || skipUnreadableConnectorOverlay(e)) {
         // The infrastructure report reads the manifest itself and can name the gap.
         if (infrastructureStatus) setInstalledExtensionsEnabled(false);

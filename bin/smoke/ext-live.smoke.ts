@@ -109,6 +109,32 @@ writeFileSync(goodMetadata, JSON.stringify({ ...JSON.parse(readFileSync(goodMeta
 ok("ext list starts empty", /No extensions installed\./.test(cotal(["ext", "list"]).stdout));
 
 {
+  const web = "@cotal-ai/web";
+  const message = `${web} is built into this CLI.`;
+  const webPath = resolve(import.meta.dirname, "..", "..", "implementations", "web");
+  // Exercise the real seed gate, not the suite's usual opt-out: neither form should install anything.
+  const options = { extraEnv: { COTAL_SKIP_CONNECTOR_SEED: "" } };
+  for (const [form, operand] of [["registry name", web], ["local package path", webPath]] as const) {
+    const text = cotal(["ext", "add", operand], options);
+    ok(`built-in web add by ${form} prints exactly one text line`, text.status === 0 && text.stdout === `${message}\n` && text.stderr === "", text);
+
+    const json = cotal(["ext", "add", operand, "--json"], options);
+    ok(`built-in web add by ${form} exits successfully in JSON mode`, json.status === 0 && json.stderr === "", json);
+    const envelope = JSON.parse(json.stdout);
+    ok(`built-in web add by ${form} emits a standard no-op envelope`, envelope.schemaVersion === 1 &&
+      envelope.command === "ext add" && envelope.target === null && envelope.outcome === "no-op" &&
+      envelope.completeness === "complete" && Array.isArray(envelope.warnings) && envelope.error === undefined &&
+      envelope.result?.kind === "built-in-extension" && envelope.result.pkg === web && envelope.result.message === message, envelope);
+  }
+  for (const [operand, mode] of [["cotal-ext-fixture", "--json"], [goodFixture, "--json"], ["@cotal-ai/linear", "--json"], [web, "--plain"]] as const) {
+    const refused = cotal(["ext", "add", operand, mode], options);
+    ok(`ext add ${operand} still refuses ${mode} with text usage`, refused.status === 1 && refused.stdout === "" &&
+      /--json and --plain are taken by the listing only/.test(refused.stderr), refused);
+  }
+  ok("web compatibility does not create the extension prefix or manifest", !existsSync(extDir));
+}
+
+{
   const marker = join(sandbox, "fixture-imported");
   const body = `import {writeFileSync} from 'node:fs';\nwriteFileSync(${JSON.stringify(marker)}, 'imported');\n${GOOD.replaceAll('hello-ext', 'core-window')}`;
   const bad = fixture("cotal-ext-newer-core", body, { core: "99.0.0" });

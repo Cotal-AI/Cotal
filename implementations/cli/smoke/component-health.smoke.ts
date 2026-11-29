@@ -25,10 +25,10 @@
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import { connect } from "@nats-io/transport-node";
@@ -450,6 +450,25 @@ try {
   const add = cli("meshes", "add", SPACE, "--server", server, "--root", root, "--mode", "open");
   check("fixture mesh registered", add.status === 0, `${add.stdout}${add.stderr}`);
 
+  if (process.platform !== "win32") {
+    const worker = join(root, "ordinary-worker");
+    writeFileSync(worker, "#!/bin/sh\nexec sleep 2\n", { mode: 0o700 });
+    check("save an ordinary service named web", cli("service", "add", "web", "--space", SPACE, "--exec", JSON.stringify(worker)).status === 0);
+    check("start the ordinary service", cli("service", "start", "web", "--space", SPACE).status === 0);
+    let gone = false;
+    for (let i = 0; i < 10 && !gone; i++) {
+      const observed = cli("service", "status", "web", "--space", SPACE, "--json");
+      const row = JSON.parse(observed.stdout).result;
+      gone = observed.status === 0 && row.observedProcess === "gone" && row.adapter === null;
+      if (!gone) await sleep(100);
+    }
+    check("the service's own status sees its exit", gone);
+    const health = cli("status", "--components", "--space", SPACE, "--server", server);
+    check("an exited ordinary service named web is not an absent dashboard", /web\s+not-started · optional/.test(health.stdout), `${health.stdout}${health.stderr}`);
+    check("settle the exited fixture service", cli("service", "stop", "web", "--space", SPACE, "--yes").status === 0);
+    check("remove the stopped fixture definition", cli("service", "remove", "web", "--space", SPACE, "--yes").status === 0);
+  }
+
   const ready = join(root, "holder.json");
   holder = spawn(process.execPath, ["--import", TSX_LOADER, HOLDER, server, SPACE, INSTANCE], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
   holder.stdout?.on("data", (chunk) => {
@@ -557,8 +576,56 @@ try {
   check("no manager process exits component-absent (1)", absent.status === 1, absentText);
   check("manager absence remains distinct from present-not-serving",
     /manager\s+absent/.test(absentText) && !/manager\s+not-serving/.test(absentText), absentText);
-  // The web extension is not installed yet, so the optional dashboard does not add its own failure.
-  check("an uninstalled optional dashboard reads not-installed", /web\s+not-installed · optional/.test(absentText), absentText);
+  check("the fresh CLI reports its built-in dashboard as not-started", /web\s+not-started · optional/.test(absentText), absentText);
+
+  // Use a separate inventory so the real dashboard install below is never damaged.
+  const testConfig = join(home, "web-record-test"), prefix = join(testConfig, "cotal", "extensions");
+  const pkg = "fixture-dashboard", pkgDir = join(prefix, "node_modules", pkg);
+  mkdirSync(pkgDir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(prefix, "extensions.json"), JSON.stringify({ extensions: [{ pkg, version: "1.0.0", commands: [], servicePresets: [{ name: "web" }] }] }));
+  const meta = join(pkgDir, "package.json");
+  const inspect = () => cliIn(root, ["status", "--components", "--space", SPACE, "--server", server], 30_000, { ...env, XDG_CONFIG_HOME: testConfig });
+  writeFileSync(meta, "{}");
+  const damaged = inspect();
+  check("a damaged dashboard package record refuses its component check instead of declaring it absent",
+    damaged.status === 3 && /web\s+refused · dashboard installation record unreadable/.test(damaged.stdout) && readFileSync(meta, "utf8") === "{}", damaged.stdout);
+  writeFileSync(meta, JSON.stringify({ name: pkg, version: "1.0.0" }));
+  const restored = inspect();
+  check("restoring the package metadata returns the optional dashboard to not-started", restored.status === 1 && /web\s+not-started · optional/.test(restored.stdout), restored.stdout);
+
+  const repairConfig = join(home, "web-repair-test"), repairPrefix = join(repairConfig, "cotal", "extensions");
+  const repairManifest = join(repairPrefix, "extensions.json"), webPackage = "@cotal-ai/web";
+  const repairMeta = join(repairPrefix, "node_modules", webPackage, "package.json");
+  mkdirSync(dirname(repairMeta), { recursive: true, mode: 0o700 });
+  writeFileSync(join(repairPrefix, "package.json"), JSON.stringify({ name: "web-repair-test", private: true }));
+  writeFileSync(repairManifest, JSON.stringify({ extensions: [{ pkg: webPackage, source: "seeded", version: "0.183.0", commands: [] }] }));
+  writeFileSync(repairMeta, "{}");
+  const builtCli = join(WT, "bin", "dist", "cotal.js");
+  const repairBin = join(repairConfig, "bin");
+  mkdirSync(repairBin);
+  const launcher = process.platform === "win32" ? "cotal.cmd" : "cotal";
+  const shellQuote = (word: string) => `'${word.replace(/'/g, `'\\''`)}'`;
+  writeFileSync(join(repairBin, launcher), process.platform === "win32"
+    ? `@"${process.execPath}" "${builtCli}" %*\r\n`
+    : `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(builtCli)} "$@"\n`, { mode: 0o700 });
+  const repairEnv = { ...env, XDG_CONFIG_HOME: repairConfig, COTAL_ALLOW_CHECKOUT_SEED: "1", NO_COLOR: "1", PATH: `${repairBin}${delimiter}${env.PATH ?? ""}` };
+  const recoveryArgs = ["status", "--components", "--space", SPACE, "--server", server];
+  const readRepairStatus = () => spawnSync(process.execPath, [builtCli, ...recoveryArgs],
+    { cwd: root, env: repairEnv, encoding: "utf8", timeout: 30_000 });
+  const refusal = readRepairStatus();
+  const printed = /retire the old dashboard package with [`]([^`\r\n]+)[`]/.exec(refusal.stdout)?.[1];
+  check("a damaged old web package refuses and prints its repair command without changing the record",
+    refusal.status === 3 && /web\s+refused · dashboard installation record unreadable/.test(refusal.stdout) &&
+    printed !== undefined && readFileSync(repairMeta, "utf8") === "{}", refusal.stdout + refusal.stderr);
+  assert.equal(printed, `${launcher} ext seed --repair`);
+  const repair = spawnSync(printed!, { cwd: root, env: repairEnv, shell: true, encoding: "utf8", timeout: 240_000 });
+  check("the printed repair retires the damaged old package and its receipt",
+    repair.status === 0 && !existsSync(repairMeta) && !JSON.parse(readFileSync(repairManifest, "utf8")).extensions.some((entry: { pkg: string }) => entry.pkg === webPackage),
+    repair.stdout + repair.stderr);
+  const repaired = readRepairStatus();
+  check("after the printed repair, the built-in dashboard is not-started and does not refuse",
+    repaired.status === 1 && /web\s+not-started · optional/.test(repaired.stdout) && !repaired.stdout.includes("dashboard installation record unreadable"),
+    repaired.stdout + repaired.stderr);
 
   // A live PID record with no recorded bound address must not be transformed into a green web
   // probe by a default-port guess.  The component has a record, but its own HTTP control surface
@@ -577,12 +644,13 @@ try {
     deadWeb.status === 1 && /web\s+absent.*stale pidfile/.test(deadWebText), deadWebText);
   rmSync(join(root, ".cotal", "web.pid"), { force: true });
 
-  // The shipped dashboard, installed and started as an owned service as an operator does, so these
-  // cells grade the probe against the dashboard's own session record and auth gate rather than a copy
-  // of either. The `web` preset serves only a static-auth target with a protected credential file, so
-  // it runs on its own stack in `webRoot`, which these cells stop before the open-mesh cells below.
-  const extAdd = cli("ext", "add", join(WT, "implementations", "web"));
-  check("the web extension installs into this isolated config", extAdd.status === 0, `${extAdd.stdout}${extAdd.stderr}`);
+  // The `web` preset serves a static-auth target with a protected credential file. The dashboard
+  // runs on its own stack in `webRoot`, which these cells stop before the open-mesh cells below.
+  const presetInventory = spawnSync(process.execPath, [join(WT, "bin", "dist", "cotal.js"), "service", "--space", SPACE, "--json"],
+    { cwd: root, env, encoding: "utf8", timeout: 30_000 });
+  check("the built-in dashboard preset is present in this isolated config without installing an extension",
+    presetInventory.status === 0 && JSON.parse(presetInventory.stdout).result.presets.some((preset: { name: string; package: string | null }) =>
+      preset.name === "web" && preset.package === null), `${presetInventory.stdout}${presetInventory.stderr}`);
   const webServer = `nats://127.0.0.1:${await freePort()}`;
   const webUp = cliIn(webRoot, ["up", "--detach", "--space", WEB_SPACE, "--server", webServer], 120_000);
   webStack = webUp.status === 0;

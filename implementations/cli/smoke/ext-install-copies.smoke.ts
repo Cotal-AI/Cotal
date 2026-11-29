@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -537,7 +537,7 @@ registry.register({ kind: "connector", name: "claude", requires: ["claude"], bui
       ["node-conditional", { ".": { node: { import: "./greet.mjs" }, default: "./fallback.mjs" } }],
     ] as const) {
       const dir = join(root, `exports-entry-${form}`);
-      const { prefix, child, cli } = sandbox(dir);
+      const { prefix, cli, env: sandboxEnv } = sandbox(dir);
       const source = join(dir, "example-extension");
       const name = "cotal-example-greet";
       commandFixture(source, name, "greet-example", {
@@ -553,7 +553,8 @@ registry.register({ kind: "connector", name: "claude", requires: ["claude"], bui
       const added = cli(["ext", "add", "./example-extension"], env);
       assert.equal(added.status, 0, `${form} exports-only ext add failed: ${added.stderr.slice(-800)}`);
       if (form === "node-conditional") {
-        check("ext add reports the declared provider without evaluating either export", added.stdout.includes("command:greet-example"));
+        check("ext add reports the declared provider without reporting a fallback provider",
+          added.stdout.includes("command:greet-example") && !added.stdout.includes("command:greet-fallback"));
       }
       check(`ext add passes windowsHide to the actual npm install for the ${form} root export`, existsSync(record) && readFileSync(record, "utf8").trim().split("\n").every(line => JSON.parse(line).windowsHide === true));
       const greeted = cli(["greet-example"]);
@@ -565,10 +566,13 @@ registry.register({ kind: "connector", name: "claude", requires: ["claude"], bui
       const before = readFileSync(manifestPath, "utf8");
       const noNpm = join(dir, "empty-path");
       mkdirSync(noNpm);
-      // A Node installation with sibling npm can install even with an empty PATH.
-      const withoutBundledNpm = process.platform === "win32" ? process.execPath : join(noNpm, "node");
-      if (process.platform !== "win32") cpSync(process.execPath, withoutBundledNpm);
-      const unavailable = child([binary, "ext", "add", "./example-extension"], { PATH: noNpm }, withoutBundledNpm);
+      // A Node that ships npm beside it supplies that npm when PATH has none. The refusal is for a
+      // computer with no npm at all, so this run uses the same Node binary from a tree without one.
+      const bareNode = join(dir, "bare-node", "bin", process.platform === "win32" ? "node.exe" : "node");
+      mkdirSync(join(dir, "bare-node", "bin"), { recursive: true });
+      copyFileSync(process.execPath, bareNode);
+      const unavailable = spawnSync(bareNode, [binary, "ext", "add", "./example-extension"],
+        { cwd: dir, env: { ...sandboxEnv, PATH: noNpm }, encoding: "utf8", timeout: 180_000 });
       assert.equal(unavailable.status, 2, unavailable.stderr);
       assert.match(unavailable.stderr, /DEPENDENCY_UNAVAILABLE/);
       assert.match(unavailable.stderr, /npm --version/);

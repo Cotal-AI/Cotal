@@ -22,8 +22,9 @@ if (!$Disposable -and $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'This
 $Setup = (Resolve-Path -LiteralPath $Setup).Path
 $UpdateSetup = if ($UpdateSetup) { (Resolve-Path -LiteralPath $UpdateSetup).Path } else { $Setup }
 $root = Join-Path $env:LOCALAPPDATA 'Cotal'
+$customRoot = Join-Path $env:LOCALAPPDATA 'Cotal-command-line-test'
 $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Cotal'
-if ((Test-Path -LiteralPath $uninstallKey) -or (Test-Path -LiteralPath (Join-Path $root 'cotal-desktop.exe'))) { throw "Cotal is already installed for this user in $root. Use a machine without it." }
+if ((Test-Path -LiteralPath $uninstallKey) -or (Test-Path -LiteralPath (Join-Path $root 'cotal-desktop.exe')) -or (Test-Path -LiteralPath $customRoot)) { throw 'Cotal is already installed for this user or the test folder is in use. Use a clean machine.' }
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 
 function Read-UserPath {
@@ -44,6 +45,14 @@ function Check([string]$name, $actual, $expected) {
   $script:checks++
   if ("$actual" -ceq "$expected") { Write-Output "ok   $name" } else { $script:failures += $name; Write-Output "FAIL $name`n     expected [$expected]`n     got      [$actual]" }
 }
+function Recorded-Location([Microsoft.Win32.RegistryView]$view, [switch]$KeyExists) {
+  $user = [Microsoft.Win32.RegistryKey]::OpenBaseKey('CurrentUser', $view)
+  try {
+    $key = $user.OpenSubKey('Software\Cotal\Cotal')
+    if ($key) { try { if ($KeyExists) { return $true }; return $key.GetValue('') } finally { $key.Dispose() } }
+    if ($KeyExists) { return $false }
+  } finally { $user.Dispose() }
+}
 # A new terminal gets PATH from the registry: the machine PATH, then the user PATH. This session's
 # PATH is from before the install, so each check starts its shell with the registry's.
 function Fresh([string]$shell, [string]$command) {
@@ -62,10 +71,23 @@ function Run-Installer([string]$file, [string[]]$arguments) {
   $process = Start-Process -FilePath $file -ArgumentList $arguments -Wait -PassThru
   if ($process.ExitCode -notin @(0, 3010)) { throw "$file $($arguments -join ' ') exited $($process.ExitCode)" }
 }
-function Uninstall-Nsis {
-  $uninstaller = Join-Path $root 'uninstall.exe'
-  Run-Installer $uninstaller @('/S', "_?=$root")
-  Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+function Uninstall-Nsis([string]$directory) {
+  $uninstaller = Join-Path $directory 'uninstall.exe'
+  $application = Join-Path $directory 'cotal-desktop.exe'
+  $wait = [Diagnostics.Stopwatch]::StartNew()
+  $launcher = Start-Process -FilePath $uninstaller -ArgumentList '/S' -PassThru
+  # NSIS runs a temporary copy named Au_.exe. Wait for the launcher and the copy.
+  while ($wait.Elapsed.TotalSeconds -lt 120) {
+    if ($launcher.HasExited) {
+      if ($launcher.ExitCode -notin @(0, 3010)) { throw "The Windows desktop uninstaller exited with code $($launcher.ExitCode)." }
+      if (!(Test-Path -LiteralPath $application) -and !(Test-Path -LiteralPath $uninstaller) -and
+          !(Get-Process -Name uninstall, Au_ -ErrorAction SilentlyContinue)) {
+        return
+      }
+    }
+    Start-Sleep -Milliseconds 200
+  }
+  throw 'The Windows desktop uninstaller did not finish within 120 seconds.'
 }
 function Installed([string]$when, [string]$directory, [string]$firstCotal) {
   $bin = Join-Path $directory 'bin'
@@ -100,7 +122,7 @@ try {
     Check 'the release has no bin folder' (Test-Path -LiteralPath (Join-Path $root 'bin')) $false
     Removed 'installing the release' $root
     Check 'the release leaves the user PATH as it was' (Read-UserPath).value $original.value
-    Uninstall-Nsis
+    Uninstall-Nsis $root
   } else {
     if ($Baseline) {
       Run-Installer (Resolve-Path -LiteralPath $Baseline).Path @('/S')
@@ -113,7 +135,7 @@ try {
     }
     Run-Installer $UpdateSetup @('/S', '/UPDATE')
     Installed 'update' $root (Join-Path $root 'bin\cotal.cmd')
-    Uninstall-Nsis
+    Uninstall-Nsis $root
     Removed 'uninstall' $root
     Check 'uninstall puts the user PATH back exactly' (Read-UserPath).value $original.value
 
@@ -127,9 +149,26 @@ try {
     Run-Installer $Setup @('/S')
     Installed 'install with another cotal on PATH' $root (Join-Path $other 'cotal.cmd')
     Check 'the other cotal still runs in a new Command Prompt' (Fresh 'cmd' 'cotal').text 'other-cotal'
-    Uninstall-Nsis
+    Uninstall-Nsis $root
     Check 'uninstall puts a user PATH ending in a semicolon back exactly, the other cotal included' (Read-UserPath).value $withOther.value
     Write-UserPath $original
+
+    # Check the recorded non-default folder separately from the default installation.
+    Run-Installer $Setup @('/S', '/NS', "/D=$customRoot")
+    Check 'setup installs into the requested folder' (Test-Path -LiteralPath (Join-Path $customRoot 'cotal-desktop.exe')) $true
+    Uninstall-Nsis $customRoot
+    foreach ($view in 'Registry32', 'Registry64') {
+      Check "silent uninstall keeps the custom folder in $view" (Recorded-Location $view) $customRoot
+    }
+    Run-Installer $Setup @('/S', '/NS')
+    Check 'setup reinstalls into the recorded custom folder' (Test-Path -LiteralPath (Join-Path $customRoot 'cotal-desktop.exe')) $true
+    Check 'setup does not reinstall into the default folder' (Test-Path -LiteralPath (Join-Path $root 'cotal-desktop.exe')) $false
+    Uninstall-Nsis $customRoot
+    & reg.exe delete "HKCU\Software\Cotal\Cotal" /f
+    Check 'clearing the recorded install folder succeeds' $LASTEXITCODE 0
+    foreach ($view in 'Registry32', 'Registry64') {
+      Check "the install location key is absent in $view" (Recorded-Location $view -KeyExists) $false
+    }
 
     if ($Msi) {
       $log = Join-Path $Out 'msi-install.log'

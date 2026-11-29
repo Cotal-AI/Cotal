@@ -24,6 +24,7 @@ import {
   preparedNeverStarted,
   preparedSpaceAt,
   presentationOf,
+  processStopped,
   projectRootProblem,
   resolveSeatControlTarget,
   targetFlags,
@@ -142,7 +143,7 @@ export function managedTarget(args: ParsedArgs, operation: "stop" | "attach", al
     try { mode = resolveMeshTarget(process.cwd(), { space: typeof v.space === "string" ? v.space : undefined, server: typeof server === "string" ? server : undefined, readOnly: true }).mode; }
     catch { /* an unresolved target does not establish support for manager names or hosts */ }
     if (mode !== "user") {
-      const roster = codeSpan(onRerun("cotal ps", v));
+      const roster = codeSpan(rosterCommand(v));
       const retry = codeSpan(onRerun(`${verb} <name> --on <instance>`, v, options));
       throw new CommandFailure("refused", "USAGE_INVALID", `--on ${JSON.stringify(on)} is not a valid manager instance id. A manager's name or host is taken only on a user-auth mesh`, { remedy: `run ${roster}, then ${retry}`, selfContained: true });
     }
@@ -157,7 +158,7 @@ export function managedTarget(args: ParsedArgs, operation: "stop" | "attach", al
   }
   if (name !== undefined && /[\u0000-\u001f\u007f]/u.test(name)) throw new CommandFailure("refused", "USAGE_INVALID", "the agent name contains terminal control characters");
   if (!name?.trim()) {
-    const roster = codeSpan(onRerun("cotal ps", v));
+    const roster = codeSpan(rosterCommand(v, pin));
     const retry = codeSpan(onRerun(`${verb} <name>`, v, [...pin, ...options]));
     throw new CommandFailure("refused", "USAGE_INVALID", `name the agent to ${operation}`, { remedy: `run ${roster}, then ${retry}` });
   }
@@ -1067,8 +1068,13 @@ export function throwScatterFailure(
       throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "no manager is running for this space, so it has no managed agents to list", { target, native, remedy: psManagerStartRemedy(t) });
   }
   const silentPid = scatter.unanswered === true && t.root !== undefined ? runningStackManagerPid(t.root, t.space) : undefined;
-  if (silentPid !== undefined)
-    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `this space's stack manager (pid ${silentPid}) is running but did not answer, so no agents were listed`, { target, native: { code: scatter.code, ...(scatter.error ? { detail: scatter.error } : {}) }, remedy: `if it stays unresponsive, end that process with kill -KILL ${silentPid}; then bare \`cotal up\` starts the manager again` });
+  if (silentPid !== undefined) {
+    const suspended = processStopped(silentPid);
+    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `this space's stack manager (pid ${silentPid}) is ${suspended ? "suspended" : "running"} but did not answer, so no agents were listed`, {
+      target, native: { code: scatter.code, ...(scatter.error ? { detail: scatter.error } : {}) },
+      remedy: suspended ? `when ready to resume it, use kill -CONT ${silentPid} and retry the read` : `if it stays unresponsive, end that process with kill -KILL ${silentPid}; then bare \`cotal up\` starts the manager again`,
+    });
+  }
   // Anywhere else, a registry that was read and lists no live manager is the same boundary: no
   // manager was asked. It is not proof that no manager process runs, since one that is starting or
   // cannot register is not listed, so the refusal says only what the registry showed.

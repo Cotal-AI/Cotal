@@ -1,13 +1,16 @@
 import type { ComputerVitals } from "@cotal-ai/manager";
 import { defaultComputerName, readComputerName, saveComputerName } from "./computer-name.js";
-import { findMesh } from "@cotal-ai/workspace";
+import { codeSpan, findMesh } from "@cotal-ai/workspace";
+import { daemonCommandCopy } from "./guidance.js";
 import { loadIdpSession, requestAccountMachine, signedInMachineAccounts, withIdpSessionDir } from "@cotal-ai/auth";
 import { validateCatalogSnapshot, type SpaceCatalogSnapshot } from "@cotal-ai/cli";
-import { accountComputerId } from "./account-identity.js";
+import { accountComputerId, accountRecordDir } from "./account-identity.js";
 import type { AccountComputerStatus } from "./account-state.js";
 import type { createAccountReconciler } from "./account-reconcile.js";
+import { writeDirectory, type ObserveWrite } from "./write-observation.js";
+import { REPAIR_CAPABILITY, type AccountScope, type CloudRepair } from "./cloud-repair.js";
 
-type AccountContext = { state: AccountComputerStatus; etag?: string; lastHeartbeat: number; sentManagers?: string; snapshot?: SpaceCatalogSnapshot; revision?: number; bindingRevisions?: Record<string, number>; abort: AbortController; work?: Promise<void> };
+type AccountContext = { state: AccountComputerStatus; etag?: string; lastHeartbeat: number; sentHosting?: string; sentAck?: string; snapshot?: SpaceCatalogSnapshot; revision?: number; bindingRevisions?: Record<string, number>; abort: AbortController; work?: Promise<void> };
 
 async function recoverAccountSpace(home: string, reconciler: ReturnType<typeof createAccountReconciler>, contexts: Map<string, AccountContext>, tick: () => Promise<void>, space: string, candidate: string, holder: string) {
   await tick();
@@ -25,8 +28,27 @@ async function recoverAccountSpace(home: string, reconciler: ReturnType<typeof c
   await withIdpSessionDir(home, () => reconciler.apply(account, snapshot, context.revision!, context.bindingRevisions!, true, context.abort.signal));
 }
 
-/** Poll account intent without interpreting transport failure as an empty desired set. */
-export function createAccountComputer(home: string, version: string, reconciler: ReturnType<typeof createAccountReconciler>, onChange?: () => void) {
+function observedComputerId(home: string, account: { issuer: string; sub: string }, observe?: ObserveWrite): string {
+  try { return accountComputerId(home, account); }
+  catch (error) { observe?.(error, writeDirectory(error, accountRecordDir(home, account))); throw error; }
+}
+
+/** The heartbeat's repair fields: the capability, and the latest ack once there is one. */
+function repairMetadata(repair: CloudRepair | undefined, ack: ReturnType<CloudRepair["ack"]>) {
+  return repair ? { capabilities: [REPAIR_CAPABILITY], ...(ack ? { repair: ack } : {}) } : {};
+}
+
+/** What one account's repair request may act on: the spaces this computer holds for it, by its own
+ *  custody records, with the catalog ids recorded here. The account's document never widens it. */
+function accountScope(contexts: ReadonlyMap<string, AccountContext>, reconciler: ReturnType<typeof createAccountReconciler>, key: string): AccountScope {
+  const held = reconciler.custody(key);
+  const idpUrl = contexts.get(key)?.state.idpUrl;
+  return { spaces: new Set(held.keys()), ...(idpUrl ? { idpUrl } : {}), spaceId: slug => held.get(slug) };
+}
+
+/** Poll account intent without interpreting transport failure as an empty desired set. `repair`
+ *  answers Cloud's repair requests from each account's spaces document, in that account's heartbeat. */
+export function createAccountComputer(home: string, version: string, reconciler: ReturnType<typeof createAccountReconciler>, onChange?: () => void, repair?: CloudRepair, observe?: ObserveWrite) {
   const notify = () => { try { onChange?.(); } catch {} };
   let vitals: ComputerVitals | undefined;
   let vitalsError: string | undefined;
@@ -34,10 +56,10 @@ export function createAccountComputer(home: string, version: string, reconciler:
   const sample = () => sampling ??= import("@cotal-ai/manager").then(({ measureComputerVitals }) => measureComputerVitals()).then(value => { vitals = value; vitalsError = undefined; }).catch(() => { vitalsError = "Computer vitals could not be measured; no new sample was sent."; }).finally(() => { sampling = undefined; });
   let name: string;
   let nameWarning: string | undefined;
-  try { name = readComputerName(home); }
+  try { name = readComputerName(home, observe); }
   catch {
     name = defaultComputerName();
-    nameWarning = 'Computer name record is unreadable. Replace it with `cotal daemon name "<name>"`.';
+    nameWarning = `Computer name record is unreadable. Replace it with ${codeSpan(`${daemonCommandCopy("name", home)} "<name>"`)}.`;
   }
   const pendingNames = new Set<string>();
   let state: AccountComputerStatus = { mode: "signed-out", hostSupport: "unknown", spaces: [] };
@@ -54,7 +76,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
     if (!accounts.length) { state = { mode: "signed-out", hostSupport: "unknown", spaces: [] }; for (const context of contexts.values()) context.abort.abort(); contexts.clear(); return; }
     for (const key of contexts.keys()) if (!accounts.some(account => account.ownerKey === key)) { contexts.get(key)!.abort.abort(); contexts.delete(key); }
     accounts.forEach((account) => {
-      const machineId = accountComputerId(home, account);
+      const machineId = observedComputerId(home, account, observe);
       const context: NonNullable<ReturnType<typeof contexts.get>> = contexts.get(account.ownerKey) ?? { state: { machineId, mode: "account", hostSupport: "unknown", spaces: [] } as AccountComputerStatus, lastHeartbeat: 0, abort: new AbortController() };
       const session = loadIdpSession(home, account.idpUrl);
       Object.assign(context.state, { idpUrl: account.idpUrl, sub: account.sub, label: session?.label, computer: name });
@@ -66,11 +88,16 @@ export function createAccountComputer(home: string, version: string, reconciler:
       async function poll() {
     const state = context.state;
     // The host can name a Manager after this computer only when the computer says which ones it hosts.
-    const hosted = reconciler.hostedManagers(context.snapshot?.spaces ?? []);
-    const hostedKey = JSON.stringify(hosted);
+    const spaces = context.snapshot?.spaces ?? [];
+    const managers = reconciler.hostedManagers(spaces);
+    const managerStartFailures = reconciler.managerStartFailures(account.ownerKey, spaces);
+    const hosting = { managers, managerStartFailures };
+    const hostedKey = JSON.stringify(hosting);
+    const repairAccount = { key: account.ownerKey, dir: accountRecordDir(home, account) }, ack = repair?.ack(repairAccount), ackKey = JSON.stringify(ack ?? null);
     const call = (method: "PUT" | "GET") => requestAccountMachine({ dir: home, idpUrl: account.idpUrl, machineId, method, signal: AbortSignal.any([abort.signal, context.abort.signal]),
-      ...(method === "GET" ? { etag: context.etag } : { metadata: { name, platform: process.platform as "linux" | "darwin" | "win32", daemonVersion: version, managers: hosted, ...(vitals && !vitalsError ? { vitals } : {}) } }) });
-    if (Date.now() - context.lastHeartbeat >= 60_000 || hostedKey !== (context.sentManagers ?? "[]")) {
+      ...(method === "GET" ? { etag: context.etag } : { metadata: { name, platform: process.platform as "linux" | "darwin" | "win32", daemonVersion: version, ...hosting, ...(vitals && !vitalsError ? { vitals } : {}), ...repairMetadata(repair, ack) } }) });
+    // A new repair ack goes out on this poll, not at the next minute's heartbeat.
+    if (Date.now() - context.lastHeartbeat >= 60_000 || hostedKey !== context.sentHosting || (repair && ackKey !== context.sentAck)) {
       context.abort.signal.throwIfAborted();
       const sentName = name;
       const result = await call("PUT");
@@ -79,12 +106,13 @@ export function createAccountComputer(home: string, version: string, reconciler:
       if (result.status !== 200 && result.status !== 201) throw new Error("computer registration unavailable");
       const body = result.body as { v?: unknown; machine?: { id?: unknown; lastSeenAt?: unknown } } | undefined;
       if (body?.v !== 1 || body.machine?.id !== machineId || typeof body.machine.lastSeenAt !== "string" || !Number.isFinite(Date.parse(body.machine.lastSeenAt))) throw new Error("invalid computer registration response");
-      context.lastHeartbeat = sentName === name ? Date.now() : 0; context.sentManagers = hostedKey; state.lastRegistration = body.machine.lastSeenAt; state.hostSupport = "supported";
+      context.lastHeartbeat = sentName === name ? Date.now() : 0; context.sentHosting = hostedKey; context.sentAck = ackKey; state.lastRegistration = body.machine.lastSeenAt; state.hostSupport = "supported";
     }
     context.abort.signal.throwIfAborted();
     const result = await call("GET");
     context.abort.signal.throwIfAborted();
     if (result.status === 304) {
+      repair?.offer(repairAccount, undefined, false);
       if (context.snapshot && context.revision !== undefined) await withIdpSessionDir(home, () => reconciler.apply(account, context.snapshot!, context.revision!, context.bindingRevisions!, false, context.abort.signal));
       // The host answered and nothing changed, so an earlier failed request no longer describes this computer.
       delete state.message;
@@ -107,6 +135,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
     context.revision = Number(body.revision);
     await withIdpSessionDir(home, () => reconciler.apply(account, context.snapshot!, context.revision!, context.bindingRevisions!, true, context.abort.signal));
     context.etag = result.etag;
+    repair?.offer(repairAccount, body.repair, true);
       }
     });
   };
@@ -140,7 +169,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
     if (!entry.catalogId || !entry.catalogOwner) throw new Error("Refresh your account's spaces before connecting this computer.");
     if (context.state.mode === "sign-in-required") throw new Error("Sign in again before changing this computer's spaces.");
     if (context.state.hostSupport !== "supported") throw new Error("The account host is unavailable. Check your connection and try again.");
-    const machineId = accountComputerId(home, account);
+    const machineId = observedComputerId(home, account, observe);
     const signal = AbortSignal.any([abort.signal, context.abort.signal]);
     for (let attempt = 0; attempt < 2; attempt++) {
       const fresh = await requestAccountMachine({ dir: home, idpUrl: account.idpUrl, machineId, method: "GET", signal });
@@ -168,6 +197,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
     async start() { run(); await work; await Promise.all([...tasks]); if (!vitals && !vitalsError) void sample(); }, intent,
     recover: (space: string, candidate: string, holder: string) => recoverAccountSpace(home, reconciler, contexts, tick, space, candidate, holder).then(notify),
     vitals: () => vitals,
+    repairScope: (key: string) => accountScope(contexts, reconciler, key),
     vitalsError: () => vitalsError,
     name: () => name,
     nameWarning: () => nameWarning,
@@ -190,6 +220,6 @@ export function createAccountComputer(home: string, version: string, reconciler:
       for (const context of ordered) if (!computers.has(context.state.machineId)) computers.set(context.state.machineId, context);
       return { ...(ordered[0]?.state ?? state), accounts: [...computers.values()].map(context => ({ ...context.state, spaces: reconciler.view().filter(row => context.snapshot?.spaces.some(space => space.slug === row.space) || !row.desired) })), spaces: reconciler.view() };
     },
-    async close() { stopped = true; if (timer) clearTimeout(timer); abort.abort(); await work; await Promise.all([...tasks]); await reconciler.settled(); },
+    async close() { stopped = true; if (timer) clearTimeout(timer); await repair?.close(); abort.abort(); await work; await Promise.all([...tasks]); await reconciler.settled(); },
   };
 }

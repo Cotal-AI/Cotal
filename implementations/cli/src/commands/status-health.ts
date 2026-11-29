@@ -46,6 +46,7 @@ import {
   readRenewalRecord,
   userAuthStateDir,
   WEB_PIDFILE,
+  WEB_SERVICE_ADAPTER,
   workspaceSecretStore,
   displayWidth,
   terminalWidth,
@@ -580,16 +581,17 @@ async function webHealth(context: LocalProcessContext): Promise<ComponentHealth>
   const stopped = processVerdict(record);
   if (record.kind === "absent") {
     try {
-      const unsettled = serviceInstances(context.space, "web").map(instanceProjection).find((row) => row.recordedState !== "stopped" && ["gone", "foreign-pid", "previous-boot"].includes(row.observedProcess));
+      const unsettled = serviceInstances(context.space).filter((row) => row.record.value.adapter?.name === WEB_SERVICE_ADAPTER)
+        .map(instanceProjection).find((row) => row.recordedState !== "stopped" && ["gone", "foreign-pid", "previous-boot"].includes(row.observedProcess));
       if (unsettled) return { name: "web", verdict: "absent", facts: [`service instance ${unsettled.instanceId}`, `recorded ${unsettled.recordedState}`, unsettled.observedProcess] };
     } catch (e) {
       return { name: "web", verdict: "refused", facts: [`service instance records unreadable: ${(e as Error).message}`] };
     }
-    // An installation that cannot be read keeps the absent verdict rather than a clean zero.
-    let installed: boolean | undefined;
-    try { installed = webInstalled(); } catch { installed = undefined; }
-    if (installed === false) return { name: "web", verdict: "not-installed", facts: ["optional"] };
-    if (installed === true) return { name: "web", verdict: "not-started", facts: ["optional"] };
+    try {
+      return { name: "web", verdict: webInstalled() ? "not-started" : "not-installed", facts: ["optional"] };
+    } catch {
+      return { name: "web", verdict: "refused", facts: ["dashboard installation record unreadable"] };
+    }
   }
   if (stopped) {
     if (record.kind === "dead") facts.push("stale pidfile");
@@ -703,8 +705,10 @@ export async function printComponentHealth(selected: Selected, store: StoreWrite
     const refusal = journal ?? (isCommandFailure(e) && (e.code === "SCHEMA_INVALID" || e.code === "PERMISSION_DENIED") ? e : undefined);
     if (refusal)
       return printComponents([{ name: "target", verdict: "refused", facts: [refusal.code, refusal.message, ...(refusal.remedy ? [refusal.remedy] : [])] }], refusal.code);
-    if (isMeshRegistryError(e))
-      return printComponents([{ name: "target", verdict: "refused", facts: ["SCHEMA_INVALID", e.message] }], "SCHEMA_INVALID");
+    if (isMeshRegistryError(e)) {
+      const code = e.refusal ?? "SCHEMA_INVALID";
+      return printComponents([{ name: "target", verdict: "refused", facts: [code, e.message] }], code);
+    }
     if (isWorkspaceTargetError(e)) {
       const moved = e.code === "not-started" ? await movedStackTargetHealth(report, meshes, e.details.server) : undefined;
       if (moved) {

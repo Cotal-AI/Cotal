@@ -1,4 +1,4 @@
-import { renderAppUpdate, appUpdateNotice, appliedUpdateSummary, type AppUpdate, type AppUpdateReceipt } from "./app-update";
+import { renderAppUpdate, appUpdateNotice, appliedUpdateSummary, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference } from "./app-update";
 import { listen } from "@tauri-apps/api/event";
 import { agentInventory, renderAgents, shownAgentName, type AgentAction, type LocalAgent } from "./agents";
 import { AgentApps } from "./agent-apps";
@@ -7,10 +7,11 @@ import { updateNotice, updatePolicy, updateSummary, newerVersion, releaseUrl, in
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
 import { refreshPresence, setLoginPreference, startPresence } from "./presence";
-import { forTerminal, canonicalProvider, activeComputerAccount, catalogRefreshNotice, keptCredentialsNotice, type ComputerAccount, approvalUrl, connectionView, refusalView, requireResult, onboardingLink, launchReady, machinesUrl, COTAL_CLOUD_IDP, isCotalCloudIdp, DaemonRefusal, initialSpace, computerSpaces, computerSpaceState, computerSummary, spaceRowRefusal, CONNECTION_COPY, networkState, surfaceState, surfaceInputs, type SurfaceFrame, shownSpaceLabel, shownSpaceKind, shownAccountLabel, type ComputerSpace, type AccountSpace, type Frame, type Request, type SurfaceState } from "./model";
+import { forTerminal, canonicalProvider, activeComputerAccount, catalogRefreshNotice, keptCredentialsNotice, type ComputerAccount, approvalUrl, connectionView, refusalView, requireResult, onboardingLink, launchReady, machinesUrl, COTAL_CLOUD_IDP, isCotalCloudIdp, DaemonRefusal, initialSpace, computerSpaces, computerSpaceState, computerSummary, spaceRowRefusal, CONNECTION_COPY, networkState, surfaceState, surfaceInputs, SERVICE_START, type SurfaceFrame, shownSpaceLabel, shownSpaceKind, shownAccountLabel, type ComputerSpace, type AccountSpace, type Frame, type Request, type SurfaceState } from "./model";
 import { icon, type Icon } from "./icons";
-import { consents, readPlan, reinstallNeeded, renderRepair, resultNotice, resultSteps, signInNeeded, updateNeeded, type RepairPlanView, type RepairResultView } from "./repair";
+import { consents, failedDetail, readPlan, reinstallNeeded, renderRepair, resultNotice, resultSteps, signInNeeded, updateNeeded, type RepairPlanView, type RepairResultView } from "./repair";
 import { reportFirstPaint } from "./first-paint";
+import { servicePowerUnconfirmed, stopOutcomeView } from "./model";
 import "./style.css";
 import "./components.css";
 
@@ -79,10 +80,17 @@ const agentApps = new AgentApps({
 });
 let updateStatus: UpdateStatus | undefined;
 let appUpdate: AppUpdate | undefined;
-let autoUpdates: boolean | undefined;
+let autoUpdates: AutomaticUpdatePreference;
+const APP_CHECK_INTERVAL = 60 * 60_000;
+const APP_CHECK_RETRY = 5 * 60_000;
 let nextAppCheck = 0;
 let appCheckRunning = false;
+let manualCheckRunning = false;
+let acknowledgedCheck = false;
 let appApplyRunning = false;
+let appMoveRunning = false;
+const busyCheckMessage = "Finish the current operation, then check for updates again.";
+const updatingCheckMessage = "An app update or move is already in progress.";
 let nextAppApplyTick = 0;
 let appliedUpdate: AppUpdateReceipt | undefined;
 let serviceStatus: Record<string, unknown> | undefined;
@@ -91,6 +99,7 @@ let stageBeforeService: Stage | undefined;
 let trayWord: SurfaceState["word"] | undefined;
 /** One reading of the status frame for the sidebar word, its dot, and the tray. */
 function readSurface(anyConnected: boolean): SurfaceState {
+  if (initialized && serviceAvailability === "stopped") return surfaceState({ rows: [], anyConnected: false, service: serviceAvailability });
   const frame = serviceStatus as (SurfaceFrame & { account?: ComputerAccount & { accounts?: ComputerAccount[] } }) | undefined;
   const account = computerAccount ?? (frame?.account?.accounts ? undefined : frame?.account);
   const rows = account ? computerSpaces(account) : [];
@@ -129,33 +138,46 @@ function renderConnectionTitle(title: string, surface: SurfaceState): void {
 }
 async function applyAppUpdate(explicit = false, tick = false): Promise<void> {
   if (tick && Date.now() < nextAppApplyTick) return;
-  if (appApplyRunning || busy || loginActive || setupActive || !["darwin", "win32"].includes(appPlatform) || !autoUpdates || !appUpdate?.version) return;
+  if (appApplyRunning || appCheckRunning || manualCheckRunning || appMoveRunning || busy || loginActive || setupActive || !["darwin", "win32"].includes(appPlatform) || (!explicit && autoUpdates !== true) || !appUpdate?.version || appUpdate.moveRequired) return;
   appApplyRunning = true;
-  if (explicit) { appliedUpdate = undefined; renderSettings(); }
+  if (explicit) { appliedUpdate = undefined; text("settings-message", ""); }
+  renderSettings();
   try { appUpdate = await invoke<AppUpdate>("app_update_apply", { explicit }); }
   catch (error) { text("settings-message", error instanceof Error ? error.message : String(error)); }
   finally { if (!explicit) nextAppApplyTick = Date.now() + 600_000; appApplyRunning = false; renderSettings(); }
 }
 async function readAutoUpdates(): Promise<void> {
-  const policy = await request({ op: "update-policy" });
-  if (typeof policy.auto !== "boolean") throw new Error("The automatic update preference is unavailable.");
-  autoUpdates = policy.auto;
+  try {
+    const policy = await request({ op: "update-policy" });
+    if (typeof policy.auto !== "boolean") throw new Error("The automatic update preference is unavailable.");
+    autoUpdates = policy.auto;
+  } catch {
+    autoUpdates = "unreadable";
+  }
 }
 function appUpdaterConfigured(): boolean { return appUpdate !== undefined && appUpdate.phase !== "unconfigured"; }
 async function checkAppUpdates(manual = false): Promise<void> {
-  if (appCheckRunning || (!manual && Date.now() < nextAppCheck)) return;
+  if (appCheckRunning || appApplyRunning || appMoveRunning || (!manual && (manualCheckRunning || Date.now() < nextAppCheck))) return;
   appCheckRunning = true;
-  nextAppCheck = Date.now() + 86_400_000;
+  renderSettings();
+  let interval = APP_CHECK_RETRY;
   try {
     appUpdate = await invoke<AppUpdate>("app_update_check", { manual });
+    if (appUpdate.phase === "unconfigured") interval = 86_400_000;
+    else if (["current", "available", "ready"].includes(appUpdate.phase)) interval = APP_CHECK_INTERVAL;
     if (appUpdate.phase === "current" && (appliedUpdate?.phase === "failed" || appliedUpdate?.target !== appVersion)) appliedUpdate = undefined;
     if (appUpdaterConfigured()) await readAutoUpdates();
-    renderSettings();
-    if (autoUpdates && appUpdate.phase === "available") await applyAppUpdate(false, !manual && appliedUpdate?.phase === "failed");
   } catch (error) {
-    text("settings-message", error instanceof Error ? error.message : String(error));
     if (manual) throw error;
-  } finally { appCheckRunning = false; renderSettings(); }
+    text("settings-message", error instanceof Error ? error.message : String(error));
+    return;
+  } finally {
+    nextAppCheck = Date.now() + interval;
+    appCheckRunning = false;
+    if (!manual) acknowledgedCheck = false;
+    renderSettings();
+  }
+  if (!manual && appUpdate?.phase === "available") await applyAppUpdate(false, appliedUpdate?.phase === "failed");
 }
 let daemonVersion = "Unavailable";
 let appPlatform = "";
@@ -192,6 +214,30 @@ async function openInstaller(): Promise<void> {
 }
 let dismissedUpdate = localStorage.getItem("dismissed-update") ?? undefined;
 let trayUpdate: string | undefined;
+let stopNames: string[] | undefined;
+let stopRefusal: ReturnType<typeof stopOutcomeView>;
+let stopReviewGeneration = 0;
+let servicePowerUnknown: "stop" | "start" | undefined;
+function clearStopReview(): void {
+  stopNames = undefined;
+  stopRefusal = undefined;
+  el("service-confirm-agents").replaceChildren();
+}
+function renderServiceControls(): void {
+  const canStop = serviceStatus?.state === "ready";
+  const disabled = busy || loginActive || setupActive || appApplyRunning;
+  el("service-controls").hidden = servicePowerUnknown === "stop" || !canStop && !stopNames;
+  el("stop-service").hidden = !!stopNames || !!stopRefusal;
+  el("service-stop-refusal").hidden = !stopRefusal;
+  text("service-stop-refusal-copy", stopRefusal?.description ?? "");
+  text("stop-service-retry", stopRefusal?.label ?? "");
+  el<HTMLButtonElement>("stop-service-retry").disabled = disabled || !canStop;
+  el("service-confirmation").hidden = !stopNames;
+  el<HTMLButtonElement>("stop-service").disabled = disabled || !canStop;
+  el<HTMLButtonElement>("service-confirm").disabled = disabled;
+  el<HTMLButtonElement>("service-cancel").disabled = disabled;
+  el("service-stop-result").hidden = servicePowerUnknown !== "stop";
+}
 function renderSettings(): void {
   const configured = stage === "finished" && !setupActive;
   el("settings-panel").hidden = !settingsOpen || appsOpen;
@@ -199,6 +245,7 @@ function renderSettings(): void {
   document.querySelector<HTMLElement>(".connection-card")!.hidden = settingsOpen || appsOpen;
   syncViewTabs();
   renderApps();
+  renderServiceControls();
   const latest = appVersion ? appUpdaterConfigured() ? appUpdateNotice(appUpdate!, dismissedUpdate) : updateNotice(updateStatus, appVersion, dismissedUpdate) : undefined;
   const nextTray = configured ? latest : undefined;
   if (isTauri() && nextTray !== trayUpdate) { trayUpdate = nextTray; void invoke("set_update_notice", { version: nextTray ?? null }).catch(error => notice(String(error), true)); }
@@ -209,27 +256,42 @@ function renderSettings(): void {
   const applied = appliedUpdateSummary(appliedUpdate, appVersion, serviceStatus);
   el("applied-update").hidden = !applied;
   text("applied-update", applied ?? "");
-  const canRestart = ["darwin", "win32"].includes(appPlatform) && autoUpdates === true && appUpdate?.version && ["available", "ready", "failed"].includes(appUpdate.phase);
+  const checking = manualCheckRunning || (appCheckRunning && acknowledgedCheck);
+  const moveRequired = appPlatform === "darwin" && appUpdaterConfigured() && appUpdate?.moveRequired === true;
+  const canRestart = !moveRequired && ["darwin", "win32"].includes(appPlatform) && appUpdate?.version && ["available", "ready", "failed"].includes(appUpdate.phase);
   el("restart-update").hidden = !canRestart;
-  el<HTMLButtonElement>("restart-update").disabled = busy || loginActive || setupActive || appApplyRunning;
-  if (appUpdaterConfigured()) renderAppUpdate(el("settings-update-summary"), appUpdate!, autoUpdates !== false);
+  el("move-update").hidden = !moveRequired;
+  const updateActionBusy = busy || loginActive || setupActive || appApplyRunning || appMoveRunning || appCheckRunning || manualCheckRunning;
+  el<HTMLButtonElement>("restart-update").disabled = updateActionBusy;
+  el<HTMLButtonElement>("move-update").disabled = updateActionBusy;
+  if (checking) {
+    text("settings-update-summary", acknowledgedCheck ? "Already checking for updates…" : "Checking for updates…");
+    el("settings-update-summary").dataset.updateState = "checking";
+  } else if (appUpdaterConfigured()) renderAppUpdate(el("settings-update-summary"), appUpdate!, autoUpdates);
   else {
     text("settings-update-summary", updateStatus ? updateSummary(updateStatus, appVersion ?? "") : appVersion ? `Version ${appVersion}` : "");
     delete el("settings-update-summary").dataset.updateState;
   }
   const checkedAt = appUpdaterConfigured() ? appUpdate?.checkedAt === undefined ? undefined : new Date(appUpdate.checkedAt).toISOString() : updateStatus?.lastCheck;
   text("settings-last-check", installerMessage ?? lastChecked(checkedAt));
+  const settingsMessage = el("settings-message").textContent;
+  if ((!busy && !loginActive && !setupActive && settingsMessage === busyCheckMessage) ||
+      (!appApplyRunning && !appMoveRunning && settingsMessage === updatingCheckMessage)) text("settings-message", "");
   const policy = updatePolicy(updateStatus?.channel, appPlatform, appUpdaterConfigured());
   text("update-preference-label", policy.label);
   text("update-policy", appUpdate?.phase === "unconfigured" ? updateStatus?.channel === "npm" ? `${policy.description} This build updates through the installer.` : "Cotal tells you here when a new version is out. This build updates through the installer." : policy.description);
-  el<HTMLInputElement>("update-preference").checked = appUpdaterConfigured() ? autoUpdates !== false : policy.label === "Install updates automatically" ? updateStatus?.automatic === true : updateStatus?.notify !== false;
-  el<HTMLInputElement>("update-preference").disabled = busy || (appUpdaterConfigured() && autoUpdates === undefined);
+  const preference = el<HTMLInputElement>("update-preference");
+  const unknownPreference = appUpdaterConfigured() && typeof autoUpdates !== "boolean";
+  preference.checked = appUpdaterConfigured() ? autoUpdates === true : policy.label === "Install updates automatically" ? updateStatus?.automatic === true : updateStatus?.notify !== false;
+  preference.disabled = busy || unknownPreference;
+  el("update-preference-switch").hidden = unknownPreference;
+  text("check-updates", appUpdaterConfigured() && autoUpdates === "unreadable" ? "Check again" : "Check now");
   const offered = offeredVersion();
   const available = appVersion && newerVersion(offered, appVersion);
-  if (available && offered && releaseVersion !== offered && releaseLoading !== offered && releaseFailed !== offered) void loadRelease(offered);
+  if (available && offered && (!el("update-banner").hidden || (!moveRequired && !canRestart)) && releaseVersion !== offered && releaseLoading !== offered && releaseFailed !== offered) void loadRelease(offered);
   const download = offered && releaseVersion === offered ? installerLink(offered, appPlatform, appArch, releaseAssets) : undefined;
   for (const id of ["update-download", "settings-download"]) { text(id, download?.label ?? "Checking release…"); el<HTMLButtonElement>(id).disabled = !download; }
-  el("settings-download-row").hidden = !available;
+  el("settings-download-row").hidden = moveRequired || !!canRestart || !available;
   text("settings-download-copy", available ? `Version ${offered}. Installer availability is checked when opened.` : "");
   text("settings-account", [accountHost(accountProvider()), shownAccountLabel(computerAccount?.label, computerAccount?.sub)].filter(Boolean).join(" · "));
   renderAccountActions();
@@ -509,6 +571,7 @@ function showStage(next: Stage, focus = false): void {
   const anyConnected = [...connections].some(([space, value]) => value === "launch-ready" && !computerRows.get(space)?.lastRefusal);
   const surface = readSurface(!upgradeNeeded && anyConnected);
   renderSurface(surface);
+  el("footer-note").hidden = surface.word === "Service stopped";
   const needsSignIn = surface.word === "Sign in required" && next !== "sign-in" && !setupActive;
   const finished = next === "finished" || needsSignIn;
   const pending = !anyConnected && [...connections].find(([, value]) => value === "approval-pending");
@@ -546,7 +609,8 @@ function showStage(next: Stage, focus = false): void {
     title = recovery.title;
     description = recovery.description;
   }
-  el("recovery-panel").hidden = !recovery || repairPlan !== undefined;
+  el("recovery-panel").hidden = !recovery || repairPlan !== undefined || servicePowerUnknown === "start";
+  el("service-start-result").hidden = servicePowerUnknown !== "start";
   // The recover button opens the installer, so its link stays hidden.
   el("setup-installer").hidden = true;
   if (recovery) {
@@ -698,6 +762,7 @@ async function removeSpace(space: string, current: () => boolean = () => true): 
 }
 function buttons(): void {
   renderAccountActions();
+  renderServiceControls();
   el<HTMLButtonElement>("login").disabled = busy || loginActive || !isTauri();
   el<HTMLButtonElement>("other-host").disabled = busy;
   const offline = networkState(computerSummary(computerAccount ? computerSpaces(computerAccount) : [], false)) === "offline";
@@ -781,7 +846,7 @@ async function request(body: Request): Promise<Record<string, unknown>> {
       void openApprovalPage();
     } catch (error) { refusal(error); }
   };
-  const result = requireResult(await invoke<Frame>("daemon_request", { request: body, onEvent: events }));
+  const result = requireResult(await invoke<Frame>("daemon_request", { request: body, onEvent: events }), body.op === "start" || body.op === "stop");
   if (body.op === "status" || body.op === "setup" || body.op === "repair-apply") await refreshPresence(connected());
   return result;
 }
@@ -833,8 +898,8 @@ el("repair-apply").addEventListener("click", () => {
       renderRepair(el("repair-panel"), plan, resultSteps(result));
       problem = undefined; clearDetails();
       await refresh();
-      // What the service said about a failed step goes to Details only.
-      if (failed?.detail) showRefusalDetail(new DaemonRefusal("OPERATION_FAILED", failed.detail));
+      // What the service said about a failed step goes to Details only, and never a command line (rule 0).
+      if (failed?.detail) showRefusalDetail(new DaemonRefusal("OPERATION_FAILED", failedDetail(failed)));
       notice(resultNotice(result));
       el("repair-panel").hidden = false; el("recovery-panel").hidden = true;
     } catch (error) {
@@ -1112,7 +1177,7 @@ function startStatusWatch(): void {
     }
   });
 }
-async function refresh(): Promise<void> {
+async function refresh(afterPowerCheck = false): Promise<boolean | void> {
   const space = selectedSpace();
   const generation = ++refreshGeneration;
   const current = () => generation === refreshGeneration && space === selectedSpace();
@@ -1121,6 +1186,8 @@ async function refresh(): Promise<void> {
     await applyStatus(status, current);
     if (!current()) return;
     if (initialized && ready && !upgradeNeeded && !watchActive && !watchStarting) startStatusWatch();
+    buttons();
+    return status.state === "ready";
   } catch (error) {
     if (!current()) return;
     observeMissingService(error);
@@ -1130,7 +1197,9 @@ async function refresh(): Promise<void> {
     state("unavailable");
     // An error from an action stays until the person acts on it; a background check never replaces it.
     if (problem && !statusProblem) { buttons(); return; }
-    if (!(notSetUpYet(error) && (stage === "welcome" || stage === "sign-in") && !loginActive)) refusal(error, true);
+    if (afterPowerCheck && !(error instanceof DaemonRefusal && error.code === "NOT_RUNNING")) {
+      refusal(new DaemonRefusal("OPERATION_UNKNOWN", error instanceof Error ? error.message : String(error)), true);
+    } else if (!(notSetUpYet(error) && (stage === "welcome" || stage === "sign-in") && !loginActive)) refusal(error, true);
     if (listOpened) showStage("finished");
   }
   buttons();
@@ -1164,7 +1233,7 @@ async function spaces(refreshCatalog: boolean): Promise<void> {
   if (message) notice(message);
   buttons();
 }
-async function action(fn: () => Promise<void>): Promise<void> {
+async function action(fn: () => Promise<unknown>): Promise<void> {
   if (busy) return; busy = true; refreshGeneration++; buttons();
   try { await fn(); } catch (error) { refusal(error); }
   finally {
@@ -1228,11 +1297,20 @@ el("recover").addEventListener("click", () => {
   else if (recovery === "disk") void action(async () => { clearDetails(); await refresh(); });
   else if (recovery === "start") void action(async () => {
     clearDetails();
-    await request({ op: "start" });
-    const status = await request({ op: "status" });
-    await showStatus(status, () => true);
-    if (!ready) throw new Error("The background service is not ready.");
-    notice("");
+    const result = await request(SERVICE_START).catch((error: unknown) => {
+      if (error instanceof DaemonRefusal && !servicePowerUnconfirmed(error)) {
+        if (error.message) throw error;
+        const code = error.native ?? error.code;
+        const message = code === "TARGET_NOT_FOUND" ? "Cotal couldn't find the installed background service to start it."
+          : code === "TARGET_UNAVAILABLE" ? "Cotal couldn't verify that the background service could start."
+          : code === "CONFLICT" ? "The recorded background service could not be started by this installation."
+          : refusalView(code).description;
+        throw new DaemonRefusal(error.code, message, error.native);
+      }
+      return undefined;
+    });
+    if (result?.state === "start-requested") { await refresh(); if (ready) return; }
+    await recheckServicePower("start");
   });
   else if (recovery === "install") void action(async () => {
     clearDetails();
@@ -1243,6 +1321,21 @@ el("recover").addEventListener("click", () => {
   });
   else void action(async () => { if (!keepNotAnswering) clearDetails(); await refresh(); });
 });
+async function recheckServicePower(operation: "stop" | "start", review = stopReviewGeneration): Promise<void> {
+  clearDetails();
+  servicePowerUnknown = operation;
+  showStage(stage);
+  await new Promise<void>(resolve => setTimeout(resolve, 2000));
+  try {
+    const observedReady = await refresh(true);
+    if (operation === "stop" && settingsOpen && review === stopReviewGeneration) {
+      if (observedReady) {
+        el<HTMLDetailsElement>("service-log").open = false;
+        stopRefusal = { description: "The background service is still running. It wasn't stopped.", action: "stop", label: "Stop again" };
+      } else selectView("view-connection");
+    }
+  } finally { servicePowerUnknown = undefined; }
+}
 /** The install request's progress lines all say "running"; only its result ends them, so the list resets. */
 async function startService(): Promise<void> {
   notice("Preparing the background service…");
@@ -1395,14 +1488,60 @@ function syncViewTabs(): void {
 }
 function selectView(id: typeof viewTabs[number]): void {
   const changed = appsOpen !== (id === "view-apps") || settingsOpen !== (id === "view-settings");
+  if (settingsOpen && id !== "view-settings") { stopReviewGeneration++; clearStopReview(); }
   appsOpen = id === "view-apps";
   settingsOpen = id === "view-settings";
   renderSettings();
   if (changed) document.querySelector("main")!.scrollTop = 0;
   if (appsOpen && !agentApps.busy) void agentApps.load();
   if (changed && id === "view-connection" && !busy && (problem === "NO_AVAILABLE_CONNECTOR" || applicationRefusals.has(selectedSpace()))) void refresh();
-  if (settingsOpen && appUpdaterConfigured()) void readAutoUpdates().then(renderSettings).catch(error => text("settings-message", error instanceof Error ? error.message : String(error)));
+  if (settingsOpen && appUpdaterConfigured()) void readAutoUpdates().then(renderSettings);
 }
+async function stopBackgroundService(names?: readonly string[]): Promise<void> {
+  if (busy || loginActive || setupActive || appApplyRunning || servicePowerUnknown === "stop" || !names && serviceStatus?.state !== "ready") return;
+  selectView("view-settings");
+  const review = stopReviewGeneration;
+  await action(async () => {
+    const body: Request = names ? { op: "stop", confirm: true, agents: names } : { op: "stop" };
+    clearStopReview();
+    let result: Record<string, unknown> | undefined;
+    try { result = await request(body); }
+    catch (error) {
+      const view = stopOutcomeView(error);
+      if (view) {
+        if (review === stopReviewGeneration) {
+          stopRefusal = view;
+          el<HTMLDetailsElement>("service-log").open = false;
+        }
+        return;
+      }
+    }
+    if (result?.state === "needs-confirm" && Array.isArray(result.agents) && result.agents.length && result.agents.every((name): name is string => typeof name === "string" && name.length > 0 && name.length <= 256)) {
+      if (review !== stopReviewGeneration) return;
+      stopNames = [...result.agents];
+      el("service-confirm-agents").replaceChildren(...stopNames.map(name => Object.assign(document.createElement("li"), { textContent: name })));
+      el<HTMLDetailsElement>("service-log").open = false;
+      renderSettings(); el("service-confirm-title").focus();
+      return;
+    }
+    clearStopReview();
+    el<HTMLDetailsElement>("service-log").open = false;
+    if (result?.state !== "stopped") {
+      await recheckServicePower("stop", review);
+      return;
+    }
+    if (review === stopReviewGeneration) selectView("view-connection");
+    clearDetails(); notice("");
+    await refresh();
+  });
+  if (settingsOpen && stopRefusal?.action === "stop") el("stop-service-retry").focus();
+}
+el("stop-service").addEventListener("click", () => void stopBackgroundService());
+el("stop-service-retry").addEventListener("click", () => { if (settingsOpen && stopRefusal?.action === "stop") void stopBackgroundService(); });
+el("service-confirm").addEventListener("click", () => { if (settingsOpen && stopNames) void stopBackgroundService(stopNames); });
+el("service-cancel").addEventListener("click", () => {
+  clearStopReview(); renderServiceControls(); el("stop-service").focus();
+});
 for (const [index, id] of viewTabs.entries()) {
   el(id).addEventListener("click", () => { selectView(id); el(id).focus(); });
   el(id).addEventListener("keydown", event => {
@@ -1413,34 +1552,66 @@ for (const [index, id] of viewTabs.entries()) {
     el(viewTabs[target]!).focus();
   });
 }
+async function manualUpdateCheck(): Promise<void> {
+  if (manualCheckRunning || appCheckRunning) {
+    acknowledgedCheck = true;
+    renderSettings();
+    return;
+  }
+  if (busy || loginActive || setupActive) { text("settings-message", busyCheckMessage); return; }
+  if (appApplyRunning || appMoveRunning) { text("settings-message", updatingCheckMessage); return; }
+  manualCheckRunning = true;
+  busy = true; refreshGeneration++;
+  installerMessage = undefined;
+  text("settings-message", "");
+  renderSettings();
+  let completed = false;
+  try {
+    if (!appUpdaterConfigured()) {
+      const result = await request({ op: "update-check" });
+      updateStatus = result.update as UpdateStatus | undefined;
+    }
+    await checkAppUpdates(true);
+    completed = true;
+    if (!appUpdaterConfigured()) text("settings-message", "Update check complete. Cached results may be used.");
+  } catch (error) { text("settings-message", `Could not check for updates. ${error instanceof Error ? error.message : String(error)}`); }
+  finally {
+    manualCheckRunning = false; acknowledgedCheck = false;
+    busy = false; refreshGeneration++; renderSettings();
+    if (completed && appUpdate && ["available", "ready"].includes(appUpdate.phase)) void applyAppUpdate();
+  }
+}
 async function settingsAction(body: Request): Promise<void> {
   if (busy) return;
   busy = true; refreshGeneration++;
   installerMessage = undefined;
-  el<HTMLButtonElement>("check-updates").disabled = true;
   el<HTMLInputElement>("update-preference").disabled = true;
   try {
-    if (body.op === "update-check" && appUpdaterConfigured()) await checkAppUpdates(true);
-    else {
-      const result = await request(body);
-      if (body.op === "update-policy") {
-        if (typeof result.auto !== "boolean") throw new Error("The automatic update preference is unavailable.");
-        autoUpdates = result.auto;
-      } else updateStatus = result.update as UpdateStatus | undefined;
-      if (body.op === "update-check") await checkAppUpdates(true);
-    }
-    announce(body.op === "update-check" ? appUpdaterConfigured() ? "Update check complete." : "Update check complete. Cached results may be used." : "Update preference saved.");
+    const result = await request(body);
+    if (body.op === "update-policy") {
+      if (typeof result.auto !== "boolean") throw new Error("The automatic update preference is unavailable.");
+      autoUpdates = result.auto;
+    } else updateStatus = result.update as UpdateStatus | undefined;
+    announce("Update preference saved.");
     text("settings-message", "");
   } catch (error) { text("settings-message", error instanceof Error ? error.message : String(error)); }
-  finally {
-    busy = false; refreshGeneration++; renderSettings(); el<HTMLButtonElement>("check-updates").disabled = false;
-    if (body.op === "update-check" && appUpdate && ["available", "ready"].includes(appUpdate.phase)) void applyAppUpdate();
-  }
+  finally { busy = false; refreshGeneration++; renderSettings(); }
 }
 el("restart-update").addEventListener("click", () => void applyAppUpdate(true));
-el("check-updates").addEventListener("click", () => void settingsAction({ op: "update-check" }));
+el("move-update").addEventListener("click", async () => {
+  if (el<HTMLButtonElement>("move-update").disabled || !appUpdate?.moveRequired) return;
+  appMoveRunning = true;
+  text("settings-message", "Moving Cotal to Applications…");
+  renderSettings();
+  try { await invoke("move_to_applications", { forUpdate: true }); text("settings-message", ""); }
+  catch (error) { text("settings-message", error instanceof Error ? error.message : String(error)); }
+  finally { appMoveRunning = false; renderSettings(); }
+});
+el("check-updates").addEventListener("click", () => void manualUpdateCheck());
 el("update-preference").addEventListener("change", () => {
-  const enabled = el<HTMLInputElement>("update-preference").checked;
+  const preference = el<HTMLInputElement>("update-preference");
+  if (preference.disabled) return;
+  const enabled = preference.checked;
   const policy = updatePolicy(updateStatus?.channel, appPlatform, appUpdaterConfigured());
   void settingsAction(appUpdaterConfigured() ? { op: "update-policy", auto: enabled } : { op: "update-settings", ...(policy.label === "Install updates automatically" ? { auto: enabled } : { notify: enabled }) });
 });
@@ -1505,6 +1676,7 @@ async function start(): Promise<void> {
   };
   try {
     await startPresence(notice, { settings: openSettings, dashboard: () => openDashboard(true), repair: () => { if (!busy) { selectView("view-connection"); void action(openRepair); } } });
+    await listen("desktop-stop-service", () => { if (!stopNames) void stopBackgroundService(); });
     await onOpenUrl(receiveLinks); const initialLinks = await getCurrent(); if (initialLinks?.length) receiveLinks(initialLinks);
     const info = await request({ op: "about" }); appVersion = String(info.version);
     appPlatform = String(info.platform); appArch = String(info.arch);
