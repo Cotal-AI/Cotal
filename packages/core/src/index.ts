@@ -148,6 +148,7 @@ export * from "./artifacts-contract.js";
 export * from "./artifacts-client.js";
 export * from "./parts.js";
 export * from "./agui-kind.js";
+export * from "./tool-view.js";
 export * from "./event-channel.js";
 export * from "./event-state.js";
 export * from "./schema-profile.js";
