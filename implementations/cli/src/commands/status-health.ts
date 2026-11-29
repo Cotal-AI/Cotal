@@ -46,6 +46,7 @@ import {
   readRenewalRecord,
   userAuthStateDir,
   WEB_PIDFILE,
+  WEB_SERVICE_ADAPTER,
   workspaceSecretStore,
   displayWidth,
   terminalWidth,
@@ -580,7 +581,8 @@ async function webHealth(context: LocalProcessContext): Promise<ComponentHealth>
   const stopped = processVerdict(record);
   if (record.kind === "absent") {
     try {
-      const unsettled = serviceInstances(context.space, "web").map(instanceProjection).find((row) => row.recordedState !== "stopped" && ["gone", "foreign-pid", "previous-boot"].includes(row.observedProcess));
+      const unsettled = serviceInstances(context.space).filter((row) => row.record.value.adapter?.name === WEB_SERVICE_ADAPTER)
+        .map(instanceProjection).find((row) => row.recordedState !== "stopped" && ["gone", "foreign-pid", "previous-boot"].includes(row.observedProcess));
       if (unsettled) return { name: "web", verdict: "absent", facts: [`service instance ${unsettled.instanceId}`, `recorded ${unsettled.recordedState}`, unsettled.observedProcess] };
     } catch (e) {
       return { name: "web", verdict: "refused", facts: [`service instance records unreadable: ${(e as Error).message}`] };
