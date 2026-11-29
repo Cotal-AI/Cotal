@@ -79,16 +79,18 @@ export async function models(args: ParsedArgs): Promise<void> {
         : {}),
     },
     (result) => {
-      const base = onRerun("cotal models", {}, [...option("--space", result.space), ...harness]);
+      const scope = option("--space", result.space);
+      const base = onRerun("cotal models", {}, [...scope, ...harness, ...output]);
+      const defaults = onRerun("cotal cfg", {}, [...scope, ...output]);
       const server = v.server === undefined ? undefined : t.server;
       const atBroker = (command: string) => server !== undefined && brokerAddressForDisplay(server) !== server
         ? `${command} --server <url>` : onRerun(command, { server });
-      return modelsView(result, atBroker(v.refresh ? `${base} --refresh` : base), atBroker(`${base}${v.harness === undefined ? " -H <application>" : ""} --refresh`));
+      return modelsView(result, atBroker(v.refresh ? `${base} --refresh` : base), atBroker(`${base}${v.harness === undefined ? " -H <application>" : ""} --refresh`), defaults);
     },
   );
 }
 
-function modelsView(result: ModelsResult, read: string, refresh: string): Report {
+function modelsView(result: ModelsResult, read: string, refresh: string, defaults: string): Report {
   const instance = result.requestedManagerInstanceId ?? result.answeringManagerInstanceId;
   const token = (value: string) => /^[A-Za-z0-9_-]+$/.test(value);
   const selected = instance && token(instance) ? instance : "<manager-instance>";
@@ -103,7 +105,7 @@ function modelsView(result: ModelsResult, read: string, refresh: string): Report
     { title: "Next", blocks: [{ kind: "commands", items: [
       ...(result.space && token(result.space) ? notAsked.filter(token).map((id) => ({ command: `${read} --on ${id}`, description: "Ask a manager this read did not ask" })) : []),
       { command: `${refresh} --on ${selected}`, description: "Refresh one application's catalog on the selected manager" },
-      { command: "cotal cfg", description: "See your launch defaults" },
+      { command: defaults, description: "See your launch defaults" },
     ] }] },
   ] };
 }
