@@ -10,7 +10,7 @@
  * Run: tsx bin/smoke/daemon-hidden-application.smoke.ts
  */
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { peerCredentials } from "@cotal-ai/seat";
@@ -83,6 +83,12 @@ try {
   const alreadyReported = { ...signedIn, managers: [{ connectors: [{ agent: "aa", state: alreadySeen.reason ? "unavailable" : "available", reason: alreadySeen.reason }] }] };
   check("a unit that already gives the service the folder is not reported missing",
     keptPath?.split(":").includes(bin) === true && alreadySeen.reason === undefined && applicationsHiddenByReport(alreadyReported, true).length === 0);
+  renameSync(join(bin, "aa-bin"), join(bin, "aa-bin-real"));
+  mkdirSync(join(bin, "aa-bin"), { mode: 0o755 });
+  check("a directory named like the binary names nothing, because the service would not refresh it",
+    applicationsHiddenByReport(signedIn, true).length === 0);
+  rmSync(join(bin, "aa-bin"), { recursive: true, force: true });
+  renameSync(join(bin, "aa-bin-real"), join(bin, "aa-bin"));
 } finally {
   await daemon.close();
   process.env.PATH = previousPath;

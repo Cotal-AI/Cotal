@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { accessSync, constants, existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { delimiter, isAbsolute, join, posix } from "node:path";
 import { inspectLock } from "@cotal-ai/core";
+import { logicalExecutionEntry, resolveOnPath } from "@cotal-ai/workspace";
 import type { DaemonPaths } from "./endpoint.js";
 import { readReceipt } from "./install-receipt.js";
 import { recordedSourceIdentity } from "./install-identity.js";
@@ -33,7 +34,7 @@ export function recordedUnitPinsThisEntry(paths: Pick<DaemonPaths, "state">): bo
   try { bytes = readFileSync(receipt.unitPath); }
   catch { return false; }
   if (createHash("sha256").update(bytes).digest("hex") !== receipt.unitSha256) return false;
-  const entry = process.argv[1];
+  const entry = logicalExecutionEntry() ?? process.argv[1];
   if (!entry) return false;
   try {
     const pinned = recordedSourceIdentity(receipt, receipt.mechanism ?? "systemd-user", () => [process.execPath, entry, "daemon", "serve"]);
@@ -69,16 +70,4 @@ function serviceRepairHeld(paths: Pick<DaemonPaths, "state">): boolean {
 function repairRecord(state: string, file?: string): boolean {
   try { return (file ? readServiceRepair(state, file) : readServiceRepair(state)) !== undefined; }
   catch { return existsSync(file ?? join(state, "service-repair.json")); }
-}
-
-/** Whether this shell can run the named binary. A directory on PATH is not a binary. */
-function resolveOnPath(bin: string, path = process.env.PATH ?? ""): string | undefined {
-  if (!bin || bin.includes("/") || bin.includes("\\")) return undefined;
-  for (const dir of path.split(delimiter)) {
-    if (!dir) continue;
-    const candidate = join(dir, bin);
-    try { accessSync(candidate, constants.X_OK); return realpathSync(candidate); }
-    catch { /* the next entry */ }
-  }
-  return undefined;
 }

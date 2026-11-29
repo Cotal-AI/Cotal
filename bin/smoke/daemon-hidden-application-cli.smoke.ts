@@ -14,9 +14,9 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
+import { basename, delimiter, dirname, join, relative, sep } from "node:path";
+import { pathToFileURL } from "node:url";
 import { fileURLToPath } from "node:url";
 import { writeSecretFile } from "@cotal-ai/core";
 import { peerCredentials } from "@cotal-ai/seat";
@@ -24,14 +24,16 @@ import { skipSuite } from "@cotal-ai/smoke-kit";
 import { spaceSegment } from "@cotal-ai/workspace";
 import { recordMesh, removeMesh } from "@cotal-ai/workspace";
 import { resolveHarness } from "../../implementations/manager/src/harness-resolution.js";
+import { describeExecutionGeneration, retainExecutionGeneration, writeExecutionDescriptor } from "../execution-store.js";
 import { daemonPaths } from "../daemon/endpoint.js";
 import { refreshedDaemonPath } from "../daemon/install.js";
 import { serveDaemon } from "../daemon/server.js";
-import { serviceRepairFile } from "../daemon/service-repair.js";
+import { servicePolicyRepairFile, serviceRepairFile } from "../daemon/service-repair.js";
 
 if (process.platform !== "linux") skipSuite("daemon-hidden-application-cli: the built CLI reads the Linux service socket");
 
-const root = mkdtempSync(join(tmpdir(), "cotal-hidden-cli-"));
+const realTmp = mkdtempSync(join("/tmp", "cotal-hidden-cli-root-"));
+const root = mkdtempSync(join(realTmp, "home-"));
 const runtime = join(root, "run");
 mkdirSync(runtime, { mode: 0o700 });
 const home = join(root, "home");
@@ -86,10 +88,14 @@ writeFileSync(refusal, JSON.stringify({ space: "seen", state: "refused", restart
 
 const daemon = await serveDaemon({ paths, version: "0.0.0-hidden-cli", sessionDir: process.env.COTAL_HOME, peerUid: (sock) => peerCredentials(sock).uid });
 let checks = 0;
-const check = (name: string, value: unknown) => { assert.ok(value, name); checks++; console.log(`  ✓ ${name}`); };
+const check = (name: string, value: unknown) => { assert.ok(value, name); checks++; writeSync(1, `  ✓ ${name}\n`); };
 const lineOf = (text: string, start: string) => text.split("\n").find((row) => row.includes(start)) ?? "";
-const run = (args: string[]) => new Promise<{ code: number | null; out: string; err: string }>((resolve) => {
-  const child = spawn(node, [cli, ...args], { cwd: project, env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", NO_COLOR: "1" }, stdio: ["ignore", "pipe", "pipe"] });
+const run = (args: string[], program = cli) => new Promise<{ code: number | null; out: string; err: string }>((resolve) => {
+  const child = spawn(node, [program, ...args], {
+    cwd: project,
+    env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", NO_COLOR: "1" },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
   let out = "", err = "";
   child.stdout.on("data", (chunk) => { out += chunk; });
   child.stderr.on("data", (chunk) => { err += chunk; });
@@ -107,8 +113,9 @@ try {
   writeSecretFile(sessionFile, session(true));
   const status = await run(["status", "--plain"]);
   const statusLine = lineOf(status.out, "Agent applications:");
+  const condition = "when no agent is running on this computer";
   check("status names the sentence while this installation holds one unexpired sign-in",
-    status.code === 0 && statusLine.includes("aa") && statusLine.includes(sentence) && statusLine.includes("daemon setup"));
+    status.code === 0 && statusLine.includes("aa") && statusLine.includes(sentence) && statusLine.includes("daemon setup") && statusLine.includes(condition));
   const setup = await run(["setup", "--destination", "self-hosted", "--harness", "aa", "--project", project, "--space", "seen", "--no-input", "--plain"]);
   const setupLine = lineOf(setup.out, "application:");
   check("a non-local setup names the same sentence",
@@ -138,17 +145,18 @@ try {
   writeSecretFile(sessionFile, session(true));
   const absolute = process.env.PATH ?? "";
   process.env.PATH = `node_modules/.bin${delimiter}${absolute}`;
-  const relative = await run(["status", "--plain"]);
+  const relativePath = await run(["status", "--plain"]);
   process.env.PATH = absolute;
   const restored = await run(["status", "--plain"]);
   check("a relative PATH entry names no command, and dropping it is the step that prints the sentence",
-    quiet(relative) && !relative.out.includes("daemon setup") && !relative.out.includes("daemon status")
+    quiet(relativePath) && !relativePath.out.includes("daemon setup") && !relativePath.out.includes("daemon status")
     && restored.code === 0 && lineOf(restored.out, "Agent applications:").includes(sentence) && restored.out.includes("daemon setup"));
   const repairFile = serviceRepairFile(paths.state);
-  writeSecretFile(repairFile, `${JSON.stringify({
+  const repairText = `${JSON.stringify({
     v: 1, receipt: JSON.parse(receipt(own)), previousSource: own, nextSource: own, enabled: true,
     argv: [node, entry, "daemon", "serve"], version: "0.0.0-hidden-cli", hostedSpaces: ["seen"], phase: "prepared",
-  })}\n`);
+  })}\n`;
+  writeSecretFile(repairFile, repairText);
   const unfinished = await run(["status", "--plain"]);
   check("an unfinished repair names no command",
     quiet(unfinished) && !unfinished.out.includes("daemon setup") && !unfinished.out.includes("daemon status"));
@@ -156,6 +164,35 @@ try {
   const cleared = await run(["status", "--plain"]);
   check("removing the unfinished repair is the step that prints the sentence",
     cleared.code === 0 && lineOf(cleared.out, "Agent applications:").includes(sentence) && cleared.out.includes("daemon setup"));
+  const policyFile = servicePolicyRepairFile(paths.state);
+  writeSecretFile(policyFile, repairText);
+  const policy = await run(["status", "--plain"]);
+  check("a policy repair record names no command",
+    quiet(policy) && !policy.out.includes("daemon setup") && !policy.out.includes("daemon status"));
+  rmSync(policyFile, { force: true });
+  const afterPolicy = await run(["status", "--plain"]);
+  check("removing the policy repair record is the step that prints the sentence",
+    afterPolicy.code === 0 && lineOf(afterPolicy.out, "Agent applications:").includes(sentence) && afterPolicy.out.includes("daemon setup"));
+  const advisory = pathToFileURL(join(fileURLToPath(new URL("../..", import.meta.url)), "packages/core/dist/advisory-lock.js")).href;
+  const holder = spawn(node, ["--input-type=module", "-e", `
+    import { acquireLock } from ${JSON.stringify(advisory)};
+    const held = acquireLock(process.argv[1]);
+    process.stdin.resume();
+    process.stdin.once("end", () => held.release());
+  `, join(paths.state, "service-repair.lock")], { stdio: ["pipe", "ignore", "inherit"] });
+  try {
+    for (let i = 0; !existsSync(join(paths.state, "service-repair.lock")); i++) {
+      if (i >= 200 || holder.exitCode !== null) throw new Error("another process did not hold the repair lock");
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    const locked = await run(["status", "--plain"]);
+    holder.stdin!.end();
+    await new Promise((resolve) => holder.once("close", resolve));
+    const unlocked = await run(["status", "--plain"]);
+    check("a repair lock held by another process names no command, and its release is the step that prints the sentence",
+      quiet(locked) && !locked.out.includes("daemon setup") && !locked.out.includes("daemon status")
+      && unlocked.code === 0 && lineOf(unlocked.out, "Agent applications:").includes(sentence) && unlocked.out.includes("daemon setup"));
+  } finally { holder.stdin?.end(); }
   const narrow = readFileSync(unitPath, "utf8");
   const accountPath = `${bin}${delimiter}/usr/bin${delimiter}/bin`;
   const widened = refreshedDaemonPath("systemd-user", narrow, accountPath);
@@ -175,6 +212,192 @@ try {
     repaired.code === 0 && repairedLine.includes("aa") && !repaired.out.includes(sentence)
     && readFileSync(unitPath, "utf8").includes(bin)
     && served.some((connector) => connector.agent === "aa" && connector.state === "available"));
+  const installedRoot = join(root, "prefix/lib/node_modules/cotal-ai");
+  const built = join(fileURLToPath(new URL("..", import.meta.url)));
+  const workspace = dirname(built);
+  const moduleLog = join(realTmp, "status-modules.txt");
+  const observer = join(realTmp, "observe-status.mjs");
+  writeFileSync(observer, [
+    'import { registerHooks } from "node:module";',
+    'import { appendFileSync } from "node:fs";',
+    'registerHooks({ load(url, context, next) {',
+    '  if (url.startsWith("file://")) appendFileSync(process.env.MODULE_LOG, decodeURIComponent(url.slice(7)) + "\\n");',
+    '  return next(url, context);',
+    '}});',
+    '',
+  ].join("\n"));
+  const observed = spawn(node, ["--import", observer, cli, "status", "--plain"], {
+    cwd: project,
+    env: { ...process.env, MODULE_LOG: moduleLog, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", NO_COLOR: "1" },
+    stdio: ["ignore", "ignore", "inherit"],
+  });
+  if (await new Promise<number | null>((resolve) => observed.once("close", resolve)) !== 0) throw new Error("the installed status did not load its module graph");
+  const closure = new Set(readFileSync(moduleLog, "utf8").trim().split("\n").filter(Boolean)
+    .map((file) => realpathSync(file)).filter((file) => file.startsWith(workspace + sep)));
+  // The load hook records imports. service-definition.js reads its schema with readFileSync, so that file is not in the log.
+  for (const file of closure) {
+    if (!file.endsWith(".js") && !file.endsWith(".mjs") && !file.endsWith(".cjs")) continue;
+    const pattern = /new URL\(\s*(["'])(\.[^"']+)\1\s*,\s*import\.meta\.url\s*\)/g;
+    const text = readFileSync(file, "utf8");
+    for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
+      const candidate = join(dirname(file), match[2]);
+      if (!existsSync(candidate)) continue;
+      let target: string;
+      try { target = realpathSync(candidate); } catch { continue; }
+      if (target.startsWith(workspace + sep) && lstatSync(target).isFile()) closure.add(target);
+    }
+  }
+  // agent-skills resolves its bundle from import.meta.dirname, so the load hook never records those files.
+  const skillsJoin = /join\(\s*import\.meta\.dirname\s*,\s*(?:"\.\."|'\.\.')\s*,\s*(?:"\.\."|'\.\.')\s*,\s*"cotal-skills"\s*,\s*"skills"\s*\)/;
+  const addTree = (dir: string) => {
+    if (!existsSync(dir)) return;
+    for (const name of readdirSync(dir)) {
+      const path = join(dir, name);
+      const info = lstatSync(path);
+      if (info.isSymbolicLink()) continue;
+      if (info.isDirectory()) addTree(path);
+      else if (info.isFile()) {
+        const target = realpathSync(path);
+        if (target.startsWith(workspace + sep)) closure.add(target);
+      }
+    }
+  };
+  for (const file of closure) {
+    if (!file.endsWith(".js") && !file.endsWith(".mjs") && !file.endsWith(".cjs")) continue;
+    if (!skillsJoin.test(readFileSync(file, "utf8"))) continue;
+    addTree(join(dirname(file), "..", "..", "cotal-skills"));
+  }
+  // node-pty and the seat helper require a native file by a path they build, so the import hook never records it.
+  const packageRoot = (file: string) => {
+    let directory = dirname(file);
+    while (directory.startsWith(workspace)) {
+      if (existsSync(join(directory, "package.json"))) return directory;
+      const parent = dirname(directory);
+      if (parent === directory) break;
+      directory = parent;
+    }
+    return undefined;
+  };
+  const addNative = (dir: string) => {
+    if (!existsSync(dir)) return;
+    for (const name of readdirSync(dir)) {
+      const path = join(dir, name);
+      if (lstatSync(path).isDirectory()) addNative(path);
+      else if (name.endsWith(".node")) {
+        const target = realpathSync(path);
+        if (target.startsWith(workspace + sep) && lstatSync(target).isFile()) closure.add(target);
+      }
+    }
+  };
+  const nativePackages = new Set<string>();
+  for (const file of closure) {
+    const root = packageRoot(file);
+    if (root) nativePackages.add(root);
+  }
+  const platformNative = `${process.platform}-${process.arch}`;
+  for (const root of nativePackages) {
+    addNative(join(root, "prebuilds", platformNative));
+    addNative(join(root, "build", "Release", platformNative));
+  }
+  for (const file of [...closure]) {
+    let directory = dirname(file);
+    while (directory.startsWith(workspace)) {
+      const manifest = join(directory, "package.json");
+      if (existsSync(manifest)) closure.add(realpathSync(manifest));
+      directory = dirname(directory);
+    }
+  }
+  mkdirSync(installedRoot, { recursive: true, mode: 0o700 });
+  const manifest = JSON.parse(readFileSync(join(built, "package.json"), "utf8")) as { engines: unknown };
+  writeFileSync(join(installedRoot, "package.json"), JSON.stringify({ name: "cotal-ai", version: "0.0.0-hidden-cli", type: "module", bin: { cotal: "./dist/cotal.js" }, engines: manifest.engines }));
+  const inside = (file: string) => {
+    const fromWorkspace = relative(workspace, file);
+    return fromWorkspace !== ".." && !fromWorkspace.startsWith(`..${sep}`) && !fromWorkspace.startsWith("/") ? fromWorkspace : undefined;
+  };
+  const placed = (file: string) => join(installedRoot, "vendor", inside(file)!);
+  for (const file of closure) {
+    const destination = placed(file);
+    mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
+    if (!lstatSync(file).isSymbolicLink()) cpSync(file, destination);
+  }
+  const linked = new Set<string>();
+  const linkClosure = (directory: string) => {
+    const source = realpathSync(directory);
+    if (!inside(source) || linked.has(source)) return;
+    linked.add(source);
+    const visit = (dir: string) => {
+      for (const name of readdirSync(dir)) {
+        const path = join(dir, name), info = lstatSync(path);
+        if (info.isSymbolicLink()) {
+          let target: string;
+          try { target = realpathSync(path); } catch { continue; }
+          if (!inside(target) || !existsSync(placed(target))) continue;
+          const destination = placed(path);
+          mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
+          if (!existsSync(destination)) symlinkSync(relative(dirname(destination), placed(target)), destination);
+          if (lstatSync(target).isDirectory()) linkClosure(target);
+        } else if (info.isDirectory() && (name === "node_modules" || dir.includes(`${sep}node_modules`))) visit(path);
+      }
+    };
+    visit(source);
+  };
+  // pnpm keeps a package's dependencies beside it, in the node_modules folder that holds the package.
+  const linkSibling = (directory: string) => {
+    const source = realpathSync(directory);
+    if (!inside(source) || linked.has(source)) return;
+    linked.add(source);
+    const visit = (dir: string) => {
+      for (const name of readdirSync(dir)) {
+        if (name === ".bin" || name === ".pnpm") continue;
+        const path = join(dir, name);
+        const info = lstatSync(path);
+        if (info.isSymbolicLink()) {
+          let target: string;
+          try { target = realpathSync(path); } catch { continue; }
+          if (!inside(target) || !existsSync(placed(target))) continue;
+          const destination = placed(path);
+          mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
+          if (!existsSync(destination)) symlinkSync(relative(dirname(destination), placed(target)), destination);
+        } else if (info.isDirectory() && name.startsWith("@")) visit(path);
+      }
+    };
+    visit(source);
+  };
+  for (const file of closure) {
+    let directory = dirname(file);
+    while (inside(directory)) {
+      if (basename(directory) === "node_modules") linkSibling(directory);
+      if (existsSync(join(directory, "package.json"))) linkClosure(directory);
+      directory = dirname(directory);
+    }
+  }
+  cpSync(join(built, "dist/cotal.js"), join(installedRoot, "dist/cotal.js"));
+  const program = placed(join(built, "dist/cotal-program.js"));
+  if (!existsSync(program)) throw new Error("the retained copy has no program");
+  mkdirSync(join(installedRoot, "dist"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(installedRoot, "dist/cotal-program.js"), "import \"../vendor/bin/dist/cotal-program.js\";\n", { mode: 0o644 });
+  const seal = (path: string) => {
+    const info = lstatSync(path);
+    if (info.isSymbolicLink()) return;
+    const mode = info.mode & 0o7755;
+    if (mode !== (info.mode & 0o7777)) chmodSync(path, mode);
+    if (info.isDirectory()) for (const name of readdirSync(path)) seal(join(path, name));
+  };
+  seal(installedRoot);
+  const generation = retainExecutionGeneration(installedRoot, installedRoot);
+  writeExecutionDescriptor(installedRoot, describeExecutionGeneration(installedRoot, generation));
+  const logicalEntry = realpathSync(join(installedRoot, "dist/cotal.js"));
+  const retainedUnit = render(logicalEntry);
+  writeFileSync(unitPath, retainedUnit, { mode: 0o600 });
+  writeSecretFile(join(paths.state, "service-unit.json"), receipt(retainedUnit));
+  writeFileSync(refusal, JSON.stringify({ space: "seen", state: "refused", restarts: 0, connectors: [{ agent: "aa", state: "unavailable", reason }] }), { mode: 0o600 });
+  const retainedStatus = await run(["status", "--plain"], logicalEntry);
+  const retainedLine = lineOf(retainedStatus.out, "Agent applications:");
+  if (retainedStatus.code !== 0 || !retainedLine.includes(sentence) || !retainedStatus.out.includes("daemon setup"))
+    throw new Error(`retained status stayed quiet (exit ${retainedStatus.code}): ${retainedLine}\n${retainedStatus.err}`);
+  check("a retained generation still names the sentence, because the unit pins the installed entry",
+    realpathSync(join(generation.root, "dist/cotal.js")) !== logicalEntry
+    && retainedLine.includes(sentence) && retainedStatus.out.includes("daemon setup"));
 } finally {
   await daemon.close();
   rmSync(unitPath, { force: true });
@@ -183,4 +406,4 @@ try {
   }
   rmSync(root, { recursive: true, force: true });
 }
-console.log(`daemon-hidden-application-cli: ${checks} checks`);
+writeSync(1, `daemon-hidden-application-cli: ${checks} checks\n`);

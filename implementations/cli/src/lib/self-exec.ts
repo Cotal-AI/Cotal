@@ -308,5 +308,5 @@ export function serviceHiddenApplicationNames(): readonly string[] {
 /** The sentence suffix for one application the service cannot see, or empty when this command names none. */
 export function serviceHiddenApplicationSuffix(name: string): string {
   if (!serviceHiddenNote || !serviceHiddenNote.names.includes(name)) return "";
-  return ` · the background service cannot see ${name}; run \`${displayCmd()} ${serviceHiddenNote.command}\` in this terminal`;
+  return ` · the background service cannot see ${name}; run \`${displayCmd()} ${serviceHiddenNote.command}\` in this terminal when no agent is running on this computer`;
 }

@@ -114,10 +114,11 @@ async function noteHiddenApplications(): Promise<void> {
     const { listIdpAccounts } = await import("@cotal-ai/auth");
     const { homeCotalDir } = await import("@cotal-ai/workspace");
     const paths = daemonPaths();
+    const command = serviceHiddenCommand(paths);
+    if (!command) return;
     const now = Math.floor(Date.now() / 1000);
     const providers = listIdpAccounts(homeCotalDir()).filter((account) => account.expiresAt > now);
-    const command = serviceHiddenCommand(paths);
     const hidden = applicationsHiddenByReport(await cachedDaemonStatus({ paths }), providers.length === 1);
-    if (command && hidden.length) noteServiceHiddenApplications(command, hidden);
+    if (hidden.length) noteServiceHiddenApplications(command, hidden);
   } catch { /* no report, or a repair this command cannot run: the application line stays as it is */ }
 }
