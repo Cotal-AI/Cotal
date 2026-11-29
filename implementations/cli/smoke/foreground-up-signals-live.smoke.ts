@@ -32,7 +32,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { CotalEndpoint, deliveryLeaseHolderFor, mintCreds, mintLifecycleUid, newIdentity, recordsBucket } from "@cotal-ai/core";
 import { connect } from "@nats-io/transport-node";
-import { canonicalLocalProcessPath, deliveryCredsKey, DELIVERY_PIDFILE, getSpaceAuth, isCommandFailure, MANAGER_PIDFILE, MANAGER_SPARE_CAPABILITY, readManagerName, shellPath, spaceKey, userAuthStateDir, verifyIdentityPin, workspaceSecretStore, type ProcessIdentityRecord } from "@cotal-ai/workspace";
+import { canonicalLocalProcessPath, deliveryCredsKey, DELIVERY_PIDFILE, getSpaceAuth, isCommandFailure, MANAGER_PIDFILE, MANAGER_SPARE_CAPABILITY, readManagerName, resolveOnPath, shellPath, spaceKey, userAuthStateDir, verifyIdentityPin, workspaceSecretStore, type ProcessIdentityRecord } from "@cotal-ai/workspace";
 import { finishOwnedChild, observeOwnedChild, ownedBirthLive as live, waitForOwnedChild } from "./_foreground-owned-child.js";
 import { foregroundCliProbe } from "./_foreground-cli-probe.js";
 import { shellWord } from "../src/lib/endpoint-errors.js";
@@ -40,6 +40,7 @@ import { observeServiceProcess, serviceInstances } from "../src/lib/service-inst
 import { readStackJournal } from "../src/lib/stack-journal.js";
 import { serviceDefinitionStore } from "../src/lib/service-definitions.js";
 import { checkInheritedPipeCleanup } from "./_foreground-pipe-fixture.js";
+import { resolveNatsServer } from "../src/lib/nats-bin.js";
 import { assertSmokeSandboxDown, emitSentinel, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 
 process.env.DO_NOT_TRACK = "1";
@@ -245,6 +246,18 @@ async function checkStoppedOpenDiagnosis(mesh: string, env: NodeJS.ProcessEnv, s
   passed++;
 }
 
+async function crashPath(root: string): Promise<string> {
+  const bin = join(root, "bin");
+  mkdirSync(bin, { mode: 0o700 });
+  symlinkSync(process.execPath, join(bin, "node"));
+  symlinkSync(realpathSync((await resolveNatsServer()).path), join(bin, "nats-server"));
+  for (const tool of ["ps", "lsof"]) {
+    const file = resolveOnPath(tool);
+    if (file) symlinkSync(file, join(bin, tool));
+  }
+  return bin;
+}
+
 async function cell(name: string, options: { auth?: boolean; ready?: boolean; refusal?: boolean; managerCrash?: boolean; signal?: "SIGINT" | "SIGTERM"; twice?: boolean; crash?: boolean; nativeLog?: boolean; externalDown?: "named" | "folder"; repairDelivery?: boolean; openBrokerExit?: boolean; openManagerExit?: boolean }): Promise<boolean> {
   const root = join(base, name), home = join(root, "home"), folderNamed = options.externalDown === "folder" || options.openManagerExit;
   const mesh = join(root, folderNamed ? name : "mesh"), store = join(mesh, "store");
@@ -254,7 +267,7 @@ async function cell(name: string, options: { auth?: boolean; ready?: boolean; re
   const markerIdentity = statSync(join(mesh, ".cotal"), { bigint: true, throwIfNoEntry: false });
   const port = await freePort(); assert.notEqual(port, 4222);
   const space = folderNamed ? name : `foreground-${name}`;
-  const env = { ...cleanEnv, HOME: home, COTAL_HOME: join(home, "machine"), XDG_CONFIG_HOME: join(home, "xdg"), XDG_DATA_HOME: join(home, "data"), XDG_CACHE_HOME: join(home, "cache"), XDG_STATE_HOME: join(home, "state"), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" };
+  const env = { ...cleanEnv, ...(options.crash ? { PATH: await crashPath(root) } : {}), HOME: home, COTAL_HOME: join(home, "machine"), XDG_CONFIG_HOME: join(home, "xdg"), XDG_DATA_HOME: join(home, "data"), XDG_CACHE_HOME: join(home, "cache"), XDG_STATE_HOME: join(home, "state"), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" };
   const logFile = join(mesh, "broker.log");
   const statusHarness = "status-fixture";
   if (options.repairDelivery) {
@@ -544,7 +557,8 @@ async function cell(name: string, options: { auth?: boolean; ready?: boolean; re
     if (options.crash) {
       assert.notEqual(state.code, 0, "unexpected broker loss remains a nonzero CLI exit"); passed++;
       assert.match(err, /exited unexpectedly/); passed++;
-      assert.ok(err.includes(`repair: \`cotal up --foreground --no-manager --server nats://127.0.0.1:${port} --space ${space}\``), err); passed++;
+      const cli = [process.execPath, "--import", tsx, cliEntry].map(shellWord).join(" ");
+      assert.ok(err.includes(`\`${cli} meshes\` lists it offline`) && err.includes(`repair: \`${cli} up --foreground --no-manager --server nats://127.0.0.1:${port} --space ${space} --root ${shellWord(mesh)}\``), err); passed++;
     } else {
       const signalExit = options.signal === "SIGTERM" ? 143 : 130;
       assert.equal(state.code, signalExit, `guarded shutdown exits ${signalExit} (${state.signal ?? "no signal"}): ${err}`); passed++;

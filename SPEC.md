@@ -2850,6 +2850,25 @@ Supervised restart of the same UID retains all of it.
 Intentional role-mailbox continuity across lifecycles is only available as an explicit,
 separately authorized transfer operation, never an accidental consequence of string reuse.
 
+#### Permanent agent identity record
+
+A permanent agent ID (`agentUid`) is `ag_` followed by exactly 26 lowercase base32 characters
+(`a-z2-7`). The space authority draws those characters from a cryptographic random source,
+not from an alias, session identifier or folder. The ID is a reference, not a routing address,
+credential or proof of authority. A link operation ID is exactly 32 lowercase hexadecimal characters.
+
+The space-private identity record at `agentid.<agentUid>` has this closed shape:
+`{ v: 1, agentUid, owner, state, linkSeq, current: { lifecycleUid, actor, linkedAt, via },
+createdAt, revokedAt?, firstLaunchRegistrationId? }`. The ID MUST match its key. `owner` is
+a derived owner token (§2); `current` names the last committed link using a lifecycle UID and
+an actor token. `via` is `mint`, `owner` or `launcher`. The link sequence and timestamps are
+positive safe integers. `state` is `active` or `revoked`; `revokedAt` is required only when
+revoked and forbidden when active. If present, `firstLaunchRegistrationId` is a string of 1 to
+64 ASCII letters, digits, underscores or hyphens. It names the registration that authenticated
+the first committed launch, not the registration for the current lifecycle. A reader MUST reject
+unknown versions, unknown fields at either level, and malformed records. This record definition
+does not enable any writer, linked launch, credential change or wire field.
+
 ### 13.2 Grammar
 
 **Endpoint names.** An endpoint name is one or more DNS-shaped labels, each matching
@@ -8453,6 +8472,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-11-29 | **Permanent agent identity readers (§13.1), additive.** Define the agent ID and link operation ID grammars and the closed v1 identity record. No writer, credential, command or wire field is enabled. |
 | 2026-11-26 | **Targeted session evictions run outside the in-order admin chain (Appendix B).** A slow eviction can hold one slot without holding the other targeted requests. A delivery daemon runs at most four `evictSessionConnections` requests at once, alongside other admin commands. The verb's request and reply are unchanged. |
 | 2026-11-25 | **A spawn runs only the variant and modes its model catalog lists (§13.6), breaking.** The Manager cluster advances to revision 58. A variant the catalog does not list was launched and then run at another effort by the harness; it is now refused. `spawn` takes `modes`, a map of mode ids to a toggle's boolean or a choice's option id. A `models` row MAY carry `isDefault`, `defaultVariant` and `modes`. Before anything is minted, the Manager refuses a variant or mode the connector's catalog does not list for the launched model, or for the default row when none is named, and refuses `modes` for a connector that does not render them or a runtime that starts seats elsewhere. A seat's modes are recorded with its launch and replayed on resume. A launch that names no variant and no mode is unchanged. |
 | 2026-11-25 | **The owner labels an agent (§6, §13.21, §13.22, Appendix B), additive.** The `agent` cluster advances to revision 7 with `set-label`, capability `agent.profile.write`, `authorities: ["owner"]`, input `{ label }` of any string and output `{ label }`. It sets `meta["ai.cotal.label"]`, which readers show in place of the name, and leaves `card.name`, so `@mentions`, direct messages and name lookups still resolve it. It refuses as `bad-request`, `not-executed`, a label that breaks the rule a label from the first message meets: the shared name rule, at most 40 code points, and single spaces between words. It runs in turn with `set-name`, and a `set-label` before naming settles ends naming with the owner's label. An interactive ledger row's mint and a static `agent-caller` mint add the `owner` row for `set-label`; no `grant` row admits it. Earlier commands and their digests are unchanged. No subject changes. |

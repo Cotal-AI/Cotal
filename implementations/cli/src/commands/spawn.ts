@@ -244,7 +244,7 @@ export function validateSpawnArguments(args: ParsedArgs) {
   if (!direct && !values.detach && needsDetach)
     throw new CommandFailure("refused", "USAGE_INVALID", "attaching to a manager's launch needs usable input and output terminals before an identity is allocated", { remedy: values.json || values.plain ? "add -d to wait for readiness without attaching" : "add -d to wait for readiness without attaching, or drop --on to run it in this terminal", selfContained: true });
   for (const field of ["harness", "agent", "model", "variant", "name", "cwd"] as const) if (values[field] !== undefined && !values[field]!.trim())
-    throw new CommandFailure("refused", "USAGE_INVALID", `--${field} cannot be empty`);
+    throw new CommandFailure("refused", "USAGE_INVALID", `--${field} cannot be empty`, field === "model" ? { remedy: "supply a model name, or remove the model option and its value to launch without a model override" } : undefined);
   if (values.events && values["no-events"]) throw new CommandFailure("refused", "USAGE_INVALID", "choose --events or --no-events, not both");
   if (values.on !== undefined) onInstance(values.on, spawnRerun(values, args.positionals), managerRosterHint(values));
   try {
