@@ -288,6 +288,17 @@ await sleep(300);
     acceptedPlain.reply, /PONG/,
     `an OPEN plaintext broker should answer PING with PONG (no auth in the way); saw ${JSON.stringify(acceptedPlain.reply)}`,
   );
+  const namedDial = `
+    import assert from "node:assert/strict";
+    import { dialerFor } from ${JSON.stringify(new URL("../src/index.ts", import.meta.url).href)};
+    const dial = (servers) => dialerFor(servers)({ servers, resolve: false, reconnect: false, timeout: 3000 });
+    const plain = await dial("nats://localhost:${openPlainPort}");
+    await plain.flush();
+    await plain.close();
+    await assert.rejects(() => dial("tls://localhost:${openPlainPort}"), /server does not support 'tls'/i);
+  `;
+  const namedControl = spawnSync(process.execPath, ["--dns-result-order=ipv4first", "--import", import.meta.resolve("tsx"), "--input-type=module", "-e", namedDial], { encoding: "utf8", timeout: 10_000 });
+  assert.equal(namedControl.status, 0, `a DNS TLS URL must refuse the plaintext listener that accepted the nats:// control:\n${namedControl.stdout}${namedControl.stderr}`);
   openPlain.kill();
   await sleep(300);
 
