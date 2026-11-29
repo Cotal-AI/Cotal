@@ -8,10 +8,16 @@ import { skipSuite } from "@cotal-ai/smoke-kit";
 
 const namespace = ["-Urmpf", "--kill-child", "--mount-proc"];
 const env = { PATH: process.env.PATH, DO_NOT_TRACK: "1" };
-if (process.platform !== "linux") skipSuite("daemon-disk-full: Linux only");
-const probe = spawnSync("unshare", [...namespace, "true"], { env, timeout: 5000, killSignal: "SIGKILL" });
-if (probe.error && (probe.error as NodeJS.ErrnoException).code !== "ENOENT") throw probe.error;
-if (probe.status !== 0) skipSuite("daemon-disk-full: unprivileged mount/PID namespace unavailable");
+if (process.platform !== "linux") skipSuite("daemon-disk-full real filesystem cells: Linux only (0 passed, 0 failed, suite skipped)");
+const probe = spawnSync("unshare", [...namespace, "true"], { env, encoding: "utf8", timeout: 5000, killSignal: "SIGKILL" });
+if ((probe.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
+  skipSuite("daemon-disk-full real filesystem cells: unshare is unavailable (0 passed, 0 failed, suite skipped)");
+}
+if (probe.error) throw probe.error;
+if (probe.status !== 0) {
+  if (!/Operation not permitted|Permission denied|Invalid argument|unrecognized option/i.test(probe.stderr)) throw new Error(`could not probe mount namespace: ${probe.stderr}`);
+  skipSuite("daemon-disk-full real filesystem cells: unprivileged Linux mount/PID namespaces unavailable (0 passed, 0 failed, suite skipped)");
+}
 
 const disk = mkdtempSync(join(realpathSync(tmpdir()), "ddf-"));
 const scenario = fileURLToPath(new URL("./_fixture-daemon-disk-full.mjs", import.meta.url));

@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { globalConfigDir } from "@cotal-ai/core";
 import { recordMesh } from "@cotal-ai/workspace";
 import { saveIdpSession } from "@cotal-ai/auth";
+import { emitSentinel } from "@cotal-ai/smoke-kit";
 import { createHostedManagers, daemonManagerRoot } from "../daemon/manager.js";
 
 const fullDiskCell = "--hosted-log-full-disk";
@@ -127,10 +128,10 @@ async function proveAppendRecovery(home: string, root: string): Promise<void> {
   console.log("PASS genuine hosted child: ENOSPC, preserved log and same-child recovery");
 }
 
-function runFullDiskCell(home: string, entry: string): void {
+function runFullDiskCell(home: string, entry: string): boolean {
   if (process.platform !== "linux") {
     console.log("SKIP hosted Manager log ENOSPC cell: Linux only");
-    return;
+    return false;
   }
   const namespace = ["-Urm", "--pid", "--fork", "--kill-child"];
   const probe = spawnSync("unshare", [...namespace, "true"], { encoding: "utf8" });
@@ -139,9 +140,10 @@ function runFullDiskCell(home: string, entry: string): void {
       throw new Error(`could not probe mount namespace: ${probe.error ?? probe.stderr}`);
     }
     console.log("SKIP hosted Manager log ENOSPC cell: isolated Linux namespaces unavailable");
-    return;
+    return false;
   }
   execFileSync("unshare", [...namespace, process.execPath, ...process.execArgv, entry, fullDiskCell, home], { stdio: "inherit", timeout: 100_000, killSignal: "SIGKILL" });
+  return true;
 }
 
 const testFullDisk = process.argv[2] === fullDiskCell;
@@ -170,7 +172,10 @@ try {
     saveIdpSession(home, idp, { token: "synthetic-session", sub: "fixture", expiresAt: Math.floor(Date.now()/1000)+3600 });
     await proveRedaction();
     process.execArgv.splice(0, process.execArgv.length, ...oldExec);
-    runFullDiskCell(home, oldArgv!);
+    const ranFullDisk = runFullDiskCell(home, oldArgv!);
+    const passed = ranFullDisk ? 2 : 1;
+    console.log(`daemon-manager-log: ${passed} passed, 0 failed, ${ranFullDisk ? 0 : 1} skipped`);
+    emitSentinel({ passed, failed: 0 });
   }
 } finally {
   process.argv[1] = oldArgv;

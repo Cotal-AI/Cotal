@@ -12,7 +12,7 @@ const home = join(disk, "home");
 Object.assign(process.env, {
   HOME: home, COTAL_HOME: home, TMPDIR: join(disk, "tmp"),
   XDG_RUNTIME_DIR: join(disk, "run"), XDG_CONFIG_HOME: join(disk, "config"),
-  COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_TELEMETRY: "off", COTAL_NO_UPDATE_CHECK: "1",
+  COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_TELEMETRY: "off",
 });
 for (const key of ["TMPDIR", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME"]) mkdirSync(process.env[key], { mode: 0o700 });
 process.chdir(home);
@@ -26,6 +26,10 @@ const cli = fileURLToPath(new URL("../dist/cotal.js", import.meta.url));
 const atomicMessage = "The disk is full, so this change wasn't saved. Free up space on this computer, then try again.";
 const multiMessage = "The disk is full, so Cotal can't tell whether this change was saved. Free up space on this computer, then try again.";
 const diskRemedy = "free up space on this computer, then run the same command again";
+const cacheFile = join(home, "update-check.json");
+const checkedAt = Date.now();
+writeFileSync(cacheFile, JSON.stringify({ v: 1, latest: "0.0.1", checkedAt, attemptedAt: checkedAt, firstSeenAt: checkedAt }), { mode: 0o600, flag: "wx" });
+writeFileSync(join(home, "update-settings.json"), JSON.stringify({ v: 1, auto: false, notify: false }), { mode: 0o600, flag: "wx" });
 const daemon = spawn(process.execPath, [cli, "daemon", "serve"], { stdio: ["ignore", "inherit", "inherit"] });
 let exited = false;
 daemon.once("exit", () => { exited = true; });
@@ -163,6 +167,42 @@ async function settingsCell() {
   console.log("  ✓ dual-field settings refusal survives a healthy name write, preserves bytes and count, then recovers");
 }
 
+async function cachedUpdateCell() {
+  const { acquireLock } = await import("@cotal-ai/core");
+  const lock = join(home, "update-check.lock");
+  const desktopCheck = () => {
+    const result = spawnSync(process.execPath, [cli, "daemon", "desktop"], {
+      input: '{"op":"update-check"}\n', encoding: "utf8", timeout: 12_000, killSignal: "SIGKILL",
+    });
+    if (result.error) throw result.error;
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    const frames = result.stdout.trim().split("\n").map(line => JSON.parse(line));
+    assert.equal(frames.length, 1, result.stdout);
+    assert.equal(frames[0].event, "result");
+    assert.equal(frames[0].ok, true, result.stdout);
+    return frames[0].result;
+  };
+  const cached = snapshot(cacheFile);
+  const before = desktopCheck();
+  assert.equal(before.diskFull, undefined);
+  assert.equal(before.update.latest, "0.0.1");
+  assert.equal(before.update.lastCheck, new Date(checkedAt).toISOString());
+  const fill = exhaust(disk);
+  try {
+    assert.throws(() => acquireLock(lock, { label: "update check", waitMs: 0 }), { code: "ENOSPC" });
+    const full = desktopCheck();
+    assert.equal(full.pid, daemon.pid);
+    assert.equal(full.diskFull, true);
+    assert.deepEqual(full.update, before.update);
+    assert.deepEqual(snapshot(cacheFile), cached);
+    const plain = run(["status", "--plain"], 0);
+    assert.equal([...plain.matchAll(/^\s*Disk:\s+full\. Free up space on this computer\. Cotal continues by itself once there is room\.$/gm)].length, 1, plain);
+  } finally { rmSync(fill); }
+  assert.equal((await status()).diskFull, undefined);
+  assert.deepEqual(snapshot(cacheFile), cached);
+  console.log("  ✓ desktop manual update check exits 0 with the cached result on real lock ENOSPC and the same daemon shows the Disk row");
+}
+
 async function managerCell() {
   const space = "disk-full-smoke";
   const idp = "https://idp.example.invalid";
@@ -297,10 +337,8 @@ async function handoffAndMountCell() {
 }
 
 await waitReady();
-await nameCell();
-await settingsCell();
-await managerCell();
-await accountCleanupCell();
-await handoffAndMountCell();
+const cells = [nameCell, cachedUpdateCell, settingsCell, managerCell, accountCleanupCell, handoffAndMountCell];
+for (const cell of cells) await cell();
+console.log(`COTAL_SMOKE_SENTINEL cells=${cells.length} passed=${cells.length} failed=0`);
 // Exiting PID 1 reaps the daemon and any descendants, even after a failed assertion.
 process.exit(0);
