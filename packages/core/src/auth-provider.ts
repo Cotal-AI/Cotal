@@ -657,6 +657,8 @@ export interface AuthSpaceCatalogResult {
   snapshot?: unknown;
   fetchedAt?: string;
   error?: string;
+  /** On `failed`: the provider explicitly rejected the cached session used for this refresh. */
+  sessionRejected?: true;
   /** On `failed`: the previous refresh of this account failed too, with no success since, so this
    *  failure continues an outage an earlier preparation already returned. */
   ongoing?: boolean;

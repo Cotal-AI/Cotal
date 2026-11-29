@@ -1780,6 +1780,7 @@
   "presence:lifecycleUid": "current:who",
   "presence:prompts": "pending:who",
   "presence:runtime": "pending:who",
+  "presence:sleep": "current:input",
   "presence:status": "current:who",
   "presence:statusSince": "current:who",
   "presence:ts": "pending:who",

@@ -73,7 +73,7 @@ export * from "./safe-pattern.js";
 export * from "./resolve.js";
 export * from "./presence-ages.js";
 export * from "./process-runtime.js";
-export * from "./presence-text.js";
+export { AGENT_ASLEEP_CODE, AGENT_ASLEEP_DETAIL, freshRelaySleepRefusal, presenceText, sleepingDmNotice } from "./presence-text.js";
 export * from "./one-line.js";
 export * from "./cleanup.js";
 export * from "./connection-cleanup.js";

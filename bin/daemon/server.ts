@@ -224,7 +224,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   const services = createServiceConnections(machineHome, observeDiskFull);
   const managers = createHostedManagers(machineHome, opts.version, opts.sessionDir, () => notifyStatusWatchers(), { failed: observeDiskFull, wrote: diskFull.wrote });
   const reconciler = createAccountReconciler(machineHome, services, managers, observeDiskFull);
-  const account = createAccountComputer(machineHome, opts.version, reconciler, () => notifyStatusWatchers(), serviceCloudRepair({ paths: opts.paths, daemonHome: opts.sessionDir, version: opts.version }, log, () => account), observeDiskFull);
+  const account = createAccountComputer(machineHome, opts.version, reconciler, () => notifyStatusWatchers(), serviceCloudRepair({ paths: opts.paths, daemonHome: opts.sessionDir, version: opts.version }, log, () => account), observeDiskFull, log);
   const serviceDeps = { home: machineHome, services, managers, account, reconciler, observeDiskFull };
   const startedAt = new Date();
   let generation: DaemonStatus["generation"];

@@ -704,7 +704,7 @@ async function readFolder(root: string, selected: Selected, values: FlagValues<t
     elsewhere = isCommandFailure(error) && error.code === "CONFLICT";
   }
   const activeStartup = journal !== undefined && stackUpInProgress(journal);
-  const recovered = journal ? lostRecordsRecovery(journal, selected.ok ? undefined : selected.error, root) : undefined;
+  const recovered = journal ? lostRecordsRecovery(journal, selected.ok ? undefined : selected.error, root, values.server === undefined ? values.space : undefined) : undefined;
   const verifiedMembers = recovered && recovered.length > 0 ? recovered : undefined;
   const recoveryBroker = verifiedMembers?.find((row) => row.role === "broker")?.pid;
   // A root whose records show two spaces running has no single answer, the

@@ -33,7 +33,8 @@ import { createServer, type IncomingMessage } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import { CotalEndpoint, isReachable, mintLifecycleUid, type CotalMessage, type Delivery } from "@cotal-ai/core";
+import { CotalEndpoint, isReachable, mintLifecycleUid, presenceBucket, type CotalMessage, type Delivery } from "@cotal-ai/core";
+import { connect, headers } from "@nats-io/transport-node";
 import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -189,6 +190,30 @@ const call = async (client: Client, name: string, args: Record<string, unknown>)
   const r = (await client.callTool({ name, arguments: args })) as { content?: { type: string; text?: string }[]; isError?: boolean };
   return { text: (r.content ?? []).map((c) => c.text ?? "").join("\n"), isError: r.isError === true };
 };
+
+async function sleepingTools(client: Client, connectionId: string): Promise<void> {
+  const nc = await connect({ servers });
+  const name = "a_sleeper";
+  const id = `local.${name}`;
+  const key = `$KV.${presenceBucket(space)}.${id}`;
+  const lifecycleUid = mintLifecycleUid();
+  const row = () => JSON.stringify({ card: { id, name, kind: "agent" }, status: "asleep", lifecycleUid, ts: Date.now() });
+  try {
+    await nc.request(key, row(), { timeout: 2_000 });
+    const roster = await call(client, "cotal_roster", { connection_id: connectionId });
+    check("the roster tool shows a sleeping agent with a moon and its own word", !roster.isError && roster.text.includes(`☾ ${name} — asleep`), roster);
+    await nc.request(key, row(), { timeout: 2_000 });
+    const orientation = await call(client, "cotal_orientation", { connection_id: connectionId });
+    check("the orientation card names the sleeping peer and its status", !orientation.isError && orientation.text.includes(`${name} (asleep)`), orientation);
+    await nc.request(key, row(), { timeout: 2_000 });
+    const dm = await call(client, "cotal_dm", { connection_id: connectionId, to: name, text: "a message for after wake" });
+    check("the DM tool resolves a sleeping agent without claiming delivery", !dm.isError && dm.text.includes("The recipient is asleep. Delivery is not confirmed."), dm);
+  } finally {
+    const tombstone = headers();
+    tombstone.set("KV-Operation", "DEL");
+    await nc.request(key, "", { headers: tombstone, timeout: 2_000 }).finally(() => nc.close());
+  }
+}
 const idOf = (r: CallResult): string => /connection_id: (\S+)/.exec(r.text)?.[1] ?? "";
 
 const observer = new CotalEndpoint({ space, servers, card: { name: "observer", kind: "agent", id: "observer" }, channels: ["lobby", "incidents"], lifecycleUid: mintLifecycleUid() });
@@ -455,6 +480,7 @@ try {
   check("the second connection received it", inbox2.text.includes("dm-for-the-second") && inbox2.text.includes("claude"), inbox2);
   const inbox1 = await call(a, "cotal_inbox", { connection_id: id1, peek: true });
   check("the sender's own inbox did not receive it", !inbox1.text.includes("dm-for-the-second"), inbox1);
+  await sleepingTools(a, id1);
 
   const card = await call(a, "cotal_orientation", { connection_id: id2 });
   check("orientation names this connection", card.text.includes("claude_2"), card.text.slice(0, 400));

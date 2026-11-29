@@ -688,7 +688,7 @@ export class SeatLaunch {
   async waitForPresence(name: string, timeoutMs = 30_000): Promise<boolean> {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      if (this.deps.ep().getRoster().some((p) => p.card.name === name)) return true;
+      if (this.deps.ep().getRoster().some((p) => p.card.name === name && p.status !== "asleep")) return true;
       await new Promise((r) => setTimeout(r, 1_000));
     }
     return false;
