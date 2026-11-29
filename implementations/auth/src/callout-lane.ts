@@ -18,7 +18,7 @@ import { credsAuthenticator, type NatsConnection } from "@nats-io/transport-node
 import { jetstreamManager } from "@nats-io/jetstream";
 import { dialerFor, EpEnvelopeError, holdIssuerSession, isReachable, type SecretStore } from "@cotal-ai/core";
 import { loadManagerInstanceIdentity, userAuthStateDir } from "@cotal-ai/workspace";
-import { calloutReplicaGrants, openAuthorityClient, type AuthorityClient, type AuthorityClientOpts } from "./authority-client.js";
+import { calloutReplicaGrants, openAuthorityClient, openAuthorityClientInternal, type AuthorityClient, type AuthorityClientOpts, type AuthorityRenewalProbe } from "./authority-client.js";
 import { makeDeliveryAdminEvictor } from "./barrier-evict.js";
 import { calloutAuthority, managerGateReads, serveCallout } from "./callout-authority.js";
 import type { AuthCalloutLimits } from "./callout.js";
@@ -55,9 +55,10 @@ export interface CalloutLaneOptions {
 
 /** Smoke-only control of local renewal timers and proof timing. */
 type LaneProbe = Pick<AuthorityClientOpts, "onConnection"> & {
-  store?: AuthorityClientOpts["probeRenewal"];
-  reader?: AuthorityClientOpts["probeRenewal"];
+  store?: NonNullable<AuthorityClientOpts["probeRenewal"]> & AuthorityRenewalProbe;
+  reader?: NonNullable<AuthorityClientOpts["probeRenewal"]> & AuthorityRenewalProbe;
   beforeReaderProof?: () => Promise<void>;
+  beforeStoreProof?: () => Promise<void>;
   holdReplySubject?: `smoke.renewal.${string}`;
 };
 
@@ -92,10 +93,11 @@ export async function admitsServiceEndpoints(options: { space: string; server: s
 /** Open one space's callout membership. Throws before holding anything when the space's material is
  *  missing, its issuer pin disagrees with its name, the broker is unreachable with its callout creds,
  *  or the space admits service endpoints, which a callout membership cannot issue. */
-export async function openCalloutLane(options: CalloutLaneOptions, probe?: LaneProbe): Promise<CalloutLane> {
-  const { space, server, root, secrets } = options;
-  const dir = userAuthStateDir(root, space);
-  const log = options.log ?? ((l: string) => console.error(l));
+export function openCalloutLane(options: CalloutLaneOptions): Promise<CalloutLane> {
+  return openCalloutLaneInternal(options);
+}
+
+async function loadLaneMaterial({ space, server, secrets }: CalloutLaneOptions) {
   const keys = await loadServiceKeys(secrets, space);
   const callout = await loadCalloutAuth(secrets, space);
   const issuer = await loadIssuer(secrets, space);
@@ -107,7 +109,15 @@ export async function openCalloutLane(options: CalloutLaneOptions, probe?: LaneP
     throw new Error(`auth-service --callout-only: issuer pin ${issuer.issuer} does not match space "${space}"`);
   if (!(await isReachable(server, { creds: callout.calloutCreds })))
     throw new Error(`auth-service --callout-only: can't reach the broker at ${server} with the callout creds for space "${space}" - is the mesh up?`);
+  return { keys, callout, issuer };
+}
 
+/** The lane composition. Only in-package smoke fixtures can supply a probe. */
+export async function openCalloutLaneInternal(options: CalloutLaneOptions, probe?: LaneProbe): Promise<CalloutLane> {
+  const { space, server, root } = options;
+  const dir = userAuthStateDir(root, space);
+  const log = options.log ?? ((l: string) => console.error(l));
+  const { keys, callout, issuer } = await loadLaneMaterial(options);
   const dataAccount = { pub: keys.dataAccount.pub, signingSeed: keys.dataAccount.signingSeed };
   let stopping = false;
   let settle!: (what: string) => void;
@@ -118,6 +128,9 @@ export async function openCalloutLane(options: CalloutLaneOptions, probe?: LaneP
   let startupLoss: string | undefined;
   let serving = false;
   let reader: ConnectReader | undefined;
+  let storesProved = false;
+  let storeRebinding = false;
+  let readerRebinding = false;
   let proof: Promise<ConnectReader> | undefined;
   let resolveProof: ((reader: ConnectReader) => void) | undefined;
   let rejectProof: ((reason: Error) => void) | undefined;
@@ -127,9 +140,10 @@ export async function openCalloutLane(options: CalloutLaneOptions, probe?: LaneP
   const closeAll = async (): Promise<void> => {
     // The callout connection goes first: from then on the queue group routes around this lane.
     await calloutNc?.close().catch(() => {});
-    await stopSessionSweep?.();
-    await issuerSession.close();
-    for (const c of clients) await c.close().catch(() => {});
+    await Promise.all([
+      stopSessionSweep?.(), issuerSession.close(),
+      ...clients.map((client) => client.close().catch(() => {})),
+    ]);
   };
   /** The one path off the answering state, for a loss and for a deliberate close alike. */
   const end = (what: string): void => {
@@ -149,12 +163,12 @@ export async function openCalloutLane(options: CalloutLaneOptions, probe?: LaneP
     };
     const open = async (role: "store" | "reader", grants: AuthorityClientOpts["grants"], hooks?: Pick<NonNullable<AuthorityClientOpts["calloutRenewal"]>, "unbound" | "prove">) => {
       const label = `cotal:auth-replica-${role}:${space}`;
-      const client = await openAuthorityClient({ server, space, dataAccount, label, grants, log,
+      const client = await openAuthorityClientInternal({ server, space, dataAccount, label, grants, log,
         ...(probe?.onConnection ? { onConnection: probe.onConnection } : {}),
         ...(probe?.[role] ? { probeRenewal: probe[role] } : {}),
         calloutRenewal: { lost: () => end("its store connection"), ...hooks },
         onRenewalFailure: (error) => end(`its ${role} credential renewal (${error instanceof Error ? error.message : String(error)})`),
-      });
+      }, probe?.[role]);
       clients.push(client);
       return client;
     };
@@ -162,8 +176,18 @@ export async function openCalloutLane(options: CalloutLaneOptions, probe?: LaneP
       const grants = calloutReplicaGrants(space, id);
       if (probe?.holdReplySubject === `smoke.renewal.${space}`) grants.publish.push(probe.holdReplySubject);
       return grants;
+    }, {
+      unbound: () => { storeRebinding = true; storesProved = false; },
+      prove: async (nc, signal) => {
+        await probe?.beforeStoreProof?.();
+        signal.throwIfAborted();
+        await openLifecycleRegistry(nc, space);
+        signal.throwIfAborted();
+        if (!stopping && !startupLoss) storesProved = true;
+      },
     });
     const registry = await openLifecycleRegistry(stores.nc, space);
+    if (!storeRebinding) storesProved = true;
     // A lane cannot issue a service-endpoint connection, so in a space that admits them it would
     // deny the service connects the broker routes to it. It refuses to open there instead, before its
     // reader connection: a host retries a refused space, and each retry should hold as little as it can.
@@ -171,13 +195,16 @@ export async function openCalloutLane(options: CalloutLaneOptions, probe?: LaneP
       throw new Error(`auth-service --callout-only: space "${space}" admits service endpoints (its auth service runs with --service-endpoints, or once did, and that admission stays open), and a callout replica cannot issue a service-endpoint connection - serve no lane for this space`);
     const readerClient = await open("reader", (id) => authConnectReaderGrants(space, id), {
       unbound: () => {
+        readerRebinding = true;
         reader = undefined;
         proof = new Promise<ConnectReader>((resolve, reject) => { resolveProof = resolve; rejectProof = reject; });
         void proof.catch(() => {});
       },
-      prove: async (nc) => {
+      prove: async (nc, signal) => {
         await probe?.beforeReaderProof?.();
+        signal.throwIfAborted();
         const proved = await openConnectReader(nc, space);
+        signal.throwIfAborted();
         if (stopping || startupLoss) return;
         reader = proved;
         resolveProof?.(proved);
@@ -186,7 +213,7 @@ export async function openCalloutLane(options: CalloutLaneOptions, probe?: LaneP
       },
     });
     const firstReader = await openConnectReader(readerClient.nc, space);
-    if (!proof) reader = firstReader;
+    if (!readerRebinding) reader = firstReader;
     const recordsJsm = await jetstreamManager(stores.nc);
     const hooks = calloutAuthority({
       space, issuer: issuerSession, dir, dataAccount, registry, reader: () => proof ?? currentReader(),
@@ -203,7 +230,10 @@ export async function openCalloutLane(options: CalloutLaneOptions, probe?: LaneP
       name: `cotal:auth-callout-replica:${space}`,
     });
     // This space's signing material enters the request path here and nowhere else.
-    serveCallout(calloutNc as never, { space, dir, callout, dataAccount, issuer, hooks, beforeRelease: currentReader, eventPayloadsWithheld: options.eventPayloadsWithheld, ...(options.limits !== undefined ? { limits: options.limits } : {}) });
+    serveCallout(calloutNc as never, { space, dir, callout, dataAccount, issuer, hooks, beforeRelease: () => {
+      currentReader();
+      if (!storesProved) throw new EpEnvelopeError("unavailable", "the callout stores are not currently bound and shape-proved");
+    }, eventPayloadsWithheld: options.eventPayloadsWithheld, ...(options.limits !== undefined ? { limits: options.limits } : {}) });
     await calloutNc.flush();
     if (startupLoss) throw new Error(`auth callout lane lost ${startupLoss} during startup`);
     stopSessionSweep = startSessionConnectionSweep({

@@ -513,14 +513,14 @@ export interface AuthorityClientOpts {
   /** Fired when a renewal fails. Callout custody supplies its own terminal diagnostic. */
   onRenewalFailure?: (error: unknown) => void;
   /** Package-internal callout custody for a request-safe renewal and its store-loss boundary. */
-  calloutRenewal?: { lost: () => void; unbound?: () => void; prove?: (nc: NatsConnection) => Promise<void> };
+  calloutRenewal?: { lost: () => void; unbound?: () => void; prove?: (nc: NatsConnection, signal: AbortSignal) => Promise<void> };
   /** Renew by REPLACEMENT: at the renewal point the client calls this instead of re-minting and
    *  reconnecting, and its owner opens and proves a successor before it retires this one. The
    *  supervised reader uses it, because an in-place reconnect leaves the reader unproved, and every
    *  connect is denied, until the rebind shape proof passes again. */
   onRenewalDue?: () => void;
-  /** SMOKE-ONLY renewal interval, credential lifetime and failure controls. */
-  probeRenewal?: { intervalMs: number; fail?: boolean; expireRenewedJwt?: boolean; ttlSeconds?: number; onAttempt?: () => void };
+  /** SMOKE-ONLY renewal interval and mint failure controls. */
+  probeRenewal?: { intervalMs: number; fail?: boolean };
   /** NO auto-reconnect (`reconnect:false`, `maxReconnectAttempts:0`) for a PER-CALL connection that
    *  mints, does ONE write, and closes (the drain-repair applier/reconciler/canceller, #4). The
    *  default authority connection reconnects INFINITELY (`maxReconnectAttempts:-1`) so a standing
@@ -618,7 +618,18 @@ function serviceHostInvocationExpiry(opts: AuthorityClientOpts): { exp: number; 
  * header). The authenticator presents the FRESHEST mint on every (re)connect; see the module header
  * for why a failed renewal fail-closes instead of retrying on a lapsed credential.
  */
-export async function openAuthorityClient(opts: AuthorityClientOpts): Promise<AuthorityClient> {
+export function openAuthorityClient(opts: AuthorityClientOpts): Promise<AuthorityClient> {
+  return openAuthorityClientInternal(opts);
+}
+
+/** Package-internal controls for a live renewal smoke. */
+export interface AuthorityRenewalProbe {
+  expireRenewedJwt?: boolean;
+  ttlSeconds?: number;
+  onAttempt?: (expiresAt: number) => void;
+}
+
+export async function openAuthorityClientInternal(opts: AuthorityClientOpts, probe?: AuthorityRenewalProbe): Promise<AuthorityClient> {
   if (opts.toolResultCustody && (opts.planeCandidate || !["cotal:tool-result-snapshot", "cotal:tool-result-revocation"].includes(opts.label)))
     throw new Error("tool-result custody requires its dedicated internal reader or writer profile");
   // Checked before any identity, grant or connection exists.
@@ -627,7 +638,7 @@ export async function openAuthorityClient(opts: AuthorityClientOpts): Promise<Au
   const identity = newIdentity();
   const grants = opts.grants(identity.id);
   const signer = nativeNkeySigner(new TextEncoder().encode(opts.dataAccount.signingSeed));
-  const mint = async (expiry = Math.floor(Date.now() / 1000) + (opts.probeRenewal?.ttlSeconds ?? AUTHORITY_CLIENT_TTL_SEC)): Promise<string> =>
+  const mint = async (expiry = Math.floor(Date.now() / 1000) + (probe?.ttlSeconds ?? AUTHORITY_CLIENT_TTL_SEC)): Promise<string> =>
     encodeUser(
       opts.label,
       fromPublic(identity.id),
@@ -642,7 +653,7 @@ export async function openAuthorityClient(opts: AuthorityClientOpts): Promise<Au
   let currentJwt = await mint().catch((e: unknown) => { throw new AuthorityMintFailure(e instanceof Error ? e.message : String(e), { cause: e }); });
   const renew = async (): Promise<string> => {
     if (opts.probeRenewal?.fail) throw new Error("probe-forced renewal failure");
-    return opts.probeRenewal?.expireRenewedJwt ? mint(Math.floor(Date.now() / 1000) - 1) : mint();
+    return probe?.expireRenewedJwt ? mint(Math.floor(Date.now() / 1000) - 1) : mint();
   };
   // No uninterrupted profile can present renewal without its forbidden reconnect, and a service
   // host effect never outlives its one fixed expiry.
@@ -671,8 +682,8 @@ export async function openAuthorityClient(opts: AuthorityClientOpts): Promise<Au
       (fresh) => {
         if (!renewing) return;
         if (refreshCallout) {
-          opts.probeRenewal?.onAttempt?.();
           const expiresAt = decode(currentJwt).exp! * 1000;
+          probe?.onAttempt?.(expiresAt);
           void refreshCallout.refresh(nc, expiresAt, () => { currentJwt = fresh; }).then(() => armRenewalFor(fresh), renewalFailed);
           return;
         }
@@ -807,15 +818,15 @@ function calloutCredentialRefresh(hooks: NonNullable<AuthorityClientOpts["callou
       try {
         await requestSafeReconnect(nc, undefined, {
           drain: Date.now() + 10_000 >= deadline, deadline, failOnAuthError: true, beforeReconnect,
+          ...(hooks.prove ? { afterReconnect: (signal: AbortSignal) => hooks.prove!(nc, signal) } : {}),
         });
-        await hooks.prove?.(nc);
         return;
       } catch (e) {
-        if (!(e instanceof ReconnectBusyError) || Date.now() + 250 >= deadline) throw e;
+        if (!(e instanceof ReconnectBusyError)) throw e;
       } finally {
         own = undefined;
       }
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      await new Promise((resolve) => setTimeout(resolve, Math.max(0, Math.min(250, deadline - Date.now()))));
     }
   };
   return { watch, refresh };

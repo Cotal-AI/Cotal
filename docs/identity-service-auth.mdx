@@ -36,7 +36,7 @@ it runs only on a host trusted like the full service's. A replica stays in the q
 routine store credential renewal. A busy connection keeps serving while the replica retries renewal.
 Before the current credential expires, the replica stops sending new store requests briefly so
 outstanding requests can finish. New requests wait within their original timeouts. Sign-ons wait
-within the callout deadline until the reader proves both stores on the new connection. A replica
+within the callout deadline until each reconnected store connection proves its stores. A replica
 that loses a store connection or the broker, or cannot renew a store credential, stops answering
 and exits non-zero. The broker sends later connects to the other members.
 Restart it with the unit that runs it. It refuses the HTTP flags and `--service-endpoints`.

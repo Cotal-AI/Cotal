@@ -1,6 +1,8 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { AuthorizationError, UserAuthenticationExpiredError, type NatsConnection } from "@nats-io/transport-node";
 
 const reconnects = new WeakMap<NatsConnection, Promise<void>>();
+const proofRequestScope = new AsyncLocalStorage<object>();
 
 export class ReconnectBusyError extends Error {}
 
@@ -13,6 +15,8 @@ interface ReconnectOptions {
   failOnAuthError?: boolean;
   /** Called in the same turn immediately before the native reconnect. */
   beforeReconnect?: () => void;
+  /** Check the new bind before releasing waiting requests. Only the proof may send during this check. */
+  afterReconnect?: (signal: AbortSignal) => Promise<void>;
 }
 
 /** Refresh the same transport after at most five seconds waiting for outgoing requests.
@@ -28,7 +32,9 @@ export function requestSafeReconnect(nc: NatsConnection, additionalPending: () =
 }
 
 async function reconnectOnce(nc: NatsConnection, additionalPending: () => number, options: ReconnectOptions): Promise<void> {
-  const deadline = Math.min(Date.now() + 5_000, options.deadline ?? Infinity);
+  const deadline = options.drain && options.deadline !== undefined ? options.deadline : Math.min(Date.now() + 5_000, options.deadline ?? Infinity);
+  const proofToken = {};
+  const proofAbort = new AbortController();
   const original = nc.request;
   let stopWatching: (() => Promise<unknown> | undefined) | undefined;
   let ready!: () => void;
@@ -37,6 +43,7 @@ async function reconnectOnce(nc: NatsConnection, additionalPending: () => number
   void gate.catch(() => {});
   let timer: ReturnType<typeof setTimeout> | undefined;
   const gated: NatsConnection["request"] = async (subject, data, opts) => {
+    if (proofRequestScope.getStore() === proofToken) return original.call(nc, subject, data, opts);
     const start = Date.now();
     const budget = opts?.timeout || 1_000;
     let timeout: ReturnType<typeof setTimeout> | undefined;
@@ -57,6 +64,8 @@ async function reconnectOnce(nc: NatsConnection, additionalPending: () => number
       if (typeof mux?.size !== "function")
         throw new Error("credential reconnect: native request multiplexer unavailable; connection retained");
       if (mux.size() + additionalPending() === 0) break;
+      if (options.deadline !== undefined && Date.now() >= options.deadline)
+        throw new Error("credential reconnect: credential refresh deadline elapsed");
       if (Date.now() >= deadline) throw new ReconnectBusyError("credential reconnect: outgoing requests remained busy for 5000ms; connection retained, refresh must be retried");
       await new Promise<void>((resolve) => setTimeout(resolve, 10));
     }
@@ -70,7 +79,10 @@ async function reconnectOnce(nc: NatsConnection, additionalPending: () => number
         const next = await events.next();
         if (next.done) break;
         const status = next.value;
-        if (status.type === "reconnect") return ready();
+        if (status.type === "reconnect") {
+          if (options.afterReconnect) await proofRequestScope.run(proofToken, () => options.afterReconnect!(proofAbort.signal));
+          return ready();
+        }
         if (options.failOnAuthError && status.type === "error" &&
             (status.error instanceof AuthorizationError || status.error instanceof UserAuthenticationExpiredError)) return failed(status.error);
       }
@@ -79,7 +91,10 @@ async function reconnectOnce(nc: NatsConnection, additionalPending: () => number
     void watch().catch((error: unknown) => failed(error instanceof Error ? error : new Error(String(error))));
     const remaining = Math.min(5_000, (options.deadline ?? Infinity) - Date.now());
     if (remaining <= 0) throw new Error("credential reconnect: credential refresh deadline elapsed");
-    timer = setTimeout(() => failed(new Error("credential reconnect: native readiness exceeded 5000ms; new requests were not sent")), remaining);
+    timer = setTimeout(() => {
+      proofAbort.abort();
+      failed(new Error("credential reconnect: native readiness exceeded 5000ms; new requests were not sent"));
+    }, remaining);
     options.beforeReconnect?.();
     await nc.reconnect();
     await gate;
@@ -89,6 +104,7 @@ async function reconnectOnce(nc: NatsConnection, additionalPending: () => number
     throw error;
   } finally {
     clearTimeout(timer);
+    proofAbort.abort();
     if (nc.request === gated) nc.request = original;
     await stopWatching?.();
   }

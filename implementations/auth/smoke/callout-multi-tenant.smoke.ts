@@ -35,7 +35,7 @@ if (process.argv[2] === "__daemon-auth-service") {
   await import("@cotal-ai/auth");
   const { parseCommandArgs, registry } = await import("@cotal-ai/core");
   type Command = import("@cotal-ai/core").Command;
-  const command = registry.all<Command>("command").find((c) => c.name === "__daemon-auth-service")!;
+  const command = registry.all<Command>("command").find((c) => c.name === process.argv[2])!;
   await command.run(parseCommandArgs(command, process.argv.slice(3)));
 } else {
   const { spawn } = await import("node:child_process");
@@ -234,7 +234,7 @@ if (process.argv[2] === "__daemon-auth-service") {
   };
 
   const proveRenewal = async (space: Space, auth: Parameters<typeof mintCreds>[0]): Promise<void> => {
-    const { openCalloutLane } = await import("@cotal-ai/auth");
+    const { openCalloutLaneInternal: openCalloutLane } = await import("../src/callout-lane.js");
     const { encodeUser, fmtCreds } = await import("@nats-io/jwt");
     const { createUser, fromPublic, fromSeed } = await import("@nats-io/nkeys");
     const enc = (s: string) => new TextEncoder().encode(s);
@@ -244,24 +244,37 @@ if (process.argv[2] === "__daemon-auth-service") {
     const signOn = async () => assert.equal((await connectOnce(space, space.bearers[0]!)).account, space.dataAccountPub);
     const proofStarted = latch<void>();
     const releaseProof = latch<void>();
-    const attempt = latch<void>();
+    const attempt = latch<number>();
+    const storeProofStarted = latch<void>();
+    const releaseStoreProof = latch<void>();
+    const bounded = async <T>(promise: Promise<T>, reason: string, ms = 8000): Promise<T> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([promise, new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error(reason)), ms);
+        })]);
+      } finally { clearTimeout(timer); }
+    };
     const probeSubject = `smoke.renewal.${space.name}` as const;
     const responderUser = createUser();
     const { account: data, sys } = auth;
-    const responderJwt = await encodeUser("renewal-reply", responderUser, fromPublic(data.pub), { sub: { allow: [probeSubject] }, resp: { max: 1, ttl: 20_000_000_000 } }, { signer: fromSeed(enc(data.signingSeed)) });
-    const responder = await connect({ servers, authenticator: credsAuthenticator(fmtCreds(responderJwt, responderUser)) });
-    const reply = latch<import("@nats-io/transport-node").Msg>();
-    responder.subscribe(probeSubject, { callback: (error, msg) => error ? reply.reject(error) : reply.resolve(msg) });
-    await responder.flush();
+    const responderJwt = await encodeUser("renewal-reply", responderUser, fromPublic(data.pub), { sub: { allow: [probeSubject] }, resp: { max: 1, ttl: 30_000_000_000 } }, { signer: fromSeed(enc(data.signingSeed)) });
     let storeNc: Awaited<ReturnType<typeof connect>> | undefined;
-    const lane = await openCalloutLane(options, {
-      store: { intervalMs: 1500, ttlSeconds: 24, onAttempt: attempt.resolve },
-      reader: { intervalMs: 2200 },
-      onConnection: (nc, name) => { if (name === label("replica-store")) storeNc = nc; },
-      beforeReaderProof: async () => { proofStarted.resolve(); await releaseProof.promise; },
-      holdReplySubject: probeSubject,
-    });
+    let lane: Awaited<ReturnType<typeof openCalloutLane>> | undefined;
+    let responder: Awaited<ReturnType<typeof connect>> | undefined;
+    let reply = latch<import("@nats-io/transport-node").Msg>();
     try {
+      responder = await connect({ servers, authenticator: credsAuthenticator(fmtCreds(responderJwt, responderUser)) });
+      responder.subscribe(probeSubject, { callback: (error, msg) => error ? reply.reject(error) : reply.resolve(msg) });
+      await responder.flush();
+      lane = await openCalloutLane(options, {
+        store: { intervalMs: 1500, ttlSeconds: 24, onAttempt: attempt.resolve },
+        reader: { intervalMs: 2200 },
+        onConnection: (nc, name) => { if (name === label("replica-store")) storeNc = nc; },
+        beforeReaderProof: async () => { proofStarted.resolve(); await bounded(releaseProof.promise, "reader proof was not released"); },
+        beforeStoreProof: async () => { storeProofStarted.resolve(); await bounded(releaseStoreProof.promise, "store proof was not released"); },
+        holdReplySubject: probeSubject,
+      });
       const initial = await connz();
       const laneCid = cid(initial, "callout-replica");
       const originalStore = cid(initial, "replica-store");
@@ -269,12 +282,14 @@ if (process.argv[2] === "__daemon-auth-service") {
       assert.ok(laneCid && originalStore && originalReader && storeNc);
       // Keep a real mux request in flight past the first quiet wait without delaying unrelated
       // store traffic. The responder sends its one reply on the original broker transport.
-      const held = storeNc.request(probeSubject, "busy", { timeout: 13_000 });
+      const nc = storeNc;
+      const nativeRequest = nc.request;
+      const held = nc.request(probeSubject, "busy", { timeout: 23_000 });
       void held.catch(() => {});
-      const request = await Promise.race([reply.promise, held.then(() => { throw new Error("held request replied before release"); })]);
-      await Promise.race([attempt.promise, lane.lost.then((why) => { throw new Error(why); })]);
+      const request = await bounded(reply.promise, "broker did not deliver the held request");
+      const expiresAt = await bounded(attempt.promise, "store renewal did not start");
       const attemptedAt = Date.now();
-      await Promise.race([proofStarted.promise, lane.lost.then((why) => { throw new Error(why); })]);
+      await bounded(proofStarted.promise, "reader did not reach proof");
       let completed = false;
       const gap = signOn().then(() => { completed = true; });
       void gap.catch(() => {});
@@ -289,22 +304,48 @@ if (process.argv[2] === "__daemon-auth-service") {
         assert.equal(cid(await connz(), "replica-store"), originalStore, "a busy store must remain available during the first renewal attempt");
         await wait(100);
       }
+      await until(() => nc.request !== nativeRequest, "busy store did not enter its last renewal window", 13_000);
+      assert.ok(Date.now() >= expiresAt - 15_000 && Date.now() < expiresAt - 5000);
+      await assert.rejects(nc.request(probeSubject, "must not send", { timeout: 150 }), /deadline elapsed before initial send/);
       request.respond(enc("ok"));
       assert.equal((await held).string(), "ok");
-      let signOns = 1;
-      await until(async () => {
-        await signOn();
-        signOns++;
-        const view = await connz();
-        assert.equal(cid(view, "callout-replica"), laneCid);
-        return !!cid(view, "replica-store") && cid(view, "replica-store") !== originalStore && cid(view, "replica-reader") !== originalReader;
-      }, "both store credentials must renew", 15_000);
-      assert.ok(Date.now() - attemptedAt < 18_000, "the store must renew before its original 24-second credential expires");
-      check("both store credentials renewed on the same callout lane and the sign-on in the proof gap waited", true, { signOns, laneCid });
+      await bounded(storeProofStarted.promise, "store did not reach proof");
+      const rebound = await connz();
+      assert.ok(cid(rebound, "replica-store") && cid(rebound, "replica-store") !== originalStore);
+      let storeGapFinished = false;
+      const storeGap = signOn().then(() => { storeGapFinished = true; });
+      void storeGap.catch(() => {});
+      await until(async () => requests(await connz()) > requests(rebound), "broker did not submit the store proof-gap sign-on", 1200);
+      assert.equal(storeGapFinished, false, "a sign-on during store reproof must not be admitted");
+      releaseStoreProof.resolve();
+      await storeGap;
+      await signOn();
+      const after = await connz();
+      assert.equal(cid(after, "callout-replica"), laneCid);
+      assert.notEqual(cid(after, "replica-reader"), originalReader);
+      assert.ok(Date.now() < expiresAt);
+      check("busy renewal drains before expiry and sign-ons wait for both proofs on the same lane", true, { laneCid });
+
+      await lane.close();
+      const deadlineAttempt = latch<number>();
+      reply = latch<import("@nats-io/transport-node").Msg>();
+      lane = await openCalloutLane(options, {
+        store: { intervalMs: 1200, ttlSeconds: 12, onAttempt: deadlineAttempt.resolve },
+        onConnection: (conn, name) => { if (name === label("replica-store")) storeNc = conn; },
+        holdReplySubject: probeSubject,
+      });
+      const unanswered = storeNc.request(probeSubject, "never answered", { timeout: 18_000 });
+      void unanswered.catch(() => {});
+      await bounded(reply.promise, "broker did not deliver the stuck request");
+      const oldExpiry = await bounded(deadlineAttempt.promise, "deadline renewal did not start");
+      const reason = await bounded(lane.lost, "lane did not end before expiry", oldExpiry - Date.now());
+      check("a stuck request ends the lane before expiry with the renewal reason",
+        /its store credential renewal \(.*refresh deadline elapsed/.test(reason) && Date.now() < oldExpiry, reason);
     } finally {
       releaseProof.resolve();
-      await lane.close();
-      await responder.close();
+      releaseStoreProof.resolve();
+      await lane?.close();
+      await responder?.close();
     }
     const refused = await openCalloutLane(options, { store: { intervalMs: 1200, expireRenewedJwt: true } });
     try {
@@ -317,20 +358,21 @@ if (process.argv[2] === "__daemon-auth-service") {
     const releaseLost = latch<void>();
     const cut = await openCalloutLane(options, {
       reader: { intervalMs: 1200 },
-      beforeReaderProof: async () => { rebinding.resolve(); await releaseLost.promise; },
+      beforeReaderProof: async () => { rebinding.resolve(); await bounded(releaseLost.promise, "loss proof was not released"); },
     });
     const sysUser = createUser();
     const sysJwt = await encodeUser("renewal-kick", sysUser, fromPublic(sys.pub), { pub: { allow: ["$SYS.REQ.SERVER.*.KICK"] }, sub: { allow: ["_INBOX.>"] } }, { signer: fromSeed(enc(sys.signingSeed!)) });
-    const sysNc = await connect({ servers, authenticator: credsAuthenticator(fmtCreds(sysJwt, sysUser)) });
+    let sysNc: Awaited<ReturnType<typeof connect>> | undefined;
     try {
-      await Promise.race([rebinding.promise, cut.lost.then((why) => { throw new Error(why); })]);
+      sysNc = await connect({ servers, authenticator: credsAuthenticator(fmtCreds(sysJwt, sysUser)) });
+      await bounded(rebinding.promise, "reader did not reach reproof before the kick");
       const view = await connz();
       await sysNc.request(`$SYS.REQ.SERVER.${view.server_id}.KICK`, enc(JSON.stringify({ cid: cid(view, "replica-reader") })), { timeout: 5000 });
       const reason = await Promise.race([cut.lost, wait(10_000).then(() => "still serving")]);
       check("a real reader loss during renewal is still a store loss", reason === "its store connection", reason);
     } finally {
       releaseLost.resolve();
-      await sysNc.close();
+      await sysNc?.close();
       await cut.close();
     }
   };
