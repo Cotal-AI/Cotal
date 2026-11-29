@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { jetstreamManager } from "@nats-io/jetstream";
 import {
   SERVICE_ACCESS_TTL_SECONDS, VOID_SCHEMA_DIGEST, canonicalJson, contractDigest, contractRefToHex, contractStoreContext, endpointToken, epAuthBucket, epgateKey, fetchContractArtifact,
-  lifecycleHeadKey, principalKey, recordsBucket, serviceEndpointActor, serviceWitnessDigest, singleDocumentClosure, uidReservationKey,
+  credRowKey, lifecycleHeadKey, principalKey, recordsBucket, serviceEndpointActor, serviceWitnessDigest, singleDocumentClosure, uidReservationKey,
   type ServiceRegistrationWitness, type ServiceUidCustodyV1,
 } from "@cotal-ai/core";
 import { DELIVERY_ADMIN_REQUEST_TIMEOUT_MS } from "../src/delivery-admin.js";
@@ -1880,14 +1880,17 @@ async function cell(f: Fixture, label: string, run: () => Promise<void>) {
     const registerId = rid(), registerDigest = D(`serve register ${registerId}`);
     const proposal = L(await e.register(serviceRegisterHostRequest({ ...sel, engineRequestId: engineId("register", registerId), requestId: registerId, requestDigest: registerDigest, ...compiled })));
     const approval = L(await e.handle(approveReq(f, { proposalId: proposal.proposalId!, revision: proposal.revision! })));
-    if (proposal.state !== "registered" || approval.state !== "approved") throw new Error(`fixture approval failed: ${JSON.stringify({ proposal, approval })}`);
+    if (proposal.state !== "registered" || approval.state !== "approved" || !approval.approval) throw new Error(`fixture approval failed: ${JSON.stringify({ proposal, approval })}`);
     const registered = await serve("register", registerId, null, { register: { ...compiled, artifacts: [manifest, document] } });
     const w = registered.state === "registered" ? registered.witness : undefined;
     c.check("W0 the approved register replayed through serve registers natively and answers the witness", w !== undefined && w.registrationRequestId === registerId, registered);
     if (w === undefined) throw new Error("fixture registration failed");
     const activateId = rid(), activated = await serve("activate", activateId, w);
-    c.check("W0 activate lands the activation CAS and answers current with the root and approval bounds",
-      activated.state === "current" && serviceWitnessDigest(activated.witness) === serviceWitnessDigest(w) && activated.rootExpiresAt > Math.floor(Date.now() / 1000), activated);
+    const root = await f.value(f.auth, credRowKey(approval.approval.assignment.lifecycleUid, w.rootCredentialId)) as { exp: number } | null;
+    c.check("W0 activate preserves the exact expiry when the native root and approval gate agree",
+      activated.state === "current" && serviceWitnessDigest(activated.witness) === serviceWitnessDigest(w)
+      && root !== null && Math.floor(root.exp / 1000) === approval.approval.rootExpiresAt
+      && activated.rootExpiresAt === approval.approval.rootExpiresAt && activated.approvalExpiresAt === approval.approval.approvalExpiresAt, activated);
     const digestOf = (r: { state: string; witness?: ServiceRegistrationWitness }) => (r.witness ? serviceWitnessDigest(r.witness) : undefined);
     const current = (r: { state: string; witness?: ServiceRegistrationWitness }) => r.state === "current" && digestOf(r) === serviceWitnessDigest(w);
 

@@ -927,7 +927,8 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
           if ((await write(ctx, "auth", b.epgate.key, bytes, { revision: g.revision, preimage: g.bytes })) === "moved") continue;
         }
       }
-      return { state: "current", witness: current, snapshot: await snapshotOf(ctx, current), rootExpiresAt: root, approvalExpiresAt: a.approvalExpiresAt };
+      return { state: "current", witness: current, snapshot: await snapshotOf(ctx, current),
+        rootExpiresAt: Math.min(root, a.rootExpiresAt!), approvalExpiresAt: a.approvalExpiresAt };
     }
     return held("contention", ctx.step);
   }

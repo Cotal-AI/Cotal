@@ -71,7 +71,7 @@ export async function effectiveEndpointCaller(registry: LifecycleRegistry, accou
     if (!endpointCapabilitiesWithin({ space, child: { caller, capabilities: grant.capabilities }, parent: { caller, capabilities: authority.callerCeiling } })) continue;
     evidence.push({ assignmentDigest: asg.assignmentDigest, registration: authority.registration, nameRevision: name.revision,
       root: authority.rootCredentialId, rootExpiresAt: root.expiresAt, approval: authority.approvalDigest, parents });
-    expiresAt = Math.min(expiresAt, root.expiresAt, authority.approvalExpiresAt ?? Number.MAX_SAFE_INTEGER);
+    expiresAt = Math.min(expiresAt, root.expiresAt, authority.rootExpiresAt!, authority.approvalExpiresAt ?? Number.MAX_SAFE_INTEGER);
     capabilities.push(...grant.capabilities);
     // The baseline describe grant is class-only. Generic resolve with an exact instance requires
     // the reserved describe row on that same instance, never another endpoint or command.
