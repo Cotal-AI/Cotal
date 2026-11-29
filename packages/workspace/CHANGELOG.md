@@ -1,5 +1,17 @@
 # @cotal-ai/workspace
 
+## 0.185.3
+
+### Patch Changes
+
+- d8ecbea: Report malformed extension contributions as damaged inventory instead of listing unnamed contributions or returning an unknown error. Older inventories that record only command names remain supported.
+- 93503d4: Report a missing or invalid extension version as a damaged inventory entry. Listing extensions no longer blames the installed package for a missing version in the inventory.
+- c7dc5ee: When this account cannot read its saved preferences, the CLI tells you to restore read access instead of suggesting you remove the file. The diagnostic stays local.
+- d302c96: When this account cannot list the prepared spaces folder, the CLI asks you to restore directory access instead of suggesting you remove a record.
+- 23179fa: When your account cannot list the mesh registry directory, the CLI tells you to restore directory access. It no longer suggests removing an intact registry.
+- d9833df: When this account cannot read its saved space selection or adoption marker, the CLI tells you to restore read access so you can keep using the same selection.
+- @cotal-ai/core@0.185.3
+
 ## 0.185.2
 
 ### Patch Changes
