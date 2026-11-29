@@ -172,6 +172,15 @@ export function extensionMutationLockState(): ExtensionMutationLockState {
   return found.state === "active" ? { state: "active", owner: found.owner.pid } : { state: found.state };
 }
 
+/** A regular file blocks the inventory before the manifest itself can be read. */
+export class BlockedExtensionsDirectoryError extends CommandFailure {
+  constructor(dir: string) {
+    super("refused", "CONFLICT", "a file occupies the extensions folder", {
+      target: { path: dir }, remedy: `move ${oneLine(dir)} aside to an unused name, restore the original extensions folder if one existed, then retry`,
+    });
+  }
+}
+
 export class CorruptExtensionsManifestError extends Error {
   readonly diagnosis: string;
   readonly remedy: string;
@@ -209,9 +218,7 @@ export function loadExtensionsManifest(): ExtensionsManifest {
     if (code === "ENOTDIR" && globalConfigDirProblem()) return { extensions: [] };
     if (code === "ENOTDIR" || code === "ENOENT") {
       const dir = dirname(p);
-      if (lstatSync(dir, { throwIfNoEntry: false })?.isFile()) throw new CommandFailure("refused", "CONFLICT", "a file occupies the extensions folder", {
-        target: { path: dir }, remedy: `move ${oneLine(dir)} aside to an unused name, restore the original extensions folder if one existed, then retry`,
-      });
+      if (lstatSync(dir, { throwIfNoEntry: false })?.isFile()) throw new BlockedExtensionsDirectoryError(dir);
       if (code === "ENOENT" && !lstatSync(p, { throwIfNoEntry: false })) return { extensions: [] };
     }
     throw new CorruptExtensionsManifestError(p, (e as Error).message);
