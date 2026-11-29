@@ -72,8 +72,8 @@ const releaseOpenBroker = teardownOnSignal(openBroker, dir);
 
 const HOST_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_") && k !== "FORCE_COLOR" && k !== "NO_COLOR"));
 const env = { ...HOST_ENV, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), COTAL_HOME: join(home, ".cotal"), COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", NO_COLOR: "1" };
-const run = (args: string[], cwd = root, shell = false, preload?: string) => {
-  const r = spawnSync(shell ? "sh" : process.execPath, shell ? args : [...(preload ? ["--import", pathToFileURL(preload).href] : []), BIN, ...args], { cwd, env, encoding: "utf8", timeout: 60_000 });
+const run = (args: string[], cwd = root, shell = false, preload?: string, childEnv: NodeJS.ProcessEnv = env) => {
+  const r = spawnSync(shell ? "sh" : process.execPath, shell ? args : [...(preload ? ["--import", pathToFileURL(preload).href] : []), BIN, ...args], { cwd, env: childEnv, encoding: "utf8", timeout: 60_000 });
   let envelope: Envelope | undefined;
   try { envelope = JSON.parse(r.stdout ?? "") as Envelope; } catch { envelope = undefined; }
   return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "", envelope };
@@ -103,14 +103,14 @@ try {
     const r = run(["send", "-t", absent, "hello", "--space", space, ...style]);
     check(`${label}: an absent recipient is refused, exit 2`, r.status === 2 && r.stderr.includes("TARGET_NOT_FOUND"), shown(r));
     check(`${label}: the refusal begins with Mesh: <space>`, firstLine(r.stderr) === `Mesh: ${space}`, shown(r));
-    check(`${label}: the refusal says what to run next`, r.stderr.includes(`\`cotal who --all --space ${space}${style.length ? " --plain" : ""}\``), shown(r));
+    check(`${label}: the refusal says what to run next`, r.stderr.includes(` who --all --space ${space}${style.length ? " --plain" : ""}\``), shown(r));
   }
 
   const json = run(["send", "-t", absent, "hello", "--space", space, "--json"]);
   check("json: the refusal envelope is TARGET_NOT_FOUND", json.status === 2 && json.envelope?.outcome === "refused" && json.envelope.error?.code === "TARGET_NOT_FOUND", shown(json));
   check("json: the envelope target carries the resolved space and the name", json.envelope?.target?.space === space && json.envelope.target.name === absent, json.envelope?.target);
   check("json: the envelope alone reports the refusal, with nothing on stderr", json.stderr === "", shown(json));
-  check("json: the remedy names the roster and its output format", json.envelope?.error?.remedy?.includes(`\`cotal who --all --space ${space} --json\``) === true, json.envelope?.error);
+  check("json: the remedy names the roster and its output format", json.envelope?.error?.remedy?.includes(` who --all --space ${space} --json\``) === true, json.envelope?.error);
 
   const probeCreds = join(dir, "probe.creds");
   writeFileSync(probeCreds, await mintCreds(auth, newIdentity(), "probe"), { mode: 0o600 });
@@ -181,7 +181,7 @@ try {
       check(`${fault} roster ${flags[0]}: report that the recipient could not be confirmed and store nothing`,
         JSON.parse(readFileSync(trace, "utf8")).events.includes(`observed ${fault}`) && status === 2 && reply.error?.code === "TARGET_UNAVAILABLE"
         && reply.target?.name === name && reply.target.space === space && reply.error.message?.includes(fault) === true
-        && reply.error.remedy?.includes(`cotal who --all --space ${space} --server ${servers} --creds `) === true && reply.error.remedy.includes("observer.creds") && reply.error.remedy.includes(" --json`")
+        && reply.error.remedy?.includes(` who --all --space ${space} --server ${servers} --creds `) === true && reply.error.remedy.includes("observer.creds") && reply.error.remedy.includes(" --json`")
         && before.messages === after.messages && before.last_seq === after.last_seq, { status, reply, before, after });
     }
   }
@@ -195,7 +195,7 @@ CotalEndpoint.prototype.getRoster = function() { appendFileSync(${JSON.stringify
   check("a missing mention on a live observer watch is checked again", existsSync(reads) && readFileSync(reads, "utf8").length > 1, shown(mention));
   check("mention: the roster retry keeps the space, server and credential file",
     mention.status === 2 && mention.envelope?.error?.code === "TARGET_NOT_FOUND" && mention.envelope.target?.space === space &&
-    mention.envelope.error.remedy?.includes(`cotal who --all --space ${space} --server ${servers} --creds `) === true && mention.envelope.error.remedy.includes("observer.creds") && mention.envelope.error.remedy.includes(" --json`"), shown(mention));
+    mention.envelope.error.remedy?.includes(` who --all --space ${space} --server ${servers} --creds `) === true && mention.envelope.error.remedy.includes("observer.creds") && mention.envelope.error.remedy.includes(" --json`"), shown(mention));
   const generalMint = `cotal auth mint <label> --space ${space} --allow-publish general --no-persona --out <file>`;
   for (const [flag, destination, stream] of [
     ["-t", "alice", dmStream(space)], ["-r", "reviewer", taskStream(space)], ["-c", "general", chatStream(space)],
@@ -276,10 +276,12 @@ CotalEndpoint.prototype.getRoster = function() { appendFileSync(${JSON.stringify
   writeFileSync(reads, "");
   const absentOpen = run(["send", "-t", absent, "hello", "--space", openSpace, "--server", openServers, "--json"], empty, false, preload);
   check("open: an absent direct recipient is looked up once in the fixed roster", existsSync(reads) && readFileSync(reads, "utf8") === ".", shown(absentOpen));
-  const rosterCommand = /`cotal (who --all [^`]+)`/.exec(absentOpen.envelope?.error?.remedy ?? "");
-  const roster = rosterCommand && run(rosterCommand[1]!.split(" "), empty);
-  check("open: following the absent-recipient hint lists the unregistered space on its broker",
-    absentOpen.status === 2 && absentOpen.envelope?.error?.code === "TARGET_NOT_FOUND" && roster?.status === 0 && roster.envelope?.target?.space === openSpace, { send: shown(absentOpen), roster: roster && shown(roster) });
+  const noGlobal = { ...env, PATH: "" };
+  const missingMention = run(["send", "-c", "general", "--mention", absent, "hello", "--space", openSpace, "--server", openServers, "--json"], empty, false, undefined, noGlobal);
+  const rosterCommand = /`([^`]+ who --all [^`]+)`/.exec(missingMention.envelope?.error?.remedy ?? "")?.[1];
+  const roster = rosterCommand && spawnSync(rosterCommand, { shell: true, cwd: empty, env: noGlobal, encoding: "utf8", timeout: 60_000 });
+  check("open: the printed roster command lists this space on this broker without a global CLI",
+    absentOpen.status === 2 && absentOpen.envelope?.error?.code === "TARGET_NOT_FOUND" && missingMention.status === 2 && missingMention.envelope?.error?.code === "TARGET_NOT_FOUND" && !!roster && roster.status === 0 && JSON.parse(roster.stdout).target?.space === openSpace);
   const openHistory = run(["history", "general", "--space", openSpace, "--server", openServers, "--json"]);
   const openTexts = (JSON.parse(openHistory.stdout || "{}") as { result?: { items?: { text?: string }[] } }).result?.items?.map((m) => m.text).join("|");
   check("open: its history holds that message", openHistory.status === 0 && openTexts === "first-open", shown(openHistory));
