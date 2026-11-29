@@ -296,6 +296,7 @@ exit 4, rather than a claim that those semantics were checked. If the file is mi
 names the path and asks you to retry with an existing contract file. If you pass a directory,
 `check` names it and asks for a contract file. If the directory contains a regular `contract.json`,
 the refusal shows how to check that file and keeps `--json` or `--plain` if you requested it.
+The terminal instructions from `init` and `check` work from another folder, even when `cotal` is not on `PATH`. An `init --plain` report keeps `--plain` on the suggested check.
 On Windows, for paths containing a backslash, or when a terminal report must escape characters
 in the path, use shell completion to enter the directory and run the suggested command there.
 `check` never selects a file for you.
