@@ -139,7 +139,7 @@ A hand-started Manager on an old copy gets the same qualification as a service. 
 | The same N+1 backend beside per-space hosts and Managers on N | Keep an old seat, connection and pending request active while the new backend handles new work. Verify exact routing, lease ownership, replies and terminal continuity before, during and after overlap. |
 | Two auth callout replicas on different generations for one account | Verify both replicas actually serve requests for the same account through the overlap. Compare expected authorization outcomes and renewal continuity without changing the account's policy or resetting its existing connections. |
 
-Measure the third pair first on a disposable Linux broker. The existing `pnpm smoke:callout-replica` path exercises real replicas but currently loads them from one tree. The mixed-release cell must pin each replica to its own packed release and verify service by both. The first two pairs need exact backend and host artifacts in an authorized equivalent topology. None of the three mixed-generation cells has been measured here.
+Measure the third pair first on a disposable Linux broker. The existing `pnpm --filter @cotal-ai/auth smoke:callout-replica` path exercises real replicas but currently loads them from one tree. The mixed-release cell must pin each replica to its own packed release and verify service by both. The first two pairs need exact backend and host artifacts in an authorized equivalent topology. None of the three mixed-generation cells has been measured here.
 
 ## Release evidence
 
