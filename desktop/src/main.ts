@@ -11,6 +11,7 @@ import { forTerminal, canonicalProvider, activeComputerAccount, catalogRefreshNo
 import { icon, type Icon } from "./icons";
 import { consents, failedDetail, readPlan, reinstallNeeded, renderRepair, resultNotice, resultSteps, signInNeeded, updateNeeded, type RepairPlanView, type RepairResultView } from "./repair";
 import { reportFirstPaint } from "./first-paint";
+import { servicePowerUnconfirmed, stopOutcomeView } from "./model";
 import "./style.css";
 import "./components.css";
 
@@ -214,17 +215,23 @@ async function openInstaller(): Promise<void> {
 let dismissedUpdate = localStorage.getItem("dismissed-update") ?? undefined;
 let trayUpdate: string | undefined;
 let stopNames: string[] | undefined;
+let stopRefusal: ReturnType<typeof stopOutcomeView>;
 let stopReviewGeneration = 0;
 let servicePowerUnknown: "stop" | "start" | undefined;
 function clearStopReview(): void {
   stopNames = undefined;
+  stopRefusal = undefined;
   el("service-confirm-agents").replaceChildren();
 }
 function renderServiceControls(): void {
   const canStop = serviceStatus?.state === "ready";
   const disabled = busy || loginActive || setupActive || appApplyRunning;
   el("service-controls").hidden = servicePowerUnknown === "stop" || !canStop && !stopNames;
-  el("stop-service").hidden = !!stopNames;
+  el("stop-service").hidden = !!stopNames || !!stopRefusal;
+  el("service-stop-refusal").hidden = !stopRefusal;
+  text("service-stop-refusal-copy", stopRefusal?.description ?? "");
+  text("stop-service-retry", stopRefusal?.label ?? "");
+  el<HTMLButtonElement>("stop-service-retry").disabled = disabled || !canStop;
   el("service-confirmation").hidden = !stopNames;
   el<HTMLButtonElement>("stop-service").disabled = disabled || !canStop;
   el<HTMLButtonElement>("service-confirm").disabled = disabled;
@@ -839,7 +846,7 @@ async function request(body: Request): Promise<Record<string, unknown>> {
       void openApprovalPage();
     } catch (error) { refusal(error); }
   };
-  const result = requireResult(await invoke<Frame>("daemon_request", { request: body, onEvent: events }));
+  const result = requireResult(await invoke<Frame>("daemon_request", { request: body, onEvent: events }), body.op === "start" || body.op === "stop");
   if (body.op === "status" || body.op === "setup" || body.op === "repair-apply") await refreshPresence(connected());
   return result;
 }
@@ -1289,7 +1296,15 @@ el("recover").addEventListener("click", () => {
   else if (recovery === "start") void action(async () => {
     clearDetails();
     const result = await request(SERVICE_START).catch((error: unknown) => {
-      if (error instanceof DaemonRefusal && error.native === "NOT_ANSWERING") throw error;
+      if (error instanceof DaemonRefusal && !servicePowerUnconfirmed(error)) {
+        if (error.message) throw error;
+        const code = error.native ?? error.code;
+        const message = code === "TARGET_NOT_FOUND" ? "Cotal couldn't find the installed background service to start it."
+          : code === "TARGET_UNAVAILABLE" ? "Cotal couldn't verify that the background service could start."
+          : code === "CONFLICT" ? "The recorded background service could not be started by this installation."
+          : refusalView(code).description;
+        throw new DaemonRefusal(error.code, message, error.native);
+      }
       return undefined;
     });
     if (result?.state === "start-requested") { await refresh(); if (ready) return; }
@@ -1481,10 +1496,21 @@ async function stopBackgroundService(names?: readonly string[]): Promise<void> {
   const review = stopReviewGeneration;
   await action(async () => {
     const body: Request = names ? { op: "stop", confirm: true, agents: names } : { op: "stop" };
-    const result = await request(body).catch(() => undefined);
-    if (result?.state === "needs-confirm" && Array.isArray(result.agents) && result.agents.every((name): name is string => typeof name === "string" && name.length > 0 && name.length <= 256)) {
+    clearStopReview();
+    let result: Record<string, unknown> | undefined;
+    try { result = await request(body); }
+    catch (error) {
+      const view = stopOutcomeView(error);
+      if (view) {
+        if (review === stopReviewGeneration) {
+          stopRefusal = view;
+          el<HTMLDetailsElement>("service-log").open = false;
+        }
+        return;
+      }
+    }
+    if (result?.state === "needs-confirm" && Array.isArray(result.agents) && result.agents.length && result.agents.every((name): name is string => typeof name === "string" && name.length > 0 && name.length <= 256)) {
       if (review !== stopReviewGeneration) return;
-      if (!result.agents.length) { clearStopReview(); renderServiceControls(); el("stop-service").focus(); return; }
       stopNames = [...result.agents];
       el("service-confirm-agents").replaceChildren(...stopNames.map(name => Object.assign(document.createElement("li"), { textContent: name })));
       el<HTMLDetailsElement>("service-log").open = false;
@@ -1501,8 +1527,10 @@ async function stopBackgroundService(names?: readonly string[]): Promise<void> {
     clearDetails(); notice("");
     await refresh();
   });
+  if (settingsOpen && stopRefusal?.action === "stop") el("stop-service-retry").focus();
 }
 el("stop-service").addEventListener("click", () => void stopBackgroundService());
+el("stop-service-retry").addEventListener("click", () => { if (settingsOpen && stopRefusal?.action === "stop") void stopBackgroundService(); });
 el("service-confirm").addEventListener("click", () => { if (settingsOpen && stopNames) void stopBackgroundService(stopNames); });
 el("service-cancel").addEventListener("click", () => {
   clearStopReview(); renderServiceControls(); el("stop-service").focus();

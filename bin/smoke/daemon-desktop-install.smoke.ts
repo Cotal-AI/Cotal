@@ -54,7 +54,7 @@ interface Frame {
   ok?: boolean;
   line?: string;
   progress?: { step: string; outcome: string; detail: string };
-  error?: { code: string; message: string; remedy?: string; native?: { code: string; detail?: unknown }; detail?: { installed?: boolean } };
+  error?: { code: string; message?: string; remedy?: string; native?: { code: string; detail?: unknown }; detail?: { installed?: boolean } };
   result?: { installed: boolean; status: { state: string; pid: number }; omittedRelativePathEntries?: string[]; text?: string };
 }
 async function requestFrames(target: Isolated, body: string | Record<string, unknown>, timeoutMs = 35_000): Promise<Frame[]> {
@@ -129,6 +129,13 @@ async function checkRestartLog(): Promise<void> {
 }
 
 await checkRestartLog();
+
+const powerRefused = isolated("power-refused");
+assert.deepEqual((await request(powerRefused, "stop")).error, {
+  code: "TARGET_UNAVAILABLE", message: "The running agents could not be read, so the background service was not stopped.",
+});
+assert.deepEqual((await request(powerRefused, "start")).error, { code: "TARGET_NOT_FOUND" });
+assert.deepEqual(operations(powerRefused.calls), [], "neither refusal touches the service manager");
 
 // A real account-shell failure must remain actionable before any service operation: the refusal names the shell,
 // how it ended and its last error output, so the person can fix that startup file.

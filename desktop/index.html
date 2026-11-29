@@ -64,6 +64,7 @@
               <details id="service-log"><summary>Background service log</summary><p class="muted">Recent output from this computer. Review it before sharing.</p><button id="refresh-log" class="text-button" type="button">Refresh log</button><p id="service-log-status" class="muted" role="status"></p><pre id="service-log-text" role="region" tabindex="0" aria-label="Recent background service log"></pre></details>
               <div id="service-controls" hidden>
                 <button id="stop-service" class="text-button" type="button">Stop background service</button>
+                <div id="service-stop-refusal" hidden><p id="service-stop-refusal-copy" role="status"></p><button id="stop-service-retry" class="text-button" type="button"></button></div>
                 <div id="service-confirmation" class="account-confirmation" role="region" aria-labelledby="service-confirm-title" hidden>
                   <h3 id="service-confirm-title" tabindex="-1">Stop background service?</h3>
                   <p>Stopping the background service stops these agents:</p>
