@@ -552,7 +552,7 @@ export function presenceKeySubject(space: string, owner: string, actor: string):
   return `$KV.${presenceBucket(space)}.${principalKey(owner, actor).key}`;
 }
 
-const PRESENCE_STATUSES: Record<PresenceStatus, true> = { idle: true, waiting: true, working: true, offline: true };
+const PRESENCE_STATUSES: Record<PresenceStatus, true> = { idle: true, waiting: true, working: true, asleep: true, offline: true };
 const AGENT_ENDPOINT_FLAGS: readonly (keyof PresenceAgentEndpoint)[] = ["interrupt", "turn", "images", "usage"];
 /** A flag a newer process adds: absent from an older one's record, and a boolean where present. */
 const AGENT_ENDPOINT_LATER_FLAGS: readonly (keyof PresenceAgentEndpoint)[] = ["setModel"];
@@ -577,6 +577,12 @@ function presenceOptionalString(value: unknown): boolean {
  *  cannot identify the participant a refusal prints. */
 export function isPresenceRow(value: unknown, key: string): value is Presence {
   return presenceRowProblem(value, key) === undefined;
+}
+
+/** The status token of an invalid row, when the status is the field the reader rejects. */
+export function unknownPresenceStatus(value: unknown, key: string): string | undefined {
+  if (presenceRowProblem(value, key) !== "status" || !presenceRecord(value)) return undefined;
+  return typeof value.status === "string" ? value.status : undefined;
 }
 
 function presenceRowProblem(value: unknown, key: string): string | undefined {
@@ -835,6 +841,22 @@ export function managerBucket(space: string): string {
  *  space's resources are listed, never swept by prefix. {@link objectStoreStream} is that name. */
 export function artifactBucket(space: string): string {
   return `cotal_artifacts_${token(space)}`;
+}
+
+/** The artifact attachment index: `<channel>.<digestToken>` rows, plus `=d.<digestToken>.<channel>`
+ *  digest-index rows. Written only by the delivery daemon's artifacts service. */
+export function artifactAttachBucket(space: string): string {
+  return `cotal_artattach_${token(space)}`;
+}
+
+/** The artifact possession rows: `<digestToken>.<owner>.<actor>.<lifecycleUid>`. */
+export function artifactPossessBucket(space: string): string {
+  return `cotal_artpossess_${token(space)}`;
+}
+
+/** The artifact commit reservations: `<digestToken>.<owner>.<actor>.<lifecycleUid>`. */
+export function artifactReserveBucket(space: string): string {
+  return `cotal_artreserve_${token(space)}`;
 }
 
 /** Name of one manager instance's **transfer bucket**: the Object Store a carried resume transcript

@@ -1002,7 +1002,8 @@ if (process.platform === "linux") {
     status.status === 4 && status.env?.error?.code === "OPERATION_PARTIAL" && broker?.state === "unknown" &&
       warning?.target?.root === awayRoot && warning?.target?.space === "away" && /member records are missing/.test(warning.message ?? "") &&
       status.env?.result?.selected?.code === "not-started" && /member records are missing/.test(status.env.result.selected.message ?? "") &&
-      status.env?.result?.hints?.some((hint: string) => hint.includes("COTAL_HOME set to the Cotal home the stack was started under")),
+      status.env?.result?.hints?.some((hint: string) => hint.includes("original stack member records")) &&
+      !status.env.result.hints.some((hint: string) => /down --(?:dry-run|yes)/.test(hint)),
     { status: status.status, broker, selected: status.env?.result?.selected, warnings: status.env?.warnings, error: status.env?.error, hints: status.env?.result?.hints });
   removePreparedSpace("away");
   await new Promise((done) => { awayManager.once("exit", done); awayManager.kill("SIGKILL"); });
@@ -1164,6 +1165,14 @@ if (process.platform === "linux") {
   check("whoami names the stopped space and tells how to restart the broker without a Manager",
     identity.status === 0 && /^  server: +stopped$/m.test(identity.stdout) && identity.stdout.includes('"selsecond" is stopped') &&
       restart !== null && identity.stdout.includes(`in ${second}`), shown(identity));
+  writeFileSync(join(second, "start.cotal.js"), 'log("fixture");');
+  const hostedStart = await json(["run", "start", "start.cotal.js", "--space", "selsecond"], second);
+  const localStart = await run(["run", "start", "start.cotal.js", "--space", "selsecond", "--local", "--admit-read", "none", "--admit-publish", "none"], {}, second);
+  const hosting = "Before retrying the hosted workflow start, make sure a Manager can host runs in this space";
+  check("a stopped broker-only space keeps its restart and names the requirement for hosted workflows",
+    refused(hostedStart, 2, "TARGET_UNAVAILABLE") && hostedStart.env?.error?.remedy?.includes("up --no-manager") && hostedStart.env.error.remedy.includes(hosting), shown(hostedStart));
+  check("a local workflow's broker restart does not require a Manager",
+    localStart.status === 2 && localStart.stderr.includes("TARGET_UNAVAILABLE") && localStart.stderr.includes("up --no-manager") && !localStart.stderr.includes(hosting), shown(localStart));
   if (restart?.[1]) {
     const restarted = await json(restart[1].split(" "), second);
     check("the printed restart works with the saved payload below the Manager minimum", restarted.status === 0, shown(restarted));

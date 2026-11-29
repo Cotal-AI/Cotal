@@ -117,7 +117,7 @@ interface CalloutAuthorityDeps {
   /** The registry the issuance rows are written on and endpoint caller rights are read from. */
   registry: LifecycleRegistry;
   /** The proved connect-credential reader. Throws while it is not bound. */
-  reader: () => ConnectReader;
+  reader: () => ConnectReader | Promise<ConnectReader>;
   chat: Pick<ChatSessionAuthority, "isChatPrincipal" | "authorizeConnect">;
   gate: ManagerGateReads;
   /** Leader reads of the sessions store, for session redemption. */
@@ -153,7 +153,7 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
   const recordIssuance = makeNativeIssuanceRecorder(registry, async (t) => {
     refuse();
     await connectArm(t);
-    await authorizeConnectCredential(deps.reader(), t, Date.now);
+    await authorizeConnectCredential(await deps.reader(), t, Date.now);
     if (t.act.view === "session-caller") {
       await verifySessionRedemption({
         jsm: deps.recordsJsm, space,
@@ -190,7 +190,7 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
     authorizeConnect: async (t) => {
       refuse();
       await connectArm(t);
-      await authorizeConnectCredential(deps.reader(), t, Date.now);
+      await authorizeConnectCredential(await deps.reader(), t, Date.now);
     },
     recordIssuance: async (i) => {
       refuse();
@@ -285,6 +285,7 @@ export function serveCallout(nc: CalloutConnection, args: {
   dataAccount: ServiceKeys["dataAccount"];
   issuer: UserTokenIssuer;
   hooks: CalloutAuthority;
+  beforeRelease?: () => void;
   serviceAuthority?: NativeServiceCalloutAuthority;
   limits?: AuthCalloutLimits;
   /** The connect limits, shared with the exchange in the full service. Absent: the callout keeps
@@ -304,6 +305,7 @@ export function serveCallout(nc: CalloutConnection, args: {
     token: { key: issuer.localKeySet(), issuer: issuer.issuer },
     authorizeActor: hooks.authorizeConnect,
     recordIssuance: hooks.recordIssuance,
+    ...(args.beforeRelease ? { beforeRelease: args.beforeRelease } : {}),
     // A chat principal resolves from its closed row (the agent leaf, no role); every other
     // principal from the grant ledger.
     permissionsFor: calloutPermissions(

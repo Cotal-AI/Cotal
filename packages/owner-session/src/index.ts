@@ -1,0 +1,13 @@
+/**
+ * `@cotal-ai/owner-session`: one reader of an agent's session, pure and browser-safe. It decodes and
+ * pairs the frames of a seat's event channel and payload rail, reads a tool call's view, applies the
+ * prompt reader rules of SPEC 13.22, follows what the owner sent to a final state, and composes them
+ * into one session over a transport the host implements. It depends on
+ * `@cotal-ai/core/agent-contract` only.
+ */
+export { decodeFrame, FrameLog, joinHistory, type AguiEventLike, type FrameGap, type FrameMessage, type FramePlane, type SessionFrame } from "./frames.js";
+export { classifyOption, laterState, neutralise, plainOptions, promptRefusal, PromptList, type OptionClass, type PromptCursor } from "./prompts.js";
+export { isFinal, SentTracker, type SentItem, type SentKind, type SentState } from "./sent.js";
+export { NotServed, openSession, OwnerSession, servesOf, type AnswerExtra, type OpenPrompt, type Serves, type SessionState } from "./session.js";
+export { CallRefused, type CallAnswer, type CallOutcome, type ProcessPin, type RailRead, type SeatPresence, type SessionTransport } from "./transport.js";
+export { toolViewOf, toolViews } from "./tool-views.js";

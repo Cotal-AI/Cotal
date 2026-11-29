@@ -139,6 +139,13 @@ for (const args of [
     refusal.status === 1 && refusal.stderr === "" && error?.code === "USAGE_INVALID"
     && error.message === "Unknown option '--no-such-option'" && error.remedy === "drop the unknown option", shown(refusal));
 }
+for (const words of [["sample", "--dry-run"], ["--self", "--force", "--dry-run"], ["--unlisted-stop-option"]]) {
+  const refusal = run(["stop", ...words, "--json"]);
+  const error = parsed(refusal)?.error;
+  check(`stop ${words.join(" ")}: an unrecognized option points to help without suggesting a stop`,
+    refusal.status === 1 && error?.code === "USAGE_INVALID" && error.remedy ===
+      `${words.includes("--dry-run") ? "stop has no dry run; " : ""}no agent was stopped. Run stop with only --help to see its options`, shown(refusal));
+}
 const dashValue = run(["history", "--from", "-bob"]);
 check("an option value that starts with - is given its --name=value form", usageShape(dashValue, /the value of --from starts with "-"/) && /write it as --from=-bob/.test(dashValue.stderr), shown(dashValue));
 if (process.platform !== "win32") {

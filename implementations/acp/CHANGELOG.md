@@ -1,5 +1,25 @@
 # @cotal-ai/acp
 
+## 0.187.0
+
+### Patch Changes
+
+- 5687346: An ACP client thread now draws a tool call from the view the agent publishes with its arguments: its kind, title, files and diffs, also for a tool the thread has no table for. A call with no view, from an agent on an older Cotal or replayed from before views, and the to-do and task tools are drawn as before.
+- 9f3b4a3: Opening an agent in an ACP client with `/open` or a session import now shows its earlier messages even when its tool inputs and results cannot be read; the thread shows those tool calls by name and status and says why. Before, the whole replay failed. The space reads `cotal acp` uses now live in `@cotal-ai/workspace/owner-session`, so other clients can open a space as the owner of its agents without importing the ACP package, and a launch through it can pass connector launch options.
+
+## 0.186.0
+
+### Patch Changes
+
+- e409970: Refuse invalid UTF-8 in T3 Code and Zed settings before setup or update can rewrite unrelated values. Recheck the encoding before replacing the file so a change made after the first read is preserved.
+- 9793d6d: Keep the original operation in the recovery advice for malformed, changed or unwritable Zed and T3 Code settings. A failed update no longer tells the operator to start a separate setup.
+- 6ca1664: Report the shared error code when update cannot refresh client settings due to invalid data or a denied write. Keep settings diagnostics local, leave mixed failures unclassified, and continue refreshing other clients.
+- 04c782f: Show asleep agents in rosters, explain why fresh prompts cannot reach them, and confirm that direct messages are stored without claiming delivery.
+
+## 0.185.4
+
+No changes in this release.
+
 ## 0.185.3
 
 No changes in this release.

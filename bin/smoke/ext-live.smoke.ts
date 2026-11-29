@@ -150,6 +150,18 @@ const goodFixture = fixture("local extension", GOOD, { name: "cotal-ext-fixture"
 ok("ext list starts empty", /No extensions installed\./.test(cotal(["ext", "list"]).stdout));
 
 {
+  const inventory = () => existsSync(manifestPath) ? readFileSync(manifestPath, "utf8") : undefined;
+  const before = inventory();
+  for (const setting of ["package_lock_only", "dry_run"]) {
+    const r = cotal(["ext", "add", goodFixture], { extraEnv: { [`npm_config_${setting}`]: "true", npm_config_offline: "true" } });
+    ok(`${setting}: npm success without package files gives recovery advice and keeps the inventory unchanged`,
+      r.status === 5 && r.stderr.includes("OPERATION_FAILED") && r.stderr.includes("npm completed without installing cotal-ext-fixture") &&
+      r.stderr.includes("package-lock-only") && r.stderr.includes("dry-run") &&
+      !r.stderr.includes("unexpected version") && !existsSync(installedPkg) && inventory() === before, r.stderr.slice(-400));
+  }
+}
+
+{
   const core = "@cotal-ai/core";
   const { version } = JSON.parse(readFileSync(join(hostPackageDir(core), "package.json"), "utf8")) as { version: string };
   const name = "demo-wrong-peer";

@@ -71,6 +71,17 @@ const gate = (positionals: string[], values: Record<string, string | boolean> = 
   }
 }
 
+// A run ID can itself look like a flag. Parse the printed retry without injecting any options.
+{
+  const run = registry.all<Command>("command").find(cmd => cmd.name === "run")!;
+  for (const flag of ["json", "plain"] as const) {
+    const got = gate(["check", "--help"], { file: "edited.js", space: "demo", [flag]: true });
+    const words = isCommandFailure(got) && got.remedy?.match(/`cotal run ([^`]+)`/)?.[1];
+    const retry = words && workflowArguments(parseCommandArgs(run, words.split(" ")));
+    c(`the --${flag} correction still checks the run named --help`, !!retry && retry.verb === "migrate" && retry.a === "--help" && retry.values.file === "edited.js" && retry.values.space === "demo" && !retry.values[flag]);
+  }
+}
+
 // Local answers need their explicit answerer before any plane is opened, in every output mode.
 {
   const modes: Record<string, string | boolean>[] = [{}, { json: true }, { plain: true }];
@@ -145,6 +156,19 @@ const gate = (positionals: string[], values: Record<string, string | boolean> = 
   const schemaRefusal = (got: unknown, says: string) =>
     isCommandFailure(got) && got.outcome === "refused" && got.code === "SCHEMA_INVALID" && got.message.includes(says) && got.message.includes("nothing was sent");
   const answerWith = (value: string) => gate(["answer", "run-0", "/checkpoint:probe#0"], { value });
+  for (const verb of ["answer", "amend"]) {
+    const positionals = [verb, "run-0", "/checkpoint:probe#0"];
+    const options = { space: "usage", json: true };
+    const value = "private-answer";
+    const got = gate(positionals, { ...options, value });
+    c(`${verb} gives a correction for malformed JSON without echoing the value`,
+      usageRefusal(got, "--value must be valid JSON") && isCommandFailure(got) && got.selfContained === true &&
+      (got.remedy ?? "").includes('replace only the value of --value') && (got.remedy ?? "").includes('`"yes"`') &&
+      !`${got.message} ${got.remedy}`.includes(value), got);
+    const retry = gate(positionals, { ...options, value: JSON.stringify(value) });
+    c(`${verb} accepts the corrected JSON string with the same target and output options`,
+      !(retry instanceof Error) && retry.verb === verb && retry.values.space === options.space && retry.values.json === true, retry);
+  }
   const duplicate = answerWith('{"a":1,"a":2}');
   c("an answer value that names a key twice is refused SCHEMA_INVALID", schemaRefusal(duplicate, '--value names "a" twice in one object'), duplicate);
   const huge = answerWith('{"n":[1e999]}');

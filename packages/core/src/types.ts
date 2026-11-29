@@ -54,11 +54,12 @@ export interface AgentCard {
  * - `idle`: connected, no active task
  * - `waiting`: blocked — awaiting input, approval, or a peer
  * - `working`: actively executing a task / in a turn
+ * - `asleep`: addressable under the same lifecycle, but not running
  * - `offline`: disconnected or heartbeat lapsed (derived by observers, not self-set while live)
  */
-export type PresenceStatus = "idle" | "waiting" | "working" | "offline";
+export type PresenceStatus = "idle" | "waiting" | "working" | "asleep" | "offline";
 
-/** Closed, provider-neutral categories a connector may relay from its harness's native signal. */
+/** Closed, provider-neutral categories for a reported presence condition. */
 export type PresenceConditionCode =
   | "rate_limit"
   | "overloaded"
@@ -74,12 +75,12 @@ export type PresenceConditionCode =
   | "input"
   | "failed";
 
-/** A condition the harness reported. Connectors relay it and never infer one from absence. */
+/** A condition reported by the harness or the seat's own exchange. Never inferred from absence. */
 export interface PresenceCondition {
   code: PresenceConditionCode;
   /** The harness's native value, preserved verbatim. */
   source?: string;
-  /** Free-text detail reported by the harness. */
+  /** Free-text detail describing the reported condition. */
   message?: string;
   /** Epoch ms when this condition began. */
   since?: number;
@@ -127,6 +128,8 @@ export interface Presence {
    *  Advisory observability, never authority (authority is the ledger/broker grants). */
   lifecycleUid?: string;
   status: PresenceStatus;
+  /** Start of the current sleep, in epoch milliseconds. Present only on an asleep record. */
+  sleep?: { at: number };
   /** The process that publishes this record, with its observed start. Status, activity, heartbeats
    *  and reconnects inside the process leave it unchanged; a new process publishes a new one. An
    *  offline record keeps it to name the process that went away, so it dates a running duration
@@ -391,6 +394,40 @@ export interface MembershipSnapshot {
   members: MembershipEntry[];
 }
 
+/** What a tool call does, as a client groups it: ACP's tool kinds (SPEC 13.19). */
+export type ToolViewKind = "read" | "edit" | "delete" | "move" | "search" | "execute" | "think" | "fetch" | "switch_mode" | "other";
+
+/** A file a tool call reads or changes, with the line it starts at when the call names one. */
+export interface ToolViewLocation {
+  /** At most 4096 code points, never empty. */
+  path: string;
+  /** 1-based. */
+  line?: number;
+}
+
+/** One file edit a tool call makes, as the call's own arguments state it. `oldText` is null for a
+ *  file the call writes whole, and `newText` is empty for one it deletes. */
+export interface ToolViewDiff {
+  /** At most 4096 code points, never empty. */
+  path: string;
+  oldText: string | null;
+  newText: string;
+}
+
+/**
+ * How one tool call reads to a person (SPEC 13.19): `cotal.view` on that call's `TOOL_CALL_ARGS`
+ * event on the payload rail. A connector builds it from the call's own arguments only. Closed: no
+ * other key is allowed at any level. A title is at most 256 code points, a view names at most 64
+ * locations and carries at most 64 diffs, and the whole view is at most 1 MiB as JSON.
+ */
+export interface ToolView {
+  kind: ToolViewKind;
+  /** One line for the call, never empty. */
+  title: string;
+  locations?: ToolViewLocation[];
+  diffs?: ToolViewDiff[];
+}
+
 /** Reverse-DNS extension part kind, e.g. `com.acme.snapshot`.
  * @pattern ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ */
 export type ExtensionPartKind = `${string}.${string}`;
@@ -498,6 +535,7 @@ export type DmHistoryRead =
 
 export type PresenceEvent =
   | { type: "join"; presence: Presence }
+  /** Includes a first-seen sleeper, so the receiving roster can insert the full row. */
   | { type: "update"; presence: Presence }
   | { type: "offline"; presence: Presence };
 

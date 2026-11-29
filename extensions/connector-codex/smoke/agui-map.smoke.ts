@@ -280,6 +280,19 @@ const kinds = (evts: AguiEvent[]): Record<string, number> => {
   c("shape:toolCallId is the NATIVE call_id, not a synthesized key", res.toolCallId === "call-9", { toolCallId: res.toolCallId });
   c("shape:TOOL_CALL_RESULT carries the messageId every connector owes, derived from the call id", res.messageId === "res:call-9", { messageId: res.messageId });
 
+  const viewed = replay([
+    start,
+    { timestamp: ts, type: "response_item", payload: { type: "function_call", call_id: "v-exec", name: "exec_command", arguments: '{"cmd":"npm test","workdir":"/w"}' } },
+    { timestamp: ts, type: "response_item", payload: { type: "custom_tool_call", call_id: "v-patch", name: "apply_patch", input: "*** Begin Patch\n*** Update File: a.ts\n@@\n-old\n+new\n*** End Patch" } },
+    { timestamp: ts, type: "response_item", payload: { type: "function_call", call_id: "v-plan", name: "update_plan", arguments: '{"plan":[{"step":"x","status":"pending"}]}' } },
+    done,
+  ]).events as unknown as { type: string; toolCallId?: string; cotal?: { view?: unknown } }[];
+  const directView = (id: string) => viewed.find((e) => e.type === "TOOL_CALL_ARGS" && e.toolCallId === id)?.cotal?.view;
+  c("view:exec_command's ARGS carries its command", JSON.stringify(directView("v-exec")) === JSON.stringify({ kind: "execute", title: "npm test" }), directView("v-exec"));
+  c("view:a custom apply_patch reads its bare patch envelope", JSON.stringify(directView("v-patch")) === JSON.stringify({
+    kind: "edit", title: "Edit a.ts", locations: [{ path: "a.ts" }], diffs: [{ path: "a.ts", oldText: "old", newText: "new" }] }), directView("v-patch"));
+  c("view:update_plan carries no view, and no other event carries one", directView("v-plan") === undefined && viewed.every((e) => e.type === "TOOL_CALL_ARGS" || e.cotal?.view === undefined));
+
   // The result marker rides in the same unit as the result, so a read that starts with the output
   // still holds a public event. `isError` comes only from an end record the mapper saw for the call.
   const markerOf = (u: { events: AguiEvent[] } | null) => u?.events.find((e) => (e as { type: string; name?: string }).type === "CUSTOM") as { name: string; value: Record<string, unknown> } | undefined;
@@ -470,6 +483,11 @@ const kinds = (evts: AguiEvent[]): Record<string, number> => {
   c("code-mode:an MCP call is a call to its tool with its arguments and result",
     started.some((e) => e.toolCallId === "exec-mcp" && e.toolCallName === "cotal_status") && JSON.stringify(argsOf("exec-mcp")) === JSON.stringify({ state: "working" }) && resultOf("exec-mcp")?.content === "status set", { args: argsOf("exec-mcp"), result: resultOf("exec-mcp") });
   c("code-mode:a direct call's item adds no second call", started.filter((e) => e.toolCallId === "toolu_1").length === 1, started);
+  const viewOf = (id: string) => (evs.find((e) => e.type === "TOOL_CALL_ARGS" && e.toolCallId === id) as { cotal?: { view?: unknown } } | undefined)?.cotal?.view;
+  c("view:a script's command carries an execute view", JSON.stringify(viewOf("exec-cmd")) === JSON.stringify({ kind: "execute", title: "cat notes.txt" }), viewOf("exec-cmd"));
+  c("view:a script's file change carries its diff from Codex's change list", JSON.stringify(viewOf("exec-patch")) === JSON.stringify({
+    kind: "edit", title: "Edit /w/work/notes.txt", locations: [{ path: "/w/work/notes.txt" }], diffs: [{ path: "/w/work/notes.txt", oldText: "alpha\nbeta", newText: "alpha\ngamma" }] }), viewOf("exec-patch"));
+  c("view:an MCP call carries no view", viewOf("exec-mcp") === undefined && viewOf("toolu_1") === undefined);
   c("code-mode:brackets legal", R.bracketError === null, R.bracketError);
 }
 

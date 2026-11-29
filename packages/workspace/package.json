@@ -1,7 +1,7 @@
 {
   "name": "@cotal-ai/workspace",
   "description": "Cotal machine-local operator and client-surface layer: the ~/.cotal mesh registry, target resolution, preflight, on-disk auth-path I/O, the command-copy renderer, and the live space model (`MeshView`), observer, manager control calls, managed-launch request, chat session and terminal attach that terminal surfaces share — operator concerns over a local checkout, kept separate from the wire protocol in @cotal-ai/core.",
-  "version": "0.185.3",
+  "version": "0.187.0",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -47,6 +47,10 @@
     "./attach": {
       "types": "./dist/attach/index.d.ts",
       "import": "./dist/attach/index.js"
+    },
+    "./owner-session": {
+      "types": "./dist/owner-session/index.d.ts",
+      "import": "./dist/owner-session/index.js"
     }
   },
   "scripts": {

@@ -11,7 +11,7 @@ import { SERVICE_ENDPOINT_USAGE, serviceEndpointHostCall, type ServiceEndpointVa
  */
 import * as prompts from "@clack/prompts";
 import { assertDerivedOwnerToken, assertLifecycleToken, assertValidChannel, assertValidOwnerToken, assertValidRole, registry, resolveAuthProvider, resolveSpaceCatalogConsumer, type Command, type FlagSpec, type ParsedArgs, type SecretStore, type Subcommand } from "@cotal-ai/core";
-import { CommandFailure, resolvePreference, STORE_CONTENTS, storeContentsText, credentialMintFlags, validateCredentialMintArguments, validateCredentialRevokeArguments, exportSpaceSigner, signerExportFlags, validateSignerExportInput, inputDisabledByFlag, isWorkspaceTargetError, resolveMeshTarget, targetErrorCode, spaceFlag, isCommandFailure, oneLine, boundedValue, SHOWN_VALUE_MAX, jsonFlag, plainFlag, presentationOf, renderReport, writeResult, findCotalRoot, getSpaceAuth, homeCotalDir, keptCatalogCredentials, loadMeshes, removeCatalogAccount, untilInputEnds, userAuthStateDir, deprecatedDaemonEntry, workspaceErrorParts, workspaceSecretStore, type CredentialAction, type MeshEntry, type MeshTarget, type RefusalCode } from "@cotal-ai/workspace";
+import { codeSpan, CommandFailure, resolvePreference, STORE_CONTENTS, storeContentsText, credentialMintFlags, validateCredentialMintArguments, validateCredentialRevokeArguments, exportSpaceSigner, signerExportFlags, validateSignerExportInput, inputDisabledByFlag, isWorkspaceTargetError, resolveMeshTarget, targetErrorCode, spaceFlag, isCommandFailure, oneLine, boundedValue, SHOWN_VALUE_MAX, jsonFlag, plainFlag, presentationOf, renderReport, writeResult, findCotalRoot, getSpaceAuth, homeCotalDir, keptCatalogCredentials, loadMeshes, removeCatalogAccount, untilInputEnds, userAuthStateDir, deprecatedDaemonEntry, workspaceErrorParts, workspaceSecretStore, type CredentialAction, type MeshEntry, type MeshTarget, type RefusalCode } from "@cotal-ai/workspace";
 import {
   type DeviceLoginPrompt,
   stageIdpSession,
@@ -505,6 +505,16 @@ async function runServiceEndpoint(args: ParsedArgs, target: AuthTarget): Promise
   });
 }
 
+function managedRevokeRemedy(row: ActorRow, space: string): string {
+  const spaceArg = `--space${space.startsWith("-") ? "=" : " "}'${space.replaceAll("'", "'\\''")}'`;
+  switch (row.custody?.kind) {
+    case "local-manager": return codeSpan(`cotal stop ${row.actor} ${spaceArg}`);
+    case "remote-manager": return codeSpan(`cotal stop ${row.actor} --on ${row.custody.instanceId} ${spaceArg}`);
+    case "foreground": return "If this foreground launch is still running, exit it normally. No command revokes a grant left by a killed foreground launch, and the grant does not expire.";
+    default: return "Ask the space operator to identify the launch that owns this grant.";
+  }
+}
+
 /** A grant read or change, `auth grants|grant|revoke` or its `actor list|grant|revoke` spelling, at
  *  the target {@link localAuthTarget} resolved, once {@link validateGrantUsage} has passed. */
 async function runActor(args: ParsedArgs, target: AuthTarget, command: "auth" | "actor"): Promise<void> {
@@ -551,6 +561,7 @@ async function runActor(args: ParsedArgs, target: AuthTarget, command: "auth" | 
         retired = await retireInteractiveActorLifecycle(dir, space, current, "re-grant");
       }
       mutationAttempted = true;
+      const managed = current === undefined ? findManagedActor(dir, owner, actor) : undefined;
       const grantRow = {
         owner,
         actor,
@@ -561,12 +572,17 @@ async function runActor(args: ParsedArgs, target: AuthTarget, command: "auth" | 
         ...(values.label ? { label: values.label } : {}),
         ...(values.parent ? { parent: values.parent } : {}),
       };
-      // The re-read, the decision and the write are one transaction. The row read before the lock
-      // must still be there: the one whose lifecycle just retired, or no row at all. A grant that
-      // landed while this one waited for the lock is never overwritten.
+      // The re-read, the decision and the write are one transaction. A first grant needs an empty
+      // name, and a re-grant needs the interactive row whose lifecycle just retired. Neither can
+      // overwrite a grant that landed while it waited for the lock.
       const row = withManagedGrantTransaction(dir, (tx) => {
         const read = tx.read(owner, actor);
         if (current === undefined) {
+          if (managed && read?.kind === "managed-agent" && read.lifecycleUid === managed.lifecycleUid
+            && read.tokenHash === managed.tokenHash && read.grantedAt === managed.grantedAt)
+            throw new CommandFailure("refused", "CONFLICT", `"${owner}/${actor}" is a managed agent, and its grant belongs to its spawn lifecycle. Nothing was written.`, {
+              target: { space, owner, actor }, remedy: "Choose an unused actor name for the interactive grant.",
+            });
           if (read !== undefined)
             throw new CommandFailure("refused", "CONFLICT", `cannot grant "${owner}/${actor}": another grant for this actor landed while this one waited; nothing was written`, { target: { space, owner, actor }, remedy: "re-read `cotal actor list`, then retry" });
         } else {
@@ -612,8 +628,13 @@ async function runActor(args: ParsedArgs, target: AuthTarget, command: "auth" | 
       const owner = await resolveGrantOwner(st, values, "nothing was revoked");
       const current = findInteractiveActor(dir, owner, actor);
       if (!current) {
-        if (findManagedActor(dir, owner, actor))
-          throw new Error(`${owner}.${actor} is a managed agent - its grant lives with its process: stop it if manager-owned (\`cotal stop --name ${actor}\`), or if it was a killed foreground spawn, respawn the same name (\`cotal spawn\`) to rotate the grant`);
+        const managed = findManagedActor(dir, owner, actor);
+        if (managed) {
+          throw new CommandFailure("failed", "OPERATION_FAILED", `"${owner}/${actor}" is a managed agent, and its row belongs to its spawn lifecycle. Nothing was revoked.`, {
+            target: { space, actor },
+            remedy: managedRevokeRemedy(managed, space),
+          });
+        }
         writeResult(presentationOf(args.values), { command, target: { space, owner, actor }, result: { kind: "actor-revoke", revoked: false, liveConnections: "not-checked" }, noOp: true }, () => ({ sections: [{ title: "No grant to revoke", blocks: [{ kind: "fields", rows: [["Principal", `${owner}.${actor}`], ["Space", space]] }, { kind: "lines", lines: ["No interactive grant was found. No live-connection result is implied."] }] }] }));
         return;
       }
@@ -869,7 +890,7 @@ function validateGrantUsage(command: "auth" | "actor", mode: string | undefined,
 
 /** The ledger capabilities a grant's `--scope` may name, besides `role:<role>`: what the auth
  *  service, the manager and the views check a row's scope for. */
-const GRANT_CAPABILITIES = ["admin", "run", "spawn", "supervise"] as const;
+const GRANT_CAPABILITIES = ["admin", "artifacts", "run", "spawn", "supervise"] as const;
 
 function isGrantCapability(scope: string): boolean {
   if ((GRANT_CAPABILITIES as readonly string[]).includes(scope)) return true;

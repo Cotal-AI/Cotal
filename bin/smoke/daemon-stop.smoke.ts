@@ -161,6 +161,14 @@ if (process.platform === "linux") {
   const marked = run("stop", ["--yes"]);
   const markedStatus = run("status");
   check("a stop writes a private marker and status reads it", marked.status === 0 && existsSync(marker) && (lstatSync(marker).mode & 0o777) === 0o600 && (markedStatus.doc?.error?.message ?? "").includes("You stopped the background service"), markedStatus.doc?.error);
+  const markedContext = readFileSync(contextFile, "utf8");
+  writeFileSync(contextFile, JSON.stringify({ ...JSON.parse(markedContext), failShowEnvironment: true }));
+  const managerDown = run("status");
+  writeFileSync(contextFile, markedContext);
+  const next = managerDown.doc?.error?.remedy ?? "";
+  check("intentional stop with no reachable user manager keeps the stop message and points to a login session, not start",
+    managerDown.status === 2 && managerDown.doc?.error?.message === "You stopped the background service. It stays installed."
+    && next.includes("run from a logged-in session") && !next.includes("cotal daemon start"), managerDown.doc?.error);
   const removed = run("uninstall", ["--yes"]);
   check("uninstall removes the person-stop marker", removed.status === 0 && !existsSync(marker), removed.doc);
   writeFileSync(marker, "\n", { mode: 0o600 });

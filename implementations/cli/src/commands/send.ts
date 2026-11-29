@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   resolvePeer,
+  sleepingDmNotice,
   assertValidName,
   assertValidRole,
   isPublishPermissionDenied,
@@ -34,13 +35,15 @@ import {
 import { CLI_USER_ACTOR, CommandFailure, agentGrants, checkServer, codeSpan, connectOrThrow, connectSpace, endpointAuth, recordOperationSpace, jsonFlag, plainFlag, presentationOf, writeResult, targetFlags, userAuthStateDir, workspaceSecretStore, type Connection, type ConnectFlags, type OutputWarning, concreteChannelProblem, offlineRecipientNotice, payloadRefused, spaceStreamsExpected } from "@cotal-ai/workspace";
 import { DIAL_TIMEOUT_MS } from "@cotal-ai/workspace/control";
 import { completedFlagValue, completingFlagValue } from "../lib/completion.js";
-import { batchedRead, openTransient, streamGoneAt } from "../lib/transient.js";
+import { batchedRead, openTransient, streamStateAt } from "../lib/transient.js";
 import { streamsAbsent } from "../lib/space-streams.js";
 import { listDeclaredChannels, listDeclaredRoles } from "../lib/personas.js";
 import { personaCatalog } from "../lib/persona-files.js";
-import { brokerStoreWrite, recordedStore, storeRefusedWrite, storeWriteRepair } from "../lib/broker-store-health.js";
+import { brokerStoreWrite, recordedStoreAtBroker, storeRefusedWrite, storeWriteRepair, storeWriteRestart } from "../lib/broker-store-health.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { UnusableFile } from "../lib/unusable-file.js";
+import { displayCmd } from "../lib/self-exec.js";
+import { localDiagnostic } from "../telemetry.js";
 
 /**
  * One explicit --to, --channel or --role chooses the native delivery mode. The command
@@ -304,7 +307,8 @@ function identityLabel(candidate: PeerCandidate, p: Presence | undefined): strin
 
 async function directPeer({ ep, space, readOnce }: Awaited<ReturnType<typeof openTransient>>, name: string, use: "to" | "mention", values: Values): Promise<Presence> {
   // Only a live watch can gain a participant after the initial lookup.
-  for (let attempt = 0; attempt < 20; attempt++) {
+  for (let attempt = 0; attempt < (readOnce ? 1 : 20); attempt++) {
+    if (attempt > 0) await delay(100);
     try {
       const peer = resolvePeer(ep.getRoster(), name);
       if (peer) return peer;
@@ -313,11 +317,13 @@ async function directPeer({ ep, space, readOnce }: Awaited<ReturnType<typeof ope
       const roster = ep.getRoster();
       throw new CommandFailure("refused", "TARGET_AMBIGUOUS", "several participants have this name", { target: { space, name, candidates: error.candidates }, remedy: sharedNameRemedy(use, error.candidates.map((candidate) => identityLabel(candidate, roster.find((p) => p.card.id === candidate.id)))) });
     }
-    if (readOnce) break;
-    await new Promise((resolve) => setTimeout(resolve, 100));
   }
   const output = presentationOf(values);
-  const roster = ["cotal who --all", ...targetOptions({ ...values, space }), ...(output === "rich" ? [] : [`--${output}`])].join(" ");
+  const roster = [displayCmd({ fromAnyFolder: true }), "who --all", ...targetOptions({ ...values, space }), ...(output === "rich" ? [] : [`--${output}`])].join(" ");
+  if (!readOnce) {
+    const { state } = ep.presenceView();
+    if (state !== "current") throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `the live participant list is ${state}, so the recipient could not be confirmed; nothing was sent`, { target: { space, name }, remedy: `check the participant list with ${codeSpan(roster)}, then retry when it is current` });
+  }
   throw new CommandFailure("refused", "TARGET_NOT_FOUND", "no matching participant was found in the authorized presence view", { target: { space, name }, remedy: `list the participants with ${codeSpan(roster)}, then use one name or full identity` });
 }
 
@@ -330,11 +336,13 @@ const ROSTER_MS = 2_000;
 async function unheldRole(ep: Awaited<ReturnType<typeof openTransient>>["ep"], role: string, target: { space: string }): Promise<OutputWarning | undefined> {
   await ep.waitForPresenceSnapshot(ROSTER_MS);
   if (ep.presenceView().state !== "current") return undefined;
-  const held = [...new Set(ep.getRoster().flatMap((p) => p.status !== "offline" && p.card.role ? [p.card.role] : []))].sort();
+  const roster = ep.getRoster();
+  const held = [...new Set(roster.flatMap((p) => p.status !== "offline" && p.status !== "asleep" && p.card.role ? [p.card.role] : []))].sort();
   if (held.includes(role)) return undefined;
   const nearest = closestRole(role, held);
   const hint = nearest !== undefined ? `Did you mean ${nearest}? It is the closest role a present participant holds.`
-    : held.length ? `Present participants hold ${held.join(", ")}.` : "No participant is present.";
+    : held.length ? `Present participants hold ${held.join(", ")}.`
+    : roster.some((p) => p.status === "asleep") ? "No running participant holds a role." : "No participant is present.";
   return { code: "ROLE_NOT_HELD", target: { ...target, heldRoles: held, nearest: nearest ?? null }, message: `No present participant holds role ${role}; the message waits on that role's queue until one takes it. ${hint}` };
 }
 
@@ -362,14 +370,16 @@ function editDistance(a: string, b: string): number {
 /** JetStream answers 10023, insufficient resources, to a write while its file store holds more than
  *  its cap, and stores nothing. The refusal names the store and cap this machine records for the
  *  space's broker. */
-function storeFullRefusal(error: unknown, root: string | undefined, space: string, target: unknown): CommandFailure | undefined {
+function storeFullRefusal(error: unknown, connection: Connection, target: unknown): CommandFailure | undefined {
   if (!storeRefusedWrite(error)) return undefined;
-  let store: ReturnType<typeof recordedStore> | undefined;
-  try { store = root ? recordedStore(root, space) : undefined; } catch { store = undefined; }
-  return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the broker's JetStream store${store ? ` ${store.path}` : ""} is full${store?.cap !== undefined ? ` at its --max-file-store cap of ${store.cap} bytes` : ""}, so it refused the message; nothing was stored`, {
+  const { root, space, server } = connection;
+  let store: ReturnType<typeof recordedStoreAtBroker>;
+  try { store = root ? recordedStoreAtBroker(root, space, server) : undefined; } catch { store = undefined; }
+  const failure = new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the broker's JetStream store${store ? ` ${store.path}` : ""} is full${store?.cap !== undefined ? ` at its --max-file-store cap of ${store.cap} bytes` : ""}, so it refused the message; nothing was stored`, {
     target, native: { code: "10023" },
-    remedy: `make room with \`cotal history clear --yes\`, which purges this space's channel history (--dms also purges its direct messages), then send again${store?.cap !== undefined ? "; to raise the cap afterwards, run `cotal down` and `cotal up --max-file-store <bytes>`" : ""}`,
+    remedy: "increase JetStream storage capacity on the selected broker, or ask its operator to do so, then retry the original send",
   });
+  return store ? localDiagnostic(failure) : failure;
 }
 
 /** An explicit file is never replaced automatically. The default identity only helps if it can
@@ -479,13 +489,16 @@ export async function send(args: ParsedArgs): Promise<void> {
   let failure: unknown;
   try {
     // A channel post is stored on the chat stream, a direct message on the DM stream, and a role
-    // send on the task stream. Confirmed absence of that stream refuses before publication. An
-    // unread check does not refuse, and a direct message is not refused because the chat stream is gone.
-    // An open space that runs elsewhere gets its streams from its first participant, and this send
-    // may be that participant, as a chat session is when it starts (#7045).
+    // send on the task stream. Refuse known blockers on that stream before publication. If the
+    // read failed, only the publish can establish storage. An open space that runs elsewhere
+    // gets its streams from its first participant, which may be this send (#7045).
     const storedOn = input.mode === "msg" ? chatStream(space) : input.mode === "dm" ? dmStream(space) : taskStream(space);
     if (spaceStreamsExpected(space, connection.mode)) {
-      if (await streamGoneAt(connection, storedOn)) throw streamsAbsent(connection);
+      const state = await streamStateAt(connection, storedOn);
+      if (state === "missing") throw streamsAbsent(connection);
+      if (state === "no-publish-ack") throw new CommandFailure("refused", "UNSUPPORTED", "the destination stream has publish acknowledgements disabled; no message was sent", {
+        target, remedy: "ask the broker operator to enable publish acknowledgements on the destination stream (`no_ack: false`), then retry the original send",
+      });
     } else if (!connection.creds && !connection.bearer) await ep.ensureOpenSpaceStreams();
     const rest = await bodyRest(body, ep.maxPayload, refusal);
     if ("over" in rest) throw tooLarge(ep.maxPayload, rest.over, target);
@@ -540,18 +553,21 @@ export async function send(args: ParsedArgs): Promise<void> {
           target, remedy: values.creds === undefined ? useAuthorized : `${useOperator(space)}, or ${useAuthorized}`,
         });
       }
-      const full = storeFullRefusal(error, connection.root, space, target);
+      const full = storeFullRefusal(error, connection, target);
       if (full) throw full;
       // Later stream absence cannot rule out storage before an acknowledgement was lost.
       // A broker sends nothing back for a stream it cannot write, so its own log here may name why.
       const store = connection.root ? brokerStoreWrite(connection.root, space) : undefined;
       if (store?.state === "write-failed") {
         const repair = storeWriteRepair(store, connection.root, space);
-        throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `No storage acknowledgement was established, and the broker logged a store write failure at ${store.at}: ${store.cause}${store.path ? ` (${store.path})` : ""}. The message was probably not stored; it was not retried.`, { target, remedy: `${repair[0]!.toUpperCase()}${repair.slice(1)}, then restart the broker with \`cotal down\` and \`cotal up\` before sending again.${store.jetStreamDisabled ? " The broker disabled JetStream, so if `cotal down` refuses because the manager's stop cannot be recorded, it names the manager process to end on this host first." : ""}` });
+        const restart = storeWriteRestart(connection.root, space, connection.server);
+        throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `No storage acknowledgement was established, and the broker logged a store write failure at ${store.at}: ${store.cause}${store.path ? ` (${store.path})` : ""}. The message was probably not stored; it was not retried.`, { target, remedy: `${repair[0]!.toUpperCase()}${repair.slice(1)}, then restart the broker with \`cotal down\` and \`${restart}\` before sending again.${store.jetStreamDisabled ? " The broker disabled JetStream, so if `cotal down` refuses because the manager's stop cannot be recorded, it names the manager process to end on this host first." : ""}` });
       }
       throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "No storage acknowledgement was established. The message may have been stored; it was not retried.", { target, remedy: "Inspect the destination before sending again. The native publisher did not return a message identifier." });
     }
     if (peer) {
+      const asleep = sleepingDmNotice(peer.status);
+      if (asleep) warnings.push({ code: "RECIPIENT_ASLEEP", target, message: asleep });
       if (peer.status === "offline") warnings.push({ code: "RECIPIENT_OFFLINE", target, message: offlineRecipientNotice(peer.card.name) });
     } else if (input.mode === "ask") {
       const unheld = await unheldRole(ep, input.target, target);
@@ -567,7 +583,9 @@ export async function send(args: ParsedArgs): Promise<void> {
       ["Space", space], ["To", input.mode === "msg" ? `#${input.target}` : input.mode === "ask" ? `role ${input.target}` : input.target],
       ["Message", result.messageId], ...(result.sequence === null ? [] : [["Stored sequence", String(result.sequence)]] as [string, string][]),
       ["Delivery", "not confirmed"], ...(values.verbose ? [["Sending principal", result.sender.principal], ["Sender kind", result.sender.kind]] as [string, string][] : []),
-    ] }, { kind: "lines", lines: [{ text: "No active reply listener. Storage is not delivery, acceptance or completion.", tone: "hint" }] }] },
+    ] }, { kind: "lines", lines: [
+      { text: "No active reply listener. Storage is not delivery, acceptance or completion.", tone: "hint" },
+    ] }] },
   ] }));
 }
 
