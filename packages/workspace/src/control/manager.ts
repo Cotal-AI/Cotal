@@ -57,6 +57,8 @@ import { CommandFailure, isCommandFailure, nativeEndpointRefusal, type RefusalCo
 import { codeSpan } from "../text-wrap.js";
 import { presenceSeat } from "./seat-presence.js";
 import { DIAL_TIMEOUT_MS, DialNotAdmitted, dialWithRetry, notAdmittedRefusal } from "./dial-retry.js";
+import { RosterDialTimeout, withControlConnection, withRosterConnection } from "./connection.js";
+export { withControlConnection } from "./connection.js";
 
 /** What the surface making control calls supplies, because only it knows. */
 export interface ControlClient {
@@ -403,6 +405,7 @@ export interface ManagerPin {
  *  is stated for it either: its message stands alone. `managerVersion` is the version the refusing
  *  manager reported in its own `status`, for a key its contract does not declare. */
 export function epRailFailure(client: ControlClient, e: unknown, pin?: ManagerPin, managerVersion?: string): ManagerReply {
+  if (e instanceof RosterDialTimeout) return { ok: false, code: "unavailable", unanswered: false, error: e.message };
   if (!(e instanceof EpEnvelopeError)) return { ok: false, unanswered: false, error: e instanceof Error ? e.message : String(e) };
   return { ...controlReplyFromThrown(e, epRailMessage(client, e, pin, managerVersion)), unanswered: unansweredRequest(e) };
 }
@@ -509,21 +512,6 @@ export interface ScatterInstanceReply {
 }
 /** A failed scatter's `noLiveManager` says the registry was read and lists no live manager. */
 export type ScatterReply = { ok: true; instances: ScatterInstanceReply[] } | { ok: false; error: string; code?: string; unanswered?: boolean; noLiveManager?: true };
-
-/** Open one short-lived control connection under whichever of the three auth shapes this command
- *  holds (static creds / user bearer + sentinel / bare open mesh) and hand it to `fn`. Extracted so
- *  the scatter's TWO connections cannot drift in their connect options: they differ in credential
- *  and in nothing else. The selected dialer matters because the raw node transport refuses a
- *  `wss://` mesh behind an HTTPS edge even when the other endpoint rails can reach it. */
-export async function withControlConnection<T>(server: string, auth: ControlAuth, fn: (nc: NatsConnection, name: string) => Promise<T>): Promise<T> {
-  const connectOpts = standaloneConnectOpts(auth.creds ? { creds: auth.creds, tls: auth.tls === true } : auth.bearer ? { bearer: auth.bearer, sentinelCreds: auth.sentinelCreds, tls: auth.tls === true } : { tls: auth.tls === true });
-  const nc = await dialerFor(server)({ servers: server, ...connectOpts, maxReconnectAttempts: 0 });
-  try {
-    return await fn(nc, String(connectOpts.name));
-  } finally {
-    await drainAndClose(nc);
-  }
-}
 
 /** The instance a REFUSED SUBJECT names, or `undefined` when that subject is not one of this
  *  probe's requests at all.
@@ -747,7 +735,7 @@ export function scatterResolveCommands(command: string, reportHosts: boolean): s
 
 /** The ep-rail CLASS SCATTER (P2 item 3, `cotal ps` default).
  *
- * TWO connections, because a connection's permissions are fixed at authentication and this command
+ * A bare roster reads on one connection. An instrument needs two, because its permissions are fixed at authentication and this command
  * cannot know which instance rails it needs until it has read the registry:
  *
  *   0. FREEZE the live class from the records registry (the same §13.9 read the scatter itself
@@ -787,17 +775,26 @@ async function askManagerScatterEp(
 
   // ---- connection 0: freeze the class. A registry read that fails here fails the command with the
   // registry's own verdict (never the managers'), which `epRailFailure` already words.
-  let pinnedIds: string[];
+  const roster = op === "ps" || op === "slots";
+  const connect = roster ? withRosterConnection : withControlConnection;
+  const material = scatterProbeMaterial(auth, spaceAuth);
+  let pinnedIds: string[], freezing = true;
   try {
-    pinnedIds = await withControlConnection(server, auth, async (nc) => {
+    const frozen = await connect(server, auth, async (nc) => {
       // `checkAPI: false` for the same reason `scatterCommand` uses it: the freeze rides the scoped
       // §13.9 records rows, never an account-level JetStream probe.
       const jsm = await jetstreamManager(nc, { checkAPI: false });
-      return (await freezeExpectedSet(jsm, space, BASELINE_LIFECYCLE_ENDPOINT)).map((f) => f.instanceId);
+      const ids = (await freezeExpectedSet(jsm, space, BASELINE_LIFECYCLE_ENDPOINT)).map((f) => f.instanceId);
+      freezing = false;
+      // The bare roster already has its final connection. Keep the probe scoped to the same frozen IDs.
+      if (roster && material.kind === "bare") return gatherManagerRead(nc, space, mapped.command, auth.epCaller!, new Set(ids), timeoutMs, reportHosts);
+      return ids;
     });
+    if (!Array.isArray(frozen)) return frozen;
+    pinnedIds = frozen;
   } catch (e) {
     const { error, code, unanswered } = epRailFailure(client, e);
-    return { ok: false, error: error ?? "error", ...(code === undefined ? {} : { code }), ...(unanswered ? { unanswered } : {}), ...(noLiveInstances(e) ? { noLiveManager: true as const } : {}) };
+    return { ok: false, error: error ?? "error", ...(code === undefined ? {} : { code }), ...(unanswered ? { unanswered } : {}), ...(freezing && noLiveInstances(e) ? { noLiveManager: true as const } : {}) };
   }
 
   // ---- the LOCAL pinned re-mint, decided by {@link scatterProbeMaterial} rather than inline.
@@ -808,7 +805,6 @@ async function askManagerScatterEp(
   // is a `not-probed` row, never a refusal to attach. It is extracted anyway so a future caller
   // that starts making a REFUSAL out of this answer has to pass through a named decision that says
   // so, instead of re-deriving openness from a nullable field for the second time in one path.
-  const material = scatterProbeMaterial(auth, spaceAuth);
   let probeAuth = auth;
   let caller = auth.epCaller!;
   let probed: ReadonlySet<string> = material.kind === "bare" ? new Set(pinnedIds) : new Set();
@@ -828,31 +824,34 @@ async function askManagerScatterEp(
 
   // ---- connection 1: resolve + scatter, with the probe closure this credential can actually back.
   try {
-    return await withControlConnection(server, probeAuth, async (nc) => {
-      const { probeLiveness, livenessOf } = pinnedLivenessProbe(nc, { space, endpoint: BASELINE_LIFECYCLE_ENDPOINT, caller, pinned: probed });
-      const commands = scatterResolveCommands(mapped.command, reportHosts);
-      const service = await resolveService(nc, space, BASELINE_LIFECYCLE_ENDPOINT, caller, { deadlineMs: 10_000, commands });
-      const result = await scatterCommand(nc, space, service, mapped.command, undefined, {
-        deadlineMs: timeoutMs ?? 8_000,
-        reconcileDeadlineMs: 3_000,
-        probeLiveness,
-      });
-      const instances: ScatterInstanceReply[] = [];
-      for (const [instanceId, ar] of result.replies) {
-        if (ar.reply.ok === true) instances.push({ instanceId, reachable: true, data: ar.reply.data });
-        else instances.push({ instanceId, reachable: true, error: ar.reply.error?.message ?? ar.reply.error?.code ?? "error", ...(ar.reply.error?.code ? { code: ar.reply.error.code } : {}) });
-      }
-      // A frozen instance that never answered is UNREACHABLE — surfaced, never silently dropped
-      // (pin 3) — and now carries WHY it is silent, as far as this command could establish it.
-      for (const instanceId of result.missing)
-        instances.push({ instanceId, reachable: false, liveness: livenessOf(instanceId) });
-      if (reportHosts) await askReportedHosts(nc, space, service, result.replies, instances, probed);
-      return { ok: true, instances };
-    });
+    return await connect(server, probeAuth, (nc) => gatherManagerRead(nc, space, mapped.command, caller, probed, timeoutMs, reportHosts));
   } catch (e) {
     const { error, code, unanswered } = epRailFailure(client, e);
     return { ok: false, error: error ?? "error", ...(code === undefined ? {} : { code }), ...(unanswered ? { unanswered } : {}) };
   }
+}
+
+/** Resolve and read the class using the connection that holds this caller's permissions. */
+async function gatherManagerRead(nc: NatsConnection, space: string, command: string, caller: EpCaller, probed: ReadonlySet<string>, timeoutMs: number | undefined, reportHosts: boolean): Promise<Extract<ScatterReply, { ok: true }>> {
+  const { probeLiveness, livenessOf } = pinnedLivenessProbe(nc, { space, endpoint: BASELINE_LIFECYCLE_ENDPOINT, caller, pinned: probed });
+  const commands = scatterResolveCommands(command, reportHosts);
+  const service = await resolveService(nc, space, BASELINE_LIFECYCLE_ENDPOINT, caller, { deadlineMs: 10_000, commands });
+  const result = await scatterCommand(nc, space, service, command, undefined, {
+    deadlineMs: timeoutMs ?? 8_000,
+    reconcileDeadlineMs: 3_000,
+    probeLiveness,
+  });
+  const instances: ScatterInstanceReply[] = [];
+  for (const [instanceId, ar] of result.replies) {
+    if (ar.reply.ok === true) instances.push({ instanceId, reachable: true, data: ar.reply.data });
+    else instances.push({ instanceId, reachable: true, error: ar.reply.error?.message ?? ar.reply.error?.code ?? "error", ...(ar.reply.error?.code ? { code: ar.reply.error.code } : {}) });
+  }
+  // A frozen instance that never answered is UNREACHABLE — surfaced, never silently dropped
+  // (pin 3) — and now carries WHY it is silent, as far as this command could establish it.
+  for (const instanceId of result.missing)
+    instances.push({ instanceId, reachable: false, liveness: livenessOf(instanceId) });
+  if (reportHosts) await askReportedHosts(nc, space, service, result.replies, instances, probed);
+  return { ok: true, instances };
 }
 
 /** SCATTER one untargeted read (`ps`) across EVERY registered manager instance in the space and merge
