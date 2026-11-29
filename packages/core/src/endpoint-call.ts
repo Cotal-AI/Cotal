@@ -7,7 +7,7 @@ import { BROKER_REFUSAL_CAUSE, openPublishDenialWatch } from "./endpoint-publish
 import { carriesStoredReplyProvenance } from "./endpoint-provenance.js";
 import { spacePrefix } from "./subjects.js";
 import { epRequestSubject, parseEpSubject, callerRailTokens, epPlaneTokens, assertIdToken, assertLifecycleToken, assertBoundedOwner, epPrincipalRequestSubject, epPrincipalReplySubject, epPrincipalCallerReplyFilter, epPrincipalNoRespondersSubject, isIssuedCaller, EP_PRINCIPAL_MAX_DEADLINE_MS, type EpCaller, type EpPrincipal, type EpRoute, type EpTarget, type PrincipalAuthority } from "./endpoint-subjects.js";
-import { EpEnvelopeError, EP_UNBOUND_RESPONDER, EP_UNANSWERED, EP_REGISTRY_READ_FAILED, EP_UNDECLARED_ARG, EP_BIND_REFUSED, bindRefusalMarked, parseEndpointReply, assertArgsValid, assertOutputValid, type EndpointRequest, type EndpointReply, type EpCorrelation, type EpTargetBlock, type EpUnboundResponderDetail, type EpBindRefusedDetail, type EpUnansweredDetail, type EpRegistryReadFailedDetail, type EpErrorDetail, type EpBindBlock } from "./endpoint-envelope.js";
+import { EpEnvelopeError, EP_UNBOUND_RESPONDER, EP_UNANSWERED, EP_REGISTRY_READ_FAILED, EP_UNDECLARED_ARG, EP_BIND_REFUSED, EP_REQUEST_SIZE, type EpRequestSizeDetail, bindRefusalMarked, parseEndpointReply, assertArgsValid, assertOutputValid, type EndpointRequest, type EndpointReply, type EpCorrelation, type EpTargetBlock, type EpUnboundResponderDetail, type EpBindRefusedDetail, type EpUnansweredDetail, type EpRegistryReadFailedDetail, type EpErrorDetail, type EpBindBlock } from "./endpoint-envelope.js";
 import type { CompiledContract } from "./schema-profile.js";
 
 // ---- shared request construction ---------------------------------------------------------------
@@ -634,6 +634,20 @@ export function buildPrincipalRequest(
   return { subject, n, ...requestEnvelope(op, { replyExpected: true, deadlineMs: verb.deadlineMs }, args, op.command !== "describe") };
 }
 
+/** Refuse a request body larger than this connection's `max_payload` before anything is published or
+ *  subscribed (SPEC 13.21): `resource-exhausted`, `not-executed`, with the bytes and the limit in an
+ *  {@link EP_REQUEST_SIZE} detail. The limit is read from the connection that sends the call, because
+ *  connections to different servers can carry different limits. The publish carries no headers, so
+ *  the body is everything the broker counts. */
+function assertPrincipalRequestFits(nc: NatsConnection, op: EpVerbOp, body: Uint8Array): void {
+  const limit = nc.info?.max_payload;
+  if (typeof limit !== "number" || body.byteLength <= limit) return;
+  const detail: EpRequestSizeDetail = { kind: EP_REQUEST_SIZE, endpoint: op.endpoint, command: op.command, bytes: body.byteLength, limit };
+  throw new EpEnvelopeError("resource-exhausted",
+    `the ${op.endpoint}.${op.command} request is ${body.byteLength} bytes, over this connection's max_payload of ${limit} bytes; nothing was sent (SPEC 13.21)`,
+    [detail], "not-executed");
+}
+
 /**
  * Call one command of a principal's own endpoint on the principal route (SPEC 13.21) and await its
  * reply within `deadlineMs`. The caller subscribes its reply read for this nonce with the head
@@ -645,7 +659,9 @@ export function buildPrincipalRequest(
  *
  * Application-level failure is the returned reply's `ok: false`. This boundary throws only for its
  * own refusals: invalid args or a `deadlineMs` over {@link EP_PRINCIPAL_MAX_DEADLINE_MS}
- * `bad-request`, `not-executed`, before anything is published; no responder on the sentinel `unavailable`,
+ * `bad-request`, `not-executed`, before anything is published; a request body over the connection's
+ * `max_payload` `resource-exhausted`, `not-executed`, with an {@link EP_REQUEST_SIZE} detail, before
+ * anything is published or subscribed; no responder on the sentinel `unavailable`,
  * `not-executed`; a refused publish `permission-denied`, `not-executed` (the caller holds no row);
  * the deadline `deadline-exceeded`, `unknown`; and a reply that does not parse, echo or validate
  * `internal`.
@@ -660,6 +676,7 @@ export async function epPrincipalCall(
   opts.signal?.throwIfAborted();
   const deadlineMs = assertDeadline(opts.deadlineMs);
   const req = buildPrincipalRequest(space, to, op, { deadlineMs });
+  assertPrincipalRequestFits(nc, op, req.body);
   const expected = epPrincipalReplySubject(space, { endpoint: op.endpoint, principal: to.principal, caller: op.caller, nonce: req.n });
   const msg = await exchange(nc, {
     subject: req.subject, body: req.body, requestId: req.requestId, deadlineMs, signal: opts.signal,

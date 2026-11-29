@@ -1,5 +1,14 @@
 # @cotal-ai/acp
 
+## 0.186.0
+
+### Patch Changes
+
+- e409970: Refuse invalid UTF-8 in T3 Code and Zed settings before setup or update can rewrite unrelated values. Recheck the encoding before replacing the file so a change made after the first read is preserved.
+- 9793d6d: Keep the original operation in the recovery advice for malformed, changed or unwritable Zed and T3 Code settings. A failed update no longer tells the operator to start a separate setup.
+- 6ca1664: Report the shared error code when update cannot refresh client settings due to invalid data or a denied write. Keep settings diagnostics local, leave mixed failures unclassified, and continue refreshing other clients.
+- 04c782f: Show asleep agents in rosters, explain why fresh prompts cannot reach them, and confirm that direct messages are stored without claiming delivery.
+
 ## 0.185.4
 
 No changes in this release.

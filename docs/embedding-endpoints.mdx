@@ -204,7 +204,10 @@ stored message on the reply read, and any message on the no-responders sentinel 
 broker's no-responders status are not the reply, and the call keeps waiting. It throws `unavailable` when
 no process serves that address, `permission-denied` when this credential holds no row, and
 `deadline-exceeded` when no reply came. A `deadlineMs` over 30000 throws `bad-request` before
-anything is published. The subjects, rows and refusals are in
+anything is published. A request larger than this connection's `max_payload` throws
+`resource-exhausted`, `not-executed`, before anything is published, and its
+`ai.cotal.ep.request-size` detail (`requestSizeFrom(error)`) gives the request's `bytes` and the
+connection's `limit`. The subjects, rows and refusals are in
 [SPEC §13.21](../SPEC.md#1321-principal-route), and the commands in
 [SPEC §13.22](../SPEC.md#1322-the-agent-endpoint).
 

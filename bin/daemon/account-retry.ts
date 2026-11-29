@@ -130,7 +130,7 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
   // The host can name a Manager after this computer only when the computer says which ones it hosts.
   const spaces = context.snapshot?.spaces ?? [];
   const managers = reconciler.hostedManagers(spaces);
-  const managerStartFailures = reconciler.managerStartFailures(account.ownerKey, spaces);
+  const managerStartFailures = reconciler.managerStartFailures(account, spaces);
   const hosting = { managers, managerStartFailures };
   const hostedKey = JSON.stringify(hosting);
   const repairAccount = { key: account.ownerKey, dir: accountRecordDir(home, account) }, ack = repair?.ack(repairAccount), ackKey = JSON.stringify(ack ?? null);

@@ -39,10 +39,11 @@ import { batchedRead, openTransient, streamGoneAt } from "../lib/transient.js";
 import { streamsAbsent } from "../lib/space-streams.js";
 import { listDeclaredChannels, listDeclaredRoles } from "../lib/personas.js";
 import { personaCatalog } from "../lib/persona-files.js";
-import { brokerStoreWrite, recordedStoreAtBroker, storeRefusedWrite, storeWriteRepair } from "../lib/broker-store-health.js";
+import { brokerStoreWrite, recordedStoreAtBroker, storeRefusedWrite, storeWriteRepair, storeWriteRestart } from "../lib/broker-store-health.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { UnusableFile } from "../lib/unusable-file.js";
 import { displayCmd } from "../lib/self-exec.js";
+import { localDiagnostic } from "../telemetry.js";
 
 /**
  * One explicit --to, --channel or --role chooses the native delivery mode. The command
@@ -374,10 +375,11 @@ function storeFullRefusal(error: unknown, connection: Connection, target: unknow
   const { root, space, server } = connection;
   let store: ReturnType<typeof recordedStoreAtBroker>;
   try { store = root ? recordedStoreAtBroker(root, space, server) : undefined; } catch { store = undefined; }
-  return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the broker's JetStream store${store ? ` ${store.path}` : ""} is full${store?.cap !== undefined ? ` at its --max-file-store cap of ${store.cap} bytes` : ""}, so it refused the message; nothing was stored`, {
+  const failure = new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the broker's JetStream store${store ? ` ${store.path}` : ""} is full${store?.cap !== undefined ? ` at its --max-file-store cap of ${store.cap} bytes` : ""}, so it refused the message; nothing was stored`, {
     target, native: { code: "10023" },
     remedy: "increase JetStream storage capacity on the selected broker, or ask its operator to do so, then retry the original send",
   });
+  return store ? localDiagnostic(failure) : failure;
 }
 
 /** An explicit file is never replaced automatically. The default identity only helps if it can
@@ -555,7 +557,8 @@ export async function send(args: ParsedArgs): Promise<void> {
       const store = connection.root ? brokerStoreWrite(connection.root, space) : undefined;
       if (store?.state === "write-failed") {
         const repair = storeWriteRepair(store, connection.root, space);
-        throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `No storage acknowledgement was established, and the broker logged a store write failure at ${store.at}: ${store.cause}${store.path ? ` (${store.path})` : ""}. The message was probably not stored; it was not retried.`, { target, remedy: `${repair[0]!.toUpperCase()}${repair.slice(1)}, then restart the broker with \`cotal down\` and \`cotal up\` before sending again.${store.jetStreamDisabled ? " The broker disabled JetStream, so if `cotal down` refuses because the manager's stop cannot be recorded, it names the manager process to end on this host first." : ""}` });
+        const restart = storeWriteRestart(connection.root, space, connection.server);
+        throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `No storage acknowledgement was established, and the broker logged a store write failure at ${store.at}: ${store.cause}${store.path ? ` (${store.path})` : ""}. The message was probably not stored; it was not retried.`, { target, remedy: `${repair[0]!.toUpperCase()}${repair.slice(1)}, then restart the broker with \`cotal down\` and \`${restart}\` before sending again.${store.jetStreamDisabled ? " The broker disabled JetStream, so if `cotal down` refuses because the manager's stop cannot be recorded, it names the manager process to end on this host first." : ""}` });
       }
       throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "No storage acknowledgement was established. The message may have been stored; it was not retried.", { target, remedy: "Inspect the destination before sending again. The native publisher did not return a message identifier." });
     }

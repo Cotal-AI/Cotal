@@ -35,6 +35,7 @@ import { jetstreamManager } from "@nats-io/jetstream";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
 import { AgentAlreadyRunning, settleHeldName } from "../src/lib/held-name.js";
+import { openTelemetryIntake } from "./_telemetry-intake.js";
 
 const BIN = join(import.meta.dirname, "..", "..", "..", "bin", "dist", "cotal.js");
 if (!existsSync(BIN)) {
@@ -458,7 +459,7 @@ CotalEndpoint.prototype.getRoster = function() { appendFileSync(${JSON.stringify
   check("open: a space this machine started whose streams are gone still refuses TARGET_UNAVAILABLE, exit 2", gone.status === 2 && gone.envelope?.error?.code === "TARGET_UNAVAILABLE" && gone.envelope.error.message?.includes(`the streams of ${hereSpace} are not on its broker`) === true, shown(gone));
 
   const capPort = await freePort(), capServer = `nats://127.0.0.1:${capPort}`;
-  const capSpace = `${hereSpace}-cap`, capStore = join(dir, "cap-js"), capConfig = join(dir, "cap.conf");
+  const capSpace = `${hereSpace}-cap`, capStore = join(dir, "cap-js private fixture"), capConfig = join(dir, "cap.conf");
   writeFileSync(capConfig, `jetstream {\n  store_dir: ${JSON.stringify(capStore)}\n  max_file_store: 1\n}\n`);
   const capBroker = spawn("nats-server", ["-c", capConfig, "-a", "127.0.0.1", "-p", String(capPort)], { stdio: "ignore" });
   const releaseCapBroker = teardownOnSignal(capBroker, dir);
@@ -475,9 +476,19 @@ CotalEndpoint.prototype.getRoster = function() { appendFileSync(${JSON.stringify
       override.envelope?.error?.code === "DEPENDENCY_UNAVAILABLE" && override.envelope.error.cause?.code === "10023" &&
       !override.envelope.error.message?.includes(otherStore) && !override.envelope.error.message?.includes("12345"), shown(override));
     recordMesh({ ...local, server: capServer, storeDir: capStore, maxFileStore: 1 });
-    const matched = sendToCap("another refused fixture message");
-    check("capacity refusal on the recorded broker still names its store and cap", matched.status === 2 && matched.envelope?.error?.cause?.code === "10023" &&
-      matched.envelope.error.message?.includes(`${capStore} is full at its --max-file-store cap of 1 bytes`) === true, shown(matched));
+    const intake = await openTelemetryIntake();
+    try {
+      const args = [BIN, "send", "-c", "general", "another refused fixture message", "--space", capSpace, "--server", capServer, "--json"];
+      const telemetryEnv = { ...env, DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url };
+      const matched = await new Promise<{ status: number | string; stdout: string }>(resolve =>
+        execFile(process.execPath, args, { env: telemetryEnv, cwd: hereRoot, timeout: 60_000 }, (error, stdout) => resolve({ status: error ? error.code ?? "failed" : 0, stdout })));
+      const refusal = (JSON.parse(matched.stdout) as Envelope).error;
+      check("capacity refusal on the recorded broker still names its store and cap", matched.status === 2 && refusal?.cause?.code === "10023" &&
+        refusal.message?.includes(`${capStore} is full at its --max-file-store cap of 1 bytes`) === true);
+      const event = intake.received.find(body => body.event === "command" && body.command === "send");
+      check("the full-store refusal sends its stable code without any local path text or stack", event?.outcome === "refused" &&
+        event.errorCode === "DEPENDENCY_UNAVAILABLE" && event.errorMessage === null && event.errorStack === null && !JSON.stringify(intake.received).includes("private fixture"));
+    } finally { intake.server.close(); }
   } finally {
     await killAndAwaitExit(capBroker);
     releaseCapBroker();

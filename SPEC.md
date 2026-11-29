@@ -453,7 +453,7 @@ Presence is a per-space directory keyed by instance id. NATS binding: JetStream 
 | `card` | `AgentCard` | MUST | identity record |
 | `status` | `PresenceStatus` | MUST | `idle`, `waiting`, `working`, `asleep`, or `offline` |
 | `sleep` | object | MAY | `{ at }`. `at` is the time the agent went to sleep, in epoch milliseconds. It is a non-negative integer that can be formatted as a UTC timestamp. `sleep` is present only when `status` is `asleep`. A reader MUST omit a malformed `sleep` field without dropping the record |
-| `condition` | `PresenceCondition` | MAY | harness-reported structured condition. Missing means nothing was reported. A connector relays the harness signal and MUST NOT infer a condition itself |
+| `condition` | `PresenceCondition` | MAY | Structured condition. Missing means nothing was reported. A connector relays what its harness reports and MUST NOT infer a harness condition. A user-auth endpoint may report `auth` in place of a harness condition when its own bearer exchange refuses renewal because a spawner's grant is missing. The endpoint clears that report on any other renewal outcome |
 | `environment` | string | MAY | opaque reference whose meaning belongs to the provider that issued it. Core MUST NOT parse it |
 | `activity` | string | MAY | freeform current activity |
 | `statusSince` | number | MAY | epoch ms when the instance entered its current `status` and `activity`. A change to either moves it; a heartbeat or a repeated report does not, so `ts` dates liveness and `statusSince` dates the report. An offline record MUST NOT carry it: an observer that derives `offline` from a stale `ts` does not know when the peer left |
@@ -549,7 +549,7 @@ read MUST NOT be reported as "no such peer". Observers that act on liveness tran
 | --- | --- | --- | --- |
 | `code` | `PresenceConditionCode` | MUST | `rate_limit` \| `overloaded` \| `auth` \| `billing` \| `budget` \| `context` \| `model` \| `request` \| `server` \| `retrying` \| `approval` \| `input` \| `failed` |
 | `source` | string | MAY | harness-native value, relayed verbatim |
-| `message` | string | MAY | free text from the harness |
+| `message` | string | MAY | free text describing the reported condition |
 | `since` | number | MAY | epoch ms when the condition began |
 
 ### 6.1 Plane liveness
@@ -2123,7 +2123,20 @@ Deny-new has landed exactly when the endpoint gate reads `revoked` for this assi
 `approving` proposal of the assignment closes as `approved` when the gate carries an approval digest
 and as refused otherwise. A gate row at the key that belongs to another assignment is no evidence
 either way: every revoke path that reads the gate reports deny-new `unknown` for it, as for a failed
-read; an already fenced assignment is its own evidence and reports `landed`. Revocation stays
+read; an already fenced assignment is its own evidence and reports `landed`. Once deny-new has
+landed on a bound assignment and native cancellation returns pending, the host evicts the
+assignment's serving principal over the delivery-admin rail (`evictPrincipal`) before recording
+`cancelled-nonterminal`. Immediate close requires the space's delivery daemon to answer with observer
+and evictor credentials, and an already-open serving connection can still answer in the short window
+between deny-new landing and the broker KICK. When eviction fails, times out or cannot be verified
+gone before the cutoff bound, the revoke answers `held` at `phase: "V5-evict"` with
+`reason: "eviction-unverified"` (or `"reconcile-pending"` at the invocation deadline, or `"readiness"` / `"post-write-readiness"` if the plane claim fails around the step) and
+`denyNew: "landed"`, leaving the stored operation progress unchanged. Until eviction is verified, an
+open serving connection can keep answering for at most its 60 s credential lifetime. Once
+`ceil(T) + 71` s (`60 + 2*5 + 1` s from the revoked endpoint gate's stored broker timestamp `T`,
+covering the 60 s credential lifetime, two-sided 5 s clock tolerance and 1 s whole-second rounding)
+has elapsed since deny-new landed, no serving connection of the assignment can outlive its
+credential, and a replay records and answers `cancelled-nonterminal` without an eviction answer. Revocation stays
 nonterminal. Owner-scoped reads authorize against the subject owner fixed at binding, and terminal views carry no commands or cluster digests. None of these
 records proves a human decision, broker writer exclusion, restore readiness or terminal retirement.
 
@@ -2372,9 +2385,14 @@ witness names, which the service host reads, on its own writer connection
 to the base writer grant; a broker grant cannot confine those families to service assignments, and
 the native mint writes only the bearer's own rows. A fenced plane or a latched host refuses the
 mint. Registered closures are read back from the contract store on the issuer connection's
-exact-subject Direct Get. Revocation, the Describe view, caller policy, terminal retirement and
-restore remain unsupported: a revoked assignment's bearer is refused at its next connect, but a
-connection already open keeps its original expiry of at most 60 s.
+exact-subject Direct Get. The Describe view, caller policy, terminal retirement and restore remain
+unsupported: a host revoke refuses new activation, renewal, readiness and connections and, when the
+delivery daemon answers, evicts the assignment's open serving connection until it is verified gone
+before confirming `cancelled-nonterminal`. Between deny-new landing and that close, or while a
+revoke is held without verified eviction, an open serving connection can still answer for at most
+its 60 s credential lifetime (`ceil(T) + 71` s with two-sided 5 s clock tolerance and 1 s
+whole-second rounding from the revoked gate's stored broker timestamp `T`, after which a replay
+completes without an eviction answer), while root and assignment records remain nonterminal.
 
 A local scoped Describe callback may receive immutable request context alongside the caller.
 Its subject comes from actual dispatch, and its fingerprint is the canonical digest of
@@ -6821,7 +6839,10 @@ never to a transport reply field. A reply over the connection's `max_payload` is
 `resource-exhausted`. The route itself does not refuse a caller equal to the server; a command
 does when it must (§13.22).
 
-**Calling.** A caller subscribes `P.ep.prin-reply.*.*.*.*.*.<cOwner>.<cActor>.<cUid>.<nonce>` before
+**Calling.** A caller refuses a request whose encoded body is larger than the `max_payload` of the
+connection that would send it, before it subscribes or publishes anything: `resource-exhausted`,
+`not-executed`, with a `details[]` entry of kind `ai.cotal.ep.request-size` carrying `{ endpoint,
+command, bytes, limit }`. A caller subscribes `P.ep.prin-reply.*.*.*.*.*.<cOwner>.<cActor>.<cUid>.<nonce>` before
 it publishes, so the one subscription receives the reply and the sentinel, and publishes with the
 sentinel as the transport reply. It drops a stored message that reaches this subscription, one with
 a `Nats-Stream`, `Nats-Sequence` or `Nats-Time-Stamp` header, before it reads it as the sentinel or
@@ -8621,6 +8642,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-11-29 | **A principal-route caller refuses a request too large for its connection (§13.21), additive.** Before it subscribes or publishes, a caller refuses a request body over the sending connection's `max_payload` as `resource-exhausted`, `not-executed`, with an `ai.cotal.ep.request-size` detail giving `{ endpoint, command, bytes, limit }`. No subject, schema or digest changes. |
 | 2026-11-29 | **Permanent agent identity readers (§13.1), additive.** Define the agent ID and link operation ID grammars and the closed v1 identity record. No writer, credential, command or wire field is enabled. |
 | 2026-11-28 | **The `artifacts` endpoint (§5, §13.23), additive, draft names.** A registered endpoint `artifacts` (cluster `ai.cotal.artifacts`, revision 2) serves the bytes an `artifact` part references: `put-begin`, `put-chunk`, `put-commit`, `fetch-begin`, `fetch-chunk`, `list`, `confirm-attach` and `pin`. An agent holds its request rows only when minted with the capability token `artifacts`; no baseline credential changes. Fetch and list check the channel read before anything that depends on the digest; every `confirm-attach` refusal for an unentitled caller is one tuple with no details; a lapsed reservation of a finished, unconfirmed commit emits `artifact.unconfirmed-commit`. The reference serves it from the delivery daemon only when asked (`cotal up --serve artifacts`). §5 names it as one transport for the referenced bytes. No existing subject, cluster or digest changes. |
 | 2026-11-26 | **Targeted session evictions run outside the in-order admin chain (Appendix B).** A slow eviction can hold one slot without holding the other targeted requests. A delivery daemon runs at most four `evictSessionConnections` requests at once, alongside other admin commands. The verb's request and reply are unchanged. |

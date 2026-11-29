@@ -2,7 +2,7 @@ import { CotalEndpoint, DEV_OWNER, channelBucket, chatStream, credsClaims, dmStr
 import { CommandFailure, endpointAuth, type Connection } from "@cotal-ai/workspace";
 import { c } from "../ui.js";
 import { connectOrExit, connectOrThrow } from "./connect.js";
-import { brokerStoreWrite, storeWriteRepair } from "./broker-store-health.js";
+import { brokerStoreWrite, storeWriteRepair, storeWriteRestart } from "./broker-store-health.js";
 import { streamGone, streamsAbsent } from "./space-streams.js";
 import { DIAL_TIMEOUT_MS, DialNotAdmitted, dialWithRetry, notAdmittedRefusal } from "@cotal-ai/workspace/control";
 
@@ -84,7 +84,7 @@ function jetStreamUnanswered(conn: Connection): CommandFailure {
   if (failed?.state === "write-failed")
     return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the broker of ${conn.space} has answered no JetStream request since it logged a store write failure at ${failed.at}: ${failed.cause}${failed.path ? ` (${failed.path})` : ""}; nats-server stops JetStream after such a write and keeps the streams and their history in its store`, {
       target: { space: conn.space },
-      remedy: `${storeWriteRepair(failed, conn.root, conn.space)}, then restart the broker with \`cotal down --yes\` and \`cotal up\` in ${conn.root}, which keeps the history`,
+      remedy: `${storeWriteRepair(failed, conn.root, conn.space)}, then restart the broker with \`cotal down --yes\` and \`${storeWriteRestart(conn.root, conn.space, conn.server)}\` in ${conn.root}, which keeps the history`,
     });
   return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the broker of ${conn.space} answered no JetStream read, and the space's streams were not found missing`, { target: { space: conn.space }, remedy: "run `cotal status`, which names a store write failure its broker logged on this machine" });
 }
