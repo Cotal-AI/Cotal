@@ -35,9 +35,10 @@
  *  N10 a default install whose shell home differs from the home the service environment resolves:
  *     plain and JSON refuse CONFLICT before any unit, task or receipt, and name both directories.
  *     No override, a service environment that resolves the same home, and `--daemon-home` stay
- *     allowed. A Windows shell that overrides only `LOCALAPPDATA` is refused the same way.
- *     That refusal names `--daemon-home`. Clearing a shell `COTAL_HOME` is run again and then installs.
- *     A reaches-registration cell requires `would-install`.
+ *     allowed. On Windows the decision runs in process against a stand-in account read: a shell
+ *     `COTAL_HOME`, a redirected `LOCALAPPDATA`, both together, an expandable account value, and a
+ *     path that differs only in case. The built CLI covers a redirected shell home with the account's
+ *     own tools and registers nothing. A Linux reaches-registration cell requires `would-install`.
  *
  * Real supervisor lifecycle acceptance belongs to daemon-install-real.smoke.mjs on disposable hosts.
  *
@@ -61,7 +62,7 @@ import { assertServiceRepairPair, readServiceRepair, servicePolicyRepairFile, se
 import { renderScheduledTask, scheduledTaskName, scheduledTaskService, windowsArgument } from "../daemon/install-win32.js";
 
 import { recoverPausedTask } from "../daemon/restart-recovery.js";
-import { daemonCommandCopy } from "../daemon/guidance.js";
+import { daemonCommandCopy, serviceHomeMismatch, type WindowsAccountValues } from "../daemon/guidance.js";
 import { createSuite } from "@cotal-ai/smoke-kit";
 
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
@@ -1432,8 +1433,7 @@ try {
     const shellHome = join(base, "shell-home");
     const fixtureHome = join(base, "account-home");
     const profile = join(base, "profile");
-    const profileLocal = join(profile, "AppData", "Local");
-    const serviceHome = process.platform === "win32" ? join(profileLocal, "Cotal") : join(fixtureHome, ".cotal");
+    const serviceHome = join(fixtureHome, ".cotal");
     const explicitHome = join(base, "explicit");
     // Windows refuses an existing home that still grants Authenticated Users. mode 0700 does not
     // remove that inherited ACE, so the directory is hardened the way a real home is.
@@ -1460,21 +1460,10 @@ try {
     const tool = readFileSync(new URL("fixtures/daemon-systemd-tool.mjs", import.meta.url), "utf8");
     for (const name of ["systemctl", "loginctl"]) writeFileSync(join(fixtureNative, name), `#!${process.execPath}\n${tool}`, { mode: 0o700 });
     if (process.platform === "win32") {
-      // The child keeps the real SystemRoot. A scratch one aborts Node while it seeds its random
-      // source, before the command can print JSON. The account stand-ins sit beside the fixture.
-      const built = join(base, "daemon-account.exe");
-      const source = fileURLToPath(new URL("fixtures/daemon-account-fixture.go", import.meta.url));
-      const prebuilt = process.env.N10_ACCOUNT_FIXTURE;
-      const compiled = prebuilt && existsSync(prebuilt) ? undefined : spawnSync("go", ["build", "-ldflags", "-s -w", "-o", built, source], { cwd: base, encoding: "utf8", timeout: 120_000 });
-      if (compiled && compiled.status !== 0) throw new Error(`N10 account fixture did not build: ${compiled.stderr || compiled.error?.message || compiled.status}`);
-      if (!compiled && prebuilt) copyFileSync(prebuilt, built);
-      const fixtureExe = readFileSync(built);
-      for (const name of ["whoami.exe", "reg.exe"]) writeFileSync(join(base, name), fixtureExe, { mode: 0o700 });
-      writeFileSync(fixtureContext, JSON.stringify({ home: fixtureHome, config: fixtureConfig, calls: fixtureCalls, sid: "S-1-5-21-1-2-3-1001", profile, units: ["cotal-daemon.service"] }), { mode: 0o600 });
-      writeFileSync(join(base, "equal-context.json"), JSON.stringify({ home: fixtureHome, config: fixtureConfig, calls: fixtureCalls, sid: "S-1-5-21-1-2-3-1001", profile, accountEnv: { COTAL_HOME: join(fixtureHome, ".cotal") }, units: ["cotal-daemon.service"] }), { mode: 0o600 });
-      writeFileSync(join(base, "expand-context.json"), JSON.stringify({ home: fixtureHome, config: fixtureConfig, calls: fixtureCalls, sid: "S-1-5-21-1-2-3-1001", profile, accountEnv: { COTAL_HOME: "%USERPROFILE%\\.cotal" }, expand: { COTAL_HOME: true }, units: ["cotal-daemon.service"] }), { mode: 0o600 });
-    }
-    Object.assign(shared, { HOME: fixtureHome, USER: "smoke", LOGNAME: "smoke", USERPROFILE: process.platform === "win32" ? profile : fixtureHome, APPDATA: join(profile, "AppData", "Roaming"), XDG_CONFIG_HOME: fixtureConfig, XDG_RUNTIME_DIR: base, PATH: `${fixtureNative}${process.platform === "win32" ? ";" : ":"}/usr/bin:/bin`, DAEMON_UNIT_FIXTURE: fixtureContext, DO_NOT_TRACK: "1", NO_COLOR: "1" });
+      windowsHomeDecisions(base, shellHome, explicitHome);
+      windowsRedirectedCli(cli, base, shellHome);
+    } else {
+    Object.assign(shared, { HOME: fixtureHome, USER: "smoke", LOGNAME: "smoke", USERPROFILE: fixtureHome, APPDATA: join(profile, "AppData", "Roaming"), XDG_CONFIG_HOME: fixtureConfig, XDG_RUNTIME_DIR: base, PATH: `${fixtureNative}:/usr/bin:/bin`, DAEMON_UNIT_FIXTURE: fixtureContext, DO_NOT_TRACK: "1", NO_COLOR: "1" });
     const invoke = (name: string, args: string[], env: NodeJS.ProcessEnv): { status: number | null; output: string; doc?: { outcome?: string; error?: { code?: string; message?: string; remedy?: string }; result?: { state?: string } } } => {
       const before = receipts();
       const child = spawnSync(process.execPath, [cli, "daemon", "install", ...args], { cwd: base, env, encoding: "utf8", timeout: 30_000, maxBuffer: 256 * 1024 });
@@ -1491,20 +1480,18 @@ try {
     };
     try {
       for (const cell of [
-        { name: "no override", args: ["--dry-run", "--json"], env: process.platform === "win32" ? { ...shared, LOCALAPPDATA: profileLocal } : shared },
+        { name: "no override", args: ["--dry-run", "--json"], env: shared },
         { name: "equal home", args: ["--dry-run", "--json"], env: { ...shared, COTAL_HOME: join(fixtureHome, ".cotal"), DAEMON_UNIT_FIXTURE: join(base, "equal-context.json") } },
         { name: "explicit home", args: ["--daemon-home", explicitHome, "--dry-run", "--json"], env: { ...shared, COTAL_HOME: shellHome } },
-        ...(process.platform === "win32" ? [{ name: "expandable account home", args: ["--dry-run", "--json"], env: { ...shared, COTAL_HOME: shellHome, DAEMON_UNIT_FIXTURE: join(base, "expand-context.json") } }] : []),
       ]) {
         const allowed = invoke(cell.name, cell.args, cell.env);
         const registered = allowed.status === 0 && allowed.doc?.outcome === "ok" && allowed.doc.result?.state === "would-install";
         check(`N10 ${cell.name} reaches registration`, registered, allowed);
       }
       const cases: Array<{ name: string; args: string[]; env: NodeJS.ProcessEnv; json: boolean; shell: string; remedy: string }> = [
-        { name: "mismatched home", args: ["--json"], env: { ...shared, COTAL_HOME: shellHome, ...(process.platform === "win32" ? { LOCALAPPDATA: profileLocal } : {}) }, json: true, shell: shellHome, remedy: process.platform === "win32" ? "Remove-Item Env:COTAL_HOME; or pass --daemon-home <directory>" : "unset COTAL_HOME, or pass --daemon-home <directory>" },
-        { name: "mismatched preview", args: ["--dry-run", "--plain"], env: { ...shared, COTAL_HOME: shellHome, ...(process.platform === "win32" ? { LOCALAPPDATA: profileLocal } : {}) }, json: false, shell: shellHome, remedy: process.platform === "win32" ? "Remove-Item Env:COTAL_HOME; or pass --daemon-home <directory>" : "unset COTAL_HOME, or pass --daemon-home <directory>" },
+        { name: "mismatched home", args: ["--json"], env: { ...shared, COTAL_HOME: shellHome }, json: true, shell: shellHome, remedy: "unset COTAL_HOME, or pass --daemon-home <directory>" },
+        { name: "mismatched preview", args: ["--dry-run", "--plain"], env: { ...shared, COTAL_HOME: shellHome }, json: false, shell: shellHome, remedy: "unset COTAL_HOME, or pass --daemon-home <directory>" },
       ];
-      if (process.platform === "win32") cases.push({ name: "local app data only", args: ["--json"], env: { ...shared, LOCALAPPDATA: base }, json: true, shell: join(base, "Cotal"), remedy: "pass --daemon-home <directory>" });
       for (const cell of cases) {
         const refused = invoke(cell.name, cell.args, cell.env);
         const expected = cell.json
@@ -1512,20 +1499,109 @@ try {
           : refused.output.includes("CONFLICT") && refused.output.includes(cell.shell) && refused.output.includes(serviceHome) && refused.output.includes("Nothing was registered.");
         check(`N10 ${cell.name} refuses before registration`, refused.status === 2 && expected, { status: refused.status, output: refused.output });
       }
-      if (process.platform === "win32") {
-        const cleared = invoke("cleared shell home", ["--dry-run", "--json"], { ...shared, LOCALAPPDATA: profileLocal });
-        check("N10 cleared shell home reaches registration", cleared.status === 0 && cleared.doc?.outcome === "ok" && cleared.doc.result?.state === "would-install", cleared);
-        const remedied = invoke("local app data remedy", ["--daemon-home", explicitHome, "--dry-run", "--json"], { ...shared, LOCALAPPDATA: base });
-        check("N10 local app data remedy reaches registration", remedied.status === 0 && remedied.doc?.outcome === "ok" && remedied.doc.result?.state === "would-install", remedied);
-      }
     } finally {
       if (existsSync(serviceHome)) rmSync(join(inside(serviceHome), "daemon"), { recursive: true, force: true });
+    }
     }
   } else console.log(`  ○ UNTESTED N10: service home check; this is ${process.platform}`);
 } finally {
   if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
   if (process.argv.includes("--keep-fixture")) console.log(`Retained native daemon fixture: ${root}`);
   else rmSync(root, { recursive: true, force: true });
+}
+
+/** The directory named by `pass --daemon-home <directory>`, with PowerShell quotes removed. */
+function printedDaemonHome(remedy: string | undefined): string | undefined {
+  const prefix = "pass --daemon-home ";
+  if (!remedy?.startsWith(prefix)) return undefined;
+  const word = remedy.slice(prefix.length);
+  if (word.startsWith("'") && word.endsWith("'") && word.length >= 2) return word.slice(1, -1).replaceAll("''", "'");
+  return word;
+}
+
+/** The home decision for one shell, restored afterwards. The stand-in supplies the account. */
+function decideHome(shell: NodeJS.ProcessEnv, account: WindowsAccountValues): CommandFailure | undefined {
+  const keys = ["COTAL_HOME", "LOCALAPPDATA"] as const;
+  const saved = keys.map((key) => [key, process.env[key]] as const);
+  try {
+    for (const key of keys) {
+      const value = shell[key];
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    return serviceHomeMismatch(process.env, () => account);
+  } finally {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+/** An install with `--daemon-home` does not consult the home decision. Without it, the decision stands. */
+function homeInstallAllowed(shell: NodeJS.ProcessEnv, account: WindowsAccountValues, daemonHome?: string): boolean {
+  return daemonHome !== undefined || decideHome(shell, account) === undefined;
+}
+
+/** Windows home shapes the stand-in account can produce. The profile folder is not created, so a
+ *  case-only difference uses the comparison that runs before the directory exists. */
+function windowsHomeDecisions(base: string, shellHome: string, explicitHome: string): void {
+  const profile = join(base, "AbsentProfile");
+  const profileLocal = join(profile, "AppData", "Local");
+  const serviceHome = join(profileLocal, "Cotal");
+  const account: WindowsAccountValues = { profile };
+  const refused = (failure: CommandFailure | undefined, shell: string): boolean => failure !== undefined && failure.code === "CONFLICT"
+    && failure.message.includes(shell) && failure.message.includes(serviceHome) && failure.message.endsWith("Nothing was registered.");
+  check("N10 no override is allowed", decideHome({ LOCALAPPDATA: profileLocal }, account) === undefined);
+  check("N10 equal home is allowed", decideHome({ COTAL_HOME: serviceHome, LOCALAPPDATA: profileLocal }, account) === undefined);
+  const explicitShell = { COTAL_HOME: shellHome, LOCALAPPDATA: profileLocal };
+  check("N10 explicit home skips the home check", refused(decideHome(explicitShell, account), shellHome) && homeInstallAllowed(explicitShell, account, explicitHome));
+  check("N10 expandable account home is allowed", decideHome({ COTAL_HOME: shellHome, LOCALAPPDATA: profileLocal }, { profile, cotalHome: "%USERPROFILE%\\.cotal" }) === undefined);
+  const folded = profileLocal.toLowerCase();
+  check("N10 case-only local app data is allowed", folded !== profileLocal && !existsSync(profile) && decideHome({ LOCALAPPDATA: folded }, account) === undefined);
+  const mismatched = decideHome({ COTAL_HOME: shellHome, LOCALAPPDATA: profileLocal }, account);
+  check("N10 mismatched home refuses before registration", refused(mismatched, shellHome) && mismatched?.remedy === "Remove-Item Env:COTAL_HOME; or pass --daemon-home <directory>");
+  check("N10 cleared shell home is allowed", decideHome({ LOCALAPPDATA: profileLocal }, account) === undefined);
+  const localOnly = decideHome({ LOCALAPPDATA: base }, account);
+  const localHome = printedDaemonHome(localOnly?.remedy);
+  check("N10 local app data only refuses before registration", refused(localOnly, join(base, "Cotal")) && localOnly?.remedy?.includes("Remove-Item") !== true && localHome === serviceHome);
+  check("N10 local app data remedy is allowed", localHome !== undefined && homeInstallAllowed({ LOCALAPPDATA: base }, account, localHome));
+  const bothShell = { COTAL_HOME: shellHome, LOCALAPPDATA: base };
+  const both = decideHome(bothShell, account);
+  const bothHome = printedDaemonHome(both?.remedy);
+  check("N10 both redirected refuses before registration", refused(both, shellHome) && both?.remedy?.includes("Remove-Item") !== true && bothHome === serviceHome);
+  check("N10 clearing only the shell home still refuses", refused(decideHome({ LOCALAPPDATA: base }, account), join(base, "Cotal")));
+  check("N10 both redirected remedy is allowed", bothHome !== undefined && homeInstallAllowed(bothShell, account, bothHome));
+}
+
+/** The built CLI, against the signed-in account's own values. A redirected shell home must refuse
+ *  before anything is registered. The account read is not a write. The CLI starts only after that
+ *  read has already refused, so an unknown account value cannot register a task. */
+function windowsRedirectedCli(cli: string, base: string, shellHome: string): void {
+  const saved = process.env.COTAL_HOME;
+  process.env.COTAL_HOME = shellHome;
+  let decision: CommandFailure | undefined;
+  try { decision = serviceHomeMismatch(); }
+  finally {
+    if (saved === undefined) delete process.env.COTAL_HOME;
+    else process.env.COTAL_HOME = saved;
+  }
+  if (!decision) {
+    check("N10 redirected shell home refuses before registration", false, "the account read did not refuse, so the CLI was not started");
+    return;
+  }
+  const marked = (dir: string): string[] => existsSync(dir)
+    ? readdirSync(dir, { recursive: true }).map((name) => join(dir, String(name))).filter((name) => name.endsWith("service-task.xml") || name.endsWith("service-unit.json"))
+    : [];
+  const before = marked(base);
+  const env: NodeJS.ProcessEnv = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") && key !== "NODE_OPTIONS" && key !== "NODE_PATH")), COTAL_HOME: shellHome, DO_NOT_TRACK: "1", NO_COLOR: "1" };
+  const child = spawnSync(process.execPath, [cli, "daemon", "install", "--json"], { cwd: base, env, encoding: "utf8", timeout: 30_000, maxBuffer: 256 * 1024 });
+  const output = `${child.stdout ?? ""}${child.stderr ?? ""}`;
+  let doc: { outcome?: string; error?: { code?: string; message?: string; remedy?: string } } | undefined;
+  try { doc = JSON.parse(child.stdout || "") as typeof doc; } catch { /* The assertion reports the output. */ }
+  check("N10 redirected shell home refuses before registration", child.status === 2 && !child.error && !child.signal && marked(base).length === before.length
+    && doc?.outcome === "refused" && doc.error?.code === "CONFLICT" && doc.error?.message?.includes(shellHome) === true
+    && doc.error?.message?.endsWith("Nothing was registered.") === true && doc.error?.remedy === decision.remedy, { status: child.status, output, remedy: decision.remedy });
 }
 
 /** CommandLineToArgvW's rules for the argument tail: whitespace splits, a quote toggles, and 2n

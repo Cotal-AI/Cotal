@@ -1,6 +1,7 @@
-import { existsSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
-import { canonicalRoot, codeSpan, CommandFailure, homeCotalDir, resolveOnPath, shellPath, windowsShellWord, type Presentation } from "@cotal-ai/workspace";
+import { existsSync, realpathSync } from "node:fs";
+import { isAbsolute, join, resolve } from "node:path";
+import { codeSpan, CommandFailure, homeCotalDir, resolveOnPath, shellPath, windowsShellWord, type Presentation } from "@cotal-ai/workspace";
+import { system32 } from "./install-win32.js";
 import { nativeRun } from "./install-native-run.js";
 import type { NativeResult } from "./install.js";
 
@@ -12,30 +13,45 @@ export function daemonServiceRequirement(home?: string): CommandFailure | undefi
   });
 }
 
+/** Account values a default Windows service starts with. A missing profile, or a value that still
+ *  names a variable, is omitted so the check adds no refusal. */
+export interface WindowsAccountValues {
+  /** ProfileImagePath after only a leading `%SystemDrive%` is expanded. */
+  readonly profile?: string;
+  /** Literal `HKCU\Environment` `COTAL_HOME`, when that value is present. */
+  readonly cotalHome?: string;
+  /** Literal `HKCU\Environment` `LOCALAPPDATA`, when that value is present. */
+  readonly localAppData?: string;
+}
+
+/** Reads the account the Windows service starts as. The built-in reader runs `whoami` and `reg`
+ *  from the Windows directory. */
+export type WindowsAccountReader = (env: NodeJS.ProcessEnv) => WindowsAccountValues | undefined;
+
 /** A default install whose shell home the service will not resolve. An unreadable or uncertain
  *  service environment changes nothing: the install keeps the refusal it already had. */
-export function serviceHomeMismatch(env: NodeJS.ProcessEnv = process.env): CommandFailure | undefined {
+export function serviceHomeMismatch(env: NodeJS.ProcessEnv = process.env, readAccount: WindowsAccountReader = readWindowsAccount): CommandFailure | undefined {
   if (process.platform !== "linux" && process.platform !== "win32") return undefined;
   // Linux checks only a shell COTAL_HOME. Windows always checks: clearing LOCALAPPDATA still
   // leaves the service on the account value, which is the reported mismatch.
   if (process.platform === "linux" && !env.COTAL_HOME) return undefined;
-  const environment = readServiceEnvironment(env);
+  const environment = readServiceEnvironment(env, readAccount);
   if (environment === undefined) return undefined;
   const serviceHome = serviceResolvedHome(environment);
   if (serviceHome === undefined) return undefined;
   const shellHome = homeCotalDir();
   if (sameDirectory(shellHome, serviceHome)) return undefined;
   return new CommandFailure("refused", "CONFLICT", `this shell resolves the daemon home to ${shellHome}, but the background service resolves it to ${serviceHome}. Nothing was registered.`, {
-    remedy: serviceHomeRemedy(environment),
+    remedy: serviceHomeRemedy(environment, env),
   });
 }
 
 /** The environment a default service starts with, read once. Undefined means the read failed or a
  *  value could not be resolved with certainty, so this check adds no refusal. */
-function readServiceEnvironment(env: NodeJS.ProcessEnv): Map<string, string> | undefined {
+function readServiceEnvironment(env: NodeJS.ProcessEnv, readAccount: WindowsAccountReader): Map<string, string> | undefined {
   try {
     if (process.platform === "linux") return linuxServiceEnvironment(env);
-    if (process.platform === "win32") return windowsServiceEnvironment(env);
+    if (process.platform === "win32") return windowsServiceEnvironment(readAccount(env));
   } catch (error) {
     if (error instanceof CommandFailure) return undefined;
     throw error;
@@ -43,7 +59,7 @@ function readServiceEnvironment(env: NodeJS.ProcessEnv): Map<string, string> | u
   return undefined;
 }
 
-/** HOME, `COTAL_HOME` and `XDG_CONFIG_HOME` of the systemd user manager. */
+/** `HOME` and `COTAL_HOME` of the systemd user manager. */
 function linuxServiceEnvironment(env: NodeJS.ProcessEnv): Map<string, string> | undefined {
   const systemctl = resolveOnPath("systemctl", env);
   if (!systemctl) return undefined;
@@ -55,7 +71,7 @@ function linuxServiceEnvironment(env: NodeJS.ProcessEnv): Map<string, string> | 
     const index = line.indexOf("=");
     if (index < 1) return undefined;
     const name = line.slice(0, index);
-    if (name !== "HOME" && name !== "COTAL_HOME" && name !== "XDG_CONFIG_HOME") continue;
+    if (name !== "HOME" && name !== "COTAL_HOME") continue;
     if (values.has(name)) return undefined;
     const decoded = systemdDirectoryValue(line.slice(index + 1));
     if (decoded === undefined) return undefined;
@@ -64,31 +80,43 @@ function linuxServiceEnvironment(env: NodeJS.ProcessEnv): Map<string, string> | 
   return values;
 }
 
+/** Turn the account read into the environment map, or undefined when a value is not a known literal. */
+function windowsServiceEnvironment(read: WindowsAccountValues | undefined): Map<string, string> | undefined {
+  if (!read?.profile || read.profile.includes("%") || !/^[A-Za-z]:\\/.test(read.profile)) return undefined;
+  const values = new Map<string, string>([["USERPROFILE", read.profile]]);
+  if (read.cotalHome !== undefined) values.set("COTAL_HOME", read.cotalHome);
+  if (read.localAppData !== undefined) values.set("LOCALAPPDATA", read.localAppData);
+  return windowsAccountValuesKnown(values) ? values : undefined;
+}
+
 /** The account profile and the account environment Task Scheduler starts with. Only `%SystemDrive%`
  *  in the profile path is expanded here. Any other expandable value is uncertain. */
-function windowsServiceEnvironment(env: NodeJS.ProcessEnv): Map<string, string> | undefined {
-  const identity = serviceRead(windowsAccountTool(env, "whoami.exe"), ["/user", "/fo", "csv", "/nh"], env);
+function readWindowsAccount(env: NodeJS.ProcessEnv): WindowsAccountValues | undefined {
+  const identity = serviceRead(system32("whoami.exe"), ["/user", "/fo", "csv", "/nh"], env);
   const sid = identity?.status === 0 ? identity.stdout.trim().split(",").pop()?.replace(/^"|"$/g, "").trim() : undefined;
   if (!sid || !/^S-1-[0-9]+(?:-[0-9]+)+$/.test(sid)) return undefined;
   const profile = windowsProfile(sid, env);
   if (profile === undefined) return undefined;
-  const values = new Map<string, string>([["USERPROFILE", profile]]);
-  const listed = serviceRead(windowsAccountTool(env, "reg.exe"), ["query", "HKCU\\Environment"], env);
+  const listed = serviceRead(system32("reg.exe"), ["query", "HKCU\\Environment"], env);
   if (listed === undefined) return undefined;
+  let cotalHome: string | undefined;
+  let localAppData: string | undefined;
   if (listed.status === 0) {
     for (const match of listed.stdout.matchAll(/^\s{4}(\S+)\s{4}REG_(?:EXPAND_)?SZ\s{4}(\S.*)$/gm)) {
       const name = match[1]!;
+      const value = match[2]!.trim();
       if (name !== "COTAL_HOME" && name !== "LOCALAPPDATA") continue;
-      if (values.has(name)) return undefined;
-      values.set(name, match[2]!.trim());
+      if (name === "COTAL_HOME" ? cotalHome !== undefined : localAppData !== undefined) return undefined;
+      if (name === "COTAL_HOME") cotalHome = value;
+      else localAppData = value;
     }
   } else if (!/ERROR:\s+The system was unable to find the specified registry key or value/i.test(listed.detail)) return undefined;
-  return windowsAccountValuesKnown(values) ? values : undefined;
+  return { profile, ...(cotalHome === undefined ? {} : { cotalHome }), ...(localAppData === undefined ? {} : { localAppData }) };
 }
 
 /** ProfileImagePath with only its `%SystemDrive%` prefix expanded. Anything else is uncertain. */
 function windowsProfile(sid: string, env: NodeJS.ProcessEnv): string | undefined {
-  const listed = serviceRead(windowsAccountTool(env, "reg.exe"), ["query", `HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\${sid}`, "/v", "ProfileImagePath"], env);
+  const listed = serviceRead(system32("reg.exe"), ["query", `HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\${sid}`, "/v", "ProfileImagePath"], env);
   if (listed === undefined || listed.status !== 0) return undefined;
   const recorded = /^\s{4}ProfileImagePath\s{4}REG_(?:EXPAND_)?SZ\s{4}(\S.*)$/m.exec(listed.stdout)?.[1]?.trim();
   if (!recorded) return undefined;
@@ -130,24 +158,9 @@ function serviceRead(file: string, args: readonly string[], env: NodeJS.ProcessE
   catch (error) { if (error instanceof CommandFailure) return undefined; throw error; }
 }
 
-function windowsSystemRoot(env: NodeJS.ProcessEnv): string {
-  return env.SystemRoot || env.windir || "C:\\Windows";
-}
-
-/** `whoami` and `reg` from System32. A stand-in beside `DAEMON_UNIT_FIXTURE` is the smoke's account
- *  fixture: the child keeps the real `SystemRoot`, because replacing it aborts Node before it can
- *  seed its random source. */
-function windowsAccountTool(env: NodeJS.ProcessEnv, name: string): string {
-  const fixture = env.DAEMON_UNIT_FIXTURE;
-  if (fixture) {
-    const standIn = join(dirname(fixture), name);
-    if (existsSync(standIn)) return standIn;
-  }
-  return join(windowsSystemRoot(env), "System32", name);
-}
-
 /** Decode systemctl's shell_maybe_quote(..., SHELL_ESCAPE_POSIX), never shell evaluation. A value
- *  this cannot decode is uncertain, matching the user-manager directory read. */
+ *  this cannot decode is uncertain, so this check adds no refusal. The user-manager directory read
+ *  reports the same bytes as its own refusal, and that refusal must not become one here. */
 function systemdDirectoryValue(value: string): string | undefined {
   if (!value.startsWith("$'")) return value;
   if (!value.endsWith("'")) return undefined;
@@ -181,19 +194,38 @@ function absoluteServicePath(value: string): boolean {
   return isAbsolute(value) && value.length <= 4096 && !/[\u0000-\u001f\u007f]/u.test(value);
 }
 
+/** Existing directories compare by their real path. A directory that is not created yet compares
+ *  by its resolved spelling, and on Windows that spelling ignores case. */
 function sameDirectory(left: string, right: string): boolean {
-  try { return canonicalRoot(resolve(left)) === canonicalRoot(resolve(right)); }
-  catch { return resolve(left) === resolve(right); }
+  const key = (value: string): string => {
+    const resolved = resolve(value);
+    try { return realpathSync.native(resolved); }
+    catch { return process.platform === "win32" ? resolved.toLowerCase() : resolved; }
+  };
+  return key(left) === key(right);
 }
 
-/** A remedy the person can run and that then installs. A shell `COTAL_HOME` is cleared in that
- *  shell. Clearing `LOCALAPPDATA` leaves the service on the account value, so that override names
- *  `--daemon-home`, which works in PowerShell and in cmd. */
-function serviceHomeRemedy(environment: ReadonlyMap<string, string>): string {
-  if (process.env.COTAL_HOME && !environment.has("COTAL_HOME")) return process.platform === "win32"
-    ? "Remove-Item Env:COTAL_HOME; or pass --daemon-home <directory>"
-    : "unset COTAL_HOME, or pass --daemon-home <directory>";
+/** A remedy the person can run and that then installs. On Windows, clearing a shell `COTAL_HOME`
+ *  is offered only when that shell's `LOCALAPPDATA` is already the account's. Clearing
+ *  `LOCALAPPDATA`, or clearing `COTAL_HOME` while it is redirected, leaves a different home, so
+ *  the step names `--daemon-home` with the directory the service will use. */
+function serviceHomeRemedy(environment: ReadonlyMap<string, string>, env: NodeJS.ProcessEnv): string {
+  if (process.platform === "win32") return windowsHomeRemedy(environment, env);
+  if (env.COTAL_HOME && !environment.has("COTAL_HOME")) return "unset COTAL_HOME, or pass --daemon-home <directory>";
   return "pass --daemon-home <directory>";
+}
+
+function windowsHomeRemedy(environment: ReadonlyMap<string, string>, env: NodeJS.ProcessEnv): string {
+  const profile = environment.get("USERPROFILE");
+  const accountLocal = environment.get("LOCALAPPDATA") ?? (profile ? join(profile, "AppData", "Local") : undefined);
+  const shellLocal = env.LOCALAPPDATA;
+  if (env.COTAL_HOME && !environment.has("COTAL_HOME") && shellLocal !== undefined && accountLocal !== undefined && sameDirectory(shellLocal, accountLocal)) {
+    return "Remove-Item Env:COTAL_HOME; or pass --daemon-home <directory>";
+  }
+  const serviceHome = serviceResolvedHome(environment);
+  if (!serviceHome) return "pass --daemon-home <directory>";
+  const word = windowsShellWord(serviceHome) ?? `'${serviceHome.replaceAll("'", "''")}'`;
+  return `pass --daemon-home ${word}`;
 }
 
 export function missingSpaceRemedy(home?: string, output: Presentation = "rich"): string {

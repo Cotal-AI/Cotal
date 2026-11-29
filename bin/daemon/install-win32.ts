@@ -35,7 +35,7 @@ import { xmlText } from "./install-xml.js";
 import type { NativePlan, NativeRun, NativeService, UnitReceipt } from "./install.js";
 
 /** A System32 tool, resolved from the Windows directory and never from `PATH`. */
-function system32(...segments: string[]): string {
+export function system32(...segments: string[]): string {
   return join(process.env.SystemRoot || process.env.windir || "C:\\Windows", "System32", ...segments);
 }
 
