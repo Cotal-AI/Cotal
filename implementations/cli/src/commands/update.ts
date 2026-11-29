@@ -92,7 +92,7 @@ import {
   waitForReleasePreflight,
 } from "./update-release.js";
 import { admitReconciliation, refusal, reportRunningManagers } from "./update-continuity.js";
-export { isStoppedLocalMesh, reportRunningManagers, readUpdateManagerContinuity, readManagerContinuity, printLegacyReport } from "./update-continuity.js";
+export { hasUnreadMappedUpdateManager, isStoppedLocalMesh, reportRunningManagers, readUpdateManagerContinuity, readManagerContinuity, printLegacyReport } from "./update-continuity.js";
 
 export { parseNpmVersion, installedUpdatePrefix, verifyGlobalEntry } from "./update-process.js";
 export { localUpdateManagers } from "../lib/update-managers.js";

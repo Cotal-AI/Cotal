@@ -36,7 +36,7 @@ import { recordedStackRemedy, type RecordedStackRemedy } from "../lib/recorded-s
 import { askManager } from "@cotal-ai/workspace/control";
 import { cliControl } from "../lib/control.js";
 import { managerPin } from "../lib/manager-choice.js";
-import { localUpdateManagers, recordedUpdateManagers, skipUpdateStack, type UpdateManager } from "../lib/update-managers.js";
+import { isMappedInstallManager, localUpdateManagers, recordedUpdateManagers, skipUpdateStack, type UpdateManager } from "../lib/update-managers.js";
 import { assertRecordIdentity, brokerAddressKey, brokerUrlKey } from "@cotal-ai/workspace";
 import { message } from "./update-process.js";
 import type { UpdateRuntime } from "./update.js";
@@ -169,7 +169,7 @@ export async function reportRunningManagers(
   flags: Record<string, unknown>,
   readOne: (flags: Record<string, unknown>) => Promise<"none" | "legacy"> = readManagerContinuity,
   census: (flags: Record<string, unknown>) => readonly UpdateManager[] = localUpdateManagers,
-  options: { retainGraph?: boolean; unreadMapped?: Map<number, string> } = {},
+  options: { retainGraph?: boolean } = {},
 ): Promise<"none" | "legacy"> {
   // Raw credentials are an explicit off-registry target, not an install-wide discovery request.
   if (typeof flags.creds === "string") return readOne(flags);
@@ -210,12 +210,22 @@ export async function reportRunningManagers(
   }
 }
 
+// The update's original flags object is shared by admission and reporting, not by other invocations.
+const unreadMapped = new WeakMap<Record<string, unknown>, Map<number, string>>();
+
+/** Internal update handoff: don't suggest a restart or prune connectors after an incomplete read. */
+export function hasUnreadMappedUpdateManager(flags: Record<string, unknown>, manager?: UpdateManager): boolean {
+  const unread = unreadMapped.get(flags);
+  if (!unread) return false;
+  return manager ? manager.process !== undefined && unread.get(manager.pid) === manager.process.token : unread.size > 0;
+}
+
 /** Read one known local Manager without requiring another home's credentials. */
 export async function readUpdateManagerContinuity(
   manager: UpdateManager,
   flags: Record<string, unknown>,
   readOne: (flags: Record<string, unknown>) => Promise<"none" | "legacy"> = readManagerContinuity,
-  options: { retainGraph?: boolean; unreadMapped?: Map<number, string> } = {},
+  options: { retainGraph?: boolean } = {},
 ): Promise<"none" | "legacy"> {
   if (typeof flags.creds === "string") return readOne(flags);
   const pin = () => {
@@ -228,23 +238,26 @@ export async function readUpdateManagerContinuity(
     return "none";
   }
   const token = manager.process?.token;
-  const optionalMappedRead = options.retainGraph && manager.mappedInstall && token !== undefined && flags.on === undefined
-    ? options.unreadMapped : undefined;
-  if (optionalMappedRead && optionalMappedRead.get(manager.pid) === token) return "none";
+  const optionalMappedRead = isMappedInstallManager(manager) && token !== undefined && flags.on === undefined;
+  if (optionalMappedRead && hasUnreadMappedUpdateManager(flags, manager)) return "none";
+  const selected = { ...flags, space: manager.space, server: manager.server, on: manager.instanceId };
   try {
-    const verdict = await readOne({ ...flags, space: manager.space, server: manager.server, on: manager.instanceId });
+    const verdict = optionalMappedRead && readOne === readManagerContinuity
+      ? await readManagerContinuity(selected, { readOnly: true, retainGraph: true }) : await readOne(selected);
     pin();
-    return verdict;
+    return optionalMappedRead ? "none" : verdict;
   } catch (error) {
     pin();
-    const cause = isConnectRefusal(error) ? error.cause as { code?: unknown } | undefined : undefined;
-    if (!options.retainGraph || !manager.process || typeof flags.creds === "string" || !isConnectRefusal(error) || error.code !== "AUTH_REQUIRED" ||
-        (error.native?.code !== "CREDENTIALS_MISSING" && cause?.code !== "signed-out")) {
-      if (!optionalMappedRead || token === undefined) throw error;
-      optionalMappedRead.set(manager.pid, token);
+    if (optionalMappedRead) {
+      let unread = unreadMapped.get(flags);
+      if (!unread) unreadMapped.set(flags, unread = new Map());
+      unread.set(manager.pid, token);
       console.log(`Check the connection to Manager ${manager.instanceId} because update could not read its custody and is keeping its loaded connectors.`);
       return "none";
     }
+    const cause = isConnectRefusal(error) ? error.cause as { code?: unknown } | undefined : undefined;
+    if (!options.retainGraph || !manager.process || !isConnectRefusal(error) || error.code !== "AUTH_REQUIRED" ||
+        (error.native?.code !== "CREDENTIALS_MISSING" && cause?.code !== "signed-out")) throw error;
     console.log(`Manager ${manager.instanceId} in space ${JSON.stringify(manager.space)} at ${JSON.stringify(manager.root)} keeps running the version it loaded until it is restarted from its own home; this home has no credentials for its space.`);
     return "none";
   }

@@ -31,7 +31,6 @@ export function skipUpdateStack(root: string, space: string): boolean {
 
 export interface OwnUpdateManager {
   readonly ownership?: "own";
-  readonly mappedInstall?: true;
   readonly pid: number;
   readonly root: string;
   readonly space: string;
@@ -51,6 +50,13 @@ export interface ForeignUpdateManager {
 }
 
 export type UpdateManager = OwnUpdateManager | ForeignUpdateManager;
+
+const mappedInstallManagers = new WeakSet<UpdateManager>();
+
+/** Whether the install census proved custody through the native mapping alone. */
+export function isMappedInstallManager(manager: UpdateManager): boolean {
+  return mappedInstallManagers.has(manager);
+}
 
 function blocked(detail: string): never {
   throw new Error(`local Manager continuity cannot be established: ${detail}; inspect the named local process and restore its identity record before retrying; no Manager instance was guessed`);
@@ -349,7 +355,8 @@ export function localUpdateManagers(
     if (!("token" in pin) || assertRecordIdentity(pin).kind !== "match") blocked(`Manager pid ${pid} changed or has no process creation identity`);
     const instanceId = readUpdateManagerIdentity(root, space);
     if (typeof flags.on === "string" && instanceId !== flags.on) continue;
-    const candidate: OwnUpdateManager = { pid, root, space, server, instanceId, process: pin, ...(!loaded ? { mappedInstall: true } : {}) };
+    const candidate: OwnUpdateManager = { pid, root, space, server, instanceId, process: pin };
+    if (!loaded) mappedInstallManagers.add(candidate);
     result.set(JSON.stringify([pid, pin.token]), candidate);
   }
   return [...result.values()];
