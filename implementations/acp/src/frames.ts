@@ -10,7 +10,7 @@
  * result does. A seat whose payloads are withheld shows its calls by name and status only.
  */
 import type { SessionUpdate, ToolCallContent } from "@agentclientprotocol/sdk";
-import type { AguiEventLike, SeatFrame } from "./mesh.js";
+import type { AguiEventLike, SeatFrame } from "@cotal-ai/workspace/owner-session";
 import { describeTool, isPlanTool, Plan } from "./tools.js";
 
 /** The content-free marker a connector publishes when a tool call ends. */

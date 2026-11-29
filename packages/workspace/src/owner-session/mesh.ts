@@ -1,9 +1,11 @@
 /**
- * What the ACP agent needs from a Cotal space, as one interface. The protocol layer in `agent.ts`
- * depends on this and on nothing else in the repo, so a smoke can drive it with a fake space and
- * `live-mesh.ts` binds it to a real one.
+ * What a session client needs from a Cotal space as the owner of its agents, as one interface: the
+ * launch lists and the launch, the agent list and the commands sent to one agent, its `agent`
+ * endpoint, and its frames and presence. The ACP bridge depends on this, and so can a terminal
+ * client, so a smoke can drive either with a fake space and `live-mesh.ts` binds it to a real one.
+ * It names no type of the private `@cotal-ai/owner-session` package.
  */
-import type { Presence } from "@cotal-ai/core";
+import type { Presence, PresenceAgentEndpoint } from "@cotal-ai/core";
 
 /** One application a manager can launch, with its model catalog. */
 export interface AgentCatalog {
@@ -25,16 +27,6 @@ export interface AgentCatalog {
    *  for a connector with no model list to read, which keeps its default alone. */
   readonly modelsUnread?: string;
   readonly models: readonly CatalogModel[];
-}
-
-/** Which `agent` endpoint commands a seat serves now, as its presence `agentEndpoint` field says
- *  (SPEC §6). A seat older than `set-model` omits `setModel`. */
-export interface AgentEndpointServes {
-  readonly interrupt: boolean;
-  readonly turn: boolean;
-  readonly images: boolean;
-  readonly usage: boolean;
-  readonly setModel?: boolean;
 }
 
 export interface CatalogModel {
@@ -70,6 +62,13 @@ export interface ManagerChoice {
   /** The manager's presence is current, or, with no presence row to read, it answered for its host.
    *  A registration whose computer is gone can stay listed. */
   readonly live?: boolean;
+}
+
+/** The manager a new session starts on: this machine's live one. Another computer's is never the
+ *  default, since it cannot use this machine's folder; with none here, a thread starts only on a
+ *  manager its Machine option names. */
+export function defaultManager(managers: readonly ManagerChoice[]): ManagerChoice | undefined {
+  return managers.find((m) => m.local && m.live);
 }
 
 /** One seat incarnation: its name, principal and lifecycle. */
@@ -109,6 +108,8 @@ export interface SpawnRequest {
   readonly askPermissions?: true;
   /** Publish the model's reasoning on the event plane. */
   readonly reasoningEvents?: true;
+  /** Connector launch options, as the manager's `start` takes them. */
+  readonly launchOptions?: Readonly<Record<string, string>>;
 }
 
 /** One AG-UI event as the bridge reads it. Only the fields the mapping uses are named. */
@@ -131,6 +132,14 @@ export interface SeatFrame {
   readonly events: readonly AguiEventLike[];
   /** When the frame was published, epoch ms. */
   readonly ts: number;
+}
+
+/** A seat's retained frames, oldest first, a payload frame before the event frame it belongs to.
+ *  `payloadsUnread` says why the payload rail's history could not be read: the event frames are
+ *  still all here, and their tool calls show by name and status only. */
+export interface FrameHistory {
+  readonly frames: SeatFrame[];
+  readonly payloadsUnread?: string;
 }
 
 /** A call to a seat's `agent` endpoint (SPEC 13.22) that did not succeed. `code` is the endpoint's
@@ -248,7 +257,7 @@ export interface Mesh {
   /** Which `agent` endpoint commands the seat's presence says it serves now (SPEC §6), or undefined
    *  when it shows none or the space has no agent endpoint. The bridge reads it once to pick a path
    *  before it sends anything. */
-  served(seat: SeatRef): AgentEndpointServes | undefined;
+  served(seat: SeatRef): PresenceAgentEndpoint | undefined;
   /** Change the name the seat shows with its agent endpoint's `set-name`, as the seat's owner. Resolves
    *  with the name its card now carries; rejects, naming why, when the space or the agent refuses. */
   rename(seat: SeatRef, name: string): Promise<string>;
@@ -263,9 +272,10 @@ export interface Mesh {
   input(seat: SeatRef, text: string): Promise<void>;
   /** Follow every seat's event frames and payload frames. Returns a function that stops following. */
   followFrames(onFrame: (frame: SeatFrame) => void): () => void;
-  /** The event and payload frames the space still retains for one seat, oldest first, a payload frame
-   *  before the event frame it belongs to. */
-  frameHistory(seat: SeatRef): Promise<SeatFrame[]>;
+  /** The event and payload frames the space still retains for one seat. Each rail is read on its
+   *  own: a payload read that fails leaves the event frames and says why. Rejects only when the
+   *  event history cannot be read. */
+  frameHistory(seat: SeatRef): Promise<FrameHistory>;
   /** The matched lifecycle's live presence (`idle`, `working`, `waiting`, or `asleep`), or
    *  undefined when it is offline or absent. */
   presence(seat: SeatRef): Pick<Presence, "status" | "sleep"> | undefined;

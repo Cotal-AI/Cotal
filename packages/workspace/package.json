@@ -47,6 +47,10 @@
     "./attach": {
       "types": "./dist/attach/index.d.ts",
       "import": "./dist/attach/index.js"
+    },
+    "./owner-session": {
+      "types": "./dist/owner-session/index.d.ts",
+      "import": "./dist/owner-session/index.js"
     }
   },
   "scripts": {
