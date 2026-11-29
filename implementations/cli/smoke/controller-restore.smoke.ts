@@ -20,7 +20,7 @@ import {
   acquireMaintenanceLock, beginMaintenanceCut, bindRestoreListener, bindRestoreTarget, completeMaintenanceCut, cutController, isCommandFailure,
   markRestoreActive, moveSamePathRestoreSource, prepareAlternateRestore, prepareSamePathRestore, readMaintenanceJournal, readPreservationPrepareIntent, recordMesh, recordPreservationManagerCommit,
   recordRestoreManagerCommit, recordRestoreReconfiguration, releaseMaintenanceLock, requestControllerMemberStart, serviceMetadataDigest,
-  settleControllerMemberStart, writeMaintenanceResumeDocument, writeRestoreCommitIntent,
+  operationWarnings, runOperation, settleControllerMemberStart, writeMaintenanceResumeDocument, writeRestoreCommitIntent,
   type ControllerReconfiguration, type ControllerStop, type MaintenanceLock, type ListenerProof,
 } from "@cotal-ai/workspace";
 import { serviceAction } from "../src/commands/service-actions.js";
@@ -33,6 +33,7 @@ import { processServiceHost, requireProcessIdentity, serviceInstanceStore } from
 import { assertRestartAdmitted } from "../src/lib/service-process.js";
 import { admittedStackRestore, maintenanceStackView, readStackJournal, stackMaintenanceFence, writeStackJournal, type StackJournal } from "../src/lib/stack-journal.js";
 import { stackResumeEligibility } from "../src/lib/stack-resume.js";
+import { reportHeldResumeEntries } from "../src/lib/held-seat-records.js";
 
 let passed = 0;
 async function check(name: string, condition: unknown): Promise<void> {
@@ -362,6 +363,18 @@ console.log("a preserve refuses what the broker's stop would cut off, before any
   await check("a retry of a committed cut checks the scope before any further stop", isCommandFailure(held) && held.code === "LIFECYCLE_BLOCKED" && (held.target as { server?: string }).server === retry.stack.server);
   await check("the committed cut keeps no new stop attempt and its members are unchanged", untouched(retry, retryBefore, "cut-committed") && (readMaintenanceJournal(retry.root) as { preservedStop?: unknown }).preservedStop === undefined);
 }
+
+const heldResumeWarnings = runOperation({ quiet: true }, () => {
+  reportHeldResumeEntries({ root: sandbox, space: "restore-smoke" }, { ok: true, agents: [
+    { name: "left", reply: { ok: true } },
+    { name: "held", reply: { ok: false, error: "seat record /project/held.json is held: unsupported version" } },
+    { name: "right", reply: { ok: true } },
+  ] });
+  return operationWarnings();
+});
+await check("up names only the held agent, confirms it was not started, and gives both remedies",
+  heldResumeWarnings.length === 1 && heldResumeWarnings[0]?.message ===
+    "The seat record for held was kept and the agent was not started. Upgrade this Manager to a release that can continue that agent, or start a new agent under another name.");
 
 rmSync(sandbox, { recursive: true, force: true });
 if (previousHome === undefined) delete process.env.COTAL_HOME;

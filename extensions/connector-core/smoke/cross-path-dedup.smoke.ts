@@ -52,7 +52,69 @@ const msg = (id: string, channel = "ch"): CotalMessage => ({
 // Counting deliveries: each ack bumps its own counter, so after drainInbox we can see exactly WHICH
 // handle was committed (the live one mirrors the endpoint's no-op, but we count it to prove it was NOT
 // the retained handle).
-const mkDelivery = (durable: boolean, c: { n: number }): Delivery => ({ ack: () => c.n++, nak: () => {}, durable });
+const mkDelivery = (durable: boolean, c: { n: number }, deliveryCount = 1): Delivery => ({
+  ack: () => c.n++, nak: () => {}, durable,
+  redelivery: durable ? { deliveryCount, ackWaitMs: 30_000, working: () => {} } : undefined,
+});
+
+function overflowReplay(target: MeshAgent, ts: number): void {
+  for (let i = 0; i < 4300; i++) {
+    target.ep.emit("message", { ...msg(`history-fill-${i}`), ts }, mkDelivery(false, { n: 0 }), { ...meta, historical: true });
+  }
+  assert.equal(target.omittedChannelPosts, 4100);
+  assert.equal(target.pendingWake(), 0);
+}
+
+function checkOverflowWakes(): void {
+  const now = Date.now();
+  for (const [name, quietStamp] of [["later-stamped", now + 1], ["same-millisecond", now], ["far-future", now + 10 ** 12]] as const) {
+    const target = new MeshAgent({ ...cfg, id: `overflow_${name.replace("-", "_")}`, quiet: ["quiet"] });
+    overflowReplay(target, now + 60_000);
+    target.ep.emit("message", { ...msg(`quiet-${name}`, "quiet"), ts: quietStamp }, mkDelivery(false, { n: 0 }), meta);
+    target.drainInbox(undefined, "pull-only");
+    const fresh = { ...msg(`fresh-${name}`), from: { id: "another-peer", name: "Another peer" }, ts: now };
+    target.ep.emit("message", fresh, mkDelivery(false, { n: 0 }), meta);
+    check(`a ${name} quiet post does not silence a different publisher after overflow`,
+      target.pendingWake() === 1 && target.drainInbox(undefined, "automatic")[0]?.id === fresh.id);
+  }
+}
+
+function checkOverflowDuplicates(): void {
+  const target = new MeshAgent({ ...cfg, id: "overflow_duplicates" });
+  const ts = Date.now();
+  overflowReplay(target, ts);
+  for (const storedFirst of [false, true]) {
+    const post = msg(storedFirst ? "stored-first" : "live-first");
+    let announcements = 0;
+    const count = (item: { id: string }) => { if (item.id === post.id) announcements++; };
+    target.on("incoming", count);
+    const stored = { n: 0 }, live = { n: 0 };
+    for (const isStored of [storedFirst, !storedFirst]) {
+      target.ep.emit("message", post, mkDelivery(isStored, isStored ? stored : live), meta);
+    }
+    check(`${post.id} after overflow queues one wake and one inbox item`, announcements === 1 && target.pendingWake() === 1);
+    check(`${post.id} after overflow surfaces once and commits the stored copy`,
+      target.drainInbox(undefined, "automatic").map(item => item.id).join() === post.id && stored.n === 1 && live.n === 0);
+    target.off("incoming", count);
+  }
+
+  const aged = { ...msg("aged-stored"), ts: Date.now() - 6 * 60_000 };
+  const stored = { n: 0 };
+  target.ep.emit("message", aged, mkDelivery(true, stored), meta);
+  assert(target.peekInbox("pull-only").some(item => item.id === aged.id && item.historical));
+  for (let i = 0; i < 200; i++) {
+    target.ep.emit("message", msg(`aged-fill-${i}`), mkDelivery(false, { n: 0 }), { ...meta, historical: true });
+  }
+  assert.equal(stored.n, 1, "the aged stored copy must be evicted");
+  target.ep.emit("message", aged, mkDelivery(false, { n: 0 }), meta);
+  check("live copy of an evicted aged stored post remains pull-only",
+    target.pendingWake() === 0 && target.peekInbox("pull-only").some(item => item.id === aged.id));
+  const replayed = { ...msg("history-fill-4299"), ts };
+  assert(!target.peekInbox().some(item => item.id === replayed.id), "the replayed post must be evicted");
+  target.ep.emit("message", replayed, mkDelivery(false, { n: 0 }), meta);
+  check("an overlapping live copy of an evicted replay post stays pull-only",
+    target.pendingWake() === 0 && target.peekInbox("pull-only").some(item => item.id === replayed.id));
+}
 
 try {
   // ── Case 1 — durable FIRST, live SECOND (the trap): the late live no-op must not clobber the ack ──
@@ -75,7 +137,7 @@ try {
     agent.ep.emit("message", msg("m2"), mkDelivery(false, lc), meta);
     agent.ep.emit("message", msg("m2"), mkDelivery(true, dc), meta); // durable second
     check("live-first/durable-second: single inbox entry", agent.inboxCount() === 1);
-    check("live-first/durable-second: the durable pending duplicate re-announces through incoming", incoming.get("m2") === 2, incoming.get("m2"));
+    check("live-first/durable-second: the first stored copy does not re-announce", incoming.get("m2") === 1, incoming.get("m2"));
     agent.drainInbox();
     check("live-first/durable-second: the DURABLE ack committed (upgraded from the live no-op)", dc.n === 1 && lc.n === 0, { dc, lc });
   }
@@ -85,7 +147,7 @@ try {
     const first = { n: 0 };
     const second = { n: 0 };
     agent.ep.emit("message", msg("m3"), mkDelivery(true, first), meta);
-    agent.ep.emit("message", msg("m3"), mkDelivery(true, second), meta); // redelivery, fresh handle
+    agent.ep.emit("message", msg("m3"), mkDelivery(true, second, 2), meta); // redelivery, fresh handle
     check("durable redelivery: single inbox entry", agent.inboxCount() === 1);
     check("durable redelivery: the pending item re-announces through incoming", incoming.get("m3") === 2, incoming.get("m3"));
     agent.drainInbox();
@@ -192,34 +254,50 @@ try {
     check("late durable copy of the absent confirmed id is committed", late.n === 1, late);
   }
 
-  // ── Receive-time quiet classification survives overflow and classification-cap exhaustion.
-  //    Once the bounded evicted map fills, unknown ambient fails closed to pull-only for the session. ──
+  // Receive-time quiet classification survives overflow and classification-cap exhaustion.
   {
     const a2 = new MeshAgent({ ...cfg, id: "quiet_overflow_agent", quiet: ["ch"] });
     a2.on("error", () => {});
-    a2.ep.emit("message", msg("quiet-original"), mkDelivery(false, { n: 0 }), meta);
+    const original = msg("quiet-fill-100");
     // Keep overflowing quiet ambient past the 4096 evicted-classification cap.
-    for (let i = 0; i < 4300; i++) a2.ep.emit("message", msg(`quiet-fill-${i}`), mkDelivery(false, { n: 0 }), meta);
+    for (let i = 0; i < 4300; i++) a2.ep.emit("message", i === 100 ? original : msg(`quiet-fill-${i}`), mkDelivery(false, { n: 0 }), meta);
+    assert(!a2.peekInbox().some(i => i.id === original.id));
     await a2.setChannelMode("ch", "normal");
     const late = { n: 0 };
-    a2.ep.emit("message", msg("quiet-original"), mkDelivery(true, late), meta);
-    check("classification-cap exhaustion never reclassifies a late quiet copy as automatic", !a2.peekInbox("automatic").some((i) => i.id === "quiet-original"));
-    check("classification-cap exhaustion fails closed to pull-only", a2.peekInbox("pull-only").some((i) => i.id === "quiet-original"));
+    a2.ep.emit("message", original, mkDelivery(true, late), meta);
+    check("an evicted quiet copy keeps its pull-only lane within the bounded cache",
+      a2.pendingWake() === 0 && a2.peekInbox("pull-only").some(i => i.id === original.id));
 
     await a2.setChannelMode("ch", "muted");
     a2.ep.emit("message", msg("unsafe-muted"), mkDelivery(true, { n: 0 }), meta);
-    check("muted hard-drop still wins under fail-closed classification", !a2.peekInbox().some((i) => i.id === "unsafe-muted"));
+    check("muted channels still drop fresh posts after overflow", !a2.peekInbox().some((i) => i.id === "unsafe-muted"));
 
     await a2.setChannelMode("ch", "normal");
     ((a2 as unknown as { inboxState: unknown }).inboxState as unknown as { _attention: string })._attention = "focus";
     a2.ep.emit("message", msg("unsafe-focus"), mkDelivery(true, { n: 0 }), meta);
-    check("normal focus ack-drop still wins under fail-closed classification", !a2.peekInbox().some((i) => i.id === "unsafe-focus"));
+    check("normal focus still drops fresh posts after overflow", !a2.peekInbox().some((i) => i.id === "unsafe-focus"));
 
     await a2.setChannelMode("ch", "quiet");
     const mention = { ...msg("unsafe-quiet-mention"), mentions: ["otto"] };
     a2.ep.emit("message", mention, mkDelivery(true, { n: 0 }), meta);
-    check("a quiet @mention remains automatic under fail-closed classification", a2.peekInbox("automatic").some((i) => i.id === "unsafe-quiet-mention"));
+    check("a quiet @mention remains automatic after overflow", a2.peekInbox("automatic").some((i) => i.id === "unsafe-quiet-mention"));
   }
+
+  {
+    const a2 = new MeshAgent({ ...cfg, id: "replay_overflow_agent" });
+    a2.on("error", () => {});
+    const ts = Date.now() + 60_000;
+    overflowReplay(a2, ts);
+    const original = { ...msg("history-fill-100"), ts };
+    assert(!a2.peekInbox().some(item => item.id === original.id));
+    a2.ep.emit("message", original, mkDelivery(true, { n: 0 }), meta);
+    check("an evicted replay post's stored copy remains pull-only", a2.peekInbox("pull-only").some((i) => i.id === original.id));
+    const fresh = { ...msg("fresh-stored"), ts: ts - 60_000, from: { id: "another-peer", name: "Another peer" } };
+    a2.ep.emit("message", fresh, mkDelivery(true, { n: 0 }), meta);
+    check("a fresh stored channel post wakes despite a later replay timestamp", a2.pendingWake() === 1 && a2.peekInbox("automatic").some((i) => i.id === fresh.id));
+  }
+  checkOverflowWakes();
+  checkOverflowDuplicates();
 
   // ── Receive-time hard drops survive the live→durable transition after modes change. ──
   {
@@ -241,21 +319,28 @@ try {
     check("live focus drop stays dropped after focus→open before durable copy", focused.inboxCount() === 0 && focusDurable.n === 1);
   }
 
-  // ── A handled quiet id cannot become automatic after both ordinary handled windows rotate.
-  //    Protected-disposition capacity degrades to session-long classificationUnsafe first. ──
+  // The protected quiet window is independent of the ordinary handled windows.
   {
     const a2 = new MeshAgent({ ...cfg, id: "handled_quiet_rotation", quiet: ["ch"] });
     a2.on("error", () => {});
-    a2.ep.emit("message", msg("handled-quiet-original"), mkDelivery(false, { n: 0 }), meta);
+    const original = msg("handled-quiet-original");
+    a2.ep.emit("message", original, mkDelivery(false, { n: 0 }), meta);
     a2.drainInbox(undefined, "pull-only");
-    for (let i = 0; i < 8500; i++) {
+    for (let i = 0; i < 4098; i++) {
       a2.ep.emit("message", msg(`handled-quiet-${i}`), mkDelivery(false, { n: 0 }), meta);
       a2.drainInbox(undefined, "pull-only");
     }
     await a2.setChannelMode("ch", "normal");
-    a2.ep.emit("message", msg("handled-quiet-original"), mkDelivery(true, { n: 0 }), meta);
-    check("handled-window rotation never turns a late quiet copy automatic", !a2.peekInbox("automatic").some((i) => i.id === "handled-quiet-original"));
-    check("handled-disposition exhaustion fails closed to pull-only", a2.peekInbox("pull-only").some((i) => i.id === "handled-quiet-original"));
+    for (let i = 0; i < 8192; i++) {
+      a2.ep.emit("message", msg(`handled-open-${i}`), mkDelivery(false, { n: 0 }), meta);
+      a2.drainInbox(undefined, "automatic");
+    }
+    const recent = { n: 0 };
+    a2.ep.emit("message", msg("handled-quiet-4097"), mkDelivery(true, recent), meta);
+    check("the protected quiet window still deduplicates and acks a recent quiet ID across handled-window rotation",
+      recent.n === 1 && a2.inboxCount() === 0);
+    a2.ep.emit("message", { ...msg("fresh-after-quiet-cap"), ts: original.ts }, mkDelivery(false, { n: 0 }), meta);
+    check("a new post can wake even when the protected quiet window has filled", a2.pendingWake() === 1);
   }
 
   // ── Pull-only capacity cannot activate the independent hard-drop fail-closed state. ──

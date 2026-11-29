@@ -166,6 +166,19 @@ terminalizing, and so does a runtime that cannot reap by reference. While the na
 same-name spawn or a resume re-drives that teardown with the same recorded reference, so it reaps
 the seat again or keeps the name held.
 
+The manager reads seat record versions 1 and 2 and writes only version 1. A version 1 record
+describes a live seat with no permanent agent ID. The static-auth startup and post-resume sweeps
+leave an active slot alone when an asleep record names that exact lifecycle. An asleep seat does
+not start or appear in the preserved live-seat inventory. An ended record does not authorize a
+start for its lifecycle. A new launch can reuse the name of an unlinked ended seat. A linked ended
+record stays on disk because the manager cannot verify that it is safe to replace. Upgrade to a
+manager release that can continue that agent, or start a new agent under another name. A refresh
+writes an unlinked live record as version 1 only when no retained field would be dropped.
+The manager logs each held file's path and reason once. A launch pinned to that name is refused, while an
+unpinned launch selects the next available name. `up` names a held entry that did not start and
+continues with the other entries. If a running seat has a held record during release, the manager
+leaves both alone. The seat remains without manager custody, and a successor does not adopt it.
+
 
 ### Participant manager authority
 
@@ -1032,6 +1045,17 @@ An explicit `service-disconnect` closes the machine service and forgets its conn
 even when Manager registration cleanup refuses. The cleanup refusal remains visible in status.
 
 Daemon status includes `agents`, a per-space local inventory read from each hosted Manager over its parent IPC channel. A `read` observation contains agent name, application, optional pinned model, folder, start time and running or exited state. An `unreadable` observation means the Manager did not answer, changed during the read or exceeded the response bound. It never means no agents. Text and JSON show the same observation. The read changes no seat or admission state and carries no prompts, credentials or console links.
+
+When the daemon observes a write failure because a filesystem is out of space or over quota,
+status includes `diskFull: true` and the text output adds a Disk row. Status requests and a
+minute timer retry a small temporary write in each affected records directory. Only a successful
+write at that destination clears its failure. When none remain, the field and row disappear
+without restarting the daemon. Their absence does not predict whether a future write will fit.
+
+If saving the computer name or update settings fails because the disk is full, the previous
+record stays intact. A multi-step request may already have made some changes. Free up space and
+retry the request to finish it. A hosted Manager's Log error row clears on its next successful
+log append. The Manager does not replay the log output it could not write.
 
 Daemon commands use the machine home, not the invoking project's `.cotal` records. They run from
 a removed working directory or a folder with a `.cotal` file, and malformed preferences do not

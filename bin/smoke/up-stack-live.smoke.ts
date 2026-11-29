@@ -1185,8 +1185,8 @@ process.report.getReport = () => {
       for (const psArgs of [["ps", "--plain"], ["ps", "--slots", "--plain"]] as const) {
         const hungPs = cliIn(recRoot, ...psArgs);
         const hungOut = plain(hungPs.stdout + hungPs.stderr);
-        ok(`${psArgs.join(" ")} on a hung default-stack manager names its pid and the kill -KILL + cotal up recovery step`,
-          hungPs.status === 2 && hungOut.includes(`this space's stack manager (pid ${recMgrPid}) is running but did not answer`) && hungOut.includes(`end that process with kill -KILL ${recMgrPid}; then bare \`cotal up\` starts the manager again`), hungOut);
+        ok(`${psArgs.join(" ")} on a suspended manager names its pid and how to resume it`,
+          hungPs.status === 2 && hungOut.includes(`this space's stack manager (pid ${recMgrPid}) is suspended`) && hungOut.includes(`kill -CONT ${recMgrPid}`) && !hungOut.includes("kill -KILL"), hungOut);
       }
     } finally {
       process.kill(recMgrPid, "SIGCONT");

@@ -67,6 +67,13 @@ polls. A successful poll clears the failure count. The daemon rechecks the curre
 candidate sign-in and fresh available catalog registration before moving local custody.
 An answering holder refuses replacement. Matching issuer and subject alone never transfer custody.
 
+## Local daemon disk status
+
+Local daemon status responses and watch events may include `diskFull: true` when a write failed
+for lack of space or quota and its destination has not accepted another write. The field is
+absent when there is no outstanding observed failure. Clients should accept responses without
+it, including from older daemons. The local daemon protocol version is unchanged.
+
 > **Status:** Draft, v0.5 (pre-1.0). This document is the normative wire contract. Libraries
 > (including the reference TypeScript implementation) are thin clients over it; where a
 > client disagrees with this document, this document wins.
@@ -1359,6 +1366,13 @@ unstamped row, which the head-equality check denies. Rotating an incarnation's r
 exclusively a lifecycle barrier's job, never a bare re-mint. A bearer MAY carry a server-authored
 **view** claim, selected only by the exchange and re-authorized against the live grant ledger at
 every connect. The callout then mints the connection as that closed profile instead of `agent`.
+
+User bearer readers accept `ver: 1` and `ver: 2`. A version 2 bearer carries `act.agentUid`
+alongside `act.lifecycleUid` and MUST NOT carry `act.view`. The agent UID is `ag_` followed by 26
+lowercase base32 characters (`a-z2-7`). The agent UID is an identity reference, not proof of
+authority. The existing signature, lifetime and connect-time authority checks still apply.
+Malformed or unsupported bearer versions are refused. Issuers mint only `ver: 1` in this revision.
+
 Elevated views such as `admin`, `purger`, `channel-writer`, and `deployer` remain human-only. The
 narrowing `manager-caller` view MAY be minted by either the human or managed-agent exchange and is
 served on both exchange faces. It adds no capability beyond what §9 lists for it: the reads of a `spawn` actor's view, the
