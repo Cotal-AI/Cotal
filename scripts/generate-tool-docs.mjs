@@ -233,7 +233,7 @@ lines.push(
   "",
   "| Tools | `readOnlyHint` | `destructiveHint` |",
   "|---|---|---|",
-  "| `cotal_orientation`, `cotal_connection_status`, `cotal_roster`, `cotal_docs`, `cotal_channel_info`, `cotal_channels`, `cotal_personas` | `true` | `false` |",
+  "| `cotal_orientation`, `cotal_connection_status`, `cotal_roster`, `cotal_overview`, `cotal_docs`, `cotal_channel_info`, `cotal_channels`, `cotal_personas` | `true` | `false` |",
   "| `cotal_connect`, `cotal_join`, `cotal_reconnect` | `false` | `false` |",
   "| `cotal_disconnect`, `cotal_wait`, `cotal_inbox`, `cotal_send`, `cotal_dm`, `cotal_anycast`, `cotal_status`, `cotal_channel_mode`, `cotal_leave`, `cotal_spawn`, `cotal_persona`, `cotal_despawn`, `cotal_run`, `cotal_turn_participate`, `cotal_yield` | `false` | `true` |",
   "",
