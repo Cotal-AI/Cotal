@@ -305,7 +305,6 @@ export async function awaitSpawnedListener(l: {
         if (info.server_name !== proof.name || info.tls_required !== true) throw exitedBeforeReady(l) ?? dnsListenerMismatch(server);
         proof = undefined;
       }
-      if (exitedBeforeReady(l)) return false;
       const reachable = await isReachable(server, l.creds ? { creds: l.creds } : undefined);
       if (l.tls) await refuseUntrustedListener(server, l.creds);
       return reachable;
@@ -961,9 +960,7 @@ async function waitReady(child: ChildProcess, log: string, probe: () => Promise<
   let silent = 0;
   for (let i = 0; silent < 50; i++) {
     if (child.exitCode !== null || child.signalCode !== null) return false;
-    const reachable = await probe();
-    if (child.exitCode !== null || child.signalCode !== null) return false;
-    if (reachable) return true;
+    if (await probe()) return true;
     const { evidence: next, restoring } = brokerRecoveryEvidence(log);
     // Any restore evidence seen during the wait is progress, including evidence already present on
     // the first probe. A restore that has started and not finished is progress on every probe, since
