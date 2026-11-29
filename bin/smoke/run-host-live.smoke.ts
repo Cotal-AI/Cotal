@@ -327,7 +327,7 @@ async function checkTurnScopeRecovery<T extends { runId: string; goalId: string;
         },
         seat: async () => {
           ${pastBound ? `for (const n of [1, 2, 3]) { await sleep("1s", { name: "${name}-before" }); }` : ""}
-          await turn(seat, { name: "${name}-ready", deadline: "2m" });
+          await turn(seat, { name: "${name}-ready", deadline: "${scope === "parallel" ? "45s" : "2m"}" });
         }
       }, { name: "scope" });
       ${scope === "race" ? `await sleep("1s", { name: "${name}-after" });` : ""}`);
