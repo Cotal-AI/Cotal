@@ -738,13 +738,24 @@ const UNCONFIRMED_REMEDY = "read the run with `cotal run show`, or list the runs
  *  published and then went unanswered followed a describe the manager answered on the same rail,
  *  so the manager runs: a read failed, and a start, resume, answer or amend may have been recorded,
  *  because the manager does not stop when the caller stops waiting, so it is unknown. */
-export function unansweredHostFailure(command: string, space: string, e: EpEnvelopeError): CommandFailure {
+export function unansweredHostFailure(command: string, space: string, e: EpEnvelopeError, values: RunValues = {}): CommandFailure {
   const options = { target: { space }, native: { code: e.code } };
-  if (e.outcome === "unknown" && (command === "run-status" || command === "run-ps"))
+  if (e.outcome === "unknown" && (command === "run-status" || (command === "run-ps" && values.page === true)))
     return new CommandFailure("failed", "OPERATION_FAILED", `${e.code}: ${e.message}. The manager answered on this rail just before, so it runs and did not reply in time`, { ...options, remedy: "a read changes nothing, so it is safe to run again" });
+  if (e.outcome === "unknown" && command === "run-ps")
+    return new CommandFailure("failed", "OPERATION_FAILED", `${e.code}: ${e.message}. The manager answered on this rail just before, so it runs and did not reply in time`, { ...options, remedy: runPageRemedy(values) });
   if (e.outcome === "unknown")
     return new CommandFailure("unknown", "OPERATION_UNKNOWN", `${e.code}: ${e.message}; the manager may already have recorded it`, { ...options, remedy: UNCONFIRMED_REMEDY });
-  return new CommandFailure("refused", "TARGET_UNAVAILABLE", unansweredManagerRefusal(e), { ...options, remedy: "cotal status shows whether this space's manager answers; a stack manager that runs but does not answer is named there with its pid and the way to end it" });
+  return new CommandFailure("refused", "TARGET_UNAVAILABLE", unansweredManagerRefusal(e), { ...options, remedy: unansweredHostRead(space, values) });
+}
+
+function unansweredHostRead(space: string, values: RunValues): string {
+  if (values.creds !== undefined || (values.server !== undefined && brokerAddressForDisplay(values.server) !== values.server))
+    return "check whether the manager answers using the same space, broker and caller as the original command";
+  const route = retryFlag("space", space) + retryFlag("server", values.server);
+  const output = values.json ? " --json" : values.plain ? " --plain" : "";
+  if (values.on !== undefined) return `check the selected manager with ${codeSpan(`cotal ps${route}${retryFlag("on", values.on)}${output}`)}`;
+  return `${codeSpan(`cotal status${route}${output}`)} shows whether this space's manager answers; a stack manager that runs but does not answer is named there with its pid and the way to end it`;
 }
 
 /** The manager's refusal codes that say it acted on nothing. */
@@ -778,7 +789,7 @@ export function managerRefusal(command: string, space: string, args: Record<stri
   const remedy = busy ? { remedy: `wait until one of them has activated, then run ${command === "run-resume" ? "the resume" : "the start"} again; \`cotal run\` lists a run once it has` }
     : resumeBlocked ? { remedy: `read the run's recorded state with \`cotal run show ${args.runId}${selection}\`` }
     : err?.code === "not-found" && command === "run-status" ? { remedy: journalIdRemedy("show", { ...values, space }) }
-    : err?.code !== "not-found" ? {} : { remedy: command === "run-answer" && typeof args?.runId === "string" && !missingRun ? `read the run's ${args.amend === true ? "answers" : "open requests"} with \`cotal run show ${args.runId}${selection}\`` : `list the recorded runs with \`cotal run${selection}${listSelection}\`` };
+    : err?.code !== "not-found" ? {} : { remedy: command === "run-answer" && typeof args?.runId === "string" && !missingRun ? missingStepRead(args.runId, args.amend === true, { ...values, space, endpoint: typeof args.endpoint === "string" ? args.endpoint : values.endpoint }) : `list the recorded runs with \`cotal run${selection}${listSelection}\`` };
   if (code) {
     const problems = err?.details?.filter((d) => d.kind === LANG_PROBLEM_DETAIL_KIND);
     if (problems?.length) return new CommandFailure("refused", "SCHEMA_INVALID", message, {
@@ -907,7 +918,7 @@ async function askHost(values: RunValues, command: string, args: Record<string, 
       throw new CommandFailure("refused", "UNSUPPORTED", "this manager is from release 0.99.3 or earlier and reads no journal page, so this command cannot read the run through it", { target: { space: t.space }, remedy: `upgrade that manager, or read the run from its project folder with ${localJournal(args)}` });
     // No answer is not a usage error. Only this machine's records can name a manager that runs and
     // does not answer, and `cotal status` reads them.
-    if (e instanceof EpEnvelopeError && unansweredRequest(e)) throw unansweredHostFailure(command, t.space, e);
+    if (e instanceof EpEnvelopeError && unansweredRequest(e)) throw unansweredHostFailure(command, t.space, e, values);
     if (e instanceof EpEnvelopeError) {
       console.error(`${e.code}: ${e.message}`);
       process.exit(1);
@@ -1099,6 +1110,17 @@ function retryFlag(flag: string, value: string | undefined): string {
   return ` --${flag}${value.startsWith("-") ? "=" : " "}${word}`;
 }
 
+/** A page of the same list. `<instance>` is one `cotal ps` names, from contract revision 29 on.
+ *  `--creds` stays a placeholder, a credentialled server is left out, and `--plain` is not printed:
+ *  a page is JSON and refuses it. */
+function runPageRemedy(values: RunValues): string {
+  const privateServer = values.server !== undefined && brokerAddressForDisplay(values.server) !== oneLine(values.server);
+  const shown: RunValues = { ...values, ...(values.creds !== undefined ? { creds: "<file>" } : {}), ...(privateServer ? { server: undefined } : {}) };
+  const flags = (["space", "server", "creds", "endpoint"] as const).map((flag) => retryFlag(flag, shown[flag])).join("");
+  const output = values.json ? " --json" : "";
+  return `a list that misses its budget may miss it again; ${codeSpan(`cotal run --page --on <instance>${flags}${output}`)} reads one page. <instance> is one \`cotal ps\` names, and a page needs a manager at contract revision 29 or later`;
+}
+
 /** A step key the run has no open request at, answered with the open keys whose step name it matches,
  *  as `frage` matches `/checkpoint:frage#0`. A run that cannot be read leaves the refusal as it was. */
 export async function withMatchingKeys(error: unknown, runId: string, stepKey: string, values: RunValues, read: () => Promise<RunStatusView>): Promise<unknown> {
@@ -1205,6 +1227,16 @@ function journalIdRemedy(verb: string, values: RunValues): string {
   const target = (values.local ? " --local" : "") + (["space", "server", "creds", "endpoint", "on"] as const).map((flag) => retryFlag(flag, values[flag])).join("");
   const output = values.json ? " --json" : values.plain ? " --plain" : "";
   return `${codeSpan(`cotal run${target}${output}`)} lists the runs; run ${codeSpan(`cotal run ${verb} <run-id>${target}${retryFlag("limit", values.limit)}${output}`)}`;
+}
+
+function missingStepRead(runId: string, amend: boolean, values: RunValues): string {
+  const read = `read the run's ${amend ? "answers" : "open requests"} with `;
+  const show = `cotal run show ${shellPath(runId)}`;
+  const output = values.json ? " --json" : values.plain ? " --plain" : "";
+  if (values.server !== undefined && brokerAddressForDisplay(values.server) !== values.server)
+    return `${read}${codeSpan(show + output)}, keeping the original target options`;
+  const target = (["space", "on", "endpoint", "server", "creds"] as const).map((flag) => retryFlag(flag, values[flag])).join("");
+  return read + codeSpan(show + target + output);
 }
 
 function managerPinRemedy(values: RunValues): string {

@@ -120,6 +120,8 @@ function pathGaps(path: string, privateFile = false, link = true): Gap[] {
   return [...(gap ? [gap] : []), ...parentGaps(dirname(path))];
 }
 function read(path: string, privateFile = false): Snapshot | undefined {
+  // On Windows, confirm absence without opening a file the guarded reader cannot inspect.
+  if (process.platform === "win32" && !lstatSync(path, { throwIfNoEntry: false })) return undefined;
   // A file under an unsafe folder is not opened. It is named with that folder instead, and one that is
   // not there is missing, since nothing would be read.
   if (parentGaps(dirname(path)).length) {

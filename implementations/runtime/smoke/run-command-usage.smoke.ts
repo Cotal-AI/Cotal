@@ -14,7 +14,7 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, closeSync, constants, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { EpEnvelopeError, EP_UNANSWERED, LANG_PROBLEM_DETAIL_KIND, registry, type Command, type RunStatusView } from "@cotal-ai/core";
+import { EpEnvelopeError, EP_UNANSWERED, LANG_PROBLEM_DETAIL_KIND, parseCommandArgs, registry, type Command, type RunStatusView } from "@cotal-ai/core";
 import { CommandFailure, exitCode, isCommandFailure, runOperation, shellPath } from "@cotal-ai/workspace";
 import { runWorkflow } from "../src/index.js";
 import { managerRefusal, renderLangProblem, unansweredHostFailure, unansweredManagerRefusal, withMatchingKeys, workflowArguments } from "../src/run-command.js";
@@ -332,16 +332,71 @@ const VERBS = ["start", "resume", "ps", "journal", "answer", "amend", "revoke", 
       && String(f.remedy).startsWith("read the run with `cotal run show`, or list the runs with `cotal run`, before trying again"), { outcome: f.outcome, code: f.code, message: f.message });
   }
   // The describe before a read was answered on the same rail, so the rail and skew wording does not
-  // apply: the read failed, and running it again is safe.
-  for (const command of ["run-status", "run-ps"]) {
-    const read = unansweredHostFailure(command, "s", sent(command));
-    c(`${command} published and unanswered failed, exit 5, and names neither the rail nor a restart`,
+  // apply: one run failed, and reading it again is safe. A list that misses its budget may miss it
+  // again, so the remedy names one page of the same list, with the flags the caller already passed.
+  {
+    const read = unansweredHostFailure("run-status", "s", sent("run-status"));
+    c("run-status published and unanswered failed, exit 5, and names neither the rail nor a restart",
       read.outcome === "failed" && read.code === "OPERATION_FAILED" && exitCode(read.outcome, read.code) === 5
       && read.message.endsWith("The manager answered on this rail just before, so it runs and did not reply in time")
       && !read.message.includes("disjoint at the broker") && read.remedy === "a read changes nothing, so it is safe to run again", { outcome: read.outcome, code: read.code, message: read.message });
   }
-  const readDescribed = unansweredHostFailure("run-ps", "s", new EpEnvelopeError("deadline-exceeded", "no describe reply from manager within 10000ms on the ep.v1 rail",
-    [{ kind: EP_UNANSWERED, endpoint: "manager", command: "describe", rail: "ep.v1" }]));
+  {
+    const read = unansweredHostFailure("run-ps", "s", sent("run-ps"), { space: "s", server: "nats://127.0.0.1:4222", creds: "op.creds", endpoint: "manager", json: true });
+    const page = "a list that misses its budget may miss it again; `cotal run --page --on <instance> --space s --server 'nats://127.0.0.1:4222' --creds '<file>' --endpoint manager --json` reads one page. <instance> is one `cotal ps` names, and a page needs a manager at contract revision 29 or later";
+    c("run-ps published and unanswered failed, exit 5, and names a page of the same list",
+      read.outcome === "failed" && read.code === "OPERATION_FAILED" && exitCode(read.outcome, read.code) === 5
+      && read.message.endsWith("The manager answered on this rail just before, so it runs and did not reply in time")
+      && !read.message.includes("disjoint at the broker") && read.remedy === page && !String(read.remedy).includes("op.creds"), { outcome: read.outcome, code: read.code, message: read.message, remedy: read.remedy });
+  }
+  {
+    const hidden = unansweredHostFailure("run-ps", "s", sent("run-ps"), { server: "nats://sample:private-token@localhost:4222", creds: "private-caller.creds" });
+    c("a list remedy keeps the caller's flags and prints neither a credentials path nor a server that carries credentials",
+      !String(hidden.remedy).includes("private-token") && !String(hidden.remedy).includes("private-caller.creds")
+      && String(hidden.remedy).includes("--creds '<file>'") && !String(hidden.remedy).includes("--server"), hidden.remedy);
+  }
+  // The printed page is parsed as the command line parses it, then accepted by the page grammar.
+  // `--plain` is not kept: a page refuses it.
+  {
+    const run = registry.resolve("command", "run") as Command;
+    const instance = "m".repeat(26);
+    const commandOf = (remedy: string | undefined) => remedy?.match(/`([^`]+)`/)?.[1]?.replace("<instance>", instance);
+    const accepted = (values: Record<string, string | boolean>) => {
+      const remedy = unansweredHostFailure("run-ps", "s", sent("run-ps"), values).remedy;
+      const command = commandOf(remedy);
+      if (command === undefined) return { remedy, accepted: false };
+      let parsed: ReturnType<typeof parseCommandArgs>;
+      try { parsed = parseCommandArgs(run, command.split(/\s+/).slice(2)); } catch (e) { return { remedy, command, accepted: false, error: String(e) }; }
+      let grammar: unknown;
+      try { grammar = workflowArguments(parsed); } catch (e) { grammar = e; }
+      return { remedy, command, parsed, grammar, accepted: !(grammar instanceof Error) };
+    };
+    for (const [name, values, kept] of [
+      ["neither", {}, ""],
+      ["--json", { json: true }, " --json"],
+      ["--plain", { plain: true }, ""],
+    ] as const) {
+      const got = accepted({ space: "s", server: "nats://127.0.0.1:4222", endpoint: "manager", ...values });
+      const expected = `cotal run --page --on ${instance} --space s --server 'nats://127.0.0.1:4222' --endpoint manager${kept}`;
+      c(`the page named for a ${name} list parses and the page form accepts it`,
+        got.accepted === true && got.command === expected && !(got.command ?? "").includes("--plain"), got);
+    }
+  }
+  {
+    const paged = unansweredHostFailure("run-ps", "s", sent("run-ps"), { page: true });
+    c("a page that itself drew no reply keeps the retry a read of one run gets",
+      paged.outcome === "failed" && paged.code === "OPERATION_FAILED" && paged.remedy === "a read changes nothing, so it is safe to run again", paged.remedy);
+  }
+  const noDescribeReply = new EpEnvelopeError("deadline-exceeded", "no describe reply from manager within 10000ms on the ep.v1 rail",
+    [{ kind: EP_UNANSWERED, endpoint: "manager", command: "describe", rail: "ep.v1" }]);
+  const readDescribed = unansweredHostFailure("run-ps", "s", noDescribeReply);
+  const on = "a".repeat(26), server = "nats://127.0.0.1:39200";
+  const pinned = unansweredHostFailure("run-status", "s", noDescribeReply, { on, server, json: true });
+  c("an unanswered pinned journal read names the JSON roster on the same broker and Manager", pinned.remedy?.includes(`\`cotal ps --space s --server '${server}' --on ${on} --json\``) === true, pinned.remedy);
+  const unpinned = unansweredHostFailure("run-ps", "s", noDescribeReply, { server, plain: true });
+  c("an unanswered unpinned inventory names infrastructure status in plain output", unpinned.remedy?.includes(`\`cotal status --space s --server '${server}' --plain\``) === true, unpinned.remedy);
+  const privateRoute = unansweredHostFailure("run-status", "s", noDescribeReply, { on, creds: "private-caller.creds" });
+  c("the diagnostic never substitutes the default caller for an explicit one", privateRoute.remedy?.includes("same space, broker and caller") === true && !privateRoute.remedy.includes("private-caller.creds"), privateRoute.remedy);
   c("a read whose describe drew no answer stays TARGET_UNAVAILABLE", readDescribed.outcome === "refused" && readDescribed.code === "TARGET_UNAVAILABLE", { outcome: readDescribed.outcome, code: readDescribed.code });
   const described = unansweredHostFailure("run-start", "s", new EpEnvelopeError("deadline-exceeded", "no describe reply from manager within 10000ms on the ep.v1 rail",
     [{ kind: EP_UNANSWERED, endpoint: "manager", command: "describe", rail: "ep.v1" }]));
@@ -1244,9 +1299,11 @@ if (process.platform !== "win32") {
   for (const amend of [false, true]) {
     const missing = managerRefusal("run-answer", "beta", { runId: "run-missing", amend }, { code: "not-found", message: "run run-missing: no run is recorded under that id" }, { on: "mgr-1" });
     c(`a missing run on ${amend ? "amend" : "answer"} lists the same space and manager`, missing.remedy === "list the recorded runs with `cotal run --space beta --on mgr-1`", missing);
-    const step = managerRefusal("run-answer", "beta", { runId: "run-1", endpoint: "other", amend }, { code: "not-found", message: "no step is recorded under that key" }, { on: "mgr-1" });
-    c(`a missing step on ${amend ? "amend" : "answer"} reads the run on the same target`, step.remedy === `read the run's ${amend ? "answers" : "open requests"} with \`cotal run show run-1 --space beta --on mgr-1 --endpoint other\``, step);
+    const step = managerRefusal("run-answer", "beta", { runId: "run-1", endpoint: "other", amend }, { code: "not-found", message: "no step is recorded under that key" }, { on: "mgr-1", server: "nats://127.0.0.1:4321", creds: "fixture caller.creds", ...(amend ? { plain: true } : { json: true }) });
+    c(`a missing step on ${amend ? "amend" : "answer"} reads the run on the same target in the requested format`, step.remedy === `read the run's ${amend ? "answers" : "open requests"} with \`cotal run show run-1 --space beta --on mgr-1 --endpoint other --server 'nats://127.0.0.1:4321' --creds 'fixture caller.creds' --${amend ? "plain" : "json"}\``, step);
   }
+  const privateStep = managerRefusal("run-answer", "beta", { runId: "run-1" }, { code: "not-found", message: "no open request" }, { server: "wss://broker.example/ws?token=private", json: true });
+  c("a missing step with a private broker asks for the original target options", privateStep.remedy === "read the run's open requests with `cotal run show run-1 --json`, keeping the original target options", privateStep);
   c("a resume of a completed run is LIFECYCLE_BLOCKED with the manager's sentence, and Next reads the run", blocked.code === "LIFECYCLE_BLOCKED" && blocked.message === finished.message && blocked.remedy === "read the run's recorded state with `cotal run show run-1 --space s`", blocked);
   const notFound = { code: "not-found", message: "run run-1: no record on endpoint manager" };
   const missing = managerRefusal("run-status", "beta", { runId: "run-1" }, notFound, { on: "mgr-1", endpoint: "manager", server: "nats://127.0.0.1:4321", json: true });

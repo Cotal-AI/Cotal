@@ -288,8 +288,8 @@ those instances' logs and sidecar receipts, lists each log file it deleted, and 
 space's service folder when no definitions or instance records remain.
 With `--instance <id>` it forgets only that stopped instance record and its sidecar receipts, and keeps the definition,
 its other instances and its logs. A command that names no instance while several records exist refuses
-`TARGET_AMBIGUOUS`; its Next lists each instance with its state and the `remove --instance` command
-for each stopped one, so a finished record stops blocking the bare form. A `start` that selects a
+`TARGET_AMBIGUOUS`. Pass the ID of the instance you want. To forget a stopped record instead,
+choose its `remove --instance` command. Each command applies to one record. A `start` that selects a
 record of an earlier revision of its definition, as a definition moved aside and added again leaves,
 refuses `CONFLICT` (exit 2) and launches nothing. Its Next names
 `cotal service remove <name> --instance <id> --space <space> --yes` and then `start` again, after a

@@ -69,10 +69,13 @@ export class AgentManagerUnsettled extends CommandFailure {
 const targetFlags = (values: { space?: unknown; server?: unknown }) =>
   ({ ...(typeof values.space === "string" ? { space: values.space } : {}), ...(typeof values.server === "string" ? { server: values.server } : {}) });
 
-export function managerRosterHint(values: { space?: unknown; server?: unknown }, rosterCommand?: string): string {
+type RosterOptions = { space?: unknown; server?: unknown; json?: unknown; plain?: unknown };
+
+export function managerRosterHint(values: RosterOptions, rosterCommand?: string): string {
   const flags = targetFlags(values);
+  const output = values.json === true ? " --json" : values.plain === true ? " --plain" : "";
   return flags.server !== undefined && brokerAddressForDisplay(flags.server) !== flags.server
-    ? "the roster for the same broker" : codeSpan(rosterCommand ?? `cotal ps${targetWords(flags)}`);
+    ? "the roster for the same broker" : codeSpan(rosterCommand ?? `cotal ps${output}${targetWords(flags)}`);
 }
 
 /** Your live managers on the user-auth mesh `flags` resolve to, as presence shows them. */
@@ -94,10 +97,10 @@ async function yourLiveManagers(flags: { space?: string; server?: string }): Pro
  * candidates. On a static or open mesh a manager's presence does not carry its instance id, so a
  * name is refused there and the instance id is asked for.
  */
-export async function managerPin(values: { on?: unknown; space?: unknown; server?: unknown }, verb: ManagerRetry, rosterCommand?: string): Promise<string | undefined> {
+export async function managerPin(values: RosterOptions & { on?: unknown }, verb: ManagerRetry, rosterCommand?: string): Promise<string | undefined> {
   if (values.on === undefined) return undefined;
   const flags = targetFlags(values);
-  const roster = managerRosterHint(flags, rosterCommand);
+  const roster = managerRosterHint(values, rosterCommand);
   const on = onInstance(String(values.on), verb, roster);
   if (on === undefined || instanceIdShaped(on)) return on;
   let mode: string | undefined;

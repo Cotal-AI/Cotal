@@ -86,7 +86,7 @@ interface AccountPollContext {
   state: AccountComputerStatus;
   etag?: string;
   lastHeartbeat: number;
-  sentManagers?: string;
+  sentHosting?: string;
   snapshot?: SpaceCatalogSnapshot;
   revision?: number;
   bindingRevisions?: Record<string, number>;
@@ -119,11 +119,14 @@ async function accountSessionRejected(home: string, idpUrl: string, signal: Abor
 export async function pollAccountComputer(home: string, account: AuthSpaceCatalogAccount, machineId: string, name: string, version: string, vitals: { sampledAt: string } | undefined, vitalsError: string | undefined, reconciler: ReturnType<typeof createAccountReconciler>, context: AccountPollContext, signal: AbortSignal, hooks: AccountPollHooks): Promise<{ transient: boolean }> {
   const state = context.state;
   // The host can name a Manager after this computer only when the computer says which ones it hosts.
-  const hosted = reconciler.hostedManagers(context.snapshot?.spaces ?? []);
-  const hostedKey = JSON.stringify(hosted);
+  const spaces = context.snapshot?.spaces ?? [];
+  const managers = reconciler.hostedManagers(spaces);
+  const managerStartFailures = reconciler.managerStartFailures(account.ownerKey, spaces);
+  const hosting = { managers, managerStartFailures };
+  const hostedKey = JSON.stringify(hosting);
   const sampled = vitals;
   const call = (method: "PUT" | "GET") => requestAccountMachine({ dir: home, idpUrl: account.idpUrl, machineId, method, signal: AbortSignal.any([signal, context.abort.signal]),
-    ...(method === "GET" ? { etag: context.etag } : { metadata: { name, platform: process.platform as "linux" | "darwin" | "win32", daemonVersion: version, managers: hosted, ...(sampled && !vitalsError ? { vitals: sampled as never } : {}) } }) });
+    ...(method === "GET" ? { etag: context.etag } : { metadata: { name, platform: process.platform as "linux" | "darwin" | "win32", daemonVersion: version, ...hosting, ...(sampled && !vitalsError ? { vitals: sampled as never } : {}) } }) });
   const settle = async (result: { status: number; body?: unknown; retryAfterMs?: number }): Promise<AccountReadOutcome> => {
     const bareRefusal = result.status === 401 || result.status === 403;
     const rejected = bareRefusal && await accountSessionRejected(home, account.idpUrl, AbortSignal.any([signal, context.abort.signal]));
@@ -132,7 +135,7 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
     if (outcome.kind === "transient") hooks.beginRetry(context, outcome.reason, outcome.retryAfterMs);
     return outcome;
   };
-  if (Date.now() - context.lastHeartbeat >= 60_000 || hostedKey !== (context.sentManagers ?? "[]")) {
+  if (Date.now() - context.lastHeartbeat >= 60_000 || hostedKey !== context.sentHosting) {
     context.abort.signal.throwIfAborted();
     const sentName = name;
     const result = await call("PUT");
@@ -142,7 +145,7 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
     if (result.status !== 200 && result.status !== 201) throw new Error("computer registration unavailable");
     const body = result.body as { v?: unknown; machine?: { id?: unknown; lastSeenAt?: unknown } } | undefined;
     if (body?.v !== 1 || body.machine?.id !== machineId || typeof body.machine.lastSeenAt !== "string" || !Number.isFinite(Date.parse(body.machine.lastSeenAt))) throw new Error("invalid computer registration response");
-    context.lastHeartbeat = sentName === name ? Date.now() : 0; context.sentManagers = hostedKey; state.lastRegistration = body.machine.lastSeenAt; state.hostSupport = "supported";
+    context.lastHeartbeat = sentName === name ? Date.now() : 0; context.sentHosting = hostedKey; state.lastRegistration = body.machine.lastSeenAt; state.hostSupport = "supported";
     if (context.cloud?.state !== "retrying") delete state.message;
   }
   context.abort.signal.throwIfAborted();

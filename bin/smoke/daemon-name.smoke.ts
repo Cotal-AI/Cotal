@@ -78,8 +78,9 @@ try {
   writeFileSync(join(machineHome, "daemon", "computer-name.json"), "{broken", { mode: 0o600 });
   daemon = await serveDaemon({ paths, version: "test", sessionDir: machineHome });
   check(Boolean(daemon.status().computer), "damaged cosmetic record does not prevent daemon startup");
-  check((await cli([], "status")).includes('cotal daemon name "<name>"'), "human status reports one-line name repair remedy");
-  check(JSON.parse(await cli(["--json"], "status")).result.computerNameWarning.includes("unreadable"), "JSON status reports damaged name record");
+  const warning = JSON.parse(await cli(["--json"], "status")).result.computerNameWarning as string;
+  check(warning.includes("unreadable") && warning.includes("--daemon-home") && warning.includes(machineHome), "JSON name repair targets the daemon with the damaged record");
+  check((await cli([], "status")).includes(warning), "human status gives the same targeted name repair");
   check(JSON.parse(await cli(["Repaired computer", "--json"])).result.computer === "Repaired computer", "name command replaces damaged record");
   check(!daemon.status().computerNameWarning, "successful repair clears warning");
   await daemon.close();
