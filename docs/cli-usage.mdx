@@ -314,7 +314,9 @@ When an update recovery notice also appears, the text report keeps that notice a
 If a file occupies the config folder and blocks the inventory read, both text and JSON name the file.
 Move it aside to an unused name, then repeat the version command.
 If a file occupies the extensions folder itself, move it aside and restore the original folder if one existed.
-`cotal ext list` reports `CONFLICT` in this case and leaves the file alone.
+Commands that need the extension inventory report `CONFLICT` and leave the file alone.
+With `--json`, a command such as `cotal space` returns its refusal on stdout and `cotal watch` returns its error and end records.
+`cotal status` still reports the infrastructure it can read. Settings and completion status remain readable when they do not need the inventory.
 The version command does not repair the manifest itself.
 
 | Field | Meaning |
