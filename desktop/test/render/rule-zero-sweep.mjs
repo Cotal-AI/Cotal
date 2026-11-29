@@ -102,7 +102,9 @@ const stopCodeCases = Object.entries(STOP_SCREEN_CODES).map(([code, action]) => 
   },
 }));
 
-// Answers that don't say whether the service stopped: one status read, then an ending that matches it.
+// Answers that don't say whether the service stopped: the window re-reads status until it sees the
+// service stop or 10 s pass (#11231 item 18), then ends on what it saw. A stop that settles is seen on
+// the first read; one still running is read again until the bound. Never a second Stop.
 const unconfirmedAnswers = [
   ...STOP_UNCONFIRMED.map(kind => ({ kind, state: kind === "no-reply" ? { stopNoReply: true } : { stopRefusal: { code: kind } } })),
   ...STOP_TERMINAL_SENTENCES.map((message, index) => ({ kind: `OPERATION_UNKNOWN-sentence${index + 1}`, state: { stopRefusal: { code: "OPERATION_UNKNOWN", message } } })),
@@ -117,7 +119,7 @@ const stopUnconfirmedCases = unconfirmedAnswers.flatMap(({ kind, state }) => ["r
       if (value === "stopped") Object.assign(window.__renderState, { serviceStopped: true, stoppedByYou: true });
       if (value === "unreadable") window.__renderState.powerStatusUnavailable = true;
     }, ending);
-    await page.locator("#service-stop-result").waitFor({ state: "hidden", timeout: 6000 });
+    await page.locator("#service-stop-result").waitFor({ state: "hidden", timeout: ending === "running" ? 15000 : 6000 });
   },
   expect: async page => {
     const name = `${kind}-${ending}`;
@@ -131,7 +133,9 @@ const stopUnconfirmedCases = unconfirmedAnswers.flatMap(({ kind, state }) => ["r
       assert.deepEqual(await enabledActions(page), [label], `${name}: the one action`);
     }
     noTerminalOrAddress(name, await visibleText(page));
-    assert.equal(await page.evaluate(() => window.__renderState.powerStatusReads), 1, `${name}: exactly one status read`);
+    const reads = await page.evaluate(() => window.__renderState.powerStatusReads);
+    if (ending === "running") assert.ok(reads > 1, `${name}: still running is read again before it says so, got ${reads}`);
+    else assert.equal(reads, 1, `${name}: a stop that settles is seen on the first read`);
     assert.deepEqual(await page.evaluate(() => window.__renderState.powerRequests), [{ op: "stop" }], `${name}: no second Stop`);
   },
 })));
