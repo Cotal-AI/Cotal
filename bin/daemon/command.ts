@@ -33,7 +33,7 @@ import { chooseAccountChoice, IdpConfigurationError, normalizeIdpUrl } from "@co
 import { EndpointRefusal, defaultPeerUid, defaultPeerPid, checkDir, daemonPaths, daemonPathsFor, daemonUserServiceEnv, ensureStateDir, type DaemonPaths, type EndpointProblemCode } from "./endpoint.js";
 import { serveDaemon } from "./server.js";
 import { loginFailure, loginFromCli } from "./cli-login.js";
-import { connectCheckViaDaemon, managerViaDaemon, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
+import { connectCheckViaDaemon, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
 import { admitWindowsNativeDaemon, applyInstall, applyUninstall, linuxAutostartUnverified, linuxAutostartWarning, observeDaemonOwnedService, personStopped, type DaemonOwnershipObservation, planInstall, planUninstall, repairMissingInstalledProgram, startInstalled, stopInstalled } from "./install.js";
 import { exchangeDesktopRequest, runDesktopBridge } from "./desktop.js";
 import { installedUnitForSetup, runAccountSetup, runSetup } from "./setup.js";
@@ -315,10 +315,13 @@ async function status(args: ParsedArgs): Promise<void> {
       ? `The background service could not complete the status request: ${message}`
       : "The background service did not answer the status request.");
   }
-  if (space !== undefined && !(reply.result.managers ?? []).some(manager => manager.space === space)) {
-    throw unhostedManagerStatusRefusal(space, (reply.result.managers ?? []).map(manager => manager.space), home, reply.result.account);
+  let result = reply.result;
+  if (space !== undefined) {
+    const managers = result.managers ?? [];
+    const manager = managers.find(row => row.space === space);
+    if (!manager) throw unhostedManagerStatusRefusal(space, managers.map(row => row.space), home, result.account);
+    result = { ...result, agents: result.agents?.filter(row => row.space === space), managers: [manager] };
   }
-  const result = space ? { ...reply.result, agents: reply.result.agents?.filter(row => row.space === space), managers: [await managerViaDaemon({ paths, peerUid, peerPid }, { op: "manager-status", space }) as import("./protocol.js").HostedManager] } : reply.result;
   const warning = linuxAutostartWarning(paths, home);
   writeResult(presentation, { command: "daemon status", target: space ? { space } : null, result, ...(warning ? { warnings: [{ code: "TARGET_UNAVAILABLE", target: null, message: warning }] } : {}) }, statusView);
 }

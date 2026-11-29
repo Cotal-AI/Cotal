@@ -7,6 +7,9 @@ import {
   codeSpan,
   getCurrent,
   homeCotalDir,
+  cloudAliasOwnerKeys,
+  cloudAliasRegistration,
+  cloudSuccessorOwnerKey,
   jsonFlag,
   plainFlag,
   presentationOf,
@@ -191,7 +194,8 @@ function entryFor(account: AuthSpaceCatalogAccount, row: CatalogSpace, prior?: M
 export function importAccountComputerSpace(account: AuthSpaceCatalogAccount, row: CatalogSpace): void {
   validateCatalogSnapshot({ v: 1, account, spaces: [row] }, account);
   const prior = readMesh(row.slug);
-  if (prior && (prior.origin !== "catalog" || prior.catalogOwner !== account.ownerKey))
+  const sameOwner = prior && sameCloudOwner(prior, account, row, cloudAliasOwnerKeys(account));
+  if (prior && !sameOwner && (prior.origin !== "catalog" || prior.catalogOwner !== account.ownerKey))
     throw new Error("a different local registration owns this space name");
   const next = entryFor(account, row, prior, new Date().toISOString());
   writeCatalogCredential(next, row);
@@ -289,6 +293,12 @@ function consume(result: AuthSpaceCatalogResult, force: boolean): CatalogDiff {
   return result.state === "updated" || result.state === "failed" || force ? applyResult(result) : emptyDiff();
 }
 
+/** The same person's registration from an earlier Cotal Cloud address: its owner key is one of this
+ *  account's Cloud alias keys, with the same issuer and stable space id. */
+function sameCloudOwner(existing: MeshEntry, account: AuthSpaceCatalogAccount, row: { id: string }, aliases: ReadonlySet<string>): boolean {
+  return cloudAliasRegistration(existing, account, row, aliases);
+}
+
 function applyResult(result: AuthSpaceCatalogResult): CatalogDiff {
   // A usable legacy entry can coexist with a damaged canonical record. Keep that pair out of
   // failure-metadata writes and removals. Catalog rows still refuse it at their keyed read below.
@@ -316,6 +326,8 @@ function applyResult(result: AuthSpaceCatalogResult): CatalogDiff {
   for (const old of before) if (!nextSlugs.has(old.space)) diff.removed.push(old.space);
   removeMeshes(diff.removed);
   const loadedByName = new Map(loaded.map((m) => [m.space, m]));
+  const aliases = cloudAliasOwnerKeys(result.account);
+  const successor = cloudSuccessorOwnerKey(result.account);
   // Each row is checked just before its own write, because writers outside the catalog lock
   // (`meshes add`, `up`) can record a space while this runs and their record must still win. They
   // write the canonical file, which answers in one read; a pre-hex record only an older build writes,
@@ -323,11 +335,20 @@ function applyResult(result: AuthSpaceCatalogResult): CatalogDiff {
   function* entries(): Generator<MeshEntry> {
     for (const row of snapshot.spaces) {
       const existing = readMesh(row.slug) ?? loadedByName.get(row.slug);
-      if (existing && (existing.origin !== "catalog" || existing.catalogOwner !== result.account.ownerKey)) {
+      // The same person through an earlier Cloud address keeps the space: it is re-keyed to this
+      // owner below with its custody root and credential, never counted as a collision.
+      const folded = existing && sameCloudOwner(existing, result.account, row, aliases) ? existing : undefined;
+      // The old Cloud address's own refresh: this space already moved to the same person's current
+      // address. It is theirs and up to date there, so it is left alone, never a collision.
+      if (existing && successor !== undefined && sameCloudOwner(existing, result.account, row, new Set([successor]))) {
+        diff.unchanged.push(row.slug);
+        continue;
+      }
+      if (existing && !folded && (existing.origin !== "catalog" || existing.catalogOwner !== result.account.ownerKey)) {
         diff.collisions.push(row.slug);
         continue;
       }
-      const prior = priorByName.get(row.slug);
+      const prior = priorByName.get(row.slug) ?? folded;
       // Still listed, so never removed or deselected, but not served now: the registration this
       // machine holds stays exactly as it is, and none is recorded for a space it does not hold.
       if ("unavailable" in row) {
@@ -386,7 +407,7 @@ export async function prepareCatalogTargets(opts: { idpUrl?: string; force?: boo
 
 let catalogDiagnostics: AuthSpaceCatalogResult[] = [];
 
-/** The account results prepared by the dispatcher immediately before `status` renders. */
+/** The current command's account results from dispatcher catalog preparation. */
 export function preparedCatalogDiagnostics(): readonly AuthSpaceCatalogResult[] {
   return catalogDiagnostics;
 }

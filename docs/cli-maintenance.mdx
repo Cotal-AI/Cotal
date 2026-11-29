@@ -309,6 +309,11 @@ settles it only from the same evidence, and only then releases the reservation. 
 checked. Retained native-policy markers prevent a metadata change from selecting generic signals,
 and an unconfirmed native stop cannot be forgotten just because its process disappeared. Legacy shutdown refuses the native child rather than bypassing that boundary.
 
+For a standalone Manager, the next `cotal manager start` can replace the recorded process if it
+belongs to an earlier boot of this machine. It retires that launch's interrupted stop without
+replaying it or claiming its agent cleanup completed. A stop that is still unconfirmed on the
+current boot continues to block the replacement.
+
 
 ## manager [#manager]
 

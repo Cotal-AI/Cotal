@@ -29,6 +29,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join, resolve } from "node:path";
 import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
+import { assertRecordIdentity } from "@cotal-ai/workspace";
+import { readStackJournal } from "../src/lib/stack-journal.js";
+import { openTelemetryIntake } from "./_telemetry-intake.js";
 
 const PORT = await freePort();
 const WT = resolve(import.meta.dirname, "..", "..", "..");
@@ -192,14 +195,15 @@ try {
 
   // The name a session takes with no --name, and the mention that reaches it by that name.
   const login = userInfo().username.trim();
-  type Line = { type: string; id?: string; outcome?: string; result?: { rows?: { name: string; sessionKind?: string }[] }; message?: { text: string; mentionsMe: boolean } };
-  const session = (...args: string[]) => {
-    const child = spawn(TSX, [CLI, "chat", "general", "--stdio", ...args], { cwd: root, env, stdio: ["pipe", "pipe", "pipe"] });
+  type Line = { type: string; id?: string; outcome?: string; result?: { rows?: { name: string; sessionKind?: string }[] }; message?: { text: string; mentionsMe: boolean }; close?: { retirement: string; connectionClosed: string } };
+  const openSession = (childEnv: NodeJS.ProcessEnv, ...args: string[]) => {
+    const child = spawn(TSX, [CLI, "chat", "general", "--stdio", ...args], { cwd: root, env: childEnv, stdio: ["pipe", "pipe", "pipe"] });
     const s = { child, out: "", err: "", records: (): Line[] => s.out.split("\n").filter(Boolean).map((line) => JSON.parse(line) as Line) };
     child.stdout.on("data", (b: Buffer) => { s.out += b.toString(); });
     child.stderr.on("data", (b: Buffer) => { s.err += b.toString(); });
     return s;
   };
+  const session = (...args: string[]) => openSession(env, ...args);
   const reply = async (s: ReturnType<typeof session>, id: string) => {
     for (let i = 0; i < 150 && !s.records().some((r) => r.id === id); i++) await sleep(200);
     return s.records().find((r) => r.id === id);
@@ -248,6 +252,40 @@ try {
         if (s.child.exitCode !== null) { clearTimeout(t); r(s.child.exitCode); }
       });
       if (code === null) s.child.kill("SIGTERM");
+    }
+  }
+
+  if (process.platform === "linux") {
+    const manager = readStackJournal(root)?.journal.members.find((row) => row.role === "manager")?.process;
+    if (!manager || assertRecordIdentity(manager).kind !== "match") throw new Error("the fixture did not record its manager process");
+    const intake = await openTelemetryIntake();
+    const childEnv: NodeJS.ProcessEnv = { ...env, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url };
+    delete childEnv.DO_NOT_TRACK;
+    const name = "fixture-private-close";
+    const s = openSession(childEnv, "--name", name);
+    let suspended = false;
+    try {
+      s.child.stdin.write(request({ type: "connection", id: "before-close" }));
+      if ((await reply(s, "before-close"))?.outcome !== "ok") throw new Error("the fixture chat never opened");
+      if (assertRecordIdentity(manager).kind !== "match") throw new Error("the fixture manager changed before the retirement check");
+      process.kill(manager.pid, "SIGSTOP");
+      suspended = true;
+      const closed = new Promise<number | null>((resolve) => {
+        const timer = setTimeout(() => resolve(null), 65_000);
+        s.child.once("close", (code) => { clearTimeout(timer); resolve(code); });
+      });
+      s.child.stdin.end();
+      const exit = await closed;
+      const end = s.records().find((row) => row.type === "end");
+      const event = intake.received.find((row) => row.event === "command" && row.command === "chat");
+      check("an unconfirmed retirement reports a fixed diagnostic without the private close report",
+        exit === 3 && end?.close?.retirement === "unknown" && end.close.connectionClosed === "confirmed" &&
+        event?.exitCode === 3 && event.errorCode === "OPERATION_UNKNOWN" && event.errorMessage === "the chat session retirement was not confirmed" &&
+        event.errorStack === null && !JSON.stringify(intake.received).includes(name));
+    } finally {
+      if (suspended && assertRecordIdentity(manager).kind === "match") process.kill(manager.pid, "SIGCONT");
+      if (s.child.exitCode === null && s.child.signalCode === null) s.child.kill("SIGTERM");
+      await new Promise<void>((resolve) => intake.server.close(() => resolve()));
     }
   }
 } finally {
