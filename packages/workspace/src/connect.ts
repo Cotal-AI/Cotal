@@ -302,8 +302,8 @@ export async function userSessionAuth(
 /** {@link userViewAuth} with the provider's own failure classified, as {@link userConnectOrThrow}
  *  classifies the bearer's. A refused, signed-out or unanswered exchange happens before any request,
  *  so it is a {@link ConnectRefusal} under its code, not an unclassified error that a structured
- *  command must report as unknown. Only signed-out is `permanent`. `cotal attach` mints this view
- *  again on every reconnect, an exchange that did not answer may answer the next time, and the
+ *  command must report as unknown. A missing or rejected sign-in is `permanent`. `cotal attach` mints this
+ *  view again on every reconnect, an exchange that did not answer may answer the next time, and the
  *  provider reports every answered failure as refused, including a manager that is not live yet and
  *  a registry read that failed. Any other error rethrows unchanged. */
 export async function userViewAuthOrThrow(conn: Connection, view: string, opts: Parameters<typeof userViewAuth>[2] = {}): Promise<UserViewAuth> {
@@ -311,8 +311,9 @@ export async function userViewAuthOrThrow(conn: Connection, view: string, opts: 
     return await userViewAuth(conn, view, opts);
   } catch (e) {
     const code = (e as { code?: unknown } | undefined)?.code;
-    if (code !== "refused" && code !== "signed-out" && code !== "unavailable" && code !== "rate-limited") throw e;
-    throw credentialRefusal(e, code === "signed-out" ? "permanent" : "transient", conn.space);
+    const needsSignIn = code === "signed-out" || code === "session-rejected";
+    if (!needsSignIn && code !== "refused" && code !== "unavailable" && code !== "rate-limited") throw e;
+    throw credentialRefusal(e, needsSignIn ? "permanent" : "transient", conn.space);
   }
 }
 
@@ -506,11 +507,11 @@ export function preflightCode(failure: PreflightFailure): RefusalCode {
   }
 }
 
-/** Why a user-auth provider could not issue credentials, when it says: no sign-in session
- *  (`signed-out`), its service did not answer (`unavailable`), it answered and refused this actor
- *  (`refused`), or it is limiting how often this actor connects (`rate-limited`). A provider sets it
- *  as the thrown error's `code`; anything else is unclassified. */
-export type CredentialFailure = "signed-out" | "unavailable" | "refused" | "rate-limited";
+/** Why a user-auth provider could not issue credentials: no sign-in (`signed-out`), a cached
+ *  sign-in rejected by the IdP (`session-rejected`), no service answer (`unavailable`), an actor
+ *  denial (`refused`), or a rate limit (`rate-limited`). A provider sets this as the thrown
+ *  error's `code`; anything else is unclassified. */
+export type CredentialFailure = "signed-out" | "session-rejected" | "unavailable" | "refused" | "rate-limited";
 
 /** The wait a `rate-limited` failure asks for, and which bucket ran out: the one actor's or its
  *  owner's, across all of that owner's actors. */
@@ -550,7 +551,7 @@ export function credentialRefusalMessage(e: unknown): string | undefined {
 
 function credentialCode(e: unknown): RefusalCode {
   const code = (e as { code?: unknown } | undefined)?.code;
-  if (code === "signed-out") return "AUTH_REQUIRED";
+  if (code === "signed-out" || code === "session-rejected") return "AUTH_REQUIRED";
   if (code === "refused") return "PERMISSION_DENIED";
   // A rate limit, or a provider that cannot issue credentials for a reason it does not name, is a
   // dependency the command could not use; it is not reported as a sign-in the operator could fix.

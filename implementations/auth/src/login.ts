@@ -178,7 +178,9 @@ export class IdpTokenServerError extends Error {}
 export class IdpDeviceAuthorizationRefusedError extends Error {}
 
 /** The IdP answered 401 to a cached session: it expired or was revoked there. */
-export class IdpSessionRejectedError extends Error {}
+export class IdpSessionRejectedError extends Error {
+  readonly code = "session-rejected";
+}
 
 /** A token read still answered 429. The provider's minimum delay is in seconds, without the
  *  client's retry floor, or undefined when neither retry header is usable. */

@@ -93,7 +93,7 @@ try {
       const error = await failure(fetchIdpJwt(url, String(status)));
       check(`${status}: remains a refusal`, error instanceof Error);
       check(`${status}: not a rate limit`, !(error instanceof IdpRateLimitedError));
-      if (status === 401) check("401: session rejection stays typed", error instanceof IdpSessionRejectedError);
+      if (status === 401) check("401: the provider distinguishes a rejected session from a missing one", error instanceof IdpSessionRejectedError && error.code === "session-rejected");
       check(`${status}: never retried`, times.length === 1, times.length);
     }, (res) => send(res, status, { "retry-after": "1" }));
   }
