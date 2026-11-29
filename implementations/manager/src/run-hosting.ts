@@ -129,8 +129,8 @@ export interface RunHostingContext {
   readonly auth: SpaceAuth | undefined;
   readonly log: (line: string) => void;
   /** This manager's private directory. A released run this process is still retrying is named here,
-   *  so the next boot of the same manager continues that recovery. Absent in a composition that has
-   *  no directory of its own: that process logs the resume command when it stops instead. */
+   *  so the next boot of the same manager continues that recovery. Without this directory the process
+   *  keeps no note, and a stop during recovery does not continue on the next boot. */
   readonly stateDir?: string;
   /** Signerless host: the closed `renewRunDriver` issuance for one live attempt's SAME driver and
    *  mediator nkeys. When set, renewal never mints locally; a refusal keeps last-good and records
@@ -690,7 +690,9 @@ export class RunHosting {
       return reply("stopped", slot.outcome);
     }
     if (!slot || this.runs.get(input.runId) !== slot) {
-      this.clearObservedCancellation(input.runId);
+      // A released run has no drive here. Leave the cancel in place while recovery is waiting,
+      // so that wait ends instead of resuming into the revocation.
+      if (!this.recovering.has(input.runId)) this.clearObservedCancellation(input.runId);
       return reply(slot && !slot.drive ? "launch-abandoned" : "not-driven-here");
     }
     // A preactivation slot may have activated while the marker was being written. Re-observe
@@ -1343,6 +1345,16 @@ export class RunHosting {
     }
   }
 
+  /** Sleep up to `ms`. False means this process is stopping or the run was cancelled. */
+  private async waitForRetry(runId: string, ms: number): Promise<boolean> {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      if (this.stopping || this.cancelPending(runId)) return false;
+      await delay(Math.min(200, end - Date.now()), undefined, { ref: false });
+    }
+    return !this.stopping && !this.cancelPending(runId);
+  }
+
   private async resumeInterruptedRun(runId: string, timeout: string, previous: Pick<RunStatusValue, "holder" | "epoch" | "fencingToken">, until = Date.now() + INTERRUPTED_RUN_RETRY_WINDOW_MS): Promise<void> {
     this.recovering.add(runId);
     await this.noteInterruptedRecovery({ runId, timeout, holder: previous.holder, epoch: previous.epoch, fencingToken: previous.fencingToken, until })
@@ -1350,7 +1362,7 @@ export class RunHosting {
     const startedAt = performance.now();
     for (const [attempt, backoff] of INTERRUPTED_RUN_RETRY_DELAYS_MS.entries()) {
       const wait = backoff > 0 && performance.now() - startedAt + backoff + 1_000 >= 60_000 ? 60_000 : backoff;
-      if (wait > 0) await delay(wait + Math.random() * 1_000, undefined, { ref: false });
+      if (wait > 0 && !await this.waitForRetry(runId, wait + Math.random() * 1_000)) return await this.leaveInterruptedRecovery(runId);
       if (this.stopping || this.cancelPending(runId)) return await this.leaveInterruptedRecovery(runId);
       try {
         // Every retry rechecks the original admission and released fence before launching.
@@ -1363,11 +1375,11 @@ export class RunHosting {
         const retryFor = interruptedRunRetryWaitMs(error, until);
         if (retryInterruptedRun(error) && attempt + 1 < INTERRUPTED_RUN_RETRY_DELAYS_MS.length && retryFor > 0) {
           if (attempt === 0) this.ctx.log(`! run ${runId}: retrying automatic recovery after the broker interruption: ${reason}`);
-          if (recoveryHttpStatus(error) === 429) await delay(retryFor, undefined, { ref: false });
+          if (recoveryHttpStatus(error) === 429 && !await this.waitForRetry(runId, retryFor)) return await this.leaveInterruptedRecovery(runId);
           continue;
         }
         await this.forgetInterruptedRecovery(runId);
-        this.ctx.log(`! run ${runId} could not resume after the broker interruption: ${reason}`);
+        this.ctx.log(`! run ${runId} could not resume after the broker interruption: ${reason} Resume it with \`cotal run resume ${runId}\``);
         return;
       }
     }
@@ -1375,9 +1387,11 @@ export class RunHosting {
     this.ctx.log(`! run ${runId} is still released: automatic recovery reached the end of its window. Resume it with \`cotal run resume ${runId}\``);
   }
 
-  /** A stop keeps the note, so the next boot continues. A cancel removes it: the run is not coming back. */
+  /** A stop keeps the note, so the next boot continues. A cancel removes it and logs nothing new. */
   private async leaveInterruptedRecovery(runId: string): Promise<void> {
-    if (this.cancelPending(runId)) await this.forgetInterruptedRecovery(runId);
+    if (!this.cancelPending(runId)) return;
+    await this.forgetInterruptedRecovery(runId);
+    this.clearObservedCancellation(runId);
   }
 
   private async noteInterruptedRecovery(note: InterruptedRunRecovery): Promise<void> {
@@ -1477,6 +1491,7 @@ function interruptedRunRetryWaitMs(error: unknown, until: number): number {
   return Math.min(asked, left);
 }
 
+/** A validation problem without its rendered source frame (the caller holds the source). */
 function withoutFrame(e: Record<string, unknown>): Record<string, unknown> {
   const where = e.where;
   if (where === null || typeof where !== "object") return e;

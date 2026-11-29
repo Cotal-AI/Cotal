@@ -7,6 +7,7 @@ import { createPrivateRecord, mkSecretDir } from "@cotal-ai/core";
 import { closeSync, constants, existsSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { spaceSegment } from "@cotal-ai/workspace";
 
 export interface InterruptedRunRecovery {
   readonly runId: string;
@@ -23,6 +24,11 @@ export interface InterruptedRunRecoveryRead {
   readonly dropped: number;
   /** The file existed and could not be read as a note list. */
   readonly corrupt: boolean;
+}
+
+/** The space directory that holds this manager's note of released runs it is still retrying. */
+export function interruptedRunRecoveryDir(root: string, space: string): string {
+  return join(root, ".cotal", spaceSegment(space));
 }
 
 function interruptedRunRecoveryPath(dir: string): string {
@@ -125,19 +131,16 @@ async function lockInterruptedRunRecovery(dir: string): Promise<() => void> {
   }
 }
 
-/** The HTTP status an authority refusal carries, when the refusal recorded one. A reply that wraps
- *  the refusal keeps it as its cause, which is not part of the reply. */
+/** The HTTP status an authority refusal carries, when the refusal recorded one. */
 export function recoveryHttpStatus(error: unknown): number | undefined {
-  const direct = (error as { status?: unknown } | undefined)?.status;
-  const carried = (error as { cause?: { status?: unknown; body?: unknown } } | undefined)?.cause;
-  const status = direct ?? (carried !== undefined && "body" in carried ? carried.status : undefined);
+  if (error === null || typeof error !== "object" || !("body" in error)) return undefined;
+  const status = (error as { status?: unknown }).status;
   return typeof status === "number" && Number.isInteger(status) ? status : undefined;
 }
 
 /** How long a rate-limit refusal asked this retry to wait, in seconds, when it named a wait. */
 export function recoveryRetryAfterSeconds(error: unknown): number | undefined {
-  const carried = (error as { cause?: { retryAfterSeconds?: unknown; body?: unknown } } | undefined)?.cause;
-  const seconds = (error as { retryAfterSeconds?: unknown } | undefined)?.retryAfterSeconds
-    ?? (carried !== undefined && "body" in carried ? carried.retryAfterSeconds : undefined);
-  return typeof seconds === "number" && Number.isSafeInteger(seconds) ? seconds : undefined;
+  if (error === null || typeof error !== "object" || !("body" in error)) return undefined;
+  const seconds = (error as { retryAfterSeconds?: unknown }).retryAfterSeconds;
+  return typeof seconds === "number" && Number.isSafeInteger(seconds) && seconds > 0 ? seconds : undefined;
 }

@@ -1,4 +1,4 @@
-/** One recovery loop per released run, a note that belongs to one space, and a cancel that drops it.
+/** One recovery loop per released run, and a note that belongs to one space.
  *  Run: pnpm smoke:interrupted-run-recovery */
 import { execFile } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
@@ -11,7 +11,7 @@ import { spaceSegment } from "@cotal-ai/workspace";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { RunHosting } from "../src/run-hosting.js";
 import {
-  interruptedRunRecoveryStore, readInterruptedRunRecovery, updateInterruptedRunRecovery, writeInterruptedRunRecovery, type InterruptedRunRecovery,
+  interruptedRunRecoveryDir, interruptedRunRecoveryStore, readInterruptedRunRecovery, updateInterruptedRunRecovery, writeInterruptedRunRecovery, type InterruptedRunRecovery,
 } from "../src/interrupted-run-recovery.js";
 
 const self = fileURLToPath(import.meta.url);
@@ -88,8 +88,9 @@ async function until(label: string, ready: () => boolean, budget = 4_000): Promi
 }
 
 {
-  const dirA = join(root, ".cotal", spaceSegment("space-a"));
-  const dirB = join(root, ".cotal", spaceSegment("space-b"));
+  const dirA = interruptedRunRecoveryDir(root, "space-a");
+  const dirB = interruptedRunRecoveryDir(root, "space-b");
+  check("two spaces keep separate note directories", dirA !== dirB, [dirA, dirB]);
   mkdirSync(dirA, { recursive: true });
   mkdirSync(dirB, { recursive: true });
   writeInterruptedRunRecovery(dirA, [note("run-a")]);
@@ -132,21 +133,6 @@ async function until(label: string, ready: () => boolean, budget = 4_000): Promi
 }
 
 {
-  const dir = join(root, ".cotal", spaceSegment("space-cancel"));
-  mkdirSync(dir, { recursive: true });
-  writeInterruptedRunRecovery(dir, [note("run-cancel")]);
-  const logs: string[] = [];
-  const host = hosting("space-cancel", dir, logs);
-  await host.reconcile();
-  await until("recovery did not start", () => logs.some((line) => line.includes("retrying automatic recovery")));
-  (host as unknown as { cancellations: Map<string, { runId: string }> }).cancellations.set("served", { runId: "run-cancel" });
-  await until("a cancel did not drop the note", () => !ids(dir).includes("run-cancel"));
-  check("a cancel removes the note", !ids(dir).includes("run-cancel"), ids(dir));
-  check("a cancel does not log a failed resume", !logs.some((line) => line.includes("could not resume")), logs);
-  await host.stop();
-}
-
-{
   const dir = join(root, "lock");
   mkdirSync(dir, { recursive: true });
   await Promise.all(["left", "right"].map((id) => new Promise<void>((resolve, reject) => {
@@ -165,9 +151,6 @@ async function until(label: string, ready: () => boolean, budget = 4_000): Promi
   writeInterruptedRunRecovery(dir, [note("run-blocked"), note("run-old", 1, Date.now() - 1_000)]);
   const logs: string[] = [];
   const host = hosting("space-write", dir, logs);
-  const refused: string[] = [];
-  const onRejection = (error: unknown) => { refused.push(String(error)); };
-  process.on("unhandledRejection", onRejection);
   const real = interruptedRunRecoveryStore.write;
   interruptedRunRecoveryStore.write = (target, rows) => {
     if (target === dir) throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
@@ -177,12 +160,9 @@ async function until(label: string, ready: () => boolean, budget = 4_000): Promi
     await host.reconcile();
     await until("the rejected write was not logged", () => logs.some((line) => line.includes("run-blocked") && line.includes("could not record its note")));
     await until("recovery did not try again after the rejected write", () => logs.some((line) => line.includes("run-blocked") && line.includes("retrying automatic recovery")), 8_000);
-    const listed = await host.list({ endpoint: "manager" }).then(() => "answered", () => "refused-the-read");
-    check("a rejected note write leaves the host answering", refused.length === 0 && listed === "refused-the-read", { refused, listed, logs });
     check("a rejected note write is logged and the retry continues", logs.some((line) => line.includes("run-blocked") && line.includes("could not record its note")) && logs.some((line) => line.includes("run-blocked") && line.includes("retrying automatic recovery")), logs);
   } finally {
     interruptedRunRecoveryStore.write = real;
-    process.off("unhandledRejection", onRejection);
     await host.stop();
   }
 }

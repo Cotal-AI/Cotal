@@ -26,7 +26,7 @@ import { parseServiceAuthorityEnvelope, parseServiceAuthorityRequest } from "@co
 import { parseRemoteEndpointDeregisterRequest, parseRemoteEndpointDeregisterResult } from "@cotal-ai/core";
 import { CommandFailure, type ConversationAccount } from "@cotal-ai/workspace";
 import { readRemoteServiceAuthorityInfo, postRemoteServiceAuthority, serviceAuthorityUrl, withServiceAuthorityBudget, assertServiceViewFreshness } from "./service-authority-client.js";
-import { conversationAccountKey, deleteIdpSpaceCatalog, fetchIdpJwt, hasIdpSessions, hasIdpSpaceCatalog, IdpRateLimitedError, IdpSessionRejectedError, IdpTokenServerError, IdpUnreachableError, loadIdpSession, normalizeIdpUrl, prepareIdpSpaceCatalogs, probeIdpJwks, requireIdpSession } from "./login.js";
+import { conversationAccountKey, deleteIdpSpaceCatalog, fetchIdpJwt, hasIdpSessions, hasIdpSpaceCatalog, IdpSessionRejectedError, IdpTokenServerError, IdpUnreachableError, loadIdpSession, normalizeIdpUrl, prepareIdpSpaceCatalogs, probeIdpJwks, requireIdpSession } from "./login.js";
 import { deriveOwnerForIdpSubject } from "./derive.js";
 import { findActorUnified, findInteractiveActor, hashActorToken, newActorToken, notGrantedReason, withManagedGrantTransaction } from "./ledger.js";
 import { userAuthTrustFingerprint, validateRetainedManagedAgent } from "./continuity.js";
@@ -179,16 +179,11 @@ export const cotalAuthProvider: AuthProvider = {
         if (request.operator && request.operator.answers === undefined) {
           const message = error instanceof ManagerAuthorityRefusal && isManagerAuthorityOutage(error.status)
             ? "the run authority is temporarily unavailable; retry the read in a few seconds" : error.message;
-          const refused = new EpEnvelopeError("unavailable", message, undefined, "not-executed");
-          if (error instanceof ManagerAuthorityRefusal && error.status === 501 && request.operator.served === undefined) refused.cause = error;
-          throw refused;
+          throw new EpEnvelopeError("unavailable", message, undefined, "not-executed");
         }
-        if (request.attempt && request.attempt.served === undefined) {
-          const refused = new EpEnvelopeError("unavailable", error.message, undefined,
+        if (request.attempt && request.attempt.served === undefined)
+          throw new EpEnvelopeError("unavailable", error.message, undefined,
             error instanceof IdpTokenServerError || error instanceof IdpUnreachableError ? "not-executed" : "unknown");
-          if (error instanceof ManagerAuthorityRefusal && (error.status === 501 || error.status === 429)) refused.cause = error;
-          throw refused;
-        }
       }
       throw error;
     }
@@ -1037,8 +1032,7 @@ async function postManagerAuthority(
   // A stand-in object would reach the caller as a result the endpoint never sent.
   const body = await response.json().catch((error: unknown) => {
     const message = `the ${what} endpoint at ${endpoint} answered HTTP ${response.status} with a body that could not be read as JSON`;
-    if (isManagerAuthorityOutage(response.status) || (what === "manager run issuance" && (response.status === 429 || response.status === 501)))
-      throw new ManagerAuthorityRefusal(message, response.status, undefined, response.status === 429 ? retryAfterSeconds(response.headers.get("retry-after")) : undefined);
+    if (isManagerAuthorityOutage(response.status)) throw new ManagerAuthorityRefusal(message, response.status, undefined);
     if (response.ok && isManagerAuthorityTransportOutage(error)) throw new ManagerAuthorityTransportError(message, { cause: error });
     throw new Error(message);
   });
@@ -1064,12 +1058,12 @@ function isManagerAuthorityTransportOutage(error: unknown): boolean {
 }
 
 function isRunAuthorityOutage(error: unknown, space: string): error is Error {
-  if (error instanceof ManagerAuthorityTransportError || error instanceof IdpTokenServerError || error instanceof IdpUnreachableError || error instanceof IdpRateLimitedError) return true;
+  if (error instanceof ManagerAuthorityTransportError || error instanceof IdpTokenServerError || error instanceof IdpUnreachableError) return true;
   if (!(error instanceof ManagerAuthorityRefusal)) return false;
   // Some issuers report a restart as 403. Only the exact restart refusal is temporary.
-  // 429 is a rate limit and 501 names a request this host will not serve. Both reach recovery,
-  // which waits for the first and stops on the second.
-  return isManagerAuthorityOutage(error.status) || error.status === 429 || error.status === 501 || (error.status === 403 && (error.body as { error?: unknown } | null)?.error ===
+  // A 429 or 501 is not an outage here: the caller receives the same refusal main returns, and
+  // recovery reads the status off that refusal.
+  return isManagerAuthorityOutage(error.status) || (error.status === 403 && (error.body as { error?: unknown } | null)?.error ===
     `the auth service for space "${space}" is momentarily unavailable (it detected a fault and is restarting); retry shortly`);
 }
 
