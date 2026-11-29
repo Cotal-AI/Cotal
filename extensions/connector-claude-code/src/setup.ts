@@ -191,7 +191,7 @@ const DOCS_URL = "https://github.com/Cotal-AI/Cotal/blob/main/docs/connect-claud
 const MARKETPLACE = "cotal-mesh";
 
 /** Desktop includes a Code executable even when the person has not installed the terminal CLI. */
-function claudeCommand(): string {
+function findClaudeCommand(): string | undefined {
   const terminal = spawnSync("claude", ["--version"], { stdio: "ignore", timeout: 5_000, killSignal: "SIGKILL", windowsHide: true });
   if (terminal.status === 0) return "claude";
   if ((terminal.error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT")
@@ -200,7 +200,7 @@ function claudeCommand(): string {
   const app = config ? dirname(config) : process.platform === "linux"
     ? join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "Claude")
     : undefined;
-  if (!app || !existsSync(join(app, "claude-code"))) throw new Error("Claude Code is unavailable. Install it or open Desktop's Code tab, then retry setup.");
+  if (!app || !existsSync(join(app, "claude-code"))) return undefined;
   const cache = join(app, "claude-code");
   const versions = readdirSync(cache, { withFileTypes: true })
     .filter((entry) => entry.isDirectory() && /^\d+\.\d+\.\d+$/.test(entry.name))
@@ -221,13 +221,18 @@ function claudeCommand(): string {
       }
     }
   }
+  return undefined;
+}
+
+function claudeCommand(): string {
+  const command = findClaudeCommand();
+  if (command) return command;
   throw new Error("Claude Code is unavailable. Install it or open Desktop's Code tab, then retry setup.");
 }
 
 function claudeAvailable(): boolean {
   try {
-    claudeCommand();
-    return true;
+    return findClaudeCommand() !== undefined;
   } catch {
     return false;
   }
@@ -458,14 +463,17 @@ function installedPluginForRefresh(): string | undefined {
   return undefined;
 }
 
-/** A missing executable must not make an already installed integration disappear from an upgrade. */
-function installedForRefresh(): PluginEntry[] {
+function installedForRefresh(): PluginEntry[] | string {
   const name = installedPluginForRefresh();
-  if (name) {
-    if (!claudeAvailable()) throw new Error(`${name}@${MARKETPLACE} is installed, but Claude Code is unavailable. Restore Claude Code or open Desktop's Code tab, then retry the Cotal update.`);
-    return listPlugins();
+  if (!name) return [];
+  let executable: string | undefined;
+  try {
+    executable = findClaudeCommand();
+  } catch {
+    throw new Error(`${name}@${MARKETPLACE} is installed, but Claude Code is unavailable. Restore Claude Code or open Desktop's Code tab, then retry the Cotal update.`);
   }
-  return [];
+  if (!executable) return `Claude plugin refresh deferred: \`claude\` was not found on PATH. The installed Cotal plugins are unchanged. Run \`cotal update\` from a shell that has \`claude\`, then reopen Claude Code.`;
+  return listPlugins();
 }
 
 /** Every installed plugin, as `claude plugin list --json` reports it from `cwd`. It lists local-scope
@@ -822,6 +830,7 @@ export const claudeSetupProvider: ConnectorSetupProvider = {
       // Re-read installed state under the mutation locks before changing any integration.
       return withPluginLock(() => {
         const entries = installedForRefresh();
+        if (typeof entries === "string") return entries;
         const installs = entries.filter((entry) => entry.id === `cotal@${MARKETPLACE}`);
         const skillInstalls = entries.filter((entry) => entry.id === `cotal-skills@${MARKETPLACE}`);
         const path = desktopConfigPath();

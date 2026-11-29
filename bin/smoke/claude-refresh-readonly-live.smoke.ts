@@ -238,6 +238,7 @@ else if (args === "plugin add cotal@cotal-mesh") {
     assert.notEqual(newVersion, "0.1.0");
     if (kind === "codex") assert.deepEqual(readdirSync(codexCache), [newVersion]);
     chmodSync(parent, 0o700);
+    if (kind === "claude") checkMissingClaude(env, execCli, join(home, ".claude", "plugins", "installed_plugins.json"), manifestPath);
 
     // 2. Writable parent + read-only marketplace: update defers with exit 0; explicit setup fails with the same sentence and remedy; restoring write access refreshes on next update.
     if (kind === "claude") {
@@ -349,6 +350,35 @@ else if (args === "plugin add cotal@cotal-mesh") {
     if (existsSync(parent)) chmodSync(parent, 0o700);
     if (existsSync(market)) chmodSync(market, 0o700);
   }
+}
+
+function checkMissingClaude(
+  env: NodeJS.ProcessEnv,
+  execCli: (...args: string[]) => { status: number | null; output: string },
+  records: string,
+  manifest: string,
+): void {
+  const path = env.PATH!;
+  const current = readFileSync(manifest, "utf8");
+  const stale = JSON.stringify({ name: "cotal", version: "0.1.0" });
+  const installed = readFileSync(records, "utf8");
+  writeFileSync(manifest, stale);
+  env.PATH = path.split(":").filter((dir) => dir && !existsSync(join(dir, "claude"))).join(":");
+  try {
+    const update = execCli("update");
+    assert.equal(update.status, 0, update.output);
+    assert.match(update.output, /Claude plugin refresh deferred: `claude` was not found on PATH/);
+    assert.match(update.output, /The installed Cotal plugins are unchanged/);
+    assert.doesNotMatch(update.output, /Refreshing Refresh the Claude Code plugin/);
+    assert.equal(readFileSync(records, "utf8"), installed);
+    assert.equal(readFileSync(manifest, "utf8"), stale);
+  } finally { env.PATH = path; }
+  const retry = execCli("update");
+  assert.equal(retry.status, 0, retry.output);
+  assert.doesNotMatch(retry.output, /Claude plugin refresh deferred/);
+  assert.equal(readFileSync(manifest, "utf8"), current);
+  passed++;
+  console.log("PASS missing-claude: update preserves the installed plugin and refreshes it when Claude returns to PATH");
 }
 
 runNonwritableParentPair("claude");
