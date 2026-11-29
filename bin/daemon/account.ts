@@ -7,7 +7,7 @@ import { validateCatalogSnapshot, type SpaceCatalogSnapshot } from "@cotal-ai/cl
 import { accountComputerId, accountRecordDir } from "./account-identity.js";
 import type { AccountComputerStatus } from "./account-state.js";
 import type { createAccountReconciler } from "./account-reconcile.js";
-import { REPAIR_CAPABILITY, type CloudRepair } from "./cloud-repair.js";
+import { REPAIR_CAPABILITY, type AccountScope, type CloudRepair } from "./cloud-repair.js";
 
 type AccountContext = { state: AccountComputerStatus; etag?: string; lastHeartbeat: number; sentHosting?: string; sentAck?: string; snapshot?: SpaceCatalogSnapshot; revision?: number; bindingRevisions?: Record<string, number>; abort: AbortController; work?: Promise<void> };
 
@@ -32,15 +32,12 @@ function repairMetadata(repair: CloudRepair | undefined, ack: ReturnType<CloudRe
   return repair ? { capabilities: [REPAIR_CAPABILITY], ...(ack ? { repair: ack } : {}) } : {};
 }
 
-/** A space's catalog id from its name, as the accounts' spaces documents give it. */
-function catalogSpaceId(contexts: ReadonlyMap<string, AccountContext>, slug: string): string | undefined {
-  for (const context of contexts.values()) { const row = context.snapshot?.spaces.find(item => item.slug === slug); if (row) return row.id; }
-  return undefined;
-}
-
-/** Names that are this person's: this computer's name, account subjects and labels, space names. */
-function privateNames(computer: string, contexts: ReadonlyMap<string, AccountContext>): string[] {
-  return [computer, ...[...contexts.values()].flatMap(context => [context.state.sub, context.state.label, ...(context.snapshot?.spaces ?? []).flatMap(row => [row.slug, row.name])])].filter((item): item is string => typeof item === "string");
+/** What one account's repair request may act on: the spaces its catalog lists, its sign-in, and
+ *  those spaces' catalog ids. Another account's spaces are outside it. */
+function accountScope(contexts: ReadonlyMap<string, AccountContext>, key: string): AccountScope {
+  const context = contexts.get(key);
+  const rows = context?.snapshot?.spaces ?? [];
+  return { spaces: new Set(rows.map(row => row.slug)), ...(context?.state.idpUrl ? { idpUrl: context.state.idpUrl } : {}), spaceId: slug => rows.find(row => row.slug === slug)?.id };
 }
 
 /** Poll account intent without interpreting transport failure as an empty desired set. `repair`
@@ -194,8 +191,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
     async start() { run(); await work; await Promise.all([...tasks]); if (!vitals && !vitalsError) void sample(); }, intent,
     recover: (space: string, candidate: string, holder: string) => recoverAccountSpace(home, reconciler, contexts, tick, space, candidate, holder).then(notify),
     vitals: () => vitals,
-    spaceId: (slug: string) => catalogSpaceId(contexts, slug),
-    privateNames: () => privateNames(name, contexts),
+    repairScope: (key: string) => accountScope(contexts, key),
     vitalsError: () => vitalsError,
     name: () => name,
     nameWarning: () => nameWarning,

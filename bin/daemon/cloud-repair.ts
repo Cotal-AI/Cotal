@@ -6,27 +6,28 @@
  * runs the same Repair plan the app and `cotal daemon repair` run, in two phases: `plan` answers the
  * steps and a digest, and `apply` runs that plan only while its digest still matches.
  *
- * - Each account keeps the last revision it handled (`repair.json` beside its computer identity), so
- *   a repeated request, a 304 or a restart never runs a revision twice.
- * - A newer revision replaces an older one that has not started, so a new `plan` withdraws an `apply`
- *   that is waiting. There is no queue and no cancel.
+ * - A request acts for the account it came from: its own spaces and its own sign-in. Steps about the
+ *   background service itself are shared by every account on this computer.
+ * - Only the steps in `REMOTE_STEPS` run from the account. Any other step, including one added to
+ *   Repair later, is answered `needs-this-computer` until it is listed here. Moving, setting up or
+ *   starting the service are not listed: they would stop or replace the process that runs the
+ *   request. Reset is never accepted.
+ * - The service takes the account's word for a consent. It does not see a person agree.
+ * - Each account keeps the last revision it handled (`repair.json` beside its computer identity).
+ *   The run in progress is saved before it starts, and nothing runs when that save fails. With no
+ *   readable record, the first `apply` seen does not run: it is answered `interrupted` with a fresh
+ *   plan. So a repeated request, a 304, a restart or a lost record never runs a revision twice.
+ * - A newer revision replaces an older one that has not started, so a new `plan` withdraws an
+ *   `apply` that is waiting. There is no queue and no cancel.
  * - While a local change holds the agent-app gate, an `apply` is answered `waiting` and tried again
  *   on the next poll.
- * - A run the service did not finish because it restarted is answered `interrupted` with a fresh
- *   plan, and never runs again.
- * - Every Repair step may run from Cloud. A step that asks for consent (moving the service to
- *   this installation, starting a stopped service, removing an old registration) runs only when the
- *   apply names that consent; Cloud asks the person for each one. A plan with a step whose consent
- *   is missing is refused `needs-consent` and nothing runs. Reset is refused `needs-this-computer`,
- *   because it removes the sign-in and computer identity the request comes through.
- * - The ack carries fixed plain words, booleans and space ids only: never a path, a person's or
- *   account's name, a command or what the service said.
+ * - The ack carries fixed sentences, booleans, counts and the requesting account's space ids. Repair's
+ *   own words never leave this computer.
  */
-import { homedir, userInfo } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
 import { readFileSync } from "node:fs";
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
-import { REPAIR_CONSENTS, type AppliedStep, type RepairConsent, type RepairPlan, type RepairResult, type RepairStep } from "./repair.js";
+import { REPAIR_CONSENTS, scopePlan, type AppliedStep, type RepairConsent, type RepairPlan, type RepairResult, type RepairScope, type RepairStep } from "./repair.js";
 
 export const REPAIR_CAPABILITY = "repair-v1";
 /** The bounds Cloud reads: at most this many steps, and characters in any string. */
@@ -34,6 +35,9 @@ export const ACK_MAX_STEPS = 32;
 export const ACK_MAX_CHARS = 300;
 /** The ack's share of the heartbeat, whose whole body must stay under 16384 bytes. */
 export const ACK_MAX_BYTES = 6144;
+
+/** The steps a request from the account may run. A step is local-only until it is listed here. */
+export const REMOTE_STEPS: ReadonlySet<string> = new Set(["agent-apps", "spaces", "stale-registration"]);
 
 export type CloudRepairRequest =
   | { readonly revision: number; readonly request: "plan" }
@@ -49,7 +53,7 @@ export interface AckStep {
   readonly found: string;
   readonly change?: string;
   readonly consent?: string;
-  /** The space's catalog id, never its name. */
+  /** The space's catalog id, never its name, and only for the requesting account's spaces. */
   readonly space?: string;
   readonly spaces?: readonly string[];
   /** Present and true when the step ran and finished. */
@@ -71,7 +75,7 @@ export interface RepairAck {
 }
 
 /** Read the request Cloud wrote. Undefined when there is none or it has no usable revision. Only the
- *  consents the request names are kept; none is implied. */
+ *  known consents the request names are kept; none is implied. */
 export function parseRepairRequest(raw: unknown): CloudRepairRequest | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const value = raw as Record<string, unknown>;
@@ -85,47 +89,55 @@ export function parseRepairRequest(raw: unknown): CloudRepairRequest | undefined
   return { revision, request: "unsupported" };
 }
 
-/** Why a plan can't run from Cloud as asked, or undefined when it can: a step asks for a consent the
- *  apply did not name. */
-export function remoteRefusal(plan: RepairPlan, consent: readonly RepairConsent[]): "needs-consent" | undefined {
-  return plan.steps.some(step => step.outcome === "fix" && step.consent && !consent.includes(step.consent)) ? "needs-consent" : undefined;
+/** A fix step the account may not run shows as one that needs the person at this computer. */
+export function remoteStep(step: RepairStep): RepairStep {
+  if (step.outcome !== "fix" || REMOTE_STEPS.has(step.step)) return step;
+  const { change: _change, consent: _consent, ...rest } = step;
+  return { ...rest, outcome: "needs-you" };
 }
 
-const FALLBACK: Record<string, string> = {
-  "service-owner": "The background service needs a change on this computer.",
-  "service-running": "The background service is not running this app's version.",
-  "agent-apps": "The background service has not found your agent apps.",
-  connectors: "Cotal couldn't set up the agent app connectors on this computer.",
-  spaces: "Some spaces have stopped on this computer.",
-  "stale-registration": "An old copy of this computer's agent host is still registered in a space.",
-  account: "An account on this computer needs you to sign in again.",
+/** Why a plan can't run from the account as asked, or undefined when it can. */
+export function remoteRefusal(plan: RepairPlan, consent: readonly RepairConsent[]): "needs-this-computer" | "needs-consent" | undefined {
+  const fixes = plan.steps.filter(step => step.outcome === "fix");
+  if (fixes.some(step => !REMOTE_STEPS.has(step.step))) return "needs-this-computer";
+  if (fixes.some(step => step.consent && !consent.includes(step.consent))) return "needs-consent";
+  return undefined;
+}
+
+const UNCHECKED = "Not checked yet: an earlier step must be fixed first.";
+const HERE = "The background service needs a change made on this computer.";
+/** The only words an ack carries: one sentence for each step and outcome. */
+const FOUND: Record<string, Partial<Record<string, string>> & { readonly other: string }> = {
+  "service-owner": { ok: "This copy of Cotal runs the background service.", other: HERE },
+  "service-running": { ok: "The background service is running.", other: HERE },
+  "agent-apps": { ok: "The background service finds your agent apps.", fix: "The background service has not found your agent apps.", other: "The background service could not check your agent apps." },
+  spaces: { ok: "Every space on this computer is running.", other: "Some spaces have stopped on this computer." },
+  "stale-registration": { other: "An old registration of this computer is still in this space." },
+  account: { other: "Sign in again on this computer to keep using it from your spaces." },
+};
+const CHANGE: Record<string, string> = {
+  "agent-apps": "Let the background service find your agent apps.",
+  spaces: "Start those spaces again.",
+  "stale-registration": "Remove the old registration.",
 };
 
-/** Names that must not leave this computer: the person's user and home folder names, plus `extra`. */
-export function privateWords(extra: readonly string[]): string[] {
-  const words = [...extra];
-  try { words.push(userInfo().username); } catch { /* no user record */ }
-  words.push(basename(homedir()));
-  return [...new Set(words.filter(word => word.length >= 3))];
+function foundWords(step: RepairStep): string {
+  if (step.outcome === "unchecked") return UNCHECKED;
+  const words = FOUND[step.step];
+  if (!words) return HERE;
+  if (step.step === "spaces" && step.outcome === "fix" && step.spaces?.length) return `${step.spaces.length === 1 ? "1 space has" : `${step.spaces.length} spaces have`} stopped on this computer.`;
+  return words[step.outcome] ?? words.other;
 }
 
-/** The text when it is plain words within the bound, with no path, command or private name. */
-function plain(text: string | undefined, secrets: readonly string[]): string | undefined {
-  if (text === undefined || text.length > ACK_MAX_CHARS || /[\\/`~$%<>{}|]|\b[A-Za-z]:/.test(text)) return undefined;
-  const lower = text.toLowerCase();
-  return secrets.some(word => lower.includes(word.toLowerCase())) ? undefined : text;
-}
-
-/** One step as Cloud may store and show it. */
-export function ackStep(step: RepairStep | AppliedStep, spaceId: (slug: string) => string | undefined, secrets: readonly string[]): AckStep {
-  const shown = step;
-  const found = plain(shown.found, secrets) ?? FALLBACK[shown.step] ?? "Repair checked this computer.";
-  const change = shown.outcome === "fix" ? plain(shown.change, secrets) : undefined;
+/** One step as the account may store and show it: fixed words, flags and the account's own space ids. */
+export function ackStep(step: RepairStep | AppliedStep, spaceId: (slug: string) => string | undefined): AckStep {
+  const shown = remoteStep(step);
+  const change = shown.outcome === "fix" ? (shown.step === "stale-registration" && shown.disconnected ? "Remove the old registration. This space stays disconnected from this computer." : CHANGE[shown.step]) : undefined;
   const space = shown.space === undefined ? undefined : spaceId(shown.space);
   const spaces = shown.spaces?.flatMap(slug => { const id = spaceId(slug); return id ? [id] : []; });
   const applied = step as AppliedStep;
   return {
-    step: shown.step, outcome: shown.outcome, found,
+    step: shown.step, outcome: shown.outcome, found: foundWords(shown),
     ...(change ? { change } : {}),
     ...(shown.consent ? { consent: shown.consent } : {}),
     ...(space ? { space } : {}),
@@ -147,29 +159,34 @@ export function boundedAck(ack: RepairAck): RepairAck {
 
 interface StoredRecord { readonly v: 1; readonly handled: number; readonly inProgress?: number; readonly ack?: RepairAck }
 
-function readRecord(file: string): StoredRecord {
+/** The saved record, and whether it was there and readable. Without one, nothing is known to have run. */
+function readRecord(file: string): { readonly record: StoredRecord; readonly known: boolean } {
   try {
     const raw = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
     const ack = raw.ack as Record<string, unknown> | undefined;
     if (raw.v === 1 && Number.isSafeInteger(raw.handled) && Number(raw.handled) >= 0
       && (raw.inProgress === undefined || Number.isSafeInteger(raw.inProgress))
       && (ack === undefined || (typeof ack === "object" && ack !== null && Number.isSafeInteger(ack.revision) && typeof ack.state === "string")))
-      return raw as unknown as StoredRecord;
-  } catch { /* none yet, or unreadable: nothing handled */ }
-  return { v: 1, handled: 0 };
+      return { record: raw as unknown as StoredRecord, known: true };
+  } catch { /* none yet, or unreadable */ }
+  return { record: { v: 1, handled: 0 }, known: false };
 }
 
 /** What the repair door runs. The service gives it its own Repair. */
 export interface CloudRepairRunner {
+  /** Read this whole computer. The door narrows it to each account. */
   plan(): Promise<RepairPlan>;
-  /** Run the plan with this digest. `failure` is why a step stopped, when one did. */
-  apply(digest: string, consent: readonly RepairConsent[]): Promise<{ readonly result: RepairResult; readonly failure?: unknown }>;
+  /** Run the account's plan with this digest. `failure` is why a step stopped, when one did. */
+  apply(digest: string, consent: readonly RepairConsent[], scope: RepairScope): Promise<{ readonly result: RepairResult; readonly failure?: unknown }>;
   /** A local change holds the agent-app gate. */
   busy(): boolean;
 }
 
 /** One signed-in account: its key and the folder that keeps its records. */
 export interface RepairAccount { readonly key: string; readonly dir: string }
+
+/** What one account may act on, and its own spaces' catalog ids. */
+export interface AccountScope extends RepairScope { spaceId(slug: string): string | undefined }
 
 type Pending = CloudRepairRequest | { readonly revision: number; readonly request: "interrupted" };
 type Outcome = { readonly ack: Omit<RepairAck, "revision" | "completedAt">; readonly keep: boolean };
@@ -178,25 +195,28 @@ const applyKey = (request: Extract<CloudRepairRequest, { request: "apply" }>) =>
 /** Each account's `repair.json`, read once and kept in memory. A run this service started and never
  *  finished (it restarted) is handed to `interrupted` once, to be answered and never run again. */
 function repairRecords(log: ((line: string) => void) | undefined, interrupted: (key: string, revision: number) => void) {
-  const records = new Map<string, StoredRecord & { readonly file: string }>();
+  const records = new Map<string, StoredRecord & { readonly file: string; readonly known: boolean }>();
   return {
     get: (key: string) => records.get(key),
     load(account: RepairAccount) {
       let found = records.get(account.key);
       if (!found) {
         const file = join(account.dir, "repair.json");
-        found = { ...readRecord(file), file };
+        const { record, known } = readRecord(file);
+        found = { ...record, file, known };
         records.set(account.key, found);
         if (found.inProgress !== undefined && found.inProgress > found.handled) interrupted(account.key, found.inProgress);
       }
       return found;
     },
-    save(key: string, next: Omit<StoredRecord, "v">) {
+    /** Save the record. False when it could not be written, so the caller runs nothing. */
+    save(key: string, next: Omit<StoredRecord, "v">): boolean {
       const { file } = records.get(key)!;
       const stored: StoredRecord = { v: 1, handled: next.handled, ...(next.inProgress !== undefined ? { inProgress: next.inProgress } : {}), ...(next.ack ? { ack: next.ack } : {}) };
-      records.set(key, { ...stored, file });
       try { mkSecretDir(dirname(file)); writeSecretFileAtomic(file, JSON.stringify(stored)); }
-      catch { log?.("cloud repair: could not save the handled revision"); }
+      catch { log?.("cloud repair: could not save the handled revision"); records.set(key, { ...records.get(key)!, ...stored }); return false; }
+      records.set(key, { ...stored, file, known: true });
+      return true;
     },
   };
 }
@@ -204,10 +224,8 @@ function repairRecords(log: ((line: string) => void) | undefined, interrupted: (
 /** Answer Cloud's repair requests for every signed-in account, one run at a time. */
 export function createCloudRepair(runner: CloudRepairRunner, opts: {
   readonly log?: (line: string) => void;
-  /** A space's catalog id from its name. */
-  readonly spaceId: (slug: string) => string | undefined;
-  /** Names that must never reach Cloud: account subjects and labels, the computer's name, space names. */
-  readonly secrets: () => readonly string[];
+  /** What an account may act on: its own spaces, its sign-in and its spaces' catalog ids. */
+  readonly scope: (key: string) => AccountScope;
   /** How long a request waits for other accounts' requests from the same poll. */
   readonly settleMs?: number;
 }) {
@@ -228,47 +246,45 @@ export function createCloudRepair(runner: CloudRepairRunner, opts: {
     save(key, { handled: ack.state === "waiting" ? current.handled : Math.max(current.handled, ack.revision), ack: boundedAck(ack) });
     for (const listener of listeners) { try { listener(key); } catch { /* a listener never stops an ack */ } }
   };
-  const ackSteps = (items: readonly (RepairStep | AppliedStep)[]) => {
-    const secrets = privateWords(opts.secrets());
-    return items.map(step => ackStep(step, opts.spaceId, secrets));
+  const ackSteps = (key: string, items: readonly (RepairStep | AppliedStep)[]) => {
+    const scope = opts.scope(key);
+    return items.map(step => ackStep(step, slug => scope.spaces.has(slug) ? scope.spaceId(slug) : undefined));
   };
 
   async function applyOnce(runs: readonly (readonly [string, number])[], digest: string, consent: readonly RepairConsent[]): Promise<Outcome> {
+    const [key, first] = runs[0]!;
+    const scope = opts.scope(key);
     let plan: RepairPlan;
-    try { plan = await runner.plan(); } catch { return { ack: { state: "failed", repaired: false }, keep: false }; }
-    const refused = (reason: NonNullable<RepairAck["reason"]>): Outcome => ({ ack: { state: "refused", reason, digest: plan.digest, steps: ackSteps(plan.steps) }, keep: false });
+    try { plan = scopePlan(await runner.plan(), scope); } catch { return { ack: { state: "failed", repaired: false }, keep: false }; }
+    const refused = (reason: NonNullable<RepairAck["reason"]>): Outcome => ({ ack: { state: "refused", reason, digest: plan.digest, steps: ackSteps(key, plan.steps) }, keep: false });
     if (plan.digest !== digest) return refused("plan-changed");
     const why = remoteRefusal(plan, consent);
     if (why) return refused(why);
-    opts.log?.(`cloud repair: apply revision ${runs[0]![1]}`);
     // Recorded before the run for every account it answers, so a restart during it is answered as
-    // interrupted and never runs again.
-    for (const [key, revision] of runs) {
-      const current = records.get(key)!;
-      save(key, { handled: current.handled, inProgress: revision, ...(current.ack ? { ack: current.ack } : {}) });
+    // interrupted and never runs again. A record that can't be saved runs nothing.
+    for (const [other, revision] of runs) {
+      const current = records.get(other)!;
+      if (!save(other, { handled: current.handled, inProgress: revision, ...(current.ack ? { ack: current.ack } : {}) })) return { ack: { state: "failed", repaired: false }, keep: false };
     }
+    opts.log?.(`cloud repair: apply revision ${first}`);
     try {
-      const { result, failure } = await runner.apply(digest, consent);
+      const { result, failure } = await runner.apply(digest, consent, scope);
       // The gate was taken between the check and the run, and nothing changed: still waiting.
       if ((failure as { code?: unknown } | undefined)?.code === "LIFECYCLE_BLOCKED" && !result.steps.some(step => step.changed !== undefined)) return { ack: { state: "waiting" }, keep: true };
-      return { ack: { state: failure === undefined ? "applied" : "failed", repaired: result.repaired, steps: ackSteps(result.steps) }, keep: false };
+      return { ack: { state: failure === undefined ? "applied" : "failed", repaired: result.repaired, steps: ackSteps(key, result.steps) }, keep: false };
     } catch (error) {
-      if ((error as { native?: { code?: unknown } } | undefined)?.native?.code === "PLAN_CHANGED") {
-        try { plan = await runner.plan(); } catch { return { ack: { state: "refused", reason: "plan-changed" }, keep: false }; }
-        return refused("plan-changed");
-      }
-      return { ack: { state: "failed", repaired: false }, keep: false };
+      if ((error as { native?: { code?: unknown } } | undefined)?.native?.code !== "PLAN_CHANGED") return { ack: { state: "failed", repaired: false }, keep: false };
+      try { plan = scopePlan(await runner.plan(), scope); } catch { return { ack: { state: "refused", reason: "plan-changed" }, keep: false }; }
+      return refused("plan-changed");
     }
   }
 
-  /** One pass over every pending request. A plan is read once for all of them, and identical applies share one run. */
+  /** One pass over every pending request. The computer is read once for all of them, and identical applies share one run. */
   async function pass(): Promise<void> {
     let plan: RepairPlan | undefined;
     let planFailed = false;
-    let plans = 0;
     const applies = new Map<string, Outcome>();
-    const batch = [...pending.entries()];
-    for (const [key, request] of batch) {
+    for (const [key, request] of [...pending.entries()]) {
       // A newer request replaced this one; the next pass takes it.
       if (stopped) return;
       if (pending.get(key) !== request) continue;
@@ -281,14 +297,13 @@ export function createCloudRepair(runner: CloudRepairRunner, opts: {
         continue;
       }
       if (request.request === "plan" || request.request === "interrupted") {
-        if (!plan && !planFailed) {
-          try { plan = await runner.plan(); plans++; } catch { planFailed = true; }
-        }
+        if (!plan && !planFailed) { try { plan = await runner.plan(); } catch { planFailed = true; } }
         if (pending.get(key) !== request) continue;
         pending.delete(key);
         opts.log?.(`cloud repair: ${request.request} revision ${revision}`);
-        answer(key, plan
-          ? { revision, state: request.request === "plan" ? "planned" : "interrupted", completedAt: now(), digest: plan.digest, steps: ackSteps(plan.steps) }
+        const own = plan && scopePlan(plan, opts.scope(key));
+        answer(key, own
+          ? { revision, state: request.request === "plan" ? "planned" : "interrupted", completedAt: now(), digest: own.digest, steps: ackSteps(key, own.steps) }
           : { revision, state: "failed", completedAt: now(), repaired: false });
         continue;
       }
@@ -309,7 +324,6 @@ export function createCloudRepair(runner: CloudRepairRunner, opts: {
       if (!replaced && !outcome.keep) pending.delete(key);
       answer(key, { revision, ...outcome.ack, completedAt: now() });
     }
-    if (plans) opts.log?.(`cloud repair: ran ${plans} plan${plans === 1 ? "" : "s"} for ${batch.filter(([, item]) => item.request === "plan" || item.request === "interrupted").length} request(s)`);
   }
 
   const kick = () => {
@@ -334,7 +348,9 @@ export function createCloudRepair(runner: CloudRepairRunner, opts: {
       if (read) {
         const request = parseRepairRequest(raw);
         const queued = pending.get(account.key);
-        if (request && request.revision > current.handled && (!queued || request.revision > queued.revision)) pending.set(account.key, request);
+        // With no readable record, the first apply seen may have run before: answer it, never run it.
+        const admitted = request?.request === "apply" && !current.known ? { revision: request.revision, request: "interrupted" as const } : request;
+        if (admitted && admitted.revision > current.handled && (!queued || admitted.revision > queued.revision)) pending.set(account.key, admitted);
       }
       if (pending.size) kick();
     },

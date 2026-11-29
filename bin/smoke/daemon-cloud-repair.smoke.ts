@@ -9,7 +9,8 @@
  *      the steps, an ISO completedAt; the service ran 1 plan;
  *  C3  the same revision again runs nothing: after 3 more polls the ack is the same and still 1 plan ran;
  *  C4  an `apply` with a digest from no plan is refused plan-changed with a fresh digest;
- *  C5  an `apply` with the planned digest is applied, with repaired a boolean;
+ *  C5  an `apply` with the planned digest runs once, with repaired a boolean (this plan has no fix
+ *      step; `daemon-cloud-repair-real.smoke.ts` runs real fix steps);
  *  C6  a `reset` request is refused needs-this-computer, and nothing runs;
  *  C7  an `apply` while a local change holds the agent-app gate is answered waiting, then applied
  *      once the gate is free, still one apply for that revision;
@@ -17,16 +18,18 @@
  *      revision does not run again;
  *  C9  no ack string carries a path, the home folder name or the account's subject;
  *  C10 an apply waiting on the gate is withdrawn by a newer plan: the plan is answered and the apply never runs;
- *  C11 once an ack exists, every heartbeat after it carries an ack.
+ *  C11 once an ack exists, every heartbeat after it carries an ack;
+ *  C12 an unknown request kind is answered unsupported and runs nothing.
  * Then the repair door alone, with a recording runner:
- *  U1  one plan read answers two accounts' plan requests, and identical applies share one run, each acked;
+ *  U1  one read of the computer answers two accounts, each for its own spaces only, and an apply runs
+ *      bound to the requesting account's spaces;
  *  U2  a run the service started and never finished is answered interrupted with a fresh plan, and 0 applies run;
- *  U3  a takeover plan applied without consent, or with another step's consent, is refused needs-consent
- *      with 0 applies; with the takeover consent it applies once. Only named consents are kept;
- *  U4  a Windows path, a macOS home path, a command and the person's names in Repair's words never reach the ack;
+ *  U3  a takeover is needs-you in the plan and refused needs-this-computer even with its consent; a
+ *      listed step that asks first needs its own consent, not another's. Only known named consents are kept;
+ *  U4  Repair's own words (a Windows path, a macOS home path, a command, names, another account's IdP
+ *      host) never reach the ack, and another account's sign-in step is left out;
  *  U5  an ack keeps at most 32 steps and 300 characters a string, and fits its share of the heartbeat;
- *  U6  a plan with a connectors fix applies from the account, and its found text with a seed path and
- *      a command comes out as the fixed words.
+ *  U6  a step Repair adds later is local-only: needs-you in the plan, needs-this-computer on apply.
  *
  * Run: tsx bin/smoke/daemon-cloud-repair.smoke.ts   (Linux and macOS)
  */
@@ -141,7 +144,7 @@ try {
   });
   await cell("C5 an apply with the planned digest is applied", async () => {
     const from = heartbeats.length;
-    request = { revision: 3, request: "apply", digest, consent: ["remove-old-registration"] };
+    request = { revision: 3, request: "apply", digest, consent: [] };
     await until(() => ackAfter(from, 3, "applied") !== undefined, "an applied ack for revision 3");
     const applied = ackAfter(from, 3, "applied")!;
     assert.equal(typeof applied.repaired, "boolean");
@@ -212,6 +215,12 @@ try {
     const after = heartbeats.slice(first);
     assert.equal(after.filter(beat => ack(beat) === undefined).length, 0, `all ${after.length} heartbeats after the first ack carry one`);
   });
+  await cell("C12 an unknown request kind is answered unsupported and runs nothing", async () => {
+    const from = heartbeats.length;
+    request = { revision: 8, request: "frobnicate", consent: ["takeover"] };
+    await until(() => ackAfter(from, 8, "unsupported") !== undefined, "an unsupported ack for revision 8");
+    assert.equal(log.filter(line => / revision 8$/.test(line) && !/unsupported/.test(line)).length, 0, "no plan or apply ran for it");
+  });
 } finally {
   await daemon.close();
   fixture.closeAllConnections();
@@ -220,101 +229,111 @@ try {
 
 // The repair door alone: a recording runner in place of this computer's Repair.
 const step = (name: string, outcome: RepairStep["outcome"], found: string, extra: Partial<RepairStep> = {}): RepairStep => ({ step: name as RepairStep["step"], outcome, found, ...extra });
+/** Account `one` holds `team`; account `two` holds `other`. */
+const SCOPES: Record<string, { spaces: Set<string>; ids: Record<string, string> }> = {
+  one: { spaces: new Set(["team"]), ids: { team: "sp_team" } },
+  two: { spaces: new Set(["other"]), ids: { other: "sp_other" } },
+};
 function door(plan: RepairPlan, busy = false) {
-  const calls = { plan: 0, apply: 0 };
+  const calls = { plan: 0, apply: 0, scopes: [] as string[][] };
   const runner: CloudRepairRunner = {
     plan: async () => { calls.plan++; return plan; },
-    apply: async () => { calls.apply++; return { result: { steps: plan.steps.map(item => item.outcome === "fix" ? { ...item, changed: "done" } : item), repaired: true } }; },
+    apply: async (_digest, _consent, scope) => { calls.apply++; calls.scopes.push([...scope.spaces]); return { result: { steps: plan.steps.map(item => item.outcome === "fix" ? { ...item, changed: "done" } : item), repaired: true } }; },
     busy: () => busy,
   };
-  const repair = createCloudRepair(runner, { spaceId: slug => ({ team: "sp_team" } as Record<string, string>)[slug], secrets: () => ["person-label", "team"], settleMs: 20 });
-  const acks: string[] = [];
-  repair.onAck(key => acks.push(key));
-  const account = (key: string) => { const dir = join(root, "door", key); mkdirSync(dir, { recursive: true, mode: 0o700 }); return { key, dir }; };
+  const repair = createCloudRepair(runner, { scope: key => { const own = SCOPES[key] ?? { spaces: new Set<string>(), ids: {} }; return { spaces: own.spaces, spaceId: slug => own.ids[slug] }; }, settleMs: 20 });
+  const account = (key: string) => { const dir = join(root, "door", key); mkdirSync(dir, { recursive: true, mode: 0o700 }); writeFileSync(join(dir, "repair.json"), JSON.stringify({ v: 1, handled: 0 }), { mode: 0o600 }); return { key, dir }; };
   const settle = async (test: () => boolean) => { for (let i = 0; i < 200 && !test(); i++) await sleep(10); };
-  return { repair, calls, acks, account, settle };
+  return { repair, calls, account, settle };
 }
-const safePlan: RepairPlan = { digest: "a".repeat(64), steps: [step("service-owner", "ok", "This copy of Cotal runs the background service."), step("spaces", "fix", "1 space has stopped on this computer.", { change: "Start those spaces again.", spaces: ["team"] })] };
-await cell("U1 one plan read answers two accounts, and identical applies share one run", async () => {
+const safePlan: RepairPlan = { digest: "a".repeat(64), steps: [step("service-owner", "ok", "This copy of Cotal runs the background service."), step("spaces", "fix", "2 spaces have stopped on this computer.", { change: "Start those spaces again.", spaces: ["team", "other"] })] };
+await cell("U1 one read answers two accounts, each for its own spaces; identical applies share one run", async () => {
   const { repair, calls, account, settle } = door(safePlan);
   const one = account("one"), two = account("two");
   repair.offer(one, { revision: 1, request: "plan" }, true);
   repair.offer(two, { revision: 4, request: "plan" }, true);
   await settle(() => repair.ack(one)?.state === "planned" && repair.ack(two)?.state === "planned");
-  assert.equal(calls.plan, 1, "1 plan read for 2 requests");
+  assert.equal(calls.plan, 1, "1 read of the computer for 2 requests");
   assert.deepEqual([repair.ack(one)?.revision, repair.ack(two)?.revision], [1, 4], "each account acked at its own revision");
-  assert.deepEqual(repair.ack(one)?.steps?.[1]?.spaces, ["sp_team"], "a space is named by its id");
-  repair.offer(one, { revision: 2, request: "apply", digest: safePlan.digest, consent: [] }, true);
-  repair.offer(two, { revision: 5, request: "apply", digest: safePlan.digest, consent: [] }, true);
-  await settle(() => repair.ack(one)?.state === "applied" && repair.ack(two)?.state === "applied");
-  assert.equal(calls.apply, 1, "1 apply run for 2 identical requests");
-  assert.deepEqual([repair.ack(one)?.revision, repair.ack(two)?.revision], [2, 5]);
+  assert.deepEqual(repair.ack(one)?.steps?.[1]?.spaces, ["sp_team"], "account one sees only its own space, by id");
+  assert.deepEqual(repair.ack(two)?.steps?.[1]?.spaces, ["sp_other"], "account two sees only its own");
+  assert.notEqual(repair.ack(one)?.digest, repair.ack(two)?.digest, "each account's plan has its own digest");
+  repair.offer(one, { revision: 2, request: "apply", digest: repair.ack(one)!.digest!, consent: [] }, true);
+  await settle(() => repair.ack(one)?.state === "applied");
+  assert.equal(calls.apply, 1);
+  assert.deepEqual(calls.scopes[0], ["team"], "the run is bound to account one's spaces");
   assert.equal(repair.ack(one)?.steps?.[1]?.changed, true, "changed is a boolean flag");
   await repair.close();
 });
 await cell("U2 a run the service never finished is answered interrupted, and never runs again", async () => {
   const { repair, calls, account, settle } = door(safePlan);
-  const one = account("interrupted");
+  const one = account("one");
   writeFileSync(join(one.dir, "repair.json"), JSON.stringify({ v: 1, handled: 2, inProgress: 3 }), { mode: 0o600 });
-  repair.offer(one, { revision: 3, request: "apply", digest: safePlan.digest, consent: [] }, true);
+  repair.offer(one, { revision: 3, request: "apply", digest: "f".repeat(64), consent: [] }, true);
   await settle(() => repair.ack(one) !== undefined);
   const answered = repair.ack(one)!;
   assert.equal(answered.state, "interrupted");
   assert.equal(answered.revision, 3);
-  assert.equal(answered.digest, safePlan.digest, "with a fresh plan to apply");
-  repair.offer(one, { revision: 3, request: "apply", digest: safePlan.digest, consent: [] }, true);
+  assert.match(answered.digest ?? "", /^[0-9a-f]{64}$/, "with a fresh plan to apply");
+  repair.offer(one, { revision: 3, request: "apply", digest: answered.digest!, consent: [] }, true);
   await sleep(100);
   assert.equal(calls.apply, 0, "0 applies ran for the interrupted revision");
   await repair.close();
 });
-await cell("U3 a takeover with its consent applies; the same plan without it is refused needs-consent", async () => {
-  const takeover: RepairPlan = { digest: "b".repeat(64), steps: [step("service-owner", "fix", "Another copy of the Cotal app runs the background service.", { consent: "takeover", change: "Use this app for the background service." }), step("service-running", "unchecked", "Not checked yet: the background service must be set up first.")] };
+await cell("U3 a step outside the door's list is needs-this-computer whatever the consent; a listed consent step needs its consent", async () => {
+  const takeover: RepairPlan = { digest: "b".repeat(64), steps: [step("service-owner", "fix", "Another copy of the Cotal app runs the background service.", { consent: "takeover", change: "Use this app for the background service." })] };
   const parsed = parseRepairRequest({ revision: 1, request: "apply", digest: takeover.digest, consent: ["takeover", "start-stopped", "remove-old-registration", "everything"] });
-  assert.deepEqual(parsed && "consent" in parsed ? parsed.consent : undefined, ["takeover", "start-stopped", "remove-old-registration"], "each named consent is kept, an unknown one is dropped");
+  assert.deepEqual(parsed && "consent" in parsed ? parsed.consent : undefined, ["takeover", "start-stopped", "remove-old-registration"], "each named known consent is kept, an unknown one dropped");
   const none = parseRepairRequest({ revision: 1, request: "apply", digest: takeover.digest, consent: [] });
   assert.deepEqual(none && "consent" in none ? none.consent : undefined, [], "no consent is implied");
   const { repair, calls, account, settle } = door(takeover);
-  const one = account("takeover");
+  const one = account("one");
   repair.offer(one, { revision: 1, request: "plan" }, true);
   await settle(() => repair.ack(one)?.state === "planned");
-  assert.equal(repair.ack(one)?.steps?.[0]?.consent, "takeover", "the plan names the consent Cloud must ask for");
-  repair.offer(one, { revision: 2, request: "apply", digest: takeover.digest, consent: [] }, true);
+  assert.equal(repair.ack(one)?.steps?.[0]?.outcome, "needs-you", "the takeover shows as needing the person here");
+  assert.equal(repair.ack(one)?.steps?.[0]?.consent, undefined, "and asks the account for no consent");
+  repair.offer(one, { revision: 2, request: "apply", digest: repair.ack(one)!.digest!, consent: ["takeover"] }, true);
   await settle(() => repair.ack(one)?.revision === 2);
-  assert.equal(repair.ack(one)?.state, "refused");
-  assert.equal(repair.ack(one)?.reason, "needs-consent");
-  assert.equal(repair.ack(one)?.digest, takeover.digest, "with the plan to ask again");
-  assert.equal(calls.apply, 0, "0 applies without consent");
-  repair.offer(one, { revision: 3, request: "apply", digest: takeover.digest, consent: ["start-stopped"] }, true);
-  await settle(() => repair.ack(one)?.revision === 3);
-  assert.equal(repair.ack(one)?.reason, "needs-consent", "another step's consent does not stand in for takeover");
-  assert.equal(calls.apply, 0);
-  repair.offer(one, { revision: 4, request: "apply", digest: takeover.digest, consent: ["takeover"] }, true);
-  await settle(() => repair.ack(one)?.revision === 4);
-  assert.equal(repair.ack(one)?.state, "applied");
-  assert.equal(repair.ack(one)?.steps?.[0]?.changed, true);
-  assert.equal(calls.apply, 1, "1 apply with consent");
+  assert.equal(repair.ack(one)?.reason, "needs-this-computer", "refused even with the takeover consent");
+  assert.equal(calls.apply, 0, "0 applies");
   await repair.close();
+  const stale: RepairPlan = { digest: "c".repeat(64), steps: [step("stale-registration", "fix", "An old copy of this computer's agent host is still registered in team.", { space: "team", consent: "remove-old-registration", change: "Remove the old registration and start the agent host again." })] };
+  const second = door(stale);
+  const two = second.account("one");
+  second.repair.offer(two, { revision: 1, request: "plan" }, true);
+  await second.settle(() => second.repair.ack(two)?.state === "planned");
+  const digest = second.repair.ack(two)!.digest!;
+  second.repair.offer(two, { revision: 2, request: "apply", digest, consent: ["start-stopped"] }, true);
+  await second.settle(() => second.repair.ack(two)?.revision === 2);
+  assert.equal(second.repair.ack(two)?.reason, "needs-consent", "another step's consent does not stand in");
+  second.repair.offer(two, { revision: 3, request: "apply", digest, consent: ["remove-old-registration"] }, true);
+  await second.settle(() => second.repair.ack(two)?.revision === 3);
+  assert.equal(second.repair.ack(two)?.state, "applied");
+  assert.equal(second.calls.apply, 1, "1 apply with its own consent");
+  await second.repair.close();
 });
-await cell("U4 paths, commands and names in Repair's words never reach the ack", async () => {
+await cell("U4 Repair's own words never reach the ack, only the door's fixed sentences", async () => {
   const leaky: RepairPlan = { digest: "c".repeat(64), steps: [
     step("spaces", "fix", "Start failed at C:\\Users\\alice\\AppData\\Local\\Cotal\\node.exe", { change: "Run `cotal daemon start` again.", spaces: ["team"] }),
     step("agent-apps", "fix", "Missing /Users/alice/Library/Application Support/Cotal", { change: "Find the agent apps for person-label." }),
     step("stale-registration", "fix", "An old registration is left in team.", { space: "team", consent: "remove-old-registration", change: "Remove the old registration." }),
+    step("account", "needs-you", "Sign in to id.example.org again to keep using this computer from your spaces.", { space: "https://id.example.org/api/auth" }),
+    step("spaces", "ok", "Ok"),
   ] };
   const { repair, account, settle } = door(leaky);
-  const one = account("privacy");
+  const one = account("one");
   repair.offer(one, { revision: 1, request: "plan" }, true);
   await settle(() => repair.ack(one) !== undefined);
   const text = JSON.stringify(repair.ack(one));
-  for (const secret of ["alice", "C:\\", "/Users", "AppData", "cotal daemon", "person-label", "\"team\"", " team."]) assert.ok(!text.includes(secret), `the ack has no ${secret}`);
+  for (const secret of ["alice", "C:\\", "/Users", "AppData", "cotal daemon", "person-label", "\"team\"", " team.", "id.example.org", "Ok\""]) assert.ok(!text.includes(secret), `the ack has no ${secret}`);
   assert.equal(repair.ack(one)?.steps?.[2]?.space, "sp_team", "the space is its id");
-  assert.equal(repair.ack(one)?.steps?.length, 3, "every step is still there, in fixed words");
+  assert.equal(repair.ack(one)?.steps?.length, 4, "another account's sign-in step is not this account's");
   await repair.close();
 });
 await cell("U5 an ack keeps at most 32 steps and 300 characters a string", async () => {
-  const many: RepairPlan = { digest: "d".repeat(64), steps: Array.from({ length: 40 }, (_, i) => step("spaces", "fix", i === 0 ? "x".repeat(400) : `${i} spaces have stopped on this computer.`, { change: "y".repeat(301), spaces: ["team"] })) };
+  const many: RepairPlan = { digest: "d".repeat(64), steps: Array.from({ length: 40 }, (_, i) => step("stale-registration", "fix", i === 0 ? "x".repeat(400) : `old registration ${i}`, { change: "y".repeat(301), space: "team", consent: "remove-old-registration" })) };
   const { repair, account, settle } = door(many);
-  const one = account("bounds");
+  const one = account("one");
   repair.offer(one, { revision: 1, request: "plan" }, true);
   await settle(() => repair.ack(one) !== undefined);
   const answered = repair.ack(one) as RepairAck;
@@ -324,23 +343,17 @@ await cell("U5 an ack keeps at most 32 steps and 300 characters a string", async
   assert.ok(Buffer.byteLength(JSON.stringify(answered)) <= ACK_MAX_BYTES, "within its share of the heartbeat");
   await repair.close();
 });
-await cell("U6 a connectors fix applies from the account, in fixed words", async () => {
-  const connectors: RepairPlan = { digest: "e".repeat(64), steps: [
-    step("service-owner", "ok", "This copy of Cotal runs the background service."),
-    step("connectors" as RepairStep["step"], "fix", "failed to seed connector \"claude\" from ~/.config/cotal/seed/store/0.177.0/claude: npm is not on PATH - run `cotal ext seed --repair`", { change: "Set up the agent app connectors again." }),
-  ] };
-  const { repair, calls, account, settle } = door(connectors);
-  const one = account("connectors");
-  repair.offer(one, { revision: 1, request: "apply", digest: connectors.digest, consent: [] }, true);
-  await settle(() => repair.ack(one) !== undefined);
-  const applied = repair.ack(one)!;
-  assert.equal(applied.state, "applied", `answered ${applied.state}${applied.reason ? ` ${applied.reason}` : ""}`);
-  assert.equal(calls.apply, 1, "1 apply ran");
-  const row = applied.steps?.find(item => item.step === "connectors");
-  assert.equal(row?.found, "Cotal couldn't set up the agent app connectors on this computer.", "the fixed words");
-  assert.equal(row?.change, "Set up the agent app connectors again.");
-  assert.equal(row?.changed, true);
-  for (const leak of ["npm", ".config", "seed --repair", "~", "`"]) assert.ok(!JSON.stringify(applied).includes(leak), `the ack has no ${leak}`);
+await cell("U6 a step Repair adds later is local-only until the door lists it", async () => {
+  const later: RepairPlan = { digest: "e".repeat(64), steps: [step("service-owner", "ok", "This copy of Cotal runs the background service."), step("future-step" as RepairStep["step"], "fix", "Something new.", { change: "Do the new thing." })] };
+  const { repair, calls, account, settle } = door(later);
+  const one = account("one");
+  repair.offer(one, { revision: 1, request: "plan" }, true);
+  await settle(() => repair.ack(one)?.state === "planned");
+  repair.offer(one, { revision: 2, request: "apply", digest: repair.ack(one)!.digest!, consent: ["takeover", "start-stopped", "remove-old-registration"] }, true);
+  await settle(() => repair.ack(one)?.revision === 2);
+  assert.equal(repair.ack(one)?.reason, "needs-this-computer");
+  assert.equal(repair.ack(one)?.steps?.[1]?.outcome, "needs-you");
+  assert.equal(calls.apply, 0, "0 applies");
   await repair.close();
 });
 console.log(`${passed} of ${passed + failures.length} cells passed${failures.length ? `; failed: ${failures.join(", ")}` : ""}. Fixture kept at ${root}`);

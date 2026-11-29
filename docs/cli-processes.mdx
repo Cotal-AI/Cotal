@@ -899,34 +899,46 @@ The service answers in the heartbeat's `repair` field, sent on the next poll rat
 - `planned`: the plan's `digest` and `steps`.
 - `applied` or `failed`: the steps as run, and `repaired`, a boolean that says whether a new check
   finds nothing left.
-- `refused`: `reason` is `plan-changed` when the computer no longer matches the digest, or
-  `needs-consent` when a step asks for a consent the apply did not name. Either carries a fresh
-  `digest` and `steps`. A `reset` request is refused `needs-this-computer`.
+- `refused`: `reason` is `plan-changed` when the computer no longer matches the digest,
+  `needs-consent` when a step asks for a consent the apply did not name, or `needs-this-computer`
+  when the plan needs a step the account may not run, or for a `reset` request. A refused plan
+  carries a fresh `digest` and `steps`.
 - `waiting`: a local change holds the agent-app gate. The service tries again on its next poll.
-- `interrupted`: the service restarted during the run. It carries a fresh plan, and that revision
-  never runs again.
-- `unsupported`: any other request. Nothing runs.
+- `interrupted`: the service restarted during the run, or it has no readable record and cannot
+  tell whether this apply already ran. It carries a fresh plan, and that revision never runs.
+- `unsupported`: any other request, or an apply whose consent is not a list of names. Nothing runs.
 
 Each step has `step`, `outcome` and `found`, and may have `change`, `consent`, `space`, `spaces`,
 `changed: true` (it ran and finished) and `failed: true` (it ran and stopped, and the steps after it
-did not run). A space is named by its catalog id. An ack has at most 32 steps and no string over 300
-characters. Repair's words are sent only when they carry no path, command, account name, home folder
-name, computer name or space name; otherwise the step carries fixed words for its kind. What the
-service said is never sent.
+did not run). `found` and `change` are fixed sentences for the step and its outcome, never Repair's
+own words or what the service said. A space is named only by the requesting account's catalog id.
+An ack has at most 32 steps and no string over 300 characters.
 
-Every Repair step can run from the account. A step that asks first runs only when the apply names
-its consent: `takeover`, `start-stopped` or `remove-old-registration`, each one the person approved
-in the host's confirmation. The service keeps only the consents the request names, and implies none.
+A request acts for the account it came from. Its plan names only that account's spaces and its own
+sign-in, so one account never sees or starts another account's spaces. Steps about the background
+service itself are shared by every account on the computer.
+
+Only finding agent apps, starting stopped spaces and removing an old registration run from the
+account. Moving the service to another installation, setting it up and starting it do not: they would
+stop or replace the process that runs the request. Such a step shows as `needs-you`, and a plan with
+one is refused `needs-this-computer`. A step added to Repair later is local-only until this list
+names it. Of the consents, `remove-old-registration` is the one a request from the account can
+use. The service keeps only the consents the request names, and implies none.
+
+The service takes the account's word for a consent. It does not see a person agree, so the account,
+or anyone who can answer for its address, can start these steps with no one at the computer. To
+turn remote repair off, sign out of the account on this computer or stop the background service.
 Reset runs only on this computer, because it removes the sign-in and computer identity the request
-comes through. A move from the account runs inside this computer's service, so it moves the service
-to the installation that service runs from.
+comes through.
 
-Each account keeps the last revision it handled in `repair.json` beside its computer identity, so a
-repeated request, an unchanged poll or a service restart never runs a revision again. Once an
-account has handled a revision, every heartbeat for it carries the latest ack. A newer revision
-replaces an older one that has not started, so a new `plan` withdraws an `apply` that is waiting.
-When several accounts ask in the same poll, one plan read answers every plan request, identical
-applies share one run, and each account gets its own ack.
+Each account keeps the last revision it handled in `repair.json` beside its computer identity. The
+run in progress is saved before it starts, and nothing runs when that save fails. With no readable
+record, the first `apply` seen is answered `interrupted` and does not run. So a repeated request, an
+unchanged poll, a restart or a lost record never runs a revision again. Once an account has handled
+a revision, every heartbeat for it carries the latest ack. A newer revision replaces an older one
+that has not started, so a new `plan` withdraws an `apply` that is waiting. When several accounts
+ask in the same poll, one read of the computer answers every plan request, identical applies share
+one run, and each account gets its own ack.
 
 `daemon status` and its JSON `account` section separate desired spaces from observed connection
 state, with computer identity, host support, last registration, desired revision and refusals.
