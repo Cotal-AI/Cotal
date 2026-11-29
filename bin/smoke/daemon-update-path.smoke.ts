@@ -1,7 +1,7 @@
 /** Live shipped update against an owned daemon socket and recording native service. */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { connect, createServer as createSocketServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -87,7 +87,10 @@ bare.stderr.on("data", chunk => bareErr += String(chunk));
 const bareCode = await new Promise(resolve => bare.once("exit", resolve));
 const bareDoc = JSON.parse(bareOut);
 if (bareCode !== 2 || bareDoc.error?.code !== "DEPENDENCY_UNAVAILABLE" || !bareErr.includes("Signing in to Cotal Cloud. For another host, use `cotal login --idp <url>`.")) throw new Error(`bare setup service refusal changed: ${bareOut}${bareErr}`);
-if (existsSync(join(bareConfig, "cotal", "seed")) || existsSync(join(bareConfig, "cotal", "extensions.json")) || existsSync(join(home, "daemon")) || existsSync(join(bareConfig, "systemd")) || existsSync(usageNativeLog)) throw new Error("bare setup service refusal wrote connector, daemon or native service state");
+// Setup serializes with other app changes through an empty lock file in the service folder, taken
+// before the service is inspected. That file is the only entry a refused setup may leave there.
+const daemonEntriesBeyondLock = (): string[] => existsSync(join(home, "daemon")) ? readdirSync(join(home, "daemon")).filter(entry => entry !== "agent-app.lock") : [];
+if (existsSync(join(bareConfig, "cotal", "seed")) || existsSync(join(bareConfig, "cotal", "extensions.json")) || daemonEntriesBeyondLock().length > 0 || existsSync(join(bareConfig, "systemd")) || existsSync(usageNativeLog)) throw new Error("bare setup service refusal wrote connector, daemon or native service state");
 console.log("PASS bare setup selects Cloud then refuses unavailable service without writing state");
 for (const args of ["bad.space", "a".repeat(65), "bad space"].flatMap(space => [["--space", space], ["--no-manager", "--space", space, "--wait", "0"]])) {
   const usage = spawn(process.execPath, [join(repo, "bin/dist/cotal.js"), "daemon", "setup", ...args, "--json"], { cwd: root, env: usageEnv, stdio: ["ignore", "pipe", "pipe"] });
@@ -95,7 +98,7 @@ for (const args of ["bad.space", "a".repeat(65), "bad space"].flatMap(space => [
   usage.stdout.on("data", chunk => usageOutput += String(chunk));
   usage.stderr.on("data", chunk => usageOutput += String(chunk));
   const usageCode = await new Promise(resolve => usage.once("exit", resolve));
-  if (usageCode !== 1 || !usageOutput.includes("USAGE_INVALID") || existsSync(join(usageConfig, "cotal", "seed")) || existsSync(join(usageConfig, "cotal", "extensions.json")) || existsSync(join(home, "daemon")) || existsSync(join(usageConfig, "systemd")) || existsSync(usageNativeLog)) throw new Error(`setup usage error changed state: ${usageOutput}`);
+  if (usageCode !== 1 || !usageOutput.includes("USAGE_INVALID") || existsSync(join(usageConfig, "cotal", "seed")) || existsSync(join(usageConfig, "cotal", "extensions.json")) || daemonEntriesBeyondLock().length > 0 || existsSync(join(usageConfig, "systemd")) || existsSync(usageNativeLog)) throw new Error(`setup usage error changed state: ${usageOutput}`);
   console.log(`PASS setup usage error changes no connector or daemon state (${JSON.stringify(args)})`);
 }
 const paths = daemonPaths(env, home);

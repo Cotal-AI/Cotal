@@ -1,5 +1,87 @@
 # cotal-ai
 
+## 0.185.2
+
+### Patch Changes
+
+- 510eabf: When a daemon starts with an unreadable computer name, its status now points the name repair at that daemon's home.
+- b205399: On Linux, daemon name and space lookups now point back to the running daemon when the caller uses a different runtime directory, instead of suggesting a second start.
+- effd904: When a service connection or status read names an unregistered space, suggest the selected daemon's space inventory and preserve the requested output format.
+- d054181: Distinguish a missing daemon service registration request from one that cannot be read or parsed. Do not suggest registering again when the saved state is damaged.
+- af53dea: Report why a computer could not start a Manager for a space and which action can help, without sending private diagnostics.
+- 109b352: Use the same npm selection for update checks and connector setup, and keep the daemon's update schedule running if npm is unavailable.
+- 782efc2: Direct service and registration commands to the running daemon's Linux runtime when it is already serving the selected home. Keep the explicit daemon home in the start advice when registration finds no daemon.
+- cb3afdc: Windows setup opens in front of a Cotal window that is already open, then lets another window cover it.
+- 9c114c5: The installation guide explains which folder Windows desktop setup remembers after a silent uninstall and how to clear that record.
+- Updated dependencies [05dcb02]
+- Updated dependencies [294227a]
+- Updated dependencies [94b65d8]
+- Updated dependencies [3c7946d]
+- Updated dependencies [4e0a555]
+- Updated dependencies [3971f21]
+- Updated dependencies [799617f]
+- Updated dependencies [b3160b8]
+- Updated dependencies [6fcfd50]
+- Updated dependencies [a9267f7]
+- Updated dependencies [6c38345]
+- Updated dependencies [af53dea]
+- Updated dependencies [109b352]
+- Updated dependencies [bc98182]
+- Updated dependencies [5d4ad53]
+- Updated dependencies [003db70]
+- Updated dependencies [fb57ecd]
+  - @cotal-ai/auth@0.185.2
+  - @cotal-ai/cli@0.185.2
+  - @cotal-ai/manager@0.185.2
+  - @cotal-ai/workspace@0.185.2
+  - @cotal-ai/core@0.185.2
+  - @cotal-ai/runtime@0.185.2
+  - @cotal-ai/connector-core@0.185.2
+  - @cotal-ai/delivery@0.185.2
+  - @cotal-ai/registry@0.185.2
+  - @cotal-ai/seat@0.185.2
+
+## 0.185.1
+
+### Patch Changes
+
+- 7f88b3b: On Linux, `cotal update` refreshes integrations without asking to stop agents when the installation and its background service are current, even when Claude Code has generated TypeScript files for the installed connector.
+- 8586de0: When no agent app is available, the Desktop app offers one **Set up agent apps** button. It checks the space again when you return to Connection, without repeating setup.
+- c05c38d: The desktop window now keeps showing "This computer is starting" while a Manager is still starting, matching the status pill, instead of offering Repair for a start that has not finished. Repair appears once that start runs past the 90 seconds the background service allows, or the Manager reports that it stopped.
+- 33722af: Keep local, tarball, Git, and URL `@cotal-ai/*` extensions on their recorded source instead of fetching `<pkg>@<cli-version>` from npm during `cotal update`, `cotal update --self`, seed reconciliation, and offline extension repair, and validate non-release `@cotal-ai/*` `@cotal-ai/core` peer ranges when loading them in the CLI or Manager. An install on `0.159.1` through `0.183.1` that holds a local `@cotal-ai/*` package the registry does not publish is still refused by that old release's own preflight on `cotal update --self`: upgrade once with `npm i -g cotal-ai@<new>` followed by `cotal update` so the local path already recorded in `extensions.json` is preserved for future self-updates.
+- Updated dependencies [ec13d0c]
+- Updated dependencies [7f88b3b]
+- Updated dependencies [6a8b9c7]
+- Updated dependencies [56a1e3c]
+- Updated dependencies [bdfa4e4]
+- Updated dependencies [6473266]
+- Updated dependencies [8ffcff5]
+- Updated dependencies [bd366ad]
+- Updated dependencies [ef44699]
+- Updated dependencies [8c55f5b]
+- Updated dependencies [f48ca9d]
+- Updated dependencies [8ffcff5]
+- Updated dependencies [33722af]
+- Updated dependencies [2fafa44]
+- Updated dependencies [816333b]
+- Updated dependencies [9e51483]
+- Updated dependencies [f0236ab]
+- Updated dependencies [d479f8e]
+- Updated dependencies [53f4c7b]
+- Updated dependencies [b09f930]
+- Updated dependencies [1df62f7]
+- Updated dependencies [63a58eb]
+  - @cotal-ai/cli@0.185.1
+  - @cotal-ai/workspace@0.185.1
+  - @cotal-ai/runtime@0.185.1
+  - @cotal-ai/core@0.185.1
+  - @cotal-ai/manager@0.185.1
+  - @cotal-ai/auth@0.185.1
+  - @cotal-ai/delivery@0.185.1
+  - @cotal-ai/connector-core@0.185.1
+  - @cotal-ai/registry@0.185.1
+  - @cotal-ai/seat@0.185.1
+
 ## 0.185.0
 
 ### Minor Changes

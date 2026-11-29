@@ -131,6 +131,16 @@ if (!brokerDisplayOnly && !pidfileOnly) {
   const mixed = run(["status", "--space", "nosuch", "--json"]);
   check("a recorded failure remains visible when another read makes status partial", mixed.status === 4 && mixed.envelope?.outcome === "partial" && mixed.envelope.completeness === "partial" && mixed.envelope.warnings.some(w => w.code === "PERSONAS_UNREADABLE") && mixed.envelope.result?.hints[0]?.includes(cause) === true && mixed.envelope.result.hints[1]?.includes("cotal ext seed --repair") === true, shown(mixed));
   rmSync(personas);
+  const prefs = join(home, ".config", "cotal", "preferences.json");
+  writeFileSync(prefs, "{broken", { flag: "wx", mode: 0o600 });
+  for (const flags of [["--json"], ["--plain"]]) {
+    const report = run(["status", ...flags], { NO_COLOR: "1" });
+    const next = flags[0] === "--json" ? report.envelope?.result?.hints.join("\n") ?? "" : report.stdout.split("\nNext\n").at(-1) ?? "";
+    const fix = next.indexOf(`fix or remove ${prefs}`);
+    check(`status ${flags[0]} names the blocked preferences before seed repair`, report.status === 4 && next.includes(cause.split("\n")[0]!) &&
+      fix >= 0 && fix < next.indexOf("ext seed --repair") && readFileSync(prefs, "utf8") === "{broken", shown(report));
+  }
+  rmSync(prefs);
   check("all diagnostic forms leave the seed cursor unchanged", readFileSync(cursor, "utf8") === original);
   writeFileSync(cursor, "{broken\n");
   const corrupt = run(["status", "--json"]);

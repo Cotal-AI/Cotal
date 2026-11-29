@@ -1,5 +1,18 @@
 # @cotal-ai/core
 
+## 0.185.2
+
+### Patch Changes
+
+- 003db70: `cotal run` lists the runs recorded in a space without reading the rest of that space's record store, so a store that has grown for days still answers inside the list budget. A list that still misses its budget says it may miss it again and names `cotal run --page --on <instance>`, which needs a manager at contract revision 29 or later. `--creds` prints as `<file>`, and a server address that carries credentials is left out.
+
+## 0.185.1
+
+### Patch Changes
+
+- 8ffcff5: Prepare backup, restore, retention, and deletion for isolated plugin channel history without enabling it in any space.
+- 8ffcff5: Prepare isolated plugin channel permissions without changing grants in existing spaces.
+
 ## 0.185.0
 
 No changes in this release.

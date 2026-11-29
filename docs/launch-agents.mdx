@@ -76,6 +76,7 @@ Follow the connector guide for [Claude](connect-claude.mdx), [OpenCode](connect-
 Claude accepts aliases such as `opus` and `sonnet`, or a full model ID.
 OpenCode uses `provider/model`.
 To inspect a connector's model IDs and variants, run `cotal models --harness <connector>`.
+If the answering Manager has no such connector installed, the lookup returns `TARGET_NOT_FOUND` (exit 2). Check the name or install the connector on the machine running that Manager.
 Every connector except Hermes lists a catalog.
 For OpenCode, select one with `--model provider/model --variant high`.
 For Claude, the variant is the effort level, as in `--model opus --variant high`.
