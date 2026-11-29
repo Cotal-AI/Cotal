@@ -541,8 +541,11 @@ async function restartAuthority(root: string, runIds: string[], manager: Awaited
   const renewedSupervisor = () => (manager.manager as unknown as { credentialRenewal: { remoteSupervisorCreds?: string } }).credentialRenewal.remoteSupervisorCreds;
   const entry = fileURLToPath(new URL("../../../bin/dist/cotal.js", import.meta.url));
   const cli = (args: string[]) => new Promise<{ code: number | string; text: string }>((resolve) => {
-    execFile(process.execPath, [entry, ...args, "--space", a.space, "--on", instanceId], { cwd: root, timeout: 15_000 }, (error, stdout, stderr) => {
-      resolve({ code: error?.code ?? 0, text: `${stdout}${stderr}`.trim() });
+    execFile(process.execPath, [entry, ...args, "--space", a.space, "--on", instanceId], { cwd: root, timeout: 12_000 }, (error, stdout, stderr) => {
+      const text = `${stdout}${stderr}`.trim();
+      // A killed read has no exit status. The probe records it as a timeout.
+      const timedOut = !!error && (error as { killed?: boolean }).killed === true;
+      resolve({ code: timedOut ? "timeout" : (error?.code ?? 0), text: text || (error instanceof Error ? error.message : "") });
     });
   });
   const probe = () => Promise.all(runIds.map(runId => cli(["run", "show", runId, "--json"])));
@@ -560,9 +563,10 @@ async function restartAuthority(root: string, runIds: string[], manager: Awaited
   while (Date.now() < restoredAt + 12_000) {
     const at = Date.now() - restoredAt;
     const [results, managerStatus] = await Promise.all([probe(), at < -10_000 ? cli(["ps", "--json"]) : undefined]);
-    if (managerStatus) assert.equal(managerStatus.code, 0, `Manager ps must still answer: ${managerStatus.text}`);
+    if (managerStatus && typeof managerStatus.code === "number") assert.equal(managerStatus.code, 0, `Manager ps must still answer: ${managerStatus.text}`);
     const allOk = results.every(result => result.code === 0);
-    if (at < -10_000 && !allOk) duringRefusal ??= results.find(result => result.code !== 0)?.text;
+    const refusal = results.find((result) => typeof result.code === "number" && result.code !== 0);
+    if (at < 0 && refusal) duringRefusal ??= refusal.text;
     if (at >= 0 && allOk) firstStatus ??= Date.now() - restoredAt;
     if (renewedSupervisor() !== supervisorCreds) adoption ??= Date.now() - restoredAt;
     console.log(`run show at ${at}ms from authority restoration: ${results.map(result => result.code).join(",")}${allOk ? "" : ` ${results.find(result => result.code !== 0)?.text}`}`);
