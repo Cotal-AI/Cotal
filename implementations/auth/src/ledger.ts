@@ -39,6 +39,7 @@ import { join, resolve } from "node:path";
 import {
   acquireLock,
   assertDerivedOwnerToken,
+  assertLifecycleToken,
   assertManagedGrantCustody,
   assertValidChannel,
   assertValidOwnerToken,
@@ -60,10 +61,12 @@ import { chatSessionAliasPresent } from "./chat-session-row.js";
 import type { ActorGrant } from "./idp.js";
 import type { ValidatedUserToken } from "./token.js";
 import type { AclResolver } from "./permissions.js";
+import { isAgentUid } from "./linked-agent-uid.js";
 
 const ACTORS_DIR = "actors";
 const MANAGED_DIR = "managed-actors";
 const LEDGER_VER = 1;
+const LINKED_LEDGER_VER = 2;
 
 /** The two row spaces. The KIND is the directory — never a field a partial write could flip. */
 export type ActorKind = "interactive" | "managed-agent";
@@ -123,6 +126,9 @@ export interface ActorRow {
    *  existed reads with it absent; a reader that needs the binding must refuse such a row rather
    *  than infer one. */
   custody?: ManagedGrantCustody;
+  /** Permanent agent and link operation coordinates on a version 2 managed grant. */
+  agentUid?: string;
+  linkOperationId?: string;
   /** ISO timestamp of the grant (audit). */
   grantedAt: string;
 }
@@ -130,6 +136,8 @@ export interface ActorRow {
 interface RowFile extends ActorRow {
   ver: number;
 }
+
+type ActorGrantInput = Omit<ActorRow, "grantedAt" | "agentUid" | "linkOperationId">;
 
 function spaceDir(dir: string, kind: ActorKind): string {
   return join(dir, kind === "interactive" ? ACTORS_DIR : MANAGED_DIR);
@@ -164,12 +172,19 @@ function readRow(path: string, kind: ActorKind): ActorRow {
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
     if (!fstatSync(fd).isFile()) throw new Error("actor grant must be a regular non-symlink file");
     parsed = JSON.parse(readFileSync(fd, "utf8")) as RowFile;
+    if (parsed?.ver === LINKED_LEDGER_VER) {
+      if (kind !== "managed-agent" || parsed.custody === undefined || !isAgentUid(parsed.agentUid)
+        || typeof parsed.lifecycleUid !== "string" || typeof parsed.linkOperationId !== "string"
+        || !/^[0-9a-f]{32}$/.test(parsed.linkOperationId))
+        throw new Error("invalid linked managed-agent grant");
+      assertLifecycleToken(parsed.lifecycleUid);
+    }
   } catch (e) {
     throw new Error(`${path}: unreadable actor grant (${e instanceof Error ? e.message : String(e)}) - fix or remove the row; a broken row denies its actor and fails ledger listings`);
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
-  if (parsed === null || typeof parsed !== "object" || parsed.ver !== LEDGER_VER)
+  if (parsed === null || typeof parsed !== "object" || (parsed.ver !== LEDGER_VER && parsed.ver !== LINKED_LEDGER_VER))
     throw new Error(`${path}: unknown actor-grant version ${String((parsed as { ver?: unknown })?.ver)} (expected ${LEDGER_VER}) - refusing to guess at an authorization row`);
   assertDerivedOwnerToken(parsed.owner);
   if (parsed.eventPayloads !== undefined && parsed.eventPayloads !== false)
@@ -314,11 +329,11 @@ function assertRowInputs(row: Omit<ActorRow, "grantedAt">): void {
  *  function; user-authored delegation belongs in the managed space, where the chain walk enforces
  *  the envelope (an interactive row that carries a parent still gets link-checked when a managed
  *  chain passes THROUGH it). */
-export function grantActor(dir: string, row: Omit<ActorRow, "grantedAt">): ActorRow {
+export function grantActor(dir: string, row: ActorGrantInput): ActorRow {
   return withManagedGrantTransaction(dir, (tx) => tx.grantInteractive(row));
 }
 
-function rawGrantInteractive(dir: string, row: Omit<ActorRow, "grantedAt">): ActorRow {
+function rawGrantInteractive(dir: string, row: ActorGrantInput): ActorRow {
   assertRowInputs(row);
   assertNotChatAlias(dir, row.owner, row.actor, "grantActor");
   if (row.tokenHash !== undefined)
@@ -495,7 +510,7 @@ function widenGrantCommand(
 }
 
 /** The managed-row input: every grant field plus the REQUIRED secret hash and custody. */
-type ManagedGrantInput = Omit<ActorRow, "grantedAt" | "custody"> & { tokenHash: string; custody: ManagedGrantCustody };
+type ManagedGrantInput = Omit<ActorGrantInput, "custody"> & { tokenHash: string; custody: ManagedGrantCustody };
 
 /** Author a MANAGED-AGENT row (spawn path only): the same upsert semantics, in the managed space,
  *  with the secret hash and custody REQUIRED — and never shadowing an interactive row. Takes the
@@ -588,7 +603,7 @@ export interface ManagedGrantTransaction {
    *  {@link findActorUnified}. */
   read(owner: string, actor: string): (ActorRow & { kind: ActorKind }) | undefined;
   grantManaged(row: ManagedGrantInput, pluginChannelsEnabled?: boolean): ActorRow;
-  grantInteractive(row: Omit<ActorRow, "grantedAt">): ActorRow;
+  grantInteractive(row: ActorGrantInput): ActorRow;
   /** Set an interactive row's display label and keep every other field, its lifecycle UID and grant
    *  time included. The label is outside the authorization digest, so a bearer issued under the row
    *  stays valid. Undefined when the owner has no interactive row for the actor. */

@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mintLifecycleUid } from "@cotal-ai/core";
 import {
-  findActorUnified, grantActor, grantManagedActor, managedActorLedgerDir, revokeManagedActorIf,
+  actorLedgerDir, findActorUnified, findManagedActor, grantActor, grantManagedActor,
+  loadActorLedger, managedActorLedgerDir, revokeManagedActorIf,
   withManagedGrantTransaction, type ManagedGrantTransaction,
 } from "../src/ledger.js";
 
@@ -71,6 +72,58 @@ try {
   check("a rejected custody writes no row", () => assert.equal(findActorUnified(dir, owner, "bad"), undefined));
 } finally {
   rmSync(dir, { recursive: true, force: true });
+}
+
+const versionsDir = mkdtempSync(join(tmpdir(), "cotal-managed-grant-versions-"));
+try {
+  grantActor(versionsDir, { ...input, actor: "human", tokenHash: undefined, custody: undefined });
+  grantManagedActor(versionsDir, input);
+  const workerFile = join(managedActorLedgerDir(versionsDir), `${owner}.worker.json`);
+  const humanFile = join(actorLedgerDir(versionsDir), `${owner}.human.json`);
+  const managedV1 = JSON.parse(readFileSync(workerFile, "utf8"));
+  const interactiveV1 = JSON.parse(readFileSync(humanFile, "utf8"));
+  const agentUid = `ag_${"b".repeat(26)}`;
+  const linkOperationId = "c".repeat(32);
+  const linked = { ...managedV1, actor: "linked", ver: 2, agentUid, linkOperationId };
+  const linkedFile = join(managedActorLedgerDir(versionsDir), `${owner}.linked.json`);
+  const putLinked = (fields: object) => writeFileSync(linkedFile, JSON.stringify({ ...linked, ...fields }), { mode: 0o600 });
+
+  check("interactive and managed writers still write version 1", () => {
+    assert.equal(interactiveV1.ver, 1);
+    assert.equal(managedV1.ver, 1);
+    assert.equal(findManagedActor(versionsDir, owner, "worker")?.lifecycleUid, uid);
+  });
+  putLinked({});
+  check("version 2 managed lookup preserves its permanent agent and link operation", () => {
+    const row = findManagedActor(versionsDir, owner, "linked");
+    assert.equal(row?.agentUid, agentUid);
+    assert.equal(row?.linkOperationId, linkOperationId);
+    assert.equal(findActorUnified(versionsDir, owner, "linked")?.lifecycleUid, uid);
+    assert.equal(readFileSync(linkedFile, "utf8"), JSON.stringify(linked));
+  });
+  check("full listing reads mixed interactive and managed version 1 and 2 rows", () => {
+    assert.deepEqual(loadActorLedger(versionsDir).map(({ actor, kind }) => [actor, kind]), [
+      ["human", "interactive"], ["linked", "managed-agent"], ["worker", "managed-agent"],
+    ]);
+  });
+  for (const [field, value] of Object.entries({ agentUid: "ag_bad", linkOperationId: "bad", lifecycleUid: undefined, custody: undefined })) {
+    check(`version 2 managed row with invalid ${field} fails both lookup and listing`, () => {
+      putLinked({ [field]: value });
+      assert.throws(() => findManagedActor(versionsDir, owner, "linked"), /linked\.json: unreadable actor grant/);
+      assert.throws(() => loadActorLedger(versionsDir), /linked\.json: unreadable actor grant/);
+    });
+  }
+  check("version 3 is refused without skipping the row", () => {
+    putLinked({ ver: 3 });
+    assert.throws(() => loadActorLedger(versionsDir), /unknown actor-grant version 3 \(expected 1\)/);
+    putLinked({});
+  });
+  check("version 2 is refused in the interactive row space", () => {
+    writeFileSync(humanFile, JSON.stringify({ ...interactiveV1, ver: 2, agentUid, linkOperationId }));
+    assert.throws(() => loadActorLedger(versionsDir), /human\.json: unreadable actor grant/);
+  });
+} finally {
+  rmSync(versionsDir, { recursive: true, force: true });
 }
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed) process.exitCode = 1;
