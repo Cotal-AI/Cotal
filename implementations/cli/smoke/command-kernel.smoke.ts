@@ -16,6 +16,7 @@ import type { InstalledExtension } from "@cotal-ai/workspace";
 import "../src/index.js"; // self-register the CLI commands (for the completion check)
 import { complete } from "../src/commands/completion.js";
 import { scaffoldCheckCommand } from "../src/commands/endpoint-authoring.js";
+import { displayCmd } from "../src/lib/self-exec.js";
 import { EXT_UPDATE_PARENT_ENV, ext } from "../src/commands/ext.js";
 import { hostPackageDir, isCommandFailure, MeshTargetError, seededCommandsMismatch, telemetrySettingsPath, writeUpdateRecovery, readUpdateRecovery, clearUpdateRecovery } from "@cotal-ai/workspace";
 import { executeUpdate, installedUpdatePrefix, parseNpmVersion, printLegacyReport, reportRunningManagers, update, validateUpdateArguments, verifyCurrentExtension, verifyGlobalEntry, type UpdateRuntime } from "../src/commands/update.js";
@@ -877,8 +878,9 @@ async function completionOut(positionals: string[]): Promise<string> {
 
 // --- endpoint init's Next is the check command for the contract it created ------------------------
 if (process.platform !== "win32") {
-  assert.equal(scaffoldCheckCommand("/run/ep/reviews"), "cotal endpoint check /run/ep/reviews/contract.json", "the scaffold's Next names its own contract, not a placeholder");
-  assert.equal(scaffoldCheckCommand("/run/it's here"), "cotal endpoint check '/run/it'\\''s here/contract.json'", "a scaffold path a shell would split is quoted");
+  const cli = displayCmd({ fromAnyFolder: true });
+  assert.equal(scaffoldCheckCommand("/run/ep/reviews"), `${cli} endpoint check /run/ep/reviews/contract.json`, "the scaffold's Next names its own contract, not a placeholder");
+  assert.equal(scaffoldCheckCommand("/run/it's here"), `${cli} endpoint check '/run/it'\\''s here/contract.json'`, "a scaffold path a shell would split is quoted");
   const { runCli } = await import("../src/command.js");
   const priorXdg = process.env.XDG_CONFIG_HOME;
   const scaffold = realpathSync(mkdtempSync(join(tmpdir(), "cotal-ep-init-")));
@@ -893,8 +895,8 @@ if (process.platform !== "win32") {
     } finally {
       process.stdout.write = real;
     }
-    const expected = scaffoldCheckCommand(dir);
-    assert.ok(expected && [expected, `pnpm ${expected}`].some((command) => out.includes(command)), "endpoint init's Next is the check command for the contract it created");
+    const expected = scaffoldCheckCommand(dir, "plain");
+    assert.ok(expected?.endsWith(" --plain") && out.includes(expected), "endpoint init's Next is the check command for the contract it created");
   } finally {
     if (priorXdg === undefined) delete process.env.XDG_CONFIG_HOME;
     else process.env.XDG_CONFIG_HOME = priorXdg;
