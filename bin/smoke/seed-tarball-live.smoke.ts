@@ -798,6 +798,8 @@ try {
     return `${run.stdout ?? ""}${run.stderr ?? ""}`;
   };
   const update = (...args: string[]) => runUpdate(updateEnv, ...args);
+  // These checks keep the packed candidate installed even when a newer release is already on npm.
+  const selfUpdate = () => runUpdate({ ...updateEnv, PATH: `${join(home, "tools")}${delimiter}${updateEnv.PATH}` }, "--self");
   const reconciled = (out: string) => out.split("\n").find((line) => line.includes("connectors reconciled")) ?? "";
   const kept = reconciled(update());
   const standaloneDir = join(home, ".pi", "agent", "extensions");
@@ -808,7 +810,6 @@ try {
   );
   check("update does not create a standalone pi extension directory", !existsSync(standaloneDir));
   if (process.platform === "linux") {
-    const selfUpdate = () => runUpdate({ ...updateEnv, PATH: `${join(home, "tools")}${delimiter}${updateEnv.PATH}` }, "--self");
     const verified = selfUpdate();
     check("current self-update leaves built-in web outside extension reconciliation", !/Reconciling built-in web|verified [^;]*\bweb\b/.test(verified), verified);
     check("a second self-update skips reconciliation", selfUpdate().includes("installed package closure is current"));
@@ -851,14 +852,15 @@ try {
     const repairedLock = JSON.parse(readFileSync(lockPath, "utf8")) as { packages: Record<string, { extraneous?: boolean }> };
     check("one update repairs a lock containing a removed stage", /reinstalling every built-in/.test(repaired) &&
       Object.entries(repairedLock.packages).every(([key, entry]) => !key.includes(".extensions.stage-") && !(key.startsWith("../") && entry.extraneous)), repaired);
-    const linkedUpdate = update("--self");
+    const linkedUpdate = selfUpdate();
     check("the next update through the link keeps the installed built-ins", !/reinstalling every built-in|Reconciling built-in/.test(linkedUpdate), linkedUpdate);
     updateEnv.XDG_CONFIG_HOME = physicalConfig;
     for (const args of [["--version"], ["status"]]) {
       const run = spawnSync("node", [invokedBin, ...args], { cwd: prefix, encoding: "utf8", env: updateEnv });
       check(`${args[0]} succeeds through the physical config path`, run.status === 0, run.stderr);
+      if (args[0] === "--version") check("the linked update keeps the packed CLI version", run.stdout.split(/\r?\n/)[0] === `cotal-ai ${umbrellaVersion}`, run.stdout);
     }
-    const physicalUpdate = update("--self");
+    const physicalUpdate = selfUpdate();
     check("an update through the physical path keeps the installed built-ins", !/reinstalling every built-in|Reconciling built-in/.test(physicalUpdate), physicalUpdate);
   }
   if (process.platform === "linux") {
