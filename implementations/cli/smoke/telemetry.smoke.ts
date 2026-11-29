@@ -119,10 +119,11 @@ if (process.platform !== "win32") {
 
 {
   const s = sandbox(), dir = join(s.env.COTAL_HOME, "meshes"), name = "fixture private registration.json";
-  const file = join(dir, name);
+  const file = join(dir, name), runtimeDir = join(s.home, "runtime");
   mkdirSync(dir, { recursive: true });
+  mkdirSync(runtimeDir, { mode: 0o700 });
   writeFileSync(file, "{", { mode: 0o600 });
-  const r = await s.run(["update"], { npm_config_offline: "true" });
+  const r = await s.run(["update"], { npm_config_offline: "true", XDG_RUNTIME_DIR: runtimeDir });
   const event = r.sent.find(row => row.event === "command");
   check("update reports a blocked Manager continuity check without collecting the registry path",
     r.status === 1 && r.stderr.includes("running manager continuity check:") && r.stderr.includes(name) &&
