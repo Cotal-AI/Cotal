@@ -217,7 +217,16 @@ async function recoverInterruptedRun(
   async function until<T>(description: string, observe: () => Promise<T | undefined>, ms: number): Promise<T> {
     const end = Date.now() + ms;
     for (;;) {
-      const result = await observe();
+      let result: T | undefined;
+      try {
+        result = await observe();
+      } catch (error) {
+        // Each cell cuts the broker. A missing responder is this poll waiting for the manager to answer again.
+        // A refusal reply fails in show.
+        const code = (error as { code?: string }).code;
+        const waiting = error instanceof Error && (error.name === "ClosedConnectionError" || code === "unavailable" || code === "deadline-exceeded");
+        if (!waiting) throw error;
+      }
       if (result !== undefined) return result;
       assert.ok(Date.now() < end, description);
       await wait(200);
