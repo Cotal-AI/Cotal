@@ -2,7 +2,7 @@
 
 Status: design, no code. Refs #10952 (step one of #10943).
 
-Every claim about what exists today names a file and line on `main` at `aa1038dad1`. What is
+Every claim about what exists today names a file and line on `main` at `a8578e4d31`. What is
 proposed is written as "will" or as a MUST in SPEC text.
 
 ## 0. New public surface, in one list
@@ -11,107 +11,129 @@ Everything below is new. Nothing that runs today changes its arguments, output, 
 wire shape, with one exception that the SPEC change allows: a presence reader that meets
 `asleep` (section 3).
 
-Commands and flags
+### Commands and flags
 
 - `cotal sleep <name> [--on <instance>] [--json|--plain]`, with the same target flags as
   `cotal stop` (`implementations/cli/src/commands/agents.ts:90`).
 - `cotal wake <name> [--on <instance>] [--json|--plain]`, with the same flags.
-- No new flags on any existing command.
+- No new flags on any existing command. `cotal stop` accepts a sleeping agent and answers as it
+  does for a live one: `{ name, stopped: true, graceful }`, exit 0 (section 1).
 
-Exit statuses (all from the existing table, `docs/cli-usage.mdx:474-482`)
+### JSON
 
-- 0 for a completed sleep or wake, and for `no-op` (the agent was already asleep, or already
-  awake under the same lifecycle).
-- 2 with `LIFECYCLE_BLOCKED` for each state refusal in section 1, `UNSUPPORTED` for a harness or
-  runtime that cannot sleep, and `CONFLICT` for a wake at the seat cap or the Manager ceiling.
-- 2 with `TARGET_UNAVAILABLE` from an older Manager or an older hosted side (section 4).
-- 3 `OPERATION_UNKNOWN` when the Manager did not confirm the outcome, as for `stop` today.
-
-JSON fields
-
-- `cotal sleep --json`: `result: { name, lifecycleUid, sessionId, asleepAt, wakeBy? }`.
+- `cotal sleep --json`: `result: { name, lifecycleUid, sessionId, asleepAt, wakeBy?, keptUntil? }`.
 - `cotal wake --json`: `result: { name, lifecycleUid, sessionId, asleepForMs, conversation,
   interrupted?, storedCopiesFull?: { limit } }`. `conversation` is `"same" | "fresh" | "copy"`.
+  This one shape is used in sections 1, 4 and 6.
 - `ps` row: `status` already takes any string (`packages/core/src/manager-contract.ts:29`). A
   sleeping row reads `status: "asleep"`, `mesh: "asleep"`. No new row field.
+- `cotal_dm` and `cotal send`: when the recipient's presence is `asleep`, the existing
+  `recipientStatusAtSend` reads `asleep`
+  (`extensions/connector-core/src/agent-messaging.ts:392-415`), and the reply adds the sentence
+  listed below. No new field.
+- The update report gains the heading "Asleep, kept" (section 5).
 
-Wire
+### Wire and stored shapes
 
 - `PresenceStatus` gains `asleep` (`packages/core/src/types.ts:59`, SPEC §6).
-- Presence gains the optional `asleepSince` (epoch ms) and `wakeBy` (epoch ms). Both appear only on
-  an `asleep` record.
-- Two Manager cluster commands, `sleep` and `wake`, at revision 59.
-- One new credential profile, the presence keeper, whose only publish row is one sleeping agent's
-  presence key (section 2). No row is added to any existing profile.
-- The seat record `cotal-seat-record/v2`. It is shared with the permanent agent ID design (draft
-  #10893), and both designs use the same shape (section 5). Its `sleep` object carries `at`,
-  `sessionId`, `reopen`, `sessionDigest?`, `wakeBy?`, `keptUntil?` and `reason?`.
-- One new connector control op, `quiesce`, sent only to a connector that declares it. It answers
-  `{ ok: true, sessionId, sessionFile? }` or `{ ok: false, reason }`. Its pair `unquiesce` lifts
-  the gate on a thawed seat.
-- Two Manager config values, `wake.conversationGone` (`refuse` | `fresh`) and
-  `wake.conversationMoved` (`refuse` | `copy`), both open for the project owner (section 1).
-- An optional `rootExpiresAt` (epoch ms) on the agent bearer exchange answer, which the auth
-  service fills in and an older one omits (section 6).
+- Presence gains the optional `asleepSince` and `wakeBy` (epoch ms). Both appear only on an
+  `asleep` record.
+- Two Manager cluster commands, `sleep` and `wake`, in the next free revision of the command
+  document (section 4).
+- One new credential profile, `presence-keeper`. Apart from `$JS.API` reads, its only publish row
+  is one sleeping agent's presence key. From step 6 it also holds one
+  `$JS.API.CONSUMER.INFO.DLV_<space>.dlv_<owner>-<actor>-<uid>` read. No row is added to any
+  existing profile (section 2).
+- One new `manager-service-authority` operation, `keepPresence`, for a remote or pooled Manager.
+  Its input is `{ registrationProof, serveEpoch, keeper: { id, target } }`, and its output is
+  `{ credentials: { presenceKeeper } }` (section 2).
+- The optional `rootExpiresAt` (epoch ms) on `RetainedAgentAuthority` and on
+  `RemoteManagedAgentEnrollmentResult.material` (section 6).
+- The seat record `cotal-seat-record/v2`, in the shape section 5 gives, to be shared word for word
+  with #10893.
+- One new connector control op pair. `quiesce` answers `{ ok: true, sessionId, sessionFile? }` or
+  `{ ok: false, reason }`. `unquiesce` answers `{ ok: true }` or `{ ok: false, reason }`. They are
+  sent only to a connector that declares `supportsSleep` (section 1).
+- A new optional `wake` object in the Cotal config file, with `conversationGone` (`refuse` |
+  `fresh`) and `conversationMoved` (`refuse` | `copy`). Both values are open for the project owner
+  (section 1).
+- SPEC text beyond §6:
+  - §13.9: the revision prose gains the two commands. It still reads "revision is 57" at
+    `SPEC.md:1168`, which this step corrects.
+  - §13.21: the person's owner-mode seat commands become `despawn`, `attach`, `input`,
+    `interrupt`, `sleep` and `wake` (`SPEC.md:6708`, from `PERSON_SEAT_COMMANDS`,
+    `packages/core/src/endpoint-grants.ts:228`).
+  - Appendix B: the same list in the person-seat row (`SPEC.md:5261`), and a new `presence-keeper`
+    row.
 
-Exported names
+### Exported names
 
 - `Connector.supportsSleep?: boolean` (`packages/core/src/connector.ts`, beside
   `supportsSessionContinuation` at `:461`).
-- `Runtime.sleepPolicy?: "stop" | "pause"`, the runtime's declaration of how it sleeps
-  (`packages/core/src/runtime.ts`, beside `supportsWorkClosure` at `:135`).
-- `Runtime.pause?`, `Runtime.resume?`, `Runtime.watchSleep?` and the type `RuntimeSleepEvent`
-  (section 7).
-- `presenceAsleepKeySubject(space, owner, actor)`, which builds the grant row (section 2).
+- `Runtime.sleepPolicy?: "stop" | "pause"`, `Runtime.pause?`, `Runtime.resume?`,
+  `Runtime.watchSleep?` and the type `RuntimeSleepEvent` (`packages/core/src/runtime.ts`, section 7).
+- `presenceAsleepKeySubject(space, owner, actor)` (section 2).
 - `SleepRecord`, the `sleep` object of the v2 seat record.
 
-Sentences (each is placed in sections 1, 4, 6 and 7)
+### Every refusal, its sentence and exit status
 
-- "`<name>` is not running, so there is nothing to put to sleep"
-- "`<connector>` cannot continue the same conversation after a restart, so `<name>` cannot sleep;
-  stop it instead if it should end"
-- "runtime `<kind>` cannot stop a seat and start it again later, so `<name>` cannot sleep"
-- "`<name>` holds workflow turn `<goalId>`; it can sleep after it yields the turn"
-- "`<name>` is still starting; it can sleep once it is ready"
-- "`<name>` runs one task and ends, so it cannot sleep"
-- "`<name>` runs outside this Manager, so this Manager cannot put it to sleep"
-- "`<name>` cannot sleep: its credential expires at `<UTC>`, and nothing renews it while it sleeps;
-  stop it and start a new agent instead"
-- "this Manager cannot tell when `<name>`'s credential expires, so it cannot sleep it safely;
-  update the auth service"
-- "`<name>` is in a turn (`<reason>`); it can sleep when the turn ends"
-- "`<name>` did not stop within `<ms>`; it is still running and is not asleep"
-- "`<name>` can stay asleep until `<UTC>`"
-- "no sleeping agent `<name>` on this Manager"
-- "`<name>` slept past its credential's expiry at `<UTC>`, so it cannot wake without a new grant;
-  stop it and start a new agent. Its waiting messages stay with the old agent and are not carried
-  over"
-- the existing capacity sentence, then "`<name>` stays asleep and its messages stay kept"
-- "`<name>` woke into conversation `<got>`, not `<want>`; it was stopped and stays asleep"
-- "the Manager `<instance>` runs a release without `sleep`; nothing was sent. Update that Manager
-  to put agents to sleep"
-- the first-turn notice: "While you were asleep, your stored copies reached their limit of
-  `<limit>`, so older channel posts may have been dropped. Channel history may still hold them:
-  `cotal history <channel>` reads it."
-- "`<name>` cannot sleep: this Manager could not get the right to keep its `asleep` record
-  (`<error>`); it is still running"
-- the first-turn notice: "You were asleep from `<UTC>` to `<UTC>`."
-- `wake.conversationGone: refuse`: "the conversation `<sessionId>` that `<name>` slept in is
-  gone, so it did not wake; stop it and start a new agent"
-- `wake.conversationGone: fresh`, first turn: "Your earlier conversation `<sessionId>` was gone
-  when you woke, so this is a new one."
-- `wake.conversationMoved: refuse`: "the conversation `<sessionId>` that `<name>` slept in changed
-  while it slept, so it did not wake; stop it and start a new agent"
-- `wake.conversationMoved: copy`, first turn: "Your conversation was changed while you slept, so
-  you continue in a copy of it as it was when you fell asleep."
-- "`<name>` could not be paused (`<error>`); it is still running"
-- "`<name>` could not be resumed (`<error>`); it stays asleep"
-- "`<name>` was paused by its runtime (`<reason>`); it is asleep"
-- the first-turn notice: "Your runtime paused you during a turn at `<UTC>`; that turn did not
-  finish."
-- "`<name>` ended while asleep (`<reason>`); its runtime no longer holds it"
-- "`<name>` ended while asleep at `<UTC>` (`<reason>`)"
-- "`<name>` resumed but did not reopen for turns (`<error>`)"
+The exit statuses come from the existing table (`docs/cli-usage.mdx:474-482`). Every exit 2 row
+happens before any effect. The two rows with exit 4 and 5 happen after a step that is then
+rolled back or stopped, which the table's `partial` and `failed` describe.
+
+| Refusal | Sentence | Exit, code |
+|---|---|---|
+| not live | "`<name>` is not running, so there is nothing to put to sleep" | 2 `LIFECYCLE_BLOCKED` |
+| connector cannot continue | "`<connector>` cannot continue the same conversation after a restart, so `<name>` cannot sleep; stop it instead if it should end" | 2 `UNSUPPORTED` |
+| runtime has no `sleepPolicy` | "runtime `<kind>` does not support sleep in this release, so `<name>` cannot sleep; stop it instead if it should end" | 2 `UNSUPPORTED` |
+| open mesh | "`<name>` cannot sleep on an open mesh: its direct messages would be lost after ten minutes asleep; stop it instead, or run the mesh with authentication" | 2 `UNSUPPORTED` |
+| live children | "`<name>` has running agents it started (`<child names>`); put them to sleep or stop them first" | 2 `LIFECYCLE_BLOCKED` |
+| holds a workflow turn | "`<name>` holds workflow turn `<goalId>`; it can sleep after it yields the turn" | 2 `LIFECYCLE_BLOCKED` |
+| still starting | "`<name>` is still starting; it can sleep once it is ready" | 2 `LIFECYCLE_BLOCKED` |
+| one-task seat | "`<name>` runs one task and ends, so it cannot sleep" | 2 `UNSUPPORTED` |
+| handed off, no `pause` runtime | "`<name>` runs outside this Manager, so this Manager cannot put it to sleep" | 2 `UNSUPPORTED` |
+| root has 24 h or less | "`<name>` cannot sleep: its credential expires at `<UTC>`, and nothing renews it while it sleeps; stop it and start a new agent instead" | 2 `LIFECYCLE_BLOCKED` |
+| root expiry unknown | "this Manager cannot tell when `<name>`'s credential expires, so it cannot sleep it safely; update the auth service" | 2 `DEPENDENCY_UNAVAILABLE` |
+| in a turn | "`<name>` is in a turn (`<reason>`); it can sleep when the turn ends" | 2 `LIFECYCLE_BLOCKED` |
+| no keeper credential | "`<name>` cannot sleep: this Manager could not get the right to keep its `asleep` record (`<error>`); it is still running" | 2 `DEPENDENCY_UNAVAILABLE` |
+| exit not proved | "`<name>` did not stop within `<ms>`; it is still running and is not asleep" | 4 `OPERATION_PARTIAL` (the record was written and rolled back) |
+| `pause` rejected | "`<name>` could not be paused (`<error>`); it is still running" | 2 `DEPENDENCY_UNAVAILABLE` |
+| no such sleeping agent | "no sleeping agent `<name>` on this Manager" | 2 `TARGET_NOT_FOUND` |
+| past the credential bound | "`<name>` slept past its credential's expiry at `<UTC>`, so it cannot wake without a new grant; stop it and start a new agent. Its waiting messages stay with the old agent and are not carried over" | 2 `LIFECYCLE_BLOCKED` |
+| past the runtime bound | "`<name>` slept past its runtime's limit at `<UTC>`, so its runtime may no longer hold it; nothing was started. Stop it and start a new agent if its runtime reports it ended" | 2 `LIFECYCLE_BLOCKED` |
+| grant changed while asleep | "`<name>`'s grant changed while it slept (`<detail>`), so it did not wake; stop it and start a new agent" | 2 `PERMISSION_DENIED` |
+| at the seat cap or ceiling | the existing capacity sentence, then "`<name>` stays asleep and its messages stay kept" | 2 `CONFLICT` |
+| conversation gone, `refuse` | "the conversation `<sessionId>` that `<name>` slept in is gone, so it did not wake; stop it and start a new agent" | 2 `LIFECYCLE_BLOCKED` |
+| conversation moved, `refuse` | "the conversation `<sessionId>` that `<name>` slept in changed while it slept, so it did not wake; stop it and start a new agent" | 2 `LIFECYCLE_BLOCKED` |
+| woke into another conversation | "`<name>` woke into conversation `<got>`, not `<want>`; it was stopped and stays asleep" | 5 `OPERATION_FAILED` |
+| `resume` rejected | "`<name>` could not be resumed (`<error>`); it stays asleep" | 2 `DEPENDENCY_UNAVAILABLE` |
+| ended while asleep | "`<name>` ended while asleep at `<UTC>` (`<reason>`)" | 2 `TARGET_NOT_FOUND` |
+| older Manager | "the Manager `<instance>` runs a release without `sleep`; nothing was sent. Update that Manager to put agents to sleep" | 2 `TARGET_UNAVAILABLE` |
+| spawn under an asleep name | "`<name>` is asleep on this Manager; wake it or stop it first" | 2 `CONFLICT` |
+| older Manager, v2 record (updater preflight) | "This Manager cannot resume this seat record. Upgrade the Manager. The record was kept." | 2 `UNSUPPORTED` |
+
+A completed sleep or wake exits 0, as does a `no-op` (already asleep, or already awake under the
+same lifecycle). An unconfirmed outcome exits 3 `OPERATION_UNKNOWN`, as for `stop` today.
+
+### Other sentences
+
+- "`<name>` can stay asleep until `<UTC>`" (a successful `sleep`).
+- "`<name>` is asleep; the message is stored and waits until it is woken" (`cotal_dm`, `cotal send`).
+- "`<name>` was paused by its runtime (`<reason>`); it is asleep" (Manager log).
+- "`<name>` ended while asleep (`<reason>`); its runtime no longer holds it" (Manager log).
+- "`<name>` resumed but did not reopen for turns (`<error>`)" (Manager log).
+- "While this Manager restarts, its sleeping agents read `offline` to others; they read `asleep`
+  again once it is back." (update report).
+- First-turn notices to the agent:
+  - "You were asleep from `<UTC>` to `<UTC>`."
+  - "While you were asleep, your stored copies reached their limit of `<limit>`, so older channel
+    posts may have been dropped. Channel history may still hold them: `cotal history <channel>`
+    reads it."
+  - "Your earlier conversation `<sessionId>` was gone when you woke, so this is a new one."
+    (`wake.conversationGone: fresh`)
+  - "Your conversation was changed while you slept, so you continue in a copy of it as it was when
+    you fell asleep." (`wake.conversationMoved: copy`)
+  - "Your runtime paused you during a turn at `<UTC>`; that turn did not finish."
 
 ## 1. The state machine
 
@@ -257,7 +279,8 @@ its alias.
    Manager; wake it or stop it first". If the exit could not be proved, the seat goes back into
    `agents` as live, with both flags cleared, and the keeper is closed without writing.
 
-The reply is `{ name, lifecycleUid, sessionId, asleepAt, wakeBy? }`.
+The `sleep` reply is `{ name, lifecycleUid, sessionId, asleepAt, wakeBy?, keptUntil? }`, the
+shape sections 0 and 4 use.
 
 ### `wake`, in order
 
@@ -635,19 +658,58 @@ An `asleep` record carries none of them. A new reader treats an `asleep` record 
 The `PresenceStatus` enum in `spec/cotal.schema.json:641-650` gains `asleep`. The schema file is
 generated (`package.json:79`, `gen:schema`), so it changes with the type.
 
+### SPEC diff (§13.9, §13.21 and Appendix B, with step 5b)
+
+```diff
+-The Manager cluster revision is 57. The closed `spawn` input accepts optional boolean
++The Manager cluster revision is <n>. The closed `spawn` input accepts optional boolean
+```
+
+where `<n>` is the revision 5b takes (section 4), with one paragraph after the revision-58 one:
+
+```diff
++Revision <n> adds the targeted `sleep` and `wake` commands. Both take no input, ride
++`manager.lifecycle` in modes `owner` and `any`, and are granted wherever `despawn` is.
++`sleep` answers `{ name, lifecycleUid, sessionId, asleepAt, wakeBy?, keptUntil? }`;
++`wake` answers `{ name, lifecycleUid, sessionId, asleepForMs, conversation, interrupted?,
++storedCopiesFull? }`. A Manager MUST refuse `sleep` before any effect unless the seat is idle,
++holds no workflow turn, has no live children, runs on a runtime that declares how it sleeps, and
++(on the stop path) runs a connector that can continue the same conversation.
+```
+
+```diff
+-`despawn`, `attach`, `input` and `interrupt` (§9), on its instance, the target owner pinned to the
++`despawn`, `attach`, `input`, `interrupt`, `sleep` and `wake` (§9), on its instance, the target owner pinned to the
+```
+
+(§13.21, `SPEC.md:6708`), and in Appendix B, the person-seat row (`SPEC.md:5261`):
+
+```diff
+-… and per command of `despawn`, `attach`, `input` and `interrupt` the instance-pinned request row in mode `owner` …
++… and per command of `despawn`, `attach`, `input`, `interrupt`, `sleep` and `wake` the instance-pinned request row in mode `owner` …
+```
+
+Appendix B also gains a `presence-keeper` row, with step 4:
+
+```diff
++| `presence-keeper` | `$KV.cotal_presence_<space>.<owner>.<actor>` for exactly one sleeping agent; `$JS.API.INFO`; from step 6, `$JS.API.CONSUMER.INFO.DLV_<space>.dlv_<owner>-<actor>-<uid>` | own `_INBOX_<id>.>` only | one-shot, one hour; minted by the holding Manager (static/local issuer) or by `keepPresence` on its standing authority; never bound to the agent's lifecycle, never consumes or replies |
+```
+
 ## 4. The Manager command document
 
 Today: revision 58 (`implementations/manager/src/manager-service-contract.ts:1374`, SPEC §13.9
 line 1168, where the prose still reads 57). Despawn row:
 `implementations/manager/src/manager-service-contract.ts:1111`.
 
-Revision 59 adds two rows. Both follow `despawn`: `capability: "manager.lifecycle"`,
-`targeted: true`, `modes: ["owner", "any"]`.
+The next free revision adds two rows. Its number is not fixed here: #10893's A4.1 also advances
+the document, so whichever of 5b and A4.1 lands first takes 59, and the other takes the next one.
+Both rows follow `despawn`: `capability: "manager.lifecycle"`, `targeted: true`,
+`modes: ["owner", "any"]`.
 
 | Command | Input (closed) | Output (closed) |
 |---|---|---|
-| `sleep` | `{}` | `{ name, lifecycleUid, sessionId, asleepAt, wakeBy? }` |
-| `wake` | `{}` | `{ name, lifecycleUid, sessionId, asleepForMs, storedCopiesFull?: { limit } }` |
+| `sleep` | `{}` | `{ name, lifecycleUid, sessionId, asleepAt, wakeBy?, keptUntil? }` |
+| `wake` | `{}` | `{ name, lifecycleUid, sessionId, asleepForMs, conversation, interrupted?, storedCopiesFull?: { limit } }` |
 
 The target is the same triple `despawn` takes, and an asleep target resolves through the
 `asleep` table as well as `agents` (`implementations/manager/src/command-dispatch.ts:314-320` reads
@@ -656,13 +718,14 @@ The target is the same triple `despawn` takes, and an asleep target resolves thr
 
 Grants. `despawn` rides `SPAWN_OWNER_LIFECYCLE_COMMANDS` and `PERSON_SEAT_COMMANDS`
 (`packages/core/src/endpoint-grants.ts:207`, `:228`). `sleep` and `wake` join both lists, so whoever
-holds `despawn` holds them, and no new permission is added. The run driver's `despawn` row
+holds `despawn` holds them, and no new permission is added. That changes the rows the auth callout
+mints, so the hosted auth deploys with 5b. The run driver's `despawn` row
 (`packages/core/src/run-driver-grants.ts:147`) is not extended in this step. Run pause is a later
 step.
 
 **What an older side answers.**
 
-- *Older Manager (revision 58 or older):* the commands are not in its describe. The caller
+- *Older Manager (one without the two commands):* the commands are not in its describe. The caller
   refuses before sending anything (`packages/core/src/endpoint-caller.ts:237`). The CLI prints
   "the Manager `<instance>` runs a release without `sleep`; nothing was sent. Update that Manager
   to put agents to sleep", and exits 2 with `TARGET_UNAVAILABLE`.
@@ -670,8 +733,13 @@ step.
   cluster digest it did not generate, as `unsupported-version`, before any command is sent
   (`packages/core/src/browser-control.ts:105-110`). Whether the hosted backend uses that path is
   not visible in this repository. Either way, the rule is the one every earlier revision followed:
-  the release with revision 59 waits until the hosted side deploys it. Until then, a hosted
+  the release with the new revision waits until the hosted side deploys it. Until then, a hosted
   caller gets its own refusal, and nothing runs.
+
+What the hosted side deploys before which step: step 2 (its readers accept `asleep`), step 3 (it
+fills in `rootExpiresAt`), step 4's remote half (`keepPresence`), and step 5b (the new revision
+and the grant lists). Step 7 needs no cluster change, because the hosted runtime implements the
+contract on its own side.
 
 ## 5. The store on disk
 
@@ -928,7 +996,7 @@ type RuntimeSleepEvent =
   | { kind: "ended"; at: number; reason: string };
 ```
 
-- `stop`: the built-in `pty` runtime (`implementations/manager/src/runtime/pty.ts:25-26`). It
+- `stop`: the built-in `pty` runtime (`LegacyPtyRuntime`, `implementations/manager/src/runtime/pty.ts:24-25`). It
   stops the process and relaunches with session continuation (section 1), which is the computer
   path. The connector must declare `supportsSleep`.
 - `pause`: freeze and thaw the same process. No connector continuation is needed, and the
@@ -944,16 +1012,31 @@ type RuntimeSleepEvent =
 - **A failed wake never moves the agent.** No runtime starts a sleeping seat anywhere else. That
   is the rule `spawnDelegated` already states for a create (`packages/core/src/runtime.ts:170-192`).
 
+### Runtimes in this step and the next
+
+| Runtime | What it can do today | `sleepPolicy` | When |
+|---|---|---|---|
+| built-in `pty` | stop and prove the exit (`implementations/manager/src/runtime/pty.ts:189`), and relaunch through the resume launch | `stop` | this step (pull request 5b) |
+| tmux | spawn, stop, prove the exit (`extensions/tmux/src/runtime.ts:145`) and adopt (`:163`) | `stop` | the next step, as its own pull request after 5b. It needs only the declaration and its own cell, because the state machine is runtime-neutral |
+| cmux | spawn, stop and prove the exit (`extensions/cmux/src/runtime.ts:157`) | `stop` | the same next step |
+| herdr | spawn, stop and prove the exit (`extensions/herdr/src/runtime.ts:227`) | `stop` | the same next step |
+| a sandbox runtime that can freeze | not in this repository | `pause` | pull request 7 defines the contract. The hosted side implements it |
+
+Until tmux, cmux and herdr declare `stop`, a sleep there is refused with the sentence in section 1,
+"runtime `<kind>` does not support sleep in this release". That is true of them: they could stop
+and relaunch, but this release has not been checked on them. Every agent Cotal runs gets sleep by
+the end of these steps. This step builds the computer path on `pty` with Pi first.
+
 ### The limit a runtime states
 
 `pause` answers `keptUntil`, for example seven days after the pause for a provider that keeps a
 paused sandbox that long. A runtime takes it from the provider's own record of the paused session,
 once `pause` resolves, and may treat a missing value as a failed pause. `keptUntil` stays optional
-in the contract, because not every runtime can state one. `sleep` stores `wakeBy` as the earlier of
-`keptUntil` and the credential bound (section 6, by custody). It reports `wakeBy` as "`<name>` can
-stay asleep until `<UTC>`". When `keptUntil` is absent, `wakeBy` is the credential bound alone, and
-when that is absent too, `wakeBy` is absent. A `stop` runtime states no limit, because a stopped
-seat's files and session stay on disk.
+in the contract, because not every runtime can state one. `sleep` stores it as `sleep.keptUntil`,
+apart from the credential bound `sleep.wakeBy` (section 6), and a wake names whichever passed.
+"`<name>` can stay asleep until `<UTC>`" prints the earlier of the two. When `keptUntil` is
+absent, only the credential bound applies, and when that is absent too, the sleep has no stated
+end. A `stop` runtime states no limit, because a stopped seat's files and session stay on disk.
 
 ### Reports from the runtime
 
@@ -967,7 +1050,8 @@ seat's files and session stay on disk.
   finish." The Manager never resumes such a seat by itself.
 - **`ended`, for a sleeping seat whose runtime no longer holds it** (the provider's limit passed,
   or the sandbox is gone). The Manager runs the ordinary terminal for the lifecycle, as `stop`
-  does. The seat record becomes `ended`, the presence record is deleted, and the alias frees after
+  does. The seat record is removed as on every terminal today, never rewritten as `ended` (section
+  5, rule 3). The presence record is deleted, and the alias frees after
   retirement. It logs "`<name>` ended while asleep (`<reason>`); its runtime no longer holds it".
   A later `wake` answers "`<name>` ended while asleep at `<UTC>` (`<reason>`)".
 - A report the Manager cannot place (an unknown seat, or a lifecycle it does not hold) is logged
@@ -1006,41 +1090,73 @@ installed or started outside the cell.
 | 9 | Wake at the seat cap | a process started, or the DM lost after the refusal |
 | 10 | Keeper credential writes another agent's key | the broker accepting the write |
 | 11 | `stop` a sleeping agent | an `asleep` record left behind, or the alias still held |
-| 12 | `sleep` against a revision-58 Manager | anything sent, or a sentence other than section 4's |
+| 12 | `sleep` against a Manager from the release before 5b | anything sent, or a sentence other than section 4's |
 | 13 | Delete the Pi session file while asleep, wake, once under each `wake.conversationGone` value | `fresh`: a different lifecycle, `conversation` not `"fresh"`, or the notice missing. `refuse`: a woken process |
 | 14 | Change the Pi session file while asleep, wake, once under each `wake.conversationMoved` value | `copy`: the changed bytes continued, or `conversation` not `"copy"`. `refuse`: a woken process |
 | 15 | A test `pause` runtime in the cell: sleep, DM the seat while frozen, wake; then report `paused` while idle (pushed, and again from the runtime's own poll after a delay), report `paused` mid-turn, report `ended` | the DM missing from the first turn after wake, a turn taken before `unquiesce`, two writers on the key, presence not `asleep` after a report, the Manager acting before a delayed report arrives, a turn not stamped, a wake that relaunches, or `ended` leaving the alias held |
 | 16 | The test `pause` runtime's `resume` rejects | the seat started anywhere, or not still `asleep` |
-| 17 | A delegated seat on the test `pause` runtime under user auth: sleep, check `wakeBy` against the seat's root expiry; then shorten the Manager's standing lifetime below 24 h and sleep again | `wakeBy` taken from anything but the seat's root and `keptUntil`, or a sleep refused because the Manager's standing credentials are short |
+| 17 | A delegated seat on the test `pause` runtime under user auth: sleep, check `sleep.wakeBy` against the seat's root expiry and `sleep.keptUntil` against the runtime's answer; then shorten the Manager's standing lifetime below 24 h and sleep again | `wakeBy` taken from anything but the seat's root, `keptUntil` merged into `wakeBy`, or a sleep refused because the Manager's standing credentials are short |
+| 18 | Sleep a seat that spawned a child, then stop the child and sleep the parent | the first sleep succeeding, the child's lifecycle ending at any point, or the second sleep refused |
+| 19 | Sleep a Pi seat on an open mesh | anything but the open-mesh refusal and exit 2 `UNSUPPORTED`, or any effect before it |
+| 20 | Static auth: sleep, stop the Manager for longer than the seat credential's lifetime (shortened in the cell), start it, wake | the wake refused for an expired credential, or a credential not renewed before the probe |
+| 21 | User auth: sleep, re-grant the agent while asleep, wake | anything started, or a sentence other than the grant-changed refusal |
+| 22 | Sleep, then `cotal update` the Manager | the asleep record lost or retired, presence not `asleep` again after the restart, or the update report missing the "Asleep, kept" heading |
+| 23 | Sleep, `cotal down --preserve-state`, `cotal up` | the seat started by the retained resume, or not asleep after `up` |
 
 ## 9. Pull requests, in order
 
-Each ships alone and passes its own cells.
+Each ships alone and passes its own cells. Steps 1, 2, 4 (static half) and 5a can start now. The
+others wait as marked.
 
-1. **Seat record v2 reader** (about 120 lines and a smoke). Reads v1 and v2, leaves an unknown
-   version or state alone, writes v1. Shared with #10893, and whichever of the two lands first
-   carries it. Cell 6, reader half.
-2. **`asleep` presence value and readers** (about 250 lines). The type, the reader rules from
-   section 3, the warning sent once, the SPEC §6 text and the schema. No writer. Cells: reader unit
-   checks on a hand-written `asleep` record.
-3. **Root expiry on the exchange answer** (about 60 lines, auth). Optional `rootExpiresAt`. Waits
-   on #10853.
-4. **Keeper credential and grant row** (about 200 lines). `presenceAsleepKeySubject`, the one-row
-   mint on both auth modes, and the SPEC Appendix B row. Cell 10.
-5. **`sleep` and `wake`, revision 59, Pi, CLI** (about 600 lines, held for the hosted deploy).
-   `supportsSleep`, `sleepPolicy`, `quiesce`, the state machine, the CLI verbs and docs. Cells 1-5,
-   8, 9 and 11-14.
-6. **Stored-copies notice on wake** (about 120 lines). The DLV consumer-info row and the first-turn
-   notice. Cell 7.
-7. **The `pause` path** (about 300 lines). `pause`, `resume`, `watchSleep` and the reports, with
-   the test runtime the cells use. No stock runtime implements it, and a hosted runtime takes it
-   from here. Cells 15 to 17.
+1. **Seat record v2 reader** (about 150 lines and a smoke). It reads v1 and v2, leaves what it does
+   not know alone (section 5, rule 5), writes v1, and adds the updater preflight (rule 7). Shared
+   with #10893, and whichever of the two lands first carries it. **Waits for** both designs to
+   carry the section 5 shape word for word. Its first failing test is a hand-written v2 `asleep`
+   file. On main, `readSeatRecord` throws on it (`implementations/manager/src/resume.ts:251-253`),
+   `seatRecordFor` logs "the lifecycle is retired, not restarted"
+   (`implementations/manager/src/seat-custody.ts:194-197`), and `removeSeatRecord` deletes it
+   (`implementations/manager/src/resume.ts:262-266`). After the change, all three leave it alone.
+   Cell 6, reader half.
+2. **`asleep` presence value and readers** (about 250 lines). It adds the type, the reader rules
+   from section 3, the warning sent once per key and status, the SPEC §6 text and the schema. No
+   writer. **Can start now.** Its first failing test:
+   `isPresenceRow({ card: { id: k, name: "a" }, status: "asleep", ts: 1, lifecycleUid: "u" }, k)`
+   is false on main (`packages/core/src/subjects.ts:555`, `:589`) and must be true. The hosted
+   side's readers must accept `asleep` before step 5b's writer ships.
+3. **Root expiry for the Manager** (about 80 lines, auth). It adds the optional `rootExpiresAt` on
+   `RetainedAgentAuthority` and on the enrollment material (section 6). It needs the hosted auth
+   to deploy it.
+4. **Keeper credential** (about 200 lines). It adds `presenceAsleepKeySubject`, the
+   `presence-keeper` profile and builder, the static and local mint, and the SPEC Appendix B row.
+   **The static half can start now**, with cell 10 on static auth. The remote half, the
+   `keepPresence` operation (section 2), follows, and needs a hosted auth deploy.
+5. **Sleep and wake, split in three:**
+   - **5a. Connector side** (about 150 lines). It adds `quiesce`/`unquiesce` in connector-core and
+     the Pi extension, served from the driver state, plus `supportsSleep` on Pi. No Manager caller
+     yet. **Can start now.**
+   - **5b. Manager side and the command document** (about 500 lines). It adds the state machine,
+     the asleep table, the keeper's lifetime, the `sleep` and `wake` commands, the CLI verbs, the
+     grants, and `sleepPolicy: "stop"` on `pty`. **Waits for** 1 (released one release earlier), 2,
+     4 and 5a, and 3 for user auth. It is held for the hosted deploy of the new command document
+     revision. That revision is the next free number when 5b or #10893's A4.1 lands, whichever is
+     first, and is not fixed here. Cells 1-5, 8, 9, 11, 12 and 18-23.
+   - **5c. The two wake policies** (about 150 lines). It adds `wake.conversationGone` and
+     `wake.conversationMoved` in the config, detection by digest under both values, and the
+     sleep-time copy under `copy` only. **Follows 5b.** Cells 13 and 14.
+6. **Stored-copies notice on wake** (about 120 lines). It adds the keeper's DLV consumer-info row
+   and the first-turn notice. Follows 5b. Cell 7.
+7. **The `pause` path** (about 300 lines). It adds `pause`, `resume`, `watchSleep` and the
+   reports, with the test runtime the cells use. No stock runtime implements it, and a hosted
+   runtime takes it from here. Follows 5b. Cells 15 to 17.
+8. **tmux, cmux and herdr** (about 60 lines and one cell each). Each declares `sleepPolicy: "stop"`.
+   Follows 5b.
 
-Pull requests 1 and 2 can land in any order. Pull request 5 needs 1 (one release earlier), 2 and 4.
-Pull requests 6 and 7 need 5.
+Steps 1, 2, 4 (static half) and 5a can land in any order. Step 5b needs 1 one release earlier,
+plus 2, 4 and 5a. Steps 5c, 6, 7 and 8 need 5b. No step waits for the owner's answer on the two
+wake policies, because 5c builds both values.
 
 ## 10. Not in this step
 
 Triggers (idle sleep, wake on a DM, wake on a mention), other harnesses, run pause and resume, a
 hosted runtime's own `pause` implementation (pull request 7 defines the contract it implements),
-and moving a sleeping agent between Managers.
+sleep on an open mesh (section 2), and moving a sleeping agent between Managers.
