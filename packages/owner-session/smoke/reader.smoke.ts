@@ -22,6 +22,7 @@ import { createSuite } from "@cotal-ai/smoke-kit";
 import { decodeFrame, FrameLog, joinHistory, type AguiEventLike, type SessionFrame } from "../src/frames.js";
 import { classifyOption, laterState, neutralise, plainOptions, promptRefusal, PromptList } from "../src/prompts.js";
 import { SentTracker } from "../src/sent.js";
+import { toolViewOf, toolViews } from "../src/tool-views.js";
 
 const { check, finish } = createSuite();
 
@@ -138,6 +139,21 @@ const reply = (runtime: string, seq: number, open: PromptSummary[]): PromptsOutp
   sent.unanswered("q1", "no process answered");
   check("one already final keeps its state", sent.get("q1")?.state.kind === "started");
   check("the list keeps send order and nothing is pending", sent.list().map((i) => i.id).join(",") === "q1,q2" && sent.pending().length === 0);
+}
+
+// ── tool views (SPEC 13.19) ──
+{
+  const view = { kind: "edit", title: "Edit a.ts", diffs: [{ path: "a.ts", oldText: "x", newText: "y" }] };
+  const args = (id: string, cotal?: unknown): AguiEventLike => ({ type: "TOOL_CALL_ARGS", toolCallId: id, delta: "{}", ...(cotal === undefined ? {} : { cotal }) });
+  check("toolViewOf reads a valid view off TOOL_CALL_ARGS", JSON.stringify(toolViewOf(args("c1", { view }))) === JSON.stringify(view));
+  check("toolViewOf answers nothing for no view, a view outside the closed shape, or another event",
+    toolViewOf(args("c2")) === undefined && toolViewOf(args("c3", { view: { ...view, rawInput: 1 } })) === undefined &&
+      toolViewOf({ type: "TOOL_CALL_START", toolCallId: "c4", cotal: { view } }) === undefined);
+  const views = toolViews([
+    f("events", "e", 1, [{ type: "TOOL_CALL_ARGS", toolCallId: "on-events", cotal: { view } }]),
+    f("payloads", "e", 2, [args("p1", { view }), args("p2"), args("p3", { view: { kind: "nope", title: "t" } })]),
+  ]);
+  check("toolViews keys the payload rail's valid views by call id and skips the rest", JSON.stringify([...views.keys()]) === JSON.stringify(["p1"]), [...views.keys()]);
 }
 
 finish();
