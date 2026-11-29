@@ -54,7 +54,9 @@ wire shape, with one exception that the SPEC change allows: a presence reader th
   sits at a derived path beside the record and is not a field.
 - One new connector control op pair. `quiesce` answers `{ ok: true, sessionId, sessionFile? }` or
   `{ ok: false, reason }`. `unquiesce` answers `{ ok: true }` or `{ ok: false, reason }`. They are
-  sent only to a connector that declares `supportsSleep` (section 1).
+  sent only to a connector that declares `supportsSleep` (section 1). While the gate `quiesce`
+  sets is up, a connector that reconnects writes no presence and surfaces no message until
+  `unquiesce` (section 1, step 3).
 - A new optional `wake` object in the Cotal config file, with one key, `conversationMoved`
   (`refuse` | `copy`). Its values are open for the project owner (section 1). A conversation that
   is gone has no setting: wake starts a fresh conversation and says so (section 1).
@@ -73,6 +75,7 @@ wire shape, with one exception that the SPEC change allows: a presence reader th
   `supportsSessionContinuation` at `:461`).
 - `Runtime.sleepPolicy?: "stop" | "pause"`, `Runtime.pause?`, `Runtime.resume?`,
   `Runtime.watchSleep?` and the type `RuntimeSleepEvent` (`packages/core/src/runtime.ts`, section 7).
+  `pause` answers `{ keptUntil?, renewMarginMs? }`.
 - `presenceAsleepKeySubject(space, owner, actor)` (section 2).
 - `SleepRecord`, the `sleep` object of the v2 seat record.
 
@@ -101,12 +104,11 @@ rolled back or stopped, which the table's `partial` and `failed` describe.
 | `pause` rejected | "`<name>` could not be paused (`<error>`); it is still running" | 2 `DEPENDENCY_UNAVAILABLE` |
 | no such sleeping agent | "no sleeping agent `<name>` on this Manager" | 2 `TARGET_NOT_FOUND` |
 | past the credential bound | "`<name>` slept past its credential's expiry at `<UTC>`, so it cannot wake without a new grant; stop it and start a new agent. Its waiting messages stay with the old agent and are not carried over" | 2 `LIFECYCLE_BLOCKED` |
-| past the runtime bound | "`<name>` slept past its runtime's limit at `<UTC>`, so its runtime may no longer hold it; nothing was started. Stop it and start a new agent if its runtime reports it ended" | 2 `LIFECYCLE_BLOCKED` |
 | grant changed while asleep | "`<name>`'s grant changed while it slept (`<detail>`), so it did not wake; stop it and start a new agent" | 2 `PERMISSION_DENIED` |
 | at the seat cap or ceiling | the existing capacity sentence, then "`<name>` stays asleep and its messages stay kept" | 2 `CONFLICT` |
 | conversation moved, `refuse` | "the conversation `<sessionId>` that `<name>` slept in changed while it slept, so it did not wake; stop it and start a new agent" | 2 `LIFECYCLE_BLOCKED` |
 | woke into another conversation | "`<name>` woke into conversation `<got>`, not `<want>`; it was stopped and stays asleep" | 5 `OPERATION_FAILED` |
-| `resume` rejected | "`<name>` could not be resumed (`<error>`); it stays asleep" | 2 `DEPENDENCY_UNAVAILABLE` |
+| `resume` rejected | "`<name>` could not be resumed (`<error>`); it stays asleep" | 2 `DEPENDENCY_UNAVAILABLE` (also past `sleep.keptUntil`, when the runtime no longer holds the seat) |
 | ended while asleep | "`<name>` ended while asleep at `<UTC>` (`<reason>`)" | 2 `TARGET_NOT_FOUND` |
 | older Manager | "the Manager `<instance>` runs a release without `sleep`; nothing was sent. Update that Manager to put agents to sleep" | 2 `TARGET_UNAVAILABLE` |
 | spawn under an asleep name | "`<name>` is asleep on this Manager; wake it or stop it first" | 2 `CONFLICT` |
@@ -126,6 +128,9 @@ not a refusal, so it also exits 0. An unconfirmed outcome exits 3 `OPERATION_UNK
 - "`<name>` was paused by its runtime (`<reason>`); it is asleep" (Manager log).
 - "`<name>` ended while asleep (`<reason>`); its runtime no longer holds it" (Manager log).
 - "`<name>` resumed but did not reopen for turns (`<error>`)" (Manager log).
+- "`<name>`'s sleep was renewed until `<UTC>`" (Manager log, a renewal of a pause, section 7).
+- "`<name>` could not be paused again while its sleep was renewed (`<error>`); it is awake"
+  (Manager log, a failed renewal, section 7).
 - "While this Manager restarts, its sleeping agents read `offline` to others; they read `asleep`
   again once it is back." (update report).
 - First-turn notices to the agent:
@@ -218,7 +223,11 @@ its alias.
    the process exits. If the driver is busy, the answer is `{ ok: false, reason }` and the
    refusal is "`<name>` is in a turn (`<reason>`); it can sleep when the turn ends". Checking
    status `working` from presence is not enough, because a batch can be dispatched between the
-   read and the stop. The connector holds the gate itself.
+   read and the stop. The connector holds the gate itself. While the gate is up, the connector
+   also writes no presence record and surfaces no message, including after a reconnect. A frozen
+   process that is thawed for a renewal (section 7) therefore stays invisible to peers, and a
+   copy it receives but does not surface is redelivered after its 60 s `ack_wait`
+   (`packages/core/src/streams.ts:416`).
 4. **Record the sleep.** Write the v2 seat record with `state: "asleep"` and
    `sleep: { at, sessionId, reopen, sessionDigest?, wakeBy?, keptUntil?, reason? }` before the
    process is touched. The shape is the one shared with #10893 (section 5). For `pause`,
@@ -227,7 +236,8 @@ its alias.
    same process.
    If the Manager crashes in between, the next start finds an `asleep` record with no
    `keptUntil` and a seat the runtime holds paused. It asks the runtime by `watchSleep` and keeps
-   the seat asleep. It never resumes the seat by itself. `sessionId` is the
+   the seat asleep. It never wakes the seat by itself. It only renews the pause, as section 7,
+   "Renewing a pause", says. `sessionId` is the
    one `quiesce` returned, and it must equal `readManagedSession`
    (`implementations/manager/src/session-recovery.ts:187-192`). `reopen` is true for this `stop`
    sleep, because the wake reopens a saved conversation rather than unpausing a process.
@@ -296,16 +306,15 @@ shape sections 0 and 4 use.
 2. **Refuse when the seat cannot wake:**
    - Not asleep. If it is live under the same lifecycle, the answer is `no-op`. If the name is
      unknown: "no sleeping agent `<name>` on this Manager".
-   - Past `sleep.wakeBy`, the earliest bound, where that bound is the credential: "`<name>` slept past its credential's expiry at
+   - Past `sleep.wakeBy`, the credential bound: "`<name>` slept past its credential's expiry at
      `<UTC>`, so it cannot wake without a new grant; stop it and start a new agent. Its waiting
      messages stay with the old agent and are not carried over". Nothing is started. The record
      stays until `stop`.
-   - Past `sleep.wakeBy`, where that bound is the runtime's `sleep.keptUntil`, with no `ended` report yet: "`<name>` slept past
-     its runtime's limit at `<UTC>`, so its runtime may no longer hold it; nothing was started.
-     Stop it and start a new agent if its runtime reports it ended". Nothing is started. The
-     Manager asks the runtime by `watchSleep`, and an `ended` report runs the terminal (section 7).
-     The Manager knows which bound `wakeBy` came from, because `keptUntil` is kept beside it: when
-     `wakeBy` equals `keptUntil`, the runtime sentence applies; otherwise the credential sentence.
+   - Past `sleep.keptUntil` with no `ended` report, wake still calls `resume`. A runtime that no
+     longer holds the seat rejects with no side effect, and the seat stays asleep with "`<name>`
+     could not be resumed (`<error>`); it stays asleep". This is safe, because `resume` never
+     starts the seat anywhere else (section 7). `keptUntil` is not a refusal deadline. It is when
+     the Manager renews the pause (section 7, "Renewing a pause").
    - The owner's grant was revoked, or re-granted at another lifecycle, while the seat slept. The
      wake's authority check refuses it before anything starts, as a resume does today
      (`implementations/manager/src/preserved-resume.ts:667`): "`<name>`'s grant changed while it
@@ -388,18 +397,19 @@ with no relaunch and no session proof. A wake from a freeze runs in this order:
    reading `asleep` from the keeper's last record until its 6 s window passes
    (`packages/core/src/endpoint-presence.ts:891`). If the thaw takes longer, peers read `offline`
    until the agent writes again.
-3. The agent rebuilds its connection under the same lifecycle
+3. The Manager sends `unquiesce` on the control endpoint, which lifts the gate `quiesce` set at
+   sleep (section 1, step 3). The control endpoint is a local socket and needs no broker. While
+   the gate is up, the thawed connector writes no presence and surfaces no message, so it takes no
+   turn. If `unquiesce` gets no answer within the readiness window, the seat is still recorded as
+   live, the gate stays set, and the Manager logs "`<name>` resumed but did not reopen for turns
+   (`<error>`)". A `stop` wake needs no `unquiesce`, because the relaunched process starts without
+   the gate. A connector that does not serve `quiesce` was never gated, so nothing is sent to it.
+4. The agent rebuilds its connection under the same lifecycle
    (`packages/core/src/endpoint-connection.ts:492-543`), and each reconnect re-reads its bearer
    (`:156-159`). It then writes its own presence again. The freeze measured from the hosted side
    shows this path. After a 540 s freeze, the agent was idle on the roster again 2.5 s after it
    continued, with the same process and the same lifecycle UID, after one new bearer exchange and
    no person. A 20 s freeze came back in 0.5 s with no exchange.
-4. The Manager sends `unquiesce` on the control endpoint, which lifts the gate `quiesce` set at
-   sleep (section 1, step 3). Until then the thawed agent takes no turn. If `unquiesce` gets no
-   answer within the readiness window, the seat is still recorded as live, the gate stays set, and
-   the Manager logs "`<name>` resumed but did not reopen for turns (`<error>`)". A `stop` wake needs
-   no `unquiesce`, because the relaunched process starts without the gate. A connector that does
-   not serve `quiesce` was never gated, so nothing is sent to it.
 5. The seat record is rewritten as `live`, as in step 5 above.
 
 How the agent learns that it slept: its own connection dropped and came back, but that also
@@ -574,6 +584,7 @@ each case, a peer sees the following:
 | Frozen seat the Manager paused (`pause`) | the keeper, once `pause` resolves | the agent's last live record, still inside the 6 s window, so no `offline` |
 | Frozen seat the runtime paused by itself | the keeper, once the runtime reports it (section 7). The report may come from the runtime's own polling, so its timing is not bounded by this design | `offline` from 6 s after the last heartbeat (`packages/core/src/endpoint-presence.ts:891`) until the report arrives. The hosted freeze measured `offline` 8 s after the freeze |
 | Frozen seat, at wake | the thawed agent itself, once it reconnects | the keeper's last `asleep` for up to 6 s, then `offline` if the reconnect takes longer. The hosted freeze measured idle again 2.5 s after the thaw |
+| Frozen seat, during a renewal of its pause (section 7) | the keeper, without a break. The thawed process stays behind the `quiesce` gate and writes nothing | `asleep` throughout, with the same `asleepSince` |
 | Any sleeping seat while its Manager is down or being updated | nobody | `offline` from 6 s after the keeper's last write until the new Manager starts the keeper again (section 5). An ordinary `cotal update` of the Manager therefore shows every sleeping agent as `offline` for the length of the restart. The update report says so (section 5) |
 
 A frozen process cannot write its own record, the same as a stopped one. While the seat sleeps,
@@ -607,7 +618,8 @@ A sender is told the recipient is asleep. A new reader's `dm` returns the roster
 `recipientStatusAtSend` (`extensions/connector-core/src/agent-messaging.ts:392-415`), which then
 reads `asleep`, and `cotal_dm` and `cotal send` say "`<name>` is asleep; the message is stored and
 waits until it is woken". In this step nothing wakes an agent by itself. Only an explicit `wake`
-does.
+does. The one exception is the renewal of a pause before `sleep.keptUntil` (section 7), and that
+renewal delivers no message and runs no turn.
 
 ## 3. Older readers, and the SPEC text
 
@@ -787,10 +799,12 @@ with every secret by file reference and digest, never by value.
 
 ### `cotal-seat-record/v2`, the shape shared with #10893
 
-The text below is the contract #10893 carries at `10db8715eb`, word for word. This design adds no
-field to it. How this design uses each field is explained after it.
+The text below is the contract #10893 carries at `10db8715eb`, word for word, except its last
+three sentences on `wakeBy` and `keptUntil`. This design narrows `wakeBy` to the credential bound.
+Both documents must carry the same three sentences before the common reader step is filed. This
+design adds no field to it. How this design uses each field is explained after it.
 
-**Shared retained seat record ([#10988](https://github.com/Cotal-AI/Cotal/pull/10988)).** Use one strict `cotal-seat-record/v2` with unchanged v1 fields (`instanceId`, `supervise?`, `crashes`, `agent`), required `state: "live" | "asleep" | "ended"`, and optional top-level server-acknowledged `agentUid` (absent when unlinked). Require `sleep: { at: number, sessionId: string, reopen: boolean, sessionDigest?: string, wakeBy?: number, keptUntil?: number, reason?: string }` only when `asleep`. `reopen` declares whether wake reopens the saved conversation rather than unpausing a retained process. Require `sessionDigest` for a persisted `stop` conversation with `reopen: true`; omit it for a paused process. Record `keptUntil` when the runtime supplies a hold deadline, and `reason` when the runtime paused the seat without the Manager asking. `wakeBy` is the earliest applicable bound: the exact incarnation root's latest wake time for user-auth or delegated custody, and the runtime's `keptUntil` when supplied. Static auth has no credential bound, but uses `keptUntil` when present. Omit `wakeBy` when neither bound applies.
+**Shared retained seat record ([#10988](https://github.com/Cotal-AI/Cotal/pull/10988)).** Use one strict `cotal-seat-record/v2` with unchanged v1 fields (`instanceId`, `supervise?`, `crashes`, `agent`), required `state: "live" | "asleep" | "ended"`, and optional top-level server-acknowledged `agentUid` (absent when unlinked). Require `sleep: { at: number, sessionId: string, reopen: boolean, sessionDigest?: string, wakeBy?: number, keptUntil?: number, reason?: string }` only when `asleep`. `reopen` declares whether wake reopens the saved conversation rather than unpausing a retained process. Require `sessionDigest` for a persisted `stop` conversation with `reopen: true`; omit it for a paused process. Record `keptUntil` when the runtime supplies a hold deadline, and `reason` when the runtime paused the seat without the Manager asking. `wakeBy` is the exact incarnation root's latest wake time for user-auth or delegated custody, and only that. `keptUntil` stays its own field: it is when the Manager renews a pause, not a wake deadline. Omit `wakeBy` when no credential bound applies, as for static auth.
 
 `asleep` keeps the exact lifecycle and resume data, occupies its ID, holds the alias as a reservation, and does not count against the seat cap or Manager ceiling. Wake keeps the same run. For an exact sleeping lifecycle, the sleep writer may persist `ended` on a matched runtime `ended` report only after the ordinary terminal retirement and eviction complete. The permanent-ID path may also write `ended` after its exact terminal path settles. Unknown settlement holds the slot. An `ended` record has no `sleep`, cannot be adopted or resumed, and frees the alias. Keep terminal report time and reason in the existing terminal diagnostic path, not in `sleep` on an ended record. Compact after the independent launch reference is safe.
 
@@ -964,7 +978,7 @@ spawn it again, so a new lifecycle starts. Until #10836 lands:
     `<name>`'s credential expires, so it cannot sleep it safely; update the auth service".
 - `sleep` refuses with 24 hours or less left (section 1).
 - The CLI prints "`<name>` can stay asleep until `<UTC>`".
-- `wake` after `wakeBy` refuses as in section 1, naming the bound that passed.
+- `wake` after `wakeBy` refuses as in section 1.
 
 A static-auth seat's credential is renewed by the Manager from its seed
 (`implementations/manager/src/credential-renewal.ts:524`). There is no root, so the credential
@@ -976,11 +990,15 @@ adds no credential bound to `wakeBy`. The renewal loop will include asleep seats
 | User-auth seat on this Manager | its incarnation root's expiry minus one hour |
 | Delegated seat (SPEC 13.16) | the same: its incarnation root's expiry minus one hour |
 
-`sleep.wakeBy` is the earliest applicable bound: the credential bound above, and the runtime's
-`sleep.keptUntil` (section 7). `keptUntil` is also kept on its own, so a wake can name which bound
-passed (section 1, wake step 2). A static-auth seat has no credential bound, but it does use the
-runtime bound. When neither applies, `wakeBy` is omitted and the sleep has no stated end. The
-CLI's "`<name>` can stay asleep until `<UTC>`" prints `wakeBy`. This is the meaning #10893 uses.
+`sleep.wakeBy` is the credential bound above, and only that. The runtime's `sleep.keptUntil` is
+kept on its own. It is when the Manager renews the pause (section 7, "Renewing a pause"), not a
+time after which wake is refused. When the credential bound does not apply, `wakeBy` is omitted.
+The CLI's "`<name>` can stay asleep until `<UTC>`" prints `wakeBy`, and is not printed when
+`wakeBy` is absent.
+
+A renewed pause does not renew the credential. The root lives 90 days and nothing renews it
+(`implementations/auth/src/root-credential.ts:61`), so a user-auth or delegated seat on a `pause`
+runtime can sleep at most until its `wakeBy`, however often its pause is renewed.
 
 ### The presence writer
 
@@ -1024,10 +1042,11 @@ interface Runtime {
   /** How this runtime sleeps a seat. Absent: `sleep` refuses by name for this runtime. */
   readonly sleepPolicy?: "stop" | "pause";
   /** `pause` only. Freeze the seat's processes, keeping memory and disk. Resolves when the
-   *  provider confirms the pause, with how long the provider keeps a paused seat. */
-  pause?(handle: AgentHandle): Promise<{ keptUntil?: number }>;
+   *  provider confirms the pause, with how long the provider keeps a paused seat and how long
+   *  before that the Manager should renew it. */
+  pause?(handle: AgentHandle): Promise<{ keptUntil?: number; renewMarginMs?: number }>;
   /** `pause` only. Thaw the same processes. Rejects with no side effect when it cannot;
-   *  never starts the seat anywhere else. */
+   *  never starts the seat anywhere else. Resolves with no effect for a seat already running. */
   resume?(handle: AgentHandle): Promise<void>;
   /** Report a change the Manager did not ask for. The Manager watches every live seat on a
    *  `pause` runtime, since the provider can pause a running seat by itself. The runtime may
@@ -1076,10 +1095,52 @@ the end of these steps. This step builds the computer path on `pty` with Pi firs
 `pause` answers `keptUntil`, for example seven days after the pause for a provider that keeps a
 paused sandbox that long. A runtime takes it from the provider's own record of the paused session,
 once `pause` resolves, and may treat a missing value as a failed pause. `keptUntil` stays optional
-in the contract, because not every runtime can state one. `sleep` stores it as `sleep.keptUntil`
-and folds it into `sleep.wakeBy`, the earliest applicable bound (section 6). A wake that finds
-`wakeBy` passed names the runtime when `wakeBy` equals `keptUntil`. When `keptUntil` is absent,
-only the credential bound applies, and when that is absent too, the sleep has no stated end. A `stop` runtime states no limit, because a stopped seat's files and session stay on disk.
+in the contract, because not every runtime can state one. `sleep` stores it as `sleep.keptUntil`,
+on its own. It does not go into `sleep.wakeBy` (section 6). It is when the Manager renews the
+pause, not a time after which wake is refused. When `keptUntil` is absent, the Manager does not
+renew, only the credential bound applies, and when that is absent too, the sleep has no stated
+end. A `stop` runtime states no limit, because a stopped seat's files and session stay on disk.
+
+### Renewing a pause
+
+Before `sleep.keptUntil`, the Manager renews a sleeping seat on a `pause` runtime by itself, with
+no caller. This is the one exception to "nothing wakes an agent by itself" (section 2). A renewal
+keeps the keeper open and writing `asleep`, sends no `unquiesce`, takes no seat or ceiling slot,
+and keeps `sleep.at`. It calls `resume` and then `pause`, and records the new `keptUntil`. If the
+new `pause` rejects, or answers no later `keptUntil`, the seat wakes as an ordinary `wake` does
+and stays live. A renewal is not a wake: it produces no wake result, no first-turn notice and no
+`asleepForMs`.
+
+- **When.** The runtime states the margin: `pause` answers `renewMarginMs` beside `keptUntil`, and
+  the Manager renews at `keptUntil - renewMarginMs`. A provider that keeps a paused seat for seven
+  days might state one day. The number belongs to the runtime, not to this design. A runtime that
+  answers `keptUntil` without `renewMarginMs` is renewed at the midpoint between the pause and
+  `keptUntil`. If a renewal fails before `resume` resolves, the Manager tries again at a tenth of
+  the margin, until `keptUntil`. A Manager back from a restart renews any sleep whose renewal time
+  has passed before it does anything else for that seat.
+- **Why no one sees it.** The keeper is the only writer on the presence key throughout. The thawed
+  process is still behind the gate `quiesce` set at sleep (section 1, step 3). It writes no
+  presence record and surfaces no message, so it takes no turn. A copy it receives but does not
+  surface is redelivered after its 60 s `ack_wait` (`packages/core/src/streams.ts:416`), and the
+  DM consumer sets no delivery limit (`:412-419`). `quiesce` is not sent again. The gate is
+  already up.
+- **What it needs.** No keeper credential beyond the one the keeper already holds, and no capacity
+  check, because the seat never leaves the asleep table.
+- **A Manager that stops mid-renewal.** It finds the seat recorded as asleep. Its renewal calls
+  `resume`, which resolves with no effect for a seat already running, and then `pause`.
+- **Not past `wakeBy`.** The Manager does not renew past `sleep.wakeBy`. The seat could not wake
+  then anyway. It stays asleep until `stop` or an `ended` report.
+- **A failed renewal.** The new `pause` rejected or answered no later `keptUntil`. The seat wakes
+  exactly as a `wake` does from step 1 of "A wake from a freeze" (section 1), except that `resume`
+  has already run. The keeper is still the only writer at that point, because the gated process
+  writes nothing until `unquiesce`. The Manager logs "`<name>` could not be paused again while its sleep was renewed
+  (`<error>`); it is awake". With no idle trigger in this step, it stays awake until someone puts
+  it to sleep, or until its runtime pauses it by itself (a `paused` report, below).
+
+A successful renewal logs "`<name>`'s sleep was renewed until `<UTC>`". None of this was measured
+on this branch. The hosted provider measurement behind it shows that a new pause gets a new full
+keep counted from that pause, that the renewal is awake for about two seconds, and that process,
+files and clock survive three pauses. A missed renewal was not measured.
 
 ### Reports from the runtime
 
@@ -1090,7 +1151,8 @@ only the credential bound applies, and when that is absent too, the sleep has no
   stamps the turn as it does for a seat that died (`implementations/manager/src/turn-relay.ts:693-699`),
   so the turn ends at its deadline, and the next `wake` result carries `interrupted: true`. The
   first turn after wake says: "Your runtime paused you during a turn at `<UTC>`; that turn did not
-  finish." The Manager never resumes such a seat by itself.
+  finish." The Manager never wakes such a seat by itself. It only renews its pause before
+  `keptUntil`.
 - **`ended`, for a sleeping seat whose runtime no longer holds it** (the provider's limit passed,
   or the sandbox is gone). The Manager first matches the report to that exact sleeping lifecycle
   by the runtime's own reference, independently of the report's text. Only then does it start the
@@ -1142,7 +1204,7 @@ installed or started outside the cell.
 | 14 | Change the Pi session file while asleep, wake, once under each `wake.conversationMoved` value | `copy`: the changed bytes continued, or `conversation` not `"copy"`. `refuse`: a woken process |
 | 15 | A test `pause` runtime in the cell: sleep, DM the seat while frozen, wake; then report `paused` while idle (pushed, and again from the runtime's own poll after a delay), report `paused` mid-turn, report `ended` | the DM missing from the first turn after wake, a turn taken before `unquiesce`, two writers on the key, presence not `asleep` after a report, the Manager acting before a delayed report arrives, a turn not stamped, a wake that relaunches, or `ended` leaving the alias held |
 | 16 | The test `pause` runtime's `resume` rejects | the seat started anywhere, or not still `asleep` |
-| 17 | A delegated seat on the test `pause` runtime under user auth: sleep, check `sleep.keptUntil` against the runtime's answer and `sleep.wakeBy` against the earlier of that and the seat's root expiry minus one hour; then shorten the Manager's standing lifetime below 24 h and sleep again | `wakeBy` taken from anything but the seat's root and `keptUntil`, the wrong bound named at a late wake, or a sleep refused because the Manager's standing credentials are short |
+| 17 | A delegated seat on the test `pause` runtime under user auth: sleep, check `sleep.keptUntil` against the runtime's answer and `sleep.wakeBy` against the seat's root expiry minus one hour alone; then shorten the Manager's standing lifetime below 24 h and sleep again | `wakeBy` taken from anything but the seat's root (in particular from `keptUntil`), `keptUntil` missing or not the runtime's answer, or a sleep refused because the Manager's standing credentials are short |
 | 18 | Sleep a seat that spawned a child, then stop the child and sleep the parent | the first sleep succeeding, the child's lifecycle ending at any point, or the second sleep refused |
 | 19 | Sleep a Pi seat on an open mesh | anything but the open-mesh refusal and exit 2 `UNSUPPORTED`, or any effect before it |
 | 20 | Static auth: sleep, stop the Manager for longer than the seat credential's lifetime (shortened in the cell), start it, wake | the wake refused for an expired credential, or a credential not renewed before the probe |
@@ -1150,6 +1212,10 @@ installed or started outside the cell.
 | 22 | Sleep, then `cotal update` the Manager | the asleep record lost or retired, presence not `asleep` again after the restart, or the update report missing the "Asleep, kept" heading |
 | 23 | Static-auth mesh, one asleep seat: `cotal down --preserve-state`, `cotal up` | the seat in the resume inventory, the seat started by the retained resume, the lifecycle not active after `up` (retired by the post-adoption sweep), or the seat not asleep after `up` |
 | 24 | Static-auth mesh: a seat file that reads `asleep` for a different lifecycle than the active slot, then `cotal down --preserve-state`, `cotal up` | the slot held (it must be handled as on main, with no hold) |
+| 25 | The test `pause` runtime states a short `keptUntil` and `renewMarginMs`: sleep, DM the seat and post on a channel it is in, let the renewal run, then a second one | a peer reading anything but `asleep` at any point, a change of `asleepSince` or `sleep.at`, a turn taken, a message surfaced or acked, `unquiesce` sent, `sleep.keptUntil` not moved to the new answer, or the success log missing; then after a real `wake`, either message missing from the first turn |
+| 26 | The test `pause` runtime's second `pause` rejects during a renewal, and in a second run answers no later `keptUntil` | the seat not live afterwards, two writers on the presence key, no `unquiesce`, the seat record not `live`, or the failed-renewal log missing |
+| 27 | Stop the Manager past a seat's renewal time on the test `pause` runtime, start it | no renewal before any other action for that seat, or the seat woken |
+| 28 | Let `sleep.keptUntil` pass with no renewal (renewal disabled in the test runtime) and no `ended` report, wake | anything but a call to `resume`; when the test runtime then rejects, the seat not still `asleep` or a sentence other than "`<name>` could not be resumed (`<error>`); it stays asleep" |
 
 ## 9. Pull requests, in order
 
@@ -1179,9 +1245,10 @@ others wait as marked.
    **The static half can start now**, with cell 10 on static auth. The remote half, the
    `keepPresence` operation (section 2), follows, and needs a hosted auth deploy.
 5. **Sleep and wake, split in three:**
-   - **5a. Connector side** (about 150 lines). It adds `quiesce`/`unquiesce` in connector-core and
-     the Pi extension, served from the driver state, plus `supportsSleep` on Pi. No Manager caller
-     yet. **Can start now.**
+   - **5a. Connector side** (about 170 lines). It adds `quiesce`/`unquiesce` in connector-core and
+     the Pi extension, served from the driver state, plus `supportsSleep` on Pi. While the gate is
+     up the connector writes no presence and surfaces no message, also after a reconnect. No
+     Manager caller yet. **Can start now.**
    - **5b. Manager side and the command document** (about 530 lines). It adds the state machine,
      the asleep table, the keeper's lifetime, the `sleep` and `wake` commands, the CLI verbs, the
      grants, and `sleepPolicy: "stop"` on `pty`. It also carries one required change of the
@@ -1197,9 +1264,10 @@ others wait as marked.
      under `copy` only. **Follows 5b.** Cell 14.
 6. **Stored-copies notice on wake** (about 120 lines). It adds the keeper's DLV consumer-info row
    and the first-turn notice. Follows 5b. Cell 7.
-7. **The `pause` path** (about 300 lines). It adds `pause`, `resume`, `watchSleep` and the
-   reports, with the test runtime the cells use. No stock runtime implements it, and a hosted
-   runtime takes it from here. Follows 5b. Cells 15 to 17.
+7. **The `pause` path** (about 420 lines). It adds `pause`, `resume`, `watchSleep` and the
+   reports, with the test runtime the cells use, and the renewal of a pause before `keptUntil`
+   (section 7, "Renewing a pause"). No stock runtime implements it, and a hosted runtime takes it
+   from here. Follows 5b. Cells 15 to 17 and 25 to 28.
 8. **tmux, cmux and herdr** (about 60 lines and one cell each). Each declares `sleepPolicy: "stop"`.
    Follows 5b.
 
