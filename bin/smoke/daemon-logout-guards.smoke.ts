@@ -856,13 +856,14 @@ try {
   // G10-win32: on win32 (and any non-linux/darwin platform), the permission fixer returns false without path chmod and changes nothing, and the bridge marks canFixPermissions: false with the true unreadable sentence.
   seedMeshAndSession(true);
   mkdirSync(daemonRoot, { recursive: true, mode: 0o700 });
-  writeFileSync(acctSpaces, JSON.stringify({ v: 1, spaces: {} }), { mode: 0o000 });
+  const winAcctSpaces = join(daemonRoot, "account-spaces.json");
+  writeFileSync(winAcctSpaces, JSON.stringify({ v: 1, spaces: {} }), { mode: 0o000 });
   try {
-    const beforeSt = lstatSync(acctSpaces);
-    const winFixed = fixSingleOwnedEntryMode(home, acctSpaces, 0o400, false, "win32");
-    const otherFixed = fixSingleOwnedEntryMode(home, acctSpaces, 0o400, false, "freebsd");
+    const beforeSt = lstatSync(winAcctSpaces);
+    const winFixed = fixSingleOwnedEntryMode(home, winAcctSpaces, 0o400, false, "win32");
+    const otherFixed = fixSingleOwnedEntryMode(home, winAcctSpaces, 0o400, false, "freebsd");
     const winRepair = repairLogoutLocalPermissions(home, idpUrl, "win32");
-    const afterSt = lstatSync(acctSpaces);
+    const afterSt = lstatSync(winAcctSpaces);
     const winSanitized = ([
       ["account-spaces", "Cotal can't read Cotal's list of your spaces on this computer, so it couldn't sign out."],
       ["meshes", "Cotal can't read Cotal's saved space records on this computer, so it couldn't sign out."],
@@ -895,8 +896,8 @@ try {
         && (out.detail as { canFixPermissions?: unknown })?.canFixPermissions === false),
       { winFixed, otherFixed, winRepair, afterMode: afterSt.mode & 0o777, winSanitized });
   } finally {
-    try { chmodSync(acctSpaces, 0o600); } catch {}
-    rmSync(acctSpaces, { force: true });
+    try { chmodSync(winAcctSpaces, 0o600); } catch {}
+    rmSync(winAcctSpaces, { force: true });
   }
 } finally {
   await daemon?.close().catch(() => {});
