@@ -55,6 +55,8 @@ space, if the manager ID is malformed, the roster command omits `--on` so you ca
 to put in the attach retry. When you name the agent and mistype the manager ID, the attach retry
 also keeps `--no-reconnect`.
 
+When `ps --server` reads a different broker, it does not use this stack's Manager PID or startup records to explain the result. An empty remote registry shows that no Manager is registered there.
+
 On a controller stack started with `--no-manager`, `ps` refuses `TARGET_UNAVAILABLE`: no manager
 runs, so there are no managed agents to list. Bare `cotal up` adds the manager when the running
 broker's `--max-payload` is at least 263168 bytes. If the running broker's limit is below 263168

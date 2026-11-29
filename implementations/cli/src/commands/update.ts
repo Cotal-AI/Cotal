@@ -160,8 +160,8 @@ export interface UpdateRuntime {
   /** Bring what connectors installed in their harnesses to this release; report each completed refresh. */
   refreshConnectors(report: (line: string) => void, selfUpdate: boolean): Promise<void>;
   /** Bring the entries client setup wrote in ACP clients to this release, once the operator
-   *  extensions that provide them are current; one line per client. */
-  refreshClients(): Promise<readonly string[]>;
+   *  extensions that provide them are current. Return completed refreshes and report individual failures. */
+  refreshClients(onFailure?: (problem: string) => void): Promise<readonly string[]>;
   reportRunningManager(target: Record<string, unknown>): Promise<"none" | "legacy">;
   /** Authenticate and retain an installed same-version repair before its connector writes. */
   prepareReconciliation?(target: Record<string, unknown>): Promise<void>;
@@ -691,11 +691,12 @@ async function reconcileCurrent(
 ): Promise<number> {
   if (!await admitReconciliation(current, rt, target)) return finish(false, true);
 
-  rt.out(c.bold("Built-in connectors"));
+  rt.out(c.bold("Built-in connectors and extensions"));
   try {
     await rt.reconcile(selfUpdate);
   } catch (e) {
-    rt.err(c.red(`✗ built-in connectors: ${message(e)}`));
+    rt.err(c.red(`✗ connector and extension reconciliation: ${refusal(e)}`));
+    if (isCommandFailure(e)) recordOperationContext({ reportedFailure: { outcome: e.outcome, code: e.code } });
     return finish(false);
   }
   try {
@@ -732,15 +733,14 @@ async function reconcileCurrent(
  *  ships in an operator extension, so this runs once the pass has made them current, and after the
  *  pass is released, because loading a provider takes the extension lock the pass holds. */
 async function refreshClients(rt: UpdateRuntime): Promise<boolean> {
+  let ok = true;
+  const failed = (problem: string) => { ok = false; rt.err(c.red(`✗ client integrations: ${problem}`)); };
   try {
-    const lines = await rt.refreshClients();
+    const lines = await rt.refreshClients(failed);
     if (lines.length > 0) rt.out(c.bold("Client integrations"));
     for (const line of lines) rt.out(c.green(`✓ ${line}`));
-    return true;
-  } catch (e) {
-    rt.err(c.red(`✗ client integrations: ${message(e)}`));
-    return false;
-  }
+  } catch (e) { failed(message(e)); }
+  return ok;
 }
 
 /** Bring every first-party operator extension to `current`, under the update pass the caller holds,

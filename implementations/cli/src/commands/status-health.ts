@@ -46,6 +46,7 @@ import {
   readRenewalRecord,
   userAuthStateDir,
   WEB_PIDFILE,
+  WEB_SERVICE_ADAPTER,
   workspaceSecretStore,
   displayWidth,
   terminalWidth,
@@ -165,7 +166,7 @@ function section(name: string): void {
  * flatten those questions — the manager incident was exactly a live lease holder that had not
  * reached its service rail. */
 type ComponentVerdict = "serving" | "not-installed" | "not-started" | "absent" | "not-serving" | "refused";
-type ComponentHealth = { name: string; verdict: ComponentVerdict; facts: string[] };
+type ComponentHealth = { name: string; verdict: ComponentVerdict; facts: string[]; code?: ErrorCode };
 
 const COMPONENT_EXIT: Record<ComponentVerdict, number> = {
   serving: 0,
@@ -497,7 +498,8 @@ async function deliveryHealth(target: MeshTarget, context: LocalProcessContext, 
     renewal = readRenewalRecord(context.root, context.space) as { adoption?: { ok: boolean; error?: string } } | undefined;
   } catch (e) {
     facts.push(`renewal record unreadable: ${(e as Error).message}`);
-    return { name: "delivery", verdict: "refused", facts };
+    if (isCommandFailure(e) && e.remedy) facts.push(e.remedy);
+    return { name: "delivery", verdict: "refused", facts, code: isCommandFailure(e) ? e.code : undefined };
   }
   if (renewal?.adoption === undefined) facts.push("renewal adoption not reported");
   else facts.push(renewal.adoption.ok ? "renewal adoption accepted" : `renewal adoption refused${renewal.adoption.error ? `: ${renewal.adoption.error}` : ""}`);
@@ -580,7 +582,8 @@ async function webHealth(context: LocalProcessContext): Promise<ComponentHealth>
   const stopped = processVerdict(record);
   if (record.kind === "absent") {
     try {
-      const unsettled = serviceInstances(context.space, "web").map(instanceProjection).find((row) => row.recordedState !== "stopped" && ["gone", "foreign-pid", "previous-boot"].includes(row.observedProcess));
+      const unsettled = serviceInstances(context.space).filter((row) => row.record.value.adapter?.name === WEB_SERVICE_ADAPTER)
+        .map(instanceProjection).find((row) => row.recordedState !== "stopped" && ["gone", "foreign-pid", "previous-boot"].includes(row.observedProcess));
       if (unsettled) return { name: "web", verdict: "absent", facts: [`service instance ${unsettled.instanceId}`, `recorded ${unsettled.recordedState}`, unsettled.observedProcess] };
     } catch (e) {
       return { name: "web", verdict: "refused", facts: [`service instance records unreadable: ${(e as Error).message}`] };
@@ -739,5 +742,6 @@ export async function printComponentHealth(selected: Selected, store: StoreWrite
     webHealth(context),
     broker,
   ]);
-  printComponents(components);
+  const refused = components.filter(row => row.verdict === "refused");
+  printComponents(components, refused.length === 1 ? refused[0]!.code : undefined);
 }
