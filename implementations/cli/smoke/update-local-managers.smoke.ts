@@ -450,13 +450,17 @@ function ownUpdateGroup(child: ChildProcess, timeoutMs: number): () => Promise<v
     try { process.kill(-child.pid, "SIGKILL"); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
   };
-  const signals = ["SIGINT", "SIGTERM", "SIGHUP", "exit"] as const;
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
   for (const signal of signals) process.prependListener(signal, killGroup);
+  process.prependListener("exit", killGroup);
   const timer = setTimeout(killGroup, timeoutMs);
   return async () => {
     clearTimeout(timer);
     try { killGroup(); await killAndAwaitExit(child); }
-    finally { for (const signal of signals) process.off(signal, killGroup); }
+    finally {
+      process.off("exit", killGroup);
+      for (const signal of signals) process.off(signal, killGroup);
+    }
   };
 }
 
