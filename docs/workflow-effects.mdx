@@ -121,8 +121,12 @@ and `args` containing the relayed `runId`, `stepKey` and requested `value`. This
 connection's own identity even when the harness strips the shell's mesh environment. It needs no
 `run` grant or `run-status` read. On a user-auth mesh, a managed seat with its own bearer command
 sends a matching pending ask answer to the manager instance that delivered the relay. If that
-instance is unavailable or replaced by a different instance, the answer is refused and is not sent
-to another manager. The `ask` ends with `L4006` if no conforming answer arrives by its deadline.
+instance cannot accept the answer, the seat's answer is refused and is not sent to another manager.
+While the manager still drives the run, an `ask` with no conforming answer by its deadline fails
+with `L4006`. If the manager stops, the drive is released if it reaches its next step during
+shutdown. If it is still waiting, the run keeps its `running` record, as described in
+[workflow operations](workflow-operations.mdx). A replacement with a different instance ID cannot
+take that run back, so it stays parked.
 Seats that use a host-provided bearer keep the unpinned manager route. Answer before ending the
 host turn. `cotal_yield` submits no answer value and can withdraw the pending relay that authorizes
 a baseline answer.

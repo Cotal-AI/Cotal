@@ -71,7 +71,7 @@ if (subcommand === "seat") {
 if (subcommand === "tool-seat") {
   const { MeshAgent, configFromEnv, cotalToolSpecs, parseToolArgs } = await import("@cotal-ai/connector-core");
   const { appendFileSync, existsSync, readFileSync } = await import("node:fs");
-  const { mintLifecycleUid, turnNoticeFilter } = await import("@cotal-ai/core");
+  const { mintLifecycleUid, parseEpSubject, turnNoticeFilter } = await import("@cotal-ai/core");
   const config = configFromEnv();
   const mesh = new MeshAgent(config);
   const trace = (event: Record<string, unknown>) => appendFileSync(process.env.U4_TRACE!, JSON.stringify({ actor: config.userAuth!.actor, uid: config.lifecycleUid, ...event,
@@ -91,7 +91,7 @@ if (subcommand === "tool-seat") {
     await mesh.start();
     trace({ kind: "tool-joined", runCapability: config.capabilities?.includes("run"), managerPinned: !!config.managerInstanceId });
     if (tool) trace({ kind: "tool-guidance", truthful: tool.description.includes("managed agent on a user-auth mesh") && !tool.description.includes("static authentication with issued caller authority") });
-    if (config.name === "toolask" || config.name === "toolasklost") {
+    if (["toolask", "toolasklost", "toolaskstop"].includes(config.name)) {
       if (config.name === "toolask") {
         mesh.ep.tap(() => trace({ kind: "tool-ask-notice" }), {
           subject: turnNoticeFilter(config.space, config.managerInstanceId!, mesh.ep.serviceRailCaller()),
@@ -112,15 +112,32 @@ if (subcommand === "tool-seat") {
       await waitFor(() => existsSync(process.env.MC_CONTROL!) && readFileSync(process.env.MC_CONTROL!, "utf8") === ready);
       const answer = await invoke.run(mesh, config, parseToolArgs(invoke, { endpoint: "manager", command: "run-answer", self: true, args, timeoutMs: 4000 }));
       trace({ kind: "tool-ask-answer", describeOk: described.isError !== true, hasRunTool: !!tool, ...answer });
+      if (config.name === "toolaskstop") {
+        // The first refusal dropped the cached bearer. The same answer now needs a fresh exchange.
+        const fresh = await invoke.run(mesh, config, parseToolArgs(invoke, { endpoint: "manager", command: "run-answer", self: true, args, timeoutMs: 4000 }));
+        trace({ kind: "tool-ask-fresh-answer", ...fresh });
+      }
     } else if (config.name === "toolaskpeer") {
-      trace({ kind: "tool-ask-peer-ready" });
+      const caller = mesh.ep.serviceRailCaller();
+      const notices: string[] = [];
+      mesh.ep.tap((subject) => {
+        const route = parseEpSubject(subject);
+        if (route?.plane === "reply") notices.push(subject);
+      }, { subject: turnNoticeFilter(config.space, config.managerInstanceId!, caller) });
+      trace({ kind: "tool-ask-peer-ready", caller });
       const file = process.env.MC_CONTROL!;
-      await waitFor(() => existsSync(file) && readFileSync(file, "utf8").startsWith("{"));
-      const args = JSON.parse(readFileSync(file, "utf8"));
-      const pending = mesh.activeTurnCount();
       const invoke = specs.find((s) => s.name === "cotal_invoke")!;
-      const answer = await invoke.run(mesh, config, parseToolArgs(invoke, { endpoint: "manager", command: "run-answer", self: true, args, timeoutMs: 4000 }));
-      trace({ kind: "tool-ask-peer-answer", pending, ...answer });
+      for (const scenario of ["no-relay", "foreign-manager", "other-seat"]) {
+        let input: { scenario: string; args: Record<string, unknown>; notice?: string } | undefined;
+        await waitFor(() => {
+          if (!existsSync(file)) return false;
+          try { input = JSON.parse(readFileSync(file, "utf8")); } catch { return false; }
+          return input?.scenario === scenario && (!input.notice || notices.includes(input.notice));
+        });
+        const pending = mesh.activeTurnCount();
+        const answer = await invoke.run(mesh, config, parseToolArgs(invoke, { endpoint: "manager", command: "run-answer", self: true, args: input!.args, timeoutMs: 4000 }));
+        trace({ kind: "tool-ask-peer-answer", scenario, pending, notices: [...notices], ...answer });
+      }
     } else if (config.name === "toolbaseline") {
       const refused = await mesh.run("start", { source: 'log("missing-run must refuse");' });
       trace({ kind: "tool-missing-run", hidden: !tool, ok: refused.ok, error: refused.error });
@@ -260,9 +277,9 @@ import {
   CotalEndpoint, createSpaceAuth, mintCreds, newIdentity, mintLifecycleUid, serverConfig, setupSpaceStreams,
   standaloneConnectOpts, isReachable, remoteManagerActors, remoteManagerRegistrationProof,
   eventChannel, loadAgentFile, readRunAdmission, runDriverCaller,
-  openRecordsBucket, createRunSpec, writeRunStatus, newTakeoverId, type RunListPage,
+  openRecordsBucket, createRunSpec, readRunRecord, writeRunStatus, newTakeoverId, turnNoticeSubject, type RunListPage,
   RUN_HOST_KIND, COTAL_LANG_RUN_HOST, type RunHost, type RunHostDrive,
-  issuedUserCaller, resolveService, invokeCommand, parseEpSubject, type EpCaller, type Connector, type EpAttributedReply, type EpServeContext, registry,
+  issuedUserCaller, resolveService, invokeCommand, parseEpSubject, type AgentHandle, type EpCaller, type Connector, type EpAttributedReply, type EpServeContext, type RuntimeProvider, registry,
 } from "@cotal-ai/core";
 import { authDir, userAuthStateDir, workspaceSecretStore, saveSpaceAuth, recordMesh, assertUserAuthInfo } from "@cotal-ai/workspace";
 import {
@@ -274,6 +291,7 @@ import { managerClusterArtifacts } from "../src/manager-service-contract.js";
 import { registerRemoteManagerAuthority } from "../src/remote-register.js";
 import * as remote from "../src/remote-authority.js";
 import { RunHosting } from "../src/run-hosting.js";
+import { LegacyPtyRuntime } from "../src/runtime/pty.js";
 import "@cotal-ai/runtime";
 import { bootDeliveryDaemon } from "./_boot-delivery.js";
 import { hostTimerWriter } from "./_timer-writer.js";
@@ -324,6 +342,7 @@ let timerWriter: Awaited<ReturnType<typeof hostTimerWriter>> | undefined;
 let idpServer: ReturnType<typeof createServer> | undefined;
 const endpoints: CotalEndpoint[] = [];
 const connections: Awaited<ReturnType<typeof connect>>[] = [];
+const detachedSeats: AgentHandle[] = [];
 let adminRequests: Array<{ owner: string; actor: string; lifecycleUid: string; authorized: boolean }> = [];
 let mainRun: string | undefined;
 let fatal: string | undefined;
@@ -366,7 +385,10 @@ try {
   broker = spawn("nats-server", ["-c", join(scratch, "server.conf")], { stdio: "ignore" });
   teardownOnSignal(broker, scratch);
   await until(() => isReachable(servers), "broker readiness");
-  await setupSpaceStreams({ servers, space, creds: await mintCreds(auth, newIdentity(), "provisioner") });
+  const provisioner = await mintCreds(auth, newIdentity(), "provisioner");
+  await setupSpaceStreams({ servers, space, creds: provisioner });
+  const recordsNc = await connect({ servers, ...standaloneConnectOpts({ creds: provisioner, tls: false }), maxReconnectAttempts: 0 });
+  connections.push(recordsNc);
   delivery = await bootDeliveryDaemon({ space, servers, auth, reloadStoreIdentity: hostStore.identity! });
   let authOutput = "";
   authChild = spawn(process.execPath, [...process.execArgv, self, "auth-service", "--space", space, "--server", servers, "--exchange-public-port", "0"], { cwd: hostRoot, env: process.env, stdio: ["ignore", "pipe", "pipe"] });
@@ -401,10 +423,26 @@ try {
   const callArgs = { store: hostStore, dir: hostDir };
   const servedAnswers: string[] = [];
   const receivedAnswers: Array<{ instance: string; subject: EpServeContext["subject"] }> = [];
+  const receivedPeerPulls: string[] = [];
   const callAuthority = (request: Parameters<NonNullable<typeof cotalAuthProvider.managerServiceAuthority>>[0]["request"]) => cotalAuthProvider.managerServiceAuthority!({ ...callArgs, request });
   // One participant manager for `owner`, registered through the stock authority. #3959 boots a
   // second one from another root, as an owner running a manager per host does.
-  const remoteManager = async (workspaceRoot: string, state: ReturnType<typeof remote.loadOrCreateRemoteManagerIdentity>): Promise<Manager> => {
+  // This fixture retains the real PTY child when Manager.stop releases custody. The suite, not
+  // the stopped Manager, owns the handle and shuts the child down after its post-stop answers.
+  const detachableRuntime: RuntimeProvider = { kind: "runtime", name: "u4-detachable", available: () => true, create: () => {
+    const pty = new LegacyPtyRuntime();
+    const spawn = pty.spawn.bind(pty);
+    return Object.assign(pty, { supportsRelease: true, spawn: (...args: Parameters<typeof spawn>) => {
+      const seat = spawn(...args);
+      if (seat.name === "toolaskstop") {
+        detachedSeats.push(seat);
+        return Object.assign(seat, { release: () => {} });
+      }
+      return seat;
+    } });
+  } };
+  registry.register(detachableRuntime);
+  const remoteManager = async (workspaceRoot: string, state: ReturnType<typeof remote.loadOrCreateRemoteManagerIdentity>, runtime = "pty"): Promise<Manager> => {
     const prep = await callAuthority(remote.remoteManagerAuthorityRequest(state, "cli", "prepare"));
     const supervisorCreds = remote.materialCredential(prep, "supervisor", state.identities.supervisor);
     const executorCreds = remote.materialCredential(prep, "executor", state.identities.executor);
@@ -459,12 +497,20 @@ try {
         return remote.remoteManagerGoalIndexEntries(await cotalAuthProvider.scanRemoteManagerGoalIndex!({ ...callArgs, request }), request, owner);
       },
   };
-  const started = new Manager({ space, servers, workspaceRoot, runtime: "pty", remoteAuthority, eventsRequired: true });
-  const answerProbe = started as unknown as { runAnswerer(ctx: EpServeContext): string };
+  const started = new Manager({ space, servers, workspaceRoot, runtime, remoteAuthority, eventsRequired: true });
+  const answerProbe = started as unknown as {
+    runAnswerer(ctx: EpServeContext): string;
+    turnPendingFor(caller: EpCaller): unknown;
+  };
   const runAnswerer = answerProbe.runAnswerer.bind(started);
   answerProbe.runAnswerer = (ctx) => {
     receivedAnswers.push({ instance: state.instanceId, subject: ctx.subject });
     return runAnswerer(ctx);
+  };
+  const pull = answerProbe.turnPendingFor.bind(started);
+  answerProbe.turnPendingFor = (caller) => {
+    if (caller.actor === "toolaskpeer") receivedPeerPulls.push(caller.uid);
+    return pull(caller);
   };
   await started.start();
   return started;
@@ -593,17 +639,58 @@ try {
   await until(() => trace().some((e) => e.kind === "tool-ask-peer-ready"), "other seat joined before the ask");
   writeAskPersona(root, "toolask");
   const askSeenBefore = servedAnswers.length;
-  const askRun = await start(askSource("toolask", state.instanceId, "30s"));
+  const askRun = await start(askSource("toolask", state.instanceId, "60s"));
   const askTrace = (actor: string, kind: string) => trace().find((e) => e.actor === actor && e.kind === kind);
   await until(() => !!askTrace("toolask", "tool-ask-notice") && !!askTrace("toolask", "tool-ask-pulled"), "addressed seat saw its notice and pulled its ask");
-  // Give the other seat the exact answer coordinates, not a relay. The real notice and the
-  // pull both target toolask; toolaskpeer must not learn an instance route for that pause.
-  writeFileSync(controlPath, JSON.stringify(askTrace("toolask", "tool-ask-pulled")!.args));
-  await until(() => !!askTrace("toolaskpeer", "tool-ask-peer-answer"), "other seat attempted the answer");
-  const peerReply = askTrace("toolaskpeer", "tool-ask-peer-answer")!;
-  cell("a notice for another seat leaves the answer on the class rail, where it is refused",
-    peerReply.pending === 0 && peerReply.isError === true && receivedAnswers.some(({ subject }) =>
-      subject.route === "one" && subject.caller.actor === "toolaskpeer" && subject.caller.uid === peerReply.uid), peerReply);
+  const peerCaller = askTrace("toolaskpeer", "tool-ask-peer-ready")!.caller as EpCaller;
+  const peerArgs = askTrace("toolask", "tool-ask-pulled")!.args as { runId: string; stepKey: string; value: unknown };
+  const peerAnswer = async (scenario: string, notice?: string) => {
+    const before = receivedAnswers.length;
+    const reply = () => trace().find((e) => e.kind === "tool-ask-peer-answer" && e.scenario === scenario);
+    writeFileSync(controlPath, JSON.stringify({ scenario, args: peerArgs, notice }));
+    await until(() => !!reply(), `peer answered after ${scenario}`);
+    const observed = reply()!;
+    const requests = receivedAnswers.slice(before).filter(({ subject }) => subject.caller.uid === peerCaller.uid);
+    return { observed, stayedOnClass: observed.pending === 0 && observed.isError === true &&
+      requests.length > 0 && requests.every(({ subject }) => subject.route === "one") };
+  };
+  const noRelay = await peerAnswer("no-relay");
+  cell("a seat given answer coordinates but no relay keeps the class route and is refused", noRelay.stayedOnClass, noRelay);
+  const serving = (m: Manager) => (m as unknown as { servePlane: { serviceServe: {
+    nc: Awaited<ReturnType<typeof connect>>; grant: { epoch: number };
+  } } }).servePlane.serviceServe;
+  const serveA = serving(manager);
+  const serveB = serving(managerB);
+  const noticeA = turnNoticeSubject(space, state.instanceId, serveA.grant.epoch, peerCaller);
+  const noticeB = turnNoticeSubject(space, stateB.instanceId, serveB.grant.epoch, peerCaller);
+  const otherSeat = { owner, actor: "toolask", uid: askTrace("toolask", "tool-ask-pulled")!.uid as string };
+  // Exercise a payload that claims to carry another seat's pause. The connector may pull on a
+  // notice, but even a deliverable notice does not supply the pending-turn snapshot.
+  const noticeBody = new TextEncoder().encode(JSON.stringify({ v: 1, managerInstanceId: state.instanceId, seat: otherSeat,
+    run: peerArgs.runId, step: peerArgs.stepKey, ask: { token: "fixture-notice-is-not-a-relay" } }));
+  const deniedPublish = (async () => {
+    const events = serveB.nc.status() as AsyncIterable<{ type: string; error?: unknown }> & { stop(): void };
+    const timeout = setTimeout(() => events.stop(), 5000);
+    try {
+      for await (const event of events)
+        if (event.type === "error" && String(event.error).includes(noticeA)) return true;
+      return false;
+    } finally { clearTimeout(timeout); events.stop(); }
+  })();
+  serveB.nc.publish(noticeA, noticeBody);
+  const denied = await deniedPublish;
+  serveB.nc.publish(noticeB, noticeBody);
+  await serveB.nc.flush();
+  const foreignManager = await peerAnswer("foreign-manager");
+  cell("a sibling Manager cannot publish on the bound Manager's notice subject or reroute the seat's answer",
+    denied && foreignManager.stayedOnClass && JSON.stringify(foreignManager.observed.notices) === "[]", foreignManager);
+  const pullsBeforeNotice = receivedPeerPulls.filter((uid) => uid === peerCaller.uid).length;
+  serveA.nc.publish(noticeA, noticeBody);
+  await serveA.nc.flush();
+  await until(() => receivedPeerPulls.filter((uid) => uid === peerCaller.uid).length > pullsBeforeNotice,
+    "delivered notice prompted a self-targeted pull");
+  const anotherSeat = await peerAnswer("other-seat", noticeA);
+  cell("a delivered notice naming another seat does not become a pending pause or pin the answer", anotherSeat.stayedOnClass, anotherSeat);
   writeFileSync(controlPath, "answer-toolask");
   await until(() => !!askTrace("toolask", "tool-ask-answer"), "managed seat answered the relayed ask");
   const askReply = askTrace("toolask", "tool-ask-answer")!;
@@ -637,14 +724,55 @@ try {
   await until(() => !!askTrace("toolasklost", "tool-ask-answer"), "seat got the unavailable Manager refusal");
   const lostReply = askTrace("toolasklost", "tool-ask-answer")!;
   const lost = await Promise.race([drives.get(lostRun)!.done, wait(25_000).then(() => undefined)]);
-  cell("an unavailable relay Manager refuses the answer without routing to a sibling, and the ask expires as L4006",
+  cell("when the serving endpoint does not answer but the driver runs, the answer stays pinned and the ask expires as L4006",
     lostReply.isError === true && String(lostReply.text).includes("outcome not-executed") &&
     String(lostReply.text).includes(`TARGET_UNAVAILABLE: manager instance ${stateB.instanceId} did not answer manager.run-answer`) &&
     !receivedAnswers.some(({ instance, subject }) => instance === state.instanceId && subject.caller.actor === "toolasklost" && subject.caller.uid === lostReply.uid) &&
     lost?.status === "failed" && lost.error.code === "L4006", { lostReply, lost });
-  // The cells above leave one manager live and an empty trace, as the cells below expect.
   await managerB.stop({ withAgents: true });
   managerB = undefined;
+  const stopRoot = join(scratch, "participant-stop");
+  mkdirSync(join(stopRoot, ".cotal", "agents"), { recursive: true });
+  writeAskPersona(stopRoot, "toolaskstop");
+  const stopState = remote.loadOrCreateRemoteManagerIdentity(stopRoot, space);
+  managerB = await remoteManager(stopRoot, stopState, "u4-detachable");
+  const stopControl = await controlFor(stopState.instanceId);
+  const stoppedRun = String(successful(await stopControl.invokeService("manager", "run-start", {
+    source: askSource("toolaskstop", stopState.instanceId, "35s"), file: "native-u4.cotal.js",
+  }, { deadlineMs: 20_000 })).runId);
+  await until(() => !!askTrace("toolaskstop", "tool-ask-pulled"), "detachable seat pulled its ask before shutdown");
+  const records = await openRecordsBucket(recordsNc, space);
+  const parkedBefore = (await readRunRecord(records, "manager", stoppedRun))?.status?.value;
+  const waiting = successful(await stopControl.invokeService("manager", "run-status", { runId: stoppedRun }));
+  const pending = (waiting.journal as Array<{ step?: string; outcome?: string; deadlineAt?: number }>)
+    .find((row) => row.step === "/ask:size#0" && row.outcome === "pending" && row.deadlineAt !== undefined);
+  assert.ok(pending?.deadlineAt, "the real ask must have recorded a deadline before shutdown");
+  await managerB.stop();
+  managerB = undefined;
+  writeFileSync(controlPath, "answer-toolaskstop");
+  await until(() => !!askTrace("toolaskstop", "tool-ask-fresh-answer"), "retained seat tried cached and fresh answers after Manager.stop");
+  const cached = askTrace("toolaskstop", "tool-ask-answer")!;
+  const fresh = askTrace("toolaskstop", "tool-ask-fresh-answer")!;
+  const noSibling = !receivedAnswers.some(({ instance, subject }) => instance === state.instanceId && subject.caller.uid === cached.uid);
+  // The deadline passes after the driver has stopped. Observe the durable record, not the
+  // in-memory drive result, which cannot write to the store after its connection is closed.
+  await wait(Math.max(0, pending.deadlineAt - Date.now()) + 1500);
+  const parkedAfter = (await readRunRecord(records, "manager", stoppedRun))?.status?.value;
+  cell("Manager.stop leaves a waiting ask parked and refuses the cached answer without trying a sibling",
+    cached.isError === true && String(cached.text).includes("outcome not-executed") &&
+    /Authorization Violation|did not answer manager\.run-answer/i.test(String(cached.text)) && noSibling &&
+    parkedBefore?.state === "running" && parkedAfter?.state === "running" &&
+    parkedAfter.holder === parkedBefore.holder && parkedAfter.journalHigh === parkedBefore.journalHigh && parkedAfter.failure === undefined,
+    { cached, parkedBefore, parkedAfter, noSibling });
+  cell("a fresh bearer exchange after deregistration names the missing Manager and does not execute the answer",
+    fresh.isError === true && String(fresh.text).includes("outcome not-executed") &&
+    String(fresh.text).includes(`agent-bearer: exchange refused: manager instance ${stopState.instanceId} is not registered`) && noSibling,
+    fresh);
+  for (const seat of detachedSeats) {
+    seat.stop({ graceful: true });
+    await seat.waitForExit?.();
+  }
+  // The cells below expect one live manager and an empty trace.
   writeFileSync(tracePath, "");
   writeFileSync(join(root, ".cotal", "agents", "toolowned.md"), "---\nname: toolowned\nagent: u4-seat\ncapabilities: [run]\nsubscribe: []\nallowSubscribe: []\nallowPublish: []\n---\nNative connector workflow caller.\n");
   // The hold stays open through MC-1 to MC-6, which take over a minute on a loaded host.
@@ -1032,9 +1160,13 @@ try {
   console.error(`  ✗ FAIL: U4 native fixture completed all requested cells: ${fatal.replace(/\beyJ[\w-]+\.[\w-]+\.[\w-]+\b/g, "[redacted]").slice(0, 500)}`);
 } finally {
   await timerWriter?.stop().catch(() => {});
+  for (const seat of detachedSeats) {
+    if (seat.status() === "running") seat.stop({ graceful: true });
+    await seat.waitForExit?.().catch(() => {});
+  }
   for (const connection of connections) await connection.close();
   for (const endpoint of endpoints.reverse()) await endpoint.stop().catch(() => {});
-  await managerB?.stop({ withAgents: true }).catch(() => {});
+  await managerB?.stop({ withAgents: detachedSeats.length === 0 }).catch(() => {});
   await manager?.stop({ withAgents: true }).catch(() => {});
   if (authChild) await killAndAwaitExit(authChild).catch(() => {});
   await delivery?.stop().catch(() => {});
