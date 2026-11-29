@@ -531,13 +531,19 @@ and their reported idle times, then asks once whether to stop them and continue.
 measurements are shown as unavailable. Save their work before answering yes. Use
 `cotal update --self --stop-agents` to give the same consent without a prompt. Without consent, a
 staged update can install the software and leave daemon activation pending. Automatic updates defer
-and name the blocking agents.
+and name the blocking agents. Without a terminal or this flag, an unstaged update that needs to
+stop agents refuses without stopping them.
 
-When the installed packages are already current and activation is pending, `cotal update --self`
-activates the release after the agents exit. If agents are still running, it leaves them running and
-reports that activation is waiting. To activate before they exit, save their work and run
-`cotal update --self --stop-agents`. It stops the blocking hosted agents and confirms the daemon is
-running the installed release.
+If a staged update deferred activation because agents were running, retry `cotal update --self`
+after they exit to activate the installed release without reinstalling it. While agents are running,
+a terminal asks before stopping them. Without a terminal or consent, the command leaves them
+running and reports that activation is waiting. To give consent without a prompt, save their work
+and run `cotal update --self --stop-agents`.
+
+If the daemon is stopped, the update can start its enabled, recorded service as usual. If the
+running daemon is not managed by this installation or its ownership cannot be verified, the update
+reports why activation is waiting and leaves it running. An unreadable activation record is reported
+and left unchanged. No restart of a running daemon is attempted on the strength of that record.
 
 If a previous update replaced the CLI but left first-party extensions on older versions,
 `cotal --version` and `cotal update --check` report pending reconciliation and the repair command.

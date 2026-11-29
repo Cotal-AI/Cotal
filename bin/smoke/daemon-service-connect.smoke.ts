@@ -2383,7 +2383,7 @@ process.stdin.once('data', () => {
         });
         await new Promise<void>((resolve) => upgradeControl!.listen(0, "127.0.0.1", resolve));
         const controlPort = (upgradeControl.address() as AddressInfo).port;
-        writeFileSync(join(recorder, "systemctl"), `#!${process.execPath}\n(async()=>{const args=process.argv.slice(2).join(' ');if(args==='--user show-environment'){console.log(${JSON.stringify(`XDG_CONFIG_HOME=${join(root, "config")}`)});process.exit(0)}if(!['--user --no-ask-password --no-pager stop cotal-daemon.service','--user --no-ask-password --no-pager start cotal-daemon.service'].includes(args))process.exit(99);const op=args.includes(' stop ')?'stop':'start';const r=await fetch('http://127.0.0.1:${controlPort}/'+op);if(!r.ok)process.exit(99);})();\n`, { mode: 0o700 });
+        writeFileSync(join(recorder, "systemctl"), `#!${process.execPath}\n(async()=>{const args=process.argv.slice(2).join(' ');if(args==='--user show-environment'){console.log(${JSON.stringify(`XDG_CONFIG_HOME=${join(root, "config")}`)});process.exit(0)}if(${deferredActivationEmpty}&&args==='--user --no-ask-password --no-pager show cotal-daemon.service --property=UnitFileState --value'){console.log('enabled');process.exit(0)}if(!['--user --no-ask-password --no-pager stop cotal-daemon.service','--user --no-ask-password --no-pager start cotal-daemon.service'].includes(args))process.exit(99);const op=args.includes(' stop ')?'stop':'start';const r=await fetch('http://127.0.0.1:${controlPort}/'+op);if(!r.ok)process.exit(99);})();\n`, { mode: 0o700 });
         env.PATH = `${recorder}:${env.PATH}`;
       }
       if (pathRecording) {
@@ -3268,14 +3268,15 @@ process.stdin.once('data', () => {
           const seat = "deferred_activation_seat";
           const request = (command: "start" | "stop" | "managerStatus", body?: Record<string, unknown>) =>
             askManager(caller, ON, target.server, command, body, target.auth, "owner", 40_000, { instanceId: manager.instanceId });
-          const installed = async (...args: string[]) => {
-            const proc = spawn(join(globalPrefix, "bin", "cotal"), args, { cwd: root, env: { ...env, npm_config_prefix: globalPrefix }, stdio: ["ignore", "pipe", "pipe"], timeout: 360_000, killSignal: "SIGKILL" });
+          const installedWithEnv = async (extraEnv: NodeJS.ProcessEnv, ...args: string[]) => {
+            const proc = spawn(join(globalPrefix, "bin", "cotal"), args, { cwd: root, env: { ...env, ...extraEnv, npm_config_prefix: globalPrefix }, stdio: ["ignore", "pipe", "pipe"], timeout: 360_000, killSignal: "SIGKILL" });
             let text = "";
             proc.stdout.on("data", b => { text += String(b); }); proc.stderr.on("data", b => { text += String(b); });
             const code = await new Promise<number | null>((resolve, reject) => { proc.once("error", reject); proc.once("close", resolve); });
             console.log("DEFERRED_ACTIVATION command", JSON.stringify({ args, code, text }));
             return { code, text };
           };
+          const installed = (...args: string[]) => installedWithEnv({}, ...args);
           const daemon = async () => {
             const observed = await cli("status");
             assert.equal(observed.code, 0, observed.err);
@@ -3283,7 +3284,8 @@ process.stdin.once('data', () => {
           };
           const currentPackages = "No newer CLI version; installed package closure is current. No connector reconciliation was run.";
           const hint = /run `(?:pnpm )?cotal update --self --stop-agents` to activate/;
-          const started = await request("start", { name: seat, agent: "daemon-smoke", events: false, persona: { prompt: "Owned activation regression, no model.", subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: [] } });
+          const start = () => request("start", { name: seat, agent: "daemon-smoke", events: false, persona: { prompt: "Owned activation regression, no model.", subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: [] } });
+          const started = await start();
           assert.ok(started.ok, started.error);
           try {
             const before = await daemon();
@@ -3293,6 +3295,25 @@ process.stdin.once('data', () => {
             assert.equal(initial.code, 0, initial.text);
             assert.match(initial.text, hint);
             assert.match(initial.text, /cotal-ai@0\.151\.3 in use and reconciled/);
+            const activationRecord = readdirSync(home).find(name => /^update-activation-[a-f\d]{64}\.json$/.test(name));
+            assert.ok(activationRecord, "staged update must leave an activation record");
+            const record = join(home, activationRecord);
+            const validRecord = readFileSync(record, "utf8");
+            if (deferredActivationEmpty) {
+              writeFileSync(record, "{");
+              try {
+                const damaged = await installed("update", "--self", "--stop-agents");
+                const same = await daemon();
+                check("Unreadable activation record preserves the running daemon and seat", damaged.code === 0 && damaged.text.includes("the deferred activation record could not be read") && readFileSync(record, "utf8") === "{" && same.pid === before.pid && same.agents?.some((row: any) => row.agents?.some((agent: any) => agent.name === seat)), { damaged, same });
+              } finally { writeFileSync(record, validRecord); }
+              const receipt = unitReceiptFile(paths);
+              renameSync(receipt, `${receipt}.saved`);
+              try {
+                const unrecorded = await installed("update", "--self", "--stop-agents");
+                const same = await daemon();
+                check("Pending activation leaves a daemon without a recorded service running", unrecorded.code === 0 && unrecorded.text.includes("has no recorded service") && readFileSync(record, "utf8") === validRecord && same.pid === before.pid && same.agents?.some((row: any) => row.agents?.some((agent: any) => agent.name === seat)), { unrecorded, same });
+              } finally { renameSync(`${receipt}.saved`, receipt); }
+            }
             const retry = await installed("update", "--self");
             const pending = await daemon();
             const occupied = await request("managerStatus");
@@ -3300,6 +3321,33 @@ process.stdin.once('data', () => {
             if (deferredActivationEmpty) {
               const stopped = await request("stop", { name: seat });
               assert.ok(stopped.ok, stopped.error);
+              const gate = join(root, "deferred-fence-gate.cjs"), entered = join(root, "deferred-fence-entered"), proceed = join(root, "deferred-fence-proceed");
+              writeFileSync(gate, `const fs = require('node:fs'); const net = require('node:net'); const write = net.Socket.prototype.write;
+if (process.argv.includes('update')) net.Socket.prototype.write = function(chunk, ...args) {
+  if (String(chunk).includes('managers-prepare-restart')) {
+    fs.writeFileSync(${JSON.stringify(entered)}, 'ready'); const deadline = Date.now() + 60000;
+    while (!fs.existsSync(${JSON.stringify(proceed)})) {
+      if (Date.now() > deadline) throw Error('deferred fence gate timed out');
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+  }
+  return write.call(this, chunk, ...args);
+};`);
+              const racing = installedWithEnv({ NODE_OPTIONS: `--require=${gate}` }, "update", "--self");
+              try {
+                const deadline = Date.now() + 60_000;
+                while (!existsSync(entered)) {
+                  if (Date.now() > deadline) throw new Error("deferred retry did not reach its restart fence");
+                  await sleep(20);
+                }
+                const raced = await start();
+                assert.ok(raced.ok, raced.error);
+              } finally { writeFileSync(proceed, "ready"); await racing; }
+              const racedRetry = await racing;
+              const stillRunning = await daemon();
+              check("A hosted launch between admission and the fence completes without activating", racedRetry.code === 0 && hint.test(racedRetry.text) && stillRunning.pid === before.pid && stillRunning.agents?.some((row: any) => row.agents?.some((agent: any) => agent.name === seat)), { racedRetry, stillRunning });
+              const stoppedRace = await request("stop", { name: seat });
+              assert.ok(stoppedRace.ok, stoppedRace.error);
             }
             const activation = await installed("update", "--self", ...(deferredActivationEmpty ? [] : ["--stop-agents"]));
             const ready = await daemon();
@@ -3307,6 +3355,15 @@ process.stdin.once('data', () => {
             const current = await installed("update", "--self", "--stop-agents");
             const after = await daemon();
             check("Current self-update without deferred activation keeps the existing fast path", current.code === 0 && current.text.includes(currentPackages) && !/activation is still waiting|activated installed Cotal|Built-in connectors/.test(current.text) && after.pid === ready.pid && after.version === ready.version && after.generation === undefined, { current, after });
+            if (deferredActivationEmpty) {
+              writeFileSync(record, validRecord, { mode: 0o600 });
+              const stopped = await fetch(`http://127.0.0.1:${(upgradeControl!.address() as AddressInfo).port}/stop`);
+              assert.ok(stopped.ok, "fixture service must be stopped before retry");
+              await stopped.text();
+              const cold = await installed("update", "--self");
+              const running = await daemon();
+              check("Pending activation starts the stopped enabled service through the guarded path", cold.code === 0 && cold.text.includes(currentPackages) && !cold.text.includes("activation is still waiting") && running.pid !== ready.pid && running.version === "0.151.3" && running.managers?.some((row: any) => row.space === ON && row.state === "answering"), { cold, running });
+            }
           } finally { await request("stop", { name: seat }).catch(() => {}); }
           return;
         }
