@@ -358,8 +358,8 @@ refused without removing it. To change access, reconnect, call `cotal_disconnect
 ID, then connect with the new request. If the original authority still offers new approvals but
 withdraws resume or changes the event policy, request a different name or selection on that space.
 Cotal asks for fresh approval only after the authority confirms retirement of the old identity.
-If the resume exchange is temporarily unavailable, Cotal keeps the approval and tells you to wait.
-Use a new conversation to request fresh approval if the problem persists.
+If the resume exchange is unavailable, an exact reconnect keeps the approval for retry. A request
+with a different name or selection can instead ask for fresh approval after confirmed retirement.
 A move to another signed-in space is refused while the saved space can confirm compatible resume.
 If it cannot, you can request a separate approval there. A saved approval does not block a local mesh.
 An old `connection_id` is refused. When the connector can identify this conversation's saved approval,

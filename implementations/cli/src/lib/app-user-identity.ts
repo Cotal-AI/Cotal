@@ -439,10 +439,15 @@ async function prepareReadyApproval(dir: string, previous: SavedIdentity, author
       if (!mismatch) throw new Error(`${why} The saved identity was retained. To request fresh approval, call \`cotal_connect\` with a different name or permission selection.`);
       reason = `${why} Fresh approval is required.`;
     } else {
-      if (await resumeSavedIdentity(current, authority)) {
+      const outcome = await resumeSavedIdentity(current, authority).catch((error: unknown) => {
+        if (!(error instanceof SavedApprovalExchangeError) || !mismatch || !authority?.approval) throw error;
+        return "exchange-failed" as const;
+      });
+      if (outcome === true) {
         if (mismatch) throw savedApprovalMismatch(current);
         return { resumed: current.requestId };
       }
+      if (outcome === "exchange-failed") reason = "The resume exchange could not confirm the saved approval, so fresh approval is required.";
     }
     current.state = "retiring";
     save(dir, current);
@@ -548,6 +553,9 @@ function checkedSavedMaterial(record: SavedIdentity, authority: ConversationAuth
   }
 }
 
+/** An inconclusive exchange after the saved account, grant and authority have been validated. */
+class SavedApprovalExchangeError extends ConversationRequestError {}
+
 async function resumeSavedIdentity(record: SavedIdentity, discovered: ConversationAuthority | undefined): Promise<boolean> {
   if (!record.accountKey) throw new Error("The saved approval does not identify its approving account. Fresh approval is required.");
   requireResumeLogin(record);
@@ -556,8 +564,8 @@ async function resumeSavedIdentity(record: SavedIdentity, discovered: Conversati
   if (!token || !material.approval) return false;
   try { return await confirmConversationResume(material, token); }
   catch (error) {
-    if (error instanceof ConversationRequestError) throw new ConversationRequestError(`${error.message}${FRESH_CONVERSATION}`, error.retryable);
-    throw new ConversationRequestError(`The conversation resume exchange could not be reached. The saved identity was retained. Wait before trying again.${FRESH_CONVERSATION}`, true);
+    if (error instanceof ConversationRequestError) throw new SavedApprovalExchangeError(`${error.message}${FRESH_CONVERSATION}`, error.retryable);
+    throw new SavedApprovalExchangeError(`The conversation resume exchange could not be reached. The saved identity was retained. Wait before trying again.${FRESH_CONVERSATION}`, true);
   }
 }
 

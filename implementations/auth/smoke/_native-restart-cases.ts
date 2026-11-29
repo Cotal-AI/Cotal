@@ -54,7 +54,8 @@ const cases = [
   { label: "another signed-in space after saved pins changed", unavailable: "pins", move: true, newRequest: true, next: {} },
   { label: "changed request on the saved space after policy changed", unavailable: "policy", replace: true, next: { capabilities: ["run"] } },
   { label: "changed request on the saved space after resume was withdrawn", unavailable: "resume", replace: true, next: { capabilities: ["run"] } },
-  { label: "changed request while the resume exchange is unavailable", unavailable: "exchange", next: { capabilities: ["run"] } },
+  { label: "exact request while the resume exchange is unavailable", unavailable: "exchange", next: {} },
+  { label: "changed request while the resume exchange keeps failing", unavailable: "exchange", replace: true, next: { capabilities: ["run"] } },
   { label: "move after revocation of the saved approval", move: true, revoked: true, next: {} },
 ] as const;
 const connectionId = (reply: Reply) => /^connection_id: (\S+)$/m.exec(reply.text)?.[1];
@@ -108,13 +109,15 @@ async function checkReplacement(o: Observation, g: Gateway, name: string, sessio
   before: NonNullable<ReturnType<Observation["record"]>>, savedAfterExit: boolean, retained: boolean, requests: number): Promise<void> {
   const replacement = o.pendingOf(reply.text);
   assert(!connectionId(reply) && !reply.error && replacement && replacement.requestId !== before.requestId, reply.text);
-  const reason = test.unavailable === "policy" ? "changed its event policy" : "does not currently offer resume";
-  assert(reply.text.includes(reason) && reply.text.includes("Fresh approval is required"), reply.text);
+  const reason = test.unavailable === "policy" ? "changed its event policy"
+    : test.unavailable === "exchange" ? "resume exchange could not confirm the saved approval" : "does not currently offer resume";
+  assert(reply.text.includes(reason) && /fresh approval is required/i.test(reply.text), reply.text);
   assert(savedAfterExit && !retained && o.record(session)?.requestId === replacement.requestId, reply.text);
   assert.equal(o.authority.requests.size, requests + 1);
   assert.equal(o.authority.requests.get(before.requestId)?.phase, "terminal");
   const row = o.authority.requests.get(replacement.requestId)!;
   assert.equal(row.space, o.space);
+  assert.equal(row.actor, undefined);
   assert(row.proposed && row.proposed.capabilities.includes("run") && !row.proposed.capabilities.includes("spawn"));
   o.authority.decide(row.requestId, { approve: row.proposed });
   const opened = await g.call("cotal_connect", { name, space: o.space, ...test.next });
@@ -192,7 +195,10 @@ async function observe(o: Observation, native: Native, test: RestartCase, index:
     if (test.replace) {
       const exact = await second.call("cotal_connect", { name, space });
       assert(exact.error && !o.pendingOf(exact.text) && await o.granted(actor), exact.text);
-      assert(exact.text.includes("with a different name or permission selection"), exact.text);
+      if (test.unavailable === "exchange") {
+        assert(exact.text.includes("HTTP 503") && exact.text.includes("Wait before trying again"), exact.text);
+        assert.equal(o.record(session)?.requestId, before.requestId);
+      } else assert(exact.text.includes("with a different name or permission selection"), exact.text);
       console.log(JSON.stringify({ native, case: "exact reconnect with incompatible saved approval", reply: modelReply(exact) }));
       if (test.unavailable === "policy") {
         authority.availability.retirement = false;
@@ -223,6 +229,7 @@ async function observe(o: Observation, native: Native, test: RestartCase, index:
         assert.equal(authority.requests.size, requests);
       }
     } else if (test.replace) {
+      if (test.unavailable === "exchange") assert.equal(authority.counts.resumeProbes, probes + 2, "both reconnect requests encountered the same outage");
       await checkReplacement(o, second, name, session, test, reply, before, savedAfterExit, retained, requests);
     } else if (test.revoked) {
       assert(reply.error && !retained && saved?.requestId === before.requestId && authority.requests.size === requests, reply.text);
@@ -262,7 +269,7 @@ async function observe(o: Observation, native: Native, test: RestartCase, index:
       const departed = await second.call("cotal_disconnect", { connection_id: id });
       assert(!departed.error, departed.text);
     }
-    if (test.unavailable === "exchange") {
+    if (test.unavailable === "exchange" && !test.replace) {
       delete authority.availability.resumeReply;
       const recovered = await second.call("cotal_connect", { name, space });
       const recoveredId = connectionId(recovered);
@@ -301,6 +308,7 @@ export async function observeNativeRestarts(o: Observation, host?: string, group
     }
     for (const [index, test] of cases.entries()) {
       if (process.argv.includes("--restart-policy") && test.label !== "changed request on the saved space after policy changed") continue;
+      if (process.argv.includes("--restart-exchange") && !("unavailable" in test && test.unavailable === "exchange")) continue;
       if ((group === "availability") !== ("unavailable" in test)) continue;
       await observe(o, host, test, index);
       passed++;

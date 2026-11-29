@@ -41,10 +41,10 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
   process.stdin.on("end", end);
   process.on("SIGTERM", end);
 } else {
-  const policyOnly = process.argv.includes("--restart-policy");
+  const availabilityOnly = process.argv.includes("--restart-policy") || process.argv.includes("--restart-exchange");
   const restartModes = process.env.NATIVE_RESTART_LEGACY_CLI ? ["restart"] : ["claude", "codex"].flatMap((host) =>
-    (policyOnly ? ["availability"] : ["reconnect", "availability"]).map((group) => `restart:${host}:${group}`));
-  const modes = process.argv.includes("--restart-matrix") || policyOnly ? restartModes
+    (availabilityOnly ? ["availability"] : ["reconnect", "availability"]).map((group) => `restart:${host}:${group}`));
+  const modes = process.argv.includes("--restart-matrix") || availabilityOnly ? restartModes
     : process.argv.includes("--resume-approval") ? ["resume"] : ["basic", "resume", ...restartModes];
   let restartChecks = 0;
   for (const mode of modes) {
