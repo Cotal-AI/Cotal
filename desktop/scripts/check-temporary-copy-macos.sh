@@ -109,9 +109,10 @@ reopen() {
   [ -z "$strip" ] || xattr -d com.apple.quarantine "$app"
   echo "quarantine on the moved copy: $(xattr -p com.apple.quarantine "$app" 2>&1 || echo '(none)')"
   observe "$variant" "--relocated"
-  if [ -n "$strip" ]; then
-    # Open Cotal from Applications (open_installed_app) opens the copy already there, without --relocated.
-    # It runs only once this copy has quit, so the reopen above is stopped first.
+  # Open Cotal from Applications (open_installed_app) opens the copy already there, without --relocated.
+  # It runs only once this copy has quit, so the reopen above is stopped first. For the plain variant this
+  # records the dead end (the Applications copy is still quarantined); for stripped it tests the fix.
+  if [ "$variant" = plain ] || [ -n "$strip" ]; then
     [ -z "$opened" ] || kill $opened 2>/dev/null || true
     opened=
     sleep 2
