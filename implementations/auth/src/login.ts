@@ -166,7 +166,10 @@ export function idpTimeoutMs(): number {
 }
 
 /** An IdP request that got no answer: the transport failed or the per-request timeout fired. */
-export class IdpUnreachableError extends Error {}
+export class IdpUnreachableError extends Error {
+  readonly code = "unavailable";
+  readonly remedy = "check that this computer can reach the identity provider, then retry the original command";
+}
 
 /** The IdP answered a token request with a server error. */
 export class IdpTokenServerError extends Error {}
