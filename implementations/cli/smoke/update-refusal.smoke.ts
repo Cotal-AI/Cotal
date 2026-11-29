@@ -2,7 +2,7 @@
 import "./update-isolation.js";
 import rawAssert from "node:assert/strict";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
-import { CommandFailure } from "@cotal-ai/workspace";
+import { CommandFailure, runOperation, type OperationScope } from "@cotal-ai/workspace";
 import { executeUpdate, updateRuntime, type UpdateRuntime } from "../src/commands/update.js";
 
 const counted = countedAssert(rawAssert);
@@ -18,6 +18,8 @@ for (const [self, latest] of [[false, "0.13.2"], [true, "0.13.2"], [true, "0.13.
       env: {},
       version: () => "0.13.1",
       checkout: () => false,
+      isCurrent: () => false,
+      canDeferConnectorBootstrap: () => false,
       reportRunningManager: async () => {
         if (outcome === "classified") throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "running agents block update", { remedy });
         if (outcome === "error") throw new Error("status did not answer");
@@ -37,11 +39,21 @@ for (const [self, latest] of [[false, "0.13.2"], [true, "0.13.2"], [true, "0.13.
     // A successful global install is outside this rendering test. Its positive control is the
     // ordinary reconcile (including --self at the current version), which must keep the Next step.
     if (outcome === "ready" && self && latest !== "0.13.1") continue;
-    assert.equal(await executeUpdate(self, rt), outcome === "ready" ? 0 : 1);
+    assert.equal(await executeUpdate(self, rt), outcome === "ready" ? 0 : 1, `${outcome}, self=${self}, latest=${latest}`);
     if (outcome === "ready") {
       assert.deepEqual(effects, ["reconcile"]);
       assert.ok(out.join("\n").includes(latest === "0.13.2" ? "cotal update --self" : "cotal status"));
       assert.deepEqual(err, []);
+      if (!self) {
+        const invalid = new CommandFailure("refused", "SCHEMA_INVALID", "private client setting");
+        const denied = new CommandFailure("refused", "PERMISSION_DENIED", "private client folder");
+        for (const [errors, expected] of [[[invalid, invalid], invalid], [[denied], denied], [[invalid, denied], undefined], [[invalid, new Error("other")], undefined]] as const) {
+          const scope: OperationScope = {};
+          const refreshClients: UpdateRuntime["refreshClients"] = async report => { for (const e of errors) report?.(e.message, e); return []; };
+          assert.equal(await runOperation(scope, () => executeUpdate(false, { ...rt, refreshClients })), 1);
+          assert.deepEqual(scope.reportedFailure, expected && { outcome: expected.outcome, code: expected.code }, "only a shared classification is recorded, never client error text");
+        }
+      }
     } else {
       assert.deepEqual(effects, [], "continuity refusal leaves installation untouched");
       assert.ok(!out.join("\n").includes("cotal update --self"), "a refused update has no unusable upgrade suggestion");
