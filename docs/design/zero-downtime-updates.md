@@ -25,7 +25,7 @@ A broker-inclusive deployment reportedly had about 178 seconds without a healthy
 
 ### Linux release-to-main observations
 
-The direct CLI, service and connector-store observations are pending. A result without a verified loaded version, process identity and observed workload is not a pass. Native service scheduling and direct stock model-provider conversations require separate isolated runners; a foreground daemon or a `MeshAgent` fixture does not substitute for either. Desktop observations are a separate platform collection.
+On Linux, public 0.185.4 seeded seven built-ins and started a static-auth stack with NATS 2.14.0, delivery and a standalone Manager. A managed stock PTY loaded the released connector core, connected and appeared to its peer as working. A foreground daemon, dashboard, feedback intake and executable endpoint also started. The initial fixture run stopped before the update when its observer attempted to register without a provisioned durable inbox. The corrected observer does not register. This baseline establishes that the processes can run in isolation, not that they remain available or reach the target during update. Native service scheduling and stock model-provider conversations require separate isolated runners. Desktop observations are a separate platform collection.
 
 ## Handoff mechanics
 
