@@ -129,9 +129,8 @@ export interface RunHostingContext {
   /** The space signer on an auth mesh; undefined on an open mesh (bare connections). */
   readonly auth: SpaceAuth | undefined;
   readonly log: (line: string) => void;
-  /** This manager's private directory. A released run this process is still retrying is named here,
-   *  so the next boot of the same manager continues that recovery. Without this directory the process
-   *  keeps no note, and a stop during recovery does not continue on the next boot. */
+  /** Private directory for the note of a released run this process is still retrying.
+   *  The next boot continues that recovery. Without it, a stop during recovery does not. */
   readonly stateDir?: string;
   /** Signerless host: the closed `renewRunDriver` issuance for one live attempt's SAME driver and
    *  mediator nkeys. When set, renewal never mints locally; a refusal keeps last-good and records
@@ -225,6 +224,8 @@ export class RunHosting {
   private readonly launching = new Map<symbol, string | undefined>();
   /** Runs whose recovery loop is already running, including one asleep between attempts. */
   private readonly recovering = new Set<string>();
+  /** The run inside a rate-limit wait. A cancel there ends the wait. Any other cancel is cleared. */
+  private rateLimitWait: string | undefined;
   private reconciled = false;
   private stopping = false;
   private takeBackRetry: ReturnType<typeof setTimeout> | undefined;
@@ -689,9 +690,9 @@ export class RunHosting {
       return reply("stopped", slot.outcome);
     }
     if (!slot || this.runs.get(input.runId) !== slot) {
-      // A released run has no drive here. Leave the cancel in place while recovery is waiting,
-      // so that wait ends instead of resuming into the revocation.
-      if (!this.recovering.has(input.runId)) this.clearObservedCancellation(input.runId);
+      // A rate-limit wait ends without another attempt. Any other cancel of a released run is
+      // cleared, and the next attempt reports the revocation.
+      if (this.rateLimitWait !== input.runId) this.clearObservedCancellation(input.runId);
       return reply(slot && !slot.drive ? "launch-abandoned" : "not-driven-here");
     }
     // A preactivation slot may have activated while the marker was being written. Re-observe
@@ -1344,14 +1345,15 @@ export class RunHosting {
     }
   }
 
-  /** Sleep up to `ms`. False means this process is stopping or the run was cancelled. */
-  private async waitForRetry(runId: string, ms: number): Promise<boolean> {
+  /** Sleep up to `ms`. `stop` ends it early. A rate-limit wait also ends early on cancel. */
+  private async waitForRetry(runId: string, ms: number, watchCancel: boolean): Promise<"ready" | "stop" | "cancel"> {
     const end = Date.now() + ms;
-    while (Date.now() < end) {
-      if (this.stopping || this.cancelPending(runId)) return false;
+    for (;;) {
+      if (this.stopping) return "stop";
+      if (watchCancel && this.cancelPending(runId)) return "cancel";
+      if (Date.now() >= end) return "ready";
       await delay(Math.min(200, end - Date.now()), undefined, { ref: false });
     }
-    return !this.stopping && !this.cancelPending(runId);
   }
 
   private async resumeInterruptedRun(runId: string, timeout: string, previous: Pick<RunStatusValue, "holder" | "epoch" | "fencingToken">, until = Date.now() + INTERRUPTED_RUN_RETRY_WINDOW_MS): Promise<void> {
@@ -1361,20 +1363,23 @@ export class RunHosting {
     const startedAt = performance.now();
     for (const [attempt, backoff] of INTERRUPTED_RUN_RETRY_DELAYS_MS.entries()) {
       const wait = backoff > 0 && performance.now() - startedAt + backoff + 1_000 >= 60_000 ? 60_000 : backoff;
-      if (wait > 0 && !await this.waitForRetry(runId, wait + Math.random() * 1_000)) return await this.leaveInterruptedRecovery(runId);
-      if (this.stopping || this.cancelPending(runId)) return await this.leaveInterruptedRecovery(runId);
+      // The ordinary backoff sleeps through a cancel. That cancel clears itself, and the next attempt reports the revocation.
+      if (wait > 0 && await this.waitForRetry(runId, wait + Math.random() * 1_000, false) === "stop") return;
+      if (this.stopping) return;
       try {
         // Every retry rechecks the original admission and released fence before launching.
         await this.resumeRun({ runId, timeout }, undefined, previous);
         await this.forgetInterruptedRecovery(runId);
         return;
       } catch (error) {
-        if (this.stopping || this.cancelPending(runId)) return await this.leaveInterruptedRecovery(runId);
+        if (this.stopping) return;
         const reason = rejectionText(error).split(/\r?\n/, 1)[0];
+        // The attempt overlapped a cancel that had not recorded its revocation yet.
+        if (reason.includes("a local cancellation is pending")) continue;
         const retryFor = interruptedRunRetryWaitMs(error, until);
         if (retryInterruptedRun(error) && attempt + 1 < INTERRUPTED_RUN_RETRY_DELAYS_MS.length && retryFor > 0) {
           if (attempt === 0) this.ctx.log(`! run ${runId}: retrying automatic recovery after the broker interruption: ${reason}`);
-          if (recoveryHttpStatus(error) === 429 && !await this.waitForRetry(runId, retryFor)) return await this.leaveInterruptedRecovery(runId);
+          if (recoveryHttpStatus(error) === 429 && await this.rateLimitPaused(runId, retryFor)) return;
           continue;
         }
         await this.forgetInterruptedRecovery(runId);
@@ -1386,11 +1391,15 @@ export class RunHosting {
     this.ctx.log(`! run ${runId} is still released: automatic recovery reached the end of its window. Resume it with \`cotal run resume ${runId}\``);
   }
 
-  /** A stop keeps the note, so the next boot continues. A cancel removes it and logs nothing new. */
-  private async leaveInterruptedRecovery(runId: string): Promise<void> {
-    if (!this.cancelPending(runId)) return;
+  /** True when a cancel or a stop ended the rate-limit wait. A cancel drops the note and adds no line. */
+  private async rateLimitPaused(runId: string, ms: number): Promise<boolean> {
+    this.rateLimitWait = runId;
+    const slept = await this.waitForRetry(runId, ms, true);
+    this.rateLimitWait = undefined;
+    if (slept !== "cancel") return slept === "stop";
     await this.forgetInterruptedRecovery(runId);
     this.clearObservedCancellation(runId);
+    return true;
   }
 
   private async noteInterruptedRecovery(note: InterruptedRunRecovery): Promise<void> {

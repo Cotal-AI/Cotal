@@ -1034,6 +1034,11 @@ async function postManagerAuthority(
     const message = `the ${what} endpoint at ${endpoint} answered HTTP ${response.status} with a body that could not be read as JSON`;
     if (isManagerAuthorityOutage(response.status)) throw new ManagerAuthorityRefusal(message, response.status, undefined);
     if (response.ok && isManagerAuthorityTransportOutage(error)) throw new ManagerAuthorityTransportError(message, { cause: error });
+    // A rate-limit answer whose body is not JSON keeps this message and carries its status beside it.
+    if (response.status === 429) {
+      const retryAfter = retryAfterSeconds(response.headers.get("retry-after"));
+      throw Object.assign(new Error(message), { status: response.status, ...(retryAfter !== undefined ? { retryAfterSeconds: retryAfter } : {}) });
+    }
     throw new Error(message);
   });
   signal?.throwIfAborted();

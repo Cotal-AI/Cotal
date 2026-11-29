@@ -131,16 +131,18 @@ async function lockInterruptedRunRecovery(dir: string): Promise<() => void> {
   }
 }
 
-/** The HTTP status an authority refusal carries, when the refusal recorded one. */
+/** The HTTP status a refusal carries. A rate-limit error can name it without a response body. */
 export function recoveryHttpStatus(error: unknown): number | undefined {
-  if (error === null || typeof error !== "object" || !("body" in error)) return undefined;
+  if (error === null || typeof error !== "object") return undefined;
   const status = (error as { status?: unknown }).status;
-  return typeof status === "number" && Number.isInteger(status) ? status : undefined;
+  if (typeof status !== "number" || !Number.isInteger(status)) return undefined;
+  if (!("body" in error) && status !== 429) return undefined;
+  return status;
 }
 
 /** How long a rate-limit refusal asked this retry to wait, in seconds, when it named a wait. */
 export function recoveryRetryAfterSeconds(error: unknown): number | undefined {
-  if (error === null || typeof error !== "object" || !("body" in error)) return undefined;
+  if (recoveryHttpStatus(error) !== 429) return undefined;
   const seconds = (error as { retryAfterSeconds?: unknown }).retryAfterSeconds;
   return typeof seconds === "number" && Number.isSafeInteger(seconds) && seconds > 0 ? seconds : undefined;
 }
