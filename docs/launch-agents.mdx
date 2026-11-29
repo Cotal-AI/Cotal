@@ -22,7 +22,9 @@ cotal spawn
 A bare spawn runs the default persona in this terminal. `--foreground` explicitly keeps that path.
 If the catalog has no default persona, a bare `cotal spawn` or a direct `cotal spawn default`
 writes the shipped one and says so. A missing persona file, saved preference or other catalog
-name is still refused. `--dry-run` previews the shipped default without writing it.
+name is still refused. For a missing name in a registered or prepared space, the suggested
+command lists that space's personas. You can copy the terminal command into another folder even if `cotal` is not on `PATH`.
+`--dry-run` previews the shipped default without writing it.
 `--detach` launches through a manager and returns after the agent joins.
 `--on <instance>` launches through that manager and attaches this terminal when its runtime streams a terminal.
 The built-in `pty` runtime streams one; tmux, cmux, Orca, and Herdr provide their own terminal surfaces.
