@@ -310,3 +310,12 @@ export function serviceHiddenApplicationSuffix(name: string): string {
   if (!serviceHiddenNote || !serviceHiddenNote.names.includes(name)) return "";
   return ` · the background service cannot see ${name}; run \`${displayCmd()} ${serviceHiddenNote.command}\` in this terminal when no agent is running on this computer`;
 }
+
+/** The setup application cell, with the service sentence when this command may name it. */
+export function applyServiceHiddenApplication<T extends string | { text: string }>(show: boolean, name: string, application: T): T {
+  if (!show) return application;
+  const hidden = serviceHiddenApplicationSuffix(name);
+  if (hidden === "") return application;
+  if (typeof application === "string") return `${application}${hidden}` as T;
+  return { ...application, text: `${application.text}${hidden}` } as T;
+}
