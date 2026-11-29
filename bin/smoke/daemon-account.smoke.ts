@@ -118,8 +118,10 @@ try {
   const managers = Array.from({ length: 100 }, (_, i) => ({ spaceId: `space-${i}`, instanceId: `00000000-0000-4000-8000-${String(i).padStart(12, "0")}` }));
   await requestAccountMachine({ dir: machineHome, idpUrl, machineId: identity, method: "PUT", metadata: { name: "capacity", platform: "linux", daemonVersion: "test", managers, vitals } });
   await until(() => Array.isArray(registration?.managers) && registration.managers.length === 100, "100 Managers plus vitals register");
+  // Ninety compact failure rows need a few kilobytes. One filesystem leaves that room after the real sample has registered.
+  const sized = { ...vitals, filesystems: vitals.filesystems.slice(0, 1) };
   const managerStartFailures = Array.from({ length: 90 }, (_, i) => ({ spaceId: `failed-${i}`, code: "start-failed", message: "Cotal could not start the Manager on this computer.", action: "repair" as const }));
-  const metadata = { name: "over-capacity", platform: "linux" as const, daemonVersion: "test", managers, vitals, managerStartFailures };
+  const metadata = { name: "over-capacity", platform: "linux" as const, daemonVersion: "test", managers, vitals: sized, managerStartFailures };
   assert.ok(Buffer.byteLength(JSON.stringify(metadata)) > 16384, "fixture exceeds the limit with messages");
   await requestAccountMachine({ dir: machineHome, idpUrl, machineId: identity, method: "PUT", metadata });
   await until(() => registration?.name === "over-capacity", "the heartbeat fits after compacting the failure report");
