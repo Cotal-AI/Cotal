@@ -369,8 +369,14 @@ export const cotalLangRunHost: RunHost = {
           throw new TurnSettlementReleased(reason.message, reason.recover);
         }
       }
-      if (!journalReconnecting()) return;
-      try { await waitForTurnJournal(journalReconnecting, () => cancellationObserved() ?? pause.reason); }
+      const stop = () => cancellationObserved() ?? pause.reason;
+      // A branch must withdraw its relay before the cancelled append can unblock the scope.
+      // Run cancellation keeps its existing release path when the connections are away.
+      const withdraw = stop() === undefined && entry.status === "cancelled" && entry.requestId !== undefined;
+      if (!withdraw && !journalReconnecting()) return;
+      try {
+        await waitForTurnJournal(journalReconnecting, stop, withdraw ? signal => handler.withdrawTurn(entry, signal) : undefined);
+      }
       catch (error) {
         if (error instanceof TurnTransportInterrupted) throw new TurnSettlementReleased(error.message, error.recover);
         throw error;

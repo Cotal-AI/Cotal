@@ -37,7 +37,7 @@ const {
   issuedPermitsSubject, issuedPermitsPattern, chatSubject, registry, eventChannel, LEASE_TTL_MS,
   instanceOnlyManagerCapabilities, runCallerCapabilities, createRunAdmission, admissionBucket,
   activateRun, createRunSpec, recordRunProgram, readRunRecord, startTimerWriter, writeRunStatus,
-  epfStreamName, goalResultSubject,
+  epfStreamName, goalResultSubject, actionContext, readGoalResult,
 } = await import("../../packages/core/dist/index.js");
 const { jetstream, jetstreamManager } = await import("@nats-io/jetstream");
 type EpCallerT = import("@cotal-ai/core").EpCaller;
@@ -113,7 +113,7 @@ const dialBroker = (servers: string, creds: string, maxReconnectAttempts: number
 });
 
 async function turnOutageCells(manager: InstanceType<typeof Manager>, broker: typeof brokerA,
-  space: string, root: string,
+  space: string, root: string, readTurnState: (runId: string, goalId: string) => Promise<string | undefined>,
   start: (source: string) => Promise<string>, show: (runId: string) => Promise<RunStatusViewT | undefined>,
 ): Promise<void> {
   const host = manager as unknown as HostedTurnHarness;
@@ -183,8 +183,9 @@ async function turnOutageCells(manager: InstanceType<typeof Manager>, broker: ty
       : `a disconnected journal alone handles ${mode} after a durable seat yield`,
       await checkTurnJournalOnly(turn.slot, turn.runId, async () => (await yieldAndRead(turn)).succeeded, show, mode));
   }
-  await checkTurnScopeRecovery("race", start, show, accepted, yieldAndRead);
-  await checkTurnScopeRecovery("parallel", start, show, accepted, yieldAndRead);
+  await checkTurnScopeRecovery("race", start, show, accepted, yieldAndRead, readTurnState);
+  await checkTurnScopeRecovery("race", start, show, accepted, yieldAndRead, readTurnState, true);
+  await checkTurnScopeRecovery("parallel", start, show, accepted, yieldAndRead, readTurnState);
   const closed = await prepare("turn-closed", "5m");
   await closed.mediator.close();
   const fault = await until(async () => terminal(await show(closed.runId)), 10_000);
@@ -286,21 +287,24 @@ async function turnOutageCells(manager: InstanceType<typeof Manager>, broker: ty
       && turnStillPending(cancelledView), { cancelledOutcome, status: cancelledView?.status });
 }
 
-async function checkTurnScopeRecovery<T extends { runId: string; mediator: HostConnection; drive: HostDrive }>(
+async function checkTurnScopeRecovery<T extends { runId: string; goalId: string; mediator: HostConnection; drive: HostDrive }>(
   scope: "race" | "parallel", start: (source: string) => Promise<string>,
   show: (id: string) => Promise<RunStatusViewT | undefined>,
   accepted: (name: string, id: string) => Promise<T>, yieldSeat: (turn: T) => Promise<{ succeeded: boolean }>,
+  readTurnState: (runId: string, goalId: string) => Promise<string | undefined>, pastBound = false,
 ): Promise<void> {
-  const name = `turn-${scope}`;
+  const name = pastBound ? "turn-race-bound" : `turn-${scope}`;
   const sleep = MeshHandler.prototype.sleep;
   let unblockSleep!: () => void;
   const gate = new Promise<void>(resolve => { unblockSleep = resolve; });
+  let unblockAfter!: () => void;
+  const afterGate = new Promise<void>(resolve => { unblockAfter = resolve; });
   let sleeping = false;
   let after = 0;
   let mediatorAway = false;
   MeshHandler.prototype.sleep = async function (req, ctx) {
     if (ctx.key.name === `${name}-gate`) { sleeping = true; await gate; return null; }
-    if (ctx.key.name === `${name}-after`) { after++; return null; }
+    if (ctx.key.name === `${name}-after`) { after++; await afterGate; return null; }
     return sleep.call(this, req, ctx);
   };
   let open = () => {};
@@ -314,7 +318,8 @@ async function checkTurnScopeRecovery<T extends { runId: string; mediator: HostC
           ${scope === "parallel" ? `await sleep("1s", { name: "${name}-after" });` : ""}
           return "finished";
         }
-      }, { name: "scope" });`);
+      }, { name: "scope" });
+      ${scope === "race" ? `await sleep("1s", { name: "${name}-after" });` : ""}`);
     const turn = await accepted(name, id);
     if (!await until(async () => sleeping ? true : undefined, 10_000)) throw new Error(`${name}: sibling never reached its gate`);
     const append = observeTurnAppend(id);
@@ -327,14 +332,26 @@ async function checkTurnScopeRecovery<T extends { runId: string; mediator: HostC
       unblockSleep();
       const attempted = await until(async () => append.entered(), 8_000);
       const stillAway = !turnClient(turn.mediator).connected;
+      const pendingWhileAway = (await readTurnState(id, turn.goalId)) === undefined;
+      const refusal = pastBound ? await until(async () => append.refusal(), TURN_RECONNECT_GRACE_MS + 5_000) : undefined;
       open();
+      const reachedAfter = await until(async () => after > 0 ? true : undefined, 20_000);
+      const beforeCompletion = await show(id);
+      const managerVerdict = reachedAfter ? await readTurnState(id, turn.goalId) : undefined;
+      unblockAfter();
       const done = await outcomeWithin(turn.drive, 25_000);
-      const view = await show(id);
-      passed = mediatorAway && stillAway && attempted !== undefined && append.status() === "cancelled" && append.refusal() === undefined
-        && done?.status === "completed" && view?.status?.epoch === 1
+      const view = await until(async () => {
+        const observed = await show(id);
+        return observed?.status?.state === "completed" ? observed : undefined;
+      }, 25_000);
+      passed = mediatorAway && stillAway && attempted !== undefined && append.status() === "cancelled" && pendingWhileAway
+        && managerVerdict === "cancelled" && reachedAfter === true && beforeCompletion?.status?.state === "running"
+        && (pastBound ? refusal?.message.startsWith("L5026 ") === true && done?.status === "released" && done.brokerInterrupted === true
+          : append.refusal() === undefined && done?.status === "completed") && view?.status?.epoch === (pastBound ? 2 : 1)
         && view.journal.some(row => row.kind === "step" && row.effect === "turn" && row.status === "cancelled");
-      c("a race loser cancelled during mediator reconnect settles cancelled and the original attempt completes", passed,
-        { mediatorAway, stillAway, attempted, done, status: view?.status });
+      c(pastBound ? "a race released at the reconnect bound withdraws its losing relay during replay"
+        : "a race loser cancelled during mediator reconnect is withdrawn before its original run completes", passed,
+        { mediatorAway, stillAway, attempted, pendingWhileAway, managerVerdict, reachedAfter, done, status: view?.status });
     } else {
       const yielded = await yieldSeat(turn);
       const refusal = await until(async () => append.refusal(), 85_000);
@@ -342,6 +359,7 @@ async function checkTurnScopeRecovery<T extends { runId: string; mediator: HostC
       unblockSleep();
       const released = await outcomeWithin(turn.drive, 15_000);
       const stoppedBeforeNext = after === 0;
+      unblockAfter();
       open();
       const view = await until(async () => {
         const observed = await show(id);
@@ -358,7 +376,7 @@ async function checkTurnScopeRecovery<T extends { runId: string; mediator: HostC
       c("L5026 stops a parallel sibling at its next effect and the recovered attempt completes", passed,
         { mediatorAway, yielded, stillAway, refusal: refusal?.message, released, stoppedBeforeNext, after, status: view?.status });
     }
-  } finally { open(); unblockSleep(); stop(); MeshHandler.prototype.sleep = sleep; }
+  } finally { open(); unblockSleep(); unblockAfter(); stop(); MeshHandler.prototype.sleep = sleep; }
 }
 
 function turnStillPending(view: RunStatusViewT | undefined): boolean {
@@ -1727,7 +1745,7 @@ async function checkHostedTurnOutages(): Promise<void> {
     mkdirSync(join(root, ".cotal", "agents"), { recursive: true });
     saveSpaceAuth(authDir(root), turnAuth);
     recordMesh({ space, server: broker.servers, root, mode: "auth", ts: new Date().toISOString() });
-    for (const name of ["turn-unanswered", "turn-reconnect", "turn-expires", "turn-control", "turn-ordered", "turn-closed", "turn-cancelled", "turn-late", "turn-bounded", "turn-journal-restore", "turn-journal-cancel", "turn-journal-timeout", "turn-race", "turn-parallel"])
+    for (const name of ["turn-unanswered", "turn-reconnect", "turn-expires", "turn-control", "turn-ordered", "turn-closed", "turn-cancelled", "turn-late", "turn-bounded", "turn-journal-restore", "turn-journal-cancel", "turn-journal-timeout", "turn-race", "turn-race-bound", "turn-parallel"])
       writeFileSync(join(root, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nrole: worker\nagent: run-answer-stub\ncapabilities: []\n---\n`);
     daemon = await bootDeliveryDaemon({ space, servers: broker.servers, auth: turnAuth, reloadStoreIdentity: workspaceSecretStore(root).identity });
     host = new Manager({ space, servers: broker.servers, runtime: "pty", workspaceRoot: root });
@@ -1735,7 +1753,12 @@ async function checkHostedTurnOutages(): Promise<void> {
     const cli = async (...args: string[]) => JSON.parse((await execFile(process.execPath,
       [resolve("bin/dist/cotal.js"), "run", ...args, "--space", space, "--server", broker.servers, "--json"],
       { cwd: root, env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1" }, timeout: 15_000 })).stdout);
-    await turnOutageCells(host, broker, space, root, async source => {
+    const goalReader = await mintCreds(turnAuth, newIdentity(), "goal-writer", { endpoint: "manager" });
+    await turnOutageCells(host, broker, space, root, async (runId, goalId) => {
+      const nc = await dialBroker(broker.servers, goalReader, 0);
+      try { return (await readGoalResult(await actionContext(nc, space), { endpoint: "manager", caller: runDriverCaller(runId), goalId }))?.state; }
+      finally { await nc.close(); }
+    }, async source => {
       const file = join(root, "turn-outage.cotal.js");
       writeFileSync(file, source);
       return (await cli("start", "--file", file)).result.result.runId as string;
@@ -1778,7 +1801,7 @@ try { await checkHostedTurnOutages(); } catch (e) {
   if (stillUp.running.length) console.log(`  ! seat processes still running after SIGKILL: ${stillUp.running.join(", ")}`);
 }
 
-const EXPECTED_CELLS = 136;
+const EXPECTED_CELLS = 137;
 if (pass + fail !== EXPECTED_CELLS) {
   console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);
   fail += 1;

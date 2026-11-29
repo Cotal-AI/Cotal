@@ -177,6 +177,7 @@ export class TurnAsk {
     return this.deps.relayToSeat(seat, goalId, payload, deadlineAt, kind, step);
   }
   private withdrawCancelledRelay(goalId: string, deadlineAt?: number) { return this.deps.withdrawCancelledRelay(goalId, deadlineAt); }
+
   private recordTurnGoal(handle: string, goalId: string): void { this.deps.recordTurnGoal(handle, goalId); }
   private recordHandoffMemo(scope: string, to: string, fromGoalId: string): void { this.deps.recordHandoffMemo(scope, to, fromGoalId); }
 
@@ -375,8 +376,10 @@ export class TurnAsk {
       // seat's death, a refused handoff, a cancellation) is not a reply, whatever the relay
       // records later: `wait(replied)` reads the verdict this branch raised, never a stale yield.
       this.turnGoals.get(`${name}#${uid}`)?.delete(goalId);
-      // A hosted scope records its cancellation before discharging a loser's relay.
-      if (e instanceof Cancelled && this.services && transport.reconnecting()) throw e;
+      // The hosted settling guard owns branch withdrawal, including on replay. A run
+      // cancellation during reconnect releases without attempting to settle the turn.
+      if (e instanceof Cancelled && this.services
+        && (transport.reconnecting() || this.services.cancellationObserved?.() === undefined)) throw e;
       // In particular a read that exhausted its retry budget must not leave a live relay that
       // tells the seat its later yield continued a turn the run already abandoned. The ordinary
       // turn verdicts already have an authority: death, the shared deadline, or a yielded handoff.

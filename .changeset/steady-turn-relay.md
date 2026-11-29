@@ -1,6 +1,6 @@
 ---
 "@cotal-ai/runtime": patch
-"@cotal-ai/lang": patch
+"@cotal-ai/lang": minor
 ---
 
-Keep pending workflow turns through broker reconnects and use durable results to decide whether they yielded or expired.
+Keep pending workflow turns through broker reconnects and make hosted branches confirm relay withdrawal before their cancellation completes.

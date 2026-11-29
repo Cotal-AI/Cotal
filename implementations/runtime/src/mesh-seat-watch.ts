@@ -60,8 +60,8 @@ export interface SeatWatchDeps {
   actionCtx(): Promise<ActionContext>;
   presenceRegistry(): Promise<KV>;
   seatAddress(name: string, uid?: string): { address: SeatAddress; why?: undefined } | { address?: undefined; why: "not-in-roster" | "no-floor" };
-  manager(command: string, instanceId?: string): Promise<ResolvedService>;
-  invokeManager(service: ResolvedService, command: string, args: Record<string, unknown> | undefined, opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string }): Promise<EpAttributedReply>;
+  manager(command: string, instanceId?: string, signal?: AbortSignal): Promise<ResolvedService>;
+  invokeManager(service: ResolvedService, command: string, args: Record<string, unknown> | undefined, opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string; signal?: AbortSignal }): Promise<EpAttributedReply>;
   relayManagerBeforeSubmit(host: string | undefined, command: string, ref: GoalRef, kind: "turn" | "ask" | "checkpoint", label: string): Promise<ResolvedService>;
 }
 
@@ -77,8 +77,8 @@ export class SeatWatch {
   private actionCtx(): Promise<ActionContext> { return this.deps.actionCtx(); }
   private presenceRegistry(): Promise<KV> { return this.deps.presenceRegistry(); }
   private seatAddress(name: string, uid?: string) { return this.deps.seatAddress(name, uid); }
-  private manager(command: string, instanceId?: string) { return this.deps.manager(command, instanceId); }
-  private invokeManager(service: ResolvedService, command: string, args: Record<string, unknown> | undefined, opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string }) {
+  private manager(command: string, instanceId?: string, signal?: AbortSignal) { return this.deps.manager(command, instanceId, signal); }
+  private invokeManager(service: ResolvedService, command: string, args: Record<string, unknown> | undefined, opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string; signal?: AbortSignal }) {
     return this.deps.invokeManager(service, command, args, opts);
   }
   private relayManagerBeforeSubmit(host: string | undefined, command: string, ref: GoalRef, kind: "turn" | "ask" | "checkpoint", label: string) {
@@ -187,20 +187,32 @@ export class SeatWatch {
    * refusal is final only from the accepter its index entry names. One from another member is
    * re-issued on the class rail, as the spawn discharge's despawn is.
    */
-  async withdrawRelay(goalId: string): Promise<void> {
+  async withdrawRelay(goalId: string, signal?: AbortSignal): Promise<void> {
     const ref: GoalRef = { endpoint: this.binding.endpoint, caller: this.binding.caller, goalId };
     const actx = await this.actionCtx();
-    if ((await readGoalStatus(actx, ref)) === undefined) return;
+    if (signal !== undefined) {
+      // The journal reserves the request id before submit. Check the Manager's goal under the
+      // run's caller, even if the process stopped between acceptance and binding the turn.
+      const spec = (await readGoalSpec(actx, ref))?.value;
+      if (spec === undefined) return;
+      if (spec.command !== "turn" || spec.requestId !== goalId)
+        throw new EpEnvelopeError("failed-precondition", `goal "${goalId}" is not the settling turn's accepted request`);
+      if (await readGoalResult(actx, ref) !== undefined) return;
+    } else if ((await readGoalStatus(actx, ref)) === undefined) return;
     const accepter = (await readGoalIndex(actx, ref))?.iid;
     for (let attempt = 0; ; attempt += 1) {
-      const reply = await this.invokeManager(await this.manager("cancel"), "cancel", { goalId }, { deadlineMs: TURN_ACCEPT_DEADLINE_MS });
+      const service = await this.manager("cancel", undefined, signal);
+      signal?.throwIfAborted();
+      const reply = await this.invokeManager(service, "cancel", { goalId }, { deadlineMs: TURN_ACCEPT_DEADLINE_MS, ...(signal ? { signal } : {}) });
       if (reply.reply.ok !== false || (await readGoalResult(actx, ref)) !== undefined) return;
       if (accepter === undefined || reply.responder.instanceId === accepter) {
         const err = reply.reply.error;
         throw new EpEnvelopeError(err.code as EpErrorCode, `the relay "${goalId}" could not be withdrawn from its seat: ${err.message}`);
       }
-      if (attempt === MANAGER_ROUTE_ATTEMPTS)
-        throw new Error(`the relay "${goalId}" was accepted by manager instance ${accepter}, but none of ${attempt + 1} cancels was answered by it; the discharge stays open to retry`);
+      if (attempt === MANAGER_ROUTE_ATTEMPTS) {
+        const message = `the relay "${goalId}" was accepted by manager instance ${accepter}, but none of ${attempt + 1} cancels was answered by it; the discharge stays open to retry`;
+        throw signal === undefined ? new Error(message) : new EpEnvelopeError("unavailable", message);
+      }
       this.managerServices.delete("cancel");
     }
   }

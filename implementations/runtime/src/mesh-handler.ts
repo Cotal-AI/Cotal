@@ -120,6 +120,9 @@ export { EpfSettleWatcher, outstandingPauseTokens, rearmOutstandingPauses } from
  * `wait(down)` perform). Named once so the refusals cannot drift apart.
  */
 
+/** The hosted settling guard withdraws a recorded turn under this handler's run identity. */
+export const withdrawSettlingTurn = Symbol("withdrawSettlingTurn");
+
 export class MeshHandler {
   constructor(
     private readonly nc: NatsConnection,
@@ -152,7 +155,7 @@ export class MeshHandler {
    * contract closures.
    */
   private readonly managerServices = new Map<string, Promise<ResolvedService>>();
-  private manager(command: string, instanceId?: string): Promise<ResolvedService> {
+  private manager(command: string, instanceId?: string, signal?: AbortSignal): Promise<ResolvedService> {
     // #1616 ITEM 3 — PINNED DISPATCH. An explicit placement target resolves through the EXISTING
     // instance-dispatch API: `resolveService`'s `instanceId` opt becomes
     // `EpRoute { mode: "inst", instanceId }`, and the handle it returns carries
@@ -163,6 +166,8 @@ export class MeshHandler {
     // before a child exists — instead of quietly succeeding somewhere else.
     if (instanceId !== undefined)
       return resolveService(this.nc, this.binding.space, this.binding.endpoint, this.binding.caller, { instanceId, commands: [command] });
+    if (signal !== undefined)
+      return resolveService(this.nc, this.binding.space, this.binding.endpoint, this.binding.caller, { commands: [command], signal });
     let service = this.managerServices.get(command);
     if (service === undefined) {
       service = resolveService(this.nc, this.binding.space, this.binding.endpoint, this.binding.caller, { commands: [command] })
@@ -202,11 +207,11 @@ export class MeshHandler {
     service: ResolvedService,
     command: string,
     args: Record<string, unknown> | undefined,
-    opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string },
+    opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string; signal?: AbortSignal },
   ): Promise<EpAttributedReply> {
     return invokeRepairingSplit(this.nc, this.binding.space, service, command, args, opts, () => {
       this.managerServices.delete(command);
-      return this.manager(command);
+      return this.manager(command, undefined, opts.signal);
     });
   }
 
@@ -1165,7 +1170,7 @@ export class MeshHandler {
     actionCtx: () => this.actionCtx(),
     presenceRegistry: () => this.presenceRegistry(),
     seatAddress: (name, uid) => this.seatAddress(name, uid),
-    manager: (command, instanceId) => this.manager(command, instanceId),
+    manager: (command, instanceId, signal) => this.manager(command, instanceId, signal),
     invokeManager: (service, command, args, opts) => this.invokeManager(service, command, args, opts),
     relayManagerBeforeSubmit: (host, command, ref, kind, label) => this.relayManagerBeforeSubmit(host, command, ref, kind, label),
   });
@@ -1173,6 +1178,12 @@ export class MeshHandler {
   private async relayEscalation(req: CheckpointRequest, ctx: EffectContext, token: string, deadlineAt: number): Promise<void> { return this.seatWatch.relayEscalation(req, ctx, token, deadlineAt); }
   private async relayToSeat(seat: SeatAddress, goalId: string, payload: string, deadlineAt: number, kind: "ask" | "checkpoint", step: string): Promise<void> { return this.seatWatch.relayToSeat(seat, goalId, payload, deadlineAt, kind, step); }
   private async withdrawRelay(goalId: string): Promise<void> { return this.seatWatch.withdrawRelay(goalId); }
+  async [withdrawSettlingTurn](entry: JournalEntry & { readonly requestId: string }, signal: AbortSignal): Promise<void> {
+    await this.seatWatch.withdrawRelay(entry.requestId, signal);
+    const bound = entry.external;
+    if (typeof bound?.name === "string" && typeof bound.uid === "string")
+      this.turnGoals.get(`${bound.name}#${bound.uid}`)?.delete(entry.requestId);
+  }
   private async withdrawCancelledRelay(goalId: string, deadlineAt?: number): Promise<void> { return this.seatWatch.withdrawCancelledRelay(goalId, deadlineAt); }
   private async presenceRows(): Promise<Presence[]> { return this.seatWatch.presenceRows(); }
   private async presenceDeath(name: string, uid: string, watch: DeathWatch, decided: () => Promise<boolean>): Promise<"superseded" | "lapsed" | undefined> { return this.seatWatch.presenceDeath(name, uid, watch, decided); }

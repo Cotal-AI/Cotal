@@ -521,13 +521,14 @@ keys in a placement record are not projected, and key order never matters (§4.4
   reconnect is not evidence of death. Only unanswered reads on a connected client count toward L4026.
   The host waits up to 30 seconds past the accepted deadline for its turn client to reconnect, or
   up to 30 seconds if the turn has no accepted deadline yet. A disconnected mediator or journal
-  connection can delay a settling append for up to 30 seconds. A cancelled branch can settle
-  `cancelled` when the connections return within the bound. At the bound, or if the run itself is
-  cancelled while disconnected, the host releases the attempt with L5026 without recording a turn
-  outcome. Siblings stop at their next effect boundary. The host records the release when it can
-  reach the journal and automatically resumes from it unless the run was cancelled or the host is
-  stopping. A permanently closed turn client raises L4000 and
-  names the closure.
+  connection can delay a settling append for up to 30 seconds. Within that same bound, the host
+  confirms that a cancelled branch's turn relay is withdrawn or already terminal before recording
+  `cancelled`. At the bound, or if the run itself is cancelled while disconnected, the host
+  releases the attempt with L5026 without recording a turn outcome. Siblings stop at their next
+  effect boundary. The host records the release when it can reach the journal and automatically
+  resumes from it unless the run was cancelled or the host is stopping. On resume, cancellation
+  settles a pending loser only after its relay is withdrawn or already terminal. A permanently
+  closed turn client raises L4000 and names the closure.
   Two concurrent `turn`s on one handle (two
   branches turning the same agent) MUST be serialized at the dispatch: the second begins when the
   first settles, in dispatch order, so an agent is never asked to take two turns at once and no
@@ -1445,4 +1446,4 @@ answer; simulation is a tool, not part of this language, and this document does 
 | 2026-11-04 | A client deadline is an instance of the NATS client's `TimeoutError`, not an error that carries that name. The client's request and API deadlines reject that class with no cause. `AbortSignal.timeout` raises a `DOMException` of the same name, and any error can be renamed to it; matching the name retried those and, after the bound, failed the step as L4026. They are not a client deadline, so they fail on the first attempt as `L4000`. |
 | 2026-11-04 | An inline persona takes `endpoints`, a list of `{ endpoint, commands, instanceId? }` records naming the endpoint commands handed to the helper (§6.1). A malformed entry is refused with L3049 before the step key is minted, and the list is hashed with the rest of the definition (§6.4). |
 | 2026-11-17 | The free `map`, `filter`, `find`, `some` and `every` read the array's length once, before the first call, as their methods do (§5.2). Measured before it: a callback that pushed onto the array it walked was called for the appended element, so `map([1, 2], f)` with a push in the first call answered `[10, 20, 30]` where `xs.map(f)` answered `[10, 20]`, and a callback that pushed on every call ran until the run failed with L4013. |
-| 2026-11-28 | A hosted `turn` pauses its reads while its broker client reconnects (§6.5). Durable yield and expiry, not the host's clock, decide the result. Reconnect waits are bounded and interruptible. A hosted run resumes automatically after its reconnect wait reaches the bound and the host can record the release. A permanently closed turn client is an L4000 fault. |
+| 2026-11-28 | A hosted `turn` pauses its reads while its broker client reconnects (§6.5). Durable yield and expiry, not the host's clock, decide the result. Reconnect and branch relay withdrawal share a bound when recording the outcome. The host releases with L5026 if that bound runs out and resumes when it can record the release. A permanently closed turn client is an L4000 fault. |

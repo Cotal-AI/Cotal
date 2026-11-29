@@ -1,6 +1,7 @@
-import { nativeBindingAfter } from "@cotal-ai/core";
-import type { NatsConnection } from "@nats-io/transport-node";
+import { EpEnvelopeError, nativeBindingAfter, unansweredRequest } from "@cotal-ai/core";
+import { ConnectionError, TimeoutError, type NatsConnection } from "@nats-io/transport-node";
 import { Cancelled, EffectError, type CancelSignal } from "@cotal-ai/lang";
+import { setTimeout as sleep } from "node:timers/promises";
 import { delay } from "./delay.js";
 
 export const TURN_RECONNECT_GRACE_MS = 30_000;
@@ -67,7 +68,11 @@ export async function waitForTurnConnection(transport: TurnTransport, signal: Ca
 }
 
 /** Never submit a settling append on a known disconnected client. */
-export async function waitForTurnJournal(reconnecting: () => boolean, stop: () => string | undefined): Promise<void> {
+export async function waitForTurnJournal(
+  reconnecting: () => boolean,
+  stop: () => string | undefined,
+  withdraw?: (signal: AbortSignal) => Promise<void>,
+): Promise<void> {
   const end = performance.now() + TURN_RECONNECT_GRACE_MS;
   while (reconnecting()) {
     const reason = stop();
@@ -76,4 +81,41 @@ export async function waitForTurnJournal(reconnecting: () => boolean, stop: () =
     if (remaining <= 0) throw new TurnTransportInterrupted("the broker did not reconnect in time to record the turn", true);
     await delay(Math.min(remaining, 250));
   }
+  if (withdraw === undefined) return;
+  await withdrawWithinBound(reconnecting, stop, end, withdraw);
+}
+
+async function withdrawWithinBound(reconnecting: () => boolean, stop: () => string | undefined,
+  end: number, withdraw: (signal: AbortSignal) => Promise<void>): Promise<void> {
+  const abort = new AbortController();
+  const check = () => {
+    const reason = stop();
+    if (reason !== undefined) throw new TurnTransportInterrupted(reason, false);
+    if (performance.now() >= end)
+      throw new TurnTransportInterrupted("the Manager did not acknowledge withdrawal of the cancelled turn within the recovery window", true);
+  };
+  try {
+    await Promise.race([
+      (async () => {
+        for (;;) {
+          check();
+          if (!reconnecting()) {
+            try { await withdraw(abort.signal); return; }
+            catch (error) {
+              abort.signal.throwIfAborted();
+              if (!(error instanceof ConnectionError || error instanceof TimeoutError || unansweredRequest(error)
+                || (error instanceof EpEnvelopeError && (error.code === "unavailable" || error.code === "deadline-exceeded")))) throw error;
+            }
+          }
+          await sleep(250, undefined, { signal: abort.signal, ref: false });
+        }
+      })(),
+      (async () => {
+        for (;;) {
+          check();
+          await sleep(Math.min(250, Math.max(1, end - performance.now())), undefined, { signal: abort.signal, ref: false });
+        }
+      })(),
+    ]);
+  } finally { abort.abort(); }
 }

@@ -1,12 +1,13 @@
 import type { RunHostPlanes, RunAdmissionView } from "@cotal-ai/core";
 import { digest, type EffectContext, type EffectHandler, type JournalEntry } from "@cotal-ai/lang";
-import { EpfSettleWatcher, MeshHandler, type MeshHandlerBinding } from "./mesh-handler.js";
+import { EpfSettleWatcher, MeshHandler, withdrawSettlingTurn, type MeshHandlerBinding } from "./mesh-handler.js";
 import { createRunPauseHost } from "./run-pause-host.js";
 import { createRunWaitHost } from "./run-wait-host.js";
 import { RunScopeAuthority, isHold } from "./run-scope-authority.js";
 import { TURN_RECONNECT_GRACE_MS, TurnTransportInterrupted, waitForTurnConnection, watchTurnTransport } from "./turn-transport.js";
 
 export interface RunEffectHost extends EffectHandler {
+  withdrawTurn(entry: JournalEntry, signal: AbortSignal): Promise<void>;
   adopted(entries: readonly JournalEntry[]): Promise<string[]>;
   discharge(entries: readonly JournalEntry[]): Promise<void>;
   release(entries: readonly JournalEntry[]): Promise<void>;
@@ -55,6 +56,11 @@ export function createRunEffectHost(
 
   return Object.freeze({
     now: () => handler.now(),
+    async withdrawTurn(entry: JournalEntry, signal: AbortSignal) {
+      const pending = await authority.settlingTurn(entry);
+      signal.throwIfAborted();
+      await handler[withdrawSettlingTurn](pending, signal);
+    },
     participant: (req, ctx) => dispatch("participant", req, ctx, (request, current) => handler.participant(request, current)),
     spawn: (req, ctx) => dispatch("spawn", req, ctx, (request, current) => handler.spawn(request, current)),
     turn: async (req, ctx) => {

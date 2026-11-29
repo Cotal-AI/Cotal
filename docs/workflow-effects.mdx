@@ -295,11 +295,13 @@ A cancelled branch also withdraws what it relayed to a seat before its cancellat
 turn, its ask attempt or its escalation ends `cancelled` through the manager's reserved `cancel`
 (SPEC §13.6), so the seat is not shown it after the branch's scope settles and the next turn to
 that seat does not wait behind it. Only the manager that accepted the relay holds it, so in a
-space with more than one manager the run sends the cancel again while another manager refuses it,
-until the accepting one answers. A cancel refused as `unavailable`, such as by a manager still
-reconciling at boot, or one whose reply is lost (`deadline-exceeded`) is sent again until it
-lands or the relay's deadline passes, so the branch's cancellation does not complete while the
-seat can still be shown the relay. Any other refusal fails the branch's step at once under its
+space with more than one manager the run sends the cancel again while another manager refuses it.
+A cancel refused as `unavailable`, such as by a manager still reconciling at boot, or one whose
+reply is lost (`deadline-exceeded`) is sent again. For a hosted `turn`, reconnecting and
+confirming withdrawal share a 30-second bound. If confirmation does not arrive in time, the host
+releases the attempt with L5026, leaving the turn pending. The next attempt confirms withdrawal or
+an existing terminal verdict before it records the branch cancellation and continues. Ask attempts
+and escalations retry until the withdrawal lands or the relay's deadline passes. Any other refusal fails the branch's step at once under its
 code, since sending it again changes nothing: a manager that serves no `cancel` is refused
 `not-found` before anything is sent, and an accepting manager with no such relay pending refuses
 `failed-precondition`. The run reads the relay's deadline from its goal and retries a failed

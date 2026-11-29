@@ -766,6 +766,8 @@ export class Journal {
      * never entered it.
      */
     only?: ReadonlySet<string>,
+    /** Before a resumed scope settles, account only for the pending effects of this kind. */
+    pendingKind?: JournalKind,
   ): Promise<readonly string[]> {
     const prefix = `${scopeKeyString}/b:`;
     const wanted = only === undefined ? undefined : new Set([...only].map((b) => `${prefix}${b}/`));
@@ -773,9 +775,10 @@ export class Journal {
     for (const k of this.order) {
       if (!k.startsWith(prefix)) continue;
       if (wanted !== undefined && ![...wanted].some((w) => k.startsWith(w))) continue;
+      const entry = this.byKey.get(k);
+      if (pendingKind !== undefined && (entry?.kind !== pendingKind || entry.state !== "pending")) continue;
       this.consumed.add(k);
       touched.push(k);
-      const entry = this.byKey.get(k);
       if (entry === undefined || entry.state !== "pending") continue;
       const cancelled: JournalEntry = { ...entry, state: "settled", status: "cancelled", endedAt };
       await this.persist(k, cancelled);
