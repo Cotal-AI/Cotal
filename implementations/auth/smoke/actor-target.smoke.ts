@@ -17,8 +17,8 @@
  * `cotal auth` fills its Next lines
  * with the named or resolved space. `auth retire` refuses UNSUPPORTED there too, and its help and
  * refusal name the lever that works, rotating the space identity. Broker-free; the mesh registry and
- * the prepared spaces are private to this run. Both revoke spellings name the managed grant and
- * the next step for its custody without changing the row.
+ * the prepared spaces are private to this run. Both grant and revoke spellings name the managed
+ * grant and an applicable next step without changing the row.
  *
  * Run: pnpm smoke:actor-target
  */
@@ -86,7 +86,7 @@ const refusal = (failure?: CommandFailure) => [failure?.outcome, failure?.code, 
 /** The text of a report with styling removed and whitespace collapsed. */
 const flat = (out: string) => out.replace(/\x1b\[[0-9;]*m/g, "").replace(/\s+/g, " ");
 
-function checkManagedRevoke(root: string, space: string, dir: string, owner: string): void {
+function checkManagedMutations(root: string, space: string, dir: string, owner: string): void {
   const bin = join(import.meta.dirname, "../../../bin/dist/cotal.js");
   const home = join(base, "child-home");
   const paths = {
@@ -97,6 +97,27 @@ function checkManagedRevoke(root: string, space: string, dir: string, owner: str
   for (const path of Object.values(paths)) mkdirSync(path, { recursive: true, mode: 0o700 });
   const env = { ...paths, PATH: process.env.PATH ?? "/usr/bin:/bin", COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", NO_COLOR: "1", LANG: "C.UTF-8" };
   const runCli = (...args: string[]) => spawnSync(process.execPath, [bin, ...args], { cwd: root, env, encoding: "utf8", timeout: 30_000 });
+  const worker = findManagedActor(dir, owner, "worker");
+  const grantMessage = `"${owner}/worker" is a managed agent, and its grant belongs to its spawn lifecycle. Nothing was written.`;
+  const grantRemedy = "Choose an unused actor name for the interactive grant.";
+  const grantArgs = ["--owner", owner, "--full", "--space", space];
+  const actorGrant = runCli("actor", "grant", "worker", ...grantArgs, "--plain");
+  const diagnostic = flat(actorGrant.stderr);
+  assert.equal(actorGrant.status, 2, `${actorGrant.error ?? diagnostic}`);
+  assert.ok(diagnostic.includes(grantMessage), diagnostic);
+  assert.equal(diagnostic.split("Next ").at(-1)?.trim(), grantRemedy);
+  const authGrant = runCli("auth", "grant", "worker", ...grantArgs, "--json");
+  assert.equal(authGrant.status, 2, `${authGrant.error ?? authGrant.stderr}`);
+  const grantFailure = JSON.parse(authGrant.stdout);
+  assert.deepEqual([grantFailure.outcome, grantFailure.error.code, grantFailure.target], ["refused", "CONFLICT", { space, owner, actor: "worker" }]);
+  assert.equal(grantFailure.error.message, grantMessage);
+  assert.equal(grantFailure.error.remedy, grantRemedy);
+  assert.equal(findInteractiveActor(dir, owner, "worker"), undefined);
+  assert.deepEqual(findManagedActor(dir, owner, "worker"), worker);
+  const unused = runCli("actor", "grant", "unused", ...grantArgs, "--plain");
+  assert.equal(unused.status, 0, `${unused.error ?? unused.stderr}`);
+  assert.ok(findInteractiveActor(dir, owner, "unused"), "the suggested unused name can be granted");
+
   const localId = mintLifecycleUid(), remoteId = mintLifecycleUid();
   const cases: Array<{ actor: string; custody: ManagedGrantCustody; remedy: RegExp }> = [
     { actor: "worker", custody: { kind: "foreground" }, remedy: /^If this foreground launch is still running, exit it normally\. No command revokes a grant left by a killed foreground launch, and the grant does not expire\.$/ },
@@ -123,7 +144,6 @@ function checkManagedRevoke(root: string, space: string, dir: string, owner: str
   }
 
   // A retained foreground grant with no process has no stop command or grant expiry to exercise.
-  const worker = findManagedActor(dir, owner, "worker");
   const repeated = runCli("actor", "revoke", "worker", "--owner", owner, "--space", space, "--plain");
   assert.equal(repeated.status, 5, "repeating revoke on the retained foreground grant still fails");
   assert.match(flat(repeated.stderr), /No command revokes a grant left by a killed foreground launch, and the grant does not expire\./);
@@ -248,7 +268,7 @@ try {
     assert.equal(managed.failure?.code, "UNSUPPORTED", `actor label of a managed agent refuses UNSUPPORTED: ${managed.failure?.message}`);
     assert.equal(managed.failure?.message, `"${owner}/worker" is a managed agent, and its row belongs to its spawn lifecycle; no label was written`);
     assert.equal(findManagedActor(dir, owner, "worker")?.label, undefined, "a managed agent's row is not relabelled");
-    checkManagedRevoke(root, space, dir, owner);
+    checkManagedMutations(root, space, dir, owner);
     for (const [words, values, why] of [
       [["label", "rev"], { space, owner }, "no label"],
       [["label", "rev", ""], { space, owner }, "an empty label"],
