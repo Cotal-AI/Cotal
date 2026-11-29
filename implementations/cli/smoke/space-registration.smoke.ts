@@ -280,7 +280,7 @@ setCurrent("keep");
   const beforeSend = registryFiles();
   const offline = await json(["send", "--space", "open1", "-c", "general", "x"]);
   check("send to an unreachable registration refuses with space forget in its JSON remedy",
-    refused(offline, 2, "TARGET_UNAVAILABLE") && offline.env?.error?.remedy === "start it where it runs, or `cotal space forget open1` to unregister it", shown(offline));
+    refused(offline, 2, "TARGET_UNAVAILABLE") && offline.env?.error?.remedy === "check the address and connection to the host; start the broker there if it is stopped. To unregister this space, run `cotal space forget open1`", shown(offline));
   const offlineHuman = await run(["send", "--space", "open1", "-c", "general", "x"]);
   check("the human refusal names space forget, not legacy removal or local startup, and keeps the registrations",
     offlineHuman.status === 2 && offlineHuman.stderr.includes("cotal space forget open1") && !offlineHuman.stderr.includes("cotal meshes rm") && !offlineHuman.stderr.includes("cotal up") &&
@@ -412,11 +412,18 @@ setCurrent("keep");
   const whoUnchecked = await json(["whoami", "--space", "dead1"]);
   check("whoami does not state an unchecked mode as fact: partial, exit 4, MODE_NOT_CHECKED",
     whoUnchecked.status === 4 && whoUnchecked.env?.outcome === "partial" && whoUnchecked.env.result.modeChecked === false && whoUnchecked.env.warnings.some((w: { code: string }) => w.code === "MODE_NOT_CHECKED"), shown(whoUnchecked));
-  const next = /^run `cotal (space show dead1)` to check the broker without removing its registration$/.exec(whoUnchecked.env?.error?.remedy ?? "");
+  const next = /^run `cotal (space show dead1 --json)` to check the broker without removing its registration$/.exec(whoUnchecked.env?.error?.remedy ?? "");
   const inspected = next && await run(next[1]!.split(" "));
-  check("following the whoami remedy leaves the offline space selected and registered",
-    inspected?.status === 0 && inspected.stdout.includes("wait for the broker to answer") &&
+  check("following the JSON whoami remedy reads the offline registration as JSON and preserves the selection",
+    inspected?.status === 0 && JSON.parse(inspected.stdout).result.check === "unreachable" &&
     JSON.stringify(registryFiles()) === JSON.stringify(beforeVerify) && getCurrent() === "dead1", { who: shown(whoUnchecked), inspected: inspected && shown(inspected) });
+  recordMesh({ ...findMesh("dead1")!, space: "-old" });
+  try {
+    const legacy = await run(["whoami", "--space=-old", "--plain"]);
+    const words = /\b(space show --plain -- -old)\b/.exec(legacy.stdout + legacy.stderr);
+    const detail = words && await run(words[1]!.split(" "), { FORCE_COLOR: "1" });
+    check("the plain whoami inspection treats a legacy leading dash as part of the space name", legacy.status === 4 && detail?.status === 0 && detail.stdout.includes("-old") && !detail.stdout.includes("\u001b["), detail && shown(detail));
+  } finally { removeMesh("-old"); }
   setCurrent("keep");
   const legacyForced = await run(["meshes", "add", "legacy-unchecked", "--server", DEAD, "--root", root, "--mode", "open", "--force"]);
   check("legacy meshes add also records the mode as unchecked when forced",
@@ -995,7 +1002,8 @@ if (process.platform === "linux") {
     status.status === 4 && status.env?.error?.code === "OPERATION_PARTIAL" && broker?.state === "unknown" &&
       warning?.target?.root === awayRoot && warning?.target?.space === "away" && /member records are missing/.test(warning.message ?? "") &&
       status.env?.result?.selected?.code === "not-started" && /member records are missing/.test(status.env.result.selected.message ?? "") &&
-      status.env?.result?.hints?.some((hint: string) => hint.includes("COTAL_HOME set to the Cotal home the stack was started under")),
+      status.env?.result?.hints?.some((hint: string) => hint.includes("original stack member records")) &&
+      !status.env.result.hints.some((hint: string) => /down --(?:dry-run|yes)/.test(hint)),
     { status: status.status, broker, selected: status.env?.result?.selected, warnings: status.env?.warnings, error: status.env?.error, hints: status.env?.result?.hints });
   removePreparedSpace("away");
   await new Promise((done) => { awayManager.once("exit", done); awayManager.kill("SIGKILL"); });
@@ -1457,7 +1465,7 @@ if (process.platform === "linux") {
     setCurrent("moving");
     const moved = await json(["up", "--server", DEAD], after);
     check("a bare up in the moved folder refuses TARGET_UNAVAILABLE, exit 2, naming the gone folder and the step",
-      refused(moved, 2, "TARGET_UNAVAILABLE") && (moved.env?.error?.message ?? "").includes(`"moving" is prepared in ${before}, which no longer exists`) && (moved.env?.error?.remedy ?? "").includes("cotal space forget moving") && findMesh("main") === undefined && !existsSync(join(after, ".cotal", "auth")), shown(moved));
+      refused(moved, 2, "TARGET_UNAVAILABLE") && (moved.env?.error?.message ?? "").includes(`"moving" is prepared in ${before}, which no longer exists`) && moved.env?.error?.remedy?.startsWith("restore the original project folder at its recorded path, then repeat your startup command in that folder") === true && !moved.env.error.remedy.includes("space forget") && findMesh("main") === undefined && !existsSync(join(after, ".cotal", "auth")), shown(moved));
     const again = await json(["space", "create", "moving"], after);
     check("create there offers restoring the original folder before forgetting its space",
       refused(again, 2, "CONFLICT") && (again.env?.error?.message ?? "").endsWith("which no longer exists") && again.env?.error?.remedy === "restore the original project folder at its recorded path, or forget it with `cotal space forget moving`, then run this create again", shown(again));
@@ -1516,7 +1524,10 @@ if (process.platform === "linux") {
   removePreparedSpace("y".repeat(100));
   rmSync(earlier, { recursive: true, force: true });
   const add = await json(["space", "add", "demo", "--server", LIVE, "--root", root]);
-  check("adding a prepared name is CONFLICT, naming cotal up", refused(add, 2, "CONFLICT") && /cotal up/.test(add.env?.error?.remedy ?? "") && findMesh("demo") === undefined, shown(add));
+  const addPlain = await run(["space", "add", "demo", "--server", LIVE, "--root", root, "--plain"]);
+  for (const [format, advice] of [["--json", add.env?.error?.remedy ?? ""], ["--plain", addPlain.stderr]] as const) {
+    check(`adding a prepared name preserves ${format} on both recovery commands`, refused(add, 2, "CONFLICT") && addPlain.status === 2 && advice.includes(`--space demo ${format}\``) && advice.includes(`space forget demo ${format}\``) && findMesh("demo") === undefined, advice);
+  }
 
   const list = await json(["space"]);
   check("space lists it apart from the registrations", list.env?.result.prepared.some((p: { space: string; root: string }) => p.space === "demo" && p.root === fresh) && !list.env.result.items.some((s: { space: string }) => s.space === "demo"), list.env?.result);
@@ -1885,13 +1896,13 @@ if (process.platform === "linux") {
     { status: repairedComponents.status, health: repairedHealth, stderr: repairedComponents.stderr });
   unlinkSync(defaultSeed);
   // The stopped stack keeps its recorded address and effective broker inputs. A different --server
-  // or --host refuses before anything is written, naming the recorded value and the bare up
-  // that starts the stack there.
+  // or --host refuses before anything is written and names how to start at the recorded value.
   const recordedRoot = realpathSync(fresh), journalBefore = readFileSync(stackJournalPath(fresh), "utf8");
   const moved = await json(["up", "--detach", "--no-manager", "--server", `nats://127.0.0.1:${await freePort()}`], fresh);
-  check("up --server naming another address is CONFLICT, exit 2, naming the recorded address and bare cotal up from the root",
+  const retryAtRecorded = `repeat your original startup command from the same folder with \`--server ${server}\` and all other options unchanged`;
+  check("up --server naming another address is CONFLICT, exit 2, changing only the address in the retry",
     refused(moved, 2, "CONFLICT") && (moved.env?.error?.message ?? "").includes(`recorded at ${server}`) &&
-      moved.env?.error?.remedy === `run bare \`cotal up\` from ${recordedRoot} to start it at ${server}`, shown(moved));
+      moved.env?.error?.remedy === retryAtRecorded, shown(moved));
   // While another program holds the recorded address, bare up refuses too, so this refusal names that
   // address and the process of this account that listens there, and says no command moves the stack.
   const occupier = createServer();
@@ -1900,7 +1911,7 @@ if (process.platform === "linux") {
     const held = await json(["up", "--detach", "--no-manager", "--server", `nats://127.0.0.1:${await freePort()}`], fresh);
     check("...and while another program holds that address, it names the address and that process, and says no command moves the stack",
       refused(held, 2, "CONFLICT") && new RegExp(`a recorded stack is not moved to another address, and another process holds that address 127\\.0\\.0\\.1:${port}, where process ${process.pid} \\(\\S+\\) of this account listens$`).test(held.env?.error?.message ?? "") &&
-        held.env?.error?.remedy === `stop the process listening on 127.0.0.1:${port}, then run bare \`cotal up\` from ${recordedRoot}; no command moves a stack that ran to another address, so it starts only at ${server}`, shown(held));
+        held.env?.error?.remedy === `stop the process listening on 127.0.0.1:${port}, then ${retryAtRecorded}`, shown(held));
   } finally { await new Promise<void>((done) => occupier.close(() => done())); }
   // Omit --server to use the recorded address and reach the recorded-input comparison.
   const bound = await json(["up", "--detach", "--no-manager", "--host", "127.0.0.2"], fresh);

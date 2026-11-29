@@ -19,11 +19,11 @@
 import { execFile, spawnSync } from "node:child_process";
 import { openTelemetryIntake } from "./_telemetry-intake.js";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SMOKE_BROKER_TOKEN, assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox, skipSuite, type SmokeSandboxAnchor } from "@cotal-ai/smoke-kit";
-import { codeSpan, readManagerSeatCap } from "@cotal-ai/workspace";
+import { canonicalLocalProcessPath, codeSpan, MANAGER_PIDFILE, readManagerSeatCap } from "@cotal-ai/workspace";
 import { shellWord } from "../src/lib/endpoint-errors.js";
 
 if (process.platform !== "linux") skipSuite("the native manager child is Linux-only");
@@ -36,7 +36,7 @@ if (!existsSync(BIN)) {
 type Envelope = {
   outcome?: string;
   error?: { code: string; message: string; remedy?: string };
-  target?: { services?: { definition: string; instanceId: string }[] } | null;
+  target?: { services?: { definition: string; instanceId: string }[]; recordedState?: string; pid?: number | null } | null;
   result?: Record<string, unknown>;
 };
 type Instance = { definition: string; instanceId: string; pid?: number; observedProcess?: string };
@@ -87,6 +87,24 @@ try {
     }
   }
   const added = cotal("service", "add", "mgr", "--preset", "manager", "--root", root, "--runtime", "pty", "--space", space);
+  const pidFile = canonicalLocalProcessPath(MANAGER_PIDFILE, { root, space });
+  const marker = "private-invalid-pid";
+  for (const [kind, code, message] of [["empty", "LIFECYCLE_BLOCKED", "is empty"], ["malformed", "LIFECYCLE_BLOCKED", "valid PID"],
+    ["directory", "SCHEMA_INVALID", "is a directory"], ["unreadable", "PERMISSION_DENIED", "cannot be read"]] as const) {
+    if (kind === "unreadable" && process.getuid?.() === 0) continue;
+    if (kind === "directory") mkdirSync(pidFile);
+    else writeFileSync(pidFile, kind === "empty" ? "" : marker, { flag: "wx", mode: kind === "unreadable" ? 0 : 0o600 });
+    try {
+      const refused = cotal("service", "start", "mgr", "--space", space, "--json");
+      check(`saved manager: ${kind} PID record refuses before launch`, refused.status === (code === "SCHEMA_INVALID" ? 1 : 2) &&
+        refused.env?.outcome === "refused" && refused.env.error?.code === code && refused.env.error.message.includes(message) && !!refused.env.error.remedy &&
+        !refused.stdout.includes(marker) && refused.env.target?.recordedState === "failed" && refused.env.target.pid === null, shown(refused));
+    } finally {
+      if (kind === "unreadable") chmodSync(pidFile, 0o600);
+      if (kind === "directory") rmdirSync(pidFile);
+      else rmSync(pidFile);
+    }
+  }
   writeFileSync(join(root, ".cotal", "config.json"), JSON.stringify({ spawn: { env: ["TRUST_SERVICE_TEST"] } }));
   const blockedStart = cotal("service", "start", "mgr", "--space", space, "--json");
   const trustRemedy = `cotal trust ${root}`;
@@ -131,6 +149,10 @@ try {
   check("an ordinary retry from another folder names the requested stack",
     rooted.status === 2 && rooted.env?.error?.code === "LIFECYCLE_BLOCKED" && launcher !== undefined
       && rooted.env.error.remedy === `${stop}, then run ${codeSpan(`${launcher} up --space ${space} --root ${shellWord(root)} --json`)} again`, shown(rooted));
+  const pinnedStart = from(home, "up", "--root", root, "--space", space, "--server", server, "--json");
+  check("the service refusal retains the original startup when it also pins the broker address",
+    pinnedStart.status === 2 && pinnedStart.env?.error?.code === "LIFECYCLE_BLOCKED" &&
+      pinnedStart.env.error.remedy === `${stop}, then repeat your original startup command from the same folder with the same options`, shown(pinnedStart));
   const intake = await openTelemetryIntake();
   try {
     const measured = (words: string[]) => new Promise<{ status: unknown; stderr: string }>(resolve => {

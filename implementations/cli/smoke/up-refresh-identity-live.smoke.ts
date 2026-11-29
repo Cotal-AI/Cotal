@@ -74,7 +74,7 @@ async function makeFixture(label: string): Promise<Fixture> {
     home,
     root,
     server,
-    env: { ...rootEnv, HOME: home, COTAL_HOME: home, XDG_CONFIG_HOME: xdg, COTAL_SKIP_CONNECTOR_SEED: "1" },
+    env: { ...rootEnv, HOME: home, COTAL_HOME: home, XDG_CONFIG_HOME: xdg, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1" },
     sandbox,
   };
 }
@@ -471,12 +471,14 @@ async function preFieldWarning(): Promise<void> {
  *  mesh record and exits non-zero; the control is the same foreground `up` ended with SIGINT
  *  (the intended stop), which exits 0 and drops the record. */
 async function foregroundCrashKeepsRecord(): Promise<void> {
-  const fixture = await makeFixture("fg-crash");
+  const fixture = await makeFixture("fg crash");
+  const caller = join(scratch, "other-project");
+  for (const project of [caller, fixture.root]) mkdirSync(join(project, ".cotal"), { recursive: true, mode: 0o700 });
   process.env.COTAL_HOME = fixture.home;
   process.env.XDG_CONFIG_HOME = fixture.env.XDG_CONFIG_HOME;
   const { findMesh, readMaintenanceLockHolder } = await import("@cotal-ai/workspace");
   const space = "fg-crash";
-  const child = spawn(process.execPath, ["--import", TSX_LOADER, CLI, "up", "--foreground", "--open", "--server", fixture.server, "--space", space], { cwd: fixture.root, env: fixture.env, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(process.execPath, ["--import", TSX_LOADER, CLI, "up", "--root", fixture.root, "--foreground", "--open", "--server", fixture.server, "--space", space], { cwd: caller, env: fixture.env, stdio: ["ignore", "pipe", "pipe"] });
   let stdout = "";
   let stderr = "";
   child.stdout?.setEncoding("utf8");
@@ -509,8 +511,10 @@ async function foregroundCrashKeepsRecord(): Promise<void> {
     check("a killed broker makes the foreground `up` exit 5, a failed run's code, not Node's unsettled-await 13", exitCode === 5, { exitCode, stdout, stderr });
     check("...stderr names 'exited unexpectedly'", /exited unexpectedly/.test(stderr), stderr);
     check("...and 'stays recorded'", /stays recorded/.test(stderr), stderr);
-    check("...and the repair command naming this space", stderr.includes(`cotal up --server ${fixture.server} --space ${space}`), stderr);
-    check("...in the recorded mesh's whole line, with no claim that the exit came before the record", stderr.includes(`✗ nats-server exited unexpectedly (signal SIGKILL); the mesh "${space}" stays recorded (\`cotal meshes\` lists it offline); log: see the terminal output above; repair: \`cotal up --server ${fixture.server} --space ${space}\``) && !stderr.includes("before the mesh"), stderr);
+    const prefix = /\(`([^`\n]+) meshes` lists it offline\)/.exec(stderr)?.[1];
+    const repair = `${prefix} up --foreground --server ${fixture.server} --space ${space} --root ${shellWord(fixture.root)}`;
+    check("...and the foreground repair command naming the same broker, space and project from the calling folder", stderr.includes(repair), stderr);
+    check("...in the recorded mesh's whole line, with no claim that the exit came before the record", stderr.includes(`✗ nats-server exited unexpectedly (signal SIGKILL); the mesh "${space}" stays recorded (\`${prefix} meshes\` lists it offline); log: see the terminal output above; repair: \`${repair}\``) && !stderr.includes("before the mesh"), stderr);
     const meshes = cotal(fixture, ["meshes"]);
     check("`cotal meshes` tags the crashed mesh offline", new RegExp(`${space}[^\n]*offline`).test(`${meshes.stdout}`), meshes.stdout);
 

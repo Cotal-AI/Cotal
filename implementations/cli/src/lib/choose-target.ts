@@ -6,7 +6,7 @@ import { displayCmd } from "./self-exec.js";
 
 /** Inventory is machine-wide: carry only its output mode, never the refused target. */
 export function spaceInventoryCommand(presentation: Presentation): string {
-  return codeSpan(`cotal space${presentation === "rich" ? "" : ` --${presentation}`}`);
+  return codeSpan(`${displayCmd({ fromAnyFolder: true })} space${presentation === "rich" ? "" : ` --${presentation}`}`);
 }
 
 /** List spaces for an unknown explicit target, or offer each registered choice for an ambiguous one. */

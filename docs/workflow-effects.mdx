@@ -119,8 +119,17 @@ pause expires and refuses a relay already past it. The seat calls `cotal_describ
 `manager`, then `cotal_invoke` with `endpoint: "manager"`, `command: "run-answer"`, `self: true`
 and `args` containing the relayed `runId`, `stepKey` and requested `value`. This uses the native
 connection's own identity even when the harness strips the shell's mesh environment. It needs no
-`run` grant or `run-status` read. Answer before ending the host turn. `cotal_yield` submits no
-answer value and can withdraw the pending relay that authorizes a baseline answer.
+`run` grant or `run-status` read. On a user-auth mesh, a managed seat with its own bearer command
+sends a matching pending ask answer to the manager instance that delivered the relay. If that
+instance cannot accept the answer, the seat's answer is refused and is not sent to another manager.
+While the manager still drives the run, an `ask` with no conforming answer by its deadline fails
+with `L4006`. If the manager stops, the drive is released if it reaches its next step during
+shutdown. If it is still waiting, the run keeps its `running` record, as described in
+[workflow operations](workflow-operations.mdx). A replacement with a different instance ID cannot
+take that run back, so it stays parked.
+Seats that use a host-provided bearer keep the unpinned manager route. Answer before ending the
+host turn. `cotal_yield` submits no answer value and can withdraw the pending relay that authorizes
+a baseline answer.
 The manager records the authenticated caller as the answerer. A spawned seat's
 baseline credential carries only the self-targeted `run-answer` row, and the manager accepts it only
 for the open ask or escalation relayed to that exact incarnation. It cannot answer another seat's
@@ -302,8 +311,12 @@ handle, re-describes and re-issues, for a bounded number of attempts; after them
 surfaces as the effect's own failure and still states that nothing ran. A spawn that names a
 `placement` addresses one instance by name, so a refusal from it is that incarnation answering
 about itself and is never re-issued. When the spawn also names `cwd`, that manager resolves the
-existing absolute directory to its canonical host path before accepting the spawn. A missing,
-relative or non-directory path refuses with no seat and never falls back to the manager workspace.
+existing absolute directory to its canonical host path before accepting the spawn. If the directory
+lookup times out without an answer, the run repeats that lookup once on the same manager. The
+lookup has up to two 30-second waits, after up to 10 seconds to describe the manager. Cancellation
+stops an in-flight directory wait without submitting the spawn. The run does not repeat the spawn
+submission. A missing, relative or non-directory path refuses with no seat and never falls back to
+the manager workspace.
 One hosted run may name one placement instance; a program naming several is refused instead of
 widening one run credential across hosts. The run's spawn names its run, so on a static mesh the
 placed manager reads the run's admission and revocation marker and bounds the helper as the hosting

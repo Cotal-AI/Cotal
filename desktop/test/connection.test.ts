@@ -8,7 +8,7 @@ import type { Frame, Request } from "../src/model.ts";
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom");
 
-test("launch readiness, application retry and polling follow the selected space", async () => {
+test("launch readiness, connector recovery and polling follow the selected space", async () => {
   const output = await build({ root: fileURLToPath(new URL("..", import.meta.url)), logLevel: "silent", build: { write: false } });
   assert.ok(!Array.isArray(output) && "output" in output);
   const bundle = output.output.find((file) => file.type === "chunk" && file.isEntry);
@@ -60,15 +60,21 @@ test("launch readiness, application retry and polling follow the selected space"
         case "spaces": result = { spaces: ["first", "second"].map((space) => ({ space, catalogId: `sp_${space}`, mode: "user", idp: "https://example.com/auth" })) }; break;
         case "setup": {
           callbacks.get(args.onEvent!.id)!({ index: 0, message: { v: 1, event: "setup-progress", line: "connectors: 0 available", progress: { step: "applications", outcome: approved ? "available" : "unavailable", detail: "inventory", applications: ["Claude Code", "Codex"] } } satisfies Frame });
-          if (!approved) return { v: 1, event: "result", ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", message: "no available connector in the hosted Manager's environment", native: { code: "NO_AVAILABLE_CONNECTOR" }, remedy: "install Claude Code or Codex and choose Check again" } };
+          if (!approved) {
+            states.set(req.space!, "disconnected");
+            return { v: 1, event: "result", ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", message: "no available connector in the hosted Manager's environment", native: { code: "NO_AVAILABLE_CONNECTOR" }, remedy: "install Claude Code or Codex" } };
+          }
           const manager = { space: req.space, state: "answering", instanceId: "test-manager", connectors: [{ state: "available" }] };
           managers.set(req.space!, manager); states.set(req.space!, "connected"); result = { launchReady: true, manager, state: "approval-pending" }; break;
         }
         case "service-disconnect": managers.delete(req.space!); states.set(req.space!, "disconnected"); result = { state: "disconnected" }; break;
         case "service-status": {
-          result = { state: states.get(req.space!) };
+          result = { space: req.space, state: states.get(req.space!), manager: managers.get(req.space!) };
           break;
         }
+        case "agent-apps": result = { management: "service", apps: [] }; break;
+        // Repair reads a plan; nothing here needs fixing once the agent host answers.
+        case "repair-plan": result = { digest: "0".repeat(64), steps: [] }; break;
         default: throw new Error(`Unexpected request ${req.op}`);
       }
       if (req.op === holdOperation) {
@@ -83,7 +89,7 @@ test("launch readiness, application retry and polling follow the selected space"
   };
   const button = (id: string) => doc.getElementById(id) as HTMLButtonElement;
   const title = () => doc.getElementById("connection-title")!.textContent;
-  const disconnectedTitle = () => doc.getElementById("connected-panel")!.hidden ? "Ready to connect" : managers.size ? "This computer is connected" : "Spaces using this computer";
+  const disconnectedTitle = () => doc.getElementById("connected-panel")!.hidden ? "Ready to connect" : managers.size ? "This computer is connected" : "This computer is not set up";
   const settle = async () => { for (let i = 0; i < 30; i++) await new Promise<void>((resolve) => setImmediate(resolve)); };
   const select = async (space: string) => {
     (doc.getElementById("space") as HTMLSelectElement).value = space;
@@ -110,19 +116,26 @@ test("launch readiness, application retry and polling follow the selected space"
     button("connect").click();
     await settle();
     assert.equal(title(), "No agent app is installed");
-    assert.equal(button("connect").disabled, false, "application discovery can be retried");
-    assert.equal(button("connect").textContent, "Check again");
+    assert.equal(button("recover").textContent, "Set up agent apps");
     assert.match(doc.getElementById("refusal-detail")!.textContent!, /Claude Code or Codex/);
     await tick!();
     assert.equal(title(), "No agent app is installed");
     await select("second");
     assert.equal(title(), disconnectedTitle());
     await select("first");
+    states.set("first", "disconnected");
+    managers.set("first", { space: "first", state: "answering", instanceId: "test-manager", connectors: [] });
+    await tick!();
     assert.equal(title(), "No agent app is installed");
+    button("recover").click(); await settle();
+    assert.equal(doc.getElementById("apps-panel")!.hidden, false);
     approved = true;
-    button("connect").click();
+    managers.set("first", { space: "first", state: "answering", instanceId: "test-manager", connectors: [{ state: "available" }] });
+    states.set("first", "connected");
+    button("view-connection").click();
     await settle();
     assert.equal(title(), "This computer is connected");
+    assert.equal(calls.filter(call => call.op === "setup").length, 1, "return observes recovery without replaying setup");
     button("dashboard").click(); await settle();
     assert.equal(browserUrls.at(-1), "https://example.com/machines?space=sp_first&machine=test-manager");
     assert.equal(button("connect").disabled, true);
@@ -202,8 +215,16 @@ test("launch readiness, application retry and polling follow the selected space"
     await releaseBeforeReselect();
     assert.equal(title(), disconnectedTitle(), "returning to the same space does not revive an old refresh");
     assert.equal(button("connect").disabled, false);
-    daemonVersion = "older";
+    managers.set("first", { space: "first", state: "refused", reason: "The space could not be verified.", next: "Run cotal daemon restart" });
     button("refresh").click(); await settle();
+    assert.equal(doc.getElementById("refusal-detail")!.textContent, "MANAGER_UNAVAILABLE\nThe agent host for this space stopped. The background service said: The space could not be verified.", "Details keeps the reason after a plain sentence, never the terminal next step");
+    managers.delete("first");
+    daemonVersion = "older";
+    // The agent host's card offers Repair. Repair finds nothing to fix once it answers again, and its
+    // Done reads status afresh, which shows the version mismatch.
+    button("recover").click(); await settle();
+    assert.equal(button("repair-apply").textContent, "Done");
+    button("repair-apply").click(); await settle();
     assert.equal(button("connect").disabled, false, "an app replacement keeps stock setup available");
     assert.equal(title(), "Cotal was updated");
   } finally { win.close(); }
@@ -463,7 +484,8 @@ test("a set-up computer that loses its network stays on its screen and never run
     pushStatus!(statusFor("offline"));
     await settle();
     assert.equal(doc.getElementById("connection-title")!.textContent, "No internet connection", "the window names the lost connection");
-    assert.equal(doc.getElementById("tray-label")!.textContent, "Offline", "the pill names the lost connection");
+    assert.equal(doc.getElementById("sidebar-status-word")!.textContent, "Offline", "the sidebar names the lost connection");
+    assert.equal(doc.getElementById("sidebar-status-dot")!.dataset.tone, "problem");
     assert.equal(doc.querySelector("#journey")!.closest(".app") ? doc.querySelector(".app")!.classList.contains("later-open") : true, true, "the setup steps stay hidden");
     assert.equal(doc.getElementById("recovery-panel")!.hidden, true, "Try again is not offered for a lost connection");
     assert.deepEqual(tray.at(-1), { connected: false, label: "Offline" }, "the tray tooltip uses the pill's words");
@@ -500,7 +522,7 @@ test("another installation's service offers no setup button and no command line"
       const ready = { state: "ready", version: "0.164.15", managers: [{ space: "first", state: "answering", instanceId: "m1", connectors: [{ agent: "claude", state: "available" }] }], account: { mode: "account", hostSupport: "supported", spaces: [{ space: "first", desired: true, observed: "connected" }] } };
       if (req.op === "about") return { v: 1, event: "result", ok: true, result: { machine: "test", version: "0.164.15", platform: "darwin", arch: "arm64", memoryBytes: 0 } };
       if (req.op === "status") return calls.filter(call => call.op === "status").length > 2
-        ? { v: 1, event: "result", ok: false, error: { code: "CONFLICT", message: "the background service was set up by another Cotal installation, so this one cannot refresh it", remedy: "run setup from /usr/local/lib/node_modules/cotal-ai/bin/cotal.js" } }
+        ? { v: 1, event: "result", ok: false, error: { code: "CONFLICT", message: "the background service was set up by another Cotal installation, so this one cannot refresh it", remedy: "run setup from /usr/local/lib/node_modules/cotal-ai/bin/cotal.js", native: { code: "ANOTHER_INSTALLATION", detail: { owner: { kind: "cli" } } } } }
         : { v: 1, event: "result", ok: true, result: ready };
       if (req.op === "status-watch") return await new Promise<Frame>(() => {});
       if (req.op === "spaces") return { v: 1, event: "result", ok: true, result: { signedInProviders: ["https://cloud.cotal.ai/api/auth"], spaces: [{ space: "first", label: "First", mode: "user", idp: "https://cloud.cotal.ai/api/auth", catalogId: "sp_first", kind: "team", role: "owner" }] } };
@@ -513,11 +535,9 @@ test("another installation's service offers no setup button and no command line"
     await settle();
     doc.getElementById("refresh")!.click();
     await settle();
-    assert.equal(doc.getElementById("connection-title")!.textContent, "Another Cotal installation runs the background service");
-    assert.equal(doc.getElementById("recover")!.hidden, true, "Try again and Connect are not offered");
+    assert.equal(doc.getElementById("connection-title")!.textContent, "Another copy of Cotal runs the background service");
+    assert.equal(doc.getElementById("recover")!.textContent, "Repair", "Repair, not Try again or Connect, is the one button");
     assert.equal(/\/usr\/local|bin\/cotal|`/.test(doc.getElementById("refusal-detail")!.textContent ?? ""), false, "Details shows no command line");
-    doc.getElementById("recover")!.click();
-    await settle();
     assert.equal(calls.filter(call => call.op === "setup").length, 0, "nothing runs setup again");
   } finally { win.close(); }
 });

@@ -1,6 +1,6 @@
 import type { Readable, Writable } from "node:stream";
 import { BASELINE_LIFECYCLE_ENDPOINT, findCommand, invokeCommand, registry, resolveService, type Command, type Presence } from "@cotal-ai/core";
-import { CommandFailure, DEFAULT_MANAGER_NAME, brokerAddressForDisplay, codeSpan, instanceIdShaped, isCommandFailure, isConnectRefusal, isWorkspaceTargetError, renderReport, resolveMeshTarget, type Connection, resolveControlTarget, type ControlAuth } from "@cotal-ai/workspace";
+import { CommandFailure, DEFAULT_MANAGER_NAME, brokerAddressForDisplay, codeSpan, instanceIdShaped, isCommandFailure, isConnectRefusal, isMeshRegistryError, isWorkspaceTargetError, renderReport, resolveMeshTarget, type Connection, resolveControlTarget, type ControlAuth } from "@cotal-ai/workspace";
 import { cliControl, onInstance, onInstanceId, onRetry, type ManagerRetry } from "./control.js";
 import { targetWords } from "./confirmation-required.js";
 import { openEndpointConnection } from "./endpoint-client.js";
@@ -69,10 +69,13 @@ export class AgentManagerUnsettled extends CommandFailure {
 const targetFlags = (values: { space?: unknown; server?: unknown }) =>
   ({ ...(typeof values.space === "string" ? { space: values.space } : {}), ...(typeof values.server === "string" ? { server: values.server } : {}) });
 
-export function managerRosterHint(values: { space?: unknown; server?: unknown }, rosterCommand?: string): string {
+type RosterOptions = { space?: unknown; server?: unknown; json?: unknown; plain?: unknown };
+
+export function managerRosterHint(values: RosterOptions, rosterCommand?: string): string {
   const flags = targetFlags(values);
+  const output = values.json === true ? " --json" : values.plain === true ? " --plain" : "";
   return flags.server !== undefined && brokerAddressForDisplay(flags.server) !== flags.server
-    ? "the roster for the same broker" : codeSpan(rosterCommand ?? `cotal ps${targetWords(flags)}`);
+    ? "the roster for the same broker" : codeSpan(rosterCommand ?? `cotal ps${output}${targetWords(flags)}`);
 }
 
 /** Your live managers on the user-auth mesh `flags` resolve to, as presence shows them. */
@@ -94,14 +97,15 @@ async function yourLiveManagers(flags: { space?: string; server?: string }): Pro
  * candidates. On a static or open mesh a manager's presence does not carry its instance id, so a
  * name is refused there and the instance id is asked for.
  */
-export async function managerPin(values: { on?: unknown; space?: unknown; server?: unknown }, verb: ManagerRetry, rosterCommand?: string): Promise<string | undefined> {
+export async function managerPin(values: RosterOptions & { on?: unknown }, verb: ManagerRetry, rosterCommand?: string): Promise<string | undefined> {
   if (values.on === undefined) return undefined;
   const flags = targetFlags(values);
-  const roster = managerRosterHint(flags, rosterCommand);
+  const roster = managerRosterHint(values, rosterCommand);
   const on = onInstance(String(values.on), verb, roster);
   if (on === undefined || instanceIdShaped(on)) return on;
   let mode: string | undefined;
-  try { mode = resolveMeshTarget(process.cwd(), flags).mode; } catch { /* not a registered mesh: only an instance id can pin */ }
+  try { mode = resolveMeshTarget(process.cwd(), flags).mode; }
+  catch (error) { if (isMeshRegistryError(error)) throw error; }
   if (mode !== "user") {
     try { onInstanceId(on, verb, roster); } catch (error) {
       throw new CommandFailure("refused", "USAGE_INVALID", `${(error as Error).message}. A manager's name or host is taken only on a user-auth mesh`, {
@@ -197,9 +201,15 @@ export async function whereAgentRuns(values: { space?: unknown; server?: unknown
   return { runsOn: null, custodian: kept ? found(kept) : null };
 }
 
-/** Whether presence on the mesh `values` resolve to shows a live peer named `name`. */
-export async function nameOnline(values: { space?: unknown; server?: unknown }, name: string): Promise<boolean> {
-  return (await rosterOf(targetFlags(values))).some((p) => p.card.name === name && p.status !== "offline");
+/** Whether presence shows a running or sleeping holder of this name. */
+export async function namePresence(values: { space?: unknown; server?: unknown }, name: string, lifecycleUid?: string): Promise<"online" | "asleep" | undefined> {
+  let online = false;
+  for (const p of await rosterOf(targetFlags(values))) {
+    if (p.status === "offline") continue;
+    if (p.status === "asleep" && (p.card.name === name || (lifecycleUid !== undefined && p.lifecycleUid === lifecycleUid))) return "asleep";
+    if (p.card.name === name && p.status !== "asleep") online = true;
+  }
+  return online ? "online" : undefined;
 }
 
 /** `argv` with `--on` set to `selector`, replacing a `--on` it already holds. `--on` goes before a
