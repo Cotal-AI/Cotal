@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:http";
 import { saveIdpSession, requestAccountMachine } from "@cotal-ai/auth";
-import { remoteManagerClient } from "@cotal-ai/manager";
+import { remoteManagerClient, type ComputerVitals } from "@cotal-ai/manager";
 import { daemonPathsFor } from "../daemon/endpoint.js";
 import { serveDaemon } from "../daemon/server.js";
 import { queryDaemon } from "../daemon/client.js";
@@ -39,7 +39,7 @@ renameSync(`${identityFile}.original`, identityFile);
 console.log("ok recorded Manager selection is read-only and refuses corrupt or linked records");
 const machineHome = process.env.COTAL_HOME;
 const runtime = join(root, "rt"); mkdirSync(runtime, { mode: 0o700 });
-let registration: Record<string, unknown> | undefined;
+let registration: (Record<string, unknown> & { vitals?: ComputerVitals }) | undefined;
 let malformed = false;
 let mode = 200, puts = 0, gets = 0;
 let revision = 1;
@@ -55,7 +55,7 @@ const fixture = createServer((req, res) => {
   if (req.method === "PUT") {
     let body = "";
     req.on("data", chunk => { body += String(chunk); });
-    req.on("end", () => { assert.ok(Buffer.byteLength(body) <= 16384); registration = JSON.parse(body) as Record<string, unknown>; });
+    req.on("end", () => { assert.ok(Buffer.byteLength(body) <= 16384); registration = JSON.parse(body) as typeof registration; });
     puts++;
     persistedBeforePut = readdirSync(join(machineHome, "daemon", "accounts"), { recursive: true }).some(path => String(path).endsWith("computer.json"));
     if (mode === 404) { res.writeHead(404); res.end("{}"); return; }
@@ -83,28 +83,41 @@ async function until(test: () => boolean, label: string) {
 try {
   await until(() => gets > 0 && daemon.status().account?.desiredRevision === 1, "registered and applied complete desired set");
   assert.ok(persistedBeforePut);
-  assert.equal(registration?.vitals, undefined, "initial registration does not wait for sampling");
-  assert.deepEqual(registration?.managerStartFailures, [], "no failure is an explicit empty list");
+  const initialRegistration = registration;
+  assert.equal(initialRegistration?.vitals, undefined, "initial registration does not wait for sampling");
+  assert.deepEqual(initialRegistration?.managerStartFailures, [], "no failure is an explicit empty list");
   await until(() => !!daemon.status().vitals, "background sample becomes available");
+  const beforeVitals = daemon.status().vitals;
+  assert.ok(beforeVitals);
   await promisify(execFile)(process.execPath, ["--import", "tsx", "bin/cotal.ts", "daemon", "name", "sample-ready", "--daemon-home", machineHome], { env: { ...process.env, COTAL_HOME: join(root, "cli-cotal"), XDG_RUNTIME_DIR: runtime } });
   await until(() => !!registration?.vitals, "next registration carries cached sample");
-  assert.ok(registration);
-  assert.deepEqual(registration.vitals, daemon.status().vitals, "status exposes the sent sample");
+  const sentVitals = registration?.vitals;
+  assert.ok(sentVitals);
+  const after = daemon.status().vitals;
+  assert.ok(after);
+  const sentAt = Date.parse(sentVitals.sampledAt);
+  const beforeAt = Date.parse(beforeVitals.sampledAt);
+  const afterAt = Date.parse(after.sampledAt);
+  assert.ok(beforeAt <= sentAt && sentAt <= afterAt, "sent sample falls within the status sample window");
+  if (sentAt === beforeAt) assert.deepEqual(sentVitals, beforeVitals, "sent sample matches the earlier status sample at the same timestamp");
+  if (sentAt === afterAt) assert.deepEqual(sentVitals, after, "sent sample matches the later status sample at the same timestamp");
+  for (const sample of [sentVitals, after]) {
+    assert.ok(Number.isFinite(Date.parse(sample.sampledAt)));
+    assert.ok(sample.cpu.logicalCount > 0 && Number.isSafeInteger(sample.cpu.logicalCount));
+    assert.ok(sample.cpu.utilisationPercent >= 0 && sample.cpu.utilisationPercent <= 100);
+    assert.ok(sample.cpu.intervalMs > 0);
+    assert.ok(Number.isSafeInteger(sample.uptimeSeconds) && sample.uptimeSeconds >= 0);
+    for (const value of [sample.memory.totalBytes, sample.memory.availableBytes, ...sample.filesystems.flatMap(fs => [fs.totalBytes, fs.freeBytes])]) assert.ok(Number.isSafeInteger(value) && value >= 0);
+    assert.ok(sample.memory.availableBytes <= sample.memory.totalBytes);
+    assert.ok(sample.filesystems.length > 0 && sample.filesystems.length <= 128);
+    for (const fs of sample.filesystems) { assert.ok(fs.freeBytes <= fs.totalBytes); assert.ok(Buffer.byteLength(fs.mount) <= 1024); }
+    assert.deepEqual(Object.keys(sample).sort(), ["cpu", "filesystems", "memory", "sampledAt", "uptimeSeconds"]);
+  }
   const { stdout: humanStatus } = await promisify(execFile)(process.execPath, ["--import", "tsx", "bin/cotal.ts", "daemon", "status", "--daemon-home", machineHome], { env: { ...process.env, COTAL_HOME: join(root, "cli-cotal"), XDG_RUNTIME_DIR: runtime } });
   assert.match(humanStatus, /\d+\.\d GiB free \/ \d+\.\d GiB total \(\d+\.\d% used\)/);
   assert.match(humanStatus, /System uptime:\s+\d+ days \d+ hours/);
   console.log("ok real CLI status renders GiB, used percentage and days/hours");
-  const vitals = daemon.status().vitals!;
-  assert.ok(Number.isFinite(Date.parse(vitals.sampledAt)));
-  assert.ok(vitals.cpu.logicalCount > 0 && Number.isSafeInteger(vitals.cpu.logicalCount));
-  assert.ok(vitals.cpu.utilisationPercent >= 0 && vitals.cpu.utilisationPercent <= 100);
-  assert.ok(vitals.cpu.intervalMs > 0);
-  assert.ok(Number.isSafeInteger(vitals.uptimeSeconds) && vitals.uptimeSeconds >= 0);
-  for (const value of [vitals.memory.totalBytes, vitals.memory.availableBytes, ...vitals.filesystems.flatMap(fs => [fs.totalBytes, fs.freeBytes])]) assert.ok(Number.isSafeInteger(value) && value >= 0);
-  assert.ok(vitals.memory.availableBytes <= vitals.memory.totalBytes);
-  assert.ok(vitals.filesystems.length > 0 && vitals.filesystems.length <= 128);
-  for (const fs of vitals.filesystems) { assert.ok(fs.freeBytes <= fs.totalBytes); assert.ok(Buffer.byteLength(fs.mount) <= 1024); }
-  assert.deepEqual(Object.keys(vitals).sort(), ["cpu", "filesystems", "memory", "sampledAt", "uptimeSeconds"]);
+  const vitals = after;
   const identity = daemon.status().account!.machineId!;
   const managers = Array.from({ length: 100 }, (_, i) => ({ spaceId: `space-${i}`, instanceId: `00000000-0000-4000-8000-${String(i).padStart(12, "0")}` }));
   await requestAccountMachine({ dir: machineHome, idpUrl, machineId: identity, method: "PUT", metadata: { name: "capacity", platform: "linux", daemonVersion: "test", managers, vitals } });
