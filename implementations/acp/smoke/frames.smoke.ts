@@ -212,6 +212,28 @@ check("frameOf ignores a frame that another sender put on an agent's event chann
   check("Hermes's terminal and search_files read by kind", hTerm.kind === "execute" && hTerm.title === "echo ok" && hSearch.kind === "search", [hTerm, hSearch]);
 }
 
+// A seat's own view (SPEC 13.19) draws the call; the tables draw a frame with none.
+{
+  const drawn = (harness: string, id: string, name: string, args: unknown, cotal: unknown, at: number) => {
+    const fm = new FrameMapper(harness, "/w");
+    fm.map(frame([{ type: "TOOL_CALL_ARGS", toolCallId: id, delta: JSON.stringify(args), ...(cotal === undefined ? {} : { cotal }) }], { plane: "payloads", seq: at }));
+    return fm.map(frame([{ type: "TOOL_CALL_START", toolCallId: id, toolCallName: name }], { seq: at })).updates[0] as unknown as Record<string, unknown>;
+  };
+  const seatView = { kind: "edit", title: "Edit src/v.ts", locations: [{ path: "src/v.ts", line: 3 }], diffs: [{ path: "src/v.ts", oldText: "a", newText: "b" }] };
+  const fromSeat = drawn("some-harness-no-table-names", "sv1", "custom_edit", { anything: 1 }, { view: seatView }, 2001);
+  check("a seat's view draws a call no table names, its paths in the seat's folder",
+    fromSeat.kind === "edit" && fromSeat.title === "Edit /w/src/v.ts" && JSON.stringify(fromSeat.locations) === JSON.stringify([{ path: "/w/src/v.ts", line: 3 }]) &&
+      JSON.stringify(fromSeat.content) === JSON.stringify([{ type: "diff", path: "/w/src/v.ts", oldText: "a", newText: "b" }]), fromSeat);
+  const bad = drawn("jcode", "sv2", "bash", { command: "ls" }, { view: { kind: "browse", title: "x" } }, 2002);
+  check("a view outside the closed shape is ignored and the table draws the call", bad.kind === "execute" && bad.title === "ls", bad);
+  const none = drawn("claude", "sv3", "Bash", { command: "npm test" }, undefined, 2003);
+  check("a frame with no view, from an older seat, is drawn by the table as before", none.kind === "execute" && none.title === "npm test", none);
+  const fm = new FrameMapper("claude", "/w");
+  fm.map(frame([{ type: "TOOL_CALL_START", toolCallId: "sv4", toolCallName: "TodoWrite" }], { seq: 2004 }));
+  const planned = fm.map(frame([{ type: "TOOL_CALL_ARGS", toolCallId: "sv4", delta: JSON.stringify({ todos: [{ content: "ship", status: "pending" }] }), cotal: { view: { kind: "other", title: "x" } } }], { plane: "payloads", seq: 2004 })).updates;
+  check("a to-do tool stays the session's plan even beside a view", planned.length === 1 && (planned[0] as { sessionUpdate?: string }).sessionUpdate === "plan", planned);
+}
+
 // A patch envelope as diffs.
 {
   const diffs = patchDiffs(["*** Begin Patch", "*** Update File: a.ts", "@@", " keep", "-old", "+new", "*** Add File: b.ts", "+fresh", "*** Delete File: c.ts", "*** End Patch"].join("\n"));
