@@ -1159,7 +1159,7 @@ export async function runStoppedDaemonLogout(opts: {
       exclusion = excludeLifetime(paths.lock);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException)?.code;
-      const permBlocked = (fixPermissions || localOnly) && (code === "EACCES" || code === "EPERM" || code === "ENOTDIR" || code === "ENOENT" || (error instanceof EndpointRefusal && error.code === "PERMISSION_DENIED"));
+      const permBlocked = (fixPermissions || localOnly) && (code === "EACCES" || code === "EPERM" || code === "ENOTDIR" || code === "ENOENT");
       if (!permBlocked) {
         const mapped = otherRuntimeRefusal(error, paths, daemonHome);
         if (mapped !== error && mapped instanceof EndpointRefusal) {
