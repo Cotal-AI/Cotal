@@ -25,7 +25,7 @@ export function parseDarwinMounts(text: string): Mount[] {
  *  nothing is called temporary on a guess. */
 export function readMounts(platform: NodeJS.Platform = process.platform): Mount[] {
   if (platform !== "darwin") return [];
-  try { return parseDarwinMounts(execFileSync("/sbin/mount", [], { encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "ignore"] })); }
+  try { return parseDarwinMounts(execFileSync("/sbin/mount", [], { encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "ignore"], windowsHide: true })); }
   catch { return []; }
 }
 
