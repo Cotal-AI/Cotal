@@ -17,7 +17,7 @@
 // websocket at all, they are fetched over the loopback HTTP endpoint named in its own
 // `-c mcp_servers.cotal.url` with the bearer token from its env. That is what makes the
 // smoke exercise the same path a TUI-initiated turn takes.
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { WebSocketServer } from "ws";
@@ -33,21 +33,42 @@ const journal = (entry) => {
 const argv = process.argv.slice(2);
 journal({ ev: "argv", argv, pid: process.pid });
 
-if (argv[0] === "plugin" && argv[1] === "list") {
-  if (argv.length !== 4 || argv[2] !== "--marketplace" || argv[3] !== "cotal-mesh") {
-    console.error("Expected plugin list scoped to the cotal-mesh marketplace");
-    process.exit(1);
+/** Model the marketplace registration and the cache Codex exposes to later plugin commands. */
+async function pluginCommand() {
+  const home = process.env.CODEX_HOME;
+  const registration = join(home, "fixture-marketplace");
+  const market = existsSync(registration) ? readFileSync(registration, "utf8") : undefined;
+  const cache = join(home, "plugins/cache/cotal-mesh/cotal");
+  journal({ ev: "plugin-route", source: process.env.FAKE_CODEX_SOURCE, argv });
+  const command = argv.join(" ");
+  if (command === "plugin marketplace list") {
+    if (market) console.log("cotal-mesh");
+  } else if (command === "plugin marketplace list --json") {
+    console.log(JSON.stringify({ marketplaces: market ? [{ name: "cotal-mesh", root: market }] : [] }));
+  } else if (command.startsWith("plugin marketplace add ")) {
+    writeFileSync(registration, argv[3]);
+  } else if (command === "plugin add cotal@cotal-mesh" && market) {
+    const plugin = join(market, "plugins/cotal");
+    const { version } = JSON.parse(readFileSync(join(plugin, ".codex-plugin/plugin.json"), "utf8"));
+    mkdirSync(cache, { recursive: true });
+    cpSync(plugin, join(cache, version), { recursive: true });
+  } else if (command === "plugin list --marketplace cotal-mesh") {
+    const version = existsSync(cache) ? readdirSync(cache).sort().at(-1) : undefined;
+    const output = process.env.FAKE_CODEX_LARGE_PLUGIN_LIST === "1"
+      ? "noise\n".repeat(700_000) + "cotal@cotal-mesh  installed, enabled  0.164.0+fixture\n"
+      : version ? `cotal@cotal-mesh  installed, enabled  ${version}\n` : "No plugins found in marketplace `cotal-mesh`.\n";
+    await new Promise((resolve) => process.stdout.write(output, resolve));
+  } else {
+    console.error("Unexpected Codex plugin command: " + command);
+    process.exitCode = 1;
   }
-  const output = process.env.FAKE_CODEX_LARGE_PLUGIN_LIST === "1"
-    ? "noise\n".repeat(700_000) + "cotal@cotal-mesh  installed, enabled  0.164.0+fixture\n"
-    : "No plugins found in marketplace `cotal-mesh`.\n";
-  await new Promise((resolve) => process.stdout.write(output, resolve));
-  process.exit(0);
 }
 
-if (argv.join(" ") === "plugin marketplace list --json") {
-  await new Promise((resolve) => process.stdout.write('{"marketplaces":[]}\n', resolve));
-  process.exit(0);
+if (argv[0] === "plugin") {
+  await pluginCommand();
+  await new Promise((resolve) => process.stdout.write("", resolve));
+  await new Promise((resolve) => process.stderr.write("", resolve));
+  process.exit(process.exitCode ?? 0);
 }
 
 // `codex resume --remote …` is the TUI, not the app-server. Journal how the host invoked it (the
