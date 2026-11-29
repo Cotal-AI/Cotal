@@ -45,6 +45,7 @@ import {
   PREFERENCE_KEYS,
   preparedNeverStarted,
   presentationOf,
+  processStopped,
   stackJournalPath,
   readRenewalRecord,
   recordOperationSpace,
@@ -954,8 +955,9 @@ async function readStackManager(target: MeshTarget, services: OwnedServiceStatus
   if (!row?.pid) return undefined;
   const pin = target.mode === "user" ? localManagerInstanceId(target.root, target.space) : row.nativeEndpoint?.instanceId;
   if (target.mode === "user" && pin === undefined) return { instanceId: row.instanceId, pid: row.pid, endpoint: "unchecked" };
+  const suspended = processStopped(row.pid);
   const { endpoint } = await managerEndpoint(target, pin);
-  return { instanceId: row.instanceId, pid: row.pid, endpoint };
+  return { instanceId: row.instanceId, pid: row.pid, endpoint, ...(suspended && endpoint === "not-answering" && processStopped(row.pid) ? { suspended: true } : {}) };
 }
 
 /** The delivery row's responder detail (#1576). An unbound responder is not a footnote about a

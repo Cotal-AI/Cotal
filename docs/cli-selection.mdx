@@ -940,9 +940,11 @@ as an `up`, so the warning calls either one a stack start.
 A running `stack-manager` gets one
 probe of its manager endpoint, and the selected space's `Manager` row reads `answering`,
 `not answering · stack-manager pid <pid>`, or `endpoint not checked` when the probe could not be
-made or another manager instance answered. A manager that does not answer puts `kill -KILL <pid>`
-first in Next, because `cotal down` cannot stop it; once that process is gone, `cotal down --yes`
-records it stopped. If this account cannot read a folder, `status` skips its contents and names it
+made or another manager instance answered. If the operating system reports that the local manager
+is suspended and it does not answer, Next suggests `kill -CONT <pid>` to resume it. The JSON report
+includes `stackManager.suspended: true` in that case. For an unresponsive manager with no observed
+suspension, Next suggests `kill -KILL <pid>` if it stays unresponsive. Once that process is gone,
+`cotal down --yes` records it stopped. If this account cannot read a folder, `status` skips its contents and names it
 in one warning. The suggested `chmod u+rx` command quotes the folder path when it contains spaces. Unreadable
 service record families make the report partial instead of becoming empty lists. Warnings retain
 a classified cause code, such as unsupported host observation, without native diagnostic bodies. These reads

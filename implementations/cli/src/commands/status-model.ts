@@ -192,7 +192,7 @@ export interface StatusResult {
   store?: StoreWriteObservation;
   /** One probe of the selected space's running stack manager's own endpoint. Its process record alone
    *  stays `running` while it hangs; absent when no stack manager runs, and older inputs may omit it. */
-  stackManager?: { instanceId: string; pid: number; endpoint: ManagerEndpoint };
+  stackManager?: { instanceId: string; pid: number; endpoint: ManagerEndpoint; suspended?: true };
   /** The selected space's manager endpoint when this stack intentionally omitted its manager. */
   outsideStackManager?: ManagerObservation;
   hints: string[];
