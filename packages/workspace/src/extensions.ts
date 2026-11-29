@@ -212,12 +212,12 @@ export function loadExtensionsManifest(): ExtensionsManifest {
   }
   const m = parsed as ExtensionsManifest | null;
   if (!Array.isArray(m?.extensions)) throw new CorruptExtensionsManifestError(p, 'no "extensions" array');
+  const nonempty = (value: unknown) => typeof value === "string" && value.length > 0;
   const invalid = m.extensions.findIndex((entry) => {
     if (entry === null || typeof entry !== "object" || Array.isArray(entry)) return true;
-    const record = entry as { pkg?: unknown; version?: unknown; commands?: unknown };
-    return typeof record.pkg !== "string" || record.pkg.length === 0 || typeof record.version !== "string" || record.version.length === 0
-      || !Array.isArray(record.commands)
-      || record.commands.some((command) => command === null || typeof command !== "object" || Array.isArray(command) || typeof (command as { name?: unknown }).name !== "string");
+    const { pkg, version, commands, provides } = entry;
+    return !nonempty(pkg) || !nonempty(version) || !Array.isArray(commands) || commands.some((cmd) => !nonempty(cmd?.name))
+      || (provides != null && (!Array.isArray(provides) || provides.some((ref) => !nonempty(ref?.kind) || !nonempty(ref?.name))));
   });
   if (invalid !== -1) throw new CorruptExtensionsManifestError(p, `invalid extension inventory entry at index ${invalid}`);
   return m;

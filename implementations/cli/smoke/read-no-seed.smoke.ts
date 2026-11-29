@@ -339,7 +339,12 @@ channels:
   const entryFailure = (error: { code?: string; message?: string; remedy?: string } | undefined) =>
     error?.code === "SCHEMA_INVALID" && error.message?.includes(`corrupt extensions manifest ${manifest}: invalid extension inventory entry at index 0`) === true && error.remedy === repair;
   const pkg = { pkg: "example-extension", version: "1.0.0" };
-  for (const entry of [null, {}, pkg, { ...pkg, commands: [null] }, { pkg: pkg.pkg, commands: [] }, { ...pkg, commands: [], version: "" }, { ...pkg, commands: [], version: 1 }]) {
+  const row = { ...pkg, commands: [] };
+  for (const entry of [
+    null, {}, pkg, { ...pkg, commands: [null] }, { pkg: pkg.pkg, commands: [] }, { ...row, version: "" }, { ...row, version: 1 },
+    { ...row, provides: {} }, { ...row, provides: [null] }, { ...row, provides: [{ kind: "command" }] },
+    { ...row, provides: [{ name: "inspect" }] }, { ...pkg, commands: [{ name: "" }] },
+  ]) {
     const body = `${JSON.stringify({ extensions: [entry] })}\n`;
     writeFileSync(manifest, body);
     for (const [command, args] of [["space", ["space", "--json"]], ["ext", ["ext", "list", "--json"]]] as const) {
