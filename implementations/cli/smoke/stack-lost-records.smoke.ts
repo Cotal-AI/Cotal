@@ -106,6 +106,16 @@ try {
     { ...started, members: started.members.map((row) => row.role === "broker" ? { ...row, process: undefined } : row) },
   ]) {
     writeFileSync(journalPath, JSON.stringify(unavailable), { mode: 0o600 });
+    const reads = [["down", "--dry-run"]];
+    if (!unavailable.recovery) reads.push(["up", "--space", "losthome"]);
+    for (const args of reads) {
+      const refused = cli(args);
+      assert.equal(refused.exit, 2);
+      assert.equal(refused.data.error?.code, "TARGET_UNAVAILABLE");
+      assert.match(refused.data.error?.remedy ?? "", /original stack member records/);
+      assert.doesNotMatch(refused.data.error?.remedy ?? "", /down --(?:dry-run|yes)/);
+      assert.equal(readFileSync(journalPath, "utf8"), JSON.stringify(unavailable));
+    }
     assert.equal(cli(["down", "--yes"]).exit, 2);
     assert(pins.every((pin) => assertRecordIdentity(pin).kind === "match"));
   }
