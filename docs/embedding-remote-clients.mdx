@@ -40,13 +40,11 @@ The host implements `GatewayHost`:
 the channels the new connection reads, may join and may post to, from the configuration its grant
 produced, then carries the connection's orientation card and the shared
 [agent briefing](agent-briefing.mdx), because a conversation that joins here had no launch-time
-system prompt. `GATEWAY_TOOLS` names the mesh tools the gateway offers, `cotal_docs` included. A native
-embedder whose host issues each conversation its own grant may pass `options.tools` from
-`NATIVE_GATEWAY_TOOLS`, which adds spawn, despawn, persona, run and reconnect but not yield.
-The briefing names only tools the connection can call. Registering a tool offers it to no
-connection by itself: a connection calls only the tools its
-host lists in `GatewayConnection.tools`, default `GATEWAY_TOOLS`, and only those its credential's
-capabilities allow. With `options.selection`, `cotal_connect` takes channels, a role and capabilities,
+system prompt. `GATEWAY_TOOLS` names the default mesh tools, including `cotal_docs`. An embedder
+may use `options.tools` to register tools from `NATIVE_GATEWAY_TOOLS`. The MCP tool list is shared
+across connections. Each connection can call only the registered tools its host lists in
+`GatewayConnection.tools` (defaults to `GATEWAY_TOOLS`) and its capabilities allow. The briefing
+reflects that narrower set. With `options.selection`, `cotal_connect` takes channels, a role and capabilities,
 builds a canonical proposal with core's `conversationSelection`, and hands it to `open`. Its
 description tells the agent to ask in that first call for the channels, role and capabilities it
 already knows it needs, so the person approves one request. Only the
@@ -87,7 +85,7 @@ except `cotal_inbox` adds a line to its result when wake-worthy messages are wai
 
 ### HTTP adapter
 
-`handleGatewayRequest(host, { req, res, body?, auth?, source?, instructions?, approvalResume?, selection?, space?, waitSeconds? })`
+`handleGatewayRequest(host, { req, res, body?, auth?, source?, instructions?, approvalResume?, selection?, space?, tools?, waitSeconds? })`
 serves one HTTP request to the endpoint with the package's own MCP server, so the embedding service
 never imports an MCP SDK or a zod version of its own. The service authenticates the request, answers
 401 itself when that fails, and passes the result as `auth`. A framework that already parsed the JSON body passes it
@@ -96,11 +94,32 @@ Set `space: true` to offer the optional `space` argument on `cotal_connect`. Oth
 does not accept it. The argument selects a target for this connection without changing the default.
 The endpoint is stateless: each POST gets a fresh server and a JSON response, and every other method
 answers 405. A `cotal_wait` call holds its POST open for up to `waitSeconds`.
+Pass the same `tools` set on each request to register tools for that endpoint, or omit it for
+`GATEWAY_TOOLS`.
 `GATEWAY_INSTRUCTIONS` is the server instructions text sent when `instructions` is omitted.
+
+### Manager calls from a hosted connection
+
+On a user-auth mesh, an in-process `MeshAgent` uses `AgentConfig.userAuth.bearer` for its standing
+connection. To enable manager calls, also supply `userAuth.managerBearer({ managerInstanceId, signal })`.
+Have it obtain a fresh `manager-caller` bearer from the issuer for this connection's space, owner,
+actor and lifecycle. Use the given instance when present, and let the issuer select or refuse when
+it is absent. Return the issuer's refusal with its candidate IDs so the caller can retry with
+`instance`. To keep the issuer's error code, such as `permission-denied` or `resource-exhausted`,
+throw an `EpEnvelopeError` from `@cotal-ai/core` with that code. Any other error reaches the caller
+as `unavailable`. Honor the abort signal and keep secrets out of errors. The connector checks the
+binding and presents the bearer on a separate connection. The broker and manager still enforce
+the issued grant. With only `userAuth.bearer`, manager calls remain unavailable over HTTP and stdio.
+
+To offer manager tools such as `cotal_spawn`, `cotal_despawn`, `cotal_persona`, `cotal_personas` or
+`cotal_run`, add those names to the endpoint's `tools` set and to `GatewayConnection.tools` only for
+a connection whose approved grant includes the capability each tool needs, such as `spawn`. Set
+`AgentConfig.capabilities` from the approved grant, too. Registering the tools does not supply the
+credential or grant permission.
 
 ### Stdio adapter
 
-`serveGatewayStdio(host, { input?, output?, source?, instructions?, waitSeconds?, wake? })` serves the same
+`serveGatewayStdio(host, { input?, output?, source?, instructions?, tools?, waitSeconds?, wake? })` serves the same
 surface over stdio, for a local client such as Claude Desktop that launches one process for all of
 its conversations. A stdio request carries no authentication, so `host.account` receives `undefined`
 and names the local user. A client that cancels a call aborts its signal, so a cancelled wait stops
