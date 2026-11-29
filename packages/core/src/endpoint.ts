@@ -101,7 +101,7 @@ export {
   isPublishPermissionDenied,
   wsServers,
   defaultProbeTimeoutMs,
-  dialerFor,
+  dialerFor, withBrokerStartupDial,
   isAuthRejection,
   isReachable,
   type ProbeResult,

@@ -302,8 +302,8 @@ function identityLabel(candidate: PeerCandidate, p: Presence | undefined): strin
   return `${candidate.id} (${name}, ${kind}${p.runtime ? `, started ${new Date(p.runtime.startedAt).toLocaleTimeString()}` : ""})`;
 }
 
-async function directPeer(ep: Awaited<ReturnType<typeof openTransient>>["ep"], space: string, name: string, use: "to" | "mention", values: ConnectFlags): Promise<Presence> {
-  // Presence arrives asynchronously. Never turn a partial name into a fuzzy target.
+async function directPeer({ ep, space, readOnce }: Awaited<ReturnType<typeof openTransient>>, name: string, use: "to" | "mention", values: Values): Promise<Presence> {
+  // Only a live watch can gain a participant after the initial lookup.
   for (let attempt = 0; attempt < 20; attempt++) {
     try {
       const peer = resolvePeer(ep.getRoster(), name);
@@ -313,9 +313,11 @@ async function directPeer(ep: Awaited<ReturnType<typeof openTransient>>["ep"], s
       const roster = ep.getRoster();
       throw new CommandFailure("refused", "TARGET_AMBIGUOUS", "several participants have this name", { target: { space, name, candidates: error.candidates }, remedy: sharedNameRemedy(use, error.candidates.map((candidate) => identityLabel(candidate, roster.find((p) => p.card.id === candidate.id)))) });
     }
+    if (readOnce) break;
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  const roster = ["cotal who --all", ...targetOptions({ ...values, space })].join(" ");
+  const output = presentationOf(values);
+  const roster = ["cotal who --all", ...targetOptions({ ...values, space }), ...(output === "rich" ? [] : [`--${output}`])].join(" ");
   throw new CommandFailure("refused", "TARGET_NOT_FOUND", "no matching participant was found in the authorized presence view", { target: { space, name }, remedy: `list the participants with ${codeSpan(roster)}, then use one name or full identity` });
 }
 
@@ -510,14 +512,14 @@ export async function send(args: ParsedArgs): Promise<void> {
     for (const name of values.mention ?? []) {
       // A mention travels as the peer's name (SPEC §5), the value a receiver compares with its own.
       // An instance id is accepted only when its name resolves back to that same peer.
-      const peer = await directPeer(ep, space, name.replace(/^@/, ""), "mention", values);
+      const peer = await directPeer(opened, name.replace(/^@/, ""), "mention", values);
       let named: Presence | undefined;
       try { named = resolvePeer(ep.getRoster(), peer.card.name); } catch { named = undefined; }
       if (named?.card.id !== peer.card.id)
         throw new CommandFailure("refused", "TARGET_AMBIGUOUS", "a mention carries the agent's name, and this name does not name only that participant", { target: { space, name: peer.card.name }, remedy: `send to that participant with \`cotal send -t ${peer.card.id}\` instead` });
       mentions.push(peer.card.name);
     }
-    const peer = input.mode === "dm" ? await directPeer(ep, space, input.target, "to", values) : undefined;
+    const peer = input.mode === "dm" ? await directPeer(opened, input.target, "to", values) : undefined;
     let messageId: string;
     let sequence: number | null = null;
     try {

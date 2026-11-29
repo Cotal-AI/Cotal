@@ -331,8 +331,14 @@ try {
         for (const [label, foreignHome] of [["no record", other], ["empty record", stoppedHome], ["stale record", staleHome]] as const) {
           const before = daemon.counters.accepted;
           const foreign = await windowsUpdateAgainstPipe(paths.socket, foreignHome, self);
-          check(`W6 ${command} reconciles with ${label} without opening the foreign pipe`,
-            foreign.status === 0 && /LOCAL_CONTINUITY[\s\S]*RECONCILED/.test(foreign.output) && daemon.counters.accepted === before, foreign);
+          if (self && label === "no record") {
+            check("W6 update --self defers fresh connector setup without opening the foreign pipe",
+              foreign.status === 0 && foreign.output.includes("No newer CLI version. Built-in connectors are set up by the first command that needs them.")
+              && !/LOCAL_CONTINUITY|RECONCILED/.test(foreign.output) && daemon.counters.accepted === before, foreign);
+          } else {
+            check(`W6 ${command} reconciles with ${label} without opening the foreign pipe`,
+              foreign.status === 0 && /LOCAL_CONTINUITY[\s\S]*RECONCILED/.test(foreign.output) && daemon.counters.accepted === before, foreign);
+          }
         }
         const exclusion = excludeLifetime(stoppedPaths.lock);
         try {

@@ -1,6 +1,7 @@
 #!/bin/bash
 # Checks the cotal command a Cotal deb or rpm installs, as a person meets it: install, a new login
-# shell, an update, removal, and a /usr/bin/cotal from another installation left alone.
+# shell, an update, removal, and a /usr/bin/cotal from another installation left alone. It also reads
+# the modes of the files under /usr/lib/Cotal after each install.
 # Runs as root in a disposable container or runner. It installs and removes the package.
 #
 #   check-command-line-linux.sh [--expect present|absent] <package> [<update package>]
@@ -51,6 +52,9 @@ fi
 installed() {
   check "/usr/bin/cotal links to the app's command after $1" "$(readlink /usr/bin/cotal)" /usr/lib/Cotal/bin/cotal
   check "the app's command is executable after $1" "$(stat -c %a /usr/lib/Cotal/bin/cotal)" 755
+  # Cotal refuses to run a packaged file that another account can write, and a package that records one installs it
+  # that way. Comparing the installed files with the package's own record cannot see this, so the modes are read here.
+  check "no file the app installs is writable by group or others after $1" "$(find /usr/lib/Cotal ! -type l -perm /022 | head -n 3 | tr '\n' ' ')" ""
   check "a new login shell finds cotal after $1" "$(fresh 'command -v cotal')" /usr/bin/cotal
   check "a new login shell runs the app's cotal after $1" "$(fresh 'cotal --version')" "cotal-ai $2"
 }
