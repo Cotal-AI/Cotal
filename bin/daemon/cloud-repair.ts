@@ -197,11 +197,12 @@ type Pending = CloudRepairRequest | { readonly revision: number; readonly reques
 type Outcome = { readonly ack: Omit<RepairAck, "revision" | "completedAt">; readonly keep: boolean };
 const applyKey = (request: Extract<CloudRepairRequest, { request: "apply" }>) => `${request.digest}:${[...request.consent].sort().join(",")}`;
 
-/** Flush a written record and its folder, so a power cut can't bring back the record before it. */
-function flush(file: string): void {
+/** Flush a written record and its folder, so a power cut can't bring back the record before it.
+ *  The file opens read-write: Windows flushes a file only through a handle that can write to it.
+ *  A folder can be opened only read-only, and only off Windows, whose rename is written through. */
+export function flushRecord(file: string): void {
   const sync = (path: string, flags: number) => { const fd = openSync(path, flags); try { fsyncSync(fd); } finally { closeSync(fd); } };
-  sync(file, constants.O_RDONLY);
-  // Windows can't open a folder to flush it; its rename is already written through.
+  sync(file, constants.O_RDWR);
   if (process.platform !== "win32") sync(dirname(file), constants.O_RDONLY);
 }
 
@@ -227,7 +228,7 @@ function repairRecords(log: ((line: string) => void) | undefined, interrupted: (
     save(key: string, next: Omit<StoredRecord, "v">): boolean {
       const { file } = records.get(key)!;
       const stored: StoredRecord = { v: 1, handled: next.handled, ...(next.inProgress !== undefined ? { inProgress: next.inProgress } : {}), ...(next.ack ? { ack: next.ack } : {}) };
-      try { mkSecretDir(dirname(file)); writeSecretFileAtomic(file, JSON.stringify(stored)); flush(file); }
+      try { mkSecretDir(dirname(file)); writeSecretFileAtomic(file, JSON.stringify(stored)); flushRecord(file); }
       catch { log?.("cloud repair: could not save the handled revision"); records.set(key, { ...records.get(key)!, ...stored }); return false; }
       records.set(key, { ...stored, file, known: true });
       return true;
