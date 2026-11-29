@@ -31,3 +31,13 @@ export function interruptedRunRetryWaitMs(error: unknown, until: number): number
     ? Math.min(seconds * 1000, INTERRUPTED_RUN_RATE_LIMIT_WAIT_MS) : INTERRUPTED_RUN_RATE_LIMIT_WAIT_MS;
   return Math.min(asked, left);
 }
+
+/** The line when recovery stops. A revocation, an HTTP 501, and any other permanent refusal keep
+ *  the refusal line, because a later resume cannot fix them. A retryable failure that stopped
+ *  because the window or the schedule ended names a resume in its own sentence. */
+export function interruptedRunStoppedLine(runId: string, reason: string, error: unknown): string {
+  const line = `! run ${runId} could not resume after the broker interruption: ${reason}`;
+  if (!retryInterruptedRun(error)) return line;
+  const sentence = reason.endsWith(".") ? reason.slice(0, -1) : reason;
+  return `! run ${runId} could not resume after the broker interruption: ${sentence}. Resume it with \`cotal run resume ${runId}\``;
+}

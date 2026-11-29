@@ -46,7 +46,7 @@ import {
   readInterruptedRunRecovery, recoveryHttpStatus, updateInterruptedRunRecovery,
   type InterruptedRunRecovery, type InterruptedRunRecoveryRead,
 } from "./interrupted-run-recovery.js";
-import { interruptedRunRetryWaitMs, retryInterruptedRun } from "./interrupted-run-retry.js";
+import { interruptedRunRetryWaitMs, interruptedRunStoppedLine, retryInterruptedRun } from "./interrupted-run-retry.js";
 import { credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
@@ -224,8 +224,8 @@ export class RunHosting {
   private readonly launching = new Map<symbol, string | undefined>();
   /** Runs whose recovery loop is already running, including one asleep between attempts. */
   private readonly recovering = new Set<string>();
-  /** The run inside a rate-limit wait. A cancel there ends the wait. Any other cancel is cleared. */
-  private rateLimitWait: string | undefined;
+  /** Runs inside a rate-limit wait. An observed cancel of one ends that wait. Any other cancel is cleared. */
+  private readonly rateLimitWaits = new Set<string>();
   private reconciled = false;
   private stopping = false;
   private takeBackRetry: ReturnType<typeof setTimeout> | undefined;
@@ -533,6 +533,10 @@ export class RunHosting {
     return [...this.cancellations.values()].some(entry => entry.runId === runId);
   }
 
+  private cancelObserved(runId: string): boolean {
+    return [...this.cancellations.values()].some((entry) => entry.runId === runId && entry.observed);
+  }
+
   private assertNoCancel(runId: string): void {
     if (this.cancelPending(runId))
       throw new EpEnvelopeError("failed-precondition", "a local cancellation is pending for this run", [{ kind: "ai.cotal.run.cancel-pending", runId }]);
@@ -690,9 +694,9 @@ export class RunHosting {
       return reply("stopped", slot.outcome);
     }
     if (!slot || this.runs.get(input.runId) !== slot) {
-      // A rate-limit wait ends without another attempt. Any other cancel of a released run is
-      // cleared, and the next attempt reports the revocation.
-      if (this.rateLimitWait !== input.runId) this.clearObservedCancellation(input.runId);
+      // A rate-limit wait ends once its revocation is observed, and that wait drops the note.
+      // Any other cancel of a released run is cleared, and the next attempt reports the revocation.
+      if (!this.rateLimitWaits.has(input.runId)) this.clearObservedCancellation(input.runId);
       return reply(slot && !slot.drive ? "launch-abandoned" : "not-driven-here");
     }
     // A preactivation slot may have activated while the marker was being written. Re-observe
@@ -1345,12 +1349,12 @@ export class RunHosting {
     }
   }
 
-  /** Sleep up to `ms`. `stop` ends it early. A rate-limit wait also ends early on cancel. */
+  /** Sleep up to `ms`. `stop` ends it early. A rate-limit wait also ends early on an observed cancel. */
   private async waitForRetry(runId: string, ms: number, watchCancel: boolean): Promise<"ready" | "stop" | "cancel"> {
     const end = Date.now() + ms;
     for (;;) {
       if (this.stopping) return "stop";
-      if (watchCancel && this.cancelPending(runId)) return "cancel";
+      if (watchCancel && this.cancelObserved(runId)) return "cancel";
       if (Date.now() >= end) return "ready";
       await delay(Math.min(200, end - Date.now()), undefined, { ref: false });
     }
@@ -1383,7 +1387,7 @@ export class RunHosting {
           continue;
         }
         await this.forgetInterruptedRecovery(runId);
-        this.ctx.log(`! run ${runId} could not resume after the broker interruption: ${reason} Resume it with \`cotal run resume ${runId}\``);
+        this.ctx.log(interruptedRunStoppedLine(runId, reason, error));
         return;
       }
     }
@@ -1391,11 +1395,11 @@ export class RunHosting {
     this.ctx.log(`! run ${runId} is still released: automatic recovery reached the end of its window. Resume it with \`cotal run resume ${runId}\``);
   }
 
-  /** True when a cancel or a stop ended the rate-limit wait. A cancel drops the note and adds no line. */
+  /** True when an observed cancel or a stop ended the rate-limit wait. That cancel drops the note and adds no line. */
   private async rateLimitPaused(runId: string, ms: number): Promise<boolean> {
-    this.rateLimitWait = runId;
+    this.rateLimitWaits.add(runId);
     const slept = await this.waitForRetry(runId, ms, true);
-    this.rateLimitWait = undefined;
+    this.rateLimitWaits.delete(runId);
     if (slept !== "cancel") return slept === "stop";
     await this.forgetInterruptedRecovery(runId);
     this.clearObservedCancellation(runId);
