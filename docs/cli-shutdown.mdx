@@ -222,7 +222,10 @@ own `.cotal` holds no stack, such as one a failed start left, answers for itself
 names another folder's stack. In a folder with its own controller stack, a `--space` that names
 another space refuses with `CONFLICT`, exit 2, and names this folder's stack. Each refusal names
 the space and, when this machine started it elsewhere, its root, and its next step runs the same
-`down` from that root. If the project folder or its stack record paths cannot be accessed, `down`
+`down` from that root. A preserve retry keeps the broker store and every transcript store you named.
+Relative store paths become absolute so changing folders selects the same directories. If a path cannot
+be quoted safely, the refusal asks you to supply the same absolute paths yourself.
+If the project folder or its stack record paths cannot be accessed, `down`
 leaves the stack and its records unchanged and asks you to restore access before retrying. If
 something other than a folder, such as a regular file, now sits at that root, the next step names
 it and asks you to move it aside and restore the original project folder there before running that
@@ -287,12 +290,12 @@ its members. `status` reports missing member records rather than assuming anothe
 them. When the journal names the current home, `status` and `ps` point to the recovery preview
 instead of asking you to set `COTAL_HOME` again. For an open stack started with `--no-manager`,
 `status` can verify the broker is still running from the journal's process creation pin even when
-no pidfile or service record remains.
+no pidfile or service record remains. From the stack folder, `status --space <space>` reports the same verified processes when the name matches the journal. This local observation does not establish a mesh connection or verify an explicit server.
 Run `cotal down --dry-run` in that project to inspect the recovery stop, then
 `cotal down --yes`. This Linux recovery route requires the journal's launch-time Cotal home,
 machine, boot, account and each member's process creation pin. A different home, an older journal
 without these pins, partial record loss, an unresolved replacement or a maintenance operation
-refuses before any member stops. Restore the original records in those cases.
+refuses before any member stops. If the journal has no launching home, `up` and the folder status report direct you to the original member records. A refused recovery preview does not authorize a stop. Use the records in the home that started the stack, or restore them there from backup.
 A replacement is unresolved when its instance record does not carry the launch the journal
 recorded. When that record matches, `down` adopts it and stops it by the normal route, and
 this recovery is not used.
@@ -674,7 +677,10 @@ That handoff cannot be replayed by a later stop attempt. A pin that exists and d
 live process still refuses before signal.
 
 `--with-agents` performs the old destructive logical teardown: managed processes stop and their
-credentials, ACL rows, and delivery footprints are deprovisioned. `--preserve-state` is a different
+credentials, ACL rows, and delivery footprints are deprovisioned. The manager removes a version 2
+seat file only when it names that exact live, unlinked lifecycle and version 1 can represent all
+of its fields. A kept file does not prevent the stop. `down` names the kept file and advises
+upgrading the manager or starting a new agent under another name. `--preserve-state` is a different
 maintenance transition: it stops retained processes while suppressing leave/deprovision cleanup, persists the manager's
 same-principal resume inventory, stops the entire stack without removing run/auth artifacts, and
 publishes a stable inode-bound cut only after every recorded process is proven stopped and the exact
@@ -846,6 +852,8 @@ the intended real store path as `--store-dir`.
   Its dry run and its receipt say so, and a later `up` then
   needs `cotal up --user-auth --idp <auth base URL>` and each actor granted again with
   `cotal actor grant`.
+
+`clean store` and `clean all` leave `.cotal/seat-records` and its files unchanged.
 
 `store` and `all` move the store aside to a `.cotal-clean-<id>` folder beside it, then remove its
 entries there, as `reset store` and `reset space` do. A removal that stops partway, such as at a

@@ -491,8 +491,9 @@ async function drive(
       // first line is shown, and the report escapes its control characters.
       const code = status.failure?.code;
       const why = code !== undefined && Object.hasOwn(CATALOG, code) ? `: ${code} ${CATALOG[code as keyof typeof CATALOG]}` : `${code !== undefined ? ` (${code})` : ""}: ${(status.failure?.message ?? (e as Error).message).split("\n")[0]}`;
-      const show = `cotal run show ${runId} --local${endpoint === "manager" ? "" : ` --endpoint ${endpoint}`}`;
-      throw new CommandFailure("failed", "OPERATION_FAILED", `run ${runId} failed${why}`, { target: { space: planes.space, endpoint, run: runId }, remedy: `read its recorded failure with ${show}` });
+      const server = values.server === undefined ? undefined : brokerAddressForDisplay(values.server);
+      const show = `cotal run show ${runId} --local${retryFlag("space", planes.space)}${retryFlag("endpoint", values.endpoint)}${retryFlag("server", server)}`;
+      throw new CommandFailure("failed", "OPERATION_FAILED", `run ${runId} failed${why}`, { target: { space: planes.space, endpoint, run: runId }, remedy: `read its recorded failure with ${codeSpan(show)}` });
     }
     reportOutcome(runId, out);
   } finally {
@@ -746,7 +747,16 @@ export function unansweredHostFailure(command: string, space: string, e: EpEnvel
     return new CommandFailure("failed", "OPERATION_FAILED", `${e.code}: ${e.message}. The manager answered on this rail just before, so it runs and did not reply in time`, { ...options, remedy: runPageRemedy(values) });
   if (e.outcome === "unknown")
     return new CommandFailure("unknown", "OPERATION_UNKNOWN", `${e.code}: ${e.message}; the manager may already have recorded it`, { ...options, remedy: UNCONFIRMED_REMEDY });
-  return new CommandFailure("refused", "TARGET_UNAVAILABLE", unansweredManagerRefusal(e), { ...options, remedy: "cotal status shows whether this space's manager answers; a stack manager that runs but does not answer is named there with its pid and the way to end it" });
+  return new CommandFailure("refused", "TARGET_UNAVAILABLE", unansweredManagerRefusal(e), { ...options, remedy: unansweredHostRead(space, values) });
+}
+
+function unansweredHostRead(space: string, values: RunValues): string {
+  if (values.creds !== undefined || (values.server !== undefined && brokerAddressForDisplay(values.server) !== values.server))
+    return "check whether the manager answers using the same space, broker and caller as the original command";
+  const route = retryFlag("space", space) + retryFlag("server", values.server);
+  const output = values.json ? " --json" : values.plain ? " --plain" : "";
+  if (values.on !== undefined) return `check the selected manager with ${codeSpan(`cotal ps${route}${retryFlag("on", values.on)}${output}`)}`;
+  return `${codeSpan(`cotal status${route}${output}`)} shows whether this space's manager answers; a stack manager that runs but does not answer is named there with its pid and the way to end it`;
 }
 
 /** The manager's refusal codes that say it acted on nothing. */
@@ -1392,7 +1402,8 @@ export function workflowArguments(args: ParsedArgs): { values: RunValues; verb: 
     }
     if (verb === "revoke" || (verb === "migrate" && values.server !== undefined && brokerAddressForDisplay(values.server) !== oneLine(values.server)))
       usage(`run ${raw} prints no ${flag} output`, `remove ${flag} from the original command and rerun it`);
-    const retry = codeSpan(`cotal run check ${a}${(["file", "space", "server", "creds", "endpoint"] as const).map((key) => retryFlag(key, values[key])).join("")}${args.values.local === true ? " --local" : ""}`);
+    const flags = (["file", "space", "server", "creds", "endpoint"] as const).map((key) => retryFlag(key, values[key])).join("") + (args.values.local === true ? " --local" : "");
+    const retry = codeSpan(a?.startsWith("-") ? `cotal run check${flags} -- ${a}` : `cotal run check ${a}${flags}`);
     usage(`run ${raw} prints no ${flag} output`, `run it without ${flag}: ${retry}`);
   }
   return { values, verb, ...(a === undefined ? {} : { a }), ...(b === undefined ? {} : { b }) };

@@ -7,7 +7,7 @@ import { optInLaunchFields } from "./harness-resolution.js";
 import { inlineSnapshotPath } from "./launch.js";
 import { withTimeout } from "./manager-timeout.js";
 import type { Manager, ManagerPreservationPlan, ManagerPreserveFailure, ManagerPreserveOptions, ManagerPreserveResult, ManagerResumeAgent, ManagerResumeInventory } from "./manager.js";
-import { parseResumeControlArgs, readReleasedSeatReference, readSeatRecord, writeReleasedSeatReference, writeSeatRecord } from "./resume.js";
+import { checkSeatRecordLaunch, checkV2SeatRecordLaunch, HeldSeatRecordError, parseResumeControlArgs, readReleasedSeatReference, readSeatRecord, reportHeldSeatRecord, seatRecordPath, writeReleasedSeatReference, writeSeatRecord } from "./resume.js";
 import { requireRuntimeReap } from "./runtime/index.js";
 import type { AgentHandle } from "./runtime/index.js";
 import { needsProvedPtyStop } from "./runtime/shared-pty.js";
@@ -505,6 +505,17 @@ export class Preservation {
     return agent.handle.kind === "pty" && typeof agent.handle.release !== "function";
   }
 
+  private hasHeldSeatRecord(a: ManagedAgent): boolean {
+    try {
+      checkSeatRecordLaunch(this.config.workspaceRoot, this.config.space, a.name, a.lifecycleUid);
+      return false;
+    } catch (error) {
+      if (!(error instanceof HeldSeatRecordError)) throw error;
+      reportHeldSeatRecord(this.state, error);
+      return true;
+    }
+  }
+
   /** Drop local custody of every seat that can outlive this process, and leave it running. A seat
    *  with a runtime reference is recorded first, so the next manager on this workspace adopts it, or
    *  retires it once its runtime proves it gone. The stopping manager keeps no watch on a released
@@ -517,6 +528,7 @@ export class Preservation {
     const failures: string[] = [];
     const stop: ManagedAgent[] = [];
     for (const a of [...this.agents.values()]) {
+      if (this.hasHeldSeatRecord(a)) continue;
       if (this.isProcessBoundSeat(a)) {
         stop.push(a);
         continue;
@@ -540,6 +552,10 @@ export class Preservation {
             writeSeatRecord(this.config.workspaceRoot, { version: "cotal-seat-record/v1", instanceId: this.managerInstanceId, crashes: a.restart?.crashes ?? [], agent: this.resumeEntryOf(a) });
           writeReleasedSeatReference(this.config.workspaceRoot, this.config.space, a.name, { version: "cotal-released-seat/v1", lifecycleUid: a.lifecycleUid, kind: reference.kind, id: reference.id });
         } catch (e) {
+          if (e instanceof HeldSeatRecordError) {
+            reportHeldSeatRecord(this.state, e);
+            continue;
+          }
           console.error(`! ${a.name}: the released seat could not be recorded (${rejectionText(e)}); this stop retires it instead`);
           stop.push(a);
           continue;
@@ -568,7 +584,8 @@ export class Preservation {
       try {
         await this.adoptReleasedSeat(name);
       } catch (e) {
-        console.error(`! ${name}: the released seat was not adopted: ${rejectionText(e)}`);
+        if (e instanceof HeldSeatRecordError) reportHeldSeatRecord(this.state, e);
+        else console.error(`! ${name}: the released seat was not adopted: ${rejectionText(e)}`);
       }
     }
   }
@@ -578,6 +595,9 @@ export class Preservation {
     const record = reference ? readSeatRecord(this.config.workspaceRoot, this.config.space, name) : undefined;
     const identity = record?.agent.identity;
     if (!reference || !record || identity?.mode !== "user" || identity.lifecycleUid !== reference.lifecycleUid) return;
+    if (record.version === "cotal-seat-record/v2" && record.instanceId !== this.managerInstanceId) return;
+    if (record.version === "cotal-seat-record/v2")
+      checkV2SeatRecordLaunch(seatRecordPath(this.config.workspaceRoot, this.config.space, name), record, reference.lifecycleUid);
     try {
       await this.validateRetainedAuthority(record.agent);
     } catch (e) {

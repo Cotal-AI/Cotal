@@ -4,7 +4,7 @@
 // they are gated on `canWrite` (open mode, or a privileged --creds). Control commands go through
 // `ctx.control` (one per-action call on the CLI's control path, console/control.ts), gated on
 // `canControl`; the observer endpoint never carries control.
-import { mentionsIn, resolvePeer, AmbiguousPeerError, type CotalEndpoint, type Presence } from "@cotal-ai/core";
+import { mentionsIn, resolvePeer, sleepingDmNotice, AmbiguousPeerError, type CotalEndpoint, type Presence } from "@cotal-ai/core";
 import { consoleLabel } from "./label.js";
 import type { MeshSnapshot } from "@cotal-ai/workspace/view";
 import { offlineRecipientNotice } from "@cotal-ai/workspace";
@@ -67,14 +67,7 @@ export function formatManagedRow(a: ManagedRow): string {
   return `${consoleLabel(a)} · ${a.agent} · ${a.mode} · ${a.status} · mesh ${meshWord(a)} · up ${Math.round(a.uptimeMs / 60000)}m`;
 }
 
-/** Resolve an agent/endpoint name (with or without a leading @) to its instance id. Fail-loud:
- *  an exact id or a unique name resolves; a same-name collision throws `AmbiguousPeerError`
- *  (the caller renders {@link ambiguityNote}). */
-function idOf(snap: MeshSnapshot, name: string): string | undefined {
-  return peerOf(snap, name)?.card.id;
-}
-
-/** {@link idOf}, keeping the roster row so a caller can read its status. */
+/** Resolve a name or instance id, keeping the roster row for the send receipt. */
 function peerOf(snap: MeshSnapshot, name: string): Presence | undefined {
   return resolvePeer([...snap.agents, ...snap.endpoints], name.replace(/^@/, ""));
 }
@@ -130,7 +123,8 @@ export const COMMANDS: ConsoleCommand[] = [
       if (!(await ctx.ensureParticipant())) return;
       await ctx.ep.unicast(peer.card.id, m[2]);
       const name = m[1].replace(/^@/, "");
-      ctx.notify(peer.status === "offline" ? `→ ${name}  ${offlineRecipientNotice(peer.card.name)}` : `→ ${name}`);
+      const notice = sleepingDmNotice(peer.status) ?? (peer.status === "offline" ? offlineRecipientNotice(peer.card.name) : undefined);
+      ctx.notify(notice ? `→ ${name}  ${notice}` : `→ ${name}`);
     },
   },
   {
@@ -140,18 +134,19 @@ export const COMMANDS: ConsoleCommand[] = [
     write: true,
     run: async (ctx, rest) => {
       const name = rest.replace(/^@/, "").trim().split(/\s+/)[0] ?? "";
-      let id: string | undefined;
+      let peer: Presence | undefined;
       try {
-        id = idOf(ctx.snapshot, name);
+        peer = peerOf(ctx.snapshot, name);
       } catch (e) {
         if (e instanceof AmbiguousPeerError) return ctx.notify(ambiguityNote(e));
         throw e;
       }
-      if (!id) return ctx.notify(`no agent "${name}"`);
+      if (!peer) return ctx.notify(`no agent "${name}"`);
       if (!(await ctx.ensureParticipant())) return;
-      await ctx.ep.unicast(id, "👋 ping");
+      await ctx.ep.unicast(peer.card.id, "👋 ping");
       ctx.setMode("dm");
-      ctx.notify(`called ${name}`);
+      const notice = sleepingDmNotice(peer.status);
+      ctx.notify(notice ? `called ${name}  ${notice}` : `called ${name}`);
     },
   },
   {

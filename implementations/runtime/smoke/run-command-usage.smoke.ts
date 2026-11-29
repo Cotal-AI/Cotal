@@ -71,6 +71,17 @@ const gate = (positionals: string[], values: Record<string, string | boolean> = 
   }
 }
 
+// A run ID can itself look like a flag. Parse the printed retry without injecting any options.
+{
+  const run = registry.all<Command>("command").find(cmd => cmd.name === "run")!;
+  for (const flag of ["json", "plain"] as const) {
+    const got = gate(["check", "--help"], { file: "edited.js", space: "demo", [flag]: true });
+    const words = isCommandFailure(got) && got.remedy?.match(/`cotal run ([^`]+)`/)?.[1];
+    const retry = words && workflowArguments(parseCommandArgs(run, words.split(" ")));
+    c(`the --${flag} correction still checks the run named --help`, !!retry && retry.verb === "migrate" && retry.a === "--help" && retry.values.file === "edited.js" && retry.values.space === "demo" && !retry.values[flag]);
+  }
+}
+
 // Local answers need their explicit answerer before any plane is opened, in every output mode.
 {
   const modes: Record<string, string | boolean>[] = [{}, { json: true }, { plain: true }];
@@ -387,8 +398,16 @@ const VERBS = ["start", "resume", "ps", "journal", "answer", "amend", "revoke", 
     c("a page that itself drew no reply keeps the retry a read of one run gets",
       paged.outcome === "failed" && paged.code === "OPERATION_FAILED" && paged.remedy === "a read changes nothing, so it is safe to run again", paged.remedy);
   }
-  const readDescribed = unansweredHostFailure("run-ps", "s", new EpEnvelopeError("deadline-exceeded", "no describe reply from manager within 10000ms on the ep.v1 rail",
-    [{ kind: EP_UNANSWERED, endpoint: "manager", command: "describe", rail: "ep.v1" }]));
+  const noDescribeReply = new EpEnvelopeError("deadline-exceeded", "no describe reply from manager within 10000ms on the ep.v1 rail",
+    [{ kind: EP_UNANSWERED, endpoint: "manager", command: "describe", rail: "ep.v1" }]);
+  const readDescribed = unansweredHostFailure("run-ps", "s", noDescribeReply);
+  const on = "a".repeat(26), server = "nats://127.0.0.1:39200";
+  const pinned = unansweredHostFailure("run-status", "s", noDescribeReply, { on, server, json: true });
+  c("an unanswered pinned journal read names the JSON roster on the same broker and Manager", pinned.remedy?.includes(`\`cotal ps --space s --server '${server}' --on ${on} --json\``) === true, pinned.remedy);
+  const unpinned = unansweredHostFailure("run-ps", "s", noDescribeReply, { server, plain: true });
+  c("an unanswered unpinned inventory names infrastructure status in plain output", unpinned.remedy?.includes(`\`cotal status --space s --server '${server}' --plain\``) === true, unpinned.remedy);
+  const privateRoute = unansweredHostFailure("run-status", "s", noDescribeReply, { on, creds: "private-caller.creds" });
+  c("the diagnostic never substitutes the default caller for an explicit one", privateRoute.remedy?.includes("same space, broker and caller") === true && !privateRoute.remedy.includes("private-caller.creds"), privateRoute.remedy);
   c("a read whose describe drew no answer stays TARGET_UNAVAILABLE", readDescribed.outcome === "refused" && readDescribed.code === "TARGET_UNAVAILABLE", { outcome: readDescribed.outcome, code: readDescribed.code });
   const described = unansweredHostFailure("run-start", "s", new EpEnvelopeError("deadline-exceeded", "no describe reply from manager within 10000ms on the ep.v1 rail",
     [{ kind: EP_UNANSWERED, endpoint: "manager", command: "describe", rail: "ep.v1" }]));

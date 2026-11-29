@@ -28,6 +28,7 @@ import {
   runNoticeId,
   writeRunNotice,
   actionContext,
+  freshRelaySleepRefusal,
   invokeRepairingSplit,
   replyRefusedBeforeEffect,
   readGoalResult,
@@ -93,6 +94,7 @@ import {
   parseAgentHandle,
   readPermits,
   SPAWN_ACCEPT_DEADLINE_MS,
+  SPAWN_CWD_DESCRIBE_DEADLINE_MS,
   spawnDespawnTarget,
   WAIT_POLL_MS,
 } from "./mesh-handler-shared.js";
@@ -162,7 +164,9 @@ export class MeshHandler {
     // this item removes. A wrong, unavailable or replaced instance therefore fails to resolve —
     // before a child exists — instead of quietly succeeding somewhere else.
     if (instanceId !== undefined)
-      return resolveService(this.nc, this.binding.space, this.binding.endpoint, this.binding.caller, { instanceId, commands: [command] });
+      return resolveService(this.nc, this.binding.space, this.binding.endpoint, this.binding.caller, {
+        instanceId, commands: [command], ...(command === "resolve-cwd" ? { deadlineMs: SPAWN_CWD_DESCRIBE_DEADLINE_MS } : {}),
+      });
     let service = this.managerServices.get(command);
     if (service === undefined) {
       service = resolveService(this.nc, this.binding.space, this.binding.endpoint, this.binding.caller, { commands: [command] })
@@ -175,10 +179,19 @@ export class MeshHandler {
     return service;
   }
 
-  /** A silent pinned describe before submission is host reachability evidence, not seat death. */
-  private async relayManagerBeforeSubmit(host: string | undefined, command: string, ref: GoalRef, kind: "turn" | "ask" | "checkpoint", label: string): Promise<ResolvedService> {
-    try { return await this.manager(command, host); }
+  private async relayManagerBeforeSubmit(seat: SeatAddress, ref: GoalRef, kind: "turn" | "ask" | "checkpoint", label: string, signal?: CancelSignal, deadlineAt?: number): Promise<ResolvedService> {
+    const row = await this.seatWatch.relayTargetPresence(seat);
+    const asleep = freshRelaySleepRefusal(row, seat.name);
+    // An accepted goal or an elapsed pause has its own authority and must not become a refusal.
+    const fresh = asleep !== undefined && (deadlineAt === undefined || this.now() < deadlineAt)
+      && (await readGoalStatus(await this.actionCtx(), ref)) === undefined;
+    if (signal?.cancelled) throw new Cancelled(signal.reason ?? "cancelled");
+    if (fresh && (deadlineAt === undefined || this.now() < deadlineAt))
+      throw new EffectError(asleep.code, kind, asleep.message);
+    const { host } = seat;
+    try { return await this.manager("turn", host); }
     catch (err) {
+      // A silent pinned describe is host reachability evidence, not seat death.
       if (host !== undefined && unansweredRequest(err) && (await readGoalStatus(await this.actionCtx(), ref)) === undefined)
         throw new EffectError("L4002", kind, `${label}: placed host ${host} unreachable`);
       throw err;
@@ -1102,7 +1115,7 @@ export class MeshHandler {
       throw new EffectError("L4000", "participant", "participant() binds only an issued personal conversation that admitted this run");
     const principal = `${caller.owner}.${caller.actor}`;
     const rows = (await this.presenceRows()).filter((p) =>
-      p.card.id === principal && p.lifecycleUid === caller.uid && p.status !== "offline");
+      p.card.id === principal && p.lifecycleUid === caller.uid && p.status !== "offline" && p.status !== "asleep");
     if (rows.length !== 1)
       throw new EffectError("L4002", "participant", rows.length === 0
         ? `participant() found no live exact presence for ${principal}#${caller.uid}`
@@ -1167,11 +1180,11 @@ export class MeshHandler {
     seatAddress: (name, uid) => this.seatAddress(name, uid),
     manager: (command, instanceId) => this.manager(command, instanceId),
     invokeManager: (service, command, args, opts) => this.invokeManager(service, command, args, opts),
-    relayManagerBeforeSubmit: (host, command, ref, kind, label) => this.relayManagerBeforeSubmit(host, command, ref, kind, label),
+    relayManagerBeforeSubmit: (...args) => this.relayManagerBeforeSubmit(...args),
   });
 
   private async relayEscalation(req: CheckpointRequest, ctx: EffectContext, token: string, deadlineAt: number): Promise<void> { return this.seatWatch.relayEscalation(req, ctx, token, deadlineAt); }
-  private async relayToSeat(seat: SeatAddress, goalId: string, payload: string, deadlineAt: number, kind: "ask" | "checkpoint", step: string): Promise<void> { return this.seatWatch.relayToSeat(seat, goalId, payload, deadlineAt, kind, step); }
+  private async relayToSeat(seat: SeatAddress, goalId: string, payload: string, deadlineAt: number, kind: "ask" | "checkpoint", step: string, signal?: CancelSignal): Promise<void> { return this.seatWatch.relayToSeat(seat, goalId, payload, deadlineAt, kind, step, signal); }
   private async withdrawRelay(goalId: string): Promise<void> { return this.seatWatch.withdrawRelay(goalId); }
   private async withdrawCancelledRelay(goalId: string, deadlineAt?: number): Promise<void> { return this.seatWatch.withdrawCancelledRelay(goalId, deadlineAt); }
   private async presenceRows(): Promise<Presence[]> { return this.seatWatch.presenceRows(); }
@@ -1195,13 +1208,13 @@ export class MeshHandler {
     actionCtx: () => this.actionCtx(),
     manager: (command, instanceId) => this.manager(command, instanceId),
     invokeManager: (service, command, args, opts) => this.invokeManager(service, command, args, opts),
-    relayManagerBeforeSubmit: (host, command, ref, kind, label) => this.relayManagerBeforeSubmit(host, command, ref, kind, label),
+    relayManagerBeforeSubmit: (...args) => this.relayManagerBeforeSubmit(...args),
     arm: (ref, deadline) => this.arm(ref, deadline),
     expired: (ref) => this.expired(ref),
     cancelTimer: (ref) => this.cancelTimer(ref),
     settle: (ref, signal, relayed) => this.settle(ref, signal, relayed),
     presenceDeath: (name, uid, watch, decided) => this.presenceDeath(name, uid, watch, decided),
-    relayToSeat: (seat, goalId, payload, deadlineAt, kind, step) => this.relayToSeat(seat, goalId, payload, deadlineAt, kind, step),
+    relayToSeat: (...args) => this.relayToSeat(...args),
     withdrawCancelledRelay: (goalId, deadlineAt) => this.withdrawCancelledRelay(goalId, deadlineAt),
     recordTurnGoal: (handle, goalId) => this.recordTurnGoal(handle, goalId),
     recordHandoffMemo: (scope, to, fromGoalId) => this.recordHandoffMemo(scope, to, fromGoalId),

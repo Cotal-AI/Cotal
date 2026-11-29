@@ -25,7 +25,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -450,6 +450,25 @@ try {
   const add = cli("meshes", "add", SPACE, "--server", server, "--root", root, "--mode", "open");
   check("fixture mesh registered", add.status === 0, `${add.stdout}${add.stderr}`);
 
+  if (process.platform !== "win32") {
+    const worker = join(root, "ordinary-worker");
+    writeFileSync(worker, "#!/bin/sh\nexec sleep 2\n", { mode: 0o700 });
+    check("save an ordinary service named web", cli("service", "add", "web", "--space", SPACE, "--exec", JSON.stringify(worker)).status === 0);
+    check("start the ordinary service", cli("service", "start", "web", "--space", SPACE).status === 0);
+    let gone = false;
+    for (let i = 0; i < 10 && !gone; i++) {
+      const observed = cli("service", "status", "web", "--space", SPACE, "--json");
+      const row = JSON.parse(observed.stdout).result;
+      gone = observed.status === 0 && row.observedProcess === "gone" && row.adapter === null;
+      if (!gone) await sleep(100);
+    }
+    check("the service's own status sees its exit", gone);
+    const health = cli("status", "--components", "--space", SPACE, "--server", server);
+    check("an exited ordinary service named web is not an absent dashboard", /web\s+not-installed · optional/.test(health.stdout));
+    check("settle the exited fixture service", cli("service", "stop", "web", "--space", SPACE, "--yes").status === 0);
+    check("remove the stopped fixture definition", cli("service", "remove", "web", "--space", SPACE, "--yes").status === 0);
+  }
+
   const ready = join(root, "holder.json");
   holder = spawn(process.execPath, ["--import", TSX_LOADER, HOLDER, server, SPACE, INSTANCE], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
   holder.stdout?.on("data", (chunk) => {
@@ -559,6 +578,21 @@ try {
     /manager\s+absent/.test(absentText) && !/manager\s+not-serving/.test(absentText), absentText);
   // The web extension is not installed yet, so the optional dashboard does not add its own failure.
   check("an uninstalled optional dashboard reads not-installed", /web\s+not-installed · optional/.test(absentText), absentText);
+
+  // Use a separate inventory so the real dashboard install below is never damaged.
+  const testConfig = join(home, "web-record-test"), prefix = join(testConfig, "cotal", "extensions");
+  const pkg = "fixture-dashboard", pkgDir = join(prefix, "node_modules", pkg);
+  mkdirSync(pkgDir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(prefix, "extensions.json"), JSON.stringify({ extensions: [{ pkg, version: "1.0.0", commands: [], servicePresets: [{ name: "web" }] }] }));
+  const meta = join(pkgDir, "package.json");
+  const inspect = () => cliIn(root, ["status", "--components", "--space", SPACE, "--server", server], 30_000, { ...env, XDG_CONFIG_HOME: testConfig });
+  writeFileSync(meta, "{}");
+  const damaged = inspect();
+  check("a damaged dashboard package record refuses its component check instead of declaring it absent",
+    damaged.status === 3 && /web\s+refused · dashboard installation record unreadable/.test(damaged.stdout) && readFileSync(meta, "utf8") === "{}", damaged.stdout);
+  writeFileSync(meta, JSON.stringify({ name: pkg, version: "1.0.0" }));
+  const restored = inspect();
+  check("restoring the package metadata returns the optional dashboard to not-started", restored.status === 1 && /web\s+not-started · optional/.test(restored.stdout), restored.stdout);
 
   // A live PID record with no recorded bound address must not be transformed into a green web
   // probe by a default-port guess.  The component has a record, but its own HTTP control surface
@@ -898,6 +932,17 @@ try {
     ts: "2026-08-21T00:00:00.000Z", owner: "fixture", results: [],
     adoption: { ok: false, error: "fixture broker refusal" },
   });
+  if (process.platform !== "win32") {
+    const path = renewalRecordPath(root, SPACE);
+    chmodSync(path, 0o644);
+    try {
+      const exposed = cli("status", "--components", "--space", SPACE, "--server", server);
+      const row = exposed.stdout.split("Component Health")[1]?.split("\n").find(line => /^\s*delivery\s+refused/.test(line));
+      check("a non-private renewal record names its mode repair without reading its adoption or suggesting a backup",
+        exposed.status === 3 && row?.includes(`chmod 600 ${path}`) === true && !exposed.stdout.includes("from backup") &&
+        !exposed.stdout.includes("fixture broker refusal") && (statSync(path).mode & 0o777) === 0o644, exposed.stdout);
+    } finally { chmodSync(path, 0o600); }
+  }
   const deliveryNotReady = cli("status", "--components", "--space", SPACE, "--server", server);
   const deliveryNotReadyText = `${deliveryNotReady.stdout}${deliveryNotReady.stderr}`;
   check("a recorded renewal refusal wins the verdict while independent delivery readiness stays visible",

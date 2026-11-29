@@ -67,9 +67,10 @@ export function renderWorkspaceError(e: WorkspaceError): string {
 }
 
 /** The step when the current home has no records of a root's running stack members. */
-export function stackHomeRemedy(recordedHome?: string): string {
+export function stackHomeRemedy(recordedHome?: string, recovery: "preview" | "restore" = "preview"): string {
   if (recordedHome !== undefined && recordedHome !== homeCotalDir())
     return `run the command from the stack's folder with COTAL_HOME=${shellPath(recordedHome)}, the Cotal home that started it`;
+  if (recovery === "restore") return "use the original stack member records with COTAL_HOME set to the Cotal home the stack was started under; if they were removed, restore them there from backup";
   return `if the records are in another home, run it with COTAL_HOME set to the Cotal home the stack was started under${process.env.COTAL_HOME ? `, or with COTAL_HOME unset if that was the default ${userCotalDir()}` : ""}; if that home's records were removed, run \`cotal down --dry-run\` in the stack's folder, then \`cotal down --yes\` to stop its creation-pinned members`;
 }
 
@@ -161,7 +162,7 @@ function targetErrorParts(err: MeshTargetError): WorkspaceErrorParts {
       }
       return d.home === undefined
         ? parts(`the stack in ${d.root} recorded ${broker}, and no space is registered for it here`, `prepare it again with ${codeSpan(`cotal space create ${d.stackSpace === undefined ? "<space>" : shellPath(d.stackSpace)} --root ${shellPath(d.root!)}`)}, then start it with \`cotal up\` there`)
-        : parts(`the stack in ${d.root} recorded ${broker}; its member records are missing from ${d.home}`, d.stackRemedy ?? stackHomeRemedy());
+        : parts(`the stack in ${d.root} recorded ${broker}; its member records are missing from ${d.home}`, d.stackRemedy ?? stackHomeRemedy(undefined, "restore"));
     }
     case "user-auth-unrecorded":
       // U11: without a TRUSTED local record of the space's IdP there is no actionable

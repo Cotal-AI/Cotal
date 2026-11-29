@@ -1498,7 +1498,7 @@ export class Manager {
   private liveParticipantPresence(caller: EpCaller): Presence {
     const principal = principalKey(caller.owner, caller.actor).key;
     const rows = this.ep.getRoster().filter((p) =>
-      p.card.id === principal && p.lifecycleUid === caller.uid && p.status !== "offline");
+      p.card.id === principal && p.lifecycleUid === caller.uid && p.status !== "offline" && p.status !== "asleep");
     if (rows.length !== 1)
       throw new EpEnvelopeError("expired", rows.length === 0
         ? `personal participant ${principal} (lifecycle ${caller.uid}) has no exact live presence`
@@ -2157,8 +2157,8 @@ export class Manager {
     }
   }
 
-  protected seatRecordFor(row: StaticManagedSlotRow): SeatRecord | undefined {
-    return this.seatCustody.seatRecordFor(row);
+  protected seatRecordFor(row: StaticManagedSlotRow, recoverLive: boolean): SeatRecord | "held" | undefined {
+    return this.seatCustody.seatRecordFor(row, recoverLive);
   }
 
   protected adoptSeat(row: StaticManagedSlotRow, record: SeatRecord): Promise<string | undefined> {

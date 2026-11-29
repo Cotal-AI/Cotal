@@ -5,13 +5,47 @@ import { randomUUID } from "node:crypto";
 import { type ChildProcess } from "node:child_process";
 import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import type { Readable } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
+import { Worker } from "node:worker_threads";
 import { drainAndClose } from "@cotal-ai/core";
-import { isConnectRefusal, spaceFromSegment } from "@cotal-ai/workspace";
+import { isConnectRefusal, liveUpdateClosureOwner, readUpdateRecovery, spaceFromSegment } from "@cotal-ai/workspace";
 import { managerCleanupFile } from "./manager-cleanup.js";
 import type { Live, ProbeSession } from "./manager.js";
 import { validHostedLaunches, type HostedLaunches } from "./protocol.js";
 
 export const safeDiagnostic = (text: string) => text.replace(/\u001b\[[0-9;]*m/g, "").replace(/eyJ[A-Za-z0-9_.-]*/g, "<redacted>");
+
+/** Delegate update custody only from the verified journal for this generation. */
+export function managerChildEnvironment(version: string): NodeJS.ProcessEnv {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") || ["COTAL_HOME", "COTAL_SKIP_CONNECTOR_SEED", "COTAL_TELEMETRY"].includes(key)));
+  const recovery = readUpdateRecovery();
+  if (recovery?.phase === "verified-ready" && recovery.installed === version && recovery.owner && liveUpdateClosureOwner(recovery)) {
+    env.COTAL_UPDATE_CLOSURE_OWNER = String(recovery.owner.pid);
+    env.COTAL_UPDATE_CLOSURE_NONCE = recovery.owner.nonce;
+    env.COTAL_UPDATE_CLOSURE_START = recovery.owner.start;
+    env.COTAL_UPDATE_CLOSURE_TRANSACTION = "1";
+  }
+  return { ...env, COTAL_SKIP_CONNECTOR_SEED: "1" };
+}
+
+export function retainDesktopManagerRuntime(home: string, source: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(new URL("./manager-runtime-worker.js", import.meta.url), { workerData: { home, source }, execArgv: [] });
+    worker.once("message", resolve);
+    worker.once("error", reject);
+    worker.once("exit", (code) => reject(new Error(`desktop Manager runtime worker exited without a result (${code})`)));
+  });
+}
+
+export function sendManagerPtyInstall(child: ChildProcess, entry: string | undefined): void {
+  if (process.platform === "linux" && entry && child.connected) child.send({ kind: "machine-pty-install", entry }, () => {});
+}
+
+/** Bound the wait for the exact child's stderr if a descendant still holds the pipe. */
+export async function drainManagerStopOutput(stderr: Readable): Promise<void> {
+  await Promise.race([new Promise<void>(done => stderr.once("end", done)), delay(250)]);
+}
 
 // Each pipe has its own line boundary. Discard oversized lines in full so a split credential cannot be reconstructed.
 export function managerLogLines(accept: (line: string) => void) {

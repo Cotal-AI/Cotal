@@ -412,11 +412,18 @@ setCurrent("keep");
   const whoUnchecked = await json(["whoami", "--space", "dead1"]);
   check("whoami does not state an unchecked mode as fact: partial, exit 4, MODE_NOT_CHECKED",
     whoUnchecked.status === 4 && whoUnchecked.env?.outcome === "partial" && whoUnchecked.env.result.modeChecked === false && whoUnchecked.env.warnings.some((w: { code: string }) => w.code === "MODE_NOT_CHECKED"), shown(whoUnchecked));
-  const next = /^run `cotal (space show dead1)` to check the broker without removing its registration$/.exec(whoUnchecked.env?.error?.remedy ?? "");
+  const next = /^run `cotal (space show dead1 --json)` to check the broker without removing its registration$/.exec(whoUnchecked.env?.error?.remedy ?? "");
   const inspected = next && await run(next[1]!.split(" "));
-  check("following the whoami remedy leaves the offline space selected and registered",
-    inspected?.status === 0 && inspected.stdout.includes("wait for the broker to answer") &&
+  check("following the JSON whoami remedy reads the offline registration as JSON and preserves the selection",
+    inspected?.status === 0 && JSON.parse(inspected.stdout).result.check === "unreachable" &&
     JSON.stringify(registryFiles()) === JSON.stringify(beforeVerify) && getCurrent() === "dead1", { who: shown(whoUnchecked), inspected: inspected && shown(inspected) });
+  recordMesh({ ...findMesh("dead1")!, space: "-old" });
+  try {
+    const legacy = await run(["whoami", "--space=-old", "--plain"]);
+    const words = /\b(space show --plain -- -old)\b/.exec(legacy.stdout + legacy.stderr);
+    const detail = words && await run(words[1]!.split(" "), { FORCE_COLOR: "1" });
+    check("the plain whoami inspection treats a legacy leading dash as part of the space name", legacy.status === 4 && detail?.status === 0 && detail.stdout.includes("-old") && !detail.stdout.includes("\u001b["), detail && shown(detail));
+  } finally { removeMesh("-old"); }
   setCurrent("keep");
   const legacyForced = await run(["meshes", "add", "legacy-unchecked", "--server", DEAD, "--root", root, "--mode", "open", "--force"]);
   check("legacy meshes add also records the mode as unchecked when forced",
@@ -995,7 +1002,8 @@ if (process.platform === "linux") {
     status.status === 4 && status.env?.error?.code === "OPERATION_PARTIAL" && broker?.state === "unknown" &&
       warning?.target?.root === awayRoot && warning?.target?.space === "away" && /member records are missing/.test(warning.message ?? "") &&
       status.env?.result?.selected?.code === "not-started" && /member records are missing/.test(status.env.result.selected.message ?? "") &&
-      status.env?.result?.hints?.some((hint: string) => hint.includes("COTAL_HOME set to the Cotal home the stack was started under")),
+      status.env?.result?.hints?.some((hint: string) => hint.includes("original stack member records")) &&
+      !status.env.result.hints.some((hint: string) => /down --(?:dry-run|yes)/.test(hint)),
     { status: status.status, broker, selected: status.env?.result?.selected, warnings: status.env?.warnings, error: status.env?.error, hints: status.env?.result?.hints });
   removePreparedSpace("away");
   await new Promise((done) => { awayManager.once("exit", done); awayManager.kill("SIGKILL"); });

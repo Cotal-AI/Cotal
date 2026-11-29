@@ -324,6 +324,7 @@ export class SeatStop {
     for (const a of this.agents.values()) {
       const seen = roster.get(this.managedPrincipal(a));
       if (a.terminalizing || !this.isOwnPresence(a, seen)) continue;
+      if (seen.status === "asleep") continue;
       if (seen.status !== "offline") {
         a.joinIssue = undefined;
         this.noteShownName(a, seen.card.name);

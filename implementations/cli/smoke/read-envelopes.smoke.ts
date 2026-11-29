@@ -47,8 +47,10 @@ function sandbox(manifest?: unknown, viaLink = false) {
     mkdirSync(join(xdg, "cotal", "extensions"), { recursive: true });
     writeFileSync(join(xdg, "cotal", "extensions", "extensions.json"), JSON.stringify(manifest));
   }
-  return (args: string[], extraEnv: Record<string, string> = {}) => {
-    const r = spawnSync(process.execPath, [BIN, ...args], {
+  return (args: string[] | string, extraEnv: Record<string, string> = {}) => {
+    const printed = typeof args === "string";
+    const r = spawnSync(printed ? args : process.execPath, printed ? [] : [BIN, ...args], {
+      shell: printed,
       cwd: home,
       env: { ...HOST_ENV, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: xdg, COTAL_HOME: join(home, ".cotal"), COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", ...extraEnv },
       encoding: "utf8",
@@ -134,15 +136,16 @@ registry.register({ kind: "runtime", name: "probe", available() {
   }
   const named = run(["models", "--json", "--space", "nope"]);
   check("models --json --space <unknown> names the space it could not find", named.status === 2 && named.envelope?.error?.code === "TARGET_NOT_FOUND" && /no space named "nope"/.test(named.envelope.error.message), shown(named));
-  check("an unknown --space refusal names the JSON inventory", named.envelope?.error?.remedy === "see `cotal space --json`", named.envelope?.error);
-  for (const request of [["space", "show", "nope"], ["who", "--space", "nope"]]) {
-    const refusal = run([...request, "--json"]);
-    const words = /`cotal (space --json)`/.exec(refusal.envelope?.error?.remedy ?? "")?.[1];
-    const list = words && run(words.split(" "));
-    check(`${request[0]} offers a JSON inventory that runs without the unknown target`,
+  check("an unknown --space refusal names the JSON inventory", named.envelope?.error?.remedy?.endsWith(" space --json`") === true, named.envelope?.error);
+  const noLauncher = { PATH: "" };
+  for (const request of [["space", "show", "nope"], ["who", "--space", "nope"], ["send", "-t", "peer", "message", "--space", "nope"]]) {
+    const refusal = run([...request, "--json"], noLauncher);
+    const printed = /`([^`]+ space --json)`$/.exec(refusal.envelope?.error?.remedy ?? "")?.[1];
+    const list = printed && run(printed, noLauncher);
+    check(`${request[0]} offers a JSON inventory that runs without a global CLI or the unknown target`,
       refusal.status === 2 && !!list && list.status === 0 && list.envelope?.command === "space" && list.envelope.outcome === "ok", shown(refusal));
-    const plain = run([...request, "--plain"]);
-    check(`${request[0]} keeps plain output in the suggested inventory`, plain.status === 2 && plain.stderr.includes("`cotal space --plain`"), shown(plain));
+    const plain = run([...request, "--plain"], noLauncher);
+    check(`${request[0]} keeps plain output in the suggested inventory`, plain.status === 2 && plain.stderr.includes(" space --plain`"), shown(plain));
   }
 }
 

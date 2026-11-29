@@ -301,6 +301,16 @@ For a shell installation with the default locations, remove `~/.local/bin/cotal`
 If you selected custom install locations, remove those locations instead.
 Delete each `# cotal` block the installer added to your shell startup files.
 
+For a Windows desktop installation made with the `.exe` setup program, open a terminal in
+the installation folder and run `.\uninstall.exe`. For a silent uninstall, run `.\uninstall.exe /S`.
+A silent uninstall keeps the recorded installation folder in `HKEY_CURRENT_USER\Software\Cotal\Cotal`.
+Setup uses that record to reinstall to the same folder unless you choose another one.
+If you want setup to forget that location, run this in PowerShell or Command Prompt after uninstalling:
+
+```powershell
+reg.exe delete "HKCU\Software\Cotal\Cotal" /f
+```
+
 Removal leaves your project files, the [operator configuration directory](config.mdx#configuration-files), and systemd linger in place.
 The configuration directory holds settings, installed extensions, and the built-in connector seed store.
 The directory is `$XDG_CONFIG_HOME/cotal` when `XDG_CONFIG_HOME` is non-empty. Otherwise it is `%APPDATA%\Cotal` on Windows when `APPDATA` is set, or `~/.config/cotal`.

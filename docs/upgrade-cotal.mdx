@@ -155,8 +155,12 @@ and consent checks.
 
 All execution generations are retained. The update that first installs this support still runs the
 older updater. The desktop app's bundled runtime updates through its signed platform installer
-and refuses staged execution retention. Windows keeps its existing in-place update route and
-does not use retained publication.
+and refuses staged execution retention. The desktop service uses the same npm selection as connector
+setup to look up the latest version for status and installer-only notices. It can use the app's
+bundled npm if npm is missing from `PATH`. The lookup does not install an update.
+The app's bundled npm reads your `~/.npmrc` and `npm_config_*` environment variables, but it does
+not read the global `npmrc` from a separate npm installation.
+Windows keeps its existing in-place update route and does not use retained publication.
 
 ## Plan the upgrade
 
@@ -606,6 +610,12 @@ one hour from the first observed contents. Retrying does not reset that wait.
 Retired records stay in a timestamped `update-recovery-retained-<timestamp>-<suffix>` folder in the
 Cotal home, normally `~/.cotal`. The command prints that folder. It never changes the snapshot
 named by a retired record. Daemon startup uses the same rules for restoring or retaining a rollback snapshot.
+
+On Linux and macOS, if two installations share a Cotal home, `cotal spawn --detach` can
+still reach an existing local Manager when the interrupted update record and snapshot both identify
+the other installation and the local connectors are ready. The installation that owns the record
+still needs recovery. If Cotal cannot establish ownership or an update is still running, this
+exception does not apply.
 
 If the interrupted update prevented `cotal up` from starting any member, run `cotal update --self`
 before trying `cotal up` again. The update can reconcile the installation without starting the

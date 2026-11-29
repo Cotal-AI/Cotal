@@ -20,6 +20,9 @@ import { claimExtensionMutationLockAsync } from "./extension-mutation.js";
 import { diagnosePeerSkew, upgradeRemedy } from "./import-diagnosis.js";
 import { SEEDED_EXTENSIONS } from "./official-connectors.js";
 
+/** A declared extension's package is missing or its entry failed to import. */
+export class ExtensionLoadError extends Error {}
+
 /** Whether this process is running from the desktop app's bundled runtime (`desktop-runtime.json`). */
 export function isBundledDesktopRuntime(): boolean {
   try {
@@ -53,13 +56,13 @@ function importFailure(pkg: string, version: string, e: unknown, remedy: string,
   const missing = /The requested module '([^']+)' does not provide an export named '([^']+)'/.exec(message);
   // Any other import failure (a syntax error, an unresolvable specifier) is the extension's own file
   // being wrong, not a skew: the caller's remedy for that build applies, and no side claim is warranted.
-  if (!missing) return new Error(`extension ${pkg}@${version} failed to import: ${message} - ${remedy}`);
+  if (!missing) return new ExtensionLoadError(`extension ${pkg}@${version} failed to import: ${message} - ${remedy}`);
 
   const [, peer, symbol] = missing;
   const head = `extension ${pkg}@${version} failed to import: it needs \`${symbol}\` from ${peer}`;
   const skew = diagnosePeerSkew(pkg, version, peer, meta.peerDependencies?.[peer]);
   if (!skew) {
-    return new Error(
+    return new ExtensionLoadError(
       `${head}, which the linked ${peer} does not export. This cotal cannot locate its own ${peer} to compare against, ` +
         `so neither side can be named as behind - compare the two installs before reinstalling either.`,
     );
@@ -67,20 +70,20 @@ function importFailure(pkg: string, version: string, e: unknown, remedy: string,
   const at = `the linked ${peer} ${skew.peerVersion} at ${skew.peerPath} does not export it`;
   switch (skew.side) {
     case "peer-behind":
-      return new Error(
+      return new ExtensionLoadError(
         `${head}, and ${at}. The installed ${peer} is BEHIND: ${skew.because} - ` +
           `${upgradeRemedy(skew.peerPath, skew.needsAtLeast)}. Reinstalling the extension cannot add an export to an ` +
           `older ${peer}.`,
       );
     case "same-version":
-      return new Error(
+      return new ExtensionLoadError(
         `${head}, and ${at}. Both packages report ${skew.peerVersion}. ` +
           `Check the extension's import and the exports of the linked peer before replacing either build.`,
       );
     case "extension-behind":
-      return new Error(`${head}, and ${at}. The extension is the older side: ${skew.because} - ${remedy}`);
+      return new ExtensionLoadError(`${head}, and ${at}. The extension is the older side: ${skew.because} - ${remedy}`);
     case "unrankable":
-      return new Error(
+      return new ExtensionLoadError(
         `${head}, and ${at}. Neither side can be named as behind: ${skew.because} - compare the two installs before ` +
           `reinstalling either.`,
       );
@@ -137,7 +140,7 @@ export async function importExtensionEntry(pkg: string, version: string, remedy:
   const advice = () => typeof remedy === "string" ? remedy : remedy();
   const dir = extensionPackageDir(pkg);
   const meta = metadata ?? installedExtensionPackage(pkg);
-  if (!meta) throw new Error(`extension ${pkg} is not installed at ${dir} - ${advice()}`);
+  if (!meta) throw new ExtensionLoadError(`extension ${pkg} is not installed at ${dir} - ${advice()}`);
   try {
     await import(pathToFileURL(resolveExtensionEntry(dir, meta)).href);
   } catch (e) {
@@ -203,7 +206,7 @@ async function loadOne(ext: InstalledExtension, advertised: ExtensionRef): Promi
   const pkg = ext.pkg;
   const onDisk = installedExtensionPackage(pkg);
   if (!onDisk) {
-    throw new Error(`extension ${pkg} is in the manifest but not installed at ${extensionPackageDir(pkg)} - ${extensionReinstallAdvice(ext)}`);
+    throw new ExtensionLoadError(`extension ${pkg} is in the manifest but not installed at ${extensionPackageDir(pkg)} - ${extensionReinstallAdvice(ext)}`);
   }
   if (onDisk.version !== ext.version) {
     throw new Error(
