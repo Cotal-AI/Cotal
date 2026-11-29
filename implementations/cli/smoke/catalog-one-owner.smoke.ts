@@ -71,6 +71,36 @@ try {
   const realCollisions = real.diffs.flatMap(diff => diff.collisions);
   check("a manual registration with a listed name is still reported, by name", realCollisions.length === 1 && realCollisions[0] === "delta", { realCollisions });
   check("the manual registration is never replaced", readMesh("delta")?.origin === "manual", readMesh("delta"));
+
+  // The fold keeps the registration's own custody: the same credential file and root, no new copy.
+  const kept = readMesh("alpha")!;
+  check("a folded space keeps its custody root and credential path", kept.catalogRoot?.includes(keyOf(OLD)) === true && kept.userAuth?.sentinelCredsPath?.includes(keyOf(OLD)) === true, { root: kept.catalogRoot, creds: kept.userAuth?.sentinelCredsPath });
+  check("a folded space now belongs to the current address's owner", kept.catalogOwner === keyOf(CURRENT), kept.catalogOwner);
+
+  // The boundary: only the explicit Cloud alias list folds. A different provider asserting the same
+  // issuer and subject must never take over these registrations.
+  const OTHER = "https://evil.example/api/auth";
+  const otherKey = createHash("sha256").update(`${new URL(OTHER).origin}\0${sub}`).digest("hex");
+  for (const slug of ["epsilon"]) importAccountComputerSpace(account(OLD), row(OLD, slug));
+  current = { account: { idpUrl: OTHER, issuer, sub, ownerKey: otherKey, catalogUrl: "https://evil.example/api/spaces" }, state: "updated", fetchedAt: new Date().toISOString(), snapshot: { v: 1, account: { idpUrl: OTHER, issuer, sub, ownerKey: otherKey, catalogUrl: "https://evil.example/api/spaces" }, spaces: [row(OTHER, "epsilon")] } } as typeof current;
+  const foreign = await prepareCatalogTargets({ force: true });
+  check("a non-Cloud provider asserting the same issuer and subject is a collision", foreign.diffs.flatMap(diff => diff.collisions).includes("epsilon"), foreign.diffs);
+  check("the foreign provider never re-keys the person's registration", readMesh("epsilon")?.catalogOwner === keyOf(OLD), readMesh("epsilon")?.catalogOwner);
+
+  // A different person on the current Cloud address (another subject) never folds either.
+  const otherSub = "person-2";
+  const otherPersonKey = createHash("sha256").update(`https://cotal.cloud\0${otherSub}`).digest("hex");
+  const otherPerson = { idpUrl: CURRENT, issuer, sub: otherSub, ownerKey: otherPersonKey, catalogUrl: "https://cotal.cloud/api/spaces" };
+  current = { account: otherPerson, state: "updated", fetchedAt: new Date().toISOString(), snapshot: { v: 1, account: otherPerson, spaces: [row(CURRENT, "epsilon")] } } as typeof current;
+  const stranger = await prepareCatalogTargets({ force: true });
+  check("another person on the same Cloud address is a collision", stranger.diffs.flatMap(diff => diff.collisions).includes("epsilon"), stranger.diffs);
+  check("another person never re-keys this person's registration", readMesh("epsilon")?.catalogOwner === keyOf(OLD), readMesh("epsilon")?.catalogOwner);
+
+  // A different stable id under the same name is a different space, never folded.
+  const renamed = { ...row(CURRENT, "epsilon"), id: "stable-someone-else" };
+  current = { account: account(CURRENT), state: "updated", fetchedAt: new Date().toISOString(), snapshot: { v: 1, account: account(CURRENT), spaces: [renamed] } } as typeof current;
+  const idMismatch = await prepareCatalogTargets({ force: true });
+  check("the same name with a different stable id is a collision", idMismatch.diffs.flatMap(diff => diff.collisions).includes("epsilon"), idMismatch.diffs);
 } finally {
   registry.unregister("auth-provider", "one-owner-smoke");
   if (previousHome === undefined) delete process.env.COTAL_HOME;

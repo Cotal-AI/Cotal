@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import { isCredentialTransportUrl, mkSecretDir, registry, resolveAuthProvider, writeSecretFileAtomic, type AuthProvider, type AuthSpaceCatalogAccount, type AuthSpaceCatalogResult, type FlagSpec, type FlagValues, type ParsedArgs, type SpaceCatalogConsumer } from "@cotal-ai/core";
 import {
@@ -7,6 +8,7 @@ import {
   codeSpan,
   getCurrent,
   homeCotalDir,
+  isCotalCloudIdp,
   jsonFlag,
   plainFlag,
   presentationOf,
@@ -289,6 +291,26 @@ function consume(result: AuthSpaceCatalogResult, force: boolean): CatalogDiff {
   return result.state === "updated" || result.state === "failed" || force ? applyResult(result) : emptyDiff();
 }
 
+/** The Cotal Cloud auth bases this account was also reached through. One person keeps one owner
+ *  across them, so a registration from an earlier Cloud address is this account's own space, not a
+ *  collision. Only the explicit Cloud alias list counts, never an arbitrary provider asserting the
+ *  same issuer and subject: the owner key must recompute from that address's origin and this subject. */
+function cloudAliasOwners(account: AuthSpaceCatalogAccount): ReadonlySet<string> {
+  if (!account.sub || !account.issuer || !isCotalCloudIdp(account.idpUrl)) return new Set();
+  const keys = new Set<string>();
+  for (const origin of ["https://cotal.cloud", "https://cloud.cotal.ai"]) {
+    const key = createHash("sha256").update(`${origin}\0${account.sub}`).digest("hex");
+    if (key !== account.ownerKey) keys.add(key);
+  }
+  return keys;
+}
+
+/** The same person's registration from an earlier Cloud address: the same issuer and stable id. */
+function sameCloudOwner(existing: MeshEntry, account: AuthSpaceCatalogAccount, row: { id: string }, aliases: ReadonlySet<string>): boolean {
+  return existing.origin === "catalog" && existing.catalogOwner !== undefined && aliases.has(existing.catalogOwner)
+    && existing.catalogId === row.id && existing.userAuth?.idp.issuer === account.issuer;
+}
+
 function applyResult(result: AuthSpaceCatalogResult): CatalogDiff {
   // A usable legacy entry can coexist with a damaged canonical record. Keep that pair out of
   // failure-metadata writes and removals. Catalog rows still refuse it at their keyed read below.
@@ -316,6 +338,7 @@ function applyResult(result: AuthSpaceCatalogResult): CatalogDiff {
   for (const old of before) if (!nextSlugs.has(old.space)) diff.removed.push(old.space);
   removeMeshes(diff.removed);
   const loadedByName = new Map(loaded.map((m) => [m.space, m]));
+  const aliases = cloudAliasOwners(result.account);
   // Each row is checked just before its own write, because writers outside the catalog lock
   // (`meshes add`, `up`) can record a space while this runs and their record must still win. They
   // write the canonical file, which answers in one read; a pre-hex record only an older build writes,
@@ -323,11 +346,14 @@ function applyResult(result: AuthSpaceCatalogResult): CatalogDiff {
   function* entries(): Generator<MeshEntry> {
     for (const row of snapshot.spaces) {
       const existing = readMesh(row.slug) ?? loadedByName.get(row.slug);
-      if (existing && (existing.origin !== "catalog" || existing.catalogOwner !== result.account.ownerKey)) {
+      // The same person through an earlier Cloud address keeps the space: it is re-keyed to this
+      // owner below with its custody root and credential, never counted as a collision.
+      const folded = existing && sameCloudOwner(existing, result.account, row, aliases) ? existing : undefined;
+      if (existing && !folded && (existing.origin !== "catalog" || existing.catalogOwner !== result.account.ownerKey)) {
         diff.collisions.push(row.slug);
         continue;
       }
-      const prior = priorByName.get(row.slug);
+      const prior = priorByName.get(row.slug) ?? folded;
       // Still listed, so never removed or deselected, but not served now: the registration this
       // machine holds stays exactly as it is, and none is recorded for a space it does not hold.
       if ("unavailable" in row) {
