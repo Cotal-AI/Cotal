@@ -1,5 +1,19 @@
 # @cotal-ai/connector-claude-code
 
+## 0.185.2
+
+No changes in this release.
+
+## 0.185.1
+
+### Patch Changes
+
+- 7f88b3b: On Linux, `cotal update` refreshes integrations without asking to stop agents when the installation and its background service are current, even when Claude Code has generated TypeScript files for the installed connector.
+
+## 0.185.0
+
+No changes in this release.
+
 ## 0.184.1
 
 No changes in this release.

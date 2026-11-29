@@ -297,11 +297,17 @@ try {
   const stopRemedy: string = missingStopEnvelope.error?.remedy ?? "";
   check("nameless stop refuses before target resolution and keeps the explicit route and JSON in its retry",
     missingStop.status === 1 && missingStopEnvelope.error?.code === "USAGE_INVALID" && missingStopEnvelope.target === null
-    && stopRemedy === `run \`${roster}\`, then \`cotal stop <name> --json ${route.join(" ")}\``, missingStop);
-  const stopRoster = stopRemedy.split("`")[1];
-  const stopRosterResult = stopRoster === roster ? await cotal(stopRoster.split(" ").slice(1), other) : undefined;
-  check("the nameless stop roster finds the explicit space rather than the selected space",
-    stopRosterResult?.status === 0 && stopRosterResult.out.includes(IID1) && stopRosterResult.out.includes(IID2), stopRosterResult ?? missingStop);
+    && stopRemedy === `run \`cotal ps --json ${route.join(" ")}\`, then \`cotal stop <name> --json ${route.join(" ")}\``, missingStop);
+  for (const pin of [[], ["--on", IID2]]) {
+    const refused = pin.length ? await cotal(["stop", ...pin, ...route, "--json"], other) : missingStop;
+    const lookup = JSON.parse(refused.out).error?.remedy?.split("`")[1];
+    const expected = ["ps", ...pin, "--json", ...route];
+    const listed = lookup === `cotal ${expected.join(" ")}` ? await cotal(lookup.split(" ").slice(1), other) : undefined;
+    const inventory = listed?.status === 0 ? JSON.parse(listed.out) : undefined;
+    const ids = inventory?.result?.managers?.map((m: { instanceId: string }) => m.instanceId).sort();
+    check(`the nameless stop roster lists ${pin.length ? "only the pinned manager" : "both managers"} as JSON`,
+      inventory?.target?.space === space && JSON.stringify(ids) === JSON.stringify((pin.length ? [IID2] : [IID1, IID2]).sort()), listed ?? refused);
+  }
   const privateServer = await cotal(["attach", "--space", space, "--server", SERVERS.replace("://", "://user:sensitive-value@")], other);
   check("a broker URL with userinfo is refused without echoing it", privateServer.status === 1
     && privateServer.out.includes("--server must not embed credentials") && !privateServer.out.includes("sensitive-value"), privateServer);

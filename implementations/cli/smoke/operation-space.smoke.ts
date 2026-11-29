@@ -233,7 +233,8 @@ check("personas new with a corrected name creates the definition",
 
 // A malformed --on names the command to rerun, with --on written once.
 for (const [argv, rerun] of [
-  [["persona", "--on", "bad"], "cotal persona --on <instance>"],
+  [["persona", "--space", "elsewhere", "--on", "bad"], "cotal persona --space elsewhere --json --on <instance>"],
+  [["persona", "show", "reader", "--server", "nats://127.0.0.1:39200", "--on", "bad"], "cotal persona show reader --server nats://127.0.0.1:39200 --json --on <instance>"],
   // #7322: a verb that targets an agent keeps the agent, its other positionals and the space it named.
   [["stop", "default_agent", "--on", "bad"], "cotal stop default_agent --json --on <instance>"],
   // #7644: input gives its text again, quoted for a shell, rather than a `<text>` a shell reads as a redirection.
@@ -244,7 +245,7 @@ for (const [argv, rerun] of [
   // #7644: ps and models keep the --space and filter they were given.
   [["ps", "--space", "elsewhere", "--on", "bad"], "cotal ps --json --space elsewhere --on <instance>"],
   [["ps", "--slots", "--server", "nats://127.0.0.1:39200", "--on", "bogus"], "cotal ps --slots --json --server nats://127.0.0.1:39200 --on <instance>"],
-  [["models", "--harness", "claude", "--on", "bad"], "cotal models --harness claude --on <instance>"],
+  [["models", "--harness", "claude", "--refresh", "--space", "opsp", "--on", "bad"], "cotal models --harness claude --refresh --json --space opsp --on <instance>"],
   [["spawn", "default", "-d", "--on", "bad"], "cotal spawn default -d --json --on <instance>"],
 ] as const) {
   const pinned = cotal(...argv, "--json");
@@ -252,6 +253,10 @@ for (const [argv, rerun] of [
   check(`${argv.slice(0, -2).join(" ")} --on bad names ${rerun} and never --on twice`,
     pinned.status === 1 && pinned.envelope?.error?.code === "USAGE_INVALID" && (pinned.envelope.error.remedy ?? "").endsWith(`rerun it as \`${rerun}\``) && !said.includes("--on --on"), shown(pinned));
 }
+const emptyModelsPin = cotal("models", "--harness", "pi", "--refresh", "--space", "opsp", "--plain", "--on=");
+check("an empty model catalog pin keeps plain output on the roster and the filtered refresh",
+  emptyModelsPin.status === 1 && emptyModelsPin.stderr.includes("cotal ps --plain --space opsp") &&
+  emptyModelsPin.stderr.includes("cotal models --harness pi --refresh --plain --space opsp --on <instance>"), shown(emptyModelsPin));
 const emptyPsPin = cotal("ps", "--slots", "--space", "elsewhere", "--json", "--on=");
 const lookupHint = emptyPsPin.envelope?.error?.message ?? "";
 check("an empty slot pin names the JSON manager lookup and a separate JSON slot retry", emptyPsPin.status === 1
@@ -267,6 +272,9 @@ for (const [verb, ...args] of [["stop", "target"], ["attach", "target"], ["statu
       refused.status === 1 && refused.stderr.includes(`\`cotal ps --space elsewhere --server ${server}\``) && !refused.stderr.includes("`cotal ps`"), shown(refused));
   }
 }
+const namedStatusPin = cotal("status", "target", "--space", "elsewhere", "--plain", "--on", "bad");
+check("named status keeps plain output on the manager lookup", namedStatusPin.status === 1 &&
+  namedStatusPin.stderr.includes("`cotal ps --plain --space elsewhere`"), shown(namedStatusPin));
 const createPin = cotal("persona", "create", "h1", "--prompt", "keep this definition private", "--on", "bad", "--space", "opsp", "--server", "nats://127.0.0.1:39200", "--json");
 check("persona create with a malformed pin tells JSON callers to replace only the original --on value",
   createPin.status === 1 && createPin.envelope?.error?.code === "USAGE_INVALID" &&
@@ -295,7 +303,7 @@ for (const words of [["describe", "manager"], ["invoke", "ep:manager", "ps"]]) {
   const denied = cotal("endpoint", ...words, "--on", "bad", "--space", "elsewhere", "--server", server, "--json");
   const message = denied.envelope?.error?.message ?? "";
   check(`endpoint ${words[0]} names the requested Manager roster for a malformed pin`, denied.status === 1 &&
-    denied.envelope?.error?.code === "USAGE_INVALID" && message.includes(`\`cotal ps --space elsewhere --server ${server}\``) && !message.includes("`cotal ps`"), shown(denied));
+    denied.envelope?.error?.code === "USAGE_INVALID" && message.includes(`\`cotal ps --json --space elsewhere --server ${server}\``) && !message.includes("`cotal ps`"), shown(denied));
 }
 const otherEndpoint = cotal("endpoint", "invoke", "ref:reviews", "read", "--args", '{"note":"fixture body"}', "--on", "bad", "--json");
 check("a saved endpoint pin keeps the original request and never suggests a Manager roster", otherEndpoint.status === 1 &&
@@ -392,6 +400,29 @@ if (process.platform !== "win32") {
       refused.envelope.target?.space === "opsp" && refused.envelope.error?.code === "DEPENDENCY_UNAVAILABLE" &&
       refused.envelope.error.message === `the editor ${JSON.stringify(visual)} was not found - not saved` &&
       readdirSync(drafts).length === 0 && readFileSync(persona, "utf8") === saved, shown(refused));
+  }
+  for (const code of [126, 127]) {
+    const edited = jsonEdit(`sh '${editorScript(`shell-${code}`, `printf 'extra\\n' >> "$1"; exit ${code}`)}'`);
+    const [dir] = readdirSync(drafts), file = join(drafts, dir ?? "", "rev.md");
+    check(`a shell editor that changed the draft before exit ${code} reports the retained bytes`,
+      edited.status === 0 && edited.envelope?.outcome === "no-op" && edited.stdout.includes(file) && existsSync(file) &&
+      readFileSync(file, "utf8") === saved + "extra\n" && readFileSync(persona, "utf8") === saved, shown(edited));
+    if (dir) rmSync(join(drafts, dir), { recursive: true });
+  }
+  const moved = jsonEdit(editorScript("ed-save-as", `printf 'extra\\n' >> "$1"; mv "$1" "$1.copy"`));
+  const [folder] = readdirSync(drafts), copy = join(drafts, folder ?? "", "rev.md.copy");
+  check("a missing editor draft names the private folder and leaves a saved-as copy there intact",
+    moved.status === 2 && moved.envelope?.error?.code === "TARGET_NOT_FOUND" && moved.envelope.error.message?.includes("draft") === true &&
+    !!folder && moved.envelope.error.remedy?.includes(dirname(copy)) === true && existsSync(copy) && readFileSync(copy, "utf8") === saved + "extra\n" && readFileSync(persona, "utf8") === saved, shown(moved));
+  if (folder) rmSync(join(drafts, folder), { recursive: true });
+  if (process.getuid?.() !== 0) for (const code of [0, 3]) {
+    const refused = jsonEdit(editorScript(`unreadable-${code}`, `printf 'extra\\n' >> "$1"; chmod 000 "$1"; exit ${code}`));
+    const [dir] = readdirSync(drafts), file = join(drafts, dir ?? "", "rev.md");
+    if (existsSync(file)) chmodSync(file, 0o600);
+    check(`an unreadable edit after exit ${code} leaves recoverable bytes at the repair path`,
+      refused.status === 2 && refused.envelope?.error?.code === "PERMISSION_DENIED" && refused.envelope.error.remedy?.includes(file) === true &&
+      existsSync(file) && readFileSync(file, "utf8") === saved + "extra\n" && readFileSync(persona, "utf8") === saved, shown(refused));
+    if (dir) rmSync(join(drafts, dir), { recursive: true });
   }
   const reportingEditor = editorScript("editor with spaces", `test "$1" = --wait && test -f "$2" || exit 1
 printf 'Editor stdout\n'
