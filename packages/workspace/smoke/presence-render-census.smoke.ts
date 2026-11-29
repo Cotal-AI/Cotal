@@ -64,6 +64,8 @@ function checkStatusLists(): void {
     ["docs/mesh-view.mdx", /in the order ([^\n]+), then by name/, /\b(?!and\b)([a-z]+)\b/g],
     ["docs/mesh-view.mdx", /counts: \{([^}\n]+)\}/, /\b([a-z]+): number/g],
     ["docs/mesh-view.mdx", /The glyphs are ([^\n]+)/, /\bfor ([a-z]+)/g],
+    ["docs/what-is-cotal.mdx", /and see whether it is ([^.]+)\./, ticks],
+    ["docs/cli-agent-control.mdx", /from the roster \(([^,\n]+)/, /`(?:mesh )?([a-z]+)`/g],
     ["examples/01-lateral-coordination/README.md", /and live state\s*\(([^)]+)\)/, ticks],
   ];
   for (const [path, anchor, tokens] of lists) {

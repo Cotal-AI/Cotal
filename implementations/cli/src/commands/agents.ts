@@ -347,7 +347,7 @@ async function pinForTarget(v: FlagValues<typeof stopFlags>, verb: string, rest:
   const named = onRemedyVerb(verb, v, rest);
   const on = await managerPin(v, named);
   if (on !== undefined) return { instanceId: on };
-  const loc = await locateSeat(cliControl, v, String(v.name), { onRefusal: options.onRefusal });
+  const loc = await locateSeat(cliControl, v, String(v.name), { onRefusal: options.onRefusal, freshRelay: verb === "cotal input" });
   if (loc.kind === "pin") return { instanceId: loc.instanceId, expectedSeat: loc.expectedSeat };
   if (loc.kind === "unpinned") return {};
   // Refused before anything is sent, as `ps` refuses, rather than after a describe no manager can answer.

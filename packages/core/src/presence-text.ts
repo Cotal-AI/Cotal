@@ -1,4 +1,10 @@
 import { oneLine } from "./one-line.js";
+import type { Presence, PresenceStatus } from "./types.js";
+
+/** Warn about unconfirmed delivery after storing a direct message for a sleeper. */
+export function sleepingDmNotice(status: PresenceStatus | "unrostered" | undefined): string | undefined {
+  return status === "asleep" ? "The recipient is asleep. Delivery is not confirmed." : undefined;
+}
 
 /** The most characters a presence row shows of one peer-written text. */
 const PRESENCE_TEXT_MAX = 200;
@@ -23,7 +29,24 @@ export function presenceText(text: string): string {
   return `${kept}…`;
 }
 
-/** Explain why an immediate call cannot reach a sleeper without guessing when it fell asleep. */
-export function sleepingAgentNotice(name: string): string {
-  return `${presenceText(name)} is asleep. Ask the Manager that holds it to wake it.`;
+/** A sleeping agent remains present and is distinct from a down agent. */
+export const AGENT_ASLEEP_CODE = "L4030";
+
+/** Describe when sleep started only if the record supplies a valid UTC instant. */
+export function freshRelaySleepRefusal(
+  row: Pick<Presence, "status" | "sleep"> | undefined,
+  name: string,
+): { code: typeof AGENT_ASLEEP_CODE; message: string } | undefined {
+  if (row?.status !== "asleep") return undefined;
+  const at = row.sleep?.at;
+  const since = validSleepAt(at) ? ` since ${new Date(at).toISOString()}` : "";
+  return {
+    code: AGENT_ASLEEP_CODE,
+    message: `${presenceText(name)} is asleep${since}. Ask the Manager that holds it to wake it.`,
+  };
+}
+
+/** @internal Epoch milliseconds representable as a UTC timestamp. */
+export function validSleepAt(at: unknown): at is number {
+  return typeof at === "number" && Number.isSafeInteger(at) && at >= 0 && at <= 8_640_000_000_000_000;
 }

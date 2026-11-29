@@ -89,7 +89,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { client, methods, ndJsonStream, PROTOCOL_VERSION, type McpServerStdio, type NewSessionResponse, type RequestPermissionRequest, type RequestPermissionResponse, type SessionNotification } from "@agentclientprotocol/sdk";
-import { agentPromptDigest, assertValidOwnerToken, type AgentPrompt, type PromptContent, type PromptSummary } from "@cotal-ai/core";
+import { agentPromptDigest, assertValidOwnerToken, type AgentPrompt, type Presence, type PromptContent, type PromptSummary } from "@cotal-ai/core";
 import { cotalAgent, defaultName, type HiddenSessions, type ThreadLink, type ThreadLinks } from "../src/agent.js";
 import { MAX_CHOICES } from "../src/options.js";
 import { promptParts } from "../src/turns.js";
@@ -125,7 +125,8 @@ class FakeMesh implements Mesh {
   rows: SeatRow[] = [];
   history = new Map<string, SeatFrame[]>();
   /** Presence status by actor. */
-  present = new Map<string, string>();
+  present = new Map<string, Presence["status"]>();
+  sleeps = new Map<string, NonNullable<Presence["sleep"]>>();
   typed: { seat: string; text: string }[] = [];
   /** The manager each typed prompt was sent to, as the seat reference names it. */
   typedTo: (string | undefined)[] = [];
@@ -257,7 +258,11 @@ class FakeMesh implements Mesh {
   }
   followFrames(on: (f: SeatFrame) => void) { this.listeners.push(on); return () => (this.listeners = this.listeners.filter((l) => l !== on)); }
   async frameHistory(seat: SeatRef) { return this.history.get(seat.name) ?? []; }
-  presence(seat: SeatRef) { return this.present.get(seat.actor); }
+  presence(seat: SeatRef): ReturnType<Mesh["presence"]> {
+    const status = this.present.get(seat.actor);
+    const sleep = this.sleeps.get(seat.actor);
+    return status === undefined || status === "offline" ? undefined : { status, ...(sleep ? { sleep } : {}) };
+  }
   /** The name each seat's presence shows, by actor. */
   shown = new Map<string, string>();
   private rosterListeners: (() => void)[] = [];
@@ -1180,29 +1185,59 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
 
   const { actor, name } = seatOf(sessionId);
   space.present.set(actor, "asleep");
-  let inputAttempts = 0;
-  space.onInput = () => { inputAttempts++; };
+  const callsBefore = space.agentCalls.length;
+  const asleepCode = (data: unknown) => (data as { code?: string } | undefined)?.code;
+  const roster = await within(prompt("/roster"));
+  const nameQuery = await within(prompt("/name"));
+  check("bridge-local roster and name queries still work for a sleeping session without calling its seat",
+    roster?.stopReason === "end_turn" && nameQuery?.stopReason === "end_turn" && space.agentCalls.length === callsBefore && space.typed.length === 0 &&
+    c.updates.some(({ update }) => update.sessionUpdate === "agent_message_chunk" && update.content.type === "text" && update.content.text === "- alice (reviewer): idle"),
+    { roster, nameQuery, calls: space.agentCalls.slice(callsBefore), typed: space.typed });
   const refused = await within(errorOf(prompt("already asleep")));
-  check("an already-asleep ACP seat refuses the prompt before input and points to its Manager",
-    refused?.code === -32603 && refused.message === `Internal error: ${name} is asleep. Ask the Manager that holds it to wake it.` && refused.data === undefined && inputAttempts === 0 && !space.agentCalls.some(({ command }) => command === "turn"), refused);
+  check("a sleeper without a sleep time refuses an ACP prompt with the wake instruction but no guessed time",
+    refused?.code === -32603 && refused.message === `Internal error: ${name} is asleep. Ask the Manager that holds it to wake it.` && asleepCode(refused.data) === "L4030", refused);
+  const asleepAt = "2026-11-28T19:23:45.000Z";
+  space.sleeps.set(actor, { at: Date.parse(asleepAt) });
+  space.serving = { interrupt: false, turn: true, images: true, usage: false };
+  const timestamped = await within(errorOf(prompt("/review")));
+  check("a sleeper with a sleep time refuses a seat slash prompt before command discovery or dispatch",
+    timestamped?.code === -32603 && timestamped.message === `Internal error: ${name} is asleep since ${asleepAt}. Ask the Manager that holds it to wake it.` && asleepCode(timestamped.data) === "L4030" && space.typed.length === 0 && space.agentCalls.length === callsBefore,
+    { timestamped, typed: space.typed, calls: space.agentCalls.slice(callsBefore) });
 
+  space.serving = undefined;
+  space.sleeps.delete(actor);
   space.present.set(actor, "working");
   space.onInput = (seat) => {
     space.emit(seat, [{ type: "RUN_STARTED", runId: "paused" }, { type: "TOOL_CALL_START", toolCallId: "paused-tool", toolCallName: "Bash" }], "paused");
   };
-  const startedAt = Date.now();
   const outcome = errorOf(prompt("pause during this prompt"));
   for (let i = 0; i < 200 && !space.typed.length; i++) await tick(10);
   check("the runtime-pause cell pauses after input is accepted and the run starts", space.typed.at(-1)?.text === "pause during this prompt", space.typed);
+  const pausedAt = Date.now();
   space.present.set(actor, "asleep");
-  const paused = await within(outcome.then((error) => ({ error, elapsed: Date.now() - startedAt })), 30_000);
-  check("persistent asleep presence does not keep an in-flight ACP prompt alive past the absence grace",
-    paused?.error?.code === -32603 && paused.error.message?.includes("left the mesh during its turn") === true && paused.elapsed >= 20_000 && space.interrupted.length === 0, paused);
-  check("the absent turn closes its open tool call as failed", c.updates.some(({ update }) => update.sessionUpdate === "tool_call_update" && update.toolCallId === "paused-tool" && update.status === "failed"), c.updates);
+  const paused = await within(outcome.then((error) => ({ error, elapsed: Date.now() - pausedAt })), 5_000);
+  check("a pause fails an in-flight ACP prompt without waiting for the 20-second absence grace or interrupting the seat",
+    paused?.error?.code === -32603 && paused.error.message === `${name} went to sleep during its turn. Its answer was not received. It may still complete the work when it wakes.` && asleepCode(paused.error.data) === "L4030" && paused.elapsed < 5_000 && space.interrupted.length === 0, paused);
+  check("the paused turn closes its open tool call as failed", c.updates.some(({ update }) => update.sessionUpdate === "tool_call_update" && update.toolCallId === "paused-tool" && update.status === "failed"), c.updates);
   if (!paused) {
     await c.agent.notify(methods.agent.session.cancel, { sessionId });
     await within(outcome);
   }
+
+  space.present.set(actor, "working");
+  space.onAgentCall = (seat, command) => {
+    if (command === "commands") return { supported: true, commands: [{ name: "review", target: "command" }] };
+    if (command === "command") return { id: "review" };
+    if (command === "command-state") {
+      space.emit(seat, [{ type: "RUN_STARTED", runId: "review" }], "review");
+      space.present.set(actor, "asleep");
+      return { state: { kind: "started" } };
+    }
+    throw new AgentCallFailed(`unexpected ${command}`, "unimplemented");
+  };
+  const pausedSlash = await within(errorOf(prompt("/review")));
+  check("a seat slash command that goes to sleep returns an ACP failure, not a normal end of turn",
+    pausedSlash?.code === -32603 && asleepCode(pausedSlash.data) === "L4030" && pausedSlash.message === paused?.error?.message, pausedSlash);
   c.conn.close();
 }
 
@@ -1657,6 +1692,12 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
   space.onInput = (seat) => { labelledAtInput = space.relabelled.length; space.present.set(seat.actor, "working"); setTimeout(() => space.present.set(seat.actor, "idle"), 20); };
   const prompt = (text: string, sessionId = s.sessionId) => within(c.agent.request(methods.agent.session.prompt, { sessionId, prompt: [{ type: "text", text }] }));
   setThread({ title: "Login work" });
+  space.present.set("actor-acp-s1", "asleep");
+  const callsBeforeSleep = events(calls).length;
+  const sleep = await errorOf(prompt("next"));
+  check("a refused sleeping prompt does not read the client's title or relabel the seat",
+    sleep?.code === -32603 && events(calls).length === callsBeforeSleep && space.relabelled.length === 0 && space.typed.length === 0, sleep);
+  space.present.set("actor-acp-s1", "working");
   await prompt("next");
   check("a rename in the client labels the agent before the next prompt reaches it, and keeps its name",
     JSON.stringify(space.relabelled) === '[{"seat":"acp-s1","label":"Login work"}]' && space.renamed.length === 0 && labelledAtInput === 1 && space.typed.at(-1)?.text === "next",

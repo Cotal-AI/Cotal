@@ -20,12 +20,13 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { connect } from "@nats-io/transport-node";
 import { Kvm, type KV } from "@nats-io/kv";
 import {
-  CotalEndpoint, composeSpaceAuth, createBrokerAuth, createSpaceAccountAuth, isReachable, mintCreds,
+  CotalEndpoint, composeSpaceAuth, createBrokerAuth, createSpaceAccountAuth, freshRelaySleepRefusal, isReachable, mintCreds,
   lastKvEntries, mintLifecycleUid, newIdentity, presenceBucket, provisionAgent, resolvePeer, serverConfig,
-  setupSpaceStreams, type Presence,
+  setupSpaceStreams, type Presence, type PresenceEvent,
 } from "../src/index.js";
 import { pickFreePort } from "./_free-port.js";
 import { SMOKE_BROKER_TOKEN, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -82,6 +83,49 @@ async function presenceHandoff(kv: KV, reader: CotalEndpoint, watcher: CotalEndp
   check("one key reads the newer valid revision without merging process fields", sleepRevision > liveRevision && asleep && watch()?.activity === undefined && (await read())?.activity === undefined && watcher.getRoster().filter((p) => p.card.id === card.id).length === 1);
   await put("idle");
   check("a reconnect replaces the sleep record without changing the lifecycle", await sees("idle") && watch()?.lifecycleUid === lifecycleUid && (await read())?.status === "idle");
+}
+
+async function sleepingStatusEvents(kv: KV, reader: CotalEndpoint, watcher: CotalEndpoint): Promise<void> {
+  const card = { id: "local.events_sleeper", name: "events_sleeper", kind: "agent" } as const;
+  const lifecycleUid = mintLifecycleUid();
+  const at = Date.parse("2026-11-29T10:00:00.000Z");
+  const events: PresenceEvent["type"][] = [];
+  const roster = new Map<string, Presence>();
+  const onPresence = (ev: PresenceEvent) => {
+    if (ev.presence.card.id !== card.id) return;
+    events.push(ev.type);
+    roster.set(card.id, ev.presence);
+  };
+  watcher.on("presence", onPresence);
+  try {
+    const steps = [
+      { status: "asleep", sleep: { at } },
+      { status: "idle", sleep: { at } },
+      { status: "asleep", sleep: { at: "bad" } },
+      { status: "asleep", sleep: { at: 8_640_000_000_000_001 } },
+      { status: "offline" },
+    ] as const;
+    let count = 0;
+    for (const [index, step] of steps.entries()) {
+      const ts = Date.now() + index;
+      await kv.put(card.id, JSON.stringify({ card, lifecycleUid, ts, ...step }));
+      // The second malformed timestamp is not a change to the normalized row.
+      const notify = index !== 3;
+      if (notify) count++;
+      const watched = () => watcher.getRoster().find((p) => p.card.id === card.id);
+      for (let i = 0; i < 100 && watched()?.ts !== ts; i++) await wait(20);
+      const snapshot = (await reader.readPresence()).find((p) => p.card.id === card.id);
+      const eventRow = roster.get(card.id);
+      const expectedRow = !notify && eventRow ? { ...eventRow, ts } : eventRow;
+      check(`sleeper transition ${index + 1}: event roster matches the snapshot`, snapshot?.status === step.status && isDeepStrictEqual(expectedRow, snapshot) && isDeepStrictEqual(watched(), snapshot) && events.length === count);
+      if (index === 0) check("the valid sleep timestamp supplies the UTC refusal, not the heartbeat", snapshot?.sleep?.at === at && freshRelaySleepRefusal(snapshot, card.name)?.message === "events_sleeper is asleep since 2026-11-29T10:00:00.000Z. Ask the Manager that holds it to wake it.");
+      else check(`sleeper transition ${index + 1}: no valid sleep field carried`, snapshot !== undefined && !Object.hasOwn(snapshot, "sleep"));
+      if (index === 2) check("malformed sleep metadata falls back to the undated refusal", freshRelaySleepRefusal(snapshot, card.name)?.message === "events_sleeper is asleep. Ask the Manager that holds it to wake it.");
+    }
+    check("first sleeper, wake, sleep again and offline never emit a join", isDeepStrictEqual(events, ["update", "update", "update", "offline"]), events);
+  } finally {
+    watcher.off("presence", onPresence);
+  }
 }
 
 async function sleepingRows(kv: KV, reader: CotalEndpoint, watcher: CotalEndpoint): Promise<void> {
@@ -302,6 +346,7 @@ try {
       await watcher.start();
       if (await watcher.waitForPresenceSnapshot(5_000) !== "snapshot") throw new Error("open presence fixture watch did not finish its snapshot");
       await sleepingRows(kv, reader, watcher);
+      await sleepingStatusEvents(kv, reader, watcher);
       await presenceHandoff(kv, reader, watcher);
     } finally {
       await nc.close();

@@ -8,7 +8,7 @@
  * truth, so the cotal_* surface can't drift across adapters.
  */
 import { z } from "zod";
-import { isConcreteChannel, isChannelFamily, assertValidChannel, MAX_CHANNEL_LENGTH, channelInAllow, patternInAllow, AmbiguousPeerError, peerLabel, sharedNameIds, assertLifecycleToken, isPermissionDenied, EpEnvelopeError, EP_UNANSWERED, REGISTRY_PAGE_LIMIT, formatAge, presenceAges, presenceText, isAnycastSeq, type AnycastStatus, type PresenceStatus } from "@cotal-ai/core";
+import { isConcreteChannel, isChannelFamily, assertValidChannel, MAX_CHANNEL_LENGTH, channelInAllow, patternInAllow, AmbiguousPeerError, peerLabel, sharedNameIds, assertLifecycleToken, isPermissionDenied, EpEnvelopeError, EP_UNANSWERED, REGISTRY_PAGE_LIMIT, formatAge, presenceAges, presenceText, sleepingDmNotice, isAnycastSeq, type AnycastStatus, type PresenceStatus } from "@cotal-ai/core";
 import type { MeshAgent, InboxItem } from "./agent.js";
 // The neutralization and the per-item rendering live in `framing.ts`, one convention shared with
 // the auto-injected block, and are used here rather than restated. See that file for the rule.
@@ -661,8 +661,9 @@ export function cotalToolSpecs(
             : "";
           const offline = recipientStatusAtSend === "offline"
             ? ` ${who} is offline. The message is stored, but delivery is not confirmed. Only the same lifecycle can receive it, and only if its inbox still exists. A new session with the same name does not receive it.`
-            : recipientStatusAtSend === "asleep" ? " The recipient is asleep. Delivery is not confirmed." : "";
-          return ok(`Sent to ${who}.${unrostered}${offline} Other agents can't read it. If others could use it, post it on the task's channel.${dup}`);
+            : "";
+          const asleep = sleepingDmNotice(recipientStatusAtSend);
+          return ok(`Sent to ${who}.${unrostered}${offline}${asleep ? ` ${asleep}` : ""} Other agents can't read it. If others could use it, post it on the task's channel.${dup}`);
         } catch (e) {
           if (e instanceof AmbiguousPeerError) {
             const who = e.candidates

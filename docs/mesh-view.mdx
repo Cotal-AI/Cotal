@@ -166,7 +166,7 @@ interface DmPeer {
 Neither field establishes how long an agent has been blocked.
 
 `stalestLiveTs` is the oldest heartbeat among running agents. It excludes agents whose status is `asleep` or `offline`.
-It is absent when no agent is live. The fifth status tile displays its age as heartbeat freshness.
+It is absent when no agent is live. The heartbeat tile displays its age as heartbeat freshness.
 Offline agents are excluded because their heartbeat ages continue to grow after departure.
 
 `dms` groups retained raw DMs by endpoint ID into conversations between peers that exchanged messages.

@@ -601,8 +601,10 @@ if (!placedHostOnly) {
     const alloc = allocations.find((x) => `${x.name}#${x.uid}` === a.agent);
     if (!alloc) throw new Error("the turn fixture never allocated its seat");
     const held = token("heldPauseTurn");
-    const p = safe(handler.turn({ agent: a, deadline: "3s" }, stepCtx(held).ctx));
-    await wait(800);
+    const step = stepCtx(held);
+    const p = safe(handler.turn({ agent: a, deadline: "40s" }, step.ctx));
+    for (let i = 0; i < 30 && step.bound.goalId !== held; i += 1) await wait(100);
+    if (step.bound.goalId !== held) throw new Error("the turn was not held before the seat paused");
     await putPresence(alloc.name, alloc.uid, `local.${alloc.actor}`, "asleep");
     const opened = Date.now();
     const lapse = { lapsedSince: opened - 35_000, lastReadAt: opened - 500 };
@@ -611,8 +613,9 @@ if (!placedHostOnly) {
     };
     const reason = await deathWatch.presenceDeath(alloc.name, alloc.uid, lapse, async () => false);
     c("an asleep heartbeat clears the pending lapse shared by down-waits and turns", reason === undefined && lapse.lapsedSince === undefined);
+    // This fixture's presence bucket has no TTL, so the sleeping row survives the lapse window.
     await armPending(24);
-    const got = await withDeadline(p, 20_000, "the paused seat's held turn");
+    const got = await withDeadline(p, 50_000, "the paused seat's held turn");
     c("the held turn waits for its deadline rather than classifying the sleeping incarnation as dead",
       (got as { code?: string })?.code === "L4003" && (got as { kind?: string })?.kind === "turn-deadline", JSON.stringify(got));
 
@@ -620,8 +623,8 @@ if (!placedHostOnly) {
     const fresh = token("pauserefusal");
     const result = await withDeadline(safe(handler.turn({ agent: a, deadline: "1m" }, stepCtx(fresh).ctx)), 3_000, "the fresh turn to a sleeper");
     const detail = result as { code?: string; kind?: string; message?: string };
-    c("a fresh turn to a sleeper fails before its deadline with L4002 and a wake remedy",
-      detail?.code === "L4002" && detail.kind === "turn" && detail.message === `${alloc.name} is asleep. Ask the Manager that holds it to wake it.`, detail?.message);
+    c("a fresh turn to a sleeper fails before its deadline with L4030 and a wake remedy",
+      detail?.code === "L4030" && detail.kind === "turn" && detail.message === `${alloc.name} is asleep. Ask the Manager that holds it to wake it.`, detail?.message);
     const goal = await readGoalStatus(goalCtx, { endpoint: EP, caller: CALLER, goalId: fresh });
     c("the refused fresh turn did not submit a goal", goal === undefined && !turnInvokes.some(({ goalId }) => goalId === fresh), goal);
   }

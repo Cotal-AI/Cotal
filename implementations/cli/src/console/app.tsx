@@ -1,7 +1,7 @@
 import { writeSync } from "node:fs";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Box, Text, useApp, useFocusManager, useInput, useStdout } from "ink";
-import { mentionsIn, type CotalEndpoint, type Presence } from "@cotal-ai/core";
+import { mentionsIn, sleepingDmNotice, type CotalEndpoint, type Presence } from "@cotal-ai/core";
 import { useMesh } from "./mesh.js";
 import { attachSeat } from "../commands/agents.js";
 import { detachKey } from "@cotal-ai/workspace/attach";
@@ -420,10 +420,11 @@ export function App({
     if (!text) return;
     const ok = (label: string) => () => setNotice(label);
     const fail = (e: unknown) => setNotice("send: " + (e as Error).message);
-    // A DM to a peer the roster shows offline at send also says what happens to it.
     const dmLabel = (lead: string, id: string, name: string) => {
       const shown = composeName(name, id);
-      return ep.getRoster().find((p) => p.card.id === id)?.status === "offline" ? `${lead}${shown}  ${offlineRecipientNotice(shown)}` : lead + shown;
+      const status = ep.getRoster().find((p) => p.card.id === id)?.status;
+      const notice = sleepingDmNotice(status) ?? (status === "offline" ? offlineRecipientNotice(shown) : undefined);
+      return notice ? `${lead}${shown}  ${notice}` : lead + shown;
     };
     void ensureParticipant().then((ready) => {
       if (!ready) return;

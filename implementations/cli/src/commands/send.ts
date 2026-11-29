@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   resolvePeer,
+  sleepingDmNotice,
   assertValidName,
   assertValidRole,
   isPublishPermissionDenied,
@@ -482,7 +483,6 @@ export async function send(args: ParsedArgs): Promise<void> {
     channelPolicy: { registered: boolean; replay: boolean; window: string | null; delivery: string } | null;
   } | undefined;
   let failure: unknown;
-  let recipientAsleep = false;
   try {
     // A channel post is stored on the chat stream, a direct message on the DM stream, and a role
     // send on the task stream. Confirmed absence of that stream refuses before publication. An
@@ -526,7 +526,6 @@ export async function send(args: ParsedArgs): Promise<void> {
       mentions.push(peer.card.name);
     }
     const peer = input.mode === "dm" ? await directPeer(opened, input.target, "to", values) : undefined;
-    recipientAsleep = peer?.status === "asleep";
     let messageId: string;
     let sequence: number | null = null;
     try {
@@ -559,6 +558,8 @@ export async function send(args: ParsedArgs): Promise<void> {
       throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "No storage acknowledgement was established. The message may have been stored; it was not retried.", { target, remedy: "Inspect the destination before sending again. The native publisher did not return a message identifier." });
     }
     if (peer) {
+      const asleep = sleepingDmNotice(peer.status);
+      if (asleep) warnings.push({ code: "RECIPIENT_ASLEEP", target, message: asleep });
       if (peer.status === "offline") warnings.push({ code: "RECIPIENT_OFFLINE", target, message: offlineRecipientNotice(peer.card.name) });
     } else if (input.mode === "ask") {
       const unheld = await unheldRole(ep, input.target, target);
@@ -575,7 +576,6 @@ export async function send(args: ParsedArgs): Promise<void> {
       ["Message", result.messageId], ...(result.sequence === null ? [] : [["Stored sequence", String(result.sequence)]] as [string, string][]),
       ["Delivery", "not confirmed"], ...(values.verbose ? [["Sending principal", result.sender.principal], ["Sender kind", result.sender.kind]] as [string, string][] : []),
     ] }, { kind: "lines", lines: [
-      ...(recipientAsleep ? [{ text: "The recipient is asleep. Delivery is not confirmed.", tone: "hint" as const }] : []),
       { text: "No active reply listener. Storage is not delivery, acceptance or completion.", tone: "hint" },
     ] }] },
   ] }));

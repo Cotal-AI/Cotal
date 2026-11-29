@@ -202,6 +202,9 @@ async function sleepingTools(client: Client, connectionId: string): Promise<void
     const roster = await call(client, "cotal_roster", { connection_id: connectionId });
     check("the roster tool shows a sleeping agent with a moon and its own word", !roster.isError && roster.text.includes("☾ sleeper — asleep"), roster);
     await nc.request(key, row(), { timeout: 2_000 });
+    const orientation = await call(client, "cotal_orientation", { connection_id: connectionId });
+    check("the orientation card names the sleeping peer and its status", !orientation.isError && orientation.text.includes("sleeper (asleep)"), orientation);
+    await nc.request(key, row(), { timeout: 2_000 });
     const dm = await call(client, "cotal_dm", { connection_id: connectionId, to: "sleeper", text: "a message for after wake" });
     check("the DM tool resolves a sleeping agent without claiming delivery", !dm.isError && dm.text.includes("The recipient is asleep. Delivery is not confirmed."), dm);
   } finally {

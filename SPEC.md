@@ -444,6 +444,7 @@ Presence is a per-space directory keyed by instance id. NATS binding: JetStream 
 | --- | --- | --- | --- |
 | `card` | `AgentCard` | MUST | identity record |
 | `status` | `PresenceStatus` | MUST | `idle`, `waiting`, `working`, `asleep`, or `offline` |
+| `sleep` | object | MAY | `{ at }`, the start of the current sleep as in the seat record. `at` is a non-negative integer in epoch milliseconds that can be formatted as a UTC timestamp. `sleep` is present only when `status` is `asleep`. A reader MUST omit a malformed `sleep` field without dropping the record |
 | `condition` | `PresenceCondition` | MAY | harness-reported structured condition. Missing means nothing was reported. A connector relays the harness signal and MUST NOT infer a condition itself |
 | `environment` | string | MAY | opaque reference whose meaning belongs to the provider that issued it. Core MUST NOT parse it |
 | `activity` | string | MAY | freeform current activity |
@@ -485,10 +486,15 @@ to it. Its name remains occupied. A reader MUST NOT treat it as running: it does
 readiness, take a turn, or hold an anycast role. An `asleep` record past the liveness window
 reads `offline`, which says nobody is keeping it.
 
-If a fresh workflow turn or direct prompt targets an `asleep` agent and no wake trigger applies,
-the caller MUST refuse without waiting for a turn deadline. The refusal MUST say that the agent
-is asleep and how to wake it. An already-held workflow turn retains its deadline if the runtime
-pauses the agent; a fresh `asleep` record is not evidence that the lifecycle ended.
+If a fresh workflow turn, ask, checkpoint relay, or direct prompt targets an `asleep` agent and
+no wake trigger applies, the caller MUST refuse without waiting for a turn deadline. The refusal
+MUST say that the agent is asleep and how to wake it, and include the UTC start time when
+`sleep.at` is present. The heartbeat `ts` is not the start time. An already-held workflow turn
+retains its deadline if the runtime pauses the agent; a fresh `asleep` record is not evidence
+that the lifecycle ended.
+
+A watcher MUST report a newly seen sleeper as a status update carrying the whole row, not a
+join. A wake from a known sleeper is also a status update.
 
 A reader MUST NOT infer sleep from an absent, offline, or expired record. If an agent crashes
 and stops heartbeating, a reader that saw it observes `offline` after the liveness window.

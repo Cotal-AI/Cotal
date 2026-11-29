@@ -3,11 +3,11 @@
  *  live, superseded or lapsed. The mesh handler composes it; every input, the handler's own
  *  members included, is read through the handler at its use. */
 import {
-  EpEnvelopeError, IncompleteKvScan, isPresenceRow, liveKvEntries, principalKey, readGoalIndex, readGoalResult, readGoalSpec, readGoalStatus,
+  AGENT_ASLEEP_CODE, EpEnvelopeError, IncompleteKvScan, isPresenceRow, liveKvEntries, principalKey, readGoalIndex, readGoalResult, readGoalSpec, readGoalStatus,
   replyRefusedBeforeEffect, unansweredRequest,
   type ActionContext, type EpAttributedReply, type EpErrorCode, type EpVerbTarget, type GoalRef, type Presence, type ResolvedService,
 } from "@cotal-ai/core";
-import { EffectError, stepKeyString, type CheckpointRequest, type EffectContext } from "@cotal-ai/lang";
+import { EffectError, stepKeyString, type CancelSignal, type CheckpointRequest, type EffectContext } from "@cotal-ai/lang";
 import type { KV } from "@nats-io/kv";
 import { delay } from "./delay.js";
 import {
@@ -43,7 +43,7 @@ export interface DeathWatch { lapsedSince?: number; lastReadAt?: number }
 /** The handler members the moved code calls on itself, so a patched handler member is the one used. */
 interface SeatWatchHandler {
   relayEscalation(req: CheckpointRequest, ctx: EffectContext, token: string, deadlineAt: number): Promise<void>;
-  relayToSeat(seat: SeatAddress, goalId: string, payload: string, deadlineAt: number, kind: "ask" | "checkpoint", step: string): Promise<void>;
+  relayToSeat(seat: SeatAddress, goalId: string, payload: string, deadlineAt: number, kind: "ask" | "checkpoint", step: string, signal?: CancelSignal): Promise<void>;
   withdrawRelay(goalId: string): Promise<void>;
   withdrawCancelledRelay(goalId: string, deadlineAt?: number): Promise<void>;
   presenceRows(): Promise<Presence[]>;
@@ -62,7 +62,7 @@ export interface SeatWatchDeps {
   seatAddress(name: string, uid?: string): { address: SeatAddress; why?: undefined } | { address?: undefined; why: "not-in-roster" | "no-floor" };
   manager(command: string, instanceId?: string): Promise<ResolvedService>;
   invokeManager(service: ResolvedService, command: string, args: Record<string, unknown> | undefined, opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string }): Promise<EpAttributedReply>;
-  relayManagerBeforeSubmit(host: string | undefined, command: string, ref: GoalRef, kind: "turn" | "ask" | "checkpoint", label: string): Promise<ResolvedService>;
+  relayManagerBeforeSubmit(seat: SeatAddress, ref: GoalRef, kind: "ask" | "checkpoint", label: string, signal: CancelSignal | undefined, deadlineAt: number): Promise<ResolvedService>;
 }
 
 /** The checkpoint relay and presence watch members of a mesh handler, over the handler's own inputs. */
@@ -80,9 +80,6 @@ export class SeatWatch {
   private manager(command: string, instanceId?: string) { return this.deps.manager(command, instanceId); }
   private invokeManager(service: ResolvedService, command: string, args: Record<string, unknown> | undefined, opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string }) {
     return this.deps.invokeManager(service, command, args, opts);
-  }
-  private relayManagerBeforeSubmit(host: string | undefined, command: string, ref: GoalRef, kind: "turn" | "ask" | "checkpoint", label: string) {
-    return this.deps.relayManagerBeforeSubmit(host, command, ref, kind, label);
   }
 
   /**
@@ -113,15 +110,14 @@ export class SeatWatch {
       checkpoint: { token, prompt: req.prompt, schema: req.schema ?? null, deadlineAt, escalatedTo: to },
     });
     try {
-      await this.handler.relayToSeat(seat.address, token, payload, deadlineAt, "checkpoint", step);
+      await this.handler.relayToSeat(seat.address, token, payload, deadlineAt, "checkpoint", step, ctx.signal);
     } catch (e) {
       // THE PAUSE OUTLIVES ITS ADDRESSEE. The reference defines no failure for an escalation whose
       // addressee cannot be reached: it "mints exactly one further checkpoint addressed to `to`",
       // and a checkpoint is "a durable pause a human or an agent resolves from anywhere". A seat
-      // the endpoint reports gone is therefore the same case as a `to` that names a person: nobody
-      // is told, the addressee is on the entry, and anyone may still answer. L4002 is the turn's
-      // vocabulary, and this is not a turn the program asked for. Said once, not swallowed.
-      if (!(e instanceof EffectError && e.code === "L4002")) throw e;
+      // that is down or asleep is the same case as a `to` that names a person: nobody is told,
+      // the addressee is on the entry, and anyone may still answer.
+      if (!(e instanceof EffectError && (e.code === "L4002" || e.code === AGENT_ASLEEP_CODE))) throw e;
       console.error(`run ${this.binding.runId}: the escalation at ${step} could not be told to ${to} (${e.message}); the pause stands, answerable from anywhere`);
     }
   }
@@ -148,12 +144,13 @@ export class SeatWatch {
     deadlineAt: number,
     kind: "ask" | "checkpoint",
     step: string,
+    signal?: CancelSignal,
   ): Promise<void> {
     const { name, uid } = seat;
     const ref: GoalRef = { endpoint: this.binding.endpoint, caller: this.binding.caller, goalId };
     const actx = await this.actionCtx();
     if ((await readGoalStatus(actx, ref)) !== undefined) return;
-    const service = await this.relayManagerBeforeSubmit(seat.host, "turn", ref, kind, `${kind}(${step})`);
+    const service = await this.deps.relayManagerBeforeSubmit(seat, ref, kind, `${kind}(${step})`, signal, deadlineAt);
     let reply: EpAttributedReply;
     try {
       reply = await this.invokeManager(service, "turn",
@@ -258,16 +255,15 @@ export class SeatWatch {
     return rows;
   }
 
-  /** A positive read of the exact target can distinguish sleep from an unavailable relay. */
-  async sleepingTurnTarget(owner: string, actor: string, uid: string): Promise<boolean> {
+  /** A fresh row for the exact relay target; an unavailable advisory read decides nothing. */
+  async relayTargetPresence({ owner, actor, uid }: SeatAddress): Promise<Presence | undefined> {
     const key = principalKey(owner, actor).key;
     try {
       const [entry] = await liveKvEntries(await this.presenceRegistry(), key);
       const row: unknown = entry?.json();
-      return isPresenceRow(row, key) && row.lifecycleUid === uid && row.status === "asleep" && this.now() - row.ts <= PRESENCE_GAP_MS;
+      if (isPresenceRow(row, key) && row.lifecycleUid === uid && this.now() - row.ts <= PRESENCE_GAP_MS) return row;
     } catch {
-      // An unreadable advisory row cannot decide the turn. The Manager still answers the relay.
-      return false;
+      // The Manager still answers the relay.
     }
   }
 

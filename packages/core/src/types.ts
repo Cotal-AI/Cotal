@@ -128,6 +128,8 @@ export interface Presence {
    *  Advisory observability, never authority (authority is the ledger/broker grants). */
   lifecycleUid?: string;
   status: PresenceStatus;
+  /** Start of the current sleep, in epoch milliseconds. Present only on an asleep record. */
+  sleep?: { at: number };
   /** The process that publishes this record, with its observed start. Status, activity, heartbeats
    *  and reconnects inside the process leave it unchanged; a new process publishes a new one. An
    *  offline record keeps it to name the process that went away, so it dates a running duration
@@ -499,6 +501,7 @@ export type DmHistoryRead =
 
 export type PresenceEvent =
   | { type: "join"; presence: Presence }
+  /** Includes a previously unknown sleeper, so the receiving roster can insert the full row. */
   | { type: "update"; presence: Presence }
   | { type: "offline"; presence: Presence };
 

@@ -1,4 +1,4 @@
-import { DEV_OWNER, EpEnvelopeError, mintCreds, newIdentity, rejectionText } from "@cotal-ai/core";
+import { DEV_OWNER, EpEnvelopeError, freshRelaySleepRefusal, mintCreds, newIdentity, rejectionText } from "@cotal-ai/core";
 import type { ControlReply } from "@cotal-ai/core";
 import Headless from "@xterm/headless";
 import type { SessionEstablishment } from "./attach-endpoint.js";
@@ -34,6 +34,7 @@ export const RUNTIME_NO_TERMINAL_DETAIL = "ai.cotal.manager.runtime-no-terminal"
  *  assigns after construction is always current, and a Manager method a test replaces is the one that runs. */
 export interface TerminalInputDeps {
   agents: () => Manager["agents"];
+  roster: () => ReturnType<Manager["ep"]["getRoster"]>;
   runtimeFor: (...args: Parameters<Manager["runtimeFor"]>) => ReturnType<Manager["runtimeFor"]>;
   resolveConnector: (...args: Parameters<Manager["resolveConnector"]>) => ReturnType<Manager["resolveConnector"]>;
 }
@@ -43,6 +44,7 @@ export interface TerminalInputDeps {
 export function terminalInputDeps(m: Manager): TerminalInputDeps {
   return {
     agents: () => m["agents"],
+    roster: () => m["ep"].getRoster(),
     runtimeFor: (...args) => m["runtimeFor"](...args),
     resolveConnector: (...args) => m["resolveConnector"](...args),
   };
@@ -50,7 +52,7 @@ export function terminalInputDeps(m: Manager): TerminalInputDeps {
 
 /** Typing into a seat's terminal and opening an attach or console session on it, after authorization. */
 export class TerminalInput {
-  constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: TerminalInputDeps, private readonly parts: Pick<ManagerParts, "servePlane">, private readonly state: ManagerStartState) {}
+  constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: TerminalInputDeps, private readonly parts: Pick<ManagerParts, "servePlane" | "seatStop">, private readonly state: ManagerStartState) {}
 
   // The Manager members these bodies read, under their Manager names. Each reads through its dep at
   // use, so a field the Manager assigns later is current and a method a test replaces on the Manager
@@ -70,11 +72,12 @@ export class TerminalInput {
    *  path of an operation that has no capacity cost. {@link AgentHandle.write} is the one-shot
    *  sibling of `interrupt()`, which already writes into the same pty.
    *
-   *  Three refusals, each for a different reason and each with its own code, so a caller can tell
+   *  The refusals distinguish why nothing was typed, so a caller can tell
    *  "never going to work" from "not right now":
    *   - the name was refilled while authorization awaited: act on the incarnation the caller was
    *     authorized for or on nothing at all (the same guard {@link attachAuthorized} carries, for
    *     the same reason: a name is a reusable slot and `authorizeNamed` can await a ledger read);
+   *   - the exact authorized incarnation is asleep;
    *   - the agent is not running: there is no terminal to type into;
    *   - the runtime cannot write (tmux/cmux/orca/herdr attach to an externally-owned process, so
    *     they own no input stream for it): `unimplemented`, named by runtime kind. NOT a fallback
@@ -84,11 +87,12 @@ export class TerminalInput {
    *  `enter` defaults to true: a harness command typed but not submitted has not been delivered.
    *  Nothing is echoed back; the caller reads the resulting turns from the event plane. */
   async inputAuthorized(a: ManagedAgent, args: Record<string, unknown>): Promise<{ name: string; bytes: number }> {
-    // These three refuse before the first write, so nothing was typed (SPEC 13.3). A write the
+    // These refuse before the first write, so nothing was typed (SPEC 13.3). A write the
     // runtime rejects below states no outcome: the runtime contract does not say a rejected write
     // delivered nothing, and an earlier slice may already have reached the seat.
     if (this.agents.get(a.name) !== a)
       throw new EpEnvelopeError("failed-precondition", `agent "${a.name}" was replaced during authorization - retry`, undefined, "not-executed");
+    this.refuseSleepingInput(a);
     if (a.handle.status() !== "running")
       throw new EpEnvelopeError("failed-precondition", `agent "${a.name}" is not running (${a.handle.status()}); nothing to type into`, undefined, "not-executed");
     const write = a.handle.write?.bind(a.handle);
@@ -121,6 +125,7 @@ export class TerminalInput {
       // Snapshot parsing awaits I/O. Keep this write bound to the authorized incarnation and handle.
       if (this.agents.get(a.name) !== a || a.handle !== handle || handle.status() !== "running")
         throw new EpEnvelopeError("failed-precondition", `agent "${a.name}" changed while inspecting its terminal; nothing was typed`, undefined, "not-executed");
+      this.refuseSleepingInput(a);
     }
     // The contract validated `text` (non-empty, <= 64KiB) and `enter` (boolean) before this ran, so
     // the only decision left is the carriage return. `!== false` and not `?? true`: an ABSENT enter
@@ -184,6 +189,12 @@ export class TerminalInput {
     if (bytes !== intendedBytes)
       throw new EpEnvelopeError("unavailable", `input for seat "${a.name}" failed: runtime accepted ${String(bytes)} of ${intendedBytes} bytes`);
     return { name: a.name, bytes };
+  }
+
+  private refuseSleepingInput(a: ManagedAgent): void {
+    const row = this.deps.roster().find((peer) => this.parts.seatStop.isOwnPresence(a, peer));
+    const refusal = freshRelaySleepRefusal(row, a.name);
+    if (refusal) throw new EpEnvelopeError("failed-precondition", refusal.message, [{ kind: refusal.code }], "not-executed");
   }
 
   /** The post-authorization `interrupt` effect: write the seat's connector-declared interrupt key

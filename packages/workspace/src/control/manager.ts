@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { drainAndClose } from "@cotal-ai/core";
 import {
+  AGENT_ASLEEP_CODE,
   BASELINE_LIFECYCLE_ENDPOINT,
   DEV_OWNER,
   EP_UNANSWERED,
@@ -333,6 +334,9 @@ export type ManagerReply = ControlReply & {
  *  Every message names the agent when the target carries one and ends with the manager's own
  *  reason, kept to one line. */
 export function managerFailure(reply: ManagerReply, operation: string, target: unknown, rosterCommand = "cotal ps"): CommandFailure {
+  const sleep = reply.details?.find((detail) => detail.kind === AGENT_ASLEEP_CODE);
+  if (reply.nativeOutcome === "not-executed" && sleep && reply.error)
+    return new CommandFailure("refused", "LIFECYCLE_BLOCKED", reply.error, { target, native: { code: sleep.kind, outcome: reply.nativeOutcome } });
   const native = { code: reply.code, outcome: reply.nativeOutcome, ...(reply.preSubmitRefusal ? { detail: { phase: "target-resolution", actionSubmitted: false } } : reply.request || reply.intent ? { detail: { request: reply.request ?? null, intent: reply.intent ?? null, observation: reply.observationCause ?? null } } : {}) };
   const code = reply.preSubmitRefusal ? reply.targetRefusal ?? nativeEndpointRefusal(reply.code) : nativeEndpointRefusal(reply.code);
   const agent = (target as { agent?: unknown } | null)?.agent;

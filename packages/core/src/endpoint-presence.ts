@@ -10,6 +10,7 @@ import { processRuntime } from "./process-runtime.js";
 import { lastKvEntries } from "./kv-scan.js";
 import { TTL_RECONCILE_CANARY_KEY } from "./streams.js";
 import { presenceBucket, isPresenceRow, assertPresenceRow, unknownPresenceStatus } from "./subjects.js";
+import { validSleepAt } from "./presence-text.js";
 import { assertValidName } from "./resolve.js";
 import { AGENT_LABEL_META_KEY, AGENT_MODEL_SET_META_KEY, AGENT_NAMING_META_KEY } from "./agent-endpoint.js";
 
@@ -761,9 +762,12 @@ export class EndpointPresence {
     // isPresenceRow is the one gate: it refuses a row whose card.id disagrees with the KV key, so a
     // forged or mis-keyed record never surfaces a spoofed roster identity. The write-side scoping
     // ($KV.<presenceBucket>.<own-id>) is the primary guard.
-    if (p.status !== "asleep") return p;
-    const { runtime, statusSince, activity, activitySince, activeAt, condition, environment, attention, channelModes, prompts, agentEndpoint, ...asleep } = p;
-    return asleep;
+    if (p.status !== "asleep" && p.sleep === undefined) return p;
+    const { sleep, ...row } = p;
+    if (row.status !== "asleep") return row;
+    const { runtime, statusSince, activity, activitySince, activeAt, condition, environment, attention, channelModes, prompts, agentEndpoint, ...asleep } = row;
+    const at = sleep?.at;
+    return validSleepAt(at) ? { ...asleep, sleep: { at } } : asleep;
   }
 
   private shouldWarnPresenceStatus(key: string, status: string | undefined): boolean {
@@ -830,6 +834,7 @@ export class EndpointPresence {
       prev.lifecycleUid === p.lifecycleUid &&
       sameRuntime(prev.runtime, p.runtime) &&
       prev.status === p.status &&
+      prev.sleep?.at === p.sleep?.at &&
       prev.activity === p.activity &&
       sameCondition(prev.condition, p.condition) &&
       prev.environment === p.environment &&
@@ -847,7 +852,7 @@ export class EndpointPresence {
     const type: "join" | "update" | "offline" =
       p.status === "offline"
         ? "offline"
-        : !prev || prev.status === "offline"
+        : p.status !== "asleep" && (!prev || prev.status === "offline")
           ? "join"
           : "update";
     this.emit("presence", { type, presence: p });
@@ -860,7 +865,8 @@ export class EndpointPresence {
    *  that derives offline from a stale heartbeat does not know when the peer left. `prompts` goes as
    *  well, with `agentEndpoint`: an offline process serves nothing. card/activity/ts are kept. */
   private toOffline(p: Presence): Presence {
-    return { ...p, status: "offline", statusSince: undefined, attention: undefined, channelModes: undefined, prompts: undefined, agentEndpoint: undefined };
+    const { sleep, ...row } = p;
+    return { ...row, status: "offline", statusSince: undefined, attention: undefined, channelModes: undefined, prompts: undefined, agentEndpoint: undefined };
   }
 
   /** Mark a known peer offline (on KV delete/purge), keeping it in the roster. */

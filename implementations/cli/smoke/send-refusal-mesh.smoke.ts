@@ -27,6 +27,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
 import { hostname, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { setTimeout as wait } from "node:timers/promises";
 import { chatStream, CotalEndpoint, createSpaceAuth, DEFAULT_SPACE, dmStream, isReachable, mintCreds, mintLifecycleUid, newIdentity, presenceBucket, provisionAgent, seedChannelRegistry, serverConfig, setupSpaceStreams, taskStream } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { authDir, recordMesh, removeMesh, saveSpaceAuth } from "@cotal-ai/workspace";
@@ -46,8 +47,8 @@ interface Envelope {
   outcome: string;
   target: { space?: string; name?: string; post?: string[] | null; file?: string } | null;
   result?: { stored?: boolean; messageId?: string; sender?: { principal: string }; items?: { id: string; name: string; status: string }[] };
-  warnings?: { code: string }[];
-  error?: { code: string; message?: string; remedy?: string };
+  warnings?: { code: string; message?: string }[];
+  error?: { code: string; message?: string; remedy?: string; cause?: { code?: string; outcome?: string } };
 }
 
 const { check, finish } = createSuite();
@@ -89,6 +90,42 @@ const retryBodySend = (refusal: ReturnType<typeof run>, cwd: string, body: strin
 };
 const firstLine = (text: string) => text.split("\n")[0];
 const credsPath = (label: string) => join(dir, `${label}.creds`);
+
+async function sleepingPresenceEvents(
+  args: string[], cwd: string, write: (status: "asleep" | "idle") => Promise<unknown>,
+): Promise<void> {
+  const joinMode = args[0] === "join";
+  const child = spawn(process.execPath, [BIN, ...args], { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+  let output = "", errors = "";
+  child.stdout.on("data", (chunk) => { output += String(chunk); });
+  child.stderr.on("data", (chunk) => { errors += String(chunk); });
+  const observed = async (match: RegExp) => {
+    for (const until = Date.now() + 10_000; Date.now() < until && child.exitCode === null; await wait(25)) {
+      if (match.test(output)) return true;
+    }
+    return match.test(output);
+  };
+  try {
+    if (!await observed(joinMode ? /holding presence/ : /watching space/)) {
+      check(`${args[0]} starts its live presence reader`, false, { output, errors });
+      return;
+    }
+    const asleepLine = joinMode ? /^• sleep-probe is asleep \(☾ asleep\)$/m : /\bstatus\s+sleep-probe is asleep \(asleep\)$/m;
+    await write("asleep");
+    check(`${args[0]} prints a first-seen sleeper without claiming it joined`,
+      await observed(asleepLine) && !/sleep-probe joined|join\s+sleep-probe/.test(output), { output, errors });
+    output = "";
+    await write("idle");
+    check(`${args[0]} prints wake as an idle update, not a join`,
+      await observed(joinMode ? /^• sleep-probe ○ idle$/m : /\bupdate\s+sleep-probe idle$/m) && !/sleep-probe joined|join\s+sleep-probe/.test(output), { output, errors });
+    output = "";
+    await write("asleep");
+    check(`${args[0]} prints a known peer going to sleep`, await observed(asleepLine), { output, errors });
+  } finally {
+    await killAndAwaitExit(child);
+  }
+}
+
 let issuer: CotalEndpoint | undefined;
 let recipient: CotalEndpoint | undefined;
 let inspector: Awaited<ReturnType<typeof connect>> | undefined;
@@ -337,6 +374,24 @@ CotalEndpoint.prototype.getRoster = function() { appendFileSync(${JSON.stringify
     const sleeper = "local.sleeper";
     const writeSleeper = () => kv.put(sleeper, JSON.stringify({ card: { id: sleeper, name: "sleeper", kind: "agent", role: "sleeper-role" }, status: "asleep", ts: Date.now() }));
     const target = ["--space", openSpace, "--server", openServers];
+    const sleepAt = Date.UTC(2026, 0, 2, 3, 4, 5);
+    await kv.put("local.input-sleeper", JSON.stringify({
+      card: { id: "local.input-sleeper", name: "input-sleeper", kind: "agent" },
+      status: "asleep", sleep: { at: sleepAt }, ts: Date.now(),
+    }));
+    const sleepingInput = run(["input", "input-sleeper", "do not type this", ...target, "--json"], empty);
+    check("input refuses a sleeping seat before asking for a manager",
+      sleepingInput.status === 2 && sleepingInput.envelope?.outcome === "refused"
+      && sleepingInput.envelope.target?.space === openSpace && sleepingInput.envelope.error?.code === "LIFECYCLE_BLOCKED"
+      && sleepingInput.envelope.error.cause?.code === "L4030" && sleepingInput.envelope.error.cause.outcome === "not-executed"
+      && sleepingInput.envelope.error.message === `input-sleeper is asleep since ${new Date(sleepAt).toISOString()}. Ask the Manager that holds it to wake it.`, shown(sleepingInput));
+    await kv.put("local.input-sleeper", JSON.stringify({
+      card: { id: "local.input-sleeper", name: "input-sleeper", kind: "agent" },
+      status: "asleep", sleep: { at: "invalid" }, ts: Date.now(),
+    }));
+    const undatedInput = run(["input", "input-sleeper", "do not stage this", ...target, "--no-enter", "--plain"], empty);
+    check("input refuses to stage text for a sleeper without claiming an unknown sleep time",
+      undatedInput.status === 2 && undatedInput.stderr.replace(/\s+/g, " ").includes("input-sleeper is asleep. Ask the Manager that holds it to wake it."), shown(undatedInput));
     await writeSleeper();
     const sleepingWho = run(["who", ...target, "--plain"], empty);
     check("who shows asleep as its own state", sleepingWho.status === 0 && /sleeper\/sleeper-role\s+asleep/.test(sleepingWho.stdout), shown(sleepingWho));
@@ -362,15 +417,31 @@ CotalEndpoint.prototype.getRoster = function() { appendFileSync(${JSON.stringify
       () => ({ kind: "held", agent: "sleeper", held: { agentId: sleeper, lifecycleUid: mintLifecycleUid(), custody: { state: "absent" }, presence: "offline" }, live: true, reason: "name occupied" }),
       async () => { released = true; throw new Error("must not release a sleeper"); }).catch((error: unknown) => error);
     check("held-name settlement keeps an asleep name occupied without release or retry",
-      collision instanceof AgentAlreadyRunning && collision.message.includes("is asleep") && attempts === 1 && !released, collision);
+      collision instanceof AgentAlreadyRunning && collision.message === 'agent "sleeper" is asleep and still holds its name' &&
+      attempts === 1 && !released, collision);
     await writeSleeper();
     const sleepingDm = run(["send", ...target, "-t", "sleeper", "hello", "--plain"], empty);
     check("send resolves an asleep agent by name and shows sleep without claiming delivery",
-      sleepingDm.status === 0 && sleepingDm.stdout.includes("Message stored") && sleepingDm.stdout.includes("The recipient is asleep. Delivery is not confirmed."), shown(sleepingDm));
+      sleepingDm.status === 0 && sleepingDm.stdout.includes("Message stored") && sleepingDm.stderr.includes("The recipient is asleep. Delivery is not confirmed."), shown(sleepingDm));
+    await writeSleeper();
+    const sleepingDmJson = run(["send", ...target, "-t", "sleeper", "hello", "--json"], empty);
+    const sleepingDmWarnings = sleepingDmJson.envelope?.warnings ?? [];
+    check("send JSON records storage and the asleep warning without calling the recipient offline",
+      sleepingDmJson.status === 0 && sleepingDmJson.envelope?.result?.stored === true &&
+        sleepingDmWarnings.some((w) => w.code === "RECIPIENT_ASLEEP" && w.message === "The recipient is asleep. Delivery is not confirmed.") &&
+        !sleepingDmWarnings.some((w) => w.code === "RECIPIENT_OFFLINE"), shown(sleepingDmJson));
     await writeSleeper();
     const sleepingRole = run(["send", ...target, "--role", "sleeper-role", "hello", "--json"], empty);
     check("a sleeping seat is not an online role holder, but the task still queues",
-      sleepingRole.status === 0 && sleepingRole.envelope?.result?.stored === true && sleepingRole.envelope.warnings?.some((w) => w.code === "ROLE_NOT_HELD") === true, shown(sleepingRole));
+      sleepingRole.status === 0 && sleepingRole.envelope?.result?.stored === true && sleepingRole.envelope.warnings?.some((w) =>
+        w.code === "ROLE_NOT_HELD" && w.message?.endsWith("No running participant holds a role.")) === true, shown(sleepingRole));
+
+    const sleepProbe = "local.sleep-probe";
+    const writeProbe = (status: "asleep" | "idle") => kv.put(sleepProbe, JSON.stringify({ card: { id: sleepProbe, name: "sleep-probe", kind: "agent" }, status, ts: Date.now() }));
+    for (const args of [["join", "--name", "join-probe"], ["console", "--plain"]]) {
+      await sleepingPresenceEvents([...args, ...target], empty, writeProbe);
+      await kv.delete(sleepProbe);
+    }
   } finally {
     await openInspector.close();
   }
