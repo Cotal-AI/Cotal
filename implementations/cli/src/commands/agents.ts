@@ -24,6 +24,7 @@ import {
   preparedNeverStarted,
   preparedSpaceAt,
   presentationOf,
+  processStopped,
   projectRootProblem,
   resolveSeatControlTarget,
   targetFlags,
@@ -1067,8 +1068,13 @@ export function throwScatterFailure(
       throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "no manager is running for this space, so it has no managed agents to list", { target, native, remedy: psManagerStartRemedy(t) });
   }
   const silentPid = scatter.unanswered === true && t.root !== undefined ? runningStackManagerPid(t.root, t.space) : undefined;
-  if (silentPid !== undefined)
-    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `this space's stack manager (pid ${silentPid}) is running but did not answer, so no agents were listed`, { target, native: { code: scatter.code, ...(scatter.error ? { detail: scatter.error } : {}) }, remedy: `if it stays unresponsive, end that process with kill -KILL ${silentPid}; then bare \`cotal up\` starts the manager again` });
+  if (silentPid !== undefined) {
+    const suspended = processStopped(silentPid);
+    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `this space's stack manager (pid ${silentPid}) is ${suspended ? "suspended" : "running"} but did not answer, so no agents were listed`, {
+      target, native: { code: scatter.code, ...(scatter.error ? { detail: scatter.error } : {}) },
+      remedy: suspended ? `when ready to resume it, use kill -CONT ${silentPid} and retry the read` : `if it stays unresponsive, end that process with kill -KILL ${silentPid}; then bare \`cotal up\` starts the manager again`,
+    });
+  }
   // Anywhere else, a registry that was read and lists no live manager is the same boundary: no
   // manager was asked. It is not proof that no manager process runs, since one that is starting or
   // cannot register is not listed, so the refusal says only what the registry showed.
