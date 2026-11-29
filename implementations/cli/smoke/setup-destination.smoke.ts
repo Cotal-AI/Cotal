@@ -113,6 +113,7 @@ const env: Record<string, string> = {
   COTAL_SKIP_CONNECTOR_SEED: "1",
   COTAL_SKIP_ASSIST: "1",
   COTAL_NO_UPDATE_CHECK: "1",
+  DO_NOT_TRACK: "1",
   PATH: [bin, ...(process.platform === "win32" ? [join(process.execPath, "..")] : [])].join(delimiter),
   TERM: "xterm-256color",
 };
@@ -286,6 +287,8 @@ if (process.getuid && process.getuid() !== 0) {
 // ── A script names every input, and a refusal writes nothing ──────────────────────────────────────
 {
   const dirs = { cloud: project("p-cloud"), mars: project("p-mars"), harness: project("p-harness"), name: project("p-name"), file: project("p-file"), runtime: project("p-runtime") };
+  const blocker = join(home, "project-blocker");
+  writeFileSync(blocker, "keep");
   const before = files();
   const missing = await json(["setup", "--destination", "local"]);
   check("a script missing inputs is USAGE_INVALID, exit 1, naming each missing flag",
@@ -302,10 +305,10 @@ if (process.getuid && process.getuid() !== 0) {
     yes.status === 1 && /pass --destination, --harness, --project, --space/.test(yes.stderr) &&
     yes.stderr.includes("--destination <local|self-hosted> --harness <connector>") && !/^Usage$/m.test(yes.stderr), shown(yes));
   const cloud = await json(FULL("c1", dirs.cloud).map((a) => (a === "local" ? "cloud" : a)));
-  check("--destination cloud is UNSUPPORTED, exit 2, naming the self-hosted route after cotal login",
-    refused(cloud, 2, "UNSUPPORTED") && /no separate Cloud destination/.test(cloud.env?.error?.message ?? "") && /`cotal login`.*--destination self-hosted --space <name>/.test(cloud.env?.error?.remedy ?? ""), shown(cloud));
+  check("--destination cloud keeps the original setup options when correcting the destination",
+    refused(cloud, 2, "UNSUPPORTED") && /no separate Cloud destination/.test(cloud.env?.error?.message ?? "") && /If your Cloud space is missing, sign in with `cotal login`.*original setup command, replace `--destination cloud` with `--destination self-hosted`.*--space <name>.*keep your other options/.test(cloud.env?.error?.remedy ?? ""), shown(cloud));
   const cloudAlone = await json(["setup", "--destination", "cloud"]);
-  check("--destination cloud is refused as UNSUPPORTED before any missing input", refused(cloudAlone, 2, "UNSUPPORTED"), shown(cloudAlone));
+  check("--destination cloud alone names the missing scripted inputs without changing the refusal", refused(cloudAlone, 2, "UNSUPPORTED") && /--space <name>.*--harness <connector>.*--project <dir>/.test(cloudAlone.env?.error?.remedy ?? ""), shown(cloudAlone));
   const mars = await json(FULL("m1", dirs.mars).map((a) => (a === "local" ? "mars" : a)));
   check("an unknown destination is USAGE_INVALID", refused(mars, 1, "USAGE_INVALID") && /local or self-hosted/.test(mars.env?.error?.message ?? ""), shown(mars));
   const harness = await json(FULL("h1", dirs.harness, "nope"));
@@ -313,6 +316,11 @@ if (process.getuid && process.getuid() !== 0) {
     refused(harness, 1, "USAGE_INVALID") && /no harness "nope"; known harnesses: .*codex/.test(harness.env?.error?.message ?? "") && /`cotal ext add <npm-package>`/.test(harness.env?.error?.remedy ?? ""), shown(harness));
   const absent = await json(FULL("a1", join(home, "absent")));
   check("a script's project folder must exist: USAGE_INVALID", refused(absent, 1, "USAGE_INVALID") && /is not a directory/.test(absent.env?.error?.message ?? "") && !existsSync(join(home, "absent")), shown(absent));
+  for (const path of [blocker, join(blocker, "child")]) {
+    const blocked = await json([...FULL("blocked-project", path), "--yes", "--configure-only"]);
+    check(`setup refuses a ${path === blocker ? "file" : "path beneath a file"} before preparing the space`, refused(blocked, 1, "USAGE_INVALID") &&
+      blocked.env?.error?.remedy === "pass an existing directory with --project" && readFileSync(blocker, "utf8") === "keep" && findPreparedSpace("blocked-project") === undefined, shown(blocked));
+  }
   const name = await json(FULL("bad name", dirs.name));
   check("a space name that is not a token is USAGE_INVALID, with the name respelled as the remedy",
     refused(name, 1, "USAGE_INVALID") && name.env?.error?.remedy === "pass --space bad_name, or another name of letters, digits, - and _", shown(name));

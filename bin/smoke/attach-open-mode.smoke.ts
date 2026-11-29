@@ -310,7 +310,7 @@ async function checkPinnedRetries(): Promise<void> {
   ok("nameless stop replaces an invalid open-mesh pin with the instance from ps",
     stop.status === 1 && stop.stderr === "" && stopError?.code === "USAGE_INVALID"
     && stopError.message.includes('--on "not-a-pin" is not a valid manager instance id')
-    && stopError.remedy === `run \`cotal ps ${route.join(" ")}\`, then \`${stopRetry}\``, stop);
+    && stopError.remedy === `run \`cotal ps --json ${route.join(" ")}\`, then \`${stopRetry}\``, stop);
   const retry = /then `(cotal stop [^`]+)`/.exec(stopError?.remedy ?? "")?.[1];
   if (retry !== stopRetry) return;
   const stopped = await run(retry.replace("<name>", SEAT).replace("<instance>", instance).split(" ").slice(1));

@@ -268,8 +268,10 @@ the supplied name. Use `--dir` to choose another one. `init` creates missing dir
 mode `0700`. If the path crosses a symlink or a non-directory, `init` names the blocked component.
 Retry with `--dir` set to a real directory path. If a scaffold file already exists, `init` leaves it
 unchanged. Its retry keeps the endpoint name and output format. Replace `<new-directory>` with
-an unused directory. The receipt lists the
-paths created. A partial write leaves those paths in place for review.
+an unused directory. If the filesystem rejects a path as too long before anything is created,
+`init` refuses with `USAGE_INVALID` (exit 1). Shorten the path or its directory names.
+If creation has already begun, `init` reports `OPERATION_PARTIAL` (exit 4) and lists the paths
+it created for you to inspect. It leaves those paths in place.
 
 A simple scaffold name such as `reviews` declares `com.example.reviews`. A full reverse-DNS name
 is kept. Choose a namespace you control before requesting serving authority. Scaffolding creates
@@ -294,6 +296,7 @@ exit 4, rather than a claim that those semantics were checked. If the file is mi
 names the path and asks you to retry with an existing contract file. If you pass a directory,
 `check` names it and asks for a contract file. If the directory contains a regular `contract.json`,
 the refusal shows how to check that file and keeps `--json` or `--plain` if you requested it.
+The terminal instructions from `init` and `check` work from another folder, even when `cotal` is not on `PATH`. An `init --plain` report keeps `--plain` on the suggested check.
 On Windows, for paths containing a backslash, or when a terminal report must escape characters
 in the path, use shell completion to enter the directory and run the suggested command there.
 `check` never selects a file for you.
@@ -408,6 +411,7 @@ unpinned, the class queue answers and the attribution line names whichever insta
 calls one command by name. If either command refuses an invalid pin, use the full instance ID of
 the selected endpoint. For the native `manager` endpoint without a credential file, the lookup
 keeps the selected space and broker. A Manager roster cannot identify a different endpoint.
+If no instance answers the contract read, the suggested inventory command keeps `--json` or `--plain` when requested.
 
 When the broker refuses an unpinned call on the class queue, nothing ran, and the call is sent
 once more to the instance that answered its describe; a caller whose grants name only that instance, such as a service

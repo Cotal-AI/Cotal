@@ -258,7 +258,7 @@ export async function readNatsInfoGreeting(
   server: string,
   timeoutMs = 1_000,
   onConnect?: () => void,
-): Promise<{ tls_required?: boolean; auth_required?: boolean; jetstream?: boolean } | null> {
+): Promise<{ tls_required?: boolean; auth_required?: boolean; jetstream?: boolean; server_name?: string } | null> {
   let host: string;
   let port: number;
   try {

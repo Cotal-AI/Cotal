@@ -171,7 +171,7 @@ const strip = (s: string): string => s.replace(/\x1b\[[0-9;]*m/g, "");
 type PsEnvelope = {
   outcome: string; completeness: string; target: { scope?: string; managerInstanceId?: string | null } | null;
   result: { items: { name?: string }[]; managers: { instanceId: string; state: string; reportedHost?: string }[] } | null;
-  warnings: { code: string; target: { managerInstanceId?: string } }[]; error?: { code: string };
+  warnings: { code: string; target: { managerInstanceId?: string } }[]; error?: { code: string; message: string };
 };
 /** stdout as the one envelope `--json` promises, or undefined when it is anything else. */
 function envelopeOf(r: Run): PsEnvelope | undefined {
@@ -369,7 +369,7 @@ try {
     const out = strip(r.out);
     check(site.what,
       site.argv[0] === "describe" ? r.status === 1 && describePinRefusal(out) : r.status !== 0
-        && out.includes(`--on wants the manager INSTANCE id as \`cotal ps${site.argv[0] === "ps" ? ` --space ${space}` : ""}\` prints it`)
+        && out.includes(`--on wants the manager INSTANCE id as \`cotal ps --space ${space}\` prints it`)
         && /not the roster's principal id/.test(out)
         && /is a principal id/.test(out)
         && !/no describe reply|did not answer/i.test(out),
@@ -745,6 +745,14 @@ try {
       rowOf("models-unlisted")?.supported === false &&
       every.env.warnings.filter((w) => w.code === "MODEL_CATALOG_UNREADABLE").map((w) => w.target.agent).join() === "models-broken",
     { status: every.run.status, stdout: every.run.stdout.slice(-900) });
+  const partialPlain = await cotal(["models", "--plain", "--space", space, "--server", SERVERS], root1);
+  const answer = /Answering manager: +(\S+)/.exec(partialPlain.stdout)?.[1];
+  const other = /Not asked: +(\S+)/.exec(partialPlain.stdout)?.[1];
+  check("a partial plain catalog keeps its presentation on both manager follow-ups", partialPlain.status === 4 &&
+    (answer === IID1 || answer === mixedManagerId) && other === (answer === IID1 ? mixedManagerId : IID1) &&
+    partialPlain.stdout.includes(`cotal models --space ${space} --plain --server ${SERVERS} --on ${other}`) &&
+    partialPlain.stdout.includes(`cotal models --space ${space} --plain -H <application> --refresh --server ${SERVERS} --on ${answer}`), strip(partialPlain.stdout).slice(-900));
+  check("the plain launch-defaults command reads the catalog's space", partialPlain.stdout.includes(`cotal cfg --space ${space} --plain`), strip(partialPlain.stdout).slice(-900));
   const unlistedHuman = await cotal(["models", "--harness", "models-unlisted", "--refresh", "--space", space, "--server", SERVERS], root1);
   mustHaveRun(unlistedHuman, "`models --harness models-unlisted`");
   const otherManager = /Not asked: +(\S+)/.exec(strip(unlistedHuman.out))?.[1];
@@ -776,6 +784,9 @@ try {
   });
   m1 = new Manager({ space, servers: SERVERS, runtime: "pty", workspaceRoot: mkRoot("ws4"), installedExtensions: true });
   await m1.start();
+  const unreadable = await modelsJson("models-unloadable");
+  check("naming a connector whose package cannot load fails with its load reason", unreadable.run.status === 5 && unreadable.env?.outcome === "failed" &&
+    unreadable.env.error?.code === "OPERATION_FAILED" && /not installed at/.test(unreadable.run.stdout), { status: unreadable.run.status });
   const installed = await modelsJson();
   const installedRow = (agent: string) => installed.env?.result?.items.find((row) => row.agent === agent);
   check("an installed connector that cannot load is partial, exit 4, with MODEL_CATALOG_UNREADABLE naming only that one",
@@ -800,6 +811,10 @@ try {
   m1 = new Manager({ space, servers: SERVERS, runtime: "pty", workspaceRoot: root5, installedExtensions: true });
   await m1.start();
   const IID5 = (m1 as unknown as MgrPriv).managerInstanceId;
+  const absentCatalog = await cotal(["models", "--on", IID5, "--harness", "claude", "--space", space, "--json"], root1);
+  const catalogError = envelopeOf(absentCatalog)?.error;
+  check("a model lookup names the Manager missing the connector and where to install it", absentCatalog.status === 2 && catalogError?.code === "TARGET_NOT_FOUND" &&
+    catalogError.message.includes(`On the machine running Manager ${IID5}:`) && catalogError.message.includes("cotal ext add @cotal-ai/connector-claude-code"), catalogError);
   const onHost = `manager ${IID5} on host ${hostname()}`;
   const addThere = "add it where that manager runs, such as `cotal ext add @cotal-ai/connector-claude-code`, then restart that manager";
   const pinnedApp = await cotal(["spawn", "bare", "--detach", "--on", IID5, "--harness", "claude", "--space", space], root1);
@@ -860,7 +875,6 @@ try {
   console.log("\n13. invoke --timeout bounds the contract read of an endpoint nothing serves");
   const unservedMessage = "no instance of nosuch answered its contract read within the 1000ms --timeout, so nothing is serving it, none could be reached, or the deadline was too short";
   const timeoutRemedy = "rerun the original command with `--timeout 10000`, keeping all other arguments and flags unchanged";
-  const unservedRemedy = `start the service that serves nosuch, then run the command again, or ${timeoutRemedy}. \`cotal service --space ${space}\` lists this space's services`;
   let startedAt = performance.now();
   const unserved = await cotal(["invoke", "nosuch", "ping", "--timeout", "1000", "--space", space], root1);
   const unservedMs = Math.round(performance.now() - startedAt);
@@ -883,7 +897,7 @@ try {
   const expectedEnv = {
     schemaVersion: 1, command: "invoke", target: { space, endpoint: "nosuch", command: "ping", requestedInstanceId: null, requestId: "<id>", accepted: null },
     outcome: "refused", completeness: "not-checked", result: null, warnings: [],
-    error: { code: "TARGET_UNAVAILABLE", message: unservedMessage, remedy: unservedRemedy, cause: { code: "deadline-exceeded" } },
+    error: { code: "TARGET_UNAVAILABLE", message: unservedMessage, remedy: `start the service that serves nosuch, then run the command again, or ${timeoutRemedy}. \`cotal service --space ${space} --json\` lists this space's services`, cause: { code: "deadline-exceeded" } },
   };
   check("...and its --json envelope keeps its shape, within 5s",
     unservedJson.status === 2 && unservedJsonMs < 5000 && typeof unservedEnv?.target?.requestId === "string" &&

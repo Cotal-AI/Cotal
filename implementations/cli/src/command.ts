@@ -66,6 +66,7 @@ import {
 import { recoverExtensionPromotion } from "./lib/extension-stage.js";
 import { SeedChildFailure, deferredSeedRefusal, reconcileSeededConnectors, seedDowngradeRefusal } from "./seed/reconcile.js";
 import { deferSeedToLaunch } from "./seed/launch.js";
+import { isLocalManagedLaunch } from "./seed/local-launch.js";
 import { isAuthenticSeedChild } from "./seed/lock.js";
 import { printHelpPath, printEntry } from "./help.js";
 import { historySetupFailureRecords, membershipSetupFailureRecords, watchSetupFailureRecords } from "./lib/stream-setup-failure.js";
@@ -577,14 +578,23 @@ function misspelledOption(cmd: Command, rest: readonly string[], flagNames: read
       return { message: `${word} gives -${short[1]} the value "=${value}"`, remedy: `write ${correction}${windows && common === undefined ? " in PowerShell" : ""}` };
     }
     const typed = positionals.has(index) ? recognize(word) : undefined;
-    if (typed && (cmd.name === "ext" || cmd.name === "endpoint" || cmd.name === "history") && typed.flagName && typed.flagName !== "help") {
-      const first = metadataPositionals(cmd, rest, { optionSpelling: (arg) => recognize(arg)?.spelling }).positionals[0]?.value;
-      const sub = findSubcommand(cmd, first);
-      const accepted = sub ? sub.flagNames : cmd.flagNames;
+    if (typed?.flagName && typed.flagName !== "help" && (cmd.name === "ext" || cmd.name === "endpoint" || cmd.name === "history" || cmd.name === "service")) {
+      const { positionals: modes } = metadataPositionals(cmd, rest, { optionSpelling: (arg) => recognize(arg)?.spelling });
+      const sub = findSubcommand(cmd, modes[0]?.value);
+      const nested = cmd.name === "endpoint" && sub ? findSubcommand(sub, modes[1]?.value) : undefined;
+      const selected = nested ?? sub;
+      const accepted = selected ? selected.flagNames : cmd.flagNames;
       if (cmd.name === "history" && sub?.name === "clear" && HISTORY_LIMIT_FLAGS.some((name) => name === typed.flagName))
         return { message: typed.message, remedy: `omit --${typed.flagName} from \`history clear\` and keep the other arguments. Use it with \`history limit\` to change retention` };
-      if ((cmd.name === "ext" || (cmd.name === "endpoint" && sub?.name === "check")) && accepted && !accepted.includes(typed.flagName))
-        return { message: typed.message, remedy: `omit this option; \`cotal ${cmd.name}${sub ? ` ${sub.name}` : ""}\` does not take --${typed.flagName}` };
+      if (accepted && !accepted.includes(typed.flagName)) {
+        if (cmd.name === "ext" || (cmd.name === "endpoint" && sub?.name === "check"))
+          return { message: typed.message, remedy: `omit this option; \`cotal ${cmd.name}${sub ? ` ${sub.name}` : ""}\` does not take --${typed.flagName}` };
+        // Dropping a target or read limit can change the operation. Point to scoped help instead.
+        if ((cmd.name === "endpoint" && (sub || !modes.length)) || (cmd.name === "history" && sub) || (cmd.name === "service" && sub?.name === "status")) {
+          const path = [cmd.name, sub?.hidden ? undefined : sub?.name, nested?.name].filter(Boolean).join(" ");
+          return { message: typed.message, remedy: `see the options for this operation with \`cotal help ${path}\`` };
+        }
+      }
     }
     if (typed && typed.flagName === "plain" && asksForJson(cmd, rest))
       return { message: typed.message, remedy: "omit the mistyped plain option" };
@@ -759,6 +769,8 @@ function parseRefusal(error: Error & { code?: string }, cmd: Command, rest: read
       const value = flag.type === "string" ? " and its value, if any" : "";
       return { message: reason, remedy: `drop the unknown option${value}; --${flag.name} is already set` };
     }
+    if (cmd.name === "help" && !spellings && metadataPositionals(cmd, rest).positionals.length === 0)
+      return { message: reason, remedy: "drop the unknown option to list the commands" };
     const message = spellings ? `${reason} - did you mean ${spellings}?` : reason;
     const personaSeparator = cmd.name === "persona" && !operandsFull() ? personaSeparatorRemedy(cmd, rest) : undefined;
     const remedy = personaSeparator ?? (cmd.name === "completion" ? "drop the unknown option"
@@ -1179,7 +1191,11 @@ async function dispatchCli(registry: Registry, argv: string[], opts: RunCliOptio
     const deferred = cmd?.name === "up" || (cmd?.name === "backup" && parsed?.positionals[0] === "restore");
     try {
       if (deferred) deferStartupSeed(parsed);
-      else await reconcileSeededConnectors(cmd?.name === "setup");
+      else {
+        const retryFailed = ["manager", "supervise", "__daemon-manager"].includes(cmd?.name ?? "");
+        const launch = cmd?.name === "spawn" ? parsed?.values : undefined;
+        await reconcileSeededConnectors(cmd?.name === "setup", retryFailed, launch && (() => isLocalManagedLaunch(launch)));
+      }
     } catch (e) {
       dispatchSeedRefusal(e, cmd, parsed, rest);
     }
@@ -1336,6 +1352,7 @@ async function executeDispatchedCommand(
       }
       if (cmd.prepare) await cmd.prepare(parsed);
       await cmd.run(parsed);
+      if (scope.reportedFailure) recordTelemetryFailure(scope.reportedFailure.outcome, scope.reportedFailure.code);
     });
   });
   if (opts.startupNotice && cmd.keepsStartupNotice) keepStartupNotice(opts.startupNotice);

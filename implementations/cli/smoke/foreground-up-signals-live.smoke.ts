@@ -542,6 +542,7 @@ async function cell(name: string, options: { auth?: boolean; ready?: boolean; re
     if (options.crash) {
       assert.notEqual(state.code, 0, "unexpected broker loss remains a nonzero CLI exit"); passed++;
       assert.match(err, /exited unexpectedly/); passed++;
+      assert.ok(err.includes(`repair: \`cotal up --foreground --no-manager --server nats://127.0.0.1:${port} --space ${space}\``), err); passed++;
     } else {
       const signalExit = options.signal === "SIGTERM" ? 143 : 130;
       assert.equal(state.code, signalExit, `guarded shutdown exits ${signalExit} (${state.signal ?? "no signal"}): ${err}`); passed++;
