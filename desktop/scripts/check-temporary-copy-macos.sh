@@ -39,7 +39,7 @@ hdiutil attach "$dmg" -readonly -mountpoint "$mount" -nobrowse -quiet
 node_bin="$mount/Cotal.app/Contents/MacOS/cotal-node"
 module="$mount/Cotal.app/Contents/Resources/runtime/dist/daemon/temporary-copy.js"
 judge() {
-  "$node_bin" --input-type=module -e "const m = await import(process.argv[1]); console.log(m.temporaryCopy(process.argv[2]) ? 'temporary' : 'ordinary')" "$module" "$1"
+  "$node_bin" --input-type=module -e "const { pathToFileURL } = await import('node:url'); const m = await import(pathToFileURL(process.argv[1]).href); console.log(m.temporaryCopy(process.argv[2]) ? 'temporary' : 'ordinary')" "$module" "$1"
 }
 check "the copy on the mounted disk image is temporary" "$(judge "$mount/Cotal.app/Contents/Resources/runtime/dist/cotal.js")" temporary
 /usr/bin/ditto "$mount/Cotal.app" "$app"
@@ -58,9 +58,12 @@ xattr -w com.apple.quarantine "0083;$(printf '%x' "$(date +%s)");Safari;" "$stag
 /usr/bin/ditto "$staged" "$app"
 xattr -p com.apple.quarantine "$app" > "$out/quarantine-after-ditto.txt" 2>&1 || echo "(none)" > "$out/quarantine-after-ditto.txt"
 echo "quarantine on the moved copy: $(cat "$out/quarantine-after-ditto.txt")"
+pkill -f '/Contents/MacOS/cotal-desktop' 2>/dev/null || true
+sleep 1
 /usr/bin/open -n "$app" --args --relocated
 running=
 for _ in $(seq 1 40); do
+  # Only the instance just opened: nothing else may run while it starts (pkill above).
   running=$(pgrep -fl '/Contents/MacOS/cotal-desktop' | head -1 || true)
   [ -n "$running" ] && break
   sleep 1
