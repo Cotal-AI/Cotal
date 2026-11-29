@@ -39,7 +39,7 @@ import { batchedRead, openTransient, streamGoneAt } from "../lib/transient.js";
 import { streamsAbsent } from "../lib/space-streams.js";
 import { listDeclaredChannels, listDeclaredRoles } from "../lib/personas.js";
 import { personaCatalog } from "../lib/persona-files.js";
-import { brokerStoreWrite, recordedStore, storeRefusedWrite, storeWriteRepair } from "../lib/broker-store-health.js";
+import { brokerStoreWrite, recordedStoreAtBroker, storeRefusedWrite, storeWriteRepair } from "../lib/broker-store-health.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { UnusableFile } from "../lib/unusable-file.js";
 import { displayCmd } from "../lib/self-exec.js";
@@ -369,10 +369,11 @@ function editDistance(a: string, b: string): number {
 /** JetStream answers 10023, insufficient resources, to a write while its file store holds more than
  *  its cap, and stores nothing. The refusal names the store and cap this machine records for the
  *  space's broker. */
-function storeFullRefusal(error: unknown, root: string | undefined, space: string, target: unknown): CommandFailure | undefined {
+function storeFullRefusal(error: unknown, connection: Connection, target: unknown): CommandFailure | undefined {
   if (!storeRefusedWrite(error)) return undefined;
-  let store: ReturnType<typeof recordedStore> | undefined;
-  try { store = root ? recordedStore(root, space) : undefined; } catch { store = undefined; }
+  const { root, space, server } = connection;
+  let store: ReturnType<typeof recordedStoreAtBroker>;
+  try { store = root ? recordedStoreAtBroker(root, space, server) : undefined; } catch { store = undefined; }
   return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the broker's JetStream store${store ? ` ${store.path}` : ""} is full${store?.cap !== undefined ? ` at its --max-file-store cap of ${store.cap} bytes` : ""}, so it refused the message; nothing was stored`, {
     target, native: { code: "10023" },
     remedy: "increase JetStream storage capacity on the selected broker, or ask its operator to do so, then retry the original send",
@@ -547,7 +548,7 @@ export async function send(args: ParsedArgs): Promise<void> {
           target, remedy: values.creds === undefined ? useAuthorized : `${useOperator(space)}, or ${useAuthorized}`,
         });
       }
-      const full = storeFullRefusal(error, connection.root, space, target);
+      const full = storeFullRefusal(error, connection, target);
       if (full) throw full;
       // Later stream absence cannot rule out storage before an acknowledgement was lost.
       // A broker sends nothing back for a stream it cannot write, so its own log here may name why.
