@@ -642,7 +642,7 @@ cotal daemon service-status --space <s> [--daemon-home <dir>] [--json|--plain]
 `service-connect`, `service-disconnect` and `service-status` reject malformed space names with
 `USAGE_INVALID` before contacting the daemon. Use 1 to 64 ASCII letters, digits, underscores or hyphens.
 
-`cotal daemon stop` turns automatic start off and then stops the recorded service. The service, its sign-in and its spaces stay in place. `cotal daemon start`, setup and the app's Start turn automatic start back on and start it. A fresh `cotal daemon install` does the same. Install on a service that is already installed leaves it as it is, including a stop you made. While agents are running, or a Manager is still starting, stop names the agents and names a starting Manager as `Manager for <space>`, asks first, then reads the list again and stops only when it is unchanged. `--yes` confirms whatever is running. Without a terminal, it changes nothing unless `--yes` is given, and with names it prints that list to stderr before the stop. A declined answer says nothing was stopped. `cotal daemon status` says you stopped it, on Linux, macOS and Windows, and names `cotal daemon start`. `--dry-run` changes nothing.
+`cotal daemon stop` turns automatic start off and then stops the recorded service. The service, its sign-in and its spaces stay in place. `cotal daemon start`, setup and the app's Start turn automatic start back on and start it. A fresh `cotal daemon install` does the same. Install on a service that is already installed leaves it as it is, including a stop you made. While agents are running, or a Manager is still starting, stop names the agents and names a starting Manager as `Manager for <space>`, asks first, then reads the list again and stops only when it is unchanged. `--yes` confirms whatever is running. Without a terminal, it changes nothing unless `--yes` is given, and with names it prints that list to stderr before the stop. A declined answer says nothing was stopped. When `cotal daemon status` reports that you stopped the service, it names `cotal daemon start`. On Linux, if the systemd user manager does not answer, it points you to a logged-in session instead. `--dry-run` changes nothing.
 
 The app uses the same two actions through `cotal daemon desktop`, one request each way. `{"op":"stop"}` stops when no agent is running. While agents are running, or a Manager is still starting, it changes nothing and answers `{"state":"needs-confirm","agents":[...]}`. Stopping them takes `{"op":"stop","confirm":true,"agents":[...]}` with that same list. A list that changes under the stop answers `needs-confirm` again. `{"op":"start"}` turns automatic start back on and starts the service. Neither request removes the installation. After a person's stop, the window shows **Start**. There is no Stop button in the window.
 
@@ -774,10 +774,15 @@ such as a version manager's per-shell directory, use the resolved runtime instea
 Changing a same-directory link to the next supported Node version does
 not require reinstalling the service. An older unit can still pin a removed versioned Node file.
 In that case, `daemon install` refuses without rewriting it and names the selected daemon's
-uninstall and install commands to replace it explicitly. When an installed Linux daemon is not
-answering, `daemon status` points to its recorded systemd service and installation check rather
-than a foreground daemon. It retains the absent-endpoint refusal even when the unit file is gone
-or the user manager cannot answer; the recorded service name is guidance, not verified ownership.
+uninstall and install commands to replace it explicitly. On Linux, when no daemon answers,
+`cotal daemon status` checks whether the systemd user manager answers. It points to
+`cotal daemon start` for a service recorded for this daemon, or `cotal daemon setup` if no service
+is recorded. A receipt for another home or service mechanism points to the receipt for inspection.
+If `status` confirms an autostart problem, Next describes how to fix it instead. If the user
+manager does not answer, retry from a logged-in session of that user. Without systemd
+or `systemctl` on PATH, `status` names `cotal daemon serve` as a foreground option. If a recorded
+service does not start, inspect it with the `systemctl --user status` command shown in Next.
+A service receipt does not prove its unit file exists.
 
 On Linux, `daemon install` and `daemon uninstall` can recover after the daemon's local home was deleted when the surviving service source matches this installation. They verify the protected unit file and the user manager's loaded fragment, and refuse modified sources or drop-ins. A missing explicit `--daemon-home` leaf can also recover when its parent resolves and the surviving service verifies that same home; other daemon commands still require the directory. Installation restarts that verified service to rebuild its local state.
 For a first install with `--daemon-home`, create the directory with mode 0700 first. If the directory is absent and no unit survives for it, `daemon install` points to the missing directory.
@@ -787,7 +792,9 @@ Connect this computer to Cotal Cloud with `cotal daemon setup --cloud`, or use
 `cotal daemon setup` selects Cotal Cloud in a terminal or a pipe and prints how to choose another host. `--no-browser` keeps approval in the terminal.
 It installs or uses the
 recorded daemon service, asks for one device approval when needed, and registers the computer
-with your account without turning on a space. The result names your account and computer.
+with your account without turning on a space. If sign-in fails, account setup reports the same cause as `daemon login`.
+An expired approval reports `EXPIRED`; a denied approval reports `DENIED`. Neither saves a session.
+A successful setup names your account and computer.
 With no space turned on, it says: "No space uses this computer yet, so no agents can be launched
 on it until you connect a space." Under Next, it prints `cotal daemon setup --space '<space>'
 --idp <url>`. Replace `<space>` with your space's name. The command keeps the signed-in provider
@@ -901,6 +908,75 @@ The daemon then allows two seconds after SIGTERM and two seconds to confirm SIGK
 inspection takes at most ten seconds, so the child stop path is bounded at 74 seconds. Managers
 stop in parallel. New systemd units and LaunchAgents allow 90 seconds to stop, and systemd sends
 the initial signal only to the daemon so it can coordinate its children.
+
+#### Repair requested from the account
+
+The account host can ask this computer to run [Repair](#repair). Every heartbeat carries
+`capabilities: ["repair-v1"]`, and a host writes a request only for a computer whose last heartbeat
+carried it. The request is a `repair` field in the desired-spaces document, with its own revision
+counter: `{revision, request: "plan"}`, or `{revision, request: "apply", digest, consent}` with the
+digest of a plan this computer answered. The document's ETag changes with that revision.
+
+The service answers in the heartbeat's `repair` field, sent on the next poll rather than at the next
+60-second heartbeat: `{revision, state, completedAt, digest?, repaired?, reason?, steps?}`.
+`completedAt` is an ISO time. `state` is one of these:
+
+- `planned`: the plan's `digest` and `steps`.
+- `applied`: the steps as run, and `repaired`, a boolean that says whether a new check finds nothing
+  left.
+- `failed`: with `steps`, a step ran and stopped, and the steps after it did not run. With no
+  `steps`, nothing ran: the service could not read the computer or save that a run was starting.
+- `refused`: `reason` is `plan-changed` when the computer no longer matches the digest,
+  `needs-consent` when a step asks for a consent the apply did not name, or `needs-this-computer`
+  when the plan needs a step the account may not run, or for a `reset` request. A refused plan
+  carries a fresh `digest` and `steps`.
+- `waiting`: a local change holds the agent-app gate. The service tries again on its next poll.
+- `interrupted`: the service restarted during the run, or it has no readable record and cannot
+  tell whether this apply already ran. It carries a fresh plan, and that revision never runs. When
+  the computer can't be read for that fresh plan, the answer is `failed` with no steps instead.
+- `unsupported`: any other request, or an apply whose consent is not a list of names. Nothing runs.
+
+Each step has `step`, `outcome` and `found`, and may have `change`, `consent`, `space`, `spaces`,
+`changed: true` (it ran and finished) and `failed: true` (it ran and stopped, and the steps after it
+did not run). `found` and `change` are fixed sentences for the step and its outcome, never Repair's
+own words or what the service said. A space is named only by the catalog id this computer recorded
+for the requesting account, and an id longer than 300 characters is left out. An ack has at most 32
+steps and no string over 300 characters.
+
+A request acts for the account it came from: the spaces this computer holds for that account by
+its own records (the account's saved custody, or a catalog registration naming it as owner), and
+its own sign-in. What the account's document lists never widens that, so a space held for another
+account, a space set up by hand, or a name nothing here holds gets no step, and the `repair` answer
+is the same either way. The heartbeat's `managers` and `managerStartFailures` still follow the
+document's rows, as they do for every account. Steps about the background service itself are shared
+by every account on the computer.
+
+Only starting stopped spaces and removing an old registration run from the account. Finding agent
+apps, moving the service to another installation, setting it up and starting it do not: finding
+agent apps refreshes the service, which rewrites its unit and restarts it, and the others move or
+start it, so each one would stop or replace the process that runs the request. Such a step shows as
+`needs-you`, and a plan with one is refused `needs-this-computer`. A step added to Repair later is
+local-only until this list names it. Of the consents, `remove-old-registration` is the one a
+request from the account can use. The service keeps only the consents the request names, and
+implies none.
+
+The service takes the account's word for a consent. It does not see a person agree, so the account,
+or anyone who can answer for its address, can start these steps with no one at the computer. When
+the account runs Repair, nothing on the computer shows it except lines in the daemon log. To turn
+remote repair off, sign out of the account on this computer or stop the background service.
+Reset runs only on this computer, because it removes the sign-in and computer identity the request
+comes through.
+
+Each account keeps the last revision it handled in `repair.json` beside its computer identity. The
+run in progress is saved, and flushed to disk with its folder, before it starts, and nothing runs
+when that save fails. With no readable record, the first `apply` seen is answered `interrupted` and
+does not run. So a repeated request, an unchanged poll, a restart, a power cut or a lost record
+never runs a revision again. A digest stays valid whenever the computer is back in the same state,
+so an apply at a new revision with an earlier digest runs if nothing changed. Once an account has
+handled a revision, every heartbeat for it carries the latest ack. A newer revision replaces an
+older one that has not started, so a new `plan` withdraws an `apply` that is waiting. When several
+accounts ask in the same poll, one read of the computer answers every plan request, identical
+applies share one run, and each account gets its own ack.
 
 `daemon status` and its JSON `account` section separate desired spaces from observed connection
 state, with computer identity, host support, last registration, desired revision and refusals.
@@ -1428,8 +1504,8 @@ Cotal home does not shorten the socket path. On both platforms, the daemon refus
 `PERMISSION_DENIED` for a daemon socket directory that is a symlink, not a directory, not owned by
 you, or not mode `0700`. `status` also refuses
 `PERMISSION_DENIED` for an endpoint entry that is not a socket, not yours, or not mode `0600`. For
-a socket of another mode (`SOCKET_WRONG_MODE`), Next says to find the process listening there with
-`ss -xlp` and stop it, then start the daemon with `cotal daemon serve`.
+a socket of another mode (`SOCKET_WRONG_MODE`), Next says to inspect its owner and protections
+with your operating system. The daemon does not repair the socket's permissions.
 On Windows the endpoint is the named pipe `\\.\pipe\cotal-daemon-<SID>`, where `<SID>` is your
 account's security identifier. Every instance of it grants access to your account only and refuses
 network clients. `serve` creates the first instance only when no process serves that name yet, and
@@ -1497,7 +1573,7 @@ A relative path or the Cotal home refuses `USAGE_INVALID`, a missing
 directory `TARGET_NOT_FOUND`, and a symlinked, foreign or loose one `PERMISSION_DENIED`. Nothing is
 created or repaired. Bash and Zsh completion offer file paths for `--daemon-home`, including
 existing directories; the directory checks still apply when the command runs.
-On Linux, when a foreground daemon is stopped, the suggested `cotal daemon serve` command keeps the selected `--daemon-home`.
+On Linux, when no daemon answers, suggested daemon commands keep the selected `--daemon-home`.
 If the daemon is running in a different runtime directory, `status`, `name`, `spaces`, `connect-check`, `register`, the service connection commands and a second `serve` direct you to check status with the running daemon's `XDG_RUNTIME_DIR`.
 
 `serve` holds the lifetime lock `<dir>/daemon.lock` while it runs. The default daemon holds the
