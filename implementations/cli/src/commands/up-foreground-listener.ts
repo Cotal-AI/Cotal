@@ -11,6 +11,7 @@ import { cotalPath, cotalRoot } from "../lib/paths.js";
 import { restoreInterruptNotice, type PreparedRestore } from "../lib/restore.js";
 import { c, stderrLine } from "../ui.js";
 import { failedListeners, listenerExitRemedy } from "./up-detach.js";
+import { machineHomeRoot } from "./up-args.js";
 
 type StopSignal = "SIGINT" | "SIGTERM";
 
@@ -18,7 +19,7 @@ type ForegroundLaunch = {
   child: ChildProcess;
   server: string;
   space: string;
-  root?: string;
+  root: string;
   noManager: boolean;
   executable: NatsServer;
   log: string;
@@ -145,8 +146,9 @@ function unrecordListener(space: string, server: string): void {
 
 function reportListenerCrash({ space, server, root, noManager, executable, log }: ForegroundLaunch, code: number | null, signal: NodeJS.Signals | null): void {
   const detail = signal ? `signal ${signal}` : `code ${code}`;
-  const project = root === undefined ? "" : ` --root ${shellWord(root)}`;
-  const repair = `log: see ${log}; repair: ${codeSpan(`cotal up --foreground${noManager ? " --no-manager" : ""} --server ${shellWord(server)} --space ${shellWord(space)}${project}`)}`;
+  const home = machineHomeRoot(root);
+  const project = home ? "" : ` --root ${shellWord(root)}`;
+  const repair = `log: see ${log}; repair: ${home ? `from ${shellWord(home)}, run ` : ""}${codeSpan(`cotal up --foreground${noManager ? " --no-manager" : ""} --server ${shellWord(server)} --space ${shellWord(space)}${project}`)}`;
   let outcome: string;
   try {
     const mine = findMesh(space);
