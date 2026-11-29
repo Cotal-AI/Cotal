@@ -39,10 +39,18 @@ identity, which is not a saved service instance. Stop through that host, run `co
 then restart with the original start command. Stopping ends the listed seats.
 
 For empty Managers hosted by the machine daemon, `cotal update --self` acquires a caller-owned
-admission fence before replacing packages. A seat started after the custody report refuses
-replacement. The fence stays held through reconciliation and the installed-generation handoff.
-A failed update releases its claim so the unchanged Manager can accept work again. Hosted legacy
-Managers with running seats still require stopping those seats before replacement.
+admission fence for the restart. If a seat starts after the custody report, the staged updater can
+publish the new software but defers daemon activation and leaves the seat running. Run
+`cotal update` after the seats exit to activate the installed release. An in-place replacement still
+requires an empty Manager. If verification fails after deferred activation, the
+updater restores the previous release without restarting the daemon. Existing seats keep running,
+and the same Manager can accept new work after reconciliation.
+
+If a launch is in progress while a failed update restores the previous release, the updater waits
+up to 30 seconds for Manager admission. It does not stop the launch or bypass the installation lock.
+If the wait expires, `cotal update --check` reports a waiting restore. The next automatic update
+attempt or daemon start continues the restore. A damaged installation that cannot be restored still
+reports that repair is needed.
 
 ## Updating the installation
 
@@ -324,6 +332,11 @@ to force kill, restarts, or treats PID disappearance as completion. A later bare
 settles it only from the same evidence, and only then releases the reservation. Reported cleanup remains not
 checked. Retained native-policy markers prevent a metadata change from selecting generic signals,
 and an unconfirmed native stop cannot be forgotten just because its process disappeared. Legacy shutdown refuses the native child rather than bypassing that boundary.
+
+For a standalone Manager, the next `cotal manager start` can replace the recorded process if it
+belongs to an earlier boot of this machine. It retires that launch's interrupted stop without
+replaying it or claiming its agent cleanup completed. A stop that is still unconfirmed on the
+current boot continues to block the replacement.
 
 
 ## manager [#manager]

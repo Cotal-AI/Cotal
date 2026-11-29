@@ -21,6 +21,7 @@ import { displayCmd, selfArgv } from "../lib/self-exec.js";
 import { spawnSync } from "node:child_process";
 import { isAuthenticSeedChild, markSeedChildLive, clearChildMarker } from "../seed/lock.js";
 import { cliVersion, seedStoreDir } from "../seed/paths.js";
+import { localDiagnostic } from "../telemetry.js";
 
 export const extFlags = [
   jsonFlag,
@@ -361,7 +362,12 @@ export async function installExtensionSet(
     process.env.XDG_CONFIG_HOME = stage.config;
     for (const request of requests) {
       const meta = installedExtensionPackage(request.pkg);
-      if (!meta || request.version !== undefined && meta.version !== request.version) throw new Error(`extension set installed an unexpected version of ${request.pkg}`);
+      if (!meta) throw localDiagnostic(new CommandFailure("failed", "OPERATION_FAILED",
+        `npm completed without installing ${oneLine(request.pkg)} in the managed extensions folder. No change to installed extensions was applied.`, {
+          target: { package: request.pkg },
+          remedy: "check npm's `package-lock-only` and `dry-run` settings. Configure npm to install package files rather than only write a lockfile or report a dry run, then retry the original command",
+        }));
+      if (request.version !== undefined && meta.version !== request.version) throw new Error(`extension set installed an unexpected version of ${request.pkg}`);
       if (opts?.checkCorePeer) assertExtensionCorePeer(request.pkg, meta.peerDependencies?.["@cotal-ai/core"]);
       const dir = extensionPackageDir(request.pkg);
       const entry = resolveExtensionEntry(dir, meta);

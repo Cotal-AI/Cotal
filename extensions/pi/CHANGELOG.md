@@ -1,5 +1,12 @@
 # @cotal-ai/pi
 
+## 0.186.0
+
+### Patch Changes
+
+- 19509ab: Explain that pi returned no models without claiming its provider credentials are missing. The diagnostic points to both model configuration and provider sign-in on the machine serving the catalog.
+- 1b81fa6: A pi seat now starts an owner's turn or command that was queued behind a turn the owner stopped. Before, the stopped turn ended without starting the next one, and the queued turn read `queued` with the seat idle until something else woke it.
+
 ## 0.185.4
 
 No changes in this release.

@@ -1,4 +1,4 @@
-import { isCommandFailure, loadExtensionsManifest, readUpdateRecovery, recoveryDisposition, type UpdateRecovery } from "@cotal-ai/workspace";
+import { isCommandFailure, isWaitingRestore, loadExtensionsManifest, readUpdateRecovery, recoveryDisposition, type UpdateRecovery } from "@cotal-ai/workspace";
 import { extensionsInventoryMissing } from "../seed/paths.js";
 
 const receiptRepair = "Run `cotal update --self` to reconcile this installation.";
@@ -21,7 +21,7 @@ export function readUpdatePending(current: string): UpdatePending {
   }
   if (recovery) {
     const decision = recoveryDisposition(recovery);
-    return { kind: "receipt", recovery, instruction: decision.action === "active" ? decision.instruction : `Reconciliation pending: ${decision.instruction}` };
+    return { kind: "receipt", recovery, instruction: decision.action === "active" || decision.action === "restore" && isWaitingRestore(recovery) ? decision.instruction : `Reconciliation pending: ${decision.instruction}` };
   }
   try {
     if (extensionsInventoryMissing()) return { kind: "unreadable", source: "manifest", error: "the extensions inventory is missing", instruction: manifestRepair };

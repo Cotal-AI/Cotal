@@ -391,6 +391,12 @@ Twelve things are specific to Codex and worth knowing before you read a stream:
   an MCP tool's error. When the seat has seen no end record for the call, as for `write_stdin`,
   `update_plan` or a command still running when its output is written, the marker leaves `isError`
   out.
+- **Shell and patch calls carry a view.** The arguments of `exec_command`, `shell_command`,
+  `shell`, `write_stdin`, `apply_patch` and `view_image` carry a `cotal.view` on the payload rail:
+  the call's kind, a one-line title, the files it touches and, for `apply_patch`, one diff per file
+  from its patch envelope or Codex's change list
+  ([SPEC 13.19](../SPEC.md#1319-private-tool-results)). `update_plan`, MCP tools and every other
+  tool carry none.
 - **In code mode, the calls a script makes are the tool calls.** With code mode, which Codex 0.162
   runs for its catalog models, the model makes every tool call from one `exec` script. app-server
   reports no item for the script, so T3 Code's own Codex provider shows only the calls it makes.

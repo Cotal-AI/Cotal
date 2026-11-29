@@ -13,6 +13,7 @@ import { collectUpdateCaches } from "../src/commands/update-caches.js";
 import { installedUpdatePrefix, npmChildGate, posixGateScriptPath, releaseChildGate, runGlobalProcess, runNpm, runNpmAsync, runProcess } from "../src/commands/update-process.js";
 import { DependencyCheckNoSpace, ReleaseNotAvailable, waitForReleasePreflight } from "../src/commands/update-release.js";
 import { npmInvocation, npmProjectDirectory, npmUpdateChildEnvironment } from "../src/lib/npm-invocation.js";
+import { claimExtensionMutation, claimExtensionUpdatePass } from "../src/lib/ext-mutation.js";
 import { SEED_BUILTINS } from "../src/seed/paths.js";
 import { SEEDED_EXTENSIONS } from "@cotal-ai/workspace";
 import { repairRuntimeEntry } from "./update-runtime-entry.smoke.js";
@@ -169,6 +170,30 @@ for (const code of ["ENOTCACHED", "EAI_AGAIN", "E401"]) {
   assert.equal(await executeUpdate(false, plain), 0);
   assert.match(lines.join("\n"), /Registry latest:\s+not established/);
   assert.deepEqual(errors, []);
+}
+{
+  const actions: string[] = [], lines: string[] = [];
+  const plain: UpdateRuntime = { ...rt,
+    reportRunningManager: async () => "none", reconcile: async () => {}, refreshConnectors: async () => {},
+    extensions: () => [], claimUpdatePass: claimExtensionUpdatePass,
+    npm: args => {
+      assert.equal(args[0], "view");
+      assert.throws(() => claimExtensionMutation(), /another extension update or mutation is in progress/);
+      actions.push("npm view");
+      return { status: 0, stdout: '"0.13.2"', stderr: "" };
+    },
+    refreshClients: async () => {
+      claimExtensionMutation()();
+      actions.push("refresh clients");
+      throw new Error("unreadable client settings");
+    },
+    out: line => lines.push(line), err: line => lines.push(line),
+  };
+  assert.equal(await executeUpdate(false, plain), 1);
+  assert.deepEqual(actions, ["npm view", "refresh clients"]);
+  assert.match(lines.join("\n"), /Registry latest:\s+0\.13\.2/);
+  assert.match(lines.join("\n"), /unreadable client settings/);
+  assert.doesNotMatch(lines.join("\n"), /Install the validated CLI/);
 }
 async function closedPort(): Promise<number> {
   const server = createServer();
