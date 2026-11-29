@@ -117,8 +117,8 @@ try {
   ok("status calls the copy current at user scope", () => {
     assert.deepEqual(status(RELEASE), { label: "Claude plugin", state: "ok", text: "current (user scope)" });
   });
-  ok("status after an upgrade, before setup runs again, calls the copy stale", () => {
-    assert.deepEqual(status("999.0.0"), { label: "Claude plugin", state: "warn", text: "stale · run `cotal setup`" });
+  ok("status after an upgrade calls the copy stale and recommends an update", () => {
+    assert.deepEqual(status("999.0.0"), { label: "Claude plugin", state: "warn", text: `v${RELEASE} ≠ v999.0.0 · stale · run \`cotal update\`, then reopen Claude Code` });
   });
 
   // What `cotal update` and a repeat `cotal setup` run, from a directory with no install, after the CLI moved.
