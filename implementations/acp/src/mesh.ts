@@ -3,6 +3,7 @@
  * depends on this and on nothing else in the repo, so a smoke can drive it with a fake space and
  * `live-mesh.ts` binds it to a real one.
  */
+import type { Presence } from "@cotal-ai/core";
 
 /** One application a manager can launch, with its model catalog. */
 export interface AgentCatalog {
@@ -265,9 +266,9 @@ export interface Mesh {
   /** The event and payload frames the space still retains for one seat, oldest first, a payload frame
    *  before the event frame it belongs to. */
   frameHistory(seat: SeatRef): Promise<SeatFrame[]>;
-  /** A seat's presence status (`idle`, `working`, `waiting`), or undefined when it is not on the
-   *  roster. */
-  presence(seat: SeatRef): string | undefined;
+  /** The matched lifecycle's live presence (`idle`, `working`, `waiting`, or `asleep`), or
+   *  undefined when it is offline or absent. */
+  presence(seat: SeatRef): Pick<Presence, "status" | "sleep"> | undefined;
   /** The name this run of the seat shows in its presence: the label it took from its first message,
    *  else its card name (SPEC 13.22). Undefined when the roster does not show the run. */
   shownName(seat: SeatRef): string | undefined;

@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   resolvePeer,
+  sleepingDmNotice,
   assertValidName,
   assertValidRole,
   isPublishPermissionDenied,
@@ -334,11 +335,13 @@ const ROSTER_MS = 2_000;
 async function unheldRole(ep: Awaited<ReturnType<typeof openTransient>>["ep"], role: string, target: { space: string }): Promise<OutputWarning | undefined> {
   await ep.waitForPresenceSnapshot(ROSTER_MS);
   if (ep.presenceView().state !== "current") return undefined;
-  const held = [...new Set(ep.getRoster().flatMap((p) => p.status !== "offline" && p.card.role ? [p.card.role] : []))].sort();
+  const roster = ep.getRoster();
+  const held = [...new Set(roster.flatMap((p) => p.status !== "offline" && p.status !== "asleep" && p.card.role ? [p.card.role] : []))].sort();
   if (held.includes(role)) return undefined;
   const nearest = closestRole(role, held);
   const hint = nearest !== undefined ? `Did you mean ${nearest}? It is the closest role a present participant holds.`
-    : held.length ? `Present participants hold ${held.join(", ")}.` : "No participant is present.";
+    : held.length ? `Present participants hold ${held.join(", ")}.`
+    : roster.some((p) => p.status === "asleep") ? "No running participant holds a role." : "No participant is present.";
   return { code: "ROLE_NOT_HELD", target: { ...target, heldRoles: held, nearest: nearest ?? null }, message: `No present participant holds role ${role}; the message waits on that role's queue until one takes it. ${hint}` };
 }
 
@@ -556,6 +559,8 @@ export async function send(args: ParsedArgs): Promise<void> {
       throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "No storage acknowledgement was established. The message may have been stored; it was not retried.", { target, remedy: "Inspect the destination before sending again. The native publisher did not return a message identifier." });
     }
     if (peer) {
+      const asleep = sleepingDmNotice(peer.status);
+      if (asleep) warnings.push({ code: "RECIPIENT_ASLEEP", target, message: asleep });
       if (peer.status === "offline") warnings.push({ code: "RECIPIENT_OFFLINE", target, message: offlineRecipientNotice(peer.card.name) });
     } else if (input.mode === "ask") {
       const unheld = await unheldRole(ep, input.target, target);
@@ -571,7 +576,9 @@ export async function send(args: ParsedArgs): Promise<void> {
       ["Space", space], ["To", input.mode === "msg" ? `#${input.target}` : input.mode === "ask" ? `role ${input.target}` : input.target],
       ["Message", result.messageId], ...(result.sequence === null ? [] : [["Stored sequence", String(result.sequence)]] as [string, string][]),
       ["Delivery", "not confirmed"], ...(values.verbose ? [["Sending principal", result.sender.principal], ["Sender kind", result.sender.kind]] as [string, string][] : []),
-    ] }, { kind: "lines", lines: [{ text: "No active reply listener. Storage is not delivery, acceptance or completion.", tone: "hint" }] }] },
+    ] }, { kind: "lines", lines: [
+      { text: "No active reply listener. Storage is not delivery, acceptance or completion.", tone: "hint" },
+    ] }] },
   ] }));
 }
 

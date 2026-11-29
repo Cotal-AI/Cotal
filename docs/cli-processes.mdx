@@ -660,6 +660,21 @@ cotal daemon service-status --space <s> [--daemon-home <dir>] [--json|--plain]
 The app uses the same two actions through `cotal daemon desktop`, one request each way. `{"op":"stop"}` stops when no agent is running. While agents are running, or a Manager is still starting, it changes nothing and answers `{"state":"needs-confirm","agents":[...]}`. Stopping them takes `{"op":"stop","confirm":true,"agents":[...]}` with that same list. A list that changes under the stop answers `needs-confirm` again. `{"op":"start"}` turns automatic start back on and starts the service. Neither request removes the installation. After a person's stop, the window shows **Start**. There is no Stop button in the window.
 
 On Linux, daemon installation and setup require a systemd host and `systemctl` on PATH.
+A default install, with no `--daemon-home`, refuses before it writes a unit, task or receipt when
+this shell resolves a different directory from the one the background service resolves.
+The service environment supplies that directory: the systemd user manager on Linux, and the
+account profile and machine and user environment on Windows. The refusal names both directories
+and says nothing was registered. Change this shell as instructed, then run the same command again.
+On Linux, unset `COTAL_HOME` when the manager has no `COTAL_HOME` of its own.
+Unsetting it does not fix the mismatch if the shell's `HOME` differs from the systemd user manager's `HOME`.
+When the manager has its own `COTAL_HOME`, set the shell's `COTAL_HOME` to that directory.
+On Windows, a user `COTAL_HOME` takes precedence over the machine value. If either registry scope
+sets `LOCALAPPDATA`, the home check adds no refusal because the service may use a different logon
+value. If the service has a `COTAL_HOME`, the PowerShell step sets the shell's `COTAL_HOME`
+to that directory. Otherwise, it uses `Remove-Item Env:COTAL_HOME` if set and assigns `LOCALAPPDATA`
+to the service's directory if it differs. Paths in these assignments are in single quotes.
+A value that names a variable is left unknown, except for a leading `%SystemDrive%` in the profile
+path. When the service environment is unknown, the home check adds no refusal.
 On Linux without systemd, run `cotal daemon serve` under your own supervisor, such as OpenRC,
 runit or s6. Use `cotal update --self` for manual updates.
 If your login does not provide `XDG_RUNTIME_DIR`, use a runtime directory owned by your user
@@ -999,7 +1014,7 @@ the daemon's machine status service needs the space owner's approval. Until then
 `machineService: approval-pending` and status adds that it waits for the owner. The wait refuses
 nothing and the daemon asks again every 30 seconds.
 A host without the route reports account computers unsupported and keeps per-space behavior.
-Authentication refusal asks you to sign in again. Network failures retain existing connections.
+A short refusal keeps the last good mode and asks again after a random wait up to 5 seconds, then after 5, 10 and 20 seconds, each plus or minus half. For the first ten minutes each later wait is a random 15 to 45 seconds. After ten minutes each wait is a random 150 to 450 seconds. For HTTP 429, the wait uses the `Retry-After` header plus a random share of that step, capped at 45 seconds during the first ten minutes and 450 seconds after that. Once the host answers, the computer waits out the current step, so the return can take up to 45 seconds during the first ten minutes and up to 450 seconds after that. Status carries `cloud` with `state: "retrying"`, `since`, `reason` (`refused`, `unreachable` or `rate-limited`) and, after the first quiet minute, `notice`. A status read reports the held state and does not ask the host. A dropped connection or a timeout uses `unreachable` and says "Can't reach Cotal Cloud." A refusal says "Cotal Cloud refused this computer." A rate limit says "Cotal Cloud asked this computer to wait." Each adds " Running agents keep running." while a space on this computer is connected, then " Cotal asks again by itself." While the token route confirms the session, a bare 401 or 403 keeps retrying. A 429, a 5xx, a timeout or a dropped connection from the token route is unknown, so the session stays and the read is asked again. Only a token answer that rejects the session, or a reply whose code is `computer-removed`, asks for a sign-in and stops. A removed computer says "This computer was removed from your account. Sign in to add it back." and sets `reason` to `computer-removed`. A rejected session says "sign in again." Network failures retain existing connections.
 When another account holds a local space connection, the daemon does not transfer it automatically.
 Status names the holding account's sign-in address when the retained identity is known.
 The app's space row does not show that address. It says "This space is set up under another

@@ -552,7 +552,7 @@ export function presenceKeySubject(space: string, owner: string, actor: string):
   return `$KV.${presenceBucket(space)}.${principalKey(owner, actor).key}`;
 }
 
-const PRESENCE_STATUSES: Record<PresenceStatus, true> = { idle: true, waiting: true, working: true, offline: true };
+const PRESENCE_STATUSES: Record<PresenceStatus, true> = { idle: true, waiting: true, working: true, asleep: true, offline: true };
 const AGENT_ENDPOINT_FLAGS: readonly (keyof PresenceAgentEndpoint)[] = ["interrupt", "turn", "images", "usage"];
 /** A flag a newer process adds: absent from an older one's record, and a boolean where present. */
 const AGENT_ENDPOINT_LATER_FLAGS: readonly (keyof PresenceAgentEndpoint)[] = ["setModel"];
@@ -577,6 +577,12 @@ function presenceOptionalString(value: unknown): boolean {
  *  cannot identify the participant a refusal prints. */
 export function isPresenceRow(value: unknown, key: string): value is Presence {
   return presenceRowProblem(value, key) === undefined;
+}
+
+/** The status token of an invalid row, when the status is the field the reader rejects. */
+export function unknownPresenceStatus(value: unknown, key: string): string | undefined {
+  if (presenceRowProblem(value, key) !== "status" || !presenceRecord(value)) return undefined;
+  return typeof value.status === "string" ? value.status : undefined;
 }
 
 function presenceRowProblem(value: unknown, key: string): string | undefined {

@@ -71,7 +71,7 @@ import {
   retireTerminalSeat,
   seatExpiryAt,
 } from "@cotal-ai/workspace";
-import { localDiagnostic } from "../telemetry.js";
+import { localDiagnostic, recordTelemetryFailure } from "../telemetry.js";
 import { c, stderrLine } from "../ui.js";
 import { parseChannelFlag, spawnReadAcl } from "../lib/channel-flags.js";
 import { withProvisioner } from "../lib/provisioner.js";
@@ -288,6 +288,7 @@ function reportDirectPersonaReadFailure(path: string, code: string | undefined, 
   const target = { space, path };
   if (code === "ENOTDIR") {
     const failure = nonDirectoryPersonaPath(path, target);
+    recordTelemetryFailure(failure.outcome, failure.code);
     stderrLine("✗ ", failure.message, c.red);
     stderrLine("  ", failure.remedy!, c.dim);
     return;

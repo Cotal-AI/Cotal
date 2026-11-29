@@ -290,12 +290,12 @@ its members. `status` reports missing member records rather than assuming anothe
 them. When the journal names the current home, `status` and `ps` point to the recovery preview
 instead of asking you to set `COTAL_HOME` again. For an open stack started with `--no-manager`,
 `status` can verify the broker is still running from the journal's process creation pin even when
-no pidfile or service record remains.
+no pidfile or service record remains. From the stack folder, `status --space <space>` reports the same verified processes when the name matches the journal. This local observation does not establish a mesh connection or verify an explicit server.
 Run `cotal down --dry-run` in that project to inspect the recovery stop, then
 `cotal down --yes`. This Linux recovery route requires the journal's launch-time Cotal home,
 machine, boot, account and each member's process creation pin. A different home, an older journal
 without these pins, partial record loss, an unresolved replacement or a maintenance operation
-refuses before any member stops. Restore the original records in those cases.
+refuses before any member stops. If the journal has no launching home, `up` and the folder status report direct you to the original member records. A refused recovery preview does not authorize a stop. Use the records in the home that started the stack, or restore them there from backup.
 A replacement is unresolved when its instance record does not carry the launch the journal
 recorded. When that record matches, `down` adopts it and stops it by the normal route, and
 this recovery is not used.
