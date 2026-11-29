@@ -179,8 +179,9 @@ async function exerciseRestoreWait(opts: {
   status(): Promise<{ ok: boolean; data?: unknown }>;
   finished: Promise<number | null>; output(): string;
   runUpdate(...args: string[]): Promise<{ code: number | null; text: string }>;
+  automaticResult(): Promise<string | undefined>;
 }) {
-  const { root, home, space, managerPid, status, start, finished, output, bound, runUpdate } = opts;
+  const { root, home, space, managerPid, status, start, finished, output, bound, runUpdate, automaticResult } = opts;
   const gate = join(root, "updater-release");
   const waitFor = async (label: string, ready: () => boolean, limit = 60_000) => {
     const deadline = Date.now() + limit;
@@ -231,7 +232,14 @@ async function exerciseRestoreWait(opts: {
       if (recovery?.phase === "paused") throw new Error(`automatic restore paused: ${recovery.reason}\n${log.slice(-3000)}`);
       return !recovery && log.includes(completed);
     }, 150_000);
-    check("The automatic update run completed the restore without a command", !existsSync(pending!.snapshot!));
+    // The child's final line precedes its exit. Wait for the daemon to reap it and report the outcome.
+    const resultDeadline = Date.now() + 20_000;
+    let recorded = await automaticResult();
+    while (recorded !== "update failed; restored and reconciled 0.151.2" && Date.now() < resultDeadline) {
+      await sleep(100);
+      recorded = await automaticResult();
+    }
+    check("The automatic update run completed the restore without a command", recorded === "update failed; restored and reconciled 0.151.2" && !existsSync(pending!.snapshot!), recorded);
   } finally {
     if (suspended) process.kill(managerPid, "SIGCONT");
     writeFileSync(gate, "ready");
@@ -3904,7 +3912,9 @@ process.exit(result.status ?? 93);
             // Do not strand a held npm child or an updater finishing its owned rollback.
             const timer = setTimeout(() => { if (updater.exitCode === null && updater.signalCode === null) updater.kill("SIGKILL"); }, 180_000);
             try {
-              if (restoreWait) await exerciseRestoreWait({ root, home, space: ON, managerPid: manager.pid!, status, start, finished, output: () => output, bound: restoreBound, runUpdate });
+              if (restoreWait) await exerciseRestoreWait({ root, home, space: ON, managerPid: manager.pid!, status, start, finished, output: () => output, bound: restoreBound, runUpdate,
+                automaticResult: async () => resultOf(await ask(paths.socket, { op: "status" }, 5_000)).update?.lastResult,
+              });
               const code = await finished;
               console.log("MANUAL_ADMISSION updater completed", JSON.stringify({ code, output, npm: readFileSync(npmLog, "utf8") }));
               const { selectExecutionProgram } = await import("../cotal.js");
