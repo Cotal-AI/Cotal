@@ -17,7 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireLock } from "@cotal-ai/core";
 import { assertSmokeSandboxDown, createSuite, listenOn, onFreePort } from "@cotal-ai/smoke-kit";
-import { acquireMaintenanceLock, CommandFailure, releaseMaintenanceLock, userAuthStateDir } from "@cotal-ai/workspace";
+import { acquireMaintenanceLock, CommandFailure, releaseMaintenanceLock, spaceSegment, userAuthStateDir } from "@cotal-ai/workspace";
 import { telemetryErrorText } from "../src/telemetry.js";
 import { liveServicesRefusal } from "../src/commands/down-services.js";
 import { recordedProcessRefusal } from "../src/commands/service-registry.js";
@@ -272,6 +272,19 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   const r = await s.run(["history", "--json"], { XDG_CONFIG_HOME: config }), event = r.sent.find(row => row.event === "command");
   check("invalid preferences name the file and parse error only locally", r.status === 1 && r.stdout.includes(marker) && r.stdout.includes("not JSON") && readFileSync(file, "utf8") === "{" &&
     event?.errorCode === "SCHEMA_INVALID" && event.errorMessage === null && event.errorStack === null && !JSON.stringify(r.sent).includes(marker), shown(r));
+  if (process.platform !== "win32" && process.getuid?.() !== 0) {
+    const body = JSON.stringify({ schemaVersion: 1, revision: 3, defaults: { color: "never" }, spaces: {} });
+    writeFileSync(file, body);
+    chmodSync(file, 0);
+    try {
+      const denied = await s.run(["config", "get", "color", "--json"], { XDG_CONFIG_HOME: config });
+      const report = JSON.parse(denied.stdout), sent = denied.sent.find(row => row.event === "command");
+      check("unreadable preferences name the file and access remedy only locally", denied.status === 2 && report.error?.code === "PERMISSION_DENIED" && report.error?.remedy?.includes(`read access to ${file}`) && !denied.stdout.includes("fix or remove") &&
+        sent?.errorCode === "PERMISSION_DENIED" && sent.errorMessage === null && sent.errorStack === null && !JSON.stringify(denied.sent).includes(marker), shown(denied));
+    } finally { chmodSync(file, 0o600); }
+    const restored = await s.run(["config", "get", "color", "--json"], { XDG_CONFIG_HOME: config });
+    check("restoring read access recovers the saved preference without replacing it", restored.status === 0 && JSON.parse(restored.stdout).result?.setting?.value === "never" && readFileSync(file, "utf8") === body, shown(restored));
+  }
 }
 
 {
@@ -516,6 +529,22 @@ for (const level of ["regular", "minimal"]) {
     ? sameKeys(event, REGULAR) && event?.errorCode === null && event.errorMessage === null && event.errorStack === null : sameKeys(event, MINIMAL)));
 }
 
+if (process.platform !== "win32" && process.getuid?.() !== 0) {
+  const s = sandbox(), space = "private-registration", dir = join(s.env.COTAL_HOME, "meshes");
+  const file = join(dir, `${spaceSegment(space)}.json`);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(file, JSON.stringify({ space, root: s.project, server: "nats://127.0.0.1:1", mode: "open", ts: new Date().toISOString() }), { mode: 0o600 });
+  for (const code of ["PERMISSION_DENIED", "SCHEMA_INVALID"] as const) {
+    if (code === "PERMISSION_DENIED") chmodSync(file, 0);
+    else writeFileSync(file, "{broken");
+    try {
+      const r = await s.run(["status", "--components", "--space", space]), event = r.sent.find(body => body.event === "command");
+      check(`component health distinguishes a registry ${code} locally and in telemetry`, r.status === 3 && /target\s+refused/.test(r.stdout) && r.stdout.includes(code) && r.stdout.includes(file) &&
+        event?.outcome === "refused" && event.errorCode === code && event.errorMessage === null && event.errorStack === null && !JSON.stringify(r.sent).includes(file), shown(r));
+    } finally { chmodSync(file, 0o600); }
+  }
+}
+
 {
   const space = "private-project";
   for (const code of ["TARGET_NOT_FOUND", "TARGET_UNAVAILABLE"] as const) {
@@ -536,6 +565,16 @@ for (const level of ["regular", "minimal"]) {
   const text = telemetryErrorText("up", failure);
   check("a legacy membership refusal keeps the space in its local target but out of the reported diagnostic",
     JSON.stringify(failure.target) === JSON.stringify({ space }) && text.message?.includes("legacy File-backed membership store") === true && !JSON.stringify(text).includes(space));
+}
+
+{
+  for (const message of ["the owned service process exited before readiness was established; the last line it logged is: fixture text", "replacement failed: the last line it logged is: fixture text"]) {
+    const local = new CommandFailure("failed", "OPERATION_FAILED", message);
+    const sent = telemetryErrorText("service", local);
+    check("a quoted service log stays local even when the failure was restated", sent.message === null && sent.stack === null && local.message === message);
+  }
+  const silent = new Error("the owned service process exited before readiness was established; no log line was available from this start");
+  check("a silent service exit still reports its diagnostic", telemetryErrorText("service", silent).message === silent.message);
 }
 
 // Native spawn diagnostics can contain arbitrary terminal output, even without quotes or paths.

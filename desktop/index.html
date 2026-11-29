@@ -43,9 +43,9 @@
         <section aria-labelledby="updates-heading">
           <h2 id="updates-heading" class="group-heading">Updates</h2>
           <div class="row-group">
-            <div class="settings-row"><div><p id="settings-update-summary" role="status"></p><p id="settings-last-check" class="muted">Not checked yet</p></div><button id="check-updates" class="button secondary" type="button">Check now</button><button id="restart-update" class="text-button" type="button" hidden>Restart to update</button></div>
+            <div class="settings-row"><div><p id="settings-update-summary" role="status"></p><p id="settings-last-check" class="muted">Not checked yet</p><p id="settings-message" class="muted" role="status"></p></div><button id="check-updates" class="button secondary" type="button">Check now</button><button id="restart-update" class="text-button" type="button" hidden>Restart to update</button><button id="move-update" class="text-button" type="button" hidden>Move to Applications</button></div>
             <div id="settings-download-row" class="settings-row" hidden><p id="settings-download-copy"></p><button id="settings-download" class="text-button" type="button">Open release page</button></div>
-            <div id="update-preference-row" class="settings-row"><div><p id="update-preference-label">Notify me about updates</p><p id="update-policy" class="muted"></p></div><label class="switch"><input id="update-preference" type="checkbox" aria-labelledby="update-preference-label"><span></span></label></div>
+            <div id="update-preference-row" class="settings-row"><div><p id="update-preference-label">Notify me about updates</p><p id="update-policy" class="muted"></p></div><label id="update-preference-switch" class="switch"><input id="update-preference" type="checkbox" aria-labelledby="update-preference-label"><span></span></label></div>
           </div>
         </section>
         <section aria-labelledby="account-heading">
@@ -63,7 +63,6 @@
             <details id="service-log"><summary>Background service log</summary><p class="muted">Recent output from this computer. Review it before sharing.</p><button id="refresh-log" class="text-button" type="button">Refresh log</button><p id="service-log-status" class="muted" role="status"></p><pre id="service-log-text" role="region" tabindex="0" aria-label="Recent background service log"></pre></details>
           </div>
         </section>
-        <p id="settings-message" class="muted" role="status"></p>
       </section>
       <section id="apps-panel" class="settings-card apps-card" role="tabpanel" aria-labelledby="view-apps" hidden>
         <h1 id="apps-title" class="pane-title" tabindex="-1">Agent apps</h1>

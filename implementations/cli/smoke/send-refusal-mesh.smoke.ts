@@ -21,11 +21,12 @@
  *
  * Run: pnpm smoke:send-refusal-mesh
  */
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { hostname, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { chatStream, CotalEndpoint, createSpaceAuth, DEFAULT_SPACE, dmStream, isReachable, mintCreds, mintLifecycleUid, newIdentity, presenceBucket, provisionAgent, seedChannelRegistry, serverConfig, setupSpaceStreams, taskStream } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { authDir, recordMesh, removeMesh, saveSpaceAuth } from "@cotal-ai/workspace";
@@ -71,8 +72,8 @@ const releaseOpenBroker = teardownOnSignal(openBroker, dir);
 
 const HOST_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_") && k !== "FORCE_COLOR" && k !== "NO_COLOR"));
 const env = { ...HOST_ENV, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), COTAL_HOME: join(home, ".cotal"), COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", NO_COLOR: "1" };
-const run = (args: string[], cwd = root, shell = false) => {
-  const r = spawnSync(shell ? "sh" : process.execPath, shell ? args : [BIN, ...args], { cwd, env, encoding: "utf8", timeout: 60_000 });
+const run = (args: string[], cwd = root, shell = false, preload?: string) => {
+  const r = spawnSync(shell ? "sh" : process.execPath, shell ? args : [...(preload ? ["--import", pathToFileURL(preload).href] : []), BIN, ...args], { cwd, env, encoding: "utf8", timeout: 60_000 });
   let envelope: Envelope | undefined;
   try { envelope = JSON.parse(r.stdout ?? "") as Envelope; } catch { envelope = undefined; }
   return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "", envelope };
@@ -102,14 +103,14 @@ try {
     const r = run(["send", "-t", absent, "hello", "--space", space, ...style]);
     check(`${label}: an absent recipient is refused, exit 2`, r.status === 2 && r.stderr.includes("TARGET_NOT_FOUND"), shown(r));
     check(`${label}: the refusal begins with Mesh: <space>`, firstLine(r.stderr) === `Mesh: ${space}`, shown(r));
-    check(`${label}: the refusal says what to run next`, r.stderr.includes(`cotal who --all --space ${space}`), shown(r));
+    check(`${label}: the refusal says what to run next`, r.stderr.includes(`\`cotal who --all --space ${space}${style.length ? " --plain" : ""}\``), shown(r));
   }
 
   const json = run(["send", "-t", absent, "hello", "--space", space, "--json"]);
   check("json: the refusal envelope is TARGET_NOT_FOUND", json.status === 2 && json.envelope?.outcome === "refused" && json.envelope.error?.code === "TARGET_NOT_FOUND", shown(json));
   check("json: the envelope target carries the resolved space and the name", json.envelope?.target?.space === space && json.envelope.target.name === absent, json.envelope?.target);
   check("json: the envelope alone reports the refusal, with nothing on stderr", json.stderr === "", shown(json));
-  check("json: the remedy names who to list", json.envelope?.error?.remedy?.includes(`cotal who --all --space ${space}`) === true, json.envelope?.error);
+  check("json: the remedy names the roster and its output format", json.envelope?.error?.remedy?.includes(`\`cotal who --all --space ${space} --json\``) === true, json.envelope?.error);
 
   const probeCreds = join(dir, "probe.creds");
   writeFileSync(probeCreds, await mintCreds(auth, newIdentity(), "probe"), { mode: 0o600 });
@@ -164,10 +165,37 @@ try {
     const r = run(["auth", "mint", label, "--space", space, ...flags, "--out", credsPath(label), "--json"]);
     if (r.status !== 0) throw new Error(`auth mint ${label} failed: ${JSON.stringify(shown(r))}`);
   }
-  const mention = run(["send", "-c", "general", "--mention", absent, "hello", "--space", space, "--server", servers, "--creds", credsPath("observer"), "--json"]);
+  // Keep alice heartbeating while the sender waits on a real KV watch.
+  await recipient.setActivity("fixture ready");
+  for (const fault of ["unpopulated", "stale"]) {
+    const name = fault === "unpopulated" ? "alice" : absent;
+    for (const [flags, stream] of [[["-t", name], dmStream(space)], [["-c", "general", "--mention", name], chatStream(space)]] as const) {
+      const trace = join(dir, `${fault}-${stream}.json`);
+      const faultEnv = { ...env, SMOKE_WATCH_ENDPOINT: `${userInfo().username}@${hostname()}`, SMOKE_WHO_WATCH_FAULT: fault, SMOKE_WHO_WATCH_TRACE: trace };
+      const args = ["--import", new URL("./fixtures/who-watch-fault.mjs", import.meta.url).href, BIN, "send", ...flags, "hello", "--space", space, "--server", servers, "--creds", credsPath("observer"), "--json"];
+      const before = await state(stream);
+      const { status, stdout } = await new Promise<{ status: number | string; stdout: string }>((resolve) =>
+        execFile(process.execPath, args, { env: faultEnv, cwd: root, timeout: 60_000 }, (error, stdout) => resolve({ status: error ? error.code ?? "failed" : 0, stdout })));
+      const reply = JSON.parse(stdout) as Envelope;
+      const after = await state(stream);
+      check(`${fault} roster ${flags[0]}: report that the recipient could not be confirmed and store nothing`,
+        JSON.parse(readFileSync(trace, "utf8")).events.includes(`observed ${fault}`) && status === 2 && reply.error?.code === "TARGET_UNAVAILABLE"
+        && reply.target?.name === name && reply.target.space === space && reply.error.message?.includes(fault) === true
+        && reply.error.remedy?.includes(`cotal who --all --space ${space} --server ${servers} --creds `) === true && reply.error.remedy.includes("observer.creds") && reply.error.remedy.includes(" --json`")
+        && before.messages === after.messages && before.last_seq === after.last_seq, { status, reply, before, after });
+    }
+  }
+  // Count actual lookups without making a slow machine fail a wall-clock assertion.
+  const preload = join(dir, "count-roster.mjs"), reads = join(dir, "roster-reads");
+  writeFileSync(preload, `import { CotalEndpoint } from ${JSON.stringify(import.meta.resolve("@cotal-ai/core"))};
+import { appendFileSync } from 'node:fs';
+const get = CotalEndpoint.prototype.getRoster;
+CotalEndpoint.prototype.getRoster = function() { appendFileSync(${JSON.stringify(reads)}, '.'); return get.call(this); };`);
+  const mention = run(["send", "-c", "general", "--mention", absent, "hello", "--space", space, "--server", servers, "--creds", credsPath("observer"), "--json"], root, false, preload);
+  check("a missing mention on a live observer watch is checked again", existsSync(reads) && readFileSync(reads, "utf8").length > 1, shown(mention));
   check("mention: the roster retry keeps the space, server and credential file",
     mention.status === 2 && mention.envelope?.error?.code === "TARGET_NOT_FOUND" && mention.envelope.target?.space === space &&
-    mention.envelope.error.remedy?.includes(`cotal who --all --space ${space} --server ${servers} --creds `) === true && mention.envelope.error.remedy.includes("observer.creds"), shown(mention));
+    mention.envelope.error.remedy?.includes(`cotal who --all --space ${space} --server ${servers} --creds `) === true && mention.envelope.error.remedy.includes("observer.creds") && mention.envelope.error.remedy.includes(" --json`"), shown(mention));
   const generalMint = `cotal auth mint <label> --space ${space} --allow-publish general --no-persona --out <file>`;
   for (const [flag, destination, stream] of [
     ["-t", "alice", dmStream(space)], ["-r", "reviewer", taskStream(space)], ["-c", "general", chatStream(space)],
@@ -245,9 +273,11 @@ try {
   const openSpace = `sendopen-${randomUUID().slice(0, 8)}`;
   const first = run(["send", "-c", "general", "first-open", "--space", openSpace, "--server", openServers, "--json"]);
   check("open: the first send to a never-used open space is stored, exit 0", first.status === 0 && first.envelope?.outcome === "ok", shown(first));
-  const absentOpen = run(["send", "-t", absent, "hello", "--space", openSpace, "--server", openServers, "--json"], empty);
+  writeFileSync(reads, "");
+  const absentOpen = run(["send", "-t", absent, "hello", "--space", openSpace, "--server", openServers, "--json"], empty, false, preload);
+  check("open: an absent direct recipient is looked up once in the fixed roster", existsSync(reads) && readFileSync(reads, "utf8") === ".", shown(absentOpen));
   const rosterCommand = /`cotal (who --all [^`]+)`/.exec(absentOpen.envelope?.error?.remedy ?? "");
-  const roster = rosterCommand && run([...rosterCommand[1]!.split(" "), "--json"], empty);
+  const roster = rosterCommand && run(rosterCommand[1]!.split(" "), empty);
   check("open: following the absent-recipient hint lists the unregistered space on its broker",
     absentOpen.status === 2 && absentOpen.envelope?.error?.code === "TARGET_NOT_FOUND" && roster?.status === 0 && roster.envelope?.target?.space === openSpace, { send: shown(absentOpen), roster: roster && shown(roster) });
   const openHistory = run(["history", "general", "--space", openSpace, "--server", openServers, "--json"]);

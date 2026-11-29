@@ -1,11 +1,12 @@
 import { existsSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { checkForUpdate, newerUpdate, readUpdateCheck, readUpdateRecovery, readUpdateSettings, recoveryDisposition, UPDATE_DAY_MS, UPDATE_HOUR_MS } from "@cotal-ai/workspace";
+import { newerUpdate, readUpdateCheck, readUpdateRecovery, readUpdateSettings, recoveryDisposition, UPDATE_DAY_MS, UPDATE_HOUR_MS } from "@cotal-ai/workspace";
+import { checkInstalledRegistry } from "./update-registry.js";
 
 /** The detached worker holds no terminal and has a bounded registry read. */
 export async function updateCheckWorker(): Promise<void> {
-  try { await checkForUpdate(); } catch { /* Optional checks never change command success. */ }
+  try { await checkInstalledRegistry(); } catch { /* Optional checks never change command success. */ }
 }
 
 export function installUpdateNotice(argv: readonly string[], current: string): void {

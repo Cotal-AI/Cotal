@@ -158,6 +158,19 @@ try {
     } finally { chmodSync(agents, 0o700); }
     assert.equal(readFileSync(alice, "utf8"), unbounded, "restoring inventory access does not change the agent credential");
   }
+  const savedAgents = `${agents}.saved`;
+  renameSync(agents, savedAgents);
+  try {
+    writeFileSync(agents, "fixture blocking file", { mode: 0o600 });
+    const blocked = await refusal({ space: SPACE }, ["auth"]);
+    assert.equal(blocked.code, "CONFLICT");
+    assert.deepEqual(blocked.target, { root, space: SPACE, path: agents });
+    assert.ok(blocked.remedy?.includes(agents) && blocked.remedy.includes("aside without discarding it"));
+    assert.equal(readFileSync(agents, "utf8"), "fixture blocking file");
+  } finally {
+    renameSync(agents, `${agents}.aside`);
+    renameSync(savedAgents, agents);
+  }
   // Plain diagnosis: three findings with their repairs, two quiet rows, and no sentinel row.
   {
     const { envelope, code } = await runDoctor({ json: true });

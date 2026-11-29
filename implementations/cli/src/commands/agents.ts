@@ -142,7 +142,7 @@ export function managedTarget(args: ParsedArgs, operation: "stop" | "attach", al
     try { mode = resolveMeshTarget(process.cwd(), { space: typeof v.space === "string" ? v.space : undefined, server: typeof server === "string" ? server : undefined, readOnly: true }).mode; }
     catch { /* an unresolved target does not establish support for manager names or hosts */ }
     if (mode !== "user") {
-      const roster = codeSpan(onRerun("cotal ps", v));
+      const roster = codeSpan(rosterCommand(v));
       const retry = codeSpan(onRerun(`${verb} <name> --on <instance>`, v, options));
       throw new CommandFailure("refused", "USAGE_INVALID", `--on ${JSON.stringify(on)} is not a valid manager instance id. A manager's name or host is taken only on a user-auth mesh`, { remedy: `run ${roster}, then ${retry}`, selfContained: true });
     }
@@ -157,7 +157,7 @@ export function managedTarget(args: ParsedArgs, operation: "stop" | "attach", al
   }
   if (name !== undefined && /[\u0000-\u001f\u007f]/u.test(name)) throw new CommandFailure("refused", "USAGE_INVALID", "the agent name contains terminal control characters");
   if (!name?.trim()) {
-    const roster = codeSpan(onRerun("cotal ps", v));
+    const roster = codeSpan(rosterCommand(v, pin));
     const retry = codeSpan(onRerun(`${verb} <name>`, v, [...pin, ...options]));
     throw new CommandFailure("refused", "USAGE_INVALID", `name the agent to ${operation}`, { remedy: `run ${roster}, then ${retry}` });
   }
