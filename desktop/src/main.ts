@@ -1233,7 +1233,7 @@ async function spaces(refreshCatalog: boolean): Promise<void> {
   if (message) notice(message);
   buttons();
 }
-async function action(fn: () => Promise<void>): Promise<void> {
+async function action(fn: () => Promise<unknown>): Promise<void> {
   if (busy) return; busy = true; refreshGeneration++; buttons();
   try { await fn(); } catch (error) { refusal(error); }
   finally {
@@ -1410,7 +1410,7 @@ el("disconnect").addEventListener("click", () => void action(async () => {
   state(String(result.state), space); notice("");
 }));
 el("sync").addEventListener("click", () => void action(async () => { notice(""); await spaces(true); }));
-el("refresh").addEventListener("click", () => void action(async () => { await refresh(); }));
+el("refresh").addEventListener("click", () => void action(refresh));
 el("space").addEventListener("change", () => {
   signedInProvider = undefined; connection = undefined; selectionPending = true;
   progress = progressNames.map(() => "waiting"); clearDetails(); notice(""); showStage(stage); buttons();
