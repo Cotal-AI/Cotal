@@ -1355,6 +1355,7 @@
   "env:COTAL_SEAT_ROOT": "pending:config",
   "env:COTAL_SEAT_UNATTENDED_MS": "pending:config",
   "env:COTAL_SECRET_STORE": "pending:config",
+  "env:COTAL_SEED_UPGRADE": "internal:handoff between the automatic reconcile parent and its authenticated built-in seed child",
   "env:COTAL_SENTINEL_CREDS": "internal:seat session variable the launcher writes for a spawned seat",
   "env:COTAL_SERVER": "current:spawn --server",
   "env:COTAL_SERVERS": "current:spawn --server",

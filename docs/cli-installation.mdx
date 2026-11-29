@@ -559,6 +559,12 @@ An update run inside a copied or renamed controller-stack folder leaves that fol
 and processes untouched. It names the folder and its recorded root and reports that continuity
 was not checked there. Updating software does not adopt or restart the stack.
 
+After an npm upgrade, automatic reconciliation refreshes built-in connectors and their harness
+integrations even if npm cannot fetch a missing first-party operator extension. Ordinary commands
+can continue without that extension. The CLI warns once for the release and waits at least one
+minute before trying the fetch again. Run `cotal update` to reconcile this home's extensions
+as soon as npm can reach the registry.
+
 Updates create private temporary scratch and pass it to npm and reconciliation children.
 If the configured temporary directory cannot be used, Cotal tries `/tmp` on POSIX, then your
 home directory. It removes its scratch afterwards without changing the configured directory's

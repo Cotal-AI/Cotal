@@ -460,6 +460,12 @@ record:
 - It brings any still-installed first-party operator extension (`@cotal-ai/*`) to the running
   generation through the staged prefix installer, and refuses with `cotal update --self` if that
   install cannot complete.
+- During an automatic version upgrade, it leaves absent first-party operator packages out of the
+  built-in npm installs and tries them separately. A registry network failure or offline cache miss
+  defers only the absent packages. The harness refresh still runs before the command continues.
+  The operator entries and old generation stamp remain in place, with no failed seed cursor.
+  A retry record under the seed lock limits automatic attempts to one per minute and warns once
+  per release. An explicit `cotal update` bypasses the delay.
 - It leaves a deliberately removed built-in removed.
 
 `cotal update` runs the verify mode instead of `--force`:

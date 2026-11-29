@@ -19,7 +19,7 @@
  */
 import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve, sep } from "node:path";
@@ -564,6 +564,151 @@ mkdirSync(prefix, { recursive: true });
 mkdirSync(physicalConfig, { recursive: true });
 if (cfg !== physicalConfig) symlinkSync(physicalConfig, cfg, "dir");
 
+async function checkOfflineUpgrade(archives: readonly string[], version: string): Promise<void> {
+  const dir = join(base, "offline-upgrade");
+  const home = join(dir, "home"), install = join(dir, "prefix");
+  const cache = join(dir, "cache"), emptyCache = join(dir, "empty-cache");
+  mkdirSync(home, { recursive: true });
+  const env: NodeJS.ProcessEnv = { ...cleanEnv, HOME: home, COTAL_HOME: join(home, ".cotal"), XDG_CONFIG_HOME: join(home, "config"),
+    CLAUDE_CONFIG_DIR: join(home, ".claude"), CODEX_HOME: join(home, ".codex"),
+    npm_config_cache: cache, npm_config_userconfig: join(home, ".npmrc"), npm_config_globalconfig: join(dir, "global.npmrc"),
+    npm_config_fetch_retries: "0", npm_config_update_notifier: "false", DO_NOT_TRACK: "1" };
+  const cli = (...args: string[]) => spawnSync(join(install, "bin", "cotal"), args, {
+    cwd: home, env, encoding: "utf8", timeout: 120_000,
+  });
+  const installCli = (...specs: string[]) => execFileSync("npm", ["install", "-g", "--prefix", install, "--no-audit", "--no-fund", ...specs], {
+    cwd: home, env, stdio: ["ignore", "ignore", "pipe"], timeout: 180_000,
+  });
+  installCli("cotal-ai@0.183.1");
+  for (const args of [["ext", "seed"], ["ext", "add", "@cotal-ai/cmux"]]) {
+    const run = cli(...args);
+    if (run.status !== 0) throw new Error(`${args.join(" ")} failed: ${run.stdout}${run.stderr}`);
+  }
+  const oldPrefix = cli("ext", "root").stdout.trim();
+  const cmux = "@cotal-ai/cmux";
+  rmSync(join(oldPrefix, "node_modules", cmux), { recursive: true });
+  installCli(...archives);
+  env.npm_config_cache = emptyCache;
+  env.npm_config_offline = "true";
+  const shellConfig = join(home, "shell-handoff-config");
+  mkdirSync(shellConfig, { mode: 0o700 });
+  cpSync(dirname(oldPrefix), join(shellConfig, "cotal"), { recursive: true, verbatimSymlinks: true });
+  const originalConfig = env.XDG_CONFIG_HOME;
+  env.XDG_CONFIG_HOME = shellConfig;
+  env.COTAL_SEED_UPGRADE = "1";
+  const explicit = cli("ext", "seed");
+  delete env.COTAL_SEED_UPGRADE;
+  env.XDG_CONFIG_HOME = originalConfig;
+  check("offline upgrade: a shell handoff variable does not let explicit seed skip a missing package",
+    explicit.status !== 0 && /ENOTCACHED/.test(explicit.stderr) && explicit.stderr.includes("cmux-0.183.1.tgz"), explicit.stdout + explicit.stderr);
+
+  const warning = `Could not fetch ${cmux}.`;
+  const remedy = /Run `[^`]*\bupdate` to reconcile this home's extensions\./;
+  const createSpace = (space: string): string[] => {
+    const root = join(dir, space);
+    mkdirSync(root);
+    return ["space", "create", space, "--root", root, "--json"];
+  };
+  const plugins = join(env.CLAUDE_CONFIG_DIR!, "plugins");
+  const pluginRecords = join(plugins, "installed_plugins.json");
+  mkdirSync(plugins, { recursive: true, mode: 0o700 });
+  writeFileSync(pluginRecords, JSON.stringify({ version: 2, plugins: { "cotal@cotal-mesh": [{ scope: "user", version: "0.183.1" }] } }));
+  const claudeMarketplace = join(env.COTAL_HOME!, "claude-plugin");
+  mkdirSync(claudeMarketplace, { recursive: true, mode: 0o700 });
+  chmodSync(claudeMarketplace, 0o500);
+  let deferredRecord = "";
+  let retry = "";
+  try {
+    for (const space of ["offline-first", "offline-next"]) {
+      const run = cli(...createSpace(space));
+      check(`${space}: an empty cache and absent cmux do not block space creation`,
+        run.status === 0 && JSON.parse(run.stdout).outcome === "ok", run.stdout + run.stderr);
+      const prefix = cli("ext", "root").stdout.trim();
+      retry = join(prefix, "..", "seed", "operator-fetch.retry.json");
+      const record = existsSync(retry) ? readFileSync(retry, "utf8") : "";
+      if (space === "offline-first") {
+        deferredRecord = record;
+        const refresh = "Claude integration refresh deferred because";
+        check("first offline upgrade reports the protected Claude integration before the optional extension warning", run.stderr.includes(warning) && remedy.test(run.stderr) &&
+          run.stderr.includes(refresh) && run.stderr.indexOf(refresh) < run.stderr.indexOf(warning), run.stderr);
+      } else {
+        check("the next offline command does not retry npm or print the warning again", deferredRecord !== "" && record === deferredRecord &&
+          !run.stderr.includes(warning) && !run.stderr.includes("Reconciling extension"), run.stderr);
+      }
+    }
+  } finally { chmodSync(claudeMarketplace, 0o700); rmSync(pluginRecords); }
+  const selected = cli("ext", "root").stdout.trim();
+  const stamp = join(selected, "..", "seed", "stamp.json");
+  const inventory = JSON.parse(readFileSync(join(selected, "extensions.json"), "utf8")) as { extensions: { pkg: string; version: string; source: string }[] };
+  const builtIns = inventory.extensions.filter(entry => entry.source === "seeded");
+  check("offline upgrade: all seven built-ins are refreshed and the seed cursor is clear",
+    builtIns.length === 7 && builtIns.every(entry => entry.version === version) && !existsSync(join(selected, "..", "seed", "reconcile.cursor.json")), inventory);
+  check("offline upgrade: cmux remains recorded at its original version but is not installed",
+    inventory.extensions.some(entry => entry.pkg === cmux && entry.version === "0.183.1") && !existsSync(join(selected, "node_modules", cmux)), inventory);
+  const listed = cli("space", "--json");
+  check("offline upgrade: both spaces are recorded", listed.status === 0 && listed.stdout.includes("offline-first") && listed.stdout.includes("offline-next"), listed.stdout + listed.stderr);
+  check("offline upgrade: version reports the same update remedy", remedy.test(cli("--version").stdout));
+  check("offline upgrade: the generation remains pending", JSON.parse(readFileSync(stamp, "utf8")).generation === "0.183.1");
+
+  const ageRetry = (): void => {
+    const saved = JSON.parse(readFileSync(retry, "utf8"));
+    writeFileSync(retry, JSON.stringify({ ...saved, attemptedAt: 0 }));
+  };
+  const exec = promisify(execFile);
+  const run = async (space: string): Promise<{ status: number; stdout: string; stderr: string }> => {
+    try {
+      return { status: 0, ...await exec(join(install, "bin", "cotal"), createSpace(space), { cwd: home, env, timeout: 120_000 }) };
+    } catch (error) {
+      const result = error as { code: number | string; stdout: string; stderr: string };
+      if (typeof result.code !== "number") throw error;
+      return { status: result.code, stdout: result.stdout, stderr: result.stderr };
+    }
+  };
+  execFileSync("pnpm", ["-C", join(REPO, "extensions/cmux"), "pack", "--pack-destination", dir], { env: cleanEnv, stdio: "ignore" });
+  const tarball = readFileSync(join(dir, `cotal-ai-cmux-${version}.tgz`));
+  let available = false;
+  let requests = 0;
+  let origin: string;
+  const server = createServer((req, res) => {
+    requests++;
+    if (!available) { res.writeHead(404).end(); return; }
+    if (req.url === "/cmux.tgz") { res.end(tarball); return; }
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ name: cmux, "dist-tags": { latest: version }, versions: {
+      [version]: { name: cmux, version, dist: { tarball: `${origin}/cmux.tgz` } },
+    } }));
+  });
+  const listen = (port = 0) => new Promise<void>((resolve, reject) => {
+    server.once("error", reject).listen(port, "127.0.0.1", () => { server.off("error", reject); resolve(); });
+  });
+  const close = () => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  await listen();
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("loopback registry has no port");
+  origin = `http://127.0.0.1:${address.port}`;
+  await close();
+  delete env.npm_config_offline;
+  env.npm_config_registry = origin;
+  env.npm_config_noproxy = "127.0.0.1";
+  ageRetry();
+  const disconnected = await run("registry-disconnected");
+  check("a real npm connection refusal defers quietly without npm offline mode", disconnected.status === 0 &&
+    JSON.parse(readFileSync(retry, "utf8")).attemptedAt > 0 && !disconnected.stderr.includes(warning), disconnected.stdout + disconnected.stderr);
+
+  await listen(address.port);
+  try {
+    ageRetry();
+    const rejected = await run("registry-rejected");
+    check("a registry 404 still refuses the ordinary command", requests > 0 && rejected.status === 2 &&
+      JSON.parse(rejected.stdout).error.code === "DEPENDENCY_UNAVAILABLE" && rejected.stdout.includes("E404") && !rejected.stderr.includes(warning), rejected.stdout + rejected.stderr);
+    available = true;
+    const online = await run("registry-online");
+    check("when the registry answers, automatic retry installs cmux and commits the generation", online.status === 0 &&
+      JSON.parse(readFileSync(join(selected, "node_modules", cmux, "package.json"), "utf8")).version === version &&
+      JSON.parse(readFileSync(stamp, "utf8")).generation === version && !existsSync(retry), online.stdout + online.stderr);
+  } finally { await close(); }
+}
+
 try {
   console.log("packing the cotal-ai closure …");
   const dirs = [
@@ -872,6 +1017,7 @@ try {
   if (process.platform === "linux") {
     await checkLocalOperatorUpdate(invokedBin, prefix, seedEnv, umbrellaVersion, extensionPrefix);
     await checkPackageLockCellsAndUpgrade(invokedBin, umbrellaVersion, seatClone, tgz);
+    await checkOfflineUpgrade(tarballs.map(file => join(tgz, file)), umbrellaVersion);
   }
 } finally {
   rmSync(base, { recursive: true, force: true });
