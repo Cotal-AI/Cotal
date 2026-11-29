@@ -631,12 +631,19 @@ export function loadMeshes(): MeshEntry[] {
  *  returned beside the usable ones instead of thrown, so a report can name it and still list the
  *  rest. A registry directory that exists and cannot be read throws a {@link MeshRegistryError}. */
 export function readMeshRegistry(): { entries: MeshEntry[]; unusable: MeshRegistryError[] } {
+  const dir = meshesDir();
   let files: string[];
   try {
-    files = readdirSync(meshesDir()).filter((f) => f.endsWith(".json"));
+    files = readdirSync(dir).filter((f) => f.endsWith(".json"));
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { entries: [], unusable: [] }; // no registry yet
-    throw new MeshRegistryError(meshesDir(), `the mesh registry ${meshesDir()} could not be read: ${(e as Error).message}`, { cause: e });
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return { entries: [], unusable: [] }; // no registry yet
+    if (code === "EACCES" || code === "EPERM") {
+      const summary = `this account cannot list the mesh registry directory ${dir} (${code})`;
+      const remedy = `restore this account's access to list and enter ${shellPath(dir)}, then retry. The registrations are kept.`;
+      throw new MeshRegistryError(dir, `${summary}. ${remedy}`, { cause: e, summary, remedy, refusal: "PERMISSION_DENIED" });
+    }
+    throw new MeshRegistryError(dir, `the mesh registry ${dir} could not be read: ${(e as Error).message}`, { cause: e });
   }
   const bySpace = new Map<string, { entry: MeshEntry; canonical: boolean }>();
   const unusable: MeshRegistryError[] = [];
@@ -735,29 +742,31 @@ export function readCurrentSelection(): CurrentSelection | undefined {
   }
 }
 
-function readSavedSelection(): CurrentSelection | undefined {
-  const file = currentFile();
-  const remedy = "clear the selection with `cotal use --clear`, or select a known space again";
-  let space: string;
+const resetSelection = "clear the selection with `cotal use --clear`, or select a known space again";
+
+function readSelectionFile(file: string): string | undefined {
   try {
-    space = readFileSync(file, "utf8").trim();
+    return readFileSync(file, "utf8").trim();
   } catch (cause) {
-    if ((cause as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    const code = (cause as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return undefined;
     const summary = `${file} could not be read: ${(cause as Error).message}`;
-    throw new MeshRegistryError(file, summary, { cause, summary, remedy });
+    if (code === "EACCES" || code === "EPERM") {
+      const remedy = `restore this account's read access to ${shellPath(file)}, then retry. The selection is kept.`;
+      throw new MeshRegistryError(file, `${summary}. ${remedy}`, { cause, summary, remedy, refusal: "PERMISSION_DENIED" });
+    }
+    throw new MeshRegistryError(file, summary, { cause, summary, remedy: resetSelection });
   }
+}
+
+function readSavedSelection(): CurrentSelection | undefined {
+  const file = currentFile(), space = readSelectionFile(file);
+  if (space === undefined) return undefined;
   if (!space) {
     const summary = `${file} is empty - select a mesh with \`cotal use <space>\` or remove the file`;
-    throw new MeshRegistryError(file, summary, { summary, remedy });
+    throw new MeshRegistryError(file, summary, { summary, remedy: resetSelection });
   }
-  const marker = `${file}.adopted`;
-  try {
-    return { space, source: readFileSync(marker, "utf8").trim() === space ? "adopted" : "explicit" };
-  } catch (cause) {
-    if ((cause as NodeJS.ErrnoException).code === "ENOENT") return { space, source: "explicit" };
-    const summary = `${marker} could not be read: ${(cause as Error).message}`;
-    throw new MeshRegistryError(marker, summary, { cause, summary, remedy });
-  }
+  return { space, source: readSelectionFile(`${file}.adopted`) === space ? "adopted" : "explicit" };
 }
 
 /** Record a selection made by the person, including promotion of an adopted selection. */

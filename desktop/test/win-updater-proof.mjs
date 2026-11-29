@@ -132,6 +132,13 @@ const quitApp = async name => {
   await until(name, () => { try { process.kill(current.pid, 0); return false; } catch { return true; } }, Boolean, 30_000);
 };
 const installed = () => JSON.parse(readFileSync(join(runtime, 'package.json'), 'utf8')).version;
+// A new terminal: PATH from the registry, the machine PATH then the user PATH, as Explorer builds it.
+// The installer puts the app's cotal command on the user PATH.
+const terminalCotal = async () => {
+  const path = (await run(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', "[Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')"])).trim();
+  const fresh = Object.fromEntries(Object.entries(env).filter(([key]) => key.toUpperCase() !== 'PATH'));
+  return (await run(join(process.env.SystemRoot, 'System32', 'cmd.exe'), ['/d', '/c', 'cotal --version'], { env: { ...fresh, Path: path } })).trim();
+};
 const readSetupResult = () => {
   const file = join(setupHome, 'result.json');
   if (!existsSync(file)) return null;
@@ -148,6 +155,8 @@ try {
   await run(join(root, 'N-setup.exe'), ['/S']);
   appInstalled = true;
   assert.equal(installed(), '0.164.8');
+  record('cotal command N in a new terminal', await terminalCotal());
+  assert.equal((await terminalCotal()).includes('0.164.8'), true);
   const initial = await call('daemon', 'status');
   record('initial daemon status', initial);
   assert.equal(initial.ok, false, 'Default native service must be absent');
@@ -342,6 +351,8 @@ try {
   const hop1Service = await until('Hop 1 service and Manager ready on 0.164.9', () => call('daemon', 'status'), reply => reply.ok && reply.result.version === '0.164.9' && reply.result.state === 'ready' && reply.result.managers?.every(item => item.state === 'answering' && item.connectors?.some(connector => connector.state === 'available')));
   await until('Hop 1 app confirms Updated to Cotal 0.164.9.', () => ui('text', 'applied-update'), text => text === 'Updated to Cotal 0.164.9.');
   record('Hop 1 completed', { version: installed(), servicePid: hop1Service.result.pid });
+  record('cotal command after Hop 1 in a new terminal', await terminalCotal());
+  assert.equal((await terminalCotal()).includes('0.164.9'), true);
 
   await quitApp('first 0.164.9 app exited');
   // Start 0.164.9 with --background, then show via single-instance so Hop 2 tests Restart to update overriding --background on relaunch.
@@ -353,12 +364,13 @@ try {
   assert.ok(!secondDump.nodes.some(item => (item.name ?? '').includes('Updated to Cotal 0.164.9.')), 'The result line is first-session only');
   record('Hop 1 second start result retired', { version: installed(), pid: secondN1App.pid });
 
-  // Hop 2 (0.164.9 -> 0.164.10): explicit Restart to update proves N1's own updater as the old side.
+  // Hop 2 (0.164.9 -> 0.164.10): N1 explicitly installs even with automatic updates off.
   targetHop = 'N2';
   mode = 'valid';
+  assert.ok((await run(node, [cli, 'update', '--auto', 'off'])).includes('Automatic updates: off'));
   await ui('settings');
   await ui('click', 'check-updates');
-  await until('Hop 2 N2 candidate in 0.164.9 Settings', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.10') && text.includes('Restart to update'));
+  await until('Hop 2 N2 candidate with automatic updates off', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.10') && text.includes('Automatic updates are off. Choose Restart to update.'));
   await ui('click', 'restart-update');
   await until('Hop 2 N2 installed on disk', async () => installed(), version => version === '0.164.10');
   const hop2Setup = await until('Hop 2 setup result updated to 0.164.10', async () => readSetupResult(), value => value && value.toVersion === '0.164.10' && value.outcome === 'updated' && value.code === 0);
@@ -366,9 +378,14 @@ try {
   const hop2VisibleApp = await until('Hop 2 relaunched 0.164.10 app opens visible automatically', () => ui('describe'), value => value.pid !== secondN1App.pid && value.birth !== secondN1App.birth && value.visible === true);
   const hop2Service = await until('Hop 2 service and Manager ready on 0.164.10', () => call('daemon', 'status'), reply => reply.ok && reply.result.version === '0.164.10' && reply.result.state === 'ready' && reply.result.managers?.every(item => item.state === 'answering' && item.connectors?.some(connector => connector.state === 'available')));
   await until('Hop 2 app confirms Updated to Cotal 0.164.10.', () => ui('text', 'applied-update'), text => text === 'Updated to Cotal 0.164.10.');
+  await ui('settings');
+  await ui('click', 'check-updates');
+  await until('Hop 2 still reports automatic updates are off', () => ui('text', 'settings-update-summary'), text => text === 'Automatic updates are off. You are up to date.');
   record('Hop 2 explicit restart completed', { app: hop2VisibleApp, setup: hop2Setup, servicePid: hop2Service.result.pid });
 
   assert.equal((await run(node, [cli, '--version'])).trim().includes('0.164.10'), true);
+  record('cotal command after Hop 2 in a new terminal', await terminalCotal());
+  assert.equal((await terminalCotal()).includes('0.164.10'), true);
   const inventory = JSON.parse(readFileSync(join(runtime, 'desktop-runtime.json'), 'utf8'));
   assert.equal(inventory.version, '0.164.10');
   for (const file of inventory.files) {

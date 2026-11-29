@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { codeSpan, CommandFailure, homeCotalDir, resolveOnPath, shellPath, windowsShellWord } from "@cotal-ai/workspace";
+import { codeSpan, CommandFailure, homeCotalDir, resolveOnPath, shellPath, windowsShellWord, type Presentation } from "@cotal-ai/workspace";
 
 /** An unavailable systemd installation is different from an unreachable systemd user manager. */
 export function daemonServiceRequirement(home?: string): CommandFailure | undefined {
@@ -7,6 +7,11 @@ export function daemonServiceRequirement(home?: string): CommandFailure | undefi
   return new CommandFailure("refused", "UNSUPPORTED", "The Linux background service requires systemd. This environment does not provide both a running systemd and systemctl on PATH.", {
     remedy: `Manage an existing systemd service from an environment with systemd and systemctl on PATH as the same user. If no daemon is installed or running, run ${codeSpan(daemonCommandCopy("serve", home))} under your own supervisor. Use \`cotal update --self\` for manual updates.`,
   });
+}
+
+export function missingSpaceRemedy(home?: string, output: Presentation = "rich"): string {
+  const command = daemonCommandCopy("spaces", home, output === "rich" ? [] : [`--${output}`]);
+  return `Check the space name or run ${codeSpan(command)} to list the spaces this daemon sees.`;
 }
 
 export const NON_USER_AUTH_MESSAGE = "this space does not use user sign-in. The machine service hosts Managers only for user-auth participant spaces";

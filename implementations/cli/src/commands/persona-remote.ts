@@ -7,7 +7,7 @@ import {
   type EpAttributedReply, type ParsedArgs,
 } from "@cotal-ai/core";
 import {
-  parseCommaList, CommandFailure, canonicalRoot, isCommandFailure, isConnectRefusal, presentationOf,
+  parseCommaList, CommandFailure, brokerAddressForDisplay, canonicalRoot, isCommandFailure, isConnectRefusal, presentationOf,
   readLocalRecordSource, writeResult, type OutputWarning, type Report,
   recordOperationSpace,
   nativeEndpointRefusal,
@@ -24,12 +24,16 @@ const CONTENT_FLAGS = ["file", "prompt", "from", "role", "model", "subscribe", "
 
 function personaPinRetry(mode: string | undefined, name: string | undefined, values: PersonaValues) {
   const output = presentationOf(values);
-  const lookup = `cotal ps${targetWords({ space: values.space, server: values.server })}${output === "rich" ? "" : ` --${output}`}`;
+  const route = `${targetWords({ space: values.space, server: values.server })}${output === "rich" ? "" : ` --${output}`}`;
+  const lookup = `cotal ps${route}`;
   const roster = managerRosterHint(values, lookup);
-  const retry: ManagerRetry = mode === "create" ? {
-    remedy: `find the full manager instance id using ${roster}, then replace only the --on value in the original command` +
-      (values.file === "-" || values.from === "-" ? "; pipe the original input into the command again" : ""),
-  } : mode === undefined || mode === "list" || name === undefined ? "cotal persona" : `cotal persona ${mode} ${name}`;
+  const read = mode === undefined || mode === "list" ? "cotal persona"
+    : mode === "show" && name && /^[A-Za-z0-9_][A-Za-z0-9_-]*$/.test(name) ? `cotal persona show ${name}` : undefined;
+  const retry: ManagerRetry = read && (values.server === undefined || brokerAddressForDisplay(values.server) === values.server)
+    ? `${read}${route}` : {
+      remedy: `find the full manager instance id using ${roster}, then replace only the --on value in the original command` +
+        (mode === "create" && (values.file === "-" || values.from === "-") ? "; pipe the original input into the command again" : ""),
+    };
   return { retry, roster, lookup };
 }
 

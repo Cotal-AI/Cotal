@@ -58,6 +58,7 @@ State shows the instance's recorded state, as `service status` does. If several 
 different recorded states, it lists each distinct state. An HTTP readiness deadline leaves `unknown`,
 even when the process is still running, and an exit before readiness leaves `failed`. These are recorded
 outcomes, not fresh readiness checks. The instance table shows the separate process observation.
+For a stopped stack member, the suggested start command names the stack’s project folder and space so it works from another project.
 Next still names `status` while any instance's process is running, so a failed start that left a
 process does not suggest starting another. Nothing starts a
 dependency for you: starting the manager does not start its broker. A member of a controller stack,
@@ -223,6 +224,8 @@ before its process exists records the instance as failed. Its refusal names the 
 space that is prepared but not started. `start` can then try again on the same instance, and
 `stop`, `remove` and `cotal down` find nothing to stop.
 
+Changing a running preset service's start options requires stopping it first. If you asked for a dry run, the refusal suggests a read-only preview of the stop. The suggested stop keeps the service's space and your `--plain` or `--json` output format.
+
 A definition starts only in the root it was added in. One a forgotten space of the same name left in
 another folder refuses `start`, `restart` and `install` `CONFLICT` (exit 2) before anything launches.
 The refusal names the root it was added in and `cotal service remove <name> --space <space> --yes`,
@@ -285,8 +288,8 @@ those instances' logs and sidecar receipts, lists each log file it deleted, and 
 space's service folder when no definitions or instance records remain.
 With `--instance <id>` it forgets only that stopped instance record and its sidecar receipts, and keeps the definition,
 its other instances and its logs. A command that names no instance while several records exist refuses
-`TARGET_AMBIGUOUS`; its Next lists each instance with its state and the `remove --instance` command
-for each stopped one, so a finished record stops blocking the bare form. A `start` that selects a
+`TARGET_AMBIGUOUS`. Pass the ID of the instance you want. To forget a stopped record instead,
+choose its `remove --instance` command. Each command applies to one record. A `start` that selects a
 record of an earlier revision of its definition, as a definition moved aside and added again leaves,
 refuses `CONFLICT` (exit 2) and launches nothing. Its Next names
 `cotal service remove <name> --instance <id> --space <space> --yes` and then `start` again, after a
