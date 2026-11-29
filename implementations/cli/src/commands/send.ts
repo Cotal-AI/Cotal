@@ -41,6 +41,7 @@ import { personaCatalog } from "../lib/persona-files.js";
 import { brokerStoreWrite, recordedStore, storeRefusedWrite, storeWriteRepair } from "../lib/broker-store-health.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { UnusableFile } from "../lib/unusable-file.js";
+import { displayCmd } from "../lib/self-exec.js";
 
 /**
  * One explicit --to, --channel or --role chooses the native delivery mode. The command
@@ -316,7 +317,7 @@ async function directPeer({ ep, space, readOnce }: Awaited<ReturnType<typeof ope
     }
   }
   const output = presentationOf(values);
-  const roster = ["cotal who --all", ...targetOptions({ ...values, space }), ...(output === "rich" ? [] : [`--${output}`])].join(" ");
+  const roster = [displayCmd({ fromAnyFolder: true }), "who --all", ...targetOptions({ ...values, space }), ...(output === "rich" ? [] : [`--${output}`])].join(" ");
   if (!readOnce) {
     const { state } = ep.presenceView();
     if (state !== "current") throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `the live participant list is ${state}, so the recipient could not be confirmed; nothing was sent`, { target: { space, name }, remedy: `check the participant list with ${codeSpan(roster)}, then retry when it is current` });

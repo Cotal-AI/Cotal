@@ -19,6 +19,7 @@ export * from "./harness-install.js";
 export * from "./connector-retention.js";
 export * from "./materialize.js";
 export * from "./local-process.js";
+export * from "./seat-record-path.js";
 export * from "./local-stop.js";
 export * from "./web-session.js";
 export * from "./maintenance.js";
