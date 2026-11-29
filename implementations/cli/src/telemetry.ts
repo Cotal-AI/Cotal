@@ -104,6 +104,9 @@ export function telemetryErrorText(command: string, error: unknown, flags: reado
   if (isConnectRefusal(error) && isWorkspaceTargetError(error.cause) && error.cause.code === "not-started") return { message: null, stack: null };
   // Help shows the requested topic and can suggest commands from local extensions.
   if (command === "help" && isCommandFailure(error) && error.code === "USAGE_INVALID") return { message: null, stack: null };
+  // A negative daemon lookup shows the whole local endpoint path to the operator.
+  if (command === "daemon" && isCommandFailure(error) && error.code === "TARGET_UNAVAILABLE" && error.native?.code === "NOT_RUNNING")
+    return { message: "no daemon answered at the selected local endpoint", stack: null };
   // A manager's negative attach lookup names the agent and the answering instance.
   if (command === "attach" && isCommandFailure(error) && error.code === "TARGET_NOT_FOUND" && error.native?.code === "not-found") return { message: null, stack: null };
   // A spawn diagnostic can include native terminal output or the original launch arguments.

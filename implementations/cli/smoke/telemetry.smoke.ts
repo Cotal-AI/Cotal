@@ -108,6 +108,19 @@ const INSTALL = [...COMMON, "account", "osRelease", "packageManager", "installMe
     event.errorMessage.includes("recorded at <path> but not running") && !JSON.stringify(r.sent).includes("workflow root"), shown(r));
 }
 
+if (process.platform === "linux") {
+  const s = sandbox(), runtime = mkdtempSync(join(tmpdir(), "d private-suffix-"));
+  homes.push(runtime);
+  const r = await s.run(["daemon", "status", "--json"], { XDG_RUNTIME_DIR: runtime });
+  const error = r.envelope?.error as Body | undefined;
+  const event = r.sent.find(row => row.event === "command");
+  check("a refused daemon status keeps its full socket path and recovery advice local",
+    r.status === 2 && error?.code === "TARGET_UNAVAILABLE" && typeof error.remedy === "string" && r.stdout.includes(runtime) &&
+    event?.outcome === "refused" && event.errorCode === "TARGET_UNAVAILABLE" &&
+    event.errorMessage === "no daemon answered at the selected local endpoint" && event.errorStack === null &&
+    !JSON.stringify(r.sent).includes("private-suffix"), shown(r));
+}
+
 if (process.platform !== "win32") {
   const s = sandbox(), cfg = join(s.home, "fixture-update-config");
   mkdirSync(cfg);
@@ -115,6 +128,22 @@ if (process.platform !== "win32") {
   const r = await s.run(["update"], { XDG_CONFIG_HOME: cfg }), event = r.sent.find(row => row.event === "command");
   check("update reports a config folder permission refusal without collecting its path", r.status === 1 && r.stderr.includes("config folder protection:") && r.stderr.includes("chmod o-w") && r.stderr.includes("fixture-update-config") &&
     event?.outcome === "refused" && event.errorCode === "PERMISSION_DENIED" && event.errorMessage === null && event.errorStack === null && !JSON.stringify(r.sent).includes("fixture-update-config"), shown(r));
+}
+
+{
+  const s = sandbox(), dir = join(s.env.COTAL_HOME, "meshes"), name = "fixture private registration.json";
+  const file = join(dir, name), runtimeDir = join(s.home, "runtime");
+  mkdirSync(dir, { recursive: true });
+  mkdirSync(runtimeDir, { mode: 0o700 });
+  writeFileSync(file, "{", { mode: 0o600 });
+  const r = await s.run(["update"], { npm_config_offline: "true", XDG_RUNTIME_DIR: runtimeDir });
+  const event = r.sent.find(row => row.event === "command");
+  check("update reports a blocked Manager continuity check without collecting the registry path",
+    r.status === 1 && r.stderr.includes("running manager continuity check:") && r.stderr.includes(name) &&
+    !r.stdout.includes("Built-in connectors and extensions") && readFileSync(file, "utf8") === "{" &&
+    event?.outcome === "refused" && event.errorCode === "SCHEMA_INVALID" &&
+    event.errorMessage === "the mesh registry could not be read during the Manager continuity check" &&
+    event.errorStack === null && !JSON.stringify(r.sent).includes(name), shown(r));
 }
 
 // ---- regular: the first command of the day sends the install event, then its own ----

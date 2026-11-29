@@ -271,9 +271,16 @@ if (args === "plugin list") {
           rmSync(market, { force: true });
         }
         writeFileSync(market, "not a directory\n", { mode: 0o644 });
+        const blockedMode = statSync(market).mode;
+        const callsBeforeBlock = readFileSync(calls);
         try {
-          await assert.rejects(async () => codexSetupProvider.refresh!.run(changed), { code: "EEXIST" });
-          await assert.rejects(async () => codexSetupProvider.connector!.run({ cotal }), { code: "EEXIST" });
+          await assert.rejects(async () => codexSetupProvider.refresh!.run(changed),
+            new Error(`${market} is not a directory. Move that entry aside to an unused path, then run \`cotal update\` again.`));
+          await assert.rejects(async () => codexSetupProvider.connector!.run({ cotal }),
+            new Error(`${market} is not a directory. Move that entry aside to an unused path, then run \`cotal setup\` again.`));
+          assert.equal(readFileSync(market, "utf8"), "not a directory\n");
+          assert.equal(statSync(market).mode, blockedMode);
+          assert.deepEqual(readFileSync(calls), callsBeforeBlock);
         } finally {
           rmSync(market, { force: true });
           renameSync(marketBackup, market);
