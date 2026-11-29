@@ -642,7 +642,7 @@ async function checkCoordinatesRace(): Promise<void> {
         cwd: root, stdio: ["ignore", "pipe", "pipe"],
         env: { ...foreignEnv, COTAL_HOME: join(root, "foreign-home"), NODE: process.execPath, ENTRY: entry, VERB: "supervise" },
       });
-      const exit = once(parent, "exit");
+      const exit = once(parent, "close");
       let reapOutput = "";
       parent.stderr!.on("data", chunk => { reapOutput += chunk; });
       let pid: number | undefined;
@@ -697,6 +697,7 @@ async function checkCoordinatesRace(): Promise<void> {
         if (mode === "zombie") parent.kill("SIGCONT");
         const [status] = await exit;
         assert.equal(status, 137, `intentional ${mode} fixture SIGKILL was reaped: ${reapOutput}`);
+        assert.match(reapOutput, /\bKilled\b/, `shell reported the intentional ${mode} SIGKILL`);
       }
     }
     console.log("update custody process controls: five disposable supervisors intentionally stopped with SIGKILL");
