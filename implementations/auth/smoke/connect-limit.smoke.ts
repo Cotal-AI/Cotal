@@ -188,22 +188,9 @@ try {
   const ran = await runAgentBearer([process.execPath, "-e", `process.stdout.write("retry-after 7\\n"); process.stderr.write(${JSON.stringify(sentence)}); process.exit(2)`])
     .then(() => undefined, (e: Error & { retryAfterSeconds?: unknown }) => e);
   check("the bearer command's retry-after line rides its error beside its one sentence", ran?.message === sentence && ran.retryAfterSeconds === 7, ran);
-  const definitive = "agent-bearer: exchange refused: agent exchange refused: unknown agent or wrong secret";
-  const hasDefinitiveRefusal = async (status: string, text: string) => (await runAgentBearer([
-    process.execPath, "-e", `if (${JSON.stringify(status)}) process.stdout.write(${JSON.stringify(status)} + "\\n"); console.error(${JSON.stringify(text)}); process.exit(1)`,
-  ])
-    .then(() => undefined, (e: Error & { bearerRefused?: boolean }) => e))?.bearerRefused === true;
-  check("the same identity refusal is definitive on HTTP 401 and 403",
-    await hasDefinitiveRefusal("http-status 401", definitive) && await hasDefinitiveRefusal("http-status 403", definitive));
-  check("a restart response, a 5xx, or no exchange response is not a definitive identity refusal",
-    !(await hasDefinitiveRefusal("http-status 401", "agent-bearer: exchange refused: the auth service is momentarily unavailable (it detected a fault and is restarting); retry shortly")) &&
-    !(await hasDefinitiveRefusal("http-status 503", definitive)) &&
-    !(await hasDefinitiveRefusal("", definitive)) &&
-    !(await hasDefinitiveRefusal("", "agent-bearer: the pinned exchange did not answer (TimeoutError)")));
-
   // Optional machine-readable `refusal` field on HTTP 401/403 exchange error bodies (reader-first):
   // end-to-end through `cotal agent-bearer` + `runAgentBearer` across all 4 cases ("definitive",
-  // "transient", absent, unknown), plus 503 ignore.
+  // "transient", absent, unknown), plus 503 and timeout non-refusal checks.
   {
     let stubStatus = 401;
     let stubBody: Record<string, unknown> = {};
@@ -225,10 +212,20 @@ try {
         "--actor", "seat", "--token-file", stubTokenFile,
       ]).then(() => undefined, (e: Error & { bearerRefused?: boolean }) => e))?.bearerRefused === true;
     };
+    const hasStderrRefusal = async (text: string) => (await runAgentBearer([
+      process.execPath, "-e", `console.error(${JSON.stringify(text)}); process.exit(1)`,
+    ]).then(() => undefined, (e: Error & { bearerRefused?: boolean }) => e))?.bearerRefused === true;
     try {
       const definitiveProse = "agent exchange refused: unknown agent or wrong secret";
-      const customRetryableProse = "the auth service is momentarily unavailable; retry shortly";
+      const restartProse = "the auth service is momentarily unavailable (it detected a fault and is restarting); retry shortly";
       const unrecognisedProse = "future definitive wording not matched by the fallback regex";
+      check("the same identity refusal is definitive on HTTP 401 and 403",
+        await probeExchangeRefusal(401, { error: definitiveProse }) &&
+        await probeExchangeRefusal(403, { error: definitiveProse }));
+      check("a restart response, a 5xx, or no exchange response is not a definitive identity refusal",
+        !(await probeExchangeRefusal(401, { error: restartProse })) &&
+        !(await probeExchangeRefusal(503, { error: definitiveProse })) &&
+        !(await hasStderrRefusal("agent-bearer: the pinned exchange did not answer (TimeoutError)")));
       check('exchange 401/403 with refusal: "definitive" marks bearerRefused even when error prose is unrecognised, and 5xx ignores it',
         await probeExchangeRefusal(401, { error: unrecognisedProse, refusal: "definitive" }) &&
         await probeExchangeRefusal(403, { error: unrecognisedProse, refusal: "definitive" }) &&
@@ -238,10 +235,10 @@ try {
         !(await probeExchangeRefusal(403, { error: definitiveProse, refusal: "transient" })));
       check("exchange 401/403 with refusal absent falls back to matching the error prose",
         await probeExchangeRefusal(401, { error: definitiveProse }) &&
-        !(await probeExchangeRefusal(401, { error: customRetryableProse })));
+        !(await probeExchangeRefusal(401, { error: restartProse })));
       check("exchange 401/403 with an unknown refusal value falls back to matching the error prose",
         await probeExchangeRefusal(401, { error: definitiveProse, refusal: "future_code" }) &&
-        !(await probeExchangeRefusal(401, { error: customRetryableProse, refusal: "future_code" })) &&
+        !(await probeExchangeRefusal(401, { error: restartProse, refusal: "future_code" })) &&
         await probeExchangeRefusal(403, { error: definitiveProse, refusal: 1 }));
     } finally {
       await new Promise<void>((r) => stubExchange.close(() => r()));
@@ -258,8 +255,8 @@ try {
       'agent "seat" exceeds its spawner\'s CURRENT grant (narrowed since spawn): a, b - the mesh operator widens the spawner with `cotal actor grant cli --allow-publish general`, or respawn within it',
       'agent "seat": its ancestor "u_owner.mid" exceeds its spawner\'s CURRENT grant (narrowed since spawn): a, b - the mesh operator widens the spawner with `cotal actor grant cli --allow-publish general`, or respawn within it',
       'agent "seat": its delegation chain contains a cycle at "u_owner.cli" - a broken ledger denies; repair the parent links (`cotal actor list`)',
-      'agent "seat": spawner "u_owner.cli" (an ancestor) is no longer granted - revoking a spawner revokes everything under it; re-grant it, then respawn (`cotal spawn`). The revoke deleted the row, so `cotal actor list` can no longer show what it held: name --scope, --allow-subscribe and --allow-publish on the re-grant deliberately, because each one omitted comes back as the WIDE default (`>` read, `>` post) and a spawner\'s ACL is the ceiling for everything under it',
-      'agent "seat": spawner "u_owner.cli" is no longer granted - revoking a spawner revokes everything under it; re-grant it, then respawn (`cotal spawn`). The revoke deleted the row, so `cotal actor list` can no longer show what it held: name --scope, --allow-subscribe and --allow-publish on the re-grant deliberately, because each one omitted comes back as the WIDE default (`>` read, `>` post) and a spawner\'s ACL is the ceiling for everything under it',
+      'agent "seat": spawner "u_owner.cli" (an ancestor) is no longer granted. Renewal requires that spawner\'s grant.',
+      'agent "seat": spawner "u_owner.cli" is no longer granted. Renewal requires that spawner\'s grant.',
       'agent "u_owner.mid" cannot be delegated by spawner "u_owner.cli" of a different owner - cross-owner spawns are operator (admin) launches only',
       "agent exchange refused: unknown agent or wrong secret - if this agent should exist, respawn it (`cotal spawn`) to rotate its grant",
       'lifecycle "u_owner/seat" is active at uid uid00000000000000000000002, not this grant\'s uid00000000000000000000001; retiring a live predecessor is the takeover barrier\'s job and production issuance does not run it (R1) - despawn/retire the predecessor first, or grant a fresh actor name (SPEC 13.1)',
@@ -283,8 +280,8 @@ try {
       const expected = expectedDefinitiveSet.has(text);
       if (expected) actualDefinitive.push(text);
       else actualRetryable.push(text);
-      const err401 = bearerCommandFailure({ name: "Error", message: "exit 1", code: 1 } as never, `agent-bearer: exchange refused: ${text}\n`, 15_000, "http-status 401\n") as Error & { bearerRefused?: boolean };
-      const err403 = bearerCommandFailure({ name: "Error", message: "exit 1", code: 1 } as never, `agent-bearer: exchange refused: ${text}\n`, 15_000, "http-status 403\n") as Error & { bearerRefused?: boolean };
+      const err401 = bearerCommandFailure({ name: "Error", message: "exit 1", code: 1 } as never, `agent-bearer: exchange refused: ${text}\n`, 15_000) as Error & { bearerRefused?: boolean };
+      const err403 = bearerCommandFailure({ name: "Error", message: "exit 1", code: 1 } as never, `agent-bearer: exchange refused: ${text}\n`, 15_000) as Error & { bearerRefused?: boolean };
       if ((err401.bearerRefused === true) !== expected || (err403.bearerRefused === true) !== expected)
         mismatched.push({ sentence: text, expected, actual401: err401.bearerRefused === true, actual403: err403.bearerRefused === true });
     }

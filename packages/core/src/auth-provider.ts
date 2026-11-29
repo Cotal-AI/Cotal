@@ -612,10 +612,9 @@ export function bearerCommandFailure(err: ExecFileException, stderr: string, tim
   const out = stdout.trim();
   const retryAfter = /^retry-after (\d+)$/m.exec(out);
   if (said) {
-    const refusedStatus = /^http-status (?:401|403)$/m.test(out);
-    const codedRefusal = refusedStatus ? /^refusal (definitive|transient)$/m.exec(out)?.[1] : undefined;
     const exchange = /^agent-bearer: exchange refused: (.*)$/s.exec(said);
-    const reason = refusedStatus && codedRefusal === undefined ? exchange?.[1] : undefined;
+    const codedRefusal = exchange ? /^refusal (definitive|transient)$/m.exec(out)?.[1] : undefined;
+    const reason = codedRefusal === undefined ? exchange?.[1] : undefined;
     const denied = codedRefusal === "definitive" || (reason !== undefined && (
       /^agent exchange refused: unknown agent or wrong secret\b/.test(reason)
       || /^agent "[^"]+"(?:: (?:spawner .* is no longer granted|its delegation chain contains a cycle|its ancestor "[^"]+" exceeds its spawner's CURRENT grant)| exceeds its spawner's CURRENT grant| cannot be delegated by spawner )/.test(reason)

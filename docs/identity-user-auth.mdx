@@ -286,9 +286,15 @@ bodies, the client reads the optional `refusal` field (`"definitive"` or `"trans
 present and falls back to matching the `error` text when `refusal` is absent or holds another
 value (this release reads `refusal` without emitting it). A definitive exchange refusal
 closes the existing connection immediately. An unreachable or restarting authority, or
-`refusal: "transient"`, does not close it. The agent retries with growing, randomized waits of up
-to a minute, and the broker closes the connection when its credential expires. Foreground launches,
-shorter bearers and views keep their existing expiry rules.
+`refusal: "transient"`, does not close it. While renewal fails it retries with growing, randomized
+waits of up to a minute, and the broker closes the connection when its credential expires.
+If the exchange says a spawner's grant is gone, the seat reports the refusal in its presence and
+retries every two to four minutes while that refusal continues. After the seat loses its mesh
+connection, its presence shows only what it last reported, while `cotal ps` shows its latest
+renewal failure. A different failure clears the missing-grant diagnosis and resumes normal
+backoff. If the grant the seat needs returns, the next successful renewal reconnects the same
+seat and clears the diagnosis. Foreground launches, shorter bearers and views keep their existing
+expiry rules.
 
 Removing a managed grant blocks new exchanges. The authority rechecks live managed connections
 and asks the delivery daemon to disconnect those that lose their grant, delegation, or admission.
