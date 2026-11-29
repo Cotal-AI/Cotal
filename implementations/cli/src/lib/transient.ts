@@ -1,9 +1,11 @@
-import { CotalEndpoint, DEV_OWNER, channelBucket, chatStream, credsClaims, dmStream, isPublishPermissionDenied, mintCreds, newIdentity, presenceBucket, subjectMatches, taskStream } from "@cotal-ai/core";
+import { CotalEndpoint, DEV_OWNER, channelBucket, chatStream, credsClaims, dialerFor, dmStream, isPublishPermissionDenied, isStreamNotFound, mintCreds, newIdentity, presenceBucket, standaloneConnectOpts, subjectMatches, taskStream } from "@cotal-ai/core";
 import { CommandFailure, endpointAuth, type Connection } from "@cotal-ai/workspace";
+import { jetstreamManager } from "@nats-io/jetstream";
+import type { NatsConnection } from "@nats-io/transport-node";
 import { c } from "../ui.js";
 import { connectOrExit, connectOrThrow } from "./connect.js";
 import { brokerStoreWrite, storeWriteRepair, storeWriteRestart } from "./broker-store-health.js";
-import { streamGone, streamsAbsent } from "./space-streams.js";
+import { streamsAbsent } from "./space-streams.js";
 import { DIAL_TIMEOUT_MS, DialNotAdmitted, dialWithRetry, notAdmittedRefusal } from "@cotal-ai/workspace/control";
 
 /**
@@ -47,33 +49,29 @@ function noResponders(e: unknown): boolean {
   return e instanceof Error && e.name === "JetStreamStatusError" && String((e as { code?: unknown }).code) === "503";
 }
 
-/** Whether `name` is gone, asked over a connection of its own that reads nothing else: an endpoint
- *  whose start failed keeps no connection to ask on. A sender may not read a stream's info. The
- *  chat stream's info is an observer's read. The DM and task streams are not: an observer has no
- *  info grant on either, so those are read with the provisioner, which may check that the stream
- *  exists and holds no message-body read and no delete. Without trust material the connection's
- *  own credential asks. A connection that cannot start or ask answers no. */
-export async function streamGoneAt(conn: Connection, name: string): Promise<boolean> {
-  let probe: CotalEndpoint | undefined;
+/** Read the destination stream on a separate connection, even if the original endpoint failed to
+ *  start. Use the existing observer grant for chat and the existing provisioner grant for DM and
+ *  task stream info. Without trust material the connection's own credential asks. An unread stream
+ *  is neither evidence of absence nor evidence that the operator disabled publish acknowledgements. */
+export async function streamStateAt(conn: Connection, name: string): Promise<"present" | "no-publish-ack" | "missing" | "unread"> {
+  let probe: NatsConnection | undefined;
   try {
-    const id = newIdentity();
     const profile = name === dmStream(conn.space) || name === taskStream(conn.space) ? "provisioner" : "observer";
-    const auth = conn.auth ? { creds: await mintCreds(conn.auth, id, profile), ...(conn.tls ? { tls: true } : {}) } : endpointAuth(conn);
-    probe = new CotalEndpoint({ space: conn.space, servers: conn.server, ...auth, channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false, card: { ...(conn.auth ? { id: id.id } : {}), name: "stream-probe", kind: "endpoint" } });
-    probe.on("error", () => {});
-    probe.on("warning", () => {});
-    await probe.start();
-    return await streamGone(probe, name);
-  } catch {
-    return false;
+    const auth = conn.auth ? { creds: await mintCreds(conn.auth, newIdentity(), profile) } : endpointAuth(conn);
+    probe = await dialerFor(conn.server)({ servers: conn.server, ...standaloneConnectOpts({ ...auth, tls: conn.tls === true }), reconnect: false, timeout: DIAL_TIMEOUT_MS });
+    const { config } = await (await jetstreamManager(probe)).streams.info(name);
+    if (config?.name !== name) return "unread";
+    return config.no_ack === true ? "no-publish-ack" : "present";
+  } catch (e) {
+    return isStreamNotFound(e) ? "missing" : "unread";
   } finally {
-    await probe?.stop().catch(() => {});
+    await probe?.close().catch(() => {});
   }
 }
 
-/** Whether the chat stream of `conn`'s space is gone. Same read as {@link streamGoneAt}. */
+/** Whether the chat stream of `conn`'s space is confirmed missing. */
 async function chatStreamGoneAt(conn: Connection): Promise<boolean> {
-  return streamGoneAt(conn, chatStream(conn.space));
+  return (await streamStateAt(conn, chatStream(conn.space))) === "missing";
 }
 
 /** The refusal for a space whose broker answered no read of it while its chat stream was not found
