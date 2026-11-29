@@ -431,6 +431,9 @@ Each reinstall runs in an isolated child, so one failure cannot poison later rep
 checks npm; after successful reconciliation, a newer binary is an informational notice with
 `cotal update --self` as the next command, not an automatic install. A refused update keeps its
 recovery guidance instead of suggesting another update that would meet the same refusal.
+When reconciliation runs, it includes refreshing installed ACP client integrations. If a refresh
+fails, the update reports the client error and exits 1. It does not record a new success or show
+the next step for a completed update.
 
 If a connector cannot refresh its integration, update still attempts the other connector refreshes.
 It reports completed refreshes and names each failure, then exits nonzero. A Claude marketplace
