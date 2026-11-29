@@ -73,8 +73,7 @@ import {
   pinPosixGateIfNeeded,
   withPosixGateScratch,
   latestNotAvailable,
-  failure,
-  message,
+  failure, message, withPlainUpdateOutput,
 } from "./update-process.js";
 import {
   latestVersion,
@@ -112,7 +111,7 @@ export const updateFlags: readonly FlagSpec[] = [
   { name: "self", type: "boolean", description: "install the validated latest cotal-ai globally, then reconcile through it" },
   { name: "stop-agents", type: "boolean", description: "stop agents this computer cannot preserve, then continue the update" },
   { name: "check", type: "boolean", description: "read version availability and the recorded extension inventory; install and restart nothing" },
-  jsonFlag, plainFlag,
+  { ...jsonFlag, description: "structured output for --check, --auto or --notify only" }, plainFlag,
   ...targetFlags,
   onFlag,
 ];
@@ -309,8 +308,9 @@ export async function update(args: ParsedArgs, rt: UpdateRuntime = updateRuntime
     }, () => ({ sections: [{ blocks: [{ kind: "lines", lines: advice ? [line, advice] : [line] }] }] }));
     return;
   }
-  // npm and reconciliation children need the same writable private scratch as the updater.
-  // Select it before recovery or installation work so failure is a definite refusal.
+  return withPlainUpdateOutput(args.values.plain === true && args.values.check !== true, rt.env, () => updateWithScratch(args, rt));
+}
+async function updateWithScratch(args: ParsedArgs, rt: UpdateRuntime): Promise<void> {
   let scratch: string | undefined;
   const failures: string[] = [];
   for (const parent of new Set([tmpdir(), ...(process.platform === "win32" ? [] : ["/tmp"]), homedir()])) {
@@ -336,10 +336,10 @@ export async function update(args: ParsedArgs, rt: UpdateRuntime = updateRuntime
     releaseOutput?.();
   }
   if (continuation) {
-    const result = rt.spawn(rt.nodePath, [continuation, "update", ...args.raw], rt.env, true);
+    // The restored release inherits the plain environment and may not accept the flag.
+    const result = rt.spawn(rt.nodePath, [continuation, "update", ...(args.values.plain ? args.raw.filter(word => word !== "--plain") : args.raw)], rt.env, true);
     if (result.error) throw new Error(`cannot continue the update through the restored installation: ${result.error}`);
     if (result.status !== 0) process.exitCode = result.status ?? 1;
-    // The installed command owns any remaining activation and its exit result.
     rt.generationWaited = true;
   }
   if (args.values.self === true && !process.exitCode && childBinding(rt).kind === "none") collectUpdateCaches(dirname(scratch));
@@ -533,7 +533,7 @@ export function validateUpdateArguments(args: ParsedArgs): void {
   if (args.values.check === true) {
     if (args.values.self || args.values.space !== undefined || args.values.server !== undefined || args.values.creds !== undefined || args.values.on !== undefined)
       throw new CommandFailure("refused", "USAGE_INVALID", "update --check reads this installation and takes no --self, mesh selection or --on");
-  } else if (args.values.json || args.values.plain) throw new CommandFailure("refused", "UNSUPPORTED", "structured and plain update reports require --check; the installer keeps its native progress output");
+  } else if (args.values.json) throw new CommandFailure("refused", "UNSUPPORTED", "`--json` is only available with `--check`, `--auto` or `--notify`. Use `--plain` for update progress.");
 }
 
 function checkUpdate(args: ParsedArgs, rt: UpdateRuntime): void {
@@ -678,8 +678,8 @@ export async function executeUpdate(self: boolean, rt: UpdateRuntime = updateRun
     }, true);
   }
 
-  return reconcileCurrent(current, rt, target, (reconciled) => {
-    const latest = latestVersion(rt);
+  return reconcileCurrent(current, rt, target, (reconciled, _deferred, passLatest) => {
+    const latest = passLatest ?? latestVersion(rt);
     reportVersion(current, latest.ok ? latest.version : undefined, rt, reconciled);
     return reconciled ? 0 : 1;
   });
@@ -687,7 +687,7 @@ export async function executeUpdate(self: boolean, rt: UpdateRuntime = updateRun
 
 async function reconcileCurrent(
   current: string, rt: UpdateRuntime, target: Record<string, unknown>,
-  finish: (reconciled: boolean, deferred?: boolean) => number, selfUpdate = false,
+  finish: (reconciled: boolean, deferred?: boolean, latest?: ReturnType<typeof latestVersion>) => number, selfUpdate = false,
 ): Promise<number> {
   if (!await admitReconciliation(current, rt, target)) return finish(false, true);
 
@@ -716,17 +716,17 @@ async function reconcileCurrent(
     rt.err(c.red(`✗ could not reserve the extension update pass: ${message(e)}`));
     return finish(false);
   }
-
-  let extensionsCurrent: boolean;
+  let extensionsCurrent: boolean, latest: ReturnType<typeof latestVersion> | undefined;
   try {
     extensionsCurrent = await updateOperatorExtensions(rt, current);
     if (extensionsCurrent && rt.env.COTAL_AUTO_UPDATE !== "1") {
       rt.out("Cotal updates the managed pi connector, not your standalone pi extension. If you copied it, wait for the update to succeed, then reinstall `@cotal-ai/pi` at the version shown by `cotal --version` and repeat the copy. See https://docs.cotal.ai/docs/connect-pi/#load-the-extension-into-your-own-host");
     }
+    if (!selfUpdate) latest = latestVersion(rt);
   } finally {
     releaseMutation();
   }
-  return finish(extensionsCurrent && await refreshClients(rt));
+  return finish(extensionsCurrent && await refreshClients(rt), false, latest);
 }
 
 /** Point the ACP clients' Cotal entries at this Cotal. A client provider

@@ -394,6 +394,40 @@ export interface MembershipSnapshot {
   members: MembershipEntry[];
 }
 
+/** What a tool call does, as a client groups it: ACP's tool kinds (SPEC 13.19). */
+export type ToolViewKind = "read" | "edit" | "delete" | "move" | "search" | "execute" | "think" | "fetch" | "switch_mode" | "other";
+
+/** A file a tool call reads or changes, with the line it starts at when the call names one. */
+export interface ToolViewLocation {
+  /** At most 4096 code points, never empty. */
+  path: string;
+  /** 1-based. */
+  line?: number;
+}
+
+/** One file edit a tool call makes, as the call's own arguments state it. `oldText` is null for a
+ *  file the call writes whole, and `newText` is empty for one it deletes. */
+export interface ToolViewDiff {
+  /** At most 4096 code points, never empty. */
+  path: string;
+  oldText: string | null;
+  newText: string;
+}
+
+/**
+ * How one tool call reads to a person (SPEC 13.19): `cotal.view` on that call's `TOOL_CALL_ARGS`
+ * event on the payload rail. A connector builds it from the call's own arguments only. Closed: no
+ * other key is allowed at any level. A title is at most 256 code points, a view names at most 64
+ * locations and carries at most 64 diffs, and the whole view is at most 1 MiB as JSON.
+ */
+export interface ToolView {
+  kind: ToolViewKind;
+  /** One line for the call, never empty. */
+  title: string;
+  locations?: ToolViewLocation[];
+  diffs?: ToolViewDiff[];
+}
+
 /** Reverse-DNS extension part kind, e.g. `com.acme.snapshot`.
  * @pattern ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ */
 export type ExtensionPartKind = `${string}.${string}`;

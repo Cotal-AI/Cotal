@@ -580,6 +580,24 @@ export function planInstalledPathRefresh(paths: DaemonPaths, daemonHome?: string
   };
 }
 
+export function prepareLinuxAccountResume(recorded: ReturnType<typeof recordedUnit>): string | undefined {
+  if (!recordedDaemonIdentity(recorded).same) return;
+  const { unit } = recorded.plan;
+  const env = daemonUserServiceEnv();
+  const read = nativeRun("systemctl", ["--user", "--no-ask-password", "--no-pager", "show", unit, "--property=UnitFileState", "--value"], env, 5000);
+  const state = read.status === 0 ? read.stdout.trim() : "";
+  if (!state) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the recorded service's enablement state could not be verified; it was not started", { remedy: linuxAutostartUnverified(unit) });
+  if (state !== "disabled") return state;
+  const user = invokingUser();
+  const linger = readLinger(user);
+  if (linger === undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the recorded service's linger setting could not be verified; it was not started", { remedy: linuxAutostartUnverified(unit, user) });
+  if (!linger) throw new CommandFailure("refused", "PERMISSION_DENIED", "linger is off, so the recorded service was not enabled or started", {
+    remedy: `Ask an administrator to run ${codeSpan(enableLingerCommand(user))}, then run setup again.`,
+  });
+  submitSystemdUnitRegistration("reload", unit, env);
+  return state;
+}
+
 /** Start only an enabled, same-installation POSIX unit or LaunchAgent during update, never overriding an operator disable. */
 export async function startEnabledInstalled(paths: DaemonPaths, daemonHome: string | undefined): Promise<{ started: boolean; unit: string; state: string }> {
   const lock = process.platform === "darwin" || process.platform === "linux" ? await acquireLockAsync(join(paths.state, "service-repair.lock")) : undefined;

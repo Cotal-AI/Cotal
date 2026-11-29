@@ -662,6 +662,104 @@
         "offline"
       ],
       "type": "string"
+    },
+    "ToolView": {
+      "description": "How one tool call reads to a person (SPEC 13.19): `cotal.view` on that call's `TOOL_CALL_ARGS` event on the payload rail. A connector builds it from the call's own arguments only. Closed: no other key is allowed at any level. A title is at most 256 code points, a view names at most 64 locations and carries at most 64 diffs, and the whole view is at most 1 MiB as JSON.",
+      "properties": {
+        "diffs": {
+          "items": {
+            "$ref": "#/definitions/ToolViewDiff"
+          },
+          "type": "array",
+          "maxItems": 64
+        },
+        "kind": {
+          "$ref": "#/definitions/ToolViewKind"
+        },
+        "locations": {
+          "items": {
+            "$ref": "#/definitions/ToolViewLocation"
+          },
+          "type": "array",
+          "maxItems": 64
+        },
+        "title": {
+          "description": "One line for the call, never empty.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        }
+      },
+      "required": [
+        "kind",
+        "title"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "ToolViewDiff": {
+      "description": "One file edit a tool call makes, as the call's own arguments state it. `oldText` is null for a file the call writes whole, and `newText` is empty for one it deletes.",
+      "properties": {
+        "newText": {
+          "type": "string"
+        },
+        "oldText": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "description": "At most 4096 code points, never empty.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        }
+      },
+      "required": [
+        "path",
+        "oldText",
+        "newText"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "ToolViewKind": {
+      "description": "What a tool call does, as a client groups it: ACP's tool kinds (SPEC 13.19).",
+      "enum": [
+        "read",
+        "edit",
+        "delete",
+        "move",
+        "search",
+        "execute",
+        "think",
+        "fetch",
+        "switch_mode",
+        "other"
+      ],
+      "type": "string"
+    },
+    "ToolViewLocation": {
+      "description": "A file a tool call reads or changes, with the line it starts at when the call names one.",
+      "properties": {
+        "line": {
+          "description": "1-based.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "path": {
+          "description": "At most 4096 code points, never empty.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object",
+      "additionalProperties": false
     }
   }
 }

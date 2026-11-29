@@ -89,6 +89,7 @@ and shared operator models, including mesh selection, credential paths, process 
 `@cotal-ai/workspace/launch` builds the managed-launch request and reads the manager's joined result.
 `@cotal-ai/workspace/chat` opens a chat session that acts as a person on the mesh, admitted by the target's recorded auth mode.
 `@cotal-ai/workspace/attach` attaches a terminal to an agent's seat over a mesh session and re-establishes the session when the link drops.
+`@cotal-ai/workspace/owner-session` opens a space as the owner of its agents: the managers and their launch lists, the agent list, each agent's own endpoint, and its frames and presence. `cotal acp` drives its threads through it.
 Command flags, prompts, and version-specific remedies stay in each caller.
 A client can embed core without adopting that workstation state.
 

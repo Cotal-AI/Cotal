@@ -35,13 +35,18 @@ import {
   type SetLabelIO,
   type SetNameIO,
 } from "@cotal-ai/core";
-import { connectTargetOrThrow, isConnectRefusal, managerMachineId, ownManagerInstances, resolveControlTarget, resolvePreference, resolveTargetOrThrow, SignInChangedError, signInChange, userSignInAuth, type MeshTarget } from "@cotal-ai/workspace";
-import { askManager, controlPs, liveManagerIds, managerCandidate, managerRailGone, presenceMachine, reportedManagerHost, startStackManagerRemedy, START_TIMEOUT_MS, type ControlClient, type ControlCtx, type ManagerReply } from "@cotal-ai/workspace/control";
-import { readManagedLaunch, requestManagedLaunch } from "@cotal-ai/workspace/launch";
-import { openAgentCaller, openObserver } from "@cotal-ai/workspace/view";
-import { recordedManager, startManager } from "./manager-start.js";
-import { defaultManager } from "./options.js";
-import { AgentCallFailed, deregisterRemedy, LaunchListsRefused, NoLaunchManager, NoManagerRegistered, SignInRequired, type AgentCatalog, type AguiEventLike, type ChannelRow, type ManagerChoice, type Mesh, type PersonaRow, type RosterEntry, type SeatCondition, type SeatFrame, type SeatRef, type SeatRow, type SpawnRequest } from "./mesh.js";
+import { connectTargetOrThrow, isConnectRefusal, ownManagerInstances, resolveTargetOrThrow, SignInChangedError, signInChange, userSignInAuth } from "../connect.js";
+import { managerMachineId } from "../machine-identity.js";
+import { resolveControlTarget } from "../control-target.js";
+import { resolvePreference } from "../preferences.js";
+import type { MeshTarget } from "../mesh-target.js";
+import { askManager, liveManagerIds, managerRailGone, reportedManagerHost, startStackManagerRemedy, START_TIMEOUT_MS, type ControlClient, type ManagerReply } from "../control/manager.js";
+import { controlPs, type ControlCtx } from "../control/actions.js";
+import { managerCandidate, presenceMachine } from "../control/seat.js";
+import { readManagedLaunch, requestManagedLaunch } from "../launch.js";
+import { openAgentCaller } from "../view/agent-caller.js";
+import { openObserver } from "../view/observer.js";
+import { AgentCallFailed, defaultManager, deregisterRemedy, LaunchListsRefused, NoLaunchManager, NoManagerRegistered, SignInRequired, type AgentCatalog, type AguiEventLike, type ChannelRow, type FrameHistory, type ManagerChoice, type Mesh, type PersonaRow, type RosterEntry, type SeatCondition, type SeatFrame, type SeatRef, type SeatRow, type SpawnRequest } from "./mesh.js";
 
 const OBSERVER_NAME = "acp";
 /** A seat's retained event history is read up to this many frames. */
@@ -54,8 +59,14 @@ export interface LiveMeshOptions {
   readonly space?: string;
   readonly server?: string;
   readonly log: (line: string) => void;
-  /** Ends the bridge: the person's sign-in was granted again, and its reader cannot recover. */
+  /** Ends the client: the person's sign-in was granted again, and its reader cannot recover. */
   readonly stop: (reason: string) => void;
+  /** Start this machine's manager for `space`. It runs the `cotal` binary, so only that process
+   *  can supply it. Resolves with the line a thread shows; rejects with {@link NoLaunchManager}. */
+  readonly startManager: (space: string) => Promise<string>;
+  /** The manager instance this machine's manager service for `space` runs, or undefined when none
+   *  runs here. It runs the `cotal` binary too. */
+  readonly recordedManager: (space: string) => Promise<string | undefined>;
 }
 
 /** The manager reads whose unanswered pinned call names the deregister command on a signed-in space.
@@ -119,7 +130,7 @@ export function listedChoice(instanceId: string, seen: Reported | undefined, ros
 /** The listed managers as choices, from `choose`. When none is this machine's but one is live, this
  *  machine's manager service record is read, and the choices are made again with the instance it
  *  says runs here: a manager that an older release started names no machine. */
-async function choicesHere(space: string, choose: (recorded?: string) => (ManagerChoice | undefined)[]): Promise<(ManagerChoice | undefined)[]> {
+async function choicesHere(space: string, recordedManager: LiveMeshOptions["recordedManager"], choose: (recorded?: string) => (ManagerChoice | undefined)[]): Promise<(ManagerChoice | undefined)[]> {
   const first = choose();
   const listed = first.filter((m): m is ManagerChoice => m !== undefined);
   if (defaultManager(listed) || !listed.some((m) => m.live)) return first;
@@ -429,7 +440,7 @@ export function runningManagers<T>(space: string, listed: readonly string[], che
 }
 
 /** The reads a new thread's options come from, and the launch. */
-function launchCalls(c: Connected, p: Controls, defaultPersona: string | null | undefined): Pick<Mesh, "catalogs" | "managers" | "startManager" | "machineUnreadable" | "manager" | "personas" | "spawn"> {
+function launchCalls(options: LiveMeshOptions, c: Connected, p: Controls, defaultPersona: string | null | undefined): Pick<Mesh, "catalogs" | "managers" | "startManager" | "machineUnreadable" | "manager" | "personas" | "spawn"> {
   const { target, started, observer } = c;
   const { client, resolve, ask, choice, yourManagers } = p;
   return {
@@ -448,7 +459,7 @@ function launchCalls(c: Connected, p: Controls, defaultPersona: string | null | 
         if (plan.why) throw new NoLaunchManager(plan.why);
         const here = thisMachine();
         const seen = await Promise.all(plan.launch.map((instanceId) => railCheck(p, instanceId)));
-        const checked = await choicesHere(target.space, (recorded) => plan.launch.map((instanceId, i) => listedChoice(instanceId, seen[i], observer.getRoster(), here, started.owner, recorded)));
+        const checked = await choicesHere(target.space, options.recordedManager, (recorded) => plan.launch.map((instanceId, i) => listedChoice(instanceId, seen[i], observer.getRoster(), here, started.owner, recorded)));
         return runningManagers(target.space, plan.launch, checked);
       }
       const t = await resolve("control-caller-privileged");
@@ -458,11 +469,11 @@ function launchCalls(c: Connected, p: Controls, defaultPersona: string | null | 
       });
       const here = thisMachine();
       const seen = await Promise.all(ids.map((instanceId) => railCheck(p, instanceId)));
-      const checked = await choicesHere(target.space, (recorded) => ids.map((instanceId, i) => seen[i] && railChoice(instanceId, seen[i]!, here, recorded)));
+      const checked = await choicesHere(target.space, options.recordedManager, (recorded) => ids.map((instanceId, i) => seen[i] && railChoice(instanceId, seen[i]!, here, recorded)));
       return runningManagers(t.space, ids, checked);
     },
 
-    startManager: () => startManager(target.space),
+    startManager: () => options.startManager(target.space),
 
     machineUnreadable,
 
@@ -485,7 +496,7 @@ function launchCalls(c: Connected, p: Controls, defaultPersona: string | null | 
     async spawn(req: SpawnRequest) {
       const reply = await requestManagedLaunch(
         { persona: req.persona ?? defaultPersona ?? "default", identity: req.name, agent: req.agent, model: req.model, variant: req.variant, cwd: req.cwd, ...(req.prompt ? { prompt: req.prompt } : {}), ...(req.subscribe ? { subscribe: [...req.subscribe] } : {}), events: true,
-          ...(req.askPermissions ? { askPermissions: true } : {}), ...(req.reasoningEvents ? { reasoningEvents: true } : {}) },
+          ...(req.askPermissions ? { askPermissions: true } : {}), ...(req.reasoningEvents ? { reasoningEvents: true } : {}), ...(req.launchOptions ? { launchOptions: { ...req.launchOptions } } : {}) },
         (args) => ask("start", args, req.managerInstanceId, START_TIMEOUT_MS),
       );
       if (!reply.ok) throw failure(reply, `${req.name} did not start`);
@@ -660,23 +671,29 @@ function spaceReads(c: Connected): Pick<Mesh, "followFrames" | "frameHistory" | 
       return () => (live = false);
     },
 
-    async frameHistory(seat: SeatRef) {
-      // A person's sign-in reads history through its own lifecycle's reader.
-      const [rows, payloadRows] = await Promise.all([
+    async frameHistory(seat: SeatRef): Promise<FrameHistory> {
+      // A person's sign-in reads history through its own lifecycle's reader. Each rail is read on
+      // its own, so a payload read that fails leaves the event transcript whole and says why.
+      const [rows, payloads] = await Promise.all([
         started
           ? observer.channelHistoryPage(eventChannel(seat), { limit: HISTORY_FRAMES, publisher: seat }).then((page) => page.items)
           : observer.channelHistory(eventChannel(seat), { limit: HISTORY_FRAMES, publisher: seat }),
-        observer.eventPayloadHistory(seat.owner, seat.actor, { limit: HISTORY_FRAMES }).catch((e: unknown) => {
-          const why = plain(e).message;
-          throw new Error(`${seat.name}'s earlier tool inputs and results cannot be read from its payload history: ${isPermissionDenied(e) ? `this sign-in may not read it (${why})` : why}`);
-        }),
+        observer.eventPayloadHistory(seat.owner, seat.actor, { limit: HISTORY_FRAMES }).then(
+          (payloadRows) => ({ payloadRows }),
+          (e: unknown) => {
+            const why = plain(e).message;
+            return { unread: `${seat.name}'s earlier tool inputs and results cannot be read from its payload history: ${isPermissionDenied(e) ? `this sign-in may not read it (${why})` : why}` };
+          },
+        ),
       ]);
       // A payload frame shares its event frame's epoch and seq, and goes right before it. One whose
       // event frame the space has dropped belongs to no call the thread shows.
       const key = (f: SeatFrame) => `${f.epoch}:${f.seq}`;
       const before = new Map<string, SeatFrame[]>();
-      for (const f of payloadRows.map((m) => frameOf(m, "payloads"))) if (f) before.set(key(f), [...(before.get(key(f)) ?? []), f]);
-      return rows.map((m) => frameOf(m)).filter((f): f is SeatFrame => f !== undefined).flatMap((f) => [...(before.get(key(f)) ?? []), f]);
+      if ("payloadRows" in payloads)
+        for (const f of payloads.payloadRows.map((m) => frameOf(m, "payloads"))) if (f) before.set(key(f), [...(before.get(key(f)) ?? []), f]);
+      const frames = rows.map((m) => frameOf(m)).filter((f): f is SeatFrame => f !== undefined).flatMap((f) => [...(before.get(key(f)) ?? []), f]);
+      return "unread" in payloads ? { frames, payloadsUnread: payloads.unread } : { frames };
     },
 
     presence(seat: SeatRef) {
@@ -733,7 +750,7 @@ export async function openLiveMesh(options: LiveMeshOptions): Promise<Mesh> {
   return {
     space: target.space,
     ...(defaultAgent ? { defaultAgent } : {}),
-    ...launchCalls(c, p, defaultPersona),
+    ...launchCalls(options, c, p, defaultPersona),
     ...agent,
     ...seatCalls(options, c, p, agent),
     ...spaceReads(c),
