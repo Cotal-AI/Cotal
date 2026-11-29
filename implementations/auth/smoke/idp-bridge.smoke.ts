@@ -97,7 +97,10 @@ const cotalIssuer = createUserTokenIssuer({ issuer: "https://auth.cotal.test", k
 // exchange tests never run the connect arm, so a fixed grammar-valid id is enough to prove the
 // claim rides through issue↔validate. `credCalls` lets a test assert the hook is actually invoked.
 const credCalls: Array<{ owner: string; actor: string; lifecycleUid: string }> = [];
-const mintStub = async (a: { owner: string; actor: string; lifecycleUid: string }): Promise<string> => { credCalls.push(a); return "root0001"; };
+const mintStub = async (a: { owner: string; actor: string; lifecycleUid: string }) => {
+  credCalls.push(a);
+  return { credentialId: "root0001", expiresAtMs: Date.now() + 86_400_000 };
+};
 const hookCalls: Array<{ owner: string; actor: string }> = [];
 const hookUid = mintLifecycleUid();
 const bridge = createIdpBridge({

@@ -223,9 +223,9 @@ export interface StartAuthCalloutOpts {
   space: string;
   /** Pinned bearer verification: the key resolver (pinned JWKS/local key) + exact issuer. */
   token: { key: JWTVerifyGetKey | CryptoKey; issuer: string };
-  /** The spawn-ledger hook: THROW to deny. Client-supplied actor claims are only as good as this
-   *  server-side check — the flip wires the manager's authenticated spawn ledger in here. */
-  authorizeActor: (t: ValidatedUserToken) => void | Promise<void>;
+  /** Server-side actor authorization. Throw to deny. A returned Unix-second credential deadline
+   *  also caps the broker JWT. The hosted authority returns its checked credential row's expiry. */
+  authorizeActor: (t: ValidatedUserToken) => number | void | Promise<number | void>;
   /** Allow-list of trusted nats-server ids (`server_id.id`) — the tightest request-provenance pin:
    *  a request whose server id is not listed is dropped (no response). STRONGLY RECOMMENDED for any
    *  hardened / multi-server deploy. When omitted, the ONLY barrier left is NATS $SYS system-subject
@@ -509,7 +509,7 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
         send(c, sealed, "minted", "", () => opts.onMint?.(minted));
         return;
       }
-      await step(c, "ledger", () => opts.authorizeActor(validated));
+      const credentialExp = await step(c, "ledger", () => opts.authorizeActor(validated));
       // The history-reader deletes key on what the SERVER assigned this connection, never on the
       // client-chosen connId: two connections of one principal may name the same connId, and neither
       // may be granted the deletes of the other's readers. A request without a client id throws →
@@ -517,11 +517,12 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
       const readerId = calloutReaderId(req.server_id.id, req.client_info?.id as number);
       const { [SESSION_EXP]: sessionExp, [ENDPOINT_CALLER_EXP]: endpointExp, [ENDPOINT_CALLER_RECHECK]: endpointRecheck, ...perms } =
         await step(c, "policy", () => opts.permissionsFor(validated, connId, readerId));
-      // #2312: a session-caller connection carries EXACTLY the static arm's expiry, the grant's,
-      // and only when the permission builder vouched for it from the live session row.
-      const exp = validated.act.view === "session-caller" ? sessionExp : endpointExp === undefined ? validated.exp : Math.min(validated.exp, endpointExp as number);
-      if (typeof exp === "number" && exp <= Math.floor(Date.now() / 1000)) throw new Error("callout: endpoint caller authority expired before signing");
-      if (typeof exp !== "number" || !Number.isSafeInteger(exp)) throw new Error("callout: no bound expiry for this connection");
+      // A session-caller uses the verified session grant instead of the transport bearer's expiry.
+      const viewExp = validated.act.view === "session-caller" ? sessionExp : endpointExp === undefined ? validated.exp : Math.min(validated.exp, endpointExp as number);
+      if (typeof viewExp !== "number" || !Number.isSafeInteger(viewExp)) throw new Error("callout: no bound expiry for this connection");
+      const exp = typeof credentialExp === "number" ? Math.min(viewExp, credentialExp) : viewExp;
+      if (!Number.isSafeInteger(exp)) throw new Error("callout: no bound expiry for this connection");
+      if (exp <= Math.floor(Date.now() / 1000)) throw new Error("callout: endpoint caller authority expired before signing");
       // Stamp the principal into the minted JWT so the live identity is recoverable server-side: the
       // connection's `user_nkey` is a per-connect ephemeral the SERVER generated, not the principal,
       // so CONNZ-based attribution (the membership feed, live eviction) needs owner+actor carried
@@ -537,7 +538,7 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
           fromPublic(req.user_nkey),
           fromPublic(opts.dataAccount.pub),
           { ...perms, tags: principalTags(validated.owner, validated.act.actor) },
-          { signer: userSigner, exp }, // NATS access dies with the bearer (a session-caller: with its grant)
+          { signer: userSigner, exp },
         );
         return { userJwt: jwt, iat: signedIat(jwt) };
       });

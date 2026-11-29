@@ -81,8 +81,8 @@ export interface CreateIdpBridgeOpts {
    *  allow-by-default — a hook that returns anything else fails the exchange. */
   authorizeActor: (owner: string, actor: string) => ActorGrant | Promise<ActorGrant>;
   /** The ROOT-credential ensure (R1, SPEC 13.1): returns the incarnation's live root credential
-   *  id, minting it release-last on first exchange; throws to deny. Its result rides
-   *  `act.credentialId`, which the connect arm requires against the LIVE `cred.` row. REQUIRED and
+   *  id and absolute expiry in milliseconds, minting it release-last on first exchange; throws to
+   *  deny. The id rides `act.credentialId`, which the connect arm requires against the LIVE `cred.` row. REQUIRED and
    *  construction-validated (like {@link authorizeActor}): a bridge that could mint a CLAIMLESS
    *  bearer is a silent-degrade hazard — in ANY composition that wires this public bridge without
    *  the v0.4 deny-new arm, a claimless bearer means the credential-liveness check has nothing to
@@ -91,7 +91,7 @@ export interface CreateIdpBridgeOpts {
    *  genuinely different connect-authority model gets its own explicit constructor that still
    *  emits a conformant credential id. (`validateUserToken` stays tolerant of an absent claim so
    *  the CONNECT boundary owns the signed deny-new denial for pre-cut/forged tokens.) */
-  mintConnectCredential: (args: { owner: string; actor: string; lifecycleUid: string }) => Promise<string>;
+  mintConnectCredential: (args: { owner: string; actor: string; lifecycleUid: string }) => Promise<{ credentialId: string; expiresAtMs: number }>;
   /** The dedicated `aud` of `dm-reader` proofs (#4189), from the same pinned IdP issuer and keys.
    *  Explicit operator config: it is never derived from, or defaulted to, `idp.audience`, and
    *  construction refuses it when it equals `idp.audience`, so every exact-audience verifier of
@@ -369,7 +369,7 @@ export function createIdpBridge(opts: CreateIdpBridgeOpts): IdpBridge {
       // bearer bytes are signed, so the row the connect arm requires is durable before any
       // bearer naming it exists. Views included: EVERY bearer carries the claim. The hook is
       // required at construction, so this never mints a claimless bearer.
-      const credentialId = await opts.mintConnectCredential({ owner, actor: req.actor, lifecycleUid: grant.lifecycleUid });
+      const { credentialId, expiresAtMs } = await opts.mintConnectCredential({ owner, actor: req.actor, lifecycleUid: grant.lifecycleUid });
       const token = await opts.issuer.issue({
         owner,
         space: opts.space,
@@ -383,7 +383,7 @@ export function createIdpBridge(opts: CreateIdpBridgeOpts): IdpBridge {
         ...(session ? { session } : {}),
         ...(req.transferWriter ? { transferWriter: req.transferWriter } : {}),
         ttlSec,
-        notAfter,
+        notAfter: Math.min(notAfter, Math.floor(expiresAtMs / 1000)),
       });
       const { exp } = decodeJwt(token);
       if (typeof exp !== "number") throw new Error("idp bridge: minted bearer is missing exp - issuer contract violated");

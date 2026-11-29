@@ -92,7 +92,7 @@ try {
   await ensureAuthorityStores(await jetstreamManager(writer.nc), new Kvm(writer.nc), space);
   const reg = await openLifecycleRegistry(writer.nc, space);
   const uid = mintLifecycleUid();
-  const credid = await ensureRootCredential(reg, { owner: OWNER, actor: "worker", lifecycleUid: uid, managerInstance: "smoke" });
+  const { credentialId: credid } = await ensureRootCredential(reg, { owner: OWNER, actor: "worker", lifecycleUid: uid, managerInstance: "smoke" });
 
   // ---- the reader connection under test ----
   readerClient = await openAuthorityClient({ server: SERVERS, space, dataAccount, label: `cotal:auth-reader:${space}`, grants: (id) => authConnectReaderGrants(space, id), log: quiet });

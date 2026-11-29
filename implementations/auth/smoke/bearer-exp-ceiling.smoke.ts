@@ -25,12 +25,13 @@ import { SignJWT, decodeJwt, generateKeyPair, type CryptoKey } from "jose";
 import { decode } from "@nats-io/jwt";
 import { createSpaceAuth, isReachable, mintLifecycleUid, serverConfig } from "@cotal-ai/core";
 import { createCalloutAuth, createIdpBridge, createUserTokenIssuer, generateSigningKey, startAuthCallout, type UserTokenIssuer } from "../src/index.js";
+import { SESSION_EXP } from "../src/permissions.js";
 import { pickFreePort } from "./_free-port.js";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
 const PORT = await pickFreePort();
 const SERVERS = `nats://127.0.0.1:${PORT}`;
-const CELLS = 12;
+const CELLS = 14;
 const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const enc = (s: string) => new TextEncoder().encode(s);
 const now = () => Math.floor(Date.now() / 1000);
@@ -72,12 +73,16 @@ const stock = createUserTokenIssuer({ issuer: COTAL_ISS, key: await generateSign
 let signed = 0;
 const issuer: UserTokenIssuer = { ...stock, issue: async (c) => { const t = await stock.issue(c); signed++; return t; } };
 let hookDelay: () => Promise<void> = async () => {};
+let credentialExp: number | undefined;
 const bridge = createIdpBridge({
   idp: { issuer: IDP_ISS, audience: IDP_ISS, key: idpKey },
   space,
   spaceSecret: "s".repeat(32),
   issuer,
-  mintConnectCredential: async () => { await hookDelay(); return "root0001"; },
+  mintConnectCredential: async () => {
+    await hookDelay();
+    return { credentialId: "root0001", expiresAtMs: credentialExp === undefined ? Date.now() + 86_400_000 : credentialExp * 1000 };
+  },
   authorizeActor: () => ({ lifecycleUid: mintLifecycleUid() }),
 });
 type Claims = { exp: number; iat: number; act: { session?: { exp: number } } };
@@ -111,8 +116,9 @@ try {
     space,
     token: { key: stock.localKeySet(), issuer: COTAL_ISS },
     recordIssuance: async () => {},
-    authorizeActor: () => {},
-    permissionsFor: (_t, connId) => ({ pub: { allow: [`_INBOX_${connId}.>`] }, sub: { allow: [`_INBOX_${connId}.>`] } }),
+    authorizeActor: () => credentialExp,
+    permissionsFor: (t, connId) => ({ pub: { allow: [`_INBOX_${connId}.>`] }, sub: { allow: [`_INBOX_${connId}.>`] },
+      ...(t.act.session && { [SESSION_EXP]: t.act.session.exp }) }),
     onMint: (info) => { minted.push((decode(info.jwt) as { exp?: number }).exp ?? Number.NaN); },
     log: () => {},
   });
@@ -165,6 +171,16 @@ try {
   const sl = await exchange(now() + 60, () => wait(2500), { view: "session-caller", verifySession: async () => sessionAt(slExp) });
   check("session-caller: a mint whose hook returns after the session expired is refused", sl.refused?.includes("expiry ceiling") === true, sl);
   check("session-caller: and nothing is signed for it", sl.signedNow === 0, { signedNow: sl.signedNow });
+
+  const sessionExp = now() + 180;
+  credentialExp = now() + 300;
+  const parity = await exchange(now() + 60, async () => {}, { view: "session-caller", verifySession: async () => sessionAt(sessionExp) });
+  check("session-caller: a later root preserves the verified session deadline on the broker JWT",
+    parity.token !== undefined && parity.claims!.exp < sessionExp && await natsExp(parity.token) === sessionExp);
+  credentialExp = now() + 40;
+  const capped = await exchange(now() + 60, async () => {}, { view: "session-caller", verifySession: async () => sessionAt(sessionExp) });
+  check("session-caller: an earlier root caps both the bearer and the broker JWT",
+    capped.token !== undefined && capped.claims!.exp === credentialExp && await natsExp(capped.token) === credentialExp);
 
   console.log(`\nbearer-exp-ceiling smoke: ${pass} passed, ${fail} failed`);
   if (pass + fail !== CELLS) { console.log(`  ✗ FAIL: ran ${pass + fail} cells, expected ${CELLS}`); fail++; }

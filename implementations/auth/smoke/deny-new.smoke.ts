@@ -115,9 +115,9 @@ try {
   // ---- the file grant + the exchange arm's root-credential ensure ----
   const uid1 = mintLifecycleUid();
   grantManagedActor(dir, { custody: { kind: "foreground" }, owner: OWNER, actor: "worker", scope: ["spawn"], allowSubscribe: ["general"], allowPublish: ["general"], tokenHash: newActorToken().tokenHash, lifecycleUid: uid1 });
-  const credid1 = await plane.mintConnectCredential({ owner: OWNER, actor: "worker", lifecycleUid: uid1 });
+  const { credentialId: credid1 } = await plane.mintConnectCredential({ owner: OWNER, actor: "worker", lifecycleUid: uid1 });
   check("first exchange mints the incarnation's root credential", typeof credid1 === "string" && credid1.length > 0, credid1);
-  check("the ensure is idempotent (a re-exchange stamps the SAME credential)", (await plane.mintConnectCredential({ owner: OWNER, actor: "worker", lifecycleUid: uid1 })) === credid1);
+  check("the ensure is idempotent (a re-exchange stamps the SAME credential)", (await plane.mintConnectCredential({ owner: OWNER, actor: "worker", lifecycleUid: uid1 })).credentialId === credid1);
 
   // ---- the callout, composed EXACTLY as the daemon composes it ----
   const key = await generateSigningKey();
@@ -146,7 +146,7 @@ try {
   // current-root CAS succeeded (and the bearer bytes possibly released), a crash + re-exchange
   // re-stamps the SAME id and it connects — that id IS the incarnation's live root, nothing loose
   // to revoke. This is the ratified model, distinct from a per-exchange fresh-id design.
-  const reExchanged = await plane.mintConnectCredential({ owner: OWNER, actor: "worker", lifecycleUid: uid1 });
+  const { credentialId: reExchanged } = await plane.mintConnectCredential({ owner: OWNER, actor: "worker", lifecycleUid: uid1 });
   check("POST-HEAD CRASH: re-exchange re-stamps the SAME incarnation root id", reExchanged === credid1, reExchanged);
   check("POST-HEAD CRASH: a bearer minted from the re-stamped id CONNECTS (re-export is by design)",
     (await tryConnect(await issuer.issue({ owner: OWNER, space, actor: "worker", scope: [], lifecycleUid: uid1, credentialId: reExchanged }))) === "connected");
@@ -205,7 +205,7 @@ try {
   // ---- reader down => deny (fail-closed; no file-only fallback) ----
   const uidB = mintLifecycleUid();
   grantManagedActor(dir, { custody: { kind: "foreground" }, owner: OWNER, actor: "backup", scope: [], allowSubscribe: ["general"], allowPublish: ["general"], tokenHash: newActorToken().tokenHash, lifecycleUid: uidB });
-  const credidB = await plane.mintConnectCredential({ owner: OWNER, actor: "backup", lifecycleUid: uidB });
+  const { credentialId: credidB } = await plane.mintConnectCredential({ owner: OWNER, actor: "backup", lifecycleUid: uidB });
   const bearerB = await issuer.issue({ owner: OWNER, space, actor: "backup", scope: [], lifecycleUid: uidB, credentialId: credidB });
   check("control: the fresh actor's bearer CONNECTS while the plane is up", (await tryConnect(bearerB)) === "connected");
   await plane.close();

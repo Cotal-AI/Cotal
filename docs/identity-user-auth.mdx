@@ -300,6 +300,8 @@ The auth host can extend a managed agent's existing root when the agent exchange
 secret and the root has more than 60 seconds and at most 30 days left. A successful renewal gives
 the same root 90 days from that use. The host stops attempting renewal in the last minute to leave
 room for clock differences and broker delays. An agent that misses the renewal window still expires.
+Any bearer issued in that last minute and any new broker connection using it still end no later
+than the root's expiry. The same root cap applies to bearer exchanges using an IdP proof.
 Someone who copies the agent's secret and keeps using it can also keep its root alive. Revoke
 the grant to stop that use. A seat held asleep by its manager does not renew until it makes
 that exchange. Chat sessions keep their own fixed lifetime.

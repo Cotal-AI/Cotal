@@ -418,7 +418,7 @@ try {
     let hookDelay: () => Promise<void> = async () => {};
     const bridge = createIdpBridge({
       idp: { issuer: ISS, audience: ISS, key: (async () => publicKey) as never }, dmReaderAudience: DM_AUD, space: a.space, spaceSecret: "s".repeat(32), issuer,
-      mintConnectCredential: async () => { await hookDelay(); return "root0001"; },
+      mintConnectCredential: async () => { await hookDelay(); return ({ credentialId: "root0001", expiresAtMs: Date.now() + 86_400_000 }); },
       authorizeActor: () => ({ lifecycleUid: readerRow.lifecycleUid }),
     });
     // The mode's renewal mint is the same exchange called again by its bearer source, while the

@@ -291,7 +291,7 @@ export async function handleExchange(req: IncomingMessage, res: ServerResponse, 
       // Credential-BIND the bearer (SPEC 13.1, R1): the incarnation's live root credential is
       // ensured (minted release-last on first exchange) BEFORE the bearer bytes are signed,
       // and rides act.credentialId — the connect arm requires it against the LIVE cred row.
-      const credentialId = await ctx.mintConnectCredential({ owner, actor, lifecycleUid: grant.lifecycleUid }, recheckManagedGrant(ctx, owner, actor, actorToken, readRouting, grant));
+      const { credentialId, expiresAtMs } = await ctx.mintConnectCredential({ owner, actor, lifecycleUid: grant.lifecycleUid }, recheckManagedGrant(ctx, owner, actor, actorToken, readRouting, grant));
       const token = await ctx.issuer.issue({
         owner,
         space: ctx.space,
@@ -306,6 +306,7 @@ export async function handleExchange(req: IncomingMessage, res: ServerResponse, 
         credentialId,
         ...(view === "manager-caller" ? { view, managerInstanceId: selectedManagerInstanceId } : {}),
         ttlSec: Math.min(ttlSec ?? AGENT_BEARER_TTL_SEC, AGENT_BEARER_TTL_SEC),
+        notAfter: Math.floor(expiresAtMs / 1000),
       });
       const { exp } = decodeJwt(token);
       return send(res, 200, { token, owner, exp });

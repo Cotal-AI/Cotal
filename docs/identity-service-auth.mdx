@@ -342,7 +342,11 @@ const bridge = createIdpBridge({
 });
 ```
 
-`spaceSecret` is an identity-plane owner-derivation secret of at least 32 bytes, held by the auth service at runtime. The ledger supplies the current lifecycle UID. Both `authorizeActor` and `mintConnectCredential` are mandatory. The host must finalize durable authority before releasing that incarnation's live root credential ID and must not invent a fresh ID on each exchange.
+`spaceSecret` is an identity-plane owner-derivation secret of at least 32 bytes, held by the auth
+service at runtime. The ledger supplies the current lifecycle UID. Both `authorizeActor` and
+`mintConnectCredential` are mandatory. The host must finalize durable authority before returning
+`{ credentialId, expiresAtMs }` for that incarnation's live root. The bridge uses the absolute
+expiry in milliseconds to cap the bearer. The host must not invent a fresh ID on each exchange.
 
 ### Password proof
 

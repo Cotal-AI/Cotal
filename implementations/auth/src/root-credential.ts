@@ -102,7 +102,7 @@ export async function ensureRootCredential(
   args: { owner: string; actor: string; lifecycleUid: string; managerInstance: string; now?: () => number },
   repair?: () => readonly [row: (ActorRow & { kind: ActorKind }) | undefined, space: string],
   recheckUse?: () => Promise<void>,
-): Promise<string> {
+): Promise<{ credentialId: string; expiresAtMs: number }> {
   await assertOrdinaryRegistryMutation(reg, args);
   const now = args.now ?? Date.now;
   const { owner, actor, lifecycleUid } = args;
@@ -134,8 +134,9 @@ export async function ensureRootCredential(
         if (!latest || latest.state !== "active" || latest.exp <= now() || current?.mapping.state !== "active"
           || current.mapping.lifecycleUid !== lifecycleUid || current.mapping.currentCredentialId !== credid)
           throw new EpEnvelopeError("permission-denied", "re-exchange for a fresh bearer");
+        return { credentialId: credid, expiresAtMs: latest.exp };
       }
-      return credid;
+      return { credentialId: credid, expiresAtMs: row.exp };
     }
 
     // Activation (idempotent; refuses the R1 takeover-gap and every foreign/retiring state).
@@ -143,12 +144,13 @@ export async function ensureRootCredential(
 
     // Mint RELEASE-LAST under the open gate: active row durable FIRST, gate finalize, head CAS.
     const credentialId = mintLifecycleUid();
+    const expiresAtMs = now() + ROOT_CREDENTIAL_TTL_MS;
     const staged = await stageAgentMint(reg, {
       lifecycleUid,
       credentialId,
       holderPrincipal: holder,
       sourceChain: ["root"],
-      exp: now() + ROOT_CREDENTIAL_TTL_MS,
+      exp: expiresAtMs,
     });
     try {
       await finalizeAgentMint(reg, staged);
@@ -162,7 +164,7 @@ export async function ensureRootCredential(
     }
     try {
       await setCurrentRootCredential(reg, { owner, actor, lifecycleUid, credentialId });
-      return credentialId;
+      return { credentialId, expiresAtMs };
     } catch (e) {
       // The stamp lost (a sibling exchange won the head CAS, or the head moved). Our finalized
       // row was NEVER exported (release-last), so revoke it — the family carries no live orphan —

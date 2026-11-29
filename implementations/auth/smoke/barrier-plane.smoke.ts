@@ -106,7 +106,7 @@ async function checkRootMintAcrossTakeover(wreg: LifecycleRegistry, breg: Lifecy
 async function checkRootRenewalAcrossTakeover(wreg: LifecycleRegistry, breg: LifecycleRegistry, reader: Awaited<ReturnType<typeof openConnectReader>>) {
   const day = 86_400_000, lifecycleUid = mintLifecycleUid();
   const args = { owner: OWNER, actor: "renewal_freeze_race", lifecycleUid, managerInstance: "smoke" };
-  const credentialId = await ensureRootCredential(wreg, { ...args, now: () => Date.now() - 70 * day });
+  const { credentialId } = await ensureRootCredential(wreg, { ...args, now: () => Date.now() - 70 * day });
   const key = credRowKey(lifecycleUid, credentialId), { authKv } = registryStores(wreg);
   const before = (await authKv.get(key))!;
   const original = parseLedgerRow(before.value, key);
@@ -145,23 +145,25 @@ async function checkRootRenewalAgainstRowMovement(wreg: LifecycleRegistry) {
   for (const outcome of ["returning", "near_expiry", "revoke"] as const) {
     const args = { owner: OWNER, actor: `renewal_${outcome}`, lifecycleUid: mintLifecycleUid(), managerInstance: "smoke" };
     const remaining = outcome === "near_expiry" ? 45_000 : outcome === "returning" ? 5 * day : 20 * day;
-    const credentialId = await ensureRootCredential(wreg, { ...args, now: () => Date.now() - 90 * day + remaining });
+    const { credentialId } = await ensureRootCredential(wreg, { ...args, now: () => Date.now() - 90 * day + remaining });
     const key = credRowKey(args.lifecycleUid, credentialId), before = (await authKv.get(key))!;
     let checks = 0;
-    let seenId: string | undefined, error: unknown;
+    let seen: Awaited<ReturnType<typeof ensureRootCredential>> | undefined, error: unknown;
     try {
       const recheck = async () => { if (++checks === 1 && outcome === "revoke") await markLedgerRowRevoked(authKv, key); };
       if (outcome === "revoke") await renewAgentRoot(wreg, { ...args, credentialId }, 90 * day, recheck);
-      else seenId = await ensureRootCredential(wreg, args, undefined, recheck);
+      else seen = await ensureRootCredential(wreg, args, undefined, recheck);
     } catch (err) { error = err; }
     const after = (await authKv.get(key))!, original = parseLedgerRow(before.value, key), current = parseLedgerRow(after.value, key);
     if (outcome === "returning") {
       check("authenticated use with five days left extends the exact stamped root",
-        error === undefined && seenId === credentialId && after.revision > before.revision && current.exp > original.exp
+        error === undefined && seen?.credentialId === credentialId && seen.expiresAtMs === current.exp
+        && after.revision > before.revision && current.exp > original.exp
         && JSON.stringify({ ...current, exp: original.exp }) === JSON.stringify(original), error);
     } else if (outcome === "near_expiry") {
       check("the last minute still permits exchange without renewing the root",
-        seenId === credentialId && checks === 0 && after.revision === before.revision && error === undefined, error);
+        seen?.credentialId === credentialId && seen.expiresAtMs === original.exp
+        && checks === 0 && after.revision === before.revision && error === undefined, error);
     } else {
       check("the expected root revision prevents overwriting a revocation that precedes the gate touch",
         isCasLoss(error) && current.state === "revoked" && current.exp === original.exp, error);
@@ -176,7 +178,7 @@ async function checkRootRenewalAfterParentLoss(wreg: LifecycleRegistry) {
   grantActor(dir, { owner: OWNER, actor: parent, scope: ["admin"], allowSubscribe: [], allowPublish: [] });
   grantManagedActor(dir, { owner: OWNER, actor: args.actor, lifecycleUid, parent: `${OWNER}.${parent}`,
     scope: [], allowSubscribe: [], allowPublish: [], tokenHash, custody: { kind: "foreground" } });
-  const credentialId = await ensureRootCredential(wreg, { ...args, now: () => Date.now() - 70 * day });
+  const { credentialId } = await ensureRootCredential(wreg, { ...args, now: () => Date.now() - 70 * day });
   const key = credRowKey(lifecycleUid, credentialId), { authKv } = registryStores(wreg);
   const before = (await authKv.get(key))!;
   const gate = (await observeGate(wreg, lifecycleUid))!;
@@ -214,7 +216,7 @@ async function checkRootMintRetryGuards(wreg: LifecycleRegistry, breg: Lifecycle
       } else if (scenario === "retired") {
         await runAgentRetirementBarrier(breg, { ...args, opId, frontierStreams: [epfStreamName(space), epwStreamName(space)] }, retirementDeps);
       } else {
-        winnerId = await ensureRootCredential(wreg, args);
+        ({ credentialId: winnerId } = await ensureRootCredential(wreg, args));
         assert.notEqual(credRowKey(lifecycleUid, winnerId), stagedKey);
         await markLedgerRowRevoked(kv, credRowKey(lifecycleUid, winnerId));
       }
@@ -305,7 +307,7 @@ try {
   await createEndpointStreams(await jetstreamManager(writer.nc), new Kvm(writer.nc), space);
   const wreg = await openLifecycleRegistry(writer.nc, space);
   const uid1 = mintLifecycleUid();
-  const cred1 = await ensureRootCredential(wreg, { owner: OWNER, actor: "worker1", lifecycleUid: uid1, managerInstance: "smoke" });
+  const { credentialId: cred1 } = await ensureRootCredential(wreg, { owner: OWNER, actor: "worker1", lifecycleUid: uid1, managerInstance: "smoke" });
 
   // ---- the barrier connection under test ----
   barrier = await openAuthorityClient({ server: SERVERS, space, dataAccount, label: `cotal:auth-barrier:${space}`, grants: (id) => authorityBarrierGrants(space, id), log: quiet });
@@ -343,7 +345,7 @@ try {
   // old bug returned permission-denied here).
   check("C1: the head no longer names the revoked root credential after the takeover (slot cleared)",
     head1?.mapping.currentCredentialId === undefined, head1?.mapping);
-  const cred1b = await ensureRootCredential(wreg, { owner: OWNER, actor: "worker1", lifecycleUid: uid1, managerInstance: "smoke" });
+  const { credentialId: cred1b } = await ensureRootCredential(wreg, { owner: OWNER, actor: "worker1", lifecycleUid: uid1, managerInstance: "smoke" });
   check("C1: a successor root mint for the same lifecycle SUCCEEDS after the takeover (no wedge)",
     typeof cred1b === "string" && cred1b !== cred1, { cred1, cred1b });
   const head1b = await readLifecycleHeadForOperation(breg, OWNER, "worker1");

@@ -82,7 +82,7 @@ export function managerGateReads(deps: {
 
 /** The callout's hooks, as `startAuthCallout` and `calloutPermissions` take them. */
 export interface CalloutAuthority {
-  authorizeConnect: (t: ValidatedUserToken) => Promise<void>;
+  authorizeConnect: (t: ValidatedUserToken) => Promise<number>;
   resolvePluginChannelState: (space: string) => Promise<{ enabled: boolean }>;
   /** The callout's required native-key issuance recorder (SPEC 13.1 `natkey.`): create-only, then
    *  the same connect authority re-read before the minted JWT may leave. */
@@ -190,7 +190,7 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
     authorizeConnect: async (t) => {
       refuse();
       await connectArm(t);
-      await authorizeConnectCredential(await deps.reader(), t, Date.now);
+      return authorizeConnectCredential(await deps.reader(), t, Date.now);
     },
     recordIssuance: async (i) => {
       refuse();

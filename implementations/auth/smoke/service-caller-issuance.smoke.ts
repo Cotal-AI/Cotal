@@ -7,17 +7,18 @@ import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { mkdirSync } from "node:fs";
-import { generateKeyPair, exportJWK, SignJWT } from "jose";
+import { decodeJwt, generateKeyPair, exportJWK, SignJWT } from "jose";
+import { setTimeout as sleep } from "node:timers/promises";
 import { connect, credsAuthenticator, tokenAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
 import { authorizeServeGrant, compileContract, contractArtifactCanonicalBytes, contractDigest, contractStoreContext, credRowKey, epAuthBucket, epgateKey,
   invokeCommand, mintCreds, newIdentity, publishContractArtifact, recordSpecKey, RECORD_KINDS, resolveService, serveEndpoint,
-  setupSpaceStreams, singleDocumentClosure, SERVICE_ACCESS_TTL_SECONDS, type ServiceAuthorityRequest, type ServiceAuthorityResult, type ServiceRegistrationWitness } from "@cotal-ai/core";
+  mintLifecycleUid, setupSpaceStreams, singleDocumentClosure, SERVICE_ACCESS_TTL_SECONDS, type ServiceAuthorityRequest, type ServiceAuthorityResult, type ServiceRegistrationWitness } from "@cotal-ai/core";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { mintServiceCallerPayloadObserverCreds } from "../src/service-caller-payload-bootstrap.js";
 import { SERVICE_CALLER_PAYLOAD_FLOOR } from "../src/service-caller-payload.js";
 import { createHash } from "node:crypto";
-import { grantActor, findInteractiveActor, revokeActor, grantManagedActor } from "../src/ledger.js";
+import { AGENT_BEARER_TTL_SEC, grantActor, findInteractiveActor, revokeActor, grantManagedActor } from "../src/ledger.js";
 import { ensurePinnedIdp, loadOwnerSecret, saveAuthServiceInfo } from "../src/store.js";
 import { saveIdpSession } from "../src/login.js";
 import { serviceEndpointHostCall, type ServiceEndpointValues } from "../src/service-host-client.js";
@@ -25,6 +26,8 @@ import { deriveOwnerForIdpSubject } from "../src/derive.js";
 import { startAuthService, type AuthServiceHandle } from "../src/service-host.js";
 import { openAuthorityClient } from "../src/authority-client.js";
 import { readNativeIssuance } from "../src/native-issuance.js";
+import { openLifecycleRegistry } from "../src/lifecycle-registry.js";
+import { ensureRootCredential, ROOT_CREDENTIAL_TTL_MS } from "../src/root-credential.js";
 import { checks } from "./_service-custody-fixture.js";
 
 const baseline = process.argv.includes("--baseline"), second = process.argv.includes("--second"), cli = process.argv.includes("--cli"), c = checks(), rid = () => randomBytes(16).toString("hex");
@@ -70,10 +73,10 @@ try {
     saveIdpSession(cliHome, `${origin}/api/auth`, { token: "session-human", expiresAt: Math.floor(Date.now() / 1000) + 600, sub: "human" });
   }
   const ownerCli = (positionals: string[], values: ServiceEndpointValues, showDiagnosis?: (lines: string[]) => void) => serviceEndpointHostCall(clientDir, a.space, positionals, values, showDiagnosis);
-  const post = async (path: string, body: unknown) => {
+  const post = async (path: string, body: unknown, allowedStatus = 0) => {
     const r = await fetch(`${service!.url}${path}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${service!.cap}` }, body: JSON.stringify(body) });
     const out = await r.json() as Record<string, any>;
-    if (!r.ok) throw new Error(`${path}: HTTP ${r.status} ${out.error ?? out.reason ?? "refused"}`);
+    if (!r.ok && r.status !== allowedStatus) throw new Error(`${path}: HTTP ${r.status} ${out.error ?? out.reason ?? "refused"}`);
     return out;
   };
   let host = service.serviceEndpointHost!;
@@ -156,6 +159,47 @@ try {
   // Baseline seeds the already-existing native policy syntax, not substitute broker permissions.
   // Fixed acceptance uses the controlled host append below instead.
   const authKv = await new Kvm(admin.nc).open(epAuthBucket(a.space));
+  const issuanceFor = async (nonce: string) => {
+    const matched = [];
+    for await (const k of await authKv.keys("natkey.>")) {
+      const issued = await readNativeIssuance(authKv, k.slice("natkey.".length));
+      if (issued?.connId === nonce) matched.push(issued);
+    }
+    assert.equal(matched.length, 1);
+    return matched[0]!;
+  };
+  if (!baseline) {
+    const registry = await openLifecycleRegistry(admin.nc, a.space);
+    for (const arm of ["agent", "human"] as const) {
+      for (const edge of ["near", "outside"] as const) {
+        const actor = `root_${arm}_${edge}`, lifecycleUid = mintLifecycleUid(), ttlSec = AGENT_BEARER_TTL_SEC;
+        const grant = { owner, actor, lifecycleUid, scope: [], allowSubscribe: [], allowPublish: [] };
+        const actorToken = rid();
+        if (arm === "agent") grantManagedActor(stateDir, { ...grant, custody: { kind: "foreground" }, tokenHash: createHash("sha256").update(actorToken).digest("hex") });
+        else grantActor(stateDir, grant);
+        const remaining = edge === "near" ? 45_000 : arm === "agent" ? 120_000 : 31 * 86_400_000;
+        const { credentialId, expiresAtMs } = await ensureRootCredential(registry, { owner, actor, lifecycleUid, managerInstance: "fixture",
+          now: () => Date.now() - ROOT_CREDENTIAL_TTL_MS + remaining });
+        const rootKey = credRowKey(lifecycleUid, credentialId);
+        const before = (await authKv.get(rootKey))!.revision;
+        const exchanged = await post("/exchange", { actor, ttlSec, ...(arm === "agent" ? { owner, actorToken } : { idpToken }) });
+        const bearer = decodeJwt(exchanged.token) as { exp: number; iat: number; act: { credentialId: string } };
+        const nonce = rid();
+        const nc = await connect({ servers: fx.servers, name: nonce, inboxPrefix: `_INBOX_${nonce}`, reconnect: false, timeout: 5000,
+          authenticator: [credsAuthenticator(enc.encode(a.sentinelCreds)), tokenAuthenticator(exchanged.token)] });
+        connections.push(nc);
+        await nc.flush();
+        const receipt = await issuanceFor(nonce), after = (await authKv.get(rootKey))!.revision;
+        const expected = edge === "near" ? Math.floor(expiresAtMs / 1000) : bearer.iat + ttlSec;
+        c.check(`${arm} exchange ${edge === "near" ? "in the final minute caps bearer and native JWT at the unchanged root" : "outside the final minute keeps the requested bearer and native JWT lifetime"}`,
+          bearer.act.credentialId === credentialId && exchanged.exp === expected && bearer.exp === expected && receipt.exp === expected
+          && receipt.credentialId === credentialId && receipt.lifecycleUid === lifecycleUid
+          && (edge === "outside" && arm === "agent" ? after > before : after === before),
+          { expected, bearer: bearer.exp, native: receipt.exp, before, after });
+        await nc.close();
+      }
+    }
+  }
   let grantId = rid();
   if (baseline) {
     await authKv.create(`servicepolicy.${grantee.lifecycleUid}`, enc.encode(JSON.stringify({ v: 1, accountPublicKey: a.accountPublicKey, space: a.space, grantee, grants: [{
@@ -266,31 +310,45 @@ try {
       await closeFlight;
       c.check(`${boundary} during final actual SYS observation denies native JWT release`, observations >= 2 && refused && runs === expectedRuns);
     } else {
-    if (process.argv.includes("--split-pair")) {
+    const finiteApproval = process.argv.includes("--approval-deadline");
+    if (process.argv.includes("--split-pair") || finiteApproval) {
       const key = epgateKey(endpoint, instanceId), initial = (await authKv.get(key))!;
       const row = JSON.parse(new TextDecoder().decode(initial.value));
       const rootKey = credRowKey(witness.principal.lifecycleUid, witness.rootCredentialId);
       const root = (await authKv.get(rootKey))!, policy = (await authKv.get(`servicepolicy.${grantee.lifecycleUid}`))!;
-      const mirror = Math.floor(Date.now() / 1000) + 30;
-      assert.ok(mirror < row.serviceAuthority.rootExpiresAt);
-      assert.ok(mirror * 1000 < JSON.parse(new TextDecoder().decode(root.value)).exp);
-      // Load the persisted image of an interrupted pair. Keep the already admitted responder up.
-      const split = await authKv.update(key, enc.encode(JSON.stringify({ ...row, serviceAuthority: { ...row.serviceAuthority, rootExpiresAt: mirror } })), initial.revision);
+      const deadline = Math.floor(Date.now() / 1000) + 30;
+      assert.ok(deadline < row.serviceAuthority.rootExpiresAt);
+      assert.ok(deadline * 1000 < JSON.parse(new TextDecoder().decode(root.value)).exp);
+      // Set only an owned fixture deadline. Keep the already admitted responder up.
+      const bound = finiteApproval ? { approvalExpiresAt: deadline } : { rootExpiresAt: deadline };
+      const split = await authKv.update(key, enc.encode(JSON.stringify({ ...row, serviceAuthority: { ...row.serviceAuthority, ...bound } })), initial.revision);
       const nonce = rid();
       try {
-        assert.equal((await invoke("caller", grantee.lifecycleUid, nonce)).reply.ok, true);
-        const matched = [];
-        for await (const k of await authKv.keys("natkey.>")) {
-          const issued = await readNativeIssuance(authKv, k.slice("natkey.".length));
-          if (issued?.connId === nonce) matched.push(issued);
+        const activate = request("activate", { witness });
+        if (finiteApproval) {
+          const limited = await authority(activate);
+          assert.equal(limited.state, "credential");
+          if (limited.state !== "credential") throw new Error("expected finite approval material");
+          c.check("service access and renewal proof both expire at the earlier approval deadline",
+            limited.accessExpiresAt === deadline && limited.renewalExpiresAt === deadline
+            && decodeJwt(limited.accessBearer).exp === deadline && decodeJwt(limited.renewalProof).exp === deadline);
         }
-        const [record] = matched;
-        c.check("a fresh caller on a split service pair invokes once and its native JWT ends at the earlier mirror",
-          matched.length === 1 && record?.lifecycleUid === grantee.lifecycleUid && record.exp === mirror
-          && record.iat + SERVICE_ACCESS_TTL_SECONDS > mirror && runs === expectedRuns + 1
+        assert.equal((await invoke("caller", grantee.lifecycleUid, nonce)).reply.ok, true);
+        const record = await issuanceFor(nonce);
+        c.check(`a fresh caller invokes once and its native JWT ends at the earlier ${finiteApproval ? "approval deadline" : "service mirror"}`,
+          record.lifecycleUid === grantee.lifecycleUid && record.exp === deadline
+          && record.iat + SERVICE_ACCESS_TTL_SECONDS > deadline && runs === expectedRuns + 1
           && (await authKv.get(rootKey))?.revision === root.revision && (await authKv.get(key))?.revision === split
           && (await authKv.get(`servicepolicy.${grantee.lifecycleUid}`))?.revision === policy.revision,
-          { mirror, jwtExpiresAt: record?.exp, runs });
+          { deadline, jwtExpiresAt: record?.exp, runs });
+        if (finiteApproval) {
+          await sleep(Math.max(0, deadline * 1000 + 200 - Date.now()));
+          const expired = await post("/service-endpoint-authority", { request: activate, proof: { kind: "idp", token: idpToken } }, 409);
+          const permitted = await invoke("caller", grantee.lifecycleUid!).then(r => r.reply.ok, () => false);
+          c.check("after the approval deadline new activation and caller invocation refuse without renewing either root row",
+            expired.state === "denied" && expired.reason === "expired" && !permitted && runs === expectedRuns + 1
+            && (await authKv.get(rootKey))?.revision === root.revision && (await authKv.get(key))?.revision === split);
+        }
       } finally {
         await authKv.update(key, initial.value, split);
       }
