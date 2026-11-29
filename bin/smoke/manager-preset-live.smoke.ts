@@ -27,6 +27,7 @@
  * Run: pnpm smoke:manager-preset:live
  */
 import { spawn as spawnProc, spawnSync, type ChildProcess } from "node:child_process";
+import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -51,7 +52,7 @@ process.env.XDG_CONFIG_HOME = xdg;
 const { isReachable, parseCommandArgs, registry } = await import("@cotal-ai/core");
 type Command = import("@cotal-ai/core").Command;
 type LocalProcess = import("@cotal-ai/workspace").LocalProcess;
-const { findMesh, identityRecord, isCommandFailure, MAX_IDLE_EXIT_SECONDS, publishServiceIdleExit, readServiceIdleExit, recordMesh, removeMesh, spaceKey, validateServiceAdapterPaths } = await import("@cotal-ai/workspace");
+const { assertRecordIdentity, canonicalLocalProcessPath, findMesh, identityRecord, isCommandFailure, MANAGER_PIDFILE, MANAGER_SHUTDOWN_INTENT, MAX_IDLE_EXIT_SECONDS, publishServiceIdleExit, readServiceIdleExit, readServiceStopRequest, recordMesh, removeMesh, spaceKey, stopReservationPath, validateServiceAdapterPaths } = await import("@cotal-ai/workspace");
 const { managerServiceChild } = await import("../../implementations/manager/src/service-child.js");
 const { serviceInstanceStore, serviceInstances } = await import("../../implementations/cli/src/lib/service-instances.js");
 const { serviceDefinitionStore } = await import("../../implementations/cli/src/lib/service-definitions.js");
@@ -257,6 +258,70 @@ function malformedRosterStart(space: string): void {
 }
 
 const started: ChildProcess[] = [];
+async function interruptedStopAfterReboot(space: string): Promise<void> {
+  const store = serviceInstanceStore(space), start = ["manager", "start", "--space", space, "--runtime", "pty"];
+  const stop = ["manager", "stop", "--space", space, "--yes", "--with-agents", "--json"];
+  const current = () => serviceInstances(space, "manager")[0];
+  const ready = async () => {
+    const child = spawnProc(process.execPath, ["--import", TSX_LOADER, BIN, ...start, "--foreground"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+    started.push(child);
+    let output = "";
+    for (const stream of [child.stdout, child.stderr]) stream.on("data", (data) => { output = (output + data).slice(-4000); });
+    const done = new Promise((resolve) => child.once("exit", (code) => resolve(code)));
+    for (let i = 0; i < 300 && child.exitCode === null && child.signalCode === null; i++) {
+      if (current()?.record.value.state === "running") return { child, done };
+      await sleep(100);
+    }
+    assert.fail(`foreground manager did not reach readiness: ${output}`);
+  };
+  let original: import("@cotal-ai/workspace").ProcessIdentityRecord | undefined;
+  try {
+    const first = await ready();
+    const initial = current()!;
+    original = initial.record.value.process!;
+    assert.equal(assertRecordIdentity(original).kind, "match");
+    const interrupt = join(root, "interrupt-stop.cjs");
+    // The CLI publishes the actual handoff and intent before it sends SIGTERM. Cut the owned child at
+    // that signal boundary so it cannot return a native stop receipt.
+    writeFileSync(interrupt, `const kill = process.kill.bind(process); process.kill = (pid, signal) => kill(pid, pid === ${original.pid} && signal === "SIGTERM" ? "SIGKILL" : signal);`);
+    const cut = spawnSync(process.execPath, ["--require", interrupt, "--import", TSX_LOADER, BIN, ...stop], { cwd: root, env, encoding: "utf8", timeout: 30_000 });
+    const retained = current()!;
+    const context = { ...retained.record.value, stateDirectory: store.directory()! };
+    const request = readServiceStopRequest(context);
+    const marker = stopReservationPath(canonicalLocalProcessPath(MANAGER_PIDFILE, { root, space }));
+    const intent = canonicalLocalProcessPath(MANAGER_SHUTDOWN_INTENT, { root, space });
+    check("an interrupted native stop leaves its published request, reservation, and intent",
+      cut.status === 3 && JSON.parse(cut.stdout).error?.code === "OPERATION_UNKNOWN" && retained.record.value.state === "stopping"
+      && request?.requestId === retained.record.value.requestId && existsSync(marker) && existsSync(intent), out(cut));
+    assert.ok(first.child.exitCode !== null || await Promise.race([first.done.then(() => true), sleep(5000).then(() => false)]));
+    const refused = cotal([...start, "--json"]);
+    check("the same boot still refuses a replacement and leaves the interrupted stop intact",
+      refused.status === 2 && JSON.parse(refused.stdout).error?.code === "LIFECYCLE_BLOCKED" && current()?.hash === retained.hash, out(refused));
+    // Age only the private instance's boot ID, without rebooting the machine that runs the suite.
+    const { host } = retained.record.value;
+    assert.ok(host.platform !== "win32");
+    store.commit(retained.name, retained, { ...retained.record.value, host: { ...host, boot: randomUUID() } });
+    const statusArgs = ["manager", "status", "--instance", initial.name, "--space", space, "--json"];
+    const prior = cotal(statusArgs);
+    check("the saved process is recognized as a previous-boot Manager without a native stop receipt",
+      prior.status === 0 && JSON.parse(prior.stdout).result?.observedProcess === "previous-boot" && JSON.parse(prior.stdout).result?.nativeStop === null, out(prior));
+    const restarted = await ready();
+    const result = JSON.parse(cotal(statusArgs).stdout).result;
+    check("the next foreground Manager start serves under a new launch without claiming the old stop returned",
+      result?.observedProcess === "running" && result.readinessObservation === "endpoint-serving" && result.launchRequestId !== initial.record.value.launchRequestId
+      && result.nativeStop === null && !readServiceStopRequest(context) && !existsSync(marker) && !existsSync(intent), result);
+    const cleanStop = cotal(stop);
+    check("the replacement accepts a new native stop", cleanStop.status === 0 && current()?.record.value.nativeStop?.nativeStop === "returned", out(cleanStop));
+    assert.ok(await Promise.race([restarted.done.then(() => true), sleep(5000).then(() => false)]));
+  } finally {
+    // This cell owns this preset instance. Do not leave it or its retained artifacts in the broker fixture.
+    const final = current();
+    const target = final?.record.value.process;
+    for (const pin of [original, target]) if (pin && assertRecordIdentity(pin).kind === "match") process.kill(pin.pid, "SIGKILL");
+    if (final) store.commit(final.name, final, undefined);
+    cotal(["service", "remove", "manager", "--space", space, "--yes"]);
+  }
+}
 let stackUp = false;
 /** An unreadable instance record a cell plants; teardown removes it so the final down can run. */
 let planted: string | undefined;
@@ -304,6 +369,7 @@ try {
       cotal(stopManager);
       cotal(["service", "remove", "manager", "--space", SPACE, "--yes"]);
     }
+    await interruptedStopAfterReboot(SPACE);
     const add = cotal(["service", "add", "mgr", "--preset", "manager", "--space", SPACE, "--root", root, "--runtime", "pty", "--roster", roster]);
     check("service add saves the manager preset with its roster", add.status === 0, out(add));
     const fg = spawnProc(process.execPath, ["--import", TSX_LOADER, BIN, "service", "start", "mgr", "--space", SPACE, "--foreground"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
