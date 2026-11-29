@@ -39,6 +39,7 @@ export function nativeStub(scenario) {
         state.appApplies = [...(state.appApplies ?? []), { explicit: args.explicit }];
         return state.appUpdate ?? { phase: "unconfigured" };
       }
+      if (command === "move_to_applications") { state.updateMoves = [...(state.updateMoves ?? []), args]; return null; }
       if (command === "app_update_download") { state.appDownloads = (state.appDownloads ?? 0) + 1; return state.appUpdate = { phase: "ready", version: state.appUpdate.version }; }
       if (command === "first_paint") { state.paintReports = (state.paintReports ?? 0) + 1; return state.startedHidden ? false : true; }
       if (command === "plugin:deep-link|get_current") return state.link ? [state.link] : null;
@@ -591,6 +592,15 @@ export const scenarios = [
       await page.click('#restart-update');
       assert.equal(await page.evaluate(() => window.__renderState.appApplies.at(-1).explicit), true);
     } },
+  { name: "mac-update-disk-image", state: { installed: true, signedIn: true, connected: true, autoUpdates: false, appUpdate: { phase: "available", version: "0.161.0", moveRequired: true } },
+    act: async page => { await page.click("#view-settings"); await page.click("#check-updates"); }, expect: async page => {
+      assert.match(await page.locator("#settings-update-summary").textContent(), /disk image/);
+      assert.equal(await page.locator("#restart-update").isVisible(), false);
+      assert.equal(await page.locator("#settings-download-row").isVisible(), false);
+      await page.getByRole("button", { name: "Move to Applications" }).click();
+      assert.deepEqual(await page.evaluate(() => window.__renderState.updateMoves), [{ forUpdate: true }]);
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies ?? []), []);
+    } },
 
   ...["available", "current", "failed", "notify-off", "pending", "native-error", "policy-error"].map(mode => ({
     name: `installer-only-${mode}`,
@@ -628,7 +638,13 @@ export const scenarios = [
       assert.equal(await page.locator("#settings-update-summary").getAttribute("data-update-state"), phase === "unconfigured" ? null : phase === "off" ? "available" : phase);
       assert.equal(await page.locator("#update-preference-label").textContent(), phase === "unconfigured" ? "Notify me about updates" : "Install updates automatically");
       assert.equal(await page.locator("#update-preference").isChecked(), phase !== "off");
-      if (phase === "off") { assert.match(await page.locator("#settings-update-summary").textContent(), /Automatic updates are off/); assert.equal(await page.evaluate(() => window.__renderState.appDownloads ?? 0), 0); }
+      if (phase === "off") {
+        assert.match(await page.locator("#settings-update-summary").textContent(), /Automatic updates are off/);
+        assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies ?? []), []);
+        assert.equal(await page.locator("#settings-download-row").isVisible(), false);
+        await page.getByRole("button", { name: "Restart to update" }).click();
+        assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies), [{ explicit: true }]);
+      }
       if (phase === "preparing") {
         assert.equal(await page.locator("#settings-update-summary").textContent(), "The newest release is still being prepared.");
         assert.equal(await page.evaluate(() => window.__renderState.trayUpdate ?? null), null);
