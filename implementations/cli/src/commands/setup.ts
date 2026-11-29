@@ -1362,10 +1362,8 @@ async function setUpClients(space: string, narrate: boolean, interactive: boolea
   return { ran, problems };
 }
 
-/** Run every installed client provider's refresh, so the entries an earlier setup wrote in each
- *  application run this cotal. `cotal update` calls it once the operator extensions are current, since
- *  a client provider ships in one. Returns completed refreshes. A caller that handles individual
- *  failures can continue with the other clients. */
+/** Refresh existing client entries after updating their provider extensions. Return completed refreshes.
+ * Without a failure handler, the first provider error stops the refresh. */
 export async function refreshClientInstalls(onFailure?: (problem: string) => void): Promise<string[]> {
   const lines: string[] = [];
   for (const name of extensionNames("client-setup")) {
