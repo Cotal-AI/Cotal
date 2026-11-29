@@ -1,5 +1,46 @@
 # cotal-ai
 
+## 0.185.2
+
+### Patch Changes
+
+- 510eabf: When a daemon starts with an unreadable computer name, its status now points the name repair at that daemon's home.
+- b205399: On Linux, daemon name and space lookups now point back to the running daemon when the caller uses a different runtime directory, instead of suggesting a second start.
+- effd904: When a service connection or status read names an unregistered space, suggest the selected daemon's space inventory and preserve the requested output format.
+- d054181: Distinguish a missing daemon service registration request from one that cannot be read or parsed. Do not suggest registering again when the saved state is damaged.
+- af53dea: Report why a computer could not start a Manager for a space and which action can help, without sending private diagnostics.
+- 109b352: Use the same npm selection for update checks and connector setup, and keep the daemon's update schedule running if npm is unavailable.
+- 782efc2: Direct service and registration commands to the running daemon's Linux runtime when it is already serving the selected home. Keep the explicit daemon home in the start advice when registration finds no daemon.
+- cb3afdc: Windows setup opens in front of a Cotal window that is already open, then lets another window cover it.
+- 9c114c5: The installation guide explains which folder Windows desktop setup remembers after a silent uninstall and how to clear that record.
+- Updated dependencies [05dcb02]
+- Updated dependencies [294227a]
+- Updated dependencies [94b65d8]
+- Updated dependencies [3c7946d]
+- Updated dependencies [4e0a555]
+- Updated dependencies [3971f21]
+- Updated dependencies [799617f]
+- Updated dependencies [b3160b8]
+- Updated dependencies [6fcfd50]
+- Updated dependencies [a9267f7]
+- Updated dependencies [6c38345]
+- Updated dependencies [af53dea]
+- Updated dependencies [109b352]
+- Updated dependencies [bc98182]
+- Updated dependencies [5d4ad53]
+- Updated dependencies [003db70]
+- Updated dependencies [fb57ecd]
+  - @cotal-ai/auth@0.185.2
+  - @cotal-ai/cli@0.185.2
+  - @cotal-ai/manager@0.185.2
+  - @cotal-ai/workspace@0.185.2
+  - @cotal-ai/core@0.185.2
+  - @cotal-ai/runtime@0.185.2
+  - @cotal-ai/connector-core@0.185.2
+  - @cotal-ai/delivery@0.185.2
+  - @cotal-ai/registry@0.185.2
+  - @cotal-ai/seat@0.185.2
+
 ## 0.185.1
 
 ### Patch Changes
