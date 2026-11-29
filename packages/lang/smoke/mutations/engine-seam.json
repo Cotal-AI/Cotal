@@ -990,7 +990,7 @@
     {
       "name": "the host answers an append before the store has recorded it",
       "file": "packages/lang/src/engine/bridge.ts",
-      "find": "      void seam.store.append(m.entry).then(\n        () => toThread({ kind: \"answer\", seq: m.seq, ok: true, value: undefined } satisfies ToThread),\n        (e: unknown) => toThread({ kind: \"answer\", seq: m.seq, ok: false, error: flatten(e) } satisfies ToThread),\n      );",
+      "find": "      void seam.store.append(m.entry).then(\n        () => toThread({ kind: \"answer\", seq: m.seq, ok: true, value: undefined } satisfies ToThread),\n        (e: unknown) => toThread({ kind: \"answer\", seq: m.seq, ok: false,\n          error: flatten(e, m.entry.kind === \"turn\" && m.entry.state === \"settled\") } satisfies ToThread),\n      );",
       "replace": "      void seam.store.append(m.entry).catch(() => {});\n      toThread({ kind: \"answer\", seq: m.seq, ok: true, value: undefined } satisfies ToThread);",
       "expectRed": "a step's pending half is durable in the host BEFORE its effect fires, and its settled half after",
       "completionMarker": "ok every effect was serviced by the host's own handler instance",
