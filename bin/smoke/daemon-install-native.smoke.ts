@@ -1737,8 +1737,10 @@ function windowsHomeDecisions(base: string, shellHome: string): void {
 function windowsRegistryLayers(base: string, profile: string, redirected: NodeJS.ProcessEnv): void {
   const machine = { ...absentWindowsHomeValues(), COTAL_HOME: join(base, "machine-home") };
   const user = { ...absentWindowsHomeValues(), COTAL_HOME: join(base, "user-home") };
+  const machineShell = { COTAL_HOME: machine.COTAL_HOME };
+  const userShell = { COTAL_HOME: user.COTAL_HOME };
   const machineAccount = parseWindowsHome(windowsHomeJson(profile, machine));
-  check("N10 matching machine home is allowed", machineAccount?.cotalHome === machine.COTAL_HOME && decideHome(machine, machineAccount) === undefined);
+  check("N10 matching machine home is allowed", machineAccount?.cotalHome === machine.COTAL_HOME && decideHome(machineShell, machineAccount) === undefined);
   const machineRefusal = decideHome(redirected, machineAccount);
   check("N10 mismatched machine home prints a working assignment", machineRefusal?.code === "CONFLICT" && machineRefusal.message.includes(machine.COTAL_HOME)
     && applyPrintedPowershell(redirected, machineRefusal.remedy ?? "")?.COTAL_HOME === machine.COTAL_HOME && remedyAccepted(redirected, machineAccount, machineRefusal));
@@ -1752,7 +1754,7 @@ function windowsRegistryLayers(base: string, profile: string, redirected: NodeJS
   check("N10 registry local app data stays unknown even with both home overrides", mixed === undefined && decideHome(redirected, mixed) === undefined);
   const userAccount = parseWindowsHome(windowsHomeJson(profile, machine, user));
   check("N10 user home overrides the machine home", userAccount?.cotalHome === user.COTAL_HOME
-    && decideHome(user, userAccount) === undefined && decideHome(machine, userAccount)?.message.includes(user.COTAL_HOME) === true);
+    && decideHome(userShell, userAccount) === undefined && decideHome(machineShell, userAccount)?.message.includes(user.COTAL_HOME) === true);
 }
 
 /** Both parents exist, but neither spelling has a Cotal child to resolve. */
