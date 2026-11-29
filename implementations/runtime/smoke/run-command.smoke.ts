@@ -545,10 +545,17 @@ const takeoverRun = startedId()!;
   c("and the reason names the handle and the rule, so an operator knows what to write instead",
     refused !== undefined && refused.message.includes("is not in this run's roster") && refused.message.includes("dev#u"),
     refused?.message?.slice(0, 200));
+  const next = `cotal run show ${aid} --local --space ${SPACE} --server '${servers}'`;
   c("the start reports the recorded failure as failed OPERATION_FAILED, exit 5, naming the run and its local read",
     isCommandFailure(refused) && refused.outcome === "failed" && refused.code === "OPERATION_FAILED" && exitCode(refused.outcome, refused.code) === 5
-      && refused.message.startsWith(`run ${aid} failed`) && refused.remedy === `read its recorded failure with cotal run show ${aid} --local`,
+      && refused.message.startsWith(`run ${aid} failed`) && refused.remedy === `read its recorded failure with \`${next}\``,
     refused);
+  const [, alias, ...args] = isCommandFailure(refused) && refused.remedy === `read its recorded failure with \`${next}\``
+    ? execFileSync("bash", ["-c", `printf '%s\\0' ${next}`], { encoding: "utf8" }).split("\0").slice(0, -1) : [];
+  const run = alias && findCommand(registry.all<Command>("command"), alias);
+  reset();
+  if (run) await runWorkflow(parseCommandArgs(run, args));
+  c("the printed journal read retrieves the recorded failure without injected target flags", !!run && captured().includes(aid) && captured().includes("is not in this run's roster"), captured());
 }
 
 // A failure with a language code is named by that code's catalog title, not by its recorded text.
