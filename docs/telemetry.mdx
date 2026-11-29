@@ -70,10 +70,12 @@ event records the code without collecting the stream message or stack. If `up` r
 legacy membership store, the local error target names the space; the reported message omits its name.
 When a startup mode conflicts with the space's existing user authentication, the CLI names the state directory locally. The command event reports `CONFLICT` without the message or stack.
 When `run validate`, `run plan` or `run simulate` rejects an invalid cotal-lang program, the command event reports `refused` and, at the regular level, `SCHEMA_INVALID`. The source path and validation findings stay in the local report.
+When `doctor auth` reports a credential finding with `OPERATION_FAILED`, regular telemetry records the code. The finding, renewal owner and local report stay on the machine.
 When a subscription falls outside `allowSubscribe`, the local diagnostic names the channels. The event
 reports the mismatch without the subscription or the allowed channels.
 When a service preset has never started, its refusal names the space locally. Telemetry records the
 code without the message or stack, including when `manager logs` names a missing log file.
+If a service exits before readiness and the CLI quotes its last log line, the event keeps the outcome and error code but omits the message and stack. This also applies when a restart reports the failed replacement.
 The space and PID also stay local when a service command cannot control a process started by `up` or `supervise`.
 When a separately started service blocks `up`, its name, PID and instance ID stay in the local refusal. When a saved service blocks shutdown of a legacy stack, its name, instance ID and process details also stay local. The command event keeps the refusal code.
 When another operation holds the stack's maintenance lock, the CLI shows its PID locally. The command event omits the diagnostic message and stack when the holder is known.
