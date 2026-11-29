@@ -745,6 +745,14 @@ try {
       rowOf("models-unlisted")?.supported === false &&
       every.env.warnings.filter((w) => w.code === "MODEL_CATALOG_UNREADABLE").map((w) => w.target.agent).join() === "models-broken",
     { status: every.run.status, stdout: every.run.stdout.slice(-900) });
+  const partialPlain = await cotal(["models", "--plain", "--space", space, "--server", SERVERS], root1);
+  const answer = /Answering manager: +(\S+)/.exec(partialPlain.stdout)?.[1];
+  const other = /Not asked: +(\S+)/.exec(partialPlain.stdout)?.[1];
+  check("a partial plain catalog keeps its presentation on both manager follow-ups", partialPlain.status === 4 &&
+    (answer === IID1 || answer === mixedManagerId) && other === (answer === IID1 ? mixedManagerId : IID1) &&
+    partialPlain.stdout.includes(`cotal models --space ${space} --plain --server ${SERVERS} --on ${other}`) &&
+    partialPlain.stdout.includes(`cotal models --space ${space} --plain -H <application> --refresh --server ${SERVERS} --on ${answer}`), strip(partialPlain.stdout).slice(-900));
+  check("the plain launch-defaults command reads the catalog's space", partialPlain.stdout.includes(`cotal cfg --space ${space} --plain`), strip(partialPlain.stdout).slice(-900));
   const unlistedHuman = await cotal(["models", "--harness", "models-unlisted", "--refresh", "--space", space, "--server", SERVERS], root1);
   mustHaveRun(unlistedHuman, "`models --harness models-unlisted`");
   const otherManager = /Not asked: +(\S+)/.exec(strip(unlistedHuman.out))?.[1];
