@@ -624,7 +624,9 @@ async function checkPackageLockCellsAndUpgrade(
       const dashboardOpts = { cwd: dashboardRoot, env: { ...upgradeEnv, NO_COLOR: "1" }, timeout: 60_000 };
       const dashboardCli = (args: string[]) => runGlobalCli(upgradeCase.globalPrefix, args, dashboardOpts);
       const startForeground = (args: string[]) => {
-        const child = spawn(process.execPath, [globalCliEntry(upgradeCase.globalPrefix), ...args], {
+        const target = globalCliEntry(upgradeCase.globalPrefix);
+        const [file, ...argv] = process.platform === "win32" ? [process.execPath, target, ...args] : [target, ...args];
+        const child = spawn(file!, argv, {
           cwd: dashboardOpts.cwd, env: dashboardOpts.env, stdio: ["ignore", "pipe", "pipe"],
         });
         let output = "";
