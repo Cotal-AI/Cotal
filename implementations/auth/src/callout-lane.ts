@@ -125,7 +125,7 @@ export async function openCalloutLane(options: CalloutLaneOptions): Promise<Call
   };
   try {
     const open = async (label: string, grants: (connId: string) => { publish: string[]; subscribe: string[] }) => {
-      const client = await openAuthorityClient({ server, space, dataAccount, label, grants, log, onRenewalFailure: () => end(`${label} credential renewal`) });
+      const client = await openAuthorityClient({ server, space, dataAccount, label, grants, log, requestSafeRenewal: true, onRenewalFailure: () => end(`${label} credential renewal`) });
       clients.push(client);
       return client;
     };
@@ -168,11 +168,18 @@ export async function openCalloutLane(options: CalloutLaneOptions): Promise<Call
     throw e;
   }
 
-  // Any loss of a store connection ends this lane: it never rides a disconnect while answering,
-  // because a connect it cannot read the ledger for would be denied rather than routed on.
+  // NATS marks the deliberate credential reconnect before its one expected disconnect.
+  // Requests wait for that reconnect, but a store loss or failed renewal ends the lane.
   for (const c of clients) {
     void (async () => {
-      for await (const s of c.nc.status()) if (s.type === "disconnect") end("its store connection");
+      let planned = false;
+      for await (const s of c.nc.status()) {
+        if (s.type === "forceReconnect") planned = true;
+        if (s.type === "disconnect") {
+          if (!planned) end("its store connection");
+          planned = false;
+        }
+      }
     })();
     void c.nc.closed().then(() => end("its store connection"));
   }

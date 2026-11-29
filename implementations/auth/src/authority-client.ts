@@ -29,6 +29,7 @@
 import { jwtAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { decode, encodeUser } from "@nats-io/jwt";
 import { fromPublic } from "@nats-io/nkeys";
+import { requestSafeReconnect } from "@cotal-ai/core";
 import { armRenewal, jitteredBackoffMs, nativeNkeySigner, epRequestObservationFilter, EpEnvelopeError, admissionBucket, dialerFor, sessionsBucket, assertInboxConnId, endpointToken, epAuthBucket, epcStreamName, epfStreamName, newIdentity, recordsBucket, retirementFrontierStreams, spacePrefix, assertPoolToken, principalTags, principalKey, remoteManagerRegistrationProof, assertLifecycleToken, epcredFamilyPrefix, epgateKey, eprepairKey, GOVERN_HEAD, RECORD_KINDS, recordAtomicKey, recordSpecKey, recordStatusKey, BASELINE_LIFECYCLE_ENDPOINT, epCallerGrantRows, instanceOnlyManagerCapabilities, type EpCaller, type PlaneConnTuple } from "@cotal-ai/core";
 import { chatAuthorityWriteSubjects } from "./chat-session-store.js";
 import { authConnectReaderGrants, openConnectReader, type ConnectReader } from "./connect-reader.js";
@@ -513,6 +514,8 @@ export interface AuthorityClientOpts {
    *  this to down itself immediately — renewal failure is a fail-closed boundary NOW, never
    *  "at the old credential's eventual expiry". */
   onRenewalFailure?: () => void;
+  /** Keep new requests queued until a planned renewal reconnect has finished. */
+  requestSafeRenewal?: boolean;
   /** Renew by REPLACEMENT: at the renewal point the client calls this instead of re-minting and
    *  reconnecting, and its owner opens and proves a successor before it retires this one. The
    *  supervised reader uses it, because an in-place reconnect leaves the reader unproved, and every
@@ -656,18 +659,22 @@ export async function openAuthorityClient(opts: AuthorityClientOpts): Promise<Au
   let nc: NatsConnection;
   let cancelRenewal: (() => void) | undefined;
   let renewing = !(uninterrupted || invocation);
+  const renewalFailed = (e: unknown): void => {
+    if (!renewing) return;
+    opts.log(`${opts.label}: credential renewal FAILED (${(e as Error)?.message ?? String(e)}) - failing closed NOW (fail-closed renewal boundary)`);
+    opts.onRenewalFailure?.();
+  };
   const armRenewalFor = (jwt: string): void => {
     if (!renewing) return;
     const fire = opts.onRenewalDue ?? ((): void => void renew().then(
       (fresh) => {
         if (!renewing) return;
         currentJwt = fresh;
-        if (!opts.noReconnect && nc) void swapWhenQuiet(nc);
+        if (!opts.noReconnect && nc) void swapWhenQuiet(nc, opts.requestSafeRenewal).catch(renewalFailed);
         armRenewalFor(fresh);
       },
       (e) => {
-        opts.log(`${opts.label}: credential renewal FAILED (${(e as Error)?.message ?? String(e)}) - failing closed NOW (fail-closed renewal boundary)`);
-        opts.onRenewalFailure?.();
+        renewalFailed(e);
         armRenewalFor(currentJwt);
       },
     ));
@@ -752,10 +759,11 @@ const QUIET_SWAP_WAIT_MS = 30_000;
  *  a cleanup read) waits out its whole timeout; requests made during the reconnect are queued and
  *  sent on the new connection. A connection that is never idle inside the wait is swapped anyway:
  *  the broker would otherwise close it at expiry with every request in flight. */
-async function swapWhenQuiet(nc: NatsConnection): Promise<void> {
+async function swapWhenQuiet(nc: NatsConnection, requestSafe = false): Promise<void> {
   const until = Date.now() + QUIET_SWAP_WAIT_MS;
   while (requestsInFlight(nc) > 0 && Date.now() < until) await new Promise((r) => setTimeout(r, 10));
-  await nc.reconnect().catch(() => {});
+  if (requestSafe) await requestSafeReconnect(nc);
+  else await nc.reconnect().catch(() => {});
 }
 
 export interface SupervisedConnectReader {
