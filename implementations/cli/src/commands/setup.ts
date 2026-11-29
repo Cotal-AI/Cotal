@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import * as p from "../lib/prompts.js";
-import { parseCommandArgs, registry, token, writePrivateRecord, type ClientSetupProvider, type Command, type Connector, type ConnectorAssist, type ConnectorSetupAction, type ConnectorSetupProvider, type ConnectorShareSetupInput, type ConnectorSkillsSetupInput, type FlagSpec, type FlagValues, type ParsedArgs, type RuntimeProvider } from "@cotal-ai/core";
+import { parseCommandArgs, registry, writePrivateRecord, type ClientSetupProvider, type Command, type Connector, type ConnectorAssist, type ConnectorSetupAction, type ConnectorSetupProvider, type ConnectorShareSetupInput, type ConnectorSkillsSetupInput, type FlagSpec, type FlagValues, type ParsedArgs, type RuntimeProvider } from "@cotal-ai/core";
 import {
   CommandFailure,
   OFFICIAL_CONNECTORS,
@@ -38,7 +38,6 @@ import {
   recordMesh,
   resolveOnPath,
   seedConnectorServers,
-  spaceNameTooLong,
   writePreference,
   writeResult,
   type Cell,
@@ -66,7 +65,7 @@ import { seedDefaultPersona } from "../lib/default-persona.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { cotalOnPath, displayCmd, displayRemedy, isNpx, isPnpmDlx, selfArgv } from "../lib/self-exec.js";
 import { addExtension, ExtensionAddInterrupted, exitOnInterruptedAdd } from "./ext.js";
-import { canPrompt } from "./meshes-wizard.js";
+import { setupCanPrompt, validateSetupSpaceName } from "./setup-input.js";
 import type { ManagedLaunchResult } from "@cotal-ai/workspace/launch";
 import { joinedAgentRows } from "./agents.js";
 import type { SetupStackStartResult } from "./setup-start.js";
@@ -224,10 +223,6 @@ function setupLauncher(): string {
   if (launcher === "npx cotal-ai") return "npx.cmd -y cotal-ai";
   if (launcher.startsWith("pnpm ") && resolveOnPath("pnpm.cmd")) return `pnpm.cmd${launcher.slice("pnpm".length)}`;
   return launcher;
-}
-
-export function setupCanPrompt(values: ParsedArgs["values"] | SetupValues): boolean {
-  return presentationOf({ json: values.json, plain: values.plain }) === "rich" && !values.yes && canPrompt();
 }
 
 /** Input-only validation before connector seeding or preparation writes. */
@@ -604,16 +599,6 @@ interface SetupPlan {
   readonly runtimes: readonly RuntimeChoice[];
   readonly candidate: SetupConnectorCandidate;
   readonly space: { readonly kind: "local"; readonly state: LocalSetupState } | SelfHostedSpace;
-}
-
-function validateSetupSpaceName(space: string): void {
-  const problem = preferenceSpaceProblem(space);
-  if (problem) {
-    const spelled = token(space).replace(/^-+/, "");
-    throw usage(problem, /[A-Za-z0-9]/.test(spelled) && !spaceNameTooLong(spelled)
-      ? `pass --space ${spelled}, or another name of letters, digits, - and _`
-      : "choose a name that starts with a letter, digit or underscore and has only letters, digits, - and _");
-  }
 }
 
 /** Every check setup makes before it writes: the space name, the application, the preferences
