@@ -200,13 +200,13 @@ export class CorruptExtensionsManifestError extends Error {
  *  silently vanish from help). */
 export function loadExtensionsManifest(): ExtensionsManifest {
   const p = extensionsManifestPath();
-  let parsed: unknown;
+  let bytes: Buffer;
   try {
     if (!statSync(p).isFile()) throw new Error("not a regular file");
     const fd = openSync(p, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
     try {
       if (!fstatSync(fd).isFile()) throw new Error("not a regular file");
-      parsed = JSON.parse(readFileSync(fd, "utf8"));
+      bytes = readFileSync(fd);
     } finally {
       closeSync(fd);
     }
@@ -223,7 +223,13 @@ export function loadExtensionsManifest(): ExtensionsManifest {
     }
     throw new CorruptExtensionsManifestError(p, (e as Error).message);
   }
-  const m = parsed as ExtensionsManifest | null;
+  let m: ExtensionsManifest | null;
+  try {
+    // Keep a leading BOM visible to JSON.parse, as it was before strict decoding.
+    m = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes));
+  } catch {
+    throw new CorruptExtensionsManifestError(p, "not valid UTF-8 JSON");
+  }
   if (!Array.isArray(m?.extensions)) throw new CorruptExtensionsManifestError(p, 'no "extensions" array');
   const nonblank = (value: unknown) => typeof value === "string" && value.trim().length > 0;
   const invalid = m.extensions.findIndex((entry) => {
