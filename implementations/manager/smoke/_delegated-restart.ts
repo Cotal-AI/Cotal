@@ -10,12 +10,13 @@ import { recordMesh } from "@cotal-ai/workspace";
 import { runAgentBearerEntry } from "../../auth/src/agent-bearer.js";
 import "../../auth/dist/index.js";
 import { Manager } from "../dist/index.js";
+import { recoverDelegatedAgents, type DelegatedRecoveryRetry } from "../dist/delegated-recovery.js";
 import { nativeRemoteManager } from "./_native-remote-manager.js";
-import { composeRestartHost, hashExecution, hostRow, observeCreate } from "./_delegated-restart-host.js";
+import { composeRestartHost, hashExecution, hostRow, observeCreate, saveHostRow } from "./_delegated-restart-host.js";
 
 const runtime = "restart-delegated-fixture";
 const names = ["restart_running", "restart_paused"] as const;
-type Parameters = { space: string; servers: string; root: string; exchangeUrl: string; origin: string; token: string; otherOwner: string; intents: Record<string, string>; refuseRebind?: string; badClaim?: string; observeOnly?: string; slowScan?: boolean };
+type Parameters = { space: string; servers: string; root: string; exchangeUrl: string; origin: string; token: string; otherOwner: string; intents: Record<string, string>; refuseRebind?: string; badClaim?: string; observeOnly?: string; slowScan?: boolean; missingRuntime?: boolean };
 type ProviderProcess = { pid: number; birth: string; uid?: string; key?: string };
 
 function observe(child: ProviderProcess): string | undefined {
@@ -23,7 +24,7 @@ function observe(child: ProviderProcess): string | undefined {
   return stat && stat[0] !== "Z" && stat[19] === child.birth ? stat[0] : undefined;
 }
 
-function provider({ root, refuseRebind, slowScan }: Parameters): RuntimeProvider {
+function provider({ root, refuseRebind, slowScan }: Pick<Parameters, "root" | "refuseRebind" | "slowScan">): RuntimeProvider {
   const path = (name: string) => join(root, `${name}.provider.json`);
   const read = (name: string): ProviderProcess => JSON.parse(readFileSync(path(name), "utf8"));
   const digest = (child: ProviderProcess) => hashExecution(child.pid, child.birth);
@@ -70,6 +71,61 @@ function provider({ root, refuseRebind, slowScan }: Parameters): RuntimeProvider
 }
 
 class ObservedManager extends Manager {
+  async probeRetrySchedule(root: string, intents: Parameters["intents"]): Promise<void> {
+    const config = this["config"];
+    const isolated = join(root, "backoff-host");
+    mkdirSync(isolated);
+    saveHostRow(isolated, hostRow(root, names[0]));
+    const remote = { ...config.remoteAuthority! };
+    composeRestartHost(isolated, config.space, intents, remote, remote.delegatedRecovery!.registrationProof, {});
+    const retries = new Map<string, DelegatedRecoveryRetry>();
+    let time = 0;
+    const attempt = async () => {
+      const providerRuntime = provider({ root: isolated }).create({ session: "retry-probe" });
+      providerRuntime.rebindDelegated = async () => ({ state: "held", reason: "identity-changed" });
+      assert.equal(await recoverDelegatedAgents({ ...config, remoteAuthority: remote }, {
+        runtime: async () => providerRuntime, bind: () => assert.fail("a held child must not bind"),
+        occupant: () => "free", scanned: () => true, hold: () => {}, stopped: () => false,
+      }, retries, () => time), false);
+    };
+    const revision = (name: string) => hostRow(isolated, name).recoveryRevision;
+    const intervals = [30, 60, 120, 240, 480, 600, 600];
+    await attempt();
+    for (const [index, seconds] of intervals.entries()) {
+      const settled = revision(names[0]);
+      if (index === 1) {
+        // This is a new member, not an update to the one that is waiting another minute.
+        const newcomer = hostRow(root, names[1]);
+        saveHostRow(isolated, newcomer);
+        await attempt();
+        assert.equal(revision(names[1]), newcomer.recoveryRevision + 2);
+        assert.equal(revision(names[0]), settled);
+      }
+      time += seconds * 1_000 - 1;
+      await attempt();
+      assert.equal(revision(names[0]), settled);
+      time++;
+      await attempt();
+      assert.equal(revision(names[0]), settled + 2);
+    }
+    const current = hostRow(isolated, names[0]);
+    saveHostRow(isolated, { ...current, recoveryRevision: current.recoveryRevision + 1, reasonCode: "authority-drift" });
+    await attempt();
+    assert.equal(revision(names[0]), current.recoveryRevision + 3, "new host evidence triggers an immediate attempt");
+    const reset = revision(names[0]);
+    time += 29_999;
+    await attempt();
+    assert.equal(revision(names[0]), reset);
+    time++;
+    await attempt();
+    assert.equal(revision(names[0]), reset + 2, "the next retry is again due at 30 seconds");
+    const beforeRestart = revision(names[0]);
+    retries.clear();
+    await attempt();
+    assert.equal(revision(names[0]), beforeRestart + 2, "a fresh Manager has no in-memory delay");
+    console.log("held-member retry intervals (seconds):", intervals.join(", "), "host update reset: 30, new member did not wait");
+  }
+
   observeManagedRows() {
     return [...this.agents.values()].map(({ name, lifecycleUid, handedOff, delegated, startedAt }) => ({ name, lifecycleUid, handedOff, delegated, startedAt }));
   }
@@ -87,8 +143,9 @@ async function managerProcess(input: Parameters, startAgents: boolean) {
     userAuth: { provider: "cotal", idp: { url: `${input.origin}/api/auth`, issuer: input.origin, audience: input.origin }, endpoints: { url: input.exchangeUrl } } });
   const connector: Connector = { kind: "connector", name: runtime, requires: ["node"], readinessTimeoutMs: 500,
     buildLaunch: () => { throw new Error("delegated launch must not build a local spec"); } };
-  registry.register(connector, provider(input));
-  const { manager, owner, state } = await nativeRemoteManager({ ...input, runtime, execution: "runtime", ManagerClass: ObservedManager,
+  registry.register(connector);
+  if (!input.missingRuntime) registry.register(provider(input));
+  const { manager, owner, state } = await nativeRemoteManager({ ...input, runtime: input.missingRuntime ? "pty" : runtime, execution: "runtime", ManagerClass: ObservedManager,
     configureRemote(remote, { registrationProof }) {
       composeRestartHost(input.root, input.space, input.intents, remote, registrationProof, input);
     }, call: async (request) => {
@@ -109,16 +166,18 @@ async function managerProcess(input: Parameters, startAgents: boolean) {
   const blockedName = input.refuseRebind ?? input.observeOnly;
   const launch = (name: string, owning = owner) => manager.startAgent({ name, owner: owning, events: false,
     delegatedIntent: { intentId: input.intents[name]!, owner: owning, parent: `${owning}.cli` } });
-  const report = (prepared?: ProbeReply, newIntent?: ProbeReply) => process.send!({ instance: state.instanceId, rows: observed.observeManagedRows(), inventory: observed.hostedAgents(), hold: observed.observeHold(blockedName), refused, ordinary, newIntent, prepared, probe: blockedName ? observed.probeRecovery(owner, blockedName) : undefined, preparedProbe: observed.probeRecovery(owner, "restart_prepared").membership });
+  const report = (prepared?: ProbeReply, newIntent?: ProbeReply, backoff?: ProbeReply) => process.send!({ instance: state.instanceId, rows: observed.observeManagedRows(), inventory: observed.hostedAgents(), hold: observed.observeHold(blockedName), refused, ordinary, newIntent, prepared, probe: blockedName ? observed.probeRecovery(owner, blockedName) : undefined, preparedProbe: observed.probeRecovery(owner, "restart_prepared").membership, backoff });
   report(undefined, input.refuseRebind || input.observeOnly === names[0] ? await launch("restart_other_intent", input.otherOwner) : undefined);
   process.on("message", message => {
     if (message === "prepare") void launch("restart_prepared").then(result => report(result));
+    else if (message === "backoff") void observed.probeRetrySchedule(input.root, input.intents)
+      .then(() => report(undefined, undefined, { ok: true }), error => report(undefined, undefined, { ok: false, error: String(error) }));
     else report();
   });
 }
 
 type ProbeReply = { ok: boolean; code?: string; error?: string };
-type Snapshot = { instance: string; rows: ReturnType<ObservedManager["observeManagedRows"]>; inventory: ReturnType<ObservedManager["hostedAgents"]>; hold?: string; refused?: ProbeReply; ordinary?: ProbeReply; newIntent?: ProbeReply; prepared?: ProbeReply; preparedProbe?: string; probe?: ReturnType<ObservedManager["probeRecovery"]> };
+type Snapshot = { instance: string; rows: ReturnType<ObservedManager["observeManagedRows"]>; inventory: ReturnType<ObservedManager["hostedAgents"]>; hold?: string; refused?: ProbeReply; ordinary?: ProbeReply; newIntent?: ProbeReply; prepared?: ProbeReply; preparedProbe?: string; probe?: ReturnType<ObservedManager["probeRecovery"]>; backoff?: ProbeReply };
 function launchManager(input: Parameters, startAgents: boolean) {
   const child = spawn(process.execPath, [...process.execArgv, import.meta.filename, "manager", startAgents ? "start" : "resume"], {
     env: { ...process.env, COTAL_HOME: join(input.root, "home"), DELEGATED_RESTART_FIXTURE: JSON.stringify(input) },
@@ -140,8 +199,8 @@ function snapshot(child: ChildProcess): Promise<Snapshot> {
 }
 
 async function waitForSnapshot(child: ChildProcess, expected: string, predicate: (snapshot: Snapshot) => boolean) {
-  // One probe can span the capped 30 s retry delay plus the fixture's bounded provider call.
-  const deadline = Date.now() + 60_000;
+  // The live fixture observes the first two member delays plus the bounded runtime call.
+  const deadline = Date.now() + 95_000;
   while (Date.now() < deadline) {
     const next = snapshot(child);
     child.send("snapshot");
@@ -231,6 +290,8 @@ export async function delegatedRestartSmoke(base: Omit<Parameters, "intents">, p
     console.log("failed runtime recovery:", thrown.probe?.membership, "host reason:", hostRow(input.root, names[1]).lastHeld);
     check("a thrown rebind reports the failure locally and unverified identity to the host", /runtime rebind failed/.test(thrown.probe?.membership ?? "") && hostRow(input.root, names[1]).lastHeld === "identity-unverified");
     writeFileSync(join(input.root, "permit-runtime"), "yes\n");
+    const update = hostRow(input.root, names[1]);
+    saveHostRow(input.root, { ...update, recoveryRevision: update.recoveryRevision + 1 });
     const retriedHold = await waitForSnapshot(third.child, "the provider's identity refusal", snap => snap.hold === "identity-unverified");
     assert.match(retriedHold.probe?.membership ?? "", /could not recover.*identity-unverified/);
     writeFileSync(join(input.root, "permit-rebind"), "yes\n");
@@ -266,6 +327,27 @@ export async function delegatedRestartSmoke(base: Omit<Parameters, "intents">, p
     check("an exited lifecycle directs its owner to retirement, not a recovery retry", /retirement intent/.test(exited.probe?.membership ?? ""));
     check("a prepared record with no execution directs the owner to the host", /descriptor-incomplete.*host/.test(exited.preparedProbe ?? ""));
     check("the cross-owner delegated refusal states what clears the host fence", /every owner.*host.*(?:retire|compensat)/.test(exited.newIntent?.error ?? ""));
+    check("retrying a delegated intent alone does not reopen admission", /Retrying this intent alone does not reopen admission/.test(exited.newIntent?.error ?? ""));
+    const settled = hostRow(input.root, names[0]).recoveryRevision;
+    await delay(2_500);
+    const unchanged = hostRow(input.root, names[0]).recoveryRevision;
+    console.log("unchanged member recovery revision after 2.5 seconds:", settled, "to", unchanged);
+    check("an unchanged held member is not claimed again before 30 seconds", settled === unchanged);
+    const backoff = snapshot(fourth.child);
+    fourth.child.send("backoff");
+    const schedule = (await backoff).backoff;
+    assert.equal(schedule?.ok, true, schedule?.error);
+    passed("unchanged held members double from 30 seconds to a 10 minute cap");
+    passed("new host evidence and a fresh manager reset the member delay");
+    passed("one member's backoff does not postpone a new member's first claim");
+    await killAndAwaitExit(fourth.child, "SIGTERM");
+
+    const missing = launchManager({ ...input, missingRuntime: true, observeOnly: names[1] }, false);
+    managers.push(missing.child);
+    const unavailable = await missing.ready;
+    const missingReason = hostRow(input.root, names[1]).lastHeld;
+    console.log("missing runtime recovery:", unavailable.probe?.membership, "host reason:", missingReason);
+    check("an unavailable runtime reports provider-unknown and preserves its install hint", missingReason === "provider-unknown" && /install its integration/.test(unavailable.probe?.membership ?? ""));
     assert.deepEqual(failures, [], "recovery diagnostics that did not pass");
   } finally {
     await Promise.all(managers.map(child => killAndAwaitExit(child)));

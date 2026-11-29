@@ -13,13 +13,13 @@ const path = (root: string, name: string) => join(root, `${name}.host.json`);
 export function hostRow(root: string, name: string): HostRow {
   return JSON.parse(readFileSync(path(root, name), "utf8"));
 }
-function save(root: string, row: HostRow) {
+export function saveHostRow(root: string, row: HostRow) {
   writeFileSync(path(root, row.target.actor), JSON.stringify(row), { mode: 0o600 });
 }
 export function observeCreate(root: string, name: string, executionIdentityDigest: string) {
   const row = hostRow(root, name);
   assert.equal(row.phase, "prepared", "the provider call must follow host confirmation");
-  save(root, { ...row, phase: "eligible", startedAt: new Date().toISOString(), executionIdentityDigest, recoveryRevision: row.recoveryRevision + 1 });
+  saveHostRow(root, { ...row, phase: "eligible", startedAt: new Date().toISOString(), executionIdentityDigest, recoveryRevision: row.recoveryRevision + 1 });
 }
 function wireRow({ tokenDigest: _token, sentinelDigest: _sentinel, claim: _claim, settledEpoch: _settled, lastHeld: _held, ...row }: HostRow): DelegatedRecoveryRecord {
   return row;
@@ -48,7 +48,7 @@ export function composeRestartHost(root: string, space: string, intents: Record<
       runtimeKind: recoveryPlan.runtimeKind, launchIdentity: { ...recoveryPlan.launch, authorityParent: parent, spawner: parent },
       authorityDigest: hash(authority), localStoreBindingDigest: recoveryPlan.localStoreBindingDigest, localStoreIdentityDigest: recoveryPlan.localStoreIdentityDigest,
     };
-    save(root, { intentId, intentRevision: 1, recoveryRevision: 1, target: child, phase: "incomplete", descriptor, descriptorDigest: hash(descriptor), authority,
+    saveHostRow(root, { intentId, intentRevision: 1, recoveryRevision: 1, target: child, phase: "incomplete", descriptor, descriptorDigest: hash(descriptor), authority,
       localProof: null, startedAt: null, executionIdentityDigest: null, reasonCode: null, tokenDigest: target.tokenHash, sentinelDigest: rawDigest(material.sentinelCreds).slice("sha256:".length) });
     return { v: 1, kind: "manager-delegated-user-intent-execution", operation: "launch", space, instanceId: remote.instanceId,
       managerLifecycleUid: remote.lifecycleUid, requestId: "fixture-launch", serveEpoch: epoch, intentId, material, recoveryIntentRevision: 1 };
@@ -104,7 +104,7 @@ export function composeRestartHost(root: string, space: string, intents: Record<
         assert.equal(localProof.sentinelDigest, row.sentinelDigest);
         assert.equal(localProof.storeBindingDigest, row.descriptor?.localStoreBindingDigest);
         assert.equal(localProof.storeIdentityDigest, row.descriptor?.localStoreIdentityDigest);
-        save(root, { ...row, localProof, phase: "prepared", intentRevision: 2, recoveryRevision: 2 });
+        saveHostRow(root, { ...row, localProof, phase: "prepared", intentRevision: 2, recoveryRevision: 2 });
         return { intentId, target, intentRevision: 2, recoveryRevision: 2, prepared: true };
       }
       case "claim": {
@@ -116,7 +116,7 @@ export function composeRestartHost(root: string, space: string, intents: Record<
         assert.equal(row.intentId, intentId);
         assert.equal(row.recoveryRevision, expectedRecoveryRevision);
         const claim = { id: mintLifecycleUid(), epoch };
-        save(root, { ...row, claim, recoveryRevision: row.recoveryRevision + 1 });
+        saveHostRow(root, { ...row, claim, recoveryRevision: row.recoveryRevision + 1 });
         return { claimId: claim.id, attemptId, record: wireRow(hostRow(root, target.actor)), claimEpoch: epoch };
       }
       case "settle": {
@@ -126,7 +126,7 @@ export function composeRestartHost(root: string, space: string, intents: Record<
         assert.equal(row.recoveryRevision, expectedRecoveryRevision);
         if (request.body.observation === "bound") assert.equal(request.body.executionIdentityDigest, row.executionIdentityDigest);
         const recoveryRevision = row.recoveryRevision + 1;
-        save(root, { ...row, phase: observation === "bound" ? "bound" : row.phase, recoveryRevision,
+        saveHostRow(root, { ...row, phase: observation === "bound" ? "bound" : row.phase, recoveryRevision,
           ...(request.body.observation === "bound" ? { settledEpoch: epoch } : { lastHeld: request.body.reasonCode }) });
         return { claimId, settleId, recoveryRevision, observation };
       }

@@ -9,7 +9,7 @@ import { agentSecretKeyForFile, DEFAULT_SEAT_CAP, findCotalRoot, loadManagerInst
 import type { PersonaEndpoint, RunAdmission, Connector, LaunchModes, ControlReply, EpCaller, LaunchSpec, Presence, RuntimeProvider, RuntimeReference, SecretStore, SpaceAuth, StartupOutcome } from "@cotal-ai/core";
 import {
   createRuntime,
-  isCustodialRuntime,
+  isCustodialRuntime, RuntimeProviderUnavailable,
   requireRuntimeAdopt,
   type AgentHandle,
   type Runtime,
@@ -936,7 +936,7 @@ export class Manager {
   protected async loadSeatRuntime(kind: string | undefined): Promise<void> {
     const asked = kind?.trim();
     if (!this.installedExtensions || this.config.execution === "none" || !asked || asked === "auto" || asked === "pty" || asked === this.runtime.kind) return;
-    if (!manifestExtensionNames("runtime").includes(asked)) throw new Error(runtimeInstallHint(asked));
+    if (!manifestExtensionNames("runtime").includes(asked)) throw new RuntimeProviderUnavailable(runtimeInstallHint(asked));
     await materializeFromManifest<RuntimeProvider>({ kind: "runtime", name: asked }, { hint: (ref) => runtimeInstallHint(ref.name), expectedGeneration: this.config.expectedConnectorGeneration });
   }
 
@@ -1801,7 +1801,7 @@ export class Manager {
   async startAgent(opts: StartAgentOpts, spawner?: string, hooks?: SpawnHooks, authenticatedCaller?: EpCaller): Promise<ControlReply> {
     if (this.execution === "none") return { ok: false, error: this.executionRefusal() };
     if (opts.delegatedIntent && this.config.remoteAuthority?.delegatedRecovery && !this.startState.delegatedRecoveryReady)
-      return { ok: false, code: "unavailable", error: "Delegated launch admission is held for every owner on this Manager until the host verifies the complete inventory. If an agent cannot be recovered, the host must confirm retirement or compensation before admission can reopen. Ask the host operator to check recovery." };
+      return { ok: false, code: "unavailable", error: "Delegated launch admission is held for every owner on this Manager until the host verifies the complete inventory. Retrying this intent alone does not reopen admission. If an agent cannot be recovered, its owner can submit a retirement intent or the host can confirm compensation where applicable. Ask the host operator to check recovery." };
     const release = this.beginLifecycle();
     if (!release) return { ok: false, error: this.maintenanceError() };
     try {

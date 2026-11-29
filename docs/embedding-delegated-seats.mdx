@@ -99,11 +99,14 @@ complete inventory. A child that cannot be recovered can keep this fence closed 
 Only authoritative retirement or host compensation can resolve such a record. The runtime
 leaves a paused child paused and never delivers a turn during recovery.
 
-The manager retries automatically after one second and doubles the delay up to 30 seconds. It
-continues until recovery completes or the manager shuts down. If proof remains unavailable, the
-affected lifecycle stays held and requests for it report the current reason. The manager does not
-start a replacement or infer that the child retired. The lifecycle owner can submit a retirement
-intent for a changed execution. Ask the host operator to resolve an incomplete launch record.
+The manager rescans automatically while the fence is closed. An unchanged held member is retried
+after 30 seconds, then at twice the previous delay, up to 10 minutes. New host evidence for a
+member prompts another attempt and resets that member's delay. A restart starts with a fresh
+attempt for each member. Recovery continues until the host verifies the inventory or the manager
+shuts down. If proof remains unavailable, requests for the affected lifecycle report the current
+reason. The manager does not start a replacement or infer that the child retired. The lifecycle
+owner can submit a retirement intent for a changed execution. Ask the host operator to resolve an
+incomplete launch record.
 
 ## Related contracts
 

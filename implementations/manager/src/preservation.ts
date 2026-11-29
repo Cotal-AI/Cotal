@@ -3,7 +3,7 @@ import type { CotalEndpoint } from "@cotal-ai/core";
 import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { credRenewIntervalMs } from "./credential-renewal.js";
-import { recoverDelegatedAgents, recoveryHoldRefusal } from "./delegated-recovery.js";
+import { recoverDelegatedAgents, recoveryHoldRefusal, type DelegatedRecoveryRetry } from "./delegated-recovery.js";
 import { optInLaunchFields } from "./harness-resolution.js";
 import { inlineSnapshotPath } from "./launch.js";
 import { withTimeout } from "./manager-timeout.js";
@@ -597,6 +597,17 @@ export class Preservation {
     }
   }
 
+  private readonly delegatedRecoveryRetries = new Map<string, DelegatedRecoveryRetry>();
+
+  delegatedRecoveryScanDelay(maxDelay: number): number {
+    const now = performance.now();
+    for (const { due } of this.delegatedRecoveryRetries.values()) {
+      // An overdue member after a failed scan waits for the next bounded inventory retry.
+      if (due > now) maxDelay = Math.min(maxDelay, Math.ceil(due - now));
+    }
+    return maxDelay;
+  }
+
   async adoptDelegatedAgents(): Promise<boolean> {
     return recoverDelegatedAgents(this.config, {
       runtime: async (kind) => { await this.deps.loadSeatRuntime(kind); return this.runtimeFor(kind); },
@@ -640,7 +651,7 @@ export class Preservation {
         holds.set(target.actor, hold);
       },
       stopped: () => this.config.shutdownReadiness.signal.aborted,
-    });
+    }, this.delegatedRecoveryRetries);
   }
 
   private delegatedOccupant(target: DelegatedRecoveryRecord["target"]): "bound" | "conflict" | "free" {

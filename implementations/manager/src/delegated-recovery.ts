@@ -4,7 +4,7 @@ import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, FsSecretStore } f
 import type { ManagerConfig } from "./manager-config.js";
 import { withTimeout } from "./manager-timeout.js";
 import type { ManagedAgent } from "./seat-types.js";
-import type { Runtime } from "./runtime/index.js";
+import { RuntimeProviderUnavailable, type Runtime } from "./runtime/index.js";
 
 export type DelegatedLaunchPlan = RemoteDelegatedRecoveryLaunchRequest["execute"]["recoveryPlan"];
 type RecoveryFailure = { reasonCode?: DelegatedRecoveryReason; detail: string };
@@ -127,8 +127,26 @@ type RecoveryDeps = {
   stopped(): boolean;
 };
 
-async function verifyRuntime<T>(stage: string, run: () => Promise<T>): Promise<{ value: T; failure?: never } | { failure: CodedFailure }> {
-  const result = Promise.resolve().then(run).then(value => ({ value }), () => ({ failure: failure("identity-unverified", `${stage} failed`) }));
+export type DelegatedRecoveryRetry = {
+  record: DelegatedRecoveryRecord;
+  settledReason?: DelegatedRecoveryReason;
+  due: number;
+  delay: number;
+};
+
+const FIRST_MEMBER_RETRY_MS = 30_000;
+const MAX_MEMBER_RETRY_MS = 600_000;
+
+// A claim and a settlement can both advance the row revision without new execution evidence.
+// Use their acknowledged revision and allow the host to echo our settlement reason in its scan.
+function sameMemberAnswer(record: DelegatedRecoveryRecord, retry: DelegatedRecoveryRetry): boolean {
+  const { reasonCode } = record;
+  return hash(record) === hash({ ...retry.record, reasonCode: reasonCode === retry.settledReason ? reasonCode : retry.record.reasonCode });
+}
+
+async function verifyRuntime<T>(stage: "runtime load" | "runtime rebind", run: () => Promise<T>): Promise<{ value: T; failure?: never } | { failure: CodedFailure }> {
+  const result = Promise.resolve().then(run).then(value => ({ value }), error => ({ failure:
+    stage === "runtime load" && error instanceof RuntimeProviderUnavailable ? failure("provider-unknown", error.message) : failure("identity-unverified", `${stage} failed`) }));
   return withTimeout(result, 10_000, `${stage} timed out`)
     .catch(error => ({ failure: failure("identity-unverified", rejectionText(error)) }));
 }
@@ -168,7 +186,7 @@ async function bindClaim(config: Readonly<ManagerConfig>, deps: RecoveryDeps, re
   };
 }
 
-async function recoverMember(config: Readonly<ManagerConfig>, deps: RecoveryDeps, binding: DelegatedRecoveryScanBinding, record: DelegatedRecoveryRecord): Promise<RecoveryFailure | undefined> {
+async function recoverMember(config: Readonly<ManagerConfig>, deps: RecoveryDeps, binding: DelegatedRecoveryScanBinding, record: DelegatedRecoveryRecord, retry: DelegatedRecoveryRetry): Promise<RecoveryFailure | undefined> {
   if (record.phase === "terminal") return;
   if ((record.phase !== "bound" && record.phase !== "eligible") || !record.descriptor)
     return failure(record.phase === "retiring" ? "retiring" : record.reasonCode ?? "descriptor-incomplete");
@@ -177,14 +195,18 @@ async function recoverMember(config: Readonly<ManagerConfig>, deps: RecoveryDeps
   if (occupant !== "free") return failure("scope-changed");
   const { claimId, record: claimed } = await call(config, "claim", { scanBinding: binding, intentId: record.intentId, target: record.target,
     expectedRecoveryRevision: record.recoveryRevision, expectedOrigin: record.descriptor.origin, attemptId: mintLifecycleUid() });
+  if (!sameMemberAnswer(claimed, { ...retry, record: { ...record, recoveryRevision: claimed.recoveryRevision } })) retry.delay = FIRST_MEMBER_RETRY_MS;
+  retry.record = claimed;
   if (deps.stopped()) return;
   const agent = claimed.descriptorDigest === record.descriptorDigest && claimed.executionIdentityDigest === record.executionIdentityDigest && (claimed.phase === "bound" || claimed.phase === "eligible")
     ? await bindClaim(config, deps, claimed, claimId) : failure("scope-changed");
   if (deps.stopped()) return;
   try {
-    await call(config, "settle", { claimId, expectedRecoveryRevision: claimed.recoveryRevision, settleId: mintLifecycleUid(),
+    const settled = await call(config, "settle", { claimId, expectedRecoveryRevision: claimed.recoveryRevision, settleId: mintLifecycleUid(),
       ...("reasonCode" in agent ? { observation: "held", reasonCode: agent.reasonCode } : { observation: "bound", executionIdentityDigest: claimed.executionIdentityDigest! }),
     });
+    retry.record = { ...claimed, recoveryRevision: settled.recoveryRevision };
+    if ("reasonCode" in agent) retry.settledReason = agent.reasonCode;
   } catch (error) {
     if ("reasonCode" in agent) return { ...agent, detail: `${agent.detail}. The host did not confirm this hold: ${rejectionText(error)}` };
     throw error;
@@ -194,16 +216,34 @@ async function recoverMember(config: Readonly<ManagerConfig>, deps: RecoveryDeps
 }
 
 /** No local launch form participates in recovery. The host's durable scan owns admission until finish. */
-export async function recoverDelegatedAgents(config: Readonly<ManagerConfig>, deps: RecoveryDeps): Promise<boolean> {
+export async function recoverDelegatedAgents(config: Readonly<ManagerConfig>, deps: RecoveryDeps, retries: Map<string, DelegatedRecoveryRetry>, now = () => performance.now()): Promise<boolean> {
   const snapshot = await scan(config, deps.stopped);
   if (!snapshot || deps.stopped()) return false;
   const { binding, members } = snapshot;
+  const seen = new Set(members.map(record => record.intentId));
+  for (const intentId of retries.keys()) if (!seen.has(intentId)) retries.delete(intentId);
   let held = !deps.scanned(members);
   for (const record of members) {
     if (deps.stopped()) return false;
-    const reason = await recoverMember(config, deps, binding, record).catch(error => ({ detail: rejectionText(error) }));
+    if (record.phase === "terminal") {
+      retries.delete(record.intentId);
+      continue;
+    }
+    const prior = retries.get(record.intentId);
+    const unchanged = prior !== undefined && sameMemberAnswer(record, prior);
+    if (unchanged && now() < prior.due) {
+      held = true;
+      continue;
+    }
+    const retry: DelegatedRecoveryRetry = { record, due: 0, delay: unchanged ? Math.min(prior.delay * 2, MAX_MEMBER_RETRY_MS) : FIRST_MEMBER_RETRY_MS };
+    const reason = await recoverMember(config, deps, binding, record, retry).catch(error => ({ detail: rejectionText(error) }));
     if (deps.stopped()) return false;
-    if (!reason) continue;
+    if (!reason) {
+      retries.delete(record.intentId);
+      continue;
+    }
+    retry.due = now() + retry.delay;
+    retries.set(record.intentId, retry);
     deps.hold(record.target, reason);
     held = true;
   }

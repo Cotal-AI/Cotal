@@ -587,7 +587,7 @@ export class ManagerBoot {
         if (signal.aborted) return;
         void attempt().catch((error) => console.error(`! Deferred goal reconciliation failed: ${rejectionText(error)}`))
           .finally(() => schedule(Math.min(delay * 2, 30_000)));
-      }, delay);
+      }, this.parts.preservation.delegatedRecoveryScanDelay(delay));
       timer.unref();
       signal.addEventListener("abort", cancel, { once: true });
     };
