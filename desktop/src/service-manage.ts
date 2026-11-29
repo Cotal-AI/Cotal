@@ -15,6 +15,8 @@ export interface ServicePortrait {
   readonly own: boolean;
   /** False when the installation could not be read. `own` is then not a claim. */
   readonly identityKnown?: boolean;
+  /** True when another process holds the repair lock. That is busy, not an unread installation. */
+  readonly busy?: boolean;
   readonly agents: readonly string[] | null;
   readonly lines?: readonly ServiceLine[] | null;
 }
@@ -57,7 +59,13 @@ export function nextAgentFix(fix: ServiceFix | null, rechecked: boolean): Servic
   return fix === "check" && rechecked ? "repair" : fix;
 }
 
+/** Check again stays for a busy service. Only an unreadable agent list turns into Repair. */
+export function portraitFix(copy: { agents: string | null; fix: ServiceFix | null }, rechecked: boolean): ServiceFix | null {
+  return copy.agents === "The agents could not be read." ? nextAgentFix(copy.fix, rechecked) : copy.fix;
+}
+
 export function servicePortraitCopy(portrait: ServicePortrait): { line: string; agents: string | null; names: readonly string[]; fix: ServiceFix | null } {
+  if (portrait.busy === true) return { line: "The background service is busy.", agents: null, names: [], fix: "check" };
   if (portrait.identityKnown === false) return { line: "We couldn't tell what set it up.", agents: null, names: [], fix: "repair" };
   if (portrait.availability === "absent") return { line: "No background service is set up.", agents: null, names: [], fix: "setup" };
   if (portrait.availability === "unknown") return { line: "The background service could not be read.", agents: null, names: [], fix: "repair" };
@@ -90,7 +98,7 @@ const ASK = {
 function readPortrait(result: Record<string, unknown>): ServicePortrait {
   const availability = result.availability;
   if (availability !== "running" && availability !== "stopped" && availability !== "absent" && availability !== "unknown") throw new Error("The background service reply is unsupported.");
-  if (result.identityKnown === false) return { availability: "unknown", version: null, kind: null, own: false, identityKnown: false, agents: null, lines: null };
+  if (result.identityKnown === false) return { availability: "unknown", version: null, kind: null, own: false, identityKnown: false, agents: null, lines: null, ...(result.busy === true ? { busy: true } : {}) };
   if (availability === "absent") return { availability, version: null, kind: null, own: false, identityKnown: true, agents: [], lines: [] };
   const version = typeof result.version === "string" && /^\d+\.\d+\.\d+$/.test(result.version) ? result.version : null;
   const kind = result.kind === "app" || result.kind === "cli" ? result.kind : null;
@@ -134,7 +142,7 @@ const node = <T extends HTMLElement>(id: string): T => {
 
 function paint(): void {
   const copy = portrait ? servicePortraitCopy(portrait) : { line: loading ? "Checking the background service\u2026" : "", agents: null, names: [] as readonly string[], fix: null as ServiceFix | null };
-  const fix = outcome ? outcome.fix : review ? null : nextAgentFix(copy.fix, agentRechecked);
+  const fix = outcome ? outcome.fix : review ? null : portraitFix(copy, agentRechecked);
   const label = outcome ? outcome.label : fix === "setup" ? "Set up again" : fix === "check" ? "Check again" : fix === "repair" ? "Repair" : "";
   node("service-portrait").textContent = outcome?.sentence || copy.line;
   node("service-agents").textContent = outcome || review ? "" : copy.agents ?? "";
@@ -168,7 +176,7 @@ function paint(): void {
 
 /** Stop and Start for this panel. Undefined until the portrait has been read. */
 export function servicePowerShown(): { stop: boolean; start: boolean } | undefined {
-  if (!portrait || review || outcome?.fix || nextAgentFix(servicePortraitCopy(portrait).fix, agentRechecked)) return portrait ? { stop: false, start: false } : undefined;
+  if (!portrait || review || outcome?.fix || portraitFix(servicePortraitCopy(portrait), agentRechecked)) return portrait ? { stop: false, start: false } : undefined;
   const manageable = portrait.own && portrait.kind !== null && portrait.identityKnown !== false && (portrait.availability === "running" || portrait.availability === "stopped");
   return { stop: manageable && portrait.availability === "running", start: manageable && portrait.availability === "stopped" };
 }

@@ -58,6 +58,7 @@ if (basename(process.argv[1]) === "loginctl") {
     NeedDaemonReload: context.needDaemonReload ?? "no",
     OOMPolicy: context.oomPolicy ?? "stop",
     UnitFileState: context.unitFileState ?? (context.denyLinger ? "disabled" : "enabled"),
+    ActiveState: context.slowRestart === true || (typeof context.activatingUntil === "number" && Date.now() < context.activatingUntil) ? "activating" : "active",
   };
   const requested = args.filter((arg) => arg.startsWith("--property=")).map((arg) => arg.slice(11));
   if (args.includes("--value") && requested.length === 1 && requested[0] === "UnitFileState") operation = "autostart-read";
@@ -79,6 +80,19 @@ if (basename(process.argv[1]) === "loginctl") {
     appendFileSync(context.calls, JSON.stringify({ operation }) + "\n");
     if (context.killOnRestart) { try { process.kill(process.ppid, "SIGKILL"); } catch { /* the caller is already gone */ } }
     process.exit(context.failRestart ? 1 : 0);
+  }
+  if (operation === "restart" && context.slowRestart) {
+    appendFileSync(context.calls, JSON.stringify({ operation }) + "\n");
+    const settle = Number(context.settleMs) > 0 ? Number(context.settleMs) : 8_000;
+    context.activatingUntil = Date.now() + settle;
+    writeFileSync(process.env.DAEMON_UNIT_FIXTURE, `${JSON.stringify(context)}\n`);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200_000);
+    process.exit(1);
+  }
+  if (operation === "restart" && Number(context.restartDelayMs) > 0) {
+    appendFileSync(context.calls, JSON.stringify({ operation }) + "\n");
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(context.restartDelayMs));
+    process.exit(0);
   }
   if (operation === "enable" || operation === "disable") rememberFileState(operation === "enable" ? "enabled" : "disabled");
   if (operation === "stop" && context.failStop) {

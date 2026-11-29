@@ -4,12 +4,13 @@
  * are running. Remove asks even when none are. The plain remove, with no confirmation, remains
  * the uninstaller. Restart holds one lock and does not record a stop the person did not make.
  */
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { acquireLockAsync } from "@cotal-ai/core";
+import { acquireLockAsync, inspectLock } from "@cotal-ai/core";
 import { submitSystemdUnitRegistration } from "@cotal-ai/cli";
-import { CommandFailure, findMesh } from "@cotal-ai/workspace";
+import { CommandFailure, findMesh, isCommandFailure } from "@cotal-ai/workspace";
 import { withAppMutation } from "./agent-app-admission.js";
 import { queryDaemon, type QueryOptions } from "./client.js";
 import { daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
@@ -31,6 +32,8 @@ export interface ServicePortrait {
   readonly identityKnown: boolean;
   readonly agents: readonly string[] | null;
   readonly lines: readonly ServiceLine[] | null;
+  /** Another live process holds the repair lock. The installation was not read. */
+  readonly busy?: boolean;
 }
 
 type Peer = Pick<QueryOptions, "peerUid" | "peerPid">;
@@ -139,14 +142,25 @@ function identityUnread(): CommandFailure {
   return new CommandFailure("refused", "TARGET_UNAVAILABLE", "We couldn't tell what set it up.", { native: { code: "IDENTITY_UNREADABLE" } });
 }
 
+function serviceBusy(): CommandFailure {
+  return new CommandFailure("refused", "LIFECYCLE_BLOCKED", "The background service is busy.", { native: { code: "LIFECYCLE_BLOCKED" } });
+}
+
+function repairLockHeld(paths: Pick<DaemonPaths, "state">): boolean {
+  if (process.platform !== "darwin" && process.platform !== "linux") return false;
+  const held = inspectLock(join(paths.state, "service-repair.lock"));
+  return held.state === "active" && held.owner.pid !== process.pid;
+}
+
 function keptRestart(): CommandFailure {
   return new CommandFailure("refused", "CONFLICT", "Another copy of Cotal runs the background service, so it was not restarted.", { native: { code: "SERVICE_KEPT" } });
 }
 
-function claimedIdentity(paths: DaemonPaths, home: string | undefined): "absent" | "unread" | Identity {
+function claimedIdentity(paths: DaemonPaths, home: string | undefined): "absent" | "unread" | "busy" | Identity {
   try { return installedDaemonIdentity(paths, home); }
   catch (error) {
     if (error instanceof CommandFailure && error.code === "TARGET_NOT_FOUND") return "absent";
+    if (error instanceof CommandFailure && error.code === "CONFLICT" && repairLockHeld(paths)) return "busy";
     return "unread";
   }
 }
@@ -160,6 +174,7 @@ function portraitOf(identity: Identity, availability: ServicePortrait["availabil
 export async function servicePortrait(paths: DaemonPaths, home: string | undefined, opts: Peer): Promise<ServicePortrait> {
   const identity = claimedIdentity(paths, home);
   if (identity === "absent") return ABSENT;
+  if (identity === "busy") return { availability: "unknown", version: null, kind: null, own: false, identityKnown: false, agents: null, lines: null, busy: true };
   if (identity === "unread") return { availability: "unknown", version: null, kind: null, own: false, identityKnown: false, agents: null, lines: null };
   const installed = packageVersion(identity.installedEntry);
   try {
@@ -202,6 +217,106 @@ function restartFailure(message: string, code: "RESTART_FAILED" | "RESTART_STOPP
   return new CommandFailure("unknown", "OPERATION_UNKNOWN", message, { native: { code }, cause });
 }
 
+function systemdSeconds(unitPath: string, key: string, fallback: number): number {
+  try {
+    const match = new RegExp(`^${key}=(\\d+)s?$`, "m").exec(readFileSync(unitPath, "utf8"));
+    const seconds = match ? Number(match[1]) : fallback;
+    return Number.isSafeInteger(seconds) && seconds >= 1 && seconds <= 600 ? seconds : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+const settlingUnits = new WeakMap<CommandFailure, string>();
+
+const RESTART_LOCK_HOLDER = `
+const fs = require("node:fs");
+const { spawnSync } = require("node:child_process");
+const { randomBytes } = require("node:crypto");
+const lockPath = process.env.COTAL_RESTART_LOCK;
+const unit = process.env.COTAL_RESTART_UNIT;
+function startToken(pid) {
+  if (process.platform !== "linux") return undefined;
+  try {
+    const stat = fs.readFileSync("/proc/" + pid + "/stat", "utf8");
+    const after = stat.lastIndexOf(") ");
+    if (after < 0 || stat.slice(0, stat.indexOf(" ")) !== String(pid)) return undefined;
+    return stat.slice(after + 2).trim().split(/\\s+/)[19];
+  } catch { return undefined; }
+}
+const nonce = randomBytes(16).toString("hex");
+const owner = { pid: process.pid, nonce, ts: Date.now(), label: "service-restart" };
+const start = startToken(process.pid);
+if (start !== undefined) owner.start = start;
+fs.writeFileSync(lockPath, JSON.stringify(owner) + "\\n");
+fs.writeSync(1, "HELD\\n");
+const deadline = Date.now() + 160000;
+while (Date.now() < deadline) {
+  const result = spawnSync("systemctl", ["--user", "--no-ask-password", "--no-pager", "show", unit, "--property=ActiveState", "--value"], { encoding: "utf8", timeout: 10000 });
+  const state = String(result.stdout || "").trim();
+  if (state !== "activating" && state !== "deactivating") break;
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+}
+try {
+  const current = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+  if (current.nonce === nonce) fs.unlinkSync(lockPath);
+} catch { /* a newer holder owns the lock */ }
+`;
+
+function stillRestarting(unit: string, cause: unknown): CommandFailure {
+  const error = new CommandFailure("refused", "LIFECYCLE_BLOCKED", "The background service is still restarting.", { native: { code: "LIFECYCLE_BLOCKED" }, cause });
+  settlingUnits.set(error, unit);
+  return error;
+}
+
+/** The repair lock stays with a live process until systemd leaves activating or deactivating. */
+function holdRestartLock(lockPath: string, unit: string): Promise<boolean> {
+  const child = spawn(process.execPath, ["-e", RESTART_LOCK_HOLDER], {
+    detached: true,
+    windowsHide: true,
+    stdio: ["ignore", "pipe", "ignore"],
+    env: { ...daemonUserServiceEnv(), COTAL_RESTART_LOCK: lockPath, COTAL_RESTART_UNIT: unit },
+  });
+  return new Promise((resolve) => {
+    let done = false;
+    let text = "";
+    const finish = (held: boolean) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (held) {
+        child.stdout?.removeAllListeners();
+        child.stdout?.destroy();
+        child.removeAllListeners();
+        child.unref();
+      } else {
+        try { child.kill(); } catch { /* already gone */ }
+      }
+      resolve(held);
+    };
+    child.stdout?.on("data", (chunk: Buffer) => {
+      text += String(chunk);
+      if (text.includes("HELD")) finish(true);
+    });
+    child.once("error", () => finish(false));
+    child.once("exit", () => finish(text.includes("HELD")));
+    const timer = setTimeout(() => finish(false), 5000);
+    timer.unref();
+  });
+}
+
+/** Wait for the unit's own stop and start. A restart still running is not a failed restart. */
+function restartSystemd(unit: string, unitPath: string): void {
+  const boundMs = (systemdSeconds(unitPath, "TimeoutStopSec", 90) + systemdSeconds(unitPath, "TimeoutStartSec", 60) + 5) * 1000;
+  try {
+    const result = nativeRun("systemctl", ["--user", "--no-ask-password", "--no-pager", "restart", unit], daemonUserServiceEnv(), boundMs);
+    if (result.status !== 0) throw new Error("restart-unconfirmed");
+  } catch (error) {
+    if (isCommandFailure(error) && error.native?.code === "ETIMEDOUT") throw stillRestarting(unit, error);
+    throw error;
+  }
+}
+
 /** One native restart under the lock already held. The daemon unit is Restart=always, so this does not disable it and does not record a stop.
  *  The per-space unit's Restart=no is a different unit. Windows uses restartInstalled, which proves the replacement
  *  before it returns and does not take this lock. Linux and macOS restart here, because restartInstalled would take the lock again.
@@ -218,8 +333,7 @@ async function restartNative(paths: DaemonPaths, home: string | undefined): Prom
     const automatic = linuxAutomatic(recorded.plan.unit);
     if (automatic === "off") throw restartFailure("The background service could not be restarted. Automatic start is off.", "RESTART_STOPPED");
     if (automatic === "unread") throw restartFailure("The background service could not be restarted.", "RESTART_FAILED");
-    const result = nativeRun("systemctl", ["--user", "--no-ask-password", "--no-pager", "restart", recorded.plan.unit], daemonUserServiceEnv());
-    if (result.status !== 0) throw new Error("restart-unconfirmed");
+    restartSystemd(recorded.plan.unit, recorded.plan.unitPath);
     const after = linuxFileState(recorded.plan.unit);
     if (after === "off") throw restartFailure("The background service could not be restarted. Automatic start is off.", "RESTART_STOPPED");
     if (after !== "on") throw restartFailure("The background service could not be restarted.", "RESTART_FAILED");
@@ -239,14 +353,27 @@ async function restartNative(paths: DaemonPaths, home: string | undefined): Prom
 }
 
 async function withServiceLock<T>(paths: DaemonPaths, run: () => Promise<T>): Promise<T> {
-  const lock = await acquireLockAsync(join(paths.state, "service-repair.lock"));
-  try { return await run(); }
-  finally { lock.release(); }
+  const lockPath = join(paths.state, "service-repair.lock");
+  const lock = await acquireLockAsync(lockPath);
+  let handed = false;
+  try {
+    return await run();
+  } catch (error) {
+    const unit = typeof error === "object" && error !== null ? settlingUnits.get(error as CommandFailure) : undefined;
+    if (unit) {
+      try { handed = await holdRestartLock(lockPath, unit); }
+      catch { handed = false; }
+    }
+    throw error;
+  } finally {
+    if (!handed) lock.release();
+  }
 }
 
 /** Stop the recorded service and start it again. A running list is named first and is not restarted until those same ids are confirmed. */
 export async function restartDesktopService(req: Confirmed, paths: DaemonPaths, home: string | undefined, opts: Peer): Promise<Listed | { state: "restarted"; unit: string }> {
   const portrait = await servicePortrait(paths, home, opts);
+  if (portrait.busy) throw serviceBusy();
   if (portrait.availability === "absent") throw new CommandFailure("refused", "TARGET_NOT_FOUND", "No background service is set up.", { native: { code: "SERVICE_ABSENT" } });
   if (!portrait.identityKnown) throw identityUnread();
   if (!portrait.own) throw keptRestart();
@@ -263,13 +390,14 @@ async function restartLocked(paths: DaemonPaths, home: string | undefined, opts:
   if (live === undefined) throw unread("restarted");
   if (!sameIds(live, expected)) return listed(live);
   const identity = claimedIdentity(paths, home);
+  if (identity === "busy") throw serviceBusy();
   if (identity === "absent") throw new CommandFailure("refused", "TARGET_NOT_FOUND", "No background service is set up.", { native: { code: "SERVICE_ABSENT" } });
   if (identity === "unread") throw identityUnread();
   if (!identity.same) throw keptRestart();
   try {
     return { state: "restarted", unit: await restartNative(paths, home) };
   } catch (error) {
-    if (error instanceof CommandFailure && (error.native?.code === "RESTART_FAILED" || error.native?.code === "RESTART_STOPPED")) throw error;
+    if (error instanceof CommandFailure && (error.code === "LIFECYCLE_BLOCKED" || error.native?.code === "LIFECYCLE_BLOCKED" || error.native?.code === "RESTART_FAILED" || error.native?.code === "RESTART_STOPPED")) throw error;
     const automatic = automaticNow(paths, home);
     if (automatic === "off") throw restartFailure("The background service could not be restarted. Automatic start is off.", "RESTART_STOPPED", error);
     if (automatic !== "on") throw restartFailure("The background service could not be restarted.", "RESTART_FAILED", error);
@@ -290,6 +418,7 @@ async function removeUnconfirmed(paths: DaemonPaths, home: string | undefined): 
 export async function removeDesktopService(req: Confirmed, paths: DaemonPaths, home: string | undefined, opts: Peer): Promise<{ state: "absent" | "kept" | "removed" | "needs-confirm"; unit?: string; agents?: readonly string[]; lines?: readonly ServiceLine[] }> {
   if (req.confirm !== true) return withAppMutation(paths, () => removeUnconfirmed(paths, home));
   const portrait = await servicePortrait(paths, home, opts);
+  if (portrait.busy) throw serviceBusy();
   if (portrait.availability === "absent") return { state: "absent" };
   if (!portrait.identityKnown) throw identityUnread();
   if (!portrait.own) return { state: "kept" };
@@ -300,6 +429,7 @@ export async function removeDesktopService(req: Confirmed, paths: DaemonPaths, h
     if (fresh === undefined) throw unread("removed");
     if (!sameIds(fresh, req.agents ?? [])) return listed(fresh);
     const identity = claimedIdentity(paths, home);
+    if (identity === "busy") throw serviceBusy();
     if (identity === "absent") return { state: "absent" as const };
     if (identity === "unread") throw identityUnread();
     if (!identity.same) return { state: "kept" as const };

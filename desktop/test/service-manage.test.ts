@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DaemonRefusal } from "../src/model.ts";
-import { nextAgentFix, restartAsk, serviceFix, servicePortraitCopy, serviceSentence, type ServicePortrait } from "../src/service-manage.ts";
+import { nextAgentFix, portraitFix, restartAsk, serviceFix, servicePortraitCopy, serviceSentence, type ServicePortrait } from "../src/service-manage.ts";
 
 const own = (over: Partial<ServicePortrait> = {}): ServicePortrait => ({ availability: "running", version: "0.185.3", kind: "app", own: true, agents: [], ...over });
 
@@ -14,6 +14,12 @@ test("a missing service offers set up again and names nothing else", () => {
 test("an unreadable installation offers repair and is not another copy", () => {
   assert.deepEqual(servicePortraitCopy(own({ availability: "unknown", version: null, kind: null, own: false, identityKnown: false, agents: null })),
     { line: "We couldn't tell what set it up.", agents: null, names: [], fix: "repair" });
+});
+
+test("a held repair lock is busy and check again does not become repair", () => {
+  const copy = servicePortraitCopy(own({ availability: "unknown", version: null, kind: null, own: false, identityKnown: false, agents: null, busy: true }));
+  assert.deepEqual(copy, { line: "The background service is busy.", agents: null, names: [], fix: "check" });
+  assert.equal(portraitFix(copy, true), "check");
 });
 
 test("an unreadable service offers repair", () => {
@@ -81,6 +87,12 @@ test("one failure code maps to one fixing button", () => {
   assert.deepEqual(serviceFix("RESTART_FAILED"), { label: "Repair", fix: "repair" });
   assert.deepEqual(serviceFix("REMOVE_FAILED"), { label: "Repair", fix: "repair" });
   assert.deepEqual(serviceFix(undefined), { label: "Repair", fix: "repair" });
+});
+
+test("a restart that is still running keeps its sentence and check again", () => {
+  const still = new DaemonRefusal("LIFECYCLE_BLOCKED", "The background service is still restarting.", "LIFECYCLE_BLOCKED");
+  assert.equal(serviceSentence(still, "The background service could not be restarted."), "The background service is still restarting.");
+  assert.deepEqual(serviceFix(still.native), { label: "Check again", fix: "check" });
 });
 
 test("a plain refusal is shown and a command or path is not", () => {

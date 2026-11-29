@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createSuite } from "@cotal-ai/smoke-kit";
+import { acquireLock } from "@cotal-ai/core";
 import { lockExclusiveNb } from "@cotal-ai/seat";
 import { spaceSegment } from "@cotal-ai/workspace";
 import { daemonPathsFor } from "../daemon/endpoint.js";
@@ -73,13 +74,13 @@ if (process.platform !== "linux") {
       try { doc = result.stdout ? JSON.parse(result.stdout) as typeof doc : undefined; } catch { doc = undefined; }
       return { status: result.status, doc, stdout: result.stdout, stderr: result.stderr, error: result.error?.message };
     };
-    const desktop = (body: Record<string, unknown>) => {
+    const desktop = (body: Record<string, unknown>, timeout = 30_000) => {
       const result = spawnSync(process.execPath, [daemon, "daemon", "desktop", "--daemon-home", home], {
-        cwd: root, env, encoding: "utf8", timeout: 30_000, input: `${JSON.stringify(body)}\n`,
+        cwd: root, env, encoding: "utf8", timeout, input: `${JSON.stringify(body)}\n`,
       });
       const frames = result.stdout.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as {
         event?: string; ok?: boolean;
-        result?: { state?: string; unit?: string; agents?: string[]; lines?: { id: string; label: string; kind: string }[]; availability?: string; version?: string | null; kind?: string | null; own?: boolean; identityKnown?: boolean };
+        result?: { state?: string; unit?: string; agents?: string[]; lines?: { id: string; label: string; kind: string }[]; availability?: string; version?: string | null; kind?: string | null; own?: boolean; identityKnown?: boolean; busy?: boolean };
         error?: { code?: string; message?: string; native?: { code?: string } };
       });
       return { status: result.status, frame: frames.at(-1), stdout: result.stdout, stderr: result.stderr };
@@ -121,6 +122,20 @@ if (process.platform !== "linux") {
       && portrait.frame.result.kind === "cli" && portrait.frame.result.own === true && portrait.frame.result.identityKnown === true
       && JSON.stringify(portrait.frame.result.agents) === "[]", portrait.frame ?? portrait.stderr);
 
+    const repairLock = join(resolvedHome, "service-repair.lock");
+    const repairHeld = acquireLock(repairLock, { waitMs: 0, label: "service-repair" });
+    try {
+      const busy = desktop({ op: "service" });
+      check("a repair lock held by another process reads as busy", busy.frame?.ok === true
+        && busy.frame.result?.busy === true && busy.frame.result.identityKnown === false
+        && busy.frame.result.availability === "unknown", busy.frame ?? busy.stderr);
+      const busyRestart = desktop({ op: "restart" });
+      check("a repair lock held by another process refuses restart as busy", busyRestart.frame?.ok === false
+        && busyRestart.frame?.error?.code === "LIFECYCLE_BLOCKED"
+        && busyRestart.frame.error.native?.code === "LIFECYCLE_BLOCKED"
+        && busyRestart.frame.error.message === "The background service is busy.", busyRestart.frame ?? busyRestart.stderr);
+    } finally { repairHeld.release(); }
+
     const marker = join(home, "service-stopped-by-you");
     const patchContext = (patch: Record<string, unknown>) => {
       const current = JSON.parse(readFileSync(contextFile, "utf8")) as Record<string, unknown>;
@@ -135,6 +150,44 @@ if (process.platform !== "linux") {
       && readFileSync(unitPath, "utf8") === unitBytes && existsSync(receiptPath), { frame: restarted.frame, restartOps, stderr: restarted.stderr });
     const unitState = JSON.parse(readFileSync(contextFile, "utf8")) as { unitFileState?: string };
     check("restart leaves automatic start on and clears the stopped marker", !existsSync(marker) && unitState.unitFileState === "enabled", unitState);
+    writeFileSync(marker, "stopped\n", { mode: 0o600 });
+    patchContext({ restartDelayMs: 35_000, unitFileState: "enabled" });
+    const beforeDelay = operations().length;
+    const delayed = desktop({ op: "restart" }, 90_000);
+    const delayOps = operations().slice(beforeDelay);
+    patchContext({ restartDelayMs: 0 });
+    check("a restart that outlasts the old thirty second wait still restarts and clears the stopped marker", delayed.frame?.ok === true
+      && delayed.frame.result?.state === "restarted"
+      && delayOps.includes("restart") && !delayOps.some((op) => op === "disable" || op === "stop" || op === "start")
+      && !existsSync(marker) && readFileSync(unitPath, "utf8") === unitBytes, { frame: delayed.frame, delayOps, stderr: delayed.stderr });
+    writeFileSync(marker, "stopped\n", { mode: 0o600 });
+    patchContext({ slowRestart: true, unitFileState: "enabled" });
+    const beforeBound = operations().length;
+    const still = desktop({ op: "restart" }, 200_000);
+    const boundOps = operations().slice(beforeBound);
+    const stillState = JSON.parse(readFileSync(contextFile, "utf8")) as { unitFileState?: string; activatingUntil?: number };
+    let lockHeld = false;
+    try {
+      const owner = JSON.parse(readFileSync(repairLock, "utf8")) as { pid?: number; label?: string };
+      if (owner.label === "service-restart" && typeof owner.pid === "number") {
+        process.kill(owner.pid, 0);
+        lockHeld = true;
+      }
+    } catch { lockHeld = false; }
+    const busyWhileSettling = lockHeld ? desktop({ op: "service" }) : undefined;
+    patchContext({ slowRestart: false, activatingUntil: 0 });
+    const settleDeadline = Date.now() + 20_000;
+    while (existsSync(repairLock) && Date.now() < settleDeadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+    check("a restart still running after the unit stop and start bounds says it is still restarting and keeps the stopped marker", still.frame?.ok === false
+      && still.frame?.error?.native?.code === "LIFECYCLE_BLOCKED"
+      && still.frame.error.message === "The background service is still restarting."
+      && lockHeld && busyWhileSettling?.frame?.ok === true && busyWhileSettling.frame.result?.busy === true
+      && !existsSync(repairLock)
+      && existsSync(marker) && stillState.unitFileState === "enabled"
+      && typeof stillState.activatingUntil === "number" && stillState.activatingUntil > 0
+      && boundOps.includes("restart") && !boundOps.some((op) => op === "disable" || op === "stop" || op === "start")
+      && readFileSync(unitPath, "utf8") === unitBytes, { frame: still.frame, boundOps, lockHeld, busy: busyWhileSettling?.frame, stderr: still.stderr });
+    rmSync(marker, { force: true });
     patchContext({ killOnRestart: true, unitFileState: "enabled" });
     const beforeKill = operations().length;
     const killed = spawnSync(process.execPath, [daemon, "daemon", "desktop", "--daemon-home", home], {
