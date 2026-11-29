@@ -43,6 +43,7 @@ const runtime = join(root, "rt"); mkdirSync(runtime, { mode: 0o700 });
 let registration: (Record<string, unknown> & { vitals?: ComputerVitals }) | undefined;
 let malformed = false;
 let wrongComputer = false;
+let observeGet: (() => void) | undefined;
 let mode = 200, puts = 0, gets = 0, tokens = 0;
 let tokenStatus = 200;
 let refusal: Record<string, unknown> | undefined;
@@ -71,6 +72,7 @@ const fixture = createServer((req, res) => {
     res.end(JSON.stringify({ v: 1, machine: { id: machine[1], lastSeenAt: new Date().toISOString(), revision } })); return;
   }
   gets++; conditional = req.headers["if-none-match"] as string | undefined;
+  observeGet?.();
   if (holdGet) return;
   if (holdNext) { heldReply = res; return; }
   if (mode !== 200) { if (retryAfter) res.setHeader("retry-after", retryAfter); res.writeHead(mode); res.end(mode === 304 ? undefined : JSON.stringify(refusal ?? {})); return; }
@@ -114,24 +116,39 @@ async function checkRetryTimers() {
   console.log(`held retry in 6 seconds: ${timers} account timers, ${overlappingReads} overlapping reads`);
 
   const invalidReadCounts: number[] = [];
+  const invalidStatuses: string[][] = [];
+  const invalidMessages = ["invalid computer desired spaces response", "invalid computer binding revisions"];
   revision = 2;
-  for (const message of ["invalid computer desired spaces response", "invalid computer binding revisions"]) {
+  for (const message of invalidMessages) {
     await startRetry();
     wrongComputer = message === "invalid computer desired spaces response";
     malformed = !wrongComputer;
     mode = 200;
     await until(() => daemon.status().account?.message === message, message);
     const first = gets;
-    await sleep(6_000);
-    const reads = gets - first;
-    invalidReadCounts.push(reads);
-    console.log(`${message} after a 503: ${reads} additional reads in 6 seconds`);
+    const observed = new Set<string>();
+    const readStatus = () => {
+      const account = daemon.status().account;
+      observed.add(JSON.stringify({ retrying: account?.cloud?.state === "retrying", notice: account?.cloud?.notice, message: account?.message }));
+    };
+    observeGet = readStatus;
+    readStatus();
+    try {
+      await sleep(6_000);
+      invalidReadCounts.push(gets - first);
+      await sleep(wrongComputer ? 5_000 : 60_000);
+    } finally { observeGet = undefined; }
+    readStatus();
+    invalidStatuses.push([...observed]);
+    console.log(`${message} after a 503: ${gets - first} additional reads, ${observed.size} distinct status snapshots`);
+    assert.ok(gets - first >= 2, "status was observed across several malformed replies");
     assert.equal(daemon.status().account?.desiredRevision, 1, "invalid replies do not apply a revision");
     mode = 304; malformed = false; wrongComputer = false;
     await until(() => daemon.status().account?.cloud === undefined && daemon.status().account?.message === undefined, "a valid read recovers after the invalid reply");
   }
   assert.equal(overlappingReads, 0, "a held retry has no overlapping read");
   assert.ok(timers <= 2 && invalidReadCounts.every(count => count === 1), `expected at most 2 account timers and one read per invalid reply window, got ${timers} timers and ${invalidReadCounts.join(", ")} reads`);
+  assert.deepEqual(invalidStatuses, invalidMessages.map(message => [JSON.stringify({ retrying: false, message })]), "an invalid computer reply has one steady error and no retry notice");
   mode = 200; revision = 1;
   console.log("ok live retry timers stay bounded during a held read and after invalid computer replies");
 }

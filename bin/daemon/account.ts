@@ -122,7 +122,11 @@ export function createAccountComputer(home: string, version: string, reconciler:
         if (context.abort.signal.aborted || abort.signal.aborted) return;
         if (error instanceof IdpSessionRejectedError) { requireSignIn(context); reconciler.accountHealth(account.ownerKey, false); return; }
         reconciler.accountHealth(account.ownerKey, false);
-        if (error instanceof Error && error.message.startsWith("invalid computer")) { context.retryAt = Date.now() + ACCOUNT_POLL_MS; context.state.message = error.message; return; }
+        if (error instanceof Error && error.message.startsWith("invalid computer")) {
+          finishRetry(context);
+          context.retryAt = Date.now() + ACCOUNT_POLL_MS;
+          context.state.message = error.message; return;
+        }
         const reason: AccountCloudReason = error instanceof IdpUnreachableError ? "unreachable" : "refused";
         beginRetry(context, reason);
       }).finally(() => { tasks.delete(context.work!); context.work = undefined; context.pollAt = Date.now() + ACCOUNT_POLL_MS; notify(); if (!stopped && pendingNames.delete(account.ownerKey)) void tick().catch(() => {}); arm(); });

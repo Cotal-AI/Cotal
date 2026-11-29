@@ -157,7 +157,6 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
     const body = result.body as { v?: unknown; machine?: { id?: unknown; lastSeenAt?: unknown } } | undefined;
     if (body?.v !== 1 || body.machine?.id !== machineId || typeof body.machine.lastSeenAt !== "string" || !Number.isFinite(Date.parse(body.machine.lastSeenAt))) throw new Error("invalid computer registration response");
     context.lastHeartbeat = sentName === name ? Date.now() : 0; context.sentHosting = hostedKey; context.sentAck = ackKey; state.lastRegistration = body.machine.lastSeenAt; state.hostSupport = "supported";
-    if (context.cloud?.state !== "retrying") delete state.message;
   }
   context.abort.signal.throwIfAborted();
   const result = await call("GET");
