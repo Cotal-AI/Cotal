@@ -96,16 +96,17 @@ export class CommandRefused extends Error {
 }
 
 /** What {@link CommandQueue.dispatchNext} did: nothing was queued, the harness accepted the command,
- *  or it did not. */
-export type CommandDispatch = "empty" | "dispatched" | "failed";
+ *  it did not, or another call's take was in flight, so this call took nothing. */
+export type CommandDispatch = "empty" | "dispatched" | "failed" | "busy";
 
 /** The connector's side of the queue. */
 export interface CommandQueue {
   /** How many commands are queued. */
   readonly queued: number;
-  /** Take the oldest queued command and hand it to the dispatcher. One command is taken at a time:
-   *  a call made while one is taken waits until it ends, then takes the next, so two calls never take
-   *  one command and at most one is taken. With nothing queued it answers `empty` at once. */
+  /** Take the oldest queued command and hand it to the dispatcher. At most one is taken at a time. A
+   *  call made while another call's take is in flight takes nothing: it answers when that take settles,
+   *  `empty` if nothing is queued then, else `busy`, and the connector checks the harness is free
+   *  before it calls again. With nothing queued it answers `empty` at once. */
   dispatchNext(): Promise<CommandDispatch>;
 }
 
@@ -294,9 +295,11 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
 
   /** Take the oldest queued entry, hand it to the dispatcher, and end it with what the harness did. */
   const take = (): Promise<CommandDispatch> => runEntry(queued()[0], dispatcher, end);
-  // The last call to dispatchNext, which the next one waits for, and how many calls have not settled.
-  let taking: Promise<unknown> = Promise.resolve();
-  let inFlight = 0;
+  // The take in flight, which settles once its entry ends, or undefined when none is.
+  let inFlight: Promise<void> | undefined;
+  // Settles on close, so a call waiting on a take that never settles still answers.
+  let closing!: () => void;
+  const closed$ = new Promise<void>((resolve) => { closing = resolve; });
 
   function cancel({ id }: CommandIdInput): CommandStateOutput {
     const e = known(id);
@@ -321,19 +324,26 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
       return queued().length;
     },
     async dispatchNext() {
-      // Nothing queued answers `empty` at once, whatever is in flight. A call with no other in flight
-      // takes the oldest entry before it returns, as a connector closing the lane right after expects.
-      // Any other call waits for the calls before it to settle, so at most one entry is taken.
       if (queued().length === 0) return "empty";
-      const next = inFlight === 0 ? take() : taking.then(take);
-      inFlight++;
-      taking = next.catch(() => undefined).finally(() => { inFlight--; });
-      return next;
+      // A call made while a take is in flight takes nothing. It answers once that take settles, so a
+      // connector that calls again in a loop waits on the harness and does not spin, and it answers
+      // `busy` so the connector checks again that the harness is free before the next take. Close
+      // answers it too, with `empty`, since close refuses everything queued.
+      if (inFlight) {
+        await Promise.race([inFlight, closed$]);
+        return queued().length === 0 ? "empty" : "busy";
+      }
+      // The entry is taken before this returns, as a connector closing the lane right after expects.
+      const run = take();
+      const settled: Promise<void> = run.then(() => undefined, () => undefined).then(() => { if (inFlight === settled) inFlight = undefined; });
+      inFlight = settled;
+      return run;
     },
     close() {
       closed = true;
       for (const e of entries.values())
         if (e.state.kind === "queued") end(e, { kind: "refused", code: "unavailable", message: `the agent stopped before ${what(e)} started` });
+      closing();
     },
   };
 }
