@@ -295,9 +295,10 @@ try {
   // All fixture arguments are single shell words after substituting the answering instance ID.
   const next = /`cotal ps ([^`]+)`/.exec(slotReport.error?.remedy ?? "")?.[1].replace(/'?<instance>'?/, IID_LIVE);
   const pinned = next && await cli(["ps", ...next.split(" ")]);
-  const view = pinned && pinned.status === 0 && JSON.parse(pinned.stdout);
+  let view: { result?: { kind?: string }; target?: { managerInstanceId?: string } } | undefined;
+  if (pinned && pinned.status === 0) try { view = JSON.parse(pinned.stdout); } catch { /* a text retry is the regression */ }
   check("the partial JSON slot read's suggested command retrieves JSON slots from the answering manager at the same broker",
-    slotRead.status === 4 && next?.includes(`--space ${SPACE} --server ${SERVERS}`) && view?.result?.kind === "slots" && view?.target?.managerInstanceId === IID_LIVE, slotReport.error);
+    slotRead.status === 4 && next?.includes(`--space ${SPACE} --server ${SERVERS}`) === true && view?.result?.kind === "slots" && view.target?.managerInstanceId === IID_LIVE, slotReport.error);
   const legacy = await cli(["deregister-instance", "--instance", IID_CORPSE]);
   check("deregister-instance refuses naming endpoint deregister and the static authority it needs, and prints no usage after it",
     legacy.status === 1 && legacy.stderr.includes("the legacy deregistration spelling no longer executes") && legacy.stderr.includes("cotal endpoint deregister <class> <full-instance-id>") &&
