@@ -93,12 +93,14 @@ try {
       } finally { chmodSync(f.records, 0o600); }
     }
   });
-  await check("installed plugins still require Claude, including disabled and skills installs", async () => {
+  await check("missing Claude defers refresh of installed plugins, including disabled and skills installs", async () => {
     for (const name of ["cotal", "cotal-skills"]) {
       const f = fixture(name);
       mkdirSync(f.plugins, { recursive: true });
-      writeFileSync(f.records, JSON.stringify({ plugins: { [`${name}@cotal-mesh`]: [{ scope: "user", enabled: false }] } }));
-      await assert.rejects(async () => refresh(), new RegExp(`${name}@cotal-mesh is installed, but Claude Code is unavailable`));
+      const bytes = JSON.stringify({ plugins: { [`${name}@cotal-mesh`]: [{ scope: "user", enabled: false }] } });
+      writeFileSync(f.records, bytes);
+      assert.match(await refresh(), /Claude plugin refresh deferred: `claude` was not found on PATH/);
+      assert.equal(readFileSync(f.records, "utf8"), bytes);
     }
   });
   if (process.platform !== "win32") await check("a protected Claude MCP entry warns while the local plugin refreshes", async () => {
