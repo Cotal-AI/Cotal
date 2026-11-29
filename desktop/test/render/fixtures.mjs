@@ -70,7 +70,7 @@ export function nativeStub(scenario) {
       if (request.op === "update-policy") { if (state.policyError) throw new Error("Preference unavailable"); if (request.auto !== undefined) state.autoUpdates = request.auto; return ok({ auto: state.autoUpdates !== false }); }
       if (request.op === "update-release") return ok({ assets: state.missingAsset ? [] : [{ name: "Cotal_0.161.0_aarch64.dmg", url: "https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/Cotal_0.161.0_aarch64.dmg" }] });
       if (request.op === "update-settings") { state.update = { ...state.update, ...(request.auto !== undefined ? { automatic: request.auto } : {}), ...(request.notify !== undefined ? { notify: request.notify } : {}) }; return ok({ update: state.update }); }
-      if (request.op === "update-check") return ok({ update: state.update });
+      if (request.op === "update-check" && !(state.realUpdateCheckGate && (state.serviceStopped || !state.installed))) return ok({ update: state.update });
       if (request.op === "agent-apps") {
         state.appsRequests = [...(state.appsRequests ?? []), request.refresh === true];
         if (state.appsHold) await new Promise(() => {});
@@ -645,6 +645,20 @@ export const scenarios = [
     expect: async page => { assert.deepEqual(await page.evaluate(() => window.__renderState.appChecks), [{ manual: false }, { manual: true }]); },
   })),
 
+  // #11267: on Linux the app has no built-in updater, so main's Check now asks the background service.
+  // Reproduction first: with the service stopped, record exactly what main's Updates row shows.
+  // realUpdateCheckGate makes update-check pass the stopped-service refusal, as the real bridge does
+  // (bin/daemon/desktop.ts: update-check is answered only after queryDaemon succeeds).
+  { name: "linux-check-now-service-stopped-on-main", state: { installed: true, signedIn: true, connected: true, serviceStopped: true, realUpdateCheckGate: true, platform: "linux", arch: "x64", update: undefined },
+    act: async page => { await page.click("#view-settings"); await page.click("#check-updates"); },
+    expect: async page => {
+      await page.waitForFunction(() => !document.querySelector("#check-updates").disabled);
+      const read = id => page.locator(id).textContent();
+      // Main's behaviour, asserted: the check goes to the stopped service, the failure lands in the
+      // message line, and the last-check line never moves.
+      assert.equal(await read("#settings-last-check"), "Not checked yet");
+      assert.equal(await read("#settings-message"), "Could not check for updates. The background service is installed but stopped. Choose Start service to start it.");
+    } },
   { name: "app-updater-unreadable-preference", state: { installed: true, signedIn: true, connected: true, policyError: true,
       appUpdate: { phase: "available", version: "0.161.0" } },
     act: page => page.getByRole("tab", { name: "Settings" }).click(),
