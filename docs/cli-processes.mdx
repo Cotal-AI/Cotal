@@ -653,9 +653,11 @@ The service environment supplies that directory: the systemd user manager on Lin
 account profile and machine and user environment on Windows. The refusal names both directories
 and says nothing was registered. Change this shell as instructed, then run the same command again.
 On Linux, unset `COTAL_HOME` when the manager has no `COTAL_HOME` of its own.
+Unsetting it does not fix the mismatch if the shell's `HOME` differs from the systemd user manager's `HOME`.
 When the manager has its own `COTAL_HOME`, set the shell's `COTAL_HOME` to that directory.
-On Windows, a user value for `COTAL_HOME` or `LOCALAPPDATA` takes precedence over the corresponding
-machine value. If the service has a `COTAL_HOME`, the PowerShell step sets the shell's `COTAL_HOME`
+On Windows, a user `COTAL_HOME` takes precedence over the machine value. If either registry scope
+sets `LOCALAPPDATA`, the home check adds no refusal because the service may use a different logon
+value. If the service has a `COTAL_HOME`, the PowerShell step sets the shell's `COTAL_HOME`
 to that directory. Otherwise, it uses `Remove-Item Env:COTAL_HOME` if set and assigns `LOCALAPPDATA`
 to the service's directory if it differs. Paths in these assignments are in single quotes.
 A value that names a variable is left unknown, except for a leading `%SystemDrive%` in the profile

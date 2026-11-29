@@ -1676,7 +1676,11 @@ function remedyAccepted(shell: NodeJS.ProcessEnv, account: WindowsAccountValues 
   return next !== undefined && decideHome(next, account) === undefined;
 }
 
-function windowsHomeJson(profile: string | null, machine = { COTAL_HOME: null as string | null, LOCALAPPDATA: null as string | null }, user = { COTAL_HOME: null as string | null, LOCALAPPDATA: null as string | null }): string {
+function absentWindowsHomeValues(): { COTAL_HOME: string | null; hasLocalAppData: boolean } {
+  return { COTAL_HOME: null, hasLocalAppData: false };
+}
+
+function windowsHomeJson(profile: string | null, machine = absentWindowsHomeValues(), user = absentWindowsHomeValues()): string {
   return JSON.stringify({ profile, systemDrive: "D:", machine, user });
 }
 
@@ -1727,24 +1731,45 @@ function windowsHomeDecisions(base: string, shellHome: string): void {
   check("N10 clearing only the shell home still refuses", refused(decideHome({ LOCALAPPDATA: base }, account), join(base, "Cotal")));
   check("N10 both redirected remedy is allowed", remedyAccepted(bothShell, account, both));
   windowsRegistryLayers(base, profile, bothShell);
+  windowsLocalAppDataAlias(base, shellHome);
 }
 
 function windowsRegistryLayers(base: string, profile: string, redirected: NodeJS.ProcessEnv): void {
-  const machine = { COTAL_HOME: join(base, "machine-home"), LOCALAPPDATA: join(base, "machine-local") };
-  const user = { COTAL_HOME: join(base, "user-home"), LOCALAPPDATA: join(base, "user-local") };
+  const machine = { ...absentWindowsHomeValues(), COTAL_HOME: join(base, "machine-home") };
+  const user = { ...absentWindowsHomeValues(), COTAL_HOME: join(base, "user-home") };
   const machineAccount = parseWindowsHome(windowsHomeJson(profile, machine));
   check("N10 matching machine home is allowed", machineAccount?.cotalHome === machine.COTAL_HOME && decideHome(machine, machineAccount) === undefined);
   const machineRefusal = decideHome(redirected, machineAccount);
   check("N10 mismatched machine home prints a working assignment", machineRefusal?.code === "CONFLICT" && machineRefusal.message.includes(machine.COTAL_HOME)
     && applyPrintedPowershell(redirected, machineRefusal.remedy ?? "")?.COTAL_HOME === machine.COTAL_HOME && remedyAccepted(redirected, machineAccount, machineRefusal));
-  const localOnly = parseWindowsHome(windowsHomeJson(profile, { ...machine, COTAL_HOME: null }));
-  const matchingLocal = { LOCALAPPDATA: machine.LOCALAPPDATA };
-  const localRefusal = decideHome(redirected, localOnly);
-  check("N10 machine local app data is used without a home override", localOnly?.localAppData === machine.LOCALAPPDATA && decideHome(matchingLocal, localOnly) === undefined
-    && localRefusal?.message.includes(join(machine.LOCALAPPDATA, "Cotal")) === true && remedyAccepted(redirected, localOnly, localRefusal));
+  const machineLocal = parseWindowsHome(windowsHomeJson(profile, { ...absentWindowsHomeValues(), hasLocalAppData: true }));
+  check("N10 registry machine local app data is unknown and adds no refusal", machineLocal === undefined
+    && decideHome(redirected, machineLocal) === undefined);
+  const userLocal = parseWindowsHome(windowsHomeJson(profile, absentWindowsHomeValues(), { ...absentWindowsHomeValues(), hasLocalAppData: true }));
+  check("N10 registry user local app data is unknown for a plain shell", userLocal === undefined
+    && decideHome({ LOCALAPPDATA: join(profile, "AppData", "Local") }, userLocal) === undefined);
+  const mixed = parseWindowsHome(windowsHomeJson(profile, machine, { ...user, hasLocalAppData: true }));
+  check("N10 registry local app data stays unknown even with both home overrides", mixed === undefined && decideHome(redirected, mixed) === undefined);
   const userAccount = parseWindowsHome(windowsHomeJson(profile, machine, user));
-  check("N10 user values override machine values independently", userAccount?.cotalHome === user.COTAL_HOME && userAccount.localAppData === user.LOCALAPPDATA
+  check("N10 user home overrides the machine home", userAccount?.cotalHome === user.COTAL_HOME
     && decideHome(user, userAccount) === undefined && decideHome(machine, userAccount)?.message.includes(user.COTAL_HOME) === true);
+}
+
+/** Both parents exist, but neither spelling has a Cotal child to resolve. */
+function windowsLocalAppDataAlias(base: string, shellHome: string): void {
+  const profile = join(base, "JunctionProfile");
+  const local = join(profile, "AppData", "Local");
+  const alias = join(base, "LocalAlias");
+  mkdirSync(local, { recursive: true });
+  symlinkSync(local, alias, "junction");
+  const shell = { LOCALAPPDATA: alias };
+  check("N10 two spellings of local app data agree before the Cotal directory exists", !existsSync(join(alias, "Cotal"))
+    && realpathSync.native(alias) === realpathSync.native(local) && decideHome(shell, { profile }) === undefined);
+  const redirected = { ...shell, COTAL_HOME: shellHome };
+  const refusal = decideHome(redirected, { profile });
+  check("N10 equivalent local app data only needs the explicit shell override removed", refusal?.code === "CONFLICT"
+    && refusal.remedy === "Run `Remove-Item Env:COTAL_HOME` in PowerShell, then run the same command again."
+    && remedyAccepted(redirected, { profile }, refusal));
 }
 
 /** Ask the built CLI about a redirected home without registering a task even if the read fails. */

@@ -20,8 +20,6 @@ export interface WindowsAccountValues {
   readonly profile?: string;
   /** Effective user or machine `COTAL_HOME`, when present. */
   readonly cotalHome?: string;
-  /** Effective user or machine `LOCALAPPDATA`, when present. */
-  readonly localAppData?: string;
 }
 
 /** Reads the account the Windows service starts as, using PowerShell from the Windows directory. */
@@ -39,9 +37,17 @@ export function serviceHomeMismatch(env: NodeJS.ProcessEnv = process.env, readAc
   const serviceHome = serviceResolvedHome(environment);
   if (serviceHome === undefined) return undefined;
   const shellHome = homeCotalDir();
+  if (process.platform === "win32" && !env.COTAL_HOME && !environment.has("COTAL_HOME")) {
+    const shellLocal = env.LOCALAPPDATA;
+    const accountLocal = windowsProfileLocal(environment);
+    // Compare the parents first: realpath cannot resolve a Cotal child that does not exist yet.
+    if (shellLocal && accountLocal && sameDirectory(shellLocal, accountLocal)) return undefined;
+  }
   if (sameDirectory(shellHome, serviceHome)) return undefined;
+  const remedy = serviceHomeRemedy(environment, env);
+  if (!remedy) return undefined;
   return new CommandFailure("refused", "CONFLICT", `this shell resolves the daemon home to ${shellHome}, but the background service resolves it to ${serviceHome}. Nothing was registered.`, {
-    remedy: serviceHomeRemedy(environment, env),
+    remedy,
   });
 }
 
@@ -84,7 +90,6 @@ function windowsServiceEnvironment(read: WindowsAccountValues | undefined): Map<
   if (!read?.profile || !windowsLiteralPath(read.profile)) return undefined;
   const values = new Map<string, string>([["USERPROFILE", read.profile]]);
   if (read.cotalHome !== undefined) values.set("COTAL_HOME", read.cotalHome);
-  if (read.localAppData !== undefined) values.set("LOCALAPPDATA", read.localAppData);
   return [...values.values()].every(windowsLiteralPath) ? values : undefined;
 }
 
@@ -99,7 +104,7 @@ const READ_WINDOWS_HOME = [
   "$machineEnv = $machine.OpenSubKey('SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment')",
   "$userEnv = $user.OpenSubKey('Environment')",
   "function Read-Value($key, $name) { if ($null -ne $key) { return ,($key.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)) } }",
-  "function Read-Env($key) { @{ COTAL_HOME = (Read-Value $key 'COTAL_HOME'); LOCALAPPDATA = (Read-Value $key 'LOCALAPPDATA') } }",
+  "function Read-Env($key) { @{ COTAL_HOME = (Read-Value $key 'COTAL_HOME'); hasLocalAppData = ($null -ne $key -and $key.GetValueNames() -contains 'LOCALAPPDATA') } }",
   "$drive = [IO.Path]::GetPathRoot([Environment]::SystemDirectory).Substring(0, 2)",
   "ConvertTo-Json -Compress -InputObject @{ profile = (Read-Value $profile 'ProfileImagePath'); systemDrive = $drive; machine = (Read-Env $machineEnv); user = (Read-Env $userEnv) }",
 ].join("\n");
@@ -110,22 +115,22 @@ function readWindowsAccount(env: NodeJS.ProcessEnv): WindowsAccountValues | unde
   return out?.status === 0 ? parseWindowsHome(out.stdout) : undefined;
 }
 
-type WindowsHomeLayer = Record<"COTAL_HOME" | "LOCALAPPDATA", unknown>;
+type WindowsHomeLayer = Record<"COTAL_HOME" | "hasLocalAppData", unknown>;
 
-/** The user's value wins over the machine value. Invalid or undecodable paths stay unknown. */
+/** The user's COTAL_HOME wins over the machine value. A registry LOCALAPPDATA may differ from
+ *  the logon value, so its presence makes the service environment unknown. */
 export function parseWindowsHome(stdout: string): WindowsAccountValues | undefined {
   let read: { profile?: unknown; systemDrive?: unknown; machine?: WindowsHomeLayer; user?: WindowsHomeLayer } | null;
   try { read = JSON.parse(stdout.replace(/^\uFEFF/, "")); }
   catch { return undefined; }
   if (typeof read?.profile !== "string" || !read.machine || !read.user) return undefined;
+  if (read.machine.hasLocalAppData !== false || read.user.hasLocalAppData !== false) return undefined;
   const drive = read.systemDrive;
   const profile = read.profile.replace(/^%SystemDrive%/i, (prefix) => typeof drive === "string" && /^[A-Za-z]:$/.test(drive) ? drive : prefix);
   if (!windowsLiteralPath(profile)) return undefined;
   const cotalHome = read.user.COTAL_HOME ?? read.machine.COTAL_HOME;
-  const localAppData = read.user.LOCALAPPDATA ?? read.machine.LOCALAPPDATA;
   if (cotalHome !== null && (typeof cotalHome !== "string" || !windowsLiteralPath(cotalHome))) return undefined;
-  if (localAppData !== null && (typeof localAppData !== "string" || !windowsLiteralPath(localAppData))) return undefined;
-  return { profile, ...(cotalHome === null ? {} : { cotalHome }), ...(localAppData === null ? {} : { localAppData }) };
+  return { profile, ...(cotalHome === null ? {} : { cotalHome }) };
 }
 
 function windowsLiteralPath(value: string): boolean {
@@ -140,10 +145,13 @@ function serviceResolvedHome(environment: ReadonlyMap<string, string>): string |
     const home = environment.get("HOME");
     return home && absoluteServicePath(home) ? join(home, ".cotal") : undefined;
   }
+  const local = windowsProfileLocal(environment);
+  return local && absoluteServicePath(local) ? join(local, "Cotal") : undefined;
+}
+
+function windowsProfileLocal(environment: ReadonlyMap<string, string>): string | undefined {
   const profile = environment.get("USERPROFILE");
-  if (!profile) return undefined;
-  const local = environment.get("LOCALAPPDATA") ?? join(profile, "AppData", "Local");
-  return absoluteServicePath(local) ? join(local, "Cotal") : undefined;
+  return profile ? join(profile, "AppData", "Local") : undefined;
 }
 
 /** One native read. A missing tool, a hang, or a failed start is unknown rather than a new refusal. */
@@ -202,7 +210,7 @@ function sameDirectory(left: string, right: string): boolean {
 /** A shell change that resolves the same directory the service will use.
  *  The step names no flag. Removing a shell `COTAL_HOME` is the whole Windows step only when
  *  `LOCALAPPDATA` is already the account value and the account has no `COTAL_HOME` of its own. */
-function serviceHomeRemedy(environment: ReadonlyMap<string, string>, env: NodeJS.ProcessEnv): string {
+function serviceHomeRemedy(environment: ReadonlyMap<string, string>, env: NodeJS.ProcessEnv): string | undefined {
   if (process.platform === "win32") return windowsHomeRemedy(environment, env);
   if (env.COTAL_HOME && !environment.has("COTAL_HOME")) return "unset COTAL_HOME";
   const serviceHome = serviceResolvedHome(environment);
@@ -213,17 +221,16 @@ function powershellLiteral(value: string): string {
   return `'${value.replaceAll("'", "''")}'`;
 }
 
-function windowsHomeRemedy(environment: ReadonlyMap<string, string>, env: NodeJS.ProcessEnv): string {
+function windowsHomeRemedy(environment: ReadonlyMap<string, string>, env: NodeJS.ProcessEnv): string | undefined {
   const accountHome = environment.get("COTAL_HOME");
   if (accountHome !== undefined) return windowsRetry(`$env:COTAL_HOME = ${powershellLiteral(accountHome)}`);
-  const profile = environment.get("USERPROFILE");
-  const accountLocal = environment.get("LOCALAPPDATA") ?? (profile ? join(profile, "AppData", "Local") : undefined);
+  const accountLocal = windowsProfileLocal(environment);
   const shellLocal = env.LOCALAPPDATA;
   const localMatches = shellLocal !== undefined && accountLocal !== undefined && sameDirectory(shellLocal, accountLocal);
   const steps: string[] = [];
   if (accountLocal !== undefined && !localMatches) steps.push(`$env:LOCALAPPDATA = ${powershellLiteral(accountLocal)}`);
   if (env.COTAL_HOME) steps.push("Remove-Item Env:COTAL_HOME");
-  return windowsRetry(steps.join("; "));
+  return steps.length ? windowsRetry(steps.join("; ")) : undefined;
 }
 
 function windowsRetry(command: string): string {
