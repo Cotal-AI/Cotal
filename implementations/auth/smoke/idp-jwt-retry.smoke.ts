@@ -126,6 +126,8 @@ try {
       const elapsed = Date.now() - start;
       check(`${body ? "body" : "headers"}: retry shares one timeout`, elapsed >= 1200 && elapsed < 2500, elapsed);
       check(`${body ? "body" : "headers"}: timeout is not caller cancellation`, error instanceof IdpUnreachableError && !(error instanceof IdpLoginCancelled), String(error));
+      check(`${body ? "body" : "headers"}: proof outage carries a retry remedy`, error instanceof IdpUnreachableError &&
+        error.code === "unavailable" && error.remedy.includes("reach the identity provider") && error.remedy.includes("retry the original command"));
       check(`${body ? "body" : "headers"}: exactly two requests`, times.length === 2, times.length);
     }, (res, count) => {
       if (count === 1) send(res, 429, { "x-retry-after": "1" });
