@@ -281,10 +281,13 @@ The broker accepts that bearer only on a new connection. A Manager-custodied sea
 five-minute bearer gets a broker credential that lasts up to 60 minutes, bounded by its admission.
 Connections with separately approved endpoint caller grants keep their shorter lifetime.
 The managed endpoint renews around half-life with a small randomized offset. It waits for pending
-requests before moving the connection onto fresh credentials. A definitive exchange refusal
-closes the existing connection immediately. An unreachable or restarting authority does not close
-it. The agent retries with growing, randomized waits of up to a minute, and the broker closes the
-connection when its credential expires. Foreground launches,
+requests before moving the connection onto fresh credentials. On HTTP 401 and 403 exchange error
+bodies, the client reads the optional `refusal` field (`"definitive"` or `"transient"`) when
+present and falls back to matching the `error` text when `refusal` is absent or holds another
+value (this release reads `refusal` without emitting it). A definitive exchange refusal
+closes the existing connection immediately. An unreachable or restarting authority, or
+`refusal: "transient"`, does not close it. The agent retries with growing, randomized waits of up
+to a minute, and the broker closes the connection when its credential expires. Foreground launches,
 shorter bearers and views keep their existing expiry rules.
 
 Removing a managed grant blocks new exchanges. The authority rechecks live managed connections

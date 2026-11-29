@@ -1476,18 +1476,25 @@ bearer's expiry, and with it the connection's, is bounded by the proof's.
 **Managed seat connections.** The managed exchange bearer is valid for up to 300 seconds for a
 new connect. For a Manager-custodied agent using an ordinary bearer with the full 300-second
 lifetime, the callout sets the broker-issued credential's deadline to the lesser of 3600 seconds
-after mint and the live admission credential's expiry. Connections with separately approved
-endpoint caller grants keep their existing, shorter deadline.
+after mint and the live admission credential's expiry. On the normal path, a revoked connection is
+evicted at once. When verified eviction cannot complete, an already admitted, revoked connection
+can keep its minted grants until its broker credential expires, at most 60 minutes. Connections
+with separately approved endpoint caller grants keep their existing, shorter deadline.
 It MUST recheck the managed grant, delegation envelope and admission before releasing the signed
 response. Shorter bearers, foreground agents and views retain their separate bounds. The
 broker user JWT is bound to the broker's per-connect key and cannot admit another connection.
 A renewable endpoint replaces this connection around half-life with bounded jitter, using a fresh
-short bearer and draining requests before reconnect. An HTTP 401 or 403 that definitively refuses
-the seat's identity, such as a removed grant, narrowed delegation, or retired lifecycle, makes a
-cooperating endpoint discard its bearer and close the resident connection immediately. A transport
-failure, timeout, 5xx, rate limit, or authority restart reply retains the live connection and
-retries with backoff. A broker closes the connection at its issued deadline even if the authority
-is unreachable.
+short bearer and draining requests before reconnect. HTTP 401 and 403 JSON error bodies of the
+exchange routes MAY carry an optional `refusal` field with value `"definitive"` or `"transient"`.
+The client reads `refusal` when it is `"definitive"` or `"transient"` and falls back to matching
+the `error` text when `refusal` is absent or holds any other value. Issuers do not emit `refusal`
+in this revision. An HTTP 401 or 403 classified as a definitive refusal of the seat's identity,
+whether by `refusal: "definitive"` or by a removed grant, narrowed delegation, or retired
+lifecycle in `error`, makes a cooperating endpoint discard its bearer and close the resident
+connection immediately. An HTTP 401 or 403 with `refusal: "transient"`, or a transport failure,
+timeout, 5xx, rate limit, or authority restart reply, retains the live connection and retries with
+backoff. A broker closes the connection at its issued deadline even if the authority is
+unreachable.
 
 The authority records authenticated evidence of the exact broker server and connection IDs, the
 actor lifecycle and root credential, the grant digest and the issued deadline before releasing a
@@ -1500,7 +1507,7 @@ detection grows linearly with active receipt count (past one second above roughl
 with up to four concurrent evictions in flight). An unreachable reader, local row-space fault, or
 unclassified store error retains the receipt and retries without an eviction decision. Row-level
 read faults before secret verification on `/exchange` refuse with the same 401 and peer-budget
-charge as an absent grant; row-space or post-secret row-read faults on `/exchange` answer 503 with
+charge as an absent grant. Row-space or post-secret row-read faults on `/exchange` answer 503 with
 an integer-seconds `Retry-After` header rather than a definitive 401 refusal.
 The authority requests verified native eviction through delivery-admin for the exact broker
 connection. An unanswered target broker does not verify absence. Lifecycle retirement also evicts

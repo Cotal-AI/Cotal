@@ -24,6 +24,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { chmodSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { SignJWT, exportJWK, generateKeyPair, type CryptoKey } from "jose";
 import { connect, credsAuthenticator, tokenAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { CotalEndpoint, bearerCommandFailure, mintCreds, mintLifecycleUid, newIdentity, runAgentBearer, setupSpaceStreams } from "@cotal-ai/core";
@@ -199,6 +200,53 @@ try {
     !(await hasDefinitiveRefusal("http-status 503", definitive)) &&
     !(await hasDefinitiveRefusal("", definitive)) &&
     !(await hasDefinitiveRefusal("", "agent-bearer: the pinned exchange did not answer (TimeoutError)")));
+
+  // Optional machine-readable `refusal` field on HTTP 401/403 exchange error bodies (reader-first):
+  // end-to-end through `cotal agent-bearer` + `runAgentBearer` across all 4 cases ("definitive",
+  // "transient", absent, unknown), plus 503 ignore.
+  {
+    let stubStatus = 401;
+    let stubBody: Record<string, unknown> = {};
+    const stubExchange = createServer((_req, res) => {
+      res.writeHead(stubStatus, { "content-type": "application/json" });
+      res.end(JSON.stringify(stubBody));
+    });
+    await new Promise<void>((r) => stubExchange.listen(0, "127.0.0.1", r));
+    const stubOrigin = `http://127.0.0.1:${(stubExchange.address() as AddressInfo).port}`;
+    const stubTokenFile = join(a.stateDir, "refusal-probe-token");
+    writeFileSync(stubTokenFile, "probe-secret", { mode: 0o600 });
+    const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
+    const probeExchangeRefusal = async (httpStatus: number, body: Record<string, unknown>) => {
+      stubStatus = httpStatus;
+      stubBody = body;
+      return (await runAgentBearer([
+        process.execPath, "--import", join(repoRoot, "node_modules/tsx/dist/loader.mjs"), join(repoRoot, "bin/cotal.ts"),
+        "agent-bearer", "--exchange-url", stubOrigin, "--space", a.space, "--owner", ownerOf("refusal-probe"),
+        "--actor", "seat", "--token-file", stubTokenFile,
+      ]).then(() => undefined, (e: Error & { bearerRefused?: boolean }) => e))?.bearerRefused === true;
+    };
+    try {
+      const definitiveProse = "agent exchange refused: unknown agent or wrong secret";
+      const customRetryableProse = "the auth service is momentarily unavailable; retry shortly";
+      const unrecognisedProse = "future definitive wording not matched by the fallback regex";
+      check('exchange 401/403 with refusal: "definitive" marks bearerRefused even when error prose is unrecognised, and 5xx ignores it',
+        await probeExchangeRefusal(401, { error: unrecognisedProse, refusal: "definitive" }) &&
+        await probeExchangeRefusal(403, { error: unrecognisedProse, refusal: "definitive" }) &&
+        !(await probeExchangeRefusal(503, { error: definitiveProse, refusal: "definitive" })));
+      check('exchange 401/403 with refusal: "transient" retries without bearerRefused even when error prose matches the definitive fallback',
+        !(await probeExchangeRefusal(401, { error: definitiveProse, refusal: "transient" })) &&
+        !(await probeExchangeRefusal(403, { error: definitiveProse, refusal: "transient" })));
+      check("exchange 401/403 with refusal absent falls back to matching the error prose",
+        await probeExchangeRefusal(401, { error: definitiveProse }) &&
+        !(await probeExchangeRefusal(401, { error: customRetryableProse })));
+      check("exchange 401/403 with an unknown refusal value falls back to matching the error prose",
+        await probeExchangeRefusal(401, { error: definitiveProse, refusal: "future_code" }) &&
+        !(await probeExchangeRefusal(401, { error: customRetryableProse, refusal: "future_code" })) &&
+        await probeExchangeRefusal(403, { error: definitiveProse, refusal: 1 }));
+    } finally {
+      await new Promise<void>((r) => stubExchange.close(() => r()));
+    }
+  }
 
   // Exhaustive source-scraped sentence classification across every throw and 401/403 send reachable
   // from the managed agent exchange handler: fails on any unrendered expression, any unclassified
