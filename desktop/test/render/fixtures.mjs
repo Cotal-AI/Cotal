@@ -1808,6 +1808,34 @@ export const scenarios = [
     assert.equal(await page.locator("#remove-service").isHidden(), true);
     assert.equal(await page.locator("#stop-service").isVisible(), false);
   } },
+  { name: "service-unreadable-repair", state: {
+    installed: true, connected: true, signedIn: true, serviceReadFails: true,
+    repairPlan: { digest: "a".repeat(64), steps: [{ step: "service-owner", outcome: "fix", consent: "takeover", owner: { kind: "app" }, found: "Another copy of the Cotal app runs the background service.", change: "Use this app for the background service." }] },
+  }, act: async page => {
+    await page.click("#view-settings");
+    await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "The background service could not be read.");
+    const action = page.locator("#service-manage-action");
+    assert.equal(await action.isVisible(), true);
+    assert.equal(await action.textContent(), "Repair", "the unreadable row offers Repair, not Check again");
+    await action.click();
+    await page.locator("#repair-panel:not([hidden])").waitFor();
+  }, expect: async page => {
+    assert.equal(await page.locator("#settings-panel").isHidden(), true);
+    assert.match(await page.locator("#repair-steps").textContent(), /Another copy of the Cotal app runs the background service/);
+    assert.equal(await page.locator("#repair-apply").textContent(), "Use this app");
+  } },
+  { name: "service-row-stopped-start", state: { installed: true, connected: true, signedIn: true, serviceStopped: true, explicitStop: true }, act: async page => {
+    await page.click("#view-settings");
+    await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "Stopped \u00b7 version 0.185.3 \u00b7 set up by this app.");
+    assert.equal(await page.locator("#start-service").isVisible(), true);
+    await page.click("#start-service");
+    await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "Running \u00b7 version 0.185.3 \u00b7 set up by this app.");
+  }, expect: async page => {
+    assert.ok((await page.evaluate(() => window.__renderState.powerRequests ?? [])).some(request => request.op === "start"));
+    assert.equal(await page.locator("#stop-service").isVisible(), true);
+    assert.equal(await page.locator("#restart-service").isVisible(), true);
+    assert.equal(await page.locator("#remove-service").isVisible(), true);
+  } },
   ...[
     ["takeover", { step: "service-owner", outcome: "fix", consent: "takeover", owner: { kind: "app" }, found: "Another copy of the Cotal app runs the background service.", change: "Use this app for the background service." }, "Use this app", "Another copy of the Cotal app runs the background service."],
     ["newer", { step: "service-owner", outcome: "cannot", action: "update", found: "A newer copy of Cotal runs the background service. Update this app, then repair again." }, "Check for updates", "Update this app"],

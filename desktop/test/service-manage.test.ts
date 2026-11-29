@@ -11,9 +11,9 @@ test("a missing service offers set up again and names nothing else", () => {
   });
 });
 
-test("an unreadable service offers check again", () => {
+test("an unreadable service offers repair", () => {
   assert.deepEqual(servicePortraitCopy(own({ availability: "unknown", version: null, kind: null, own: false, agents: null })), {
-    line: "The background service could not be read.", agents: null, names: [], fix: "check",
+    line: "The background service could not be read.", agents: null, names: [], fix: "repair",
   });
 });
 
@@ -46,6 +46,9 @@ test("another installation is named and cannot be restarted or removed here", ()
   assert.equal(quiet.line, "Running \u00b7 version 0.185.3 \u00b7 set up by the command-line install. This app can't restart or remove it.");
   assert.equal(quiet.agents, "No agents are running.");
   assert.equal(quiet.fix, "repair");
+  const unread = servicePortraitCopy(own({ kind: "app", own: false, agents: null }));
+  assert.equal(unread.agents, "The agents could not be read.");
+  assert.equal(unread.fix, "repair");
 });
 
 test("unreadable agents keep the portrait and offer check again", () => {

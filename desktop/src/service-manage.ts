@@ -14,13 +14,13 @@ export type ServiceFix = "check" | "start" | "setup" | "repair";
 
 export function servicePortraitCopy(portrait: ServicePortrait): { line: string; agents: string | null; names: readonly string[]; fix: ServiceFix | null } {
   if (portrait.availability === "absent") return { line: "No background service is set up.", agents: null, names: [], fix: "setup" };
-  if (portrait.availability === "unknown") return { line: "The background service could not be read.", agents: null, names: [], fix: "check" };
+  if (portrait.availability === "unknown") return { line: "The background service could not be read.", agents: null, names: [], fix: "repair" };
   const state = portrait.availability === "running" ? "Running" : "Stopped";
   const version = portrait.version ? `version ${portrait.version}` : "version unknown";
   const kind = portrait.kind === "cli" ? "set up by the command-line install" : portrait.kind === "app" ? `set up by ${portrait.own ? "this app" : "another copy of Cotal"}` : "we couldn't tell what set it up";
   const limited = !portrait.own || portrait.kind === null;
   const line = limited ? `${state} \u00b7 ${version} \u00b7 ${kind}. This app can't restart or remove it.` : `${state} \u00b7 ${version} \u00b7 ${kind}.`;
-  if (portrait.agents === null) return { line, agents: "The agents could not be read.", names: [], fix: "check" };
+  if (portrait.agents === null) return { line, agents: "The agents could not be read.", names: [], fix: limited ? "repair" : "check" };
   if (limited) return { line, agents: portrait.agents.length ? "Agents running now:" : "No agents are running.", names: portrait.agents, fix: "repair" };
   return { line, agents: portrait.agents.length ? "Agents running now:" : "No agents are running.", names: portrait.agents, fix: null };
 }
@@ -139,7 +139,7 @@ async function load(): Promise<void> {
     shown = true;
   } catch (error) {
     portrait = undefined;
-    outcome = { sentence: serviceSentence(error, "The background service could not be read."), label: "Check again", fix: "check" };
+    outcome = { sentence: serviceSentence(error, "The background service could not be read."), label: "Repair", fix: "repair" };
   } finally { loading = false; paint(); }
 }
 

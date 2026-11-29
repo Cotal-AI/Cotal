@@ -148,6 +148,8 @@ Choose **Stop** on the background service row in Settings, or **Stop background 
 
 Remove asks first. After the background service is removed, the sidebar says **Not set up**.
 
+When that row says the background service could not be read, its button is **Repair**. That press opens Repair, which can change the state. A service set up by another copy of Cotal offers **Repair**. When this app's own service can be read but its agents cannot, the row offers **Check again**. No background service offers **Set up again**. A stopped service offers **Start**. A running service offers **Stop**, **Restart** and **Remove**.
+
 **Stop again** is offered when the stop was not sent, the service could not be checked, or another operation holds it. A conflict, a missing service, or a permission refusal offers Repair. A service owned by another user account says "The background service on this computer belongs to another user account, so this app can't stop it." and offers no button. If the check after an uncertain Stop finds the service still running, Cotal says so and offers **Stop again**. That button starts a new review and never reuses the previous list of agents. If Start is refused, the window shows why and offers the matching recovery action.
 
 ### App presence and login
