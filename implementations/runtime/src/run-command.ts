@@ -746,7 +746,16 @@ export function unansweredHostFailure(command: string, space: string, e: EpEnvel
     return new CommandFailure("failed", "OPERATION_FAILED", `${e.code}: ${e.message}. The manager answered on this rail just before, so it runs and did not reply in time`, { ...options, remedy: runPageRemedy(values) });
   if (e.outcome === "unknown")
     return new CommandFailure("unknown", "OPERATION_UNKNOWN", `${e.code}: ${e.message}; the manager may already have recorded it`, { ...options, remedy: UNCONFIRMED_REMEDY });
-  return new CommandFailure("refused", "TARGET_UNAVAILABLE", unansweredManagerRefusal(e), { ...options, remedy: "cotal status shows whether this space's manager answers; a stack manager that runs but does not answer is named there with its pid and the way to end it" });
+  return new CommandFailure("refused", "TARGET_UNAVAILABLE", unansweredManagerRefusal(e), { ...options, remedy: unansweredHostRead(space, values) });
+}
+
+function unansweredHostRead(space: string, values: RunValues): string {
+  if (values.creds !== undefined || (values.server !== undefined && brokerAddressForDisplay(values.server) !== values.server))
+    return "check whether the manager answers using the same space, broker and caller as the original command";
+  const route = retryFlag("space", space) + retryFlag("server", values.server);
+  const output = values.json ? " --json" : values.plain ? " --plain" : "";
+  if (values.on !== undefined) return `check the selected manager with ${codeSpan(`cotal ps${route}${retryFlag("on", values.on)}${output}`)}`;
+  return `${codeSpan(`cotal status${route}${output}`)} shows whether this space's manager answers; a stack manager that runs but does not answer is named there with its pid and the way to end it`;
 }
 
 /** The manager's refusal codes that say it acted on nothing. */

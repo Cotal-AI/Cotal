@@ -53,6 +53,7 @@ const COMPUTED_LOADS = new Map([
   ['cotal-ai/dist/cotal.js/pathToFileURL(selected.entry).href', 'inventory-validated retained or installed execution program'],
   ['cotal-ai/dist/daemon-cwd.js/entry.href', 'adjacent CLI file URL'],
   ['cotal-ai/dist/daemon-native.js/entry.href', 'adjacent CLI file URL'],
+  ['cotal-ai/dist/update-registry.js/entry.href', 'file of the declared @cotal-ai/cli dependency, resolved from its entry'],
   ['@cotal-ai/lang/dist/engine/worker-entry.js/module', 'host-provided workflow effect module'],
   ['@cotal-ai/seat/dist/peercred.js/path', 'shipped native binding path'],
   ['@cotal-ai/workspace/dist/darwin-process.js/fileURLToPath(path)', 'shipped native binding file URL'],
