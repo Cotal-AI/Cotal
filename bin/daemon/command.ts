@@ -672,19 +672,27 @@ async function serve(args: ParsedArgs): Promise<void> {
     const disposition = cleanWindowsUpdate();
     automaticCustodyPaused = disposition === "paused" || disposition === "pending";
   }
-  const { withNativeStartupRecoveryReconcile } = await import("./startup-recovery.js");
+  const { finishNativeStartupRollback, recordNativeStartupRollback, withNativeStartupRecoveryReconcile } = await import("./startup-recovery.js");
   const deferredRecovery = readUpdateRecovery();
   const observedLiveUpdater = !automaticCustodyPaused && deferredRecovery !== undefined && liveUpdateClosureOwner(deferredRecovery);
   const recoveryRuntime = { ...updateRuntime, recoverExecution: recoverExecutionUpdate };
   const daemonHomeRaw = (args.values as { "daemon-home"?: string })["daemon-home"];
+  let rollbackRecorded = false;
   const startupRecoveryRuntime: typeof updateRuntime = {
     ...recoveryRuntime,
+    recoverExecution: (journal) => {
+      rollbackRecorded = recordNativeStartupRollback(daemonHomeRaw);
+      return recoverExecutionUpdate(journal);
+    },
     spawnGlobal: (root, operation, file, spawnArgs, env, inherit, windowsVerbatimArguments, staging) => {
       const invoke = () => recoveryRuntime.spawnGlobal(root, operation, file, spawnArgs, env, inherit, windowsVerbatimArguments, staging);
-      return operation === "reconcile" ? withNativeStartupRecoveryReconcile(invoke, { daemonHome: daemonHomeRaw }) : invoke();
+      if (operation === "install") rollbackRecorded = recordNativeStartupRollback(daemonHomeRaw);
+      return operation === "reconcile" && rollbackRecorded ? withNativeStartupRecoveryReconcile(invoke) : invoke();
     },
   };
-  if (!automaticCustodyPaused && await recoverInterruptedUpdate(startupRecoveryRuntime, true)) throw new Error("interrupted update restored the previous installation; restart the daemon with the restored CLI");
+  const restored = !automaticCustodyPaused && await recoverInterruptedUpdate(startupRecoveryRuntime, true);
+  if (daemonHomeRaw === undefined) finishNativeStartupRollback();
+  if (restored) throw new Error("interrupted update restored the previous installation; restart the daemon with the restored CLI");
   if (!updateRuntime.checkout() && logicalExecutionEntry()) cleanupExecutionStore(executionInstallRoot());
   const { paths, home } = resolveTarget(args);
   let running;

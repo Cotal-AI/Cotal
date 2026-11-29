@@ -30,10 +30,12 @@
  *     that exact `previous` version, gated on before/after proof on `<home>/update-recovery.json`.
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, renameSync, rmSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { closeSync, existsSync, fsyncSync, lstatSync, openSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
+  acquireLock,
   acquireLockAsync,
   claimUpdateClosureAccess,
   CommandFailure,
@@ -50,7 +52,7 @@ import {
   type UpdateRecovery,
 } from "@cotal-ai/workspace";
 import { queryDaemon } from "./client.js";
-import { DAEMON_PROTOCOL_VERSION, daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
+import { checkDir, DAEMON_PROTOCOL_VERSION, daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
 import { nativeRun } from "./install-native-run.js";
 import { unitReceiptFile } from "./install-receipt.js";
 import type { NativeRun } from "./install.js";
@@ -247,9 +249,9 @@ export interface SuspendServiceLockDeps {
   readonly onWait?: () => void;
 }
 
-function announceServiceLockWait(): void {
-  console.error("waiting for another daemon service operation to finish");
-}
+export const SERVICE_LOCK_WAIT_LINE = "waiting for another daemon service operation to finish";
+
+function announceServiceLockWait(): void { console.error(SERVICE_LOCK_WAIT_LINE); }
 
 /**
  * Acquire `service-repair.lock` with a `suspend` helper that releases the lock around a proven
@@ -316,6 +318,104 @@ export function startupRecoveryParkedReceiptFile(paths: Pick<DaemonPaths, "state
   return join(paths.state, "service-startup-recovery.json");
 }
 
+const defaultDaemonState = () => ({ state: join(homeCotalDir(), "daemon") });
+const rollbackIntentFile = ({ state }: Pick<DaemonPaths, "state">) => join(state, "service-startup-rollback.json");
+
+function readRollbackIntent(paths: Pick<DaemonPaths, "state">): Pick<UpdateRecovery, "previous" | "target" | "reason"> | undefined {
+  const raw = readLocalRecordSource(rollbackIntentFile(paths), 64 * 1024, true);
+  if (!raw) return;
+  const intent = JSON.parse(raw.toString("utf8"));
+  if (intent?.v === 1 && [intent.previous, intent.target, intent.reason].every(field => typeof field === "string")) return intent;
+}
+
+/** A matching interrupted startup rollback already owns its receipt's recovery. */
+export function hasParkedNativeStartupRollback(version?: string): boolean {
+  if (process.platform !== "linux") return false;
+  const paths = defaultDaemonState();
+  if (!existsSync(startupRecoveryParkedReceiptFile(paths)) || existsSync(unitReceiptFile(paths))) return false;
+  try {
+    const recovery = readUpdateRecovery();
+    const intent = readRollbackIntent(paths);
+    return !!intent && !!recovery && intent.previous === recovery.previous && intent.target === recovery.target &&
+      (version === undefined || version === intent.previous && recovery.installed === version && recovery.phase === "verified-ready");
+  } catch { return false; }
+}
+
+function syncStateDirectory(state: string): void {
+  const fd = openSync(state, "r");
+  try { fsyncSync(fd); } finally { closeSync(fd); }
+}
+
+/** Record an interrupted native rollback before the updater can publish the previous entry. */
+export function recordNativeStartupRollback(daemonHome: string | undefined): boolean {
+  if (process.platform !== "linux" || process.env.COTAL_DAEMON_NATIVE_SERVICE !== "1" || daemonHome !== undefined) return false;
+  const paths = defaultDaemonState();
+  if (!existsSync(unitReceiptFile(paths)) && !existsSync(startupRecoveryParkedReceiptFile(paths))) return false;
+  const recovery = readUpdateRecovery();
+  if (recovery?.phase !== "restoring") return false;
+  const record = rollbackIntentFile(paths);
+  const temp = `${record}.${randomUUID()}`;
+  try {
+    checkDir(paths.state, process.getuid!());
+    const { previous, target, reason } = recovery;
+    writeFileSync(temp, `${JSON.stringify({ v: 1, previous, target, reason })}\n`, { flag: "wx", mode: 0o600, flush: true });
+    renameSync(temp, record);
+    syncStateDirectory(paths.state);
+    return true;
+  } catch {
+    // Do not withhold the known-good CLI if the service receipt cannot be safely parked.
+    return false;
+  } finally {
+    try { rmSync(temp, { force: true }); } catch { /* The temporary name is not a recovery record. */ }
+  }
+}
+
+/** Finalize the service receipt after reconciliation, without restarting a daemon or changing its saved preferences. */
+export function finishNativeStartupRollback(): boolean | undefined {
+  if (process.platform !== "linux") return;
+  const paths = defaultDaemonState();
+  const record = rollbackIntentFile(paths);
+  if (!existsSync(record)) return;
+  try {
+    checkDir(paths.state, process.getuid!());
+    if (readUpdateRecovery()) return;
+    const lock = acquireLock(startupRecoveryReceiptLockFile(paths), { waitMs: 0 });
+    try {
+      if (readUpdateRecovery()) return;
+      if (!readRollbackIntent(paths)) return;
+      const repair = acquireLock(join(paths.state, "service-repair.lock"), { waitMs: 0 });
+      try {
+        const wasParked = existsSync(startupRecoveryParkedReceiptFile(paths));
+        restoreParkedStartupReceiptUnlocked(paths);
+        if (existsSync(startupRecoveryParkedReceiptFile(paths))) return;
+        syncStateDirectory(paths.state);
+        rmSync(record);
+        syncStateDirectory(paths.state);
+        return wasParked;
+      } finally { repair.release(); }
+    } finally { lock.release(); }
+  } catch { /* Leave the intent for a later start or update, without refusing either. */ }
+}
+
+/** Give an in-progress native recovery time to put its receipt back before update preflight. */
+export async function withStartupReceiptForUpdate(paths: Pick<DaemonPaths, "state">, check: () => boolean): Promise<boolean> {
+  if (process.platform !== "linux" || process.env.COTAL_UPDATE_PARENT === String(process.ppid)) return check();
+  const parkLock = startupRecoveryReceiptLockFile(paths);
+  const parkedByRecovery = () => (existsSync(startupRecoveryParkedReceiptFile(paths)) || existsSync(rollbackIntentFile(paths))) && inspectLock(parkLock).state === "active";
+  const deadline = Date.now() + DAEMON_SYSTEMD_RECOVERY_WAIT_MS;
+  let announced = false;
+  for (;;) {
+    if (!parkedByRecovery()) {
+      try { return check(); }
+      catch (error) { if (!parkedByRecovery()) throw error; }
+    }
+    if (!announced) { announceServiceLockWait(); announced = true; }
+    // A receipt whose recovery is still live is not permission to control the native service.
+    if (Date.now() >= deadline) return false;
+    await delay(Math.min(25, Math.max(1, deadline - Date.now())));
+  }
+}
+
 function validReceiptBuffer(raw: Buffer | undefined): boolean {
   if (!raw) return false;
   let parsed: unknown;
@@ -335,7 +435,7 @@ function validReceiptBuffer(raw: Buffer | undefined): boolean {
   return row.mechanism === undefined || row.mechanism === "systemd-user" || row.mechanism === "launchd-agent" || row.mechanism === "scheduled-task";
 }
 
-function restoreParkedStartupReceiptUnlocked(paths: Pick<DaemonPaths, "state">): void {
+function restoreParkedStartupReceiptUnlocked(paths: Pick<DaemonPaths, "state">, restore = true): void {
   const parked = startupRecoveryParkedReceiptFile(paths);
   try {
     if (!lstatSync(parked, { throwIfNoEntry: false })) return;
@@ -352,7 +452,7 @@ function restoreParkedStartupReceiptUnlocked(paths: Pick<DaemonPaths, "state">):
   if (!validReceiptBuffer(raw)) {
     throw new CommandFailure("refused", "CONFLICT", "the parked daemon service receipt could not be verified; nothing was changed");
   }
-  renameSync(parked, receipt);
+  if (restore) renameSync(parked, receipt);
 }
 
 /**
@@ -368,6 +468,7 @@ export function restoreParkedStartupReceipt(paths: Pick<DaemonPaths, "state">, a
     return;
   }
   const held = inspectLock(startupRecoveryReceiptLockFile(paths));
+  if (allowLiveStartupRecovery && hasParkedNativeStartupRollback()) return;
   if (held.state === "active" && held.owner.pid !== process.pid) {
     if (allowLiveStartupRecovery) return;
     throw new CommandFailure("refused", "CONFLICT", "the daemon service is recovering an interrupted update; retry once startup recovery finishes");
@@ -417,12 +518,16 @@ export async function withNativeStartupRecoveryReconcile<T>(
       onWait: announceServiceLockWait,
     });
     try {
-      restoreParkedStartupReceiptUnlocked({ state });
-      if (existsSync(receipt)) {
+      if (!existsSync(receipt)) {
+        restoreParkedStartupReceiptUnlocked({ state }, false);
+        moved = existsSync(parked);
+      } else {
+        restoreParkedStartupReceiptUnlocked({ state });
         const raw = readLocalRecordSource(receipt, 64 * 1024, true);
         if (validReceiptBuffer(raw)) {
           renameSync(receipt, parked);
           moved = true;
+          syncStateDirectory(state);
         }
       }
     } finally {

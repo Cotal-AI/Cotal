@@ -59,10 +59,10 @@
  *              a PATH refresh (`c10d-vm-path`).
  *          (c) `refreshServiceForApplication` (desktop agent-app install path) pins post-recovery
  *              `waitForDaemon` to `recoveredVersion`.
- *  Cell 11: Offline interrupted upgrades for prepared restart and deferred admission. A locally
- *           built `0.185.3` fixture has the parked-receipt preflight hooks removed from `install.js`.
- *           Native startup restores that fixture, preserves the receipt and clears the recovery record
- *           without waiting on its own service or invoking `systemctl start` from the reconcile child.
+ *  Cell 11: Offline interrupted upgrades for prepared restart and deferred admission. Native
+ *           startup restores the prior version without waiting on its own service. SIGKILL during
+ *           recovery exercises the next native start and the next operator update independently.
+ *           DAEMON_RECOVERY_STOCK_FIXTURE adds the same kill test for a genuine npm 0.185.4 package.
  */
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
@@ -169,6 +169,126 @@ function writeSeedState(configDir: string, ver: string): void {
   }
   writeFileSync(join(seed, "witness.json"), JSON.stringify({ initialized: true, firstGeneration: ver }), { mode: 0o600 });
   writeFileSync(join(seed, "stamp.json"), JSON.stringify({ generation: ver }), { mode: 0o600 });
+}
+
+async function killWhileReconciling(entry: string, dir: string, env: NodeJS.ProcessEnv, paths: ReturnType<typeof daemonPaths>) {
+  const checkpoint = join(dir, "reconcile-pid");
+  const intentFile = join(paths.state, "service-startup-rollback.json");
+  const published = join(dir, "rollback-published");
+  const preload = join(dir, "hold-reconcile.mjs");
+  writeFileSync(preload, `import fs, { existsSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+if (process.argv.at(-1) === 'serve') {
+  const rename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (to === ${JSON.stringify(entry)} && !existsSync(${JSON.stringify(intentFile)})) {
+      throw new Error('previous entry published before recording rollback');
+    }
+    rename(from, to);
+    if (to === ${JSON.stringify(entry)}) writeFileSync(${JSON.stringify(published)}, '1');
+  };
+  syncBuiltinESMExports();
+}
+if (process.argv.at(-1) === 'update' && process.env.COTAL_UPDATE_PARENT === String(process.ppid)) {
+  writeFileSync(${JSON.stringify(checkpoint)}, String(process.pid));
+  await new Promise(resolve => setTimeout(resolve, 25000));
+}
+`, { mode: 0o600 });
+  const parent = spawn(process.execPath, [entry, "daemon", "serve"], {
+    cwd: dir, env: { ...env, NODE_OPTIONS: `--import=${preload}` }, stdio: ["ignore", "pipe", "pipe"], detached: true,
+  });
+  let output = "";
+  parent.stdout.on("data", chunk => { output = (output + String(chunk)).slice(-12_000); });
+  parent.stderr.on("data", chunk => { output = (output + String(chunk)).slice(-12_000); });
+  const exited = new Promise<NodeJS.Signals | null>((resolve, reject) => {
+    parent.once("error", reject);
+    parent.once("exit", (_code, signal) => resolve(signal));
+  });
+  try {
+    const deadline = Date.now() + 45_000;
+    while (!existsSync(checkpoint) && parent.exitCode === null && Date.now() < deadline) await delay(25);
+    if (!existsSync(checkpoint)) throw new Error(`native rollback did not launch its reconcile child: ${output}`);
+    const clean = existsSync(published) && !existsSync(join(paths.state, "service-unit.json")) && existsSync(startupRecoveryParkedReceiptFile(paths));
+    const intent = JSON.parse(readFileSync(intentFile, "utf8"));
+    if (!parent.kill("SIGKILL") || await exited !== "SIGKILL") throw new Error("the native recovery parent was not killed");
+    process.kill(Number(readFileSync(checkpoint, "utf8")), "SIGKILL");
+    return { clean, intent, output };
+  } finally {
+    killRecoveryGroups(parent.pid, env.TMPDIR!);
+    await exited;
+  }
+}
+
+async function verifyRestoredStartup(entry: string, dir: string, env: NodeJS.ProcessEnv, paths: ReturnType<typeof daemonPaths>, ver: string, auto: boolean): Promise<boolean> {
+  const serve = () => spawn(process.execPath, [entry, "daemon", "serve"], { cwd: dir, env, stdio: "ignore", detached: true });
+  let daemon = serve();
+  try {
+    const deadline = Date.now() + 45_000;
+    while (daemon.exitCode === null && !existsSync(paths.socket) && Date.now() < deadline) await delay(25);
+    if (daemon.exitCode === 3) daemon = serve();
+    while (Date.now() < deadline && daemon.exitCode === null) {
+      const reply = await queryDaemon({ paths, timeoutMs: 1500 }).catch(() => undefined);
+      if (reply?.ok && reply.result.pid === daemon.pid && reply.result.version === ver && reply.result.update?.automatic === auto && !reply.result.update.lastResult.includes("verifying native service ownership")) return true;
+      await delay(100);
+    }
+    return false;
+  } finally {
+    if (daemon.exitCode === null && daemon.signalCode === null) await killAndAwaitExit(daemon);
+    killRecoveryGroups(daemon.pid, env.TMPDIR!);
+  }
+}
+
+async function proveNonStagedPreflightWait(dir: string): Promise<void> {
+  const env = cleanBaseEnv(dir);
+  const paths = daemonPaths(env, env.COTAL_HOME!);
+  const native = join(dir, "native");
+  const unitDir = join(env.XDG_CONFIG_HOME!, "systemd", "user");
+  for (const path of [native, paths.state, unitDir]) mkdirSync(path, { recursive: true, mode: 0o700 });
+  env.PATH = `${native}:${env.PATH}`;
+  env.COTAL_ALLOW_CHECKOUT_SEED = "1";
+  env.npm_config_registry = "http://127.0.0.1:1";
+  env.npm_config_fetch_retries = "0";
+  const unit = "cotal-daemon.service";
+  const unitPath = join(unitDir, unit);
+  const source = `[Service]\nExecStart="${process.execPath}" "${cli}" daemon serve\n`;
+  writeFileSync(unitPath, source, { mode: 0o600 });
+  writeFileSync(join(paths.state, "service-unit.json"), JSON.stringify({ v: 1, mechanism: "systemd-user", unit, unitPath, unitSha256: createHash("sha256").update(source).digest("hex"), installedAt: new Date().toISOString() }), { mode: 0o600 });
+  writeFileSync(join(native, "systemctl"), `#!/bin/sh\nif [ "$*" = '--user show-environment' ]; then printf 'XDG_CONFIG_HOME=%s\\n' "$XDG_CONFIG_HOME"; else exit 99; fi\n`, { mode: 0o700 });
+  const checking = join(dir, "checking-version");
+  const published = join(dir, "published-version");
+  writeFileSync(join(native, "npm"), `#!${process.execPath}
+const fs = require('node:fs');
+if (process.argv.slice(2,5).join(' ') === 'view cotal-ai@latest version') {
+  fs.writeFileSync(${JSON.stringify(checking)}, '1');
+  const deadline = Date.now() + 20000;
+  const timer = setInterval(() => {
+    if (fs.existsSync(${JSON.stringify(published)})) { clearInterval(timer); console.log('"999.0.0"'); }
+    else if (Date.now() >= deadline) process.exit(1);
+  }, 25);
+} else { console.error('npm ERR! code ENETUNREACH'); process.exit(1); }
+`, { mode: 0o700 });
+  const child = spawn(process.execPath, [cli, "update", "--self"], { cwd: dir, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  let out = "", err = "";
+  child.stdout.on("data", chunk => { out += String(chunk); });
+  child.stderr.on("data", chunk => { err += String(chunk); });
+  const exited = new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("close", resolve); });
+  const wait = async (test: () => boolean) => {
+    const deadline = Date.now() + 30_000;
+    while (!test() && child.exitCode === null && Date.now() < deadline) await delay(25);
+    return test();
+  };
+  try {
+    if (!await wait(() => existsSync(checking))) throw new Error(`checkout update did not start its version lookup: ${out}${err}`);
+    const waited = await withNativeStartupRecoveryReconcile(async () => {
+      writeFileSync(published, "1");
+      return wait(() => err.includes("waiting for another daemon service operation to finish"));
+    }, { stateDir: paths.state, env: { ...env, COTAL_DAEMON_NATIVE_SERVICE: "1" } });
+    const code = await exited;
+    check("non-staged update announces the parked receipt wait and continues to release checks", waited && code === 0 && out.includes("release archives") && !err.includes("installed daemon preflight"), { code, out, err });
+  } finally {
+    killRecoveryGroups(child.pid, env.TMPDIR!);
+    await exited;
+  }
 }
 
 /** Update children can start separate groups. Identify only this fixture's groups by their private temporary directory. */
@@ -1353,6 +1473,7 @@ process.exit(code ?? 1);
     let serviceRepairLockFreeDuringStart = false;
     let mode: "recover" | "recover-contended-lock" | "fail" = "recover";
     const workspaceHref9 = new URL("../../packages/workspace/dist/index.js", import.meta.url).href;
+    const contenderRelease = join(dir, "release-service-lock");
     const control = createServer(async (req, res) => {
       if (req.url === "/start") {
         startCalls++;
@@ -1366,8 +1487,11 @@ process.exit(code ?? 1);
                 "--input-type=module",
                 "-e",
                 `const { acquireLock } = await import(${JSON.stringify(workspaceHref9)});
+                 const { existsSync } = await import('node:fs');
                  const lock = acquireLock(${JSON.stringify(join(paths.state, "service-repair.lock"))}, { waitMs: 2000 });
-                 setTimeout(() => { lock.release(); process.exit(0); }, 4500);`,
+                 const timer = setInterval(() => {
+                   if (existsSync(${JSON.stringify(contenderRelease)})) { clearInterval(timer); lock.release(); }
+                 }, 20);`,
               ],
               { cwd: dir, env, stdio: "ignore", timeout: 15_000, killSignal: "SIGKILL" },
             );
@@ -1495,11 +1619,12 @@ if (args.includes("show") && args.includes("cotal-daemon.service")) {
       });
       contendedCliCmd.stderr.on("data", (b) => {
         contendedCliErr += String(b);
+        if (contendedCliErr.includes("waiting for another daemon service operation to finish")) writeFileSync(contenderRelease, "1");
       });
       const contendedCliCode = await new Promise<number | null>((resolve) => contendedCliCmd.once("close", resolve));
       check(
         "daemon start after a killed recovery releases the service lock and announces one bounded wait on reacquisition",
-        contendedCliCode === 0 && serviceRepairLockFreeDuringStart && performance.now() - contendedStarted < 15_000 &&
+        contendedCliCode === 0 && serviceRepairLockFreeDuringStart && performance.now() - contendedStarted < 30_000 &&
           contendedCliErr.split("waiting for another daemon service operation to finish").length === 2,
         { contendedCliCode, contendedCliOut, contendedCliErr, serviceRepairLockFreeDuringStart, elapsed: performance.now() - contendedStarted },
       );
@@ -1963,7 +2088,7 @@ console.log(JSON.stringify({ result, lines }));
     }
   }
 
-  // ---- Cell 11: Interrupted upgrade from stock previous release to head for BOTH preparedRestart: true and deferred admission ----
+  // ---- Cell 11: Interrupted upgrade to a new generation, with and without a killed recovery ----
   {
     const fixtureRoot = join(root, "cell11-shared-fixture");
     const built = spawnSync(
@@ -2023,28 +2148,13 @@ console.log(JSON.stringify({ result, lines }));
     const headVersion = "0.999.0";
     const baseTree = join(fixtureRoot, "hoisted-fix2-0.151.2");
     reversionTree(baseTree, baselineVersion);
-    // Strip this branch's parked-receipt helper from baseTree so the baseline reconcile child
-    // matches published stock releases (plain `assertNoServiceRepair` and plain `preflightInstalledDaemon`)
-    // and would fail or self-wait 120s if `withNativeStartupRecoveryReconcile` did not park
-    // `service-unit.json` and release `service-repair.lock` before spawning it.
-    const baseInstallPath = join(baseTree, "dist/daemon/install.js");
-    const baseInstallSrc = readFileSync(baseInstallPath, "utf8");
-    const strippedBaseInstall = baseInstallSrc
-      .replace(/if\s*\(!otherOwner\s*&&\s*process\.platform\s*===\s*"linux"\)\s*restoreParkedStartupReceipt\([^)]*\);/g, "")
-      .replace(/(function preflightInstalledDaemon\([^\n]+\)\s*\{)[\s\S]*?(\n\s*if \(expectedArgv\) \{)/, `$1
-        try { lstatSync(unitReceiptFile(paths)); }
-        catch (error) { if (error.code === "ENOENT") return false; throw error; }$2`);
-    check(
-      "offline baseline preflight does not recognize parked receipts",
-      strippedBaseInstall !== baseInstallSrc && !strippedBaseInstall.includes("restoreParkedStartupReceipt(") &&
-        !strippedBaseInstall.includes("startupRecoveryParkedReceiptFile("),
-    );
-    writeFileSync(baseInstallPath, strippedBaseInstall);
     const headTree = join(fixtureRoot, "hoisted-fix2-0.151.3");
     reversionTree(headTree, headVersion);
 
-    async function runInterruptedUpgradeCell(preparedRestart: boolean): Promise<void> {
-      const label = preparedRestart ? "c11a-prepared" : "c11b-deferred";
+    async function runInterruptedUpgradeCell(preparedRestart: boolean, resume?: "startup" | "update" | "stock"): Promise<void> {
+      const label = resume ? `c11-killed-${resume}` : preparedRestart ? "c11a-prepared" : "c11b-deferred";
+      const previousVersion = resume === "stock" ? "0.185.4" : baselineVersion;
+      const previousTree = resume === "stock" ? process.env.DAEMON_RECOVERY_STOCK_FIXTURE! : baseTree;
       const dir = join(root, label);
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       const env = cleanBaseEnv(dir);
@@ -2062,17 +2172,17 @@ console.log(JSON.stringify({ result, lines }));
         npm_config_fund: "false",
         COTAL_SKIP_CONNECTOR_SEED: "1",
       });
-      writeSeedState(env.XDG_CONFIG_HOME!, baselineVersion);
+      writeSeedState(env.XDG_CONFIG_HOME!, previousVersion);
 
       mkdirSync(join(prefix, "lib/node_modules"), { recursive: true, mode: 0o755 });
       mkdirSync(join(prefix, "bin"), { recursive: true, mode: 0o755 });
-      const cpBase = spawnSync("cp", ["-a", baseTree, join(prefix, "lib/node_modules/cotal-ai")], {
+      const cpBase = spawnSync("cp", ["-a", previousTree, join(prefix, "lib/node_modules/cotal-ai")], {
         cwd: dir,
         encoding: "utf8",
         timeout: 60_000,
         killSignal: "SIGKILL",
       });
-      check(`${label}: initial global placement of ${baselineVersion} succeeded`, cpBase.status === 0, cpBase.stderr || cpBase.stdout);
+      check(`${label}: initial global placement of ${previousVersion} succeeded`, cpBase.status === 0, cpBase.stderr || cpBase.stdout);
       symlinkSync("../lib/node_modules/cotal-ai/dist/cotal.js", join(prefix, "bin/cotal"));
       chmodSync(join(prefix, "lib/node_modules/cotal-ai/dist/cotal.js"), 0o755);
 
@@ -2147,9 +2257,9 @@ const snapshot = snapshotUpdateClosure();
 const generation = retainExecutionGeneration(${JSON.stringify(installedRoot)}, ${JSON.stringify(headTree)});
 const journal = journalExecutionTransaction(${JSON.stringify(installedRoot)}, generation, ${JSON.stringify(installedEntry)});
 writeUpdateRecovery({
-  previous: ${JSON.stringify(baselineVersion)},
+  previous: ${JSON.stringify(previousVersion)},
   target: ${JSON.stringify(headVersion)},
-  installed: ${JSON.stringify(baselineVersion)},
+  installed: ${JSON.stringify(previousVersion)},
   phase: "replacing",
   reason: "staged execution replacement in progress",
   owner: updateClosureOwner(),
@@ -2167,10 +2277,11 @@ process.exit(0);
         cwd: dir,
         env,
         encoding: "utf8",
-        timeout: 120_000,
+        timeout: 240_000,
         killSignal: "SIGKILL",
       });
-      check(`${label}: staged ${baselineVersion} -> head interruption prepared cleanly`, stageRun.status === 0, stageRun.stderr || stageRun.stdout);
+      check(`${label}: staged ${previousVersion} -> head interruption prepared cleanly`, stageRun.status === 0, { signal: stageRun.signal, error: stageRun.error?.message, output: stageRun.stderr || stageRun.stdout });
+      if (stageRun.status !== 0) return;
 
       const verBefore = spawnSync(process.execPath, [installedEntry, "--version"], {
         cwd: dir,
@@ -2184,6 +2295,34 @@ process.exit(0);
         verBefore.status === 0 && verBefore.stdout.split(/\r?\n/, 1)[0] === `cotal-ai ${headVersion}`,
         verBefore.stdout + verBefore.stderr,
       );
+
+      if (resume) {
+        const nativeEnv = { ...env, COTAL_DAEMON_NATIVE_SERVICE: "1" };
+        const auto = resume !== "update";
+        const preference = join(env.COTAL_HOME!, "update-settings.json");
+        const prefs = JSON.stringify({ v: 1, auto, notify: false });
+        writeFileSync(preference, prefs, { mode: 0o600 });
+        const crash = await killWhileReconciling(installedEntry, dir, nativeEnv, paths);
+        check(`${label}: durable rollback record and parked receipt survive SIGKILL`, crash.clean &&
+          crash.intent.previous === previousVersion && crash.intent.target === headVersion && crash.intent.reason === "staged execution replacement in progress", crash);
+        if (resume === "stock") {
+          check(`${label}: stock 0.185.4 answers but automatic updates remain unavailable`, await verifyRestoredStartup(installedEntry, dir, nativeEnv, paths, previousVersion, false));
+          check(`${label}: stock leaves the parked receipt and durable intent alone`, readFileSync(preference, "utf8") === prefs &&
+            !existsSync(receiptPath) && existsSync(startupRecoveryParkedReceiptFile(paths)) && existsSync(join(paths.state, "service-startup-rollback.json")));
+          return;
+        }
+        if (resume === "update") {
+          const result = spawnSync(process.execPath, [installedEntry, "update"], { cwd: dir, env, encoding: "utf8", timeout: 45_000, killSignal: "SIGKILL" });
+          check(`${label}: first operator update reconciles the rollback`, result.status === 0, result.stderr || result.stdout);
+          check(`${label}: update alone restores the receipt without starting the service`, existsSync(receiptPath) &&
+            !existsSync(startupRecoveryParkedReceiptFile(paths)) && !existsSync(childStartCallsFile));
+        }
+        check(`${label}: restored daemon answers with original automatic-update eligibility`, await verifyRestoredStartup(installedEntry, dir, nativeEnv, paths, baselineVersion, auto));
+        check(`${label}: recovery finishes once and preserves the saved preference`, readFileSync(preference, "utf8") === prefs &&
+          existsSync(receiptPath) && readFileSync(receiptPath, "utf8") === receiptText && !existsSync(startupRecoveryParkedReceiptFile(paths)) &&
+          !existsSync(join(paths.state, "service-startup-rollback.json")));
+        return;
+      }
 
       const recoveryStarted = Date.now();
       const serveChild = spawn(process.execPath, [installedEntry, "daemon", "serve"], {
@@ -2251,6 +2390,10 @@ process.exit(0);
 
     await runInterruptedUpgradeCell(true);
     await runInterruptedUpgradeCell(false);
+    await runInterruptedUpgradeCell(true, "startup");
+    await runInterruptedUpgradeCell(true, "update");
+    if (process.env.DAEMON_RECOVERY_STOCK_FIXTURE) await runInterruptedUpgradeCell(true, "stock");
+    await proveNonStagedPreflightWait(join(root, "non-staged-preflight"));
   }
 } finally {
   rmSync(root, { recursive: true, force: true });

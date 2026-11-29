@@ -26,6 +26,7 @@ import { captureWindowsGeneration, closeWindowsGeneration, windowsGenerationLife
 import { hasUpdateDaemonLifetime, observeUpdateDaemon, sameUpdateDaemon } from "./update-lifetime.js";
 import { reclaimInterruptedUpdateSnapshots } from "./update-snapshot-cleanup.js";
 import { daemonServiceRequirement, foreignDaemonUpdateReport } from "./guidance.js";
+import { finishNativeStartupRollback, hasParkedNativeStartupRollback, withStartupReceiptForUpdate } from "./startup-recovery.js";
 import { observeExecutionVersion, selectExecutionProgram } from "../cotal.js";
 
 /** A reconcile child of a parent that said it waits after the child and prints the line. A parent
@@ -203,6 +204,8 @@ function canDeferConnectorBootstrap(): boolean {
 const command = registry.resolve<Command>("command", "update");
 registry.unregister("command", "update");
 const composed: Command = { ...command, async run(args) {
+  const finishRollback = args.values.check !== true && !args.values.auto && !args.values.notify && !process.env.COTAL_UPDATE_PARENT;
+  if (finishRollback) finishNativeStartupRollback();
   let hostedSpaces: string[] = [];
   let daemonObserved = false;
   let preparedRestart = false;
@@ -450,7 +453,8 @@ const composed: Command = { ...command, async run(args) {
   }, async preflightReplacement() {
     if (staged && args.values.self === true || admission) return;
     await updateRuntime.preflightReplacement?.();
-    preflightInstalledDaemon({ state: join(homeCotalDir(), "daemon") });
+    const paths = { state: join(homeCotalDir(), "daemon") };
+    await withStartupReceiptForUpdate(paths, () => preflightInstalledDaemon(paths));
   }, adoptUpdateChild: adoptAutomaticUpdateChild, preparedRestart: () => preparedRestart, async prepareReplacement() {
     if (readUpdateRecovery()?.phase === "restoring") admission = undefined;
     let paths: DaemonPaths | undefined;
@@ -491,6 +495,7 @@ const composed: Command = { ...command, async run(args) {
       }
     };
   }, waitForInstalledGeneration: async (version: string) => {
+    if (hasParkedNativeStartupRollback(version)) return;
     if (admission?.disposition === "deferred") {
       // The reconcile child must finish successfully. The publishing parent owns the final outcome.
       if (!systemdActivationDeferred() || !targetReceipt?.daemon) return;
@@ -678,6 +683,7 @@ const composed: Command = { ...command, async run(args) {
   }
   if (!(staged && args.values.self === true) && logicalExecutionEntry() && !updateRuntime.checkout() && args.values.check !== true && !args.values.auto && !args.values.notify && !process.env.COTAL_UPDATE_PARENT) cleanupExecutionStore(executionInstallRoot());
   await update(args, runtime);
+  if (finishRollback && finishNativeStartupRollback()) return;
   if (args.values.check === true || args.values.auto || args.values.notify || process.exitCode || packageCheck === "offline") return;
   reconcileInstalledLinuxPolicy();
   if (packageCheck !== "current") await collectConnectorSets();
