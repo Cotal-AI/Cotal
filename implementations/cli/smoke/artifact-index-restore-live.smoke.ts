@@ -46,7 +46,9 @@ const literal = [`KV_cotal_artattach_${space}`, `KV_cotal_artpossess_${space}`, 
 const buckets = [`cotal_artattach_${space}`, `cotal_artpossess_${space}`, `cotal_artreserve_${space}`];
 const configDir = join(home, "xdg");
 const sandbox = recordSmokeSandbox({ root, cotalHome: home, xdgConfigHome: configDir });
-const env = { ...process.env, COTAL_HOME: home, XDG_CONFIG_HOME: configDir, COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" };
+// The runner may be a managed seat: its COTAL_ variables must not reach the CLI under test.
+const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_")));
+const env = { ...cleanEnv, COTAL_HOME: home, XDG_CONFIG_HOME: configDir, COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" };
 const run = (...args: string[]) => {
   const options = { cwd: root, env, encoding: "utf8" as const, timeout: 240_000 };
   assertSmokeSandboxDown(sandbox, args, options);
