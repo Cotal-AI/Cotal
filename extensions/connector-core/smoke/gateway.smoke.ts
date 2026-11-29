@@ -138,7 +138,8 @@ const host: GatewayHost = {
     const key = `${account}/${name}`;
     if (reserved.has(key)) throw new NameTaken(name);
     reserved.add(key);
-    const config = { ...configFor(name), space: requestedSpace ?? space };
+    const base = configFor(name);
+    const config = requestedSpace === undefined ? base : { ...base, space: requestedSpace };
     const agent = new MeshAgent(config);
     agent.on("error", () => {});
     agent.start();
