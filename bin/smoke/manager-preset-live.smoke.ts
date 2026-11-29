@@ -297,19 +297,22 @@ async function interruptedStopAfterReboot(space: string): Promise<void> {
     const refused = cotal([...start, "--json"]);
     check("the same boot still refuses a replacement and leaves the interrupted stop intact",
       refused.status === 2 && JSON.parse(refused.stdout).error?.code === "LIFECYCLE_BLOCKED" && current()?.hash === retained.hash, out(refused));
-    // Age only the private instance's boot ID, without rebooting the machine that runs the suite.
-    const { host } = retained.record.value;
+    // Model a reboot followed by a CLI upgrade in the private instance record.
+    const { host, adapter } = retained.record.value;
     assert.ok(host.platform !== "win32");
-    store.commit(retained.name, retained, { ...retained.record.value, host: { ...host, boot: randomUUID() } });
+    assert.ok(adapter?.name === "manager-service" && adapter.package === null && adapter.version !== "0.166.1");
+    store.commit(retained.name, retained, { ...retained.record.value, host: { ...host, boot: randomUUID() }, adapter: { ...adapter, version: "0.166.1", declarationSha256: "0".repeat(64) } });
     const statusArgs = ["manager", "status", "--instance", initial.name, "--space", space, "--json"];
     const prior = cotal(statusArgs);
-    check("the saved process is recognized as a previous-boot Manager without a native stop receipt",
-      prior.status === 0 && JSON.parse(prior.stdout).result?.observedProcess === "previous-boot" && JSON.parse(prior.stdout).result?.nativeStop === null, out(prior));
+    const previous = JSON.parse(prior.stdout).result;
+    check("status reads the earlier release's stopping Manager on a previous boot without a native stop receipt",
+      prior.status === 0 && previous?.observedProcess === "previous-boot" && previous.recordedState === "stopping"
+      && previous.adapter?.version === "0.166.1" && previous.nativeStop === null, out(prior));
     const restarted = await ready();
     const result = JSON.parse(cotal(statusArgs).stdout).result;
-    check("the next foreground Manager start serves under a new launch without claiming the old stop returned",
+    check("one foreground start replaces the previous-boot Manager from the earlier release without claiming its stop returned",
       result?.observedProcess === "running" && result.readinessObservation === "endpoint-serving" && result.launchRequestId !== initial.record.value.launchRequestId
-      && result.nativeStop === null && !readServiceStopRequest(context) && !existsSync(marker) && !existsSync(intent), result);
+      && result.adapter?.version === adapter.version && result.nativeStop === null && !readServiceStopRequest(context) && !existsSync(marker) && !existsSync(intent), result);
     const cleanStop = cotal(stop);
     check("the replacement accepts a new native stop", cleanStop.status === 0 && current()?.record.value.nativeStop?.nativeStop === "returned", out(cleanStop));
     assert.ok(await Promise.race([restarted.done.then(() => true), sleep(5000).then(() => false)]));
