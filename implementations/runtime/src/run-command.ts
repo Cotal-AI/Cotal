@@ -1220,9 +1220,11 @@ const ANSWER_VALUE_DEPTH = 1000;
 /** `--value` as the answer record carries it, refused before anything is sent when the record
  *  would differ from what was typed: JSON keeps only the last of two equal names, writes a number
  *  past the double range as null, and cannot send a value nested past the serializer's stack. */
-function checkAnswerValue(text: string, usage: (message: string) => never): void {
+function checkAnswerValue(text: string, usage: (message: string, remedy?: string) => never): void {
   let value: unknown;
-  try { value = JSON.parse(text); } catch { usage("--value must be valid JSON"); }
+  try { value = JSON.parse(text); } catch {
+    usage("--value must be valid JSON", 'replace only the value of --value and rerun the original command. For text, pass a JSON string with its double quotes, such as `"yes"`');
+  }
   const refuse = (message: string): never => { throw new CommandFailure("refused", "SCHEMA_INVALID", `${message}; nothing was sent`); };
   const duplicate = hasDuplicateNames(text);
   if (duplicate.duplicate) refuse(`--value names "${duplicate.name}" twice in one object, and JSON keeps only the last`);
