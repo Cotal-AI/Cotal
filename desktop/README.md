@@ -146,7 +146,7 @@ The Linux dispatch prepares only the disposable runner's user manager and enable
 
 Choose **Stop background service** in Settings or from the tray. If agents are running, Cotal lists them before asking for confirmation. If the list changes, review it again before stopping. **Cancel** leaves the service and agents running. With no running agents, Stop acts immediately. Cotal keeps the installation, your sign-in and your spaces. The service stays stopped when you reopen the app or restart the computer. The tray shows **Service stopped** and disables Stop. Open the window and choose **Start service** to run it again and turn automatic start back on. If Cotal can't confirm the result, it checks the service again on its own without repeating the action. It offers **Repair** if it still can't read the service state.
 
-If Cotal knows why Stop was refused, it shows the reason and offers **Stop again**. That button starts a new review and never reuses the previous list of agents. If Start is refused, the window shows why and offers the matching recovery action.
+If Cotal knows why Stop was refused, it shows the reason and offers **Stop again**. If the check after an uncertain Stop finds the service still running, Cotal says so and offers the same button. That button starts a new review and never reuses the previous list of agents. If Start is refused, the window shows why and offers the matching recovery action.
 
 ### App presence and login
 

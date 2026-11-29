@@ -1177,7 +1177,7 @@ function startStatusWatch(): void {
     }
   });
 }
-async function refresh(afterPowerCheck = false): Promise<void> {
+async function refresh(afterPowerCheck = false): Promise<boolean | void> {
   const space = selectedSpace();
   const generation = ++refreshGeneration;
   const current = () => generation === refreshGeneration && space === selectedSpace();
@@ -1186,6 +1186,8 @@ async function refresh(afterPowerCheck = false): Promise<void> {
     await applyStatus(status, current);
     if (!current()) return;
     if (initialized && ready && !upgradeNeeded && !watchActive && !watchStarting) startStatusWatch();
+    buttons();
+    return status.state === "ready";
   } catch (error) {
     if (!current()) return;
     observeMissingService(error);
@@ -1325,8 +1327,11 @@ async function recheckServicePower(operation: "stop" | "start", review = stopRev
   showStage(stage);
   await new Promise<void>(resolve => setTimeout(resolve, 2000));
   try {
-    await refresh(true);
-    if (operation === "stop" && settingsOpen && review === stopReviewGeneration) selectView("view-connection");
+    const observedReady = await refresh(true);
+    if (operation === "stop" && settingsOpen && review === stopReviewGeneration) {
+      if (observedReady) stopRefusal = { description: "The background service is still running. It wasn't stopped.", action: "stop", label: "Stop again" };
+      else selectView("view-connection");
+    }
   } finally { servicePowerUnknown = undefined; }
 }
 /** The install request's progress lines all say "running"; only its result ends them, so the list resets. */
@@ -1405,7 +1410,7 @@ el("disconnect").addEventListener("click", () => void action(async () => {
   state(String(result.state), space); notice("");
 }));
 el("sync").addEventListener("click", () => void action(async () => { notice(""); await spaces(true); }));
-el("refresh").addEventListener("click", () => void action(refresh));
+el("refresh").addEventListener("click", () => void action(async () => { await refresh(); }));
 el("space").addEventListener("change", () => {
   signedInProvider = undefined; connection = undefined; selectionPending = true;
   progress = progressNames.map(() => "waiting"); clearDetails(); notice(""); showStage(stage); buttons();

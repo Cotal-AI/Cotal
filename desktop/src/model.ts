@@ -295,11 +295,13 @@ export function requireResult(frame: Frame, power = false): Record<string, unkno
 
 export function servicePowerUnconfirmed(error: unknown): boolean {
   if (!(error instanceof DaemonRefusal)) return true;
-  return error.native !== "STOP_NOT_SENT" && ["DAEMON_LOST", "OPERATION_UNKNOWN", "OPERATION_FAILED"].includes(error.code);
+  return error.code === "DAEMON_LOST" || error.code === "OPERATION_FAILED" || error.code === "OPERATION_UNKNOWN" && error.native !== "STOP_NOT_SENT";
 }
 
+export type StopRetryView = { description: string; action: "stop"; label: string };
+
 /** The Stop surface offers a fresh review, never Repair or a replay of confirmed agent names. */
-export function stopOutcomeView(error: unknown): { description: string; action: "stop"; label: string } | undefined {
+export function stopOutcomeView(error: unknown): StopRetryView | undefined {
   if (!(error instanceof DaemonRefusal) || servicePowerUnconfirmed(error)) return undefined;
   const fallback = error.native === "STOP_NOT_SENT" ? "The background service was not asked to stop."
     : error.code === "TARGET_UNAVAILABLE" ? "Cotal couldn't check the background service, so it wasn't stopped."
