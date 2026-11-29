@@ -989,10 +989,8 @@ A registration this account cannot read due to its permissions is not treated as
 Restore read access to the file and retry the command. `space forget` keeps the file and the selection.
 If a directory occupies a registration or prepared record path, `space forget` refuses without
 removing it. Move the directory aside to an unused path, then restore the record if you have a backup.
-A registry directory that exists but cannot be read, such as one without read permission or a
-regular file in its place, refuses the same way, naming the directory, and `meshes` gives the read
-error. Only an absent directory is an empty registry. The folder of prepared spaces,
-`~/.cotal/prepared`, refuses the same way when it exists and cannot be read, on every command that
+If permissions prevent this account from listing the registry directory, restore access to list and enter it. Commands that need the listing refuse with `PERMISSION_DENIED` and keep the registrations. A regular file in place of the directory still gives a schema error. Only an absent directory is an empty registry. The folder of prepared spaces,
+`~/.cotal/prepared`, also refuses when it exists and cannot be read, on every command that
 reads it, such as `space`, `space create`, `use <name>` and `up`. A file in its place is named as
 `<path> is a file, not a folder`, with an `mv` command that quotes both paths when the shell would
 otherwise split or expand them. A record in it that does not parse

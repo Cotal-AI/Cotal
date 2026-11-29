@@ -559,7 +559,20 @@ if (!brokerDisplayOnly) {
   check("control: alpha is registered", add.status === 0, shown(add));
   const clean = run(["status", "--space", "alpha", "--json"]);
   check("control: with every registry file readable the run is complete", clean.status === 0 && clean.envelope?.completeness === "complete", shown(clean));
-  const record = join(home, ".cotal-home", "meshes", "space.dead.json");
+  const dir = join(home, ".cotal-home", "meshes");
+  if (process.platform !== "win32" && process.getuid?.() !== 0) {
+    const mode = statSync(dir).mode & 0o777;
+    chmodSync(dir, 0o300);
+    try {
+      const listed = run(["space", "--json"]), error = listed.envelope?.error;
+      check("a registry directory this account cannot list needs access, not record removal", listed.status === 2 && error?.code === "PERMISSION_DENIED" && error.message.includes(dir) && error.remedy?.includes("access to list and enter") === true && !error.remedy.includes("remove"), shown(listed));
+      const components = run(["status", "--components", "--space", "alpha"]);
+      check("component health names the directory access refusal", components.status === 3 && /target\s+refused/.test(components.stdout) && components.stdout.includes("PERMISSION_DENIED") && components.stdout.includes(dir), shown(components));
+    } finally { chmodSync(dir, mode); }
+    const restored = run(["status", "--space", "alpha", "--json"]);
+    check("restoring directory access returns the original registration", restored.status === 0 && restored.envelope?.result?.selected.space === "alpha", shown(restored));
+  }
+  const record = join(dir, "space.dead.json");
   writeFileSync(record, "{not json");
   const json = run(["status", "--space", "alpha", "--json"]);
   const env = json.envelope;

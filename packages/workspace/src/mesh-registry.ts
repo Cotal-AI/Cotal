@@ -631,12 +631,19 @@ export function loadMeshes(): MeshEntry[] {
  *  returned beside the usable ones instead of thrown, so a report can name it and still list the
  *  rest. A registry directory that exists and cannot be read throws a {@link MeshRegistryError}. */
 export function readMeshRegistry(): { entries: MeshEntry[]; unusable: MeshRegistryError[] } {
+  const dir = meshesDir();
   let files: string[];
   try {
-    files = readdirSync(meshesDir()).filter((f) => f.endsWith(".json"));
+    files = readdirSync(dir).filter((f) => f.endsWith(".json"));
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { entries: [], unusable: [] }; // no registry yet
-    throw new MeshRegistryError(meshesDir(), `the mesh registry ${meshesDir()} could not be read: ${(e as Error).message}`, { cause: e });
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return { entries: [], unusable: [] }; // no registry yet
+    if (code === "EACCES" || code === "EPERM") {
+      const summary = `this account cannot list the mesh registry directory ${dir} (${code})`;
+      const remedy = `restore this account's access to list and enter ${shellPath(dir)}, then retry. The registrations are kept.`;
+      throw new MeshRegistryError(dir, `${summary}. ${remedy}`, { cause: e, summary, remedy, refusal: "PERMISSION_DENIED" });
+    }
+    throw new MeshRegistryError(dir, `the mesh registry ${dir} could not be read: ${(e as Error).message}`, { cause: e });
   }
   const bySpace = new Map<string, { entry: MeshEntry; canonical: boolean }>();
   const unusable: MeshRegistryError[] = [];
