@@ -990,8 +990,7 @@ Restore read access to the file and retry the command. `space forget` keeps the 
 If a directory occupies a registration or prepared record path, `space forget` refuses without
 removing it. Move the directory aside to an unused path, then restore the record if you have a backup.
 If permissions prevent this account from listing the registry directory, restore access to list and enter it. Commands that need the listing refuse with `PERMISSION_DENIED` and keep the registrations. A regular file in place of the directory still gives a schema error. Only an absent directory is an empty registry. The folder of prepared spaces,
-`~/.cotal/prepared`, also refuses when it exists and cannot be read, on every command that
-reads it, such as `space`, `space create`, `use <name>` and `up`. A file in its place is named as
+`~/.cotal/prepared`, also requires access to list and enter it. If that access is denied, commands that need the listing report `PERMISSION_DENIED` and keep the prepared records. Restoring access makes the spaces visible again. A file in its place is named as
 `<path> is a file, not a folder`, with an `mv` command that quotes both paths when the shell would
 otherwise split or expand them. A record in it that does not parse
 or is not a prepared space record refuses only a command about the space its file is named for, such
