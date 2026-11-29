@@ -19,6 +19,10 @@
     "./agent-bearer": {
       "types": "./dist/agent-bearer.d.ts",
       "import": "./dist/agent-bearer.js"
+    },
+    "./provider": {
+      "types": "./dist/provider.d.ts",
+      "import": "./dist/provider.js"
     }
   },
   "scripts": {

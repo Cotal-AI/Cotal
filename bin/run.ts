@@ -60,10 +60,13 @@ registry.provide({ provides: commands("__service-unit"), load: () => import("@co
 registry.provide({ provides: commands("daemon"), load: importing("daemon", "auth") });
 registry.provide({ provides: commands("mcp"), load: importing("mcp") });
 // `cotal run` is a client of a manager. It needs the workflow surface and the auth provider a
-// user-auth mesh exchanges through. Loading every other surface walks the install before the first
-// credential fetch, and a status read then cannot answer inside the caller's deadline while the
-// authority is restarting. `r` is the same command.
-registry.provide({ provides: commands("run", "r"), load: importing("runtime", "auth") });
+// user-auth mesh exchanges through. The auth package barrel also loads login, the callout host, and
+// the service adapter. A status read that walks those cannot answer inside the caller's deadline
+// while the authority is restarting. `r` is the same command.
+registry.provide({ provides: commands("run", "r"), load: async () => {
+  await surfaces.runtime();
+  await import("@cotal-ai/auth/provider");
+} });
 
 // The dispatch module reads the command word as `runCli` will, and loads no command. A word a
 // provider declares imports that provider's surfaces; any other word imports them all.

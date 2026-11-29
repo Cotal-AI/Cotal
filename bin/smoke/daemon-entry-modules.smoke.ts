@@ -66,9 +66,6 @@ const ENTRIES: [string, Surface[]][] = [
   ["feedback-intake", ["delivery", "auth"]], ["__service-feedback-intake", ["delivery", "auth"]],
   ["auth-service", ["auth"]], ["__daemon-auth-service", ["auth"]], ["__service-auth", ["auth"]],
   ["__service-unit", ["unit"]],
-  // A status read has to answer inside the caller's deadline. `run` loads its own surface and the
-  // auth provider, not the rest of the CLI.
-  ["run", ["runtime", "auth"]],
 ];
 
 const whole = loads("version");
@@ -99,5 +96,18 @@ const machine = loads("daemon");
 check("machine daemon loads no Manager, delivery or runtime surface",
   has(machine.loaded, "/bin/dist/daemon/command.js") && ![SURFACES.manager, SURFACES.delivery, SURFACES.runtime].some((tail) => has(machine.loaded, tail)),
   { loaded: machine.loaded.length });
+
+// A status read has to answer inside the caller's deadline. `run` loads the workflow surface and the
+// auth provider module, not the auth package barrel or the rest of the CLI. `r` is the same command.
+const runAbsent = [...CLI_SURFACE, SURFACES.manager, SURFACES.delivery, SURFACES.unit, SURFACES.auth];
+for (const word of ["run", "r"]) {
+  const run = loads(word);
+  check(`${word} resolves run and loads runtime plus the auth provider, not the auth barrel or any other surface`,
+    run.status !== 0 && run.stderr.includes("Unknown option '--not-an-option'") && run.stderr.includes("cotal run")
+      && has(run.loaded, SURFACES.runtime) && has(run.loaded, "/auth/dist/provider.js")
+      && !runAbsent.some((tail) => has(run.loaded, tail))
+      && run.loaded.length > 0 && run.loaded.length < whole.loaded.length,
+    { status: run.status, stderr: run.stderr.slice(0, 300), loaded: run.loaded.length, whole: whole.loaded.length, extra: runAbsent.filter((tail) => has(run.loaded, tail)) });
+}
 
 finish();
