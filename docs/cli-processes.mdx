@@ -725,8 +725,11 @@ needs consent `takeover` and lists the agents that stop. When the service's stat
 cannot be read, the plan says any agents it runs stop. A move never replaces a newer installation, or
 one whose version Repair cannot read or compare: the step is then `cannot` and names updating this
 app. The exception is a recorded program that can't run where it is: one that no longer exists (an
-ejected disk image, say) or one under `/Volumes`, App Translocation or `~/Downloads`. Repair moves that
-service to this installation whatever its version. A move stops the recorded service through the
+ejected disk image, say), one under App Translocation, or one on a volume mounted read-only, such as a
+disk image. Repair moves that service to this installation whatever its version. A copy in
+`~/Downloads` or on a writable external disk is an ordinary copy and keeps the version check. Setup
+refuses to register a background service from the same two temporary places (`TRANSIENT_LOCATION`).
+A move stops the recorded service through the
 same verified path as `uninstall`, but keeps every
 record in the daemon home: sign-in, this computer's account identity and each space's service records.
 It then installs this installation's service and waits for it to answer. If that service does not
