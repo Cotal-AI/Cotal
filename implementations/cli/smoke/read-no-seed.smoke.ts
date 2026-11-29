@@ -377,6 +377,22 @@ channels:
     error?.code === "SCHEMA_INVALID" && error.message?.includes(`corrupt extensions manifest ${manifest}: invalid extension inventory entry at index 0`) === true && error.remedy === repair;
   const pkg = { pkg: "example-extension", version: "1.0.0" };
   const row = { ...pkg, commands: [] };
+  const unicode = Buffer.from(JSON.stringify({ extensions: [{ ...row, commands: [{ name: "démo�" }] }] }));
+  writeFileSync(manifest, unicode);
+  const valid = run(["version"], offline);
+  check("version preserves a correctly encoded replacement character in a label", valid.status === 0 && valid.stdout.includes("démo�"), shown(valid));
+  for (const [label, bytes] of [
+    ["invalid UTF-8 in a package name", Buffer.from('{"extensions":[{"pkg":"tool-\xff","version":"1.0.0","commands":[]}]}', "latin1")],
+    ["invalid JSON syntax", Buffer.from("PRIVATE_FIXTURE invalid JSON")],
+    ["leading byte order mark", Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), unicode])],
+  ] as const) {
+    writeFileSync(manifest, bytes);
+    const r = run(["version", "--json"], offline);
+    const receipt = JSON.parse(r.stdout);
+    check(`version reports ${label} as unreadable without quoting the inventory`, r.status === 4 && r.stderr === "" && receipt.outcome === "partial" &&
+      receipt.result.extensions.length === 0 && receipt.error.remedy === repair && receipt.warnings[0]?.message.endsWith(": not valid UTF-8 JSON") &&
+      !r.stdout.includes("PRIVATE_FIXTURE") && readFileSync(manifest).equals(bytes), shown(r));
+  }
   for (const entry of [
     null, {}, pkg, { ...pkg, commands: [null] }, { pkg: pkg.pkg, commands: [] }, { ...row, version: "" }, { ...row, version: 1 },
     { ...row, provides: {} }, { ...row, provides: [null] }, { ...row, provides: [{ kind: "command" }] },
