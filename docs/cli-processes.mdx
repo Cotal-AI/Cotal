@@ -1264,6 +1264,14 @@ registration request and identity. Removal failures exit non-zero and keep the i
 for retry. The lifetime lock file and unrelated records remain. Remote records may remain until you
 remove the computer in the dashboard. A later install has no Manager or machine-service connection
 to resume from those removed intents. Pause and rename are not implemented.
+
+During recovery from an interrupted update, the default Linux service holds
+`<COTAL_HOME>/daemon/service-startup-recovery.lock` to record which process owns the recovery.
+It temporarily moves the installation receipt to `<COTAL_HOME>/daemon/service-startup-recovery.json`
+while the restored CLI reconciles. The service moves the receipt back and releases the lock when
+the child exits. If the service is killed first, the next recovery or service operation can reclaim
+the stale lock or restore the parked receipt after checking it.
+
 On Windows, uninstall and installed restart keep waiting when the same pinned process lifetime
 still answers after clearing its lifetime record. Nothing is sent on that refused connection.
 A different process, birth or nonempty record still refuses. Completion requires endpoint absence
