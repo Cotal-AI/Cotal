@@ -46,6 +46,11 @@ function catalogWrite(observe: ObserveWrite | undefined, write: () => void): voi
   catch (error) { observe?.(error, writeDirectory(error, meshesDir())); throw error; }
 }
 
+function saveAccountSpaces(file: string, saved: Saved, observe?: ObserveWrite): void {
+  const directory = join(file, "..");
+  observeWrite(observe, directory, () => { mkSecretDir(directory); writeSecretFileAtomic(file, JSON.stringify(saved)); });
+}
+
 type ReportSpace = { id: string; slug: string };
 
 function answeringManagers(managers: Managers, rows: readonly ReportSpace[]) {
@@ -84,8 +89,7 @@ function createHostingReport(saved: Saved, managers: Managers) {
 /** Reconcile through the same checked service and Manager operations as local setup. */
 export function createAccountReconciler(home: string, services: ServiceConnections, managers: Managers, observe?: ObserveWrite) {
   const file = join(home, "daemon", "account-spaces.json"), saved = readSavedSpaces(file);
-  const directory = join(file, "..");
-  const persist = () => observeWrite(observe, directory, () => { mkSecretDir(directory); writeSecretFileAtomic(file, JSON.stringify(saved)); });
+  const persist = () => saveAccountSpaces(file, saved, observe);
   const refusals = new Map<string, string>();
   const report = createHostingReport(saved, managers);
   const retryAt = new Map<string, number>();
