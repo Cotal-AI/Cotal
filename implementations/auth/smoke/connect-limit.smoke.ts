@@ -402,7 +402,8 @@ try {
     const missingRetryable = expectedRetryable.filter((s) => !actualRetryable.includes(s));
     const unexpectedRetryable = actualRetryable.filter((s) => !expectedRetryable.includes(s));
     check("source-scraped exchange refusal inventory renders every reachable throw and 401/403 send with zero unrendered expressions",
-      unrendered.length === 0 && visitedFunctions.length >= 25, { unrendered, visitedCount: visitedFunctions.length });
+      unrendered.length === 0 && sentences.length === expectedDefinitive.length + expectedRetryable.length,
+      { unrendered, scrapedCount: sentences.length, visitedCount: visitedFunctions.length });
     check("source-scraped exchange refusal inventory matches the exact definitive and retryable sentence sets and bearerCommandFailure verdicts",
       mismatched.length === 0 && missingDefinitive.length === 0 && unexpectedDefinitive.length === 0 &&
       missingRetryable.length === 0 && unexpectedRetryable.length === 0,
