@@ -25,7 +25,7 @@ export function applicationsHiddenByReport(report: { readonly managers?: readonl
 }
 
 /** True when the recorded unit pins this CLI's entry. A missing receipt, an unreadable unit, or a
- *  unit whose bytes no longer match its receipt is false. This reads those two files only, so a
+ *  unit whose bytes differ from its receipt is false. This reads those two files only, so a
  *  quiet user manager cannot hide the sentence or show it for another installation. */
 export function recordedUnitPinsThisEntry(paths: Pick<DaemonPaths, "state">): boolean {
   const receipt = readReceipt(paths);
