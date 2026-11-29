@@ -2150,8 +2150,8 @@ export class Manager {
     }
   }
 
-  protected seatRecordFor(row: StaticManagedSlotRow): SeatRecord | undefined {
-    return this.seatCustody.seatRecordFor(row);
+  protected seatRecordFor(row: StaticManagedSlotRow, recoverLive: boolean): SeatRecord | "held" | undefined {
+    return this.seatCustody.seatRecordFor(row, recoverLive);
   }
 
   protected adoptSeat(row: StaticManagedSlotRow, record: SeatRecord): Promise<string | undefined> {

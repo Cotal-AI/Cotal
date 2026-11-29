@@ -18,6 +18,7 @@ import {
 import { c } from "../ui.js";
 import { stopLocalProcess } from "./local-process-stop.js";
 import { listManagerSeatsForSpare, printLegacyManagerSpareUncertainty, printSparedAgents, type SpareSeatRow } from "./teardown-spare.js";
+import { reportKeptStopSeatRecords } from "./held-seat-records.js";
 import { seedBeforeLaunch } from "../seed/launch.js";
 import { lastLoggedLine, type LogStart } from "./private-log.js";
 import { withManagerName } from "./up-manager-name.js";
@@ -549,6 +550,8 @@ export async function stopManager(
   { withAgents = false, pid, root = cotalRoot(), onRetired }: { withAgents?: boolean; pid?: number; root?: string; onRetired?: () => void } = {},
 ): Promise<boolean> {
   const context = { root, space };
+  const seats = withAgents && existsSync(PID_PATH(space, root))
+    ? await listManagerSeatsForSpare(context, true).catch(() => undefined) : undefined;
   let spared: SpareSeatRow[] | undefined;
   let spareSeats: ManagerSpareSeats | undefined;
   let legacyManagerSpareUnverified = false;
@@ -575,10 +578,13 @@ export async function stopManager(
     // Disarmed by the attempt that armed it, inside its reservation: a stop refused the reservation
     // never reaches this, so it cannot remove the intent of the stop that holds it.
     afterFailedSignal: withAgents ? () => disarmManagerShutdownIntent(context) : undefined,
-    afterExit: withAgents && onRetired ? () => {
+    afterExit: withAgents ? () => {
       // The manager claims the intent to select the policy and drops its pid record only after
       // shutdown succeeds. The CLI's cleanup of a forced or failed stop is not that evidence.
-      if (readPidfile(PID_PATH(space, root)) === undefined && !existsSync(localProcessPath(MANAGER_SHUTDOWN_INTENT, context))) onRetired();
+      if (readPidfile(PID_PATH(space, root)) === undefined && !existsSync(localProcessPath(MANAGER_SHUTDOWN_INTENT, context))) {
+        reportKeptStopSeatRecords(context, seats ?? []);
+        onRetired?.();
+      }
     } : undefined,
   });
   if (!found) return false;
