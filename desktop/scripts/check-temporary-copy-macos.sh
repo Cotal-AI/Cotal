@@ -94,8 +94,8 @@ if [ "$accepted" = no ]; then
 fi
 
 reopen() {
-  local variant=$1 flag=$2
-  echo "== variant $variant (quarantine flag $flag)"
+  local variant=$1 flag=$2 strip=${3:-}
+  echo "== variant $variant (quarantine flag $flag${strip:+, then com.apple.quarantine removed from the moved copy})"
   local staged="$work/$variant/Downloads/Cotal.app"
   mkdir -p "$(dirname "$staged")"
   attach "$source_dmg"
@@ -104,10 +104,31 @@ reopen() {
   xattr -w com.apple.quarantine "$flag;$(printf '%x' "$(date +%s)");Safari;" "$staged"
   bounded 300 "ditto to /Applications ($variant)" /usr/bin/ditto "$staged" "$app"
   created=1
+  # Test-only: the change cotal_app2 proposes to the owner, applied by hand to see what it does. The app
+  # itself is not changed.
+  [ -z "$strip" ] || xattr -d com.apple.quarantine "$app"
   echo "quarantine on the moved copy: $(xattr -p com.apple.quarantine "$app" 2>&1 || echo '(none)')"
+  observe "$variant" "--relocated"
+  if [ -n "$strip" ]; then
+    # Open Cotal from Applications (open_installed_app) opens the copy already there, without --relocated.
+    # It runs only once this copy has quit, so the reopen above is stopped first.
+    [ -z "$opened" ] || kill $opened 2>/dev/null || true
+    opened=
+    sleep 2
+    observe "$variant-open-installed" ""
+  fi
+  [ -z "$opened" ] || kill $opened 2>/dev/null || true
+  opened=
+  rm -rf "$app"; created=
+}
+# One reopen of $app, judged on all three: whether `open` returned within 60 s, the reopened PID's
+# real path, and whether a new App Translocation mount appeared for it.
+observe() {
+  local label=$1 args=$2
+  local mounts_before; mounts_before=$(/sbin/mount | grep -ci translocation || true)
   local before; before=$(cotal_pids)
   local result
-  if bounded 60 "open -n $app ($variant)" /usr/bin/open -n "$app" --args --relocated; then result=returned; else result=timeout; fi
+  if bounded 60 "open -n $app ($label)" /usr/bin/open -n "$app" ${args:+--args $args}; then result=returned; else result=timeout; fi
   local running="" pid=""
   for _ in $(seq 1 20); do
     opened=$(comm -13 <(echo "$before") <(cotal_pids) | tr '\n' ' ')
@@ -116,8 +137,10 @@ reopen() {
     opened=
     sleep 1
   done
-  /usr/sbin/screencapture -x "$out/reopen-$variant.png" 2>/dev/null || true
+  /usr/sbin/screencapture -x "$out/reopen-$label.png" 2>/dev/null || true
+  local mounts_after; mounts_after=$(/sbin/mount | grep -ci translocation || true)
   echo "translocation mounts: $(/sbin/mount | grep -i translocation || echo none)"
+  echo "new translocation mounts for this reopen: $((mounts_after - mounts_before))"
   echo "reopened PID ${pid:-none}: ${running:-not running}"
   local where
   case "$running" in
@@ -126,20 +149,29 @@ reopen() {
     "") where=not-running ;;
     *) where=elsewhere ;;
   esac
-  if [ "$result" = timeout ]; then
-    failures=$((failures + 1)); checks=$((checks + 1))
-    echo "FAIL open did not return within 60 s ($variant); screenshot reopen-$variant.png; the copy runs from: $where"
-  elif [ "$assessments" = off ]; then
-    echo "SKIP $variant: Gatekeeper assessments are off on this runner (spctl --status), so a reopen here proves nothing about translocation; the copy runs from: $where"
+  checks=$((checks + 1))
+  if [ "$assessments" = off ]; then
+    checks=$((checks - 1))
+    echo "SKIP $label: Gatekeeper assessments are off on this runner (spctl --status), so a reopen here proves nothing about translocation; the copy runs from: $where"
+  elif [ "$result" = timeout ] && [ "$where" = applications ]; then
+    # A prompt without translocation is its own finding, never a pass.
+    failures=$((failures + 1))
+    echo "FAIL $label: the copy runs from /Applications, but open did not return within 60 s (a prompt without translocation); screenshot reopen-$label.png"
+  elif [ "$result" = timeout ]; then
+    failures=$((failures + 1))
+    echo "FAIL open did not return within 60 s ($label); screenshot reopen-$label.png; the copy runs from: $where"
+  elif [ "$where" = applications ] && [ "$((mounts_after - mounts_before))" -eq 0 ]; then
+    echo "ok   $label: open returned, the copy runs from /Applications, and no translocation mount was added"
   else
-    check "the $variant copy moved to /Applications reopens from /Applications, not translocated" "$where" applications
+    failures=$((failures + 1))
+    echo "FAIL $label: expected to run from /Applications with no new translocation mount; runs from $where, new mounts $((mounts_after - mounts_before))"
   fi
-  [ -z "$opened" ] || kill $opened 2>/dev/null || true
-  opened=
-  rm -rf "$app"; created=
 }
 reopen plain 0083
 reopen approved 00c3
+# The fix cotal_app2 proposes to the owner, tried by hand: Move's ditto, then only com.apple.quarantine
+# removed. Both the relocated reopen and Open Cotal from Applications are judged.
+reopen stripped 0083 strip
 
 echo "$checks checks, $failures failed"
 [ "$failures" -eq 0 ]
