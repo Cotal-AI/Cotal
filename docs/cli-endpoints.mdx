@@ -61,9 +61,10 @@ for one started without a name.
 
 ### Manager census
 
-`managed` says whether a manager runs the seat. With no manager on the roster it is `false` for
-every row and no manager is asked. Otherwise every registered manager is asked for its seats, and a
-seat is matched on its lifecycle UID. In a user-auth space each of your live managers is asked, and
+`managed` says whether a manager runs the seat. If a complete roster shows no manager, each agent
+has `managed: false`. If the roster read is incomplete and shows no manager, `managers` is `unread`
+and each agent has `managed: null`. When a manager is visible, `who` asks for seats and matches
+each one on its lifecycle UID. In a user-auth space each of your live managers is asked, and
 each answers only for the caller's own seats, so other seats show `managed: null` with a
 `MANAGED_SCOPE` warning. An
 identity the broker does not let ask the managers, such as a user whose grant has neither `spawn`
