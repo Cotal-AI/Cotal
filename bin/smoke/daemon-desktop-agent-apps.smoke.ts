@@ -402,7 +402,7 @@ async function standardCells() {
     const apps = appsOf(frames);
     assert.deepEqual(apps.map(app => app.name).sort(), ["claude", "codex", "hermes", "jcode", "opencode", "pi"]); checks++;
     const claude = apps.find(app => app.name === "claude")!;
-    assert.deepEqual(claude, { name: "claude", title: "Claude Code", maker: "Anthropic", install: { source: "claude.ai" }, signIn: true, state: "missing", missing: ["claude"] }); checks++;
+    assert.deepEqual(claude, { name: "claude", title: "Claude Code", maker: "Anthropic", update: { state: "unknown" }, install: { source: "claude.ai" }, signIn: true, state: "missing", missing: ["claude"] }); checks++;
     assert.deepEqual(apps.find(app => app.name === "hermes")?.missing, ["uv"]); checks++;
     const openCode = apps.find(app => app.name === "opencode")!;
     check(openCode.install?.source === "opencode.ai" && openCode.signIn === undefined, "OpenCode installs from opencode.ai and offers no sign-in");
