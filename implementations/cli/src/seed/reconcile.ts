@@ -416,19 +416,24 @@ function builtinsAccounted(): boolean {
 function builtinsMetadataCurrent(generation: string = seedGeneration()): boolean {
   for (const name of SEED_BUILTINS) {
     const entry = installedEntry(name);
-    if (entry && seededMetadataStale(entry, generation)) return false;
+    if (entry && seededInstallStale(entry, generation)) return false;
   }
   return true;
 }
 
-function seededMetadataStale(entry: InstalledExtension, generation: string): boolean {
-  if (entry.source !== "seeded" || entry.version !== generation || connectorMetadataStale(entry)) return true;
+/** Check the declaration and, on repair, the resolved entry from one metadata read. */
+function seededInstallStale(entry: InstalledExtension, generation: string, repair = false): boolean {
+  const receiptStale = entry.source !== "seeded" || entry.version !== generation || connectorMetadataStale(entry);
+  if (receiptStale && !repair) return true;
+  let installed: InstalledExtensionPackage | undefined;
   try {
-    const installed = installedExtensionPackage(entry.pkg);
-    return !installed || installedDeclarationDiffers(entry, installed, generation) !== undefined;
-  } catch {
+    installed = installedExtensionPackage(entry.pkg);
+  } catch (error) {
+    if (repair && !(error instanceof CorruptExtensionPackageError)) throw error;
     return true;
   }
+  return receiptStale || !installed || (repair && !entryPresent(entry.pkg, installed)) ||
+    installedDeclarationDiffers(entry, installed, generation) !== undefined;
 }
 
 function rebindSeededPeers(pkg: string): void {
@@ -611,10 +616,11 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
       // every seeded built-in; and on an ordinary --repair a seeded entry that is not fully intact on
       // disk (a partial tear can leave package.json while a required file is gone).
       const isSeeded = entry.source === "seeded";
-      const torn = mode === "repair" && isSeeded && (repairAllSeeded || typeof entry.spec !== "string" || installState(name) !== "intact");
-      const metadataStale = seededMetadataStale(entry, generation);
-      let refresh = mode === "force" || torn || metadataStale || isStrictlyNewer(generation, stampGen);
-      if (mode === "auto" && refresh && !torn && !metadataStale && entry.version === generation && seededInstallDiffers(name, generation, entry) === undefined) {
+      const repair = mode === "repair" && isSeeded;
+      const repairRequired = repair && (repairAllSeeded || typeof entry.spec !== "string");
+      const stale = !repairRequired && seededInstallStale(entry, generation, repair);
+      let refresh = mode === "force" || repairRequired || stale || isStrictlyNewer(generation, stampGen);
+      if (mode === "auto" && refresh && !stale && entry.version === generation && seededInstallDiffers(name, generation, entry) === undefined) {
         rebindSeededPeers(entry.pkg);
         refresh = false;
       }
