@@ -3,7 +3,7 @@
  * person never has to keep a manager running for their client.
  */
 import { spawn } from "node:child_process";
-import { NoLaunchManager, type ManagerChoice, type Mesh } from "./mesh.js";
+import { NoLaunchManager, type ManagerChoice, type Mesh } from "@cotal-ai/workspace/owner-session";
 import { defaultManager, noManagerKnownHere } from "./options.js";
 
 /** How long a manager the bridge starts waits with no agents before it stops itself. */

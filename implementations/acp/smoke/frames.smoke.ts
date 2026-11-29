@@ -39,11 +39,11 @@ import type { CotalMessage, Presence } from "@cotal-ai/core";
 import type { SessionUpdate } from "@agentclientprotocol/sdk";
 import { FrameMapper } from "../src/frames.js";
 import { patchDiffs } from "../src/tools.js";
-import { agentCatalogs, answeredReads, frameOf, listedChoice, managerChoice, managerPlan, namesDeregister, runningManagers } from "../src/live-mesh.js";
+import { agentCatalogs, answeredReads, frameOf, listedChoice, managerChoice, managerPlan, namesDeregister, runningManagers } from "@cotal-ai/workspace/owner-session";
 import { launchManagers } from "../src/manager-start.js";
 import { applyOption, configOptions, initialSelection, modelState, noMachine, refusal, spawnModel, type Offer } from "../src/options.js";
-import { NoLaunchManager } from "../src/mesh.js";
-import type { AguiEventLike, ManagerChoice, SeatFrame } from "../src/mesh.js";
+import { NoLaunchManager } from "@cotal-ai/workspace/owner-session";
+import type { AguiEventLike, ManagerChoice, SeatFrame } from "@cotal-ai/workspace/owner-session";
 
 let pass = 0, fail = 0;
 const check = (n: string, c: boolean, x?: unknown): void => { if (c) { pass++; console.log(`  ✓ ${n}`); } else { fail++; console.log(`  ✗ FAIL: ${n}`, x ?? ""); } };
