@@ -361,6 +361,8 @@ function checkMissingClaude(
   const path = env.PATH!;
   const current = readFileSync(manifest, "utf8");
   const stale = JSON.stringify({ name: "cotal", version: "0.1.0" });
+  const release = (JSON.parse(current) as { version: string }).version.split("+")[0]!;
+  const remedy = ["cotal update", "pnpm cotal update"];
   const installed = readFileSync(records, "utf8");
   writeFileSync(manifest, stale);
   env.PATH = path.split(":").filter((dir) => dir && !existsSync(join(dir, "claude"))).join(":");
@@ -372,13 +374,26 @@ function checkMissingClaude(
     assert.doesNotMatch(update.output, /Refreshing Refresh the Claude Code plugin/);
     assert.equal(readFileSync(records, "utf8"), installed);
     assert.equal(readFileSync(manifest, "utf8"), stale);
+    const status = execCli("status");
+    const row = status.output.split("\n").find((line) => line.includes("Claude plugin:")) ?? "";
+    assert.equal(status.status, 0, status.output);
+    assert.ok(row.includes(`v0.1.0 ≠ v${release} · stale`), status.output);
+    assert.ok(remedy.some((cmd) => row.includes(`run \`${cmd}\` from a shell that has \`claude\``)), status.output);
   } finally { env.PATH = path; }
+  const beforeRetry = execCli("status");
+  const row = beforeRetry.output.split("\n").find((line) => line.includes("Claude plugin:")) ?? "";
+  assert.equal(beforeRetry.status, 0, beforeRetry.output);
+  assert.ok(row.includes(`v0.1.0 ≠ v${release} · stale`), beforeRetry.output);
+  assert.ok(remedy.some((cmd) => row.includes(`run \`${cmd}\`, then reopen Claude Code`)), beforeRetry.output);
   const retry = execCli("update");
   assert.equal(retry.status, 0, retry.output);
   assert.doesNotMatch(retry.output, /Claude plugin refresh deferred/);
   assert.equal(readFileSync(manifest, "utf8"), current);
+  const afterRetry = execCli("status", "--wide");
+  assert.equal(afterRetry.status, 0, afterRetry.output);
+  assert.match(afterRetry.output, /Claude plugin:.*current \(user scope\)/);
   passed++;
-  console.log("PASS missing-claude: update preserves the installed plugin and refreshes it when Claude returns to PATH");
+  console.log("PASS missing-claude: update preserves the plugin, status names the stale release and remedy, and retry refreshes it");
 }
 
 runNonwritableParentPair("claude");

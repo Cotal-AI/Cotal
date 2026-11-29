@@ -4,4 +4,4 @@
 "cotal-ai": patch
 ---
 
-Let `cotal update` finish when it cannot find `claude`, leaving the installed Claude Code plugins unchanged and explaining how to retry the refresh.
+Let `cotal update` finish when it cannot find `claude` and show how to refresh a stale Claude Code plugin in `cotal status`.
