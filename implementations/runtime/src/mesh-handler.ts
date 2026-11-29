@@ -1183,6 +1183,9 @@ export class MeshHandler {
   private async withdrawRelay(goalId: string): Promise<void> { return this.seatWatch.withdrawRelay(goalId); }
   async [withdrawSettlingTurn](entry: JournalEntry & { readonly requestId: string }, signal: AbortSignal): Promise<void> {
     await this.seatWatch.withdrawRelay(entry.requestId, signal);
+    signal.throwIfAborted();
+    await this.cancelTimer({ endpoint: this.binding.endpoint, token: entry.requestId });
+    signal.throwIfAborted();
     const bound = entry.external;
     if (typeof bound?.name === "string" && typeof bound.uid === "string")
       this.turnGoals.get(`${bound.name}#${bound.uid}`)?.delete(entry.requestId);

@@ -295,6 +295,12 @@ async function checkTurnScopeRecovery<T extends { runId: string; goalId: string;
 ): Promise<void> {
   const name = pastBound ? "turn-race-bound" : `turn-${scope}`;
   const sleep = MeshHandler.prototype.sleep;
+  const performTurn = MeshHandler.prototype.turn;
+  let turnDispatches = 0;
+  MeshHandler.prototype.turn = function (req, ctx) {
+    if (ctx.key.name === `${name}-ready`) turnDispatches++;
+    return performTurn.call(this, req, ctx);
+  };
   let unblockSleep!: () => void;
   const gate = new Promise<void>(resolve => { unblockSleep = resolve; });
   let unblockAfter!: () => void;
@@ -305,18 +311,23 @@ async function checkTurnScopeRecovery<T extends { runId: string; goalId: string;
   MeshHandler.prototype.sleep = async function (req, ctx) {
     if (ctx.key.name === `${name}-gate`) { sleeping = true; await gate; return null; }
     if (ctx.key.name === `${name}-after`) { after++; await afterGate; return null; }
+    if (ctx.key.name === `${name}-before`) return null;
     return sleep.call(this, req, ctx);
   };
   let open = () => {};
   let stop = () => {};
+  let restoreCancel = () => {};
   try {
     const id = await start(`const seat = await spawn("${name}", { events: false });
       await ${scope}({
-        seat: async () => { await turn(seat, { name: "ready", deadline: "2m" }); },
         worker: async () => {
           await sleep("1s", { name: "${name}-gate" });
           ${scope === "parallel" ? `await sleep("1s", { name: "${name}-after" });` : ""}
           return "finished";
+        },
+        seat: async () => {
+          ${pastBound ? `for (const n of [1, 2, 3]) { await sleep("1s", { name: "${name}-before" }); }` : ""}
+          await turn(seat, { name: "${name}-ready", deadline: "2m" });
         }
       }, { name: "scope" });
       ${scope === "race" ? `await sleep("1s", { name: "${name}-after" });` : ""}`);
@@ -333,9 +344,10 @@ async function checkTurnScopeRecovery<T extends { runId: string; goalId: string;
       const attempted = await until(async () => append.entered(), 8_000);
       const stillAway = !turnClient(turn.mediator).connected;
       const pendingWhileAway = (await readTurnState(id, turn.goalId)) === undefined;
-      const refusal = pastBound ? await until(async () => append.refusal(), TURN_RECONNECT_GRACE_MS + 5_000) : undefined;
-      const pendingAtRelease = !pastBound || turnStillPending(await show(id));
+      const drop = pastBound ? dropTurnCancels(turn.mediator, turn.goalId) : undefined;
+      if (drop !== undefined) restoreCancel = drop.restore;
       open();
+      const refusal = pastBound ? await until(async () => append.refusal(), TURN_RECONNECT_GRACE_MS + 5_000) : undefined;
       const reachedAfter = await until(async () => after > 0 ? true : undefined, 20_000);
       const beforeCompletion = await show(id);
       const managerVerdict = reachedAfter ? await readTurnState(id, turn.goalId) : undefined;
@@ -345,14 +357,18 @@ async function checkTurnScopeRecovery<T extends { runId: string; goalId: string;
         const observed = await show(id);
         return observed?.status?.state === "completed" ? observed : undefined;
       }, 25_000);
-      passed = mediatorAway && stillAway && attempted !== undefined && append.status() === "cancelled" && pendingWhileAway && pendingAtRelease
+      const successor = view?.journal.find(row => row.kind === "activation" && row.epoch === 2);
+      const cancelled = view?.journal.find(row => row.kind === "step" && row.effect === "turn" && row.status === "cancelled");
+      const replayed = pastBound && refusal?.message.startsWith("L5026 the Manager did not acknowledge withdrawal") === true
+        && (drop?.count() ?? 0) > 0 && done?.status === "released" && done.brokerInterrupted === true && turnDispatches === 1
+        && successor !== undefined && cancelled !== undefined && cancelled.n > successor.n;
+      passed = mediatorAway && stillAway && attempted !== undefined && append.status() === "cancelled" && pendingWhileAway
         && managerVerdict === "cancelled" && reachedAfter === true && beforeCompletion?.status?.state === "running"
-        && (pastBound ? refusal?.message.startsWith("L5026 ") === true && done?.status === "released" && done.brokerInterrupted === true
-          : append.refusal() === undefined && done?.status === "completed") && view?.status?.epoch === (pastBound ? 2 : 1)
-        && view.journal.some(row => row.kind === "step" && row.effect === "turn" && row.status === "cancelled");
-      c(pastBound ? "a race released at the reconnect bound withdraws its losing relay during replay"
+        && (pastBound ? replayed : append.refusal() === undefined && done?.status === "completed") && view?.status?.epoch === (pastBound ? 2 : 1)
+        && cancelled !== undefined;
+      c(pastBound ? "a race released when the Manager does not answer withdraws its losing relay during replay without redispatch"
         : "a race loser cancelled during mediator reconnect is withdrawn before its original run completes", passed,
-        { mediatorAway, stillAway, attempted, pendingWhileAway, pendingAtRelease, managerVerdict, reachedAfter, done, status: view?.status });
+        { mediatorAway, stillAway, attempted, pendingWhileAway, dropped: drop?.count(), refusal: refusal?.message, managerVerdict, reachedAfter, turnDispatches, done, status: view?.status });
     } else {
       const yielded = await yieldSeat(turn);
       const refusal = await until(async () => append.refusal(), 85_000);
@@ -377,7 +393,21 @@ async function checkTurnScopeRecovery<T extends { runId: string; goalId: string;
       c("L5026 stops a parallel sibling at its next effect and the recovered attempt completes", passed,
         { mediatorAway, yielded, stillAway, refusal: refusal?.message, released, stoppedBeforeNext, after, status: view?.status });
     }
-  } finally { open(); unblockSleep(); unblockAfter(); stop(); MeshHandler.prototype.sleep = sleep; }
+  } finally { open(); unblockSleep(); unblockAfter(); stop(); restoreCancel(); MeshHandler.prototype.sleep = sleep; MeshHandler.prototype.turn = performTurn; }
+}
+
+function dropTurnCancels(nc: HostConnection, goalId: string) {
+  const client = turnClient(nc);
+  const publish = client.publish;
+  let dropped = 0;
+  client.publish = function (subject, data, options) {
+    if (subject.includes(".cancel.") && JSON.parse(new TextDecoder().decode(data)).args?.goalId === goalId) {
+      dropped++;
+      return;
+    }
+    publish.call(this, subject, data, options);
+  };
+  return { count: () => dropped, restore: () => { client.publish = publish; } };
 }
 
 function turnStillPending(view: RunStatusViewT | undefined): boolean {
@@ -1754,7 +1784,7 @@ async function checkHostedTurnOutages(): Promise<void> {
     const cli = async (...args: string[]) => JSON.parse((await execFile(process.execPath,
       [resolve("bin/dist/cotal.js"), "run", ...args, "--space", space, "--server", broker.servers, "--json"],
       { cwd: root, env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1" }, timeout: 15_000 })).stdout);
-    const goalReader = await mintCreds(turnAuth, newIdentity(), "goal-writer", { endpoint: "manager" });
+    const goalReader = await mintCreds(turnAuth, newIdentity(), "goal-writer", { goalWriter: { endpoint: "manager" } });
     await turnOutageCells(host, broker, space, root, async (runId, goalId) => {
       const nc = await dialBroker(broker.servers, goalReader, 0);
       try { return (await readGoalResult(await actionContext(nc, space), { endpoint: "manager", caller: runDriverCaller(runId), goalId }))?.state; }

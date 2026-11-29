@@ -241,9 +241,9 @@ evidence that the seat died.
 
 The host waits for its turn client to reconnect up to 30 seconds past the accepted deadline, or
 up to 30 seconds if the turn has no accepted deadline yet. A disconnected mediator or journal
-connection can delay a settling append for up to 30 seconds. A cancelled branch can settle as
-`cancelled` if the connections return within the bound. At the bound, the host releases the
-attempt with L5026 without recording a turn outcome. Other branches stop at their next effect
+connection can delay a settling append for up to 30 seconds. Before recording a branch's turn as
+`cancelled`, the host confirms withdrawal or an existing terminal verdict within the same bound.
+At the bound, the host releases the attempt with L5026 without recording a turn outcome. Other branches stop at their next effect
 boundary. The host records the release when the journal is reachable and automatically resumes
 from it unless the run was cancelled or the host is stopping. A permanently closed turn client
 raises L4000 and names the closure.
@@ -301,8 +301,8 @@ reply is lost (`deadline-exceeded`) is sent again. For a hosted `turn`, reconnec
 confirming withdrawal share a 30-second bound. If confirmation does not arrive in time, the host
 releases the attempt with L5026, leaving the turn pending. The next attempt confirms withdrawal or
 an existing terminal verdict before it records the branch cancellation and continues. Ask attempts
-and escalations retry until the withdrawal lands or the relay's deadline passes. Any other refusal fails the branch's step at once under its
-code, since sending it again changes nothing: a manager that serves no `cancel` is refused
+and escalations retry until the withdrawal lands or the relay's deadline passes. Those steps fail
+at once on a refusal that retrying cannot change: a manager that serves no `cancel` is refused
 `not-found` before anything is sent, and an accepting manager with no such relay pending refuses
 `failed-precondition`. The run reads the relay's deadline from its goal and retries a failed
 read, since the relay may still be served until the deadline is known. A goal record

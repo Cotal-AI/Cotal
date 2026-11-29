@@ -1,5 +1,5 @@
 import { EpEnvelopeError, nativeBindingAfter, unansweredRequest } from "@cotal-ai/core";
-import { ConnectionError, TimeoutError, type NatsConnection } from "@nats-io/transport-node";
+import { ConnectionError, RequestError, TimeoutError, type NatsConnection } from "@nats-io/transport-node";
 import { Cancelled, EffectError, type CancelSignal } from "@cotal-ai/lang";
 import { setTimeout as sleep } from "node:timers/promises";
 import { delay } from "./delay.js";
@@ -74,6 +74,7 @@ export async function waitForTurnJournal(
   withdraw?: (signal: AbortSignal) => Promise<void>,
 ): Promise<void> {
   const end = performance.now() + TURN_RECONNECT_GRACE_MS;
+  if (withdraw !== undefined) return await withdrawWithinBound(reconnecting, stop, end, withdraw);
   while (reconnecting()) {
     const reason = stop();
     if (reason !== undefined) throw new TurnTransportInterrupted(reason, false);
@@ -81,31 +82,40 @@ export async function waitForTurnJournal(
     if (remaining <= 0) throw new TurnTransportInterrupted("the broker did not reconnect in time to record the turn", true);
     await delay(Math.min(remaining, 250));
   }
-  if (withdraw === undefined) return;
-  await withdrawWithinBound(reconnecting, stop, end, withdraw);
 }
 
-async function withdrawWithinBound(reconnecting: () => boolean, stop: () => string | undefined,
-  end: number, withdraw: (signal: AbortSignal) => Promise<void>): Promise<void> {
+async function withdrawWithinBound(
+  reconnecting: () => boolean,
+  stop: () => string | undefined,
+  end: number,
+  withdraw: (signal: AbortSignal) => Promise<void>,
+): Promise<void> {
   const abort = new AbortController();
   const check = () => {
     const reason = stop();
     if (reason !== undefined) throw new TurnTransportInterrupted(reason, false);
-    if (performance.now() >= end)
-      throw new TurnTransportInterrupted("the Manager did not acknowledge withdrawal of the cancelled turn within the recovery window", true);
+    if (performance.now() >= end) {
+      const message = reconnecting() ? "the broker did not reconnect in time to record the turn"
+        : "the Manager did not acknowledge withdrawal of the cancelled turn within the recovery window";
+      throw new TurnTransportInterrupted(message, true);
+    }
   };
   try {
     await Promise.race([
       (async () => {
+        let confirmed = false;
         for (;;) {
           check();
           if (!reconnecting()) {
-            try { await withdraw(abort.signal); return; }
-            catch (error) {
-              abort.signal.throwIfAborted();
-              if (!(error instanceof ConnectionError || error instanceof TimeoutError || unansweredRequest(error)
-                || (error instanceof EpEnvelopeError && (error.code === "unavailable" || error.code === "deadline-exceeded")))) throw error;
+            if (!confirmed) {
+              try { await withdraw(abort.signal); confirmed = true; }
+              catch (error) {
+                abort.signal.throwIfAborted();
+                if (!withdrawalUnanswered(error)) throw error;
+              }
             }
+            check();
+            if (confirmed && !reconnecting()) return;
           }
           await sleep(250, undefined, { signal: abort.signal, ref: false });
         }
@@ -118,4 +128,11 @@ async function withdrawWithinBound(reconnecting: () => boolean, stop: () => stri
       })(),
     ]);
   } finally { abort.abort(); }
+}
+
+function withdrawalUnanswered(error: unknown): boolean {
+  const request = error instanceof RequestError ? error : error instanceof Error ? error.cause : undefined;
+  return error instanceof ConnectionError || error instanceof TimeoutError || unansweredRequest(error)
+    || (request instanceof RequestError && request.isNoResponders())
+    || (error instanceof EpEnvelopeError && (error.code === "unavailable" || error.code === "deadline-exceeded"));
 }
