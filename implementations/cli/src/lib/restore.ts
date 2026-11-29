@@ -11,14 +11,12 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import {
   consumerConfigFromCheckpoint,
   hardenPrivate,
-  readPluginMaintenanceState,
   spaceBackupInventory,
   spacePluginStreams,
   validateSpaceAuth,
   validateBackupStreamState,
   validateCanonicalBackupStreamConfig,
   wfjStreamName,
-  type SpaceAuth,
 } from "@cotal-ai/core";
 import {
   CommandFailure,
@@ -79,7 +77,7 @@ import {
 import { controllerStackApplies } from "../commands/stack-up.js";
 import { ArtifactFileFault, artifactReadRefusal, artifactStreams, BACKUP_MANIFEST_FORMAT_V1, declaredArtifactStreams, inspectBackupArtifact, missingBackupPath, missingBackupPathText, notAnArtifactRefusal, readStagedCheckpoints, stageArtifact, type BackupManifest, type StagedArtifact } from "./backup-artifact.js";
 import { authorityFingerprint } from "./maintenance-files.js";
-import { attemptProcessesGone, connectIsolatedBroker, createAttemptClone, ensurePrivateAttemptsDir, startIsolatedBroker, sweepAttemptResidue, type IsolatedBroker } from "./isolated-broker.js";
+import { attemptProcessesGone, ensurePrivateAttemptsDir, startIsolatedBroker, sweepAttemptResidue, type IsolatedBroker } from "./isolated-broker.js";
 import { inspectPreviousStore, readRegistryDefault, readRunJournals, rolledBackRuns } from "./rolled-back-runs.js";
 import { noticeOnInterrupt } from "./interrupt-notice.js";
 import { displayCmd } from "./self-exec.js";
@@ -445,24 +443,9 @@ async function validateManifest(
   }
 }
 
-async function readRestorePluginState(lock: MaintenanceLock, ready: MaintenanceReadyRecord, auth: SpaceAuth, attemptId: string, deadline: Date): Promise<Awaited<ReturnType<typeof readPluginMaintenanceState>>> {
-  const root = lock.root;
-  const probeId = `${attemptId}-plugin-state`;
-  const path = join(ensurePrivateAttemptsDir(root).path, `${probeId}-clone`);
-  recordRestoreAttemptResources(lock, { ownedPaths: [{ label: "clone", path }] });
-  const clone = createAttemptClone(root, ready.source.path, probeId);
-  recordRestoreAttemptResources(lock, { ownedPaths: [{ label: "clone", path, dev: clone.identity.dev.toString(), ino: clone.identity.ino.toString() }] });
-  const broker = await startIsolatedBroker({ root, storeDir: path, space: ready.space, mode: ready.mode, auth, deadline, label: "previous", initialScope: { profile: "backup", scope: { operation: "plugin-state" } }, attemptId: probeId });
-  try {
-    recordRestoreAttemptResources(lock, { owners: [broker.brokerOwner, broker.watchdogOwner], ownedPaths: broker.runFiles.map((file) => ({ label: "config" as const, ...file })) });
-    const nc = await connectIsolatedBroker(broker, broker.initialLogin);
-    try {
-      return await readPluginMaintenanceState(nc, ready.space);
-    } finally { await nc.close(); }
-  } finally {
-    await broker.stop();
-    clone.cleanup();
-  }
+function assertOffRestoreArtifact(space: string, streams: readonly { stream: string }[]): void {
+  if (spacePluginStreams(space).some((name) => streams.some(({ stream }) => stream === name)))
+    throw new CommandFailure("refused", "CONFLICT", "the backup contains plugin channel history, but the destination does not have plugin channels enabled; nothing was restored");
 }
 
 function validateRestoreCheckpoints(manifest: BackupManifest, wanted: readonly string[], checkpoints: ReturnType<typeof readStagedCheckpoints>): void {
@@ -823,16 +806,20 @@ export async function prepareRestore(root: string, flags: RestoreFlags, validate
       if (flags["restore-only"] !== "registry" && selection !== "registry" && flags.runtime && preservedRuntime && flags.runtime !== preservedRuntime)
         throw new CommandFailure("refused", "USAGE_INVALID", `--runtime ${JSON.stringify(flags.runtime)} contradicts the preserved agent runtime ${JSON.stringify(preservedRuntime)}; nothing was restored`, { remedy: "omit --runtime or restore only the registry with --restore-only registry" });
     };
-    let stageParent: string;
     let artifact: StagedArtifact;
     // A faulty artifact is refused before anything moves, naming the file and fault verify names.
     try {
-      if (flags["restore-only"] !== "registry" && flags.runtime && preservedRuntime && flags.runtime !== preservedRuntime)
-        assertRuntime(inspectBackupArtifact(artifactPath, false).selection);
-      stageParent = ensurePrivateAttemptsDir(root).path;
-      // The journal is ready with no live claim, and the artifact/target are disjoint from attempts.
-      sweepAttemptResidue(root);
-      artifact = stageArtifact(artifactPath, stageParent);
+      if (flags["restore-only"] !== "registry" && flags.runtime && preservedRuntime && flags.runtime !== preservedRuntime) {
+        const inspected = inspectBackupArtifact(artifactPath, false);
+        if (inspected.space === journal.space) assertOffRestoreArtifact(journal.space, inspected.streams);
+        assertRuntime(inspected.selection);
+      }
+      artifact = stageArtifact(artifactPath, (manifest) => {
+        if (manifest.space === journal.space) assertOffRestoreArtifact(journal.space, manifest.streams);
+        // The journal is ready with no live claim, and the artifact/target are disjoint from attempts.
+        sweepAttemptResidue(root);
+        return ensurePrivateAttemptsDir(root).path;
+      });
     } catch (error) {
       const denied = artifactReadRefusal(error, artifactPath, root);
       if (denied) throw denied;
@@ -893,11 +880,6 @@ export async function prepareRestore(root: string, flags: RestoreFlags, validate
       prepareAlternateRestore(lock, { attemptId, targetPath, claim, selection });
     }
     transitioned = true;
-    const holdsPluginHistory = spacePluginStreams(journal.space).some((stream) => artifact.manifest.streams.some((entry) => entry.stream === stream));
-    const pluginState = auth && sourceExists ? await readRestorePluginState(lock, journal, auth, attemptId, deadline) : undefined;
-    const pluginChannels = pluginState?.state.enabled === true;
-    if (holdsPluginHistory && !pluginChannels)
-      throw new CommandFailure("refused", "CONFLICT", "the backup contains plugin channel history, but the destination does not have plugin channels enabled; nothing was restored");
     if (sourceExists && targetPath === journal.source.path) moveSamePathRestoreSource(lock);
     createOwnedDirectory(targetPath);
     const targetStat = lstatSync(targetPath, { bigint: true });
@@ -910,6 +892,7 @@ export async function prepareRestore(root: string, flags: RestoreFlags, validate
     // The lock is held across broker spawn → owner record so no live broker can exist outside the
     // journaled claim, even across a crash in between; stale recovery then never races an orphan.
     lock = acquireMaintenanceLock(root);
+    const stageParent = dirname(artifact.directory);
     const quarantinePath = join(stageParent, `${attemptId}-quarantine`);
     createOwnedDirectory(quarantinePath);
     const quarantineStat = lstatSync(quarantinePath, { bigint: true });
@@ -983,12 +966,8 @@ export async function prepareRestore(root: string, flags: RestoreFlags, validate
     });
     releaseMaintenanceLock(lock);
     lock = undefined as never;
-    await restoreAndValidate(broker, journal.space, artifact, sanitized!.path, "target", onlyRegistry, checkpoints, true, pluginChannels);
-    if (journal.mode === "auth" && !onlyRegistry) {
-      const restored = await restoredPluginState(broker, journal.space);
-      if (restored.state.enabled !== pluginChannels || (pluginChannels && restored.state.epoch !== pluginState?.state.epoch))
-        throw new Error("the restored plugin channel state does not match the preserved destination epoch");
-    }
+    await restoreAndValidate(broker, journal.space, artifact, sanitized!.path, "target", onlyRegistry, checkpoints, true);
+    if (journal.mode === "auth" && !onlyRegistry) await restoredPluginState(broker, journal.space);
     // A newer cut can hold state the artifact lacks. Inspect the set-aside store on a private
     // clone before waiving consent, and use both brokers' journals to name rolled-back runs.
     const previousCutNewer = sourceExists && Date.parse(journal.cut.intentAt) > Date.parse(artifact.manifest.createdAt);

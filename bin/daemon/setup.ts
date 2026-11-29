@@ -154,7 +154,7 @@ async function ensureInstalledUnderClosure(opts: InstallOptions, steps: SetupSte
   let waitVersion = opts.version;
   if (outcome === "already-installed" && !(await daemonAnswers(opts))) {
     // A start failure is not evidence that no installation was recorded.
-    const started = await startInstalled(opts.paths, opts.daemonHome, opts.version, restartProgress(opts));
+    const started = await startInstalled(opts.paths, opts.daemonHome, opts.version, restartProgress(opts), true);
     if (started.recoveredVersion) waitVersion = started.recoveredVersion;
     detail = `${unit} is already installed; its owned service received a start request`;
   } else if (outcome === "already-installed" && opts.version) {

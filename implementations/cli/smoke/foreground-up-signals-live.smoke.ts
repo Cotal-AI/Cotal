@@ -42,6 +42,8 @@ import { serviceDefinitionStore } from "../src/lib/service-definitions.js";
 import { checkInheritedPipeCleanup } from "./_foreground-pipe-fixture.js";
 import { assertSmokeSandboxDown, emitSentinel, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 
+process.env.DO_NOT_TRACK = "1";
+
 if (process.platform === "win32") {
   await windowsHangupCell();
   emitSentinel({ passed: 1, failed: 0 });
@@ -542,7 +544,7 @@ async function cell(name: string, options: { auth?: boolean; ready?: boolean; re
     if (options.crash) {
       assert.notEqual(state.code, 0, "unexpected broker loss remains a nonzero CLI exit"); passed++;
       assert.match(err, /exited unexpectedly/); passed++;
-      assert.ok(err.includes(`repair: \`cotal up --foreground --no-manager --server nats://127.0.0.1:${port} --space ${space}\``), err); passed++;
+      assert.ok(err.includes(`repair: \`cotal up --foreground --no-manager --server nats://127.0.0.1:${port} --space ${space} --root ${shellWord(mesh)}\``), err); passed++;
     } else {
       const signalExit = options.signal === "SIGTERM" ? 143 : 130;
       assert.equal(state.code, signalExit, `guarded shutdown exits ${signalExit} (${state.signal ?? "no signal"}): ${err}`); passed++;

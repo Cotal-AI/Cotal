@@ -1,7 +1,7 @@
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
-import { globalConfigDir, type FlagSpec, type ParsedArgs } from "@cotal-ai/core";
+import { type FlagSpec, type ParsedArgs } from "@cotal-ai/core";
 import {
   CommandFailure,
   isCommandFailure,
@@ -26,7 +26,7 @@ import {
   recordUpdateReleaseHold,
   recordUpdateRefusal,
   recordUpdateReplacement,
-  setUpdateSetting, bindExtensionPeers, claimGlobalNpmUpdateLock, launcherInstallRoot,
+  setUpdateSetting, bindExtensionPeers, claimGlobalNpmUpdateLock,
   logicalExecutionEntry,
   loadExtensionsManifest,
   provenance,
@@ -42,10 +42,11 @@ import {
 import { resumePublishedUpdate, retainUnusableRecovery } from "../lib/update-recovery-state.js";
 import { readUpdatePending } from "../lib/update-pending.js";
 import { snapshotUpdateClosure, type UpdateSnapshot } from "../lib/update-snapshot.js";
-import { assertConfigAncestorProtected, connectorConfigPreflightFailure, manifestAccessReporter, prepareUpdateConnectorConfig, repairCurrentUpdateConnectorSelection, repairUpdateConnectorSelection, restoreUpdateManifestAccess } from "../lib/update-connector-config.js";
+import { assertConfigAncestorProtected, connectorBootstrapPending, connectorConfigPreflightFailure, manifestAccessReporter, prepareUpdateConnectorConfig, repairCurrentUpdateConnectorSelection, repairUpdateConnectorSelection, restoreUpdateManifestAccess } from "../lib/update-connector-config.js";
 import { reclaimPreviousExtensionStages } from "../lib/extension-stage.js";
 import { EXT_UPDATE_PARENT_ENV } from "./ext.js";
 import { collectUpdateCaches } from "./update-caches.js";
+import { repairOwnedModes } from "./update-modes.js";
 import { repairOfflineExtensions } from "./update-offline.js";
 import { claimExtensionUpdatePass } from "../lib/ext-mutation.js";
 import { selfArgv } from "../lib/self-exec.js";
@@ -55,7 +56,7 @@ import { runSeed, compareSemver, seedInstallationCurrent, assertReadableSeedStat
 import { operatorInstallDiffers, operatorUpdateSpec, reconcilesOperatorExtension } from "../seed/verify.js";
 import { cliPackageRoot, entryScript, seedWriterKind } from "../seed/paths.js";
 import { refreshClientInstalls, refreshConnectorInstalls } from "./setup.js";
-import { reportCurrentConnectorState } from "./setup-current-connectors.js";
+import { reportWithoutConnectorReconciliation } from "./setup-current-connectors.js";
 import { c } from "../ui.js";
 import { refreshOwnedCompletions } from "../lib/completion-install.js";
 import { onFlag } from "../lib/control.js";
@@ -69,6 +70,8 @@ import {
   runNpm,
   runProcess,
   runGlobalProcess,
+  pinPosixGateIfNeeded,
+  withPosixGateScratch,
   latestNotAvailable,
   failure,
   message,
@@ -89,7 +92,7 @@ import {
   offlineUpdateMessage,
   waitForReleasePreflight,
 } from "./update-release.js";
-import { admitReconciliation, refusal, reportRunningManagers, reportUncheckedPreparedRecords } from "./update-continuity.js";
+import { admitReconciliation, refusal, reportRunningManagers } from "./update-continuity.js";
 export { isStoppedLocalMesh, reportRunningManagers, readUpdateManagerContinuity, readManagerContinuity, printLegacyReport } from "./update-continuity.js";
 
 export { parseNpmVersion, installedUpdatePrefix, verifyGlobalEntry } from "./update-process.js";
@@ -140,7 +143,7 @@ export interface UpdateRuntime {
   preflightExecution?(): boolean | void;
   executionGlobalRoot?(): string;
   /** Preserve the selected execution binding while hardening installer-owned modes. */
-  repairInstallModes?(root: string): number;
+  repairInstallModes?(root: string, onError?: (error: NodeJS.ErrnoException) => void): number;
   /** Prepare a complete retained target under the held global root lock, without publication. */
   prepareExecution?(version: string, root: string): Promise<ExecutionReplacement>;
   /** Reopen only a journal already validated against this logical installation. */
@@ -148,6 +151,7 @@ export interface UpdateRuntime {
   version(): string;
   /** Read package consistency only, without refreshing external harness integrations. */
   isCurrent?(): boolean;
+  canDeferConnectorBootstrap?(): boolean;
   reconcile(selfUpdate: boolean): Promise<void>;
   /** Preserve native custody of an authenticated automatic update child before reconciliation. */
   adoptUpdateChild?(): Promise<boolean | void>;
@@ -214,6 +218,7 @@ export const updateRuntime: UpdateRuntime = {
   parentPid: process.ppid,
   nodePath: process.execPath,
   version: cliVersion,
+  canDeferConnectorBootstrap: connectorBootstrapPending,
   isCurrent: () => {
     if (process.platform !== "linux") return false;
     if (!seedInstallationCurrent()) return false;
@@ -321,7 +326,7 @@ export async function update(args: ParsedArgs, rt: UpdateRuntime = updateRuntime
   let continuation: string | undefined;
   try {
     for (const env of environments) Object.assign(env, { TMPDIR: scratch, TMP: scratch, TEMP: scratch });
-    continuation = await (args.values.self === true ? withWindowsUpdateIdentity(() => updateInstallation(args, rt)) : updateInstallation(args, rt));
+    continuation = await withPosixGateScratch(scratch, () => args.values.self === true ? withWindowsUpdateIdentity(() => updateInstallation(args, rt)) : updateInstallation(args, rt));
   } finally {
     for (const { env, values } of previous) for (const [key, value] of Object.entries(values)) {
       if (value === undefined) delete env[key];
@@ -356,7 +361,7 @@ async function updateInstallation(args: ParsedArgs, rt: UpdateRuntime): Promise<
   let connectorSelection: UnreadableConnectorSelection | undefined;
   let preflightChanged = false;
   let permissionsRestored = false;
-  let promotionRecovered = false;
+  let promotionRecovered = false, hadUpdateRecovery = false;
   if (args.values.self === true) {
     const reportManifestAccess = manifestAccessReporter(line => { preflightChanged = true; rt.out(line); });
     try { preflightChanged = rt.preflightExecution?.() === true; }
@@ -388,7 +393,7 @@ async function updateInstallation(args: ParsedArgs, rt: UpdateRuntime): Promise<
       }
     }
   }
-  const restored = await recoverInterruptedUpdate(rt, false, targetArgv(args.values));
+  const restored = await recoverInterruptedUpdate(rt, false, targetArgv(args.values), () => { hadUpdateRecovery = true; });
   if (restored && (args.values.self !== true || restored.resumed)) return;
   if (restored && restored.version !== rt.version()) return restored.entry;
   // A folder above the config folder is not one this command repairs. Refuse it before the mode
@@ -403,28 +408,21 @@ async function updateInstallation(args: ParsedArgs, rt: UpdateRuntime): Promise<
   // Removing group and other write from Cotal's install and config folder changes nothing a running
   // manager reads, so their modes are repaired before the continuity check rather than only when the
   // reconcile is allowed to run.
-  const install = launcherInstallRoot();
-  for (const { what, root } of args.values.self === true && rt.prepareExecution ? [] : [...(install ? [{ what: "install", root: install }] : []), { what: "config", root: globalConfigDir() }]) {
-    const repaired = (rt.repairInstallModes ?? repairInstallModes)(root);
-    if (repaired) {
-      preflightChanged = true;
-      rt.out(c.green(`✓ removed group and other write from ${repaired} ${repaired === 1 ? "entry" : "entries"} in Cotal's ${what} at ${root}`));
-    }
-  }
+  if (!(args.values.self === true && rt.prepareExecution) && repairOwnedModes(rt)) preflightChanged = true;
   if (childBinding(rt).kind === "none") reclaimPreviousExtensionStages();
-  const code = await executeUpdate(Boolean(args.values.self), rt, args.values, restored ? undefined : connectorSelection, preflightChanged, promotionRecovered, permissionsRestored);
+  const code = await executeUpdate(Boolean(args.values.self), rt, args.values, restored ? undefined : connectorSelection, preflightChanged, promotionRecovered, permissionsRestored, hadUpdateRecovery);
   if (code !== 0) process.exitCode = code;
   else if (args.values.self !== true && childBinding(rt).kind !== "bound") {
     clearUpdateRecovery();
     recordUpdateCompletion(rt.version(), "manual update reconciled", true);
   }
 }
-
 /** Resume an abandoned replacement before a command or daemon can activate its closure. */
-export async function recoverInterruptedUpdate(rt: UpdateRuntime = updateRuntime, startup = false, flags: string[] = []): Promise<{ entry: string; version: string; resumed?: true } | undefined> {
+export async function recoverInterruptedUpdate(rt: UpdateRuntime = updateRuntime, startup = false, flags: string[] = [], onRecovery?: () => void): Promise<{ entry: string; version: string; resumed?: true } | undefined> {
   if (childBinding(rt).kind === "bound") return;
   const observed = readUpdateRecovery();
   if (!observed) return;
+  onRecovery?.();
   if (startup) {
     // A restarted daemon must answer the updater that still owns the closure. It may only
     // observe that live transaction here, never compete with it for restoration authority.
@@ -452,9 +450,11 @@ export async function recoverInterruptedUpdate(rt: UpdateRuntime = updateRuntime
     if (startup && (decision.action === "wait" || decision.action === "active" || decision.action === "restore" && record.phase === "paused")) return;
     if (decision.action !== "restore") throw new CommandFailure("refused", decision.action === "active" ? "LIFECYCLE_BLOCKED" : decision.action === "wait" ? "CONFLICT" : "DEPENDENCY_UNAVAILABLE", decision.instruction, { native: { code: decision.action === "active" ? "UPDATE_RECOVERY_OWNER_ACTIVE" : decision.action === "wait" ? "UPDATE_RECOVERY_OBSERVATION_WAIT" : "UPDATE_RECOVERY_INSPECTION_FAILED" }, ...(decision.action === "active" ? {} : { remedy: "follow the recovery instruction above, then run `cotal update --self`" }) });
     if (!record.owner) return;
-    try {
-      if (!record.snapshot) throw new Error("interrupted update has no closure snapshot");
-      writeUpdateRecovery({ ...record, owner: updateClosureOwner(), phase: "restoring" });
+    return await withPosixGateScratch(undefined, async () => {
+      try {
+        if (!record.snapshot) throw new Error("interrupted update has no closure snapshot");
+        pinPosixGateIfNeeded(rt.env);
+        writeUpdateRecovery({ ...record, owner: updateClosureOwner(), phase: "restoring" });
       const snapshot = snapshotUpdateClosure(record.snapshot);
       const completedRollback = !record.execution && !startup && record.phase === "paused" && record.installed === record.previous
         && record.renames !== undefined && record.renames.length > 0 && record.renames.every(entry => entry.done);
@@ -512,10 +512,11 @@ export async function recoverInterruptedUpdate(rt: UpdateRuntime = updateRuntime
         rt.out(`Restored cotal-ai@${record.previous} after an interrupted update.`);
         return { entry, version: record.previous };
       } finally { releaseGlobal(); }
-    } catch (error) {
-      writeUpdateRecovery({ ...readUpdateRecovery()!, phase: "paused", reason: `interrupted update restore failed: ${message(error)}` });
-      throw error;
-    }
+      } catch (error) {
+        writeUpdateRecovery({ ...readUpdateRecovery()!, phase: "paused", reason: `interrupted update restore failed: ${message(error)}` });
+        throw error;
+      }
+    });
   } finally { release(); }
 }
 
@@ -581,7 +582,7 @@ function checkUpdate(args: ParsedArgs, rt: UpdateRuntime): void {
   ] }));
 }
 /** Injectable command body: production keeps one process seam; the smoke covers every decision branch. */
-export async function executeUpdate(self: boolean, rt: UpdateRuntime = updateRuntime, target: Record<string, unknown> = {}, unreadableSelection?: UnreadableConnectorSelection, preflightChanged = false, promotionRecovered = false, permissionsRestored = false): Promise<number> {
+export async function executeUpdate(self: boolean, rt: UpdateRuntime = updateRuntime, target: Record<string, unknown> = {}, unreadableSelection?: UnreadableConnectorSelection, preflightChanged = false, promotionRecovered = false, permissionsRestored = false, hadUpdateRecovery = false): Promise<number> {
   const current = rt.version();
   const child = childBinding(rt);
   if (child.kind === "invalid") {
@@ -643,10 +644,11 @@ export async function executeUpdate(self: boolean, rt: UpdateRuntime = updateRun
     }
     if (upgrading) {
       reportConnectorAccessRestored(rt, permissionsRestored);
-      const code = await upgradeAndReconcile(latest.version, current, rt, target, preflightChanged, !permissionsRestored);
+      const code = await withPosixGateScratch(undefined, () => upgradeAndReconcile(latest.version, current, rt, target, preflightChanged, !permissionsRestored));
       if (code === 0 && rt.env.COTAL_AUTO_UPDATE !== "1") rt.generationWaited = true;
       return code;
     }
+    if (rt.prepareExecution) repairOwnedModes(rt);
     if (unreadableSelection) {
       const repaired = repairCurrentUpdateConnectorSelection(Boolean(rt.prepareExecution), unreadableSelection, line => rt.err(line), () => { permissionsRestored = true; });
       reportConnectorAccessRestored(rt, permissionsRestored);
@@ -655,9 +657,7 @@ export async function executeUpdate(self: boolean, rt: UpdateRuntime = updateRun
       return 0;
     }
     reportConnectorAccessRestored(rt, permissionsRestored);
-    if (rt.isCurrent?.()) {
-      reportUncheckedPreparedRecords(rt, target);
-      await reportCurrentConnectorState(current, rt);
+    if (await reportWithoutConnectorReconciliation(current, rt, target, hadUpdateRecovery || promotionRecovered)) {
       if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateCompletion(current, "up to date", true);
       reportVersion(current, latest.version, rt, false);
       return 0;
@@ -846,6 +846,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
   let repairedSelection = false, selectionAccessRestored = false;
   const releaseChecksStarted = Date.now();
   try {
+    pinPosixGateIfNeeded(rt.env);
     const release = await waitForReleasePreflight(targetVersion, current, rt, () => {
       try {
         repairedSelection = repairUpdateConnectorSelection(Boolean(rt.prepareExecution), line => rt.err(line), () => { selectionAccessRestored = true; });

@@ -1371,6 +1371,10 @@ process.exit(code ?? 1);
         res.end(`ActiveState=${active}\nMainPID=${mainPid}\n`);
         return;
       }
+      if (req.url === "/unit-file-state") {
+        res.end("enabled\n");
+        return;
+      }
       res.end("ok");
     });
     await new Promise<void>((resolve) => control.listen(0, "127.0.0.1", resolve));
@@ -1385,7 +1389,8 @@ if (args.join(" ") === "--user show-environment") {
   process.exit(0);
 }
 if (args.includes("show") && args.includes("cotal-daemon.service")) {
-  fetch("http://127.0.0.1:${port}/show").then(r => r.text()).then(t => { process.stdout.write(t); process.exit(0); }).catch(() => process.exit(99));
+  const endpoint = args.some(a => a.includes("UnitFileState")) ? "unit-file-state" : "show";
+  fetch("http://127.0.0.1:${port}/" + endpoint).then(r => r.text()).then(t => { process.stdout.write(t); process.exit(0); }).catch(() => process.exit(99));
 } else if (args.includes("start")) {
   fetch("http://127.0.0.1:${port}/start").then(async r => {
     const text = await r.text();
@@ -1514,12 +1519,13 @@ if (args.includes("show") && args.includes("cotal-daemon.service")) {
         error?: { code: string; message: string; remedy?: string };
       };
       check(
-        "built-CLI daemon start --json failure keeps main's exact exit 3, message, target {unit, operation:'start'}, and no remedy",
+        "built-CLI daemon start --json failure keeps main's exact exit 3, message, target null, and no remedy",
         code2 === 3 &&
           doc2.outcome === "unknown" &&
-          JSON.stringify(doc2.target) === JSON.stringify({ unit: "cotal-daemon.service", operation: "start" }) &&
+          doc2.target === null &&
           doc2.error?.code === "OPERATION_UNKNOWN" &&
-          doc2.error?.message === "the native start request did not confirm completion; it was not retried" &&
+          doc2.error?.message ===
+            "the native start request did not confirm completion; it was not retried Automatic start is on again, and the service did not start. Run `cotal daemon start` again." &&
           doc2.error?.remedy === undefined,
         { code2, doc2 },
       );
@@ -1998,7 +2004,7 @@ console.log(JSON.stringify({ result, lines }));
       walkFirstParty(join(treeDir, "node_modules"));
     };
 
-    const baselineVersion = "0.185.2";
+    const baselineVersion = "0.185.3";
     const headVersion = "0.999.0";
     const baseTree = join(fixtureRoot, "hoisted-fix2-0.151.2");
     reversionTree(baseTree, baselineVersion);

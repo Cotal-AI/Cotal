@@ -1,5 +1,32 @@
 # cotal-ai
 
+## 0.185.3
+
+### Patch Changes
+
+- ce9c1e6: On macOS and Windows, Cotal checks for app updates at launch and about once an hour. If the release is still being prepared or the check fails, Cotal tries again in about five minutes. You can still check manually in Settings.
+- 38c03f1: The Linux RPM no longer installs the bundled npm world-writable. The desktop build removes group and other write permission from every file and folder of the packaged runtime and fails if one remains, so connector setup on Fedora no longer refuses with `unprotected execution entry`, and no other account can rewrite code under `/usr/lib/Cotal`.
+- Updated dependencies [5f4a039]
+- Updated dependencies [d8ecbea]
+- Updated dependencies [93503d4]
+- Updated dependencies [8cfdf7a]
+- Updated dependencies [c7dc5ee]
+- Updated dependencies [d302c96]
+- Updated dependencies [23179fa]
+- Updated dependencies [d9833df]
+- Updated dependencies [1dae1e6]
+- Updated dependencies [219c962]
+  - @cotal-ai/cli@0.185.3
+  - @cotal-ai/workspace@0.185.3
+  - @cotal-ai/auth@0.185.3
+  - @cotal-ai/delivery@0.185.3
+  - @cotal-ai/manager@0.185.3
+  - @cotal-ai/runtime@0.185.3
+  - @cotal-ai/connector-core@0.185.3
+  - @cotal-ai/registry@0.185.3
+  - @cotal-ai/core@0.185.3
+  - @cotal-ai/seat@0.185.3
+
 ## 0.185.2
 
 ### Patch Changes
