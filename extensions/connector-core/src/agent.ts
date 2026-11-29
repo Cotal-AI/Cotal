@@ -11,6 +11,7 @@ import {
   BASELINE_LIFECYCLE_ENDPOINT,
   assertLifecycleToken,
   EpEnvelopeError,
+  EP_UNANSWERED,
   unansweredRequest,
   type EpAttributedReply,
   type RegistryEndpointsInput,
@@ -1052,8 +1053,11 @@ export class MeshAgent extends EventEmitter {
       return reply;
     } catch (error) {
       dropBearer?.();
-      if (seatRead && ownerInstance !== undefined && unansweredRequest(error))
-        throw new EpEnvelopeError("unavailable", `TARGET_UNAVAILABLE: manager instance ${ownerInstance} did not answer ${endpoint}.${command}`, (error as EpEnvelopeError).details, (error as EpEnvelopeError).outcome);
+      if ((seatRead || pauseAnswer) && ownerInstance !== undefined && error instanceof EpEnvelopeError && unansweredRequest(error)) {
+        const discoveryUnanswered = error.details?.some((d) => d.kind === EP_UNANSWERED && d.command === "describe");
+        throw new EpEnvelopeError("unavailable", `TARGET_UNAVAILABLE: manager instance ${ownerInstance} did not answer ${endpoint}.${command}`,
+          error.details, pauseAnswer && discoveryUnanswered ? "not-executed" : error.outcome);
+      }
       throw error;
     }
   }
