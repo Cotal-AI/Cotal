@@ -259,6 +259,16 @@ export class JournalAppendRejected extends Error {
   }
 }
 
+/** The host stopped at the settling boundary of a turn without writing an outcome. */
+export class TurnSettlementReleased extends Error {
+  readonly code = "L5026";
+
+  constructor(readonly reason: string, readonly recover: boolean) {
+    super(`L5026 ${reason}`);
+    this.name = "TurnSettlementReleased";
+  }
+}
+
 /**
  * An effect result the journal will not record, refused AHEAD of the settling append (L5006).
  *
@@ -556,6 +566,7 @@ export class Journal {
     try {
       await this.store.append(entry);
     } catch (e) {
+      if (entry.kind === "turn" && entry.state === "settled" && e instanceof TurnSettlementReleased) throw e;
       throw new JournalAppendRejected(k, entry.state, e as Error);
     }
   }

@@ -7,7 +7,10 @@ export const TURN_RECONNECT_GRACE_MS = 30_000;
 
 /** The host must decline to record a turn verdict at its settling append. */
 export class TurnTransportInterrupted extends Error {
-  constructor(message: string, readonly recover: boolean) { super(message); }
+  constructor(message: string, readonly recover: boolean) {
+    super(message);
+    this.name = "TurnTransportInterrupted";
+  }
 }
 
 export class TurnConnectionClosed extends EffectError {
@@ -54,7 +57,6 @@ export function watchTurnTransport(nc: NatsConnection): TurnTransport {
 
 export async function waitForTurnConnection(transport: TurnTransport, signal: CancelSignal, stopAt: number): Promise<void> {
   for (;;) {
-    if (signal.cancelled && transport.reconnecting()) throw new TurnTransportInterrupted(signal.reason ?? "cancelled", false);
     if (signal.cancelled) throw new Cancelled(signal.reason ?? "cancelled");
     if (transport.closed()) throw new TurnConnectionClosed();
     if (!transport.reconnecting()) return;

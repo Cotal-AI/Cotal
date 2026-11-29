@@ -25,7 +25,7 @@
 
 import { parentPort, workerData, type MessagePort } from "node:worker_threads";
 import "ses";
-import { EffectResultTooLarge, Journal, JournalAppendRejected } from "../journal.js";
+import { EffectResultTooLarge, Journal, JournalAppendRejected, TurnSettlementReleased } from "../journal.js";
 import { EngineUnavailable, messageOf, nameOf } from "../errors.js";
 import { assertCrossable } from "../values.js";
 import { Cancelled, EffectError, RootCancellation, RunHeld, RunReleased, type EffectHandler } from "../effects.js";
@@ -223,6 +223,7 @@ async function run(): Promise<WorkerRunResult> {
 function failureOf(e: unknown): WorkerFailure {
   if (e instanceof Cancelled) return { class: "cancelled", reason: e.reason };
   if (e instanceof RunReleased) return { class: "released", reason: e.reason };
+  if (e instanceof TurnSettlementReleased) return { class: "turn-settlement-release", reason: e.reason, recover: e.recover };
   if (e instanceof RunHeld) return { class: "held", step: e.step, reason: e.reason, pending: e.pending };
   if (e instanceof EffectError) return { class: "effect", code: e.code, kind: e.kind, ...(e.detail !== undefined ? { detail: e.detail } : {}) };
   // Ahead of `JournalAppendRejected`, which it extends.

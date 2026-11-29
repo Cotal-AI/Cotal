@@ -48,12 +48,12 @@ import {
   type RunValidation,
   EpEnvelopeError,
 } from "@cotal-ai/core";
-import { CATALOG, codeFrame, primitiveDoc, validate, LangErrors, RootCancellation, journalEntryKeyString, programHashOf, stepPauseToken, type JournalEntry } from "@cotal-ai/lang";
+import { CATALOG, codeFrame, primitiveDoc, validate, LangErrors, RootCancellation, TurnSettlementReleased, journalEntryKeyString, programHashOf, stepPauseToken, type JournalEntry } from "@cotal-ai/lang";
 import { drive, PauseToken, type DriveOutcome } from "./run-driver.js";
 import { createRunEffectHost } from "./run-effect-host.js";
 import { createRunScopeAuthority } from "./run-scope-authority.js";
 import { createRunRecordHost, runRecordView } from "./run-record-host.js";
-import { type TurnTransportInterrupted, waitForTurnJournal, watchTurnTransport } from "./turn-transport.js";
+import { TurnTransportInterrupted, waitForTurnJournal, watchTurnTransport } from "./turn-transport.js";
 import { locateOpenCheckpoint, answerOpenCheckpoint, locateAcceptedAnswer, amendAcceptedAnswer } from "./resolve-checkpoint.js";
 import type { KV, KvEntry } from "@nats-io/kv";
 import { Kvm } from "@nats-io/kv";
@@ -361,15 +361,20 @@ export const cotalLangRunHost: RunHost = {
     };
     // A program that FAILS is rethrown by the driver after its `failed` note; the host reads it as
     // an outcome, never as its own crash.
-    const done = drive(planes.js, planes.jsm, driveReq, req.mode, entry => {
+    const done = drive(planes.js, planes.jsm, driveReq, req.mode, async entry => {
       if (entry.requestId !== undefined) {
         const reason = interruptedTurns.get(entry.requestId);
         if (reason !== undefined) {
           interruptedTurns.delete(entry.requestId);
-          throw reason;
+          throw new TurnSettlementReleased(reason.message, reason.recover);
         }
       }
-      if (journalReconnecting()) return waitForTurnJournal(journalReconnecting, () => cancellationObserved() ?? pause.reason);
+      if (!journalReconnecting()) return;
+      try { await waitForTurnJournal(journalReconnecting, () => cancellationObserved() ?? pause.reason); }
+      catch (error) {
+        if (error instanceof TurnTransportInterrupted) throw new TurnSettlementReleased(error.message, error.recover);
+        throw error;
+      }
     }).then(outcomeOf, failureOf);
     return {
       done,

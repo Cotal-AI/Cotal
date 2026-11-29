@@ -66,11 +66,11 @@ import {
   type RunPins,
   type EffectCeilings,
   type RunResult,
+  TurnSettlementReleased,
 } from "@cotal-ai/lang";
 import { runOnHostedEngine } from "./engine-host.js";
 import { RunJournalStore, RunJournalUnavailable, guardJournalAppend, replayOwnJournal } from "./journal-store.js";
 import { releasableSeats } from "./run-scope-authority.js";
-import { TurnTransportInterrupted } from "./turn-transport.js";
 
 /**
  * What an entry in the engine table is handed: everything `drive()` prepared, with the pieces the
@@ -591,8 +591,8 @@ export async function drive(
   const store = new RunJournalStore(appender, async (high) => {
     if (anchor !== undefined) await anchor(high);
   });
-  if (beforeTurnAppend !== undefined) guardJournalAppend(store, entry =>
-    entry.kind === "turn" && entry.state === "settled" ? beforeTurnAppend(entry) : undefined);
+  const settlingPause = new PauseToken();
+  if (beforeTurnAppend !== undefined) guardJournalAppend(store, guardTurnSettlement(beforeTurnAppend, settlingPause));
   let flipped: ReadonlySet<string>;
   try {
     // The explicit callback wins; otherwise a handler that declares `adopted` repairs its own state.
@@ -656,7 +656,7 @@ export async function drive(
   const options = {
     runId: req.runId,
     handler: req.handler,
-    shouldStop,
+    shouldStop: () => shouldStop() ?? settlingPause.reason,
     ...(req.cancellation !== undefined ? { cancellation: req.cancellation } : {}),
     pins,
     ...(req.seed !== undefined ? { seed: req.seed } : {}),
@@ -744,6 +744,11 @@ export async function drive(
     await noteFinal(req, "completed", appender.journalHigh, specRevision, statusRevision);
     return { status: "completed", result };
   } catch (e) {
+    if (e instanceof TurnSettlementReleased) {
+      const recorded = await noteFinal(req, "released", appender.journalHigh, specRevision, statusRevision);
+      return { status: "released", reason: e, ...(recorded && e.recover && shouldStop() === undefined
+        && req.cancellation?.reason === undefined && req.cancellationObserved?.() === undefined ? { brokerInterrupted: true } : {}) };
+    }
     // L5010 is the journal saying it could not record — the run is not this driver's any more. It
     // arrives here rather than at the append because the interpreter is what was holding the stack.
     if (e instanceof JournalAppendRejected) {
@@ -754,10 +759,8 @@ export async function drive(
       const cause = e.reason instanceof RunJournalUnavailable ? e.reason.cause : e.reason;
       const brokerInterrupted = recorded && req.statusConnection !== undefined && shouldStop() === undefined
         && req.cancellation?.reason === undefined && req.cancellationObserved?.() === undefined
-        && (cause instanceof TurnTransportInterrupted ? cause.recover
-          : isBrokerInterruption(cause instanceof RunJournalStalled ? cause.cause : cause));
-      return { status: "released", reason: cause instanceof TurnTransportInterrupted ? cause : e,
-        ...(brokerInterrupted ? { brokerInterrupted: true } : {}) };
+        && isBrokerInterruption(cause instanceof RunJournalStalled ? cause.cause : cause);
+      return { status: "released", reason: e, ...(brokerInterrupted ? { brokerInterrupted: true } : {}) };
     }
     // The host stopping is the same kind of answer: this driver no longer holds the run, and the
     // program has neither failed nor finished.
@@ -791,6 +794,17 @@ function isNotOurs(e: unknown): boolean {
     e instanceof RunAlreadyStarted ||
     e instanceof RunJournalPrefixTruncated
   );
+}
+
+function guardTurnSettlement(beforeAppend: (entry: JournalEntry) => Promise<void> | undefined, pause: PauseToken) {
+  return async (entry: JournalEntry): Promise<void> => {
+    if (entry.kind !== "turn" || entry.state !== "settled") return;
+    try { await beforeAppend(entry); }
+    catch (error) {
+      if (error instanceof TurnSettlementReleased) pause.pause(error.message);
+      throw error;
+    }
+  };
 }
 
 /** The last ordinal in a replayed prefix, or -1 for a run that has none yet. */

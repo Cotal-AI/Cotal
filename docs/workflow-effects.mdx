@@ -231,12 +231,13 @@ cannot observe presence death while disconnected. Missing presence storage after
 evidence that the seat died.
 
 The host waits for its turn client to reconnect up to 30 seconds past the accepted deadline, or
-up to 30 seconds if the turn has no accepted deadline yet. A disconnected journal can delay a
-settling append for up to 30 seconds. Cancellation interrupts either reconnect wait. If either
-wait ends on cancellation or at its bound while disconnected, the host releases the attempt
-without recording a turn outcome. If the wait reaches its bound, the host records the release when
-the journal is reachable and automatically resumes from the durable journal, unless the run was
-cancelled or the host is stopping. A permanently closed turn client raises L4000 and names the closure.
+up to 30 seconds if the turn has no accepted deadline yet. A disconnected mediator or journal
+connection can delay a settling append for up to 30 seconds. A cancelled branch can settle as
+`cancelled` if the connections return within the bound. At the bound, the host releases the
+attempt with L5026 without recording a turn outcome. Other branches stop at their next effect
+boundary. The host records the release when the journal is reachable and automatically resumes
+from it unless the run was cancelled or the host is stopping. A permanently closed turn client
+raises L4000 and names the closure.
 
 A NATS client timeout reading the result, deadline or presence on a connected client is retried
 with bounded backoff. The diagnostic names `readGoalResult`, `expired`, `presenceDeath`,
@@ -295,9 +296,9 @@ code, since sending it again changes nothing: a manager that serves no `cancel` 
 `failed-precondition`. The run reads the relay's deadline from its goal and retries a failed
 read, since the relay may still be served until the deadline is known. A goal record
 that can never yield a deadline, such as one that is not JSON, fails the branch's step at once,
-and so does a refusal that lasts past the deadline. If a turn is waiting for its broker client or
-journal to reconnect, cancellation releases the attempt without settling the turn. It does not
-confirm that the manager withdrew the relay.
+and so does a refusal that lasts past the deadline. If a turn is waiting for its mediator or journal
+connection to reconnect, cancelling the run releases the attempt with L5026 without settling the
+turn or automatically resuming the run. It does not confirm that the manager withdrew the relay.
 
 
 ## Placement [#worktrees-and-placement]

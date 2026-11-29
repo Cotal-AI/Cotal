@@ -28,7 +28,7 @@ import {
 } from "./errors.js";
 export { RunDivergence, RuntimeFault, ScopeBranchMissing, UnwalkableScope } from "./errors.js";
 import { KeyScope, digest, programHashOf, type ScopeKind } from "./keys.js";
-import { Journal, JournalAppendRejected, RunClock } from "./journal.js";
+import { Journal, JournalAppendRejected, RunClock, TurnSettlementReleased } from "./journal.js";
 import { Prng, assertWritable, born, deepFreeze, setOwn } from "./values.js";
 import { PRIMITIVES, VALUE_NAMES, type EffectKind } from "./primitives.js";
 import { arrayMethods, builtins, numberMethods, stringMethods, type Callable, type Method } from "./library.js";
@@ -922,6 +922,7 @@ class Interpreter {
         const uncatchable = (e: unknown): boolean =>
           e instanceof Cancelled ||
           e instanceof JournalAppendRejected ||
+          e instanceof TurnSettlementReleased ||
           e instanceof RunReleased ||
           e instanceof RunHeld ||
           e instanceof RunDivergence ||

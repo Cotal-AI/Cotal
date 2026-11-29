@@ -371,12 +371,12 @@ export class TurnAsk {
       }
     } catch (e) {
       if (e instanceof TurnTransportInterrupted) throw e;
-      if (e instanceof Cancelled && transport.reconnecting())
-        throw new TurnTransportInterrupted(e.reason, false);
       // A turn that ends on the run's side without a yield the run accepted (its deadline, the
       // seat's death, a refused handoff, a cancellation) is not a reply, whatever the relay
       // records later: `wait(replied)` reads the verdict this branch raised, never a stale yield.
       this.turnGoals.get(`${name}#${uid}`)?.delete(goalId);
+      // A hosted scope records its cancellation before discharging a loser's relay.
+      if (e instanceof Cancelled && this.services && transport.reconnecting()) throw e;
       // In particular a read that exhausted its retry budget must not leave a live relay that
       // tells the seat its later yield continued a turn the run already abandoned. The ordinary
       // turn verdicts already have an authority: death, the shared deadline, or a yielded handoff.

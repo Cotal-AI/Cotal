@@ -116,6 +116,7 @@ export type WorkerRunFailed = {
 export type WorkerFailure =
   | { readonly class: "cancelled"; readonly reason: string }
   | { readonly class: "released"; readonly reason: string }
+  | { readonly class: "turn-settlement-release"; readonly reason: string; readonly recover: boolean }
   | { readonly class: "held"; readonly step: string; readonly reason: string; readonly pending: boolean }
   // `kind` is what failure handling branches on; `detail` is a recorded value, fenced at its throw site.
   | { readonly class: "effect"; readonly code: string; readonly kind: string; readonly detail?: Readonly<Record<string, unknown>> }
