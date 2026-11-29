@@ -33,7 +33,7 @@ test("a stopped command-line install is one sentence and still offers restart an
 });
 
 test("a missing version or installation kind stays one sentence", () => {
-  assert.equal(servicePortraitCopy(own({ version: null, kind: null })).line, "Running \u00b7 the version could not be read \u00b7 We couldn't tell what set it up. This app can't restart or remove it.");
+  assert.equal(servicePortraitCopy(own({ version: null, kind: null })).line, "Running \u00b7 version unknown \u00b7 we couldn't tell what set it up. This app can't restart or remove it.");
   assert.equal(servicePortraitCopy(own({ version: null, kind: null })).fix, "repair");
 });
 

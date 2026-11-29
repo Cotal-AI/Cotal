@@ -1652,7 +1652,8 @@ export const scenarios = [
   } })),
   { name: "service-stop-no-agents", state: { installed: true, connected: true, signedIn: true }, act: async page => {
     await page.click("#view-settings");
-    assert.equal(await page.getByRole("button", { name: "Stop background service", exact: true }).count(), 1);
+    assert.equal(await page.locator("#stop-service").textContent(), "Stop");
+    assert.equal(await page.getByRole("button", { name: "Stop", exact: true }).count(), 1);
     await page.click("#stop-service");
     await page.locator("#settings-panel").waitFor({ state: "hidden" });
   }, expect: async page => {
@@ -1665,6 +1666,8 @@ export const scenarios = [
     await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "Running \u00b7 version 0.185.3 \u00b7 set up by this app.");
     assert.equal(await page.locator("#service-agents").textContent(), "Agents running now:");
     assert.deepEqual(await page.locator("#service-agent-names li").allTextContents(), ["alpha in Acme", "Manager for Acme"]);
+    assert.equal(await page.locator("#stop-service").textContent(), "Stop");
+    assert.equal(await page.locator("#start-service").textContent(), "Start");
     assert.equal(await page.locator("#stop-service").isVisible(), true);
     assert.equal(await page.locator("#start-service").count(), 1);
     assert.equal(await page.locator("#start-service").isVisible(), false);
@@ -1689,6 +1692,7 @@ export const scenarios = [
     await page.click("#view-settings");
     await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "Stopped \u00b7 version 0.185.3 \u00b7 set up by this app.");
     assert.equal(await page.locator("#service-agents").textContent(), "No agents are running.");
+    assert.equal(await page.locator("#start-service").textContent(), "Start");
     assert.equal(await page.locator("#start-service").isVisible(), true);
     assert.equal(await page.locator("#stop-service").isVisible(), false);
     await page.click("#restart-service");
@@ -1738,6 +1742,14 @@ export const scenarios = [
     await page.getByRole("button", { name: "Set up again", exact: true }).waitFor();
     assert.equal(await page.locator("#restart-service").isHidden(), true);
     assert.equal(await page.locator("#remove-service").isHidden(), true);
+  } },
+  { name: "service-portrait-unknown", state: { installed: true, connected: true, signedIn: true, servicePortrait: { availability: "running", version: null, kind: null, own: false, agents: [] } }, act: page => page.click("#view-settings"), expect: async page => {
+    await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "Running \u00b7 version unknown \u00b7 we couldn't tell what set it up. This app can't restart or remove it.");
+    assert.equal(await page.locator("#service-manage-action").textContent(), "Repair");
+    assert.equal(await page.locator("#restart-service").isHidden(), true);
+    assert.equal(await page.locator("#remove-service").isHidden(), true);
+    assert.equal(await page.locator("#stop-service").isVisible(), false);
+    assert.equal(await page.locator("#start-service").isVisible(), false);
   } },
   { name: "service-portrait-other", state: { installed: true, connected: true, signedIn: true, servicePortrait: { availability: "running", version: "0.185.3", kind: "app", own: false, agents: [] } }, act: page => page.click("#view-settings"), expect: async page => {
     await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "Running \u00b7 version 0.185.3 \u00b7 set up by another copy of Cotal. This app can't restart or remove it.");
