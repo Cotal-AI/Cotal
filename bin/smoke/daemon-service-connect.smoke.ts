@@ -2965,10 +2965,13 @@ process.stdin.once('data', () => {
             const human = await plainCommand("status");
             check("CLI lists same account computer once and names the holder", human.code === 0 && human.out.split("Account computer:").length === 2 && human.out.includes(`The local space connection is held by ${idpUrl}.`), human);
             for (const code of [408, 429, 401] as const) {
+              custodyOldFails = false;
+              await waitAccount(s => s.account?.sessions?.some((row: any) => row.idpUrl === idpUrl && row.cloud === undefined) && !s.account?.spaces?.some((row: any) => row.space === ON && row.custodyRecovery), `a ${code} holder starts answered, with no recovery offer`);
               custodyStatus = code;
               custodyOldFails = true;
               const reason = code === 429 ? "rate-limited" : "refused";
               await waitAccount(s => s.account?.sessions?.some((row: any) => row.idpUrl === idpUrl && row.mode === "account" && row.cloud?.state === "retrying" && row.cloud?.reason === reason), `a ${code} holder stays signed in and retries`, s => s.account?.sessions);
+              await waitAccount(s => s.account?.spaces?.some((row: any) => row.space === ON && row.custodyRecovery?.candidate === current.ownerKey), `a ${code} holder offers custody recovery after three failed polls`);
               custodyOldFails = false;
               await waitAccount(s => s.account?.sessions?.every((row: any) => row.cloud === undefined), `a ${code} holder that answers again clears the retry`);
             }

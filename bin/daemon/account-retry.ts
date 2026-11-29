@@ -41,13 +41,14 @@ function accountRemoval(body: unknown): boolean {
   return code === "computer-removed";
 }
 
-/** Delay before the next attempt, read from this function by the account smoke. The first retry is immediate, then 5, 10 and 20 seconds. From 30 seconds on, the first ten minutes of the outage wait a random 15 to 45 seconds. After ten minutes each wait is a random 150 to 450 seconds. A rate limit waits at least as long as the host asks, and never longer than 450 seconds. */
+/** Delay before the next attempt, read from this function by the account smoke. The first retry waits a random time up to 5 seconds. The next three waits are 5, 10 and 20 seconds, each plus or minus half. For the first ten minutes each later wait is a random 15 to 45 seconds. After ten minutes each wait is a random 150 to 450 seconds. A rate limit waits at least as long as the host asks, plus a random share of that step, and never longer than 450 seconds. */
 export function accountRetryDelayMs(failures: number, retryAfterMs?: number, elapsedMs = 0): number {
   const early = elapsedMs < ACCOUNT_RETRY_EARLY_WINDOW_MS;
-  const base = failures <= 1 ? 0 : failures === 2 ? 5_000 : failures === 3 ? 10_000 : failures === 4 ? 20_000 : early ? 30_000 : ACCOUNT_RETRY_CEILING_MS;
-  const spread = failures <= 4 || retryAfterMs !== undefined ? 0 : Math.floor((Math.random() - 0.5) * base);
-  const stepped = base + spread;
-  return retryAfterMs !== undefined ? Math.min(Math.max(retryAfterMs, base), ACCOUNT_RETRY_CEILING_MS + ACCOUNT_RETRY_CEILING_MS / 2) : stepped;
+  const base = failures <= 1 ? 5_000 : failures === 2 ? 5_000 : failures === 3 ? 10_000 : failures === 4 ? 20_000 : early ? 30_000 : ACCOUNT_RETRY_CEILING_MS;
+  const ceiling = ACCOUNT_RETRY_CEILING_MS + ACCOUNT_RETRY_CEILING_MS / 2;
+  if (retryAfterMs !== undefined) return Math.min(retryAfterMs + Math.floor(Math.random() * base), ceiling);
+  if (failures <= 1) return Math.floor(Math.random() * base);
+  return base + Math.floor((Math.random() - 0.5) * base);
 }
 
 /** The one sentence for this retry, once the quiet minute has passed. Absent before that. */
@@ -60,7 +61,7 @@ export function accountCloudNotice(cloud: AccountCloud | undefined, now: number,
   return `${reach}${running} Cotal asks again by itself.`;
 }
 
-/** Remember that a read is being asked again. The first failure is immediate. Later ones wait. */
+/** Remember that a read is being asked again. The first failure waits a random time up to 5 seconds. */
 export function noteAccountRetry(cloud: AccountCloud | undefined, failures: number, now: number, reason: AccountCloudReason, agentsRunning: boolean, retryAfterMs?: number): { cloud: AccountCloud; failures: number; retryAt: number; logged: string } {
   const since = cloud?.state === "retrying" && cloud.since ? cloud.since : new Date(now).toISOString();
   const count = failures + 1;
@@ -153,7 +154,7 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
   context.abort.signal.throwIfAborted();
   if (result.status === 304) {
     if (context.snapshot && context.revision !== undefined) await withSession(home, () => reconciler.apply(account, context.snapshot!, context.revision!, context.bindingRevisions!, false, context.abort.signal));
-    // The host answered and nothing changed, so an earlier failed request no longer describes this computer.
+    // The host answered with the same snapshot, so this read is finished and its notice is cleared.
     hooks.finishRetry(context);
     delete state.message;
     return { transient: false };

@@ -203,13 +203,22 @@ try {
     await until(() => daemon.status().account?.cloud === undefined, `a token route that answers ${status} and then confirms clears the retry`, 90_000);
   }
   const schedule = (await import("../daemon/account-retry.js")).accountRetryDelayMs;
-  assert.deepEqual([1, 2, 3, 4].map(failures => schedule(failures, undefined, 0)), [0, 5_000, 10_000, 20_000], "the first four waits are fixed");
-  const early = Array.from({ length: 80 }, () => schedule(6, undefined, 0));
-  assert.ok(early.every(wait => wait >= 15_000 && wait < 45_000), "the first ten minutes wait 15 to 45 seconds");
-  assert.ok(new Set(early).size > 1, "the early wait is not fixed");
-  const late = Array.from({ length: 80 }, () => schedule(6, undefined, 10 * 60_000));
-  assert.ok(late.every(wait => wait >= 150_000 && wait < 450_000), "after ten minutes the wait is 150 to 450 seconds");
+  const varied = (samples: number[], low: number, high: number) => samples.every(wait => wait >= low && wait < high) && new Set(samples).size > 1;
+  assert.ok(varied(Array.from({ length: 80 }, () => schedule(1, undefined, 0)), 0, 5_000), "the first retry waits a random time up to 5 seconds");
+  assert.ok(varied(Array.from({ length: 80 }, () => schedule(2, undefined, 0)), 2_500, 7_500), "the second retry is 5 seconds plus or minus half");
+  assert.ok(varied(Array.from({ length: 80 }, () => schedule(3, undefined, 0)), 5_000, 15_000), "the third retry is 10 seconds plus or minus half");
+  assert.ok(varied(Array.from({ length: 80 }, () => schedule(4, undefined, 0)), 10_000, 30_000), "the fourth retry is 20 seconds plus or minus half");
+  assert.ok(varied(Array.from({ length: 80 }, () => schedule(6, undefined, 0)), 15_000, 45_000), "the first ten minutes wait 15 to 45 seconds");
+  assert.ok(varied(Array.from({ length: 80 }, () => schedule(6, undefined, 10 * 60_000)), 150_000, 450_000), "after ten minutes the wait is 150 to 450 seconds");
+  assert.ok(varied(Array.from({ length: 80 }, () => schedule(2, 9_000, 0)), 9_000, 14_000), "a rate limit waits at least the host's time plus a share of the base");
+  assert.ok(Array.from({ length: 20 }, () => schedule(6, 400_000, 10 * 60_000)).every(wait => wait >= 400_000 && wait <= 450_000), "a rate limit never waits longer than 450 seconds");
   console.log("ok the schedule is read from the product function");
+  const { validAccountComputerStatus } = await import("../daemon/account-state.js");
+  const readable = { mode: "account" as const, hostSupport: "supported" as const, spaces: [] };
+  assert.equal(validAccountComputerStatus({ ...readable, cloud: { state: "reachable" } }), true, "an unknown cloud.state is passed over");
+  assert.equal(validAccountComputerStatus({ ...readable, sessions: [{ mode: "paused" }] }), true, "an unknown sessions mode is passed over");
+  assert.equal(validAccountComputerStatus({ ...readable, cloud: { state: "retrying" } }), true, "a retrying cloud still reads");
+  console.log("ok an unknown cloud state and an unknown session mode still read");
   mode = 429; retryAfter = "9"; const limited = gets; const limitedAt = Date.now();
   await until(() => gets > limited && daemon.status().account?.cloud?.reason === "rate-limited", "a rate limit keeps the account");
   let held = gets; const heldUntil = Date.now() + 3_000;
@@ -218,7 +227,7 @@ try {
   const afterLimit = gets;
   await sleep(4_000);
   assert.equal(gets, afterLimit, "the rate limit waits for the host's retry-after");
-  await until(() => gets > afterLimit, "the rate limit is asked again after the host's wait", 8_000);
+  await until(() => gets > afterLimit, "the rate limit is asked again after the host's wait", 16_000);
   assert.ok(Date.now() - limitedAt >= 8_000, "the observed wait covers the host's nine seconds");
   retryAfter = undefined;
   mode = 200; revision = 3; const healing = gets;

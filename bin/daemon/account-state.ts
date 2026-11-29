@@ -50,7 +50,7 @@ function validAccountSessions(raw: unknown): boolean {
     const session = row as Record<string, unknown>;
     return (session.idpUrl === undefined || typeof session.idpUrl === "string")
       && (session.sub === undefined || typeof session.sub === "string")
-      && ["signed-out", "account", "per-space", "sign-in-required", "account-selection-required", "unavailable"].includes(String(session.mode))
+      && typeof session.mode === "string"
       && validAccountCloud(session.cloud)
       && (session.reason === undefined || typeof session.reason === "string");
   });
@@ -60,8 +60,9 @@ function validAccountCloud(raw: unknown): boolean {
   if (raw === undefined) return true;
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
   const cloud = raw as Record<string, unknown>;
-  return (cloud.state === "retrying")
-    && (cloud.since === undefined || (typeof cloud.since === "string" && Number.isFinite(Date.parse(cloud.since))))
+  if (typeof cloud.state !== "string") return false;
+  if (cloud.state !== "retrying") return true;
+  return (cloud.since === undefined || (typeof cloud.since === "string" && Number.isFinite(Date.parse(cloud.since))))
     && (cloud.reason === undefined || typeof cloud.reason === "string")
     && (cloud.notice === undefined || typeof cloud.notice === "string");
 }
