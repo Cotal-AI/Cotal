@@ -555,7 +555,7 @@ A command run without `--space` targets the selection. When the selected space's
 refuses with `TARGET_UNAVAILABLE`, exit 2, and when the selection names a space no longer registered
 it refuses with `TARGET_NOT_FOUND`. Neither reaches another mesh.
 
-Commands that rely on an empty or unreadable selection refuse before connecting. Restore read access if permissions were denied. If the file is empty, clear it with `cotal use --clear` or select a known space again. To target a space for one command, use `--space <name>`.
+Commands that rely on an empty or unreadable selection refuse before connecting. This also applies when `--on` names a Manager or its host: the CLI must read the selection to determine whether the space accepts names. Restore read access if permissions were denied. If the file is empty, clear it with `cotal use --clear` or select a known space again. To target a space for one command, use `--space <name>`.
 
 A selection made with `cotal use` wins over every folder state, including a running, stopped,
 prepared or copied project. The note under `Mesh:` names that choice, including native `spawn`.
