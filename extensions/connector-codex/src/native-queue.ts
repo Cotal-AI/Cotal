@@ -17,7 +17,7 @@
  */
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { closeSync, openSync, readlinkSync, readSync } from "node:fs";
-import { basename, isAbsolute, resolve } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { findRollout } from "./agui-rollout.js";
 
@@ -42,8 +42,28 @@ export function codexParentBinary(ppid: number = process.ppid): string {
   let bin: string;
   if (process.platform === "linux") bin = readlinkSync(`/proc/${ppid}/exe`);
   else if (process.platform === "darwin") bin = execFileSync("ps", ["-o", "comm=", "-p", String(ppid)], { encoding: "utf8", timeout: 5_000 }).trim();
+  else if (process.platform === "win32") bin = windowsImage(ppid);
   else throw new Error(`Cotal cannot wake a Codex conversation on ${process.platform}`);
-  if (!isAbsolute(bin) || !/^codex/.test(basename(bin))) throw new Error("this Cotal server was not started by Codex");
+  const name = basename(bin);
+  const codex = process.platform === "win32" ? name.toLowerCase() === "codex.exe" : /^codex/.test(name);
+  if (!isAbsolute(bin) || !codex) throw new Error("this Cotal server was not started by Codex");
+  return bin;
+}
+
+/** The image path of process `pid`, from PowerShell's CIM query. Windows offers Node no other
+ *  supported way to read another process's path. It costs about 0.3 s warm and several seconds on
+ *  a cold machine, and runs once, when the conversation first connects. */
+function windowsImage(pid: number): string {
+  const powershell = join(process.env.SystemRoot || process.env.windir || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  let out: string;
+  try {
+    out = execFileSync(powershell, ["-NoProfile", "-NonInteractive", "-Command", `(Get-CimInstance Win32_Process -Filter 'ProcessId = ${pid}').ExecutablePath`],
+      { encoding: "utf8", timeout: 30_000, stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+  } catch {
+    throw new Error("Cotal could not ask Windows which program started this server: PowerShell's Get-CimInstance Win32_Process failed");
+  }
+  const bin = out.trim();
+  if (!bin) throw new Error("Windows reports no program for the process that started this server");
   return bin;
 }
 
