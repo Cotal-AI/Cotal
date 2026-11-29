@@ -302,6 +302,12 @@ export function releaseReadError(result: CommandResult, detail: string, { instal
       }
     } catch { /* An unstructured failure is not evidence of registry propagation. */ }
   }
+  if (result.error?.startsWith("missing POSIX update gate helper ")) return new Error(`${detail}: ${result.scrub?.(result.error) ?? result.error}`);
+  const gateError = result.stderr.trim();
+  if (/^[^\r\n]+: gate environment unreadable$/.test(gateError)) {
+    const shown = result.scrub?.(gateError) ?? gateError;
+    if (!detail.endsWith(shown)) return new Error(`${detail}: ${shown}`);
+  }
   return registryNetworkFailure(new Error(failure(result, true))) ? new RegistryUnavailable(detail) : new Error(detail);
 }
 

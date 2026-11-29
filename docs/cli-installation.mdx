@@ -237,6 +237,8 @@ control. Settings explains that this build updates through the installer. Config
 request the manifest again on **Check now** rather than using the automatic daily cache.
 They download and replace the installation only before a window appears, with all windows hidden,
 or after **Restart to update**. Sign-in, setup and connection operations hold that work back.
+Turning off **Install updates automatically** does not remove **Restart to update**. If you
+opened Cotal from a Mac disk image, choose **Move to Applications** in Settings before updating.
 The app relaunches after replacement, then waits for the target background service and ready
 inventories before reporting success. Linux deb/rpm builds still use the [package installer](installation.mdx#install-the-desktop-app-on-linux).
 There is no automatic rollback.
@@ -1249,6 +1251,10 @@ so a report with nothing installed stays complete, exit 0. Next offers that `chm
 installed. A relative `ZDOTDIR` is resolved from the current directory for this report, as zsh
 resolves it. Next explains the constraint and offers the zsh script for manual setup instead of
 suggesting a managed zsh install or uninstall with a relative `ZDOTDIR`.
+
+On Windows, missing bash, zsh and fish integration files are reported as missing. Existing files
+that need inspection are reported as unreadable because the guarded reader is unavailable there.
+Next offers the script for manual setup, not managed install or uninstall.
 
 With `--json`, `result.shell` is the shell `$SHELL` names when Cotal completes it, else null.
 `result.shells` holds one item per shell:

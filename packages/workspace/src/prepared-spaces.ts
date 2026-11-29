@@ -72,6 +72,11 @@ export function readPreparedSpaces(): { spaces: PreparedSpace[]; unusable: MeshR
   } catch (e) {
     const dir = preparedSpacesDir(), code = (e as NodeJS.ErrnoException).code;
     if (code === "ENOENT") return { spaces: [], unusable: [] };
+    if (code === "EACCES" || code === "EPERM") {
+      const summary = `this account cannot list the prepared spaces folder ${dir} (${code})`;
+      const remedy = `restore this account's access to list and enter ${shellPath(dir)}, then retry. The prepared spaces are kept.`;
+      throw new MeshRegistryError(dir, `${summary}. ${remedy}`, { cause: e, summary, remedy, refusal: "PERMISSION_DENIED" });
+    }
     // Something other than a folder at its path holds no records: moving it aside loses none. A
     // folder above it that is not one fails the stat too, and is the read failure below.
     let stat: Stats | undefined;
