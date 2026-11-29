@@ -37,14 +37,14 @@ import { admitWindowsNativeDaemon, applyInstall, applyUninstall, linuxAutostartU
 import { exchangeDesktopRequest, runDesktopBridge } from "./desktop.js";
 import { installedUnitForSetup, runAccountSetup, runSetup } from "./setup.js";
 import { applyRepair, planRepair, REPAIR_CONSENTS } from "./repair.js";
-import { daemonCommandCopy, daemonServiceRequirement, missingSpaceRemedy, windowsDaemonFirstStart, windowsDaemonHomeAccess, windowsDaemonRemedy } from "./guidance.js";
+import { daemonCommandCopy, daemonServiceRequirement, missingSpaceRemedy, otherRuntimeRefusal, windowsDaemonFirstStart, windowsDaemonHomeAccess, windowsDaemonRemedy } from "./guidance.js";
 import { forgetHostedManagerIntents } from "./manager.js";
 import { automaticUpdates } from "./auto-update.js";
 import { watchDaemonGeneration } from "./generation.js";
 import { isDaemonSpaceName, SPACE_PATTERN } from "./protocol.js";
 import { nativeDaemonLog } from "./native-log.js";
 import { readReceipt } from "./install-receipt.js";
-import { processBirth, readLifetimeRecord, type DaemonPeerLifetime } from "./lifetime.js";
+import type { DaemonPeerLifetime } from "./lifetime.js";
 import { liveUpdateClosureOwner, readUpdateRecovery } from "@cotal-ai/workspace";
 import type { ConnectCheckResult, DaemonStatus, RegisterResult, ServiceConnectionResult } from "./protocol.js";
 
@@ -146,14 +146,6 @@ function asFailure(e: unknown, home?: string): unknown {
   const r = REFUSAL[e.code];
   const remedy = e.remedy ?? (typeof r.remedy === "function" ? r.remedy(home) : r.remedy);
   return new CommandFailure("refused", r.code, e.message, { ...(remedy ? { remedy } : {}), native: { code: e.code } });
-}
-
-function otherRuntimeRefusal(error: unknown, paths: DaemonPaths, home?: string): unknown {
-  if (process.platform !== "linux" || !(error instanceof EndpointRefusal) || (error.code !== "NOT_RUNNING" && error.code !== "LOCK_HELD")) return error;
-  const holder = readLifetimeRecord(paths.lock);
-  if (!holder?.socket || holder.socket.path === paths.socket || !holder.start || processBirth(holder.pid) !== holder.start) return error;
-  return new EndpointRefusal(error.code, `${error.message}. The live daemon recorded a socket in a different runtime directory.`,
-    `use the same XDG_RUNTIME_DIR as the running daemon, then run ${codeSpan(daemonCommandCopy("status", home))}`);
 }
 
 function capacityText(total: number, free: number): string {

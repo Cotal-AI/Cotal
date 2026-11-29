@@ -1,28 +1,33 @@
 /**
- * Computer logout guards (`cotal logout` + `serveDaemon`):
- *  G1  an unusable mesh record while the daemon is running refuses before revoking sign-in;
- *  G2  an unreadable/corrupt `account-spaces.json` when the daemon is stopped refuses before revoking sign-in;
- *  G3  an unusable mesh record when the daemon is stopped refuses before revoking sign-in;
- *  G4  a missing runtime directory (`NO_RUNTIME_DIR`) when hosted artifacts exist refuses before revoking sign-in,
- *      while clean homes with no hosted artifacts still sign out normally;
- *  G5  a stopped daemon when hosted artifacts exist refuses and names `cotal daemon start` (installed) or `cotal daemon serve`;
- *  G6  an unreadable cached login file refuses `SCHEMA_INVALID` (exit 1) without contacting the provider;
- *  G7  daemon socket `logout` rejects non-boolean `local` and `stopAgents` with `BAD_FIELD`.
+ * Computer logout guards (`cotal logout`, `runDesktopBridge`, and `serveDaemon`):
+ *  G7   daemon socket `logout` rejects non-boolean `local` and `stopAgents` with `BAD_FIELD`;
+ *  G6   an unreadable cached login file refuses `SCHEMA_INVALID` (exit 1) without contacting the provider;
+ *  G1   an unusable mesh record while the daemon is running names the file and one working step whose execution lets retry sign out;
+ *  G1b  a corrupt `account-spaces.json` while the daemon is running names that file (not the space registry) and one working step whose execution lets retry sign out;
+ *  G1c  an unreadable daemon directory while the daemon is running names the directory and one working step whose execution lets retry sign out;
+ *  G8   a live daemon holding the lock in another `XDG_RUNTIME_DIR` refuses via `otherRuntimeRefusal` instead of claiming the service is stopped;
+ *  G2   a corrupt `account-spaces.json` when the daemon is stopped names the real `COTAL_HOME` file and one working step whose execution lets retry sign out;
+ *  G3   an unusable mesh record when the daemon is stopped names the real file and one working step whose execution lets retry sign out;
+ *  G3b  an unreadable daemon directory when the daemon is stopped names the real directory and one working step whose execution lets retry sign out;
+ *  G4   a private missing `XDG_RUNTIME_DIR` (`NO_RUNTIME_DIR`) refuses when hosted artifacts exist and signs out cleanly when none exist (G4b), never touching `/run/user/<uid>`;
+ *  G5   a stopped daemon (foreground G5a, stopped-by-person CLI G5b, stopped-by-person Desktop bridge G5c) disconnects spaces and signs out in-process without starting the service or clearing `service-stopped-by-you`.
  */
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { connect as netConnect, type AddressInfo, type Socket } from "node:net";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { PassThrough, Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { peerCredentials } from "@cotal-ai/seat";
 import { loadIdpSession, normalizeIdpUrl, saveIdpSession } from "@cotal-ai/auth";
 import { recordMesh, spaceSegment } from "@cotal-ai/workspace";
 import { skipSuite } from "@cotal-ai/smoke-kit";
+import { runDesktopBridge } from "../daemon/desktop.js";
 import { daemonPaths } from "../daemon/endpoint.js";
-import { unitReceiptFile } from "../daemon/install.js";
+import { personStopped, unitReceiptFile } from "../daemon/install.js";
 import { serveDaemon } from "../daemon/server.js";
 
 if (process.platform !== "linux") skipSuite(`daemon-logout-guards smoke: Linux only; skipped on ${process.platform}`);
@@ -35,18 +40,29 @@ const root = mkdtempSync(join(tmpdir(), "dlg-"));
 chmodSync(root, 0o700);
 const home = join(root, "home");
 const rtDir = join(root, "rt");
+const otherRtDir = join(root, "other-rt");
+const absentRtDir = join(root, "absent-rt");
 const configDir = join(root, "config");
 const nativeDir = join(root, "native");
-for (const dir of [home, rtDir, configDir, nativeDir]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+const systemctlLog = join(root, "systemctl-calls.log");
+for (const dir of [home, rtDir, otherRtDir, configDir, nativeDir]) mkdirSync(dir, { recursive: true, mode: 0o700 });
 process.env.COTAL_HOME = home;
 process.env.HOME = home;
 process.env.XDG_RUNTIME_DIR = rtDir;
 process.env.XDG_CONFIG_HOME = configDir;
+process.env.PATH = `${nativeDir}:${process.env.PATH ?? ""}`;
 process.env.DO_NOT_TRACK = "1";
 
 writeFileSync(
   join(nativeDir, "systemctl"),
-  `#!${process.execPath}\nif (process.argv.slice(2).join(" ") !== "--user show-environment") process.exit(89);\nconsole.log(${JSON.stringify(`XDG_CONFIG_HOME=${configDir}`)});\n`,
+  `#!${process.execPath}
+const fs = require("node:fs");
+const args = process.argv.slice(2).join(" ");
+fs.appendFileSync(${JSON.stringify(systemctlLog)}, args + "\\n");
+if (args === "--user show-environment") { console.log(${JSON.stringify(`XDG_CONFIG_HOME=${configDir}`)}); process.exit(0); }
+if (args.startsWith("--user show --no-pager --property=ActiveState --value ")) { console.log("inactive"); process.exit(0); }
+process.exit(89);
+`,
   { mode: 0o700 },
 );
 for (const cmd of ["loginctl", "launchctl", "schtasks"]) {
@@ -82,17 +98,18 @@ async function askSocket(socket: string, frame: Record<string, unknown>): Promis
   let buf = "";
   try {
     return await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { sock.destroy(); reject(new Error("socket reply timed out")); }, 10_000);
       sock.on("data", (c: string) => {
         buf += c;
         const nl = buf.indexOf("\n");
-        if (nl !== -1) resolve(JSON.parse(buf.slice(0, nl)) as Record<string, any>);
+        if (nl !== -1) { clearTimeout(timer); resolve(JSON.parse(buf.slice(0, nl)) as Record<string, any>); }
       });
-      sock.once("error", reject);
+      sock.once("error", err => { clearTimeout(timer); reject(err); });
     });
   } finally { sock.destroy(); }
 }
 
-function runLogoutCli(args: string[], overrides: Record<string, string | undefined> = {}) {
+function cliEnv(overrides: Record<string, string | undefined> = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     PATH: `${nativeDir}:${process.env.PATH ?? ""}`,
     HOME: home,
@@ -109,18 +126,41 @@ function runLogoutCli(args: string[], overrides: Record<string, string | undefin
     ...overrides,
   };
   for (const [k, v] of Object.entries(env)) if (v === undefined) delete env[k];
+  return env;
+}
+
+function runLogoutCli(args: string[], overrides: Record<string, string | undefined> = {}, timeoutMs = 30_000) {
+  const env = cliEnv(overrides);
   return new Promise<{ code: number | null; out: string; err: string; doc?: Record<string, any> }>((resolve, reject) => {
     const child = spawn(process.execPath, [cliEntry, "logout", ...args], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
-    let out = "", err = "";
+    let out = "", err = "", timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGKILL");
+    }, timeoutMs);
     child.stdout.on("data", b => { out += String(b); });
     child.stderr.on("data", b => { err += String(b); });
-    child.once("error", reject);
+    child.once("error", error => { clearTimeout(timer); reject(error); });
     child.once("close", code => {
+      clearTimeout(timer);
+      if (timedOut) {
+        reject(new Error(`logout CLI timed out after ${timeoutMs}ms: stdout=${out.slice(0, 200)} stderr=${err.slice(0, 200)}`));
+        return;
+      }
       let doc: Record<string, any> | undefined;
       try { doc = JSON.parse(out) as Record<string, any>; } catch {}
       resolve({ code, out, err, doc });
     });
   });
+}
+
+function runPrintedRemedyStep(remedy: unknown, overrides: Record<string, string | undefined> = {}): { step?: string; status: number | null; stderr: string } {
+  const text = String(remedy ?? "");
+  const matches = [...text.matchAll(/`([^`]+)`/g)].map(m => m[1]!).filter(cmd => !cmd.startsWith("cotal logout"));
+  const step = matches[0];
+  if (!step) return { status: -1, stderr: `no executable step in remedy: ${text}` };
+  const ran = spawnSync("/bin/sh", ["-c", step], { cwd: root, env: cliEnv(overrides), encoding: "utf8", timeout: 10_000 });
+  return { step, status: ran.status, stderr: ran.stderr ?? "" };
 }
 
 let daemon: Awaited<ReturnType<typeof serveDaemon>> | undefined;
@@ -134,67 +174,14 @@ try {
   const space = "guard-space";
   const paths = daemonPaths({ XDG_RUNTIME_DIR: rtDir });
   const meshesDir = join(home, "meshes");
-  const daemonSpaceDir = join(home, "daemon", spaceSegment(space));
-  const seedSession = () => saveIdpSession(home, idpUrl, { token: SESSION, sub, expiresAt: Math.floor(Date.now() / 1000) + 3600 });
-
-  recordMesh({
-    space,
-    server: "nats://127.0.0.1:1",
-    root,
-    mode: "user",
-    origin: "catalog",
-    catalogOwner: ownerKey,
-    userAuth: { provider: "cotal", idp: { url: idpUrl, issuer: idpUrl, audience: "cotal" } },
-    ts: new Date().toISOString(),
-  });
-  seedSession();
-
-  // G1 & G6 & G7: running daemon checks.
-  daemon = await serveDaemon({ paths, sessionDir: home, version: "0.185.2", peerUid });
-
-  for (const [id, payload] of [
-    ["bad-local", { v: 1, id: "bad-local", op: "logout", idp: idpUrl, local: "yes" }],
-    ["bad-stop", { v: 1, id: "bad-stop", op: "logout", idp: idpUrl, stopAgents: 1 }],
-  ] as const) {
-    const reply = await askSocket(paths.socket, payload);
-    check(`G7 daemon socket refuses ${id} with BAD_FIELD`, reply.ok === false && reply.error?.code === "BAD_FIELD" && signOutRequests === 0 && loadIdpSession(home, idpUrl) !== undefined, reply);
-  }
-
+  const daemonRoot = join(home, "daemon");
+  const daemonSpaceDir = join(daemonRoot, spaceSegment(space));
+  const accountSpacesFile = join(daemonRoot, "account-spaces.json");
+  const signedOutAccountFile = join(daemonRoot, "signed-out-account.json");
   const brokenMesh = join(meshesDir, "broken.json");
-  mkdirSync(meshesDir, { recursive: true, mode: 0o700 });
-  writeFileSync(brokenMesh, "{corrupt-mesh", { mode: 0o600 });
-  try {
-    const g1 = await runLogoutCli(["--idp", idpUrl, "--json"]);
-    check("G1 running daemon refuses logout when a mesh record is unusable", g1.code === 2 && g1.doc?.error?.code === "DEPENDENCY_UNAVAILABLE" && String(g1.doc?.error?.remedy ?? "").includes("cotal daemon spaces") && signOutRequests === 0 && loadIdpSession(home, idpUrl) !== undefined, g1);
-  } finally {
-    rmSync(brokenMesh, { force: true });
-  }
 
-  const sessionsFile = join(home, "idp-sessions.json");
-  writeFileSync(sessionsFile, "{corrupt-session", { mode: 0o600 });
-  const g6 = await runLogoutCli(["--idp", idpUrl, "--json"]);
-  check("G6 unreadable cached login refuses SCHEMA_INVALID (exit 1) without revoking", g6.code === 1 && g6.doc?.error?.code === "SCHEMA_INVALID" && signOutRequests === 0, g6);
-  rmSync(sessionsFile, { force: true });
-  seedSession();
-
-  await daemon.close();
-  daemon = undefined;
-
-  // Stopped daemon checks (G2, G3, G4, G5).
-  mkdirSync(daemonSpaceDir, { recursive: true, mode: 0o700 });
-  writeFileSync(join(daemonSpaceDir, "service-connect.json"), JSON.stringify({ v: 1, space }), { mode: 0o600 });
-
-  const accountSpacesFile = join(home, "daemon", "account-spaces.json");
-  const meshBackup = join(root, "saved-guard-mesh.json");
-  const guardMeshPath = join(meshesDir, `${spaceSegment(space).replace(/^space\./, "mesh.")}.json`);
-  // Isolate G2 from mesh-registry lookup by removing meshes temporarily so only account-spaces.json could name the space.
-  rmSync(meshesDir, { recursive: true, force: true });
-  writeFileSync(accountSpacesFile, "{corrupt-account-spaces", { mode: 0o600 });
-  try {
-    const g2 = await runLogoutCli(["--idp", idpUrl, "--json"]);
-    check("G2 stopped daemon refuses logout when account-spaces.json is unreadable", g2.code === 2 && g2.doc?.error?.code === "DEPENDENCY_UNAVAILABLE" && signOutRequests === 0 && loadIdpSession(home, idpUrl) !== undefined, g2);
-  } finally {
-    rmSync(accountSpacesFile, { force: true });
+  const seedMeshAndSession = (withArtifact = false) => {
+    rmSync(signedOutAccountFile, { force: true });
     recordMesh({
       space,
       server: "nats://127.0.0.1:1",
@@ -205,26 +192,227 @@ try {
       userAuth: { provider: "cotal", idp: { url: idpUrl, issuer: idpUrl, audience: "cotal" } },
       ts: new Date().toISOString(),
     });
-    void meshBackup; void guardMeshPath;
-  }
-  seedSession();
+    saveIdpSession(home, idpUrl, { token: SESSION, sub, expiresAt: Math.floor(Date.now() / 1000) + 3600 });
+    if (withArtifact) {
+      mkdirSync(daemonSpaceDir, { recursive: true, mode: 0o700 });
+      writeFileSync(join(daemonSpaceDir, "service-connect.json"), JSON.stringify({ v: 1, space }), { mode: 0o600 });
+    }
+  };
 
+  seedMeshAndSession();
+
+  // Running daemon checks (G7, G6, G1, G1b, G1c, G8).
+  daemon = await serveDaemon({ paths, sessionDir: home, version: "0.185.2", peerUid });
+
+  for (const [id, payload] of [
+    ["bad-local", { v: 1, id: "bad-local", op: "logout", idp: idpUrl, local: "yes" }],
+    ["bad-stop", { v: 1, id: "bad-stop", op: "logout", idp: idpUrl, stopAgents: 1 }],
+  ] as const) {
+    const reply = await askSocket(paths.socket, payload);
+    check(`G7 daemon socket refuses ${id} with BAD_FIELD`, reply.ok === false && reply.error?.code === "BAD_FIELD" && signOutRequests === 0 && loadIdpSession(home, idpUrl) !== undefined, reply);
+  }
+
+  const sessionsFile = join(home, "idp-sessions.json");
+  writeFileSync(sessionsFile, "{corrupt-session", { mode: 0o600 });
+  const g6 = await runLogoutCli(["--idp", idpUrl, "--json"]);
+  check("G6 unreadable cached login refuses SCHEMA_INVALID (exit 1) without revoking", g6.code === 1 && g6.doc?.error?.code === "SCHEMA_INVALID" && signOutRequests === 0, g6);
+  rmSync(sessionsFile, { force: true });
+  seedMeshAndSession();
+
+  // G1: running daemon + unusable mesh record -> names brokenMesh and a working step -> retry succeeds.
+  mkdirSync(meshesDir, { recursive: true, mode: 0o700 });
   writeFileSync(brokenMesh, "{corrupt-mesh", { mode: 0o600 });
   try {
-    const g3 = await runLogoutCli(["--idp", idpUrl, "--json"]);
-    check("G3 stopped daemon refuses logout when a mesh record is unusable", g3.code === 2 && g3.doc?.error?.code === "DEPENDENCY_UNAVAILABLE" && String(g3.doc?.error?.remedy ?? "").includes("cotal daemon spaces") && signOutRequests === 0 && loadIdpSession(home, idpUrl) !== undefined, g3);
+    const beforeReqs = signOutRequests;
+    const g1 = await runLogoutCli(["--idp", idpUrl, "--json"]);
+    const msg = String(g1.doc?.error?.message ?? "");
+    const remedy = String(g1.doc?.error?.remedy ?? "");
+    check("G1 running daemon names the unusable mesh file and not daemon spaces",
+      g1.code === 2 && g1.doc?.error?.code === "DEPENDENCY_UNAVAILABLE"
+      && msg.includes(brokenMesh) && !msg.includes("~/.cotal") && !remedy.includes("~/.cotal")
+      && !remedy.includes("daemon spaces") && !remedy.includes("daemon serve")
+      && signOutRequests === beforeReqs && loadIdpSession(home, idpUrl) !== undefined,
+      g1);
+    const fix1 = runPrintedRemedyStep(remedy);
+    const g1Retry = fix1.status === 0 ? await runLogoutCli(["--idp", idpUrl, "--json"]) : undefined;
+    check("G1a running the printed mesh remedy step lets the retry sign out",
+      fix1.status === 0 && g1Retry?.code === 0 && signOutRequests === beforeReqs + 1 && loadIdpSession(home, idpUrl) === undefined,
+      { fix1, g1Retry });
   } finally {
     rmSync(brokenMesh, { force: true });
+    rmSync(`${brokenMesh}.bak`, { force: true });
   }
-  seedSession();
+  seedMeshAndSession();
 
-  const g4 = await runLogoutCli(["--idp", idpUrl, "--json"], { XDG_RUNTIME_DIR: "" });
-  check("G4 NO_RUNTIME_DIR refuses logout when hosted artifacts exist", g4.code === 2 && g4.doc?.error?.code === "DEPENDENCY_UNAVAILABLE" && signOutRequests === 0 && loadIdpSession(home, idpUrl) !== undefined, g4);
-  seedSession();
+  // G1b: running daemon + corrupt account-spaces.json -> names accountSpacesFile (not space registry) -> printed step -> retry succeeds.
+  mkdirSync(daemonRoot, { recursive: true, mode: 0o700 });
+  writeFileSync(accountSpacesFile, "{corrupt-account-spaces", { mode: 0o600 });
+  try {
+    const beforeReqs = signOutRequests;
+    const g1b = await runLogoutCli(["--idp", idpUrl, "--json"]);
+    const msg = String(g1b.doc?.error?.message ?? "");
+    const remedy = String(g1b.doc?.error?.remedy ?? "");
+    check("G1b running daemon names corrupt account-spaces.json (not space registry) and a working step",
+      g1b.code === 2 && g1b.doc?.error?.code === "DEPENDENCY_UNAVAILABLE"
+      && msg.includes("saved space state") && !msg.includes("local space registry")
+      && msg.includes(accountSpacesFile) && !msg.includes("~/.cotal") && !remedy.includes("~/.cotal")
+      && !remedy.includes("daemon spaces") && !remedy.includes("daemon serve")
+      && signOutRequests === beforeReqs && loadIdpSession(home, idpUrl) !== undefined,
+      g1b);
+    const fix1b = runPrintedRemedyStep(remedy);
+    const g1bRetry = fix1b.status === 0 ? await runLogoutCli(["--idp", idpUrl, "--json"]) : undefined;
+    check("G1b-retry running the printed account-spaces remedy step lets the retry sign out",
+      fix1b.status === 0 && g1bRetry?.code === 0 && signOutRequests === beforeReqs + 1 && loadIdpSession(home, idpUrl) === undefined,
+      { fix1b, g1bRetry });
+  } finally {
+    rmSync(accountSpacesFile, { force: true });
+    rmSync(`${accountSpacesFile}.bak`, { force: true });
+  }
+  seedMeshAndSession(true);
 
-  const g5Foreground = await runLogoutCli(["--idp", idpUrl, "--json"]);
-  check("G5a stopped foreground daemon refuses logout and names cotal daemon serve", g5Foreground.code === 2 && g5Foreground.doc?.error?.code === "DEPENDENCY_UNAVAILABLE" && String(g5Foreground.doc?.error?.remedy ?? "").includes("cotal daemon serve") && signOutRequests === 0 && loadIdpSession(home, idpUrl) !== undefined, g5Foreground);
+  // G1c: running daemon + unreadable daemon directory -> names daemonRoot and chmod step -> retry succeeds.
+  chmodSync(daemonRoot, 0o000);
+  try {
+    const beforeReqs = signOutRequests;
+    const g1c = await runLogoutCli(["--idp", idpUrl, "--json"]);
+    const msg = String(g1c.doc?.error?.message ?? "");
+    const remedy = String(g1c.doc?.error?.remedy ?? "");
+    check("G1c running daemon names unreadable daemon directory and a working step",
+      g1c.code === 2 && g1c.doc?.error?.code === "DEPENDENCY_UNAVAILABLE"
+      && msg.includes("daemon directory") && msg.includes(daemonRoot)
+      && signOutRequests === beforeReqs && loadIdpSession(home, idpUrl) !== undefined,
+      g1c);
+    const fix1c = runPrintedRemedyStep(remedy);
+    const g1cRetry = fix1c.status === 0 ? await runLogoutCli(["--idp", idpUrl, "--json"]) : undefined;
+    check("G1c-retry running the printed daemon-directory remedy step lets the retry sign out",
+      fix1c.status === 0 && g1cRetry?.code === 0 && signOutRequests === beforeReqs + 1 && loadIdpSession(home, idpUrl) === undefined,
+      { fix1c, g1cRetry });
+  } finally {
+    try { chmodSync(daemonRoot, 0o700); } catch {}
+  }
+  seedMeshAndSession(true);
 
+  // G8 (C1): live daemon holding the lock in rtDir while CLI uses otherRtDir -> otherRuntimeRefusal, not "stopped".
+  const beforeG8Reqs = signOutRequests;
+  const g8 = await runLogoutCli(["--idp", idpUrl, "--json"], { XDG_RUNTIME_DIR: otherRtDir });
+  check("G8 live daemon in another XDG_RUNTIME_DIR refuses via otherRuntimeRefusal instead of claiming stopped",
+    g8.code === 2
+    && String(g8.doc?.error?.message ?? "").includes("different runtime directory")
+    && !String(g8.doc?.error?.message ?? "").includes("background service is stopped")
+    && String(g8.doc?.error?.remedy ?? "").includes("XDG_RUNTIME_DIR")
+    && signOutRequests === beforeG8Reqs && loadIdpSession(home, idpUrl) !== undefined,
+    g8);
+
+  await daemon.close();
+  daemon = undefined;
+
+  // Stopped daemon checks (G2, G3, G3b, G4, G4b, G5a, G5b, G5c).
+  seedMeshAndSession(true);
+
+  // G2: stopped daemon + corrupt account-spaces.json -> names real COTAL_HOME path -> printed step -> retry disconnects & signs out.
+  rmSync(meshesDir, { recursive: true, force: true });
+  writeFileSync(accountSpacesFile, "{corrupt-account-spaces", { mode: 0o600 });
+  try {
+    const beforeReqs = signOutRequests;
+    const g2 = await runLogoutCli(["--idp", idpUrl, "--json"]);
+    const msg = String(g2.doc?.error?.message ?? "");
+    const remedy = String(g2.doc?.error?.remedy ?? "");
+    check("G2 stopped daemon names corrupt account-spaces.json under COTAL_HOME without daemon serve",
+      g2.code === 2 && g2.doc?.error?.code === "DEPENDENCY_UNAVAILABLE"
+      && msg.includes(accountSpacesFile) && !msg.includes("~/.cotal") && !remedy.includes("~/.cotal")
+      && !remedy.includes("daemon serve") && !remedy.includes("daemon spaces")
+      && signOutRequests === beforeReqs && loadIdpSession(home, idpUrl) !== undefined,
+      g2);
+    recordMesh({
+      space,
+      server: "nats://127.0.0.1:1",
+      root,
+      mode: "user",
+      origin: "catalog",
+      catalogOwner: ownerKey,
+      userAuth: { provider: "cotal", idp: { url: idpUrl, issuer: idpUrl, audience: "cotal" } },
+      ts: new Date().toISOString(),
+    });
+    const fix2 = runPrintedRemedyStep(remedy);
+    const g2Retry = fix2.status === 0 ? await runLogoutCli(["--idp", idpUrl, "--json"]) : undefined;
+    check("G2a running the printed account-spaces remedy step when stopped lets retry disconnect and sign out",
+      fix2.status === 0 && g2Retry?.code === 0 && signOutRequests === beforeReqs + 1
+      && !existsSync(join(daemonSpaceDir, "service-connect.json")) && loadIdpSession(home, idpUrl) === undefined,
+      { fix2, g2Retry });
+  } finally {
+    rmSync(accountSpacesFile, { force: true });
+    rmSync(`${accountSpacesFile}.bak`, { force: true });
+  }
+  seedMeshAndSession(true);
+
+  // G3: stopped daemon + unusable mesh record -> names brokenMesh -> printed step -> retry disconnects & signs out.
+  writeFileSync(brokenMesh, "{corrupt-mesh", { mode: 0o600 });
+  try {
+    const beforeReqs = signOutRequests;
+    const g3 = await runLogoutCli(["--idp", idpUrl, "--json"]);
+    const msg = String(g3.doc?.error?.message ?? "");
+    const remedy = String(g3.doc?.error?.remedy ?? "");
+    check("G3 stopped daemon names unusable mesh file without daemon spaces",
+      g3.code === 2 && g3.doc?.error?.code === "DEPENDENCY_UNAVAILABLE"
+      && msg.includes(brokenMesh) && !remedy.includes("daemon spaces") && !remedy.includes("daemon serve")
+      && signOutRequests === beforeReqs && loadIdpSession(home, idpUrl) !== undefined,
+      g3);
+    const fix3 = runPrintedRemedyStep(remedy);
+    const g3Retry = fix3.status === 0 ? await runLogoutCli(["--idp", idpUrl, "--json"]) : undefined;
+    check("G3a running the printed mesh remedy step when stopped lets retry disconnect and sign out",
+      fix3.status === 0 && g3Retry?.code === 0 && signOutRequests === beforeReqs + 1
+      && !existsSync(join(daemonSpaceDir, "service-connect.json")) && loadIdpSession(home, idpUrl) === undefined,
+      { fix3, g3Retry });
+  } finally {
+    rmSync(brokenMesh, { force: true });
+    rmSync(`${brokenMesh}.bak`, { force: true });
+  }
+  seedMeshAndSession(true);
+
+  // G3b: stopped daemon + unreadable daemon directory -> names daemonRoot and chmod step -> retry disconnects & signs out.
+  chmodSync(daemonRoot, 0o000);
+  try {
+    const beforeReqs = signOutRequests;
+    const g3b = await runLogoutCli(["--idp", idpUrl, "--json"]);
+    const msg = String(g3b.doc?.error?.message ?? "");
+    const remedy = String(g3b.doc?.error?.remedy ?? "");
+    check("G3b stopped daemon names unreadable daemon directory and a working step",
+      g3b.code === 2 && g3b.doc?.error?.code === "DEPENDENCY_UNAVAILABLE"
+      && msg.includes("daemon directory") && msg.includes(daemonRoot)
+      && signOutRequests === beforeReqs && loadIdpSession(home, idpUrl) !== undefined,
+      g3b);
+    const fix3b = runPrintedRemedyStep(remedy);
+    const g3bRetry = fix3b.status === 0 ? await runLogoutCli(["--idp", idpUrl, "--json"]) : undefined;
+    check("G3b-retry running the printed daemon-directory step when stopped lets retry disconnect and sign out",
+      fix3b.status === 0 && g3bRetry?.code === 0 && signOutRequests === beforeReqs + 1
+      && !existsSync(join(daemonSpaceDir, "service-connect.json")) && loadIdpSession(home, idpUrl) === undefined,
+      { fix3b, g3bRetry });
+  } finally {
+    try { chmodSync(daemonRoot, 0o700); } catch {}
+  }
+  seedMeshAndSession(true);
+
+  // G4 (B2): private missing XDG_RUNTIME_DIR reaches NO_RUNTIME_DIR without touching /run/user/<uid>.
+  const beforeG4Reqs = signOutRequests;
+  const g4 = await runLogoutCli(["--idp", idpUrl, "--json"], { XDG_RUNTIME_DIR: absentRtDir });
+  check("G4 private missing XDG_RUNTIME_DIR reaches NO_RUNTIME_DIR and refuses when hosted artifacts exist",
+    g4.code === 2 && g4.doc?.error?.code === "DEPENDENCY_UNAVAILABLE"
+    && String(g4.doc?.error?.message ?? "").includes(absentRtDir)
+    && signOutRequests === beforeG4Reqs && loadIdpSession(home, idpUrl) !== undefined,
+    g4);
+
+  // G5a (B3): stopped foreground daemon with held artifacts disconnects in-process and signs out without starting a daemon.
+  const beforeG5aReqs = signOutRequests;
+  const g5a = await runLogoutCli(["--idp", idpUrl, "--json"]);
+  check("G5a stopped foreground daemon disconnects held spaces and signs out without starting a daemon",
+    g5a.code === 0 && signOutRequests === beforeG5aReqs + 1
+    && Array.isArray(g5a.doc?.result?.disconnectedSpaces) && g5a.doc.result.disconnectedSpaces.includes(space)
+    && !existsSync(join(daemonSpaceDir, "service-connect.json"))
+    && existsSync(signedOutAccountFile)
+    && loadIdpSession(home, idpUrl) === undefined,
+    g5a);
+
+  // G5b (B3): installed service stopped by the person -> CLI logout disconnects & signs out, keeps service stopped and marker intact.
   const unit = "cotal-daemon.service";
   const unitDir = join(configDir, "systemd", "user");
   mkdirSync(unitDir, { recursive: true, mode: 0o700 });
@@ -233,14 +421,57 @@ try {
   writeFileSync(unitPath, unitBytes, { mode: 0o600 });
   mkdirSync(paths.state, { recursive: true, mode: 0o700 });
   writeFileSync(unitReceiptFile(paths), `${JSON.stringify({ v: 1, unit, unitPath, unitSha256: createHash("sha256").update(unitBytes).digest("hex"), installedAt: new Date().toISOString() })}\n`, { mode: 0o600 });
+  writeFileSync(join(paths.state, "service-stopped-by-you"), "stopped\n", { mode: 0o600 });
+  rmSync(systemctlLog, { force: true });
+  seedMeshAndSession(true);
 
-  const g5Installed = await runLogoutCli(["--idp", idpUrl, "--json"]);
-  check("G5b stopped installed daemon refuses logout and names cotal daemon start", g5Installed.code === 2 && g5Installed.doc?.error?.code === "DEPENDENCY_UNAVAILABLE" && String(g5Installed.doc?.error?.remedy ?? "").includes("cotal daemon start") && signOutRequests === 0 && loadIdpSession(home, idpUrl) !== undefined, g5Installed);
+  const beforeG5bReqs = signOutRequests;
+  const g5b = await runLogoutCli(["--idp", idpUrl, "--plain"]);
+  const ctlCallsAfterCli = existsSync(systemctlLog) ? readFileSync(systemctlLog, "utf8") : "";
+  check("G5b stopped-by-person service signs out via CLI, keeps service stopped and marker intact, and never mentions daemon start",
+    g5b.code === 0 && signOutRequests === beforeG5bReqs + 1
+    && !g5b.out.includes("daemon start") && !g5b.err.includes("daemon start")
+    && g5b.out.includes(space)
+    && !existsSync(join(daemonSpaceDir, "service-connect.json"))
+    && existsSync(signedOutAccountFile)
+    && personStopped(paths) === true
+    && !/\b(start|enable)\b/.test(ctlCallsAfterCli)
+    && loadIdpSession(home, idpUrl) === undefined,
+    { g5b, ctlCallsAfterCli, personStopped: personStopped(paths) });
 
-  // G4b positive control: NO_RUNTIME_DIR with no hosted artifacts falls back to direct sign-out.
+  // G5c (B3): installed service stopped by the person -> Desktop bridge logout disconnects & signs out while keeping marker intact.
+  seedMeshAndSession(true);
+  const beforeG5cReqs = signOutRequests;
+  const bridgeOut = new PassThrough();
+  let bridgeRaw = "";
+  bridgeOut.setEncoding("utf8");
+  bridgeOut.on("data", chunk => { bridgeRaw += chunk; });
+  await runDesktopBridge({
+    version: "0.185.2",
+    resolveTarget: () => ({ paths }),
+    input: Readable.from([`${JSON.stringify({ op: "logout", idp: idpUrl, stopAgents: true })}\n`]),
+    output: bridgeOut,
+  });
+  const bridgeFrame = JSON.parse(bridgeRaw.trim().split("\n").pop() ?? "{}") as Record<string, any>;
+  check("G5c stopped-by-person service signs out via Desktop bridge and keeps service stopped and marker intact",
+    bridgeFrame.ok === true && bridgeFrame.result?.localLoginCleared === true
+    && signOutRequests === beforeG5cReqs + 1
+    && Array.isArray(bridgeFrame.result?.disconnectedSpaces) && bridgeFrame.result.disconnectedSpaces.includes(space)
+    && !existsSync(join(daemonSpaceDir, "service-connect.json"))
+    && existsSync(signedOutAccountFile)
+    && personStopped(paths) === true
+    && loadIdpSession(home, idpUrl) === undefined,
+    bridgeFrame);
+
+  // G4b positive control: private missing XDG_RUNTIME_DIR with no hosted artifacts falls back to direct sign-out.
   rmSync(daemonSpaceDir, { recursive: true, force: true });
-  const g4Clean = await runLogoutCli(["--idp", idpUrl, "--json"], { XDG_RUNTIME_DIR: "" });
-  check("G4b NO_RUNTIME_DIR with no hosted artifacts signs out cleanly", g4Clean.code === 0 && signOutRequests === 1 && loadIdpSession(home, idpUrl) === undefined, g4Clean);
+  rmSync(accountSpacesFile, { force: true });
+  seedMeshAndSession(false);
+  const beforeG4bReqs = signOutRequests;
+  const g4Clean = await runLogoutCli(["--idp", idpUrl, "--json"], { XDG_RUNTIME_DIR: absentRtDir });
+  check("G4b private missing XDG_RUNTIME_DIR with no hosted artifacts signs out cleanly",
+    g4Clean.code === 0 && signOutRequests === beforeG4bReqs + 1 && loadIdpSession(home, idpUrl) === undefined,
+    g4Clean);
 } finally {
   await daemon?.close().catch(() => {});
   idpServer.close();

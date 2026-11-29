@@ -21,7 +21,7 @@ function readSignedOutIdp(home: string): string | undefined {
     return raw?.v === 1 && typeof raw.idpUrl === "string" ? normalizeIdpUrl(raw.idpUrl) : undefined;
   } catch { return undefined; }
 }
-function saveSignedOutIdp(home: string, idpUrl: string): string {
+export function saveSignedOutIdp(home: string, idpUrl: string): string {
   const normalized = normalizeIdpUrl(idpUrl);
   const file = join(home, "daemon", "signed-out-account.json");
   mkSecretDir(join(file, ".."));

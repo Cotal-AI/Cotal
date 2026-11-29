@@ -1,5 +1,7 @@
 import { existsSync } from "node:fs";
 import { codeSpan, CommandFailure, homeCotalDir, resolveOnPath, shellPath, windowsShellWord, type Presentation } from "@cotal-ai/workspace";
+import { EndpointRefusal, type DaemonPaths } from "./endpoint.js";
+import { processBirth, readLifetimeRecord } from "./lifetime.js";
 
 /** An unavailable systemd installation is different from an unreachable systemd user manager. */
 export function daemonServiceRequirement(home?: string): CommandFailure | undefined {
@@ -43,4 +45,12 @@ export function daemonCommandCopy(op: string, home?: string, args: readonly (str
   if (home !== undefined && home !== homeCotalDir()) words.push(["--daemon-home", home]);
   return words.map(word => typeof word === "string" ? quote(word)
     : `${word[0]}${word[1].startsWith("-") ? "=" : " "}${quote(word[1])}`).join(" ");
+}
+
+export function otherRuntimeRefusal(error: unknown, paths: DaemonPaths, home?: string): unknown {
+  if (process.platform !== "linux" || !(error instanceof EndpointRefusal) || (error.code !== "NOT_RUNNING" && error.code !== "LOCK_HELD")) return error;
+  const holder = readLifetimeRecord(paths.lock);
+  if (!holder?.socket || holder.socket.path === paths.socket || !holder.start || processBirth(holder.pid) !== holder.start) return error;
+  return new EndpointRefusal(error.code, `${error.message}. The live daemon recorded a socket in a different runtime directory.`,
+    `use the same XDG_RUNTIME_DIR as the running daemon, then run ${codeSpan(daemonCommandCopy("status", home))}`);
 }

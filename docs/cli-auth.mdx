@@ -620,12 +620,17 @@ install problem does not keep the cached login.
 
 Signing out on a computer logs that computer out. If agents are running for the account's
 spaces on this computer, `cotal logout` names them and asks first in a terminal (declining
-changes nothing); without a terminal, it refuses unless `--stop-agents` is passed. It checks
-each space before stopping anything (including verifying that the provider session can still
-authorize Manager deregistration unless `--local` is passed), then disconnects this computer
-from each of the account's spaces while still signed in. If a disconnect fails partway
-through, it stops before revoking the provider session or clearing the cached login and
-prints the recovery command; if the provider session has already expired or been revoked,
+changes nothing); without a terminal, it refuses unless `--stop-agents` is passed. When the
+background service is stopped (including when you stopped it with `cotal daemon stop`),
+`cotal logout` disconnects this computer's spaces and signs out without starting the service
+or turning automatic start back on. It checks each space before stopping anything (including
+verifying that the provider session can still authorize Manager deregistration unless `--local`
+is passed), then disconnects this computer from each of the account's spaces while still signed
+in. Local machine-service credentials are removed and hosted Managers are deregistered, while a
+space's remote machine-service record may remain; remove the computer in the dashboard to
+revoke its authority. If local state cannot be read or a disconnect fails partway through,
+`cotal logout` stops before revoking the provider session or clearing the cached login and
+names the file or recovery step; if the provider session has already expired or been revoked,
 `cotal logout --local` stops local hosting and clears the cached login while leaving remote
 Manager registrations at the space authority. After all disconnects finish, `cotal logout`
 revokes the provider session and clears the local login. On next sign-in, the spaces enabled

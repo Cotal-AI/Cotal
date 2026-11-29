@@ -214,7 +214,6 @@ async function deregisterHostedManagerInstance(input: {
     if (storeIdentity.kind !== "fs") return incomplete("Manager cleanup requires its original filesystem store identity");
     cleanup = { version: 1, space, root: entry.root, provider: entry.userAuth.provider, storeIdentity, instanceId, phase: "pending" };
   }
-  if (!cleanup) return incomplete("Manager cleanup coordinates are unavailable");
   if (cleanup.instanceId !== instanceId) return incomplete("Manager cleanup identity differs from its recorded instance");
   if (cleanup.phase === "unknown") return incomplete("Manager registration removal is unconfirmed; no automatic request was repeated");
   cleanup = { ...cleanup, phase: "pending" };

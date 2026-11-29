@@ -5,11 +5,13 @@ import { defaultComputerName } from "./computer-name.js";
 import { computerName } from "./name-validation.js";
 import { arch, platform, release, totalmem } from "node:os";
 import type { Readable, Writable } from "node:stream";
-import { CommandFailure, readLocalRecordSource, readUpdateSettings, setUpdateSetting } from "@cotal-ai/workspace";
-import { normalizeIdpUrl } from "@cotal-ai/auth";
+import { CommandFailure, homeCotalDir, readLocalRecordSource, readUpdateSettings, setUpdateSetting } from "@cotal-ai/workspace";
+import { normalizeIdpUrl, signedInMachineAccounts } from "@cotal-ai/auth";
 import { daemonConnectionLost, loginViaDaemon, updateViaDaemon, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal } from "./endpoint.js";
 import { applyInstall, applyUninstall, installationOwner, installedDaemonIdentity, personStopped, planUninstall, preflightInstalledDaemon, startInstalled, stopInstalled } from "./install.js";
+import { otherRuntimeRefusal } from "./guidance.js";
+import { runStoppedDaemonLogout } from "./logout-computer.js";
 import { nativeDaemonLog, previousNativeDaemonLog } from "./native-log.js";
 import { encode, isAgentLifecycleUid, isDaemonSpaceName, type AgentRowRequest, type DaemonResponse } from "./protocol.js";
 import { runSetup } from "./setup.js";
@@ -290,6 +292,44 @@ async function servicePower(req: Extract<DesktopRequest, { op: "stop" | "start" 
   }
 }
 
+function stoppedServiceAccountDetail(home: string | undefined): { readonly idpUrl: string; readonly sub: string } | undefined {
+  try {
+    const accounts = signedInMachineAccounts(home ?? homeCotalDir());
+    return accounts.length === 1 ? { idpUrl: accounts[0]!.idpUrl, sub: accounts[0]!.sub } : undefined;
+  } catch { return undefined; }
+}
+
+async function desktopLogout(
+  req: Extract<DesktopRequest, { op: "logout" }>,
+  client: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">,
+  home: string | undefined,
+  version: string,
+): Promise<unknown> {
+  let status: Awaited<ReturnType<typeof queryDaemon>>;
+  try {
+    status = await queryDaemon(client);
+  } catch (rawError) {
+    const mapped = otherRuntimeRefusal(rawError, client.paths, home);
+    if (mapped === rawError && rawError instanceof EndpointRefusal && rawError.code === "NOT_RUNNING") {
+      const outcome = await runStoppedDaemonLogout({
+        paths: client.paths,
+        home: home ?? homeCotalDir(),
+        daemonHome: home,
+        version,
+        idp: req.idp,
+        stopAgents: req.stopAgents,
+      });
+      return outcome.ok ? { v: 1, event: "result", ok: true, result: outcome.result } : { v: 1, event: "result", ok: false, error: outcome.error };
+    }
+    throw mapped;
+  }
+  if (!status.ok) return { ...status, event: "result" };
+  if (status.result.version !== version) {
+    return { v: 1, event: "result", ok: false, error: { code: "VERSION_MISMATCH", message: "The running daemon and this app have different versions. Update them together before making changes." } };
+  }
+  return { ...await exchangeDesktopRequest(client, req), event: "result" };
+}
+
 /** Run one app operation through the stock local client. Closing the UI never stops the service. */
 export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void> {
   const output = opts.output ?? process.stdout;
@@ -529,6 +569,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       emit({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } });
       return;
     }
+    if (req.op === "logout") { emit(await desktopLogout(req, client, home, opts.version)); return; }
     const status = await queryDaemon(client);
     if (!status.ok) { emit({ ...status, event: "result" }); return; }
     if (req.op === "status") { emit({ ...status, event: "result", result: { ...status.result, ...ownershipRecovery(paths, home) } }); return; }
@@ -554,6 +595,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     // The app tells a stopped service (offer Start service) from one not set up yet (sign-in sets it up).
     const stoppedService = code === "NOT_RUNNING" && target !== undefined && serviceInstalled(target);
     const stoppedByYou = stoppedService && (req.op === "status" || req.op === "status-watch") && target !== undefined && intentionalStop(target);
+    const stoppedAccount = stoppedService && (req.op === "status" || req.op === "status-watch") ? stoppedServiceAccountDetail(target?.home) : undefined;
     const notAnswering = e instanceof CommandFailure && (req.op === "setup" || req.op === "install") && e.code === "DEPENDENCY_UNAVAILABLE" && e.native?.code === "NOT_ANSWERING";
     const refusal = notAnswering && target && startedAt !== undefined ? attemptStartupRefusal(target.paths.state, startedAt) : undefined;
     const rawWait = notAnswering && e.native?.detail && typeof e.native.detail === "object" ? (e.native.detail as { waitSeconds?: unknown }).waitSeconds : undefined;
@@ -573,7 +615,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     const message = (req.op === "setup" || req.op === "install") && omittedRelativePathEntries.length
       ? `${baseMessage}${baseMessage.endsWith(".") ? "" : "."} Left out relative PATH entries: ${omittedRelativePathEntries.join(", ")}.`
       : baseMessage;
-    emit({ v: 1, event: "result", ok: false, error: { code, message, ...(stoppedService ? { detail: { installed: true, ...(stoppedByYou ? { stopped: "by-you" } : {}) } } : {}),
+    emit({ v: 1, event: "result", ok: false, error: { code, message, ...(stoppedService ? { detail: { installed: true, ...(stoppedByYou ? { stopped: "by-you" } : {}), ...(stoppedAccount ? { account: stoppedAccount } : {}) } } : {}),
       ...(e instanceof CommandFailure && (req.op === "setup" || req.op === "install" || req.op.startsWith("agent-app") || req.op.startsWith("repair-")) ? { remedy: notAnswering ? "choose Repair." : e.remedy, native: e.native } : {}),
     } });
   }

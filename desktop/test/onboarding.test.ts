@@ -138,7 +138,12 @@ async function app(options: { repairPlan?: Record<string, unknown>; repairApply?
         ] });
       }
       if (!installed) return { v: 1, event: "result", ok: false, error: { code: "NOT_RUNNING", message: "The daemon is not running. Install its background service first." } } satisfies Frame;
-      if (stopped) return { v: 1, event: "result", ok: false, error: { code: "NOT_RUNNING", message: "The background service is installed but stopped. Choose Start service to start it.", ...(stoppedByYou ? { detail: { installed: true, stopped: "by-you" } } : {}) } } satisfies Frame;
+      if (r.op === "logout") {
+        connected = false;
+        options.account = { idpUrl: r.idp ?? COTAL_CLOUD_IDP, mode: "signed-out", hostSupport: "unknown", spaces: [] };
+        return ok({ idp: r.idp ?? COTAL_CLOUD_IDP, localLoginCleared: true, idpSessionRevoked: true, disconnectedSpaces: ["team"] });
+      }
+      if (stopped) return { v: 1, event: "result", ok: false, error: { code: "NOT_RUNNING", message: "The background service is installed but stopped. Choose Start service to start it.", ...(stoppedByYou ? { detail: { installed: true, stopped: "by-you", ...(options.account?.mode !== "signed-out" ? { account: { idpUrl: String(options.account?.idpUrl ?? COTAL_CLOUD_IDP), sub: String(options.account?.sub ?? "user-1") } } : {}) } } : {}) } } satisfies Frame;
       const statusPayload = () => ({ ...(options.recovery ? { recovery: { reason: "another-installation", owner: { kind: "cli" } } } : {}), account: options.account ? { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "static", hostSupport: "none", spaces: [], ...options.account } : undefined, state: "ready", version: options.mismatch ? "old" : (options.appVersion ?? "test"), update: update ?? (options.registryLatest ? { channel: "desktop", current: options.appVersion ?? "test", latest: options.registryLatest, automatic: false, notify: true, lastResult: "available" } : undefined), managers: options.seedFailed ? [{ space: "team", state: "refused", restarts: 0, hostingIntent: true, reason: SEED_REASON, next: "correct the connector cause, run `cotal ext seed --repair` with the daemon's installed CLI, then retry setup; the daemon will retry automatically" }] : options.managerRefused ? [{ space: "team", state: "refused", restarts: 3, reason: "Manager cleanup identity differs from its recorded instance", next: "inspect the registration, then run `cotal endpoint deregister manager i-old --space team --yes`" }] : options.managerStarting ? [{ space: "team", state: "starting", reason: options.managerStarting.reason, observedAt: new Date(now - options.managerStarting.startedAgoMs).toISOString() }] : connected ? [manager] : [] });
       if (r.op === "status-watch") {
         if (options.interrupted) return { v: 1, event: "result", ok: false, error: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." } };
@@ -1466,3 +1471,31 @@ for (const idpUrl of [COTAL_CLOUD_IDP, "https://example.com/api/auth"]) {
     } finally { a.dom.window.close(); }
   });
 }
+
+test("signing out while the background service was stopped by the user leaves the service stopped and clears sign-in", async () => {
+  const a = await app({
+    installed: true,
+    connected: true,
+    account: { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "account", hostSupport: "supported", spaces: [{ space: "team", label: "My team", desired: true, observed: "connected" }] },
+  });
+  try {
+    await a.stopByYou();
+    await a.tick();
+    assert.equal(a.node("sidebar-status-word").textContent, "Service stopped");
+    assert.equal(a.node("connection-title").textContent, "The background service is stopped");
+    await a.click("view-settings");
+    assert.equal(a.node<HTMLButtonElement>("settings-signout").disabled, false);
+    await a.click("settings-signout");
+    await a.click("account-confirm");
+    assert.equal(a.calls.some(r => r.op === "start" || r.op === "install"), false);
+    assert.equal(a.calls.some(r => r.op === "logout"), true);
+    assert.equal(a.node("sidebar-status-word").textContent, "Service stopped");
+    await a.click("view-settings");
+    assert.equal(a.node<HTMLButtonElement>("settings-signout").disabled, true);
+    await a.click("view-connection");
+    await a.click("recover");
+    assert.equal(a.node("connection-title").textContent, "You signed out");
+    assert.equal(a.node("sidebar-status-word").textContent, "Not set up");
+    assert.equal(a.node("sign-in-again").hidden, false);
+  } finally { a.dom.window.close(); }
+});

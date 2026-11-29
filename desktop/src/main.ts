@@ -1076,6 +1076,13 @@ function notSetUpYet(error: unknown): boolean {
 function observeMissingService(error: unknown): void {
   if (!(error instanceof DaemonRefusal) || error.code !== "NOT_RUNNING") { serviceAvailability = undefined; return; }
   serviceAvailability = error.detail?.installed === true && error.detail?.stopped === "by-you" ? "stopped" : error.detail?.installed !== true ? "not-set-up" : undefined;
+  const detailAccount = error.detail?.account as { idpUrl?: unknown; sub?: unknown } | undefined;
+  const detailIdp = typeof detailAccount?.idpUrl === "string" ? detailAccount.idpUrl : undefined;
+  const detailSub = typeof detailAccount?.sub === "string" ? detailAccount.sub : undefined;
+  if (!computerAccount && detailIdp && detailSub
+    && ![...signedOutProviders].some(item => sameProvider(item, detailIdp))) {
+    computerAccount = { idpUrl: detailIdp, sub: detailSub, mode: "account", hostSupport: "unknown", spaces: [] };
+  }
 }
 function showServiceWord(): boolean {
   if (problem === "NOT_ANSWERING" || problem && !statusProblem) return false;

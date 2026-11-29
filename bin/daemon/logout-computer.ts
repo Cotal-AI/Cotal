@@ -7,16 +7,31 @@
  * 4. End the session (`signOutIdpSession`) and record the signed-out computer state.
  */
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { loadIdpSession, normalizeIdpUrl, signOutIdpSession, withIdpSessionDir } from "@cotal-ai/auth";
-import { COTAL_CLOUD_IDP, isCommandFailure, readMeshRegistry, spaceSegment } from "@cotal-ai/workspace";
-import { HostedManagerRefusal, type createHostedManagers } from "./manager.js";
+import {
+  COTAL_CLOUD_IDP,
+  isCommandFailure,
+  isMeshRegistryError,
+  readMeshRegistry,
+  shellPath,
+  spaceFromSegment,
+  spaceSegment,
+  type MeshEntry,
+} from "@cotal-ai/workspace";
+import { saveSignedOutIdp, type createAccountComputer } from "./account.js";
+import { createAccountReconciler } from "./account-reconcile.js";
+import { openVerified } from "./client.js";
+import { EndpointRefusal, ensureStateDir, type DaemonPaths } from "./endpoint.js";
+import { installedGenerationVersion } from "./generation.js";
+import { otherRuntimeRefusal } from "./guidance.js";
+import { installedDaemonActivity, preflightInstalledDaemon } from "./install.js";
+import { excludeLifetime } from "./lifetime.js";
+import { createHostedManagers, HostedManagerRefusal } from "./manager.js";
 import { readManagerCleanup } from "./manager-cleanup.js";
-import type { createServiceConnections } from "./service.js";
-import type { createAccountReconciler } from "./account-reconcile.js";
-import type { createAccountComputer } from "./account.js";
 import type { LogoutChange, LogoutResult, LogoutRunningAgent } from "./protocol.js";
+import { createServiceConnections } from "./service.js";
 
 export type LogoutErrorEnvelope = {
   readonly code: "AGENTS_RUNNING" | "MANAGER_UNAVAILABLE" | "DEPENDENCY_UNAVAILABLE" | "SCHEMA_INVALID" | "OPERATION_UNKNOWN" | "OPERATION_PARTIAL";
@@ -27,6 +42,22 @@ export type LogoutErrorEnvelope = {
   readonly agents?: readonly LogoutRunningAgent[];
   readonly detail?: Record<string, unknown>;
 };
+
+export class LogoutLocalStateError extends Error {
+  constructor(
+    override readonly message: string,
+    readonly remedy: string,
+  ) {
+    super(message);
+    this.name = "LogoutLocalStateError";
+  }
+}
+
+type SavedAccountSpaceMap = Record<string, { owner: string; id: string; removedAt?: number }>;
+
+function logoutRetryCommand(normalized: string): string {
+  return normalized === COTAL_CLOUD_IDP ? "cotal logout" : `cotal logout --idp ${normalized}`;
+}
 
 function ownerKeyFor(idpUrl: string, sub: string): string {
   return createHash("sha256").update(`${new URL(normalizeIdpUrl(idpUrl)).origin}\0${sub}`).digest("hex");
@@ -39,15 +70,137 @@ function hasServiceArtifacts(home: string, space: string, services: ReturnType<t
     .some(name => existsSync(join(dir, name)));
 }
 
-function validateSavedAccountSpacesOnDisk(home: string): Record<string, { owner: string; id: string; removedAt?: number }> {
-  const file = join(home, "daemon", "account-spaces.json");
-  if (!existsSync(file)) return {};
-  const raw = JSON.parse(readFileSync(file, "utf8")) as { v?: unknown; spaces?: Record<string, { owner?: unknown; id?: unknown; revision?: unknown; removedAt?: unknown }> };
-  if (raw.v !== 1 || !raw.spaces || typeof raw.spaces !== "object" || Array.isArray(raw.spaces)
-    || Object.values(raw.spaces).some(row => !row || typeof row.owner !== "string" || typeof row.id !== "string" || !Number.isSafeInteger(row.revision) || Number(row.revision) < 0 || (row.removedAt !== undefined && (!Number.isSafeInteger(row.removedAt) || Number(row.removedAt) < 0)))) {
-    throw new Error("invalid account space state");
+export function assertLogoutDaemonDirectoryReadable(home: string, idp: string): string[] {
+  const normalized = normalizeIdpUrl(idp);
+  const retryCmd = logoutRetryCommand(normalized);
+  const daemonRoot = join(home, "daemon");
+  try {
+    return readdirSync(daemonRoot);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return [];
+    if (code === "ENOTDIR") {
+      throw new LogoutLocalStateError(
+        `this computer's daemon directory at ${daemonRoot} could not be read before sign-out; nothing was disconnected or cleared`,
+        `move ${daemonRoot} aside with \`mv ${shellPath(daemonRoot)} ${shellPath(`${daemonRoot}.bak`)}\`, then retry \`${retryCmd}\``,
+      );
+    }
+    throw new LogoutLocalStateError(
+      `this computer's daemon directory at ${daemonRoot} could not be read before sign-out; nothing was disconnected or cleared`,
+      `run \`chmod u+rwx ${shellPath(daemonRoot)}\`, then retry \`${retryCmd}\``,
+    );
   }
-  return raw.spaces as Record<string, { owner: string; id: string; removedAt?: number }>;
+}
+
+export function readLogoutLocalInputs(home: string, idp: string): {
+  readonly normalized: string;
+  readonly daemonEntries: readonly string[];
+  readonly savedSpaces: SavedAccountSpaceMap;
+  readonly entries: readonly MeshEntry[];
+} {
+  const normalized = normalizeIdpUrl(idp);
+  const retryCmd = logoutRetryCommand(normalized);
+  const daemonEntries = assertLogoutDaemonDirectoryReadable(home, normalized);
+  const savedFile = join(home, "daemon", "account-spaces.json");
+  let savedSpaces: SavedAccountSpaceMap = {};
+  if (existsSync(savedFile)) {
+    let text: string;
+    try {
+      text = readFileSync(savedFile, "utf8");
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      const remedy = code === "EACCES" || code === "EPERM"
+        ? `run \`chmod u+r ${shellPath(savedFile)}\`, then retry \`${retryCmd}\``
+        : `move ${savedFile} aside with \`mv ${shellPath(savedFile)} ${shellPath(`${savedFile}.bak`)}\` (or restore it from backup), then retry \`${retryCmd}\``;
+      throw new LogoutLocalStateError(
+        `this computer's saved space state at ${savedFile} could not be read before sign-out; nothing was disconnected or cleared`,
+        remedy,
+      );
+    }
+    let raw: { v?: unknown; spaces?: Record<string, { owner?: unknown; id?: unknown; revision?: unknown; removedAt?: unknown }> } | undefined;
+    try {
+      raw = JSON.parse(text) as typeof raw;
+    } catch {
+      raw = undefined;
+    }
+    if (!raw || raw.v !== 1 || !raw.spaces || typeof raw.spaces !== "object" || Array.isArray(raw.spaces)
+      || Object.values(raw.spaces).some(row => !row || typeof row.owner !== "string" || typeof row.id !== "string" || !Number.isSafeInteger(row.revision) || Number(row.revision) < 0 || (row.removedAt !== undefined && (!Number.isSafeInteger(row.removedAt) || Number(row.removedAt) < 0)))) {
+      throw new LogoutLocalStateError(
+        `this computer's saved space state at ${savedFile} could not be read before sign-out; nothing was disconnected or cleared`,
+        `move ${savedFile} aside with \`mv ${shellPath(savedFile)} ${shellPath(`${savedFile}.bak`)}\` (or restore it from backup), then retry \`${retryCmd}\``,
+      );
+    }
+    savedSpaces = raw.spaces as SavedAccountSpaceMap;
+  }
+
+  let entries: MeshEntry[];
+  let unusable: ReturnType<typeof readMeshRegistry>["unusable"];
+  try {
+    ({ entries, unusable } = readMeshRegistry());
+  } catch (error) {
+    const meshPath = isMeshRegistryError(error) ? error.file : join(home, "meshes");
+    const remedy = isMeshRegistryError(error) && error.refusal === "PERMISSION_DENIED"
+      ? `run \`chmod u+rx ${shellPath(meshPath)}\`, then retry \`${retryCmd}\``
+      : `move ${meshPath} aside with \`mv ${shellPath(meshPath)} ${shellPath(`${meshPath}.bak`)}\`, then retry \`${retryCmd}\``;
+    throw new LogoutLocalStateError(
+      `the local space registry at ${meshPath} could not be read before sign-out; nothing was disconnected or cleared`,
+      remedy,
+    );
+  }
+  if (unusable.length > 0) {
+    const first = unusable[0]!;
+    const allPermission = unusable.every(u => u.refusal === "PERMISSION_DENIED");
+    const step = unusable
+      .map(u => u.refusal === "PERMISSION_DENIED"
+        ? `chmod u+r ${shellPath(u.file)}`
+        : `mv ${shellPath(u.file)} ${shellPath(`${u.file}.bak`)}`)
+      .join(" && ");
+    const remedy = allPermission
+      ? `run \`${step}\`, then retry \`${retryCmd}\``
+      : `move ${first.file} aside with \`${step}\` (or restore it from backup), then retry \`${retryCmd}\``;
+    throw new LogoutLocalStateError(
+      `the local space registry record at ${first.file} could not be read before sign-out; nothing was disconnected or cleared`,
+      remedy,
+    );
+  }
+
+  return { normalized, daemonEntries, savedSpaces, entries };
+}
+
+export function readStoppedLogoutHoldings(home: string, idp: string, sub: string | undefined): {
+  readonly heldSpaces: readonly string[];
+  readonly hasOwnerSavedRows: boolean;
+} {
+  const { normalized, daemonEntries, savedSpaces, entries } = readLogoutLocalInputs(home, idp);
+  const owner = sub ? ownerKeyFor(normalized, sub) : undefined;
+  const accountSpaces = new Set<string>();
+  let hasOwnerSavedRows = false;
+  if (owner) {
+    for (const [space, row] of Object.entries(savedSpaces)) {
+      if (row.owner === owner) {
+        hasOwnerSavedRows = true;
+        if (row.removedAt === undefined) accountSpaces.add(space);
+      }
+    }
+  }
+  for (const entry of entries) {
+    if ((owner && entry.catalogOwner === owner)
+      || (entry.mode === "user" && entry.userAuth?.idp.url && normalizeIdpUrl(entry.userAuth.idp.url) === normalized)) {
+      accountSpaces.add(entry.space);
+    }
+  }
+  const daemonRoot = join(home, "daemon");
+  const held: string[] = [];
+  for (const name of daemonEntries) {
+    const space = spaceFromSegment(name);
+    if (!space || !accountSpaces.has(space)) continue;
+    const dir = join(daemonRoot, name);
+    if (["manager-host.json", "manager-cleanup.json", "manager-refusal.json", "service-connect.json", "service-store", "register-request.json", "service-identity.json"]
+      .some(artifact => existsSync(join(dir, artifact)))) {
+      held.push(space);
+    }
+  }
+  return { heldSpaces: held.sort(), hasOwnerSavedRows };
 }
 
 function targetSpacesForLogout(
@@ -58,11 +211,8 @@ function targetSpacesForLogout(
   managers: ReturnType<typeof createHostedManagers>,
   services: ReturnType<typeof createServiceConnections>,
 ): string[] {
-  const normalized = normalizeIdpUrl(idp);
+  const { normalized, savedSpaces, entries } = readLogoutLocalInputs(home, idp);
   const spaces = new Set<string>();
-  const savedSpaces = validateSavedAccountSpacesOnDisk(home);
-  const { entries, unusable } = readMeshRegistry();
-  if (unusable.length > 0) throw new Error("unusable mesh records");
   const bySpace = new Map(entries.map(entry => [entry.space, entry]));
   if (sub) {
     const owner = ownerKeyFor(normalized, sub);
@@ -102,7 +252,7 @@ async function checkRunningAgentsForLogout(
   spaces: readonly string[],
   managers: ReturnType<typeof createHostedManagers>,
 ): Promise<LogoutErrorEnvelope | undefined> {
-  const activeSpaces = spaces.filter(space => managers.status(space).state !== "stopped");
+  const activeSpaces = spaces.filter(space => managers.hasLiveChild(space) || managers.status(space).state === "starting");
   if (!activeSpaces.length) return undefined;
   const observations = await managers.agents(false);
   const bySpace = new Map(observations.map(row => [row.space, row]));
@@ -140,7 +290,7 @@ async function runningAgentsBySpace(
   managers: ReturnType<typeof createHostedManagers>,
 ): Promise<Map<string, LogoutRunningAgent[]>> {
   const bySpace = new Map<string, LogoutRunningAgent[]>();
-  const activeSpaces = spaces.filter(space => managers.status(space).state !== "stopped");
+  const activeSpaces = spaces.filter(space => managers.hasLiveChild(space) || managers.status(space).state === "starting");
   if (!activeSpaces.length) return bySpace;
   const observations = await managers.agents(false);
   for (const row of observations) {
@@ -259,7 +409,7 @@ export async function runDaemonLogout(opts: {
   managers: ReturnType<typeof createHostedManagers>;
   services: ReturnType<typeof createServiceConnections>;
   reconciler: ReturnType<typeof createAccountReconciler>;
-  account: ReturnType<typeof createAccountComputer>;
+  account: Pick<ReturnType<typeof createAccountComputer>, "beginLogout" | "signedIn">;
   notifyStatusWatchers: () => void;
 }): Promise<{ ok: true; result: LogoutResult } | { ok: false; error: LogoutErrorEnvelope }> {
   const { home, idp, local = false, stopAgents = false, managers, services, reconciler, account, notifyStatusWatchers } = opts;
@@ -279,14 +429,26 @@ export async function runDaemonLogout(opts: {
     let spaces: string[];
     try {
       spaces = targetSpacesForLogout(home, normalized, session?.sub, reconciler, managers, services);
-    } catch {
+    } catch (error) {
+      if (error instanceof LogoutLocalStateError) {
+        return {
+          ok: false,
+          error: {
+            code: "DEPENDENCY_UNAVAILABLE",
+            outcome: "refused",
+            message: error.message,
+            remedy: error.remedy,
+          },
+        };
+      }
+      const daemonRoot = join(home, "daemon");
       return {
         ok: false,
         error: {
           code: "DEPENDENCY_UNAVAILABLE",
           outcome: "refused",
-          message: "the local space registry could not be read before sign-out; nothing was disconnected or cleared",
-          remedy: "run `cotal daemon spaces` to inspect unreadable records, then retry `cotal logout`",
+          message: `this computer's daemon directory at ${daemonRoot} could not be read before sign-out; nothing was disconnected or cleared`,
+          remedy: `run \`chmod u+rwx ${shellPath(daemonRoot)}\`, then retry \`${logoutRetryCommand(normalized)}\``,
         },
       };
     }
@@ -371,5 +533,137 @@ export async function runDaemonLogout(opts: {
     }
   } finally {
     releaseAccountLogout();
+  }
+}
+
+export async function runStoppedDaemonLogout(opts: {
+  paths: DaemonPaths;
+  home: string;
+  daemonHome?: string;
+  version?: string;
+  idp: string;
+  local?: boolean;
+  stopAgents?: boolean;
+}): Promise<{ ok: true; result: LogoutResult } | { ok: false; error: LogoutErrorEnvelope }> {
+  const { paths, home, daemonHome, version = installedGenerationVersion(), idp, local = false, stopAgents = false } = opts;
+  const normalized = normalizeIdpUrl(idp);
+  const retryCmd = logoutRetryCommand(normalized);
+  try {
+    loadIdpSession(home, normalized);
+  } catch {
+    return {
+      ok: false,
+      error: { code: "SCHEMA_INVALID", outcome: "refused", message: "the cached login could not be read; nothing was cleared" },
+    };
+  }
+  try {
+    readLogoutLocalInputs(home, normalized);
+  } catch (error) {
+    if (error instanceof LogoutLocalStateError) {
+      return {
+        ok: false,
+        error: { code: "DEPENDENCY_UNAVAILABLE", outcome: "refused", message: error.message, remedy: error.remedy },
+      };
+    }
+    throw error;
+  }
+
+  ensureStateDir(paths);
+  let exclusion: ReturnType<typeof excludeLifetime>;
+  try {
+    exclusion = excludeLifetime(paths.lock);
+  } catch (error) {
+    const mapped = otherRuntimeRefusal(error, paths, daemonHome);
+    if (mapped !== error && mapped instanceof EndpointRefusal) {
+      return {
+        ok: false,
+        error: {
+          code: "DEPENDENCY_UNAVAILABLE",
+          outcome: "refused",
+          message: mapped.message,
+          ...(mapped.remedy ? { remedy: mapped.remedy } : {}),
+        },
+      };
+    }
+    return {
+      ok: false,
+      error: {
+        code: "DEPENDENCY_UNAVAILABLE",
+        outcome: "refused",
+        message: "the background service is starting or stopping; sign-out stopped before changing anything",
+        remedy: `wait a moment, then retry \`${retryCmd}\``,
+      },
+    };
+  }
+
+  try {
+    try {
+      const probe = await openVerified({ paths, timeoutMs: 1000 });
+      probe.destroy();
+      return {
+        ok: false,
+        error: {
+          code: "DEPENDENCY_UNAVAILABLE",
+          outcome: "refused",
+          message: "the background service started while sign-out was preparing; nothing was disconnected or cleared",
+          remedy: `retry \`${retryCmd}\``,
+        },
+      };
+    } catch (probeError) {
+      if (!(probeError instanceof EndpointRefusal && probeError.code === "NOT_RUNNING")) {
+        const msg = probeError instanceof Error ? probeError.message : String(probeError);
+        return {
+          ok: false,
+          error: {
+            code: "DEPENDENCY_UNAVAILABLE",
+            outcome: "refused",
+            message: msg,
+            ...(probeError instanceof EndpointRefusal && probeError.remedy ? { remedy: probeError.remedy } : {}),
+          },
+        };
+      }
+    }
+
+    let inTransition = false;
+    try {
+      inTransition = preflightInstalledDaemon(paths, daemonHome) && installedDaemonActivity(paths, daemonHome) === "transition";
+    } catch {}
+    if (inTransition) {
+      return {
+        ok: false,
+        error: {
+          code: "DEPENDENCY_UNAVAILABLE",
+          outcome: "refused",
+          message: "the background service is starting or stopping; sign-out stopped before changing anything",
+          remedy: `wait a moment, then retry \`${retryCmd}\``,
+        },
+      };
+    }
+
+    const services = createServiceConnections(home);
+    const managers = createHostedManagers(home, version, daemonHome);
+    try {
+      const reconciler = createAccountReconciler(home, services, managers);
+      const offlineAccount: Pick<ReturnType<typeof createAccountComputer>, "beginLogout" | "signedIn"> = {
+        beginLogout: async () => () => {},
+        signedIn: (signedOutIdp?: string) => { if (signedOutIdp) saveSignedOutIdp(home, signedOutIdp); },
+      };
+      return await runDaemonLogout({
+        home,
+        idp: normalized,
+        local,
+        stopAgents,
+        managers,
+        services,
+        reconciler,
+        account: offlineAccount,
+        notifyStatusWatchers: () => {},
+      });
+    } finally {
+      await managers.close();
+      await services.close();
+    }
+  } finally {
+    exclusion.release();
   }
 }
