@@ -37,6 +37,7 @@ try {
     { field: "activity", call: () => writer!.setActivity(null as never) },
     { field: "activity", call: () => writer!.setStatus("working", ["invalid"] as never) },
     { field: "status", call: () => writer!.setStatus("unsupported" as never, "must-not-stick") },
+    { field: "status", call: () => writer!.setStatus("asleep", "must-not-stick") },
     { field: "status", call: () => writer!.setStatus({ invalid: true } as never) },
     { field: "attention", call: () => writer!.setAttention({ invalid: true } as never) },
     { field: "attention", call: () => writer!.setAttention(7 as never) },
@@ -71,7 +72,7 @@ try {
   await writer.stop(); writer = undefined;
   const offline = (await read()).value;
   check("graceful offline scrub stays reader-valid", offline.status === "offline" && offline.attention === undefined && isPresenceRow(offline, key));
-  check("all native writer controls ran", passed + failed === 60);
+  check("all native writer controls ran", passed + failed === 65);
   const row = { card: { id: key, name: "fixture" }, status: "idle", ts: Date.now() };
   for (const [field, invalid] of [
     ["row", null], ["card", { ...row, card: [] }],

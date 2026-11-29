@@ -9,6 +9,7 @@ import { join, parse } from "node:path";
 import { homeCotalDir } from "./cotal-home.js";
 import { readFileSync } from "node:fs";
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
+import { isDiskFull } from "./local-write.js";
 
 export const UPDATE_DAY_MS = 24 * 60 * 60 * 1000;
 export const UPDATE_HOUR_MS = 60 * 60 * 1000;
@@ -45,20 +46,16 @@ export async function observeUpdateVersion(version: string): Promise<number> {
   finally { held.release(); }
 }
 
-/** Registry access goes through npm so scoped registry, proxy and TLS policy stay authoritative. */
-export async function checkForUpdate(): Promise<UpdateCheck | undefined> {
-  if (process.env.COTAL_NO_UPDATE_CHECK === "1") return readUpdateCheck();
-  mkSecretDir(homeCotalDir());
-  let held;
-  try { held = acquireLock(join(homeCotalDir(), "update-check.lock"), { label: "update check", waitMs: 0 }); }
-  catch { return readUpdateCheck(); }
+type NpmCommand = { file: string; args: string[]; cwd: string; env?: NodeJS.ProcessEnv };
+type NpmCommandFor = (args: string[]) => NpmCommand | Promise<NpmCommand>;
+
+async function queryRegistry(npmCommand?: NpmCommandFor): Promise<{ version?: string; error?: string }> {
+  const args = ["view", "cotal-ai@latest", "version", "--json", "--fetch-retries=0", "--fetch-timeout=3000", "--update-notifier=false"];
   try {
-    const now = Date.now();
-    const cached = readUpdateCheck();
-    if (cached && now - (cached.checkedAt ?? 0) < UPDATE_DAY_MS && !cached.error || cached && now - cached.attemptedAt < UPDATE_HOUR_MS) return cached;
-    const result = await new Promise<{ version?: string; error?: string }>(resolve => {
-      const command = cmdSpawnSpec("npm", ["view", "cotal-ai@latest", "version", "--json", "--fetch-retries=0", "--fetch-timeout=3000", "--update-notifier=false"]);
-      const child = spawn(command.file, command.args, { cwd: parse(homedir()).root, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, windowsVerbatimArguments: command.windowsVerbatimArguments });
+    const npm: NpmCommand = npmCommand ? await npmCommand(args) : { file: "npm", args, cwd: parse(homedir()).root };
+    const command = cmdSpawnSpec(npm.file, npm.args, npm.env);
+    return await new Promise<{ version?: string; error?: string }>(resolve => {
+      const child = spawn(command.file, command.args, { cwd: npm.cwd, env: npm.env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, windowsVerbatimArguments: command.windowsVerbatimArguments });
       let stdout = "";
       const timeout = setTimeout(() => child.kill(), 4000);
       child.stdout.on("data", chunk => { stdout += chunk; if (stdout.length > 8192) child.kill(); });
@@ -74,6 +71,24 @@ export async function checkForUpdate(): Promise<UpdateCheck | undefined> {
         } catch { resolve({ error: "registry latest unavailable" }); }
       });
     });
+  } catch (error) { return { error: error instanceof Error ? error.message : String(error) }; }
+}
+
+/** Use npm for registry, proxy and TLS configuration. Resolve the caller's command only when a check is due. */
+export async function checkForUpdate(npmCommand?: NpmCommandFor, onLockWriteFailure?: (error: unknown) => void): Promise<UpdateCheck | undefined> {
+  if (process.env.COTAL_NO_UPDATE_CHECK === "1") return readUpdateCheck();
+  mkSecretDir(homeCotalDir());
+  let held;
+  try { held = acquireLock(join(homeCotalDir(), "update-check.lock"), { label: "update check", waitMs: 0 }); }
+  catch (error) {
+    if (isDiskFull(error)) onLockWriteFailure?.(error);
+    return readUpdateCheck();
+  }
+  try {
+    const now = Date.now();
+    const cached = readUpdateCheck();
+    if (cached && now - (cached.checkedAt ?? 0) < UPDATE_DAY_MS && !cached.error || cached && now - cached.attemptedAt < UPDATE_HOUR_MS) return cached;
+    const result = await queryRegistry(npmCommand);
     if (result.version) return saveObservedVersion(result.version, cached, now);
     const next: UpdateCheck = { ...cached, v: 1, attemptedAt: now, error: result.error };
     writeSecretFileAtomic(join(homeCotalDir(), "update-check.json"), `${JSON.stringify(next)}\n`);

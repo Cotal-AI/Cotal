@@ -6,6 +6,7 @@ import { caughtEnvelope, goalKey } from "./turn-relay.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 import type { ManagerParts } from "./manager-parts.js";
+import { heldSeatDiagnosticReported } from "./resume.js";
 
 /** The failed terminal a post-accept fallback commits for `error` and `source`'s optional details.
  *  `commitGoalResult` refuses a payload that is not interchangeable JSON, and this terminal must commit
@@ -76,6 +77,7 @@ export class SpawnGoal {
   async loggedSpawnRefusal<T>(ctx: EpServeContext, serve: () => Promise<T>): Promise<T> {
     try { return await serve(); }
     catch (e) {
+      if (heldSeatDiagnosticReported(this.state, rejectionText(e))) throw e;
       const persona = (ctx.request.args as { name?: unknown } | undefined)?.name;
       console.error(oneLine(`! spawn request ${ctx.request.id} for persona "${String(persona ?? "")}" refused (${e instanceof EpEnvelopeError ? e.code : "error"}): ${rejectionText(e)}`));
       throw e;

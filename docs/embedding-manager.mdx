@@ -320,6 +320,15 @@ observation for the decision: the consuming CAS and the writers still apply thei
 consuming CAS pins the incarnation of the host process that runs the flight as the executor, never
 the auth plane's, because the two can restart independently.
 
+Since `@cotal-ai/auth` 0.185.1, hosts that call `authorizeDelegatedUserIntentAdmission` directly
+must supply a leader read through `resolvePluginChannelState`. Pass the method from the
+`AuthServiceHandle` for that space:
+`resolvePluginChannelState: authService.resolvePluginChannelState`. Launch admission calls it
+with the space to read the current plugin channel state from the leader before resolving read
+permissions. This release supports only the off state, but the callback must still read the
+leader rather than return a hard-coded `{ enabled: false }`. A failed read makes launch admission
+return `unavailable`. Hosts that only call `startAuthService` do not supply the callback.
+
 ### Host registration artifacts
 
 `platformControl.host` names that

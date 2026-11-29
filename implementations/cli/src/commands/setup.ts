@@ -49,7 +49,7 @@ import {
   type Presentation,
   type Report,
 } from "@cotal-ai/workspace";
-import { OFFICIAL_CLIENT_APPS, OFFICIAL_RUNTIMES, OFFICIAL_RUNTIME_TOOLS, extensionNames, materializeExtension } from "../ext-loader.js";
+import { OFFICIAL_CLIENT_APPS, OFFICIAL_RUNTIMES, OFFICIAL_RUNTIME_TOOLS, extensionNames, materializeExtension, nonReleaseCoreSkew } from "../ext-loader.js";
 import { agentSkillsHome, agentSkillsSkew, canonicalSkillsDir, installAgentSkills, validateAgentSkillsManifest, type AgentSkillsResult } from "../lib/agent-skills.js";
 import { cliVersion } from "../lib/version.js";
 import { seedWriterKind } from "../seed/paths.js";
@@ -73,7 +73,7 @@ import type { SetupStackStartResult } from "./setup-start.js";
 import { runtimeProviders } from "./runtimes.js";
 import { onInstanceId } from "../lib/control.js";
 import { signedInSpace } from "../lib/conversation-identity.js";
-import { addFromBundle, checkLocalSpace, checkSelfHostedSpace, recordLocalSpace, type LocalSpaceState, type SelfHostedSpace } from "./space-registration.js";
+import { addFromBundle, checkLocalSpace, checkSelfHostedSpace, projectRootKind, recordLocalSpace, type LocalSpaceState, type SelfHostedSpace } from "./space-registration.js";
 import { mkdirPrivate } from "../lib/private-directory.js";
 
 const ONBOARD_VERSION = "2";
@@ -302,7 +302,7 @@ async function runSkillsOnly(): Promise<void> {
 function destinationOf(value: string): Destination {
   if (value === "local" || value === "self-hosted") return value;
   if (value === "cloud")
-    throw new CommandFailure("refused", "UNSUPPORTED", "setup has no separate Cloud destination: a Cloud space is set up as a registered space", { remedy: "sign in with `cotal login`, which registers your Cloud spaces here (`cotal space` lists them), then run `cotal setup --destination self-hosted --space <name>`" });
+    throw new CommandFailure("refused", "UNSUPPORTED", "setup has no separate Cloud destination: a Cloud space is set up as a registered space", { remedy: "`cotal space` lists registered spaces. If your Cloud space is missing, sign in with `cotal login`. In your original setup command, replace `--destination cloud` with `--destination self-hosted`, use `--space <name>` for the registered space, and keep your other options. For scripted setup, include `--harness <connector>` and `--project <dir>` if missing" });
   throw localDiagnostic(usage(`--destination ${value} is not a destination: pass local or self-hosted`));
 }
 
@@ -316,8 +316,9 @@ function scriptedInputs(v: SetupValues, choices: readonly RuntimeChoice[]): Setu
     throw new MissingFlags(`setup asks nothing here, so every input is a flag: pass ${missing.map((flag) => `--${flag}`).join(", ")}`, remedy);
   }
   const project = resolve(v.project!);
-  const createProject = v.destination === "local" && v.yes === true && !existsSync(project);
-  if (!isDir(project) && !createProject) throw localDiagnostic(usage(`--project ${project} is not a directory`, "create the folder first, or pass an existing one"));
+  const kind = projectRootKind(project);
+  const createProject = kind === "missing" && v.destination === "local" && v.yes === true;
+  if (kind !== "directory" && !createProject) throw localDiagnostic(usage(`--project ${project} is not a directory`, kind === "missing" ? "create the folder first, or pass an existing one" : "pass an existing directory with --project"));
   return { destination: destinationOf(v.destination!), harness: v.harness!, runtimes: runtimeFlags(v.runtime ?? [], choices), project, createProject, space: v.space!, ...(v["connection-file"] === undefined ? {} : { connectionFile: v["connection-file"] }) };
 }
 
@@ -755,6 +756,18 @@ async function prepare(plan: SetupPlan, opts: { demo: boolean; interactive: bool
   if (narrate) await offerGlobalInstall(!opts.interactive);
 
   const failed = actions.failed ?? null;
+  const problems: Problem[] = [
+    ...(candidate.missing.length > 0
+      ? [{ message: candidate.unavailable ? `${candidate.value} is unavailable, so its own setup did not run` : `${candidate.value} needs ${candidate.missing.join(", ")} on PATH, so its own setup did not run`, remedy: `install or repair ${candidate.missing.join(", ")}, then run the same setup again` }]
+      : failed
+        ? [{ message: `${failed.title} did not finish (${failed.message})`, remedy: "fix it, then run the same setup again" }]
+        : []),
+    ...clients.problems,
+    ...runtimes.problems,
+  ];
+  const partial = problems.length === 0
+    ? undefined
+    : { message: `${problems.map((x) => x.message).join("; ")}; the rest is saved`, remedy: [...new Set(problems.map((x) => x.remedy))].join("; ") };
   const local = inputs.destination === "local" && spaceState !== "started";
   const launcher = opts.presentation === "json" ? displayCmd() : setupLauncher();
   const startup: SetupStartup = { requested: opts.start, requestedManagerInstanceId: opts.managerInstanceId ?? null, state: "not-requested", stackAttempted: false, stack: null, agent: null, joinedAt: null, failure: null };
@@ -769,22 +782,10 @@ async function prepare(plan: SetupPlan, opts: { demo: boolean; interactive: bool
     runtimes: runtimes.rows,
     written,
     startup,
-    next: candidate.missing.length > 0
-      ? { command: `install or repair ${candidate.missing.join(", ")}, then run the same setup again`, cwd: inputs.project }
+    next: partial
+      ? { command: partial.remedy, cwd: process.cwd() }
       : local ? { command: `${launcher} up`, cwd: inputs.project } : { command: `${launcher} spawn --space ${inputs.space}${opts.managerInstanceId ? ` --on ${opts.managerInstanceId}` : ""}`, cwd: null },
   };
-  const problems: Problem[] = [
-    ...(candidate.missing.length > 0
-      ? [{ message: candidate.unavailable ? `${candidate.value} is unavailable, so its own setup did not run` : `${candidate.value} needs ${candidate.missing.join(", ")} on PATH, so its own setup did not run`, remedy: `install or repair ${candidate.missing.join(", ")}, then run the same setup again` }]
-      : failed
-        ? [{ message: `${failed.title} did not finish (${failed.message})`, remedy: "fix it, then run the same setup again" }]
-        : []),
-    ...clients.problems,
-    ...runtimes.problems,
-  ];
-  const partial = problems.length === 0
-    ? undefined
-    : { message: `${problems.map((x) => x.message).join("; ")}; the rest is saved`, remedy: [...new Set(problems.map((x) => x.remedy))].join("; ") };
   if (partial && opts.start) startup.state = "preparation-incomplete";
   let start = opts.start && partial === undefined;
   if (!partial && !opts.start && !opts.configureOnly && opts.interactive) {
@@ -1282,7 +1283,13 @@ async function reconcileOtherConnectorSkills(
 export async function refreshConnectorInstalls(report?: (line: string) => void, selfUpdate = false): Promise<string[]> {
   const lines: string[] = [];
   const failures: string[] = [];
-  for (const connector of await setupConnectorSurface()) {
+  const names = [...new Set([...registry.all<Connector>("connector").map((c) => c.name), ...manifestExtensionNames("connector")])].sort();
+  for (const name of names) {
+    const connectorSkew = nonReleaseCoreSkew({ kind: "connector", name });
+    if (connectorSkew) { console.error(`! ${connectorSkew}`); continue; }
+    const connector = await materializeExtension<Connector>({ kind: "connector", name });
+    const setupSkew = connector.setup ? nonReleaseCoreSkew(connector.setup) : undefined;
+    if (setupSkew) { console.error(`! ${setupSkew}`); continue; }
     // Refresh owns installed state even when a harness executable disappeared. Its provider must
     // distinguish an absent integration from one it cannot update; availability must not hide it.
     const refresh = (await connectorSetupProvider(connector))?.refresh;
@@ -1355,15 +1362,20 @@ async function setUpClients(space: string, narrate: boolean, interactive: boolea
   return { ran, problems };
 }
 
-/** Run every installed client provider's refresh, so the entries an earlier setup wrote in each
- *  application run this cotal. `cotal update` calls it once the operator extensions are current, since
- *  a client provider ships in one. Returns one line per provider that declares a refresh; a refresh
- *  that fails throws. */
-export async function refreshClientInstalls(): Promise<string[]> {
+/** Refresh existing client entries after updating their provider extensions. Return completed refreshes.
+ * Without a failure handler, the first provider error stops the refresh. */
+export async function refreshClientInstalls(onFailure?: (problem: string) => void): Promise<string[]> {
   const lines: string[] = [];
   for (const name of extensionNames("client-setup")) {
-    const refresh = (await materializeExtension<ClientSetupProvider>({ kind: "client-setup", name })).refresh;
-    if (refresh) lines.push(`${refresh.title}: ${await refresh.run({ cotal: selfArgv() })}`);
+    const skew = nonReleaseCoreSkew({ kind: "client-setup", name });
+    if (skew) { console.error(`! ${skew}`); continue; }
+    try {
+      const refresh = (await materializeExtension<ClientSetupProvider>({ kind: "client-setup", name })).refresh;
+      if (refresh) lines.push(`${refresh.title}: ${await refresh.run({ cotal: selfArgv() })}`);
+    } catch (error) {
+      if (!onFailure) throw error;
+      onFailure(`${name}: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
   return lines;
 }
