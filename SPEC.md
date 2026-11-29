@@ -1366,6 +1366,13 @@ unstamped row, which the head-equality check denies. Rotating an incarnation's r
 exclusively a lifecycle barrier's job, never a bare re-mint. A bearer MAY carry a server-authored
 **view** claim, selected only by the exchange and re-authorized against the live grant ledger at
 every connect. The callout then mints the connection as that closed profile instead of `agent`.
+
+User bearer readers accept `ver: 1` and `ver: 2`. A version 2 bearer carries `act.agentUid`
+alongside `act.lifecycleUid` and MUST NOT carry `act.view`. The agent UID is `ag_` followed by 26
+lowercase base32 characters (`a-z2-7`). The agent UID is an identity reference, not proof of
+authority. The existing signature, lifetime and connect-time authority checks still apply.
+Malformed or unsupported bearer versions are refused. Issuers mint only `ver: 1` in this revision.
+
 Elevated views such as `admin`, `purger`, `channel-writer`, and `deployer` remain human-only. The
 narrowing `manager-caller` view MAY be minted by either the human or managed-agent exchange and is
 served on both exchange faces. It adds no capability beyond what §9 lists for it: the reads of a `spawn` actor's view, the

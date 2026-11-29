@@ -427,8 +427,9 @@ local `@cotal-ai/*` package upgrades once with `npm i -g cotal-ai@<version>` fol
 `cotal update`. A built-in or extension
 that passes is reported as verified. `cotal ext seed --force`
 remains the unconditional reinstall of the built-ins, and `cotal ext add <package>` of one extension.
-Each reinstall runs in an isolated child, so one failure cannot poison later replays. It then
-checks npm; after successful reconciliation, a newer binary is an informational notice with
+Before repairing the extension set, update lists the operator packages that need repair. If the
+set cannot be installed, update reports the reconciliation failure and does not promote the staged files.
+It then checks npm; after successful reconciliation, a newer binary is an informational notice with
 `cotal update --self` as the next command, not an automatic install. A refused update keeps its
 recovery guidance instead of suggesting another update that would meet the same refusal.
 Reconciliation refreshes installed ACP client integrations. If one client fails, the update still
