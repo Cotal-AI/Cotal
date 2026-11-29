@@ -1,5 +1,32 @@
 # @cotal-ai/manager
 
+## 0.185.3
+
+### Patch Changes
+
+- Updated dependencies [d8ecbea]
+- Updated dependencies [93503d4]
+- Updated dependencies [c7dc5ee]
+- Updated dependencies [d302c96]
+- Updated dependencies [23179fa]
+- Updated dependencies [d9833df]
+  - @cotal-ai/workspace@0.185.3
+  - @cotal-ai/core@0.185.3
+  - @cotal-ai/seat@0.185.3
+
+## 0.185.2
+
+### Patch Changes
+
+- 4e0a555: Let an existing local Manager launch agents when the interrupted update is proven to belong to a different Cotal installation.
+- Updated dependencies [4e0a555]
+- Updated dependencies [109b352]
+- Updated dependencies [5d4ad53]
+- Updated dependencies [003db70]
+  - @cotal-ai/workspace@0.185.2
+  - @cotal-ai/core@0.185.2
+  - @cotal-ai/seat@0.185.2
+
 ## 0.185.1
 
 ### Patch Changes

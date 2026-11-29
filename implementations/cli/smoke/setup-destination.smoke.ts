@@ -304,10 +304,10 @@ if (process.getuid && process.getuid() !== 0) {
     yes.status === 1 && /pass --destination, --harness, --project, --space/.test(yes.stderr) &&
     yes.stderr.includes("--destination <local|self-hosted> --harness <connector>") && !/^Usage$/m.test(yes.stderr), shown(yes));
   const cloud = await json(FULL("c1", dirs.cloud).map((a) => (a === "local" ? "cloud" : a)));
-  check("--destination cloud is UNSUPPORTED, exit 2, naming the self-hosted route after cotal login",
-    refused(cloud, 2, "UNSUPPORTED") && /no separate Cloud destination/.test(cloud.env?.error?.message ?? "") && /`cotal login`.*--destination self-hosted --space <name>/.test(cloud.env?.error?.remedy ?? ""), shown(cloud));
+  check("--destination cloud keeps the original setup options when correcting the destination",
+    refused(cloud, 2, "UNSUPPORTED") && /no separate Cloud destination/.test(cloud.env?.error?.message ?? "") && /If your Cloud space is missing, sign in with `cotal login`.*original setup command, replace `--destination cloud` with `--destination self-hosted`.*--space <name>.*keep your other options/.test(cloud.env?.error?.remedy ?? ""), shown(cloud));
   const cloudAlone = await json(["setup", "--destination", "cloud"]);
-  check("--destination cloud is refused as UNSUPPORTED before any missing input", refused(cloudAlone, 2, "UNSUPPORTED"), shown(cloudAlone));
+  check("--destination cloud alone names the missing scripted inputs without changing the refusal", refused(cloudAlone, 2, "UNSUPPORTED") && /--space <name>.*--harness <connector>.*--project <dir>/.test(cloudAlone.env?.error?.remedy ?? ""), shown(cloudAlone));
   const mars = await json(FULL("m1", dirs.mars).map((a) => (a === "local" ? "mars" : a)));
   check("an unknown destination is USAGE_INVALID", refused(mars, 1, "USAGE_INVALID") && /local or self-hosted/.test(mars.env?.error?.message ?? ""), shown(mars));
   const harness = await json(FULL("h1", dirs.harness, "nope"));

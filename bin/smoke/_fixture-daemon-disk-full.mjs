@@ -83,6 +83,7 @@ function run(args, expected, message) {
   assert.equal(result.status, expected, out);
   if (typeof message === "string") assert.ok(out.includes(message), out);
   else if (message) assert.match(out, message);
+  return result.stdout;
 }
 
 function exhaust(mount) {
@@ -174,8 +175,11 @@ async function managerCell() {
   const expectSignInRefusal = reply => {
     assert.equal(reply.ok, true, JSON.stringify(reply));
     assert.equal(reply.result.state, "refused");
+    assert.equal(reply.result.startupFailure, "sign-in-required");
     assert.match(reply.result.reason, /has no sign-in for this space's provider/);
-    assert.equal(JSON.parse(readFileSync(file, "utf8")).reason, reply.result.reason);
+    const saved = JSON.parse(readFileSync(file, "utf8"));
+    assert.equal(saved.reason, reply.result.reason);
+    assert.equal(saved.startupFailure, "sign-in-required");
   };
   expectSignInRefusal(await start());
   const before = snapshot(file);
@@ -184,11 +188,24 @@ async function managerCell() {
   assert.deepEqual(await start(), { v: 1, id: "probe", ok: false, error: { code: "OPERATION_FAILED", message: multiMessage } });
   assert.deepEqual(snapshot(file), before);
   assert.equal((await status()).diskFull, true, "free blocks do not clear inode exhaustion");
+  const json = JSON.parse(run(["status", "--json"], 0)).result;
+  assert.equal(json.pid, daemon.pid);
+  assert.equal(json.diskFull, true);
+  assert.deepEqual(json.managers.map(({ space, state, startupFailure }) => [space, state, startupFailure]), [[space, "refused", "sign-in-required"]]);
+  const plain = run(["status", "--plain"], 0);
+  assert.equal([...plain.matchAll(/^\s*Disk:\s+full\. Free up space on this computer\. Cotal continues by itself once there is room\.$/gm)].length, 1, plain);
+  assert.equal([...plain.matchAll(/^Manager: disk-full-smoke$/gm)].length, 1, plain);
+  assert.match(plain, /Last observed state:\s+refused/);
+  assert.match(plain, /Last refusal:\s+the daemon has no sign-in for this space's provider/);
+  assert.match(plain, /Next:\s+.*daemon login/);
   rmSync(inodes, { recursive: true });
   expectSignInRefusal(await start());
   assert.notEqual(statSync(file).ino, inode, "retry published a new refusal record");
-  assert.equal((await status()).diskFull, undefined);
-  console.log("  ✓ configured Manager start reports inode ENOSPC despite free blocks, then saves its refusal");
+  const recovered = JSON.parse(run(["status", "--json"], 0)).result;
+  assert.equal(recovered.pid, daemon.pid);
+  assert.equal(recovered.diskFull, undefined);
+  assert.equal(recovered.managers[0].startupFailure, "sign-in-required");
+  console.log("  ✓ inode ENOSPC keeps the Disk row and typed Manager refusal together, then the same daemon recovers");
 }
 
 await waitReady();

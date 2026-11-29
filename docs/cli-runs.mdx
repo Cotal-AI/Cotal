@@ -106,7 +106,7 @@ its budget may miss it again. `cotal run --page --on <instance>` reads one page.
 `--plain`, so that flag is not kept. `--creds` prints as `<file>`.
 A server address that carries credentials is left out. When no manager answered before
 the request went out, or none was subscribed to receive it, the verb refuses `TARGET_UNAVAILABLE`,
-exit 2.
+exit 2. The suggested read checks the same space and broker in the requested format. With `--on`, it checks only that Manager.
 `resume` asks the manager to take an existing run back and continue it from its step journal; the
 source is the recorded program, so no `--file` is taken. Supplying it refuses `USAGE_INVALID`
 (exit 1) before mesh preparation, with a JSON refusal under `--json`; omit `--file` to resume the

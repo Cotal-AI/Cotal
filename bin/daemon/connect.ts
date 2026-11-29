@@ -83,7 +83,7 @@ const SENTENCE = {
 
 /** Check readiness for `space`. `home` is the machine home where the stock session and the daemon's
  *  own state live. */
-export async function connectCheck(space: string, home: string = homeCotalDir(), signal?: AbortSignal, observe?: ObserveDiskFull): Promise<ConnectCheckResult> {
+export async function connectCheck(space: string, home: string = homeCotalDir(), signal?: AbortSignal, observeRefusal?: (cause: "sign-in-required" | "permission-denied") => void, observe?: ObserveDiskFull): Promise<ConnectCheckResult> {
   signal?.throwIfAborted();
   const entry = findMesh(space);
   if (!entry) {
@@ -117,6 +117,7 @@ export async function connectCheck(space: string, home: string = homeCotalDir(),
     if (e instanceof IdpSessionRejectedError) return { outcome: "not-signed-in", space, message: SENTENCE["not-signed-in"],
       remedy: `run ${codeSpan(daemonCommandCopy("login", home, [["--idp", ua.idp.url]]))}` };
     if (e instanceof IdpUnreachableError) return { outcome: "unreachable", space, message: "the space's sign-in provider could not be reached" };
+    if ((e as { httpStatus?: number } | null)?.httpStatus === 403) observeRefusal?.("sign-in-required");
     return { outcome: "refused", space, message: "the space's sign-in provider gave an answer the daemon cannot use" };
   }
 
@@ -129,6 +130,7 @@ export async function connectCheck(space: string, home: string = homeCotalDir(),
   } catch (e) {
     const status = (e as { httpStatus?: number }).httpStatus;
     if (status === 404) return { outcome: "unsupported-by-space", space, message: SENTENCE["unsupported-by-space"] };
+    if (status === 401 || status === 403) observeRefusal?.(status === 401 ? "sign-in-required" : "permission-denied");
     if (status === undefined && (e as { outcome?: string }).outcome === "not-executed" && /did not return a response/.test((e as Error).message))
       return { outcome: "unreachable", space, message: SENTENCE.unreachable };
     return { outcome: "refused", space, message: SENTENCE.refused };

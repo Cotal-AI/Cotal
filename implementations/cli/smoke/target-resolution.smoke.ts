@@ -30,7 +30,7 @@
  * Run: pnpm smoke:target-resolution
  */
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { jetstreamManager } from "@nats-io/jetstream";
@@ -230,8 +230,8 @@ const QUESTION = "Which one?";
     }
     const typo = run(["endpoint", "describe", "manager", "--space", "space-typo", "--json"], root);
     const typoError = envelope(typo)?.error;
-    check("endpoint describe names an unknown explicit space and points to the space list",
-      typo.status === 2 && typoError?.code === "TARGET_NOT_FOUND" && typoError.message.includes('"space-typo"') && typoError.remedy?.includes("`cotal space`"), shown(typo));
+    check("endpoint describe names an unknown explicit space and keeps JSON on the space-list retry",
+      typo.status === 2 && typoError?.code === "TARGET_NOT_FOUND" && typoError.message.includes('"space-typo"') && typoError.remedy?.includes("`cotal space --json`"), shown(typo));
     for (const space of ["beta", "gamma"]) {
       const picked = run(["who", "--plain", "--space", space], root);
       check(`the exact roster read for ${space} succeeds without choosing a default`, picked.status === 0 && picked.stdout.startsWith(`Mesh: ${space}\n`) && getCurrent() === undefined, shown(picked));
@@ -449,11 +449,28 @@ const QUESTION = "Which one?";
     check("an intact selection names the prepared space and refuses instead of reading the running one",
       selected.status === 0 && stopped.status === 2 && envelope(stopped)?.error?.code === "TARGET_UNAVAILABLE" && envelope(stopped)?.target?.space === "planned", shown(stopped));
 
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      const adopted = `${pointer}.adopted`;
+      for (const file of [pointer, adopted]) {
+        if (file === adopted) writeFileSync(adopted, "planned", { mode: 0o600, flag: "wx" });
+        chmodSync(file, 0);
+        try {
+          const denied = run(["who", "--json"]), error = envelope(denied)?.error;
+          check(`permission denial on the ${file === pointer ? "selection" : "adoption marker"} preserves the target instead of offering to clear it`, denied.status === 2 && error?.code === "PERMISSION_DENIED" && error.remedy?.includes("read access") && error.remedy.includes(file) && !error.remedy.includes("--clear") && envelope(denied)?.target?.file === file, shown(denied));
+          const pinned = run(["models", "--on", "fixture-host", "--harness", "pi", "--json"]), pinError = envelope(pinned)?.error;
+          check("a named Manager reports the unreadable selection before judging the pin", pinned.status === 2 && pinError?.code === "PERMISSION_DENIED" && pinError.remedy === error?.remedy && envelope(pinned)?.target?.file === file, shown(pinned));
+        } finally { chmodSync(file, 0o600); }
+        check("restoring selection access recovers the intended space", readFileSync(file, "utf8").trim() === "planned" && getCurrent() === "planned");
+      }
+      rmSync(adopted);
+    }
     writeFileSync(pointer, "");
     const use = run(["use", "--plain"]), who = run(["who", "--plain"]);
     check("bare who and use give the same refusal for an empty selection, without a roster",
       use.status === 1 && who.status === 1 && who.stdout === "" && who.stderr === use.stderr &&
       who.stderr.includes(`${pointer} is empty`) && who.stderr.includes("SCHEMA_INVALID") && who.stderr.includes("`cotal use --clear`"), shown(who));
+    const pinnedEmpty = run(["models", "--on", "fixture-host", "--json"]);
+    check("a named Manager lookup reports an empty selection as damaged", pinnedEmpty.status === 1 && envelope(pinnedEmpty)?.error?.code === "SCHEMA_INVALID" && envelope(pinnedEmpty)?.target?.file === pointer, shown(pinnedEmpty));
     const show = run(["space", "show", "--plain"]);
     check("bare space show outside a project gives the same refusal as use for an empty selection",
       show.status === 1 && show.stdout === "" && show.stderr === use.stderr, shown(show));

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type { createAccountComputer } from "./account.js";
 import type { createAccountReconciler } from "./account-reconcile.js";
 import { diskFullRefusal, writeFailureFolder, type ObserveDiskFull } from "./disk-state.js";
-import { NON_USER_AUTH_MESSAGE, NON_USER_AUTH_REMEDY } from "./guidance.js";
+import { missingSpaceRemedy, NON_USER_AUTH_MESSAGE, NON_USER_AUTH_REMEDY } from "./guidance.js";
 import type { createHostedManagers } from "./manager.js";
 import type { DaemonRequest, ServiceConnectionResult } from "./protocol.js";
 import type { createServiceConnections } from "./service.js";
@@ -22,7 +22,7 @@ type Dependencies = {
 export async function serviceRequest({ op, space }: Request, { home, services, managers, account, reconciler, observeDiskFull }: Dependencies): Promise<ServiceConnectionResult> {
   const notRegistered = {
     space, state: "not-registered" as const, message: `Space ${space} is not registered on this machine.`,
-    remedy: "Check the space name or run `cotal space` to list registered spaces.",
+    remedy: missingSpaceRemedy(home),
   };
   const run = async (): Promise<ServiceConnectionResult> => {
     if (op === "service-status") return services.status(space);

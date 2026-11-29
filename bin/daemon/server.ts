@@ -384,8 +384,8 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
         managerResult(() => req.op === "manager-start" ? managers.start(req.space) : req.op === "manager-repair-cleanup" ? managers.repairCleanup(req.space) : managers.refresh(req.space));
         return;
       }
-      if (req.op === "managers-stop") {
-        managerResult(async () => { await Promise.all(managers.all().map((manager) => managers.disconnect(manager.space))); return status(); });
+      if (req.op === "managers-stop" || req.op === "connectors-repair") {
+        managerResult(async () => { if (req.op === "connectors-repair") await managers.repairConnectors(); else await Promise.all(managers.all().map((manager) => managers.disconnect(manager.space))); return status(); });
         return;
       }
       if (req.op === "managers-prepare-restart" || req.op === "managers-abort-restart") {
@@ -452,7 +452,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
         return;
       }
       if (req.op === "connect-check") {
-        replyTask(connectCheck(req.space, machineHome, undefined, observeDiskFull).catch((error: unknown): ConnectCheckResult => {
+        replyTask(connectCheck(req.space, machineHome, undefined, undefined, observeDiskFull).catch((error: unknown): ConnectCheckResult => {
             observeRequest(error, req.space);
             return { outcome: "refused", space: req.space, message: isDiskFull(error) ? diskFullRefusal(req.op).message : "the daemon could not complete the check" };
           })

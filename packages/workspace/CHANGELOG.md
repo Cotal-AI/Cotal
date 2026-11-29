@@ -1,5 +1,27 @@
 # @cotal-ai/workspace
 
+## 0.185.3
+
+### Patch Changes
+
+- d8ecbea: Report malformed extension contributions as damaged inventory instead of listing unnamed contributions or returning an unknown error. Older inventories that record only command names remain supported.
+- 93503d4: Report a missing or invalid extension version as a damaged inventory entry. Listing extensions no longer blames the installed package for a missing version in the inventory.
+- c7dc5ee: When this account cannot read its saved preferences, the CLI tells you to restore read access instead of suggesting you remove the file. The diagnostic stays local.
+- d302c96: When this account cannot list the prepared spaces folder, the CLI asks you to restore directory access instead of suggesting you remove a record.
+- 23179fa: When your account cannot list the mesh registry directory, the CLI tells you to restore directory access. It no longer suggests removing an intact registry.
+- d9833df: When this account cannot read its saved space selection or adoption marker, the CLI tells you to restore read access so you can keep using the same selection.
+- @cotal-ai/core@0.185.3
+
+## 0.185.2
+
+### Patch Changes
+
+- 4e0a555: Let an existing local Manager launch agents when the interrupted update is proven to belong to a different Cotal installation.
+- 109b352: Use the same npm selection for update checks and connector setup, and keep the daemon's update schedule running if npm is unavailable.
+- 5d4ad53: Report a Manager read's native failed precondition as a refusal. A missing service registry now gives roster callers exit 2 and keeps the broker diagnosis instead of returning a generic operation failure.
+- Updated dependencies [003db70]
+  - @cotal-ai/core@0.185.2
+
 ## 0.185.1
 
 ### Patch Changes

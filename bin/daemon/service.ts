@@ -32,7 +32,7 @@
  * or provider text leaves this module; every message is fixed text.
  */
 import { dirname, join } from "node:path";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import {
   CotalEndpoint, authorizeGuestServeGrant, compileContract, resolveAuthProvider, serveAuthenticityOf, serveEndpoint,
@@ -41,7 +41,7 @@ import {
 } from "@cotal-ai/core";
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
 import { codeSpan, FsSecretStore, findMesh, homeCotalDir, spaceSegment, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
-import { DAEMON_REGISTRATION, daemonRegisterFile, daemonWitness, registerDaemon } from "./register.js";
+import { DAEMON_REGISTRATION, daemonWitness, registerDaemon, storedServiceState } from "./register.js";
 import { ACCOUNT_MISMATCH_MESSAGE } from "./connect.js";
 import type { RegisterResult, ServiceConnectionResult, ServiceConnectionState } from "./protocol.js";
 import { daemonCommandCopy } from "./guidance.js";
@@ -189,7 +189,7 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
 
   const result = (space: string): ServiceConnectionResult => {
     const l = live.get(space);
-    const state = l?.state ?? (existsSync(daemonRegisterFile(space, home)) ? "disconnected" : "not-requested");
+    const state = l?.state ?? storedServiceState(space, home);
     const remedy = state === "not-requested" ? `run ${codeSpan(daemonCommandCopy("register", home, [["--space", space]]))} first`
       : state === "not-signed-in" ? l?.remedy : undefined;
     return { space, state, message: SENTENCE[state], ...(l?.instanceId ? { instanceId: l.instanceId } : {}),
@@ -305,7 +305,8 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
     const signal = l.abort.signal;
     live.set(space, l);
 
-    if (!existsSync(daemonRegisterFile(space, home))) { l.state = "not-requested"; return result(space); }
+    const stored = storedServiceState(space, home);
+    if (stored !== "disconnected") { l.state = stored; return result(space); }
     const entry = findMesh(space);
     if (!entry || entry.mode !== "user" || !entry.userAuth) { l.state = entry ? "unsupported" : "not-registered"; return result(space); }
     const w = await daemonWitness(space, home, signal, observe);
