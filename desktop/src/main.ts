@@ -12,7 +12,7 @@ import { icon, type Icon } from "./icons";
 import { consents, failedDetail, readPlan, reinstallNeeded, renderRepair, resultNotice, resultSteps, signInNeeded, updateNeeded, type RepairPlanView, type RepairResultView } from "./repair";
 import { reportFirstPaint } from "./first-paint";
 import { servicePowerUnconfirmed, stopOutcomeView } from "./model";
-import { bindServiceManagement, clearServiceReview, renderServiceManagement, servicePowerShown } from "./service-manage";
+import { bindServiceManagement, clearServiceReview, readServiceLines, renderServiceManagement, servicePowerShown, type ServiceLine } from "./service-manage";
 import "./style.css";
 import "./components.css";
 
@@ -246,7 +246,7 @@ async function openInstaller(): Promise<void> {
 }
 let dismissedUpdate = localStorage.getItem("dismissed-update") ?? undefined;
 let trayUpdate: string | undefined;
-let stopNames: string[] | undefined;
+let stopNames: ServiceLine[] | undefined;
 let stopRefusal: ReturnType<typeof stopOutcomeView>;
 let stopReviewGeneration = 0;
 let servicePowerUnknown: "stop" | "start" | undefined;
@@ -1574,13 +1574,13 @@ function selectView(id: typeof viewTabs[number]): void {
   if (changed && id === "view-connection" && !busy && (problem === "NO_AVAILABLE_CONNECTOR" || applicationRefusals.has(selectedSpace()))) void refresh();
   if (settingsOpen && appUpdaterConfigured()) void readAutoUpdates().then(renderSettings);
 }
-async function stopBackgroundService(names?: readonly string[]): Promise<void> {
-  if (busy || loginActive || setupActive || appApplyRunning || servicePowerUnknown === "stop" || !names && serviceStatus?.state !== "ready") return;
+async function stopBackgroundService(lines?: readonly ServiceLine[]): Promise<void> {
+  if (busy || loginActive || setupActive || appApplyRunning || servicePowerUnknown === "stop" || !lines && serviceStatus?.state !== "ready") return;
   clearServiceReview();
   selectView("view-settings");
   const review = stopReviewGeneration;
   await action(async () => {
-    const body: Request = names ? { op: "stop", confirm: true, agents: names } : { op: "stop" };
+    const body: Request = lines ? { op: "stop", confirm: true, agents: lines.map((line) => line.id) } : { op: "stop" };
     clearStopReview();
     let result: Record<string, unknown> | undefined;
     try { result = await request(body); }
@@ -1601,10 +1601,11 @@ async function stopBackgroundService(names?: readonly string[]): Promise<void> {
         return;
       }
     }
-    if (result?.state === "needs-confirm" && Array.isArray(result.agents) && result.agents.length && result.agents.every((name): name is string => typeof name === "string" && name.length > 0 && name.length <= 256)) {
+    const next = result?.state === "needs-confirm" ? readServiceLines(result.lines ?? result.agents) : undefined;
+    if (next?.length) {
       if (review !== stopReviewGeneration) return;
-      stopNames = [...result.agents];
-      el("service-confirm-agents").replaceChildren(...stopNames.map(name => Object.assign(document.createElement("li"), { textContent: name })));
+      stopNames = next;
+      el("service-confirm-agents").replaceChildren(...stopNames.map(line => Object.assign(document.createElement("li"), { textContent: line.label })));
       el<HTMLDetailsElement>("service-log").open = false;
       renderSettings(); el("service-confirm-title").focus();
       return;

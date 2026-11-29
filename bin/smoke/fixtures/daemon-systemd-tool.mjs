@@ -65,11 +65,20 @@ if (basename(process.argv[1]) === "loginctl") {
   else if (requested.length) { for (const key of requested) if (key in fields) console.log(`${key}=${fields[key]}`); }
   else console.log(`Id=${unit}\nLoadState=loaded\nFragmentPath=${fields.FragmentPath}\nDropInPaths=${fields.DropInPaths}\nNeedDaemonReload=${fields.NeedDaemonReload}`);
 } else {
-  operation = ["daemon-reload", "enable", "disable", "start", "stop"].find((op) => args.includes(op));
+  operation = ["daemon-reload", "enable", "disable", "start", "stop", "restart"].find((op) => args.includes(op));
   if (!operation || (operation !== "daemon-reload" && !context.units.includes(args.at(-1)))) process.exit(89);
   if (operation === "daemon-reload" && context.failDaemonReload) {
     appendFileSync(context.calls, JSON.stringify({ operation }) + "\n");
     process.exit(1);
+  }
+  if (operation === "enable" && context.failEnable) {
+    appendFileSync(context.calls, JSON.stringify({ operation }) + "\n");
+    process.exit(1);
+  }
+  if (operation === "restart" && (context.failRestart || context.killOnRestart)) {
+    appendFileSync(context.calls, JSON.stringify({ operation }) + "\n");
+    if (context.killOnRestart) { try { process.kill(process.ppid, "SIGKILL"); } catch { /* the caller is already gone */ } }
+    process.exit(context.failRestart ? 1 : 0);
   }
   if (operation === "enable" || operation === "disable") rememberFileState(operation === "enable" ? "enabled" : "disabled");
   if (operation === "stop" && context.failStop) {

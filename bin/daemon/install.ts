@@ -1272,7 +1272,8 @@ export interface MoveResult {
 
 /** Stop it, disable autostart, erase its service records under lifetime exclusion, remove the unit
  *  and receipt, and reload the user manager (on macOS and Windows, the adapter's deregistration). */
-export async function applyUninstall(paths: DaemonPaths, daemonHome: string | undefined): Promise<UninstallResult> {
+export async function applyUninstall(paths: DaemonPaths, daemonHome: string | undefined, lockHeld = false): Promise<UninstallResult> {
+  if (lockHeld) return applyUninstallUnlocked(paths, daemonHome);
   const lock = process.platform === "darwin" || process.platform === "linux" ? await acquireLockAsync(join(paths.state, "service-repair.lock")) : undefined;
   try { return await applyUninstallUnlocked(paths, daemonHome); }
   finally { lock?.release(); }

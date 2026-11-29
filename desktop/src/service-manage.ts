@@ -2,17 +2,63 @@
  *  A failure is one sentence and one button. Nothing here is a command or a path. */
 import { DaemonRefusal, forTerminal, type Request } from "./model";
 
+export interface ServiceLine {
+  readonly id: string;
+  readonly label: string;
+  readonly kind: "agent" | "host";
+}
+
 export interface ServicePortrait {
   readonly availability: "running" | "stopped" | "absent" | "unknown";
   readonly version: string | null;
   readonly kind: "app" | "cli" | null;
   readonly own: boolean;
+  /** False when the installation could not be read. `own` is then not a claim. */
+  readonly identityKnown?: boolean;
   readonly agents: readonly string[] | null;
+  readonly lines?: readonly ServiceLine[] | null;
 }
 
 export type ServiceFix = "check" | "start" | "setup" | "repair";
 
+export function readServiceLines(value: unknown): ServiceLine[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const lines: ServiceLine[] = [];
+  for (const item of value) {
+    if (typeof item === "string") {
+      if (!shownLabel(item)) return undefined;
+      lines.push({ id: item, label: item, kind: item.endsWith("'s agent host") ? "host" : "agent" });
+      continue;
+    }
+    if (!item || typeof item !== "object") return undefined;
+    const row = item as { id?: unknown; label?: unknown; kind?: unknown };
+    if (typeof row.id !== "string" || row.id.length === 0 || row.id.length > 512 || !shownLabel(row.label)) return undefined;
+    if (row.kind !== "agent" && row.kind !== "host") return undefined;
+    lines.push({ id: row.id, label: row.label as string, kind: row.kind });
+  }
+  return lines;
+}
+
+function shownLabel(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 256 && !value.includes("\n");
+}
+
+/** What Restart says. An agent host starts again with the service. An agent does not. */
+export function restartAsk(lines: readonly Pick<ServiceLine, "kind">[]): string {
+  const hosts = lines.some(line => line.kind === "host");
+  const agents = lines.some(line => line.kind !== "host");
+  if (hosts && agents) return "These agents stop, and you'll need to start them again. These agent hosts stop, and they start again with the background service:";
+  if (hosts) return "These agent hosts stop, and they start again with the background service:";
+  return "These agents stop, and you'll need to start them again:";
+}
+
+/** The first unreadable-agent press checks again. The same result then offers Repair. */
+export function nextAgentFix(fix: ServiceFix | null, rechecked: boolean): ServiceFix | null {
+  return fix === "check" && rechecked ? "repair" : fix;
+}
+
 export function servicePortraitCopy(portrait: ServicePortrait): { line: string; agents: string | null; names: readonly string[]; fix: ServiceFix | null } {
+  if (portrait.identityKnown === false) return { line: "We couldn't tell what set it up.", agents: null, names: [], fix: "repair" };
   if (portrait.availability === "absent") return { line: "No background service is set up.", agents: null, names: [], fix: "setup" };
   if (portrait.availability === "unknown") return { line: "The background service could not be read.", agents: null, names: [], fix: "repair" };
   const state = portrait.availability === "running" ? "Running" : "Stopped";
@@ -44,12 +90,20 @@ const ASK = {
 function readPortrait(result: Record<string, unknown>): ServicePortrait {
   const availability = result.availability;
   if (availability !== "running" && availability !== "stopped" && availability !== "absent" && availability !== "unknown") throw new Error("The background service reply is unsupported.");
-  if (availability === "absent") return { availability, version: null, kind: null, own: false, agents: [] };
+  if (result.identityKnown === false) return { availability: "unknown", version: null, kind: null, own: false, identityKnown: false, agents: null, lines: null };
+  if (availability === "absent") return { availability, version: null, kind: null, own: false, identityKnown: true, agents: [], lines: [] };
   const version = typeof result.version === "string" && /^\d+\.\d+\.\d+$/.test(result.version) ? result.version : null;
   const kind = result.kind === "app" || result.kind === "cli" ? result.kind : null;
-  const agents = result.agents === null ? null : Array.isArray(result.agents) && result.agents.every((name) => typeof name === "string" && name.length > 0 && name.length <= 256 && !name.includes("\n")) ? result.agents : null;
+  const agents = result.agents === null ? null : Array.isArray(result.agents) && result.agents.every((name) => shownLabel(name)) ? result.agents as string[] : null;
   if (result.agents !== null && agents === null) throw new Error("The background service reply is unsupported.");
-  return { availability, version, kind, own: result.own === true, agents };
+  const lines = result.lines === undefined ? agents?.map((label) => ({ id: label, label, kind: label.endsWith("'s agent host") ? "host" as const : "agent" as const })) ?? null : result.lines === null ? null : readServiceLines(result.lines);
+  if (result.lines !== undefined && result.lines !== null && lines === undefined) throw new Error("The background service reply is unsupported.");
+  return { availability, version, kind, own: result.own === true, identityKnown: true, agents, lines: lines ?? null };
+}
+
+function shownLines(current: ServicePortrait): ServiceLine[] {
+  if (current.lines?.length) return [...current.lines];
+  return servicePortraitCopy(current).names.map((label) => ({ id: label, label, kind: label.endsWith("'s agent host") ? "host" as const : "agent" as const }));
 }
 
 type Deps = {
@@ -66,10 +120,11 @@ type Deps = {
 
 let deps: Deps | undefined;
 let portrait: ServicePortrait | undefined;
-let review: { op: "restart" | "remove-service"; names: string[] } | undefined;
+let review: { op: "restart" | "remove-service"; lines: ServiceLine[] } | undefined;
 let outcome: { sentence: string; label: string; fix: ServiceFix | null } | undefined;
 let loading = false;
 let shown = false;
+let agentRechecked = false;
 
 const node = <T extends HTMLElement>(id: string): T => {
   const found = document.getElementById(id);
@@ -79,7 +134,7 @@ const node = <T extends HTMLElement>(id: string): T => {
 
 function paint(): void {
   const copy = portrait ? servicePortraitCopy(portrait) : { line: loading ? "Checking the background service\u2026" : "", agents: null, names: [] as readonly string[], fix: null as ServiceFix | null };
-  const fix = outcome ? outcome.fix : review ? null : copy.fix;
+  const fix = outcome ? outcome.fix : review ? null : nextAgentFix(copy.fix, agentRechecked);
   const label = outcome ? outcome.label : fix === "setup" ? "Set up again" : fix === "check" ? "Check again" : fix === "repair" ? "Repair" : "";
   node("service-portrait").textContent = outcome?.sentence || copy.line;
   node("service-agents").textContent = outcome || review ? "" : copy.agents ?? "";
@@ -91,10 +146,10 @@ function paint(): void {
   if (review) {
     const ask = ASK[review.op];
     node("service-manage-title").textContent = ask.title;
-    node("service-manage-copy").textContent = ask.copy;
+    node("service-manage-copy").textContent = review.op === "restart" ? restartAsk(review.lines) : ask.copy;
     node("service-manage-confirm").textContent = ask.confirm;
     const listed = node("service-manage-agents");
-    listed.replaceChildren(...review.names.map((name) => Object.assign(document.createElement("li"), { textContent: name })));
+    listed.replaceChildren(...review.lines.map((line) => Object.assign(document.createElement("li"), { textContent: line.label })));
   }
   const busy = deps?.busy() === true;
   node<HTMLButtonElement>("restart-service").hidden = asking || fix !== null;
@@ -113,8 +168,8 @@ function paint(): void {
 
 /** Stop and Start for this panel. Undefined until the portrait has been read. */
 export function servicePowerShown(): { stop: boolean; start: boolean } | undefined {
-  if (!portrait || review || outcome?.fix) return portrait ? { stop: false, start: false } : undefined;
-  const manageable = portrait.own && portrait.kind !== null && (portrait.availability === "running" || portrait.availability === "stopped");
+  if (!portrait || review || outcome?.fix || nextAgentFix(servicePortraitCopy(portrait).fix, agentRechecked)) return portrait ? { stop: false, start: false } : undefined;
+  const manageable = portrait.own && portrait.kind !== null && portrait.identityKnown !== false && (portrait.availability === "running" || portrait.availability === "stopped");
   return { stop: manageable && portrait.availability === "running", start: manageable && portrait.availability === "stopped" };
 }
 
@@ -136,6 +191,7 @@ async function load(): Promise<void> {
   paint();
   try {
     portrait = readPortrait(await deps.request({ op: "service" }));
+    if (portrait.agents !== null) agentRechecked = false;
     shown = true;
   } catch (error) {
     portrait = undefined;
@@ -143,13 +199,14 @@ async function load(): Promise<void> {
   } finally { loading = false; paint(); }
 }
 
-function acceptedNames(result: Record<string, unknown>): string[] | undefined {
-  return result.state === "needs-confirm" && Array.isArray(result.agents) && result.agents.every((name) => typeof name === "string" && name.length > 0 && name.length <= 256) ? result.agents : undefined;
+function acceptedLines(result: Record<string, unknown>): ServiceLine[] | undefined {
+  if (result.state !== "needs-confirm") return undefined;
+  return readServiceLines(result.lines ?? result.agents);
 }
 
 async function perform(fix: ServiceFix): Promise<void> {
   if (!deps) return;
-  if (fix === "check") { outcome = undefined; shown = false; await load(); return; }
+  if (fix === "check") { outcome = undefined; agentRechecked = true; shown = false; await load(); return; }
   outcome = undefined;
   if (fix === "start") await deps.start();
   else if (fix === "setup") await deps.setup();
@@ -158,11 +215,11 @@ async function perform(fix: ServiceFix): Promise<void> {
   if (fix !== "repair") await load();
 }
 
-async function submit(op: "restart" | "remove-service", names?: readonly string[]): Promise<void> {
+async function submit(op: "restart" | "remove-service", lines?: readonly ServiceLine[]): Promise<void> {
   if (!deps) return;
   deps.clearStop();
   await deps.action(async () => {
-    let pending: Request | undefined = names ? { op, confirm: true, agents: names } : { op };
+    let pending: Request | undefined = lines ? { op, confirm: true, agents: lines.map((line) => line.id) } : { op };
     let retriedEmpty = false;
     let result: Record<string, unknown> | undefined;
     while (pending) {
@@ -177,7 +234,7 @@ async function submit(op: "restart" | "remove-service", names?: readonly string[
         paint();
         return;
       }
-      const next = acceptedNames(result);
+      const next = acceptedLines(result);
       if (next && !next.length && op === "restart" && !retriedEmpty) {
         retriedEmpty = true;
         review = undefined;
@@ -187,7 +244,7 @@ async function submit(op: "restart" | "remove-service", names?: readonly string[
         continue;
       }
       if (next?.length) {
-        review = { op, names: next };
+        review = { op, lines: next };
         outcome = undefined;
         paint();
         node("service-manage-title").focus();
@@ -221,22 +278,22 @@ export function renderServiceManagement(settingsOpen: boolean): void {
 export function bindServiceManagement(next: Deps): void {
   deps = next;
   node("restart-service").addEventListener("click", () => {
-    const names = portrait ? servicePortraitCopy(portrait).names : [];
-    if (names.length) { next.clearStop(); review = { op: "restart", names: [...names] }; outcome = undefined; paint(); node("service-manage-title").focus(); return; }
+    const lines = portrait ? shownLines(portrait) : [];
+    if (lines.length) { next.clearStop(); review = { op: "restart", lines }; outcome = undefined; paint(); node("service-manage-title").focus(); return; }
     void submit("restart");
   });
   node("remove-service").addEventListener("click", () => {
-    const names = portrait ? servicePortraitCopy(portrait).names : [];
+    const lines = portrait ? shownLines(portrait) : [];
     next.clearStop();
-    review = { op: "remove-service", names: [...names] };
+    review = { op: "remove-service", lines };
     outcome = undefined;
     paint();
     node("service-manage-title").focus();
   });
-  node("service-manage-confirm").addEventListener("click", () => { if (review) void submit(review.op, review.names); });
+  node("service-manage-confirm").addEventListener("click", () => { if (review) void submit(review.op, review.lines); });
   node("service-manage-cancel").addEventListener("click", () => { review = undefined; paint(); node("restart-service").focus(); });
   node("service-manage-action").addEventListener("click", () => {
-    const fix = outcome?.fix ?? (portrait ? servicePortraitCopy(portrait).fix : null);
+    const fix = outcome?.fix ?? (portrait ? nextAgentFix(servicePortraitCopy(portrait).fix, agentRechecked) : null);
     if (fix) void next.action(() => perform(fix));
   });
   document.getElementById("start-service")?.addEventListener("click", () => {

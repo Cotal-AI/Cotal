@@ -10,7 +10,7 @@ import { normalizeIdpUrl } from "@cotal-ai/auth";
 import { daemonConnectionLost, loginViaDaemon, updateViaDaemon, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal } from "./endpoint.js";
 import { applyInstall, installationOwner, installedDaemonIdentity, personStopped, planUninstall, preflightInstalledDaemon, startInstalled, stopInstalled } from "./install.js";
-import { manageDesktopService, runningAgentNames } from "./service-manage.js";
+import { manageDesktopService, runningAgentNames, type ServiceLine } from "./service-manage.js";
 import { nativeDaemonLog, previousNativeDaemonLog } from "./native-log.js";
 import { encode, isAgentLifecycleUid, isDaemonSpaceName, type AgentRowRequest, type DaemonResponse } from "./protocol.js";
 import { runSetup } from "./setup.js";
@@ -99,19 +99,19 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
   }
   if (o.op === "stop") {
     if (o.confirm !== undefined && o.confirm !== true) throw new Error("invalid stop confirmation");
-    if (o.agents !== undefined && (!Array.isArray(o.agents) || o.agents.some((name) => typeof name !== "string" || name.length === 0 || name.length > 256))) throw new Error("invalid stop agent list");
+    if (o.agents !== undefined && (!Array.isArray(o.agents) || o.agents.some((name) => typeof name !== "string" || name.length === 0 || name.length > 512))) throw new Error("invalid stop agent list");
     return { op: "stop", ...(o.confirm === true ? { confirm: true } : {}), ...(o.agents !== undefined ? { agents: o.agents as string[] } : {}) };
   }
   if (o.op === "restart") {
     if (o.confirm !== undefined && o.confirm !== true) throw new Error("invalid restart confirmation");
-    if (o.agents !== undefined && (!Array.isArray(o.agents) || o.agents.some((name) => typeof name !== "string" || name.length === 0 || name.length > 256))) throw new Error("invalid restart agent list");
+    if (o.agents !== undefined && (!Array.isArray(o.agents) || o.agents.some((name) => typeof name !== "string" || name.length === 0 || name.length > 512))) throw new Error("invalid restart agent list");
     // A restart with no agents is the bare request. An empty confirmed list is not a restart.
     if ((o.confirm === true) !== (o.agents !== undefined) || (o.confirm === true && !(o.agents as unknown[]).length)) throw new Error("invalid restart confirmation");
     return o.confirm === true ? { op: "restart", confirm: true, agents: o.agents as string[] } : { op: "restart" };
   }
   if (o.op === "remove-service") {
     if (o.confirm !== undefined && o.confirm !== true) throw new Error("invalid removal confirmation");
-    if (o.agents !== undefined && (!Array.isArray(o.agents) || o.agents.some((name) => typeof name !== "string" || name.length === 0 || name.length > 256))) throw new Error("invalid removal agent list");
+    if (o.agents !== undefined && (!Array.isArray(o.agents) || o.agents.some((name) => typeof name !== "string" || name.length === 0 || name.length > 512))) throw new Error("invalid removal agent list");
     if ((o.confirm === true) !== (o.agents !== undefined)) throw new Error("invalid removal confirmation");
     return o.confirm === true ? { op: "remove-service", confirm: true, agents: o.agents as string[] } : { op: "remove-service" };
   }
@@ -252,27 +252,35 @@ async function servicePower(req: Extract<DesktopRequest, { op: "stop" | "start" 
     const started = await startInstalled(paths, home, undefined, undefined, true);
     return { state: "start-requested", unit: started.unit };
   }
-  const agents = await runningAgentNames(paths, opts);
-  if (agents === undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the running agents could not be read, so the background service was not stopped");
-  if (agents.length || req.confirm === true) {
+  const asked = await runningAgentNames(paths, opts);
+  if (asked === undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the running agents could not be read, so the background service was not stopped");
+  const ids = asked.map(line => line.id);
+  if (ids.length || req.confirm === true) {
     const named = req.agents;
-    const same = named !== undefined && named.length === agents.length && named.every((name, index) => name === agents[index]);
-    if (req.confirm !== true || !same) return { state: "needs-confirm", agents };
+    const same = named !== undefined && named.length === ids.length && named.every((id, index) => id === ids[index]);
+    if (req.confirm !== true || !same) return confirmLines(asked);
   }
   const fresh = await runningAgentNames(paths, opts);
   if (fresh === undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the running agents could not be read again, so the background service was not stopped");
-  const unchanged = fresh.length === agents.length && fresh.every((name, index) => name === agents[index]);
-  if (!unchanged) return { state: "needs-confirm", agents: fresh };
+  const freshIds = fresh.map(line => line.id);
+  const unchanged = freshIds.length === ids.length && freshIds.every((id, index) => id === ids[index]);
+  if (!unchanged) return confirmLines(fresh);
+  let locked: ServiceLine[] | undefined;
   try {
-    const stopped = await stopInstalled(paths, home, fresh, () => runningAgentNames(paths, opts));
+    const stopped = await stopInstalled(paths, home, freshIds, async () => {
+      const next = await runningAgentNames(paths, opts);
+      locked = next;
+      return next?.map(line => line.id);
+    });
     return { state: "stopped", unit: stopped.unit, agents: stopped.agents };
   } catch (error) {
-    if (error instanceof CommandFailure && error.code === "CONFLICT" && error.native?.code === "AGENTS_CHANGED") {
-      const listed = error.native.detail && typeof error.native.detail === "object" ? (error.native.detail as { agents?: unknown }).agents : undefined;
-      if (Array.isArray(listed)) return { state: "needs-confirm", agents: listed.map(String) };
-    }
+    if (error instanceof CommandFailure && error.code === "CONFLICT" && error.native?.code === "AGENTS_CHANGED" && locked) return confirmLines(locked);
     throw error;
   }
+}
+
+function confirmLines(lines: readonly ServiceLine[]): { state: "needs-confirm"; agents: string[]; lines: ServiceLine[] } {
+  return { state: "needs-confirm", agents: lines.map(line => line.label), lines: [...lines] };
 }
 
 /** Only fixed text belongs in a window. Native diagnostics can contain commands, paths and task IDs. */

@@ -79,8 +79,8 @@ if (process.platform !== "linux") {
       });
       const frames = result.stdout.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as {
         event?: string; ok?: boolean;
-        result?: { state?: string; unit?: string; agents?: string[]; availability?: string; version?: string | null; kind?: string | null; own?: boolean };
-        error?: { code?: string; message?: string };
+        result?: { state?: string; unit?: string; agents?: string[]; lines?: { id: string; label: string; kind: string }[]; availability?: string; version?: string | null; kind?: string | null; own?: boolean; identityKnown?: boolean };
+        error?: { code?: string; message?: string; native?: { code?: string } };
       });
       return { status: result.status, frame: frames.at(-1), stdout: result.stdout, stderr: result.stderr };
     };
@@ -114,21 +114,67 @@ if (process.platform !== "linux") {
       && receipt?.mechanism === "systemd-user" && receipt.unit === unitName && receipt.unitPath === unitPath && receipt.daemonHome === resolvedHome
       && receipt.unitSha256 === createHash("sha256").update(unitBytes).digest("hex"), { status: installed.status, error: installed.doc?.error ?? installed.stderr, stdout: installed.stdout });
 
+    const packageVersion = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version as string;
     const portrait = desktop({ op: "service" });
     check("a stopped service names this command-line install and no agents", portrait.frame?.ok === true
-      && portrait.frame.result?.availability === "stopped" && portrait.frame.result.version === "0.185.4"
-      && portrait.frame.result.kind === "cli" && portrait.frame.result.own === true
+      && portrait.frame.result?.availability === "stopped" && portrait.frame.result.version === packageVersion
+      && portrait.frame.result.kind === "cli" && portrait.frame.result.own === true && portrait.frame.result.identityKnown === true
       && JSON.stringify(portrait.frame.result.agents) === "[]", portrait.frame ?? portrait.stderr);
 
+    const marker = join(home, "service-stopped-by-you");
+    const patchContext = (patch: Record<string, unknown>) => {
+      const current = JSON.parse(readFileSync(contextFile, "utf8")) as Record<string, unknown>;
+      writeFileSync(contextFile, `${JSON.stringify({ ...current, ...patch })}\n`);
+    };
+    writeFileSync(marker, "stopped\n", { mode: 0o600 });
     const beforeRestart = operations().length;
     const restarted = desktop({ op: "restart" });
     const restartOps = operations().slice(beforeRestart);
-    check("restart with no agents stops and starts again, and the unit stays", restarted.frame?.ok === true && restarted.frame.result?.state === "restarted"
-      && restartOps.indexOf("disable") >= 0 && restartOps.indexOf("disable") < restartOps.indexOf("stop")
-      && restartOps.indexOf("enable") > restartOps.indexOf("stop") && restartOps.indexOf("enable") < restartOps.lastIndexOf("start")
+    check("restart with no agents is one restart, and the unit stays", restarted.frame?.ok === true && restarted.frame.result?.state === "restarted"
+      && restartOps.includes("restart") && !restartOps.some((op) => op === "disable" || op === "stop" || op === "start")
       && readFileSync(unitPath, "utf8") === unitBytes && existsSync(receiptPath), { frame: restarted.frame, restartOps, stderr: restarted.stderr });
     const unitState = JSON.parse(readFileSync(contextFile, "utf8")) as { unitFileState?: string };
-    check("restart leaves automatic start on and clears the stopped marker", !existsSync(join(home, "service-stopped-by-you")) && unitState.unitFileState === "enabled", unitState);
+    check("restart leaves automatic start on and clears the stopped marker", !existsSync(marker) && unitState.unitFileState === "enabled", unitState);
+    patchContext({ killOnRestart: true, unitFileState: "enabled" });
+    const beforeKill = operations().length;
+    const killed = spawnSync(process.execPath, [daemon, "daemon", "desktop", "--daemon-home", home], {
+      cwd: root, env, encoding: "utf8", timeout: 30_000, input: `${JSON.stringify({ op: "restart" })}\n`,
+    });
+    const killOps = operations().slice(beforeKill);
+    const killedState = JSON.parse(readFileSync(contextFile, "utf8")) as { unitFileState?: string };
+    patchContext({ killOnRestart: false });
+    check("killing the app during the one restart still restarts, leaves automatic start on, and writes no stopped marker",
+      killed.signal === "SIGKILL" && killOps.includes("restart") && !killOps.some((op) => op === "disable" || op === "stop" || op === "start")
+      && !existsSync(marker) && killedState.unitFileState === "enabled", { signal: killed.signal, status: killed.status, killOps, stderr: killed.stderr });
+    writeFileSync(marker, "stopped\n", { mode: 0o600 });
+    patchContext({ failRestart: true });
+    const failedRestart = desktop({ op: "restart" });
+    patchContext({ failRestart: false });
+    check("a failed restart says automatic start is still on, keeps the stopped marker, and does not offer a stopped service",
+      failedRestart.frame?.ok === false && failedRestart.frame?.error?.native?.code === "RESTART_FAILED"
+      && failedRestart.frame.error.message === "The background service could not be restarted. Automatic start is still on."
+      && existsSync(marker), failedRestart.frame ?? failedRestart.stderr);
+    rmSync(marker, { force: true });
+    patchContext({ failStart: true, failStop: true });
+    const beforeIgnored = operations().length;
+    const ignored = desktop({ op: "restart" });
+    const ignoredOps = operations().slice(beforeIgnored);
+    patchContext({ failStart: false, failStop: false });
+    check("restart does not call stop or start, so those failures do not apply",
+      ignored.frame?.ok === true && ignored.frame.result?.state === "restarted"
+      && ignoredOps.includes("restart") && !ignoredOps.includes("start") && !ignoredOps.includes("stop"), { frame: ignored.frame, ignoredOps, stderr: ignored.stderr });
+    writeFileSync(marker, "stopped\n", { mode: 0o600 });
+    patchContext({ failEnable: true, unitFileState: "disabled" });
+    const beforeOff = operations().length;
+    const off = desktop({ op: "restart" });
+    const offOps = operations().slice(beforeOff);
+    const offState = JSON.parse(readFileSync(contextFile, "utf8")) as { unitFileState?: string };
+    patchContext({ failEnable: false, unitFileState: "enabled" });
+    check("a restart that cannot turn automatic start back on says so and does not restart",
+      off.frame?.ok === false && off.frame?.error?.native?.code === "RESTART_STOPPED"
+      && off.frame.error.message?.includes("Automatic start is off.") === true
+      && existsSync(marker) && offOps.includes("enable") && !offOps.includes("restart") && offState.unitFileState === "disabled", { frame: off.frame, offOps, stderr: off.stderr });
+    rmSync(marker, { force: true });
 
     const gate = openSync(join(home, "agent-app.lock"), constants.O_RDWR | constants.O_CREAT, 0o600);
     const beforeBlocked = operations().length;
@@ -139,12 +185,14 @@ if (process.platform !== "linux") {
     } finally { closeSync(gate); }
     const blockedOps = operations().slice(beforeBlocked);
     check("restart during an agent-app change stops nothing", blocked?.frame?.ok === false && blocked.frame.error?.code === "LIFECYCLE_BLOCKED"
-      && blockedOps.every((op) => op !== "disable" && op !== "stop" && op !== "start" && op !== "enable"), { frame: blocked?.frame, blockedOps, stderr: blocked?.stderr });
+      && blockedOps.every((op) => op !== "disable" && op !== "stop" && op !== "start" && op !== "enable" && op !== "restart"), { frame: blocked?.frame, blockedOps, stderr: blocked?.stderr });
 
     const livePaths = daemonPathsFor(resolvedHome, env);
     mkdtempReady(livePaths.parent!);
     mkdtempReady(livePaths.dir!);
     writeFileSync(livePaths.lock, `${JSON.stringify({ v: 1, pid: process.pid, start: processBirth(process.pid), startedAt: new Date().toISOString() })}\n`, { mode: 0o600 });
+    let inventoryState = "read";
+    let liveGone = false;
     server = createServer((socket: Socket) => {
       let buffer = "";
       socket.on("data", (chunk) => {
@@ -155,8 +203,8 @@ if (process.platform !== "linux") {
         buffer = buffer.slice(end + 1);
         const result = {
           state: "ready", protocol: 1, version: "0.185.3", pid: process.pid, startedAt: "t", uptimeMs: 1,
-          managers: [{ space: "s", state: "starting" }, { space: "ghost", state: "starting" }],
-          agents: [{ space: "s", state: "read", observedAt: "t", agents: [{ name: "ada", application: "app", cwd: "/", startedAt: "t", state: "running" }] }],
+          managers: liveGone ? [] : [{ space: "s", state: "starting" }, { space: "twin", state: "starting" }, { space: "ghost", state: "starting" }],
+          agents: [{ space: "s", state: inventoryState, observedAt: "t", agents: liveGone ? [] : [{ name: "ada", lifecycleUid: "ada-1", application: "app", cwd: "/", startedAt: "t", state: "running" }] }],
         };
         socket.write(`${JSON.stringify({ v: 1, id: request.id ?? null, ok: true, result })}\n`);
       });
@@ -167,15 +215,41 @@ if (process.platform !== "linux") {
     mkdtempReady(meshDir);
     mkdtempReady(join(root, "space-root"));
     writeFileSync(join(meshDir, `${spaceSegment("s")}.json`), `${JSON.stringify({ space: "s", server: "nats://127.0.0.1:4222", root: join(root, "space-root"), mode: "open", ts: "2020-01-01T00:00:00.000Z", catalogName: "Acme" })}\n`, { mode: 0o600 });
-    const shown = ["Acme's agent host", "A space's agent host is starting", "ada in Acme"];
+    writeFileSync(join(meshDir, `${spaceSegment("twin")}.json`), `${JSON.stringify({ space: "twin", server: "nats://127.0.0.1:4222", root: join(root, "space-root"), mode: "open", ts: "2020-01-01T00:00:00.000Z", catalogName: "Acme" })}\n`, { mode: 0o600 });
+    const shown = ["Acme's agent host", "Acme's agent host", "ghost's agent host", "ada in Acme"];
+    const ids = ["host:s", "host:twin", "host:ghost", "agent:s:ada-1"];
     const running = await desktopLive({ op: "service" });
-    check("a running agent is named with its space before restart", running.frame?.ok === true && running.frame.result?.availability === "running"
-      && running.frame.result.own === true && JSON.stringify(running.frame.result.agents) === JSON.stringify(shown), running.frame ?? running.stderr);
+    const runningLines = running.frame?.result?.lines ?? [];
+    check("a running agent is named with its space, and two hosts that share a name keep different ids", running.frame?.ok === true && running.frame.result?.availability === "running"
+      && running.frame.result.own === true && JSON.stringify(running.frame.result.agents) === JSON.stringify(shown)
+      && JSON.stringify(runningLines.map((line) => line.id)) === JSON.stringify(ids)
+      && new Set(runningLines.map((line) => line.id)).size === ids.length, running.frame ?? running.stderr);
     const asked = operations().length;
     const held = await desktopLive({ op: "restart" });
     check("restart without that agent list does not restart", held.frame?.ok === true && held.frame.result?.state === "needs-confirm"
       && JSON.stringify(held.frame.result.agents) === JSON.stringify(shown)
-      && !operations().slice(asked).some((op) => op === "disable" || op === "stop" || op === "start"), held.frame ?? held.stderr);
+      && JSON.stringify(held.frame.result.lines?.map((line) => line.id)) === JSON.stringify(ids)
+      && !operations().slice(asked).some((op) => op === "disable" || op === "stop" || op === "start" || op === "restart"), held.frame ?? held.stderr);
+    const beforeSwap = operations().length;
+    const swapped = await desktopLive({ op: "restart", confirm: true, agents: ["host:twin", "host:s", "host:ghost", "agent:s:ada-1"] });
+    check("confirming two same-named hosts in the other order does not restart", swapped.frame?.ok === true && swapped.frame.result?.state === "needs-confirm"
+      && JSON.stringify(swapped.frame.result.lines?.map((line) => line.id)) === JSON.stringify(ids)
+      && !operations().slice(beforeSwap).includes("restart"), swapped.frame ?? swapped.stderr);
+    inventoryState = "unread";
+    const agentsUnread = await desktopLive({ op: "service" });
+    const beforeUnread = operations().length;
+    const unreadRestart = await desktopLive({ op: "restart" });
+    inventoryState = "read";
+    check("unreadable agents are their own refusal and restart nothing", agentsUnread.frame?.ok === true && agentsUnread.frame.result?.agents === null
+      && unreadRestart.frame?.ok === false && unreadRestart.frame.error?.native?.code === "AGENTS_UNREADABLE"
+      && !operations().slice(beforeUnread).includes("restart"), { service: agentsUnread.frame, restart: unreadRestart.frame });
+    liveGone = true;
+    const beforeGone = operations().length;
+    const gone = await desktopLive({ op: "restart", confirm: true, agents: ids });
+    liveGone = false;
+    check("a confirm whose agents have already gone asks again with an empty list and does not restart", gone.frame?.ok === true && gone.frame.result?.state === "needs-confirm"
+      && JSON.stringify(gone.frame.result.agents) === "[]" && JSON.stringify(gone.frame.result.lines) === "[]"
+      && !operations().slice(beforeGone).includes("restart"), gone.frame ?? gone.stderr);
     const beforeStop = operations().length;
     const askedStop = await desktopLive({ op: "stop" });
     check("stop names the agent host and does not stop", askedStop.frame?.ok === true && askedStop.frame.result?.state === "needs-confirm"
@@ -189,6 +263,20 @@ if (process.platform !== "linux") {
     const kept = desktop({ op: "remove-service", confirm: true, agents: ["someone-else"] });
     check("a different agent list does not remove the service", kept.frame?.ok === true && kept.frame.result?.state === "needs-confirm"
       && existsSync(unitPath) && existsSync(receiptPath), kept.frame ?? kept.stderr);
+    writeFileSync(unitPath, `${unitBytes}\n# tampered\n`);
+    const identity = desktop({ op: "service" });
+    const identityRestart = desktop({ op: "restart" });
+    writeFileSync(unitPath, unitBytes);
+    check("an unreadable installation is not reported as another copy", identity.frame?.ok === true && identity.frame.result?.identityKnown === false
+      && identity.frame.result.own === false && identityRestart.frame?.ok === false
+      && identityRestart.frame.error?.message === "We couldn't tell what set it up."
+      && identityRestart.frame.error.native?.code === "IDENTITY_UNREADABLE" && existsSync(unitPath) && existsSync(receiptPath), { service: identity.frame, restart: identityRestart.frame });
+    patchContext({ failStop: true });
+    const failedRemove = desktop({ op: "remove-service", confirm: true, agents: [] });
+    patchContext({ failStop: false });
+    check("a failed remove keeps the unit and the receipt", failedRemove.frame?.ok === false && failedRemove.frame?.error?.native?.code === "REMOVE_FAILED"
+      && failedRemove.frame.error.message === "The background service could not be removed."
+      && existsSync(unitPath) && existsSync(receiptPath), failedRemove.frame ?? failedRemove.stderr);
     const recordDir = join(home, "daemon", spaceSegment("team"));
     const store = join(recordDir, "service-store");
     mkdtempReady(recordDir);

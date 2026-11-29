@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DaemonRefusal } from "../src/model.ts";
-import { serviceFix, servicePortraitCopy, serviceSentence, type ServicePortrait } from "../src/service-manage.ts";
+import { nextAgentFix, restartAsk, serviceFix, servicePortraitCopy, serviceSentence, type ServicePortrait } from "../src/service-manage.ts";
 
 const own = (over: Partial<ServicePortrait> = {}): ServicePortrait => ({ availability: "running", version: "0.185.3", kind: "app", own: true, agents: [], ...over });
 
@@ -9,6 +9,11 @@ test("a missing service offers set up again and names nothing else", () => {
   assert.deepEqual(servicePortraitCopy({ availability: "absent", version: null, kind: null, own: false, agents: [] }), {
     line: "No background service is set up.", agents: null, names: [], fix: "setup",
   });
+});
+
+test("an unreadable installation offers repair and is not another copy", () => {
+  assert.deepEqual(servicePortraitCopy(own({ availability: "unknown", version: null, kind: null, own: false, identityKnown: false, agents: null })),
+    { line: "We couldn't tell what set it up.", agents: null, names: [], fix: "repair" });
 });
 
 test("an unreadable service offers repair", () => {
@@ -51,11 +56,20 @@ test("another installation is named and cannot be restarted or removed here", ()
   assert.equal(unread.fix, "repair");
 });
 
-test("unreadable agents keep the portrait and offer check again", () => {
+test("unreadable agents offer check again once, then repair", () => {
   const copy = servicePortraitCopy(own({ agents: null }));
   assert.equal(copy.line, "Running \u00b7 version 0.185.3 \u00b7 set up by this app.");
   assert.equal(copy.agents, "The agents could not be read.");
   assert.equal(copy.fix, "check");
+  assert.equal(nextAgentFix(copy.fix, false), "check");
+  assert.equal(nextAgentFix(copy.fix, true), "repair");
+  assert.equal(nextAgentFix("repair", true), "repair");
+});
+
+test("restart says what is true for agents and for agent hosts", () => {
+  assert.equal(restartAsk([{ kind: "agent" }]), "These agents stop, and you'll need to start them again:");
+  assert.equal(restartAsk([{ kind: "host" }]), "These agent hosts stop, and they start again with the background service:");
+  assert.equal(restartAsk([{ kind: "agent" }, { kind: "host" }]), "These agents stop, and you'll need to start them again. These agent hosts stop, and they start again with the background service:");
 });
 
 test("one failure code maps to one fixing button", () => {

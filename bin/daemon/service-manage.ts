@@ -2,22 +2,35 @@
  * What the background service is running, plus Restart and Remove, for the desktop app.
  * A result names a version and an installation kind, never a path. Restart asks while agents
  * are running. Remove asks even when none are. The plain remove, with no confirmation, remains
- * the uninstaller.
+ * the uninstaller. Restart holds one lock and does not record a stop the person did not make.
  */
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { acquireLockAsync } from "@cotal-ai/core";
+import { submitSystemdUnitRegistration } from "@cotal-ai/cli";
 import { CommandFailure, findMesh } from "@cotal-ai/workspace";
 import { withAppMutation } from "./agent-app-admission.js";
 import { queryDaemon, type QueryOptions } from "./client.js";
-import { EndpointRefusal, type DaemonPaths } from "./endpoint.js";
-import { applyUninstall, installationOwner, installedDaemonIdentity, preflightInstalledDaemon, startInstalled, stopInstalled } from "./install.js";
+import { daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
+import { applyUninstall, clearPersonStop, installationOwner, installedDaemonIdentity, preflightInstalledDaemon, recordedUnit, restartInstalled } from "./install.js";
+import { nativeRun } from "./install-native-run.js";
+
+export interface ServiceLine {
+  readonly id: string;
+  readonly label: string;
+  readonly kind: "agent" | "host";
+}
 
 export interface ServicePortrait {
   readonly availability: "running" | "stopped" | "absent" | "unknown";
   readonly version: string | null;
   readonly kind: "app" | "cli" | null;
   readonly own: boolean;
+  /** False when the installation could not be read. `own` is then not a claim. */
+  readonly identityKnown: boolean;
   readonly agents: readonly string[] | null;
+  readonly lines: readonly ServiceLine[] | null;
 }
 
 type Peer = Pick<QueryOptions, "peerUid" | "peerPid">;
@@ -25,10 +38,12 @@ type Confirmed = { readonly confirm?: boolean; readonly agents?: readonly string
 type StatusBody = {
   readonly version?: unknown;
   readonly managers?: readonly { readonly state?: unknown; readonly space?: unknown }[];
-  readonly agents?: readonly { readonly space?: unknown; readonly state?: unknown; readonly agents?: readonly { readonly name?: unknown; readonly state?: unknown }[] }[];
+  readonly agents?: readonly { readonly space?: unknown; readonly state?: unknown; readonly agents?: readonly { readonly name?: unknown; readonly state?: unknown; readonly lifecycleUid?: unknown }[] }[];
 };
+type Listed = { state: "needs-confirm"; agents: readonly string[]; lines: readonly ServiceLine[] };
+type Identity = { same: boolean; installedEntry: string };
 
-const ABSENT: ServicePortrait = { availability: "absent", version: null, kind: null, own: false, agents: [] };
+const ABSENT: ServicePortrait = { availability: "absent", version: null, kind: null, own: false, identityKnown: true, agents: [], lines: [] };
 
 function versionOf(value: unknown): string | null {
   return typeof value === "string" && /^\d+\.\d+\.\d+$/.test(value) ? value : null;
@@ -50,23 +65,48 @@ function recordedSpaceName(space: string): string | undefined {
   } catch { return undefined; }
 }
 
+function token(value: string): string {
+  return /^[A-Za-z0-9_.-]{1,200}$/.test(value) ? value : createHash("sha256").update(value).digest("hex").slice(0, 32);
+}
+
+/** A stable id for matching. The window shows `label` and confirms with `id`, so two hosts with one name cannot swap. */
+function lineId(kind: "agent" | "host", space: string, name = ""): string {
+  return kind === "host" ? `host:${token(space)}` : `agent:${token(space)}:${token(name)}`;
+}
+
+function uniqueLines(lines: ServiceLine[]): ServiceLine[] {
+  const seen = new Set<string>();
+  return lines.map(line => {
+    let id = line.id;
+    let n = 2;
+    while (seen.has(id)) id = `${line.id}#${n++}`;
+    seen.add(id);
+    return id === line.id ? line : { ...line, id };
+  });
+}
+
 /** Stop and the service screen name a starting agent host, and each running agent with its space. */
-function listedAgents(status: StatusBody): string[] | null {
-  const names: string[] = [];
+function listedAgents(status: StatusBody): ServiceLine[] | null {
+  const lines: ServiceLine[] = [];
   for (const manager of status.managers ?? []) {
-    if (manager.state !== "starting" || typeof manager.space !== "string") continue;
-    const title = recordedSpaceName(manager.space);
-    names.push(title ? `${title}'s agent host` : "A space's agent host is starting");
+    if (manager.state !== "starting" || typeof manager.space !== "string" || !manager.space) continue;
+    const title = recordedSpaceName(manager.space) ?? manager.space;
+    lines.push({ id: lineId("host", manager.space), label: `${title}'s agent host`, kind: "host" });
   }
   for (const inventory of status.agents ?? []) {
     if (inventory.state !== "read" || !Array.isArray(inventory.agents)) return null;
-    const title = typeof inventory.space === "string" ? recordedSpaceName(inventory.space) ?? inventory.space : undefined;
-    for (const agent of inventory.agents) if (agent.state === "running" && typeof agent.name === "string") names.push(title ? `${agent.name} in ${title}` : agent.name);
+    const space = typeof inventory.space === "string" && inventory.space ? inventory.space : undefined;
+    const title = space ? recordedSpaceName(space) ?? space : undefined;
+    for (const agent of inventory.agents) {
+      if (agent.state !== "running" || typeof agent.name !== "string" || !agent.name) continue;
+      const mark = typeof agent.lifecycleUid === "string" && agent.lifecycleUid ? agent.lifecycleUid : agent.name;
+      lines.push({ id: lineId("agent", space ?? "unknown", mark), label: title ? `${agent.name} in ${title}` : agent.name, kind: "agent" });
+    }
   }
-  return names;
+  return uniqueLines(lines);
 }
 
-async function readAgentLines(paths: DaemonPaths, opts: Peer): Promise<string[] | undefined> {
+async function readAgentLines(paths: DaemonPaths, opts: Peer): Promise<ServiceLine[] | undefined> {
   try {
     const reply = await queryDaemon({ paths, peerUid: opts.peerUid, peerPid: opts.peerPid });
     if (!reply.ok) return undefined;
@@ -78,73 +118,162 @@ async function readAgentLines(paths: DaemonPaths, opts: Peer): Promise<string[] 
   }
 }
 
-/** Names Stop shows: running agents with their spaces, plus a space whose agent host is still starting. Undefined when that list cannot be read. */
-export async function runningAgentNames(paths: DaemonPaths, opts: Peer): Promise<string[] | undefined> {
+/** Lines Stop shows. Undefined when that list cannot be read. */
+export async function runningAgentNames(paths: DaemonPaths, opts: Peer): Promise<ServiceLine[] | undefined> {
   return readAgentLines(paths, opts);
 }
 
-function sameNames(expected: readonly string[], named: readonly string[] | undefined): boolean {
-  return named !== undefined && named.length === expected.length && named.every((name, index) => name === expected[index]);
+function sameIds(live: readonly ServiceLine[], expected: readonly string[]): boolean {
+  return live.length === expected.length && live.every((line, index) => line.id === expected[index]);
+}
+
+function listed(lines: readonly ServiceLine[]): Listed {
+  return { state: "needs-confirm", agents: lines.map(line => line.label), lines: [...lines] };
 }
 
 function unread(verb: "restarted" | "removed"): CommandFailure {
   return new CommandFailure("refused", "TARGET_UNAVAILABLE", `The running agents could not be read, so the background service was not ${verb}.`, { native: { code: "AGENTS_UNREADABLE" } });
 }
 
-function changedAgents(error: unknown): string[] | undefined {
-  if (!(error instanceof CommandFailure) || error.code !== "CONFLICT" || error.native?.code !== "AGENTS_CHANGED") return undefined;
-  const listed = error.native.detail && typeof error.native.detail === "object" ? (error.native.detail as { agents?: unknown }).agents : undefined;
-  return Array.isArray(listed) ? listed.map(String) : undefined;
+function identityUnread(): CommandFailure {
+  return new CommandFailure("refused", "TARGET_UNAVAILABLE", "We couldn't tell what set it up.", { native: { code: "IDENTITY_UNREADABLE" } });
+}
+
+function keptRestart(): CommandFailure {
+  return new CommandFailure("refused", "CONFLICT", "Another copy of Cotal runs the background service, so it was not restarted.", { native: { code: "SERVICE_KEPT" } });
+}
+
+function claimedIdentity(paths: DaemonPaths, home: string | undefined): "absent" | "unread" | Identity {
+  try { return installedDaemonIdentity(paths, home); }
+  catch (error) {
+    if (error instanceof CommandFailure && error.code === "TARGET_NOT_FOUND") return "absent";
+    return "unread";
+  }
+}
+
+function portraitOf(identity: Identity, availability: ServicePortrait["availability"], version: string | null, lines: ServiceLine[] | null): ServicePortrait {
+  const kind = installationOwner(identity.installedEntry).kind;
+  return { availability, version, kind, own: identity.same, identityKnown: true, agents: lines?.map(line => line.label) ?? null, lines };
 }
 
 /** The version, the installation kind, whether it is running, and the agents. Never a path. */
 export async function servicePortrait(paths: DaemonPaths, home: string | undefined, opts: Peer): Promise<ServicePortrait> {
-  let identity: ReturnType<typeof installedDaemonIdentity>;
-  try { identity = installedDaemonIdentity(paths, home); }
-  catch (error) {
-    if (error instanceof CommandFailure && error.code === "TARGET_NOT_FOUND") return ABSENT;
-    return { availability: "unknown", version: null, kind: null, own: false, agents: null };
-  }
-  const kind = installationOwner(identity.installedEntry).kind;
+  const identity = claimedIdentity(paths, home);
+  if (identity === "absent") return ABSENT;
+  if (identity === "unread") return { availability: "unknown", version: null, kind: null, own: false, identityKnown: false, agents: null, lines: null };
   const installed = packageVersion(identity.installedEntry);
   try {
     const reply = await queryDaemon({ paths, peerUid: opts.peerUid, peerPid: opts.peerPid });
-    if (!reply.ok) return { availability: "unknown", version: installed, kind, own: identity.same, agents: null };
-    const names = listedAgents(reply.result);
-    return { availability: "running", version: versionOf(reply.result.version) ?? installed, kind, own: identity.same, agents: names };
+    if (!reply.ok) return portraitOf(identity, "unknown", installed, null);
+    const lines = listedAgents(reply.result);
+    return portraitOf(identity, "running", versionOf(reply.result.version) ?? installed, lines);
   } catch (error) {
-    if (error instanceof EndpointRefusal && error.code === "NOT_RUNNING") return { availability: "stopped", version: installed, kind, own: identity.same, agents: [] };
-    return { availability: "unknown", version: installed, kind, own: identity.same, agents: null };
+    if (error instanceof EndpointRefusal && error.code === "NOT_RUNNING") return portraitOf(identity, "stopped", installed, []);
+    return portraitOf(identity, "unknown", installed, null);
   }
 }
 
-/** Stop the recorded service and start it again. A running agent list is named first and is not restarted until that same list is confirmed. */
-export async function restartDesktopService(req: Confirmed, paths: DaemonPaths, home: string | undefined, opts: Peer): Promise<{ state: "needs-confirm"; agents: readonly string[] } | { state: "restarted"; unit: string }> {
+function linuxFileState(unit: string): "on" | "off" | "unread" {
+  const read = nativeRun("systemctl", ["--user", "--no-ask-password", "--no-pager", "show", unit, "--property=UnitFileState", "--value"], daemonUserServiceEnv());
+  if (read.status !== 0) return "unread";
+  const state = read.stdout.trim();
+  return state === "enabled" || state === "static" ? "on" : state === "disabled" ? "off" : "unread";
+}
+
+/** Turn automatic start on before a restart, so a crash cannot leave it off. */
+function linuxAutomatic(unit: string): "on" | "off" | "unread" {
+  const state = linuxFileState(unit);
+  if (state !== "off") return state;
+  try { submitSystemdUnitRegistration("enable", unit, daemonUserServiceEnv()); }
+  catch { return "off"; }
+  return linuxFileState(unit);
+}
+
+function automaticNow(paths: DaemonPaths, home: string | undefined): "on" | "off" | "unread" {
+  try {
+    const recorded = recordedUnit(paths, home);
+    if (process.platform === "linux" && !recorded.service) return linuxFileState(recorded.plan.unit);
+    if (!recorded.service?.isEnabled) return "unread";
+    return recorded.service.isEnabled(recorded.receipt) ? "on" : "off";
+  } catch { return "unread"; }
+}
+
+function restartFailure(message: string, code: "RESTART_FAILED" | "RESTART_STOPPED", cause?: unknown): CommandFailure {
+  return new CommandFailure("unknown", "OPERATION_UNKNOWN", message, { native: { code }, cause });
+}
+
+/** One native restart under the lock already held. The daemon unit is Restart=always, so this does not disable it and does not record a stop.
+ *  The per-space unit's Restart=no is a different unit. Windows uses restartInstalled, which proves the replacement
+ *  before it returns and does not take this lock. Linux and macOS restart here, because restartInstalled would take the lock again.
+ *  The stopped-by-you marker is cleared only after that restart is confirmed and automatic start still reads on.
+ *  A restart that does not finish leaves a stop the person made, and this path never writes one. */
+async function restartNative(paths: DaemonPaths, home: string | undefined): Promise<string> {
+  if (process.platform === "win32") {
+    const started = await restartInstalled(paths, home);
+    clearPersonStop(paths);
+    return started.unit;
+  }
+  const recorded = recordedUnit(paths, home);
+  if (!recorded.service && process.platform === "linux") {
+    const automatic = linuxAutomatic(recorded.plan.unit);
+    if (automatic === "off") throw restartFailure("The background service could not be restarted. Automatic start is off.", "RESTART_STOPPED");
+    if (automatic === "unread") throw restartFailure("The background service could not be restarted.", "RESTART_FAILED");
+    const result = nativeRun("systemctl", ["--user", "--no-ask-password", "--no-pager", "restart", recorded.plan.unit], daemonUserServiceEnv());
+    if (result.status !== 0) throw new Error("restart-unconfirmed");
+    const after = linuxFileState(recorded.plan.unit);
+    if (after === "off") throw restartFailure("The background service could not be restarted. Automatic start is off.", "RESTART_STOPPED");
+    if (after !== "on") throw restartFailure("The background service could not be restarted.", "RESTART_FAILED");
+    clearPersonStop(paths);
+    return recorded.plan.unit;
+  }
+  if (!recorded.service) throw restartFailure("The background service could not be restarted.", "RESTART_FAILED");
+  recorded.service.restart(recorded.receipt, false);
+  if (recorded.service.isEnabled) {
+    let enabled = false;
+    try { enabled = recorded.service.isEnabled(recorded.receipt); }
+    catch (error) { throw restartFailure("The background service restarted, but automatic start could not be read.", "RESTART_FAILED", error); }
+    if (!enabled) throw restartFailure("The background service could not be restarted. Automatic start is off.", "RESTART_STOPPED");
+  }
+  clearPersonStop(paths);
+  return recorded.plan.unit;
+}
+
+async function withServiceLock<T>(paths: DaemonPaths, run: () => Promise<T>): Promise<T> {
+  const lock = await acquireLockAsync(join(paths.state, "service-repair.lock"));
+  try { return await run(); }
+  finally { lock.release(); }
+}
+
+/** Stop the recorded service and start it again. A running list is named first and is not restarted until those same ids are confirmed. */
+export async function restartDesktopService(req: Confirmed, paths: DaemonPaths, home: string | undefined, opts: Peer): Promise<Listed | { state: "restarted"; unit: string }> {
   const portrait = await servicePortrait(paths, home, opts);
   if (portrait.availability === "absent") throw new CommandFailure("refused", "TARGET_NOT_FOUND", "No background service is set up.", { native: { code: "SERVICE_ABSENT" } });
-  if (!portrait.own) throw new CommandFailure("refused", "CONFLICT", "Another copy of Cotal runs the background service, so it was not restarted.", { native: { code: "SERVICE_KEPT" } });
-  if (portrait.availability === "unknown" || portrait.agents === null) throw unread("restarted");
-  const agents = portrait.agents;
-  if (agents.length || req.confirm === true) {
-    if (req.confirm !== true || !sameNames(agents, req.agents)) return { state: "needs-confirm", agents };
+  if (!portrait.identityKnown) throw identityUnread();
+  if (!portrait.own) throw keptRestart();
+  if (portrait.availability === "unknown" || portrait.lines === null) throw unread("restarted");
+  const lines = portrait.lines;
+  if (lines.length || req.confirm === true) {
+    if (req.confirm !== true || !sameIds(lines, req.agents ?? [])) return listed(lines);
   }
-  return withAppMutation(paths, () => restartHeld(paths, home, opts, agents));
+  return withAppMutation(paths, () => withServiceLock(paths, () => restartLocked(paths, home, opts, req.agents ?? [])));
 }
 
-/** Stop and start under the app lock. `startInstalled` is called with resume, so automatic start is on and a person's stop is cleared. */
-async function restartHeld(paths: DaemonPaths, home: string | undefined, opts: Peer, agents: readonly string[]): Promise<{ state: "needs-confirm"; agents: readonly string[] } | { state: "restarted"; unit: string }> {
-  try { await stopInstalled(paths, home, agents, () => readAgentLines(paths, opts)); }
-  catch (error) {
-    const next = changedAgents(error);
-    if (next) return { state: "needs-confirm", agents: next };
-    const after = await servicePortrait(paths, home, opts);
-    if (after.availability !== "stopped") throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "The background service could not be restarted.", { native: { code: "RESTART_FAILED" }, cause: error });
-  }
+async function restartLocked(paths: DaemonPaths, home: string | undefined, opts: Peer, expected: readonly string[]): Promise<Listed | { state: "restarted"; unit: string }> {
+  const live = await readAgentLines(paths, opts);
+  if (live === undefined) throw unread("restarted");
+  if (!sameIds(live, expected)) return listed(live);
+  const identity = claimedIdentity(paths, home);
+  if (identity === "absent") throw new CommandFailure("refused", "TARGET_NOT_FOUND", "No background service is set up.", { native: { code: "SERVICE_ABSENT" } });
+  if (identity === "unread") throw identityUnread();
+  if (!identity.same) throw keptRestart();
   try {
-    const started = await startInstalled(paths, home, undefined, undefined, true);
-    return { state: "restarted", unit: started.unit };
+    return { state: "restarted", unit: await restartNative(paths, home) };
   } catch (error) {
-    throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "The background service stopped, and it did not start again.", { native: { code: "RESTART_STOPPED" }, cause: error });
+    if (error instanceof CommandFailure && (error.native?.code === "RESTART_FAILED" || error.native?.code === "RESTART_STOPPED")) throw error;
+    const automatic = automaticNow(paths, home);
+    if (automatic === "off") throw restartFailure("The background service could not be restarted. Automatic start is off.", "RESTART_STOPPED", error);
+    if (automatic !== "on") throw restartFailure("The background service could not be restarted.", "RESTART_FAILED", error);
+    throw restartFailure("The background service could not be restarted. Automatic start is still on.", "RESTART_FAILED", error);
   }
 }
 
@@ -158,29 +287,34 @@ async function removeUnconfirmed(paths: DaemonPaths, home: string | undefined): 
 }
 
 /** Remove this installation's service after the window has shown what stops and what stays. */
-export async function removeDesktopService(req: Confirmed, paths: DaemonPaths, home: string | undefined, opts: Peer): Promise<{ state: "absent" | "kept" | "removed" | "needs-confirm"; unit?: string; agents?: readonly string[] }> {
+export async function removeDesktopService(req: Confirmed, paths: DaemonPaths, home: string | undefined, opts: Peer): Promise<{ state: "absent" | "kept" | "removed" | "needs-confirm"; unit?: string; agents?: readonly string[]; lines?: readonly ServiceLine[] }> {
   if (req.confirm !== true) return withAppMutation(paths, () => removeUnconfirmed(paths, home));
   const portrait = await servicePortrait(paths, home, opts);
   if (portrait.availability === "absent") return { state: "absent" };
+  if (!portrait.identityKnown) throw identityUnread();
   if (!portrait.own) return { state: "kept" };
-  if (portrait.availability === "unknown" || portrait.agents === null) throw unread("removed");
-  if (!sameNames(portrait.agents, req.agents)) return { state: "needs-confirm", agents: portrait.agents };
-  return withAppMutation(paths, async () => {
+  if (portrait.availability === "unknown" || portrait.lines === null) throw unread("removed");
+  if (!sameIds(portrait.lines, req.agents ?? [])) return listed(portrait.lines);
+  return withAppMutation(paths, () => withServiceLock(paths, async () => {
     const fresh = await readAgentLines(paths, opts);
     if (fresh === undefined) throw unread("removed");
-    if (!sameNames(fresh, req.agents)) return { state: "needs-confirm", agents: fresh };
+    if (!sameIds(fresh, req.agents ?? [])) return listed(fresh);
+    const identity = claimedIdentity(paths, home);
+    if (identity === "absent") return { state: "absent" as const };
+    if (identity === "unread") throw identityUnread();
+    if (!identity.same) return { state: "kept" as const };
     try {
-      const removed = await applyUninstall(paths, home);
+      const removed = await applyUninstall(paths, home, true);
       return { state: removed.state, unit: removed.unit };
     } catch (error) {
       const after = await servicePortrait(paths, home, opts);
-      if (after.availability === "absent") return { state: "removed" };
+      if (after.availability === "absent") return { state: "removed" as const };
       throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "The background service could not be removed.", { native: { code: "REMOVE_FAILED" }, cause: error });
     }
-  });
+  }));
 }
 
-export async function manageDesktopService(req: { readonly op: "service" } | ({ readonly op: "restart" | "remove-service" } & Confirmed), paths: DaemonPaths, home: string | undefined, opts: Peer): Promise<ServicePortrait | { state: string; unit?: string; agents?: readonly string[] }> {
+export async function manageDesktopService(req: { readonly op: "service" } | ({ readonly op: "restart" | "remove-service" } & Confirmed), paths: DaemonPaths, home: string | undefined, opts: Peer): Promise<ServicePortrait | { state: string; unit?: string; agents?: readonly string[]; lines?: readonly ServiceLine[] }> {
   if (req.op === "service") return servicePortrait(paths, home, opts);
   if (req.op === "restart") return restartDesktopService(req, paths, home, opts);
   return removeDesktopService(req, paths, home, opts);
