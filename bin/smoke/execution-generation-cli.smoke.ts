@@ -10,6 +10,7 @@ import { describeExecutionGeneration, retainExecutionGeneration, writeExecutionD
 if (!["linux", "darwin"].includes(process.platform)) {
   console.log("execution generation CLI: retained execution is unsupported on this platform");
 } else {
+  process.env.DO_NOT_TRACK = "1";
   const repo = join(import.meta.dirname, "../.."), scratch = realpathSync.native(mkdtempSync(join(tmpdir(), "execution-cli-")));
   const installed = join(scratch, "prefix/lib/node_modules/cotal-ai"), source = join(scratch, "source/cotal-ai");
   try {
@@ -34,10 +35,10 @@ if (!["linux", "darwin"].includes(process.platform)) {
     mkdirSync(xdg);
     writeFileSync(blocked, "not a config directory\n");
     const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_")));
-    const withBlockedConfig = (command: string) => spawnSync(process.execPath, [join(installed, "dist/cotal.js"), command, "--json"], {
+    const withBlockedConfig = (...args: string[]) => spawnSync(process.execPath, [join(installed, "dist/cotal.js"), ...args], {
       env: { ...cleanEnv, HOME: scratch, COTAL_HOME: join(scratch, "home"), XDG_CONFIG_HOME: xdg }, cwd: scratch, encoding: "utf8", timeout: 15_000,
     });
-    const blockedVersion = withBlockedConfig("version");
+    const blockedVersion = withBlockedConfig("version", "--json");
     assert.equal(blockedVersion.status, 4, blockedVersion.stdout + blockedVersion.stderr);
     assert.equal(blockedVersion.stderr, "");
     const receipt = JSON.parse(blockedVersion.stdout);
@@ -46,7 +47,14 @@ if (!["linux", "darwin"].includes(process.platform)) {
     assert.equal(receipt.warnings[0].code, "EXTENSIONS_UNREADABLE");
     assert.ok(receipt.warnings[0].message.includes(blocked) && receipt.error.remedy.includes(`move ${blocked} aside`));
     assert.doesNotMatch(blockedVersion.stdout, /ENOTDIR|\.retired-cotal|ext seed --repair/);
-    const blockedWatch = withBlockedConfig("watch");
+    for (const spelling of ["version", "--version", "-V"]) {
+      const text = withBlockedConfig(spelling);
+      assert.equal(text.status, 4);
+      assert.equal(text.stdout.split("\n")[0], `cotal-ai ${originalVersion}`);
+      assert.ok(text.stdout.includes(receipt.error.remedy) && text.stderr.includes(blocked));
+      assert.doesNotMatch(text.stdout + text.stderr, /ENOTDIR|ext seed --repair/);
+    }
+    const blockedWatch = withBlockedConfig("watch", "--json");
     assert.equal(blockedWatch.status, 1, blockedWatch.stdout + blockedWatch.stderr);
     assert.equal(blockedWatch.stderr, "");
     const stream = blockedWatch.stdout.trim().split("\n").map((line) => JSON.parse(line));

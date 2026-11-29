@@ -240,6 +240,21 @@ export class AgentTurns {
     return this.activeTurns.size;
   }
 
+  /** A live relay can select the seat's manager for this pause. The manager still authorizes it. */
+  hasPendingPause(runId: unknown, stepKey: unknown): boolean {
+    if (typeof runId !== "string" || typeof stepKey !== "string") return false;
+    const now = Date.now();
+    for (const turn of this.activeTurns.values()) {
+      if (turn.deadlineAt !== undefined && turn.deadlineAt <= now) continue;
+      try {
+        const p = JSON.parse(turn.payload) as { run?: unknown; step?: unknown; ask?: { token?: unknown }; checkpoint?: { token?: unknown } } | null;
+        if (p?.run === runId && p.step === stepKey &&
+            (typeof p.ask?.token === "string" || typeof p.checkpoint?.token === "string")) return true;
+      } catch { /* Opaque turn payloads do not describe a pause. */ }
+    }
+    return false;
+  }
+
   nativeTurnLeaseValid(): boolean {
     return this.nativeTurnLease !== undefined && this.nativeTurnLease.expiresAt > Date.now();
   }
