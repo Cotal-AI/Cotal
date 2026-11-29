@@ -10,6 +10,11 @@
  * Broker-free; runs in the smoke:ci gate.
  * Run: pnpm smoke:principal-key
  */
+import assert from "node:assert/strict";
+import {
+  agentIdentityKey, decideAgentLink, formatAgentUid, mintAgentUid, parseAgentIdentityRecord, parseAgentUid,
+  type AgentIdentityRecord, type AgentLinkRequest,
+} from "../src/index.js";
 import { assertValidOwnerToken, principalKey } from "../src/subjects.js";
 
 let failures = 0;
@@ -93,6 +98,88 @@ for (const [o, a] of pairs) {
     `round-trips ("${o}","${a}")`,
     kParts.length === 2 && kParts[0] === o && kParts[1] === a && nParts.length === 2 && nParts[0] === o && nParts[1] === a,
   );
+}
+
+// Permanent IDs are references, distinct from routing aliases and lifecycle UIDs.
+{
+  const body = "abcdefghijklmnopqrstuvwxyz";
+  const agentUid = `ag_${body}`;
+  const minted = mintAgentUid();
+  assert.equal(formatAgentUid(parseAgentUid(minted)), minted);
+  assert.equal(parseAgentUid(agentUid), body);
+  assert.equal(formatAgentUid(body), agentUid);
+  assert.equal(formatAgentUid("234567".repeat(4) + "ab"), "ag_234567234567234567234567ab");
+  for (const invalid of [null, undefined, 123, [body], body.slice(1), body + "a", body.toUpperCase(),
+    `1${body.slice(1)}`, `8${body.slice(1)}`, `_${body.slice(1)}`, `${body}\n`, ` ${body}`]) {
+    assert.throws(() => formatAgentUid(invalid), TypeError);
+    assert.throws(() => parseAgentUid(typeof invalid === "string" ? `ag_${invalid}` : invalid), TypeError);
+  }
+  for (const invalid of [body, `AG_${body}`, `u_${body}`, `${agentUid}.next`]) {
+    assert.throws(() => parseAgentUid(invalid), TypeError);
+    assert.throws(() => agentIdentityKey(invalid), TypeError);
+  }
+
+  const lifecycleUid = "b".repeat(26);
+  const owner = `u_${body}`;
+  const actor = "seat";
+  const first = Object.freeze({ lifecycleUid, actor, linkedAt: 1, via: "mint" as const });
+  const record: AgentIdentityRecord = Object.freeze({
+    v: 1, agentUid, owner, state: "active", linkSeq: 1, current: first, createdAt: 1,
+  });
+  const launched = Object.freeze({ ...record, launcherRegistrationId: "first_launcher-1" });
+  const revoked = { ...record, state: "revoked" as const, revokedAt: 3 };
+  const key = agentIdentityKey(agentUid);
+  assert.equal(key, `agentid.${agentUid}`);
+  for (const row of [record, launched, revoked]) {
+    assert.deepEqual(parseAgentIdentityRecord(key, JSON.parse(JSON.stringify(row))), row);
+  }
+  for (const invalid of [null, [], { ...record, v: 2 }, { ...record, extra: true },
+    { ...record, current: { ...first, extra: true } }, { ...record, current: { ...first, lifecycleUid: [lifecycleUid] } },
+    { ...record, current: { ...first, via: "seat" } }, { ...record, owner: "alias" },
+    { ...record, linkSeq: 0 }, { ...record, revokedAt: 2 }, { ...revoked, revokedAt: undefined },
+    { ...record, launcherRegistrationId: undefined }, { ...record, launcherRegistrationId: "" },
+    { ...record, launcherRegistrationId: "has\n" }, { ...record, launcherRegistrationId: {} }]) {
+    assert.throws(() => parseAgentIdentityRecord(key, invalid));
+  }
+  assert.throws(() => parseAgentIdentityRecord(agentIdentityKey(formatAgentUid("z".repeat(26))), record), TypeError);
+
+  const req: AgentLinkRequest = {
+    agentUid, owner, actor: "new_seat", lifecycleUid: "c".repeat(26), authority: "owner",
+    predecessor: "settled", now: 2, operationId: "this_op", winner: null,
+  };
+  const pending = { state: "pending" as const, lifecycleUid: req.lifecycleUid, actor: req.actor, operationId: req.operationId };
+  const occupied = { state: "occupied" as const, lifecycleUid, actor, operationId: "prior_op" };
+  assert.deepEqual(decideAgentLink(launched, { ...req, authority: "launcher", winner: pending }), {
+    kind: "link", changed: true, record: {
+      ...launched, linkSeq: 2, current: { lifecycleUid: req.lifecycleUid, actor: req.actor, linkedAt: 2, via: "launcher" },
+    },
+  });
+  assert.deepEqual(decideAgentLink(record, { ...req, lifecycleUid, actor, operationId: occupied.operationId, predecessor: "live", winner: occupied }),
+    { kind: "link", record, changed: false });
+  for (const [name, request, kind] of [
+    ["settled predecessor, fresh lifecycle", req, "link"],
+    ["occupied winner, another lifecycle", { ...req, predecessor: "live", winner: occupied }, "conflict"],
+    ["occupied winner, another operation on the same lifecycle", { ...req, lifecycleUid, actor, predecessor: "live", winner: occupied }, "conflict"],
+    ["live predecessor without a winner does not prove a retry", { ...req, lifecycleUid, actor, predecessor: "live" }, "conflict"],
+    ["settled lifecycle cannot be reused", { ...req, lifecycleUid }, "conflict"],
+    ["unknown predecessor", { ...req, predecessor: "unknown" }, "refuse"],
+    ["occupied winner with unknown settlement", { ...req, predecessor: "unknown", winner: occupied }, "refuse"],
+    ["foreign pending operation", { ...req, winner: { ...pending, operationId: "other_op" } }, "refuse"],
+    ["pending operation with another actor", { ...req, winner: { ...pending, actor } }, "refuse"],
+    ["pending operation with another lifecycle", { ...req, winner: { ...pending, lifecycleUid } }, "refuse"],
+    ["inconsistent occupied winner", { ...req, winner: { ...occupied, actor: req.actor } }, "refuse"],
+    ["agent credential", { ...req, authority: "agent" }, "refuse"],
+    ["no authority", { ...req, authority: "none" }, "refuse"],
+    ["another owner", { ...req, owner: `u_${"z".repeat(26)}` }, "refuse"],
+    ["another ID", { ...req, agentUid: formatAgentUid("z".repeat(26)) }, "refuse"],
+    ["malformed target", { ...req, lifecycleUid: "alias" }, "refuse"],
+  ] satisfies [string, AgentLinkRequest, string][]) {
+    assert.equal(decideAgentLink(record, request).kind, kind, name);
+  }
+  assert.equal(decideAgentLink(revoked, req).kind, "refuse");
+  assert.equal(decideAgentLink({ ...record, linkSeq: Number.MAX_SAFE_INTEGER }, req).kind, "refuse");
+  assert.equal(record.current, first);
+  console.log("✓ permanent agent ID grammar, closed records and link decisions");
 }
 
 if (failures) {
