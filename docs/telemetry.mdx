@@ -107,7 +107,7 @@ If `update` refuses an unprotected parent of the config folder, the event record
 If `update` cannot read the mesh registry while checking Manager continuity, the event reports a registry refusal without the file name, local diagnostic or stack.
 If built-in connector and extension reconciliation fails without a typed reason, the `update` event reports `OPERATION_FAILED` and names the failed step. Package manager details and the stack stay local.
 If refreshing connector integrations fails without a typed reason, `update` reports `OPERATION_FAILED` and names that step. Connector names, local paths and diagnostic details stay local.
-When npm completes an extension install without putting the package in the managed folder, the event reports `OPERATION_FAILED`. The package name, diagnostic and stack stay out of telemetry.
+When npm completes an extension install without putting the package in the managed folder, the event reports `OPERATION_FAILED`. If npm leaves a candidate with an invalid `package.json`, the event reports `SCHEMA_INVALID`. For both, package names, diagnostics and stacks stay local.
 If `models` cannot read every catalog, the event reports `OPERATION_PARTIAL` and says a catalog could not be read. The application names, catalog details and stack stay local.
 Use `minimal` to exclude all error text or `off` to send nothing.
 
