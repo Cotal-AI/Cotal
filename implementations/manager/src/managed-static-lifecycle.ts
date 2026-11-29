@@ -1,7 +1,7 @@
 import { drainAndClose } from "@cotal-ai/core";
 import { rmSync } from "node:fs";
 import { CotalEndpoint, lowerPersonaEndpoints, DEFAULT_SERVER, DEV_OWNER, dialerFor, DeprovisionError, addDeprovisionAccounting, type DeprovisionResourceAccounting, mintCreds, type IssuedStore, mintLifecycleUid, managedRetirementOpId, newIdentity, principalKey, provisionAgent, grantOverreach, withIssuerSession, issuedPermitsPattern, epPrincipalServeGrantRows } from "@cotal-ai/core";
-import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, materializeSecretToFile } from "@cotal-ai/workspace";
+import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, heldSeatRecordRemedies, materializeSecretToFile } from "@cotal-ai/workspace";
 import type { RuntimeReference } from "@cotal-ai/core";
 import { makeManagerEndpointEvictionEvidence } from "./endpoint-evict.js";
 import { inlineSnapshotPath, removeInlineSnapshot } from "./launch.js";
@@ -596,7 +596,7 @@ export class ManagedStaticLifecycle {
     if (item.timer) clearTimeout(item.timer);
     this.staticReconcileItems.set(key, Object.assign(item, {
       phase: row.phase, disposition: "refused" as const, lastError: SEAT_RECORD_HOLDS_SLOT,
-      remedy: "inspect the held seat record", timer: undefined, nextRetryAt: undefined,
+      remedy: heldSeatRecordRemedies, timer: undefined, nextRetryAt: undefined,
     }));
   }
 

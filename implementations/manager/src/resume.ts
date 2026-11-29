@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { isDeepStrictEqual } from "node:util";
 import { assertValidName, parseAgentUid, parsePersonaEndpoints, parseShareSelection, rejectionText, writeSecretFileAtomic } from "@cotal-ai/core";
+import { heldSeatRecordRemedies, seatRecordPath } from "@cotal-ai/workspace";
 import { z } from "zod";
 import type { ManagerResumeInventory } from "./manager.js";
 
@@ -280,7 +280,7 @@ function seatRecordHold(record: SeatRecord): string | undefined {
   if (record.agentUid === undefined) return undefined;
   if (record.state !== "ended") return "its agent ID cannot be verified";
   return "its ended agent ID cannot be verified for compaction. The record was kept and nothing was deleted. " +
-    "Upgrade this Manager to a release that can continue that agent, or start a new agent under another name.";
+    heldSeatRecordRemedies;
 }
 
 function sameSeatIdentity(left: SeatRecord["agent"]["identity"], right: SeatRecord["agent"]["identity"]): boolean {
@@ -290,8 +290,31 @@ function sameSeatIdentity(left: SeatRecord["agent"]["identity"], right: SeatReco
     : right.mode !== "user" && left.id === right.id;
 }
 
-export function seatRecordPath(root: string, space: string, name: string): string {
-  return join(root, ".cotal", "seat-records", space, `${name}.json`);
+export { seatRecordPath };
+
+/** Values can change at refresh; every object member must remain representable at the same path.
+ * Arrays can grow or shrink, such as crash history. Check the shape of retained elements. */
+function keepsSeatRecordMembers(before: unknown, after: unknown): boolean {
+  if (Array.isArray(before)) return Array.isArray(after) &&
+    before.slice(0, after.length).every((value, index) => keepsSeatRecordMembers(value, after[index]));
+  if (!before || typeof before !== "object") return true;
+  return !!after && typeof after === "object" && !Array.isArray(after) &&
+    Object.entries(before).every(([key, value]) => Object.hasOwn(after, key) &&
+      keepsSeatRecordMembers(value, (after as Record<string, unknown>)[key]));
+}
+
+function v1LiveFields(record: SeatRecord): unknown {
+  const { state: _state, ...retained } = record;
+  return { ...retained, version: "cotal-seat-record/v1" };
+}
+
+/** Destructive stop may remove only a plain live v2 file that v1 can fully describe. */
+function seatRecordCanRemove(record: SeatRecord, lifecycleUid: string): boolean {
+  if (record.state !== "live" || record.agentUid !== undefined || record.agent.identity.lifecycleUid !== lifecycleUid) return false;
+  if (record.version === "cotal-seat-record/v1") return true;
+  const fields = v1LiveFields(record);
+  const v1 = seatRecordV1.safeParse(fields);
+  return v1.success && keepsSeatRecordMembers(fields, JSON.parse(JSON.stringify(v1.data)));
 }
 
 /** Replace the record atomically, so a crash mid-write leaves the previous one. */
@@ -308,15 +331,13 @@ export function writeSeatRecord(root: string, record: SeatRecordV1): void {
   const next = seatRecordV1.safeParse(record);
   if (!next.success) {
     if (current?.version === "cotal-seat-record/v2" && current.state === "live")
-      throw new HeldSeatRecordError(path, "a version 1 refresh would change or drop a retained field");
+      throw new HeldSeatRecordError(path, "a version 1 refresh would drop a retained field");
     throw next.error;
   }
   const bytes = `${JSON.stringify(next.data)}\n`;
-  if (current?.version === "cotal-seat-record/v2" && current.state === "live") {
-    const { state: _state, ...retained } = current;
-    if (!isDeepStrictEqual({ ...retained, version: "cotal-seat-record/v1" }, JSON.parse(bytes)))
-      throw new HeldSeatRecordError(path, "a version 1 refresh would change or drop a retained field");
-  }
+  if (current?.version === "cotal-seat-record/v2" && current.state === "live" &&
+      !keepsSeatRecordMembers(v1LiveFields(current), JSON.parse(bytes)))
+    throw new HeldSeatRecordError(path, "a version 1 refresh would drop a retained field");
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   writeSecretFileAtomic(path, bytes);
 }
@@ -382,7 +403,7 @@ export function removeSeatRecord(root: string, space: string, name: string, life
     rmSync(path, { force: true });
     return;
   }
-  if (current.state === "live" && current.agentUid === undefined && current.agent.identity.lifecycleUid === lifecycleUid) rmSync(path, { force: true });
+  if (seatRecordCanRemove(current, lifecycleUid)) rmSync(path, { force: true });
 }
 
 /** The runtime reference of a seat a default stop released while it was still running. The seat

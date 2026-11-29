@@ -332,6 +332,7 @@ try {
   check("retry re-reads the newly held record, keeps the slot and bytes, and retains status across sweeps",
     attempts.get("orphan-held") === 1 && (await slot("orphan-held"))?.phase === "terminalizing" &&
     readFileSync(heldPath, "utf8") === heldBytes && heldStatus?.disposition === "refused" && heldStatus.lastError === "the seat record holds the durable slot" &&
+    heldStatus.remedy === "Upgrade this Manager to a release that can continue that agent, or start a new agent under another name." &&
     logs.filter((line) => line.includes(heldPath) && line.includes("unsupported version")).length === 1, heldStatus);
 
   // Shutdown control. A second logical manager can coexist in this space, which isolates its owned
