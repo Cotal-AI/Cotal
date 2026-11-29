@@ -17,7 +17,7 @@ const bundle = build({ root: fileURLToPath(new URL("..", import.meta.url)), logL
   const entry = output.output.find(file => file.type === "chunk" && file.isEntry);
   assert.ok(entry && "code" in entry); return entry.code;
 });
-async function app(options: { repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean; interrupted?: boolean; interruptedAbout?: boolean; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}) {
+async function app(options: { logoutError?: Frame["error"] | ((r: Request & Record<string, unknown>) => Frame["error"] | undefined); repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean; interrupted?: boolean; interruptedAbout?: boolean; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}) {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8").replace(/<script\b[^>]*><\/script>/g, "");
   const dom = new JSDOM(html, { url: "http://localhost/", pretendToBeVisual: true, runScripts: "outside-only" });
   const win = dom.window, doc = win.document as Document;
@@ -139,9 +139,13 @@ async function app(options: { repairPlan?: Record<string, unknown>; repairApply?
       }
       if (!installed) return { v: 1, event: "result", ok: false, error: { code: "NOT_RUNNING", message: "The daemon is not running. Install its background service first." } } satisfies Frame;
       if (r.op === "logout") {
+        if (options.logoutError) {
+          const out = typeof options.logoutError === "function" ? options.logoutError(r) : options.logoutError;
+          if (out) return { v: 1, event: "result", ok: false, error: out } satisfies Frame;
+        }
         connected = false;
         options.account = { idpUrl: r.idp ?? COTAL_CLOUD_IDP, mode: "signed-out", hostSupport: "unknown", spaces: [] };
-        return ok({ idp: r.idp ?? COTAL_CLOUD_IDP, localLoginCleared: true, idpSessionRevoked: true, disconnectedSpaces: ["team"] });
+        return ok({ idp: r.idp ?? COTAL_CLOUD_IDP, localLoginCleared: true, idpSessionRevoked: !(r as Record<string, unknown>).localOnly, disconnectedSpaces: ["team"] });
       }
       if (stopped) return { v: 1, event: "result", ok: false, error: { code: "NOT_RUNNING", message: "The background service is installed but stopped. Choose Start service to start it.", ...(stoppedByYou ? { detail: { installed: true, stopped: "by-you", ...(options.account?.mode !== "signed-out" ? { account: { idpUrl: String(options.account?.idpUrl ?? COTAL_CLOUD_IDP), sub: String(options.account?.sub ?? "user-1") } } : {}) } } : {}) } } satisfies Frame;
       const statusPayload = () => ({ ...(options.recovery ? { recovery: { reason: "another-installation", owner: { kind: "cli" } } } : {}), account: options.account ? { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "static", hostSupport: "none", spaces: [], ...options.account } : undefined, state: "ready", version: options.mismatch ? "old" : (options.appVersion ?? "test"), update: update ?? (options.registryLatest ? { channel: "desktop", current: options.appVersion ?? "test", latest: options.registryLatest, automatic: false, notify: true, lastResult: "available" } : undefined), managers: options.seedFailed ? [{ space: "team", state: "refused", restarts: 0, hostingIntent: true, reason: SEED_REASON, next: "correct the connector cause, run `cotal ext seed --repair` with the daemon's installed CLI, then retry setup; the daemon will retry automatically" }] : options.managerRefused ? [{ space: "team", state: "refused", restarts: 3, reason: "Manager cleanup identity differs from its recorded instance", next: "inspect the registration, then run `cotal endpoint deregister manager i-old --space team --yes`" }] : options.managerStarting ? [{ space: "team", state: "starting", reason: options.managerStarting.reason, observedAt: new Date(now - options.managerStarting.startedAgoMs).toISOString() }] : connected ? [manager] : [] });
@@ -1498,4 +1502,80 @@ test("signing out while the background service was stopped by the user leaves th
     assert.equal(a.node("sidebar-status-word").textContent, "Not set up");
     assert.equal(a.node("sign-in-again").hidden, false);
   } finally { a.dom.window.close(); }
+});
+
+test("sign-out permissions refusal offers Fix and sign out, succeeds on one press, and shows a non-looping screen if the fix fails", async () => {
+  for (const file of ["account-spaces", "meshes", "daemon", "session"] as const) {
+    const a = await app({
+      installed: true,
+      connected: true,
+      account: { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "account", hostSupport: "supported", spaces: [{ space: "team", label: "My team", desired: true, observed: "connected" }] },
+      logoutError: r => r.fixPermissions ? undefined : { code: "DEPENDENCY_UNAVAILABLE", message: "Cotal can't read one of its files on this computer, so it couldn't sign out.", detail: { file, fix: "permissions" } },
+    });
+    try {
+      await a.click("view-settings");
+      await a.click("settings-signout");
+      await a.click("account-confirm");
+      assert.equal(a.node("account-outcome").textContent, "Cotal can't read one of its files on this computer, so it couldn't sign out.");
+      assert.equal(a.node("account-outcome-retry").hidden, false);
+      assert.equal(a.node("account-outcome-retry").textContent, "Fix and sign out");
+      assert.equal(a.node("account-outcome-details").hidden, true);
+      await a.click("account-outcome-retry");
+      const logouts = a.calls.filter(r => r.op === "logout") as (Request & Record<string, unknown>)[];
+      assert.equal(logouts.length, 2);
+      assert.equal(logouts[1]?.fixPermissions, true);
+      assert.equal(a.node("connection-title").textContent, "You signed out");
+    } finally { a.dom.window.close(); }
+  }
+  const failFix = await app({
+    installed: true,
+    connected: true,
+    account: { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "account", hostSupport: "supported", spaces: [{ space: "team", label: "My team", desired: true, observed: "connected" }] },
+    logoutError: r => r.fixPermissions
+      ? { code: "DEPENDENCY_UNAVAILABLE", message: "Cotal couldn't restore access to Cotal's list of your spaces on this computer, so you're still signed in.", detail: { file: "account-spaces", fixFailed: true } }
+      : { code: "DEPENDENCY_UNAVAILABLE", message: "Cotal can't read one of its files on this computer, so it couldn't sign out.", detail: { file: "account-spaces", fix: "permissions" } },
+  });
+  try {
+    await failFix.click("view-settings");
+    await failFix.click("settings-signout");
+    await failFix.click("account-confirm");
+    await failFix.click("account-outcome-retry");
+    assert.equal(failFix.node("account-outcome").textContent, "Cotal couldn't restore access to Cotal's list of your spaces on this computer, so you're still signed in.");
+    assert.equal(failFix.node("account-outcome-retry").hidden, true);
+    assert.equal(failFix.node("account-outcome-back").hidden, false);
+    assert.equal(failFix.node("account-outcome-back").textContent, "Done");
+  } finally { failFix.dom.window.close(); }
+});
+
+test("sign-out damaged local files offer Sign out on this computer only with explicit confirmation and never move files", async () => {
+  for (const [file, expectedSummary, expectedConfirm] of [
+    ["account-spaces", "Cotal's list of your spaces on this computer is damaged, so it can't disconnect them.", "Those spaces stay listed in Cotal Cloud until you remove this computer there."],
+    ["meshes", "Cotal's list of your spaces on this computer is damaged, so it can't disconnect them.", "Those spaces stay listed in Cotal Cloud until you remove this computer there."],
+    ["daemon", "Cotal's list of your spaces on this computer is damaged, so it can't disconnect them.", "Those spaces stay listed in Cotal Cloud until you remove this computer there."],
+    ["session", "Cotal's saved sign-in on this computer is damaged, so it can't sign you out of your account.", "Your sign-in stays active in Cotal Cloud until you sign out there."],
+  ] as const) {
+    const a = await app({
+      installed: true,
+      connected: true,
+      account: { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "account", hostSupport: "supported", spaces: [{ space: "team", label: "My team", desired: true, observed: "connected" }] },
+      logoutError: r => r.localOnly ? undefined : { code: file === "session" ? "SCHEMA_INVALID" : "DEPENDENCY_UNAVAILABLE", message: expectedSummary, detail: { file, fix: "damaged" } },
+    });
+    try {
+      await a.click("view-settings");
+      await a.click("settings-signout");
+      await a.click("account-confirm");
+      assert.equal(a.node("account-outcome").textContent, expectedSummary);
+      assert.equal(a.node("account-outcome-retry").hidden, false);
+      assert.equal(a.node("account-outcome-retry").textContent, "Sign out on this computer only");
+      await a.click("account-outcome-retry");
+      assert.equal(a.node("account-confirmation").hidden, false);
+      assert.equal(a.node("account-confirm-copy").textContent, expectedConfirm);
+      assert.equal(a.node("account-confirm").textContent, "Sign out on this computer only");
+      await a.click("account-confirm");
+      const logouts = a.calls.filter(r => r.op === "logout") as (Request & Record<string, unknown>)[];
+      assert.equal(logouts.length, 2);
+      assert.equal(logouts[1]?.localOnly, true);
+      assert.equal(a.node("connection-title").textContent, "You signed out");
+    } finally { a.dom.window.close(); }
+  }
 });

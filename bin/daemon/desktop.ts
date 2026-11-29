@@ -11,7 +11,7 @@ import { daemonConnectionLost, loginViaDaemon, updateViaDaemon, openVerified, qu
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal } from "./endpoint.js";
 import { applyInstall, applyUninstall, installationOwner, installedDaemonIdentity, personStopped, planUninstall, preflightInstalledDaemon, startInstalled, stopInstalled } from "./install.js";
 import { otherRuntimeRefusal } from "./guidance.js";
-import { runStoppedDaemonLogout } from "./logout-computer.js";
+import { runStoppedDaemonLogout, type LogoutErrorEnvelope, type LogoutLocalStateDetail, type LogoutLocalStateFile } from "./logout-computer.js";
 import { nativeDaemonLog, previousNativeDaemonLog } from "./native-log.js";
 import { encode, isAgentLifecycleUid, isDaemonSpaceName, type AgentRowRequest, type DaemonResponse } from "./protocol.js";
 import { runSetup } from "./setup.js";
@@ -36,7 +36,7 @@ export type DesktopRequest =
   | { readonly op: "name"; readonly name?: string }
   | { readonly op: "spaces"; readonly refresh?: boolean }
   | { readonly op: "login"; readonly idp: string }
-  | { readonly op: "logout"; readonly idp: string; readonly stopAgents?: boolean }
+  | { readonly op: "logout"; readonly idp: string; readonly stopAgents?: boolean; readonly fixPermissions?: boolean; readonly localOnly?: boolean }
   | { readonly op: "setup"; readonly space: string; readonly idp: string }
   | { readonly op: "connect-check" | "register" | "service-connect" | "service-disconnect" | "service-status"; readonly space: string }
   | { readonly op: "repair-plan" }
@@ -62,7 +62,7 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
   }
   const simple = ["about", "status", "status-watch", "install", "log", "remove-service", "update-check", "start"].includes(String(o.op));
   const scoped = ["connect-check", "register", "service-connect", "service-disconnect", "service-status"].includes(String(o.op));
-  const fields = o.op === "stop" ? ["op", "confirm", "agents"] : o.op === "update-policy" ? ["op", "auto"] : o.op === "update-release" ? ["op", "version"] : o.op === "update-settings" ? ["op", "auto", "notify"] : o.op === "name" ? ["op", "name"] : o.op === "space-recover" ? ["op", "space", "candidate", "holder"] : o.op === "space-intent" ? ["op", "space", "enabled"] : simple ? ["op"] : scoped ? ["op", "space"] : o.op === "setup" ? ["op", "space", "idp"] : o.op === "login" ? ["op", "idp"] : o.op === "logout" ? ["op", "idp", "stopAgents"] : o.op === "spaces" || o.op === "agent-apps" ? ["op", "refresh"] : o.op === "agent-app-install" || o.op === "agent-app-sign-in" ? ["op", "name"] : [];
+  const fields = o.op === "stop" ? ["op", "confirm", "agents"] : o.op === "update-policy" ? ["op", "auto"] : o.op === "update-release" ? ["op", "version"] : o.op === "update-settings" ? ["op", "auto", "notify"] : o.op === "name" ? ["op", "name"] : o.op === "space-recover" ? ["op", "space", "candidate", "holder"] : o.op === "space-intent" ? ["op", "space", "enabled"] : simple ? ["op"] : scoped ? ["op", "space"] : o.op === "setup" ? ["op", "space", "idp"] : o.op === "login" ? ["op", "idp"] : o.op === "logout" ? ["op", "idp", "stopAgents", "fixPermissions", "localOnly"] : o.op === "spaces" || o.op === "agent-apps" ? ["op", "refresh"] : o.op === "agent-app-install" || o.op === "agent-app-sign-in" ? ["op", "name"] : [];
   if (!fields.length || Object.keys(o).some((key) => !fields.includes(key))) throw new Error("unknown operation or field");
   if (o.op === "update-policy") {
     if (o.auto !== undefined && typeof o.auto !== "boolean") throw new Error("invalid update preference");
@@ -113,8 +113,15 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
     return { op: "setup", space: o.space, idp: normalizeIdpUrl(o.idp) };
   }
   if (o.op === "logout") {
-    if (o.stopAgents !== undefined && typeof o.stopAgents !== "boolean") throw new Error("invalid stopAgents");
-    return { op: "logout", idp: normalizeIdpUrl(o.idp), ...(o.stopAgents !== undefined ? { stopAgents: o.stopAgents } : {}) };
+    if ([o.stopAgents, o.fixPermissions, o.localOnly].some(value => value !== undefined && typeof value !== "boolean")) throw new Error("invalid logout option");
+    if (o.fixPermissions === true && o.localOnly === true) throw new Error("conflicting logout options");
+    return {
+      op: "logout",
+      idp: normalizeIdpUrl(o.idp),
+      ...(o.stopAgents !== undefined ? { stopAgents: o.stopAgents as boolean } : {}),
+      ...(o.fixPermissions !== undefined ? { fixPermissions: o.fixPermissions as boolean } : {}),
+      ...(o.localOnly !== undefined ? { localOnly: o.localOnly as boolean } : {}),
+    };
   }
   return { op: "login", idp: normalizeIdpUrl(o.idp) };
 }
@@ -299,6 +306,96 @@ function stoppedServiceAccountDetail(home: string | undefined): { readonly idpUr
   } catch { return undefined; }
 }
 
+function desktopLocalStateNoun(file: LogoutLocalStateFile): string {
+  switch (file) {
+    case "account-spaces": return "Cotal's list of your spaces on this computer";
+    case "meshes": return "Cotal's saved space records on this computer";
+    case "daemon": return "Cotal's background service folder on this computer";
+    case "session": return "Cotal's saved sign-in on this computer";
+  }
+}
+
+function stripDesktopSensitiveText(text: string): string {
+  return text
+    .replace(/\n*Next:\s*[\s\S]*$/i, "")
+    .replace(/`[^`]*`/g, "")
+    .replace(/\b(?:cotal|chmod|mv|pnpm|npm)\s+[^\n.]*/g, "")
+    .replace(/https?:\/\/\S+/gi, "the account provider")
+    .replace(/(?:^|[\s(])(?:\/|~\/|[A-Za-z]:\\)\S+/g, " ")
+    .replace(/\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/gi, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+function sanitizeDesktopLogoutError(err: LogoutErrorEnvelope | Extract<DaemonResponse, { readonly ok: false }>["error"]): Record<string, unknown> {
+  const detailRaw = "detail" in err && err.detail && typeof err.detail === "object" ? err.detail as Record<string, unknown> : undefined;
+  const file = detailRaw?.file;
+  if (file === "account-spaces" || file === "meshes" || file === "daemon" || file === "session") {
+    const noun = desktopLocalStateNoun(file);
+    if (detailRaw?.fixFailed === true) {
+      return {
+        code: err.code,
+        ...("outcome" in err && err.outcome ? { outcome: err.outcome } : {}),
+        message: `Cotal couldn't restore access to ${noun}, so you're still signed in.`,
+        detail: { file, fixFailed: true } satisfies LogoutLocalStateDetail,
+      };
+    }
+    const fix = detailRaw?.fix === "permissions" ? "permissions" : "damaged";
+    const message = fix === "permissions"
+      ? `Cotal can't read ${noun}, so it couldn't sign out.`
+      : file === "session"
+      ? "Cotal's saved sign-in on this computer is damaged, so it can't sign you out of your account."
+      : "Cotal's list of your spaces on this computer is damaged, so it can't disconnect them.";
+    return {
+      code: err.code,
+      ...("outcome" in err && err.outcome ? { outcome: err.outcome } : {}),
+      message,
+      detail: { file, fix } satisfies LogoutLocalStateDetail,
+    };
+  }
+  if (typeof detailRaw?.failedSpace === "string") {
+    const stillConnectedSpaces = Array.isArray(detailRaw.stillConnectedSpaces)
+      ? detailRaw.stillConnectedSpaces.filter((s): s is string => typeof s === "string")
+      : [];
+    const stoppedAgents = Array.isArray(detailRaw.stoppedAgents)
+      ? detailRaw.stoppedAgents.filter((a): a is { space: string; name: string; application: string } => Boolean(a && typeof a === "object" && typeof (a as { name?: unknown }).name === "string" && typeof (a as { application?: unknown }).application === "string"))
+      : [];
+    const rawReason = typeof detailRaw.rawReason === "string" ? stripDesktopSensitiveText(detailRaw.rawReason) : "";
+    return {
+      code: err.code,
+      ...("outcome" in err && err.outcome ? { outcome: err.outcome } : {}),
+      message: `Cotal couldn't disconnect ${detailRaw.failedSpace}, so it stopped signing out.`,
+      detail: {
+        failedSpace: detailRaw.failedSpace,
+        stillConnectedSpaces,
+        stoppedAgents,
+        ...(rawReason ? { rawReason } : {}),
+      },
+    };
+  }
+  if (err.code === "AGENTS_RUNNING" && "agents" in err && Array.isArray(err.agents)) {
+    return {
+      code: err.code,
+      ...("outcome" in err && err.outcome ? { outcome: err.outcome } : {}),
+      message: "Agents are running on this computer, so sign-out stopped before changing anything.",
+      agents: err.agents,
+    };
+  }
+  const plainMessage = err.code === "LOGIN_IN_PROGRESS"
+    ? "Another sign-in or sign-out is already in progress. Wait for it to finish, then try again."
+    : err.code === "OPERATION_UNKNOWN"
+    ? "Cotal couldn't confirm whether sign-out finished, so your sign-in was kept."
+    : err.code === "OPERATION_PARTIAL"
+    ? "Cotal signed out on this computer, though part of the cleanup could not be confirmed."
+    : stripDesktopSensitiveText(err.message) || "Cotal couldn't finish signing out.";
+  return {
+    code: err.code,
+    ...("outcome" in err && err.outcome ? { outcome: err.outcome } : {}),
+    message: plainMessage,
+    ...("changed" in err && err.changed ? { changed: err.changed } : {}),
+  };
+}
+
 async function desktopLogout(
   req: Extract<DesktopRequest, { op: "logout" }>,
   client: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">,
@@ -318,8 +415,12 @@ async function desktopLogout(
         version,
         idp: req.idp,
         stopAgents: req.stopAgents,
+        fixPermissions: req.fixPermissions,
+        localOnly: req.localOnly,
       });
-      return outcome.ok ? { v: 1, event: "result", ok: true, result: outcome.result } : { v: 1, event: "result", ok: false, error: outcome.error };
+      return outcome.ok
+        ? { v: 1, event: "result", ok: true, result: outcome.result }
+        : { v: 1, event: "result", ok: false, error: sanitizeDesktopLogoutError(outcome.error) };
     }
     throw mapped;
   }
@@ -327,7 +428,11 @@ async function desktopLogout(
   if (status.result.version !== version) {
     return { v: 1, event: "result", ok: false, error: { code: "VERSION_MISMATCH", message: "The running daemon and this app have different versions. Update them together before making changes." } };
   }
-  return { ...await exchangeDesktopRequest(client, req), event: "result" };
+  const reply = await exchangeDesktopRequest(client, req);
+  if (!reply.ok) {
+    return { v: 1, event: "result", ok: false, error: sanitizeDesktopLogoutError(reply.error) };
+  }
+  return { ...reply, event: "result" };
 }
 
 /** Run one app operation through the stock local client. Closing the UI never stops the service. */

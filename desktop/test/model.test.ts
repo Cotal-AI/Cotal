@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { COTAL_CLOUD_IDP, isCotalCloudIdp, initialSpace, approvalUrl, connectionView, refusalView, requireResult, onboardingLink, launchReady, machinesUrl, keptCredentialsNotice, shownSpaceLabel, shownSpaceKind, shownAccountLabel, surfaceState, DaemonRefusal, sameProvider, disconnectSpacesForProvider, isSignedOutComputerAccount, activeComputerAccount, logoutConfirmationCopy, logoutFailureOutcome } from "../src/model.ts";
+import { COTAL_CLOUD_IDP, isCotalCloudIdp, initialSpace, approvalUrl, connectionView, refusalView, requireResult, onboardingLink, launchReady, machinesUrl, keptCredentialsNotice, shownSpaceLabel, shownSpaceKind, shownAccountLabel, surfaceState, DaemonRefusal, sameProvider, disconnectSpacesForProvider, isSignedOutComputerAccount, activeComputerAccount, localOnlyLogoutConfirmationCopy, logoutConfirmationCopy, logoutFailureOutcome } from "../src/model.ts";
 
 test("a blank space label is the space id and a label with a character stays", () => {
   assert.equal(shownSpaceLabel(" ", "team"), "team");
@@ -267,4 +267,20 @@ test("computer sign-out confirmation, signed-out account detection, and failed-d
   );
   assert.equal(out.summary, "You're still signed in. Cotal couldn't disconnect Research, so it stopped signing out.\nStill connected: Research, Ops.\nThese agents were stopped: writer-1 (codex).");
   assert.ok(!out.detail.includes("cotal "), "Details omits command lines");
+  assert.deepEqual(out.action, { kind: "retry", label: "Try again" });
+  const permOut = logoutFailureOutcome(
+    new DaemonRefusal("DEPENDENCY_UNAVAILABLE", "Cotal can't read Cotal's list of your spaces on this computer, so it couldn't sign out.", undefined, undefined, { file: "account-spaces", fix: "permissions" }),
+    s => s,
+    a => a.name,
+  );
+  assert.deepEqual(permOut.action, { kind: "fix-permissions", label: "Fix and sign out" });
+  assert.equal(permOut.detail, "");
+  const damagedOut = logoutFailureOutcome(
+    new DaemonRefusal("DEPENDENCY_UNAVAILABLE", "Cotal's list of your spaces on this computer is damaged, so it can't disconnect them.", undefined, undefined, { file: "meshes", fix: "damaged" }),
+    s => s,
+    a => a.name,
+  );
+  assert.deepEqual(damagedOut.action, { kind: "local-only", label: "Sign out on this computer only", file: "meshes" });
+  assert.equal(localOnlyLogoutConfirmationCopy("https://cotal.cloud/api/auth", "meshes"), "Those spaces stay listed in Cotal Cloud until you remove this computer there.");
+  assert.equal(localOnlyLogoutConfirmationCopy("https://example.com/api/auth", "session"), "Your sign-in stays active in example.com until you sign out there.");
 });

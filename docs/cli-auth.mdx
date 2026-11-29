@@ -634,7 +634,7 @@ in. Local machine-service credentials are removed and hosted Managers are deregi
 space's remote machine-service record may remain; remove the computer in the dashboard to
 revoke its authority. If local state cannot be read or a disconnect fails partway through,
 `cotal logout` stops before revoking the provider session or clearing the cached login and
-names the file or recovery step; if the provider session has already expired or been revoked,
+names the file or recovery step (picking an unused `.bak` backup name when suggesting `mv`); if the provider session has already expired or been revoked,
 `cotal logout --local` stops local hosting and clears the cached login while leaving remote
 Manager registrations at the space authority. After all disconnects finish, `cotal logout`
 revokes the provider session and clears the local login. On next sign-in, the spaces enabled

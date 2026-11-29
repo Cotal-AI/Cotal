@@ -1,5 +1,5 @@
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
-export type Request = { op: string; candidate?: string; holder?: string; space?: string; idp?: string; stopAgents?: boolean; refresh?: boolean; enabled?: boolean; name?: string; auto?: boolean; notify?: boolean; version?: string; lifecycleUid?: string; digest?: string; consent?: string[] };
+export type Request = { op: string; candidate?: string; holder?: string; space?: string; idp?: string; stopAgents?: boolean; fixPermissions?: boolean; localOnly?: boolean; refresh?: boolean; enabled?: boolean; name?: string; auto?: boolean; notify?: boolean; version?: string; lifecycleUid?: string; digest?: string; consent?: string[] };
 export const COTAL_CLOUD_IDP = "https://cotal.cloud/api/auth";
 export function isCotalCloudIdp(provider: string | undefined): boolean {
   return provider === COTAL_CLOUD_IDP || provider === "https://cloud.cotal.ai/api/auth";
@@ -211,17 +211,56 @@ export function logoutConfirmationCopy(agents: readonly string[]): string {
   return "Signing out disconnects this computer from your spaces and ends your sign-in here. Your spaces come back automatically when you sign in again.";
 }
 
+export type LogoutRecoveryAction =
+  | { readonly kind: "retry"; readonly label: "Try again" }
+  | { readonly kind: "fix-permissions"; readonly label: "Fix and sign out" }
+  | { readonly kind: "local-only"; readonly label: "Sign out on this computer only"; readonly file: "account-spaces" | "meshes" | "daemon" | "session" }
+  | { readonly kind: "none" };
+
+export function localOnlyLogoutConfirmationCopy(provider: string | undefined, file: "account-spaces" | "meshes" | "daemon" | "session"): string {
+  const hostName = isCotalCloudIdp(provider) ? "Cotal Cloud" : provider ? new URL(provider).host : "your account";
+  if (file === "session") {
+    return `Your sign-in stays active in ${hostName} until you sign out there.`;
+  }
+  return `Those spaces stay listed in ${hostName} until you remove this computer there.`;
+}
+
 function cleanDetailText(text: string): string {
-  return text.replace(/\n*Next:\s*[\s\S]*$/i, "").replace(/`[^`]*`/g, "").replace(/\b(?:cotal|pnpm|npm)\s+[^\n.]*/gi, "").replace(/\s{2,}/g, " ").trim();
+  return text.replace(/\n*Next:\s*[\s\S]*$/i, "").replace(/`[^`]*`/g, "").replace(/\b(?:cotal|chmod|mv|pnpm|npm)\s+[^\n.]*/g, "").replace(/\s{2,}/g, " ").trim();
 }
 
 export function logoutFailureOutcome(
   error: unknown,
   spaceLabel: (space: string) => string,
   agentLabel: (agent: { name: string; application: string }) => string,
-): { summary: string; detail: string } {
+): { summary: string; detail: string; action: LogoutRecoveryAction } {
   const raw = error instanceof Error ? error.message : String(error);
   const detailObj = error instanceof DaemonRefusal ? error.detail : undefined;
+  const file = detailObj?.file;
+  if (file === "account-spaces" || file === "meshes" || file === "daemon" || file === "session") {
+    const cleanMsg = cleanDetailText(raw);
+    if (detailObj?.fixFailed === true) {
+      return {
+        summary: cleanMsg || "Cotal couldn't restore access to its files on this computer, so you're still signed in.",
+        detail: "",
+        action: { kind: "none" },
+      };
+    }
+    if (detailObj?.fix === "permissions") {
+      return {
+        summary: cleanMsg || "Cotal can't read one of its files on this computer, so it couldn't sign out.",
+        detail: "",
+        action: { kind: "fix-permissions", label: "Fix and sign out" },
+      };
+    }
+    return {
+      summary: cleanMsg || (file === "session"
+        ? "Cotal's saved sign-in on this computer is damaged, so it can't sign you out of your account."
+        : "Cotal's list of your spaces on this computer is damaged, so it can't disconnect them."),
+      detail: "",
+      action: { kind: "local-only", label: "Sign out on this computer only", file },
+    };
+  }
   const failedSpace = typeof detailObj?.failedSpace === "string" ? detailObj.failedSpace : undefined;
   if (failedSpace) {
     const stillConnected = Array.isArray(detailObj?.stillConnectedSpaces)
@@ -236,11 +275,12 @@ export function logoutFailureOutcome(
       ...(stopped.length ? [`These agents were stopped: ${stopped.join(", ")}.`] : []),
     ];
     const detailReason = typeof detailObj?.rawReason === "string" ? detailObj.rawReason : raw;
-    return { summary: lines.join("\n"), detail: cleanDetailText(detailReason) };
+    return { summary: lines.join("\n"), detail: cleanDetailText(detailReason), action: { kind: "retry", label: "Try again" } };
   }
   return {
     summary: "You're still signed in. Cotal couldn't finish signing out.",
     detail: cleanDetailText(raw),
+    action: { kind: "retry", label: "Try again" },
   };
 }
 

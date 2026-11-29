@@ -610,15 +610,18 @@ If the updater cannot reconcile or restore a complete generation, automatic upda
 and status names the installed version and `cotal update --self` as the repair command.
 Use `cotal update --auto off` to disable automatic installation while keeping CLI notices.
 
-The closed local `logout` request takes the selected provider's `idp` URL and optional `local`
-and `stopAgents` booleans. It checks running agents for that account's spaces (refusing with
-`AGENTS_RUNNING` unless `stopAgents` is true), disconnects each of the account's spaces on this
-computer while still signed in (stopping before session revocation if a disconnect cannot finish),
-and then runs the same session revocation and cached sign-in cleanup as `cotal logout` in the
-daemon's login directory (`local: true` skips provider revocation and remote Manager
-deregistration). Over the desktop bridge, `logout` also disconnects this computer's spaces and
-clears login in-process when the background service is stopped, without starting the service or
-clearing its stopped marker. An active browser sign-in refuses the request. An unconfirmed provider
+The closed local `logout` request takes the selected provider's `idp` URL and optional `local`,
+`stopAgents`, `fixPermissions`, and `localOnly` booleans. It checks running agents for that
+account's spaces (refusing with `AGENTS_RUNNING` unless `stopAgents` is true), disconnects each of
+the account's spaces on this computer while still signed in (stopping before session revocation if
+a disconnect cannot finish), and then runs the same session revocation and cached sign-in cleanup as
+`cotal logout` in the daemon's login directory (`local: true` skips provider revocation and remote
+Manager deregistration). Over the desktop bridge, `logout` also disconnects this computer's spaces
+and clears login in-process when the background service is stopped, without starting the service or
+clearing its stopped marker. When local permissions prevent reading sign-in or space state,
+`fixPermissions: true` restores only the current user's own read, write, and folder-access bits
+before signing out once; when local records are damaged, `localOnly: true` clears this computer's
+saved sign-in after confirmation without moving files or contacting the provider. An active browser sign-in refuses the request. An unconfirmed provider
 response keeps the local login and reports an unknown outcome. Local cleanup failures report
 partial progress. The desktop's separate disconnect action uses `service-disconnect` for each
 named space and reports incomplete outcomes per space without signing out.

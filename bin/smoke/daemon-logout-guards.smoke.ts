@@ -15,7 +15,7 @@
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { connect as netConnect, type AddressInfo, type Socket } from "node:net";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
@@ -23,7 +23,7 @@ import { PassThrough, Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { peerCredentials } from "@cotal-ai/seat";
 import { loadIdpSession, normalizeIdpUrl, saveIdpSession } from "@cotal-ai/auth";
-import { recordMesh, spaceSegment } from "@cotal-ai/workspace";
+import { meshFile, recordMesh, spaceSegment } from "@cotal-ai/workspace";
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { runDesktopBridge } from "../daemon/desktop.js";
 import { daemonPaths } from "../daemon/endpoint.js";
@@ -303,6 +303,68 @@ try {
     && signOutRequests === beforeG8Reqs && loadIdpSession(home, idpUrl) !== undefined,
     g8);
 
+  const callBridge = async (req: Record<string, unknown>) => {
+    const out = new PassThrough();
+    let raw = "";
+    out.setEncoding("utf8");
+    out.on("data", chunk => { raw += chunk; });
+    await runDesktopBridge({
+      version: "0.185.2",
+      peerUid,
+      resolveTarget: () => ({ paths }),
+      input: Readable.from([`${JSON.stringify(req)}\n`]),
+      output: out,
+    });
+    return JSON.parse(raw.trim().split("\n").pop() ?? "{}") as Record<string, any>;
+  };
+  const bridgeReplyClean = (frame: Record<string, any>) => {
+    const errText = `${frame.error?.message ?? ""}\n${frame.error?.remedy ?? ""}\n${JSON.stringify(frame.error?.detail ?? {})}`;
+    return !/[`]|cotal\s|chmod\s|mv\s/.test(errText) && !errText.includes(home) && !errText.includes(root);
+  };
+
+  // G8b: running daemon Desktop bridge permissions + damaged localOnly recovery across the live socket.
+  writeFileSync(accountSpacesFile, JSON.stringify({ v: 1, spaces: { [space]: { owner: ownerKey, id: "sp-id-1", revision: 1 } } }), { mode: 0o000 });
+  try {
+    const liveRefusedPerm = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true });
+    const beforeLiveFix = signOutRequests;
+    const liveFixedPerm = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true, fixPermissions: true });
+    check("G8b running daemon Desktop bridge permissions refusal + fixPermissions sign-out has no command or path",
+      liveRefusedPerm.ok === false
+      && liveRefusedPerm.error?.detail?.file === "account-spaces"
+      && liveRefusedPerm.error?.detail?.fix === "permissions"
+      && bridgeReplyClean(liveRefusedPerm)
+      && liveFixedPerm.ok === true
+      && liveFixedPerm.result?.localLoginCleared === true
+      && signOutRequests === beforeLiveFix + 1
+      && loadIdpSession(home, idpUrl) === undefined,
+      { liveRefusedPerm, liveFixedPerm });
+  } finally {
+    try { chmodSync(accountSpacesFile, 0o600); } catch {}
+    rmSync(accountSpacesFile, { force: true });
+  }
+  seedMeshAndSession(true);
+  writeFileSync(brokenMesh, "{corrupt-mesh-live", { mode: 0o600 });
+  try {
+    const beforeLiveLocal = signOutRequests;
+    const liveRefusedDamaged = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true });
+    const liveLocalOut = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true, localOnly: true });
+    check("G8c running daemon Desktop bridge damaged meshes refusal + localOnly sign-out leaves file untouched",
+      liveRefusedDamaged.ok === false
+      && liveRefusedDamaged.error?.detail?.file === "meshes"
+      && liveRefusedDamaged.error?.detail?.fix === "damaged"
+      && bridgeReplyClean(liveRefusedDamaged)
+      && liveLocalOut.ok === true
+      && liveLocalOut.result?.localLoginCleared === true
+      && signOutRequests === beforeLiveLocal
+      && readFileSync(brokenMesh, "utf8") === "{corrupt-mesh-live"
+      && !existsSync(`${brokenMesh}.bak`)
+      && loadIdpSession(home, idpUrl) === undefined,
+      { liveRefusedDamaged, liveLocalOut });
+  } finally {
+    rmSync(brokenMesh, { force: true });
+  }
+  seedMeshAndSession(true);
+
   await daemon.close();
   daemon = undefined;
 
@@ -472,6 +534,212 @@ try {
   check("G4b private missing XDG_RUNTIME_DIR with no hosted artifacts signs out cleanly",
     g4Clean.code === 0 && signOutRequests === beforeG4bReqs + 1 && loadIdpSession(home, idpUrl) === undefined,
     g4Clean);
+
+  // G9: .bak collision safety — existing .bak file or folder is never overwritten or nested into.
+  seedMeshAndSession(true);
+  mkdirSync(`${daemonRoot}.bak`, { recursive: true, mode: 0o700 });
+  writeFileSync(join(`${daemonRoot}.bak`, "sentinel.txt"), "keep-folder", { mode: 0o600 });
+  writeFileSync(`${accountSpacesFile}.bak`, "keep-file", { mode: 0o600 });
+  writeFileSync(accountSpacesFile, "{corrupt-again", { mode: 0o600 });
+  try {
+    const g9File = await runLogoutCli(["--idp", idpUrl, "--json"]);
+    const remedyFile = String(g9File.doc?.error?.remedy ?? "");
+    const fix9File = runPrintedRemedyStep(remedyFile);
+    check("G9a CLI .bak remedy chooses an unused backup name and never overwrites an existing .bak file",
+      fix9File.status === 0
+      && readFileSync(`${accountSpacesFile}.bak`, "utf8") === "keep-file"
+      && existsSync(`${accountSpacesFile}.bak.1`),
+      { g9File, fix9File });
+  } finally {
+    rmSync(accountSpacesFile, { force: true });
+    rmSync(`${accountSpacesFile}.bak`, { force: true });
+    rmSync(`${accountSpacesFile}.bak.1`, { force: true });
+  }
+  rmSync(daemonRoot, { recursive: true, force: true });
+  writeFileSync(daemonRoot, "not-a-directory", { mode: 0o600 });
+  try {
+    const g9Dir = await runLogoutCli(["--idp", idpUrl, "--json"]);
+    const remedyDir = String(g9Dir.doc?.error?.remedy ?? "");
+    const fix9Dir = runPrintedRemedyStep(remedyDir);
+    check("G9b CLI .bak remedy never nests into an existing .bak directory",
+      fix9Dir.status === 0
+      && readFileSync(join(`${daemonRoot}.bak`, "sentinel.txt"), "utf8") === "keep-folder"
+      && !existsSync(join(`${daemonRoot}.bak`, "daemon"))
+      && existsSync(`${daemonRoot}.bak.1`),
+      { g9Dir, fix9Dir });
+  } finally {
+    rmSync(daemonRoot, { recursive: true, force: true });
+    rmSync(`${daemonRoot}.bak`, { recursive: true, force: true });
+    rmSync(`${daemonRoot}.bak.1`, { recursive: true, force: true });
+  }
+
+  // G10: Desktop bridge permissions case across all 4 files -> structured {file, fix:"permissions"}, zero command/path/id, and fixPermissions restores mode + signs out without starting service.
+  seedMeshAndSession(true);
+  mkdirSync(paths.state, { recursive: true, mode: 0o700 });
+  writeFileSync(unitReceiptFile(paths), `${JSON.stringify({ v: 1, unit, unitPath, unitSha256: createHash("sha256").update(unitBytes).digest("hex"), installedAt: new Date().toISOString() })}\n`, { mode: 0o600 });
+  writeFileSync(join(paths.state, "service-stopped-by-you"), "stopped\n", { mode: 0o600 });
+  writeFileSync(accountSpacesFile, JSON.stringify({ v: 1, spaces: { [space]: { owner: ownerKey, id: "sp-id-1", revision: 1 } } }), { mode: 0o000 });
+  try {
+    const refusedPerm = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true });
+    check("G10a Desktop bridge unreadable account-spaces returns structured permissions detail and no command or path",
+      refusedPerm.ok === false
+      && refusedPerm.error?.detail?.file === "account-spaces"
+      && refusedPerm.error?.detail?.fix === "permissions"
+      && bridgeReplyClean(refusedPerm),
+      refusedPerm);
+    const beforeFixReqs = signOutRequests;
+    const fixedPerm = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true, fixPermissions: true });
+    check("G10b Desktop bridge fixPermissions restores user read/write bit on account-spaces and signs out without starting the service",
+      fixedPerm.ok === true
+      && fixedPerm.result?.localLoginCleared === true
+      && signOutRequests === beforeFixReqs + 1
+      && personStopped(paths) === true
+      && loadIdpSession(home, idpUrl) === undefined,
+      fixedPerm);
+  } finally {
+    try { chmodSync(accountSpacesFile, 0o600); } catch {}
+    rmSync(accountSpacesFile, { force: true });
+  }
+
+  for (const [permLabel, expectedFile, breakPerm, restorePerm] of [
+    ["meshes", "meshes", () => chmodSync(meshFile(space), 0o000), () => { try { chmodSync(meshFile(space), 0o600); } catch {} }],
+    ["daemon", "daemon", () => chmodSync(daemonRoot, 0o000), () => { try { chmodSync(daemonRoot, 0o700); } catch {} }],
+    ["session", "session", () => chmodSync(join(home, "idp-sessions.json"), 0o000), () => { try { chmodSync(join(home, "idp-sessions.json"), 0o600); } catch {} }],
+  ] as const) {
+    seedMeshAndSession(true);
+    breakPerm();
+    try {
+      const refused = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true });
+      const beforeFix = signOutRequests;
+      const fixed = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true, fixPermissions: true });
+      check(`G10-${permLabel} Desktop bridge permissions detail + fixPermissions sign-out for ${permLabel}`,
+        refused.ok === false
+        && refused.error?.detail?.file === expectedFile
+        && refused.error?.detail?.fix === "permissions"
+        && bridgeReplyClean(refused)
+        && fixed.ok === true
+        && fixed.result?.localLoginCleared === true
+        && signOutRequests === beforeFix + 1
+        && loadIdpSession(home, idpUrl) === undefined,
+        { refused, fixed });
+    } finally {
+      restorePerm();
+    }
+  }
+
+  // G10c: When fixPermissions cannot fix the file (e.g. symlink at account-spaces.json refused), bridge returns fixFailed: true with plain words and no command/path.
+  seedMeshAndSession(true);
+  mkdirSync(daemonRoot, { recursive: true, mode: 0o700 });
+  rmSync(accountSpacesFile, { force: true });
+  const targetUnreadable = join(root, "outside.json");
+  writeFileSync(targetUnreadable, "{}", { mode: 0o000 });
+  symlinkSync(targetUnreadable, accountSpacesFile);
+  try {
+    const failedFix = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true, fixPermissions: true });
+    check("G10c Desktop bridge failed permission fix reports fixFailed in plain words with no command or path",
+      failedFix.ok === false
+      && failedFix.error?.detail?.file === "account-spaces"
+      && failedFix.error?.detail?.fixFailed === true
+      && bridgeReplyClean(failedFix)
+      && loadIdpSession(home, idpUrl) !== undefined,
+      failedFix);
+  } finally {
+    try { chmodSync(targetUnreadable, 0o600); } catch {}
+    rmSync(accountSpacesFile, { force: true });
+    rmSync(targetUnreadable, { force: true });
+  }
+
+  // G11: Desktop bridge damaged account-spaces, meshes, and daemon -> structured {file, fix:"damaged"}, never moves the file, and localOnly signs out on this computer without moving .bak or contacting IdP.
+  seedMeshAndSession(true);
+  mkdirSync(daemonRoot, { recursive: true, mode: 0o700 });
+  writeFileSync(accountSpacesFile, "{damaged-json", { mode: 0o600 });
+  try {
+    const beforeDamagedReqs = signOutRequests;
+    const refusedDamaged = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true });
+    check("G11a Desktop bridge damaged account-spaces returns structured damaged detail with no command or path and moves nothing",
+      refusedDamaged.ok === false
+      && refusedDamaged.error?.detail?.file === "account-spaces"
+      && refusedDamaged.error?.detail?.fix === "damaged"
+      && bridgeReplyClean(refusedDamaged)
+      && readFileSync(accountSpacesFile, "utf8") === "{damaged-json"
+      && !existsSync(`${accountSpacesFile}.bak`),
+      refusedDamaged);
+    const localSignedOut = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true, localOnly: true });
+    check("G11b Desktop bridge localOnly signs out on this computer without moving damaged files or contacting the provider",
+      localSignedOut.ok === true
+      && localSignedOut.result?.localLoginCleared === true
+      && signOutRequests === beforeDamagedReqs
+      && readFileSync(accountSpacesFile, "utf8") === "{damaged-json"
+      && !existsSync(`${accountSpacesFile}.bak`)
+      && existsSync(signedOutAccountFile)
+      && loadIdpSession(home, idpUrl) === undefined,
+      localSignedOut);
+  } finally {
+    rmSync(accountSpacesFile, { force: true });
+  }
+
+  seedMeshAndSession(true);
+  writeFileSync(brokenMesh, "{damaged-mesh", { mode: 0o600 });
+  try {
+    const beforeMeshDamagedReqs = signOutRequests;
+    const refusedMeshDamaged = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true });
+    const localMeshOut = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true, localOnly: true });
+    check("G11c Desktop bridge damaged meshes returns {file:'meshes', fix:'damaged'} and localOnly clears login without moving broken mesh",
+      refusedMeshDamaged.ok === false
+      && refusedMeshDamaged.error?.detail?.file === "meshes"
+      && refusedMeshDamaged.error?.detail?.fix === "damaged"
+      && bridgeReplyClean(refusedMeshDamaged)
+      && localMeshOut.ok === true
+      && localMeshOut.result?.localLoginCleared === true
+      && signOutRequests === beforeMeshDamagedReqs
+      && readFileSync(brokenMesh, "utf8") === "{damaged-mesh"
+      && !existsSync(`${brokenMesh}.bak`)
+      && loadIdpSession(home, idpUrl) === undefined,
+      { refusedMeshDamaged, localMeshOut });
+  } finally {
+    rmSync(brokenMesh, { force: true });
+  }
+
+  seedMeshAndSession(true);
+  rmSync(daemonRoot, { recursive: true, force: true });
+  writeFileSync(daemonRoot, "not-a-directory", { mode: 0o600 });
+  try {
+    const beforeDaemonDamagedReqs = signOutRequests;
+    const refusedDaemonDamaged = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true });
+    const localDaemonOut = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true, localOnly: true });
+    check("G11d Desktop bridge damaged daemon folder returns {file:'daemon', fix:'damaged'} and localOnly clears login without moving daemon file",
+      refusedDaemonDamaged.ok === false
+      && refusedDaemonDamaged.error?.detail?.file === "daemon"
+      && refusedDaemonDamaged.error?.detail?.fix === "damaged"
+      && bridgeReplyClean(refusedDaemonDamaged)
+      && localDaemonOut.ok === true
+      && localDaemonOut.result?.localLoginCleared === true
+      && signOutRequests === beforeDaemonDamagedReqs
+      && readFileSync(daemonRoot, "utf8") === "not-a-directory"
+      && !existsSync(`${daemonRoot}.bak`)
+      && loadIdpSession(home, idpUrl) === undefined,
+      { refusedDaemonDamaged, localDaemonOut });
+  } finally {
+    rmSync(daemonRoot, { recursive: true, force: true });
+  }
+
+  // G12: Desktop bridge damaged session cache -> structured {file:"session", fix:"damaged"} and localOnly clears damaged session on this computer without moving files.
+  seedMeshAndSession(true);
+  writeFileSync(join(home, "idp-sessions.json"), "{broken-session-cache", { mode: 0o600 });
+  const refusedSess = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true });
+  check("G12a Desktop bridge damaged session returns structured {file:'session', fix:'damaged'} with no command or path",
+    refusedSess.ok === false
+    && refusedSess.error?.detail?.file === "session"
+    && refusedSess.error?.detail?.fix === "damaged"
+    && bridgeReplyClean(refusedSess),
+    refusedSess);
+  const localSessOut = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true, localOnly: true });
+  check("G12b Desktop bridge localOnly clears damaged session cache on this computer so loadIdpSession succeeds as undefined",
+    localSessOut.ok === true
+    && localSessOut.result?.localLoginCleared === true
+    && !existsSync(join(home, "idp-sessions.json.bak"))
+    && loadIdpSession(home, idpUrl) === undefined,
+    localSessOut);
 } finally {
   await daemon?.close().catch(() => {});
   idpServer.close();

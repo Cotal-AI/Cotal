@@ -7,7 +7,7 @@ import { updateNotice, updatePolicy, updateSummary, newerVersion, releaseUrl, in
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
 import { refreshPresence, setLoginPreference, startPresence } from "./presence";
-import { forTerminal, canonicalProvider, sameProvider, disconnectSpacesForProvider, activeComputerAccount, isSignedOutComputerAccount, logoutConfirmationCopy, logoutFailureOutcome, catalogRefreshNotice, keptCredentialsNotice, type ComputerAccount, approvalUrl, connectionView, refusalView, requireResult, onboardingLink, launchReady, machinesUrl, COTAL_CLOUD_IDP, isCotalCloudIdp, DaemonRefusal, initialSpace, computerSpaces, computerSpaceState, computerSummary, spaceRowRefusal, CONNECTION_COPY, networkState, surfaceState, surfaceInputs, type SurfaceFrame, shownSpaceLabel, shownSpaceKind, shownAccountLabel, type ComputerSpace, type AccountSpace, type Frame, type Request, type SurfaceState } from "./model";
+import { forTerminal, canonicalProvider, sameProvider, disconnectSpacesForProvider, activeComputerAccount, isSignedOutComputerAccount, logoutConfirmationCopy, localOnlyLogoutConfirmationCopy, logoutFailureOutcome, type LogoutRecoveryAction, catalogRefreshNotice, keptCredentialsNotice, type ComputerAccount, approvalUrl, connectionView, refusalView, requireResult, onboardingLink, launchReady, machinesUrl, COTAL_CLOUD_IDP, isCotalCloudIdp, DaemonRefusal, initialSpace, computerSpaces, computerSpaceState, computerSummary, spaceRowRefusal, CONNECTION_COPY, networkState, surfaceState, surfaceInputs, type SurfaceFrame, shownSpaceLabel, shownSpaceKind, shownAccountLabel, type ComputerSpace, type AccountSpace, type Frame, type Request, type SurfaceState } from "./model";
 import { icon, type Icon } from "./icons";
 import { consents, failedDetail, readPlan, reinstallNeeded, renderRepair, resultNotice, resultSteps, signInNeeded, updateNeeded, type RepairPlanView, type RepairResultView } from "./repair";
 import { reportFirstPaint } from "./first-paint";
@@ -270,15 +270,27 @@ function renderSettings(): void {
   renderAccountActions();
   el("settings-panel").classList.toggle("confirming-account", !!pendingAccountAction);
   el("settings-panel").classList.toggle("account-outcome-view", accountOutcomeOpen);
-  el("account-outcome-retry").hidden = !accountOutcomeOpen || !accountOutcomeRetryProvider;
-  el("account-outcome-back").hidden = !accountOutcomeOpen || !!accountOutcomeRetryProvider;
+  const hasOutcomeAction = accountOutcomeOpen && !!accountOutcomeRetryProvider && accountOutcomeAction.kind !== "none";
+  el("account-outcome-retry").hidden = !hasOutcomeAction;
+  if (accountOutcomeAction.kind !== "none") text("account-outcome-retry", accountOutcomeAction.label);
+  el("account-outcome-back").hidden = !accountOutcomeOpen || hasOutcomeAction;
+  text("account-outcome-back", accountOutcomeDoneLabel ? "Done" : "Back to Settings");
   el("account-outcome-details").hidden = !accountOutcomeOpen || !accountOutcomeDetail;
   text("account-outcome-detail", accountOutcomeDetail);
   el("account-outcome").hidden = !accountOutcomeOpen;
 }
-type AccountAction = { kind: "logout" | "disconnect"; provider: string; spaces: string[]; trigger: string };
+type AccountAction = {
+  kind: "logout" | "disconnect";
+  provider: string;
+  spaces: string[];
+  trigger: string;
+  fixPermissions?: boolean;
+  localOnly?: boolean;
+};
 let pendingAccountAction: AccountAction | undefined;
 let accountOutcomeOpen = false, accountOutcomeDetail = "", accountOutcomeRetryProvider: string | undefined;
+let accountOutcomeAction: LogoutRecoveryAction = { kind: "retry", label: "Try again" };
+let accountOutcomeDoneLabel = false;
 const signedOutProviders = new Set<string>();
 let signedInProviders: string[] = [], signedInProvidersKnown = false;
 function accountProvider(): string | undefined { return signedInProvider ?? providers.get(selectedSpace()) ?? computerAccount?.idpUrl ?? (signedInProviders.length === 1 ? signedInProviders[0] : undefined); }
@@ -309,13 +321,22 @@ function closeAccountConfirmation(): void {
   if (trigger && !el<HTMLButtonElement>(trigger).disabled) el(trigger).focus();
   else el("settings-title").focus();
 }
+function clearAccountOutcomeState(): void {
+  text("account-outcome", "");
+  accountOutcomeOpen = false;
+  accountOutcomeDetail = "";
+  accountOutcomeRetryProvider = undefined;
+  accountOutcomeAction = { kind: "retry", label: "Try again" };
+  accountOutcomeDoneLabel = false;
+  el<HTMLDetailsElement>("account-outcome-details").open = false;
+}
 function confirmAccountAction(kind: AccountAction["kind"]): void {
   if (busy || loginActive) return;
   const provider = kind === "logout" ? signedInAccountProvider() : accountProvider();
   if (!provider) return;
   const spaces = disconnectSpaces(provider);
   if (kind === "disconnect" && !spaces.length) return;
-  text("account-outcome", ""); accountOutcomeOpen = false; accountOutcomeDetail = ""; accountOutcomeRetryProvider = undefined; el<HTMLDetailsElement>("account-outcome-details").open = false;
+  clearAccountOutcomeState();
   const agents = kind === "logout" ? runningAgentNamesInSpaces(serviceStatus ?? {}, spaces) ?? [] : [];
   pendingAccountAction = { kind, provider, spaces, trigger: kind === "logout" ? "settings-signout" : "settings-disconnect" };
   text("account-confirm-title", kind === "logout" ? `Sign out of ${accountHost(provider)}?` : `Disconnect this computer from ${accountHost(provider)}?`);
@@ -325,6 +346,16 @@ function confirmAccountAction(kind: AccountAction["kind"]): void {
     li.textContent = label !== space ? `${label} (${space})` : space; return li;
   }));
   text("account-confirm", kind === "logout" ? "Sign out" : "Disconnect listed spaces");
+  renderSettings(); el("account-cancel").focus();
+}
+function confirmLocalOnlyLogout(provider: string, file: "account-spaces" | "meshes" | "daemon" | "session"): void {
+  if (busy || loginActive) return;
+  clearAccountOutcomeState();
+  pendingAccountAction = { kind: "logout", provider, spaces: disconnectSpaces(provider), trigger: "settings-signout", localOnly: true };
+  text("account-confirm-title", `Sign out on this computer only?`);
+  text("account-confirm-copy", localOnlyLogoutConfirmationCopy(provider, file));
+  el("account-confirm-spaces").replaceChildren();
+  text("account-confirm", "Sign out on this computer only");
   renderSettings(); el("account-cancel").focus();
 }
 async function runAccountAction(): Promise<void> {
@@ -340,7 +371,13 @@ async function runAccountAction(): Promise<void> {
   try {
     if (target.kind === "logout") {
       try {
-        const result = await request({ op: "logout", idp: target.provider, stopAgents: true });
+        const result = await request({
+          op: "logout",
+          idp: target.provider,
+          stopAgents: true,
+          ...(target.fixPermissions ? { fixPermissions: true } : {}),
+          ...(target.localOnly ? { localOnly: true } : {}),
+        });
         if (result.localLoginCleared !== true && result.localLogin !== "absent") throw new Error("Sign-out was not confirmed. Refresh and check before retrying.");
         signedOutProviders.add(canonicalProvider(target.provider));
         if (sameProvider(signedInProvider, target.provider)) signedInProvider = undefined;
@@ -348,7 +385,17 @@ async function runAccountAction(): Promise<void> {
         signedOutSuccess = true;
       } catch (error) {
         const out = logoutFailureOutcome(error, s => shownSpaceLabel(accountSpaces.get(s)?.label, s), a => `${shownAgentName(a.name)} (${applicationName(a.application)})`);
-        outcomes.push(out.summary); logoutDetail = out.detail; accountOutcomeRetryProvider = target.provider;
+        outcomes.push(out.summary);
+        logoutDetail = out.detail;
+        if (target.fixPermissions && out.action.kind === "fix-permissions") {
+          accountOutcomeAction = { kind: "none" };
+          accountOutcomeRetryProvider = undefined;
+          accountOutcomeDoneLabel = true;
+        } else {
+          accountOutcomeAction = out.action;
+          accountOutcomeRetryProvider = out.action.kind === "none" ? undefined : target.provider;
+          accountOutcomeDoneLabel = out.action.kind === "none";
+        }
       }
     } else {
       for (const space of target.spaces) {
@@ -395,7 +442,7 @@ async function runAccountAction(): Promise<void> {
     busy = false; refreshGeneration++; pendingAccountAction = undefined;
     if (signedOutSuccess) {
       if (!isSignedOutComputerAccount(computerAccount)) computerAccount = { idpUrl: target.provider, mode: "signed-out", hostSupport: "unknown", spaces: [] };
-      text("account-outcome", ""); accountOutcomeOpen = false; accountOutcomeDetail = ""; accountOutcomeRetryProvider = undefined; listOpened = true;
+      clearAccountOutcomeState(); listOpened = true;
       selectView("view-connection"); buttons(); showStage("finished", true);
     } else {
       accountOutcomeDetail = logoutDetail; text("account-outcome", outcomes.join("\n")); accountOutcomeOpen = true;
@@ -1524,11 +1571,24 @@ el("settings-download").addEventListener("click", () => void openInstaller());
 el("apps-fix-connection").addEventListener("click", () => { selectView("view-connection"); el("connection-title").focus(); });
 el("apps-refresh").addEventListener("click", () => void agentApps.load(true));
 window.addEventListener("focus", () => { if (isTauri() && !agentApps.busy && (appsOpen || agentApps.apps && Date.now() - appsLoadedAt > 30_000)) void agentApps.load(); });
-el("account-outcome-back").addEventListener("click", () => { accountOutcomeOpen = false; accountOutcomeDetail = ""; accountOutcomeRetryProvider = undefined; renderSettings(); el("settings-title").focus(); });
+el("account-outcome-back").addEventListener("click", () => { clearAccountOutcomeState(); renderSettings(); el("settings-title").focus(); });
 el("account-outcome-retry").addEventListener("click", () => {
-  const provider = accountOutcomeRetryProvider; if (!provider || busy || loginActive) return;
-  text("account-outcome", ""); accountOutcomeOpen = false; accountOutcomeDetail = ""; accountOutcomeRetryProvider = undefined; el<HTMLDetailsElement>("account-outcome-details").open = false;
-  pendingAccountAction = { kind: "logout", provider, spaces: disconnectSpaces(provider), trigger: "settings-signout" }; void runAccountAction();
+  const provider = accountOutcomeRetryProvider;
+  const act = accountOutcomeAction;
+  if (!provider || act.kind === "none" || busy || loginActive) return;
+  if (act.kind === "local-only") {
+    confirmLocalOnlyLogout(provider, act.file);
+    return;
+  }
+  clearAccountOutcomeState();
+  pendingAccountAction = {
+    kind: "logout",
+    provider,
+    spaces: disconnectSpaces(provider),
+    trigger: "settings-signout",
+    ...(act.kind === "fix-permissions" ? { fixPermissions: true } : {}),
+  };
+  void runAccountAction();
 });
 el("settings-signout").addEventListener("click", () => confirmAccountAction("logout"));
 el("settings-disconnect").addEventListener("click", () => confirmAccountAction("disconnect"));
