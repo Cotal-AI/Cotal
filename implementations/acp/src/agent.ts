@@ -31,7 +31,7 @@
  */
 import { randomBytes } from "node:crypto";
 import { realpathSync } from "node:fs";
-import { AGENT_CMD_COMMAND, AGENT_CMD_COMMANDS, AGENT_CMD_INTERRUPT, type AgentPrompt, type CommandEntry, type CommandsOutput } from "@cotal-ai/core";
+import { AGENT_ASLEEP_CODE, AGENT_CMD_COMMAND, AGENT_CMD_COMMANDS, AGENT_CMD_INTERRUPT, freshRelaySleepRefusal, type AgentPrompt, type CommandEntry, type CommandsOutput } from "@cotal-ai/core";
 import { agent, methods, PROTOCOL_VERSION, RequestError, type AgentApp, type AgentContext, type AvailableCommand, type ClientCapabilities, type DeleteSessionRequest, type ListSessionsRequest, type LoadSessionRequest, type McpServer, type NewSessionRequest, type PromptRequest, type SessionUpdate, type SetSessionConfigOptionRequest, type StopReason } from "@agentclientprotocol/sdk";
 import { TERMINAL_AUTH } from "./auth-method.js";
 import { FrameMapper, type RunSignal } from "./frames.js";
@@ -569,6 +569,12 @@ function taken(turn: Turn, since: number | void): Error | undefined {
   return failed;
 }
 
+class TurnSlept extends RequestError {
+  constructor(name: string) {
+    super(-32603, `${name} went to sleep during its turn. Its answer was not received. It may still complete the work when it wakes.`, { code: AGENT_ASLEEP_CODE });
+  }
+}
+
 function turnRunner(b: Bridge, startMs: number, settleMs: number) {
   const { options, send } = b;
   const say = (session: Session, line: string): Promise<void> =>
@@ -641,8 +647,10 @@ function turnRunner(b: Bridge, startMs: number, settleMs: number) {
           if (!running || now - turn.cancelled >= settleMs) turn.stop("cancelled");
           return;
         }
-        if (turn.cancelled === "requested" || turn.failing) return;
-        const status = m.presence(seat);
+        if (turn.cancelled === "requested") return;
+        const status = m.presence(seat)?.status;
+        if (status === "asleep") return turn.fail(new TurnSlept(seat.name));
+        if (turn.failing) return;
         if (status === undefined) {
           if (now - turn.lastSeen > ABSENT_MS) turn.fail(new Error(`${seat.name} left the mesh during its turn`));
           return;
@@ -699,12 +707,14 @@ function slashCommands(b: Bridge, offers: Offers, runTurn: ReturnType<typeof tur
     return awaitTaken(m, seat, id, label, since, signal);
   };
 
-  const slash = async (session: Session, m: Mesh, text: string): Promise<StopReason | undefined> => {
+  const slash = async (session: Session, m: Mesh, text: string, localOnly = false): Promise<StopReason | undefined> => {
     const say = (line: string) => send(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: line } });
-    // A seat that has not listed its commands yet, such as one that just started, is asked first.
-    if (session.seat && session.agentCommands === undefined && /^[/$]\S/.test(text)) await b.announce(session);
+    // Ask a running seat for commands it has not listed. A sleeping seat's cached commands still
+    // take precedence, but cannot be dispatched.
+    if (!localOnly && session.seat && session.agentCommands === undefined && /^[/$]\S/.test(text)) await b.announce(session);
     const theirs = session.seat ? seatCommand(session.agentCommands, text) : undefined;
     if (theirs && session.seat) {
+      if (localOnly) return undefined;
       const seat = session.seat;
       b.options.log(`session ${session.id}: ${seat.name} runs its ${theirs.entry.target} ${theirs.entry.name}`);
       // A command that runs no turn, such as one that clears the session, ends its prompt soon.
@@ -712,6 +722,7 @@ function slashCommands(b: Bridge, offers: Offers, runTurn: ReturnType<typeof tur
         await b.reportUsage(session, m);
         return stop;
       }, async (e: Error) => {
+        if (e instanceof TurnSlept) throw e;
         await say(e.message);
         return "end_turn" as const;
       });
@@ -726,6 +737,7 @@ function slashCommands(b: Bridge, offers: Offers, runTurn: ReturnType<typeof tur
     const arg = match[2]!.trim();
     switch (match[1]) {
       case "name":
+        if (localOnly && arg) return undefined;
         await say(await name(session, m, arg));
         return "end_turn";
       case "open":
@@ -740,8 +752,8 @@ function slashCommands(b: Bridge, offers: Offers, runTurn: ReturnType<typeof tur
         const seat = session.seat;
         await m.despawn(seat);
         unbind(session);
-        // The seat's commands go, and the launch commands return for the next agent.
-        void b.announce(session).catch(() => {});
+        // Refresh the client after an ordinary despawn, with no seat left to query.
+        if (!localOnly) void b.announce(session).catch(() => {});
         await say(session.offer.seatOnly ? `Stopped ${seat.name}. Starting another agent here needs a grant that may spawn.` : `Stopped ${seat.name}. A new prompt spawns a fresh agent.`);
         return "end_turn";
       }
@@ -906,6 +918,14 @@ function threadHandlers(b: Bridge, offers: Offers, runTurn: ReturnType<typeof tu
       if (session.turn) throw RequestError.invalidRequest(undefined, "a prompt is already running in this session");
       const { text, images } = promptParts(params.prompt);
       const m = await mesh();
+      if (session.seat) {
+        const sleep = freshRelaySleepRefusal(m.presence(session.seat), session.seat.name);
+        if (sleep) {
+          const handled = images.length ? undefined : await slash(session, m, text, true);
+          if (handled) return { stopReason: handled };
+          throw RequestError.internalError({ code: sleep.code }, sleep.message);
+        }
+      }
       await showNotice(session);
       await b.titles.sync(session, m);
       const handled = images.length ? undefined : await slash(session, m, text);

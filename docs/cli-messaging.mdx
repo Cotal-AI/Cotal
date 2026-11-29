@@ -100,7 +100,9 @@ or completion. A direct send to an agent the roster shows offline also warns on 
 A name that is only whitespace is not used. The warning then starts `This participant is offline.` and does not name a new session.
 An offline presence card can outlive a retired session's inbox. Opening another chat under the same
 name creates a new lifecycle and does not recover that message.
-`--json` lists it as the `RECIPIENT_OFFLINE` warning. Use `--json/-j` for the same receipt as one versioned envelope, `--plain` for a text report, or
+`--json` lists it as the `RECIPIENT_OFFLINE` warning. A direct send to an asleep agent warns that
+delivery is not confirmed. `--json` lists this as `RECIPIENT_ASLEEP`.
+Use `--json/-j` for the same receipt as one versioned envelope, `--plain` for a text report, or
 `--verbose/-v` to show the actual sending principal. A post to an unregistered channel warns
 `CHANNEL_UNREGISTERED`: it says whether the channel already has messages or this message starts it,
 and lists the space's registered channels, so a mistyped name stands out. It reads that count as
@@ -303,8 +305,9 @@ holds for `Done.@rover` too, so put a space before the `@`. A `--stdio` `send` c
 `mentions` its request lists.
 
 A direct message to an agent the roster shows offline is stored, and the view adds the same
-lifecycle and inbox limits as [`send`](#send). `--stdio` carries that roster
-status as `recipientStatusAtSend` in the stored result.
+lifecycle and inbox limits as [`send`](#send). The view warns that delivery to an asleep agent is
+not confirmed. `--stdio` carries the roster status as `recipientStatusAtSend` in the stored result
+and adds a `warning` string for an asleep recipient.
 
 Message times show in local time, with the date when it is not today, the same way `history`
 shows them.
@@ -461,7 +464,9 @@ The session also writes these records on its own:
 | `end` | `reason`, `close` | The session ended. Nothing follows it |
 
 A `presence` record's `joined` is a member coming online and `left` one going offline. `updated`
-means a field the row shows changed, such as `status` or `activity`. A presence change the row does
+means a field the row shows changed, such as `status` or `activity`. A member first seen asleep
+also arrives as `updated` with its full row. A known member waking from sleep arrives as `updated`,
+not `joined`. A presence change the row does
 not show, such as a member's attention or channel modes, writes no record. `cotal who --all --json`
 shows attention.
 
