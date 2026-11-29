@@ -193,7 +193,7 @@ const call = async (client: Client, name: string, args: Record<string, unknown>)
 
 async function sleepingTools(client: Client, connectionId: string): Promise<void> {
   const nc = await connect({ servers });
-  const name = "a-sleeper";
+  const name = "a_sleeper";
   const id = `local.${name}`;
   const key = `$KV.${presenceBucket(space)}.${id}`;
   const lifecycleUid = mintLifecycleUid();

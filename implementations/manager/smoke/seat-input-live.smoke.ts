@@ -775,9 +775,8 @@ try {
 // entirely (the #1649 guards) leaves 29 passed, 0 failed, exit 0 - measured, not supposed. The
 // tally has nothing to compare itself against, so a refactor that skips a block removes the
 // evidence without removing the green. Bumping this number is the deliberate edit that makes such
-// a drop impossible to miss. The count is read BEFORE this cell is tallied, so it is the number of
-// preceding cells (46), not 47.
-const EXPECTED_CELLS = 46;
+// a drop impossible to miss. The count is read before this cell is tallied.
+const EXPECTED_CELLS = 48;
 check(`every cell ran (a silently skipped cell must not read as green): expected ${EXPECTED_CELLS}`,
   pass + fail === EXPECTED_CELLS, { ran: pass + fail, expected: EXPECTED_CELLS });
 
