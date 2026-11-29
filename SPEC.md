@@ -6820,7 +6820,10 @@ never to a transport reply field. A reply over the connection's `max_payload` is
 `resource-exhausted`. The route itself does not refuse a caller equal to the server; a command
 does when it must (§13.22).
 
-**Calling.** A caller subscribes `P.ep.prin-reply.*.*.*.*.*.<cOwner>.<cActor>.<cUid>.<nonce>` before
+**Calling.** A caller refuses a request whose encoded body is larger than the `max_payload` of the
+connection that would send it, before it subscribes or publishes anything: `resource-exhausted`,
+`not-executed`, with a `details[]` entry of kind `ai.cotal.ep.request-size` carrying `{ endpoint,
+command, bytes, limit }`. A caller subscribes `P.ep.prin-reply.*.*.*.*.*.<cOwner>.<cActor>.<cUid>.<nonce>` before
 it publishes, so the one subscription receives the reply and the sentinel, and publishes with the
 sentinel as the transport reply. It drops a stored message that reaches this subscription, one with
 a `Nats-Stream`, `Nats-Sequence` or `Nats-Time-Stamp` header, before it reads it as the sentinel or
@@ -8512,6 +8515,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-11-29 | **A principal-route caller refuses a request too large for its connection (§13.21), additive.** Before it subscribes or publishes, a caller refuses a request body over the sending connection's `max_payload` as `resource-exhausted`, `not-executed`, with an `ai.cotal.ep.request-size` detail giving `{ endpoint, command, bytes, limit }`. No subject, schema or digest changes. |
 | 2026-11-29 | **Permanent agent identity readers (§13.1), additive.** Define the agent ID and link operation ID grammars and the closed v1 identity record. No writer, credential, command or wire field is enabled. |
 | 2026-11-26 | **Targeted session evictions run outside the in-order admin chain (Appendix B).** A slow eviction can hold one slot without holding the other targeted requests. A delivery daemon runs at most four `evictSessionConnections` requests at once, alongside other admin commands. The verb's request and reply are unchanged. |
 | 2026-11-25 | **A spawn runs only the variant and modes its model catalog lists (§13.6), breaking.** The Manager cluster advances to revision 58. A variant the catalog does not list was launched and then run at another effort by the harness; it is now refused. `spawn` takes `modes`, a map of mode ids to a toggle's boolean or a choice's option id. A `models` row MAY carry `isDefault`, `defaultVariant` and `modes`. Before anything is minted, the Manager refuses a variant or mode the connector's catalog does not list for the launched model, or for the default row when none is named, and refuses `modes` for a connector that does not render them or a runtime that starts seats elsewhere. A seat's modes are recorded with its launch and replayed on resume. A launch that names no variant and no mode is unchanged. |
