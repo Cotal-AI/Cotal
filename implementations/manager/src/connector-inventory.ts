@@ -30,7 +30,7 @@ export class ConnectorInventory {
   private claudeWakeRecheck?: Promise<void>;
   private applicationPath?: string;
   private initialProfilePath?: Set<string>;
-  private pathRead?: Promise<void>;
+  private pathRead?: Promise<boolean>;
   /** The boot inventory's warnings, printed once start completes, so a refused start prints none. */
   bootNotes: string[] = [];
 
@@ -112,12 +112,12 @@ export class ConnectorInventory {
   }
 
   /** Share a read in flight, but do not freeze a successful PATH for the Manager's lifetime. */
-  private readApplicationPath(): Promise<void> | undefined {
+  private readApplicationPath(): Promise<boolean> | undefined {
     const read = this.settings.readApplicationPath;
     if (!read) return undefined;
     return this.pathRead ??= Promise.resolve().then(read).then(path => {
-      if (!path) return;
       const entries = path.split(delimiter).filter(isAbsolute);
+      if (!entries.length) return false;
       // Keep the service's precedence, but stop considering profile entries that were
       // inherited at boot and have since been removed from the account's PATH.
       const key = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
@@ -126,8 +126,22 @@ export class ConnectorInventory {
       const initialProfilePath = this.initialProfilePath ??= fromProfile;
       const serviceEntries = servicePath.split(delimiter).filter(dir => isAbsolute(dir) && (!initialProfilePath.has(key(dir)) || fromProfile.has(key(dir))));
       const seen = new Set<string>();
-      this.applicationPath = [...serviceEntries, ...entries].filter(dir => !seen.has(key(dir)) && !!seen.add(key(dir))).join(delimiter);
-    }, () => { /* A failed shell probe does not revoke the last known inventory. */ }).finally(() => { this.pathRead = undefined; });
+      this.applicationPath = [...serviceEntries, ...entries].filter(dir => {
+        const value = key(dir);
+        if (seen.has(value)) return false;
+        seen.add(value);
+        return true;
+      }).join(delimiter);
+      return true;
+    }, () => false).finally(() => { this.pathRead = undefined; });
+  }
+
+  /** The parent can acknowledge a fresh read only when the account PATH actually answered. */
+  async observeConnectors(): Promise<ManagerConnectorStatus[]> {
+    if (this.settings.execution === "none") return [];
+    if (await this.readApplicationPath() === false) throw new Error("application discovery did not answer");
+    this.recheckConnectors();
+    return servedConnectorStatuses(this.connectorStatuses);
   }
 
   /** Recheck on explicit status and launch. Synchronous internal views use the last PATH snapshot. */

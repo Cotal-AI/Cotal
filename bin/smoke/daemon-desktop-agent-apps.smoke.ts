@@ -29,6 +29,7 @@ const root = mkdtempSync(join(realpathSync(tmpdir()), "desktop-agent-apps-"));
 const runtimes: string[] = [];
 let checks = 0;
 const check = (ok: unknown, what: string) => { assert.ok(ok, what); checks++; };
+const checkpoint = (stage: string) => console.log(`Bridge smoke: ${stage} (${checks} checks passed so far)`);
 
 // The bridge adds its own Node's folder to PATH, so Node runs from a folder that holds nothing else.
 const nodeDir = join(root, "node");
@@ -153,53 +154,28 @@ async function ownedInstall() {
   const service = recordService(target);
   installer(target, "claude.ai", "claude", claudeStub);
   const native = fakeSystemd(target);
-  let running = launchService(target);
+  const running = launchService(target);
   try {
     native.setState("active");
     const initial = await waitFor(() => running.status().catch(() => undefined), "owned daemon endpoint");
     assert.ok(initial.ok);
-    const installing = request(target, { op: "agent-app-install", name: "claude" });
-    const frames = await replaceForPickup(installing, target, service, native, () => running.stop(), next => { running = next; });
+    const frames = await request(target, { op: "agent-app-install", name: "claude" });
     check(resultOf(frames).ok, `owned daemon installed Claude: ${JSON.stringify(frames)}`);
     check(progressOf(frames, "claude")[0] === "Downloading the Claude Code installer from claude.ai", `service-authorized installer emitted download progress: ${JSON.stringify(frames)}`);
     check(!progressOf(frames, "claude").includes("progress 50%"), "service-authorized bridge does not relay arbitrary installer output");
     check(readFileSync(target.env.CURL_CALLS!, "utf8").trim().split("\n").length === 1, "one installer download through the owned daemon");
     assert.deepEqual(resultOf(frames).result?.serviceRefresh, { state: "refreshed" }, JSON.stringify({ frames, actions: native.actions() })); checks++;
-    assert.deepEqual(native.actions(), ["daemon-reload", "stop", "start"]); checks++;
+    assert.deepEqual(native.actions(), []); checks++;
     const current = await running.status();
-    check(current.ok && current.result.pid !== initial.result.pid, "the replacement daemon owns the service endpoint");
+    check(current.ok && current.result.pid === initial.result.pid && current.result.startedAt === initial.result.startedAt, "the same daemon still owns the service endpoint");
     const checked = await request(target, { op: "agent-apps", refresh: true });
-    check(appsOf(checked).some(app => app.name === "claude" && app.version === "9.8.7"), "Check again sees the installed Claude from the fresh daemon");
-    check(native.actions().length === 3 && native.state() === "active", "Check again does not restart a service that already picked up Claude");
+    check(appsOf(checked).some(app => app.name === "claude" && app.version === "9.8.7"), "Check again sees Claude from the running daemon");
+    check(native.actions().length === 0 && native.state() === "active", "Check again does not restart the service");
+    check(readFileSync(service.unitPath, "utf8") === service.unit && readFileSync(service.receiptFile, "utf8") === service.receipt, "install and Check again leave native registration unchanged");
   } finally { await running.stop(); }
 }
 
-async function replaceForPickup(
-  pending: Promise<Frame[]>, target: Isolated, service: ReturnType<typeof recordService>, native: ReturnType<typeof fakeSystemd>,
-  stop: () => Promise<void>, replace: (next: ReturnType<typeof launchService>) => void,
-) {
-  const polling = new AbortController();
-  const started = await Promise.race([
-    pending.then(frames => ({ frames })),
-    waitFor(() => native.actions().includes("stop") || undefined, "native pickup stop", polling.signal).then(() => ({})),
-  ]).finally(() => polling.abort());
-  if ("frames" in started) return started.frames;
-  await stop();
-  native.setState("inactive");
-  await waitFor(() => native.actions().includes("start") || undefined, "native pickup start");
-  native.setState("activating");
-  const unit = readFileSync(service.unitPath, "utf8");
-  const receipt = JSON.parse(readFileSync(service.receiptFile, "utf8"));
-  assert.equal(receipt.unitSha256, createHash("sha256").update(unit).digest("hex"));
-  const servicePath = /^Environment=PATH="([^"]+)"$/m.exec(unit)?.[1];
-  assert.ok(servicePath?.split(":").includes(join(target.home, ".local", "bin")), "the rewritten unit gives the replacement daemon Claude's directory");
-  replace(launchService(target, servicePath));
-  const frames = await pending;
-  native.setState("active");
-  return frames;
-}
-
-async function checkAgainAfterSeat() {
+async function oldPickupDoesNotRestart() {
   const target = isolated("deferred-pickup");
   const service = recordService(target);
   const native = fakeSystemd(target);
@@ -234,27 +210,23 @@ async function checkAgainAfterSeat() {
   chmodSync(paths.socket, 0o600);
   lifetime.publishing(generationOf(paths.socket));
   const stop = async () => { if (daemon.listening) { await new Promise<void>(resolve => daemon.close(() => resolve())); lifetime.release(); } };
-  let running: ReturnType<typeof launchService> | undefined;
   try {
     native.setState("active");
     const installing = resultOf(await request(target, { op: "agent-app-install", name: "claude" }));
-    assert.deepEqual(installing.result?.serviceRefresh, { state: "pending", reason: "agents-running" }, JSON.stringify(installing)); checks++;
+    assert.deepEqual(installing.result?.serviceRefresh, { state: "pending", reason: "unconfirmed" }, JSON.stringify(installing)); checks++;
     check(seatRunning && native.actions().length === 0 && readFileSync(service.unitPath, "utf8") === service.unit && readFileSync(service.receiptFile, "utf8") === service.receipt,
       "the active seat keeps the unit and service untouched");
     seat.kill("SIGTERM");
     await seatExited;
-    // The renderer's status-driven retry emits the same refresh request as Check again.
-    const frames = await replaceForPickup(request(target, { op: "agent-apps", refresh: true }), target, service, native, stop, next => { running = next; });
-    assert.deepEqual(resultOf(frames).result?.serviceRefresh, { state: "refreshed" }, JSON.stringify(frames)); checks++;
-    check(requests.filter(op => op === "managers-prepare-restart").length === 2, "both pickup attempts prove seat safety");
-    const current = await running?.status();
-    check(current?.ok && current.result.pid === running?.child.pid && native.state() === "active", "the fresh daemon, not the fixture, owns the active endpoint");
-    check(readFileSync(target.env.CURL_CALLS!, "utf8").trim().split("\n").length === 1, "pickup runs without reinstalling Claude");
+    const checked = resultOf(await request(target, { op: "agent-apps", refresh: true }));
+    assert.deepEqual(checked.result?.serviceRefresh, { state: "pending", reason: "unconfirmed" }, JSON.stringify(checked)); checks++;
+    assert.deepEqual(requests, ["agent-apps", "agent-apps", "agent-apps"], "neither attempt asks for a restart fence"); checks++;
+    check(native.actions().length === 0 && native.state() === "active", "an older service keeps running when its restart hint is ignored");
+    check(readFileSync(target.env.CURL_CALLS!, "utf8").trim().split("\n").length === 1, "Check again does not reinstall Claude");
   } finally {
     seat.kill("SIGTERM");
     await seatExited;
     await stop();
-    await running?.stop();
   }
 }
 
@@ -397,7 +369,7 @@ async function foreignOwnerCells() {
 }
 
 const focused = new Map([
-  ["--owned-install", ownedInstall], ["--deferred-pickup", checkAgainAfterSeat],
+  ["--owned-install", ownedInstall], ["--deferred-pickup", oldPickupDoesNotRestart],
   ["--startup-during-install", startupDuringInstall], ["--bridge-crash", bridgeDeathDuringInstall],
   ["--operation-boundary", () => operationBoundaryCells()],
   ["--private-maker-output", () => operationBoundaryCells(true)],
@@ -413,6 +385,7 @@ try {
 }
 
 async function standardCells() {
+  checkpoint("approval parser and initial listing");
   const approval = new URL("https://auth.openai.com/oauth/authorize");
   approval.search = new URLSearchParams({ client_id: "fixture", response_type: "code", redirect_uri: "http://localhost:1455/auth/callback", code_challenge_method: "S256", code_challenge: "a".repeat(43), state: "b".repeat(64) }).toString();
   check(approval.href.length > 200 && daemonAppApproval("codex", `Visit ${approval.href}`) === approval.href, "the full approved URL survives the service hop");
@@ -444,6 +417,7 @@ async function standardCells() {
     check(!existsSync(target.env.CURL_CALLS!), "nothing was downloaded");
   }
   // Cell 3: Claude Code's installer runs with no terminal, leaves ~/.local/bin off PATH, and the app adds it.
+  checkpoint("maker install and discovery");
   {
     installer(target, "claude.ai", "claude", claudeStub, 0, `printf '%s\\n' "$PATH" > "$HOME/.installer-path"`);
     const frames = await request(target, { op: "agent-app-install", name: "claude" });
@@ -471,6 +445,7 @@ async function standardCells() {
     check(progressOf(frames, "hermes")[0] === "Downloading the uv installer from astral.sh", `the download names uv: ${progressOf(frames, "hermes")[0]}`);
   }
   // Cell 4: browser sign-in through the harness's own command, then its status check.
+  checkpoint("maker sign-in, failures and argument refusals");
   {
     const frames = await request(target, { op: "agent-app-sign-in", name: "claude" });
     const end = resultOf(frames);
@@ -501,6 +476,7 @@ async function standardCells() {
     check(unknown.ok === false && unknown.error?.code === "TARGET_NOT_FOUND", JSON.stringify(unknown));
   }
   // Cell 7: when the app's process ends mid sign-in, the harness's process group ends with it.
+  checkpoint("bridge exit during sign-in");
   {
     writeFileSync(join(target.home, ".local", "bin", "codex"), `#!/bin/sh\ncase "$1 $2" in\n  "--version ") echo "codex-cli 0.1.0";;\n  "login status") exit 1;;\n  "login ") echo "Starting local login server"; exec sleep 600;;\nesac\n`, { mode: 0o700 });
     const app = spawn("/bin/sh", ["-c", `printf '%s\\n' '{"op":"agent-app-sign-in","name":"codex"}' | "$0" "$1" daemon desktop > /dev/null 2>&1 & wait`, node, cli], { env: target.env, cwd: target.dir, stdio: "ignore" });
@@ -516,11 +492,17 @@ async function standardCells() {
     } else app.kill("SIGKILL");
   }
   if (process.platform === "linux") {
+    checkpoint("installed service routing");
     await routingCells(target);
+    checkpoint("foreign service ownership");
     await foreignOwnerCells();
+    checkpoint("owned install");
     await ownedInstall();
-    await checkAgainAfterSeat();
+    checkpoint("legacy service pickup hint");
+    await oldPickupDoesNotRestart();
+    checkpoint("service starting during install");
     await startupDuringInstall();
+    checkpoint("bridge exit during install");
     await bridgeDeathDuringInstall();
   }
 }

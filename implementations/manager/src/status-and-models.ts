@@ -206,11 +206,7 @@ export class StatusAndModels {
   }
 
   /** Return current connector observations without waiting for an installer or wake setup. */
-  async hostedConnectors(): Promise<ManagerStatus["connectors"]> {
-    const { connectorInventory } = this.parts;
-    await connectorInventory.refreshConnectors(undefined, false, true);
-    return servedConnectorStatuses(connectorInventory.connectorStatuses);
-  }
+  hostedConnectors(): Promise<ManagerStatus["connectors"]> { return this.parts.connectorInventory.observeConnectors(); }
 
   /** The served manager-level health summary. Given an owner, `agentCount` counts only that owner's
    *  seats, as `ps` lists them ({@link psOwnerFilter}), so a person reading a shared Manager does not

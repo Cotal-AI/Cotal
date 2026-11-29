@@ -8,7 +8,6 @@ import { installationOwner, installedDaemonIdentity, installedDaemonActivity, na
 import { excludeLifetime, processBirth, readLifetimeRecord } from "./lifetime.js";
 import { encode, type DaemonResponse } from "./protocol.js";
 import { withAppMutation } from "./agent-app-admission.js";
-import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
 
 type Target = Pick<QueryOptions, "paths" | "peerUid" | "peerPid"> & { readonly home?: string; readonly version: string };
 type BlockedManagement = Exclude<AppManagement, "service" | "local">;
@@ -130,7 +129,6 @@ function exchange(socket: Socket, req: AgentAppRequest, appVersion: string, prog
           if (req.op !== "agent-apps") return "app" in result ? finish(undefined, result) : lost();
           if (!("apps" in result) || !Array.isArray(result.apps) || result.management !== "service") return lost();
           if (result.serviceAppPickup !== true) return finish(new AppOwnerRefusal("older-service"));
-          if (result.serviceRefreshNeeded === true && (!Array.isArray(result.serviceAppDirs) || !result.serviceAppDirs.every(dir => typeof dir === "string"))) return lost();
           return finish(undefined, result);
         }
       }
@@ -171,23 +169,9 @@ async function serviceInventory(target: Target, refresh: boolean, expected?: Gen
   } finally { current.socket.destroy(); }
 }
 
-async function pickup(target: Target, inventory: Awaited<ReturnType<typeof serviceInventory>>, report: Progress): Promise<AgentAppResult["serviceRefresh"]> {
-  const { result, generation } = inventory;
-  if (result.serviceRefreshNeeded !== true) return undefined;
-  try {
-    const { path } = await discoverDesktopApplicationPath();
-    const { refreshServiceForApplication } = await import("./setup.js");
-    report("Refreshing the background service to pick up agent apps.");
-    const refreshed = await refreshServiceForApplication({ ...target, daemonHome: target.home, report: () => {} }, result.serviceAppDirs ?? [], {
-      path: process.platform === "win32" ? path : serviceApplicationPath(path),
-      assertOwner: () => assertGeneration(target, generation),
-    });
-    if (refreshed && (await serviceInventory(target, true)).result.serviceRefreshNeeded !== true) return { state: "refreshed" };
-  } catch (error) {
-    if (isCommandFailure(error) && error.native?.code === "SEATS_ACTIVE") return { state: "pending", reason: "agents-running" };
-    if (error instanceof AppOwnerRefusal && error.serviceOwner) throw error;
-  }
-  return { state: "pending", reason: "unconfirmed" };
+/** Old services cannot attest to an in-place observation. Never fall back to a restart. */
+function pickupResult(result: ServiceAppResult): NonNullable<AgentAppResult["serviceRefresh"]> {
+  return result.serviceRefresh?.state === "refreshed" ? { state: "refreshed" } : { state: "pending", reason: "unconfirmed" };
 }
 
 async function listApps(target: Target, req: Extract<AgentAppRequest, { op: "agent-apps" }>, progress: Progress): Promise<AgentAppResult> {
@@ -195,21 +179,12 @@ async function listApps(target: Target, req: Extract<AgentAppRequest, { op: "age
   if (current.management !== "service") return { apps: await agentApps(), management: current.management, ...(current.serviceOwner ? { serviceOwner: current.serviceOwner } : {}) };
   const result = await exchange(current.socket, req, target.version, progress);
   if (!req.refresh) return publicResult(result);
-  if (result.serviceRefreshNeeded !== true) return { ...publicResult(result), serviceRefresh: { state: "refreshed" } };
-  // Acquire admission only if a verified daemon actually reports a pickup is needed.
-  let serviceRefresh: AgentAppResult["serviceRefresh"];
-  try {
-    serviceRefresh = await withAppMutation(target.paths, async () =>
-      (await pickup(target, await serviceInventory(target, true, current.generation), progress)) ?? { state: "refreshed" });
-  } catch (error) {
-    if (error instanceof AppOwnerRefusal && error.serviceOwner) throw error;
-    serviceRefresh = { state: "pending", reason: "unconfirmed" };
-  }
-  return { ...publicResult(result), ...(serviceRefresh ? { serviceRefresh } : {}) };
+  assertGeneration(target, current.generation);
+  return { ...publicResult(result), serviceRefresh: pickupResult(result) };
 }
 
 async function installApp(target: Target, req: Extract<AgentAppRequest, { op: "agent-app-install" }>, progress: Progress): Promise<AgentAppResult> {
-  // The installer runs in the bridge so admission survives the native service restart.
+  // The bridge holds mutation admission from installation through the readiness observation.
   return withAppMutation(target.paths, async () => {
     const selected = await route(target);
     if (selected.management === "service") {
@@ -220,8 +195,8 @@ async function installApp(target: Target, req: Extract<AgentAppRequest, { op: "a
     try {
       const current = selected.management === "service" ? selected.generation : await startedService(target);
       if (!current) return result;
-      const serviceRefresh = await pickup(target, await serviceInventory(target, true, current), progress);
-      return { ...result, ...(serviceRefresh ? { serviceRefresh } : {}) };
+      const { result: installed } = await serviceInventory(target, true, current);
+      return { ...result, serviceRefresh: pickupResult(installed) };
     } catch (error) {
       return { ...result, serviceRefresh: { state: "pending", reason: "unconfirmed" },
         ...(error instanceof AppOwnerRefusal && error.serviceOwner ? { serviceOwner: error.serviceOwner } : {}) };

@@ -39,8 +39,8 @@ export const ACK_MAX_CHARS = 300;
 export const ACK_MAX_BYTES = 6144;
 
 /** The steps a request from the account may run. A step is local-only until it is listed here.
- *  `agent-apps` is not listed: its fix is a service refresh that rewrites the unit and restarts the
- *  service, which from inside the service stops the process running the request. */
+ *  `agent-apps` is not listed: the inventory belongs to this computer, not to the account
+ *  requesting repair. The local Agent apps screen can refresh it in place. */
 export const REMOTE_STEPS: ReadonlySet<string> = new Set(["spaces", "stale-registration"]);
 
 export type CloudRepairRequest =

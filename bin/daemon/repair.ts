@@ -405,9 +405,8 @@ export async function applyRepair(opts: RepairOptions & { readonly digest: strin
   const missing = plan.steps.find(step => step.outcome === "fix" && step.consent && !opts.consent.includes(step.consent));
   if (missing) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "Repair needs your approval for this step; nothing was changed", { native: { code: "CONSENT_REQUIRED", detail: { step: missing.step } } });
   let failure: unknown;
-  // The agent-app admission gate covers every step that changes the service, so no agent-app install,
-  // sign-in or pickup runs across a set-up, start, restart, move or space start. The agent-apps step
-  // goes through the agent-app routing, which takes the same gate itself, so it runs between them.
+  // The agent-app admission gate covers every step that changes the service. The agent-apps step
+  // only observes the current inventory and independently verifies the service owner.
   const done = await runSteps(plan.steps, step => fix(opts, step), opts.report, error => { failure = error; },
     run => withAppMutation(opts.paths, run), step => step.step === "agent-apps");
   // The command line reports a failed step as its refusal; the window reads the partial result.

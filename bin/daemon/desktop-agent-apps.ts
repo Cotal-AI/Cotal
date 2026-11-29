@@ -11,6 +11,7 @@ import { checkedHarnessInstall, cmdSpawnSpec, CommandFailure, extensionConnector
 import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
 
 export type AgentAppState = "signed-in" | "installed" | "signed-out" | "missing";
+export type AgentAppUpdate = { readonly state: "available"; readonly version: string } | { readonly state: "current" } | { readonly state: "unknown" };
 
 /** One application row the app shows. */
 export interface AgentApp {
@@ -19,6 +20,7 @@ export interface AgentApp {
   readonly maker?: string;
   readonly state: AgentAppState;
   readonly version?: string;
+  readonly update: AgentAppUpdate;
   /** Required executables this account's PATH does not find. */
   readonly missing?: readonly string[];
   /** The maker's installer for this system: where it downloads from, and the executables it needs
@@ -75,7 +77,7 @@ function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessE
     const posixGroup = process.platform !== "win32";
     const child = spawn(file, args, { env: opts.env, stdio: [opts.input ? "pipe" : "ignore", "pipe", "pipe"], detached: posixGroup, windowsHide: true, windowsVerbatimArguments: opts.verbatim === true });
     const captured: Buffer[] = [];
-    let timedOut = false, outputBytes = 0;
+    let outputBytes = 0, timedOut = false, finished = false, drain: ReturnType<typeof setTimeout> | undefined;
     child.stdout!.on("data", (chunk: Buffer) => {
       if (!opts.capture) return;
       outputBytes += chunk.length;
@@ -95,9 +97,23 @@ function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessE
     // either, so it stops instead of outliving the app.
     const caller = process.ppid;
     const watch = setInterval(() => { try { process.kill(caller, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") kill(); } }, 2_000);
-    const settle = () => { clearTimeout(timer); clearInterval(watch); };
-    child.once("error", error => { settle(); reject(error); });
-    child.once("close", code => { settle(); resolve({ code, timedOut, stdout: outputBytes <= 4096 ? Buffer.concat(captured).toString("utf8") : "" }); });
+    const finish = (code: number | null, error?: Error) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer); clearInterval(watch); clearTimeout(drain);
+      if (child.stdin && opts.input) opts.input.unpipe(child.stdin);
+      child.stdin?.destroy(); child.stdout?.destroy(); child.stderr?.destroy();
+      if (error) reject(error);
+      else resolve({ code, timedOut, stdout: outputBytes <= 4096 ? Buffer.concat(captured).toString("utf8") : "" });
+    };
+    child.once("error", error => finish(null, error));
+    child.once("exit", code => {
+      if (finished) return;
+      clearTimeout(timer); clearInterval(watch);
+      // The maker exited. A detached browser can still be holding one of its output pipes.
+      drain = setTimeout(() => finish(code), 750);
+    });
+    child.once("close", code => finish(code));
   });
 }
 
@@ -133,6 +149,7 @@ async function row(app: Declared, path: string): Promise<AgentApp> {
   const needs = installer?.needs?.filter(command => !resolveOnPath(command, env));
   const base = {
     name: app.name, title: app.install?.title ?? app.name, ...(app.install ? { maker: app.install.maker } : {}),
+    update: { state: "unknown" as const },
     ...(installer ? { install: { source: new URL(installer.script).host, ...(needs?.length ? { needs } : {}) } } : {}),
     ...(app.install?.signIn ? { signIn: true as const } : {}),
     ...(Object.hasOwn(OFFICIAL_CONNECTORS, app.name) && OFFICIAL_CONNECTORS[app.name] === app.pkg ? {} : { package: app.pkg }),
@@ -358,8 +375,8 @@ type ServiceRefresh = { readonly state: "refreshed" } | { readonly state: "pendi
 export type AgentAppResult = ({ readonly apps: readonly AgentApp[]; readonly management: AppManagement }
   | { readonly app: AgentApp; readonly pathAdded?: string }) & { readonly serviceRefresh?: ServiceRefresh; readonly serviceOwner?: { readonly kind: "app" | "cli" } };
 
-/** Only the authenticated service tells the bridge what its running PATH does not yet find. */
-export type ServiceAppResult = AgentAppResult & { readonly serviceAppPickup?: true; readonly serviceRefreshNeeded?: true; readonly serviceAppDirs?: readonly string[] };
+/** The authenticated service advertises support for the checked Agent apps route. */
+export type ServiceAppResult = AgentAppResult & { readonly serviceAppPickup?: true };
 
 /** The new daemon hop must not relay arbitrary child output. Keep only the two existing local
  * browser flows' known authorization addresses. Never accept a callback URL as an approval link. */
@@ -389,28 +406,10 @@ export function daemonAppApproval(name: string, line: string): string | undefine
   return undefined;
 }
 
-function serviceAppDirs(app: Declared, path: string): string[] {
-  return app.requires.flatMap(command => {
-    if (resolveOnPath(command)) return [];
-    const executable = resolveOnPath(command, { ...process.env, PATH: path });
-    return executable ? [dirname(executable)] : [];
-  });
-}
-
-function servicePickup(dirs: readonly string[]) {
-  return dirs.length ? { serviceRefreshNeeded: true as const, serviceAppDirs: [...new Set(dirs)] } : {};
-}
-
-/** One host operation core. The bridge may refresh the service after the terminal reply. */
+/** One host operation core. The service observes its Manager children separately. */
 export async function agentAppRequest(req: AgentAppRequest, management: "service" | "local", progress: Emit): Promise<ServiceAppResult> {
   if (req.op === "agent-apps") {
-    if (management === "local") return { apps: await agentApps(), management };
-    if (!req.refresh) return { apps: await agentApps(), management, serviceAppPickup: true };
-    const declared = declaredApps();
-    const path = await accountPath();
-    const apps = await Promise.all(declared.map(app => row(app, path)));
-    const dirs = declared.flatMap((app, i) => apps[i]!.state === "missing" ? [] : serviceAppDirs(app, path));
-    return { apps, management, serviceAppPickup: true, ...servicePickup(dirs) };
+    return { apps: await agentApps(), management, ...(management === "service" ? { serviceAppPickup: true } : {}) };
   }
   if (req.op === "agent-app-sign-in") return { app: await signInAgentApp(req.name, progress) };
   try {

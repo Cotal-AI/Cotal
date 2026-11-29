@@ -64,7 +64,7 @@ export interface Live {
   exited?: Promise<void>;
   starting?: Promise<HostedManager>;
   refreshing?: Promise<HostedManager>;
-  refreshingConnectors?: Promise<boolean>;
+  refreshingConnectors?: Promise<boolean | undefined>;
   probeSession?: ProbeSession;
   probeOpening?: Promise<ProbeSession>;
   exchangeFailedUntil?: number;
@@ -857,20 +857,22 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   return {
     start, status, refresh, repairConnectors, startupFailure, hasLiveChild: (space: string) => { const child = live.get(space)?.child; return !!child?.pid && child.exitCode === null && child.signalCode === null; },
     serviceStatus: localServiceStatus({ live, status, refresh, describeLoss, generationPending: () => generationPending }), ...hostedAgentActions(home, live),
-    async refreshConnectors(): Promise<void> {
-      if (closed || generationPending) return;
-      const changed = await Promise.all([...live.values()].map(l => {
+    async refreshConnectors(): Promise<boolean> {
+      if (closed || generationPending) return false;
+      const observed = await Promise.all([...live.values()].map(l => {
         const child = l.child, instance = l.view.instanceId;
-        if (!child || l.stopping || l.starting || l.view.state !== "answering") return false;
+        if (!child) return l.starting ? undefined : false;
+        if (l.stopping || l.starting || l.view.state !== "answering") return undefined;
         return l.refreshingConnectors ??= readHostedConnectors(child).then(connectors => {
-          if (l.child !== child || l.view.instanceId !== instance || l.stopping || l.view.state !== "answering" || closed || generationPending) return false;
+          if (l.child !== child || l.view.instanceId !== instance || l.stopping || l.view.state !== "answering" || closed || generationPending) return undefined;
           const old = l.view.connectors?.map(({ agent, state, reason }) => ({ agent, state, ...(reason === undefined ? {} : { reason }) }));
           if (JSON.stringify(old) === JSON.stringify(connectors)) return false;
           l.view = { ...l.view, connectors };
           return true;
-        }, () => false).finally(() => { l.refreshingConnectors = undefined; });
+        }, () => undefined).finally(() => { l.refreshingConnectors = undefined; });
       }));
-      if (changed.some(Boolean)) notify();
+      if (observed.some(changed => changed === true)) notify();
+      return observed.every(changed => changed !== undefined);
     },
     async agents(cachedOnly = false): Promise<HostedAgents[]> {
       const observations = await Promise.all([...live.values()].filter(l => l.view.state !== "stopped").map(async l => {

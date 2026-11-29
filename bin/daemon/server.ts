@@ -73,7 +73,7 @@ function managerUnavailable(op: string, cause: string) {
 /** Requests one connection may send. A sign-in needs two (start, cancel); status polling a few. */
 const MAX_REQUESTS_PER_CONNECTION = 64;
 
-async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: string }, opts: ServeOptions, write: (frame: DaemonResponse) => Promise<void>): Promise<void> {
+async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: string }, opts: ServeOptions, write: (frame: DaemonResponse) => Promise<void>, observe: (installed: ReadonlySet<string>) => Promise<boolean>): Promise<void> {
   const base = { v: DAEMON_PROTOCOL_VERSION, id: req.id } as const;
   try {
     if (req.appVersion !== opts.version) {
@@ -93,6 +93,12 @@ async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: s
       return agentAppRequest(req, "service", line => { void write({ ...base, ok: true, event: "agent-app-progress", line }); });
     };
     const result = await (req.op === "agent-apps" ? run() : withAppMutation(opts.paths, run));
+    if (req.op === "agent-apps" && req.refresh && "apps" in result) {
+      const installed = new Set(result.apps.filter(row => row.state !== "missing").map(row => row.name));
+      const refreshed = await observe(installed);
+      await write({ ...base, ok: true, result: { ...result, serviceRefresh: refreshed ? { state: "refreshed" } : { state: "pending", reason: "unconfirmed" } } });
+      return;
+    }
     await write({ ...base, ok: true, result });
   } catch (error) {
     if (isCommandFailure(error) && error.code === "LIFECYCLE_BLOCKED") {
@@ -237,6 +243,9 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   let notifyStatusWatchers = (): void => {};
   const services = createServiceConnections(machineHome, observeDiskFull);
   const managers = createHostedManagers(machineHome, opts.version, opts.sessionDir, () => notifyStatusWatchers(), { failed: observeDiskFull, wrote: diskFull.wrote });
+  const observeAgentApps = async (installed: ReadonlySet<string>): Promise<boolean> =>
+    await managers.refreshConnectors() && managers.all().every(manager => manager.state !== "answering" ||
+      (manager.connectors !== undefined && !manager.connectors.some(row => row.state !== "available" && (row.agent === "(inventory)" || installed.has(row.agent)))));
   const reconciler = createAccountReconciler(machineHome, services, managers, observeDiskFull);
   const account = createAccountComputer(machineHome, opts.version, reconciler, () => notifyStatusWatchers(), serviceCloudRepair({ paths: opts.paths, daemonHome: opts.sessionDir, version: opts.version }, log, () => account), observeDiskFull, log);
   const serviceDeps = { home: machineHome, services, managers, account, reconciler, observeDiskFull };
@@ -364,7 +373,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
         return;
       }
       const req = parsed.request;
-      if ("appVersion" in req) { replyTask(answerAgentApp(req, opts, write)); return; }
+      if ("appVersion" in req) { replyTask(answerAgentApp(req, opts, write, observeAgentApps)); return; }
       if (req.op === "daemon-stop") {
         // The reply acknowledges the request, not completed shutdown. The uninstaller
         // independently waits for this process and endpoint to disappear.
