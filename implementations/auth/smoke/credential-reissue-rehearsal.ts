@@ -1,15 +1,17 @@
 // Run on Linux with nats-server on PATH: pnpm exec tsx implementations/auth/smoke/credential-reissue-rehearsal.ts
+// Add --overlap to bind a replacement on the same lifecycle before stopping the old endpoint.
 // The coordinated rewrite of child rows is rehearsal policy, not a shipped access-rules command.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { jetstreamManager } from "@nats-io/jetstream";
+import { decodeJwt } from "jose";
 import { connect, PermissionViolationError, type Msg, type NatsConnection } from "@nats-io/transport-node";
 import {
   CotalEndpoint, dmDurable, dmStream, dlvDurable, dlvStream, chatSubject, livenessServeFilter,
   mintCreds, mintLifecycleUid, newIdentity, provisionAgentDurables, seedChannelRegistry,
-  setupSpaceStreams, standaloneConnectOpts, type CotalMessage, type Delivery, type MessageMeta,
+  setupSpaceStreams, standaloneConnectOpts, type CotalMessage, type Delivery, type MessageMeta, type PresenceEvent,
 } from "@cotal-ai/core";
 import { deriveOwnerToken, grantActor, grantManagedActor, newActorToken } from "../src/index.js";
 import { makeDeliveryAdminHolderEvictor } from "../src/barrier-evict.js";
@@ -40,8 +42,8 @@ async function limited<T, R>(items: readonly T[], fn: (item: T) => Promise<R>): 
   return out;
 }
 
-async function until(check: () => boolean | Promise<boolean>, what: string): Promise<void> {
-  const deadline = performance.now() + 12_000;
+async function until(check: () => boolean | Promise<boolean>, what: string, timeoutMs = 12_000): Promise<void> {
+  const deadline = performance.now() + timeoutMs;
   while (!(await check())) {
     assert.ok(performance.now() < deadline, `timed out waiting for ${what}`);
     await sleep(20);
@@ -124,7 +126,14 @@ async function openFixture() {
     const supervisor = await connect({ servers, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "supervisor"), tls: false }) });
     resources.push(() => supervisor.close());
     const evict = makeDeliveryAdminHolderEvictor({ space, server: servers, dataAccount: { pub: auth.account.pub, signingSeed: auth.account.signingSeed! }, log: console.error });
-    return { resources, close, space, servers, stateDir, sentinelCreds, brokerPid: fx.brokerPid, provisioner, jsm, authority, sender, supervisor, evict };
+    async function observePresence() {
+      const observer = new CotalEndpoint({ ...ephemeral, watchPresence: true, creds: await mintCreds(auth, newIdentity(), "observer"),
+        card: { name: "presence-observer", kind: "endpoint" } });
+      resources.push(() => observer.stop());
+      await observer.start();
+      return observer;
+    }
+    return { resources, close, space, servers, stateDir, sentinelCreds, brokerPid: fx.brokerPid, provisioner, jsm, authority, sender, supervisor, evict, observePresence };
   } catch (error) {
     await close();
     throw error;
@@ -155,11 +164,13 @@ async function exchange(fx: Fixture, a: Agent) {
   return { status: res.status, ...body };
 }
 
-async function bind(fx: Fixture, a: Agent, bearer: string, cutover?: () => number) {
+type BindOptions = { registerPresence?: boolean; onDelivery?: (key: string, delivery: Delivery) => boolean };
+
+async function bind(fx: Fixture, a: Agent, bearer: string, cutover?: () => number, opts?: BindOptions) {
   const { actor, lifecycleUid } = a.grant;
   const ep = new CotalEndpoint({
     space: fx.space, servers: fx.servers, bearer, sentinelCreds: fx.sentinelCreds, lifecycleUid,
-    channels: CHANNELS, registerPresence: false, watchPresence: false, watchChannels: false,
+    channels: CHANNELS, registerPresence: opts?.registerPresence ?? false, watchPresence: false, watchChannels: false,
     card: { owner, actor, name: actor, kind: "agent" }, onConnection: nc => { a.nc = nc; },
   });
   fx.resources.push(() => ep.stop());
@@ -171,7 +182,7 @@ async function bind(fx: Fixture, a: Agent, bearer: string, cutover?: () => numbe
     const key = m.parts.find(p => p.kind === "text")?.text;
     if (key && !meta.historical && (!key.startsWith("durable-") || d.durable))
       a.received.set(key, (a.received.get(key) ?? 0) + 1);
-    d.ack();
+    if (!key || !opts?.onDelivery?.(key, d)) d.ack();
   });
   await ep.start();
   await a.nc!.flush();
@@ -342,5 +353,138 @@ async function run() {
   }
 }
 
-assert.equal(process.platform, "linux", "process resource sampling requires Linux");
-await run();
+function rootId(bearer: string): string {
+  const { act } = decodeJwt(bearer);
+  return (act as { credentialId: string }).credentialId;
+}
+
+async function overlap() {
+  const fx = await openFixture();
+  try {
+    const observer = await fx.observePresence();
+    const events: PresenceEvent[] = [];
+    observer.on("presence", (event: PresenceEvent) => { events.push(event); });
+    const original = [...CHANNELS, REMOVED];
+    const parentRow = { owner, actor: "parent", scope: ["spawn"], allowSubscribe: CHANNELS };
+    grantActor(fx.stateDir, { ...parentRow, allowPublish: original });
+    const pairs = Array.from({ length: COUNT }, (_, i) => ({
+      old: makeAgent(i, original), next: undefined as Agent | undefined, root: "", oldCid: 0,
+      readyMs: 0, closedMs: 0, lastWideProbeMs: 0,
+    }));
+    const withheld = new Map<string, Delivery>();
+    await limited(pairs, async p => {
+      const { old } = p;
+      grantManagedActor(fx.stateDir, old.grant);
+      await provisionAgentDurables(fx.provisioner, old.grant, { subscribe: CHANNELS });
+      const initial = await exchange(fx, old);
+      assert.ok(initial.token, `first exchange: ${initial.status} ${initial.error}`);
+      p.root = rootId(initial.token);
+      assert.ok(p.root);
+      p.next = { ...old, received: new Map() };
+      await bind(fx, old, initial.token, undefined, { registerPresence: true, onDelivery: (key, d) => {
+        if (old !== pairs[0]!.old || !d.durable || !/^(dm|durable)-(ack|redelivery)$/.test(key)) return false;
+        withheld.set(key, d);
+        return true;
+      } });
+      p.oldCid = old.nc!.info!.client_id!;
+    });
+    const probe = pairs[0]!;
+    for (const marker of ["ack", "redelivery"]) {
+      await fx.sender.unicast(probe.old.principal, `dm-${marker}`);
+      await fx.sender.multicast(`durable-${marker}`, { channel: "durable" });
+      await until(() => withheld.has(`dm-${marker}`) && withheld.has(`durable-${marker}`), `old endpoint holding both ${marker} copies`);
+    }
+    const [beforeAck] = await positions(fx, [probe.old]);
+    const findPresence = (p: typeof probe) => observer.getRoster().find(r => r.card.id === p.old.principal);
+    await until(() => pairs.every(p => findPresence(p)?.status === "idle"), "initial live presence");
+    const oldSince = findPresence(probe)!.statusSince!;
+    assert.ok(oldSince > 0);
+    events.length = 0;
+    const hold = await armedRequests(fx, pairs.map(p => p.old));
+
+    const started = performance.now();
+    const elapsed = () => performance.now() - started;
+    grantActor(fx.stateDir, { ...parentRow, allowPublish: CHANNELS });
+    for (const p of pairs) grantManagedActor(fx.stateDir, { ...p.old.grant, allowPublish: CHANNELS });
+    const policyMs = elapsed();
+    const samples: { key: string; pairs: typeof pairs }[] = [];
+    for (let i = 0; i < pairs.length; i += WIDTH) {
+      const batch = pairs.slice(i, i + WIDTH);
+      await limited(batch, async p => {
+        const { old, next } = p;
+        const replacement = await exchange(fx, old);
+        assert.ok(replacement.token, `overlap exchange: ${replacement.status} ${replacement.error}`);
+        assert.equal(rootId(replacement.token), p.root, "this must be fresh broker material on the same ledger root");
+        await bind(fx, next!, replacement.token, undefined, { registerPresence: true });
+        p.readyMs = elapsed();
+        assert.ok(!old.nc!.isClosed() && !next!.nc!.isClosed() && next!.nc!.info!.client_id !== p.oldCid,
+          "both physical connections must be open with different broker connection IDs");
+        // The broker acks this write on the old connection after the new one has bound.
+        await old.ep!.multicast("old grant still works", { channel: REMOVED });
+        p.lastWideProbeMs = elapsed();
+      });
+      // One marker per batch, while both sets of subscriptions are flushed.
+      const key = `live-overlap-${i / WIDTH}`;
+      samples.push({ key, pairs: batch });
+      await fx.sender.multicast(key, { channel: "live" });
+      if (i === 0) {
+        for (const marker of ["dm-ack", "durable-ack"]) withheld.get(marker)!.ack();
+        await probe.old.nc!.flush();
+      }
+      await limited(batch, async p => {
+        await p.old.ep!.stop();
+        p.closedMs = elapsed();
+      });
+    }
+    const lastReadyMs = Math.max(...pairs.map(p => p.readyMs));
+    const requests = await hold.finish();
+    const [afterAck] = await positions(fx, [probe.old]);
+    assert.ok(afterAck!.every((p, i) => p.created === beforeAck![i]!.created && p.ackFloor > beforeAck![i]!.ackFloor),
+      "old connection acks advance both shared consumers without recreating them");
+    const agents = new Set(pairs.map(p => p.old.principal));
+    const hasEvent = (type: PresenceEvent["type"], p: typeof probe) => events.some(e => e.type === type && e.presence.card.id === p.old.principal);
+    await until(() => pairs.every(p => hasEvent("offline", p) && hasEvent("join", p)), "old graceful stops and replacement heartbeats through roster watch");
+    const newSince = findPresence(probe)!.statusSince!;
+    const marker = "live-after-overlap";
+    await fx.sender.multicast(marker, { channel: "live" });
+    await until(() => pairs.every(p => p.next!.received.has(marker)), "all replacement-only live subscriptions");
+    await limited(pairs, p => checkPublishGrant(fx, p.next!, "denied"));
+
+    // Wait for native ack timeout, not a fixture NAK or republish. The surviving puller should see
+    // both messages that the retired puller already saw and left outstanding.
+    const ackWait = Math.max(...[...withheld.values()].map(d => d.redelivery?.ackWaitMs ?? 0));
+    assert.ok(ackWait > 0);
+    await until(() => probe.next!.received.has("dm-redelivery") && probe.next!.received.has("durable-redelivery"),
+      "native redelivery to the replacement after the old puller closed", ackWait + 10_000);
+    const exposed = pairs.map(p => p.lastWideProbeMs);
+    const closed = pairs.map(p => p.closedMs);
+    const overlaps = pairs.map(p => p.closedMs - p.readyMs);
+    const liveCounts = samples.flatMap(s => s.pairs.map(p => (p.old.received.get(s.key) ?? 0) + (p.next!.received.get(s.key) ?? 0)));
+    const result = {
+      agents: COUNT, policyMs: round(policyMs), lastReadyMs: round(lastReadyMs), lastOldClosedMs: round(Math.max(...closed)),
+      oldWriteSucceededMs: [round(Math.min(...exposed)), round(Math.max(...exposed))],
+      oldClosedMs: [round(Math.min(...closed)), round(Math.max(...closed))],
+      readyToOldClosedMs: [round(Math.min(...overlaps)), round(Math.max(...overlaps))],
+      liveMissed: liveCounts.filter(n => n === 0).length,
+      liveExtraCopies: liveCounts.reduce((n, count) => n + Math.max(0, count - 1), 0), requests,
+      offlineEvents: events.filter(e => e.type === "offline" && agents.has(e.presence.card.id)).length,
+      joinEvents: events.filter(e => e.type === "join" && agents.has(e.presence.card.id)).length,
+      statusSinceRebased: newSince > oldSince, ackWaitMs: ackWait,
+      durableProbes: ["dm-ack", "durable-ack", "dm-redelivery", "durable-redelivery"]
+        .map(key => ({ key, old: probe.old.received.get(key) ?? 0, replacement: probe.next!.received.get(key) ?? 0 })),
+    };
+    console.log(JSON.stringify(result));
+    assert.equal(result.liveMissed, 0);
+    assert.equal(result.liveExtraCopies, COUNT);
+    assert.deepEqual(result.durableProbes.map(p => [p.old, p.replacement]), [[1, 0], [1, 0], [1, 1], [1, 1]]);
+    assert.equal(requests.finishedBeforeReply, REQUESTS);
+    assert.ok(requests.results.every(r => r === "unknown"));
+    assert.equal(result.statusSinceRebased, true);
+  } finally {
+    await fx.close();
+  }
+}
+
+assert.equal(process.platform, "linux", "the credential rehearsal runs on Linux");
+if (process.argv.includes("--overlap")) await overlap();
+else await run();
