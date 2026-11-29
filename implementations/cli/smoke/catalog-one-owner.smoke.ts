@@ -101,6 +101,27 @@ try {
   current = { account: account(CURRENT), state: "updated", fetchedAt: new Date().toISOString(), snapshot: { v: 1, account: account(CURRENT), spaces: [renamed] } } as typeof current;
   const idMismatch = await prepareCatalogTargets({ force: true });
   check("the same name with a different stable id is a collision", idMismatch.diffs.flatMap(diff => diff.collisions).includes("epsilon"), idMismatch.diffs);
+
+  // A stored owner key that doesn't recompute from the old Cloud origin and this subject is not this
+  // person's, even with the same issuer, Cloud address and stable id.
+  const forged = { ...readMesh("epsilon")!, catalogOwner: "0".repeat(64) };
+  recordMesh(forged);
+  current = { account: account(CURRENT), state: "updated", fetchedAt: new Date().toISOString(), snapshot: { v: 1, account: account(CURRENT), spaces: [row(CURRENT, "epsilon")] } } as typeof current;
+  const unrelated = await prepareCatalogTargets({ force: true });
+  check("a stored owner key that doesn't recompute is a collision", unrelated.diffs.flatMap(diff => diff.collisions).includes("epsilon"), unrelated.diffs);
+  check("that registration keeps its own owner", readMesh("epsilon")?.catalogOwner === "0".repeat(64), readMesh("epsilon")?.catalogOwner);
+
+  // Both sessions are still signed in, so the old address refreshes too. The step above refreshed the
+  // current address with only epsilon listed, which correctly removed the others; restore them first.
+  current = { account: account(CURRENT), state: "updated", fetchedAt: new Date().toISOString(), snapshot: snapshotFor(CURRENT) };
+  await prepareCatalogTargets({ force: true });
+  check("the person's spaces are back under the current owner", SLUGS.every(slug => readMesh(slug)?.catalogOwner === keyOf(CURRENT)), SLUGS.map(slug => readMesh(slug)?.catalogOwner));
+  // The old address's refresh must leave them alone: not a collision, not removed, not moved back.
+  current = { account: account(OLD), state: "updated", fetchedAt: new Date().toISOString(), snapshot: snapshotFor(OLD) };
+  const oldRefresh = await prepareCatalogTargets({ force: true });
+  check("the old address's refresh counts the moved spaces as no collision", oldRefresh.diffs.flatMap(diff => diff.collisions).length === 0, oldRefresh.diffs);
+  check("the old address's refresh never moves them back", SLUGS.every(slug => readMesh(slug)?.catalogOwner === keyOf(CURRENT)), SLUGS.map(slug => readMesh(slug)?.catalogOwner));
+  check("the old address's refresh removes none of them", SLUGS.every(slug => readMesh(slug) !== undefined) && oldRefresh.diffs.every(diff => diff.removed.length === 0), oldRefresh.diffs);
 } finally {
   registry.unregister("auth-provider", "one-owner-smoke");
   if (previousHome === undefined) delete process.env.COTAL_HOME;

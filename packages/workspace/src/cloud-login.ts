@@ -25,15 +25,25 @@ export function isCotalCloudIdp(url: string): boolean {
  *  sha256(origin, "\0", subject), so the same person signed in through cloud.cotal.ai and through
  *  cotal.cloud gets two keys. Those keys are the same owner. Only the explicit Cloud alias list counts:
  *  an account on any other provider gets none, so no provider asserting the same issuer and subject can
- *  claim another account's registrations. */
+ *  claim another account's registrations. The fold runs one way, from the old address to the current
+ *  one, so two saved sessions never trade the same registrations back and forth. */
+const OLD_CLOUD_ORIGIN = "https://cloud.cotal.ai", CURRENT_CLOUD_ORIGIN = "https://cotal.cloud";
+const cloudOwnerKey = (origin: string, sub: string) => createHash("sha256").update(`${origin}\0${sub}`).digest("hex");
+const cloudOrigin = (url: string): string | undefined => isCotalCloudIdp(url) ? new URL(url).origin : undefined;
+
+/** For an account on the current Cotal Cloud address: the key the same person had on the old one. */
 export function cloudAliasOwnerKeys(account: { idpUrl: string; sub?: string; ownerKey: string }): ReadonlySet<string> {
-  if (!account.sub || !isCotalCloudIdp(account.idpUrl)) return new Set();
-  const keys = new Set<string>();
-  for (const origin of ["https://cotal.cloud", "https://cloud.cotal.ai"]) {
-    const key = createHash("sha256").update(`${origin}\0${account.sub}`).digest("hex");
-    if (key !== account.ownerKey) keys.add(key);
-  }
-  return keys;
+  if (!account.sub || cloudOrigin(account.idpUrl) !== CURRENT_CLOUD_ORIGIN) return new Set();
+  const key = cloudOwnerKey(OLD_CLOUD_ORIGIN, account.sub);
+  return key === account.ownerKey ? new Set() : new Set([key]);
+}
+
+/** For an account on the old Cotal Cloud address: the key its registrations moved to. Such a
+ *  registration is still this person's, already up to date under the current address. */
+export function cloudSuccessorOwnerKey(account: { idpUrl: string; sub?: string; ownerKey: string }): string | undefined {
+  if (!account.sub || cloudOrigin(account.idpUrl) !== OLD_CLOUD_ORIGIN) return undefined;
+  const key = cloudOwnerKey(CURRENT_CLOUD_ORIGIN, account.sub);
+  return key === account.ownerKey ? undefined : key;
 }
 
 /** The recovery command for a refused sign-in, without deployment details for Cloud. */

@@ -8,6 +8,7 @@ import {
   getCurrent,
   homeCotalDir,
   cloudAliasOwnerKeys,
+  cloudSuccessorOwnerKey,
   jsonFlag,
   plainFlag,
   presentationOf,
@@ -326,6 +327,7 @@ function applyResult(result: AuthSpaceCatalogResult): CatalogDiff {
   removeMeshes(diff.removed);
   const loadedByName = new Map(loaded.map((m) => [m.space, m]));
   const aliases = cloudAliasOwnerKeys(result.account);
+  const successor = cloudSuccessorOwnerKey(result.account);
   // Each row is checked just before its own write, because writers outside the catalog lock
   // (`meshes add`, `up`) can record a space while this runs and their record must still win. They
   // write the canonical file, which answers in one read; a pre-hex record only an older build writes,
@@ -336,6 +338,12 @@ function applyResult(result: AuthSpaceCatalogResult): CatalogDiff {
       // The same person through an earlier Cloud address keeps the space: it is re-keyed to this
       // owner below with its custody root and credential, never counted as a collision.
       const folded = existing && sameCloudOwner(existing, result.account, row, aliases) ? existing : undefined;
+      // The old Cloud address's own refresh: this space already moved to the same person's current
+      // address. It is theirs and up to date there, so it is left alone, never a collision.
+      if (existing && successor !== undefined && sameCloudOwner(existing, result.account, row, new Set([successor]))) {
+        diff.unchanged.push(row.slug);
+        continue;
+      }
       if (existing && !folded && (existing.origin !== "catalog" || existing.catalogOwner !== result.account.ownerKey)) {
         diff.collisions.push(row.slug);
         continue;
