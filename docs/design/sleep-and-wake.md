@@ -288,15 +288,16 @@ shape sections 0 and 4 use.
 2. **Refuse when the seat cannot wake:**
    - Not asleep. If it is live under the same lifecycle, the answer is `no-op`. If the name is
      unknown: "no sleeping agent `<name>` on this Manager".
-   - Past `sleep.wakeBy`, the credential bound: "`<name>` slept past its credential's expiry at
+   - Past `sleep.wakeBy`, the earliest bound, where that bound is the credential: "`<name>` slept past its credential's expiry at
      `<UTC>`, so it cannot wake without a new grant; stop it and start a new agent. Its waiting
      messages stay with the old agent and are not carried over". Nothing is started. The record
      stays until `stop`.
-   - Past `sleep.keptUntil`, the runtime bound, with no `ended` report yet: "`<name>` slept past
+   - Past `sleep.wakeBy`, where that bound is the runtime's `sleep.keptUntil`, with no `ended` report yet: "`<name>` slept past
      its runtime's limit at `<UTC>`, so its runtime may no longer hold it; nothing was started.
      Stop it and start a new agent if its runtime reports it ended". Nothing is started. The
      Manager asks the runtime by `watchSleep`, and an `ended` report runs the terminal (section 7).
-     When both bounds have passed, the earlier one is named.
+     The Manager knows which bound `wakeBy` came from, because `keptUntil` is kept beside it: when
+     `wakeBy` equals `keptUntil`, the runtime sentence applies; otherwise the credential sentence.
    - The owner's grant was revoked, or re-granted at another lifecycle, while the seat slept. The
      wake's authority check refuses it before anything starts, as a resume does today
      (`implementations/manager/src/preserved-resume.ts:667`): "`<name>`'s grant changed while it
@@ -750,10 +751,9 @@ with every secret by file reference and digest, never by value.
 
 ### `cotal-seat-record/v2`, the shape shared with #10893
 
-#10893 does not yet carry the `sleep` fields this step adds. The two designs must hold one shape,
-word for word, before the reader (step 1) is built. The text below is the shape this design
-proposes. Where #10893 already says something, its words are used. Until #10893 carries the same
-text, the seat record reader waits (section 9).
+This is the contract #10893 now carries, with one addition, `sleep.sessionCopy`, that #10893 has
+not adopted yet. The seat record reader (step 1) waits until both designs carry the same text,
+word for word.
 
 One strict record per seat, keyed by space and name: `.cotal/seat-records/<space>/<name>.json`
 (`implementations/manager/src/resume.ts:229-231`).
@@ -764,41 +764,45 @@ One strict record per seat, keyed by space and name: `.cotal/seat-records/<space
 | `instanceId` | string | yes | as v1 |
 | `supervise` | `{ restarts, windowMs }` | no | as v1 |
 | `crashes` | number[] | yes | as v1 |
-| `agent` | resume entry | yes | as v1 |
+| `agent` | resume entry | yes | as v1. It stays v1-shaped and never carries `agentUid` |
 | `state` | `"live" \| "asleep" \| "ended"` | yes | |
-| `agentUid` | string | no | server-acknowledged agent ID; absent for legacy and unlinked seats |
-| `sleep` | object | only when `state` is `asleep` | absent otherwise |
+| `agentUid` | string | no | server-acknowledged agent ID, at top level only; absent for legacy and unlinked seats |
+| `sleep` | object | only when `state` is `asleep` | absent otherwise, and absent on an `ended` record |
 | `sleep.at` | number (epoch ms) | yes | when the sleep was recorded |
 | `sleep.sessionId` | string | yes | the harness session the seat slept in |
-| `sleep.wakeBy` | number (epoch ms) | no | **same meaning as 10893:** the root credential's latest wake time on user-auth (root expiry minus one hour); absent on static auth. It is the credential bound only. |
-| `sleep.reopen` | boolean | yes | **10988 adds.** True when the harness had persisted the conversation at sleep. Wake then opens it with `reopenSession` and never recreates it empty under the same id. False for a seat that never took a turn. A recorded fact, not a policy. |
-| `sleep.sessionDigest` | string (`sha256:<hex>`) | no | **10988 adds.** sha256 of the session file at sleep. Present when `reopen` is true. Detects a conversation changed while asleep. |
-| `sleep.sessionCopy` | string (path) | no | **10988 adds.** A private copy of the session file taken at sleep, beside the seat record as `<name>.<lifecycleUid>.session`, mode 0600. Present only when `wake.conversationMoved` is `copy`, and skipped under `refuse`. Removed at wake, at stop, and with the record. |
-| `sleep.keptUntil` | number (epoch ms) | no | **10988 adds.** The runtime's own limit, from `pause` (pause runtimes only). Kept apart from `wakeBy`, so `wakeBy` keeps the 10893 meaning. A wake compares against both and names the one that passed. |
-| `sleep.reason` | string | no | **10988 adds.** Present when the runtime put the seat to sleep without the Manager asking. |
+| `sleep.reopen` | boolean | yes | true means reopen the exact saved conversation, not unpause a retained process. A recorded fact, not a policy |
+| `sleep.sessionDigest` | string (`sha256:<hex>`) | when `reopen` is true on a `stop` sleep | sha256 of the saved session file at sleep. Omitted for a paused process |
+| `sleep.sessionCopy` | string (path) | no | **10988 adds.** A private copy of the session file taken at sleep, beside the seat record as `<name>.<lifecycleUid>.session`, mode 0600. Present only when `wake.conversationMoved` is `copy` and `reopen` is true; skipped under `refuse`. Removed at wake, at stop, and with the record |
+| `sleep.keptUntil` | number (epoch ms) | no | the runtime-supplied deadline, when present |
+| `sleep.wakeBy` | number (epoch ms) | no | the earliest applicable bound: the exact user-auth or delegated incarnation-root bound (root expiry minus one hour), and the runtime `keptUntil`. Static auth has no credential bound but does use the runtime bound. If neither applies, omitted |
+| `sleep.reason` | string | no | present for an unsolicited runtime pause |
 
-Rules, in the 10893 words where they exist:
+Rules:
 
-1. Read v1 as `live` and unlinked.
+1. Read v1 as `live` and unlinked, and keep writing v1 for a plain live unlinked seat. Write v2 only
+   for linked, asleep or ended seats.
 2. `asleep` retains the exact resume entry and lifecycle, occupies its ID, holds its alias and does
    not count against the seat ceiling. Wake starts the same run.
-3. **The sleep writer writes only `live` and `asleep`, never `ended`.** In 10988, a runtime's
-   `ended` report runs the ordinary terminal (the same path as `stop`), and the record is then
-   removed as on every terminal today. Sleep never writes `ended`. This changes the earlier 10988
-   text, which said "this step writes `ended` from a runtime report".
-4. An `ended` record cannot be adopted or resumed, does not hold the alias and can be compacted
-   only after its retained launch reference is safe (10893's writer only).
-5. The common reader ships one release before either writer. It is strict: it parses exactly
-   the fields above. It leaves a record whose `version` or `state` it does not know alone, and the
-   same for a record with a field it does not know: no adoption, cleanup, deletion or lifecycle
-   retirement. Because the reader is strict, all seven `sleep` fields must be in it from its
-   first release. A malformed v1 record keeps its current handling.
-6. `cotal-manager-resume/v3` (10893 A4.1) carries optional `agentUid` and the seat state in resume
-   entries. An asleep entry is never started during retained resume. **10988 adopts this as is.**
-   `cotal down --preserve-state` keeps asleep seats as asleep entries, and `up` restores them asleep.
-7. Older Manager: refuse in the updater preflight with "This Manager cannot resume this seat
-   record. Upgrade the Manager. The record was kept." **10988 adopts this as is**, in place of its
-   earlier "leave unknown records alone" only.
+3. `ended`: both writers may use it. On the sleep side, only an independently matched runtime
+   `ended` report for that sleeping lifecycle starts terminal settlement. `ended` is written only
+   after retirement and verified eviction, and the terminal diagnostic time and reason sit outside
+   `sleep`. An unknown settlement keeps the occupancy and the alias. On the ID side the exact
+   terminal path is used.
+4. An `ended` record is not adoptable, holds no alias, and can be compacted once its launch
+   reference is safe.
+5. Unknown version or state, or contradictory known data, is held without adoption, cleanup or
+   retirement. A malformed v1 record keeps its current handling. The reader is strict, so every
+   field above is in it from its first release. The common reader ships one release first.
+6. `cotal-manager-resume/v3` carries an optional `agentUid` on the corresponding live entry. It is
+   copied between the seat's top level and that entry, and validated against the exact authority
+   and lifecycle. It is never duplicated inside `agent`, and this is not a second seat version bump.
+   An asleep entry is never started during retained resume. `cotal down --preserve-state` keeps an
+   asleep seat as an asleep entry, and `up` restores it asleep.
+7. An updater restore below the local reader floor is refused before install, reconcile, or the old
+   Manager's start, with "This Manager cannot resume this seat record. Upgrade the Manager. The
+   record was kept."
+8. The Manager command document uses the next free revision, not a fixed 59, and the merge is held
+   for the hosted deployment.
 
 ### Across a Manager restart
 
@@ -885,7 +889,7 @@ the exchange with the expiry in UTC and a repair that depends on the seat's cust
 repair text at `:65-74`, both from #10853). For a Manager seat that repair is to stop the seat and
 spawn it again, so a new lifecycle starts. Until #10836 lands:
 
-- `sleep` reads the root's expiry and records `sleep.wakeBy` = expiry minus one hour. The Manager
+- `sleep` reads the root's expiry, and the credential bound is that expiry minus one hour. The Manager
   has no read of the root's expiry today, and it must not get one by minting the seat's bearer. The
   agent bearer exchange answers `{ token, owner, exp }`
   (`implementations/auth/src/service-exchange-routes.ts:302-303`), and its only caller is the
@@ -925,24 +929,23 @@ spawn it again, so a new lifecycle starts. Until #10836 lands:
     `<name>`'s credential expires, so it cannot sleep it safely; update the auth service".
 - `sleep` refuses with 24 hours or less left (section 1).
 - The CLI prints "`<name>` can stay asleep until `<UTC>`".
-- `wake` after `wakeBy` refuses as in section 1.
+- `wake` after `wakeBy` refuses as in section 1, naming the bound that passed.
 
 A static-auth seat's credential is renewed by the Manager from its seed
 (`implementations/manager/src/credential-renewal.ts:524`). There is no root, so the credential
-adds nothing to `wakeBy`. The renewal loop will include asleep seats.
+adds no credential bound to `wakeBy`. The renewal loop will include asleep seats.
 
-| Custody | Credential bound in `sleep.wakeBy` |
+| Custody | Credential bound that goes into `sleep.wakeBy` |
 |---|---|
 | Static-auth seat | none |
 | User-auth seat on this Manager | its incarnation root's expiry minus one hour |
 | Delegated seat (SPEC 13.16) | the same: its incarnation root's expiry minus one hour |
 
-`sleep.wakeBy` holds the credential bound only, which is the meaning #10893 uses. The runtime's own
-limit is a separate field, `sleep.keptUntil` (section 7). A wake compares against both, refuses
-once either has passed, and names the bound that passed (section 1, wake step 2). When there is
-no credential bound (a static-auth seat), `wakeBy` is absent. When the runtime states no
-`keptUntil` either, the sleep has no stated end. The CLI's "`<name>` can stay asleep until
-`<UTC>`" prints the earlier of the two that are present.
+`sleep.wakeBy` is the earliest applicable bound: the credential bound above, and the runtime's
+`sleep.keptUntil` (section 7). `keptUntil` is also kept on its own, so a wake can name which bound
+passed (section 1, wake step 2). A static-auth seat has no credential bound, but it does use the
+runtime bound. When neither applies, `wakeBy` is omitted and the sleep has no stated end. The
+CLI's "`<name>` can stay asleep until `<UTC>`" prints `wakeBy`. This is the meaning #10893 uses.
 
 ### The presence writer
 
@@ -1032,11 +1035,10 @@ the end of these steps. This step builds the computer path on `pty` with Pi firs
 `pause` answers `keptUntil`, for example seven days after the pause for a provider that keeps a
 paused sandbox that long. A runtime takes it from the provider's own record of the paused session,
 once `pause` resolves, and may treat a missing value as a failed pause. `keptUntil` stays optional
-in the contract, because not every runtime can state one. `sleep` stores it as `sleep.keptUntil`,
-apart from the credential bound `sleep.wakeBy` (section 6), and a wake names whichever passed.
-"`<name>` can stay asleep until `<UTC>`" prints the earlier of the two. When `keptUntil` is
-absent, only the credential bound applies, and when that is absent too, the sleep has no stated
-end. A `stop` runtime states no limit, because a stopped seat's files and session stay on disk.
+in the contract, because not every runtime can state one. `sleep` stores it as `sleep.keptUntil`
+and folds it into `sleep.wakeBy`, the earliest applicable bound (section 6). A wake that finds
+`wakeBy` passed names the runtime when `wakeBy` equals `keptUntil`. When `keptUntil` is absent,
+only the credential bound applies, and when that is absent too, the sleep has no stated end. A `stop` runtime states no limit, because a stopped seat's files and session stay on disk.
 
 ### Reports from the runtime
 
@@ -1049,11 +1051,15 @@ end. A `stop` runtime states no limit, because a stopped seat's files and sessio
   first turn after wake says: "Your runtime paused you during a turn at `<UTC>`; that turn did not
   finish." The Manager never resumes such a seat by itself.
 - **`ended`, for a sleeping seat whose runtime no longer holds it** (the provider's limit passed,
-  or the sandbox is gone). The Manager runs the ordinary terminal for the lifecycle, as `stop`
-  does. The seat record is removed as on every terminal today, never rewritten as `ended` (section
-  5, rule 3). The presence record is deleted, and the alias frees after
-  retirement. It logs "`<name>` ended while asleep (`<reason>`); its runtime no longer holds it".
-  A later `wake` answers "`<name>` ended while asleep at `<UTC>` (`<reason>`)".
+  or the sandbox is gone). The Manager first matches the report to that exact sleeping lifecycle
+  by the runtime's own reference, independently of the report's text. Only then does it start the
+  ordinary terminal for the lifecycle, as `stop` does. The seat record is rewritten as `state:
+  "ended"`, with no `sleep` and with the time and reason beside it. That happens only after the
+  retirement and a verified eviction (section 5, rule 3). While the settlement is unknown, the
+  record stays `asleep`, and it keeps its alias and its occupancy. The presence record is deleted.
+  An `ended` record holds no alias. The Manager logs "`<name>` ended while asleep (`<reason>`); its
+  runtime no longer holds it". A later `wake` answers "`<name>` ended while asleep at `<UTC>`
+  (`<reason>`)".
 - A report the Manager cannot place (an unknown seat, or a lifecycle it does not hold) is logged
   and ignored. It never starts, stops or retires anything.
 - The Manager assumes nothing about how soon a report arrives. A runtime may push reports or poll
@@ -1095,7 +1101,7 @@ installed or started outside the cell.
 | 14 | Change the Pi session file while asleep, wake, once under each `wake.conversationMoved` value | `copy`: the changed bytes continued, or `conversation` not `"copy"`. `refuse`: a woken process |
 | 15 | A test `pause` runtime in the cell: sleep, DM the seat while frozen, wake; then report `paused` while idle (pushed, and again from the runtime's own poll after a delay), report `paused` mid-turn, report `ended` | the DM missing from the first turn after wake, a turn taken before `unquiesce`, two writers on the key, presence not `asleep` after a report, the Manager acting before a delayed report arrives, a turn not stamped, a wake that relaunches, or `ended` leaving the alias held |
 | 16 | The test `pause` runtime's `resume` rejects | the seat started anywhere, or not still `asleep` |
-| 17 | A delegated seat on the test `pause` runtime under user auth: sleep, check `sleep.wakeBy` against the seat's root expiry and `sleep.keptUntil` against the runtime's answer; then shorten the Manager's standing lifetime below 24 h and sleep again | `wakeBy` taken from anything but the seat's root, `keptUntil` merged into `wakeBy`, or a sleep refused because the Manager's standing credentials are short |
+| 17 | A delegated seat on the test `pause` runtime under user auth: sleep, check `sleep.keptUntil` against the runtime's answer and `sleep.wakeBy` against the earlier of that and the seat's root expiry minus one hour; then shorten the Manager's standing lifetime below 24 h and sleep again | `wakeBy` taken from anything but the seat's root and `keptUntil`, the wrong bound named at a late wake, or a sleep refused because the Manager's standing credentials are short |
 | 18 | Sleep a seat that spawned a child, then stop the child and sleep the parent | the first sleep succeeding, the child's lifecycle ending at any point, or the second sleep refused |
 | 19 | Sleep a Pi seat on an open mesh | anything but the open-mesh refusal and exit 2 `UNSUPPORTED`, or any effect before it |
 | 20 | Static auth: sleep, stop the Manager for longer than the seat credential's lifetime (shortened in the cell), start it, wake | the wake refused for an expired credential, or a credential not renewed before the probe |
