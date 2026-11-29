@@ -787,7 +787,9 @@ Connect this computer to Cotal Cloud with `cotal daemon setup --cloud`, or use
 `cotal daemon setup` selects Cotal Cloud in a terminal or a pipe and prints how to choose another host. `--no-browser` keeps approval in the terminal.
 It installs or uses the
 recorded daemon service, asks for one device approval when needed, and registers the computer
-with your account without turning on a space. The result names your account and computer.
+with your account without turning on a space. If sign-in fails, account setup reports the same cause as `daemon login`.
+An expired approval reports `EXPIRED`; a denied approval reports `DENIED`. Neither saves a session.
+A successful setup names your account and computer.
 With no space turned on, it says: "No space uses this computer yet, so no agents can be launched
 on it until you connect a space." Under Next, it prints `cotal daemon setup --space '<space>'
 --idp <url>`. Replace `<space>` with your space's name. The command keeps the signed-in provider
