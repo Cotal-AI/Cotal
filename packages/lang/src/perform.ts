@@ -833,8 +833,7 @@ export async function performScope(
     // that branches on `now()` takes a path on resume that the live run never took.
     const endedAt = frame.clock.now();
     if (reason instanceof JournalAppendRejected || reason instanceof TurnSettlementReleased) throw reason;
-    if (verdict.verdict === "pending" && facts.cancel !== undefined)
-      await host.journal.consumeScope(stepKeyString(scopeKey), endedAt, new Set(facts.cancel.losers), "turn");
+    await settleReplayLoserTurns(host.journal, scopeKey, verdict, facts.cancel, endedAt);
     // A close that did not acknowledge settles NOTHING. The entry stays pending, which is exactly
     // what "a close is still owed" looks like in a journal, and the underlying handler error is
     // what the caller sees.
@@ -928,10 +927,7 @@ export async function performScope(
     throw reason instanceof Error ? reason : scopeFailure(err);
   }
 
-  // A replayed winner can cut a losing arm before it reaches its pending turn. Settle those
-  // turns now so the hosted guard can withdraw their relays before the scope lets work continue.
-  if (verdict.verdict === "pending" && outcome.cancel !== undefined)
-    await host.journal.consumeScope(stepKeyString(scopeKey), frame.clock.now(), new Set(outcome.cancel.losers), "turn");
+  await settleReplayLoserTurns(host.journal, scopeKey, verdict, outcome.cancel, frame.clock.now());
 
   // THE FACTS A SETTLED SCOPE CARRIES, assembled ONCE. Both the fence below and the success settle
   // write them, and a scope that fails its own value rule still owes the cancel intent it issued.
@@ -984,6 +980,15 @@ export async function performScope(
     settledFacts,
   );
   return value;
+}
+
+/** A replayed winner can cut a loser before dispatch. Settle its pending turns so the hosted
+ *  guard can withdraw their relays before the scope lets work continue. */
+async function settleReplayLoserTurns(
+  journal: Journal, key: StepKey, verdict: LookupVerdict, cancel: ScopeFacts["cancel"], endedAt: number,
+): Promise<void> {
+  if (verdict.verdict === "pending" && cancel !== undefined)
+    await journal.consumeScope(stepKeyString(key), endedAt, new Set(cancel.losers), "turn");
 }
 
 /**
