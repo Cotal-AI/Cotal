@@ -51,6 +51,7 @@ import { serviceApplicationPath } from "../daemon/desktop-path.js";
 import { upgradedSystemdOomPolicy } from "../daemon/install-linux-repair.js";
 import { nativeRun } from "../daemon/install-native-run.js";
 import { launchAgentLabel, launchAgentService, missingLaunchAgentProgram, renderLaunchAgent, xmlText } from "../daemon/install-darwin.js";
+import { parseDarwinMounts } from "../daemon/temporary-copy.js";
 import { assertServiceRepairPair, readServiceRepair, servicePolicyRepairFile, serviceRepairFile, sourceDigest, type ServiceRepairIntent } from "../daemon/service-repair.js";
 import { renderScheduledTask, scheduledTaskName, scheduledTaskService, windowsArgument } from "../daemon/install-win32.js";
 
@@ -201,11 +202,19 @@ try {
     check("N1 Windows tasks have no PATH pin to rewrite", refreshedDaemonPath("scheduled-task", "task", "relative") === undefined);
     check("a control character refuses", code(() => renderLaunchAgent({ label: "ai.cotal.daemon", argv: [node, "a\nb"], searchPath: "/bin", workingDirectory: "/", logPath: "/l" })) === "USAGE_INVALID");
     check("a relative executable refuses", code(() => renderLaunchAgent({ label: "ai.cotal.daemon", argv: ["node", "x"], searchPath: "/bin", workingDirectory: "/", logPath: "/l" })) === "USAGE_INVALID");
-    for (const entry of ["/Volumes/Cotal/Cotal.app/Contents/Resources/runtime/dist/cotal.js", "/private/var/folders/xx/AppTranslocation/x/d/Cotal.app/Contents/Resources/runtime/dist/cotal.js", "/Users/a/Downloads/Cotal.app/Contents/Resources/runtime/dist/cotal.js"]) {
-      check("a temporary location refuses TRANSIENT_LOCATION and writes nothing", nativeCode(() => renderLaunchAgent({ label: "ai.cotal.daemon", argv: [node, entry, "daemon", "serve"], searchPath: "/bin", workingDirectory: "/Users/a", logPath: "/log" })) === "TRANSIENT_LOCATION");
+    // A Mac's mounts: the sealed system root, a read-only disk image and a writable external disk.
+    const mounts = parseDarwinMounts([
+      "/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)",
+      "/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse)",
+      "/dev/disk4s1 on /Volumes/Cotal (hfs, local, nodev, nosuid, read-only, noowners, quarantine, mounted by a)",
+      "/dev/disk5s1 on /Volumes/Work (apfs, local, nodev, nosuid, journaled, noowners, mounted by a)",
+    ].join("\n"));
+    const render = (entry: string) => renderLaunchAgent({ label: "ai.cotal.daemon", argv: [node, entry, "daemon", "serve"], searchPath: "/bin", workingDirectory: "/Users/a", logPath: "/log" }, mounts);
+    for (const entry of ["/Volumes/Cotal/Cotal.app/Contents/Resources/runtime/dist/cotal.js", "/private/var/folders/xx/AppTranslocation/x/d/Cotal.app/Contents/Resources/runtime/dist/cotal.js"]) {
+      check(`a temporary copy (read-only disk image or App Translocation) refuses TRANSIENT_LOCATION: ${entry}`, nativeCode(() => render(entry)) === "TRANSIENT_LOCATION");
     }
-    for (const entry of ["/Applications/Cotal.app/Contents/Resources/runtime/dist/cotal.js", "/Users/a/Applications/Cotal.app/Contents/Resources/runtime/dist/cotal.js"]) {
-      check("an Applications copy is accepted", code(() => renderLaunchAgent({ label: "ai.cotal.daemon", argv: [node, entry, "daemon", "serve"], searchPath: "/bin", workingDirectory: "/Users/a", logPath: "/log" })) === "none");
+    for (const entry of ["/Applications/Cotal.app/Contents/Resources/runtime/dist/cotal.js", "/Users/a/Applications/Cotal.app/Contents/Resources/runtime/dist/cotal.js", "/Users/a/Downloads/Cotal.app/Contents/Resources/runtime/dist/cotal.js", "/Volumes/Work/Cotal.app/Contents/Resources/runtime/dist/cotal.js"]) {
+      check(`an ordinary copy (Applications, Downloads, a writable external disk) is set up: ${entry}`, code(() => render(entry)) === "none");
     }
   }
 

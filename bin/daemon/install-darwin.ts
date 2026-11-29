@@ -54,6 +54,7 @@ export function missingLaunchAgentProgram(receipt: UnitReceipt): boolean {
 }
 
 import { xmlText } from "./install-xml.js";
+import { readMounts, temporaryCopy, type Mount } from "./temporary-copy.js";
 export { xmlText } from "./install-xml.js";
 
 interface LaunchAgentInput {
@@ -64,15 +65,12 @@ interface LaunchAgentInput {
   readonly logPath: string;
 }
 
-/** A program that will not be there later: a disk image, App Translocation, or the account Downloads.
- *  /Applications and the account's own Applications folder are installed copies. */
-export function transientProgram(program: string): boolean {
-  if (program === "/Volumes" || program.startsWith("/Volumes/")) return true;
-  if (program.split("/").includes("AppTranslocation")) return true;
-  const downloads = /^\/Users\/[^/]+\/Downloads(?:\/|$)/.exec(program);
-  return downloads !== null;
+/** A program that will not be there later: under App Translocation or on a read-only volume such as a
+ *  disk image. Downloads and a writable external disk are ordinary copies. See `temporaryCopy`. */
+export function transientProgram(program: string, mounts: readonly Mount[] = readMounts()): boolean {
+  return temporaryCopy(program, mounts);
 }
-export function renderLaunchAgent(input: LaunchAgentInput): { text: string; sha256: string } {
+export function renderLaunchAgent(input: LaunchAgentInput, mounts?: readonly Mount[]): { text: string; sha256: string } {
   if ([input.argv[0] ?? "", input.workingDirectory, input.logPath].some((path) => !isAbsolute(path))) throw new CommandFailure("refused", "USAGE_INVALID", "the LaunchAgent needs absolute executable, working and log paths");
   const str = (value: string) => `<string>${xmlText(value)}</string>`;
   input.argv.forEach(xmlText);
@@ -82,10 +80,10 @@ export function renderLaunchAgent(input: LaunchAgentInput): { text: string; sha2
     || !input.argv.slice(1, daemon - 1).every((flag) => /^--[A-Za-z][A-Za-z0-9-]*(?:=[^\s"]*)?$/.test(flag))) {
     throw new CommandFailure("refused", "UNSUPPORTED", "the LaunchAgent needs the durable Node daemon serve entry; no launcher was substituted");
   }
-  // A disk image, an App Translocation copy and Downloads disappear. The service would then have
-  // nothing to run. An installed copy under /Applications or the account's Applications stays.
-  if (transientProgram(cli)) {
-    throw new CommandFailure("refused", "CONFLICT", "this copy is on a disk image, in an App Translocation folder, or in Downloads, so its background service was not registered", {
+  // A disk image and an App Translocation copy disappear. The service would then have nothing to run.
+  // A copy in Applications, Downloads or on a writable external disk stays where it is.
+  if (transientProgram(cli, mounts)) {
+    throw new CommandFailure("refused", "CONFLICT", "this copy is on a disk image or in an App Translocation folder, so its background service was not registered", {
       remedy: "Move Cotal to Applications, then set it up from there.",
       native: { code: "TRANSIENT_LOCATION" },
     });
