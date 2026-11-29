@@ -593,7 +593,7 @@ export class PreservedResume {
         if (principals.has(principal))
           return { ok: false, agents: [], error: `resume inventory contains duplicate principal "${principal}"` };
         principals.add(principal);
-        if (roster.some((p) => p.status === "asleep" && (p.card.id === principal || p.card.name === entry.name)))
+        if (roster.some((p) => p.status === "asleep" && p.card.id === principal))
           return { ok: false, agents: [], error: `retained agent "${entry.name}" is already managed or reserved` };
         const confirmedPredecessor = this.retirement.predecessor(entry.name);
         const principalIsLive = liveRoster.some((presence) => {

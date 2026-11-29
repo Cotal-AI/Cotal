@@ -3,7 +3,7 @@
  *  mesh handler composes it; the run-memory maps it writes are the handler's, mutated in place, and
  *  every input, the handler's own members included, is read through the handler at its use. */
 import {
-  EpEnvelopeError, listRunNotices, markRunNoticeConsumed, principalKey, readCheckpointAnswer, readGoalResult, readGoalStatus,
+  EpEnvelopeError, listRunNotices, markRunNoticeConsumed, principalKey, readCheckpointAnswer, readGoalResult, readGoalStatus, sleepingAgentNotice,
   type ActionContext, type CheckpointRef, type CheckpointSettleFact, type EpAttributedReply, type EpVerbTarget, type GoalRef,
   type GoalResultFact, type ResolvedService,
 } from "@cotal-ai/core";
@@ -100,6 +100,7 @@ export interface TurnAskDeps {
   manager(command: string, instanceId?: string): Promise<ResolvedService>;
   invokeManager(service: ResolvedService, command: string, args: Record<string, unknown> | undefined, opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string }): Promise<EpAttributedReply>;
   relayManagerBeforeSubmit(host: string | undefined, command: string, ref: GoalRef, kind: "turn" | "ask" | "checkpoint", label: string): Promise<ResolvedService>;
+  sleepingTurnTarget(owner: string, actor: string, uid: string): Promise<boolean>;
   arm(ref: CheckpointRef, deadline: number): Promise<void>;
   expired(ref: CheckpointRef | undefined): Promise<CheckpointSettleFact | undefined>;
   cancelTimer(ref: CheckpointRef): Promise<void>;
@@ -145,6 +146,12 @@ export class TurnAsk {
   private withdrawCancelledRelay(goalId: string, deadlineAt?: number) { return this.deps.withdrawCancelledRelay(goalId, deadlineAt); }
   private recordTurnGoal(handle: string, goalId: string): void { this.deps.recordTurnGoal(handle, goalId); }
   private recordHandoffMemo(scope: string, to: string, fromGoalId: string): void { this.deps.recordHandoffMemo(scope, to, fromGoalId); }
+
+  private async requireAwakeTurnTarget(owner: string, actor: string, uid: string, name: string, signal: CancelSignal): Promise<void> {
+    const asleep = await this.deps.sleepingTurnTarget(owner, actor, uid);
+    if (signal.cancelled) throw new Cancelled(signal.reason ?? "cancelled");
+    if (asleep) throw new EffectError("L4002", "turn", sleepingAgentNotice(name));
+  }
 
   /**
    * `turn` wakes ONE AGENT for one turn, over the manager's relay (a seat is not an endpoint):
@@ -215,6 +222,7 @@ export class TurnAsk {
         if (deadlineMs > remaining)
           throw new EffectError("L4001", "permit-wall-clock", `turn(${name}#${uid}): a ${deadlineMs}ms deadline runs past the agent's remaining wall clock (${remaining}ms of its ${entry.permits.wallClockMs}ms permit)`);
       }
+      await this.requireAwakeTurnTarget(owner, actor, uid, name, ctx.signal);
       const payload = JSON.stringify({ run: this.binding.runId, step, context, noticeIds: notices.map((n) => n.noticeId) });
       let submitted = false;
       const submit = async (): Promise<EpAttributedReply> => {

@@ -3,7 +3,7 @@
  *  live, superseded or lapsed. The mesh handler composes it; every input, the handler's own
  *  members included, is read through the handler at its use. */
 import {
-  EpEnvelopeError, IncompleteKvScan, isPresenceRow, liveKvEntries, readGoalIndex, readGoalResult, readGoalSpec, readGoalStatus,
+  EpEnvelopeError, IncompleteKvScan, isPresenceRow, liveKvEntries, principalKey, readGoalIndex, readGoalResult, readGoalSpec, readGoalStatus,
   replyRefusedBeforeEffect, unansweredRequest,
   type ActionContext, type EpAttributedReply, type EpErrorCode, type EpVerbTarget, type GoalRef, type Presence, type ResolvedService,
 } from "@cotal-ai/core";
@@ -258,9 +258,23 @@ export class SeatWatch {
     return rows;
   }
 
+  /** A positive read of the exact target can distinguish sleep from an unavailable relay. */
+  async sleepingTurnTarget(owner: string, actor: string, uid: string): Promise<boolean> {
+    const key = principalKey(owner, actor).key;
+    try {
+      const [entry] = await liveKvEntries(await this.presenceRegistry(), key);
+      const row: unknown = entry?.json();
+      return isPresenceRow(row, key) && row.lifecycleUid === uid && row.status === "asleep" && this.now() - row.ts <= PRESENCE_GAP_MS;
+    } catch {
+      // An unreadable advisory row cannot decide the turn. The Manager still answers the relay.
+      return false;
+    }
+  }
+
   /** One poll of the presence death watch `wait(down)` and `turn` share. `undefined` means this
-   *  incarnation is still live, or a lapse has not yet stood for {@link LAPSE_CONFIRM_MS}. A missing
-   *  incarnation is `"superseded"` when a live row holds the name and `"lapsed"` when nothing does.
+   *  incarnation is still present, including when asleep, or a lapse has not yet stood for
+   *  {@link LAPSE_CONFIRM_MS}. A missing incarnation is `"superseded"` when another row holds the
+   *  name and `"lapsed"` when nothing does.
    *  `watch` is the caller's own window, written here and read on the next poll. An incomplete scan
    *  decides nothing and returns `undefined`; every other read failure is raised. */
   async presenceDeath(

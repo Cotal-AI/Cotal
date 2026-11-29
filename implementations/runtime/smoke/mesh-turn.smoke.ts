@@ -38,6 +38,7 @@ import {
   eptReqStreamName,
   presenceBucket,
   readCheckpointSettle,
+  readGoalStatus,
   compileContract,
   TURN_INPUT_SCHEMA,
   SPAWN_INPUT_SCHEMA,
@@ -205,8 +206,8 @@ const goalCtx = await actionContext(nc, SPACE);
 const spawnAccepts = new Map<string, Record<string, unknown>>();
 const allocations: Array<{ goalId: string; name: string; owner: string; actor: string; uid: string; persona: string }> = [];
 const mappings = new Map<string, { lifecycleUid: string; mappingRevision: number }>();
-const putPresence = async (name: string, u: string, principal: string): Promise<void> => {
-  const row: Presence = { card: { id: principal, name, kind: "agent" }, lifecycleUid: u, status: "idle", ts: Date.now() };
+const putPresence = async (name: string, u: string, principal: string, status: Presence["status"] = "idle"): Promise<void> => {
+  const row: Presence = { card: { id: principal, name, kind: "agent" }, lifecycleUid: u, status, ts: Date.now() };
   await presenceKv.put(principal, JSON.stringify(row));
 };
 let seat = 0;
@@ -591,6 +592,40 @@ if (!placedHostOnly) {
 // (There is deliberately NO manager agent-down terminal block: a dead target has no honest early
 // goal ending — the deadline deny converges the plane, and the client's own presence watch, block
 // 8, is the run's L4002 authority.)
+
+{
+  console.log("• 7 — a runtime pause preserves the lifecycle and the held turn retains its deadline");
+  const handler = mk("tn-7");
+  const a = await spawnSeat(handler, "pauseSpawn");
+  if (a !== undefined) {
+    const alloc = allocations.find((x) => `${x.name}#${x.uid}` === a.agent);
+    if (!alloc) throw new Error("the turn fixture never allocated its seat");
+    const held = token("heldPauseTurn");
+    const p = safe(handler.turn({ agent: a, deadline: "3s" }, stepCtx(held).ctx));
+    await wait(800);
+    await putPresence(alloc.name, alloc.uid, `local.${alloc.actor}`, "asleep");
+    const opened = Date.now();
+    const lapse = { lapsedSince: opened - 35_000, lastReadAt: opened - 500 };
+    const deathWatch = handler as unknown as {
+      presenceDeath(name: string, uid: string, watch: { lapsedSince?: number; lastReadAt: number }, decided: () => Promise<boolean>): Promise<unknown>;
+    };
+    const reason = await deathWatch.presenceDeath(alloc.name, alloc.uid, lapse, async () => false);
+    c("an asleep heartbeat clears the pending lapse shared by down-waits and turns", reason === undefined && lapse.lapsedSince === undefined);
+    await armPending(24);
+    const got = await withDeadline(p, 20_000, "the paused seat's held turn");
+    c("the held turn waits for its deadline rather than classifying the sleeping incarnation as dead",
+      (got as { code?: string })?.code === "L4003" && (got as { kind?: string })?.kind === "turn-deadline", JSON.stringify(got));
+
+    await putPresence(alloc.name, alloc.uid, `local.${alloc.actor}`, "asleep");
+    const fresh = token("pauserefusal");
+    const result = await withDeadline(safe(handler.turn({ agent: a, deadline: "1m" }, stepCtx(fresh).ctx)), 3_000, "the fresh turn to a sleeper");
+    const detail = result as { code?: string; kind?: string; message?: string };
+    c("a fresh turn to a sleeper fails before its deadline with L4002 and a wake remedy",
+      detail?.code === "L4002" && detail.kind === "turn" && detail.message === `${alloc.name} is asleep. Ask the Manager that holds it to wake it.`, detail?.message);
+    const goal = await readGoalStatus(goalCtx, { endpoint: EP, caller: CALLER, goalId: fresh });
+    c("the refused fresh turn did not submit a goal", goal === undefined && !turnInvokes.some(({ goalId }) => goalId === fresh), goal);
+  }
+}
 
 // ── 8) the client's own death watch: presence gone, nobody commits, L4002 ─────────────────────
 {

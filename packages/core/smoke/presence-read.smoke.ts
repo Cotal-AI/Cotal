@@ -52,6 +52,38 @@ async function brokerUp(servers: string, proc: ChildProcess): Promise<void> {
   throw new Error(`fixture broker never came up on ${servers} - refusing to report on a server that never started`);
 }
 
+async function presenceHandoff(kv: KV, reader: CotalEndpoint, watcher: CotalEndpoint): Promise<void> {
+  const lifecycleUid = mintLifecycleUid();
+  const card = { id: "local.handoff", name: "handoff", kind: "agent" } as const;
+  const put = (status: Presence["status"], fields: Partial<Presence> = {}) =>
+    kv.put(card.id, JSON.stringify({ card, lifecycleUid, status, ts: Date.now(), ...fields }));
+  const watch = () => byName(watcher.getRoster(), card.name);
+  const read = async () => byName(await reader.readPresence(), card.name);
+  async function sees(status: Presence["status"]): Promise<boolean> {
+    for (let i = 0; i < 110 && watch()?.status !== status; i++) await wait(20);
+    return watch()?.status === status;
+  }
+
+  await put("working", { activity: "in progress" });
+  check("a connected process reads working before its heartbeat stops", await sees("working") && (await read())?.status === "working");
+  check("lost heartbeats read offline, not asleep", await sees("offline") && (await read())?.status === "offline");
+
+  await put("idle");
+  const live = await sees("idle");
+  await put("offline");
+  const gap = await sees("offline") && (await read())?.status === "offline";
+  await put("idle");
+  check("an update can leave an offline gap and then rejoin under the same lifecycle", live && gap && await sees("idle") && (await read())?.lifecycleUid === lifecycleUid);
+
+  // The later revision has an older timestamp, but still within the liveness window.
+  const liveRevision = await put("working", { activity: "do not merge this", ts: Date.now() });
+  const sleepRevision = await put("asleep", { ts: Date.now() - 250 });
+  const asleep = await sees("asleep") && (await read())?.status === "asleep";
+  check("one key reads the newer valid revision without merging process fields", sleepRevision > liveRevision && asleep && watch()?.activity === undefined && (await read())?.activity === undefined && watcher.getRoster().filter((p) => p.card.id === card.id).length === 1);
+  await put("idle");
+  check("a reconnect replaces the sleep record without changing the lifecycle", await sees("idle") && watch()?.lifecycleUid === lifecycleUid && (await read())?.status === "idle");
+}
+
 async function sleepingRows(kv: KV, reader: CotalEndpoint, watcher: CotalEndpoint): Promise<void> {
   const id = "local.sleeper";
   const warnings: string[] = [];
@@ -270,6 +302,7 @@ try {
       await watcher.start();
       if (await watcher.waitForPresenceSnapshot(5_000) !== "snapshot") throw new Error("open presence fixture watch did not finish its snapshot");
       await sleepingRows(kv, reader, watcher);
+      await presenceHandoff(kv, reader, watcher);
     } finally {
       await nc.close();
     }

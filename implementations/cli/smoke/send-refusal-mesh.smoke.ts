@@ -33,6 +33,7 @@ import { authDir, recordMesh, removeMesh, saveSpaceAuth } from "@cotal-ai/worksp
 import { jetstreamManager } from "@nats-io/jetstream";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
+import { AgentAlreadyRunning, settleHeldName } from "../src/lib/held-name.js";
 
 const BIN = join(import.meta.dirname, "..", "..", "..", "bin", "dist", "cotal.js");
 if (!existsSync(BIN)) {
@@ -44,7 +45,7 @@ interface Envelope {
   schemaVersion: number;
   outcome: string;
   target: { space?: string; name?: string; post?: string[] | null; file?: string } | null;
-  result?: { stored?: boolean; messageId?: string; sender?: { principal: string } };
+  result?: { stored?: boolean; messageId?: string; sender?: { principal: string }; items?: { id: string; name: string; status: string }[] };
   warnings?: { code: string }[];
   error?: { code: string; message?: string; remedy?: string };
 }
@@ -339,6 +340,29 @@ CotalEndpoint.prototype.getRoster = function() { appendFileSync(${JSON.stringify
     await writeSleeper();
     const sleepingWho = run(["who", ...target, "--plain"], empty);
     check("who shows asleep as its own state", sleepingWho.status === 0 && /sleeper\/sleeper-role\s+asleep/.test(sleepingWho.stdout), shown(sleepingWho));
+    await writeSleeper();
+    const sleepingJson = run(["who", ...target, "--json"], empty);
+    check("who JSON preserves the sleeper's identity and asleep status",
+      sleepingJson.status === 0 && sleepingJson.envelope?.target?.space === openSpace &&
+      sleepingJson.envelope.result?.items?.some((row) => row.id === sleeper && row.name === "sleeper" && row.status === "asleep") === true, shown(sleepingJson));
+
+    mkdirSync(join(openRoot, ".cotal", "agents"), { recursive: true });
+    for (const name of ["sleeper", "awake"])
+      writeFileSync(join(openRoot, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nsubscribe: []\n---\nFixture only.\n`);
+    await kv.put("local.awake", JSON.stringify({ card: { id: "local.awake", name: "awake", kind: "agent" }, status: "idle", ts: Date.now() }));
+    await writeSleeper();
+    const overlay = run(["personas", "list", "--running", ...target], openRoot);
+    check("personas marks a sleeping persona not running and an idle persona running",
+      overlay.status === 0 && /^sleeper\s+○ not running$/m.test(overlay.stdout) && /^awake\s+● running$/m.test(overlay.stdout), shown(overlay));
+
+    await writeSleeper();
+    let attempts = 0;
+    let released = false;
+    const collision = await settleHeldName({ space: openSpace, server: openServers }, async () => { attempts++; },
+      () => ({ kind: "held", agent: "sleeper", held: { agentId: sleeper, lifecycleUid: mintLifecycleUid(), custody: { state: "absent" }, presence: "offline" }, live: true, reason: "name occupied" }),
+      async () => { released = true; throw new Error("must not release a sleeper"); }).catch((error: unknown) => error);
+    check("held-name settlement keeps an asleep name occupied without release or retry",
+      collision instanceof AgentAlreadyRunning && collision.message.includes("is asleep") && attempts === 1 && !released, collision);
     await writeSleeper();
     const sleepingDm = run(["send", ...target, "-t", "sleeper", "hello", "--plain"], empty);
     check("send resolves an asleep agent by name and shows sleep without claiming delivery",

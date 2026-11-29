@@ -22,3 +22,8 @@ export function presenceText(text: string): string {
   }
   return `${kept}…`;
 }
+
+/** Explain why an immediate call cannot reach a sleeper without guessing when it fell asleep. */
+export function sleepingAgentNotice(name: string): string {
+  return `${presenceText(name)} is asleep. Ask the Manager that holds it to wake it.`;
+}

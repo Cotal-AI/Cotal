@@ -1200,6 +1200,7 @@ export class MeshHandler {
     expired: (ref) => this.expired(ref),
     cancelTimer: (ref) => this.cancelTimer(ref),
     settle: (ref, signal, relayed) => this.settle(ref, signal, relayed),
+    sleepingTurnTarget: (owner, actor, uid) => this.seatWatch.sleepingTurnTarget(owner, actor, uid),
     presenceDeath: (name, uid, watch, decided) => this.presenceDeath(name, uid, watch, decided),
     relayToSeat: (seat, goalId, payload, deadlineAt, kind, step) => this.relayToSeat(seat, goalId, payload, deadlineAt, kind, step),
     withdrawCancelledRelay: (goalId, deadlineAt) => this.withdrawCancelledRelay(goalId, deadlineAt),

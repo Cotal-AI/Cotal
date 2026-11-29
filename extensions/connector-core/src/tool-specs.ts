@@ -175,8 +175,12 @@ export function refuseAnyArgs(name: string, args: unknown): string | undefined {
   return keys.length ? `${name}: unknown argument(s): ${keys.join(", ")} — this tool takes no arguments` : undefined;
 }
 
+const STATUS_GLYPH: Record<PresenceStatus, string> = {
+  working: "●", waiting: "◐", idle: "○", asleep: "☾", offline: "·",
+};
+
 function statusGlyph(s: PresenceStatus): string {
-  return s === "working" ? "●" : s === "waiting" ? "◐" : s === "idle" ? "○" : s === "asleep" ? "☾" : "·";
+  return Object.hasOwn(STATUS_GLYPH, s) ? STATUS_GLYPH[s] : "·";
 }
 
 /** The endpoint-instance pin of `cotal_describe` and `cotal_invoke`, for any endpoint. */

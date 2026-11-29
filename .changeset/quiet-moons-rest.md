@@ -10,4 +10,4 @@
 "@cotal-ai/workspace": patch
 ---
 
-Recognize asleep agents in rosters, including the terminal UI (`@cotal-ai/tui`), without treating them as running or preventing messages from reaching their stored inboxes.
+Show asleep agents in rosters without treating them as running or preventing messages from reaching their stored inboxes.

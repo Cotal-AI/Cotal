@@ -1166,6 +1166,46 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
   check("an application whose catalog lists no default spawns naming no model", own?.agent === "claude" && !("model" in own) && !("variant" in own), own);
   c.conn.close();
 }
+// A prompt to an already-asleep seat is refused before input. A runtime can also pause a seat after it
+// accepted input, in which case fresh asleep presence must not keep the ACP request alive.
+{
+  const space = new FakeMesh();
+  const c = connect(async () => space);
+  await c.init;
+  const { sessionId } = await c.agent.request(methods.agent.session.new, { cwd: dir, mcpServers: [] });
+  const prompt = (text: string) => c.agent.request(methods.agent.session.prompt, { sessionId, prompt: [{ type: "text", text }] });
+  space.script = { before: [[{ type: "RUN_STARTED", runId: "r1" }]], after: [[{ type: "RUN_FINISHED", runId: "r1" }]] };
+  const kickoff = await within(prompt("start"));
+  check("the sleep cells start with a bound ACP seat", kickoff?.stopReason === "end_turn", kickoff);
+
+  const { actor, name } = seatOf(sessionId);
+  space.present.set(actor, "asleep");
+  let inputAttempts = 0;
+  space.onInput = () => { inputAttempts++; };
+  const refused = await within(errorOf(prompt("already asleep")));
+  check("an already-asleep ACP seat refuses the prompt before input and points to its Manager",
+    refused?.code === -32603 && refused.message === `${name} is asleep. Ask the Manager that holds it to wake it.` && inputAttempts === 0 && !space.agentCalls.some(({ command }) => command === "turn"), refused);
+
+  space.present.set(actor, "working");
+  space.onInput = (seat) => {
+    space.emit(seat, [{ type: "RUN_STARTED", runId: "paused" }, { type: "TOOL_CALL_START", toolCallId: "paused-tool", toolCallName: "Bash" }], "paused");
+  };
+  const startedAt = Date.now();
+  const outcome = errorOf(prompt("pause during this prompt"));
+  for (let i = 0; i < 200 && !space.typed.length; i++) await tick(10);
+  check("the runtime-pause cell pauses after input is accepted and the run starts", space.typed.at(-1)?.text === "pause during this prompt", space.typed);
+  space.present.set(actor, "asleep");
+  const paused = await within(outcome.then((error) => ({ error, elapsed: Date.now() - startedAt })), 30_000);
+  check("persistent asleep presence does not keep an in-flight ACP prompt alive past the absence grace",
+    paused?.error?.code === -32603 && paused.error.message?.includes("left the mesh during its turn") === true && paused.elapsed >= 20_000 && space.interrupted.length === 0, paused);
+  check("the absent turn closes its open tool call as failed", c.updates.some(({ update }) => update.sessionUpdate === "tool_call_update" && update.toolCallId === "paused-tool" && update.status === "failed"), c.updates);
+  if (!paused) {
+    await c.agent.notify(methods.agent.session.cancel, { sessionId });
+    await within(outcome);
+  }
+  c.conn.close();
+}
+
 // The seat's agent endpoint: the prompts its harness opens and the commands it runs.
 {
   const space = new FakeMesh();

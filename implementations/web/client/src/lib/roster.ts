@@ -4,10 +4,10 @@ import type { PresenceView, RosterEntry } from "../api/types.js";
 import { visibleName } from "./names.js";
 import type { StaleMark } from "./snapshot.js";
 
-export type Status = "working" | "waiting" | "idle" | "asleep" | "offline";
+export type Status = RosterEntry["status"];
 
 /** Waiting first: the Agents view leads with who needs a human. */
-export const STATUS_ORDER: Status[] = ["waiting", "working", "idle", "asleep", "offline"];
+export const STATUS_ORDER = Object.keys({ waiting: true, working: true, idle: true, asleep: true, offline: true } satisfies Record<Status, true>) as Status[];
 
 export interface RosterRow {
   id: string;

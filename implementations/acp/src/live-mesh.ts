@@ -681,8 +681,9 @@ function spaceReads(c: Connected): Pick<Mesh, "followFrames" | "frameHistory" | 
 
     presence(seat: SeatRef) {
       const id = principalKey(seat.owner, seat.actor).key;
-      const status = observer.getRoster().find((p) => p.card.id === id)?.status;
-      return status === "offline" ? undefined : status;
+      const row = observer.getRoster().find((p) => p.card.id === id);
+      if (row?.status === "offline" || (row?.status === "asleep" && row.lifecycleUid !== seat.lifecycleUid)) return undefined;
+      return row?.status;
     },
 
     shownName(seat: SeatRef) {

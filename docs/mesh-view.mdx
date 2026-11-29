@@ -130,7 +130,7 @@ A successful endpoint rebind clears the previous connection error.
 
 ```ts
 interface MeshSignals {
-	counts: { working: number; waiting: number; idle: number; offline: number };
+	counts: { working: number; waiting: number; idle: number; asleep: number; offline: number };
 	waiting: Presence[];
 	stalestLiveTs?: number;
 	dms: DmPeer[];

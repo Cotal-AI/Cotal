@@ -31,7 +31,7 @@
  */
 import { randomBytes } from "node:crypto";
 import { realpathSync } from "node:fs";
-import { AGENT_CMD_COMMAND, AGENT_CMD_COMMANDS, AGENT_CMD_INTERRUPT, type AgentPrompt, type CommandEntry, type CommandsOutput } from "@cotal-ai/core";
+import { AGENT_CMD_COMMAND, AGENT_CMD_COMMANDS, AGENT_CMD_INTERRUPT, sleepingAgentNotice, type AgentPrompt, type CommandEntry, type CommandsOutput } from "@cotal-ai/core";
 import { agent, methods, PROTOCOL_VERSION, RequestError, type AgentApp, type AgentContext, type AvailableCommand, type ClientCapabilities, type DeleteSessionRequest, type ListSessionsRequest, type LoadSessionRequest, type McpServer, type NewSessionRequest, type PromptRequest, type SessionUpdate, type SetSessionConfigOptionRequest, type StopReason } from "@agentclientprotocol/sdk";
 import { TERMINAL_AUTH } from "./auth-method.js";
 import { FrameMapper, type RunSignal } from "./frames.js";
@@ -643,12 +643,13 @@ function turnRunner(b: Bridge, startMs: number, settleMs: number) {
         }
         if (turn.cancelled === "requested" || turn.failing) return;
         const status = m.presence(seat);
-        if (status === undefined) {
+        // A runtime can pause a seat mid-turn. Keeper heartbeats do not show that the seat can
+        // finish it, so use the same grace period as for a seat that stopped reporting presence.
+        if (status === undefined || status === "asleep") {
           if (now - turn.lastSeen > ABSENT_MS) turn.fail(new Error(`${seat.name} left the mesh during its turn`));
           return;
         }
         turn.lastSeen = now;
-        if (status === "asleep") return;
         // Settle only once the prompt was typed, so a refusal still fails the prompt.
         if (until !== "idle" || !begun) return;
         // An ask still open in the client holds the turn, so the request stays within it.
@@ -686,6 +687,10 @@ export function seatCommand(commands: readonly CommandEntry[] | undefined, text:
   return entry ? { entry, args: match[3]!.trim() } : undefined;
 }
 
+function requireAwake(m: Mesh, seat: SeatRef): void {
+  if (m.presence(seat) === "asleep") throw RequestError.internalError(undefined, sleepingAgentNotice(seat.name));
+}
+
 function slashCommands(b: Bridge, offers: Offers, runTurn: ReturnType<typeof turnRunner>, settleMs: number) {
   const { send, unbind } = b;
   const name = nameCommand(b);
@@ -703,10 +708,11 @@ function slashCommands(b: Bridge, offers: Offers, runTurn: ReturnType<typeof tur
   const slash = async (session: Session, m: Mesh, text: string): Promise<StopReason | undefined> => {
     const say = (line: string) => send(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: line } });
     // A seat that has not listed its commands yet, such as one that just started, is asked first.
-    if (session.seat && session.agentCommands === undefined && /^[/$]\S/.test(text)) await b.announce(session);
+    if (session.seat && session.agentCommands === undefined && /^[/$]\S/.test(text) && m.presence(session.seat) !== "asleep") await b.announce(session);
     const theirs = session.seat ? seatCommand(session.agentCommands, text) : undefined;
     if (theirs && session.seat) {
       const seat = session.seat;
+      requireAwake(m, seat);
       b.options.log(`session ${session.id}: ${seat.name} runs its ${theirs.entry.target} ${theirs.entry.name}`);
       // A command that runs no turn, such as one that clears the session, ends its prompt soon.
       return runTurn(session, m, "idle", (signal) => queue(m, seat, theirs.entry, theirs.args, signal), { startMs: settleMs * 2, quiet: true }).then(async (stop) => {
@@ -908,12 +914,14 @@ function threadHandlers(b: Bridge, offers: Offers, runTurn: ReturnType<typeof tu
       const { text, images } = promptParts(params.prompt);
       const m = await mesh();
       await showNotice(session);
-      await b.titles.sync(session, m);
+      // Title sync can call the seat to change its label. Do not wait on it while the seat sleeps.
+      if (!session.seat || m.presence(session.seat) !== "asleep") await b.titles.sync(session, m);
       const handled = images.length ? undefined : await slash(session, m, text);
       if (handled) return { stopReason: handled };
       if (!text && !images.length) throw RequestError.invalidParams(undefined, "the prompt is empty");
       const running = session.seat;
       if (running) {
+        requireAwake(m, running);
         const stopReason = await runTurn(session, m, "idle", (signal) => takeTurn(m, running, text, images, signal));
         await reportUsage(session, m);
         return { stopReason };

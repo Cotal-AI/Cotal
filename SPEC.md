@@ -477,11 +477,28 @@ The liveness window defaults to 6000 ms. A peer whose `ts` is older than the liv
 is considered `offline`.
 
 `asleep` means the agent is not running, keeps its lifecycle, and can be woken by the Manager
-that holds it. Its messages are stored for that lifecycle (§8). The record carries no running
-process or harness state. A reader MUST treat an `asleep` agent as addressable: a direct message,
-a mention and a name lookup resolve to it. Its name remains occupied. A reader MUST NOT treat it
-as running: it does not prove readiness, take a turn, or hold an anycast role. An `asleep` record
-past the liveness window reads `offline`, which says nobody is keeping it.
+that holds it. Its messages are stored for that lifecycle (§8). A reader MUST omit `runtime`,
+`statusSince`, `activity`, `activitySince`, `activeAt`, `condition`, `environment`, `attention`,
+`channelModes`, `prompts`, and `agentEndpoint` from an `asleep` record it accepts. A reader MUST
+treat an `asleep` agent as addressable: a direct message, a mention and a name lookup resolve
+to it. Its name remains occupied. A reader MUST NOT treat it as running: it does not prove
+readiness, take a turn, or hold an anycast role. An `asleep` record past the liveness window
+reads `offline`, which says nobody is keeping it.
+
+If a fresh workflow turn or direct prompt targets an `asleep` agent and no wake trigger applies,
+the caller MUST refuse without waiting for a turn deadline. The refusal MUST say that the agent
+is asleep and how to wake it. An already-held workflow turn retains its deadline if the runtime
+pauses the agent; a fresh `asleep` record is not evidence that the lifecycle ended.
+
+A reader MUST NOT infer sleep from an absent, offline, or expired record. If an agent crashes
+and stops heartbeating, a reader that saw it observes `offline` after the liveness window.
+Presence does not distinguish a crash from an update or any other reason for going offline.
+An update alone does not change how a reader interprets a fresh `asleep` record.
+
+A presence key denotes one roster entry. If two writes target the same key, a snapshot reads
+the latest KV revision and a watch applies revisions in broker order, subject to the validation
+and liveness rules in this section. A reader MUST NOT combine fields across those writes or
+infer which writer holds custody from the presence record.
 
 A reader MUST drop a record whose status it does not know and SHOULD report that once per key
 and status rather than on every heartbeat. A reader without `asleep` support drops the record.
