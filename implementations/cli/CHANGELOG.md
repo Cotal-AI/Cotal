@@ -1,5 +1,39 @@
 # @cotal-ai/cli
 
+## 0.185.4
+
+### Patch Changes
+
+- 4e43e49: When `cotal help` receives an unknown option without a help topic or a suggested spelling, it now tells you to drop the option to see the command list.
+- 5c8b67a: Partial setup reports now give the preparation remedy instead of suggesting a stack or agent start. The reported working directory keeps relative paths valid when you repeat setup.
+- 276a45c: Start a local TLS broker with a DNS-only certificate by passing its locally resolving name in `cotal up --server`.
+  A single-host `tls://` address naming a DNS host now requires TLS on every client dial.
+- 954cf6d: When a command looks up a Manager by name or host, it now reports an unreadable or damaged mesh record and how to repair it instead of asking for a different Manager ID.
+- 65ec7eb: Make the catalog command printed for a missing launch persona work even when `cotal` is not on the terminal's PATH. JSON output keeps the standard command spelling.
+- ebec939: Let history maintenance continue when the records bucket was never created, without relaxing full backup inventory checks.
+- dbcb82e: A send to a missing recipient or mention no longer waits two seconds polling a roster that was read only once. Live roster watches still wait for participants to appear.
+- 8df6cad: The terminal check suggested after creating an endpoint scaffold or passing its directory to `endpoint check` uses a launcher that works from the scaffold folder. Plain output stays plain when the suggestion is followed.
+- 44b4504: A foreground broker's crash repair names its original project even if startup did not specify `--root`. Following the repair from another project no longer starts a broker with that project's empty store.
+- 4af830b: An incomplete `who` roster no longer reports that no manager is present or labels visible agents as unmanaged when no manager was observed. An empty partial read no longer claims the space is empty.
+- 0a49187: The model catalog's launch-defaults command reads preferences for the reported space. Follow-up commands keep plain output when requested.
+- d9031a2: Updates started directly by `node` preserve `npm_config_*` environment variables whose names are not shell identifiers, including registry bearer tokens, scoped registries, proxy settings and TLS flags, across the POSIX process-group gate when `/bin/sh` is `dash`. On Linux hosts where `/bin/sh` is `dash`, the `cotal` launcher script still drops those names before Cotal runs.
+- 06c75b4: When the CLI is already current, `cotal update --self` on a fresh installation leaves built-in connector setup to the first command that needs it, without printing internal store paths on first use.
+- 5efc1e9: Report when a stale or unread live roster prevents `send` from finding a direct recipient or explicit mention. The refusal distinguishes an incomplete lookup from a missing participant.
+- a5312ef: The setup refusal for `--destination cloud` now explains how to correct the original command without losing its project, harness or other options. A space that is already registered does not need another sign-in.
+- 8866109: Remove group and other write permissions from entries you own in Linux and macOS global npm `cotal-ai` package installations during `cotal update` and `cotal update --self`, with an already-current `cotal update --self` repairing modes when the registry answers, and warn instead of failing when a mode change, directory read, or active-generation record update fails during the repair.
+- 27f9aed: When `service show` or `service remove` cannot find a saved definition, the terminal suggests an inventory command that also works when the CLI is not on PATH.
+- a503892: The inspection command printed by `whoami` for an unchecked registration keeps the requested output format and accepts a saved space whose name starts with a dash.
+- 45b09be: When a file blocks the config folder, the terminal version report names the file to move aside instead of suggesting an extension repair that cannot run.
+- 81b6d59: When `whoami` cannot establish identity at a broker override, its retry for the registered address keeps the space name and the requested JSON or plain output.
+- Updated dependencies [bc98da9]
+- Updated dependencies [276a45c]
+- Updated dependencies [ebec939]
+- Updated dependencies [9eab67e]
+- Updated dependencies [6fd843a]
+  - @cotal-ai/workspace@0.185.4
+  - @cotal-ai/core@0.185.4
+  - @cotal-ai/seat@0.185.4
+
 ## 0.185.3
 
 ### Patch Changes
