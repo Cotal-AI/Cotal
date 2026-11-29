@@ -200,7 +200,7 @@ unambiguous owner+actor attribution is required. An omitted variant means no ove
 Cotal does not invent an effective provider default it cannot observe. `ps` also prints two state
 facts per managed agent, because they answer different questions: the process fact from the manager's
 own runtime handle (`running` with its uptime, or `exited` with how long it ran), and the mesh fact
-from the roster (`idle` / `working` / `waiting` / `mesh offline`, or `not in roster` when the seat has
+from the roster (`idle` / `working` / `waiting` / `asleep` / `mesh offline`, or `not in roster` when the seat has
 no presence row at all: a seat that has not joined yet, or one that never did).
 If the bounded launch wait elapsed without a join, `ps` prints
 `join degraded (readiness deadline elapsed)` and the manager's launch diagnosis. JSON carries
@@ -565,6 +565,9 @@ At a Claude selection menu, including `AskUserQuestion`, text input is refused b
 are written. Pasting a number or an answer there can otherwise confirm the highlighted option
 instead of the requested answer. Use `cotal attach --name <n>` and the menu's arrow keys and Enter.
 This refusal also applies to `--no-enter`.
+
+If the agent is asleep, `input` refuses with `LIFECYCLE_BLOCKED` (exit 2) before writing any bytes.
+The refusal includes the sleep start time when the presence record supplies one.
 
 Nothing comes back but a `Terminal input written` receipt. It names the agent, space and manager,
 the bytes the manager reported writing (counting the trailing carriage return) and whether Enter was

@@ -533,8 +533,12 @@ export async function sync(args: ParsedArgs): Promise<void> {
   const failed = accounts.filter((a) => a.error !== null);
   const failure = failed.map((a) => `space catalog for ${a.idp} failed: ${a.error}`).join("; ");
   const retry = values.idp === undefined ? "cotal sync" : `cotal sync --idp ${shellWord(values.idp)}`;
-  if (failed.length > 0 && failed.length === accounts.length)
-    throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", failure, { remedy: `check the IdP is reachable and you are signed in (\`cotal whoami\`), then run ${codeSpan(retry)} again` });
+  const rejected = results.filter(r => r.state === "failed" && r.sessionRejected).length;
+  const signIn = "sign in again to each account whose session was rejected" + (rejected < failed.length ? " and resolve the other catalog errors" : "");
+  if (failed.length > 0 && failed.length === accounts.length) {
+    const action = rejected ? signIn : "check the IdP is reachable and you are signed in (`cotal whoami`)";
+    throw new CommandFailure("refused", rejected === failed.length ? "AUTH_REQUIRED" : "DEPENDENCY_UNAVAILABLE", failure, { remedy: `${action}, then run ${codeSpan(retry)} again` });
+  }
   const warnings: OutputWarning[] = failed.map((a) => ({ code: "CATALOG_UNAVAILABLE", target: { idp: a.idp }, message: `space catalog for ${a.idp} failed: ${a.error}; its last snapshot stays applied` }));
   const result: SyncResult = { kind: "sync", accounts };
   writeResult(
@@ -544,7 +548,7 @@ export async function sync(args: ParsedArgs): Promise<void> {
       target: values.idp === undefined ? null : { idp: values.idp },
       result,
       warnings,
-      ...(failed.length > 0 ? { partial: { message: `${failed.length} of ${accounts.length} space catalogs could not be refreshed; the warnings name them`, remedy: "run `cotal sync --idp <url>` again for each once its IdP answers" } } : {}),
+      ...(failed.length > 0 ? { partial: { message: `${failed.length} of ${accounts.length} space catalogs could not be refreshed; the warnings name them`, remedy: rejected ? `${signIn}, then run \`cotal sync --idp <url>\` for each failed account` : "run `cotal sync --idp <url>` again for each once its IdP answers" } } : {}),
     },
     syncView,
   );

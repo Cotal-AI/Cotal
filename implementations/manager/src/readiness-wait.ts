@@ -96,7 +96,7 @@ export class ReadinessWait {
     const joined = (): boolean =>
       this.ep.getRoster().some((p) =>
         p.card.id === wanted
-        && p.status !== "offline"
+        && p.status !== "offline" && p.status !== "asleep"
         && p.lifecycleUid === a.lifecycleUid
         && (opts.joinedAfter === undefined || p.ts >= opts.joinedAfter));
 
