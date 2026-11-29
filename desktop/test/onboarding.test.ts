@@ -209,17 +209,40 @@ test("unconfigured notifications can be restored without changing shared auto", 
     assert.equal(a.node("update-banner").hidden, false);
   } finally { a.dom.window.close(); }
 });
+for (const outcome of ["preparing", "failed", "invoke-error", "current"] as const) {
+  const delay = (outcome === "current" ? 60 : 5) * 60_000;
+  test(`automatic update check retries ${outcome} and finds the published manifest`, async () => {
+    const a = await app({ installed: true, connected: true, autoUpdates: false,
+      appUpdate: { phase: outcome === "invoke-error" ? "failed" : outcome }, nativeCheckError: outcome === "invoke-error" });
+    try {
+      assert.deepEqual(a.checkArgs, [{ manual: false }], "checks at launch");
+      a.options.appUpdate = { phase: "available", version: "0.999.0" };
+      a.options.nativeCheckError = false;
+      a.advance(delay - 1);
+      await a.tick();
+      assert.equal(a.checkArgs.length, 1, "does not poll per status frame before its deadline");
+      a.advance(1);
+      await a.tick();
+      assert.deepEqual(a.checkArgs, [{ manual: false }, { manual: false }], `rechecks after ${delay / 60_000} minutes`);
+      await a.emit("desktop-open-settings");
+      assert.match(a.node("settings-update-summary").textContent!, /Version 0\.999\.0 is available/);
+      await a.tick();
+      assert.equal(a.checkArgs.length, 2, "the available result ends the short retry");
+    } finally { a.dom.window.close(); }
+  });
+}
+
 for (const phase of ["current", "failed"] as const) {
   test(`configured Check now dispatches a manual native request after automatic ${phase}`, async () => {
     const a = await app({ installed: true, connected: true, autoUpdates: false, appUpdate: { phase, reason: "Network unavailable", checkedAt: Date.now() } });
     try {
       await a.emit("desktop-open-settings");
       await a.click("check-updates");
-      assert.equal(a.checkArgs.length, 2, "manual check must bypass the app day timer");
-      assert.equal(a.checkArgs[1]!.manual, true, "native side must be asked to bypass its day gate");
+      assert.equal(a.checkArgs.length, 2, "manual check must bypass the automatic timer");
+      assert.equal(a.checkArgs[1]!.manual, true, "the manual request is unchanged");
       assert.ok(!a.calls.some(call => call.op === "update-check"), "configured manifest checks do not depend on the registry request");
       await a.tick();
-      assert.equal(a.checkArgs.length, 2, "automatic polling remains daily");
+      assert.equal(a.checkArgs.length, 2, "manual checks do not trigger another immediate automatic check");
     } finally { a.dom.window.close(); }
   });
 }
