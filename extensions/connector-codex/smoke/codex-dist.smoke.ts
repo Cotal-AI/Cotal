@@ -80,7 +80,7 @@ try {
     args: [fileURLToPath(new URL("../dist/personal.js", import.meta.url))], stderr: "pipe" }), { timeout: 10_000 });
   const lead = personal.getInstructions()?.slice(0, 512) ?? "";
   check("the personal instruction lead explains which tools to use and when",
-    /never the `cotal` command line\..*`cotal_connect` first.*show the approval link.*Never approve for them.*`cotal_roster`.*`cotal_wait` only when asked to listen\./.test(lead), lead);
+    /never the `cotal` command line\..*`cotal_connect` first.*show the approval link.*Never approve for them.*`cotal_overview`.*`cotal_roster`.*`cotal_wait` only when asked to listen\./.test(lead), lead);
   const { tools } = await personal.listTools(undefined, { timeout: 10_000 });
   check("the personal plugin declares a closed world for every tool", tools.length > 0 && tools.every((tool) => tool.annotations?.openWorldHint === false));
   for (const name of ["cotal_send", "cotal_dm", "cotal_spawn"]) {

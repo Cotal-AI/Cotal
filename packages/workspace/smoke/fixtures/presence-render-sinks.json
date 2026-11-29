@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1203,
-    "honest-text": 75,
-    "presence-only-glyph/count": 142,
+    "total": 1212,
+    "honest-text": 77,
+    "presence-only-glyph/count": 143,
     "command-ack": 24,
-    "non-render/control": 962
+    "non-render/control": 968
   },
   "classRationales": {
     "non-render/control": "This candidate handles presence state without making a human work-progress claim. Status tokens, routing, component inputs and presentation metadata are control data; exceptions that report a different kind of status carry an entry-specific reason."
@@ -24,6 +24,74 @@
     }
   ],
   "entries": [
+    {
+      "path": "extensions/connector-core/src/tool-overview.ts",
+      "kind": "status-token",
+      "anchor": "\"working\"",
+      "class": "non-render/control",
+      "rationale": "Status comparison selects the scoped progress wording."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-overview.ts",
+      "kind": "derived-output",
+      "anchor": "`${name}: ${status}${activity ? `. ${activity}` : \"\"}`",
+      "class": "honest-text",
+      "proof": {
+        "path": "extensions/connector-core/smoke/gateway.smoke.ts",
+        "anchor": "check(\"overview names a working agent with unknown progress and its reported activity\""
+      }
+    },
+    {
+      "path": "extensions/connector-core/src/tool-overview.ts",
+      "kind": "status-token",
+      "anchor": "\"offline\"",
+      "class": "non-render/control",
+      "rationale": "Offline peers are excluded from the present count."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-overview.ts",
+      "kind": "derived-output",
+      "anchor": "`${lastKnown}${present.length} ${present.length === 1 ? \"agent\" : \"agents\"} present.`",
+      "class": "presence-only-glyph/count"
+    },
+    {
+      "path": "extensions/connector-core/src/tool-overview.ts",
+      "kind": "derived-output",
+      "anchor": "matches(present)",
+      "class": "non-render/control",
+      "rationale": "Resolves the requested display name among the present agents."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-overview.ts",
+      "kind": "derived-output",
+      "anchor": "`${lastKnown}${peerLine(candidates[0], true)}`",
+      "class": "honest-text",
+      "proof": {
+        "path": "extensions/connector-core/smoke/gateway.smoke.ts",
+        "anchor": "check(\"the agent filter reports only the matching agent's presence and activity\""
+      }
+    },
+    {
+      "path": "extensions/connector-core/src/tool-overview.ts",
+      "kind": "derived-output",
+      "anchor": "presenceLines(peers, target, agent.connected && presenceLiveness(agent, read).live)",
+      "class": "non-render/control",
+      "rationale": "Supplies observed rows and freshness to the classified presence formatting branches."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-overview.ts",
+      "kind": "derived-output",
+      "anchor": "presence.join(\"\\n\").length + footer.length + 1 + previews.length * 45",
+      "class": "non-render/control",
+      "rationale": "Reserves preview space by measuring already formatted text."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-overview.ts",
+      "kind": "derived-output",
+      "anchor": "return text;",
+      "class": "non-render/control",
+      "rationale": "Returns the already classified output when there are no previews to add."
+    },
     {
       "path": "implementations/cli/src/commands/agents.ts",
       "kind": "derived-output",
