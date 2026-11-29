@@ -325,7 +325,7 @@ try {
       const r = await A.call("input", { text: "must not type" }, address);
       check("authorized input to an exact sleeper refuses before writing",
         !r.reply.ok && r.reply.error?.code === "failed-precondition" && r.reply.error.outcome === "not-executed"
-        && r.reply.error.details?.some(d => d.kind === "ai.cotal.manager.agent-asleep" && d.code === "L4030") === true, r.reply);
+        && r.reply.error.details?.some(d => d.kind === "ai.cotal.manager.agent-asleep" && "code" in d && d.code === "L4030") === true, r.reply);
       check("the exact sleeper's terminal received no bytes", sinkBytes(typist.name).length === 0);
     } finally {
       M.ep.getRoster = roster;
