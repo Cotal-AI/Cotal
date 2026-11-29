@@ -726,6 +726,34 @@ export const scenarios = [
       await page.waitForFunction(() => (window.__renderState.powerRequests ?? []).length > 0 || (window.__renderState.installRequests ?? 0) > 0);
       assert.equal(await page.locator("#connection-view").isVisible(), true);
     } },
+  // Linux with the service running, before any Check now: the banner, its Download target and the Settings row
+  // all come from the service's result, and Download names this copy's own package from the first render.
+  ...[["deb", "Cotal_0.161.0_amd64.deb"], ["rpm", "Cotal-0.161.0-1.x86_64.rpm"]].map(([linuxPackage, file]) => ({
+    name: `linux-service-running-${linuxPackage}`,
+    state: { installed: true, signedIn: true, connected: true, platform: "linux", arch: "x64", update, linuxPackage,
+      releaseAssets: ["Cotal_0.161.0_amd64.deb", "Cotal-0.161.0-1.x86_64.rpm"].map(name => ({ name, url: `https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/${name}` })) },
+    expect: async page => {
+      const read = id => page.locator(id).textContent();
+      assert.equal(await read("#update-banner-copy"), "Cotal 0.161.0 is available.");
+      await page.waitForFunction(() => document.querySelector("#update-download").textContent === "Download update");
+      await page.click("#update-download");
+      await page.waitForFunction(() => window.__renderState.browserOpens === 1);
+      assert.equal(await page.evaluate(() => window.__renderState.openedUrls.at(-1)), `https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/${file}`);
+      await page.click("#view-settings");
+      assert.equal(await read("#settings-update-summary"), "Version 0.161.0 is available.");
+      assert.equal(await read("#settings-last-check"), "Install the downloaded version, then reopen Cotal.");
+      assert.equal(await page.evaluate(() => window.__renderState.linuxChecks ?? 0), 0, "nothing is read until Check now");
+    },
+  })),
+  { name: "linux-service-running-settings", state: { installed: true, signedIn: true, connected: true, platform: "linux", arch: "x64", update, linuxPackage: "deb" },
+    act: page => page.click("#view-settings"),
+    expect: async page => {
+      const read = id => page.locator(id).textContent();
+      // The service's result and its last check, not "Not checked yet".
+      assert.equal(await read("#settings-update-summary"), "Version 0.161.0 is available.");
+      assert.match(await read("#settings-last-check"), /^Last checked /);
+      assert.notEqual(await read("#settings-last-check"), "Not checked yet");
+    } },
   // A copy whose package carries no format marker (an AppImage, a build folder) is never offered a guessed file.
   { name: "linux-check-now-format-unknown", state: { installed: true, signedIn: true, connected: true, serviceStopped: true, realUpdateCheckGate: true, platform: "linux", arch: "x64", update: undefined,
       linuxFeedVersion: "0.161.0", releaseAssets: ["Cotal_0.161.0_amd64.deb", "Cotal-0.161.0-1.x86_64.rpm"].map(name => ({ name, url: `https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/${name}` })) },

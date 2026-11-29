@@ -51,6 +51,7 @@ export async function readLatestRelease(fetchImpl: typeof fetch = fetch, now = (
   } catch { return { failure: FEED_FAILURE.unreachable, checkedAt: now() }; }
   if (!response.ok) { await response.body?.cancel().catch(() => {}); return { failure: FEED_FAILURE.answered, checkedAt: now() }; }
   let body = "";
+  let bytes = 0;
   try {
     if (!response.body) return { failure: FEED_FAILURE.unreadable, checkedAt: now() };
     const decoder = new TextDecoder();
@@ -60,7 +61,8 @@ export async function readLatestRelease(fetchImpl: typeof fetch = fetch, now = (
         const { done, value } = await reader.read();
         if (done) break;
         body += decoder.decode(value, { stream: true });
-        if (body.length > MAX_FEED_BYTES) return { failure: FEED_FAILURE.unreadable, checkedAt: now() };
+        bytes += value.byteLength;
+        if (bytes > MAX_FEED_BYTES) return { failure: FEED_FAILURE.unreadable, checkedAt: now() };
       }
     } finally { await reader.cancel().catch(() => {}); }
   } catch { return { failure: FEED_FAILURE.unreachable, checkedAt: now() }; }

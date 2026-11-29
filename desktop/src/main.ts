@@ -190,20 +190,25 @@ let installerMessage: string | undefined;
 /** Linux has no built-in updater, so Check now reads the release feed directly: the newest version
  *  and the failure or the time of the last check. The background service is never asked. */
 let linuxRelease: { version?: string; failure?: string; checkedAt: number } | undefined;
-/** How this Linux copy was installed, from the marker its own package carries. Undefined when it can't be told. */
+/** How this Linux copy was installed, from the marker its own package carries, read once at startup. Undefined
+ *  when it can't be told; linuxPackageRead says the read has happened. */
 let linuxPackage: "deb" | "rpm" | undefined;
-async function linuxReleaseCheck(): Promise<void> {
-  const [latest, format] = await Promise.all([
-    // A bridge that can't answer at all is still a failed check, shown in the Updates row like any other.
-    request({ op: "update-latest" }).catch((error: unknown) => ({ failure: `Cotal could not check for updates. ${error instanceof Error ? error.message : String(error)}`, checkedAt: Date.now() })),
-    invoke<string | null>("linux_package_format").catch(() => null),
-  ]);
-  linuxRelease = latest as NonNullable<typeof linuxRelease>;
+let linuxPackageRead = false;
+async function readLinuxPackage(): Promise<void> {
+  const format = await invoke<string | null>("linux_package_format").catch(() => null);
   linuxPackage = format === "deb" || format === "rpm" ? format : undefined;
+  linuxPackageRead = true;
 }
+async function linuxReleaseCheck(): Promise<void> {
+  // A bridge that can't answer at all is still a failed check, shown in the Updates row like any other.
+  linuxRelease = await request({ op: "update-latest" }).catch((error: unknown) => ({ failure: `Cotal could not check for updates. ${error instanceof Error ? error.message : String(error)}`, checkedAt: Date.now() })) as NonNullable<typeof linuxRelease>;
+  if (!linuxPackageRead) await readLinuxPackage();
+}
+/** Linux without the built-in updater: the app's own feed read once it has one, the service's result until then. */
+function linuxOwnCheck(): boolean { return appPlatform === "linux" && !appUpdaterConfigured() && linuxRelease !== undefined; }
 /** A Linux copy whose package format can't be told is never offered a guessed file. */
 const UNKNOWN_INSTALL = "Cotal couldn't tell how it was installed";
-function linuxFormatUnknown(): boolean { return appPlatform === "linux" && !appUpdaterConfigured() && linuxRelease !== undefined && !linuxPackage; }
+function linuxFormatUnknown(): boolean { return appPlatform === "linux" && !appUpdaterConfigured() && linuxPackageRead && !linuxPackage; }
 async function loadRelease(version: string): Promise<void> {
   if (releaseVersion === version || releaseLoading === version) return;
   releaseLoading = version;
@@ -212,7 +217,7 @@ async function loadRelease(version: string): Promise<void> {
   finally { releaseLoading = undefined; renderSettings(); }
 }
 function offeredVersion(): string | undefined {
-  if (appPlatform === "linux" && !appUpdaterConfigured() && linuxRelease) return linuxRelease.version;
+  if (linuxOwnCheck()) return linuxRelease!.version;
   return appUpdaterConfigured() ? appUpdate?.version : updateStatus?.latest;
 }
 async function openInstaller(): Promise<void> {
@@ -264,7 +269,8 @@ function renderSettings(): void {
   syncViewTabs();
   renderApps();
   renderServiceControls();
-  const latest = appVersion ? appUpdaterConfigured() ? appUpdateNotice(appUpdate!, dismissedUpdate) : updateNotice(updateStatus, appVersion, dismissedUpdate) : undefined;
+  const ownLinux = linuxOwnCheck() && linuxRelease!.version && newerVersion(linuxRelease!.version, appVersion ?? "") && updateStatus?.notify !== false && linuxRelease!.version !== dismissedUpdate ? linuxRelease!.version : undefined;
+  const latest = appVersion ? appUpdaterConfigured() ? appUpdateNotice(appUpdate!, dismissedUpdate) : linuxOwnCheck() ? ownLinux : updateNotice(updateStatus, appVersion, dismissedUpdate) : undefined;
   const nextTray = configured ? latest : undefined;
   if (isTauri() && nextTray !== trayUpdate) { trayUpdate = nextTray; void invoke("set_update_notice", { version: nextTray ?? null }).catch(error => notice(String(error), true)); }
   el("update-banner").hidden = !configured || settingsOpen || !latest;
@@ -286,7 +292,7 @@ function renderSettings(): void {
     text("settings-update-summary", acknowledgedCheck ? "Already checking for updates…" : "Checking for updates…");
     el("settings-update-summary").dataset.updateState = "checking";
   } else if (appUpdaterConfigured()) renderAppUpdate(el("settings-update-summary"), appUpdate!, autoUpdates);
-  else if (appPlatform === "linux") {
+  else if (linuxOwnCheck()) {
     text("settings-update-summary", linuxUpdateRow(linuxRelease, appVersion ?? "").summary);
     delete el("settings-update-summary").dataset.updateState;
   }
@@ -295,7 +301,7 @@ function renderSettings(): void {
     delete el("settings-update-summary").dataset.updateState;
   }
   const checkedAt = appUpdaterConfigured() ? appUpdate?.checkedAt === undefined ? undefined : new Date(appUpdate.checkedAt).toISOString() : updateStatus?.lastCheck;
-  text("settings-last-check", installerMessage ?? (appPlatform === "linux" && !appUpdaterConfigured() ? linuxUpdateRow(linuxRelease, appVersion ?? "").lastCheck : lastChecked(checkedAt)));
+  text("settings-last-check", installerMessage ?? (linuxOwnCheck() ? linuxUpdateRow(linuxRelease, appVersion ?? "").lastCheck : lastChecked(checkedAt)));
   const settingsMessage = el("settings-message").textContent;
   if ((!busy && !loginActive && !setupActive && settingsMessage === busyCheckMessage) ||
       (!appApplyRunning && !appMoveRunning && settingsMessage === updatingCheckMessage)) text("settings-message", "");
@@ -1718,6 +1724,8 @@ async function start(): Promise<void> {
     await onOpenUrl(receiveLinks); const initialLinks = await getCurrent(); if (initialLinks?.length) receiveLinks(initialLinks);
     const info = await request({ op: "about" }); appVersion = String(info.version);
     appPlatform = String(info.platform); appArch = String(info.arch);
+    // The download button names this copy's own package from the first render, not only after Check now.
+    if (appPlatform === "linux") await readLinuxPackage();
     renderComputerName(String(info.machine)); text("version", `v${String(info.version)}`);
     const os = ({ darwin: "macOS", win32: "Windows", linux: "Linux" } as Record<string, string>)[String(info.platform)] ?? String(info.platform);
     const arch = info.platform === "darwin" && info.arch === "arm64" ? "Apple silicon" : ({ x64: "64-bit Intel / AMD", arm64: "ARM64", ia32: "32-bit Intel" } as Record<string, string>)[String(info.arch)] ?? String(info.arch);

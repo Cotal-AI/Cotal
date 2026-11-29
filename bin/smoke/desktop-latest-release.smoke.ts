@@ -68,6 +68,11 @@ assert.deepEqual(await readLatestRelease(async () => { throw new TypeError("fetc
 assert.deepEqual(await readLatestRelease(answer("Not Found", { status: 404 }), at), { failure: FEED_FAILURE.answered, checkedAt: at() });
 assert.deepEqual(await readLatestRelease(answer("<html>"), at), { failure: FEED_FAILURE.unreadable, checkedAt: at() });
 assert.deepEqual(await readLatestRelease(answer(" ".repeat(300 * 1024)), at), { failure: FEED_FAILURE.unreadable, checkedAt: at() }, "an oversized body is not read to the end");
+// The cap counts bytes: 100 K three-byte characters are 100 K UTF-16 units but 300 KiB on the wire.
+const wide = "\u20ac".repeat(100 * 1024);
+assert.ok(wide.length < 256 * 1024 && Buffer.byteLength(wide) > 256 * 1024);
+assert.deepEqual(await readLatestRelease(answer(wide), at), { failure: FEED_FAILURE.unreadable, checkedAt: at() }, "the cap is in bytes, not UTF-16 units");
+assert.deepEqual(await readLatestRelease(answer(JSON.stringify({ version: "0.186.0", notes: "x".repeat(250 * 1024) })), at), { version: "0.186.0", checkedAt: at() }, "a feed just under the cap is read");
 for (const sentence of Object.values(FEED_FAILURE)) assert.doesNotMatch(sentence, /daemon/i);
 
 // The real bridge answers before it looks for the service: resolveTarget is never called, so this works
