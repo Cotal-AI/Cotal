@@ -61,9 +61,10 @@ for one started without a name.
 
 ### Manager census
 
-`managed` says whether a manager runs the seat. With no manager on the roster it is `false` for
-every row and no manager is asked. Otherwise every registered manager is asked for its seats, and a
-seat is matched on its lifecycle UID. In a user-auth space each of your live managers is asked, and
+`managed` says whether a manager runs the seat. If a complete roster shows no manager, each agent
+has `managed: false`. If the roster read is incomplete and shows no manager, `managers` is `unread`
+and each agent has `managed: null`. When a manager is visible, `who` asks for seats and matches
+each one on its lifecycle UID. In a user-auth space each of your live managers is asked, and
 each answers only for the caller's own seats, so other seats show `managed: null` with a
 `MANAGED_SCOPE` warning. An
 identity the broker does not let ask the managers, such as a user whose grant has neither `spawn`
@@ -296,6 +297,7 @@ exit 4, rather than a claim that those semantics were checked. If the file is mi
 names the path and asks you to retry with an existing contract file. If you pass a directory,
 `check` names it and asks for a contract file. If the directory contains a regular `contract.json`,
 the refusal shows how to check that file and keeps `--json` or `--plain` if you requested it.
+The terminal instructions from `init` and `check` work from another folder, even when `cotal` is not on `PATH`. An `init --plain` report keeps `--plain` on the suggested check.
 On Windows, for paths containing a backslash, or when a terminal report must escape characters
 in the path, use shell completion to enter the directory and run the suggested command there.
 `check` never selects a file for you.
