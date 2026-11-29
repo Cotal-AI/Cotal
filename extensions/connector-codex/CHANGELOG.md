@@ -1,5 +1,9 @@
 # @cotal-ai/connector-codex
 
+## 0.185.3
+
+No changes in this release.
+
 ## 0.185.2
 
 No changes in this release.
