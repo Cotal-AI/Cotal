@@ -824,7 +824,7 @@ try {
   check("MC-6 missing child run hides tool and broker-refuses MeshAgent.run", missingRun.hidden === true && missingRun.ok === false && drives.size === beforeMissingRun && await runCount() === recordsBeforeMissingRun);
   successful(await endpoint.invokeService("manager", "run-answer", { runId: toolParent, stepKey: "/checkpoint:tool-parent#0", value: "release" }));
   await until(async () => ((await status(toolParent)).status as { state?: string }).state === "completed", "tool parent released");
-  const program = `const seat = await spawn("owned"); await turn(seat, { name: "work", deadline: "20s" }); const answer = await ask(seat, { name: "estimate", schema: { estimate: "number", ready: "boolean" }, deadline: "20s" }); log("estimate", answer.estimate); await checkpoint("hold", "Inspect the native seat", { timeout: "1m" });`;
+  const program = `const seat = await spawn("owned"); await turn(seat, { name: "work", deadline: "20s" }); const answer = await ask(seat, { name: "estimate", schema: { estimate: "number", ready: "boolean" }, deadline: "20s" }); log("estimate", answer.estimate); await checkpoint("hold", "Inspect the native seat", { timeout: "5m" });`;
   mainRun = await start(program);
   await until(() => trace().some((e) => e.kind === "answer" && e.ok === true && e.run === mainRun), "native turn/ask answer", 40_000);
   const derived = runDriverCaller(mainRun, owner);
