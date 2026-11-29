@@ -119,6 +119,7 @@ const home = join(dir, "home");
 // Private, as cotal creates its own home: the local-record store refuses a group- or world-readable one.
 mkdirSync(home, { recursive: true, mode: 0o700 });
 process.env.COTAL_HOME = home;
+process.env.DO_NOT_TRACK = "1"; // Fixture CLI calls must not create a telemetry identity or send events.
 const mkRoot = (tag: string): string => {
   const r = join(dir, tag);
   mkdirSync(join(r, ".cotal", "agents"), { recursive: true });
@@ -170,7 +171,7 @@ const strip = (s: string): string => s.replace(/\x1b\[[0-9;]*m/g, "");
 type PsEnvelope = {
   outcome: string; completeness: string; target: { scope?: string; managerInstanceId?: string | null } | null;
   result: { items: { name?: string }[]; managers: { instanceId: string; state: string; reportedHost?: string }[] } | null;
-  warnings: { code: string; target: { managerInstanceId?: string } }[]; error?: { code: string };
+  warnings: { code: string; target: { managerInstanceId?: string } }[]; error?: { code: string; message: string };
 };
 /** stdout as the one envelope `--json` promises, or undefined when it is anything else. */
 function envelopeOf(r: Run): PsEnvelope | undefined {
@@ -368,7 +369,7 @@ try {
     const out = strip(r.out);
     check(site.what,
       site.argv[0] === "describe" ? r.status === 1 && describePinRefusal(out) : r.status !== 0
-        && out.includes(`--on wants the manager INSTANCE id as \`cotal ps${site.argv[0] === "ps" ? ` --space ${space}` : ""}\` prints it`)
+        && out.includes(`--on wants the manager INSTANCE id as \`cotal ps --space ${space}\` prints it`)
         && /not the roster's principal id/.test(out)
         && /is a principal id/.test(out)
         && !/no describe reply|did not answer/i.test(out),
@@ -799,6 +800,10 @@ try {
   m1 = new Manager({ space, servers: SERVERS, runtime: "pty", workspaceRoot: root5, installedExtensions: true });
   await m1.start();
   const IID5 = (m1 as unknown as MgrPriv).managerInstanceId;
+  const absentCatalog = await cotal(["models", "--on", IID5, "--harness", "claude", "--space", space, "--json"], root1);
+  const catalogError = envelopeOf(absentCatalog)?.error;
+  check("a model lookup names the Manager missing the connector and where to install it", absentCatalog.status === 2 && catalogError?.code === "TARGET_NOT_FOUND" &&
+    catalogError.message.includes(`On the machine running Manager ${IID5}:`) && catalogError.message.includes("cotal ext add @cotal-ai/connector-claude-code"), catalogError);
   const onHost = `manager ${IID5} on host ${hostname()}`;
   const addThere = "add it where that manager runs, such as `cotal ext add @cotal-ai/connector-claude-code`, then restart that manager";
   const pinnedApp = await cotal(["spawn", "bare", "--detach", "--on", IID5, "--harness", "claude", "--space", space], root1);
@@ -859,7 +864,6 @@ try {
   console.log("\n13. invoke --timeout bounds the contract read of an endpoint nothing serves");
   const unservedMessage = "no instance of nosuch answered its contract read within the 1000ms --timeout, so nothing is serving it, none could be reached, or the deadline was too short";
   const timeoutRemedy = "rerun the original command with `--timeout 10000`, keeping all other arguments and flags unchanged";
-  const unservedRemedy = `start the service that serves nosuch, then run the command again, or ${timeoutRemedy}. \`cotal service --space ${space}\` lists this space's services`;
   let startedAt = performance.now();
   const unserved = await cotal(["invoke", "nosuch", "ping", "--timeout", "1000", "--space", space], root1);
   const unservedMs = Math.round(performance.now() - startedAt);
@@ -882,7 +886,7 @@ try {
   const expectedEnv = {
     schemaVersion: 1, command: "invoke", target: { space, endpoint: "nosuch", command: "ping", requestedInstanceId: null, requestId: "<id>", accepted: null },
     outcome: "refused", completeness: "not-checked", result: null, warnings: [],
-    error: { code: "TARGET_UNAVAILABLE", message: unservedMessage, remedy: unservedRemedy, cause: { code: "deadline-exceeded" } },
+    error: { code: "TARGET_UNAVAILABLE", message: unservedMessage, remedy: `start the service that serves nosuch, then run the command again, or ${timeoutRemedy}. \`cotal service --space ${space} --json\` lists this space's services`, cause: { code: "deadline-exceeded" } },
   };
   check("...and its --json envelope keeps its shape, within 5s",
     unservedJson.status === 2 && unservedJsonMs < 5000 && typeof unservedEnv?.target?.requestId === "string" &&
