@@ -80,6 +80,18 @@ try {
   check("the repair door's custody scope for the account names its spaces", SPACES.every(slug => scope.has(slug)), [...scope]);
   check("a space saved under the same subject on a non-Cloud provider is never taken", after.gamma?.owner === keyOf(FOREIGN) && readMesh("gamma")?.catalogOwner === keyOf(FOREIGN), { saved: after.gamma, reg: readMesh("gamma")?.catalogOwner });
   check("that space is not in this account's scope", !scope.has("gamma"), [...scope]);
+
+  // Both sessions stay in space-catalogs.json, so the OLD address's snapshot is applied too. The
+  // spaces already moved to the current address: they are left alone, never held against the person.
+  const oldSnapshot = { v: 1, account: account(OLD), spaces: SPACES.map(slug => row(OLD, slug)) };
+  await reconciler.apply(account(OLD) as never, oldSnapshot as never, 1, { "stable-alpha": 1, "stable-beta": 1 }).catch(() => undefined);
+  const again = owners(), view = reconciler.view();
+  check("the old address's apply never moves the spaces back", SPACES.every(slug => again[slug]?.owner === keyOf(CURRENT) && readMesh(slug)?.catalogOwner === keyOf(CURRENT)), again);
+  check("the old address's apply never says another account holds them, and offers no custody move", SPACES.every(slug => { const item = view.find(entry => entry.space === slug); return item && !/is held by/.test(item.lastRefusal ?? "") && !item.custodyRecovery; }), view);
+  const oldFailures = reconciler.managerStartFailures(account(OLD) as never, oldSnapshot.spaces);
+  check("the old address reports no start failure for a space served under the current one", oldFailures.length === 0, oldFailures);
+  const foreignFailures = reconciler.managerStartFailures(account(FOREIGN) as never, [row(FOREIGN, "alpha")]);
+  check("any other account still sees that space as held elsewhere", foreignFailures.length === 1, foreignFailures);
 } finally {
   if (previousHome === undefined) delete process.env.COTAL_HOME;
   else process.env.COTAL_HOME = previousHome;
