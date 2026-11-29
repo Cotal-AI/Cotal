@@ -8024,6 +8024,161 @@ The participant manager refuses a program that places a spawn on any other insta
 
 ---
 
+## 15. Tags and access rules
+
+The space authority owns the tag store, the access rule store, the evaluator, and credential reissue.
+Clients can show or edit that state through the authority. A client copy is not an authority source.
+A tag groups objects for discovery. It affects access only if an access rule matches it. Tags on an
+agent card (§6) are self-reported and MUST NOT enter the authority store or affect access.
+
+### 15.1 Record schema
+
+Records are scoped to one authenticated space. The following JSON shapes are closed. All fields are
+required unless their presence depends on the selected variant. The authority sets `v`, the rule
+`id`, writer identity, and timestamps. Timestamps are positive safe integers in Unix milliseconds.
+
+| Record | Fields | Key within the space |
+| --- | --- | --- |
+| Tag assignment | `{ v: 1, object, tag, addedBy, addedAt }` | `(object.kind, object.id, tag)` |
+| Access rule | `{ v: 1, id, who, action, which, effect, author, createdAt }` | `id`, 32 lowercase hexadecimal characters drawn at random by the authority |
+
+A tag is `name` or `name:value`. Each component MUST match `[a-z0-9][a-z0-9_-]{0,63}`.
+The limit is 64 ASCII bytes per component, or 129 bytes for a tag with a value. Tags compare
+exactly. The authority MUST reject invalid spellings, not normalize them. An object holds at most
+64 distinct assignments. A repeated add MUST NOT replace the original writer or timestamp.
+
+`object` is `{ kind, id }`. The kind determines the exact shape of the stable ID:
+
+| `kind` | `id` |
+| --- | --- |
+| `agent` | Permanent `agentUid` (§13.1), never an alias or a lifecycle UID |
+| `person` | `[issuer, sub]` from the verified person identity, each a nonempty UTF-8 string of at most 1,024 bytes |
+| `channel` | Concrete channel name (§3) |
+| `endpoint` | `[name, owner]`, using the endpoint name and owner token (§2, §13.2), not an instance ID |
+| `template` | Stable space template ID, 1 to 64 ASCII letters, digits, underscores, or hyphens |
+
+At write time the authority MUST resolve an exact reference to an existing object in this space.
+A reference to a deleted object does not match. A removed permanent agent ID cannot pass tags or
+exact access rules to an agent that later uses the same alias. A new lifecycle inherits that ID's
+policy only through an authorized link under §13.1.
+
+`addedBy` and `author` are either `{ kind: "person", id }` using the person key above, or
+`{ kind: "agent", owner, actor, lifecycleUid }` using the verified principal and lifecycle (§2,
+§13.1). The recorded lifecycle, not a later holder of the same alias, supplies an agent writer's
+authority. The writer fields are not editable.
+
+`who` selects agents or people. `which` selects objects of one kind. Each is either an exact
+`{ kind, id }` or `{ kind, tags }`. The latter requires all of 1 to 16 distinct tags. The order of
+the tags does not affect the match. In addition, `which` can be `{ kind: "channel", pattern }` with a
+channel pattern under §3. Each rule has exactly one `action` and an `effect` of `may` (grant) or
+`may-not` (forbid).
+
+The actions for channels are `read`, including retained content, and `post`. For an endpoint the
+action has the shape `{ call: command }`, where `command` is one exact name from that endpoint's
+registered contract (§13.7). For a template the action is `launch`. A specification for another
+action MUST define its target kind and the access paths it controls before a reader or writer
+accepts it. A rule MUST NOT change an object's identity, confer ownership, or bypass the
+action's existing admission checks.
+
+These records do not extend the message envelope or define an endpoint, request subject, response
+field, error code, or CLI exit status.
+
+### 15.2 Who may write
+
+The default persona holds `tags` and `access`. `tags` permits adding and removing assignments on
+objects the caller can see. A tag is visible only to a caller who can see the object it is on.
+`access` permits writing and removing access rules within the caller's authorized reach. Neither
+permission grants access to the target by itself.
+
+An authenticated space owner acting as a person can write rules for people and for every agent in
+the space. Any other member can write rules only for agents that member owns. An agent, including
+one acting for the space owner, can write rules only for agents under its own owner. A selector
+does not expand that reach: the authority MUST reject an out-of-reach exact subject at write time
+and MUST restrict tag matches to the writer's reach at evaluation time. Removal requires the
+remover's reach to cover the rule and MUST NOT let a member remove an owner-wide rule. These
+checks apply to grants and forbids alike. A writer does not need to hold an action to forbid it.
+
+The authority authenticates and authorizes the caller at the write. A stored rule is the recorded
+decision. Evaluation, renewal, and reissue MUST NOT require the writer to be present, to give fresh
+approval, or to renew a permission solely to keep that decision effective. The authority MUST NOT
+copy rule results into standing grants.
+
+### 15.3 Evaluation and mixed versions
+
+The evaluator computes access from the current authoritative records before releasing any dependent
+credential. Trusted readers and operation handlers MUST apply the same decision where the broker
+does not enforce it. The evaluator decides access for a concrete subject, action, and object in one
+space. A direct grant is the `may` form with exact `who` and `which` and goes through the same
+policy decision. Access given at launch is also a grant input, not an exception.
+
+First determine the applicable forbids. A forbid matches using the stored selectors and reach,
+without testing whether its author or the tag writers hold the forbidden action. Then start with
+the space's independent grants, excluding forbidden access. An independent grant comes from the
+space's authority or membership and does not depend on any rule. Launch and other delegated
+grants retain their existing authority limits. Add a delegated rule's grant only if its author, the
+writer of every tag that matched on either side, and the subject's owner (for an agent) all hold the
+concrete access. An exact selector adds no tag-writer check. Evaluate those caps against the same
+effective access, including forbids. Keep adding justified grants until there are no more. Rules that depend
+only on each other do not create authority. Loss of a prerequisite removes the access it supported.
+
+An action is allowed only if at least one applicable source grants it and no applicable rule
+forbids it. A match on `may-not` overrides direct, launch, and rule grants, including exact grants
+under broader forbids. Record order, specificity, and writer rank cannot override a forbid. For example,
+a `read` grant for `work.checkout.>` and a `read` forbid for `work.checkout.payroll` allow reading
+other covered channels but not `work.checkout.payroll`, even if the agent did get that read at launch.
+
+An evaluator that cannot read and validate every applicable policy record MUST release no dependent
+credential and MUST NOT skip an unreadable record. An unreadable record cannot be assumed out of
+scope. The same failure MUST refuse any dependent operation authorized by a trusted handler.
+All readers MUST support forbids and fail closed on unknown records in a release before any writer
+can store a forbid. A deployment MUST keep forbid writes disabled while any reader that lacks
+that support can still issue credentials or authorize operations.
+
+### 15.4 Broker enforcement and reissue
+
+For live channel access, lower grants and forbids to the same routed subjects: publish `allow`
+and `deny` for `post`, and subscribe `allow` and `deny` for `read`. Preserve the sender and space
+bounds in §9. NATS rejects a denied literal publish or subscription even when an allow matches.
+A wildcard subscription can overlap a deny and still be admitted. The broker MUST filter messages
+on denied subjects before delivery. An empty allow list MUST NOT become an unrestricted grant.
+The authority MUST apply the decision to every request form and live instance for an endpoint
+command and before admitting a launch from a template.
+
+A deny on a live channel subject does not govern JetStream requests or deliveries on other subjects.
+The authority MUST compute the read decision for retained history, replay, mentions carrying
+content, and the durable backstop. Under §8 and Appendix B, a direct history read can keep a pinned
+single-filter create grant only if every channel in the filter is allowed. An exact forbid on a
+history create subject does not make a broader filter safe. Omit any overlapping create grant,
+issue provably disjoint grants if they suffice, or serve the read through the trusted reader. A
+stream-wide body read, including unfiltered `DIRECT.GET` or `STREAM.MSG.GET` on a shared content
+stream, MUST NOT be available if it can return a forbidden message. Consumer fetch names a stream
+and a reader, not a channel: the authority MUST ensure that a client cannot bind or fetch from a
+consumer whose filter or buffered content includes forbidden messages. The trusted reader MUST
+check current access before delivery, including for previously enqueued copies. Section 9's
+separate stream metadata surface does not grant access to message bodies or to stored tag records.
+
+The issuer MUST check the complete serialized credential against its transport budget. For a
+callout this is the signed and, when used, sealed response payload against `max_payload`, not the
+number of permission entries or the CONNECT line carrying the client's bearer. If the exact policy
+does not fit, the issuer MUST refuse before sending it. It MUST NOT truncate a list, drop a deny, or issue a broader
+credential. Equivalent policy compression is permitted only if it preserves all access bounds.
+
+A tag, rule, direct grant, or membership change MUST be evaluated on the server as part of applying
+the change. Only principals whose effective access changes need new credentials. Before the authority
+reports the change effective, it MUST fence issuance under the previous access for those principals,
+revoke superseded credentials and confirm live eviction through §13.1 and §13.9, and prevent reads
+from stale consumers or queues under the new credential. Trusted operation handlers MUST enforce
+the new decision at that boundary. A change MUST NOT be reported effective while an affected principal
+can still use superseded access. If the authority cannot confirm the boundary, it MUST withhold
+affected credentials and fail the apply operation rather than fall back to the old grants.
+
+The authority MUST reissue and reconnect affected online agents automatically, without another
+owner sign-in or approval and without replacing their lifecycle. It MUST preserve authorized
+durable backlog and subscription state. It MUST stagger reconnects for a large affected set,
+without delaying the removal of live access or leaving the old credentials usable in the meantime.
+
+---
+
 ## Appendix A: Reference implementation map
 
 | Spec section | Source |
