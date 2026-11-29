@@ -13,7 +13,7 @@ if (pkg.version !== coreVersion) throw new Error(`${pkg.name} and its bundled co
 const unregister = register();
 try {
   const { pluginManifest } = await import("../packages/workspace/src/plugin-manifest.ts");
-  const { default: factory } = await import(pathToFileURL(resolve(dir, "dist/index.js")).href);
+  const { default: factory } = await import(pathToFileURL(resolve(dir, pkg.imports["#cotal-plugin"])).href);
   if (typeof factory !== "function") throw new Error(`${pkg.name} must export a plugin factory`);
   pkg.cotal = await pluginManifest(factory, { coreVersion });
   const next = `${JSON.stringify(pkg, null, 2)}\n`;

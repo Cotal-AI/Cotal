@@ -1,9 +1,6 @@
-import type { PluginHost } from "@cotal-ai/core";
-import { cmuxRuntimeProvider } from "./runtime.js";
+import { registry } from "@cotal-ai/core";
+import register from "./factory.js";
 
-export * as cmux from "./driver.js";
-export { CmuxRuntime, cmuxRuntimeProvider } from "./runtime.js";
+export * from "./factory.js";
 
-export default function registerCmux(host: PluginHost): void {
-  host.register(cmuxRuntimeProvider);
-}
+register({ contract: 1, register: (...providers) => registry.register(...providers) });

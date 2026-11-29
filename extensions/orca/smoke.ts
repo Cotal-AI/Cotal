@@ -10,7 +10,7 @@ import { dirname, join } from "node:path";
 import { registry, type RuntimeProvider } from "@cotal-ai/core";
 import * as orca from "./src/driver.js";
 import { OrcaRuntime, orcaRuntimeProvider, privateLauncher } from "./src/runtime.js";
-import registerOrca from "./src/index.js";
+import registerOrca from "./src/factory.js";
 
 const LIVE_CHECK_COUNT = 13;
 const requireLive = process.argv.includes("--live") || process.env.COTAL_ORCA_LIVE === "1";

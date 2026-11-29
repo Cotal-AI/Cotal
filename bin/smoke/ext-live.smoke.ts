@@ -192,6 +192,28 @@ registry.register({ kind: "command", name: ${JSON.stringify(name)}, summary: "Pr
   ok("the compatible install still removes", cotal(["ext", "remove", "cotal-ext-compatible-core"]).status === 0);
 }
 
+{
+  const marker = join(sandbox, "private-factory-imported");
+  const body = `import {writeFileSync} from 'node:fs';\nwriteFileSync(${JSON.stringify(marker)}, 'factory');\n${GOOD.replaceAll('hello-ext', 'private-factory')}`;
+  const target = "./factory.mjs";
+  const name = "cotal-ext-private-factory";
+  const dir = fixture(name, body, { packageFields: { imports: { "#cotal-plugin": target } } });
+  writeFileSync(join(dir, target), body);
+  writeFileSync(join(dir, "index.js"), "throw new Error('public entry must not run in Cotal');\n");
+  const added = cotal(["ext", "add", dir]);
+  ok("add records a private factory without evaluating either entry", added.status === 0 && !existsSync(marker), added.stderr);
+  const ran = cotal(["private-factory"]);
+  ok("first dispatch calls only the private factory", ran.status === 0 && ran.stdout.trim() === "hello world" && readFileSync(marker, "utf8") === "factory", ran.stderr);
+  ok("the private factory package still removes", cotal(["ext", "remove", name]).status === 0);
+  const malformed = fixture("cotal-ext-invalid-private-factory", body, { packageFields: { imports: { "#cotal-plugin": "./../factory.mjs" } } });
+  const refused = cotal(["ext", "add", malformed]);
+  ok("add refuses a private factory path outside its package", refused.status === 1 && refused.stderr.includes("package imports #cotal-plugin must name a local JavaScript file"), refused.stderr);
+  const missing = fixture("cotal-ext-missing-private-factory", body, { packageFields: { imports: { "#cotal-plugin": target } } });
+  const absent = cotal(["ext", "add", missing]);
+  ok("add rolls back a missing private factory", absent.status === 1 && /missing (?:its private factory entry|its entry)/.test(absent.stderr) &&
+    !existsSync(join(extDir, "node_modules", "cotal-ext-missing-private-factory")), absent.stderr);
+}
+
 async function explicitOlderRegistryPin() {
   const version = "0.1.0", official = "@cotal-ai/tmux", thirdParty = "cotal-ext-registry-core";
   const command = "registry-core-probe";

@@ -1,9 +1,6 @@
-import type { PluginHost } from "@cotal-ai/core";
-import { tmuxRuntimeProvider } from "./runtime.js";
+import { registry } from "@cotal-ai/core";
+import register from "./factory.js";
 
-export * as tmux from "./driver.js";
-export { TmuxRuntime, tmuxRuntimeProvider } from "./runtime.js";
+export * from "./factory.js";
 
-export default function registerTmux(host: PluginHost): void {
-  host.register(tmuxRuntimeProvider);
-}
+register({ contract: 1, register: (...providers) => registry.register(...providers) });

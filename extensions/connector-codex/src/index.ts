@@ -1,10 +1,6 @@
-import type { PluginHost } from "@cotal-ai/core";
-import { codexConnector } from "./extension.js";
-import { codexSetupProvider } from "./setup.js";
+import { registry } from "@cotal-ai/core";
+import register from "./factory.js";
 
-export * from "./setup.js";
-export * from "./extension.js";
+export * from "./factory.js";
 
-export default function registerCodex(host: PluginHost): void {
-  host.register(codexConnector, codexSetupProvider);
-}
+register({ contract: 1, register: (...providers) => registry.register(...providers) });

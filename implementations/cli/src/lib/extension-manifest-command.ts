@@ -11,7 +11,7 @@ export async function generateExtensionManifest(directory = "."): Promise<void> 
   const pkg = JSON.parse(old);
   if (!pkg || typeof pkg.name !== "string" || typeof pkg.version !== "string")
     throw new Error("the plugin package.json must declare a name and version");
-  const entry = resolveExtensionEntry(dir, { version: pkg.version, main: pkg.main, exports: pkg.exports });
+  const entry = resolveExtensionEntry(dir, { version: pkg.version, main: pkg.main, exports: pkg.exports, imports: pkg.imports }, "factory");
   const { default: factory } = await import(pathToFileURL(entry).href);
   if (typeof factory !== "function") throw new Error("the plugin entry must export a default factory");
   const coreVersion = pkg.dependencies?.["@cotal-ai/core"] === undefined

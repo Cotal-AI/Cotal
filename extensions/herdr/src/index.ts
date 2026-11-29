@@ -1,9 +1,6 @@
-import type { PluginHost } from "@cotal-ai/core";
-import { herdrRuntimeProvider } from "./runtime.js";
+import { registry } from "@cotal-ai/core";
+import register from "./factory.js";
 
-export * as herdr from "./driver.js";
-export { HerdrRuntime, herdrRuntimeProvider, privateLauncher } from "./runtime.js";
+export * from "./factory.js";
 
-export default function registerHerdr(host: PluginHost): void {
-  host.register(herdrRuntimeProvider);
-}
+register({ contract: 1, register: (...providers) => registry.register(...providers) });

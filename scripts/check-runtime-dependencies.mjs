@@ -65,7 +65,7 @@ const COMPUTED_LOADS = new Map([
 ]);
 
 export function runtimeDependencyExemption(name, file, specifier) {
-  if (name === '@cotal-ai/connector-jcode' && file === 'dist/index.js' && specifier === 'tsx')
+  if (name === '@cotal-ai/connector-jcode' && file === 'dist/factory.js' && specifier === 'tsx')
     return 'The source-launch branch resolves the TypeScript loader; published dist selects host.js without evaluating that branch.';
   return undefined;
 }

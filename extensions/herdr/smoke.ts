@@ -10,7 +10,7 @@
  */
 import * as herdr from "./src/driver.js";
 import { HerdrRuntime, herdrRuntimeProvider, privateLauncher } from "./src/runtime.js";
-import registerHerdr from "./src/index.js";
+import registerHerdr from "./src/factory.js";
 import { registry } from "@cotal-ai/core";
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";

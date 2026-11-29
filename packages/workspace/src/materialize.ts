@@ -64,11 +64,18 @@ function exportedEntry(meta: InstalledExtensionPackage): string | undefined {
 }
 
 /**
- * Resolve the entry for both on-disk checks and import. Node allows `main` to omit the file
- * extension. Directory entries use their own main or index file. Keep the declared path when
- * neither resolves so the caller can report it as missing or unimportable.
+ * Resolve the entry for both on-disk checks and import. A declared package can select a private
+ * factory without changing its ordinary public import. Otherwise the root export or main applies.
+ * Keep a missing path so the caller can report it as missing or unimportable.
  */
-export function resolveExtensionEntry(dir: string, meta: InstalledExtensionPackage): string {
+export function resolveExtensionEntry(dir: string, meta: InstalledExtensionPackage, mode: "public" | "factory" = "public"): string {
+  if (mode === "factory" && meta.imports && typeof meta.imports === "object" && Object.hasOwn(meta.imports, "#cotal-plugin")) {
+    const target = (meta.imports as Record<string, unknown>)["#cotal-plugin"];
+    // The private entry must be a plain package-relative file, never another package or an escape.
+    if (typeof target !== "string" || !/^\.\/(?:[\w.-]+\/)*[\w.-]+\.m?js$/.test(target) || target.slice(2).split("/").some(part => part === "." || part === ".." || part.toLowerCase() === "node_modules"))
+      throw new Error("package imports #cotal-plugin must name a local JavaScript file");
+    return join(dir, target);
+  }
   const exported = exportedEntry(meta);
   const path = join(dir, exported ?? meta.main ?? "index.js");
   const entry = statSync(path, { throwIfNoEntry: false });
@@ -219,7 +226,7 @@ export function extensionRestartReason(entry: InstalledExtension, manager = fals
 
 async function loadFactory(ext: InstalledExtension, onDisk: InstalledExtensionPackage, advertised: ExtensionRef): Promise<void> {
   const { pkg } = ext;
-  const entry = resolveExtensionEntry(extensionPackageDir(pkg), onDisk);
+  const entry = resolveExtensionEntry(extensionPackageDir(pkg), onDisk, "factory");
   const declared = readPluginDeclaration(onDisk.cotal);
   if (!matchesInstalledPluginDeclaration(declared, ext))
     throw new Error(`the plugin declaration does not match the installed manifest. ${extensionReinstallAdvice(ext)}`);

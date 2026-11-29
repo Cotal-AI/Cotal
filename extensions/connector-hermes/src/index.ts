@@ -1,8 +1,6 @@
-import type { PluginHost } from "@cotal-ai/core";
-import { hermesConnector } from "./extension.js";
+import { registry } from "@cotal-ai/core";
+import register from "./factory.js";
 
-export * from "./extension.js";
+export * from "./factory.js";
 
-export default function registerHermes(host: PluginHost): void {
-  host.register(hermesConnector);
-}
+register({ contract: 1, register: (...providers) => registry.register(...providers) });

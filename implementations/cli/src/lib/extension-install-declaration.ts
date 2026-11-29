@@ -1,7 +1,8 @@
+import { statSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { registry } from "@cotal-ai/core";
 import {
-  BUILT_IN_PACKAGES, RESERVED_CONNECTOR_NAMES, cacheDeclaredServiceMetadata, extensionProvides, providedWords, readPluginDeclaration,
+  BUILT_IN_PACKAGES, RESERVED_CONNECTOR_NAMES, cacheDeclaredServiceMetadata, extensionPackageDir, extensionProvides, providedWords, readPluginDeclaration, resolveExtensionEntry,
   seededCommandsMismatch, type InstalledExtension, type InstalledExtensionPackage,
 } from "@cotal-ai/workspace";
 
@@ -25,6 +26,11 @@ export function declaredExtensionEntry(pkg: string, spec: string, metadata: Inst
       throw new Error(`${pkg} declares ${name}; that package shares process state with the CLI and cannot be a plugin dependency or peer`);
   }
   const declaration = readExtensionDeclaration(pkg, metadata.cotal);
+  // Validate the private entry selector without importing either entry.
+  if (metadata.imports && typeof metadata.imports === "object" && Object.hasOwn(metadata.imports, "#cotal-plugin")) {
+    const path = resolveExtensionEntry(extensionPackageDir(pkg), metadata, "factory");
+    if (!statSync(path, { throwIfNoEntry: false })?.isFile()) throw new Error(`${pkg} is missing its private factory entry`);
+  }
   for (const provided of declaration.provides) {
     for (const word of providedWords(provided)) {
       if (provided.kind === "connector" && RESERVED_CONNECTOR_NAMES.includes(word))

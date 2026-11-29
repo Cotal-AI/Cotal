@@ -21,6 +21,19 @@ try {
     }
   }
 
+  {
+    const cfg = track(freshCfg());
+    listNames(cfg);
+    const pkgDir = join(cfg, "cotal", "extensions", "node_modules", "@cotal-ai", "connector-hermes");
+    const metadata = JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf8"));
+    const factory = join(pkgDir, metadata.imports["#cotal-plugin"]);
+    const bytes = readFileSync(factory);
+    rmSync(factory);
+    const rep = cotal(cfg, ["ext", "seed", "--repair"]);
+    check("partial tear: --repair restores the private factory while the public entry still exists",
+      rep.status === 0 && existsSync(factory) && readFileSync(factory).equals(bytes), rep.stderr);
+  }
+
   // ── 2c. a check reads package.json once, so a failed read surfaces instead of reading as torn ─────
   {
     const cfg = track(freshCfg());

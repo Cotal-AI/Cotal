@@ -5,7 +5,7 @@
   "mutations": [
     {
       "name": "Jcode connector registers through the host",
-      "file": "extensions/connector-jcode/src/index.ts",
+      "file": "extensions/connector-jcode/src/factory.ts",
       "find": "  host.register(jcodeConnector);",
       "replace": "  void host;",
       "expectRed": "factory registers the Jcode connector"

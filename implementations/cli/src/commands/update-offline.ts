@@ -16,8 +16,13 @@ function damaged(entry: InstalledExtension, current: string, name: string | unde
     if (!isReleaseExtension(entry) || entry.spec === `${entry.pkg}@${current}`) return false;
     const meta = installedExtensionPackage(entry.pkg);
     if (!meta || meta.version !== current) return true;
-    const file = statSync(resolveExtensionEntry(extensionPackageDir(entry.pkg), meta), { throwIfNoEntry: false });
-    return !file?.isFile() || file.size === 0;
+    const dir = extensionPackageDir(entry.pkg);
+    const paths = new Set([resolveExtensionEntry(dir, meta)]);
+    if (meta.cotal !== undefined) paths.add(resolveExtensionEntry(dir, meta, "factory"));
+    return [...paths].some(path => {
+      const file = statSync(path, { throwIfNoEntry: false });
+      return !file?.isFile() || file.size === 0;
+    });
   } catch { return true; }
 }
 

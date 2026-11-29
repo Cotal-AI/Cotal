@@ -287,10 +287,15 @@ Publish your connector as an ESM npm package with a `version` and an entry in `m
 Use a connector name that is unique among installed connectors. The name `cotal` is reserved.
 Operators select your connector with `--harness`.
 
-Keep the entry free of registration side effects. Use the supplied `host` for every registration,
+Keep the factory entry free of registration side effects. Use the supplied `host` for every registration,
 including when the package has its own copy of core. The synchronous factory runs during
 manifest generation and first load. Keep it limited to building and registering providers.
 Start processes or open connections in the appropriate provider operations.
+
+If the package's public entry already registers providers when imported by another application,
+keep that entry and point the package's private `imports` key `#cotal-plugin` to a local JavaScript
+file, for example `./dist/factory.js`. Export the factory from that file. Cotal uses that entry for
+declared installs and activation, and otherwise looks for the factory in the root export or `main`.
 
 Build the entry and any launch artifacts before generating the declaration:
 

@@ -5,7 +5,7 @@
  */
 import * as tmux from "./src/driver.js";
 import { TmuxRuntime, tmuxRuntimeProvider } from "./src/runtime.js";
-import registerTmux from "./src/index.js";
+import registerTmux from "./src/factory.js";
 import { registry } from "@cotal-ai/core";
 import { execFileSync } from "node:child_process";
 import { readFileSync, statSync } from "node:fs";

@@ -16,7 +16,7 @@
  * Run: pnpm smoke:connector-bundle-text
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -28,19 +28,19 @@ const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 
 /** Each package whose bundles load into a long-running process, with how many bundles it emits. */
 const PACKAGES: ReadonlyArray<readonly [string, number]> = [
-  ["extensions/connector-claude-code", 6],
-  // index, host and the personal-session entry.
-  ["extensions/connector-codex", 3],
-  ["extensions/connector-hermes", 3],
-  ["extensions/connector-jcode", 3],
-  ["extensions/connector-opencode", 4],
-  ["extensions/pi", 2],
-  ["extensions/cmux", 1],
-  ["extensions/herdr", 1],
-  ["extensions/orca", 1],
-  ["extensions/tmux", 1],
+  ["extensions/connector-claude-code", 7],
+  // Public entry, factory, host and the personal-session entry.
+  ["extensions/connector-codex", 4],
+  ["extensions/connector-hermes", 4],
+  ["extensions/connector-jcode", 4],
+  ["extensions/connector-opencode", 5],
+  ["extensions/pi", 3],
+  ["extensions/cmux", 2],
+  ["extensions/herdr", 2],
+  ["extensions/orca", 2],
+  ["extensions/tmux", 2],
 ];
-const EXPECTED_BUNDLES = 25;
+const EXPECTED_BUNDLES = 35;
 
 /** A step that copies one of connector-core's prebuilt docs data files beside the bundles. It emits
  *  no JavaScript, so it is neither a bundle nor a way for another bundler to slip in. */
@@ -83,12 +83,23 @@ scope.dispose();
 for (const { kind, name } of refs) assert(!registry.has(kind, name));
 `;
 
+const importPublic = `
+import assert from 'node:assert/strict';
+const [pkg, expected] = process.argv.slice(1);
+const { registry } = await import('@cotal-ai/core');
+const refs = JSON.parse(expected);
+for (const { kind, name } of refs) assert(!registry.has(kind, name));
+await import(pkg);
+for (const { kind, name } of refs) assert(registry.has(kind, name), kind + '/' + name);
+`;
+
 function verifyPack(pkgDir: string): void {
   const scratch = mkdtempSync(join(tmpdir(), "cotal-packed-plugin-"));
   try {
     const dir = extractTarball(packPackage(join(repoRoot, pkgDir), scratch), scratch);
     const file = join(dir, "package.json");
-    const declaration = JSON.parse(readFileSync(file, "utf8")).cotal;
+    const pkg = JSON.parse(readFileSync(file, "utf8"));
+    const declaration = pkg.cotal;
     const core = JSON.parse(readFileSync(join(repoRoot, "packages/core/package.json"), "utf8")).version;
     check(`${pkgDir} ships metadata for its bundled core`, declaration?.core === core && declaration.contract === 1);
     const refs = declaration.provides.map(({ kind, name }: { kind: string; name: string }) => ({ kind, name }));
@@ -97,11 +108,18 @@ function verifyPack(pkgDir: string): void {
       execFileSync(process.execPath, args, { cwd: scratch, env, stdio: ["ignore", "ignore", "inherit"] });
     };
     const url = (path: string): string => pathToFileURL(path).href;
-    node(["--input-type=module", "-e", importPacked, url(join(repoRoot, "packages/core/dist/index.js")), url(join(dir, "dist/index.js")), JSON.stringify(refs)]);
+    node(["--input-type=module", "-e", importPacked, url(join(repoRoot, "packages/core/dist/index.js")), url(join(dir, pkg.imports["#cotal-plugin"])), JSON.stringify(refs)]);
     check(`${pkgDir} packs a working, inert factory without node_modules`, !existsSync(join(dir, "node_modules")));
     node([join(repoRoot, "bin/dist/cotal.js"), "ext", "manifest", dir]);
     const regenerated = JSON.parse(readFileSync(file, "utf8")).cotal;
     check(`${pkgDir} build and CLI declarations match`, JSON.stringify(regenerated) === JSON.stringify(declaration), regenerated);
+    // The app and the published package resolve the app's ordinary core peer through npm layout.
+    const scope = join(scratch, "node_modules", "@cotal-ai");
+    mkdirSync(scope, { recursive: true });
+    symlinkSync(join(repoRoot, "packages/core"), join(scope, "core"), "junction");
+    renameSync(dir, join(scope, pkg.name.split("/")[1]));
+    node(["--input-type=module", "-e", importPublic, pkg.name, JSON.stringify(refs)]);
+    check(`${pkgDir} public import registers into the app's core`, true);
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }

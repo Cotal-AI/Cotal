@@ -27,7 +27,7 @@ const BUNDLED_MESH_AGENT_ARTIFACTS = [
   "extensions/connector-hermes/plugin/cotal/_sidecar/standalone.cjs",
   "extensions/connector-jcode/dist/host.js",
   "extensions/connector-opencode/dist/plugin/index.js",
-  "extensions/pi/dist/index.js",
+  "extensions/pi/dist/factory.js",
   "extensions/pi/dist/standalone.js",
 ] as const;
 

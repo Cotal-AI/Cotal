@@ -418,13 +418,14 @@ export async function installExtensionSet(
       const dir = extensionPackageDir(request.pkg);
       if (opts?.checkCoreVersion) {
         if (meta.cotal === undefined) assertLegacyExtensionCorePeer(request.pkg, meta);
-        else checkPluginCore(request.pkg, meta, readExtensionDeclaration(request.pkg, meta.cotal), resolveExtensionEntry(dir, meta));
+        else checkPluginCore(request.pkg, meta, readExtensionDeclaration(request.pkg, meta.cotal), resolveExtensionEntry(dir, meta, "factory"));
       }
       await rebuildLegacyCandidate(request.pkg, meta, npmPrefix, cacheOnly, false, originalConfig ?? null).finally(() => {
         if (existsSync(mutationPath)) stage.retain();
       });
       if (interrupted) throw new ExtensionAddInterrupted(request.pkg);
-      const entry = resolveExtensionEntry(dir, installedExtensionPackage(request.pkg) ?? meta);
+      const installed = installedExtensionPackage(request.pkg) ?? meta;
+      const entry = resolveExtensionEntry(dir, installed, installed.cotal === undefined ? "public" : "factory");
       if (!existsSync(entry)) {
         const path = codeSpan(`./${oneLine(relative(dir, entry).split(sep).join("/"))}`);
         const message = `the installed npm package ${oneLine(request.pkg)} is missing its entry ${path}.`;

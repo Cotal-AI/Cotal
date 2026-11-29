@@ -141,7 +141,14 @@ export function operatorInstallDiffers(entry: InstalledExtension, generation: st
   if (installed.version !== generation) return `installed at ${installed.version}, not ${generation}`;
   const declarationProblem = installedDeclarationDiffers(entry, installed, generation);
   if (declarationProblem) return declarationProblem;
-  const path = resolveExtensionEntry(extensionPackageDir(entry.pkg), installed);
+  const dir = extensionPackageDir(entry.pkg);
+  const publicPath = resolveExtensionEntry(dir, installed);
+  const path = installed.cotal === undefined ? publicPath : resolveExtensionEntry(dir, installed, "factory");
+  if (path !== publicPath) {
+    const wrapper = statSync(publicPath, { throwIfNoEntry: false });
+    if (!wrapper?.isFile()) return "entry file is missing";
+    if (wrapper.size === 0) return "entry file is empty";
+  }
   const file = statSync(path, { throwIfNoEntry: false });
   if (!file?.isFile()) return "entry file is missing";
   if (file.size === 0) return "entry file is empty";

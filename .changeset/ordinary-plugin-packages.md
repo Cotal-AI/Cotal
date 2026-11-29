@@ -23,5 +23,6 @@
 Cotal installs plugins with a `cotal` declaration without linking them to the CLI's copy of core.
 
 Existing third-party plugins without a declaration keep their shared-peer links and self-registration.
+First-party connector and runtime packages still register providers when another application imports them.
 To opt into the factory contract, export a default registration factory and generate the declaration
 with `cotal ext manifest`. ACP, Linear and the web dashboard ship with the CLI.

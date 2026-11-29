@@ -1011,7 +1011,12 @@ function verifyOperatorInstalled(pkg: string, generation: string): void {
 /** The package's resolved entry file exists on disk. Used to
  *  detect a torn install where package.json survived a partial npm copy but the built dist did not. */
 function entryPresent(pkg: string, installed: InstalledExtensionPackage): boolean {
-  return existsSync(resolveExtensionEntry(extensionPackageDir(pkg), installed));
+  const dir = extensionPackageDir(pkg);
+  const entry = resolveExtensionEntry(dir, installed);
+  if (!existsSync(entry)) return false;
+  if (installed.cotal === undefined) return true;
+  const factory = resolveExtensionEntry(dir, installed, "factory");
+  return factory === entry || existsSync(factory);
 }
 
 /** A seeded built-in's install on disk. It is intact only with a package.json carrying a version AND

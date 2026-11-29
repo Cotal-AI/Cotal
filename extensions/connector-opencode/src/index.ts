@@ -1,8 +1,6 @@
-import type { PluginHost } from "@cotal-ai/core";
-import { opencodeConnector } from "./extension.js";
+import { registry } from "@cotal-ai/core";
+import register from "./factory.js";
 
-export * from "./extension.js";
+export * from "./factory.js";
 
-export default function registerOpenCode(host: PluginHost): void {
-  host.register(opencodeConnector);
-}
+register({ contract: 1, register: (...providers) => registry.register(...providers) });

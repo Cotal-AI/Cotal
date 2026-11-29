@@ -1,9 +1,6 @@
-import type { PluginHost } from "@cotal-ai/core";
-import { jcodeConnector } from "./extension.js";
+import { registry } from "@cotal-ai/core";
+import register from "./factory.js";
 
-export * from "./extension.js";
-export { JCODE_READINESS_TIMEOUT_MS } from "./readiness-bound.js";
+export * from "./factory.js";
 
-export default function registerJcode(host: PluginHost): void {
-  host.register(jcodeConnector);
-}
+register({ contract: 1, register: (...providers) => registry.register(...providers) });

@@ -1,10 +1,6 @@
-import type { PluginHost } from "@cotal-ai/core";
-import { claudeConnector } from "./extension.js";
-import { claudeSetupProvider } from "./setup.js";
+import { registry } from "@cotal-ai/core";
+import register from "./factory.js";
 
-export * from "./setup.js";
-export * from "./extension.js";
+export * from "./factory.js";
 
-export default function registerClaude(host: PluginHost): void {
-  host.register(claudeConnector, claudeSetupProvider);
-}
+register({ contract: 1, register: (...providers) => registry.register(...providers) });

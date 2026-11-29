@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { commitPlugin, LAUNCH_MATERIAL_ENV, readLaunchMaterial, registry, stagePlugin } from "@cotal-ai/core";
 import { configFromEnv, controlFromEnv, cotalToolSpecs, DeltaMergedSource, EventWal } from "@cotal-ai/connector-core";
 import { z } from "zod";
-import registerJcode, { jcodeConnector, listJcodeModels, JCODE_READINESS_TIMEOUT_MS } from "../src/index.js";
+import registerJcode, { jcodeConnector, listJcodeModels, JCODE_READINESS_TIMEOUT_MS } from "../src/factory.js";
 import { createJcodeMapper } from "../src/agui-map.js";
 /** The unit a record mapped to, or `null`: a turn the mapper opens no run for maps to none. */
 const unitOf = <U extends { runId: string }>(r: U | { turn: true } | null): U | null => (r !== null && "runId" in r ? r : null);

@@ -409,6 +409,7 @@ export interface InstalledExtensionPackage {
   main: string | undefined;
   cotal?: unknown;
   exports?: unknown;
+  imports?: unknown;
   dependencies?: Record<string, string>;
   peerDependencies?: Record<string, string>;
 }
@@ -446,6 +447,7 @@ export function installedExtensionPackage(pkg: string): InstalledExtensionPackag
     main: typeof main === "string" && main ? main : undefined,
     ...(meta.cotal === undefined ? {} : { cotal: meta.cotal }),
     ...(meta.exports === undefined ? {} : { exports: meta.exports }),
+    ...(meta.imports === undefined ? {} : { imports: meta.imports }),
     ...(meta.dependencies === undefined ? {} : { dependencies: meta.dependencies as Record<string, string> }),
     ...(meta.peerDependencies === undefined ? {} : { peerDependencies: meta.peerDependencies as Record<string, string> }),
   };

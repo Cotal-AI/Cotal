@@ -98,6 +98,12 @@ async function entryResolution() {
     [{ ".": { default: "./export.js", import: "./entry" } }, "export.js"], [{ ".": { node: { require: "./entry" }, default: "./export.js" } }, "export.js"],
     [{ "./import": "./export.js" }, "entry"], ["./dist", "dist/index.js"], ["./export", "export"],
   ] as const) assert.equal(resolveExtensionEntry(dir, { ...meta, exports }), join(dir, expected));
+  const split = { ...meta, cotal: { contract: 1 }, imports: { "#cotal-plugin": "./dist/factory.js" } };
+  assert.equal(resolveExtensionEntry(dir, split, "factory"), join(dir, "dist/factory.js"));
+  assert.equal(resolveExtensionEntry(dir, split), join(dir, "entry"));
+  for (const target of ["./../factory.js", "./dist/../factory.js", "other-package", "./node_modules/foo.js", { import: "./dist/factory.js" }]) {
+    assert.throws(() => resolveExtensionEntry(dir, { ...split, imports: { "#cotal-plugin": target } }, "factory"), /must name a local JavaScript file/);
+  }
 }
 
 async function metadataPolicy() {

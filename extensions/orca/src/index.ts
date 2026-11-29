@@ -1,9 +1,6 @@
-import type { PluginHost } from "@cotal-ai/core";
-import { orcaRuntimeProvider } from "./runtime.js";
+import { registry } from "@cotal-ai/core";
+import register from "./factory.js";
 
-export * as orca from "./driver.js";
-export { OrcaRuntime, orcaRuntimeProvider } from "./runtime.js";
+export * from "./factory.js";
 
-export default function registerOrca(host: PluginHost): void {
-  host.register(orcaRuntimeProvider);
-}
+register({ contract: 1, register: (...providers) => registry.register(...providers) });
