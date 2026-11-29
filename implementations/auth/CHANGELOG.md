@@ -1,5 +1,19 @@
 # @cotal-ai/auth
 
+## 0.185.2
+
+### Patch Changes
+
+- 05dcb02: Version 0.185.1 made `resolvePluginChannelState` required for `authorizeDelegatedUserIntentAdmission` and on `AuthServiceHandle`, so pass the method from the owning auth service when calling admission directly.
+- af53dea: Report why a computer could not start a Manager for a space and which action can help, without sending private diagnostics.
+- Updated dependencies [4e0a555]
+- Updated dependencies [109b352]
+- Updated dependencies [5d4ad53]
+- Updated dependencies [003db70]
+  - @cotal-ai/workspace@0.185.2
+  - @cotal-ai/core@0.185.2
+  - @cotal-ai/lang@0.185.2
+
 ## 0.185.1
 
 ### Patch Changes

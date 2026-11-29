@@ -989,10 +989,8 @@ A registration this account cannot read due to its permissions is not treated as
 Restore read access to the file and retry the command. `space forget` keeps the file and the selection.
 If a directory occupies a registration or prepared record path, `space forget` refuses without
 removing it. Move the directory aside to an unused path, then restore the record if you have a backup.
-A registry directory that exists but cannot be read, such as one without read permission or a
-regular file in its place, refuses the same way, naming the directory, and `meshes` gives the read
-error. Only an absent directory is an empty registry. The folder of prepared spaces,
-`~/.cotal/prepared`, refuses the same way when it exists and cannot be read, on every command that
+If permissions prevent this account from listing the registry directory, restore access to list and enter it. Commands that need the listing refuse with `PERMISSION_DENIED` and keep the registrations. A regular file in place of the directory still gives a schema error. Only an absent directory is an empty registry. The folder of prepared spaces,
+`~/.cotal/prepared`, also refuses when it exists and cannot be read, on every command that
 reads it, such as `space`, `space create`, `use <name>` and `up`. A file in its place is named as
 `<path> is a file, not a folder`, with an `mv` command that quotes both paths when the shell would
 otherwise split or expand them. A record in it that does not parse
@@ -1329,7 +1327,8 @@ then `cotal down --yes`, which kills a member that does not exit, and `cotal up`
 
 A recorded connector seed failure makes setup incomplete, even when the installed extension
 versions match. The `Connector setup` row names the package and phase. Next shows the recorded
-cause before `cotal ext seed --repair` instead of suggesting startup or sign-in. The same guidance
+cause before `cotal ext seed --repair` instead of suggesting startup or sign-in. If invalid preferences
+also block repair, Next tells you which preferences file to fix before running it. The same guidance
 appears in `hints` in JSON. Reading a recorded seed failure does not change the report's exit
 status, and status neither repairs nor clears the record. If the seed cursor cannot be read,
 status names the file in an `EXTENSIONS_UNREADABLE` warning and reports a partial read.
@@ -1426,6 +1425,7 @@ sibling as proof that the component serves. It prints one of `serving`, `absent`
 `refused` for each component and exits `0`, `1`, `2`, or `3` respectively (the highest observed
 state wins). The optional dashboard prints `not-installed` when its extension is not installed,
 or `not-started` when it is installed but has no process record or unsettled owned instance. Both exit `0`.
+If this account lacks read access to a registration file, the target row reports `PERMISSION_DENIED` and names the file. Malformed registration data reports `SCHEMA_INVALID`. Both refuse the component check with exit 3.
 The component pass uses the same selected space as the report above it. A trailing slash in the
 broker URL does not change which startup records the pass reads.
 That exit replaces the report's own, so a partial report followed by a clean pass exits 0:
