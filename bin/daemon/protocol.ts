@@ -20,6 +20,7 @@ import { normalizeIdpUrl } from "@cotal-ai/auth";
 import type { UnconfirmedConversation } from "@cotal-ai/workspace";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES } from "./endpoint.js";
 import type { AgentAppRequest, AgentAppResult } from "./desktop-agent-apps.js";
+import type { ManagerStartFailureCode } from "./manager-start-failure.js";
 
 const DAEMON_OPS = ["agent-apps", "agent-app-install", "agent-app-sign-in", "update-settings", "update-check", "name", "daemon-stop", "space-recover", "space-intent", "agent-stop", "agent-terminal", "status", "status-watch", "spaces", "manager-start", "manager-status", "manager-repair-cleanup", "managers-stop", "managers-prepare-restart", "managers-abort-restart", "connectors-repair", "login-start", "login-cancel", "logout", "connect-check", "register", "service-connect", "service-disconnect", "service-status"] as const;
 type DaemonOp = (typeof DAEMON_OPS)[number];
@@ -188,6 +189,8 @@ export interface HostedManager {
   readonly lastExit?: string;
   readonly logError?: string;
   readonly connection?: ManagerConnection;
+  /** Why this Manager has not started, as the stable code the account report also carries. Absent while it runs. */
+  readonly startupFailure?: ManagerStartFailureCode;
 }
 
 /** What a person needs to approve the sign-in, and when the code stops working. */

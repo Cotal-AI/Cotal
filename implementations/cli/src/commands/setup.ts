@@ -302,7 +302,7 @@ async function runSkillsOnly(): Promise<void> {
 function destinationOf(value: string): Destination {
   if (value === "local" || value === "self-hosted") return value;
   if (value === "cloud")
-    throw new CommandFailure("refused", "UNSUPPORTED", "setup has no separate Cloud destination: a Cloud space is set up as a registered space", { remedy: "sign in with `cotal login`, which registers your Cloud spaces here (`cotal space` lists them), then run `cotal setup --destination self-hosted --space <name>`" });
+    throw new CommandFailure("refused", "UNSUPPORTED", "setup has no separate Cloud destination: a Cloud space is set up as a registered space", { remedy: "`cotal space` lists registered spaces. If your Cloud space is missing, sign in with `cotal login`. In your original setup command, replace `--destination cloud` with `--destination self-hosted`, use `--space <name>` for the registered space, and keep your other options. For scripted setup, include `--harness <connector>` and `--project <dir>` if missing" });
   throw localDiagnostic(usage(`--destination ${value} is not a destination: pass local or self-hosted`));
 }
 
@@ -756,6 +756,18 @@ async function prepare(plan: SetupPlan, opts: { demo: boolean; interactive: bool
   if (narrate) await offerGlobalInstall(!opts.interactive);
 
   const failed = actions.failed ?? null;
+  const problems: Problem[] = [
+    ...(candidate.missing.length > 0
+      ? [{ message: candidate.unavailable ? `${candidate.value} is unavailable, so its own setup did not run` : `${candidate.value} needs ${candidate.missing.join(", ")} on PATH, so its own setup did not run`, remedy: `install or repair ${candidate.missing.join(", ")}, then run the same setup again` }]
+      : failed
+        ? [{ message: `${failed.title} did not finish (${failed.message})`, remedy: "fix it, then run the same setup again" }]
+        : []),
+    ...clients.problems,
+    ...runtimes.problems,
+  ];
+  const partial = problems.length === 0
+    ? undefined
+    : { message: `${problems.map((x) => x.message).join("; ")}; the rest is saved`, remedy: [...new Set(problems.map((x) => x.remedy))].join("; ") };
   const local = inputs.destination === "local" && spaceState !== "started";
   const launcher = opts.presentation === "json" ? displayCmd() : setupLauncher();
   const startup: SetupStartup = { requested: opts.start, requestedManagerInstanceId: opts.managerInstanceId ?? null, state: "not-requested", stackAttempted: false, stack: null, agent: null, joinedAt: null, failure: null };
@@ -770,22 +782,10 @@ async function prepare(plan: SetupPlan, opts: { demo: boolean; interactive: bool
     runtimes: runtimes.rows,
     written,
     startup,
-    next: candidate.missing.length > 0
-      ? { command: `install or repair ${candidate.missing.join(", ")}, then run the same setup again`, cwd: inputs.project }
+    next: partial
+      ? { command: partial.remedy, cwd: process.cwd() }
       : local ? { command: `${launcher} up`, cwd: inputs.project } : { command: `${launcher} spawn --space ${inputs.space}${opts.managerInstanceId ? ` --on ${opts.managerInstanceId}` : ""}`, cwd: null },
   };
-  const problems: Problem[] = [
-    ...(candidate.missing.length > 0
-      ? [{ message: candidate.unavailable ? `${candidate.value} is unavailable, so its own setup did not run` : `${candidate.value} needs ${candidate.missing.join(", ")} on PATH, so its own setup did not run`, remedy: `install or repair ${candidate.missing.join(", ")}, then run the same setup again` }]
-      : failed
-        ? [{ message: `${failed.title} did not finish (${failed.message})`, remedy: "fix it, then run the same setup again" }]
-        : []),
-    ...clients.problems,
-    ...runtimes.problems,
-  ];
-  const partial = problems.length === 0
-    ? undefined
-    : { message: `${problems.map((x) => x.message).join("; ")}; the rest is saved`, remedy: [...new Set(problems.map((x) => x.remedy))].join("; ") };
   if (partial && opts.start) startup.state = "preparation-incomplete";
   let start = opts.start && partial === undefined;
   if (!partial && !opts.start && !opts.configureOnly && opts.interactive) {

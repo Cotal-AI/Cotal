@@ -25,7 +25,7 @@ A terminal that reports 0 columns gets the splash, questions and notes drawn for
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--destination` | asked | `local`: a space this machine starts. `self-hosted`: a space registered here that runs on a server, including a Cloud space `cotal login` discovered. The flag value `cloud` is refused before anything is written or contacted, because the Cloud sign-in needs a terminal. The refusal names the scripted route: `cotal login`, then `--destination self-hosted --space <name>`. |
+| `--destination` | asked | `local`: a space this machine starts. `self-hosted`: a space registered here that runs on a server, including a Cloud space `cotal login` discovered. The flag value `cloud` is refused before anything is written or contacted, because the Cloud sign-in needs a terminal. If the space is missing from `cotal space`, sign in with `cotal login`. In the original setup command, change the destination to `self-hosted`, name the registered space with `--space`, and keep the other options. |
 | `--harness`, `-H` | asked | The connector your agents run in. Setup runs its own setup actions and records it as the space's `harness` preference, so `cotal spawn` in the space launches it. When you have no `harness` preference of your own, it becomes yours too. |
 | `--runtime` | asked; none in a script | A runtime to set up besides the built-in `pty`: `tmux`, `cmux`, `orca`, `herdr` or an installed third-party one. Repeat it for each. |
 | `--project` | asked | The project folder: the space's root, whose `.cotal/agents` holds its personas. For a local space, `--yes` creates missing directories with private permissions. Otherwise a script's folder must exist. A terminal offers to create it. |
@@ -112,8 +112,9 @@ skills. When you have no `harness` preference of your own, setup also records th
 yours, so a space you prepare later with `space create` uses it. A value you already set stays.
 A preferences folder another account could write is refused with `PERMISSION_DENIED`, exit 2, before
 anything is written (see [Preferences](config.mdx#preferences)).
-When an application executable is missing, the next step is to install or repair it and rerun setup.
-Otherwise, the result names the next command: `cotal up` in the project for a local space, or
+If application, client or runtime preparation is incomplete, the next step explains what to repair.
+When it asks you to repeat setup, run the original command from the same folder so relative paths still work.
+After successful preparation, the result names the next command: `cotal up` in the project for a local space, or
 `cotal spawn --space <name>`. `--json` writes one envelope whose `result.written` lists the setup
 writes Cotal records. For Codex, this includes new or content-changed marketplace files, Codex
 configuration, and cached plugin files. The receipt does not inventory every write made by
@@ -430,6 +431,16 @@ owned by another Cotal home stays unchanged, while an independent Codex marketpl
 During `cotal update --self`, Cotal reports that it skipped a Claude refresh owned by another Cotal home.
 It leaves that registration unchanged and continues the CLI upgrade and the other refreshes.
 
+
+### First-use connector setup
+
+When no newer release is available, a manual `cotal update --self` without a mesh selector leaves
+built-in connector setup to the first command that needs it. This applies only if no installation
+under your account has recorded connector state, no harness registration or daemon is recorded,
+no update recovery is pending, and automatic connector seeding is enabled. Choosing a different npm
+prefix does not make an existing setup fresh. On an npm installation, first-use connector setup does
+not print internal store paths. Later migrations and repairs, and explicit `cotal ext seed` writes,
+still report their destinations.
 
 ### Manager continuity
 
