@@ -530,8 +530,7 @@ the folder's space is prepared and has not started. With an explicit selection, 
 `--space <name>` and `cotal use --clear`. In `use --json`, `folder` identifies the local folder's
 space without changing the selection. `cotal space` and `cotal status` mark the folder as the target
 only when no explicit selection overrides it.
-If `use <space>` cannot read the prepared-space records it needs to identify the folder's space,
-it refuses with `SCHEMA_INVALID`, exit 1, and keeps the saved selection.
+If `use <space>` cannot list the prepared spaces folder, it keeps the saved selection. A permission denial exits 2 with `PERMISSION_DENIED`. A file where the directory belongs exits 1 with `SCHEMA_INVALID`.
 A selection that names a space no longer registered is reported with a
 `SELECTION_NOT_REGISTERED` warning by `use` and `space`, and stays until `use` changes it.
 Bare `use` refuses with `SCHEMA_INVALID`, exit 1, if the saved selection is empty or unreadable.
@@ -990,8 +989,7 @@ Restore read access to the file and retry the command. `space forget` keeps the 
 If a directory occupies a registration or prepared record path, `space forget` refuses without
 removing it. Move the directory aside to an unused path, then restore the record if you have a backup.
 If permissions prevent this account from listing the registry directory, restore access to list and enter it. Commands that need the listing refuse with `PERMISSION_DENIED` and keep the registrations. A regular file in place of the directory still gives a schema error. Only an absent directory is an empty registry. The folder of prepared spaces,
-`~/.cotal/prepared`, also refuses when it exists and cannot be read, on every command that
-reads it, such as `space`, `space create`, `use <name>` and `up`. A file in its place is named as
+`~/.cotal/prepared`, also requires access to list and enter it. If that access is denied, commands that need the listing report `PERMISSION_DENIED` and keep the prepared records. Restoring access makes the spaces visible again. A file in its place is named as
 `<path> is a file, not a folder`, with an `mv` command that quotes both paths when the shell would
 otherwise split or expand them. A record in it that does not parse
 or is not a prepared space record refuses only a command about the space its file is named for, such
