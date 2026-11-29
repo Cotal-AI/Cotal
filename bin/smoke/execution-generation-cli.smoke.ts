@@ -10,6 +10,7 @@ import { describeExecutionGeneration, retainExecutionGeneration, writeExecutionD
 if (!["linux", "darwin"].includes(process.platform)) {
   console.log("execution generation CLI: retained execution is unsupported on this platform");
 } else {
+  process.env.DO_NOT_TRACK = "1";
   const repo = join(import.meta.dirname, "../.."), scratch = realpathSync.native(mkdtempSync(join(tmpdir(), "execution-cli-")));
   const installed = join(scratch, "prefix/lib/node_modules/cotal-ai"), source = join(scratch, "source/cotal-ai");
   try {
