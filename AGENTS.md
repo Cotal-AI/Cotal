@@ -177,6 +177,9 @@ endpoint methods; those go into `core`, generalized.
 
 ## Conventions
 
+- **Updates must not disrupt running work.** Do not ship an update path that stops, restarts, or
+ disconnects a running workload, loses accepted work, or requires a person to intervene. Verify
+ the replacement before retiring the old owner and report any component that still runs the old release.
 - **Never fix an issue you could not reproduce.** Reproduce the failure (live, not just in
 reasoning or a unit simulation) before writing a fix; the repro is also the only proof the
 fix works. If you can't reproduce it, report that and stop, don't ship a guess.
