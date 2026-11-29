@@ -254,7 +254,7 @@ async function checkRenamedManagerInstall(): Promise<void> {
   const priorHome = process.env.COTAL_HOME;
   process.env.COTAL_HOME = join(root, "updater");
   try {
-    const own = stage("own"), foreign = stage("foreign"), generated = stage("generated");
+    const own = stage("own"), foreign = stage("foreign"), generated = stage("generated"), nodeOptions = stage("node-options");
     const generationId = "0123456789abcdef0123456789abcdef";
     const logicalPkg = join(generated.prefix, "lib/node_modules/cotal-ai");
     const retained = join(generated.prefix, "lib/.cotal-generations", generationId, "cotal-ai");
@@ -265,7 +265,8 @@ async function checkRenamedManagerInstall(): Promise<void> {
     mkdirSync(dirname(current), { recursive: true });
     cpSync(retained, current, { recursive: true, verbatimSymlinks: true });
     const generatedMapping = join(retained, "node_modules", archPackage, ptyFile);
-    const alias = join(root, "alias"), aliasEntry = join(alias, "lib/node_modules/cotal-ai/dist/cotal.js");
+    mkdirSync(join(root, "links"), { mode: 0o700 });
+    const alias = join(root, "links", "alias"), aliasEntry = join(alias, "lib/node_modules/cotal-ai/dist/cotal.js");
     symlinkSync(own.prefix, alias);
     const space = `mapped-manager-install-${process.pid}`, port = await freePort(), server = `nats://127.0.0.1:${port}`;
     const project = join(root, "project");
@@ -278,8 +279,12 @@ async function checkRenamedManagerInstall(): Promise<void> {
     const releaseBroker = teardownOnSignal(broker, store);
     try {
       await awaitBrokerReady(() => isReachable(server), { servers: server, attempts: 50, delayMs: 100 });
-      for (const [entry, mapping, mode] of [[foreign.entry, foreign.mapping, "foreign"], [generated.entry, generatedMapping, "generation"], [aliasEntry, own.mapping, "local"]] as const) {
-        const child = spawn(process.execPath, [entry, "supervise", "--space", space, "--server", server], { cwd: project, env, stdio: ["ignore", "pipe", "pipe"] });
+      for (const [entry, mapping, mode] of [
+        [foreign.entry, foreign.mapping, "plain"], [generated.entry, generatedMapping, "generation"],
+        [aliasEntry, own.mapping, "alias"], [nodeOptions.entry, nodeOptions.mapping, "node-options"],
+      ] as const) {
+        const childEnv = mode === "node-options" ? { ...env, NODE_OPTIONS: "--no-warnings" } : env;
+        const child = spawn(process.execPath, [entry, "supervise", "--space", space, "--server", server], { cwd: project, env: childEnv, stdio: ["ignore", "pipe", "pipe"] });
         const releaseChild = teardownOnSignal(child);
         let output = "";
         child.stdout.on("data", chunk => { output += chunk; });
@@ -301,7 +306,7 @@ async function checkRenamedManagerInstall(): Promise<void> {
             return stable;
           };
           assert.ok(await settled(), `real Manager mapped its own PTY dependency: ${output}`);
-          if (mode === "foreign" || mode === "generation") {
+          if (mode === "plain" || mode === "generation") {
             if (mode === "generation") {
               assert.deepEqual(localUpdateManagers({ space }, own.entry), [], "a self-updated foreign Manager does not block while its launch entry resolves");
               assert.equal(supervisorMayServe(space, generated.entry), true, "the logical entry establishes custody before the move");
@@ -322,9 +327,16 @@ async function checkRenamedManagerInstall(): Promise<void> {
               rmdirSync(dirname(elsewhere));
               rmdirSync(dirname(dirname(elsewhere)));
             }
-            const prefix = mode === "foreign" ? foreign.prefix : generated.prefix;
+            const prefix = mode === "plain" ? foreign.prefix : generated.prefix;
             renameSync(prefix, `${prefix}.moved`);
-            if (mode === "generation") {
+            if (mode === "plain") {
+              const movedPrefix = `${prefix}.moved`;
+              const installed = join(movedPrefix, "lib/node_modules/cotal-ai");
+              const updater = join(movedPrefix, "lib/.cotal-generations", generationId, "cotal-ai");
+              mkdirSync(dirname(updater), { recursive: true });
+              cpSync(installed, updater, { recursive: true, verbatimSymlinks: true });
+              await checkRenamedPlainUpdate({ entry: join(updater, "dist/cotal.js"), space, project, env, pid: child.pid! });
+            } else {
               mkdirSync(prefix);
               assert.throws(() => localUpdateManagers({ space }, own.entry), new RegExp(`local Manager continuity cannot be established: Manager pid ${child.pid}`), "a directory at the old prefix is not inferred as a rename");
               assert.throws(() => supervisorMayServe(space, own.entry), new RegExp(`supervise pid ${child.pid}`), "the target check also leaves an unproved move unresolved");
@@ -334,19 +346,19 @@ async function checkRenamedManagerInstall(): Promise<void> {
             if (mode === "generation") {
               const moved = (path: string) => join(`${prefix}.moved`, relative(prefix, path));
               assert.ok(!existsSync(entry) && mapped(moved(mapping)), "the old launch path is gone and the native mapping points to the renamed prefix");
-              assert.equal(supervisorMayServe(space, own.entry), false, "the renamed foreign installation adds no custody for this space");
-              assert.equal(supervisorMayServe(`${space}-other`, moved(entry)), false, "the renamed supervisor does not count for another space");
-              for (const installedEntry of [moved(entry), moved(join(retained, "dist/cotal.js")), moved(join(current, "dist/cotal.js"))]) {
-                assert.equal(supervisorMayServe(space, installedEntry), true, "the renamed installation retains custody through either entry and across generations");
-                assert.ok(localUpdateManagers({ space }, installedEntry).some(manager => manager.pid === child.pid), "install-wide discovery retains the same running Manager");
-              }
+              await checkRenamedGeneration({ space, pid: child.pid!, otherEntry: own.entry,
+                entries: [moved(entry), moved(join(retained, "dist/cotal.js")), moved(join(current, "dist/cotal.js"))] });
             }
-          } else {
+          } else if (mode === "alias") {
             assert.ok(localUpdateManagers({ space }, own.entry).some(manager => manager.pid === child.pid), "a resolvable symlink into the installation retains Manager custody");
             renameSync(alias, `${alias}.moved`);
             assert.throws(() => localUpdateManagers({ space }, own.entry), new RegExp(`Manager pid ${child.pid}.*has no proven CLI entry`));
+          } else {
+            renameSync(nodeOptions.prefix, `${nodeOptions.prefix}.moved`);
+            assert.throws(() => supervisorMayServe(space, own.entry), new RegExp(`supervise pid ${child.pid}.*has no proven CLI entry`), "NODE_OPTIONS leaves the mapped supervisor unproven");
           }
           assert.equal(process.kill(child.pid!, 0), true, "the census never stops a Manager");
+          if (mode === "generation") await checkMappedManagerLifetime(child.pid!, space, own.entry);
         } finally { await killAndAwaitExit(child); releaseChild(); }
       }
     } finally { await killAndAwaitExit(broker); releaseBroker(); }
@@ -354,6 +366,90 @@ async function checkRenamedManagerInstall(): Promise<void> {
     if (priorHome === undefined) delete process.env.COTAL_HOME;
     else process.env.COTAL_HOME = priorHome;
     rmSync(root, { recursive: true, force: true });
+  }
+}
+
+async function checkRenamedGeneration({ space, pid, otherEntry, entries }: {
+  space: string; pid: number; otherEntry: string; entries: readonly [string, ...string[]];
+}): Promise<void> {
+  const { localUpdateManagers } = await import("../src/lib/update-managers.js");
+  const { supervisorMayServe } = await import("../src/lib/manager-proc.js");
+  assert.equal(supervisorMayServe(space, otherEntry), false, "the renamed foreign installation adds no custody for this space");
+  assert.equal(supervisorMayServe(`${space}-other`, entries[0]), false, "the renamed supervisor does not count for another space");
+  for (const entry of entries) {
+    assert.equal(supervisorMayServe(space, entry), true, "the renamed installation retains custody through either entry and across generations");
+    assert.ok(localUpdateManagers({ space }, entry).some(manager => manager.pid === pid), "install-wide discovery retains the same running Manager");
+  }
+}
+
+async function checkRenamedPlainUpdate({ entry, space, project, env, pid }: {
+  entry: string; space: string; project: string; env: NodeJS.ProcessEnv; pid: number;
+}): Promise<void> {
+  const { spawn } = await import("node:child_process");
+  const { localUpdateManagers } = await import("../src/lib/update-managers.js");
+  const { supervisorMayServe } = await import("../src/lib/manager-proc.js");
+  const pin = identityRecord(pid);
+  assert.equal(supervisorMayServe(space, entry), true, "a plain package in the renamed prefix belongs to its retained updater");
+  const priorHome = process.env.COTAL_HOME;
+  process.env.COTAL_HOME = env.COTAL_HOME;
+  try {
+    const manager = localUpdateManagers({ space }, entry).find(manager => manager.pid === pid);
+    assert.ok(manager && manager.ownership !== "foreign" && manager.instanceId, "install-wide discovery keeps the Manager in custody");
+    const child = spawn(process.execPath, [entry, "update", "--space", space], {
+      cwd: project, env: { ...env, npm_config_fetch_retries: "0", npm_config_fetch_timeout: "5000" }, stdio: ["ignore", "pipe", "pipe"],
+    });
+    const release = teardownOnSignal(child);
+    const timeout = setTimeout(() => child.kill("SIGKILL"), 180_000);
+    let output = "";
+    for (const pipe of [child.stdout, child.stderr]) pipe.on("data", chunk => { output += chunk; });
+    try {
+      const [code] = await once(child, "close");
+      assert.equal(code, 0, output);
+      assert.equal(localUpdateManagers({ space }, entry).find(manager => manager.pid === pid)?.instanceId, manager.instanceId, "update leaves the same Manager in custody");
+      assert.deepEqual(identityRecord(pid), pin, "update leaves the same process running");
+    } finally { clearTimeout(timeout); await killAndAwaitExit(child); release(); }
+  } finally {
+    if (priorHome === undefined) delete process.env.COTAL_HOME;
+    else process.env.COTAL_HOME = priorHome;
+  }
+}
+
+async function checkMappedManagerLifetime(pid: number, space: string, entry: string): Promise<void> {
+  const { default: fs } = await import("node:fs");
+  const { syncBuiltinESMExports } = await import("node:module");
+  const { supervisorMayServe } = await import("../src/lib/manager-proc.js");
+  const read = fs.readFileSync;
+  const proc = `/proc/${pid}`;
+  const stat = `${proc}/stat`;
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  for (const change of ["reused", "exited"] as const) {
+    let mapped = false, checked = false;
+    try {
+      fs.readFileSync = ((path: Parameters<typeof read>[0], ...args: unknown[]) => {
+        const result = Reflect.apply(read, fs, [path, ...args]);
+        if (path === `${proc}/maps`) mapped = true;
+        if (!mapped || path !== stat || checked) return result;
+        checked = true;
+        if (change === "reused") {
+          // Replace only the second kernel start-time observation, after reading the real mapping.
+          const text = String(result), comm = text.lastIndexOf(")");
+          const fields = text.slice(comm + 2).trim().split(/\s+/);
+          fields[19] = String(BigInt(fields[19]!) + 1n);
+          return `${text.slice(0, comm + 2)}${fields.join(" ")}\n`;
+        }
+        process.kill(pid, "SIGKILL");
+        const deadline = Date.now() + 5000;
+        for (;;) {
+          const latest = read(stat, "utf8");
+          if (latest.slice(latest.lastIndexOf(")") + 2).startsWith("Z ")) return latest;
+          if (Date.now() >= deadline) throw new Error("fixture did not exit during the final identity read");
+          Atomics.wait(pause, 0, 0, 1);
+        }
+      }) as typeof read;
+      syncBuiltinESMExports();
+      assert.throws(() => supervisorMayServe(space, entry), new RegExp(`supervise pid ${pid}.*has no proven CLI entry`), `a ${change} pid cannot supply stale mapped custody`);
+      assert.ok(checked, `the ${change} case reached the identity check after the mapping read`);
+    } finally { fs.readFileSync = read; syncBuiltinESMExports(); }
   }
 }
 

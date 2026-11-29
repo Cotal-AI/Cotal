@@ -1,7 +1,7 @@
 import { readFileSync, readdirSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
-import { assertRecordIdentity, type ProcessIdentityRecord } from "@cotal-ai/workspace";
+import type { ProcessIdentityRecord } from "@cotal-ai/workspace";
 
 const ptyPackage = `@lydell/node-pty-linux-${process.arch}`;
 const ptyFile = `prebuilds/linux-${process.arch}/pty.node`;
@@ -12,6 +12,17 @@ const within = (root: string, path: string): boolean => {
   const rel = relative(root, path);
   return !isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`);
 };
+
+function directoryIdentity(path: string): string | undefined {
+  try {
+    const info = statSync(path, { bigint: true });
+    if (!info.isDirectory()) throw new Error("not an installation directory");
+    return `${info.dev}:${info.ino}`;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return undefined;
+  }
+}
 
 /** The npm prefix of a retained generation package, or none when the path is not one. */
 function generationPrefix(packageRoot: string): string | undefined {
@@ -42,8 +53,8 @@ function managerPty(entry: string): string | undefined {
 }
 
 /** A missing JS entry leaves no mapping. Require a live native dependency from an npm package
- * at the former launch location or its renamed prefix. Only a proven renamed retained generation
- * establishes local custody without a resolvable entry. */
+ * at the former launch location or its renamed prefix. A proven rename can identify the
+ * installation whether the Manager loaded its plain package or a retained generation. */
 export function mappedManagerInstallScope(pin: ProcessIdentityRecord | { pid: number }, argv: readonly string[], ownEntry: string): "local" | "foreign" | "unknown" {
   if (!("token" in pin)) return "unknown";
   const verb = argv.findIndex(arg => ["supervise", "__daemon-manager", "__service-manager", "__machine-manager"].includes(arg));
@@ -58,6 +69,10 @@ export function mappedManagerInstallScope(pin: ProcessIdentityRecord | { pid: nu
     if (root.dev !== ours.dev || root.ino !== ours.ino) return "unknown";
     const ownRoot = dirname(dirname(ownEntry));
     const ownPrefix = ownEntry.endsWith(npmEntry) ? ownEntry.slice(0, -npmEntry.length) : generationPrefix(ownRoot);
+    const ownDirectory = ownPrefix === undefined ? undefined : directoryIdentity(ownPrefix || "/");
+    if (ownPrefix !== undefined && ownDirectory === undefined) return "unknown";
+    const launchPrefix = launch.slice(0, -npmEntry.length) || "/";
+    const launchDirectory = directoryIdentity(launchPrefix);
     const ownStore = ownPrefix === undefined
       ? join(dirname(dirname(ownRoot)), ".cotal-generations")
       : join(ownPrefix, "lib", ".cotal-generations");
@@ -89,25 +104,30 @@ export function mappedManagerInstallScope(pin: ProcessIdentityRecord | { pid: nu
       if (!permissions!.includes("x") || path !== name || !path.endsWith(bundledPty)) continue;
       const packageRoot = path.slice(0, -bundledPty.length);
       const mappedEntry = join(packageRoot, "dist/cotal.js");
-      const launchPrefix = launch.slice(0, -npmEntry.length);
       const retainedPrefix = generationPrefix(packageRoot);
       const mappedPrefix = mappedEntry.endsWith(npmEntry) ? mappedEntry.slice(0, -npmEntry.length) : retainedPrefix;
-      if (!mappedPrefix) continue;
-      const movedLaunch = mappedPrefix !== launchPrefix && dirname(mappedPrefix) === dirname(launchPrefix);
-      if (mappedPrefix !== launchPrefix && !movedLaunch) continue;
+      if (mappedPrefix === undefined) continue;
+      const mappedDirectory = directoryIdentity(mappedPrefix || "/");
+      if (mappedDirectory === undefined) continue;
+      const movedLaunch = launchDirectory === undefined;
       if (movedLaunch) {
-        // A surviving launch prefix can be checked directly. Do not infer a rename past it.
-        try { statSync(launchPrefix); return "unknown"; }
-        catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") return "unknown"; }
+        const launchParent = directoryIdentity(dirname(launchPrefix));
+        if (!launchParent || launchParent !== directoryIdentity(dirname(mappedPrefix || "/"))) continue;
+      } else if (mappedDirectory !== launchDirectory) {
+        // Do not infer a rename past a surviving launch prefix.
+        return "unknown";
       }
       const pkg = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8"));
       if (pkg.name !== "cotal-ai" || pkg.bin?.cotal !== "./dist/cotal.js" || realpathSync(mappedEntry) !== mappedEntry || managerPty(mappedEntry) !== path) continue;
       const mapped = statSync(path, { bigint: true });
       if (mapped.dev !== dev || mapped.ino !== BigInt(ino!)) continue;
-      if (mappedPrefix === ownPrefix) local ||= movedLaunch && retainedPrefix !== undefined;
+      if (mappedDirectory === ownDirectory) local ||= movedLaunch;
       else if (!isOwn(mappedEntry)) foreign = true;
     }
-    if (assertRecordIdentity(pin).kind === "match") {
+    // A zombie can still have the original start token. Read state and start time together.
+    const stat = readFileSync(`${proc}/stat`, "utf8");
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).trim().split(/\s+/);
+    if (fields[0] !== "Z" && fields[0] !== "X" && fields[19] === pin.token) {
       if (local && !foreign) return "local";
       if (foreign && !local && !ownReference) return "foreign";
     }
