@@ -32,7 +32,10 @@ export async function startInstalled(paths: DaemonPaths, daemonHome: string | un
       if (resume) clearPersonStop(paths);
       return started;
     } catch (error) {
-      // A start that was not proven ends one way: disabled, the marker kept, exit 3. The marker stays because nothing started.
+      // The inner catch marks a start that was attempted. Anything else was refused before a start, so it keeps its own code, sentence and next step.
+      const carried = error instanceof CommandFailure ? error.cause : undefined;
+      if (error instanceof CommandFailure && carried !== "disabled" && carried !== "enabled") throw error;
+      // A start that was attempted and not proven ends disabled, the marker kept, exit 3. The marker stays because nothing started.
       let disabled = false;
       const disable = (): void => {
         if (probe?.setEnabled) { probe.setEnabled(false); disabled = true; return; }
@@ -43,7 +46,6 @@ export async function startInstalled(paths: DaemonPaths, daemonHome: string | un
       try { disable(); }
       catch { try { disable(); } catch { disabled = false; } }
       const message = error instanceof CommandFailure ? error.message : error instanceof Error ? error.message : String(error);
-      const carried = error instanceof CommandFailure ? error.cause : undefined;
       const settled = carried === "disabled" || carried === "enabled" ? carried === "disabled" : disabled;
       const ended = settled
         ? `Nothing was started. ${message} Automatic start is off. Run \`cotal daemon start\` again.`

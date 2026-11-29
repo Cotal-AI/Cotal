@@ -14,7 +14,7 @@
  */
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -420,6 +420,57 @@ if (process.platform === "linux") {
   try { await startInstalled(livePaths, resolvedHome, undefined, undefined, true, { windowsFailure: innerFailure("enabled"), setEnabled() { throw new Error("the outer disable must not decide a start the inner catch already settled"); } }); }
   catch (error) { refusedRead = error instanceof Error ? error.message : String(error); refusedRemedy = error instanceof CommandFailure ? error.remedy ?? "" : ""; }
   check("a failed Windows start whose disable failed says automatic start is on exactly once and names stop and start", once(refusedRead, "Automatic start is on") && once(refusedRead, "cotal daemon stop") && once(refusedRead, "cotal daemon start") && refusedRemedy.includes("cotal daemon stop") && refusedRemedy.includes("cotal daemon start") && existsSync(marker), { refusedRead, refusedRemedy });
+  const bare = mkdtempSync(join(tmpdir(), "daemon-stop-absent-"));
+  chmodSync(bare, 0o700);
+  const barePaths = daemonPathsFor(bare, process.env);
+  mkdirSync(barePaths.dir!, { recursive: true, mode: 0o700 });
+  let bareCalled = false;
+  let bareCode = "";
+  let bareRead = "";
+  let bareRemedy = "";
+  try {
+    await startInstalled(barePaths, bare, undefined, undefined, true, {
+      enabled: () => false,
+      setEnabled() { bareCalled = true; throw new Error("a start that was not attempted must not be disabled"); },
+    });
+  } catch (error) {
+    bareRead = error instanceof Error ? error.message : String(error);
+    bareCode = error instanceof CommandFailure ? error.code : "";
+    bareRemedy = error instanceof CommandFailure ? error.remedy ?? "" : "";
+  }
+  check("a start with nothing installed keeps the not-installed refusal", bareCode === "TARGET_NOT_FOUND" && bareRead === "no scheduled task installation is recorded for this daemon" && !bareRead.includes("Automatic start") && bareRemedy.includes("cotal daemon install") && bareRemedy.includes("cotal daemon serve") && !bareRemedy.includes("cotal daemon stop") && bareCalled === false, { bareCode, bareRead, bareRemedy, bareCalled });
+  const missingUnit = join(bare, process.platform === "win32" ? "service-task.xml" : "missing-unit.service");
+  const mechanism = process.platform === "win32" ? "scheduled-task" : process.platform === "darwin" ? "launchd-agent" : "systemd-user";
+  writeFileSync(join(bare, "service-unit.json"), `${JSON.stringify({ v: 1, mechanism, daemonHome: bare, unit: "fixture", unitPath: missingUnit, unitSha256: "0".repeat(64), installedAt: "2026-11-25T00:00:00Z" })}\n`);
+  let goneCalled = false;
+  let goneCode = "";
+  let goneRead = "";
+  try {
+    await startInstalled(barePaths, bare, undefined, undefined, true, {
+      enabled: () => false,
+      setEnabled() { goneCalled = true; throw new Error("a damaged record must not be disabled"); },
+    });
+  } catch (error) {
+    goneRead = error instanceof Error ? error.message : String(error);
+    goneCode = error instanceof CommandFailure ? error.code : "";
+  }
+  check("a start whose recorded unit file is gone keeps that refusal", goneCode === "TARGET_NOT_FOUND" && goneRead.includes(`the recorded unit file ${missingUnit} is gone`) && goneRead.includes("nothing was removed") && !goneRead.includes("Automatic start") && goneCalled === false, { goneCode, goneRead, goneCalled });
+  rmSync(bare, { recursive: true, force: true });
+  if (process.platform !== "win32") {
+    const posix = mkdtempSync(join(tmpdir(), "daemon-stop-posix-"));
+    chmodSync(posix, 0o700);
+    const posixPaths = daemonPathsFor(posix, process.env);
+    mkdirSync(posixPaths.dir!, { recursive: true, mode: 0o700 });
+    let posixCode = "";
+    let posixRead = "";
+    try { await startInstalled(posixPaths, posix, undefined, undefined, true); }
+    catch (error) {
+      posixRead = error instanceof Error ? error.message : String(error);
+      posixCode = error instanceof CommandFailure ? error.code : "";
+    }
+    check("a Linux or macOS start with nothing installed keeps its own refusal", posixCode === "TARGET_NOT_FOUND" && posixRead.includes("no installed unit recorded") && !posixRead.includes("Automatic start"), { posixCode, posixRead });
+    rmSync(posix, { recursive: true, force: true });
+  }
   writeFileSync(marker, "stopped\n", { mode: 0o600 });
   const readFailure = await probeStop("unread");
   check("a macOS start whose automatic start cannot be read says the service started and leaves no stop marker", readFailure.doc?.started === true && readFailure.doc.enabled === true && readFailure.doc.failed?.code === "TARGET_UNAVAILABLE" && readFailure.doc.failed.message === "the service started, but automatic start could not be read" && readFailure.doc.marker === false, readFailure);
