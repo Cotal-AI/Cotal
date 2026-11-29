@@ -118,8 +118,7 @@ function materializeCodexPlugin(cotal: readonly string[], version: string, wrote
   return paths;
 }
 
-/** `codex plugin list` prints one row per installed plugin. A listing of 2.4 MB is past spawnSync's
- *  1 MiB default, which reports ENOBUFS and the status row says the command could not run. */
+/** Allow Codex command output beyond spawnSync's default 1 MiB buffer. */
 const CODEX_OUTPUT_LIMIT = 64 * 1024 * 1024;
 
 function codex(...args: string[]): { status: number | null; output: string } {
@@ -218,8 +217,11 @@ function protectedRegistration(config: string): string {
   return `Codex marketplace ${MARKETPLACE} was not repointed to ${codexMarketplaceDir()} because ${config} is read-only. Make that file writable, then run \`cotal update\`.`;
 }
 
+// Scope checks to the local marketplace so Codex does not fetch the remote curated catalog.
+const COTAL_PLUGIN_LIST = ["plugin", "list", "--marketplace", MARKETPLACE] as const;
+
 /** The version and state Codex lists for the installed plugin. */
-function installedPlugin(listed = codex("plugin", "list")): { version: string; disabled: boolean } | undefined {
+function installedPlugin(listed = codex(...COTAL_PLUGIN_LIST)): { version: string; disabled: boolean } | undefined {
   if (listed.status !== 0) throw new Error(`codex plugin list failed:\n${listed.output}`);
   const row = listed.output.split("\n").find((line) => line.startsWith(`${PLUGIN}@${MARKETPLACE} `));
   if (!row) return undefined;
@@ -307,7 +309,7 @@ function statusRow({ version }: ConnectorStatusInput): ConnectorStatusRow {
 function readInstalledForRefresh(allowRepair: boolean): { version: string; disabled: boolean } | string {
   if (!hasCachedPlugin()) return "not installed";
   try {
-    let listed = codex("plugin", "list");
+    let listed = codex(...COTAL_PLUGIN_LIST);
     // Codex's diagnostic identifies the failing registration even when no listing is available.
     const missing = missingMarketplace(listed);
     if (missing) {
@@ -316,7 +318,7 @@ function readInstalledForRefresh(allowRepair: boolean): { version: string; disab
       }
       const deferred = repairMovedMarketplace(missing);
       if (deferred) return `Codex marketplace ${MARKETPLACE} could not be refreshed. ${deferred}`;
-      listed = codex("plugin", "list");
+      listed = codex(...COTAL_PLUGIN_LIST);
       if (missingMarketplace(listed)) {
         return `Codex still cannot load marketplace ${MARKETPLACE}. Restore the Cotal marketplace at ${missing}, then run \`cotal update\`.`;
       }
