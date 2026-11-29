@@ -299,10 +299,9 @@ async function checkTurnScopeRecovery<T extends { runId: string; mediator: HostC
   let after = 0;
   let mediatorAway = false;
   MeshHandler.prototype.sleep = async function (req, ctx) {
+    if (ctx.key.name === `${name}-gate`) { sleeping = true; await gate; return null; }
     if (ctx.key.name === `${name}-after`) after++;
-    const result = await sleep.call(this, req, ctx);
-    if (ctx.key.name === `${name}-gate`) { sleeping = true; await gate; }
-    return result;
+    return sleep.call(this, req, ctx);
   };
   let open = () => {};
   let stop = () => {};
