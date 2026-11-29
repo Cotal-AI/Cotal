@@ -651,9 +651,12 @@ A default install, with no `--daemon-home`, refuses before it writes a unit, tas
 this shell resolves a different directory from the one the background service resolves.
 The service environment supplies that directory: the systemd user manager on Linux, and the
 account profile on Windows. The refusal names both directories and says nothing was registered.
-Pass `--daemon-home` with the directory the service will use.
-On Linux, unsetting a shell `COTAL_HOME` is the other route when the manager has no `COTAL_HOME` of its own.
-On Windows, clearing a shell `COTAL_HOME` is a route only when this shell's `LOCALAPPDATA` is already the account value.
+The next step changes this shell so it resolves that same directory, then runs the install again.
+On Linux, unset `COTAL_HOME` when the manager has no `COTAL_HOME` of its own.
+When the manager has its own `COTAL_HOME`, set the shell's `COTAL_HOME` to that directory.
+On Windows, when only `COTAL_HOME` is redirected, the step is `Remove-Item Env:COTAL_HOME`.
+When `LOCALAPPDATA` is also redirected, the step sets `LOCALAPPDATA` to the account value, removes `COTAL_HOME`, and runs `cotal daemon install`.
+The path in that line is the account's own directory, in single quotes.
 Clearing `LOCALAPPDATA` is not a route. The service still uses the account value.
 An account value that names a variable is left unknown, and only a leading `%SystemDrive%` in the
 profile path is expanded. When the service environment cannot be read, the existing refusal stands

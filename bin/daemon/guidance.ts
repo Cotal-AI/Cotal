@@ -95,33 +95,65 @@ function readWindowsAccount(env: NodeJS.ProcessEnv): WindowsAccountValues | unde
   const identity = serviceRead(system32("whoami.exe"), ["/user", "/fo", "csv", "/nh"], env);
   const sid = identity?.status === 0 ? identity.stdout.trim().split(",").pop()?.replace(/^"|"$/g, "").trim() : undefined;
   if (!sid || !/^S-1-[0-9]+(?:-[0-9]+)+$/.test(sid)) return undefined;
-  const profile = windowsProfile(sid, env);
-  if (profile === undefined) return undefined;
+  const profileListed = serviceRead(system32("reg.exe"), ["query", `HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\${sid}`, "/v", "ProfileImagePath"], env);
+  if (profileListed === undefined || profileListed.status !== 0) return undefined;
+  const profileRead = parseWindowsRegQuery(profileListed.stdout, profileListed.detail, profileListed.status, env.SystemDrive);
+  if (!profileRead?.profile) return undefined;
   const listed = serviceRead(system32("reg.exe"), ["query", "HKCU\\Environment"], env);
   if (listed === undefined) return undefined;
-  let cotalHome: string | undefined;
-  let localAppData: string | undefined;
-  if (listed.status === 0) {
-    for (const match of listed.stdout.matchAll(/^\s{4}(\S+)\s{4}REG_(?:EXPAND_)?SZ\s{4}(\S.*)$/gm)) {
-      const name = match[1]!;
-      const value = match[2]!.trim();
-      if (name !== "COTAL_HOME" && name !== "LOCALAPPDATA") continue;
-      if (name === "COTAL_HOME" ? cotalHome !== undefined : localAppData !== undefined) return undefined;
-      if (name === "COTAL_HOME") cotalHome = value;
-      else localAppData = value;
-    }
-  } else if (!/ERROR:\s+The system was unable to find the specified registry key or value/i.test(listed.detail)) return undefined;
-  return { profile, ...(cotalHome === undefined ? {} : { cotalHome }), ...(localAppData === undefined ? {} : { localAppData }) };
+  const environmentRead = parseWindowsRegQuery(listed.stdout, listed.detail, listed.status, env.SystemDrive);
+  if (!environmentRead) return undefined;
+  if (environmentRead.missing === true) return { profile: profileRead.profile };
+  return {
+    profile: profileRead.profile,
+    ...(environmentRead.cotalHome === undefined ? {} : { cotalHome: environmentRead.cotalHome }),
+    ...(environmentRead.localAppData === undefined ? {} : { localAppData: environmentRead.localAppData }),
+  };
+}
+
+/** Values from one `reg query` printout. `missing` is the answer that the key or value is absent.
+ *  A duplicate of a name this check reads, or a profile path that still names another variable,
+ *  is undefined, so the install adds no refusal. */
+export interface WindowsRegQuery {
+  readonly missing?: boolean;
+  readonly cotalHome?: string;
+  readonly localAppData?: string;
+  readonly profile?: string;
+}
+
+const windowsRegNames = new Set(["COTAL_HOME", "LOCALAPPDATA", "ProfileImagePath"]);
+
+/** Parse `reg.exe` text. Only `COTAL_HOME`, `LOCALAPPDATA` and `ProfileImagePath` are kept.
+ *  A leading `%SystemDrive%` in the profile path expands from `systemDrive`, or `C:` when that
+ *  drive is not a letter. */
+export function parseWindowsRegQuery(stdout: string, detail: string, status: number, systemDrive?: string): WindowsRegQuery | undefined {
+  if (status !== 0) return /ERROR:\s+The system was unable to find the specified registry key or value/i.test(detail) ? { missing: true } : undefined;
+  const values = new Map<string, string>();
+  for (const match of stdout.matchAll(/^\s{4}(\S+)\s{4}REG_(?:EXPAND_)?SZ\s{4}(\S.*)$/gm)) {
+    const name = match[1]!;
+    if (!windowsRegNames.has(name)) continue;
+    if (values.has(name)) return undefined;
+    values.set(name, match[2]!.trim());
+  }
+  const recorded = values.get("ProfileImagePath");
+  let profile: string | undefined;
+  if (recorded !== undefined) {
+    profile = expandProfileImagePath(recorded, systemDrive);
+    if (profile === undefined) return undefined;
+  }
+  const cotalHome = values.get("COTAL_HOME");
+  const localAppData = values.get("LOCALAPPDATA");
+  return {
+    ...(profile === undefined ? {} : { profile }),
+    ...(cotalHome === undefined ? {} : { cotalHome }),
+    ...(localAppData === undefined ? {} : { localAppData }),
+  };
 }
 
 /** ProfileImagePath with only its `%SystemDrive%` prefix expanded. Anything else is uncertain. */
-function windowsProfile(sid: string, env: NodeJS.ProcessEnv): string | undefined {
-  const listed = serviceRead(system32("reg.exe"), ["query", `HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\${sid}`, "/v", "ProfileImagePath"], env);
-  if (listed === undefined || listed.status !== 0) return undefined;
-  const recorded = /^\s{4}ProfileImagePath\s{4}REG_(?:EXPAND_)?SZ\s{4}(\S.*)$/m.exec(listed.stdout)?.[1]?.trim();
-  if (!recorded) return undefined;
+function expandProfileImagePath(recorded: string, systemDrive: string | undefined): string | undefined {
   if (!recorded.includes("%")) return /^[A-Za-z]:\\/.test(recorded) ? recorded : undefined;
-  const drive = env.SystemDrive && /^[A-Za-z]:$/.test(env.SystemDrive) ? env.SystemDrive : "C:";
+  const drive = systemDrive && /^[A-Za-z]:$/.test(systemDrive) ? systemDrive : "C:";
   const expanded = recorded.replace(/^%SystemDrive%/i, drive);
   return expanded.includes("%") || !/^[A-Za-z]:\\/.test(expanded) ? undefined : expanded;
 }
@@ -205,27 +237,33 @@ function sameDirectory(left: string, right: string): boolean {
   return key(left) === key(right);
 }
 
-/** A remedy the person can run and that then installs. On Windows, clearing a shell `COTAL_HOME`
- *  is offered only when that shell's `LOCALAPPDATA` is already the account's. Clearing
- *  `LOCALAPPDATA`, or clearing `COTAL_HOME` while it is redirected, leaves a different home, so
- *  the step names `--daemon-home` with the directory the service will use. */
+/** A shell change that resolves the same directory the service will use, then the same install.
+ *  The step names no flag. Removing a shell `COTAL_HOME` is the whole Windows step only when
+ *  `LOCALAPPDATA` is already the account value and the account has no `COTAL_HOME` of its own. */
 function serviceHomeRemedy(environment: ReadonlyMap<string, string>, env: NodeJS.ProcessEnv): string {
   if (process.platform === "win32") return windowsHomeRemedy(environment, env);
-  if (env.COTAL_HOME && !environment.has("COTAL_HOME")) return "unset COTAL_HOME, or pass --daemon-home <directory>";
-  return "pass --daemon-home <directory>";
+  if (env.COTAL_HOME && !environment.has("COTAL_HOME")) return "unset COTAL_HOME";
+  const serviceHome = serviceResolvedHome(environment);
+  return serviceHome ? `export COTAL_HOME=${shellPath(serviceHome)}` : "unset COTAL_HOME";
+}
+
+function powershellLiteral(value: string): string {
+  return `'${value.replaceAll("'", "''")}'`;
 }
 
 function windowsHomeRemedy(environment: ReadonlyMap<string, string>, env: NodeJS.ProcessEnv): string {
   const profile = environment.get("USERPROFILE");
   const accountLocal = environment.get("LOCALAPPDATA") ?? (profile ? join(profile, "AppData", "Local") : undefined);
   const shellLocal = env.LOCALAPPDATA;
-  if (env.COTAL_HOME && !environment.has("COTAL_HOME") && shellLocal !== undefined && accountLocal !== undefined && sameDirectory(shellLocal, accountLocal)) {
-    return "Remove-Item Env:COTAL_HOME; or pass --daemon-home <directory>";
-  }
-  const serviceHome = serviceResolvedHome(environment);
-  if (!serviceHome) return "pass --daemon-home <directory>";
-  const word = windowsShellWord(serviceHome) ?? `'${serviceHome.replaceAll("'", "''")}'`;
-  return `pass --daemon-home ${word}`;
+  const localMatches = shellLocal !== undefined && accountLocal !== undefined && sameDirectory(shellLocal, accountLocal);
+  const accountHome = environment.get("COTAL_HOME");
+  if (env.COTAL_HOME && accountHome === undefined && localMatches) return "Remove-Item Env:COTAL_HOME";
+  const steps: string[] = [];
+  if (accountLocal !== undefined && !localMatches) steps.push(`$env:LOCALAPPDATA = ${powershellLiteral(accountLocal)}`);
+  if (accountHome !== undefined) steps.push(`$env:COTAL_HOME = ${powershellLiteral(accountHome)}`);
+  else if (env.COTAL_HOME) steps.push("Remove-Item Env:COTAL_HOME");
+  steps.push("cotal daemon install");
+  return steps.join("; ");
 }
 
 export function missingSpaceRemedy(home?: string, output: Presentation = "rich"): string {

@@ -37,8 +37,10 @@
  *     No override, a service environment that resolves the same home, and `--daemon-home` stay
  *     allowed. On Windows the decision runs in process against a stand-in account read: a shell
  *     `COTAL_HOME`, a redirected `LOCALAPPDATA`, both together, an expandable account value, and a
- *     path that differs only in case. The built CLI covers a redirected shell home with the account's
- *     own tools and registers nothing. A Linux reaches-registration cell requires `would-install`.
+ *     path that differs only in case. Each refusal's printed PowerShell line is applied to that
+ *     shell and the decision is run again. The built CLI covers a redirected shell home with the
+ *     account's own tools, then the same dry run after that printed line. `reg query` text is
+ *     parsed on every platform. A Linux reaches-registration cell requires `would-install`.
  *
  * Real supervisor lifecycle acceptance belongs to daemon-install-real.smoke.mjs on disposable hosts.
  *
@@ -48,7 +50,7 @@ import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CommandFailure, spaceSegment } from "@cotal-ai/workspace";
 import { mkSecretDir } from "@cotal-ai/core";
@@ -62,7 +64,7 @@ import { assertServiceRepairPair, readServiceRepair, servicePolicyRepairFile, se
 import { renderScheduledTask, scheduledTaskName, scheduledTaskService, windowsArgument } from "../daemon/install-win32.js";
 
 import { recoverPausedTask } from "../daemon/restart-recovery.js";
-import { daemonCommandCopy, serviceHomeMismatch, type WindowsAccountValues } from "../daemon/guidance.js";
+import { daemonCommandCopy, parseWindowsRegQuery, serviceHomeMismatch, type WindowsAccountValues } from "../daemon/guidance.js";
 import { createSuite } from "@cotal-ai/smoke-kit";
 
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
@@ -1498,6 +1500,7 @@ try {
   } else console.log(`  ○ UNTESTED N8: Linux unit-directory preflight; this is ${process.platform}`);
 
   console.log("N10 default install refuses a shell home the service cannot resolve");
+  windowsHomeTextCells();
   if (process.platform === "linux" || process.platform === "win32") {
     const cli = fileURLToPath(new URL("../dist/cotal.js", import.meta.url));
     const base = join(root, "home-mismatch");
@@ -1532,8 +1535,9 @@ try {
     const tool = readFileSync(new URL("fixtures/daemon-systemd-tool.mjs", import.meta.url), "utf8");
     for (const name of ["systemctl", "loginctl"]) writeFileSync(join(fixtureNative, name), `#!${process.execPath}\n${tool}`, { mode: 0o700 });
     if (process.platform === "win32") {
-      windowsHomeDecisions(base, shellHome, explicitHome);
+      windowsHomeDecisions(base, shellHome);
       windowsRedirectedCli(cli, base, shellHome);
+      windowsPrintedRemedyCli(cli, base, shellHome);
     } else {
     Object.assign(shared, { HOME: fixtureHome, USER: "smoke", LOGNAME: "smoke", USERPROFILE: fixtureHome, APPDATA: join(profile, "AppData", "Roaming"), XDG_CONFIG_HOME: fixtureConfig, XDG_RUNTIME_DIR: base, PATH: `${fixtureNative}:/usr/bin:/bin`, DAEMON_UNIT_FIXTURE: fixtureContext, DO_NOT_TRACK: "1", NO_COLOR: "1" });
     const invoke = (name: string, args: string[], env: NodeJS.ProcessEnv): { status: number | null; output: string; doc?: { outcome?: string; error?: { code?: string; message?: string; remedy?: string }; result?: { state?: string } } } => {
@@ -1561,14 +1565,14 @@ try {
         check(`N10 ${cell.name} reaches registration`, registered, allowed);
       }
       const cases: Array<{ name: string; args: string[]; env: NodeJS.ProcessEnv; json: boolean; shell: string; remedy: string }> = [
-        { name: "mismatched home", args: ["--json"], env: { ...shared, COTAL_HOME: shellHome }, json: true, shell: shellHome, remedy: "unset COTAL_HOME, or pass --daemon-home <directory>" },
-        { name: "mismatched preview", args: ["--dry-run", "--plain"], env: { ...shared, COTAL_HOME: shellHome }, json: false, shell: shellHome, remedy: "unset COTAL_HOME, or pass --daemon-home <directory>" },
+        { name: "mismatched home", args: ["--json"], env: { ...shared, COTAL_HOME: shellHome }, json: true, shell: shellHome, remedy: "unset COTAL_HOME" },
+        { name: "mismatched preview", args: ["--dry-run", "--plain"], env: { ...shared, COTAL_HOME: shellHome }, json: false, shell: shellHome, remedy: "unset COTAL_HOME" },
       ];
       for (const cell of cases) {
         const refused = invoke(cell.name, cell.args, cell.env);
         const expected = cell.json
           ? refused.doc?.outcome === "refused" && refused.doc.error?.code === "CONFLICT" && refused.doc.error.message?.includes(cell.shell) === true && refused.doc.error.message.includes(serviceHome) && refused.doc.error.message.endsWith("Nothing was registered.") && refused.doc.error.remedy === cell.remedy
-          : refused.output.includes("CONFLICT") && refused.output.includes(cell.shell) && refused.output.includes(serviceHome) && refused.output.includes("Nothing was registered.");
+          : refused.output.includes("CONFLICT") && refused.output.includes(cell.shell) && refused.output.includes(serviceHome) && refused.output.includes("Nothing was registered.") && refused.output.includes(cell.remedy);
         check(`N10 ${cell.name} refuses before registration`, refused.status === 2 && expected, { status: refused.status, output: refused.output });
       }
     } finally {
@@ -1582,13 +1586,52 @@ try {
   else rmSync(root, { recursive: true, force: true });
 }
 
-/** The directory named by `pass --daemon-home <directory>`, with PowerShell quotes removed. */
-function printedDaemonHome(remedy: string | undefined): string | undefined {
-  const prefix = "pass --daemon-home ";
-  if (!remedy?.startsWith(prefix)) return undefined;
-  const word = remedy.slice(prefix.length);
-  if (word.startsWith("'") && word.endsWith("'") && word.length >= 2) return word.slice(1, -1).replaceAll("''", "'");
-  return word;
+/** Statements of one PowerShell line. A single quote toggles, and `''` inside quotes is one quote. */
+function powershellStatements(line: string): string[] {
+  const out: string[] = [];
+  let current = "";
+  let quoted = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (ch === "'") {
+      current += ch;
+      if (quoted && line[i + 1] === "'") { current += "'"; i++; continue; }
+      quoted = !quoted;
+      continue;
+    }
+    if (ch === ";" && !quoted) {
+      if (current.trim()) out.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  if (current.trim()) out.push(current.trim());
+  return out;
+}
+
+/** Assignments and removals taken from the printed line. The result is undefined when the line
+ *  does not parse, including a line that names a flag. */
+function applyPrintedPowershell(shell: NodeJS.ProcessEnv, line: string): NodeJS.ProcessEnv | undefined {
+  if (!line || line.includes("--daemon-home")) return undefined;
+  const statements = powershellStatements(line);
+  if (statements.length === 0) return undefined;
+  const next: NodeJS.ProcessEnv = { ...shell };
+  for (const statement of statements) {
+    const assign = /^\$env:(LOCALAPPDATA|COTAL_HOME) = '((?:[^']|'')*)'$/.exec(statement);
+    if (assign) {
+      next[assign[1]!] = assign[2]!.replaceAll("''", "'");
+      continue;
+    }
+    const removed = /^Remove-Item Env:(LOCALAPPDATA|COTAL_HOME)$/.exec(statement);
+    if (removed) {
+      delete next[removed[1]!];
+      continue;
+    }
+    if (statement === "cotal daemon install") continue;
+    return undefined;
+  }
+  return next;
 }
 
 /** The home decision for one shell, restored afterwards. The stand-in supplies the account. */
@@ -1610,14 +1653,37 @@ function decideHome(shell: NodeJS.ProcessEnv, account: WindowsAccountValues): Co
   }
 }
 
-/** An install with `--daemon-home` does not consult the home decision. Without it, the decision stands. */
-function homeInstallAllowed(shell: NodeJS.ProcessEnv, account: WindowsAccountValues, daemonHome?: string): boolean {
-  return daemonHome !== undefined || decideHome(shell, account) === undefined;
+/** The printed line, applied as parsed, leaves this shell with no home refusal. */
+function remedyAccepted(shell: NodeJS.ProcessEnv, account: WindowsAccountValues, failure: CommandFailure | undefined): boolean {
+  if (!failure?.remedy) return false;
+  const next = applyPrintedPowershell(shell, failure.remedy);
+  return next !== undefined && decideHome(next, account) === undefined;
+}
+
+function regRow(name: string, type: string, value: string): string {
+  return `    ${name}    ${type}    ${value}`;
+}
+
+/** Captured `reg query` text and one PowerShell line. Both run on every platform. */
+function windowsHomeTextCells(): void {
+  const present = ["HKEY_CURRENT_USER\\Environment", regRow("Path", "REG_EXPAND_SZ", "%PATH%"), regRow("COTAL_HOME", "REG_SZ", "D:\\cotal"), regRow("LOCALAPPDATA", "REG_SZ", "C:\\Users\\account\\AppData\\Local")].join("\r\n");
+  const read = parseWindowsRegQuery(present, "", 0, "C:");
+  check("N10 reg query keeps a present home and local app data", read?.cotalHome === "D:\\cotal" && read.localAppData === "C:\\Users\\account\\AppData\\Local" && read.profile === undefined && read.missing !== true);
+  const duplicate = ["HKEY_CURRENT_USER\\Environment", regRow("COTAL_HOME", "REG_SZ", "D:\\one"), regRow("LOCALAPPDATA", "REG_SZ", "C:\\Local"), regRow("COTAL_HOME", "REG_SZ", "D:\\two")].join("\n");
+  check("N10 reg query treats a duplicate as unknown", parseWindowsRegQuery(duplicate, "", 0, "C:") === undefined);
+  check("N10 reg query records a missing key", parseWindowsRegQuery("", "ERROR: The system was unable to find the specified registry key or value.", 1)?.missing === true);
+  check("N10 reg query leaves another error unknown", parseWindowsRegQuery("", "ERROR: Access is denied.", 1) === undefined);
+  const profileText = ["HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\S-1-5-21-1", regRow("ProfileImagePath", "REG_EXPAND_SZ", "%SystemDrive%\\Users\\account")].join("\r\n");
+  check("N10 reg query expands a system drive profile", parseWindowsRegQuery(profileText, "", 0, "D:")?.profile === "D:\\Users\\account");
+  check("N10 reg query leaves another profile variable unknown", parseWindowsRegQuery(profileText.replace("%SystemDrive%", "%USERPROFILE%"), "", 0, "D:") === undefined);
+  const quoted = "$env:LOCALAPPDATA = 'C:\\Users\\O''Brien\\AppData\\Local'; Remove-Item Env:COTAL_HOME; cotal daemon install";
+  const parsed = applyPrintedPowershell({ COTAL_HOME: "shell", LOCALAPPDATA: "redirected" }, quoted);
+  check("N10 powershell line keeps a quoted account path", parsed?.LOCALAPPDATA === "C:\\Users\\O'Brien\\AppData\\Local" && parsed.COTAL_HOME === undefined);
 }
 
 /** Windows home shapes the stand-in account can produce. The profile folder is not created, so a
  *  case-only difference uses the comparison that runs before the directory exists. */
-function windowsHomeDecisions(base: string, shellHome: string, explicitHome: string): void {
+function windowsHomeDecisions(base: string, shellHome: string): void {
   const profile = join(base, "AbsentProfile");
   const profileLocal = join(profile, "AppData", "Local");
   const serviceHome = join(profileLocal, "Cotal");
@@ -1627,23 +1693,26 @@ function windowsHomeDecisions(base: string, shellHome: string, explicitHome: str
   check("N10 no override is allowed", decideHome({ LOCALAPPDATA: profileLocal }, account) === undefined);
   check("N10 equal home is allowed", decideHome({ COTAL_HOME: serviceHome, LOCALAPPDATA: profileLocal }, account) === undefined);
   const explicitShell = { COTAL_HOME: shellHome, LOCALAPPDATA: profileLocal };
-  check("N10 explicit home skips the home check", refused(decideHome(explicitShell, account), shellHome) && homeInstallAllowed(explicitShell, account, explicitHome));
+  const explicit = decideHome(explicitShell, account);
+  check("N10 explicit home remedy is allowed", refused(explicit, shellHome) && explicit?.remedy === "Remove-Item Env:COTAL_HOME" && remedyAccepted(explicitShell, account, explicit));
   check("N10 expandable account home is allowed", decideHome({ COTAL_HOME: shellHome, LOCALAPPDATA: profileLocal }, { profile, cotalHome: "%USERPROFILE%\\.cotal" }) === undefined);
   const folded = profileLocal.toLowerCase();
   check("N10 case-only local app data is allowed", folded !== profileLocal && !existsSync(profile) && decideHome({ LOCALAPPDATA: folded }, account) === undefined);
-  const mismatched = decideHome({ COTAL_HOME: shellHome, LOCALAPPDATA: profileLocal }, account);
-  check("N10 mismatched home refuses before registration", refused(mismatched, shellHome) && mismatched?.remedy === "Remove-Item Env:COTAL_HOME; or pass --daemon-home <directory>");
+  const mismatchedShell = { COTAL_HOME: shellHome, LOCALAPPDATA: profileLocal };
+  const mismatched = decideHome(mismatchedShell, account);
+  check("N10 mismatched home refuses before registration", refused(mismatched, shellHome) && mismatched?.remedy === "Remove-Item Env:COTAL_HOME" && remedyAccepted(mismatchedShell, account, mismatched));
   check("N10 cleared shell home is allowed", decideHome({ LOCALAPPDATA: profileLocal }, account) === undefined);
-  const localOnly = decideHome({ LOCALAPPDATA: base }, account);
-  const localHome = printedDaemonHome(localOnly?.remedy);
-  check("N10 local app data only refuses before registration", refused(localOnly, join(base, "Cotal")) && localOnly?.remedy?.includes("Remove-Item") !== true && localHome === serviceHome);
-  check("N10 local app data remedy is allowed", localHome !== undefined && homeInstallAllowed({ LOCALAPPDATA: base }, account, localHome));
+  const localShell = { LOCALAPPDATA: base };
+  const localOnly = decideHome(localShell, account);
+  const localNext = applyPrintedPowershell(localShell, localOnly?.remedy ?? "");
+  check("N10 local app data only refuses before registration", refused(localOnly, join(base, "Cotal")) && localNext?.LOCALAPPDATA === profileLocal && localNext.COTAL_HOME === undefined && localOnly?.remedy?.includes("Remove-Item") !== true);
+  check("N10 local app data remedy is allowed", remedyAccepted(localShell, account, localOnly));
   const bothShell = { COTAL_HOME: shellHome, LOCALAPPDATA: base };
   const both = decideHome(bothShell, account);
-  const bothHome = printedDaemonHome(both?.remedy);
-  check("N10 both redirected refuses before registration", refused(both, shellHome) && both?.remedy?.includes("Remove-Item") !== true && bothHome === serviceHome);
+  const bothNext = applyPrintedPowershell(bothShell, both?.remedy ?? "");
+  check("N10 both redirected refuses before registration", refused(both, shellHome) && bothNext?.LOCALAPPDATA === profileLocal && bothNext.COTAL_HOME === undefined && both?.remedy?.includes("Remove-Item Env:COTAL_HOME") === true && both.remedy.includes("--daemon-home") !== true);
   check("N10 clearing only the shell home still refuses", refused(decideHome({ LOCALAPPDATA: base }, account), join(base, "Cotal")));
-  check("N10 both redirected remedy is allowed", bothHome !== undefined && homeInstallAllowed(bothShell, account, bothHome));
+  check("N10 both redirected remedy is allowed", remedyAccepted(bothShell, account, both));
 }
 
 /** The built CLI, against the signed-in account's own values. A redirected shell home must refuse
@@ -1674,6 +1743,75 @@ function windowsRedirectedCli(cli: string, base: string, shellHome: string): voi
   check("N10 redirected shell home refuses before registration", child.status === 2 && !child.error && !child.signal && marked(base).length === before.length
     && doc?.outcome === "refused" && doc.error?.code === "CONFLICT" && doc.error?.message?.includes(shellHome) === true
     && doc.error?.message?.endsWith("Nothing was registered.") === true && doc.error?.remedy === decision.remedy, { status: child.status, output, remedy: decision.remedy });
+}
+
+function namesUnder(dir: string): string[] | undefined {
+  if (!existsSync(dir)) return undefined;
+  return readdirSync(dir, { recursive: true }).map((name) => String(name)).sort();
+}
+
+/** A directory outside this cell's scratch folder. The account home is the only tree a dry run might touch. */
+function outsideScratch(dir: string, scratch: string): boolean {
+  if (dir.length < 4) return false;
+  const root = realpathSync(scratch);
+  let probe = dir;
+  while (!existsSync(probe)) {
+    const parent = dirname(probe);
+    if (parent === probe) return false;
+    probe = parent;
+  }
+  let resolved = probe;
+  try { resolved = realpathSync(probe); } catch { return false; }
+  return resolved !== root && !resolved.startsWith(`${root}${sep}`);
+}
+
+function restoreAdded(dir: string, before: string[] | undefined, scratch: string): void {
+  if (!outsideScratch(dir, scratch) || !existsSync(dir)) return;
+  if (before === undefined) {
+    rmSync(dir, { recursive: true, force: true });
+    return;
+  }
+  for (const name of namesUnder(dir) ?? []) {
+    if (!before.includes(name)) rmSync(join(dir, name), { recursive: true, force: true });
+  }
+}
+
+/** The built CLI again, after the printed line is applied to the shell. `--dry-run` does not register a task.
+ *  The account directory is compared and any added name is removed. */
+function windowsPrintedRemedyCli(cli: string, base: string, shellHome: string): void {
+  const saved = process.env.COTAL_HOME;
+  process.env.COTAL_HOME = shellHome;
+  let decision: CommandFailure | undefined;
+  try { decision = serviceHomeMismatch(); }
+  finally {
+    if (saved === undefined) delete process.env.COTAL_HOME;
+    else process.env.COTAL_HOME = saved;
+  }
+  const shell: NodeJS.ProcessEnv = { ...process.env, COTAL_HOME: shellHome, DO_NOT_TRACK: "1", NO_COLOR: "1" };
+  const applied = decision?.remedy ? applyPrintedPowershell(shell, decision.remedy) : undefined;
+  if (!applied) {
+    check("N10 printed shell line is not refused", false, decision?.remedy ?? "the account read did not refuse");
+    return;
+  }
+  const home = applied.COTAL_HOME ?? (applied.LOCALAPPDATA ? join(applied.LOCALAPPDATA, "Cotal") : "");
+  const beforeTree = home ? namesUnder(home) : undefined;
+  const receipts = existsSync(base) ? readdirSync(base, { recursive: true }).map((name) => String(name)).filter((name) => name.endsWith("service-task.xml") || name.endsWith("service-unit.json")) : [];
+  const env: NodeJS.ProcessEnv = { ...Object.fromEntries(Object.entries(applied).filter(([key]) => key !== "NODE_OPTIONS" && key !== "NODE_PATH")) };
+  let child: ReturnType<typeof spawnSync> | undefined;
+  let afterTree: string[] | undefined;
+  try {
+    child = spawnSync(process.execPath, [cli, "daemon", "install", "--dry-run", "--json"], { cwd: base, env, encoding: "utf8", timeout: 120_000, maxBuffer: 256 * 1024 });
+  } finally {
+    afterTree = home ? namesUnder(home) : undefined;
+    if (home) restoreAdded(home, beforeTree, base);
+  }
+  const output = `${child?.stdout ?? ""}${child?.stderr ?? ""}`;
+  let doc: { outcome?: string; result?: { state?: string } } | undefined;
+  try { doc = JSON.parse(String(child?.stdout ?? "")) as typeof doc; } catch { /* The assertion reports the output. */ }
+  const unchanged = (beforeTree ?? []).join("\n") === (afterTree ?? []).join("\n");
+  const afterReceipts = existsSync(base) ? readdirSync(base, { recursive: true }).map((name) => String(name)).filter((name) => name.endsWith("service-task.xml") || name.endsWith("service-unit.json")) : [];
+  check("N10 printed shell line is not refused", child?.status === 0 && !child?.error && !child?.signal && afterReceipts.length === receipts.length
+    && doc?.outcome === "ok" && doc.result?.state === "would-install" && unchanged, { status: child?.status, output, remedy: decision?.remedy, home });
 }
 
 /** CommandLineToArgvW's rules for the argument tail: whitespace splits, a quote toggles, and 2n
