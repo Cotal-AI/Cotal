@@ -1,6 +1,6 @@
 /**
  * LIVE: a static chat session that a detached stack's manager admits, driven through `chat --plain`
- * one typed line at a time. The stack is a real `cotal up --detach` on an isolated port.
+ * one typed line at a time. A prepared space uses a controller-owned stack on an isolated port.
  *
  *  1. `chat general --plain` opens a session on #general.
  *  2. `/leave general` leaves it and `/join general` returns to it: the named channel is the
@@ -20,8 +20,8 @@
  *  8. A second session under the same name is warned at join, naming both ways to change it.
  *  9. A name saved with `cotal config set name` replaces the OS login.
  *
- * Sandboxes COTAL_HOME and a temp project root, and stops the stack with `cotal down`; it signals
- * only the chat child it started. Needs `nats-server` on PATH.
+ * Sandboxes COTAL_HOME and a temp project root, and stops the stack with `cotal down`. It signals
+ * only its chat children and the Manager pinned by its own stack journal. Needs `nats-server` on PATH.
  * Run: pnpm smoke:chat-static:live
  */
 import { spawn, spawnSync } from "node:child_process";
@@ -41,7 +41,7 @@ const home = mkdtempSync(join(tmpdir(), "cotal-chatstatic-home-"));
 const root = mkdtempSync(join(tmpdir(), "cotal-chatstatic-root-"));
 const configDir = join(home, "xdg");
 const anchor = recordSmokeSandbox({ root, cotalHome: home, xdgConfigHome: configDir });
-const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: home, COTAL_HOME: home, XDG_CONFIG_HOME: configDir, COTAL_SKIP_CONNECTOR_SEED: "1" };
+const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: home, COTAL_HOME: home, XDG_CONFIG_HOME: configDir, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_TELEMETRY: "off" };
 const { check, finish } = createSuite();
 const plain = (text: string) => text.replace(/\x1b\[[0-9;]*m/g, "");
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -52,7 +52,11 @@ const cli = (...args: string[]) => {
 };
 
 try {
-  const up = cli("up", "--detach", "--server", `nats://127.0.0.1:${PORT}`);
+  // A bare up can use the retained launcher. The retirement case needs the controller's process pin.
+  const space = "chat-static";
+  const prepared = cli("space", "create", space, "--json");
+  if (prepared.status !== 0) throw new Error("the fixture space could not be prepared");
+  const up = cli("up", "--space", space, "--detach", "--server", `nats://127.0.0.1:${PORT}`);
   check("up --detach starts the static stack", up.status === 0, plain(up.stdout + up.stderr));
   // The detached manager may still be booting; chat needs it to admit the session.
   let answered = false;
