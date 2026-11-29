@@ -323,6 +323,10 @@ async function recoverInterruptedRun(
       return;
     }
     if (outcome === "idp-rate") {
+      // A status read takes a fresh operator credential. Polling it before the recovery retry
+      // spends the identity provider's 429, and the read comes back as main's internal refusal.
+      await until("the identity-provider rate limit was not retried", async () =>
+        recoveryFailures.some((row) => row.startsWith("retried")) ? true : undefined, 40_000);
       const recovered = await until("an identity-provider rate limit did not recover", async () => {
         const view = await show(runId);
         return view.status && ["running", "completed"].includes(view.status.state) && view.status.epoch === 2 ? view : undefined;
