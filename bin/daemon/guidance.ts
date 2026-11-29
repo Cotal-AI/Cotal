@@ -18,14 +18,13 @@ export function daemonServiceRequirement(home?: string): CommandFailure | undefi
 export interface WindowsAccountValues {
   /** ProfileImagePath after only a leading `%SystemDrive%` is expanded. */
   readonly profile?: string;
-  /** Literal `HKCU\Environment` `COTAL_HOME`, when that value is present. */
+  /** Effective user or machine `COTAL_HOME`, when present. */
   readonly cotalHome?: string;
-  /** Literal `HKCU\Environment` `LOCALAPPDATA`, when that value is present. */
+  /** Effective user or machine `LOCALAPPDATA`, when present. */
   readonly localAppData?: string;
 }
 
-/** Reads the account the Windows service starts as. The built-in reader runs `whoami` and `reg`
- *  from the Windows directory. */
+/** Reads the account the Windows service starts as, using PowerShell from the Windows directory. */
 export type WindowsAccountReader = (env: NodeJS.ProcessEnv) => WindowsAccountValues | undefined;
 
 /** A default install whose shell home the service will not resolve. An unreadable or uncertain
@@ -82,93 +81,55 @@ function linuxServiceEnvironment(env: NodeJS.ProcessEnv): Map<string, string> | 
 
 /** Turn the account read into the environment map, or undefined when a value is not a known literal. */
 function windowsServiceEnvironment(read: WindowsAccountValues | undefined): Map<string, string> | undefined {
-  if (!read?.profile || read.profile.includes("%") || !/^[A-Za-z]:\\/.test(read.profile)) return undefined;
+  if (!read?.profile || !windowsLiteralPath(read.profile)) return undefined;
   const values = new Map<string, string>([["USERPROFILE", read.profile]]);
   if (read.cotalHome !== undefined) values.set("COTAL_HOME", read.cotalHome);
   if (read.localAppData !== undefined) values.set("LOCALAPPDATA", read.localAppData);
-  return windowsAccountValuesKnown(values) ? values : undefined;
+  return [...values.values()].every(windowsLiteralPath) ? values : undefined;
 }
 
-/** The account profile and the account environment Task Scheduler starts with. Only `%SystemDrive%`
- *  in the profile path is expanded here. Any other expandable value is uncertain. */
+/** Read raw registry values without expanding them against the calling shell. */
+const READ_WINDOWS_HOME = [
+  "$ErrorActionPreference = 'Stop'",
+  "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false, $true)",
+  "$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
+  "$machine = [Microsoft.Win32.Registry]::LocalMachine",
+  "$user = [Microsoft.Win32.Registry]::CurrentUser",
+  "$profile = $machine.OpenSubKey('SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\' + $sid)",
+  "$machineEnv = $machine.OpenSubKey('SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment')",
+  "$userEnv = $user.OpenSubKey('Environment')",
+  "function Read-Value($key, $name) { if ($null -ne $key) { return ,($key.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)) } }",
+  "function Read-Env($key) { @{ COTAL_HOME = (Read-Value $key 'COTAL_HOME'); LOCALAPPDATA = (Read-Value $key 'LOCALAPPDATA') } }",
+  "$drive = [IO.Path]::GetPathRoot([Environment]::SystemDirectory).Substring(0, 2)",
+  "ConvertTo-Json -Compress -InputObject @{ profile = (Read-Value $profile 'ProfileImagePath'); systemDrive = $drive; machine = (Read-Env $machineEnv); user = (Read-Env $userEnv) }",
+].join("\n");
+
 function readWindowsAccount(env: NodeJS.ProcessEnv): WindowsAccountValues | undefined {
-  const identity = serviceRead(system32("whoami.exe"), ["/user", "/fo", "csv", "/nh"], env);
-  const sid = identity?.status === 0 ? identity.stdout.trim().split(",").pop()?.replace(/^"|"$/g, "").trim() : undefined;
-  if (!sid || !/^S-1-[0-9]+(?:-[0-9]+)+$/.test(sid)) return undefined;
-  const profileListed = serviceRead(system32("reg.exe"), ["query", `HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\${sid}`, "/v", "ProfileImagePath"], env);
-  if (profileListed === undefined || profileListed.status !== 0) return undefined;
-  const profileRead = parseWindowsRegQuery(profileListed.stdout, profileListed.detail, profileListed.status, env.SystemDrive);
-  if (!profileRead?.profile) return undefined;
-  const listed = serviceRead(system32("reg.exe"), ["query", "HKCU\\Environment"], env);
-  // A missing exit code is a hang or a signal, not a registry answer, so the account stays unknown.
-  if (listed === undefined || listed.status === null) return undefined;
-  const environmentRead = parseWindowsRegQuery(listed.stdout, listed.detail, listed.status, env.SystemDrive);
-  if (!environmentRead) return undefined;
-  if (environmentRead.missing === true) return { profile: profileRead.profile };
-  return {
-    profile: profileRead.profile,
-    ...(environmentRead.cotalHome === undefined ? {} : { cotalHome: environmentRead.cotalHome }),
-    ...(environmentRead.localAppData === undefined ? {} : { localAppData: environmentRead.localAppData }),
-  };
+  const out = serviceRead(system32("WindowsPowerShell", "v1.0", "powershell.exe"),
+    ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(READ_WINDOWS_HOME, "utf16le").toString("base64")], env);
+  return out?.status === 0 ? parseWindowsHome(out.stdout) : undefined;
 }
 
-/** Values from one `reg query` printout. `missing` is the answer that the key or value is absent.
- *  A duplicate of a name this check reads, or a profile path that still names another variable,
- *  is undefined, so the install adds no refusal. */
-export interface WindowsRegQuery {
-  readonly missing?: boolean;
-  readonly cotalHome?: string;
-  readonly localAppData?: string;
-  readonly profile?: string;
+type WindowsHomeLayer = Record<"COTAL_HOME" | "LOCALAPPDATA", unknown>;
+
+/** The user's value wins over the machine value. Invalid or undecodable paths stay unknown. */
+export function parseWindowsHome(stdout: string): WindowsAccountValues | undefined {
+  let read: { profile?: unknown; systemDrive?: unknown; machine?: WindowsHomeLayer; user?: WindowsHomeLayer } | null;
+  try { read = JSON.parse(stdout.replace(/^\uFEFF/, "")); }
+  catch { return undefined; }
+  if (typeof read?.profile !== "string" || !read.machine || !read.user) return undefined;
+  const drive = read.systemDrive;
+  const profile = read.profile.replace(/^%SystemDrive%/i, (prefix) => typeof drive === "string" && /^[A-Za-z]:$/.test(drive) ? drive : prefix);
+  if (!windowsLiteralPath(profile)) return undefined;
+  const cotalHome = read.user.COTAL_HOME ?? read.machine.COTAL_HOME;
+  const localAppData = read.user.LOCALAPPDATA ?? read.machine.LOCALAPPDATA;
+  if (cotalHome !== null && (typeof cotalHome !== "string" || !windowsLiteralPath(cotalHome))) return undefined;
+  if (localAppData !== null && (typeof localAppData !== "string" || !windowsLiteralPath(localAppData))) return undefined;
+  return { profile, ...(cotalHome === null ? {} : { cotalHome }), ...(localAppData === null ? {} : { localAppData }) };
 }
 
-const windowsRegNames = new Set(["COTAL_HOME", "LOCALAPPDATA", "ProfileImagePath"]);
-
-/** Parse `reg.exe` text. Only `COTAL_HOME`, `LOCALAPPDATA` and `ProfileImagePath` are kept.
- *  A leading `%SystemDrive%` in the profile path expands from `systemDrive`, or `C:` when that
- *  drive is not a letter. */
-export function parseWindowsRegQuery(stdout: string, detail: string, status: number, systemDrive?: string): WindowsRegQuery | undefined {
-  if (status !== 0) return /ERROR:\s+The system was unable to find the specified registry key or value/i.test(detail) ? { missing: true } : undefined;
-  const values = new Map<string, string>();
-  for (const match of stdout.matchAll(/^\s{4}(\S+)\s{4}REG_(?:EXPAND_)?SZ\s{4}(\S.*)$/gm)) {
-    const name = match[1]!;
-    if (!windowsRegNames.has(name)) continue;
-    if (values.has(name)) return undefined;
-    values.set(name, match[2]!.trim());
-  }
-  const recorded = values.get("ProfileImagePath");
-  let profile: string | undefined;
-  if (recorded !== undefined) {
-    profile = expandProfileImagePath(recorded, systemDrive);
-    if (profile === undefined) return undefined;
-  }
-  const cotalHome = values.get("COTAL_HOME");
-  const localAppData = values.get("LOCALAPPDATA");
-  return {
-    ...(profile === undefined ? {} : { profile }),
-    ...(cotalHome === undefined ? {} : { cotalHome }),
-    ...(localAppData === undefined ? {} : { localAppData }),
-  };
-}
-
-/** ProfileImagePath with only its `%SystemDrive%` prefix expanded. Anything else is uncertain. */
-function expandProfileImagePath(recorded: string, systemDrive: string | undefined): string | undefined {
-  if (!recorded.includes("%")) return /^[A-Za-z]:\\/.test(recorded) ? recorded : undefined;
-  const drive = systemDrive && /^[A-Za-z]:$/.test(systemDrive) ? systemDrive : "C:";
-  const expanded = recorded.replace(/^%SystemDrive%/i, drive);
-  return expanded.includes("%") || !/^[A-Za-z]:\\/.test(expanded) ? undefined : expanded;
-}
-
-/** An account `COTAL_HOME` or `LOCALAPPDATA` is used only as a literal absolute path.
- *  A value that still names a variable is not expanded: the account's own variables are not
- *  guessed, so the service home stays unknown and this check adds no refusal. */
-function windowsAccountValuesKnown(values: Map<string, string>): boolean {
-  for (const name of ["COTAL_HOME", "LOCALAPPDATA"]) {
-    const raw = values.get(name);
-    if (raw === undefined) continue;
-    if (raw.includes("%") || raw.length > 4096 || /[\u0000-\u001f\u007f]/u.test(raw) || !/^[A-Za-z]:\\/.test(raw)) return false;
-  }
-  return true;
+function windowsLiteralPath(value: string): boolean {
+  return /^[A-Za-z]:\\/.test(value) && value.length <= 4096 && !/[%\u0000-\u001f\u007f\ufffd]/u.test(value);
 }
 
 /** The Cotal directory a default service resolves from the environment it will actually start with. */
@@ -238,7 +199,7 @@ function sameDirectory(left: string, right: string): boolean {
   return key(left) === key(right);
 }
 
-/** A shell change that resolves the same directory the service will use, then the same install.
+/** A shell change that resolves the same directory the service will use.
  *  The step names no flag. Removing a shell `COTAL_HOME` is the whole Windows step only when
  *  `LOCALAPPDATA` is already the account value and the account has no `COTAL_HOME` of its own. */
 function serviceHomeRemedy(environment: ReadonlyMap<string, string>, env: NodeJS.ProcessEnv): string {
@@ -253,18 +214,20 @@ function powershellLiteral(value: string): string {
 }
 
 function windowsHomeRemedy(environment: ReadonlyMap<string, string>, env: NodeJS.ProcessEnv): string {
+  const accountHome = environment.get("COTAL_HOME");
+  if (accountHome !== undefined) return windowsRetry(`$env:COTAL_HOME = ${powershellLiteral(accountHome)}`);
   const profile = environment.get("USERPROFILE");
   const accountLocal = environment.get("LOCALAPPDATA") ?? (profile ? join(profile, "AppData", "Local") : undefined);
   const shellLocal = env.LOCALAPPDATA;
   const localMatches = shellLocal !== undefined && accountLocal !== undefined && sameDirectory(shellLocal, accountLocal);
-  const accountHome = environment.get("COTAL_HOME");
-  if (env.COTAL_HOME && accountHome === undefined && localMatches) return "Remove-Item Env:COTAL_HOME";
   const steps: string[] = [];
   if (accountLocal !== undefined && !localMatches) steps.push(`$env:LOCALAPPDATA = ${powershellLiteral(accountLocal)}`);
-  if (accountHome !== undefined) steps.push(`$env:COTAL_HOME = ${powershellLiteral(accountHome)}`);
-  else if (env.COTAL_HOME) steps.push("Remove-Item Env:COTAL_HOME");
-  steps.push("cotal daemon install");
-  return steps.join("; ");
+  if (env.COTAL_HOME) steps.push("Remove-Item Env:COTAL_HOME");
+  return windowsRetry(steps.join("; "));
+}
+
+function windowsRetry(command: string): string {
+  return `Run ${codeSpan(command)} in PowerShell, then run the same command again.`;
 }
 
 export function missingSpaceRemedy(home?: string, output: Presentation = "rich"): string {
