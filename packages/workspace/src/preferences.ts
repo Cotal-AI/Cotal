@@ -276,7 +276,14 @@ export function readPreferences(): Preferences {
     text = readFileSync(preferencesPath(), "utf8");
   } catch (e) {
     if (isCommandFailure(e)) throw e;
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return EMPTY;
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return EMPTY;
+    if (code === "EACCES" || code === "EPERM") {
+      const preferencesFile = preferencesPath();
+      throw new CommandFailure("refused", "PERMISSION_DENIED", `cannot read the preferences file ${preferencesFile} (${code})`, {
+        target: { preferencesFile }, remedy: `restore this account's read access to ${preferencesFile}, then retry`,
+      });
+    }
     throw invalid(`it could not be read (${(e as Error).message})`);
   }
   return parsePreferences(text);

@@ -1247,6 +1247,10 @@ installed. A relative `ZDOTDIR` is resolved from the current directory for this 
 resolves it. Next explains the constraint and offers the zsh script for manual setup instead of
 suggesting a managed zsh install or uninstall with a relative `ZDOTDIR`.
 
+On Windows, missing bash, zsh and fish integration files are reported as missing. Existing files
+that need inspection are reported as unreadable because the guarded reader is unavailable there.
+Next offers the script for manual setup, not managed install or uninstall.
+
 With `--json`, `result.shell` is the shell `$SHELL` names when Cotal completes it, else null.
 `result.shells` holds one item per shell:
 
