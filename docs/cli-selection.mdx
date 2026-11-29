@@ -1494,6 +1494,7 @@ When `--server` matches several registered spaces, add `--space <name>` to choos
 Selecting a default with `cotal use <name>` applies only after removing `--server`.
 `whoami` recognizes equivalent registered URL spellings, including a trailing slash or
 scheme case, without treating another transport as the same registered address.
+If `--server` points elsewhere, the suggested `whoami` command drops the override and keeps the registered space and the requested output format.
 
 An unreadable component PID file is `refused`, and its row names the file path and read error.
 A malformed PID file is not a stopped process. Bare status names the uncertain record and exits

@@ -133,7 +133,8 @@ function stackMemberRemovalRemedy(root: string, space: string, name: string, pre
 /** The refusal for a `show` or `remove` whose name matches no saved definition and no preset. Its
  *  remedy names the inventory command in the caller's output mode. */
 function missingSavedService(target: { space: string; executionHost: string }, requested: string, space: string, presentation: ReturnType<typeof presentationOf>): CommandFailure {
-  const inventory = `cotal service${targetWords({ space })}${presentation === "rich" ? "" : ` --${presentation}`}`;
+  const cli = presentation === "json" ? "cotal" : displayCmd({ fromAnyFolder: true });
+  const inventory = `${cli} service${targetWords({ space })}${presentation === "rich" ? "" : ` --${presentation}`}`;
   return new CommandFailure("refused", "TARGET_NOT_FOUND", "no saved service definition has this full name in the selected space", { target: { ...target, name: requested }, remedy: `see the saved definitions with ${codeSpan(inventory)}` });
 }
 

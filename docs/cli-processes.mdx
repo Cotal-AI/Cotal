@@ -625,6 +625,7 @@ cotal daemon install [--daemon-home <dir>] [--dry-run] [--json|--plain]
 cotal daemon uninstall [--daemon-home <dir>] [--yes|--dry-run] [--json|--plain]
 cotal daemon repair [--apply <digest> [--yes]] [--daemon-home <dir>] [--json|--plain]
 cotal daemon start [--daemon-home <dir>] [--json|--plain]
+cotal daemon stop [--daemon-home <dir>] [--yes|--dry-run] [--json|--plain]
 cotal daemon serve [--daemon-home <dir>] [--json|--plain]
 cotal daemon status [--space <s>] [--daemon-home <dir>] [--json|--plain]
 cotal daemon login [--cloud | --idp <auth URL or name>] [--no-browser] [--client-id <id>] [--daemon-home <dir>] [--json|--plain]
@@ -640,6 +641,10 @@ cotal daemon service-status --space <s> [--daemon-home <dir>] [--json|--plain]
 
 `service-connect`, `service-disconnect` and `service-status` reject malformed space names with
 `USAGE_INVALID` before contacting the daemon. Use 1 to 64 ASCII letters, digits, underscores or hyphens.
+
+`cotal daemon stop` turns automatic start off and then stops the recorded service. The service, its sign-in and its spaces stay in place. `cotal daemon start`, setup and the app's Start turn automatic start back on and start it. A fresh `cotal daemon install` does the same. Install on a service that is already installed leaves it as it is, including a stop you made. While agents are running, or a Manager is still starting, stop names the agents and names a starting Manager as `Manager for <space>`, asks first, then reads the list again and stops only when it is unchanged. `--yes` confirms whatever is running. Without a terminal, it changes nothing unless `--yes` is given, and with names it prints that list to stderr before the stop. A declined answer says nothing was stopped. `cotal daemon status` says you stopped it, on Linux, macOS and Windows, and names `cotal daemon start`. `--dry-run` changes nothing.
+
+The app uses the same two actions through `cotal daemon desktop`, one request each way. `{"op":"stop"}` stops when no agent is running. While agents are running, or a Manager is still starting, it changes nothing and answers `{"state":"needs-confirm","agents":[...]}`. Stopping them takes `{"op":"stop","confirm":true,"agents":[...]}` with that same list. A list that changes under the stop answers `needs-confirm` again. `{"op":"start"}` turns automatic start back on and starts the service. Neither request removes the installation. After a person's stop, the window shows **Start**. There is no Stop button in the window.
 
 On Linux, daemon installation and setup require a systemd host and `systemctl` on PATH.
 A default install, with no `--daemon-home`, refuses before it writes a unit, task or receipt when
@@ -685,7 +690,9 @@ installation), `start-stopped` (starting a service that is not running, which th
 stopped) and `remove-old-registration`. `--yes` approves all three. The spaces step starts only the
 spaces the plan named, and only those this computer still hosts: a space with a hosting intent and no
 registration removal pending or unconfirmed. A space the person disconnected is never started again.
-Each space's `manager-status` reply carries `hostingIntent`. The spaces step reports each space's
+Each space's `manager-status` reply carries `hostingIntent`, and a refused Manager's carries
+`startupFailure`, the stable code from the heartbeat's `managerStartFailures` (for example
+`connector-setup-failed` or `sign-in-required`). The spaces step reports each space's
 result; a space that stays stopped fails the step with cause `SPACE_NOT_STARTED` and what its agent
 host said.
 
@@ -694,11 +701,12 @@ removal) runs while Repair holds the agent-app admission lock (`agent-app.lock`)
 install, sign-in or pickup runs across it. A held lock fails the first such step with
 `LIFECYCLE_BLOCKED` and changes nothing.
 
-When a hosted Manager refused because its connector setup failed (its reason starts "hosted
-connector reconciliation failed"), the `connectors` step sets the connectors up again before the
-spaces step starts that space. The service runs its own installed CLI's `ext seed --repair`, so no
-terminal is needed, and a running connector setup finishes first. A refusal from a replaced
-installation is not this step's: the service-running step restarts the service with this version.
+When a hosted Manager refused because its connector setup failed, the `connectors` step sets the
+connectors up again before the spaces step starts that space. The step reads the Manager's
+`startupFailure` code, `connector-setup-failed`, the same code the account report carries, and never
+the refusal's wording. The service runs its own installed CLI's `ext seed --repair`, so no terminal is
+needed, and a running connector setup finishes first. A refusal from a replaced installation is
+`update-pending`, not this step's: the service-running step restarts the service with this version.
 The step stops nothing, so it asks nothing. The daemon request is `connectors-repair`, with no
 fields. A failed step's `detail` that names a command or a path stays out of the desktop app's
 Details, which shows the step's plain words instead.
