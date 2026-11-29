@@ -93,6 +93,8 @@ export interface GatewayHost {
   find(account: string, id: string): Promise<GatewayConnection | undefined>;
   /** Stop and release one connection `account` owns. False when it owns no such connection. */
   close(account: string, id: string): Promise<boolean>;
+  /** Reconnect guidance for the host-bound native session, never selected by a connection ID. */
+  savedApproval?(account: string): Promise<string | undefined>;
   /** Authorize or renew finite workflow-turn participation for this exact personal connection.
    * Omit to offer no participation tool. The host must obtain this lease from manager/auth
    * authority, not construct authority from caller input. */
@@ -283,6 +285,11 @@ export function gatewayNames(base: string, attempts = GATEWAY_NAME_ATTEMPTS): st
 const CONNECTION_REQUIRED =
   "CONNECTION_REQUIRED: no connection with that connection_id belongs to this account. Call cotal_connect " +
   "for this conversation and pass the connection_id it returns. Nothing was done.";
+
+async function connectionRequired(host: GatewayHost, account: string) {
+  const approved = await host.savedApproval?.(account).catch(() => undefined);
+  return refuse(approved ? `CONNECTION_REQUIRED: no connection with that connection_id belongs to this account. Nothing was done. ${approved}` : CONNECTION_REQUIRED);
+}
 
 /** One tool list serves every connection, so the advertised shapes come from a configuration with
  *  no identity and no channels. Each call still runs against its connection's own configuration. */
@@ -505,7 +512,7 @@ export function registerCotalGatewayTools(
       annotations: gatewayAnnotations("cotal_connect"),
       description: options.connectDescription ?? (
         "Request a Cotal connection for THIS conversation. " +
-        (options.space ? "On a signed-in mesh, the person must " : "The person must ") +
+        (host.savedApproval && options.space ? "For a new connection on a signed-in mesh, the person must " : options.space ? "On a signed-in mesh, the person must " : "The person must ") +
         "review, edit and approve its permissions in Cotal before it receives a connection_id. When approval is pending, show them the " +
         "approval link and stop; never approve for them or poll. After their decision, retry the same request " +
         "as the pending result directs. Keep the returned connection_id and pass it on every other cotal_* " +
@@ -513,6 +520,7 @@ export function registerCotalGatewayTools(
         "On an open or static local mesh, the next free name is chosen (name_2, name_3, ...) and reported. " +
         "Never reuse another conversation's connection_id or approval_id." +
         (options.selection ? ` ${SELECTION_TEXT}` : "") +
+        (host.savedApproval && options.space ? " To reconnect a native conversation on a signed-in space, use its saved name and space, and omit channels, role and capabilities to take back the saved approval." : "") +
         (options.space
           ? " Optional space names one mesh registered on this computer, and signed in when it is a signed-in space, overriding the default target without changing configuration. Omit it to use the CLI's default target. " +
             "An open or static mesh this computer runs needs no browser approval: the connection holds the channels, role and capabilities of that mesh's default persona, " +
@@ -539,7 +547,10 @@ export function registerCotalGatewayTools(
       try {
         selection = selectionOf(input);
       } catch (e) {
-        return refuse(`cotal_connect: ${errorText(e)}. Nothing was connected.`);
+        const lists = [input.channels, input.capabilities].filter(Array.isArray);
+        const empty = host.savedApproval && options.space && input.role === undefined && lists.length > 0 && lists.every((list) => list.length === 0);
+        const message = empty ? "an explicit empty selection is not a reconnect request. Omit the permission arguments to take back a saved approval" : errorText(e);
+        return refuse(`cotal_connect: ${message}. Nothing was connected.`);
       }
       const rawSpace = "space" in input && typeof input.space === "string" ? input.space : undefined;
       if (rawSpace !== undefined && !options.space) {
@@ -646,7 +657,7 @@ export function registerCotalGatewayTools(
       }
       return (await host.close(account, connection_id))
         ? toContent({ text: `Disconnected ${connection_id}.` })
-        : refuse(CONNECTION_REQUIRED);
+        : connectionRequired(host, account);
     },
   );
 
@@ -663,7 +674,7 @@ export function registerCotalGatewayTools(
       try { account = host.account(extra.authInfo, extra._meta); }
       catch (e) { return refuse(`not authenticated: ${errorText(e)}`); }
       const connection = await host.find(account, connection_id);
-      if (!connection) return refuse(CONNECTION_REQUIRED);
+      if (!connection) return connectionRequired(host, account);
       if (!connection.tools?.has("cotal_turn_participate")) return refuse("cotal_turn_participate is not available on this connection.");
       try {
         const lease = await host.participate!(account, connection);
@@ -704,13 +715,13 @@ export function registerCotalGatewayTools(
         return refuse(`not authenticated: ${errorText(e)}`);
       }
       const c = await host.find(account, connection_id);
-      if (!c) return refuse(CONNECTION_REQUIRED);
+      if (!c) return connectionRequired(host, account);
       const inbox = cotalToolSpecs(c.config, source, undefined, toolsOf(c)).find((s) => s.name === "cotal_inbox");
       if (!inbox) return refuse("cotal_wait is not available on this connection.");
       const limit = seconds ?? waitSeconds;
       return holdFor(c, async () => {
         const woke = await waitForWake(c.agent, limit * 1000, extra.signal);
-        if (c.agent.stopping) return refuse(CONNECTION_REQUIRED);
+        if (c.agent.stopping) return connectionRequired(host, account);
         if (!woke) {
           const span = `${limit} second${limit === 1 ? "" : "s"}`;
           // A wait that could not hear from the broker only knows the local buffer, as cotal_inbox says.
@@ -755,7 +766,7 @@ export function registerCotalGatewayTools(
           return refuse(`not authenticated: ${errorText(e)}`);
         }
         const c = await host.find(account, connection_id);
-        if (!c) return refuse(CONNECTION_REQUIRED);
+        if (!c) return connectionRequired(host, account);
         // A tool the host did not grant this connection, or whose capability its credential lacks.
         const own = cotalToolSpecs(c.config, source, undefined, toolsOf(c)).find((s) => s.name === spec.name);
         if (!own) return refuse(`${spec.name} is not available on this connection.`);

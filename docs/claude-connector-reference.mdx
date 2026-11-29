@@ -349,13 +349,21 @@ An older unversioned cap sentence can explain the limit but cannot release recov
 Already-issued identities keep their lifecycle record even if a later response claims a cap refusal.
 Retiring a request that is still pending drops it, and no identity is issued for it. An identity
 issued before connection approval keeps working, and its recovery stays exact.
-If the signed-in space supports conversation approval resume, `cotal_connect` with the same native
-conversation, name, space and requested permissions can reuse the approved identity after the server
-exits. Use the new `connection_id` the tool returns. The connector keeps an owner-private proof on
-this computer. The connector requires an unexpired local sign-in for the account that requested the
-approval. The authority checks that the approval is still valid each time the conversation resumes.
-The stock connector will not use a copied proof in a
-different conversation or on a different computer. With the default layout, a copy of the Cotal home
+If the signed-in space supports conversation approval resume, reopen the same native conversation
+and call `cotal_connect` with the saved name and space. Omit `channels`, `role` and `capabilities`
+to take back only what the person approved, even if they edited the original proposal. The
+original proposal and an exact restatement of the approved selection also work. An explicitly
+empty selection is refused, as is a different name, space or selection. Those calls keep the
+approval and do not ask the person again. Disconnect first if you intend to change it.
+An old `connection_id` is refused. When the connector can identify this conversation's saved approval,
+the refusal names its approved access and how to reconnect. Use the new ID that `cotal_connect` returns.
+The connector keeps an owner-private proof on this computer and requires an unexpired local sign-in
+for the account that requested the approval. The authority checks that the approval is still valid
+each time the conversation resumes. An approval made before 0.183.0 has no resume proof and needs
+one fresh approval after upgrading and restarting. If the old server retired it on exit, there is
+no saved approval to describe.
+The connector does not carry approval to a fork with a new native session ID or use a copied proof
+on another computer. With the default layout, a copy of the Cotal home
 includes both the proof and the device key. Anyone who also has the original computer's public OS
 machine identity can derive the actor credential and use the ordinary exchange while its grant is
 live. Protect backups of the Cotal home as credentials.

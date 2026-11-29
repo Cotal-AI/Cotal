@@ -38,7 +38,7 @@ import { shellWord } from "../lib/endpoint-errors.js";
 import { displayCmd } from "../lib/self-exec.js";
 import { defaultPersonaFix } from "../lib/default-persona.js";
 import { liveMeshNames } from "../lib/live-names.js";
-import { ConversationRefusal, ConversationRequestError, isUserAppDir, provisionUserApp, retireDeadUserApps, retireUserApp } from "../lib/app-user-identity.js";
+import { assertNoSavedUserAppApproval, ConversationRefusal, ConversationRequestError, isUserAppDir, provisionUserApp, retireDeadUserApps, retireUserApp, savedUserAppApproval } from "../lib/app-user-identity.js";
 
 /** Every conversation identity on an open or static mesh has a fresh `mkdtemp` directory with this
  *  prefix, which retire removes. It is made under {@link recordRoot}, which a reboot keeps, so the
@@ -98,7 +98,7 @@ export type AppIdentityReply =
   | { ok: false; taken: true }
   | { ok: false; error: string; refused?: ConversationRefusal["decision"]; retryable?: boolean };
 
-function reply(r: AppIdentityReply | { ok: true }): void {
+function reply(r: AppIdentityReply | { ok: true; savedApproval?: string }): void {
   process.stdout.write(`${JSON.stringify(r)}\n`);
   process.exitCode = r.ok ? 0 : 1;
 }
@@ -114,6 +114,7 @@ export async function appIdentity(args: ParsedArgs): Promise<void> {
     if (verb === "provision" && args.positionals.length === 1) return reply(await provision(values));
     if (verb === "retire" && args.positionals.length === 1) return reply(await retire(values));
     if (verb === "reap" && args.positionals.length === 1) return reply(await reap(values));
+    if (verb === "saved-approval" && args.positionals.length === 1) return reply({ ok: true, savedApproval: savedUserAppApproval(values.session) });
     reply({ ok: false, error: "usage: cotal app-identity provision --name <name> [--space <space>] | retire --dir <dir> | reap [--space <space>]" });
   } catch (e) {
     reply({ ok: false, error: errorText(e), ...(e instanceof ConversationRefusal ? { refused: e.decision } : {}),
@@ -139,6 +140,7 @@ async function provision(values: FlagValues<typeof appIdentityFlags>): Promise<A
     const connection = await provisionUserApp(t, name, values.session, values.events === true, selection);
     return "pending" in connection ? { ok: false, pending: true, ...connection.pending, ...(connection.reason ? { error: connection.reason } : {}) } : { ok: true, ...connection };
   }
+  assertNoSavedUserAppApproval(values.session);
   // What a host that died without retiring left behind is retired first.
   const retired = await retireOrphans();
   return provisionLocal(t, name, values.session, values.events === true, selection, retired);

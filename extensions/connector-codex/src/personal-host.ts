@@ -51,7 +51,7 @@ interface Held {
   unfinished?: string;
 }
 
-type Reply = { ok: true; env: Record<string, string>; retire?: { dir: string }; grant?: ConversationGrant }
+type Reply = { ok: true; env: Record<string, string>; retire?: { dir: string }; grant?: ConversationGrant; savedApproval?: string }
   | ({ ok: false; pending: true; error?: string } & ConversationPending)
   | { ok: false; pending?: false; taken?: true; error?: string; refused?: "denied" | "expired" | "refused"; retryable?: boolean };
 
@@ -296,6 +296,10 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
       const h = owned(account, id);
       if (h?.stopped) throw new Error(h.closing ? "This conversation is disconnecting from the mesh." : unfinished(id, h.unfinished ?? "it was interrupted"));
       return h?.conn;
+    },
+    async savedApproval(thread) {
+      const reply = await plumbing(["saved-approval", "--session", thread], lastCwd);
+      return reply.ok ? reply.savedApproval : undefined;
     },
     close: (account, id) => (owned(account, id) ? close(id) : Promise.resolve(false)),
     threadFor: (id) => held.get(id)?.thread,

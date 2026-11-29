@@ -21,9 +21,30 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
   }
 } else if (process.argv[2] === "gateway") {
   const { serveFixtureGateway } = await import("../../../extensions/connector-claude-code/smoke/_gateway-fixture.js");
-  await serveFixtureGateway({ cli: [process.execPath, ...process.execArgv, import.meta.filename], cwd: process.cwd(), sessions: JSON.parse(process.argv[3]!) });
+  await serveFixtureGateway({ cli: JSON.parse(process.argv[4] ?? "null") ?? [process.execPath, ...process.execArgv, import.meta.filename], cwd: process.cwd(), sessions: JSON.parse(process.argv[3]!) });
+} else if (process.argv[2] === "codex-gateway") {
+  const { serveGatewayStdio } = await import("../../../extensions/connector-claude-code/smoke/_gateway-fixture.js");
+  const { createCodexPersonalHost } = await import("../../../extensions/connector-codex/src/personal-host.js");
+  const sessions: Array<{ session: string; path: string }> = JSON.parse(process.argv[3]!);
+  const host = createCodexPersonalHost({
+    cotal: () => JSON.parse(process.argv[4] ?? "null") ?? [process.execPath, ...process.execArgv, import.meta.filename],
+    env: process.env,
+    async thread(id) {
+      const entry = sessions.find((seat) => seat.session === id);
+      assert(entry, "the native thread has no rollout in this fixture");
+      return { id, path: entry.path, cwd: process.cwd() };
+    },
+  });
+  const served = await serveGatewayStdio(host, { source: "codex-local", space: true, selection: true, approvalResume: true });
+  let ending: Promise<void> | undefined;
+  const end = () => (ending ??= host.closeAll().then(() => served.close()).finally(() => process.exit(0)));
+  process.stdin.on("end", end);
+  process.on("SIGTERM", end);
 } else {
-  for (const resumeCases of process.argv.includes("--resume-approval") ? [true] : [false, true]) {
+  const modes = process.argv.includes("--restart-matrix") ? ["restart"]
+    : process.argv.includes("--resume-approval") ? ["resume"] : ["basic", "resume", "restart"];
+  for (const mode of modes) {
+  const resumeCases = mode !== "basic", restartMatrix = mode === "restart";
   const { spawn } = await import("node:child_process");
   const { createHash, generateKeyPairSync } = await import("node:crypto");
   const { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } = await import("node:fs");
@@ -66,7 +87,7 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
   const authority = await startApprovalAuthority({ home, human });
   authority.retirement.driverRan = false;
   const { counts, retirement } = authority;
-  const childEnv = { ...process.env, COTAL_HOME: home, NODE_EXTRA_CA_CERTS: authority.caFile };
+  const childEnv = { ...process.env, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_UPDATE_CHECK: "1", DO_NOT_TRACK: "1", NODE_EXTRA_CA_CERTS: authority.caFile };
   const deviceHome = join(home, "device-home"), copiedHome = join(home, "copied-home");
   mkdirSync(deviceHome);
   mkdirSync(copiedHome);
@@ -111,9 +132,9 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
 
   // One gateway process speaking MCP over stdio, as Claude Code runs the plugin's server.
   const sessions = new Map<string, string>();
-  const gateway = async (names: string[], userHome = deviceHome) => {
-    const child = spawn(process.execPath, [...process.execArgv, import.meta.filename, "gateway",
-      JSON.stringify(names.map((session) => ({ session, path: sessions.get(session)! })))], { cwd: root,
+  const gateway = async (names: string[], userHome = deviceHome, native: "claude" | "codex" = "claude", cli?: string[]) => {
+    const child = spawn(process.execPath, [...process.execArgv, import.meta.filename, native === "claude" ? "gateway" : "codex-gateway",
+      JSON.stringify(names.map((session) => ({ session, path: sessions.get(session)! }))), JSON.stringify(cli ?? null)], { cwd: root,
       env: { ...childEnv, HOME: userHome, USERPROFILE: userHome, LOCALAPPDATA: userHome }, stdio: ["pipe", "pipe", "pipe"] });
     gateways.push(child);
     let buffer = "", stderr = "", next = 1;
@@ -136,7 +157,7 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
     await request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "recovery-fixture", version: "0" } });
     child.stdin!.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
     const call = async (name: string, args: Record<string, unknown>) => {
-      const reply = await request("tools/call", { name, arguments: args });
+      const reply = await request("tools/call", { name, arguments: args, ...(native === "codex" ? { _meta: { threadId: names[0] } } : {}) });
       if (!reply.result) throw new Error(`gateway ${name} returned no result: ${JSON.stringify(reply.error)}`);
       return { error: reply.result.isError === true, text: reply.result.content.map((part) => part.text).join("\n") };
     };
@@ -156,7 +177,7 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
   };
   const recordDir = (session: string, at = space) => join(home, "app-identities", createHash("sha256").update(`${at}\0${session}`).digest("hex"));
   const record = (session: string, at = space) => existsSync(join(recordDir(session, at), "identity.json"))
-    ? JSON.parse(readFileSync(join(recordDir(session, at), "identity.json"), "utf8")) as { state: string; requestId: string; accountKey?: string; consumer: { pid: number; start?: string }; remote: { material?: { actor: string; lifecycleUid: string } } }
+    ? JSON.parse(readFileSync(join(recordDir(session, at), "identity.json"), "utf8")) as { state: string; requestId: string; accountKey?: string; proof?: unknown; consumer: { pid: number; start?: string }; remote: { material?: { actor: string; lifecycleUid: string } } }
     : undefined;
   const settled = (test: () => boolean | Promise<boolean>, ms = 30_000) => until(test, "not settled", ms).then(() => true, () => false);
   // The CLI under a short shell, so the saved consumer is that shell: gone when it exits, or kept
@@ -226,7 +247,8 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
     await setupSpaceStreams({ space, servers, creds: await mintCreds(auth, newIdentity(), "provisioner") });
     saveIdpSession(home, idpUrl, { token: human, sub: "recovery-fixture-human", expiresAt: Math.floor(Date.now() / 1000) + 900 });
     owner = await cotalAuthProvider.ownerForLogin({ store, dir: stateDir, space });
-    grantActor(stateDir, { owner, actor: "cli", scope: ["spawn"], allowSubscribe: [], allowPublish: [`events.${owner}.>`], label: "isolated fixture operator" });
+    grantActor(stateDir, { owner, actor: "cli", scope: restartMatrix ? ["spawn", "run", "role:default"] : ["spawn"],
+      allowSubscribe: restartMatrix ? ["team.>"] : [], allowPublish: [`events.${owner}.>`, ...(restartMatrix ? ["team.>"] : [])], label: "isolated fixture operator" });
     const provisioner = new CotalEndpoint({ space, servers, creds: await mintCreds(auth, newIdentity(), "provisioner"), channels: [], consume: false,
       registerPresence: false, watchPresence: false, watchChannels: false, card: { name: "fixture-provisioner", kind: "endpoint" } });
     provisioner.on("error", () => {});
@@ -240,12 +262,19 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
     authority.addMesh({ space, server: servers, root, owner, userAuth, sentinelCreds, exchange: `http://127.0.0.1:${publicPort}/exchange`,
       local: { stateDir, provisioner, auth, servers }, resume: resumeCases, selection: resumeCases });
     mkdirSync(join(home, "foreign-workspace"));
-    authority.addMesh({ space: foreign, server: "nats://127.0.0.1:1", root: join(home, "foreign-workspace"), owner, userAuth, sentinelCreds });
+    authority.addMesh({ space: foreign, server: restartMatrix ? servers : "nats://127.0.0.1:1", root: join(home, "foreign-workspace"), owner, userAuth, sentinelCreds });
     for (const session of [1, 2, 3, 4, 5, 6].map((n) => `recovery-session-${n}`).concat("recovery-orphan-a", "recovery-orphan-b", "recovery-live-ctl", "recovery-unknown-ctl")) {
       sessions.set(session, join(home, `${session}.jsonl`));
       writeFileSync(sessions.get(session)!, JSON.stringify({ type: "user", uuid: `before-${session}`, message: { role: "user", content: "PRIVATE_BEFORE_CONNECT" }, timestamp: new Date().toISOString() }) + "\n");
     }
     check("real broker, auth-service exchange and isolated HTTPS authority are live", broker.exitCode === null && authService.exitCode === null);
+
+    if (restartMatrix) {
+      retirement.driverRan = true;
+      const { observeNativeRestarts } = await import("./_native-restart-cases.js");
+      await observeNativeRestarts({ home, space, foreign, deviceHome, sessions, gateway, stopped, record, granted, pendingOf, authority, idpUrl });
+      continue;
+    }
 
     const g1 = await gateway(["recovery-session-1", "recovery-session-2"]);
     const asked = await g1.call("cotal_connect", { name: "recover_a", context: "recovery-session-1" });
@@ -330,11 +359,10 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
       await stopped(g4.child);
       const g5 = await gateway([session]);
       const changed = await g5.call("cotal_connect", { name, context: session, channels: [{ channel: "team", access: "read" }] });
-      check("a different selection cannot resume the saved approval", !changed.error && !!pendingOf(changed.text) &&
-        changed.text.includes("does not cover this name or selection") && counts.issues === 3, changed.text);
-      const pendingChange = pendingOf(changed.text)!;
-      authority.decide(pendingChange.requestId, { approve: EMPTY });
-      assert(!(await g5.call("cotal_connect", { name, context: session, channels: [{ channel: "team", access: "read" }] })).error);
+      check("a different selection cannot replace the saved approval", changed.error && !pendingOf(changed.text) &&
+        changed.text.includes("This request differs from the saved approval") && counts.issues === 3 && !!actorOf(session), changed.text);
+      const unchanged = await g5.connect(name, session);
+      assert(unchanged.id, unchanged.text);
       const recoverySession = "recovery-session-3", recoveryName = "recover_logout";
       await stopped(g5.child);
       const g6 = await gateway([recoverySession]);
