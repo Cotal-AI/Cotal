@@ -22,7 +22,9 @@ cotal spawn
 A bare spawn runs the default persona in this terminal. `--foreground` explicitly keeps that path.
 If the catalog has no default persona, a bare `cotal spawn` or a direct `cotal spawn default`
 writes the shipped one and says so. A missing persona file, saved preference or other catalog
-name is still refused. `--dry-run` previews the shipped default without writing it.
+name is still refused. For a missing name in a registered or prepared space, the suggested
+command lists that space's personas. You can copy the terminal command into another folder even if `cotal` is not on `PATH`.
+`--dry-run` previews the shipped default without writing it.
 `--detach` launches through a manager and returns after the agent joins.
 `--on <instance>` launches through that manager and attaches this terminal when its runtime streams a terminal.
 The built-in `pty` runtime streams one; tmux, cmux, Orca, and Herdr provide their own terminal surfaces.
@@ -76,6 +78,7 @@ Follow the connector guide for [Claude](connect-claude.mdx), [OpenCode](connect-
 Claude accepts aliases such as `opus` and `sonnet`, or a full model ID.
 OpenCode uses `provider/model`.
 To inspect a connector's model IDs and variants, run `cotal models --harness <connector>`.
+If the answering Manager has no such connector installed, the lookup returns `TARGET_NOT_FOUND` (exit 2). Check the name or install the connector on the machine running that Manager.
 Every connector except Hermes lists a catalog.
 For OpenCode, select one with `--model provider/model --variant high`.
 For Claude, the variant is the effort level, as in `--model opus --variant high`.

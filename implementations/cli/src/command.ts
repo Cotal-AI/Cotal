@@ -8,7 +8,7 @@ import {
   commandFailureReport,
   cachedPreferences,
   withProjectTrustMigration,
-  CorruptExtensionsManifestError,
+  BlockedExtensionsDirectoryError, CorruptExtensionsManifestError,
   cotalDirProblem,
   cotalHomeProblem,
   findCotalRoot,
@@ -66,6 +66,7 @@ import {
 import { recoverExtensionPromotion } from "./lib/extension-stage.js";
 import { SeedChildFailure, deferredSeedRefusal, reconcileSeededConnectors, seedDowngradeRefusal } from "./seed/reconcile.js";
 import { deferSeedToLaunch } from "./seed/launch.js";
+import { isLocalManagedLaunch } from "./seed/local-launch.js";
 import { isAuthenticSeedChild } from "./seed/lock.js";
 import { printHelpPath, printEntry } from "./help.js";
 import { historySetupFailureRecords, membershipSetupFailureRecords, watchSetupFailureRecords } from "./lib/stream-setup-failure.js";
@@ -497,14 +498,19 @@ function streamRefusalArgs(cmd: Command, words: readonly string[]): ParsedArgs |
 
 /** An unreadable extension surface refuses dispatch, using the known built-in output mode if available. */
 function overlayFailureExit(error: unknown, builtin: Command | undefined, words: readonly string[], wantsHelp: boolean, scope: OperationScope): never {
-  const denied = isCommandFailure(error) && error.code === "PERMISSION_DENIED" ? error : undefined;
+  const classified = error instanceof BlockedExtensionsDirectoryError || (isCommandFailure(error) && error.code === "PERMISSION_DENIED") ? error : undefined;
   const corrupt = error instanceof CorruptExtensionsManifestError
     ? new CommandFailure("refused", "SCHEMA_INVALID", error.diagnosis, { remedy: error.remedy, cause: error }) : undefined;
-  const failure = denied ?? corrupt;
+  const failure = classified ?? corrupt;
   if (failure && builtin && !wantsHelp && !takesWordsRaw(builtin)) {
     const end = words.indexOf("--");
     const plain = (end === -1 ? words : words.slice(0, end)).includes("--plain");
-    if (asksForJson(builtin, words) || plain || denied) failureExit(builtin, failure, asksForJson(builtin, words), plain, scope, words, streamRefusalArgs(builtin, words));
+    if (asksForJson(builtin, words) || plain || classified) failureExit(builtin, failure, asksForJson(builtin, words), plain, scope, words, streamRefusalArgs(builtin, words));
+  }
+  if (error instanceof BlockedExtensionsDirectoryError) {
+    recordTelemetryFailure(error.outcome, error.code, error);
+    writeSync(2, `${renderReport(commandFailureReport(error), "rich", process.stderr)}\n`);
+    process.exit(exitCode(error.outcome, error.code));
   }
   stderrLine("✗ ", (error as Error).message, c.red);
   process.exit(1);
@@ -577,14 +583,23 @@ function misspelledOption(cmd: Command, rest: readonly string[], flagNames: read
       return { message: `${word} gives -${short[1]} the value "=${value}"`, remedy: `write ${correction}${windows && common === undefined ? " in PowerShell" : ""}` };
     }
     const typed = positionals.has(index) ? recognize(word) : undefined;
-    if (typed && (cmd.name === "ext" || cmd.name === "endpoint" || cmd.name === "history") && typed.flagName && typed.flagName !== "help") {
-      const first = metadataPositionals(cmd, rest, { optionSpelling: (arg) => recognize(arg)?.spelling }).positionals[0]?.value;
-      const sub = findSubcommand(cmd, first);
-      const accepted = sub ? sub.flagNames : cmd.flagNames;
+    if (typed?.flagName && typed.flagName !== "help" && (cmd.name === "ext" || cmd.name === "endpoint" || cmd.name === "history" || cmd.name === "service")) {
+      const { positionals: modes } = metadataPositionals(cmd, rest, { optionSpelling: (arg) => recognize(arg)?.spelling });
+      const sub = findSubcommand(cmd, modes[0]?.value);
+      const nested = cmd.name === "endpoint" && sub ? findSubcommand(sub, modes[1]?.value) : undefined;
+      const selected = nested ?? sub;
+      const accepted = selected ? selected.flagNames : cmd.flagNames;
       if (cmd.name === "history" && sub?.name === "clear" && HISTORY_LIMIT_FLAGS.some((name) => name === typed.flagName))
         return { message: typed.message, remedy: `omit --${typed.flagName} from \`history clear\` and keep the other arguments. Use it with \`history limit\` to change retention` };
-      if ((cmd.name === "ext" || (cmd.name === "endpoint" && sub?.name === "check")) && accepted && !accepted.includes(typed.flagName))
-        return { message: typed.message, remedy: `omit this option; \`cotal ${cmd.name}${sub ? ` ${sub.name}` : ""}\` does not take --${typed.flagName}` };
+      if (accepted && !accepted.includes(typed.flagName)) {
+        if (cmd.name === "ext" || (cmd.name === "endpoint" && sub?.name === "check"))
+          return { message: typed.message, remedy: `omit this option; \`cotal ${cmd.name}${sub ? ` ${sub.name}` : ""}\` does not take --${typed.flagName}` };
+        // Dropping a target or read limit can change the operation. Point to scoped help instead.
+        if ((cmd.name === "endpoint" && (sub || !modes.length)) || (cmd.name === "history" && sub) || (cmd.name === "service" && sub?.name === "status")) {
+          const path = [cmd.name, sub?.hidden ? undefined : sub?.name, nested?.name].filter(Boolean).join(" ");
+          return { message: typed.message, remedy: `see the options for this operation with \`cotal help ${path}\`` };
+        }
+      }
     }
     if (typed && typed.flagName === "plain" && asksForJson(cmd, rest))
       return { message: typed.message, remedy: "omit the mistyped plain option" };
@@ -754,11 +769,15 @@ function parseRefusal(error: Error & { code?: string }, cmd: Command, rest: read
     const nearest = cmd.name === "channel" && flagNames?.includes("desc") && option === "--description" ? ["--desc"]
       : option ? nearestWords(option, [...(flagNames ?? (cmd.flags ?? []).map((flag) => flag.name)).map((name) => `--${name}`), "--no-color", "--no-input", "--help"]) : [];
     const spellings = nearest.join(" or ");
+    // Dropping an unrecognized condition (such as --dry-run) could turn the retry into a real stop.
+    if (cmd.name === "stop" && !spellings) return { message: reason, remedy: `${option === "--dry-run" ? "stop has no dry run; " : ""}no agent was stopped. Run stop with only --help to see its options` };
     const flag = cmd.flags?.find((item) => `--${item.name}` === spellings);
     if (flag && !flag.multiple && typeof parseArgs({ args: [...rest], options: parserOptions(cmd), strict: false, allowPositionals: true }).values[flag.name] === flag.type) {
       const value = flag.type === "string" ? " and its value, if any" : "";
       return { message: reason, remedy: `drop the unknown option${value}; --${flag.name} is already set` };
     }
+    if (cmd.name === "help" && !spellings && metadataPositionals(cmd, rest).positionals.length === 0)
+      return { message: reason, remedy: "drop the unknown option to list the commands" };
     const message = spellings ? `${reason} - did you mean ${spellings}?` : reason;
     const personaSeparator = cmd.name === "persona" && !operandsFull() ? personaSeparatorRemedy(cmd, rest) : undefined;
     const remedy = personaSeparator ?? (cmd.name === "completion" ? "drop the unknown option"
@@ -1179,7 +1198,11 @@ async function dispatchCli(registry: Registry, argv: string[], opts: RunCliOptio
     const deferred = cmd?.name === "up" || (cmd?.name === "backup" && parsed?.positionals[0] === "restore");
     try {
       if (deferred) deferStartupSeed(parsed);
-      else await reconcileSeededConnectors(cmd?.name === "setup", ["manager", "supervise", "__daemon-manager"].includes(cmd?.name ?? ""));
+      else {
+        const retryFailed = ["manager", "supervise", "__daemon-manager"].includes(cmd?.name ?? "");
+        const launch = cmd?.name === "spawn" ? parsed?.values : undefined;
+        await reconcileSeededConnectors(cmd?.name === "setup", retryFailed, launch && (() => isLocalManagedLaunch(launch)));
+      }
     } catch (e) {
       dispatchSeedRefusal(e, cmd, parsed, rest);
     }
@@ -1257,7 +1280,7 @@ function prepareDispatchSurface(
     } catch (e) {
       const infrastructureStatus = builtin?.name === "status" && !wantsHelp && !words.includes("--components")
         && metadataPositionals(builtin, words).positionals.length === 0;
-      if (((configRead || completionStatus || infrastructureStatus) && e instanceof CorruptExtensionsManifestError)
+      if (((configRead || completionStatus || infrastructureStatus) && (e instanceof CorruptExtensionsManifestError || e instanceof BlockedExtensionsDirectoryError))
         || (infrastructureStatus && isCommandFailure(e) && e.code === "PERMISSION_DENIED") || skipUnreadableConnectorOverlay(e)) {
         // The infrastructure report reads the manifest itself and can name the gap.
         if (infrastructureStatus) setInstalledExtensionsEnabled(false);

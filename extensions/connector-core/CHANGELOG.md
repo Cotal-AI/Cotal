@@ -1,5 +1,29 @@
 # @cotal-ai/connector-core
 
+## 0.185.4
+
+### Patch Changes
+
+- 179b53e: Route a spawned seat's answer to the manager that relayed its ask, so the answer reaches the run when several managers are live.
+
+## 0.185.3
+
+No changes in this release.
+
+## 0.185.2
+
+No changes in this release.
+
+## 0.185.1
+
+No changes in this release.
+
+## 0.185.0
+
+### Patch Changes
+
+- a378fe7: Document the Linux distributions tested with the desktop `.deb` and `.rpm` packages, the EPEL and CRB setup for Enterprise Linux 10, and the command-line install for RHEL, AlmaLinux, and Rocky Linux 9.
+
 ## 0.184.1
 
 No changes in this release.

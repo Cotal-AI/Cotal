@@ -58,6 +58,7 @@ State shows the instance's recorded state, as `service status` does. If several 
 different recorded states, it lists each distinct state. An HTTP readiness deadline leaves `unknown`,
 even when the process is still running, and an exit before readiness leaves `failed`. These are recorded
 outcomes, not fresh readiness checks. The instance table shows the separate process observation.
+For a stopped stack member, the suggested start command names the stack’s project folder and space so it works from another project.
 Next still names `status` while any instance's process is running, so a failed start that left a
 process does not suggest starting another. Nothing starts a
 dependency for you: starting the manager does not start its broker. A member of a controller stack,
@@ -287,8 +288,8 @@ those instances' logs and sidecar receipts, lists each log file it deleted, and 
 space's service folder when no definitions or instance records remain.
 With `--instance <id>` it forgets only that stopped instance record and its sidecar receipts, and keeps the definition,
 its other instances and its logs. A command that names no instance while several records exist refuses
-`TARGET_AMBIGUOUS`; its Next lists each instance with its state and the `remove --instance` command
-for each stopped one, so a finished record stops blocking the bare form. A `start` that selects a
+`TARGET_AMBIGUOUS`. Pass the ID of the instance you want. To forget a stopped record instead,
+choose its `remove --instance` command. Each command applies to one record. A `start` that selects a
 record of an earlier revision of its definition, as a definition moved aside and added again leaves,
 refuses `CONFLICT` (exit 2) and launches nothing. Its Next names
 `cotal service remove <name> --instance <id> --space <space> --yes` and then `start` again, after a
@@ -347,7 +348,7 @@ are not publisher signatures or a proof of every executable file. No remote sche
 adapter option values and credential contents. Missing launch paths do not prevent reading the
 saved declaration. Records live under the workstation store's case-safe per-space service path.
 If no definition has that name, `show` and `remove` refuse with `TARGET_NOT_FOUND` (exit 2) and suggest
-`cotal service --space <space>` for the space each checked. If you asked for JSON or plain text, the suggested command keeps that output format.
+an inventory command for the same space. You can run the terminal suggestion from another folder even if `cotal` is not on PATH. The command keeps the requested output format.
 
 Adding a definition with an existing name refuses to overwrite it. The suggested removal command keeps the space and the requested output format.
 `service remove <name> --yes` removes the unchanged definition and its stopped instances' records
