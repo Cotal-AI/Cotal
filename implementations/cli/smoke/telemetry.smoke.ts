@@ -263,6 +263,25 @@ for (const level of ["regular", "minimal"]) {
 }
 
 {
+  const s = sandbox(), runtime = join(s.home, "runtime"), marker = "fixture-private-npm-diagnostic";
+  mkdirSync(runtime, { mode: 0o700 });
+  const windows = process.platform === "win32";
+  writeFileSync(join(s.project, windows ? "npm.cmd" : "npm"),
+    windows ? `@echo off\r\necho ${marker} 1>&2\r\nexit /b 1\r\n` : `#!/bin/sh\nprintf '${marker}\\n' >&2\nexit 1\n`,
+    { mode: 0o700 });
+  const r = await s.run(["update"], {
+    COTAL_SKIP_CONNECTOR_SEED: undefined, COTAL_ALLOW_CHECKOUT_SEED: "1", COTAL_NO_UPDATE_CHECK: "1", COTAL_TELEMETRY: "regular",
+    PATH: s.project, APPDATA: s.home, LOCALAPPDATA: s.home, XDG_RUNTIME_DIR: runtime,
+  });
+  const commands = r.sent.filter((body) => body.event === "command"), [event] = commands;
+  check("built-in reconciliation failure keeps npm details local during update",
+    r.status === 1 && r.stderr.includes("connector and extension reconciliation:") && r.stderr.includes(`npm install failed: ${marker}`) &&
+    commands.length === 1 && event?.command === "update" && event.exitCode === 1 && event.outcome === "error" &&
+    event.errorCode === "OPERATION_FAILED" && event.errorMessage === "could not reconcile built-in connectors and extensions" &&
+    event.errorStack === null && !JSON.stringify(r.sent).includes(marker), shown(r));
+}
+
+{
   const r = await sandbox().run(["ext", "add", "./missing-extension"]);
   const commands = r.sent.filter((body) => body.event === "command");
   check("an explicit extension add still reports its own failure", r.status === 1 && commands.length === 1 && commands[0]?.subcommand === "add" && commands[0]?.outcome === "error");
