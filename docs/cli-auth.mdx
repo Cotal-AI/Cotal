@@ -12,7 +12,9 @@ import { Callout } from 'fumadocs-ui/components/callout';
 Run `cotal login`. With no known provider, it signs in to Cotal Cloud in a terminal
 or a pipe. Use `cotal login --cloud` to select Cloud explicitly. Approve the printed link and code.
 A supported desktop session opens the link in your browser. Use `--no-browser` to open it
-elsewhere. Piped output does not open a browser.
+elsewhere. Piped output does not open a browser. If the approval code expires, repeat the original
+login command so it uses the same provider, client and browser options. A long polling interval
+does not make the CLI wait past expiry for its next poll.
 
 For another host, use `cotal login --idp <auth base URL>`. Fresh Cloud sign-ins use
 `https://cotal.cloud/api/auth`. The origins `https://cotal.cloud` and
