@@ -49,8 +49,9 @@ wire shape, with one exception that the SPEC change allows: a presence reader th
   `{ credentials: { presenceKeeper } }` (section 2).
 - The optional `rootExpiresAt` (epoch ms) on `RetainedAgentAuthority` and on
   `RemoteManagedAgentEnrollmentResult.material` (section 6).
-- The seat record `cotal-seat-record/v2`, in the shape section 5 gives, to be shared word for word
-  with #10893.
+- The seat record `cotal-seat-record/v2`, in the shape #10893 carries, which section 5 quotes word
+  for word. This design adds no field to it. The sleep-time copy for `wake.conversationMoved: copy`
+  sits at a derived path beside the record and is not a field.
 - One new connector control op pair. `quiesce` answers `{ ok: true, sessionId, sessionFile? }` or
   `{ ok: false, reason }`. `unquiesce` answers `{ ok: true }` or `{ ok: false, reason }`. They are
   sent only to a connector that declares `supportsSleep` (section 1).
@@ -216,24 +217,28 @@ its alias.
    status `working` from presence is not enough, because a batch can be dispatched between the
    read and the stop. The connector holds the gate itself.
 4. **Record the sleep.** Write the v2 seat record with `state: "asleep"` and
-   `sleep: { at, sessionId, reopen, sessionDigest?, sessionCopy?, wakeBy?, keptUntil? }` before
-   the process is touched. The shape is the one shared with #10893 (section 5). For `pause`,
+   `sleep: { at, sessionId, reopen, sessionDigest?, wakeBy?, keptUntil?, reason? }` before the
+   process is touched. The shape is the one shared with #10893 (section 5). For `pause`,
    `keptUntil` is not known yet. The record is rewritten with it once `pause` resolves (step 6).
+   A `pause` sleep records `reopen: false` and no `sessionDigest`, because its wake unpauses the
+   same process.
    If the Manager crashes in between, the next start finds an `asleep` record with no
    `keptUntil` and a seat the runtime holds paused. It asks the runtime by `watchSleep` and keeps
    the seat asleep. It never resumes the seat by itself. `sessionId` is the
    one `quiesce` returned, and it must equal `readManagedSession`
-   (`implementations/manager/src/session-recovery.ts:187-192`). `reopen` is true when the session
-   file already exists (Pi wrote a turn). It is the same distinction the code draws between
-   `continueSession` and `reopenSession` (`packages/core/src/connector.ts:134-145`). The write is
+   (`implementations/manager/src/session-recovery.ts:187-192`). `reopen` is true for this `stop`
+   sleep, because the wake reopens a saved conversation rather than unpausing a process.
+   `sessionDigest` is set when the session file already exists (Pi wrote a turn). That is the
+   distinction the code draws between `reopenSession` and `continueSession`
+   (`packages/core/src/connector.ts:134-145`). The write is
    atomic (`implementations/manager/src/resume.ts:233-238`). If the write fails, the sleep stops
-   here and the seat stays live. When `wake.conversationMoved` is `copy` and `reopen` is true, the
-   Manager first copies the session file named by `quiesce` (`sessionFile`) to
-   `.cotal/seat-records/<space>/<name>.<lifecycleUid>.session`, mode 0600, and records that path
-   as `sessionCopy`. Pi's `--fork` takes a file path (Pi CLI, `--fork <path|id>`), so a wake can
-   fork that copy and not the changed original. Under `refuse` no copy is taken. The copy sits
-   beside the seat record, which this design treats as the record's own file and not as a third
-   store. It is removed at wake, at stop, and when the record is removed.
+   here and the seat stays live. When `wake.conversationMoved` is `copy` and `sessionDigest` is
+   set, the Manager first copies the session file named by `quiesce` (`sessionFile`) to the
+   derived path `.cotal/seat-records/<space>/<name>.<lifecycleUid>.session`, mode 0600. The
+   record names no path, so the shared shape gains no field (section 5). Pi's `--fork` takes a file
+   path (Pi CLI, `--fork <path|id>`), so a wake can fork that copy and not the changed original.
+   Under `refuse` no copy is taken. The copy sits beside the seat record, as the record's own file
+   and not a third store. It is removed at wake, at stop, and when the record is removed.
 5. **Open the keeper.** The Manager obtains the keeper credential for the seat (section 2), but
    does not write with it yet. If it cannot obtain one, the sleep stops here, the seat record
    goes back to `live`, and the error reads "`<name>` cannot sleep: this Manager could not get the
@@ -311,7 +316,7 @@ shape sections 0 and 4 use.
      and its messages stay kept". The CLI maps this to `CONFLICT`, as it does for spawn
      (`implementations/cli/src/commands/spawn-managed-launch.ts:322-327`). The asleep seat itself
      does not count, because its hold is not a reservation (sleep step 8).
-   - The conversation is gone (Pi: `reopen` is true and the session file is missing) or moved
+   - The conversation is gone (Pi: `sessionDigest` is set and the session file is missing) or moved
      (it no longer ends where it ended at sleep). The Manager does not decide these alone: the two
      wake policies below decide them, and nothing else in this design depends on which value is
      set.
@@ -337,9 +342,10 @@ shape sections 0 and 4 use.
      (`implementations/manager/src/seat-custody.ts:288-292`, through
      `implementations/manager/src/managed-static-lifecycle.ts:487`).
 
-   Wake passes the entry from the seat record and sets `reopenSession` when `sleep.reopen` is
-   true. Under `wake.conversationMoved: copy` with a changed conversation, it sets `resume` to
-   `sleep.sessionCopy` instead. That makes a Pi fork of the copy taken at sleep
+   Wake passes the entry from the seat record and sets `reopenSession` when `sleep.sessionDigest`
+   is set, and `continueSession` otherwise. Under `wake.conversationMoved: copy` with a changed
+   conversation, it sets `resume` to the sleep-time copy at its derived path instead, once that
+   copy's sha256 matches `sessionDigest`. That makes a Pi fork of the copy taken at sleep
    (`extensions/pi/src/connector.ts:194`). The record's `sessionId` then becomes the fork's new
    id, which the next sleep records.
 4. **Prove the session.** The relaunched process must report the recorded session id on its
@@ -348,7 +354,7 @@ shape sections 0 and 4 use.
    stops the new process and leaves the seat asleep: "`<name>` woke into conversation `<got>`, not
    `<want>`; it was stopped and stays asleep".
 5. **Record the seat as live.** Rewrite the seat record with `state: "live"` and no `sleep`
-   object, remove `sessionCopy` if any, and drop the name from the asleep table. The agent's own
+   object, remove the sleep-time copy if any, and drop the name from the asleep table. The agent's own
    connection then takes over its presence key, and the Manager stops writing it.
 
 For a `pause` runtime, steps 3 and 4 are the runtime's `resume`, which thaws the same process,
@@ -393,9 +399,8 @@ Each is one value in the Manager's config. The `wake` result reports which one a
 | `wake.conversationGone` | `refuse`: "the conversation `<sessionId>` that `<name>` slept in is gone, so it did not wake; stop it and start a new agent". `fresh`: wake under the same lifecycle in a new conversation, with `conversation: "fresh"` in the result and "Your earlier conversation `<sessionId>` was gone when you woke, so this is a new one." in the first turn | `fresh` |
 | `wake.conversationMoved` | `refuse`: "the conversation `<sessionId>` that `<name>` slept in changed while it slept, so it did not wake; stop it and start a new agent". `copy`: wake in a copy of the conversation as it ended at sleep, with `conversation: "copy"` in the result and "Your conversation was changed while you slept, so you continue in a copy of it as it was when you fell asleep." in the first turn | `copy` |
 
-The `wake` result gains `conversation: "same" | "fresh" | "copy"`. `reopen` stays what it is: a
-recorded fact, namely that the harness had persisted the conversation at sleep. It is not a
-policy.
+The `wake` result gains `conversation: "same" | "fresh" | "copy"`. `reopen` and `sessionDigest`
+stay what they are, recorded facts about the sleep. Neither is a policy.
 
 "Moved" can happen in Pi. By default Pi keeps its sessions in the person's own Pi store (#10943),
 so a person can open the session by hand while the seat sleeps. To detect that, `quiesce` also
@@ -405,7 +410,7 @@ the same digest the fork record already uses (`implementations/manager/src/sessi
 Wake compares the file with that digest before it relaunches. Detection runs under both values.
 The `copy` value also needs the bytes as they were at sleep, and a digest alone cannot restore
 them, because Pi's fork by id would fork the changed file. So under `copy`, sleep takes a private
-copy of the session file (`sleep.sessionCopy`, sleep step 4), and wake forks that copy by path. Pi
+copy of the session file at a derived path (sleep step 4), and wake forks that copy by path. Pi
 `--fork` takes a path or an id. Under `refuse` no copy is taken, so the owner's answer stays one
 setting. A `pause` runtime keeps the same process, so neither policy applies to it.
 
@@ -427,7 +432,7 @@ This one shape is used in sections 0, 4 and 6.
 
 `despawn` will accept a sleeping target. It runs the ordinary terminal (`freeSlot` with
 `suppressCleanup` false), with no process to stop. It deletes the `asleep` presence record,
-removes `sessionCopy`, and drops the name from the asleep table once the retirement frees the
+removes the sleep-time copy, and drops the name from the asleep table once the retirement frees the
 alias. Its reply is the existing stop reply, `{ name, stopped: true, graceful }`
 (`implementations/manager/src/seat-stop.ts:501`). `cotal stop` exits 0, as for a live seat. An
 explicit stop still ends the lifecycle for good.
@@ -751,58 +756,43 @@ with every secret by file reference and digest, never by value.
 
 ### `cotal-seat-record/v2`, the shape shared with #10893
 
-This is the contract #10893 now carries, with one addition, `sleep.sessionCopy`, that #10893 has
-not adopted yet. The seat record reader (step 1) waits until both designs carry the same text,
-word for word.
+The text below is the contract #10893 carries at `10db8715eb`, word for word. This design adds no
+field to it. How this design uses each field is explained after it.
 
-One strict record per seat, keyed by space and name: `.cotal/seat-records/<space>/<name>.json`
-(`implementations/manager/src/resume.ts:229-231`).
+**Shared retained seat record ([#10988](https://github.com/Cotal-AI/Cotal/pull/10988)).** Use one strict `cotal-seat-record/v2` with unchanged v1 fields (`instanceId`, `supervise?`, `crashes`, `agent`), required `state: "live" | "asleep" | "ended"`, and optional top-level server-acknowledged `agentUid` (absent when unlinked). Require `sleep: { at: number, sessionId: string, reopen: boolean, sessionDigest?: string, wakeBy?: number, keptUntil?: number, reason?: string }` only when `asleep`. `reopen` declares whether wake reopens the saved conversation rather than unpausing a retained process. Require `sessionDigest` for a persisted `stop` conversation with `reopen: true`; omit it for a paused process. Record `keptUntil` when the runtime supplies a hold deadline, and `reason` when the runtime paused the seat without the Manager asking. `wakeBy` is the earliest applicable bound: the exact incarnation root's latest wake time for user-auth or delegated custody, and the runtime's `keptUntil` when supplied. Static auth has no credential bound, but uses `keptUntil` when present. Omit `wakeBy` when neither bound applies.
 
-| Field | Type | Required | Meaning |
-|---|---|---|---|
-| `version` | `"cotal-seat-record/v2"` | yes | |
-| `instanceId` | string | yes | as v1 |
-| `supervise` | `{ restarts, windowMs }` | no | as v1 |
-| `crashes` | number[] | yes | as v1 |
-| `agent` | resume entry | yes | as v1. It stays v1-shaped and never carries `agentUid` |
-| `state` | `"live" \| "asleep" \| "ended"` | yes | |
-| `agentUid` | string | no | server-acknowledged agent ID, at top level only; absent for legacy and unlinked seats |
-| `sleep` | object | only when `state` is `asleep` | absent otherwise, and absent on an `ended` record |
-| `sleep.at` | number (epoch ms) | yes | when the sleep was recorded |
-| `sleep.sessionId` | string | yes | the harness session the seat slept in |
-| `sleep.reopen` | boolean | yes | true means reopen the exact saved conversation, not unpause a retained process. A recorded fact, not a policy |
-| `sleep.sessionDigest` | string (`sha256:<hex>`) | when `reopen` is true on a `stop` sleep | sha256 of the saved session file at sleep. Omitted for a paused process |
-| `sleep.sessionCopy` | string (path) | no | **10988 adds.** A private copy of the session file taken at sleep, beside the seat record as `<name>.<lifecycleUid>.session`, mode 0600. Present only when `wake.conversationMoved` is `copy` and `reopen` is true; skipped under `refuse`. Removed at wake, at stop, and with the record |
-| `sleep.keptUntil` | number (epoch ms) | no | the runtime-supplied deadline, when present |
-| `sleep.wakeBy` | number (epoch ms) | no | the earliest applicable bound: the exact user-auth or delegated incarnation-root bound (root expiry minus one hour), and the runtime `keptUntil`. Static auth has no credential bound but does use the runtime bound. If neither applies, omitted |
-| `sleep.reason` | string | no | present for an unsolicited runtime pause |
+`asleep` keeps the exact lifecycle and resume data, occupies its ID, holds the alias as a reservation, and does not count against the seat cap or Manager ceiling. Wake keeps the same run. For an exact sleeping lifecycle, the sleep writer may persist `ended` on a matched runtime `ended` report only after the ordinary terminal retirement and eviction complete. The permanent-ID path may also write `ended` after its exact terminal path settles. Unknown settlement holds the slot. An `ended` record has no `sleep`, cannot be adopted or resumed, and frees the alias. Keep terminal report time and reason in the existing terminal diagnostic path, not in `sleep` on an ended record. Compact after the independent launch reference is safe.
 
-Rules:
+In the seat file `agent` retains the v1 entry shape, with no nested `agentUid`. In a `cotal-manager-resume/v3` transfer inventory, `agentUid` is optional on the corresponding live entry. Export it from the seat's top level and restore it to that level, after validation against the authority and exact lifecycle. Do not duplicate it inside `agent`; contradictory or unsupported shapes are held. Read v1 as live and unlinked and continue writing v1 for a plain live, unlinked seat. Deploy the common reader one release before either writer. Leave unknown versions or states alone: no adoption, cleanup or retirement. Malformed v1 keeps existing handling. On main, static custody can retire a lifecycle when its record does not parse (`implementations/manager/src/seat-custody.ts:189-198`, **main**).
 
-1. Read v1 as `live` and unlinked, and keep writing v1 for a plain live unlinked seat. Write v2 only
-   for linked, asleep or ended seats.
-2. `asleep` retains the exact resume entry and lifecycle, occupies its ID, holds its alias and does
-   not count against the seat ceiling. Wake starts the same run.
-3. `ended`: both writers may use it. On the sleep side, only an independently matched runtime
-   `ended` report for that sleeping lifecycle starts terminal settlement. `ended` is written only
-   after retirement and verified eviction, and the terminal diagnostic time and reason sit outside
-   `sleep`. An unknown settlement keeps the occupancy and the alias. On the ID side the exact
-   terminal path is used.
-4. An `ended` record is not adoptable, holds no alias, and can be compacted once its launch
-   reference is safe.
-5. Unknown version or state, or contradictory known data, is held without adoption, cleanup or
-   retirement. A malformed v1 record keeps its current handling. The reader is strict, so every
-   field above is in it from its first release. The common reader ships one release first.
-6. `cotal-manager-resume/v3` carries an optional `agentUid` on the corresponding live entry. It is
-   copied between the seat's top level and that entry, and validated against the exact authority
-   and lifecycle. It is never duplicated inside `agent`, and this is not a second seat version bump.
-   An asleep entry is never started during retained resume. `cotal down --preserve-state` keeps an
-   asleep seat as an asleep entry, and `up` restores it asleep.
-7. An updater restore below the local reader floor is refused before install, reconcile, or the old
-   Manager's start, with "This Manager cannot resume this seat record. Upgrade the Manager. The
-   record was kept."
-8. The Manager command document uses the next free revision, not a fixed 59, and the merge is held
-   for the hosted deployment.
+The common reader remains gated until #10988 matches this contract. This is one version bump for the shared seat shape, even if the two Manager command revisions land in either order.
+
+How this design uses the contract:
+
+- The file is `.cotal/seat-records/<space>/<name>.json` (`implementations/manager/src/resume.ts:229-231`).
+- `reopen` is true for a `stop` sleep and false for a `pause` sleep. On a `stop` wake,
+  `sessionDigest` decides how Pi is relaunched. With a digest, the conversation was persisted, and
+  wake uses `reopenSession`, which never recreates a missing conversation empty under the same
+  id. Without one, the seat never took a turn, and wake uses `continueSession`.
+- The sleep-time copy that `wake.conversationMoved: copy` needs is not a field. Its path is
+  derived: `.cotal/seat-records/<space>/<name>.<lifecycleUid>.session`, beside the record, mode
+  0600. Sleep writes it only under `copy`, and only when `sessionDigest` is set. Wake uses it only
+  when it exists and its sha256 equals `sessionDigest`. A copy that is missing or differs is
+  treated as no copy, and `conversationMoved` then refuses.
+- "Holds the alias as a reservation" means a spawn under that name is refused while the seat
+  sleeps. The hold is kept in the Manager's asleep table, not in the `NamesCapacity` reservation
+  map, because that map counts in `occupancy().used`
+  (`implementations/manager/src/names-capacity.ts:273-291`), and the contract says an asleep seat
+  does not count against the seat cap or the Manager ceiling.
+- A wake writes the record back as v1 when the seat is plain live and unlinked, and as v2
+  `live` when it is linked.
+- An `ended` record written from a runtime report has no `sleep`. The report's time and reason go
+  to the existing terminal diagnostic path.
+- `cotal down --preserve-state` writes an asleep seat into the `cotal-manager-resume/v3` inventory
+  as an asleep entry. Retained resume never starts it, and `up` restores it asleep.
+- An updater restore below the reader floor is refused before install, reconcile or the old
+  Manager's start, with "This Manager cannot resume this seat record. Upgrade the Manager. The
+  record was kept."
 
 ### Across a Manager restart
 
@@ -961,9 +951,10 @@ session id is kept in a per-lifecycle state file (`extensions/pi/src/connector.t
 `extensions/pi/src/extension.ts:86-91`). `buildLaunch` removes that file at launch (`:220`), and
 the extension writes it again at start.
 
-Wake uses `reopenSession` when `sleep.reopen` is true, so Pi never recreates a deleted conversation
-empty under the old id. What wake does then is the `wake.conversationGone` policy (section 1). It
-uses `continueSession` when `reopen` is false, which is a seat that never took a turn.
+A `stop` wake uses `reopenSession` when `sleep.sessionDigest` is set, so Pi never recreates a
+deleted conversation empty under the old id. What wake does then is the `wake.conversationGone`
+policy (section 1). It uses `continueSession` when there is no digest, which is a seat that never
+took a turn. `sleep.reopen` itself is true for every `stop` sleep and false for a `pause` sleep.
 Pi declares `supportsSleep: true`. The Pi extension serves `quiesce` from its driver state.
 
 Every other connector leaves `supportsSleep` unset and is refused by name (section 1). That is
