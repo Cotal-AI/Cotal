@@ -88,6 +88,8 @@ let manualCheckRunning = false;
 let acknowledgedCheck = false;
 let appApplyRunning = false;
 let appMoveRunning = false;
+/** The last move from Settings failed in a way no button here can fix, so Move is not offered again. */
+let moveDeadEnd = false;
 const busyCheckMessage = "Finish the current operation, then check for updates again.";
 const updatingCheckMessage = "An app update or move is already in progress.";
 let nextAppApplyTick = 0;
@@ -233,7 +235,7 @@ function renderSettings(): void {
   const moveRequired = appPlatform === "darwin" && appUpdaterConfigured() && appUpdate?.moveRequired === true;
   const canRestart = !moveRequired && ["darwin", "win32"].includes(appPlatform) && appUpdate?.version && ["available", "ready", "failed"].includes(appUpdate.phase);
   el("restart-update").hidden = !canRestart;
-  el("move-update").hidden = !moveRequired;
+  el("move-update").hidden = !moveRequired || moveDeadEnd;
   const updateActionBusy = busy || loginActive || setupActive || appApplyRunning || appMoveRunning || appCheckRunning || manualCheckRunning;
   el<HTMLButtonElement>("restart-update").disabled = updateActionBusy;
   el<HTMLButtonElement>("move-update").disabled = updateActionBusy;
@@ -1504,7 +1506,13 @@ el("move-update").addEventListener("click", async () => {
   text("settings-message", "Moving Cotal to Applications…");
   renderSettings();
   try { await invoke("move_to_applications", { forUpdate: true }); text("settings-message", ""); }
-  catch (error) { const failure = moveFailure(error); text("settings-message", failure instanceof DaemonRefusal ? refusalView(failure.code).description : error instanceof Error ? error.message : String(error)); }
+  catch (error) {
+    const failure = moveFailure(error);
+    // A failure no button here can fix (Cotal already in Applications, no permission, a copy that
+    // could not reopen) hides Move rather than offer a button that cannot work.
+    if (failure instanceof DaemonRefusal) { moveDeadEnd = refusalView(failure.code).action === "none"; text("settings-message", refusalView(failure.code).description); }
+    else text("settings-message", error instanceof Error ? error.message : String(error));
+  }
   finally { appMoveRunning = false; renderSettings(); }
 });
 el("check-updates").addEventListener("click", () => void manualUpdateCheck());

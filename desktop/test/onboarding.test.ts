@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { build } from "vite";
 import type { AppUpdate, AppUpdateReceipt } from "../src/app-update";
 import type { UpdateStatus } from "../src/updates";
-import { COTAL_CLOUD_IDP, type Frame, type Request } from "../src/model.ts";
+import { COTAL_CLOUD_IDP, refusalView, type Frame, type Request } from "../src/model.ts";
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom");
 // The Manager reason 0.184.1 records, word for word, on a computer with no npm.
@@ -379,7 +379,7 @@ test("manual updater puts a failed check beside the check button and recovers on
 test("manual updater offers Move to Applications for a disk-image copy", async () => {
   const a = await app({ installed: true, connected: true, platform: "darwin", autoUpdates: false, appUpdate: { phase: "current" } });
   const update = { phase: "available", version: "0.165.0", moveRequired: true,
-    reason: "Move Cotal to Applications before updating it. Disk image and Downloads copies cannot update themselves." } satisfies AppUpdate & { moveRequired: boolean };
+    reason: "This copy is running from a disk image or a temporary App Translocation folder. Move it to Applications to update it." } satisfies AppUpdate & { moveRequired: boolean };
   try {
     await a.emit("desktop-open-settings");
     a.options.appUpdate = update;
@@ -393,6 +393,18 @@ test("manual updater offers Move to Applications for a disk-image copy", async (
     assert.match(a.node("settings-update-summary").textContent ?? "", /This copy is running from a disk image or a temporary App Translocation folder\. Move it to Applications to update it\./, "the same sentence family as setup's refusal");
     assert.deepEqual(a.applyArgs, []);
     assert.ok(!a.calls.some(call => ["login", "install", "setup"].includes(call.op)));
+  } finally { a.dom.window.close(); }
+});
+
+for (const [code, button] of [["MOVE_DESTINATION_EXISTS", false], ["MOVE_NOT_PERMITTED", false], ["MOVE_REOPEN_FAILED", false], ["MOVE_COPY_FAILED", true], ["MOVE_COPY_INCOMPLETE", true]] as const) test(`a Settings move that fails with ${code} shows its own sentence and ${button ? "keeps" : "hides"} Move`, async () => {
+  const a = await app({ installed: true, connected: true, platform: "darwin", autoUpdates: false, appUpdate: { phase: "current" }, moveFails: `${code}: native sentence` });
+  try {
+    await a.emit("desktop-open-settings");
+    a.options.appUpdate = { phase: "available", version: "0.165.0", moveRequired: true } as AppUpdate;
+    await a.click("check-updates");
+    await a.click("move-update");
+    assert.equal(a.node("settings-message").textContent, refusalView(code).description, "the code's own sentence, not the native text");
+    assert.equal(a.node("move-update").hidden, !button, button ? "trying again can work" : "no button that cannot work");
   } finally { a.dom.window.close(); }
 });
 
