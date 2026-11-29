@@ -432,6 +432,11 @@ try {
       trusted.envelope.warnings.some((w) => w.code === "BROKER_NOT_PROBED" && w.message.includes(`is not where ${space} is registered here`)) && trusted.envelope.error?.remedy?.includes(`cotal whoami --space ${space}`) === true, shown(trusted));
   const overridden = await run(["whoami", "--space", space, "--server", "nats://127.0.0.1:3", "--json"]);
   check("so is --space with a --server that space is not registered at", overridden.status === 4 && overridden.envelope?.warnings.some((w) => w.code === "BROKER_NOT_PROBED") === true, shown(overridden));
+  const retryWords = /`cotal (whoami --space [^` ]+ --json)`/.exec(overridden.envelope?.error?.remedy ?? "");
+  const retried = retryWords && await run(retryWords[1]!.split(" "));
+  check("the printed whoami retry reads the registered address in JSON", retried?.status === 0 && retried.envelope?.completeness === "complete" && retried.envelope.result?.identity?.kind === "space-signer", retried && shown(retried));
+  const plainOverride = await run(["whoami", "--space", space, "--server", "nats://127.0.0.1:3", "--plain"]);
+  check("the whoami retry keeps plain output when dropping the broker override", plainOverride.status === 4 && (plainOverride.stdout + plainOverride.stderr).includes(`whoami --space ${space} --plain`), shown(plainOverride));
   const atRegistered = await run(["whoami", "--server", servers, "--json"], {}, undefined, 120_000, meshRoot);
   check("control: --server at the space's registered address from its folder is complete", atRegistered.status === 0 && atRegistered.envelope?.completeness === "complete" && atRegistered.envelope.result?.identity?.kind === "space-signer", shown(atRegistered));
   const openByServer = await run(["whoami", "--server", openServer, "--json"]);
