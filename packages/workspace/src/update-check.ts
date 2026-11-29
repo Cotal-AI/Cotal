@@ -9,6 +9,7 @@ import { join, parse } from "node:path";
 import { homeCotalDir } from "./cotal-home.js";
 import { readFileSync } from "node:fs";
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
+import { isDiskFull } from "./local-write.js";
 
 export const UPDATE_DAY_MS = 24 * 60 * 60 * 1000;
 export const UPDATE_HOUR_MS = 60 * 60 * 1000;
@@ -74,12 +75,15 @@ async function queryRegistry(npmCommand?: NpmCommandFor): Promise<{ version?: st
 }
 
 /** Use npm for registry, proxy and TLS configuration. Resolve the caller's command only when a check is due. */
-export async function checkForUpdate(npmCommand?: NpmCommandFor): Promise<UpdateCheck | undefined> {
+export async function checkForUpdate(npmCommand?: NpmCommandFor, onLockWriteFailure?: (error: unknown) => void): Promise<UpdateCheck | undefined> {
   if (process.env.COTAL_NO_UPDATE_CHECK === "1") return readUpdateCheck();
   mkSecretDir(homeCotalDir());
   let held;
   try { held = acquireLock(join(homeCotalDir(), "update-check.lock"), { label: "update check", waitMs: 0 }); }
-  catch { return readUpdateCheck(); }
+  catch (error) {
+    if (isDiskFull(error)) onLockWriteFailure?.(error);
+    return readUpdateCheck();
+  }
   try {
     const now = Date.now();
     const cached = readUpdateCheck();

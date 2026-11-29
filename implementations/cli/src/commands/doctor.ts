@@ -680,6 +680,8 @@ function inventory(root: string, space: string, sysPub?: string, readOnly = fals
   let files: string[] = [];
   try { files = readdirSync(agentDir); } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOTDIR" && lstatSync(agentDir, { throwIfNoEntry: false })?.isFile())
+      throw new CommandFailure("refused", "CONFLICT", "a regular file occupies the selected space's agent credential directory", { target: { root, space, path: agentDir }, remedy: `move the file at ${codeSpan(agentDir)} aside without discarding it, restore the credential directory if one was present, then retry` });
     if (code === "EACCES" || code === "EPERM") {
       let remedy = `check this account's access to ${agentDir} and its parent folders, then retry`;
       try {

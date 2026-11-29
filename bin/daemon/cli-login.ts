@@ -24,6 +24,15 @@ function completedLogin(result: LoginResult) {
   return result;
 }
 
+/** Report the daemon's sign-in failure without claiming a session was not saved after an uncertain failure. */
+export function loginFailure(r: Extract<LoginResult, { outcome: "failed" }>): CommandFailure {
+  if (r.reason === "local-state-error") return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", r.message, { native: { code: r.reason.toUpperCase() }, remedy: r.remedy });
+  const native = { native: { code: r.reason.toUpperCase().replaceAll("-", "_") } };
+  if (r.reason === "unreachable" || r.reason === "authorization-refused") return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `${r.message}; no session was saved`, native);
+  if (r.reason === "denied" || r.reason === "expired") return new CommandFailure("refused", "PERMISSION_DENIED", `${r.message}; no session was saved`, native);
+  return new CommandFailure("failed", "OPERATION_FAILED", `${r.message}; a session may have been saved before the failure, so sign in again`, native);
+}
+
 /** Keep the command alive until the daemon answers cancellation, then restore signal handling. */
 export async function loginFromCli(opts: Omit<LoginOptions, "signal">) {
   const reply: LoginReply = await withLoginSignals(signal => loginViaDaemon({ ...opts, signal }));

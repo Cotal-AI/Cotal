@@ -26,24 +26,25 @@ import { spawnSync } from "node:child_process";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { registry, type Command, type FlagSpec, type ParsedArgs } from "@cotal-ai/core";
+import { systemdUserUnitDirectory } from "@cotal-ai/cli";
 import { CommandFailure, logicalExecutionEntry, codeSpan, homeCotalDir, keptCatalogCredentials, jsonFlag, plainFlag, presentationOf, recordOperationContext, renderReport, writeResult, type Report } from "@cotal-ai/workspace";
 import { cloudAuthUrl, isCotalCloudIdp, openLoginBrowser, isDiscoveryName, resolveDiscoveryLogin } from "@cotal-ai/workspace";
 import { chooseAccountChoice, IdpConfigurationError, normalizeIdpUrl } from "@cotal-ai/auth";
-import { EndpointRefusal, defaultPeerUid, defaultPeerPid, checkDir, daemonPaths, daemonPathsFor, ensureStateDir, type DaemonPaths, type EndpointProblemCode } from "./endpoint.js";
+import { EndpointRefusal, defaultPeerUid, defaultPeerPid, checkDir, daemonPaths, daemonPathsFor, daemonUserServiceEnv, ensureStateDir, type DaemonPaths, type EndpointProblemCode } from "./endpoint.js";
 import { serveDaemon } from "./server.js";
-import { loginFromCli } from "./cli-login.js";
+import { loginFailure, loginFromCli } from "./cli-login.js";
 import { connectCheckViaDaemon, managerViaDaemon, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
 import { admitWindowsNativeDaemon, applyInstall, applyUninstall, linuxAutostartUnverified, linuxAutostartWarning, observeDaemonOwnedService, personStopped, type DaemonOwnershipObservation, planInstall, planUninstall, repairMissingInstalledProgram, startInstalled, stopInstalled } from "./install.js";
 import { exchangeDesktopRequest, runDesktopBridge } from "./desktop.js";
 import { installedUnitForSetup, listSavedSetupAccounts, runAccountSetup, runSetup } from "./setup.js";
 import { applyRepair, planRepair, REPAIR_CONSENTS } from "./repair.js";
-import { daemonCommandCopy, daemonServiceRequirement, missingSpaceRemedy, windowsDaemonFirstStart, windowsDaemonHomeAccess, windowsDaemonRemedy } from "./guidance.js";
+import { daemonCommandCopy, daemonServiceRequirement, missingSpaceRemedy, serviceHomeMismatch, windowsDaemonFirstStart, windowsDaemonHomeAccess, windowsDaemonRemedy } from "./guidance.js";
 import { forgetHostedManagerIntents } from "./manager.js";
 import { automaticUpdates } from "./auto-update.js";
 import { watchDaemonGeneration } from "./generation.js";
 import { isDaemonSpaceName, SPACE_PATTERN } from "./protocol.js";
 import { nativeDaemonLog } from "./native-log.js";
-import { readReceipt } from "./install-receipt.js";
+import { readReceipt, unitReceiptFile } from "./install-receipt.js";
 import { processBirth, readLifetimeRecord, type DaemonPeerLifetime } from "./lifetime.js";
 import { liveUpdateClosureOwner, readUpdateRecovery } from "@cotal-ai/workspace";
 import type { ConnectCheckResult, DaemonStatus, RegisterResult, ServiceConnectionResult } from "./protocol.js";
@@ -165,7 +166,7 @@ function uptimeText(seconds: number): string {
   return `${Math.floor(seconds / 86400)} days ${Math.floor(seconds % 86400 / 3600)} hours`;
 }
 function statusView(s: DaemonStatus): Report {
-  return { sections: [{ title: "Daemon", blocks: [{ kind: "fields", rows: [["State", s.state], ["Version", s.version], ["Protocol", String(s.protocol)], ["PID", String(s.pid)], ["Started", s.startedAt], ["Uptime", `${Math.round(s.uptimeMs / 1000)}s`]] }, ...(s.computerNameWarning ? [{ kind: "lines" as const, lines: [s.computerNameWarning] }] : []), ...(s.generation ? [{ kind: "lines" as const, lines: [`Installed ${s.generation.installed}, running ${s.generation.running}, ${s.generation.waiting}`] }] : [])] },
+  return { sections: [{ title: "Daemon", blocks: [{ kind: "fields", rows: [["State", s.state], ["Version", s.version], ["Protocol", String(s.protocol)], ["PID", String(s.pid)], ["Started", s.startedAt], ["Uptime", `${Math.round(s.uptimeMs / 1000)}s`], ...(s.diskFull ? [["Disk", "full. Free up space on this computer. Cotal continues by itself once there is room."]] as [string, string][] : [])] }, ...(s.computerNameWarning ? [{ kind: "lines" as const, lines: [s.computerNameWarning] }] : []), ...(s.generation ? [{ kind: "lines" as const, lines: [`Installed ${s.generation.installed}, running ${s.generation.running}, ${s.generation.waiting}`] }] : [])] },
     ...(s.vitals ? [{ title: "Computer vitals", blocks: [{ kind: "fields" as const, rows: [["Sampled", s.vitals.sampledAt], ["CPU", `${s.vitals.cpu.logicalCount} logical, ${s.vitals.cpu.utilisationPercent.toFixed(1)}% over ${s.vitals.cpu.intervalMs}ms`], ...(s.vitals.cpu.load1 !== undefined ? [["Load (1/5/15m)", `${s.vitals.cpu.load1} / ${s.vitals.cpu.load5} / ${s.vitals.cpu.load15}`]] : []), ["Memory", capacityText(s.vitals.memory.totalBytes, s.vitals.memory.availableBytes)], ["System uptime", uptimeText(s.vitals.uptimeSeconds)], ...s.vitals.filesystems.map(fs => [fs.mount, capacityText(fs.totalBytes, fs.freeBytes)])] as [string, string][] }] }] : []),
     ...(s.vitalsError ? [{ title: "Computer vitals error", blocks: [{ kind: "lines" as const, lines: [s.vitalsError] }] }] : []),
     ...(s.update ? [{ title: "Updates", blocks: [{ kind: "fields" as const, rows: [["Current", s.update.current], ["Latest seen", s.update.latest ?? "unknown"], ["Last check", s.update.lastCheck ?? "not checked"], ["Automatic updates", s.update.automatic ? "on" : "off"], ["Last result", s.update.lastResult], ["Failures", String(s.update.failures)], ["Next attempt", s.update.nextAttempt ?? "none"]] as [string, string][] }] }] : []),
@@ -176,6 +177,28 @@ function statusView(s: DaemonStatus): Report {
         : [{ kind: "lines" as const, lines: ["No agents running. Start agents from the dashboard."] }] })),
     ...(s.managers ?? []).map((manager) => ({ title: `Manager: ${manager.space}`, blocks: [{ kind: "fields" as const, rows: [["Last observed state", manager.state], ...(manager.connection ? [["Connection", `${manager.connection.state}: ${manager.connection.reason}`]] : []), ["Observed at", manager.observedAt ?? "not yet probed"], ["Instance", manager.instanceId ?? "not registered"], ["PID", String(manager.pid ?? "none")], ["Restarts", String(manager.restarts)], ...(manager.registrationCleanup ? [["Registration cleanup", manager.registrationCleanup]] : []), ...(manager.lastStop ? [["Last stop", manager.lastStop]] : []), ...(manager.lastExit ? [["Last exit", manager.lastExit]] : []), ...(manager.logError ? [["Log error", manager.logError]] : []), ...(manager.lastRefusal || manager.reason ? [["Last refusal", manager.lastRefusal ?? manager.reason!]] : []), ...(manager.next ? [["Next", manager.next]] : [])] as [string, string][] }] })),
   ] };
+}
+
+function stoppedLinuxDaemonFailure(error: EndpointRefusal, paths: DaemonPaths, home?: string): CommandFailure {
+  const failure = (remedy: string, message = error.message) => new CommandFailure("refused", "TARGET_UNAVAILABLE", message, { remedy, native: { code: error.code } });
+  if (daemonServiceRequirement(home)) {
+    return failure(`The background service requires a running systemd and systemctl on PATH. To run the daemon in the foreground, use ${codeSpan(daemonCommandCopy("serve", home))}.`);
+  }
+  const receipt = readReceipt(paths);
+  if (receipt && (receipt.daemonHome !== home || (receipt.mechanism ?? "systemd-user") !== "systemd-user" || !/^cotal-daemon(?:-[a-f0-9]{16})?\.service$/.test(receipt.unit))) {
+    return failure(`The service receipt does not match this daemon home or a Linux systemd user service. Check ${codeSpan(unitReceiptFile(paths))} and use the home or platform where the service was installed.`);
+  }
+  const stoppedMessage = receipt && personStopped(paths) ? "You stopped the background service. It stays installed." : undefined;
+  try {
+    systemdUserUnitDirectory(daemonUserServiceEnv());
+  } catch (cause) {
+    if (!(cause instanceof CommandFailure)) throw cause;
+    return failure(cause.remedy ? `The systemd user manager is not reachable: ${cause.remedy}` : cause.message, stoppedMessage);
+  }
+  if (stoppedMessage) return failure(`start it again with ${codeSpan(daemonCommandCopy("start", home))}`, stoppedMessage);
+  return failure(receipt
+    ? linuxAutostartWarning(paths, home) ?? `Start the recorded service with ${codeSpan(daemonCommandCopy("start", home))}. If it does not start, inspect it with ${codeSpan(`systemctl --user status ${receipt.unit}`)}.`
+    : `Set up the background service with ${codeSpan(daemonCommandCopy("setup", home))}.`);
 }
 
 async function runningAgentNames(paths: DaemonPaths): Promise<string[] | undefined> {
@@ -257,15 +280,8 @@ async function status(args: ParsedArgs): Promise<void> {
   } catch (e) {
     const refusal = otherRuntimeRefusal(e, paths, home);
     if (refusal !== e) throw asFailure(refusal, home);
-    const installed = process.platform === "linux" && e instanceof EndpointRefusal && e.code === "NOT_RUNNING" ? readReceipt(paths) : undefined;
-    if (e instanceof EndpointRefusal && installed && /^cotal-daemon(?:-[a-f0-9]{16})?\.service$/.test(installed.unit)) {
-      const stoppedByYou = personStopped(paths);
-      throw new CommandFailure("refused", "TARGET_UNAVAILABLE", stoppedByYou ? "You stopped the background service. It stays installed." : e.message, {
-        remedy: stoppedByYou
-          ? `start it again with ${codeSpan(daemonCommandCopy("start", home))}`
-          : linuxAutostartWarning(paths, home) ?? `inspect the recorded service with ${codeSpan(`systemctl --user status ${installed.unit}`)}; run ${codeSpan(daemonCommandCopy("install", home))} to verify its installation and read its repair guidance, then ${codeSpan(daemonCommandCopy("start", home))}`,
-        native: { code: e.code },
-      });
+    if (process.platform === "linux" && e instanceof EndpointRefusal && e.code === "NOT_RUNNING") {
+      throw stoppedLinuxDaemonFailure(e, paths, home);
     }
     if (process.platform === "win32" && e instanceof EndpointRefusal && e.code === "NOT_RUNNING") {
       const receipt = readReceipt(paths);
@@ -341,16 +357,7 @@ async function login(args: ParsedArgs): Promise<void> {
     throw new CommandFailure("failed", "OPERATION_FAILED", `the daemon refused the sign-in: ${reply.code} ${reply.message}`, { native: { code: reply.code } });
   }
   const r = reply.result;
-  if (r.outcome === "failed") {
-    if (r.reason === "local-state-error") throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", r.message, { native: { code: r.reason.toUpperCase() }, remedy: r.remedy });
-    const native = { native: { code: r.reason.toUpperCase().replaceAll("-", "_") } };
-    // Typed provider refusals end before stock writes anything, at the provider's
-    // boundary. Any other failure can come after stock saved the session, so it claims nothing about
-    // what was saved; `cotal daemon login` again replaces whatever is there.
-    if (r.reason === "unreachable" || r.reason === "authorization-refused") throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `${r.message}; no session was saved`, native);
-    if (r.reason === "denied" || r.reason === "expired") throw new CommandFailure("refused", "PERMISSION_DENIED", `${r.message}; no session was saved`, native);
-    throw new CommandFailure("failed", "OPERATION_FAILED", `${r.message}; a session may have been saved before the failure, so sign in again`, native);
-  }
+  if (r.outcome === "failed") throw loginFailure(r);
   // The switch is done; a credential file it could not delete leaves the run partial.
   const partial = r.credentialsKept?.length ? keptCatalogCredentials(r.credentialsKept) : undefined;
   writeResult(presentation, { command: "daemon login", target: { idp }, result: { attempt: reply.attempt, ...r }, ...(partial ? { partial } : {}) }, () => ({ sections: [
@@ -474,6 +481,10 @@ async function unitCommand(args: ParsedArgs, op: "install" | "uninstall"): Promi
   if (op === "install" && (values["daemon-home"] === undefined || isAbsolute(values["daemon-home"]))) {
     const requirement = daemonServiceRequirement(values["daemon-home"]);
     if (requirement) throw requirement;
+    if (values["daemon-home"] === undefined) {
+      const mismatch = serviceHomeMismatch(process.env);
+      if (mismatch) throw mismatch;
+    }
   }
   const { paths, home } = resolveTarget(args, op);
   if (op === "install") {
@@ -561,6 +572,10 @@ async function setupCommand(args: ParsedArgs): Promise<void> {
   if (values["daemon-home"] === undefined || isAbsolute(values["daemon-home"])) {
     const requirement = daemonServiceRequirement(values["daemon-home"]);
     if (requirement) throw requirement;
+    if (values["daemon-home"] === undefined) {
+      const mismatch = serviceHomeMismatch(process.env);
+      if (mismatch) throw mismatch;
+    }
   }
   let choice = values.idp !== undefined || args.values.cloud === true ? await daemonAccountChoice(args) : undefined;
   let idp = choice?.url;
@@ -720,7 +735,7 @@ async function serve(args: ParsedArgs): Promise<void> {
     if (process.env.COTAL_DAEMON_NATIVE_SERVICE === "1") process.stderr.write(`daemon startup refused: ${e instanceof Error ? e.message : String(e)}\n`);
     throw asFailure(otherRuntimeRefusal(e, paths, home), home);
   }
-  updates = automaticUpdates({ version: binVersion(), eligible: () => home === undefined && (owned || (ownershipPending ? "pending" : false)), prepare: async () => { const seats = await running.generationSeats(); if (seats.some(row => row.seats > 0)) throw new Error("running agents remain"); }, abort: async () => {}, report: line => process.stderr.write(`${line}\n`) });
+  updates = automaticUpdates({ version: binVersion(), eligible: () => home === undefined && (owned || (ownershipPending ? "pending" : false)), prepare: async () => { const seats = await running.generationSeats(); if (seats.some(row => row.seats > 0)) throw new Error("running agents remain"); }, abort: async () => {}, report: line => process.stderr.write(`${line}\n`) }, running.observeDiskFull);
   if (process.platform === "linux" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" && process.env.NOTIFY_SOCKET) {
     // The helper stays in this unit's cgroup. NotifyAccess=all permits its readiness
     // message, and the default notification barrier waits for systemd to consume it.
@@ -813,7 +828,10 @@ async function run(args: ParsedArgs): Promise<void> {
     let reply;
     try { reply = await exchangeDesktopRequest({ paths, peerUid, peerPid }, { op: "name", ...(rest[0] !== undefined ? { name: rest[0] } : {}) }); }
     catch (error) { throw asFailure(otherRuntimeRefusal(error, paths, home), home); }
-    if (!reply.ok) throw new CommandFailure("refused", "USAGE_INVALID", reply.error.message);
+    if (!reply.ok) {
+      if (reply.error.code === "OPERATION_FAILED") throw new CommandFailure("failed", "OPERATION_FAILED", reply.error.message);
+      throw new CommandFailure("refused", "USAGE_INVALID", reply.error.message);
+    }
     if ("event" in reply || !("computer" in reply.result) || typeof reply.result.computer !== "string") throw new CommandFailure("failed", "OPERATION_FAILED", "the daemon returned no computer name");
     const result = { computer: reply.result.computer };
     writeResult(presentationOf(args.values), { command: "daemon name", target: null, result }, () => ({ sections: [{ title: "Computer", blocks: [{ kind: "lines", lines: [result.computer] }] }] }));

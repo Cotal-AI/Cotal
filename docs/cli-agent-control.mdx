@@ -55,6 +55,8 @@ space, if the manager ID is malformed, the roster command omits `--on` so you ca
 to put in the attach retry. When you name the agent and mistype the manager ID, the attach retry
 also keeps `--no-reconnect`.
 
+When `ps --server` reads a different broker, it does not use this stack's Manager PID or startup records to explain the result. An empty remote registry shows that no Manager is registered there.
+
 On a controller stack started with `--no-manager`, `ps` refuses `TARGET_UNAVAILABLE`: no manager
 runs, so there are no managed agents to list. Bare `cotal up` adds the manager when the running
 broker's `--max-payload` is at least 263168 bytes. If the running broker's limit is below 263168
@@ -73,6 +75,16 @@ stack's manager, `ps` refuses `TARGET_UNAVAILABLE` and shows the retry with the 
 While starting, `up` holds the root's maintenance lock. If it exits without starting the manager,
 `ps` gives the no-manager refusal above.
 
+On a static-auth space, `ps` prepares access before it asks the manager for seats. If the broker
+passes its connection check but preparation timed out, `ps` exits 2 with `TARGET_UNAVAILABLE` and
+names the space. The manager did not receive the read. Check the broker connection and JetStream
+health before retrying. A timeout does not show whether a preparation write reached storage.
+
+On an open mesh, `ps` lists the registered managers and reads their seats on the same broker
+connection. On a static-auth mesh, the second connection uses a credential scoped to the registered
+managers. If a connection times out before opening, `ps` exits 2 with `TARGET_UNAVAILABLE` and
+names the selected space. No manager was asked. Check the broker connection before retrying.
+
 On any other static or open space, such as a legacy stack started with `--no-manager`, a manager
 registry that lists no live manager makes `ps` refuse `TARGET_UNAVAILABLE`, exit 2: no manager is
 registered, so none was asked. It used to fail `OPERATION_FAILED`, exit 5. The `attach` picker
@@ -82,9 +94,9 @@ The refusal does not show that no manager process runs, because a manager that i
 The registry's own answer stays under `error.cause`. A registry that could not be read is reported
 as it was. When a default local stack's manager PID record proves its process died, `ps` and
 `ps --slots` instead say no manager runs and name bare `cotal up`. When that recorded process is
-still alive but does not answer, they name its PID and, if it stays unresponsive, the step to end
-that process with `kill -KILL <pid>` before starting it again with bare `cotal up`. Neither command
-stops or restarts the manager.
+still alive but does not answer, they name its PID. If the operating system reports that the manager
+is suspended, resume it with `kill -CONT <pid>` when ready and repeat the read. Otherwise, if it stays
+unresponsive, they suggest ending it before starting it again. Neither read sends a signal.
 
 When managers answer but the `attach` picker has no agents to offer, its suggested `cotal ps` and
 `cotal spawn` commands keep the explicit space, broker and manager selectors.
@@ -166,7 +178,8 @@ registration its host never removed. On an auth space its row names `cotal endpo
 manager <id> --yes`, run from the space's own root. On any other space only that manager's own clean
 stop removes it, so the row names starting it again and stopping it if its host is still available,
 and says no supported command removes the record if the host is gone. The row stays and the read
-stays `partial`.
+stays `partial`. When a partial read suggests asking one manager, the command keeps the original
+space, broker, roster view and output format. A successful retry covers only that manager.
 
 `--slots --wide` is refused: `--slots` lists durable static slot rows, `--wide` prints live seat facts, and the two answer different questions. Across a multi-manager scatter, `--slots` prints each manager's rows under its own instance header, the same way the plain `ps` scatter does. On an open or user-auth space, `--slots` refuses and shows how to run the same read without `--slots`.
 
@@ -187,7 +200,7 @@ unambiguous owner+actor attribution is required. An omitted variant means no ove
 Cotal does not invent an effective provider default it cannot observe. `ps` also prints two state
 facts per managed agent, because they answer different questions: the process fact from the manager's
 own runtime handle (`running` with its uptime, or `exited` with how long it ran), and the mesh fact
-from the roster (`idle` / `working` / `waiting` / `mesh offline`, or `not in roster` when the seat has
+from the roster (`idle` / `working` / `waiting` / `asleep` / `mesh offline`, or `not in roster` when the seat has
 no presence row at all: a seat that has not joined yet, or one that never did).
 If the bounded launch wait elapsed without a join, `ps` prints
 `join degraded (readiness deadline elapsed)` and the manager's launch diagnosis. JSON carries
@@ -553,6 +566,9 @@ are written. Pasting a number or an answer there can otherwise confirm the highl
 instead of the requested answer. Use `cotal attach --name <n>` and the menu's arrow keys and Enter.
 This refusal also applies to `--no-enter`.
 
+If the agent is asleep, `input` refuses with `LIFECYCLE_BLOCKED` (exit 2) before writing any bytes.
+The refusal includes the sleep start time when the presence record supplies one.
+
 Nothing comes back but a `Terminal input written` receipt. It names the agent, space and manager,
 the bytes the manager reported writing (counting the trailing carriage return) and whether Enter was
 requested. It confirms the write to the terminal only. Whatever the agent does next shows up where
@@ -633,6 +649,7 @@ its message.
 
 `stop <agent>` requests graceful native despawn. `--force` requests the existing
 `graceful:false` contract; it does not grant authority or bypass incarnation checks.
+`stop` has no dry run. Use `cotal stop --help` to check its options without stopping an agent.
 A retry for a malformed manager ID keeps `--force` if you requested it.
 Without an agent name, `stop` refuses before contacting the space. The suggested roster and stop
 commands keep the explicit `--space`, `--server` and output format. If you selected a manager, the roster lists only that manager's agents.

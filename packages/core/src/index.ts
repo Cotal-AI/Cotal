@@ -1,5 +1,5 @@
 /** @module index */
-export { requestSafeReconnect } from "./request-safe-reconnect.js";
+export { ReconnectBusyError, requestSafeReconnect } from "./request-safe-reconnect.js";
 export * from "./types.js";
 export { decodeNatsJwt, nativeNkeySigner } from "./nkey-signer.js";
 export * from "./advisory-lock.js";
@@ -73,7 +73,7 @@ export * from "./safe-pattern.js";
 export * from "./resolve.js";
 export * from "./presence-ages.js";
 export * from "./process-runtime.js";
-export * from "./presence-text.js";
+export { AGENT_ASLEEP_CODE, AGENT_ASLEEP_DETAIL, freshRelaySleepRefusal, presenceText, sleepingDmNotice } from "./presence-text.js";
 export * from "./one-line.js";
 export * from "./cleanup.js";
 export * from "./connection-cleanup.js";
@@ -130,6 +130,7 @@ export * from "./runtime.js";
 export * from "./startup-confirm.js";
 export * from "./loopback.js";
 export * from "./managed-handoff.js";
+export * from "./agent-identity.js";
 export * from "./environment.js";
 export * from "./registry.js";
 export * from "./auth-provider.js";

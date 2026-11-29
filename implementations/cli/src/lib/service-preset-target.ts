@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { registry, type ParsedArgs } from "@cotal-ai/core";
-import { CommandFailure, canonicalRoot, codeSpan, hasUserAuthState, loadManagerInstanceIdentity, localProcessPath, localProcessVisible, oneLine, parsePid, probeLiveness, protectedCredentialReference, readLocalRecordSource, readPidfile, WEB_SERVICE_ADAPTER, type LocalProcess, type Presentation, type ServiceDefinitionInput, type ServicePreset } from "@cotal-ai/workspace";
+import { CommandFailure, canonicalRoot, codeSpan, hasUserAuthState, loadManagerInstanceIdentity, localProcessPath, localProcessVisible, oneLine, parsePid, probeLiveness, protectedCredentialReference, readLocalRecordSource, readPidfile, readProcessRecord, WEB_SERVICE_ADAPTER, type LocalProcess, type Presentation, type ServiceDefinitionInput, type ServicePreset } from "@cotal-ai/workspace";
 import { localDiagnostic } from "../telemetry.js";
 import { shellWord } from "./endpoint-errors.js";
 import { targetWords } from "./confirmation-required.js";
@@ -55,21 +55,35 @@ export interface PresetServiceTarget {
 /** The PID record a local process of the preset's own name keeps in `root`, if any, with whether its
  *  process is alive. A record that cannot be read is left to the adapter, which refuses an unresolved
  *  one at launch. */
-function presetPidRecord(space: string, root: string, preset: ServicePreset): { pid: number; label: string; liveness: ReturnType<typeof probeLiveness> } | undefined {
+function presetPidRecord(space: string, root: string, preset: ServicePreset, refuseUnattributed = false): { pid: number; label: string; liveness: ReturnType<typeof probeLiveness> } | undefined {
   const provider = registry.all<LocalProcess>("local-process").find((row) => row.name === preset.name && row.pidFile !== undefined);
   if (!provider) return undefined;
+  let problem: string;
   try {
     const context = { root, space, userAuth: hasUserAuthState(root, space, { readOnly: true }) };
     if (!localProcessVisible(provider, context)) return undefined;
-    const raw = readPidfile(localProcessPath(provider.pidFile, context));
-    const pid = raw === undefined ? undefined : parsePid(raw);
-    return pid === undefined ? undefined : { pid, label: provider.label, liveness: probeLiveness(pid) };
+    const path = localProcessPath(provider.pidFile, context);
+    if (preset.name !== "manager" || !provider.isOwnCommand) {
+      const raw = readPidfile(path), pid = raw === undefined ? undefined : parsePid(raw);
+      return pid === undefined ? undefined : { pid, label: provider.label, liveness: probeLiveness(pid) };
+    }
+    const record = readProcessRecord(path, provider.isOwnCommand);
+    if (record.state === "foreign") problem = "names a live process that is not the Manager";
+    else if (record.state === "unattributable") problem = "does not contain a valid PID";
+    else if (record.state === "absent") {
+      if (readPidfile(path) !== "") return undefined;
+      problem = "is empty";
+    } else return { pid: record.pid, label: provider.label, liveness: record.state };
   } catch { return undefined; }
+  if (refuseUnattributed) throw localDiagnostic(new CommandFailure("refused", "LIFECYCLE_BLOCKED", `the Manager PID record ${problem}; Manager ownership could not be confirmed`, {
+    target: { space, name: preset.name }, remedy: "check the original Manager launch and its PID record before retrying; leave the record and any running process in place until ownership is known",
+  }));
+  return undefined;
 }
 
 /** The live PID record a local process of the preset's own name keeps in `root`, if any. */
-export function recordedPresetProcess(space: string, root: string, preset: ServicePreset): { pid: number; label: string } | undefined {
-  const record = presetPidRecord(space, root, preset);
+export function recordedPresetProcess(space: string, root: string, preset: ServicePreset, refuseUnattributed = false): { pid: number; label: string } | undefined {
+  const record = presetPidRecord(space, root, preset, refuseUnattributed);
   return record?.liveness === "alive" ? { pid: record.pid, label: record.label } : undefined;
 }
 
@@ -149,7 +163,7 @@ export function resolvePresetService(space: string, root: string, requested: str
     if ((mode === "status" || mode === "stop") && values.instance === undefined && preset?.name === "manager" && launch.type === "adapter" && launch.adapter === preset.adapter && !running(space, requested)) {
       const stack = presetDefinitions(space, root, preset).find((row) => row.name === STACK_DEFINITION.manager);
       if (stack && running(space, stack.name)) return { requested, name: stack.name, preset: preset.name, saved: null };
-      const recorded = mode === "status" ? recordedPresetProcess(space, root, preset) : undefined;
+      const recorded = mode === "status" ? recordedPresetProcess(space, root, preset, true) : undefined;
       if (recorded) return { requested, name: requested, preset: preset.name, saved: null, recorded };
     }
     // A definition that is not this preset's takes no preset options on its start line.
@@ -170,7 +184,7 @@ export function resolvePresetService(space: string, root: string, requested: str
     if (recorded) return { requested, name: requested, preset: manager.name, saved: null, recorded };
     return mode === "logs" ? stoppedManagerLog(space, root, requested, manager) : undefined;
   }
-  const record = presetPidRecord(space, root, preset);
+  const record = presetPidRecord(space, root, preset, mode === "start" || mode === "status");
   if (record?.liveness === "alive") return { requested, name: requested, preset: preset.name, saved: null, recorded: { pid: record.pid, label: record.label } };
   if (mode === "logs" && requested === "manager") return stoppedManagerLog(space, root, requested, preset);
   if (mode === "status" && requested === "manager") {

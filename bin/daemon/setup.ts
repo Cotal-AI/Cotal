@@ -19,7 +19,7 @@ import { claimUpdateClosureAccess, codeSpan, CommandFailure, findMesh, findPrepa
 import { listIdpAccounts, normalizeIdpUrl } from "@cotal-ai/auth";
 import type { DaemonPaths } from "./endpoint.js";
 import { EndpointRefusal } from "./endpoint.js";
-import { loginBeforeInstall, loginFromCli } from "./cli-login.js";
+import { loginBeforeInstall, loginFailure, loginFromCli } from "./cli-login.js";
 import { connectCheckViaDaemon, managerViaDaemon, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
 import { exchangeDesktopRequest } from "./desktop.js";
 import type { PeerPid, PeerUid } from "./endpoint.js";
@@ -274,14 +274,6 @@ function credentialsRemoved(r: LoginResult): void {
   throw new CommandFailure("partial", "OPERATION_PARTIAL", message, { remedy: `${remedy}, then run this setup again` });
 }
 
-function firstAccountSignInFailure(result: Extract<LoginResult, { outcome: "failed" }>): CommandFailure {
-  if (result.reason === "local-state-error") return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", result.message, { native: { code: "LOCAL-STATE-ERROR" }, remedy: result.remedy });
-  const native = { code: result.reason.toUpperCase().replaceAll("-", "_") };
-  if (result.reason === "denied" || result.reason === "expired") return new CommandFailure("refused", "PERMISSION_DENIED", result.message, { native });
-  if (result.reason !== "refused") return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", result.message, { native });
-  return new CommandFailure("refused", "AUTH_REQUIRED", result.message);
-}
-
 export function listSavedSetupAccounts(dir: string) {
   const now = Math.floor(Date.now() / 1000);
   try { return listIdpAccounts(dir).filter(account => account.expiresAt > now); }
@@ -307,7 +299,7 @@ export async function runAccountSetup(opts: Omit<SetupOptions, "space" | "waitSe
     const sessionDir = opts.daemonHome ?? homeCotalDir();
     if (opts.discoveryPins || !listSavedSetupAccounts(sessionDir).some(account => account.idp === opts.idp)) {
       const signed = await loginBeforeInstall(opts, sessionDir);
-      if (signed.outcome === "failed") throw firstAccountSignInFailure(signed);
+      if (signed.outcome === "failed") throw loginFailure(signed);
       credentialsRemoved(signed);
       reportSignIn("signed-in", `signed in as ${signed.label || signed.sub}`);
       signedHere = true;
@@ -324,7 +316,7 @@ export async function runAccountSetup(opts: Omit<SetupOptions, "space" | "waitSe
     if (opts.existingSignInOnly) throw new CommandFailure("refused", "AUTH_REQUIRED", "The daemon is not signed in; pass --idp <url> to connect an account");
     const signed = await loginFromCli(opts);
     if (!signed.ok) throw new CommandFailure("refused", "AUTH_REQUIRED", signed.message, { native: { code: signed.code } });
-    if (signed.result.outcome === "failed") throw new CommandFailure("refused", "AUTH_REQUIRED", signed.result.message);
+    if (signed.result.outcome === "failed") throw loginFailure(signed.result);
     credentialsRemoved(signed.result);
     reportSignIn("signed-in", `signed in as ${signed.result.label || signed.result.sub}`);
   } else if (!signedHere) reportSignIn("already-signed-in", "already signed in; no approval was needed");

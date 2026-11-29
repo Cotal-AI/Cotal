@@ -50,11 +50,14 @@ An entry that already runs `cotal acp` for the space, such as one you added by h
 In T3 Code, setup uses a different provider ID if another provider already has the ID Cotal would use.
 Setup keeps your other settings, and in Zed it keeps your comments.
 Before it changes a settings file, it copies it next to the original as `settings.json.cotal-backup-<time>`.
+Setup and update refuse a settings file that is not valid UTF-8 and leave its bytes unchanged. Save it as UTF-8 before retrying.
 Both apps load the change without a restart.
 When a settings file cannot be read or written, setup says which one and why, saves the rest, and reports the run as partial.
 
 `cotal update` points every Cotal entry at the Cotal it installed, for example after Cotal moved to another folder.
 It leaves other Zed agents unchanged, even if they use the same `acp --space` arguments.
+If update refuses a client settings file, correct the reported problem and repeat the original update command. You do not need to set up the space again.
+When the client refreshes fail for the same classified reason, regular update telemetry records that code without the settings path or text. It assigns no common code to different failures.
 `cotal status` lists the spaces each client reaches, and shows an entry whose command is gone.
 
 To add an entry by hand, give the absolute path of `cotal` (`command -v cotal` prints it) and `acp --space <name>` as its arguments.
@@ -106,6 +109,8 @@ That sign-in runs in a terminal. It installs Cotal with `curl -fsSL https://get.
 | Deleting a session | Hides that agent run from the list. The agent keeps running. |
 
 A later prompt sent as a `turn` joins the agent's queue, as one of the agent's own commands does. While the agent finishes earlier work, the prompt waits there and its turn stays open, however long that takes. The turn shows only the agent's run for that prompt.
+A new prompt to an asleep agent fails without sending input. Ask the Manager that holds the agent to wake it.
+If an agent goes to sleep during a prompt, the prompt fails as soon as the client sees the change. The agent may still finish the work when it wakes. Both failures carry `L4030` in the error data.
 If the agent does not start working on a later prompt within 30 seconds of taking it, or of having it typed in, the turn ends with a note saying so.
 The agent still has the prompt, and answers it when it gets to it.
 

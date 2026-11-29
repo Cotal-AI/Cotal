@@ -756,6 +756,18 @@ async function prepare(plan: SetupPlan, opts: { demo: boolean; interactive: bool
   if (narrate) await offerGlobalInstall(!opts.interactive);
 
   const failed = actions.failed ?? null;
+  const problems: Problem[] = [
+    ...(candidate.missing.length > 0
+      ? [{ message: candidate.unavailable ? `${candidate.value} is unavailable, so its own setup did not run` : `${candidate.value} needs ${candidate.missing.join(", ")} on PATH, so its own setup did not run`, remedy: `install or repair ${candidate.missing.join(", ")}, then run the same setup again` }]
+      : failed
+        ? [{ message: `${failed.title} did not finish (${failed.message})`, remedy: "fix it, then run the same setup again" }]
+        : []),
+    ...clients.problems,
+    ...runtimes.problems,
+  ];
+  const partial = problems.length === 0
+    ? undefined
+    : { message: `${problems.map((x) => x.message).join("; ")}; the rest is saved`, remedy: [...new Set(problems.map((x) => x.remedy))].join("; ") };
   const local = inputs.destination === "local" && spaceState !== "started";
   const launcher = opts.presentation === "json" ? displayCmd() : setupLauncher();
   const startup: SetupStartup = { requested: opts.start, requestedManagerInstanceId: opts.managerInstanceId ?? null, state: "not-requested", stackAttempted: false, stack: null, agent: null, joinedAt: null, failure: null };
@@ -770,22 +782,10 @@ async function prepare(plan: SetupPlan, opts: { demo: boolean; interactive: bool
     runtimes: runtimes.rows,
     written,
     startup,
-    next: candidate.missing.length > 0
-      ? { command: `install or repair ${candidate.missing.join(", ")}, then run the same setup again`, cwd: inputs.project }
+    next: partial
+      ? { command: partial.remedy, cwd: process.cwd() }
       : local ? { command: `${launcher} up`, cwd: inputs.project } : { command: `${launcher} spawn --space ${inputs.space}${opts.managerInstanceId ? ` --on ${opts.managerInstanceId}` : ""}`, cwd: null },
   };
-  const problems: Problem[] = [
-    ...(candidate.missing.length > 0
-      ? [{ message: candidate.unavailable ? `${candidate.value} is unavailable, so its own setup did not run` : `${candidate.value} needs ${candidate.missing.join(", ")} on PATH, so its own setup did not run`, remedy: `install or repair ${candidate.missing.join(", ")}, then run the same setup again` }]
-      : failed
-        ? [{ message: `${failed.title} did not finish (${failed.message})`, remedy: "fix it, then run the same setup again" }]
-        : []),
-    ...clients.problems,
-    ...runtimes.problems,
-  ];
-  const partial = problems.length === 0
-    ? undefined
-    : { message: `${problems.map((x) => x.message).join("; ")}; the rest is saved`, remedy: [...new Set(problems.map((x) => x.remedy))].join("; ") };
   if (partial && opts.start) startup.state = "preparation-incomplete";
   let start = opts.start && partial === undefined;
   if (!partial && !opts.start && !opts.configureOnly && opts.interactive) {
@@ -1362,17 +1362,20 @@ async function setUpClients(space: string, narrate: boolean, interactive: boolea
   return { ran, problems };
 }
 
-/** Run every installed client provider's refresh, so the entries an earlier setup wrote in each
- *  application run this cotal. `cotal update` calls it once the operator extensions are current, since
- *  a client provider ships in one. Returns one line per provider that declares a refresh; a refresh
- *  that fails throws. */
-export async function refreshClientInstalls(): Promise<string[]> {
+/** Refresh existing client entries after updating their provider extensions. Return completed refreshes.
+ * Without a failure handler, the first provider error stops the refresh. */
+export async function refreshClientInstalls(onFailure?: (problem: string, error: unknown) => void): Promise<string[]> {
   const lines: string[] = [];
   for (const name of extensionNames("client-setup")) {
     const skew = nonReleaseCoreSkew({ kind: "client-setup", name });
     if (skew) { console.error(`! ${skew}`); continue; }
-    const refresh = (await materializeExtension<ClientSetupProvider>({ kind: "client-setup", name })).refresh;
-    if (refresh) lines.push(`${refresh.title}: ${await refresh.run({ cotal: selfArgv() })}`);
+    try {
+      const refresh = (await materializeExtension<ClientSetupProvider>({ kind: "client-setup", name })).refresh;
+      if (refresh) lines.push(`${refresh.title}: ${await refresh.run({ cotal: selfArgv() })}`);
+    } catch (error) {
+      if (!onFailure) throw error;
+      onFailure(`${name}: ${error instanceof Error ? error.message : String(error)}`, error);
+    }
   }
   return lines;
 }

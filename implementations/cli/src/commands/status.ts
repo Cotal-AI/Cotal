@@ -45,6 +45,7 @@ import {
   PREFERENCE_KEYS,
   preparedNeverStarted,
   presentationOf,
+  processStopped,
   stackJournalPath,
   readRenewalRecord,
   recordOperationSpace,
@@ -702,7 +703,7 @@ async function readFolder(root: string, selected: Selected, values: FlagValues<t
     elsewhere = isCommandFailure(error) && error.code === "CONFLICT";
   }
   const activeStartup = journal !== undefined && stackUpInProgress(journal);
-  const recovered = journal ? lostRecordsRecovery(journal, selected.ok ? undefined : selected.error, root) : undefined;
+  const recovered = journal ? lostRecordsRecovery(journal, selected.ok ? undefined : selected.error, root, values.server === undefined ? values.space : undefined) : undefined;
   const verifiedMembers = recovered && recovered.length > 0 ? recovered : undefined;
   const recoveryBroker = verifiedMembers?.find((row) => row.role === "broker")?.pid;
   // A root whose records show two spaces running has no single answer, the
@@ -954,8 +955,9 @@ async function readStackManager(target: MeshTarget, services: OwnedServiceStatus
   if (!row?.pid) return undefined;
   const pin = target.mode === "user" ? localManagerInstanceId(target.root, target.space) : row.nativeEndpoint?.instanceId;
   if (target.mode === "user" && pin === undefined) return { instanceId: row.instanceId, pid: row.pid, endpoint: "unchecked" };
+  const suspended = processStopped(row.pid);
   const { endpoint } = await managerEndpoint(target, pin);
-  return { instanceId: row.instanceId, pid: row.pid, endpoint };
+  return { instanceId: row.instanceId, pid: row.pid, endpoint, ...(suspended && endpoint === "not-answering" && processStopped(row.pid) ? { suspended: true } : {}) };
 }
 
 /** The delivery row's responder detail (#1576). An unbound responder is not a footnote about a

@@ -28,7 +28,7 @@
  * Run: pnpm smoke:setup-destination
  */
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { delimiter, join, relative } from "node:path";
@@ -658,6 +658,8 @@ async function scriptedRuntimeInstalls() {
   check("a runtime that does not install is left out, the result is partial, and the others stay",
     orca.status === 4 && row(orca, "orca")?.state === "left-out" && row(orca, "orca")?.selected === true && /the orca runtime did not install/.test(orca.env?.error?.message ?? "")
       && installed("@cotal-ai/orca") === undefined && installed("@cotal-ai/tmux") !== undefined, shown(orca));
+  check("failed runtime setup points to repair from the invoking folder instead of starting the stack",
+    orca.env?.result?.next?.command === "fix it, then run the same setup again" && realpathSync(orca.env.result.next.cwd) === realpathSync(home), shown(orca));
   const bundled = await json([...FULL("rt", dir), "--runtime", "cmux"], home, { CMUX_BUNDLED_CLI_PATH: join(more, "orca") });
   check("the variable a driver reads for its tool counts as the tool",
     bundled.status === 4 && row(bundled, "cmux")?.tool?.found === join(more, "orca") && /the cmux runtime did not install/.test(bundled.env?.error?.message ?? ""), shown(bundled));
@@ -711,6 +713,21 @@ const START_HOSTED = "Launch the default agent on the registered space's manager
 
 // Exercise the Quickstart's keys before the scripted checks install tmux in this home.
 if (process.platform !== "win32") {
+  const config = join(xdg, "cotal");
+  const previousMode = statSync(config).mode & 0o777;
+  const dirToCancel = project("pty-unsafe-cancel");
+  const before = files();
+  chmodSync(config, 0o777);
+  try {
+    const guided = terminal(dirToCancel, ["--configure-only"]);
+    const prompted = await guided.answer(DESTINATION, "\x03");
+    const exited = await guided.exited();
+    check("unsafe preferences do not replace guided setup prompts or the cancellation exit",
+      prompted && exited && guided.s.code === 130 && JSON.stringify(files()) === JSON.stringify(before) && !existsSync(join(dirToCancel, ".cotal")),
+      { code: guided.s.code, out: guided.s.text().slice(-600) });
+  } finally {
+    chmodSync(config, previousMode);
+  }
   const dir = project("pty-only");
   const t = terminal(dir, ["--configure-only"]);
   await t.answer(DESTINATION, ENTER);
@@ -889,6 +906,7 @@ if (process.platform !== "win32") {
   check("a runtime left unnamed stays set up", row(herdr, "tmux")?.state === "set-up" && row(herdr, "tmux")?.selected === false && installed("@cotal-ai/tmux") !== undefined, rows(herdr));
   const plain = await run([...FULL("rt", dir), "--runtime", "herdr", "--plain"], home, withMore);
   check("its report names the runtime that is not ready", plain.status === 4 && /set up rt for codex; the herdr runtime is not ready/.test(plain.stdout) && /herdr - already set up - does not answer/.test(plain.stdout), shown(plain));
+  check("the plain Next gives the runtime check from the partial receipt", /Next\s+make sure herdr works here/.test(plain.stdout) && herdr.env?.result.next.command === herdr.env?.error?.remedy, shown(plain));
   const none = await json(FULL("rt", dir));
   check("a rerun without --runtime removes neither", none.status === 0 && rows(none).filter((x) => x.state === "set-up").map((x) => x.name).join() === "tmux,herdr" && installed("@cotal-ai/herdr") !== undefined, shown(none));
 }

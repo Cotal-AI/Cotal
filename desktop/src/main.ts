@@ -7,10 +7,11 @@ import { updateNotice, updatePolicy, updateSummary, newerVersion, releaseUrl, in
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
 import { refreshPresence, setLoginPreference, startPresence } from "./presence";
-import { forTerminal, canonicalProvider, activeComputerAccount, catalogRefreshNotice, keptCredentialsNotice, type ComputerAccount, approvalUrl, connectionView, refusalView, requireResult, onboardingLink, launchReady, machinesUrl, COTAL_CLOUD_IDP, isCotalCloudIdp, DaemonRefusal, initialSpace, computerSpaces, computerSpaceState, computerSummary, spaceRowRefusal, CONNECTION_COPY, networkState, surfaceState, surfaceInputs, type SurfaceFrame, shownSpaceLabel, shownSpaceKind, shownAccountLabel, type ComputerSpace, type AccountSpace, type Frame, type Request, type SurfaceState } from "./model";
+import { forTerminal, canonicalProvider, activeComputerAccount, catalogRefreshNotice, keptCredentialsNotice, type ComputerAccount, approvalUrl, connectionView, refusalView, requireResult, onboardingLink, launchReady, machinesUrl, COTAL_CLOUD_IDP, isCotalCloudIdp, DaemonRefusal, initialSpace, computerSpaces, computerSpaceState, computerSummary, spaceRowRefusal, CONNECTION_COPY, networkState, surfaceState, surfaceInputs, SERVICE_START, type SurfaceFrame, shownSpaceLabel, shownSpaceKind, shownAccountLabel, type ComputerSpace, type AccountSpace, type Frame, type Request, type SurfaceState } from "./model";
 import { icon, type Icon } from "./icons";
 import { consents, failedDetail, readPlan, reinstallNeeded, renderRepair, resultNotice, resultSteps, signInNeeded, updateNeeded, type RepairPlanView, type RepairResultView } from "./repair";
 import { reportFirstPaint } from "./first-paint";
+import { servicePowerUnconfirmed, stopOutcomeView } from "./model";
 import "./style.css";
 import "./components.css";
 
@@ -98,6 +99,7 @@ let stageBeforeService: Stage | undefined;
 let trayWord: SurfaceState["word"] | undefined;
 /** One reading of the status frame for the sidebar word, its dot, and the tray. */
 function readSurface(anyConnected: boolean): SurfaceState {
+  if (initialized && serviceAvailability === "stopped") return surfaceState({ rows: [], anyConnected: false, service: serviceAvailability });
   const frame = serviceStatus as (SurfaceFrame & { account?: ComputerAccount & { accounts?: ComputerAccount[] } }) | undefined;
   const account = computerAccount ?? (frame?.account?.accounts ? undefined : frame?.account);
   const rows = account ? computerSpaces(account) : [];
@@ -212,6 +214,30 @@ async function openInstaller(): Promise<void> {
 }
 let dismissedUpdate = localStorage.getItem("dismissed-update") ?? undefined;
 let trayUpdate: string | undefined;
+let stopNames: string[] | undefined;
+let stopRefusal: ReturnType<typeof stopOutcomeView>;
+let stopReviewGeneration = 0;
+let servicePowerUnknown: "stop" | "start" | undefined;
+function clearStopReview(): void {
+  stopNames = undefined;
+  stopRefusal = undefined;
+  el("service-confirm-agents").replaceChildren();
+}
+function renderServiceControls(): void {
+  const canStop = serviceStatus?.state === "ready";
+  const disabled = busy || loginActive || setupActive || appApplyRunning;
+  el("service-controls").hidden = servicePowerUnknown === "stop" || !canStop && !stopNames;
+  el("stop-service").hidden = !!stopNames || !!stopRefusal;
+  el("service-stop-refusal").hidden = !stopRefusal;
+  text("service-stop-refusal-copy", stopRefusal?.description ?? "");
+  text("stop-service-retry", stopRefusal?.label ?? "");
+  el<HTMLButtonElement>("stop-service-retry").disabled = disabled || !canStop;
+  el("service-confirmation").hidden = !stopNames;
+  el<HTMLButtonElement>("stop-service").disabled = disabled || !canStop;
+  el<HTMLButtonElement>("service-confirm").disabled = disabled;
+  el<HTMLButtonElement>("service-cancel").disabled = disabled;
+  el("service-stop-result").hidden = servicePowerUnknown !== "stop";
+}
 function renderSettings(): void {
   const configured = stage === "finished" && !setupActive;
   el("settings-panel").hidden = !settingsOpen || appsOpen;
@@ -219,6 +245,7 @@ function renderSettings(): void {
   document.querySelector<HTMLElement>(".connection-card")!.hidden = settingsOpen || appsOpen;
   syncViewTabs();
   renderApps();
+  renderServiceControls();
   const latest = appVersion ? appUpdaterConfigured() ? appUpdateNotice(appUpdate!, dismissedUpdate) : updateNotice(updateStatus, appVersion, dismissedUpdate) : undefined;
   const nextTray = configured ? latest : undefined;
   if (isTauri() && nextTray !== trayUpdate) { trayUpdate = nextTray; void invoke("set_update_notice", { version: nextTray ?? null }).catch(error => notice(String(error), true)); }
@@ -544,6 +571,7 @@ function showStage(next: Stage, focus = false): void {
   const anyConnected = [...connections].some(([space, value]) => value === "launch-ready" && !computerRows.get(space)?.lastRefusal);
   const surface = readSurface(!upgradeNeeded && anyConnected);
   renderSurface(surface);
+  el("footer-note").hidden = surface.word === "Service stopped";
   const needsSignIn = surface.word === "Sign in required" && next !== "sign-in" && !setupActive;
   const finished = next === "finished" || needsSignIn;
   const pending = !anyConnected && [...connections].find(([, value]) => value === "approval-pending");
@@ -581,7 +609,8 @@ function showStage(next: Stage, focus = false): void {
     title = recovery.title;
     description = recovery.description;
   }
-  el("recovery-panel").hidden = !recovery || repairPlan !== undefined;
+  el("recovery-panel").hidden = !recovery || repairPlan !== undefined || servicePowerUnknown === "start";
+  el("service-start-result").hidden = servicePowerUnknown !== "start";
   // The recover button opens the installer, so its link stays hidden.
   el("setup-installer").hidden = true;
   if (recovery) {
@@ -733,6 +762,7 @@ async function removeSpace(space: string, current: () => boolean = () => true): 
 }
 function buttons(): void {
   renderAccountActions();
+  renderServiceControls();
   el<HTMLButtonElement>("login").disabled = busy || loginActive || !isTauri();
   el<HTMLButtonElement>("other-host").disabled = busy;
   const offline = networkState(computerSummary(computerAccount ? computerSpaces(computerAccount) : [], false)) === "offline";
@@ -816,7 +846,7 @@ async function request(body: Request): Promise<Record<string, unknown>> {
       void openApprovalPage();
     } catch (error) { refusal(error); }
   };
-  const result = requireResult(await invoke<Frame>("daemon_request", { request: body, onEvent: events }));
+  const result = requireResult(await invoke<Frame>("daemon_request", { request: body, onEvent: events }), body.op === "start" || body.op === "stop");
   if (body.op === "status" || body.op === "setup" || body.op === "repair-apply") await refreshPresence(connected());
   return result;
 }
@@ -1147,7 +1177,7 @@ function startStatusWatch(): void {
     }
   });
 }
-async function refresh(): Promise<void> {
+async function refresh(afterPowerCheck = false): Promise<boolean | void> {
   const space = selectedSpace();
   const generation = ++refreshGeneration;
   const current = () => generation === refreshGeneration && space === selectedSpace();
@@ -1156,6 +1186,8 @@ async function refresh(): Promise<void> {
     await applyStatus(status, current);
     if (!current()) return;
     if (initialized && ready && !upgradeNeeded && !watchActive && !watchStarting) startStatusWatch();
+    buttons();
+    return status.state === "ready";
   } catch (error) {
     if (!current()) return;
     observeMissingService(error);
@@ -1165,7 +1197,9 @@ async function refresh(): Promise<void> {
     state("unavailable");
     // An error from an action stays until the person acts on it; a background check never replaces it.
     if (problem && !statusProblem) { buttons(); return; }
-    if (!(notSetUpYet(error) && (stage === "welcome" || stage === "sign-in") && !loginActive)) refusal(error, true);
+    if (afterPowerCheck && !(error instanceof DaemonRefusal && error.code === "NOT_RUNNING")) {
+      refusal(new DaemonRefusal("OPERATION_UNKNOWN", error instanceof Error ? error.message : String(error)), true);
+    } else if (!(notSetUpYet(error) && (stage === "welcome" || stage === "sign-in") && !loginActive)) refusal(error, true);
     if (listOpened) showStage("finished");
   }
   buttons();
@@ -1199,7 +1233,7 @@ async function spaces(refreshCatalog: boolean): Promise<void> {
   if (message) notice(message);
   buttons();
 }
-async function action(fn: () => Promise<void>): Promise<void> {
+async function action(fn: () => Promise<unknown>): Promise<void> {
   if (busy) return; busy = true; refreshGeneration++; buttons();
   try { await fn(); } catch (error) { refusal(error); }
   finally {
@@ -1263,11 +1297,20 @@ el("recover").addEventListener("click", () => {
   else if (recovery === "disk") void action(async () => { clearDetails(); await refresh(); });
   else if (recovery === "start") void action(async () => {
     clearDetails();
-    await request({ op: "start" });
-    const status = await request({ op: "status" });
-    await showStatus(status, () => true);
-    if (!ready) throw new Error("The background service is not ready.");
-    notice("");
+    const result = await request(SERVICE_START).catch((error: unknown) => {
+      if (error instanceof DaemonRefusal && !servicePowerUnconfirmed(error)) {
+        if (error.message) throw error;
+        const code = error.native ?? error.code;
+        const message = code === "TARGET_NOT_FOUND" ? "Cotal couldn't find the installed background service to start it."
+          : code === "TARGET_UNAVAILABLE" ? "Cotal couldn't verify that the background service could start."
+          : code === "CONFLICT" ? "The recorded background service could not be started by this installation."
+          : refusalView(code).description;
+        throw new DaemonRefusal(error.code, message, error.native);
+      }
+      return undefined;
+    });
+    if (result?.state === "start-requested") { await refresh(); if (ready) return; }
+    await recheckServicePower("start");
   });
   else if (recovery === "install") void action(async () => {
     clearDetails();
@@ -1278,6 +1321,21 @@ el("recover").addEventListener("click", () => {
   });
   else void action(async () => { if (!keepNotAnswering) clearDetails(); await refresh(); });
 });
+async function recheckServicePower(operation: "stop" | "start", review = stopReviewGeneration): Promise<void> {
+  clearDetails();
+  servicePowerUnknown = operation;
+  showStage(stage);
+  await new Promise<void>(resolve => setTimeout(resolve, 2000));
+  try {
+    const observedReady = await refresh(true);
+    if (operation === "stop" && settingsOpen && review === stopReviewGeneration) {
+      if (observedReady) {
+        el<HTMLDetailsElement>("service-log").open = false;
+        stopRefusal = { description: "The background service is still running. It wasn't stopped.", action: "stop", label: "Stop again" };
+      } else selectView("view-connection");
+    }
+  } finally { servicePowerUnknown = undefined; }
+}
 /** The install request's progress lines all say "running"; only its result ends them, so the list resets. */
 async function startService(): Promise<void> {
   notice("Preparing the background service…");
@@ -1430,6 +1488,7 @@ function syncViewTabs(): void {
 }
 function selectView(id: typeof viewTabs[number]): void {
   const changed = appsOpen !== (id === "view-apps") || settingsOpen !== (id === "view-settings");
+  if (settingsOpen && id !== "view-settings") { stopReviewGeneration++; clearStopReview(); }
   appsOpen = id === "view-apps";
   settingsOpen = id === "view-settings";
   renderSettings();
@@ -1438,6 +1497,51 @@ function selectView(id: typeof viewTabs[number]): void {
   if (changed && id === "view-connection" && !busy && (problem === "NO_AVAILABLE_CONNECTOR" || applicationRefusals.has(selectedSpace()))) void refresh();
   if (settingsOpen && appUpdaterConfigured()) void readAutoUpdates().then(renderSettings);
 }
+async function stopBackgroundService(names?: readonly string[]): Promise<void> {
+  if (busy || loginActive || setupActive || appApplyRunning || servicePowerUnknown === "stop" || !names && serviceStatus?.state !== "ready") return;
+  selectView("view-settings");
+  const review = stopReviewGeneration;
+  await action(async () => {
+    const body: Request = names ? { op: "stop", confirm: true, agents: names } : { op: "stop" };
+    clearStopReview();
+    let result: Record<string, unknown> | undefined;
+    try { result = await request(body); }
+    catch (error) {
+      const view = stopOutcomeView(error);
+      if (view) {
+        if (review === stopReviewGeneration) {
+          stopRefusal = view;
+          el<HTMLDetailsElement>("service-log").open = false;
+        }
+        return;
+      }
+    }
+    if (result?.state === "needs-confirm" && Array.isArray(result.agents) && result.agents.length && result.agents.every((name): name is string => typeof name === "string" && name.length > 0 && name.length <= 256)) {
+      if (review !== stopReviewGeneration) return;
+      stopNames = [...result.agents];
+      el("service-confirm-agents").replaceChildren(...stopNames.map(name => Object.assign(document.createElement("li"), { textContent: name })));
+      el<HTMLDetailsElement>("service-log").open = false;
+      renderSettings(); el("service-confirm-title").focus();
+      return;
+    }
+    clearStopReview();
+    el<HTMLDetailsElement>("service-log").open = false;
+    if (result?.state !== "stopped") {
+      await recheckServicePower("stop", review);
+      return;
+    }
+    if (review === stopReviewGeneration) selectView("view-connection");
+    clearDetails(); notice("");
+    await refresh();
+  });
+  if (settingsOpen && stopRefusal?.action === "stop") el("stop-service-retry").focus();
+}
+el("stop-service").addEventListener("click", () => void stopBackgroundService());
+el("stop-service-retry").addEventListener("click", () => { if (settingsOpen && stopRefusal?.action === "stop") void stopBackgroundService(); });
+el("service-confirm").addEventListener("click", () => { if (settingsOpen && stopNames) void stopBackgroundService(stopNames); });
+el("service-cancel").addEventListener("click", () => {
+  clearStopReview(); renderServiceControls(); el("stop-service").focus();
+});
 for (const [index, id] of viewTabs.entries()) {
   el(id).addEventListener("click", () => { selectView(id); el(id).focus(); });
   el(id).addEventListener("keydown", event => {
@@ -1572,6 +1676,7 @@ async function start(): Promise<void> {
   };
   try {
     await startPresence(notice, { settings: openSettings, dashboard: () => openDashboard(true), repair: () => { if (!busy) { selectView("view-connection"); void action(openRepair); } } });
+    await listen("desktop-stop-service", () => { if (!stopNames) void stopBackgroundService(); });
     await onOpenUrl(receiveLinks); const initialLinks = await getCurrent(); if (initialLinks?.length) receiveLinks(initialLinks);
     const info = await request({ op: "about" }); appVersion = String(info.version);
     appPlatform = String(info.platform); appArch = String(info.arch);

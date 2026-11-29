@@ -30,7 +30,7 @@ cotal use [<space> | --clear] [--json|--plain]
 
 ### Space inventory
 
-If `space show` or `who --space` cannot find the named space, the suggested inventory command keeps the requested `--json` or `--plain` output.
+If `space show` or `who --space` cannot find the named space, the suggested inventory command keeps the requested `--json` or `--plain` output. It uses the current CLI launcher when `cotal` is not on your PATH.
 
 `space` lists the spaces this machine can reach: each one's broker state, server, mode, origin
 (`started here`, `registered` or `discovered`) and root, with the selected one marked. Inside a
@@ -940,9 +940,11 @@ as an `up`, so the warning calls either one a stack start.
 A running `stack-manager` gets one
 probe of its manager endpoint, and the selected space's `Manager` row reads `answering`,
 `not answering · stack-manager pid <pid>`, or `endpoint not checked` when the probe could not be
-made or another manager instance answered. A manager that does not answer puts `kill -KILL <pid>`
-first in Next, because `cotal down` cannot stop it; once that process is gone, `cotal down --yes`
-records it stopped. If this account cannot read a folder, `status` skips its contents and names it
+made or another manager instance answered. If the operating system reports that the local manager
+is suspended and it does not answer, Next suggests `kill -CONT <pid>` to resume it. The JSON report
+includes `stackManager.suspended: true` in that case. For an unresponsive manager with no observed
+suspension, Next suggests `kill -KILL <pid>` if it stays unresponsive. Once that process is gone,
+`cotal down --yes` records it stopped. If this account cannot read a folder, `status` skips its contents and names it
 in one warning. The suggested `chmod u+rx` command quotes the folder path when it contains spaces. Unreadable
 service record families make the report partial instead of becoming empty lists. Warnings retain
 a classified cause code, such as unsupported host observation, without native diagnostic bodies. These reads
@@ -1026,7 +1028,9 @@ six name lists, `selectionCleared` and `error`. An unavailable space keeps the r
 machine holds, which is also listed as unchanged; a command that targets it refuses with
 `DEPENDENCY_UNAVAILABLE` and the catalog's reason while its siblings keep working. An account whose catalog could not be refreshed keeps
 its last snapshot and is named in a `CATALOG_UNAVAILABLE` warning, so the result is partial, exit 4;
-when no account could be refreshed, `sync` refuses with `DEPENDENCY_UNAVAILABLE`, exit 2.
+when no account could be refreshed, `sync` exits 2. If every provider explicitly rejected its cached session,
+it reports `AUTH_REQUIRED` and asks you to sign in again. Other failures, including a mix of session
+rejections and outages, report `DEPENDENCY_UNAVAILABLE`.
 If you selected an account with `--idp`, the suggested retry refreshes only that account.
 
 The registry is updated under the same lock that guards the catalog cache, so a command never lists
@@ -1418,6 +1422,7 @@ sibling as proof that the component serves. It prints one of `serving`, `absent`
 `refused` for each component and exits `0`, `1`, `2`, or `3` respectively (the highest observed
 state wins). The optional dashboard prints `not-installed` when its extension is not installed,
 or `not-started` when it is installed but has no process record or unsettled owned instance. Both exit `0`.
+The dashboard check identifies service instances by their recorded dashboard adapter. An unrelated program named `web` has its own service status and does not affect dashboard health.
 If this account lacks read access to a registration file, the target row reports `PERMISSION_DENIED` and names the file. Malformed registration data reports `SCHEMA_INVALID`. Both refuse the component check with exit 3.
 The component pass uses the same selected space as the report above it. A trailing slash in the
 broker URL does not change which startup records the pass reads.
@@ -1443,9 +1448,12 @@ That exit replaces the report's own, so a partial report followed by a clean pas
   `refused`, with its native permission repair. The ordinary report names that credential as an
   unreadable part and exits `4` instead of silently skipping lease-holder verification.
   An unreadable renewal record or a recorded adoption refusal makes delivery `refused`, even when
-  its responder is bound. Bare status reports the same finding and exits partial rather than healthy.
+  its responder is bound. If file permissions prevent the read, the delivery row reports the access
+  problem and any available repair. Malformed renewal data calls for restoring a backup.
+  Bare status reports the same finding and exits partial rather than healthy.
 - **web**: `not-installed` when the dashboard extension is not installed and no PID record exists.
   An installed dashboard with no PID record or unsettled owned instance is `not-started`, which does not fail the check.
+  If the dashboard package record cannot be read in that state, the web check reports `refused` and the command exits `3`.
   A dead PID with a stale record is still `absent` and exits `1`.
   An owned dashboard instance that exited without a confirmed stop is also `absent`, even if
   its shutdown removed the PID file. Confirm its stop with `cotal service stop web --yes`.

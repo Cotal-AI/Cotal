@@ -41,6 +41,8 @@
  * COTAL_HOME and XDG_CONFIG_HOME are sandboxed. Needs nats-server on PATH. Kills only the PIDs it
  * spawns, and stops the manager WITH its agents so no supervised child outlives the run.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
+import { channel } from "node:diagnostics_channel";
 import { execFile, spawn as spawnProc, type ChildProcess } from "node:child_process";
 import { SMOKE_BROKER_TOKEN, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
@@ -615,6 +617,18 @@ try {
     process.chdir(prevCwd);
   }
   must("a seat is running under the open mesh", lastOpts?.name === SEAT, lastOpts?.name);
+
+  const { scatterManager } = await import("@cotal-ai/workspace/control");
+  const scope = new AsyncLocalStorage<boolean>();
+  const sockets = channel("net.client.socket");
+  let dials = 0;
+  const countDial = () => { if (scope.getStore()) dials++; };
+  sockets.subscribe(countDial);
+  try {
+    const client = { versionSkew: (detail: string) => detail, roster: async () => [] };
+    const result = await scope.run(true, () => scatterManager(client, SPACE, OPEN_SERVER, "ps", {}, undefined, undefined, { reportHosts: true }));
+    ok("the open roster reads its registration and answering manager on one connection", result.ok && result.instances.length === 1 && result.instances[0]?.reachable === true && dials === 1, { dials });
+  } finally { sockets.unsubscribe(countDial); scope.disable(); }
 
   const fromOpen = await attachFrom(rootOpen, ["--name", SEAT, "--space", SPACE]);
   ok(

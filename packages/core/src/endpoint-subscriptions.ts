@@ -375,7 +375,7 @@ export class EndpointSubscriptions {
     const memberForId = (id: string): ChannelMember => {
       const p = byId.get(id);
       return p
-        ? { id: p.card.id, name: p.card.name, role: p.card.role, live: p.status !== "offline" }
+        ? { id: p.card.id, name: p.card.name, role: p.card.role, live: p.status !== "offline" && p.status !== "asleep" }
         : { id, name: id, live: false };
     };
     const byName = (a: ChannelMember, b: ChannelMember) => a.name.localeCompare(b.name);

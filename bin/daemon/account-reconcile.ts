@@ -4,7 +4,8 @@ import { mkSecretDir, writeSecretFileAtomic, type AuthSpaceCatalogAccount } from
 import { importAccountComputerSpace, type SpaceCatalogSnapshot } from "@cotal-ai/cli";
 import type { ServiceConnections } from "./service.js";
 import type { HostedManager } from "./protocol.js";
-import { findMesh, readMeshRegistry, recordMeshes } from "@cotal-ai/workspace";
+import { findMesh, meshesDir, readMeshRegistry, recordMeshes } from "@cotal-ai/workspace";
+import { observeWrite, writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { knownMachineAccounts } from "@cotal-ai/auth";
 import { checkHostingPrerequisite, ensureHostedManager } from "./hosting.js";
 import { managerStartFailure, ManagerStartupError, managerStartupCode, type ManagerStartFailureCode } from "./manager-start-failure.js";
@@ -20,6 +21,17 @@ interface Managers {
   disconnect(space: string, options?: { account?: boolean }): Promise<unknown>;
 }
 
+/** The spaces this computer holds for an account, each with the catalog id recorded here: its own
+ *  saved custody record, or a catalog registration naming it as owner. Never what an account's
+ *  document lists. */
+function accountCustody(saved: Saved, owner: string): Map<string, string> {
+  const held = new Map<string, string>();
+  for (const [space, state] of Object.entries(saved.spaces)) if (state.owner === owner && state.removedAt === undefined) held.set(space, state.id);
+  for (const entry of readMeshRegistry().entries)
+    if (entry.origin === "catalog" && entry.catalogOwner === owner && entry.catalogId && !held.has(entry.space) && !saved.spaces[entry.space]) held.set(entry.space, entry.catalogId);
+  return held;
+}
+
 function readSavedSpaces(file: string): Saved {
   if (!existsSync(file)) return { v: 1, spaces: {} };
   const raw = JSON.parse(readFileSync(file, "utf8")) as Saved;
@@ -27,6 +39,16 @@ function readSavedSpaces(file: string): Saved {
     || Object.values(raw.spaces).some(row => !row || typeof row.owner !== "string" || typeof row.id !== "string" || !Number.isSafeInteger(row.revision) || row.revision < 0 || (row.removedAt !== undefined && (!Number.isSafeInteger(row.removedAt) || row.removedAt < 0))))
     throw new Error("invalid account space state");
   return raw;
+}
+
+function catalogWrite(observe: ObserveWrite | undefined, write: () => void): void {
+  try { write(); }
+  catch (error) { observe?.(error, writeDirectory(error, meshesDir())); throw error; }
+}
+
+function saveAccountSpaces(file: string, saved: Saved, observe?: ObserveWrite): void {
+  const directory = join(file, "..");
+  observeWrite(observe, directory, () => { mkSecretDir(directory); writeSecretFileAtomic(file, JSON.stringify(saved)); });
 }
 
 type ReportSpace = { id: string; slug: string };
@@ -65,9 +87,9 @@ function createHostingReport(saved: Saved, managers: Managers) {
 }
 
 /** Reconcile through the same checked service and Manager operations as local setup. */
-export function createAccountReconciler(home: string, services: ServiceConnections, managers: Managers) {
+export function createAccountReconciler(home: string, services: ServiceConnections, managers: Managers, observe?: ObserveWrite) {
   const file = join(home, "daemon", "account-spaces.json"), saved = readSavedSpaces(file);
-  const persist = () => { mkSecretDir(join(file, "..")); writeSecretFileAtomic(file, JSON.stringify(saved)); };
+  const persist = () => saveAccountSpaces(file, saved, observe);
   const refusals = new Map<string, string>();
   const report = createHostingReport(saved, managers);
   const retryAt = new Map<string, number>();
@@ -145,11 +167,11 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
       try {
         if ("unavailable" in row) throw new ManagerStartupError("space-unavailable", "account space is currently unavailable");
         const legacy = !prior && connectedHere(row.slug);
-        importAccountComputerSpace(account, row);
+        catalogWrite(observe, () => importAccountComputerSpace(account, row));
         if (legacy) { failures.delete(row.id); continue; }
         // Persist custody before the first operation, so restart knows which spaces it may remove.
         saved.spaces[row.slug] = { owner: account.ownerKey, id: row.id, revision: bindingRevisions[row.id]! }; persist();
-        const check = await checkHostingPrerequisite(row.slug, home);
+        const check = await checkHostingPrerequisite(row.slug, home, observe);
         failures.delete(row.id);
         const manager = await ensureHostedManager(row.slug, managers);
         if (manager.state !== "answering") throw new Error("Manager is not answering");
@@ -205,10 +227,11 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
         if (!signedIn.has(account.ownerKey) || !account.issuer || !account.sub || !desiredByOwner.get(account.ownerKey)?.has(space)) throw new Error("Sign in again and refresh your spaces before moving this connection.");
         const registered = findMesh(space);
         if (registered?.origin === "catalog" && registered.catalogOwner === prior.owner)
-          recordMeshes([{ ...registered, catalogOwner: account.ownerKey }]);
+          catalogWrite(observe, () => recordMeshes([{ ...registered, catalogOwner: account.ownerKey }]));
         prior.owner = account.ownerKey; persist(); conflicts.delete(space); refusals.delete(space); retryAt.delete(space);
     }),
     hostedManagers: (rows: readonly ReportSpace[]) => answeringManagers(managers, rows), managerStartFailures: report.managerStartFailures,
+    custody: (owner: string) => accountCustody(saved, owner),
     retainAccounts(owners: string[]) { signedIn = new Set(owners); for (const key of desiredByOwner.keys()) if (!signedIn.has(key)) { desiredByOwner.delete(key); report.forget(key); } },
     view: () => [...new Set([...desiredAll(), ...Object.keys(saved.spaces), ...readMeshRegistry().entries.filter(entry => connectedHere(entry.space)).map(entry => entry.space)])].map(space => ({ space, desired: desiredAll().has(space), observed: observedState(space), ...(machineService(space) ? { machineService: machineService(space)! } : {}), ...(refusals.has(space) ? { lastRefusal: refusals.get(space)! } : {}), custodyRecovery: recoveryFor(space) })),
     settled: () => queue,

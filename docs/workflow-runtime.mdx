@@ -254,6 +254,11 @@ library exports of `@cotal-ai/runtime` with no CLI or MCP verb. On the mesh hand
 Every effect the language defines performs on the mesh handler; nothing is refused as
 not-yet-durable any more. The operator surface over the driver is `cotal run`; the section above has the verbs.
 
+A fresh `turn` or `ask` to a sleeping agent fails with `L4030` and tells you how to wake the agent.
+A checkpoint escalation to a sleeper skips the relay and logs the refusal. The checkpoint
+remains answerable from anywhere. An accepted turn keeps its deadline while the agent sleeps,
+and `wait(down(...))` does not count sleep as departure.
+
 ## Engine limits [#engine-versions-and-payload-limits]
 
 **Two engines, and which one runs your program.** The tree-walker is language version `1` and the
