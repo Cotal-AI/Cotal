@@ -27,9 +27,9 @@ import { cliVersion, SeedWriterRefusal } from "./seed/paths.js";
 
 /**
  * Anonymous usage telemetry for the CLI: one small event per command, sent as the process exits, and
- * at `regular` one install event per UTC day. docs/telemetry.mdx lists every field. Nothing here
- * reads an argument value, a path or a name; the error text a failure carries at `regular` goes
- * through {@link scrubErrorText} first. Nothing here can change a command's outcome: every failure
+ * at `regular` one install event per UTC day. docs/telemetry.mdx lists every field. Error text
+ * at `regular` goes through {@link telemetryErrorText} to omit local diagnostics and mask private
+ * values before sending. Nothing here can change a command's outcome: every failure
  * is swallowed, and the send is bounded by {@link SEND_TIMEOUT_MS}.
  */
 
@@ -115,7 +115,13 @@ export function telemetryErrorText(command: string, error: unknown, flags: reado
   if (isCommandFailure(error) && (error.code === "TARGET_NOT_FOUND" || error.code === "TARGET_UNAVAILABLE") &&
       error.target !== null && typeof error.target === "object" && "requestedManagerInstance" in error.target &&
       typeof error.target.requestedManagerInstance === "string") return { message: null, stack: null };
-  if (error instanceof Error) return { message: scrubErrorText(error.message), stack: error.stack ? scrubStack(error.stack) : null };
+  if (error instanceof Error) {
+    // The structured target knows the whole project path, including characters that stop a path regex.
+    const target = isConnectRefusal(error) || isCommandFailure(error) ? error.target : undefined;
+    const root = target !== null && typeof target === "object" && "root" in target ? target.root : undefined;
+    const message = typeof root === "string" && root.length > 0 ? error.message.replaceAll(root, "<path>") : error.message;
+    return { message: scrubErrorText(message), stack: error.stack ? scrubStack(error.stack) : null };
+  }
   return { message: scrubErrorText(String(error)), stack: null };
 }
 

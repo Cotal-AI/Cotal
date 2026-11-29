@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { JetStreamApiError } from "@nats-io/jetstream";
 import { CotalEndpoint, mintCreds, newIdentity } from "@cotal-ai/core";
-import { CommandFailure, boundedValue, isCommandFailure, loadMeshes, localProcessPath, NATS_PIDFILE, oneLine, type MeshTarget } from "@cotal-ai/workspace";
+import { CommandFailure, boundedValue, brokerUrlKey, isCommandFailure, loadMeshes, localProcessPath, NATS_PIDFILE, oneLine, type MeshTarget } from "@cotal-ai/workspace";
 import { pidfileState } from "../commands/down.js";
 import { shellWord } from "./endpoint-errors.js";
 import { readOwnedLogTail, readServiceLog } from "./service-process.js";
@@ -27,6 +27,18 @@ export type StoreWriteObservation =
 export function recordedStore(root: string, space: string): { path: string; cap?: number } {
   const stack = readStackJournal(root)?.journal;
   const recorded = stack?.space === space && stack.broker ? stack.broker : loadMeshes().find((mesh) => mesh.space === space && mesh.root === root);
+  return storeLocation(root, recorded);
+}
+
+/** Local store details only when the journal or a local start record names this broker. */
+export function recordedStoreAtBroker(root: string, space: string, server: string): ReturnType<typeof recordedStore> | undefined {
+  const stack = readStackJournal(root)?.journal;
+  if (stack) return stack.space === space && stack.broker && brokerUrlKey(stack.server) === brokerUrlKey(server) ? storeLocation(root, stack.broker) : undefined;
+  const entry = loadMeshes().find(mesh => mesh.space === space && mesh.root === root && mesh.origin === "up" && brokerUrlKey(mesh.server) === brokerUrlKey(server));
+  return entry && storeLocation(root, entry);
+}
+
+function storeLocation(root: string, recorded: { storeDir?: string; maxFileStore?: number } | undefined): { path: string; cap?: number } {
   return { path: recorded?.storeDir ?? join(root, ".cotal", "nats"), ...(recorded?.maxFileStore !== undefined ? { cap: recorded.maxFileStore } : {}) };
 }
 

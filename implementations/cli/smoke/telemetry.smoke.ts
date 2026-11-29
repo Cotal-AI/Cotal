@@ -16,7 +16,7 @@ import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireLock } from "@cotal-ai/core";
-import { assertSmokeSandboxDown, createSuite, killAndAwaitExit, listenOn, onFreePort } from "@cotal-ai/smoke-kit";
+import { assertSmokeSandboxDown, createSuite, freePort, killAndAwaitExit, listenOn, onFreePort } from "@cotal-ai/smoke-kit";
 import { acquireMaintenanceLock, CommandFailure, releaseMaintenanceLock, spaceSegment, userAuthStateDir } from "@cotal-ai/workspace";
 import { telemetryErrorText } from "../src/telemetry.js";
 import { liveServicesRefusal } from "../src/commands/down-services.js";
@@ -93,6 +93,19 @@ const INSTALL = [...COMMON, "account", "osRelease", "packageManager", "installMe
   const r = await s.run(["run", "validate", file, "--json"]), event = r.sent.find(row => row.event === "command");
   check("invalid workflow findings stay local while telemetry matches the refusal", r.status === 1 && r.envelope?.outcome === "refused" && r.stdout.includes("SCHEMA_INVALID") && r.stdout.includes(file) &&
     event?.outcome === "refused" && event.errorCode === "SCHEMA_INVALID" && event.errorMessage === null && event.errorStack === null && !JSON.stringify(r.sent).includes(file), shown(r));
+}
+
+{
+  const s = sandbox("private workflow root"), space = "stopped-workflow", dir = join(s.env.COTAL_HOME, "meshes");
+  const file = join(dir, `${spaceSegment(space)}.json`), server = `nats://127.0.0.1:${await freePort()}`;
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(file, JSON.stringify({ space, root: s.project, server, mode: "open", origin: "up", ts: new Date().toISOString() }), { mode: 0o600 });
+  writeFileSync(join(s.project, "test.cotal.js"), 'log("fixture");');
+  const r = await s.run(["run", "start", "test.cotal.js", "--space", space, "--json"]);
+  const event = r.sent.find(row => row.event === "command");
+  check("a refused workflow start masks the entire known project path in telemetry", r.status === 2 && r.stdout.includes(s.project.replaceAll("\\", "\\\\")) &&
+    event?.exitCode === 2 && event.errorCode === "TARGET_UNAVAILABLE" && typeof event.errorMessage === "string" &&
+    event.errorMessage.includes("recorded at <path> but not running") && !JSON.stringify(r.sent).includes("workflow root"), shown(r));
 }
 
 if (process.platform !== "win32") {
