@@ -344,11 +344,12 @@ function addPtyFixture(entry: string, project: string, directory: string, env: N
   `);
   writeFileSync(join(fixture, "index.js"), `import { registry } from '@cotal-ai/core';
     import { join } from 'node:path';
-    registry.register({kind:'connector', name:'shared-pty-smoke', requires:['node'], readinessTimeoutMs:250000, waitsForOperator:({name})=> name === 'update_reservation_deadline' ? undefined : 'test terminal',
-    buildLaunch:({name})=>{
+    const buildLaunch = ({name})=>{
       if (['update_during_spawn', 'update_staged_spawn'].includes(name)) throw new Error('ordinary spawn fixture stopped before process launch');
       return {command:${JSON.stringify(process.execPath)},args:[${JSON.stringify(seat)},name,join(${JSON.stringify(directory)},name+'.json')],env:{PATH:'/usr/bin:/bin'}};
-    }});`);
+    };
+    registry.register({kind:'connector', name:'shared-pty-smoke', requires:['node'], waitsForOperator:()=> 'test terminal', buildLaunch});
+    registry.register({kind:'connector', name:'shared-pty-slow-ready', requires:['node'], readinessTimeoutMs:250000, buildLaunch});`);
   const added = spawnSync(process.execPath, [entry, "ext", "add", fixture], { env, cwd: project, encoding: "utf8", timeout: 90_000 });
   assert.equal(added.status, 0, `${added.error ?? ""}\n${added.stdout}${added.stderr}`);
 }
@@ -436,13 +437,13 @@ async function provePlainUpdateAtReservationDeadline(ctx: HostedPtyProof, instan
   const manifest = join(dirname(ctx.entry), "../package.json"), bytes = readFileSync(manifest);
   const before = await queryDaemon({ paths: ctx.paths });
   assert.ok(before.ok);
-  const launch = run(["spawn", "--agent", "shared-pty-smoke", "--name", name, "--space", ctx.space, "--on", instance, "--detach", "--no-events"], 265_000);
+  const launch = run(["spawn", "--agent", "shared-pty-slow-ready", "--name", name, "--space", ctx.space, "--on", instance, "--detach", "--no-events"], 265_000);
   let update: PublicCommand | undefined;
   try {
     for (let i = 0; i < 200 && !existsSync(proof) && launch.child.exitCode === null; i++) await briefly();
     assert.ok(existsSync(proof), launch.text());
     const seat = JSON.parse(readFileSync(proof, "utf8")) as HostedSeat;
-    assert.deepEqual(await inspectHostedLaunches(ctx.paths, ctx.space, instance, 3_000), { reserved: 1, held: 0, names: [] });
+    assert.deepEqual(await inspectHostedLaunches(ctx.paths, ctx.space, instance, 3_000), { reserved: 1, held: 0, names: [] }, launch.text());
     const started = performance.now();
     update = run(["update", "--space", ctx.space], 215_000);
     await waitForCommandText(update, "Waiting for a hosted spawn to settle");
