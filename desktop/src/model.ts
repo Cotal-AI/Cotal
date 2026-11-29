@@ -274,8 +274,8 @@ export function refusalView(code: string, applications: readonly string[] = []):
     case "RUNNING_WITHOUT_UNIT": return { title: "A background service is already running", description: "Cotal did not set it up, so this app can't use it or stop it. Restarting this computer stops it.", action: "none", label: "" };
     case "MANAGER_UNAVAILABLE": return repair("The agent host for this space stopped", "Repair checks it and starts it again if it can.");
     case "LOCK_HELD": case "PEER_NOT_LOCK_OWNER": return repair("The background service can't be checked", "Another program holds it, so this app cannot confirm it is Cotal's. Repair checks it and tells you what it found.");
-    // Repair cannot act on another account's service, so no button that cannot work is offered.
-    case "PEER_UID_MISMATCH": return { title: "The background service can't be used", description: "The background service on this computer belongs to another user account, so this app can't use it.", action: "none", label: "" };
+    // Nothing in this app can stop another account's service, so the sentence says why and offers no button.
+    case "PEER_UID_MISMATCH": return { title: "The background service on this computer belongs to another user account, so this app can't stop it.", description: "", action: "none", label: "" };
     case "OFFLINE": return { title: CONNECTION_COPY.offline.title, description: CONNECTION_COPY.offline.description, action: "refresh", label: "Check again" };
     case "SPACE_UNREACHABLE": return { title: CONNECTION_COPY.unreachable.title, description: `${CONNECTION_COPY.unreachable.description} Details shows the reason.`, action: "refresh", label: "Check again" };
     case "UNREACHABLE": return { title: "We cannot reach your connection", description: `${CONNECTION_COPY.unreachable.description} Details shows the reason.`, action: "refresh", label: "Try again" };

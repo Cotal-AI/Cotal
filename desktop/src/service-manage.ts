@@ -28,7 +28,7 @@ export function servicePortraitCopy(portrait: ServicePortrait): { line: string; 
 export function serviceFix(native: string | undefined): { label: string; fix: ServiceFix } {
   if (native === "AGENTS_UNREADABLE" || native === "LIFECYCLE_BLOCKED") return { label: "Check again", fix: "check" };
   if (native === "RESTART_STOPPED") return { label: "Start service", fix: "start" };
-  if (native === "SERVICE_ABSENT" || native === "TARGET_NOT_FOUND") return { label: "Set up again", fix: "setup" };
+  if (native === "SERVICE_ABSENT") return { label: "Set up again", fix: "setup" };
   return { label: "Repair", fix: "repair" };
 }
 

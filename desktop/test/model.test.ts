@@ -229,3 +229,12 @@ test("Stop again is only for a stop that was not sent, a service that could not 
   assert.equal(again("OPERATION_UNKNOWN"), undefined);
   for (const code of ["CONFLICT", "TARGET_NOT_FOUND", "PERMISSION_DENIED", "PEER_UID_MISMATCH"]) assert.equal(again(code, undefined, "The background service was not stopped."), undefined, code);
 });
+
+test("another user's background service says why it can't be stopped and offers no button", () => {
+  assert.deepEqual(refusalView("PEER_UID_MISMATCH"), {
+    title: "The background service on this computer belongs to another user account, so this app can't stop it.",
+    description: "",
+    action: "none",
+    label: "",
+  });
+});

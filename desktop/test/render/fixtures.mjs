@@ -1662,7 +1662,7 @@ export const scenarios = [
     ["conflict", "CONFLICT", "Repair", "Something on this computer needs fixing", "Run `cotal daemon stop` for /private/unit"],
     ["missing", "TARGET_NOT_FOUND", "Repair", "Something on this computer needs fixing"],
     ["permission", "PERMISSION_DENIED", "Repair", "Something on this computer needs fixing"],
-    ["other-account", "PEER_UID_MISMATCH", "", "The background service can't be used"],
+    ["other-account", "PEER_UID_MISMATCH", "", "The background service on this computer belongs to another user account, so this app can't stop it."],
   ].map(([name, code, label, title, leak]) => ({ name: `service-stop-coded-${name}`, state: { installed: true, connected: true, signedIn: true, stopRefusal: { code, message: leak ?? "The background service was not stopped." } }, act: async page => {
     await page.click("#view-settings");
     await page.click("#stop-service");

@@ -60,7 +60,7 @@ test("one failure code maps to one fixing button", () => {
   assert.deepEqual(serviceFix("LIFECYCLE_BLOCKED"), { label: "Check again", fix: "check" });
   assert.deepEqual(serviceFix("RESTART_STOPPED"), { label: "Start service", fix: "start" });
   assert.deepEqual(serviceFix("SERVICE_ABSENT"), { label: "Set up again", fix: "setup" });
-  assert.deepEqual(serviceFix("TARGET_NOT_FOUND"), { label: "Set up again", fix: "setup" });
+  assert.deepEqual(serviceFix("TARGET_NOT_FOUND"), { label: "Repair", fix: "repair" });
   assert.deepEqual(serviceFix("RESTART_FAILED"), { label: "Repair", fix: "repair" });
   assert.deepEqual(serviceFix("REMOVE_FAILED"), { label: "Repair", fix: "repair" });
   assert.deepEqual(serviceFix(undefined), { label: "Repair", fix: "repair" });
