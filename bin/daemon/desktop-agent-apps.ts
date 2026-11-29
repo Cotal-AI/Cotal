@@ -58,42 +58,30 @@ function declared(name: string): Declared {
 
 /** Use the same seeded installer directories as the background service. */
 async function accountPath(): Promise<string> {
-  const { path } = await discoverDesktopApplicationPath();
-  return process.platform === "win32" ? path : serviceApplicationPath(path);
+  try {
+    const { path } = await discoverDesktopApplicationPath();
+    return process.platform === "win32" ? path : serviceApplicationPath(path);
+  } catch {
+    throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "Cotal couldn’t find this account’s applications. Check again.");
+  }
 }
 
-/** One line of a child's output as the app may show it: no terminal codes, control characters or tokens. */
-export function shownLine(raw: string): string {
-  const line = raw.replace(/\u001b\[[0-9;?]*[A-Za-z]|\u001b\][^\u0007]*\u0007/g, "").replace(/eyJ[A-Za-z0-9_.-]*/g, "<redacted>")
-    .replace(/[\u0000-\u001f\u007f]/g, "").trim();
-  return line.length > 200 ? `${line.slice(0, 199)}…` : line;
-}
+interface Ran { readonly code: number | null; readonly timedOut: boolean; readonly stdout: string }
 
-interface Ran { readonly code: number | null; readonly timedOut: boolean; readonly tail: readonly string[] }
-
-/** Run a child with no terminal and report each output line. On POSIX it leads its own session, so
- *  a script that looks for /dev/tty finds none, and the whole group ends at the time limit. */
-function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessEnv; timeoutMs: number; emit?: Emit; approval?: (line: string) => string | undefined; input?: NodeJS.ReadableStream; verbatim?: boolean }): Promise<Ran> {
+/** Run a child without forwarding its output. Capture bounded stdout only for a known probe.
+ * On POSIX it leads its own session, with no /dev/tty, so the time limit can stop its group. */
+function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessEnv; timeoutMs: number; capture?: boolean; input?: NodeJS.ReadableStream; verbatim?: boolean }): Promise<Ran> {
   return new Promise((resolve, reject) => {
     const posixGroup = process.platform !== "win32";
     const child = spawn(file, args, { env: opts.env, stdio: [opts.input ? "pipe" : "ignore", "pipe", "pipe"], detached: posixGroup, windowsHide: true, windowsVerbatimArguments: opts.verbatim === true });
-    const tail: string[] = [];
-    let timedOut = false, partial = "";
-    const take = (chunk: Buffer) => {
-      const parts = (partial + chunk.toString("utf8")).split(/\r\n|\r|\n/);
-      partial = parts.pop() ?? "";
-      if (partial.length > 4096) { parts.push(partial); partial = ""; }
-      for (const part of parts) {
-        const line = shownLine(part);
-        if (!line) continue;
-        tail.push(line); if (tail.length > 40) tail.shift();
-        if (opts.approval) {
-          const url = opts.approval(part);
-          if (url) opts.emit?.(url);
-        } else opts.emit?.(line);
-      }
-    };
-    child.stdout!.on("data", take); child.stderr!.on("data", take);
+    const captured: Buffer[] = [];
+    let timedOut = false, outputBytes = 0;
+    child.stdout!.on("data", (chunk: Buffer) => {
+      if (!opts.capture) return;
+      outputBytes += chunk.length;
+      if (outputBytes <= 4096) captured.push(chunk);
+    });
+    child.stderr!.resume();
     if (opts.input) opts.input.pipe(child.stdin!).on("error", () => undefined);
     const kill = () => {
       try {
@@ -109,21 +97,21 @@ function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessE
     const watch = setInterval(() => { try { process.kill(caller, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") kill(); } }, 2_000);
     const settle = () => { clearTimeout(timer); clearInterval(watch); };
     child.once("error", error => { settle(); reject(error); });
-    child.once("close", code => { settle(); if (partial.trim()) take(Buffer.from("\n")); resolve({ code, timedOut, tail }); });
+    child.once("close", code => { settle(); resolve({ code, timedOut, stdout: outputBytes <= 4096 ? Buffer.concat(captured).toString("utf8") : "" }); });
   });
 }
 
 /** Run an executable found on `path`, through cmd.exe when Windows finds a batch shim. */
-function runFound(command: string, args: readonly string[], path: string, timeoutMs: number, emit?: Emit, approval?: (line: string) => string | undefined): Promise<Ran> {
+function runFound(command: string, args: readonly string[], path: string, timeoutMs: number, capture = false): Promise<Ran> {
   const env = { ...process.env, PATH: path };
   const spec = cmdSpawnSpec(process.platform === "win32" ? command : resolveOnPath(command, env) ?? command, args, env);
-  return run(spec.file, spec.args, { env, timeoutMs, verbatim: spec.windowsVerbatimArguments, ...(emit ? { emit } : {}), ...(approval ? { approval } : {}) });
+  return run(spec.file, spec.args, { env, timeoutMs, verbatim: spec.windowsVerbatimArguments, capture });
 }
 
 async function versionOf(command: string, path: string): Promise<string | undefined> {
   try {
-    const ran = await runFound(command, ["--version"], path, 10_000);
-    return ran.code === 0 ? /\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?/.exec(ran.tail.join(" "))?.[0] : undefined;
+    const ran = await runFound(command, ["--version"], path, 10_000, true);
+    return !ran.timedOut && ran.code === 0 ? /(?:^|[ (])v?(\d{1,6}\.\d{1,6}(?:\.\d{1,6})?(?:-(?:alpha|beta|rc|preview)(?:[.-]?\d{1,6})?)?)(?=\s|\)|$)/m.exec(ran.stdout)?.[1] : undefined;
   } catch { return undefined; }
 }
 
@@ -234,7 +222,7 @@ export function serviceAgentAppBinDirs(os: "darwin" | "linux", home = userHome()
  *  that checks the PATH it runs with does not stop to ask about it with no terminal. One that reads
  *  the stored user PATH (Codex on Windows) still adds its folder there itself.
  *  curl and the shell are still found on the account's own PATH. */
-async function runInstaller(installer: HarnessInstaller, path: string, emit?: Emit): Promise<Ran> {
+async function runInstaller(installer: HarnessInstaller, path: string): Promise<Ran> {
   const env = { ...process.env, PATH: path, ...installer.env };
   const dir = folder(installer.binDir);
   const installerEnv = { ...env, PATH: process.platform === "win32" ? `${path.replace(/;+$/, "")};${dir}` : `${dir}:${path}` };
@@ -243,20 +231,18 @@ async function runInstaller(installer: HarnessInstaller, path: string, emit?: Em
     const root = systemRoot();
     if (!root) throw new CommandFailure("refused", "UNSUPPORTED", "the Windows system directory is unavailable; no installer was run");
     const powershell = win32.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    // A script that stops by throwing leaves its own sentence as the last line, not a PowerShell error record.
-    const command = `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); try { irm '${installer.script}' | iex } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
-    return await run(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], { env: installerEnv, timeoutMs, ...(emit ? { emit } : {}) });
+    const command = `try { irm '${installer.script}' | iex } catch { exit 1 }`;
+    return await run(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], { env: installerEnv, timeoutMs });
   }
   const curl = resolveOnPath("curl", env);
   const shell = resolveOnPath(installer.shell ?? "sh", env);
   if (!curl || !shell) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `${!curl ? "curl" : installer.shell} is not on this account's PATH, and the installer needs it`);
   const download = spawn(curl, ["-fsSL", "--proto", "=https", "--tlsv1.2", installer.script], { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
-  let downloadError = "";
-  download.stderr.on("data", (chunk: Buffer) => { downloadError = shownLine(chunk.toString("utf8")) || downloadError; });
+  download.stderr.resume();
   const downloaded = new Promise<number | null>(resolve => { download.once("error", () => resolve(-1)); download.once("close", resolve); });
-  const ran = await run(shell, [], { env: installerEnv, timeoutMs, ...(emit ? { emit } : {}), input: download.stdout });
+  const ran = await run(shell, [], { env: installerEnv, timeoutMs, input: download.stdout });
   const code = await downloaded;
-  if (code !== 0) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the installer could not be downloaded from ${installer.script}${downloadError ? `: ${downloadError}` : ""}`);
+  if (code !== 0) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "The installer could not be downloaded. Check your connection and try again.");
   return ran;
 }
 
@@ -307,7 +293,7 @@ async function addToAccountPath(dir: string): Promise<string> {
       "}",
     ].join("\n");
     const ran = await run(win32.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { env: { ...process.env, COTAL_ADD_PATH: dir }, timeoutMs: 30_000 });
-    if (ran.code !== 0) throw new CommandFailure("failed", "OPERATION_FAILED", `the user PATH could not be changed: ${ran.tail.at(-1) ?? `exit ${ran.code}`}`);
+    if (ran.code !== 0 || ran.timedOut) throw new CommandFailure("failed", "OPERATION_FAILED", "Cotal couldn’t update the application search path.");
     return "your user PATH";
   }
   const startup = shellStartupFiles();
@@ -322,7 +308,7 @@ async function addToAccountPath(dir: string): Promise<string> {
 }
 
 /** Install one application with its maker's installer, then make sure this account's PATH finds it. */
-async function installAgentApp(app: Declared, download: Emit, emit?: Emit) {
+async function installAgentApp(app: Declared, progress: Emit) {
   const { name } = app;
   const installer = system ? app.install?.installers[system] : undefined;
   if (!app.install || !installer) throw new CommandFailure("refused", "UNSUPPORTED", `${app.install?.title ?? name} has no installer for this operating system`);
@@ -331,21 +317,19 @@ async function installAgentApp(app: Declared, download: Emit, emit?: Emit) {
   if (missingNeeds.length) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the ${app.install.title} installer needs ${missingNeeds.join(" and ")} on PATH`, { native: { code: "INSTALLER_NEEDS", detail: missingNeeds.join(",") } });
   // Name what is downloaded: Hermes runs through uv, so its installer is uv's.
   const installs = app.requires.every(command => command === app.name) ? app.install.title : new Intl.ListFormat("en", { type: "conjunction" }).format(app.requires);
-  download(shownLine(`Downloading the ${installs} installer from ${new URL(installer.script).host}`));
-  const ran = await runInstaller(installer, before, emit);
-  if (ran.timedOut) throw new CommandFailure("failed", "OPERATION_FAILED", `the ${app.install.title} installer did not finish within 15 minutes and was stopped`, { native: { code: "INSTALLER_FAILED", detail: ran.tail.join("\n") } });
-  // On Windows the last line is the reason the script gave; elsewhere the output is in Details.
-  const reason = process.platform === "win32" && ran.tail.length ? `: ${ran.tail.at(-1)}` : "";
-  if (ran.code !== 0) throw new CommandFailure("failed", "OPERATION_FAILED", `the ${app.install.title} installer stopped with exit code ${ran.code}${reason}`, { native: { code: "INSTALLER_FAILED", detail: ran.tail.join("\n") } });
+  progress(`Downloading the ${installs} installer from ${new URL(installer.script).hostname}`);
+  const ran = await runInstaller(installer, before);
+  if (ran.timedOut) throw new CommandFailure("failed", "OPERATION_FAILED", `the ${app.install.title} installer did not finish within 15 minutes and was stopped`, { native: { code: "INSTALLER_FAILED" } });
+  if (ran.code !== 0) throw new CommandFailure("failed", "OPERATION_FAILED", `the ${app.install.title} installer stopped with exit code ${ran.code}`, { native: { code: "INSTALLER_FAILED" } });
+  progress("Checking the installed application.");
   let path = await accountPath();
   let pathAdded: string | undefined;
   const unresolved = () => app.requires.filter(command => !resolveOnPath(command, { ...process.env, PATH: path }));
   if (unresolved().length) {
     const dir = folder(installer.binDir);
     const inFolder = unresolved().every(command => resolveOnPath(command, { ...process.env, PATH: dir }));
-    if (!inFolder) throw new CommandFailure("failed", "OPERATION_FAILED", `the ${app.install.title} installer finished, but ${unresolved().join(" and ")} is not on PATH or in ${dir}`, { native: { code: "INSTALLER_FAILED", detail: ran.tail.join("\n") } });
+    if (!inFolder) throw new CommandFailure("failed", "OPERATION_FAILED", `the ${app.install.title} installer finished, but ${unresolved().join(" and ")} is not on PATH or in ${dir}`, { native: { code: "INSTALLER_FAILED" } });
     pathAdded = await addToAccountPath(dir);
-    emit?.(`Added ${dir} to PATH in ${pathAdded}`);
     path = await accountPath();
     if (unresolved().length) throw new CommandFailure("failed", "OPERATION_FAILED", `${app.install.title} is installed in ${dir} and Cotal added it to PATH in ${pathAdded}, but your login shell still does not find it`, { remedy: `add ${dir} to PATH in the startup file your login shell reads, then choose Check again` });
   }
@@ -353,15 +337,15 @@ async function installAgentApp(app: Declared, download: Emit, emit?: Emit) {
 }
 
 /** Start the harness's own browser sign-in and wait for it to finish, then check it. */
-async function signInAgentApp(name: string, emit: Emit, service: boolean): Promise<AgentApp> {
+async function signInAgentApp(name: string, progress: Emit): Promise<AgentApp> {
   const app = declared(name);
   const login = app.install?.signIn?.login;
   if (!login) throw new CommandFailure("refused", "UNSUPPORTED", `${app.install?.title ?? name} has no sign-in the app can start`);
   const path = await accountPath();
-  const ran = await runFound(login[0]!, login.slice(1), path, 10 * 60_000, emit,
-    service ? line => daemonAppApproval(name, line) : undefined);
-  if (ran.timedOut) throw new CommandFailure("failed", "OPERATION_FAILED", `sign-in did not finish within 10 minutes and was stopped`, { native: { code: "SIGN_IN_FAILED", detail: ran.tail.join("\n") } });
-  if (ran.code !== 0) throw new CommandFailure("failed", "OPERATION_FAILED", `${app.install!.title} sign-in stopped with exit code ${ran.code}`, { native: { code: "SIGN_IN_FAILED", detail: ran.tail.join("\n") } });
+  progress("Waiting for the application to finish sign-in.");
+  const ran = await runFound(login[0]!, login.slice(1), path, 10 * 60_000);
+  if (ran.timedOut) throw new CommandFailure("failed", "OPERATION_FAILED", "sign-in did not finish within 10 minutes and was stopped", { native: { code: "SIGN_IN_FAILED" } });
+  if (ran.code !== 0) throw new CommandFailure("failed", "OPERATION_FAILED", `${app.install!.title} sign-in stopped with exit code ${ran.code}`, { native: { code: "SIGN_IN_FAILED" } });
   return await row(app, path);
 }
 
@@ -428,9 +412,9 @@ export async function agentAppRequest(req: AgentAppRequest, management: "service
     const dirs = declared.flatMap((app, i) => apps[i]!.state === "missing" ? [] : serviceAppDirs(app, path));
     return { apps, management, serviceAppPickup: true, ...servicePickup(dirs) };
   }
-  if (req.op === "agent-app-sign-in") return { app: await signInAgentApp(req.name, progress, management === "service") };
+  if (req.op === "agent-app-sign-in") return { app: await signInAgentApp(req.name, progress) };
   try {
-    return await installAgentApp(declared(req.name), progress, management === "local" ? progress : undefined);
+    return await installAgentApp(declared(req.name), progress);
   } catch (error) {
     if (management === "local") throw error;
     throw new CommandFailure("failed", "OPERATION_FAILED", "The agent app operation could not finish.");

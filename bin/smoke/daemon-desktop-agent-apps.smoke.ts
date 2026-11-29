@@ -341,6 +341,39 @@ async function refusedApps(target: Isolated, management: string, reason: string)
   check(!mutation.ok && mutation.error?.code === "LIFECYCLE_BLOCKED" && mutation.error.native?.code === reason, `${reason} safe installation refusal: ${JSON.stringify(mutation)}`);
 }
 
+/** Check each boundary independently against the built shipped-style bridge, never a live vendor account. */
+async function operationBoundaryCells(outputOnly = false) {
+  const target = isolated("operation-boundary");
+  const sentinel = "private_vendor_fixture_value_N6k4vP2q";
+  const failures: string[] = [];
+  const expect = (condition: unknown, label: string) => {
+    if (condition) { checks++; console.log(`PASS ${label}`); }
+    else { failures.push(label); console.error(`FAIL ${label}`); }
+  };
+  if (!outputOnly) {
+    const initial = resultOf(await request(target, { op: "agent-apps" }));
+    assert.equal(initial.result?.management, "local", "the isolated profile must reach the real local bridge");
+    const claude = (initial.result?.apps as App[]).find(app => app.name === "claude");
+    assert.equal(claude?.state, "missing", "no existing vendor executable may affect the test");
+    expect(Object.hasOwn(claude ?? {}, "update"), "fresh status has an explicit update state even without a known channel");
+
+    for (const op of ["agent-app-update", "agent-app-remove", "agent-app-sign-out", "agent-app-switch"]) {
+      const frame = resultOf(await request(target, { op, name: "claude" }));
+      expect(frame.error?.code !== "BAD_REQUEST", `${op} reaches the host and can give a typed absent-or-unsupported result`);
+    }
+  }
+
+  installer(target, "jcode.sh", "jcode", "echo 1.0.0", 3, `printf '%s\\n' '${sentinel}' >&2`);
+  const failed = await request(target, { op: "agent-app-install", name: "jcode" });
+  const failure = resultOf(failed);
+  assert.ok(!failure.ok || failure.result?.state !== undefined, "the failing fixture must be executed or yield a scoped operation handle");
+  assert.ok(existsSync(target.env.CURL_CALLS!), "the bridge must actually run the fixture downloader");
+  const publicProgress = failed.filter(frame => frame.event === "agent-app-progress");
+  expect(!JSON.stringify(publicProgress).includes(sentinel), "non-token-shaped private vendor output does not enter progress");
+  expect(!JSON.stringify(failure).includes(sentinel), "non-token-shaped private vendor output does not enter the final reply or Details");
+  assert.deepEqual(failures, [], "operations must use a typed, credential-free host boundary");
+}
+
 async function foreignOwnerCells() {
   const target = isolated("other-copy");
   const root = join(target.dir, "other");
@@ -366,6 +399,8 @@ async function foreignOwnerCells() {
 const focused = new Map([
   ["--owned-install", ownedInstall], ["--deferred-pickup", checkAgainAfterSeat],
   ["--startup-during-install", startupDuringInstall], ["--bridge-crash", bridgeDeathDuringInstall],
+  ["--operation-boundary", () => operationBoundaryCells()],
+  ["--private-maker-output", () => operationBoundaryCells(true)],
 ]).get(process.argv[2] ?? "");
 
 try {
@@ -410,15 +445,15 @@ async function standardCells() {
   }
   // Cell 3: Claude Code's installer runs with no terminal, leaves ~/.local/bin off PATH, and the app adds it.
   {
-    installer(target, "claude.ai", "claude", claudeStub);
+    installer(target, "claude.ai", "claude", claudeStub, 0, `printf '%s\\n' "$PATH" > "$HOME/.installer-path"`);
     const frames = await request(target, { op: "agent-app-install", name: "claude" });
     const end = resultOf(frames);
     check(end.ok === true, `claude installs: ${JSON.stringify(end)}`);
     const lines = progressOf(frames, "claude");
     check(lines[0] === "Downloading the Claude Code installer from claude.ai", lines[0]);
-    check(lines.includes("Installing claude for " + userInfo().username) && lines.includes("progress 50%") && lines.includes("Installed claude"), `installer output streamed line by line: ${lines.join(" | ")}`);
+    check(lines.includes("Checking the installed application.") && !lines.some(line => /Installing claude for|progress 50%|Installed claude/.test(line)), "install progress is written by Cotal, not by the installer");
     // The installer already runs with the PATH the account gets, so it never stops to ask about PATH.
-    check(lines.includes("PATH already holds ~/.local/bin") && !lines.includes("PATH lacks ~/.local/bin"), `the installer sees its folder on PATH: ${lines.join(" | ")}`);
+    check(readFileSync(join(target.home, ".installer-path"), "utf8").trim().split(":").includes(join(target.home, ".local/bin")), "the installer sees its folder on PATH");
     assert.deepEqual(readFileSync(target.env.CURL_CALLS!, "utf8").trim().split("\n"), ["-fsSL --proto =https --tlsv1.2 https://claude.ai/install.sh"], "curl fetched the declared https script only"); checks++;
     const app = end.result!.app as App;
     assert.deepEqual({ state: app.state, version: app.version }, { state: "signed-out", version: "9.8.7" }); checks++;
@@ -441,20 +476,20 @@ async function standardCells() {
     const end = resultOf(frames);
     check(end.ok === true && (end.result!.app as App).state === "signed-in", `claude signs in: ${JSON.stringify(end)}`);
     const lines = progressOf(frames, "claude");
-    check(lines.includes("Opening browser to sign in…"), lines.join(" | "));
-    check(lines.includes("https://claude.ai/oauth/authorize?x=<redacted>"), `a token-shaped value is redacted from progress: ${lines.join(" | ")}`);
+    check(lines.includes("Waiting for the application to finish sign-in."), "sign-in progress is written by Cotal");
+    check(!lines.some(line => line.includes("https://") || line.includes("Opening browser")), "untyped child lines and URLs are not forwarded");
     const listed = appsOf(await request(target, { op: "agent-apps" })).find(app => app.name === "claude")!;
     check(listed.state === "signed-in" && listed.version === "9.8.7", "the list reads the new state");
   }
-  // Cell 5: a failing installer is refused with its last lines, and an unreachable one names curl's error.
+  // Cell 5: a failing or unreachable installer does not forward child diagnostics.
   {
     installer(target, "jcode.sh", "jcode", "echo 1.0.0", 3);
     const failed = resultOf(await request(target, { op: "agent-app-install", name: "jcode" }));
     check(failed.ok === false && failed.error?.code === "OPERATION_FAILED" && failed.error.native?.code === "INSTALLER_FAILED", JSON.stringify(failed));
     check(failed.error!.message === "the Jcode installer stopped with exit code 3", failed.error!.message);
-    check(String(failed.error!.native!.detail).split("\n").includes("Installed jcode"), "the installer's last lines travel as detail");
+    check(failed.error!.native!.detail === undefined, "the installer's last lines do not travel as detail");
     const unreachable = resultOf(await request(target, { op: "agent-app-install", name: "opencode" }));
-    check(unreachable.ok === false && /could not be downloaded from https:\/\/opencode\.ai\/v2\/install: curl: \(6\) Could not resolve host: opencode\.ai/.test(unreachable.error!.message), JSON.stringify(unreachable));
+    check(unreachable.ok === false && unreachable.error?.message === "The installer could not be downloaded. Check your connection and try again.", JSON.stringify(unreachable));
   }
   // Cell 6: the webview can name an application and nothing else.
   {
