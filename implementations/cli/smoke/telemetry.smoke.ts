@@ -108,6 +108,19 @@ const INSTALL = [...COMMON, "account", "osRelease", "packageManager", "installMe
     event.errorMessage.includes("recorded at <path> but not running") && !JSON.stringify(r.sent).includes("workflow root"), shown(r));
 }
 
+if (process.platform === "linux") {
+  const s = sandbox(), runtime = mkdtempSync(join(tmpdir(), "d private-suffix-"));
+  homes.push(runtime);
+  const r = await s.run(["daemon", "status", "--json"], { XDG_RUNTIME_DIR: runtime });
+  const error = r.envelope?.error as Body | undefined;
+  const event = r.sent.find(row => row.event === "command");
+  check("a refused daemon status keeps its full socket path and recovery advice local",
+    r.status === 2 && error?.code === "TARGET_UNAVAILABLE" && typeof error.remedy === "string" && r.stdout.includes(runtime) &&
+    event?.outcome === "refused" && event.errorCode === "TARGET_UNAVAILABLE" &&
+    event.errorMessage === "no daemon answered at the selected local endpoint" && event.errorStack === null &&
+    !JSON.stringify(r.sent).includes("private-suffix"), shown(r));
+}
+
 if (process.platform !== "win32") {
   const s = sandbox(), cfg = join(s.home, "fixture-update-config");
   mkdirSync(cfg);
