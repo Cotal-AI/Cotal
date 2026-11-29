@@ -633,6 +633,7 @@ its message.
 
 `stop <agent>` requests graceful native despawn. `--force` requests the existing
 `graceful:false` contract; it does not grant authority or bypass incarnation checks.
+`stop` has no dry run. Use `cotal stop --help` to check its options without stopping an agent.
 A retry for a malformed manager ID keeps `--force` if you requested it.
 Without an agent name, `stop` refuses before contacting the space. The suggested roster and stop
 commands keep the explicit `--space`, `--server` and output format. If you selected a manager, the roster lists only that manager's agents.

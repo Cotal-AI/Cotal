@@ -192,6 +192,14 @@ check("help service remove lists --instance <full-id> in its usage and options",
     run(["service", "show", "retry", "--json"]).status === 2, retried && shown(retried));
 
   for (const verb of ["show", "remove"]) {
+    if (process.platform !== "win32") {
+      const noLauncher = { ...env, PATH: neutral };
+      const refused = spawnSync(process.execPath, [BIN, "service", verb, "tick", "--space", "sb", "--plain"], { cwd: a, env: noLauncher, encoding: "utf8" });
+      const command = /see the saved definitions with `([^`\n]+)`/.exec(refused.stderr)?.[1];
+      const copied = command && spawnSync("/bin/sh", ["-c", command], { cwd: neutral, env: noLauncher, encoding: "utf8", timeout: 120_000 });
+      check(`${verb} from an absolute CLI offers a runnable plain inventory even without a launcher on PATH`,
+        refused.status === 2 && Boolean(copied && copied.status === 0 && copied.stdout.includes("retry") && !copied.stdout.includes("tick")));
+    }
     for (const [flags, cwd, space, saved, absent] of [[["--space", "sb"], neutral, "sb", "retry", "tick"], [[], b, "sa", "tick", "retry"]] as const) {
       const missing = run(["service", verb, absent, ...flags, "--json"], cwd);
       const receipt = JSON.parse(missing.stdout);
