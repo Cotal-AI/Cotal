@@ -464,8 +464,10 @@ record:
   built-in npm installs and tries them separately. A registry network failure or offline cache miss
   defers only the absent packages. The harness refresh still runs before the command continues.
   The operator entries and old generation stamp remain in place, with no failed seed cursor.
-  A retry record under the seed lock limits automatic attempts to one per minute and warns once
-  per release. An explicit `cotal update` bypasses the delay.
+  Each automatic registry fetch has a 15-second timeout and npm does not retry it. A record under
+  the seed lock keeps the next automatic attempt time. The wait starts at one minute and doubles
+  after each network failure, up to 15 minutes. The CLI warns once per release. An explicit
+  `cotal update` bypasses the delay.
 - It leaves a deliberately removed built-in removed.
 
 `cotal update` runs the verify mode instead of `--force`:

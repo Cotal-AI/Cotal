@@ -564,6 +564,25 @@ mkdirSync(prefix, { recursive: true });
 mkdirSync(physicalConfig, { recursive: true });
 if (cfg !== physicalConfig) symlinkSync(physicalConfig, cfg, "dir");
 
+function recordOperatorNpmStarts(dir: string, spec: string, env: NodeJS.ProcessEnv): () => string[][] {
+  const log = join(dir, "operator-npm.jsonl");
+  const preload = join(dir, "record-operator-npm.cjs");
+  writeFileSync(preload, `const cp = require("node:child_process");
+const { appendFileSync } = require("node:fs");
+const { syncBuiltinESMExports } = require("node:module");
+const spawn = cp.spawn;
+cp.spawn = (file, args, options) => {
+  if (Array.isArray(args) && args.includes("install") && args.includes(${JSON.stringify(spec)})) {
+    appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + "\\n");
+  }
+  return spawn(file, args, options);
+};
+syncBuiltinESMExports();
+`);
+  env.NODE_OPTIONS = `${env.NODE_OPTIONS ?? ""} --require=${JSON.stringify(preload)}`.trim();
+  return () => existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line)) : [];
+}
+
 async function checkOfflineUpgrade(archives: readonly string[], version: string): Promise<void> {
   const dir = join(base, "offline-upgrade");
   const home = join(dir, "home"), install = join(dir, "prefix");
@@ -603,6 +622,7 @@ async function checkOfflineUpgrade(archives: readonly string[], version: string)
     explicit.status !== 0 && /ENOTCACHED/.test(explicit.stderr) && explicit.stderr.includes("cmux-0.183.1.tgz"), explicit.stdout + explicit.stderr);
 
   const warning = `Could not fetch ${cmux}.`;
+  const npmStarts = recordOperatorNpmStarts(dir, `${cmux}@${version}`, env);
   const remedy = /Run `[^`]*\bupdate` to reconcile this home's extensions\./;
   const createSpace = (space: string): string[] => {
     const root = join(dir, space);
@@ -632,8 +652,8 @@ async function checkOfflineUpgrade(archives: readonly string[], version: string)
         check("first offline upgrade reports the protected Claude integration before the optional extension warning", run.stderr.includes(warning) && remedy.test(run.stderr) &&
           run.stderr.includes(refresh) && run.stderr.indexOf(refresh) < run.stderr.indexOf(warning), run.stderr);
       } else {
-        check("the next offline command does not retry npm or print the warning again", deferredRecord !== "" && record === deferredRecord &&
-          !run.stderr.includes(warning) && !run.stderr.includes("Reconciling extension"), run.stderr);
+        check("two offline commands within the backoff window start the operator npm install once and warn once",
+          deferredRecord !== "" && record === deferredRecord && npmStarts().length === 1 && !run.stderr.includes(warning), run.stderr);
       }
     }
   } finally { chmodSync(claudeMarketplace, 0o700); rmSync(pluginRecords); }
@@ -650,10 +670,16 @@ async function checkOfflineUpgrade(archives: readonly string[], version: string)
   check("offline upgrade: version reports the same update remedy", remedy.test(cli("--version").stdout));
   check("offline upgrade: the generation remains pending", JSON.parse(readFileSync(stamp, "utf8")).generation === "0.183.1");
 
-  const ageRetry = (): void => {
-    const saved = JSON.parse(readFileSync(retry, "utf8"));
-    writeFileSync(retry, JSON.stringify({ ...saved, attemptedAt: 0 }));
-  };
+  await checkOfflineUpgradeRegistry({ dir, env, install, home, createSpace, cmux, version, retry, warning, selected, stamp, npmStarts });
+}
+
+async function checkOfflineUpgradeRegistry(fixture: {
+  dir: string; env: NodeJS.ProcessEnv; install: string; home: string; createSpace: (name: string) => string[];
+  cmux: string; version: string; retry: string; warning: string; selected: string; stamp: string; npmStarts: () => string[][];
+}): Promise<void> {
+  const { dir, env, install, home, createSpace, cmux, version, retry, warning, selected, stamp, npmStarts } = fixture;
+  const readRetry = (): { generation: string; delayMs: number; nextAttemptAt: number } => JSON.parse(readFileSync(retry, "utf8"));
+  const ageRetry = (): void => writeFileSync(retry, JSON.stringify({ ...readRetry(), nextAttemptAt: 0 }));
   const exec = promisify(execFile);
   const run = async (space: string): Promise<{ status: number; stdout: string; stderr: string }> => {
     try {
@@ -666,12 +692,13 @@ async function checkOfflineUpgrade(archives: readonly string[], version: string)
   };
   execFileSync("pnpm", ["-C", join(REPO, "extensions/cmux"), "pack", "--pack-destination", dir], { env: cleanEnv, stdio: "ignore" });
   const tarball = readFileSync(join(dir, `cotal-ai-cmux-${version}.tgz`));
-  let available = false;
+  let registryMode: "idle" | "reject" | "serve" = "idle";
   let requests = 0;
   let origin: string;
   const server = createServer((req, res) => {
     requests++;
-    if (!available) { res.writeHead(404).end(); return; }
+    if (registryMode === "idle") return;
+    if (registryMode === "reject") { res.writeHead(404).end(); return; }
     if (req.url === "/cmux.tgz") { res.end(tarball); return; }
     res.setHeader("content-type", "application/json");
     res.end(JSON.stringify({ name: cmux, "dist-tags": { latest: version }, versions: {
@@ -690,18 +717,29 @@ async function checkOfflineUpgrade(archives: readonly string[], version: string)
   delete env.npm_config_offline;
   env.npm_config_registry = origin;
   env.npm_config_noproxy = "127.0.0.1";
+  check("first network failure schedules a one-minute retry for this generation",
+    readRetry().generation === version && readRetry().delayMs === 60_000 && readRetry().nextAttemptAt > 0, readRetry());
   ageRetry();
   const disconnected = await run("registry-disconnected");
-  check("a real npm connection refusal defers quietly without npm offline mode", disconnected.status === 0 &&
-    JSON.parse(readFileSync(retry, "utf8")).attemptedAt > 0 && !disconnected.stderr.includes(warning), disconnected.stdout + disconnected.stderr);
+  check("a real npm connection refusal defers quietly and doubles the delay", disconnected.status === 0 &&
+    readRetry().delayMs === 120_000 && readRetry().nextAttemptAt > Date.now() && !disconnected.stderr.includes(warning), disconnected.stdout + disconnected.stderr);
 
   await listen(address.port);
   try {
     ageRetry();
+    const beforeTimeout = npmStarts().length;
+    const timedOut = await run("registry-timeout");
+    const timeoutStarts = npmStarts().slice(beforeTimeout);
+    check("a silent registry times out with one npm install and doubles the delay again", timedOut.status === 0 && requests === 1 &&
+      timeoutStarts.length === 1 && ["--fetch-timeout=15000", "--fetch-retries=0", "--update-notifier=false"].every(flag => timeoutStarts[0]!.includes(flag)) &&
+      readRetry().delayMs === 240_000 && !timedOut.stderr.includes(warning), timedOut.stdout + timedOut.stderr);
+    registryMode = "reject";
+    const beforeRejected = requests;
+    ageRetry();
     const rejected = await run("registry-rejected");
-    check("a registry 404 still refuses the ordinary command", requests > 0 && rejected.status === 2 &&
+    check("a registry 404 still refuses the ordinary command", requests > beforeRejected && rejected.status === 2 &&
       JSON.parse(rejected.stdout).error.code === "DEPENDENCY_UNAVAILABLE" && rejected.stdout.includes("E404") && !rejected.stderr.includes(warning), rejected.stdout + rejected.stderr);
-    available = true;
+    registryMode = "serve";
     const online = await run("registry-online");
     check("when the registry answers, automatic retry installs cmux and commits the generation", online.status === 0 &&
       JSON.parse(readFileSync(join(selected, "node_modules", cmux, "package.json"), "utf8")).version === version &&

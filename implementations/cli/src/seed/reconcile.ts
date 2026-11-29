@@ -686,8 +686,9 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
 }
 
 const operatorRetryPath = (): string => join(seedDir(), "operator-fetch.retry.json");
-const OPERATOR_RETRY_MS = 60_000;
-type OperatorRetryRecord = { generation: string; attemptedAt: number };
+const FIRST_OPERATOR_RETRY_MS = 60_000;
+const MAX_OPERATOR_RETRY_MS = 15 * 60_000;
+type OperatorRetryRecord = { generation: string; delayMs: number; nextAttemptAt: number };
 type OperatorRetry = { record: OperatorRetryRecord; previouslyDeferred: boolean; packages: string[]; attempted: boolean };
 
 /** Under the seed lock, absent packages in a pending upgrade retry independently of installed ones. */
@@ -702,24 +703,27 @@ async function reconcileUpgradeOperators(requests: readonly ExtensionInstallRequ
   }
   if (!missing.length) return;
 
-  const previous = readOperatorRetry();
-  const sameRelease = previous?.generation === generation;
+  const saved = readOperatorRetry();
+  const previous = saved?.generation === generation ? saved : undefined;
   const now = Date.now();
   const packages = missing.map(({ pkg }) => pkg);
-  if (sameRelease && now >= previous.attemptedAt && now - previous.attemptedAt < OPERATOR_RETRY_MS)
+  // A backwards clock adjustment must not strand the upgrade behind an old deadline.
+  if (previous && now >= previous.nextAttemptAt - previous.delayMs && now < previous.nextAttemptAt)
     return { record: previous, previouslyDeferred: true, packages, attempted: false };
-  if (await installUpgradeOperators(missing, generation, true, sameRelease)) {
+  if (await installUpgradeOperators(missing, generation, true, previous !== undefined)) {
     refreshed.push(...packages);
     return;
   }
-  return { record: { generation, attemptedAt: Date.now() }, previouslyDeferred: sameRelease, packages, attempted: true };
+  const delayMs = previous ? Math.min(previous.delayMs * 2, MAX_OPERATOR_RETRY_MS) : FIRST_OPERATOR_RETRY_MS;
+  return { record: { generation, delayMs, nextAttemptAt: Date.now() + delayMs }, previouslyDeferred: previous !== undefined, packages, attempted: true };
 }
 
 /** An unreadable retry hint is not evidence that any installation work finished. */
 function readOperatorRetry(): OperatorRetryRecord | undefined {
   try {
     const record = readJsonFile<OperatorRetryRecord>(operatorRetryPath());
-    if (typeof record?.generation === "string" && Number.isSafeInteger(record.attemptedAt)) return record;
+    if (typeof record?.generation === "string" && Number.isSafeInteger(record.nextAttemptAt) && Number.isSafeInteger(record.delayMs) &&
+      record.delayMs >= FIRST_OPERATOR_RETRY_MS && record.delayMs <= MAX_OPERATOR_RETRY_MS) return record;
   } catch { /* Recheck the upgrade without relying on the hint. */ }
 }
 

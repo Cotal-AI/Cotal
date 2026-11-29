@@ -561,9 +561,9 @@ was not checked there. Updating software does not adopt or restart the stack.
 
 After an npm upgrade, automatic reconciliation refreshes built-in connectors and their harness
 integrations even if npm cannot fetch a missing first-party operator extension. Ordinary commands
-can continue without that extension. The CLI warns once for the release and waits at least one
-minute before trying the fetch again. Run `cotal update` to reconcile this home's extensions
-as soon as npm can reach the registry.
+can continue without that extension. The CLI warns once for the release and waits one minute
+before trying again. The delay doubles after each network failure, up to 15 minutes. Run
+`cotal update` to reconcile this home's extensions without waiting for the next automatic attempt.
 
 Updates create private temporary scratch and pass it to npm and reconciliation children.
 If the configured temporary directory cannot be used, Cotal tries `/tmp` on POSIX, then your
