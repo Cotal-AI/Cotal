@@ -353,6 +353,7 @@ pub fn run() {
             crate::native_presence::set_login_preference,
             crate::native_presence::dismiss_presence_offer,
             crate::native_presence::move_to_applications,
+            crate::native_presence::take_relocated_setup,
             set_update_notice,
             crate::native_presence::pin_to_taskbar,
             crate::updater::app_update_check,

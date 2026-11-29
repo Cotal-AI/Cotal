@@ -7,7 +7,7 @@ import { updateNotice, updatePolicy, updateSummary, newerVersion, releaseUrl, in
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
 import { refreshPresence, setLoginPreference, startPresence } from "./presence";
-import { forTerminal, canonicalProvider, activeComputerAccount, catalogRefreshNotice, keptCredentialsNotice, type ComputerAccount, approvalUrl, connectionView, refusalView, requireResult, onboardingLink, launchReady, machinesUrl, COTAL_CLOUD_IDP, isCotalCloudIdp, DaemonRefusal, initialSpace, computerSpaces, computerSpaceState, computerSummary, spaceRowRefusal, CONNECTION_COPY, networkState, surfaceState, surfaceInputs, type SurfaceFrame, shownSpaceLabel, shownSpaceKind, shownAccountLabel, type ComputerSpace, type AccountSpace, type Frame, type Request, type SurfaceState } from "./model";
+import { forTerminal, canonicalProvider, activeComputerAccount, catalogRefreshNotice, keptCredentialsNotice, type ComputerAccount, approvalUrl, connectionView, refusalView, moveFailure, requireResult, onboardingLink, launchReady, machinesUrl, COTAL_CLOUD_IDP, isCotalCloudIdp, DaemonRefusal, initialSpace, computerSpaces, computerSpaceState, computerSummary, spaceRowRefusal, CONNECTION_COPY, networkState, surfaceState, surfaceInputs, type SurfaceFrame, shownSpaceLabel, shownSpaceKind, shownAccountLabel, type ComputerSpace, type AccountSpace, type Frame, type Request, type SurfaceState } from "./model";
 import { icon, type Icon } from "./icons";
 import { consents, failedDetail, readPlan, reinstallNeeded, renderRepair, resultNotice, resultSteps, signInNeeded, updateNeeded, type RepairPlanView, type RepairResultView } from "./repair";
 import { reportFirstPaint } from "./first-paint";
@@ -1276,7 +1276,8 @@ el("recover").addEventListener("click", () => {
     if (!ready) throw new Error("The background service is not ready.");
     notice("");
   });
-  else if (recovery === "move") void invoke("move_to_applications").catch(refusal);
+  // The space rides along so the copy reopened from Applications continues the setup the person chose.
+  else if (recovery === "move") void invoke("move_to_applications", { forSetup: selectedSpace() || undefined }).catch(error => refusal(moveFailure(error)));
   else void action(async () => { if (!keepNotAnswering) clearDetails(); await refresh(); });
 });
 /** The install request's progress lines all say "running"; only its result ends them, so the list resets. */
@@ -1501,7 +1502,7 @@ el("move-update").addEventListener("click", async () => {
   text("settings-message", "Moving Cotal to Applications…");
   renderSettings();
   try { await invoke("move_to_applications", { forUpdate: true }); text("settings-message", ""); }
-  catch (error) { text("settings-message", error instanceof Error ? error.message : String(error)); }
+  catch (error) { const failure = moveFailure(error); text("settings-message", failure instanceof DaemonRefusal ? refusalView(failure.code).description : error instanceof Error ? error.message : String(error)); }
   finally { appMoveRunning = false; renderSettings(); }
 });
 el("check-updates").addEventListener("click", () => void manualUpdateCheck());
@@ -1572,7 +1573,10 @@ async function start(): Promise<void> {
     }
   };
   try {
-    const relocated = await startPresence(notice, { settings: openSettings, dashboard: () => openDashboard(true), repair: () => { if (!busy) { selectView("view-connection"); void action(openRepair); } } });
+    await startPresence(notice, { settings: openSettings, dashboard: () => openDashboard(true), repair: () => { if (!busy) { selectView("view-connection"); void action(openRepair); } } });
+    // Set only when the person chose Connect, got TRANSIENT_LOCATION and chose Move to Applications. The
+    // launch offer's move, or `--relocated` typed by hand, carries no record and continues nothing.
+    const relocated = await invoke<string | null>("take_relocated_setup").catch(() => null) ?? undefined;
     await onOpenUrl(receiveLinks); const initialLinks = await getCurrent(); if (initialLinks?.length) receiveLinks(initialLinks);
     const info = await request({ op: "about" }); appVersion = String(info.version);
     appPlatform = String(info.platform); appArch = String(info.arch);
@@ -1613,7 +1617,7 @@ async function start(): Promise<void> {
       await spaces(false);
       if (selectedSpace()) { if (!linked) showStage("connect"); await refresh(); }
       else if (!linked && el<HTMLSelectElement>("space").options.length > 1) showStage("connect");
-      if (relocated && !linked && selectedSpace() && !connected()) el<HTMLButtonElement>("connect").click();
+      if (relocated && !linked && selectedSpace() === relocated && !connected()) el<HTMLButtonElement>("connect").click();
     }
   } catch (error) {
     if (error instanceof DaemonRefusal && error.code === "SETUP_INTERRUPTED") text("machine-details", "Computer information is unavailable while setup is incomplete.");

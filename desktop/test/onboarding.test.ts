@@ -17,11 +17,11 @@ const bundle = build({ root: fileURLToPath(new URL("..", import.meta.url)), logL
   const entry = output.output.find(file => file.type === "chunk" && file.isEntry);
   assert.ok(entry && "code" in entry); return entry.code;
 });
-async function app(options: { relocated?: boolean; repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean; interrupted?: boolean; interruptedAbout?: boolean; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}) {
+async function app(options: { relocated?: string; moveFails?: string; repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean; interrupted?: boolean; interruptedAbout?: boolean; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}) {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8").replace(/<script\b[^>]*><\/script>/g, "");
   const dom = new JSDOM(html, { url: "http://localhost/", pretendToBeVisual: true, runScripts: "outside-only" });
   const win = dom.window, doc = win.document as Document;
-  const calls: Request[] = [], urls: string[] = [], nativeCalls: string[] = [], checkArgs: { manual?: boolean }[] = [], applyArgs: { explicit?: boolean }[] = [];
+  const calls: Request[] = [], urls: string[] = [], nativeCalls: string[] = [], checkArgs: { manual?: boolean }[] = [], applyArgs: { explicit?: boolean }[] = [], moveArgs: Record<string, unknown>[] = [];
   const realTimeout = setTimeout;
   let update = options.update;
   let autoUpdates = options.autoUpdates ?? true;
@@ -49,7 +49,9 @@ async function app(options: { relocated?: boolean; repairPlan?: Record<string, u
     async invoke(cmd: string, args: { explicit?: boolean; manual?: boolean; request?: Request; url?: string; onEvent?: { id: number }; event?: string; handler?: number } = {}) {
       if (cmd === "plugin:deep-link|get_current") return options.link ? [options.link] : null;
       if (cmd === "plugin:event|listen") { listeners.set(args.event!, args.handler!); return ++next; }
-      if (cmd === "desktop_presence") return { loginEnabled: false, relocationOffer: false, pinOffer: false, pinMessage: "", relocated: options.relocated === true };
+      if (cmd === "desktop_presence") return { loginEnabled: false, relocationOffer: false, pinOffer: false, pinMessage: "" };
+      // The one-shot record setup's move writes; absent for the launch offer's move or a hand-typed --relocated.
+      if (cmd === "take_relocated_setup") return options.relocated ?? null;
       if (cmd === "first_paint") return;
       if (cmd === "set_connection_state") return;
       nativeCalls.push(cmd);
@@ -62,7 +64,7 @@ async function app(options: { relocated?: boolean; repairPlan?: Record<string, u
       }
       if (cmd === "app_update_receipt") return options.appReceipt;
       if (cmd === "app_update_apply") { applyArgs.push({ explicit: args.explicit }); return options.appUpdate ?? { phase: "unconfigured" }; }
-      if (cmd === "move_to_applications") return;
+      if (cmd === "move_to_applications") { moveArgs.push(args as Record<string, unknown>); if (options.moveFails) throw options.moveFails; return; }
       if (cmd === "app_update_download") return { phase: "ready", version: options.appUpdate?.version };
       if (cmd === "open_browser") {
         urls.push(args.url!);
@@ -201,7 +203,7 @@ async function app(options: { relocated?: boolean; repairPlan?: Record<string, u
   const click = async (id: string) => { node<HTMLButtonElement>(id).click(); await settle(); };
   const pauseCheck = () => { holdManualCheck = true; };
   const finishCheck = async () => { assert.ok(releaseManualCheck); holdManualCheck = false; releaseManualCheck(); await settle(); };
-  return { pauseCheck, finishCheck, push: async () => { pushWatchStatus?.(); await settle(); }, dom, doc, node, click, calls, urls, nativeCalls, checkArgs, applyArgs, options, arm: () => { installed = true; stopped = false; stoppedByYou = false; }, stop: () => { stopped = true; stoppedByYou = false; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, stopByYou: () => { stopped = true; stoppedByYou = true; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, emit: async (event: string, payload: unknown = null) => { const handler = listeners.get(event); assert.ok(handler); callbacks.get(handler)!({ event, payload }); await settle(); }, copied: () => copied, advance: (ms: number) => { now += ms; clock?.(); }, tick: async () => { pushWatchStatus?.(); await tick?.(); await settle(); }, login: async () => { assert.ok(releaseLogin); releaseLogin(); await settle(); }, setup: async () => { assert.ok(releaseSetup); releaseSetup(); await settle(); } };
+  return { pauseCheck, finishCheck, push: async () => { pushWatchStatus?.(); await settle(); }, dom, doc, node, click, calls, urls, nativeCalls, checkArgs, applyArgs, moveArgs, options, arm: () => { installed = true; stopped = false; stoppedByYou = false; }, stop: () => { stopped = true; stoppedByYou = false; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, stopByYou: () => { stopped = true; stoppedByYou = true; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, emit: async (event: string, payload: unknown = null) => { const handler = listeners.get(event); assert.ok(handler); callbacks.get(handler)!({ event, payload }); await settle(); }, copied: () => copied, advance: (ms: number) => { now += ms; clock?.(); }, tick: async () => { pushWatchStatus?.(); await tick?.(); await settle(); }, login: async () => { assert.ok(releaseLogin); releaseLogin(); await settle(); }, setup: async () => { assert.ok(releaseSetup); releaseSetup(); await settle(); } };
 }
 
 const installerStatus: UpdateStatus = { channel: "desktop", current: "0.164.7", latest: "0.165.0", lastCheck: "2026-11-14T07:00:00Z", lastResult: "available", automatic: false, notify: true };
@@ -388,7 +390,7 @@ test("manual updater offers Move to Applications for a disk-image copy", async (
     assert.equal(a.node("settings-download-row").hidden, true);
     await a.click(move[0]!.id);
     assert.equal(a.nativeCalls.filter(call => call === "move_to_applications").length, 1);
-    assert.match(a.node("settings-update-summary").textContent ?? "", /This copy is running from a disk image, an App Translocation folder, or Downloads\. Move it to Applications to update it\./, "the same sentence family as setup's refusal");
+    assert.match(a.node("settings-update-summary").textContent ?? "", /This copy is running from a disk image or a temporary App Translocation folder\. Move it to Applications to update it\./, "the same sentence family as setup's refusal");
     assert.deepEqual(a.applyArgs, []);
     assert.ok(!a.calls.some(call => ["login", "install", "setup"].includes(call.op)));
   } finally { a.dom.window.close(); }
@@ -1382,19 +1384,42 @@ test("a temporary location offers Move to Applications and does not install", as
     assert.equal(a.node("recover").dataset.action, "move");
     await a.click("recover");
     assert.ok(a.nativeCalls.includes("move_to_applications"));
+    assert.deepEqual(a.moveArgs.map(args => ({ ...args })), [{ forSetup: "team" }], "the move carries the space the person chose Connect for");
     assert.equal(a.calls.filter(call => call.op === "install").length, 0);
     // One sentence family with the update path's move (app-update.ts), one native command.
-    assert.match(a.node("connection-description").textContent ?? "", /^This copy is running from a disk image, an App Translocation folder, or Downloads\. Move it to Applications to set it up\./);
+    assert.match(a.node("connection-description").textContent ?? "", /^This copy is running from a disk image or a temporary App Translocation folder\. Move it to Applications to set it up\./);
   } finally { a.dom.window.close(); }
 });
-test("a relocated reopen continues setup", async () => {
-  const a = await app({ installed: false, relocated: true });
+test("a relocated reopen continues the setup the person chose", async () => {
+  const a = await app({ installed: false, relocated: "team" });
   try {
     assert.equal(a.calls.filter(call => call.op === "install").length, 1);
     assert.equal(a.calls.filter(call => call.op === "setup").length, 1);
     await a.setup();
     assert.equal(a.node("connection-title").textContent, "This computer is connected");
   } finally { a.dom.window.close(); }
+});
+test("a move that fails shows that failure's own sentence and step, not the generic retry", async () => {
+  const a = await app({ installed: true, setupCode: "TRANSIENT_LOCATION", moveFails: "MOVE_DESTINATION_EXISTS: Cotal is already in Applications. Quit this copy and open Cotal from Applications." });
+  try {
+    await a.click("connect");
+    await a.setup();
+    await a.click("recover");
+    assert.equal(a.node("connection-title").textContent, "Cotal is already in Applications");
+    assert.match(a.node("connection-description").textContent ?? "", /^Quit this copy and open Cotal from Applications\./);
+    assert.equal(a.node("recover").hidden, true, "nothing in this app replaces the copy in Applications, so no button is offered");
+  } finally { a.dom.window.close(); }
+});
+test("a reopen without setup's record (the launch offer's move, or --relocated typed by hand) waits for Connect", async () => {
+  const a = await app({ installed: false });
+  try {
+    assert.equal(a.calls.filter(call => call.op === "install").length, 0, "no service is set up by itself");
+    assert.equal(a.calls.filter(call => call.op === "setup").length, 0, "no space is connected by itself");
+  } finally { a.dom.window.close(); }
+  // A record for another space restarts the service the person chose to set up, but connects only that space.
+  const other = await app({ installed: false, relocated: "another-space" });
+  try { assert.equal(other.calls.filter(call => call.op === "setup").length, 0, "a space the person didn't choose is not connected"); }
+  finally { other.dom.window.close(); }
 });
 test("SEATS_ACTIVE retains diagnostics and retries setup", async () => {
   const setupCode = "SEATS_ACTIVE";

@@ -45,12 +45,59 @@ impl Preferences {
     }
 }
 
-/// A packaged app on a disk image, in App Translocation, or in the account's Downloads.
-pub fn relocation_source(bundle: &Path, downloads: &Path) -> bool {
+/// The volume that holds a path: where it is mounted and whether it is mounted read-only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mount { pub at: String, pub read_only: bool }
+
+/// One rule with `temporaryCopy` in bin/daemon/temporary-copy.ts: a packaged app under App Translocation, or
+/// on a volume mounted read-only (a mounted disk image). Read-only comes from the volume's mount, not from
+/// whether this user can write the folder, so an admin-installed /Applications copy is ordinary. Downloads
+/// and a writable external disk are ordinary too. The sealed system volume is read-only but holds nothing
+/// installable: /Applications reaches the writable Data volume through a firmlink.
+pub fn temporary_copy(bundle: &Path, mount: Option<&Mount>) -> bool {
     bundle.extension().is_some_and(|ext| ext == "app")
-        && (bundle.starts_with("/Volumes")
-            || bundle.starts_with(downloads)
-            || bundle.components().any(|component| component.as_os_str() == "AppTranslocation"))
+        && (bundle.components().any(|component| component.as_os_str() == "AppTranslocation")
+            || mount.is_some_and(|mount| mount.read_only && mount.at != "/"))
+}
+
+/// The mount that holds `path`, read with statfs. None when it can't be read, so nothing is called
+/// temporary on a guess.
+#[cfg(target_os = "macos")]
+pub fn mount_of(path: &Path) -> Option<Mount> {
+    use std::{ffi::{CStr, CString}, os::unix::ffi::OsStrExt};
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(c_path.as_ptr(), &mut stat) } != 0 { return None; }
+    let at = unsafe { CStr::from_ptr(stat.f_mntonname.as_ptr()) }.to_string_lossy().into_owned();
+    Some(Mount { at, read_only: stat.f_flags & (libc::MNT_RDONLY as u32) != 0 })
+}
+
+/// This bundle is a temporary copy on this Mac.
+#[cfg(target_os = "macos")]
+pub fn temporary_bundle(bundle: &Path) -> bool {
+    temporary_copy(bundle, mount_of(bundle).as_ref())
+}
+
+/// The move from setup's refusal writes this one-shot record before it reopens the copy in Applications.
+/// `--relocated` alone never continues setup: the launch offer's move, or a hand-typed argument, has no
+/// record, so the reopened app waits for the person to choose Connect.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelocatedSetup { pub space: String, pub written_ms: u64 }
+
+/// How long the record stays good: long enough to copy and reopen, short enough that a reopen that
+/// failed can't continue setup on some later launch.
+pub const RELOCATED_SETUP_TTL_MS: u64 = 5 * 60 * 1000;
+
+/// The space setup continues for after a move, or None. The caller deletes the record whatever this says.
+pub fn relocated_setup<I, S>(args: I, record: Option<&[u8]>, now_ms: u64) -> Option<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    if !launched_relocated(args) { return None; }
+    let record: RelocatedSetup = serde_json::from_slice(record?).ok()?;
+    let fresh = record.written_ms <= now_ms && now_ms - record.written_ms <= RELOCATED_SETUP_TTL_MS;
+    (fresh && !record.space.is_empty()).then_some(record.space)
 }
 
 /// The moved copy is reopened with this exact argument so setup can continue.
@@ -226,21 +273,44 @@ mod tests {
             assert_eq!(has_connected_space(&json!({"managers": [{"state":"stopped"}, {"state": state}]})), Some(true));
         }
     }
+    /// The same rows as the `temporaryCopy` table in bin/smoke/daemon-repair-plan.smoke.ts.
     #[test]
-    fn relocation_is_restricted_to_transient_packaged_apps() {
-        let downloads = Path::new("/Users/a/Downloads");
-        for source in [
-            "/Volumes/Cotal/Cotal.app",
-            "/Users/a/Downloads/Cotal.app",
-            "/private/var/folders/ab/xyz/T/AppTranslocation/C0FFEE/d/Cotal.app",
-        ] {
-            assert!(relocation_source(Path::new(source), downloads));
+    fn a_temporary_copy_is_translocation_or_a_read_only_volume() {
+        let image = Mount { at: "/Volumes/Cotal".into(), read_only: true };
+        let disk = Mount { at: "/Volumes/Work".into(), read_only: false };
+        let data = Mount { at: "/System/Volumes/Data".into(), read_only: false };
+        let sealed = Mount { at: "/".into(), read_only: true };
+        let rows: [(&str, Option<&Mount>, bool); 9] = [
+            ("/private/var/folders/ab/xyz/T/AppTranslocation/C0FFEE/d/Cotal.app", Some(&data), true),
+            ("/Volumes/Cotal/Cotal.app", Some(&image), true),
+            ("/Volumes/Work/Cotal.app", Some(&disk), false),
+            ("/Users/a/Downloads/Cotal.app", Some(&data), false),
+            // A writable volume, in a folder this user can't write: an admin or .pkg install.
+            ("/Applications/Cotal.app", Some(&data), false),
+            ("/Users/a/Applications/Cotal.app", Some(&data), false),
+            ("/Applications/Cotal.app", Some(&sealed), false),
+            // Gone, or its mount can't be read: never temporary on a guess.
+            ("/Volumes/Cotal/Cotal.app", None, false),
+            ("/Volumes/Cotal/cotal", Some(&image), false),
+        ];
+        for (bundle, mount, temporary) in rows {
+            assert_eq!(temporary_copy(Path::new(bundle), mount), temporary, "{bundle} on {mount:?}");
         }
+    }
+    #[test]
+    fn only_setups_move_continues_setup_after_a_reopen() {
         assert!(launched_relocated(["--background", "--relocated"]));
         assert!(!launched_relocated(["--background", "--relocated-later"]));
         assert!(!launched_relocated(std::iter::empty::<&str>()));
-        for source in ["/Applications/Cotal.app", "/Users/a/Downloads-foreign/Cotal.app", "/Volumes/Cotal/cotal", "/Users/a/Applications/Cotal.app"] {
-            assert!(!relocation_source(Path::new(source), downloads));
-        }
+        let now = 10 * RELOCATED_SETUP_TTL_MS;
+        let record = |space: &str, written_ms: u64| serde_json::to_vec(&RelocatedSetup { space: space.into(), written_ms }).unwrap();
+        let fresh = record("team", now - 1000);
+        assert_eq!(relocated_setup(["--relocated"], Some(&fresh), now), Some("team".into()));
+        assert_eq!(relocated_setup(["--relocated"], None, now), None, "--relocated typed by hand has no record");
+        assert_eq!(relocated_setup(std::iter::empty::<&str>(), Some(&fresh), now), None, "a record alone is not a reopen");
+        assert_eq!(relocated_setup(["--relocated"], Some(&record("team", now - RELOCATED_SETUP_TTL_MS - 1)), now), None, "a stale record");
+        assert_eq!(relocated_setup(["--relocated"], Some(&record("team", now + 1)), now), None, "a record from the future");
+        assert_eq!(relocated_setup(["--relocated"], Some(&record("", now)), now), None);
+        assert_eq!(relocated_setup(["--relocated"], Some(b"{"), now), None);
     }
 }

@@ -1,7 +1,7 @@
 /** Rule 0's refusal-code table: the one action each error screen offers. A render sweep imports the
  *  same list, and status-field states (space-row sentences, Disk full, Service stopped and the rest)
  *  live in a second exported list beside it, so no state is written twice. */
-export type RuleZeroAction = "repair" | "login" | "install" | "connect" | "spaces" | "refresh" | "installer" | "none";
+export type RuleZeroAction = "repair" | "login" | "install" | "connect" | "spaces" | "refresh" | "installer" | "move" | "none";
 
 export const REFUSAL_CODES: Readonly<Record<string, RuleZeroAction>> = {
   // The service belongs to another installation, answers without a unit, or cannot be verified.
@@ -24,6 +24,10 @@ export const REFUSAL_CODES: Readonly<Record<string, RuleZeroAction>> = {
   APPROVAL_PENDING: "refresh", UNREACHABLE: "refresh", RETRY: "refresh",
   // This copy of the app is incomplete; only its installer can fix it.
   SETUP_INTERRUPTED: "installer",
+  // A copy under App Translocation or on a disk image, and the move's own failures. Only a move that
+  // added nothing, or left a partial copy, can be tried again here; the rest are fixed outside this app.
+  TRANSIENT_LOCATION: "move", MOVE_COPY_FAILED: "move", MOVE_COPY_INCOMPLETE: "move",
+  MOVE_DESTINATION_EXISTS: "none", MOVE_NOT_PERMITTED: "none", MOVE_REOPEN_FAILED: "none", MOVE_NOT_NEEDED: "refresh",
 };
 
 /** Text a person reads that is written for a terminal. */
