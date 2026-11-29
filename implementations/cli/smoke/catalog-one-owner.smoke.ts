@@ -1,0 +1,79 @@
+/** Issue #11269: the same person, signed in through the old and the current Cotal Cloud address.
+ *  Owner identity derives from [issuer, sub], so the two addresses are one owner: a catalog
+ *  refresh through the current address must not count that person's own spaces as collisions.
+ *  A real collision (a manual registration with a listed name) is still reported, by name. */
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdtempSync, realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { registry } from "@cotal-ai/core";
+import { readMesh, recordMesh } from "@cotal-ai/workspace";
+
+const home = mkdtempSync(join(realpathSync(tmpdir()), "cotal-one-owner-"));
+const previousHome = process.env.COTAL_HOME;
+process.env.COTAL_HOME = home;
+
+// The owner's saved state: the issuer is the old Cloud origin for both addresses, the sub is the same.
+const issuer = "https://cloud.cotal.ai", sub = "person-1";
+const OLD = "https://cloud.cotal.ai/api/auth", CURRENT = "https://cotal.cloud/api/auth";
+// ownerKey as main derives it today: from the address's origin and the sub.
+const keyOf = (idpUrl: string) => createHash("sha256").update(`${new URL(idpUrl).origin}\0${sub}`).digest("hex");
+const account = (idpUrl: string) => ({ idpUrl, issuer, sub, ownerKey: keyOf(idpUrl), catalogUrl: `${new URL(idpUrl).origin}/api/spaces` });
+const SLUGS = ["alpha", "beta", "gamma"];
+const row = (idpUrl: string, slug: string) => ({
+  id: `stable-${slug}`, slug, name: slug, kind: "team", role: "member",
+  registration: {
+    space: slug, server: "nats://127.0.0.1:1", tlsRequired: false, sentinelCreds: `${slug}-sentinel`,
+    userAuth: { provider: "cotal", idp: { url: idpUrl, issuer, audience: "cotal-cli" }, endpoints: { url: `${new URL(idpUrl).origin}/exchange` } },
+  },
+});
+const snapshotFor = (idpUrl: string, slugs = SLUGS) => ({ v: 1, account: account(idpUrl), spaces: slugs.map(slug => row(idpUrl, slug)) });
+
+let checks = 0;
+const check = (name: string, ok: boolean, detail?: unknown) => {
+  checks++;
+  if (!ok) { console.error(`FAIL ${name}`, detail === undefined ? "" : JSON.stringify(detail)); process.exitCode = 1; }
+  else console.log(`ok   ${name}`);
+};
+
+// A provider stub: the current address's catalog lists the same person's spaces. No network.
+let current = { account: account(CURRENT), state: "updated" as const, fetchedAt: new Date().toISOString(), snapshot: snapshotFor(CURRENT) };
+registry.register({
+  kind: "auth-provider",
+  name: "one-owner-smoke",
+  async prepareSpaceCatalogs(opts: { apply?: (result: unknown) => void }) {
+    opts.apply?.(current);
+    return [current];
+  },
+} as unknown as import("@cotal-ai/core").AuthProvider);
+
+try {
+  const { importAccountComputerSpace, prepareCatalogTargets } = await import("../src/commands/sync.js");
+
+  // Before: every registration was recorded under the OLD address's owner key.
+  for (const slug of SLUGS) importAccountComputerSpace(account(OLD), row(OLD, slug));
+  check("the fixture holds the person's spaces under the old address's owner", SLUGS.every(slug => readMesh(slug)?.catalogOwner === keyOf(OLD)));
+  check("the two addresses give two owner keys today", keyOf(OLD) !== keyOf(CURRENT));
+
+  // The refresh a sign-in through the current address runs.
+  const { diffs } = await prepareCatalogTargets({ force: true });
+  const collisions = diffs.flatMap(diff => diff.collisions);
+  check("the same person's own spaces are not collisions", collisions.length === 0, { collisions });
+  check("each space is still registered, once, with nothing disconnected", SLUGS.every(slug => readMesh(slug) !== undefined), SLUGS.map(slug => readMesh(slug)?.space));
+  const owners = new Set(SLUGS.map(slug => readMesh(slug)?.catalogOwner));
+  check("every registration belongs to one owner afterwards", owners.size === 1, [...owners]);
+
+  // A real collision: a manual registration holds a name the catalog lists.
+  recordMesh({ space: "delta", server: "nats://127.0.0.1:2", root: home, mode: "open", origin: "manual", ts: new Date(0).toISOString() });
+  current = { ...current, fetchedAt: new Date().toISOString(), snapshot: snapshotFor(CURRENT, [...SLUGS, "delta"]) };
+  const real = await prepareCatalogTargets({ force: true });
+  const realCollisions = real.diffs.flatMap(diff => diff.collisions);
+  check("a manual registration with a listed name is still reported, by name", realCollisions.length === 1 && realCollisions[0] === "delta", { realCollisions });
+  check("the manual registration is never replaced", readMesh("delta")?.origin === "manual", readMesh("delta"));
+} finally {
+  registry.unregister("auth-provider", "one-owner-smoke");
+  if (previousHome === undefined) delete process.env.COTAL_HOME;
+  else process.env.COTAL_HOME = previousHome;
+}
+console.log(`${checks} checks, ${process.exitCode ? "FAILED" : "passed"}`);
