@@ -4,7 +4,7 @@ import { mkSecretDir, writeSecretFileAtomic, type AuthSpaceCatalogAccount } from
 import { importAccountComputerSpace, type SpaceCatalogSnapshot } from "@cotal-ai/cli";
 import type { ServiceConnections } from "./service.js";
 import type { HostedManager } from "./protocol.js";
-import { findMesh, meshesDir, readMeshRegistry, recordMeshes } from "@cotal-ai/workspace";
+import { cloudAliasOwnerKeys, findMesh, meshesDir, readMeshRegistry, recordMeshes } from "@cotal-ai/workspace";
 import { observeWrite, writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { knownMachineAccounts } from "@cotal-ai/auth";
 import { checkHostingPrerequisite, ensureHostedManager } from "./hosting.js";
@@ -148,6 +148,15 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     for (const row of snapshot.spaces) {
       signal?.throwIfAborted();
       const prior = saved.spaces[row.slug];
+      // The same person signed in through an earlier Cotal Cloud address: the space is already theirs.
+      // Re-key its custody and its catalog registration to this owner, the way a transfer does, so it
+      // is never held against them and nothing is disconnected or duplicated.
+      if (prior && prior.owner !== account.ownerKey && prior.id === row.id && cloudAliasOwnerKeys(account).has(prior.owner)) {
+        const registered = findMesh(row.slug);
+        if (registered?.origin === "catalog" && registered.catalogOwner === prior.owner && registered.catalogId === row.id)
+          catalogWrite(observe, () => recordMeshes([{ ...registered, catalogOwner: account.ownerKey }]));
+        prior.owner = account.ownerKey; persist(); conflicts.delete(row.slug); refusals.delete(row.slug);
+      }
       if (prior && prior.owner !== account.ownerKey) {
         const holder = knownMachineAccounts(home).find(item => item.ownerKey === prior.owner);
         if (holder && account.issuer && account.sub && !("unavailable" in row)) conflicts.set(row.slug, { owner: prior.owner, candidate: account.ownerKey, holder: holder.idpUrl });

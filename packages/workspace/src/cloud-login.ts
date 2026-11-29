@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 
 /** Hosted deployment auth base. Custom providers retain their own auth URLs. */
 export const COTAL_CLOUD_IDP = "https://cotal.cloud/api/auth";
@@ -18,6 +19,21 @@ export function isCotalCloudIdp(url: string): boolean {
       && (parsed.hostname === "cotal.cloud" || parsed.hostname === "cloud.cotal.ai")
       && (parsed.pathname === "/api/auth" || parsed.pathname === "/api/auth/");
   } catch { return false; }
+}
+
+/** The owner keys one person had through the other Cotal Cloud addresses. An owner key is
+ *  sha256(origin, "\0", subject), so the same person signed in through cloud.cotal.ai and through
+ *  cotal.cloud gets two keys. Those keys are the same owner. Only the explicit Cloud alias list counts:
+ *  an account on any other provider gets none, so no provider asserting the same issuer and subject can
+ *  claim another account's registrations. */
+export function cloudAliasOwnerKeys(account: { idpUrl: string; sub?: string; ownerKey: string }): ReadonlySet<string> {
+  if (!account.sub || !isCotalCloudIdp(account.idpUrl)) return new Set();
+  const keys = new Set<string>();
+  for (const origin of ["https://cotal.cloud", "https://cloud.cotal.ai"]) {
+    const key = createHash("sha256").update(`${origin}\0${account.sub}`).digest("hex");
+    if (key !== account.ownerKey) keys.add(key);
+  }
+  return keys;
 }
 
 /** The recovery command for a refused sign-in, without deployment details for Cloud. */

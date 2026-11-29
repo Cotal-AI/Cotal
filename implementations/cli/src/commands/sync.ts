@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import { isCredentialTransportUrl, mkSecretDir, registry, resolveAuthProvider, writeSecretFileAtomic, type AuthProvider, type AuthSpaceCatalogAccount, type AuthSpaceCatalogResult, type FlagSpec, type FlagValues, type ParsedArgs, type SpaceCatalogConsumer } from "@cotal-ai/core";
 import {
@@ -8,7 +7,7 @@ import {
   codeSpan,
   getCurrent,
   homeCotalDir,
-  isCotalCloudIdp,
+  cloudAliasOwnerKeys,
   jsonFlag,
   plainFlag,
   presentationOf,
@@ -193,7 +192,8 @@ function entryFor(account: AuthSpaceCatalogAccount, row: CatalogSpace, prior?: M
 export function importAccountComputerSpace(account: AuthSpaceCatalogAccount, row: CatalogSpace): void {
   validateCatalogSnapshot({ v: 1, account, spaces: [row] }, account);
   const prior = readMesh(row.slug);
-  if (prior && (prior.origin !== "catalog" || prior.catalogOwner !== account.ownerKey))
+  const sameOwner = prior && sameCloudOwner(prior, account, row, cloudAliasOwnerKeys(account));
+  if (prior && !sameOwner && (prior.origin !== "catalog" || prior.catalogOwner !== account.ownerKey))
     throw new Error("a different local registration owns this space name");
   const next = entryFor(account, row, prior, new Date().toISOString());
   writeCatalogCredential(next, row);
@@ -291,24 +291,11 @@ function consume(result: AuthSpaceCatalogResult, force: boolean): CatalogDiff {
   return result.state === "updated" || result.state === "failed" || force ? applyResult(result) : emptyDiff();
 }
 
-/** The Cotal Cloud auth bases this account was also reached through. One person keeps one owner
- *  across them, so a registration from an earlier Cloud address is this account's own space, not a
- *  collision. Only the explicit Cloud alias list counts, never an arbitrary provider asserting the
- *  same issuer and subject: the owner key must recompute from that address's origin and this subject. */
-function cloudAliasOwners(account: AuthSpaceCatalogAccount): ReadonlySet<string> {
-  if (!account.sub || !account.issuer || !isCotalCloudIdp(account.idpUrl)) return new Set();
-  const keys = new Set<string>();
-  for (const origin of ["https://cotal.cloud", "https://cloud.cotal.ai"]) {
-    const key = createHash("sha256").update(`${origin}\0${account.sub}`).digest("hex");
-    if (key !== account.ownerKey) keys.add(key);
-  }
-  return keys;
-}
-
-/** The same person's registration from an earlier Cloud address: the same issuer and stable id. */
+/** The same person's registration from an earlier Cotal Cloud address: its owner key is one of this
+ *  account's Cloud alias keys, with the same issuer and stable space id. */
 function sameCloudOwner(existing: MeshEntry, account: AuthSpaceCatalogAccount, row: { id: string }, aliases: ReadonlySet<string>): boolean {
   return existing.origin === "catalog" && existing.catalogOwner !== undefined && aliases.has(existing.catalogOwner)
-    && existing.catalogId === row.id && existing.userAuth?.idp.issuer === account.issuer;
+    && existing.catalogId === row.id && Boolean(account.issuer) && existing.userAuth?.idp.issuer === account.issuer;
 }
 
 function applyResult(result: AuthSpaceCatalogResult): CatalogDiff {
@@ -338,7 +325,7 @@ function applyResult(result: AuthSpaceCatalogResult): CatalogDiff {
   for (const old of before) if (!nextSlugs.has(old.space)) diff.removed.push(old.space);
   removeMeshes(diff.removed);
   const loadedByName = new Map(loaded.map((m) => [m.space, m]));
-  const aliases = cloudAliasOwners(result.account);
+  const aliases = cloudAliasOwnerKeys(result.account);
   // Each row is checked just before its own write, because writers outside the catalog lock
   // (`meshes add`, `up`) can record a space while this runs and their record must still win. They
   // write the canonical file, which answers in one read; a pre-hex record only an older build writes,
