@@ -12,6 +12,7 @@ import { measureManagerVitals } from "./vitals.js";
 import { listHarnessCommands } from "./harness-commands.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
+import { recoveryHoldRefusal } from "./delegated-recovery.js";
 import type { ManagerParts } from "./manager-parts.js";
 
 export function participantKey(owner: string, actor: string, uid: string): string {
@@ -158,6 +159,13 @@ export class CommandDispatch {
   private despawnAuthorized(...args: Parameters<Manager["despawnAuthorized"]>): ReturnType<Manager["despawnAuthorized"]> { return this.deps.despawnAuthorized(...args); }
   private executionRefusal(...args: Parameters<Manager["executionRefusal"]>): ReturnType<Manager["executionRefusal"]> { return this.deps.executionRefusal(...args); }
   private findManagedByTarget(...args: Parameters<Manager["findManagedByTarget"]>): ReturnType<Manager["findManagedByTarget"]> { return this.deps.findManagedByTarget(...args); }
+
+  private missingManagedTarget(target: Parameters<Manager["findManagedByTarget"]>[0]): EpEnvelopeError {
+    const hold = this.state.delegatedRecoveryHolds?.get(target.actor);
+    if (hold?.target.owner === target.owner && hold.target.lifecycleUid === target.lifecycleUid)
+      return new EpEnvelopeError("unavailable", recoveryHoldRefusal(hold), undefined, "not-executed");
+    return new EpEnvelopeError("expired", `target ${target.owner}.${target.actor} (lifecycle ${target.lifecycleUid}) is not a live managed agent of this manager`, undefined, "not-executed");
+  }
   private inputAuthorized(...args: Parameters<Manager["inputAuthorized"]>): ReturnType<Manager["inputAuthorized"]> { return this.deps.inputAuthorized(...args); }
   private interruptAuthorized(...args: Parameters<TerminalInput["interruptAuthorized"]>): ReturnType<TerminalInput["interruptAuthorized"]> { return this.deps.interruptAuthorized(...args); }
   private lifecycleMembershipRefusal(...args: Parameters<Manager["lifecycleMembershipRefusal"]>): ReturnType<Manager["lifecycleMembershipRefusal"]> { return this.deps.lifecycleMembershipRefusal(...args); }
@@ -315,7 +323,7 @@ export class CommandDispatch {
       if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal());
       const t = ctx.request.target!; // targeted commands only: the serve boundary enforced body-target presence + fresh currency
       const a = this.findManagedByTarget(t);
-      if (!a) throw new EpEnvelopeError("expired", `target ${t.owner}.${t.actor} (lifecycle ${t.lifecycleUid}) is not a live managed agent of this manager`, undefined, "not-executed");
+      if (!a) throw this.missingManagedTarget(t);
       return a;
     };
     return managerCommandDefs({

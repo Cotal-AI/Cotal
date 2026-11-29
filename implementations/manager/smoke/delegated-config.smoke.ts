@@ -206,9 +206,8 @@ try {
     syncBuiltinESMExports();
   }
   if (process.platform === "linux") {
-    await delegatedRestartSmoke({ space: a.space, servers: fx.servers, root: join(fx.dir, "restart"), exchangeUrl: service.publicUrl!, origin, token });
-    cell("a sparing Manager restart rebinds running and paused delegated agents and holds unverified children", true);
-  }
+    await delegatedRestartSmoke({ space: a.space, servers: fx.servers, root: join(fx.dir, "restart"), exchangeUrl: service.publicUrl!, origin, token }, name => cell(name, true));
+  } else console.log("SKIP delegated restart recovery: Linux process identity and pause observation are required");
 } catch (error) {
   failed++; console.log(`FAIL fixture: ${(error as Error).message}`);
 } finally {

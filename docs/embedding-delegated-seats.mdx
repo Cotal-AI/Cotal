@@ -64,8 +64,8 @@ or adopted, and while the response is unknown the launch stays held. Every stop,
 whose parent exited and `Manager.stop({ withAgents: true })` included, runs `prepareAgentRetirement`
 for the UID-exact target, then `stop()` on the handle `spawnDelegated` returned, then the terminal
 barrier. `preparePreservation` refuses a cut that holds a delegated seat. The default `Manager.stop()`
-leaves a recoverable child with its host and does not stop or wake it. After the manager is gone
-the host runs the same steps, makes the same fenced close by `managedRuntimeKey`, and finishes at
+leaves a recoverable child with its host and does not stop or wake it. To retire the child after
+the manager is gone, the host makes the same fenced close by `managedRuntimeKey` and finishes at
 `MANAGED_RETIRE_PATH`. Supply `spawnDelegated` only from a runtime whose host can make that fenced
 close without the manager. The enrollment redeem
 (`COTAL_ENROLLMENT_FILE`) stays for lifecycles whose token the host generated itself; a host cannot
@@ -92,10 +92,16 @@ request. After validating the launch reply, return the host's enrolled intent re
 reply. The manager confirms the original actor token and sentinel by digest before dispatching
 to the runtime. The host and runtime retain execution evidence independently of the manager.
 
-On start, the manager scans, claims and rebinds the original executions before it reconciles
-accepted goals or retakes workflow runs. The runtime leaves a paused child paused. Missing storage
-or unverified child identity holds the alias, preserves the child, and keeps new launches closed.
-Retirement still requires the user's retirement intent.
+On start, the manager gives recovery up to ten seconds before continuing the rest of startup.
+Missing storage or unverified child identity holds only the affected alias. Unrelated
+launches, goal reconciliation and workflow runs continue. New delegated intents remain blocked
+until the host verifies the complete inventory. The runtime leaves a paused child paused and
+never delivers a turn during recovery.
+
+The manager retries automatically after one second and doubles the delay up to 30 seconds. It
+continues until recovery completes or the manager shuts down. If proof remains unavailable, the
+affected lifecycle stays held and requests for it report the current reason. The manager does not
+start a replacement or infer that the child retired. Retirement still requires the user's intent.
 
 ## Related contracts
 

@@ -47,6 +47,26 @@ export function goalWriterDeps(m: Manager): GoalWriterDeps {
 export class GoalWriter {
   constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: GoalWriterDeps, private readonly parts: Pick<ManagerParts, "brokerTransport" | "servePlane">, private readonly state: ManagerStartState) {}
 
+  private readonly deferredRecoveryGoals = new Map<string, { ref: GoalRef; iid: string; allocated: GoalIndexEntry["allocated"] }>();
+
+  private recoveryMayHold(allocated: GoalIndexEntry["allocated"]): boolean {
+    if (!this.config.remoteAuthority?.delegatedRecovery || !allocated) return false;
+    if (!this.state.delegatedRecoveryScanned) return true;
+    const hold = this.state.delegatedRecoveryHolds?.get(allocated.actor);
+    return hold !== undefined && hold.target.lifecycleUid === allocated.uid && (allocated.owner === undefined || hold.target.owner === allocated.owner);
+  }
+
+  async reconcileDeferredRecoveryGoals(): Promise<void> {
+    for (const [key, entry] of this.deferredRecoveryGoals) {
+      if (this.deps.leaseStopping()) return;
+      if (this.recoveryMayHold(entry.allocated)) continue;
+      this.deferredRecoveryGoals.delete(key);
+      if (this.goalAcceptances.has(key)) continue;
+      try { await this.reconcileOneGoal(entry.ref, entry.iid); }
+      catch (error) { console.error(`! goal reconcile for ${entry.ref.goalId}: ${rejectionText(error)}`); }
+    }
+  }
+
   /** The spawn-as-action SELF-MEDIATED goal-writer connection + ActionContext — a
    *  standing connection DISJOINT from the serve credential, scoped to exactly this endpoint's
    *  goal bind/terminal facts + goal-record writes ({@link goalWriterGrants}). Auth mode mints the
@@ -264,6 +284,8 @@ export class GoalWriter {
           // A note marks a TURN entry: its relay is rebuilt (the hold is its bounded ending), never
           // settled uncertain — the spawn arm's readiness window is the wrong ending for a relay.
           if (entry.note !== undefined) await this.adoptTurnGoal(entry);
+          else if (entry.iid === this.managerInstanceId && this.recoveryMayHold(entry.allocated))
+            this.deferredRecoveryGoals.set(key, { ref: entry.ref, iid: entry.iid, allocated: entry.allocated });
           else await this.reconcileOneGoal(entry.ref, entry.iid);
         }
         catch (e) { console.error(`! goal reconcile for ${entry.ref.goalId}: ${rejectionText(e)}`); }
@@ -278,6 +300,7 @@ export class GoalWriter {
       // its notice went out, so every seat holding a rebuilt turn is told once.
       const seats = this.turnRelay.pendingSeats();
       for (const seat of seats) this.noticeSeatTurns(seat);
+      await this.reconcileDeferredRecoveryGoals();
     }
   }
   /** Settle ONE inherited goal by evidence: no goal record (a crash between the index write and the

@@ -1,4 +1,4 @@
-import { EpEnvelopeError, managedRetirementOpId, principalKey, rejectionText, STANDING_RENEWABLE_TTL_SEC } from "@cotal-ai/core";
+import { EpEnvelopeError, principalKey, rejectionText, STANDING_RENEWABLE_TTL_SEC, type DelegatedRecoveryRecord } from "@cotal-ai/core";
 import type { CotalEndpoint } from "@cotal-ai/core";
 import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -45,6 +45,7 @@ export interface PreservationDeps {
   logSeatReaped: (...args: Parameters<Manager["logSeatReaped"]>) => ReturnType<Manager["logSeatReaped"]>;
   loadSeatRuntime: (...args: Parameters<Manager["loadSeatRuntime"]>) => ReturnType<Manager["loadSeatRuntime"]>;
   retirement: () => Manager["retirement"];
+  namesCapacity: () => Manager["namesCapacity"];
   onAgentExit: (...args: Parameters<Manager["onAgentExit"]>) => ReturnType<Manager["onAgentExit"]>;
   recordContinuityAtStop: (...args: Parameters<Manager["recordContinuityAtStop"]>) => ReturnType<Manager["recordContinuityAtStop"]>;
   renewDaemonCreds: (...args: Parameters<Manager["renewDaemonCreds"]>) => ReturnType<Manager["renewDaemonCreds"]>;
@@ -87,6 +88,7 @@ export function preservationDeps(m: Manager): PreservationDeps {
     logSeatReaped: (...args) => m["logSeatReaped"](...args),
     loadSeatRuntime: (...args) => m["loadSeatRuntime"](...args),
     retirement: () => m["retirement"],
+    namesCapacity: () => m["namesCapacity"],
     onAgentExit: (...args) => m["onAgentExit"](...args),
     recordContinuityAtStop: (...args) => m["recordContinuityAtStop"](...args),
     renewDaemonCreds: (...args) => m["renewDaemonCreds"](...args),
@@ -598,14 +600,56 @@ export class Preservation {
   async adoptDelegatedAgents(): Promise<boolean> {
     return recoverDelegatedAgents(this.config, {
       runtime: async (kind) => { await this.deps.loadSeatRuntime(kind); return this.runtimeFor(kind); },
-      occupied: (name) => this.agents.has(name) || this.deps.retirement().held(name) !== undefined,
-      bind: (agent) => { this.agents.set(agent.name, agent); this.watchExit(agent); },
-      hold: ({ owner, actor, lifecycleUid }, detail) => {
-        if (this.agents.has(actor) || this.deps.retirement().held(actor)) return;
-        this.deps.retirement().hold(actor, { owner, actor, opId: managedRetirementOpId(lifecycleUid), startedAt: Date.now(), lastError: detail,
-          target: { id: principalKey(owner, actor).key, name: actor, lifecycleUid, userOwner: owner, delegated: true } });
+      occupant: (target) => this.delegatedOccupant(target),
+      bind: (agent) => {
+        if (this.config.shutdownReadiness.signal.aborted || agent.handle.status() !== "running" ||
+            this.delegatedOccupant({ owner: agent.userOwner!, actor: agent.name, lifecycleUid: agent.lifecycleUid }) !== "free") return false;
+        this.agents.set(agent.name, agent);
+        this.state.delegatedRecoveryHolds?.delete(agent.name);
+        this.watchExit(agent);
+        return true;
       },
+      scanned: (records) => {
+        const holds = this.state.delegatedRecoveryHolds ??= new Map();
+        const seen = new Set(records.map(({ target }) => JSON.stringify(target)));
+        const missing = [...holds.values()].filter(hold => !seen.has(JSON.stringify(hold.target)));
+        for (const { phase, target } of records) {
+          if (phase === "terminal" && holds.get(target.actor)?.target.lifecycleUid === target.lifecycleUid) holds.delete(target.actor);
+        }
+        for (const { phase, target } of records) {
+          if (phase !== "terminal" && !holds.has(target.actor) && this.delegatedOccupant(target) !== "bound")
+            holds.set(target.actor, { target, detail: "verification is pending" });
+        }
+        this.state.delegatedRecoveryScanned = true;
+        for (const hold of missing) {
+          if (hold.detail !== "the latest verified inventory omitted this held lifecycle") {
+            hold.detail = "the latest verified inventory omitted this held lifecycle";
+            console.error(`! ${hold.target.actor}: ${hold.detail}. The Manager will retry without starting a replacement.`);
+          }
+        }
+        return missing.length === 0;
+      },
+      hold: (target, detail) => {
+        const holds = this.state.delegatedRecoveryHolds!;
+        const prior = holds.get(target.actor);
+        const predecessor = this.deps.retirement().predecessor(target.actor);
+        if (predecessor?.lifecycleUid === target.lifecycleUid || (prior && prior.target.lifecycleUid !== target.lifecycleUid)) return;
+        if (prior?.detail !== detail) console.error(`! ${target.actor}: delegated recovery is held (${detail}). The Manager will retry without starting a replacement.`);
+        holds.set(target.actor, { target, detail });
+      },
+      stopped: () => this.config.shutdownReadiness.signal.aborted,
     });
+  }
+
+  private delegatedOccupant(target: DelegatedRecoveryRecord["target"]): "bound" | "conflict" | "free" {
+    const { actor, owner, lifecycleUid } = target;
+    const predecessor = this.deps.retirement().predecessor(actor);
+    if (predecessor?.lifecycleUid === lifecycleUid && predecessor.principal === principalKey(owner, actor).key) return "conflict";
+    const hold = this.state.delegatedRecoveryHolds?.get(actor);
+    if (hold && (hold.target.lifecycleUid !== lifecycleUid || hold.target.owner !== owner)) return "conflict";
+    const active = this.agents.get(actor);
+    if (active?.delegated && active.handedOff && !active.terminalizing && active.userOwner === owner && active.lifecycleUid === lifecycleUid && active.handle.status() === "running") return "bound";
+    return active || this.deps.retirement().held(actor) || this.deps.namesCapacity().isReserved(actor) ? "conflict" : "free";
   }
 
   private async adoptReleasedSeat(name: string): Promise<void> {

@@ -6244,8 +6244,9 @@ close or adopt may be keyed on the agent name alone. A runtime MAY host a handed
 the host can perform the fenced close by lifecycle without the enrolling manager. A failed or
 uncertain step keeps the alias held. A manager preservation cut that holds a handed-off lifecycle is
 refused before any child stops because the local resume path cannot reconstruct it. Optional
-same-child recovery under §13.18 is separate from that cut. A manager stop after a refused cut
-retires that lifecycle through these steps.
+same-child recovery under §13.18 is separate from that cut. A sparing manager stop with §13.18
+enabled leaves its recoverable child in host custody without stopping or waking it. A stop that
+retires the child still follows the retirement steps above.
 
 **Owner form.** A handoff serves whatever owner the enrollment returned. It neither requires nor
 excludes any owner form.
@@ -6289,7 +6290,13 @@ The runtime MUST retain a protected observation of the child's original executio
 the authenticated create response. Rebinding requires a fresh observation of that same execution.
 A resource identifier, roster presence, copied nonce or resource listing alone is insufficient.
 A changed child or guest incarnation MUST be refused. A provider without verifiable same-child
-identity cannot enable recovery. No rebind may call create, enrollment or handoff again.
+identity cannot enable recovery. No rebind may call create, enrollment or handoff again, resume a
+paused child, or deliver a turn. A fresh authenticated observation of a paused sandbox and the
+host-recorded snapshot MAY prove continuity if the provider binds that snapshot to the exact
+paused execution and rules out a different incarnation. A fresh challenge signed by an in-memory
+key pinned to the original running execution MAY prove continuity if the key cannot survive or
+be transferred to a replacement execution. A sandbox identifier or snapshot identifier alone
+is insufficient.
 
 **Transport.** Requests use the separate closed `manager-delegated-recovery` family on the host's
 holder route, not an inner `platform-control` request. The envelope contains `v: 1`, `kind`,
@@ -6347,8 +6354,11 @@ Claims and later writes MUST use durable, revision-checked CAS. Every effect MUS
 current registration and assignment. Only the same origin instance, manager lifecycle and assignment
 may continue under its newly registered epoch. A sibling instance, reassignment, mismatched target
 or stale epoch MUST be refused. Claim and settlement retries are content-bound to their attempt
-and settlement ids. Losing a reply does not permit a new create or release an alias. A successor
-may replace a prior claim only after authoritative registration fencing and a successful new CAS.
+and settlement ids. Losing a reply does not permit a new create or release an alias. A fresh
+verified scan MAY support a new claim attempt for the same current claimant using the newly
+observed recovery revision. The new CAS must fence settlement under any replaced claim. A
+successor may replace a prior claim only after authoritative registration fencing and a
+successful new CAS.
 
 `finish` MUST verify current authority, complete membership and each current disposition before it
 opens launch consumption. No missing, held or newly retiring member may be skipped. Watch messages
@@ -6358,11 +6368,14 @@ watch requires a new authority check and scan.
 **Manager recovery.** The manager MUST reserve every held alias and reconstruct managed rows only
 from verified bound handles, original authority and locally derived secret references. It MUST NOT
 fabricate a local working directory, control endpoint, static credential or restart form. Recovery
-runs before goal terminal inference and run-driver takeover. While held, existing goals retain
-their identity and observed state, standing credential renewal continues, and new execution remains
-closed. Actual deadlines and revocations still apply. Failure to recover cannot retire a live
-child implicitly. User-intent retirement continues through §13.16; old-epoch terminal grants remain
-invalid, and a fresh terminal session still requires a supported terminal transport.
+attempts an initial scan before goal terminal inference and run-driver takeover. A held child
+does not block unrelated local launches, goal reconciliation or run-driver takeover. The manager
+MUST NOT infer a missing child or a terminal goal outcome from a recovery hold. Existing goals for
+that lifecycle retain their identity and observed state. Standing credential renewal, actual
+deadlines and revocations still apply. Only delegated launch consumption stays fenced until
+`finish`. The manager retries held recovery with bounded backoff. Failure to recover cannot retire
+a live child implicitly. User-intent retirement continues through §13.16; old-epoch terminal grants
+remain invalid, and a fresh terminal session still requires a supported terminal transport.
 
 ### 13.19 Private tool results
 

@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { contractDigest, mintLifecycleUid, parseRemoteDelegatedRecoveryRequest, parseRemoteDelegatedRecoveryResult, principalKey, rawDigest, type DelegatedRecoveryLocalProof, type DelegatedRecoveryReason, type DelegatedRecoveryRecord, type DelegatedRecoveryScanBinding, type RemoteDelegatedRecoveryLaunchRequest, type RemoteDelegatedRecoveryRequest, type RemoteDelegatedRecoveryResult } from "@cotal-ai/core";
+import { contractDigest, mintLifecycleUid, parseRemoteDelegatedRecoveryRequest, parseRemoteDelegatedRecoveryResult, principalKey, rawDigest, rejectionText, type DelegatedRecoveryLocalProof, type DelegatedRecoveryReason, type DelegatedRecoveryRecord, type DelegatedRecoveryScanBinding, type RemoteDelegatedRecoveryLaunchRequest, type RemoteDelegatedRecoveryRequest, type RemoteDelegatedRecoveryResult } from "@cotal-ai/core";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, FsSecretStore } from "@cotal-ai/workspace";
 import type { ManagerConfig } from "./manager-config.js";
 import { withTimeout } from "./manager-timeout.js";
@@ -7,6 +7,11 @@ import type { ManagedAgent } from "./seat-types.js";
 import type { Runtime } from "./runtime/index.js";
 
 export type DelegatedLaunchPlan = RemoteDelegatedRecoveryLaunchRequest["execute"]["recoveryPlan"];
+export type DelegatedRecoveryHold = { target: DelegatedRecoveryRecord["target"]; detail: string };
+
+export function recoveryHoldRefusal(hold: DelegatedRecoveryHold): string {
+  return `The Manager could not recover "${hold.target.actor}" (lifecycle ${hold.target.lifecycleUid}): ${hold.detail}. Retry after the Manager recovers this lifecycle.`;
+}
 
 /** A trusted embedding routes requests directly to the current assignment's §13.18 host. */
 export interface DelegatedRecoveryHost {
@@ -55,13 +60,13 @@ async function call<O extends Operation>(config: Readonly<ManagerConfig>, operat
     identities: Object.fromEntries(Object.entries(remote.identities).map(([key, { id }]) => [key, { id }])),
     requestId: randomBytes(16).toString("base64url"), operation, body,
   });
-  let raw: unknown;
-  try {
-    raw = await withTimeout(host.call(request), 10_000, "the delegated recovery host did not answer");
-  } catch {
-    throw new Error(`delegated recovery ${operation} did not receive a host response`);
-  }
-  const response = parseRemoteDelegatedRecoveryResult(raw, request);
+  const sent = Promise.resolve().then(() => host.call(request)).catch(() => {
+    throw new Error(`delegated recovery ${operation} host call failed`);
+  });
+  const raw = await withTimeout(sent, 10_000, `delegated recovery ${operation} host call timed out`);
+  let response: RemoteDelegatedRecoveryResult;
+  try { response = parseRemoteDelegatedRecoveryResult(raw, request); }
+  catch (error) { throw new Error(`invalid delegated recovery ${operation} reply: ${rejectionText(error)}`); }
   if (!response.ok) throw new Error(`delegated recovery ${operation} refused: ${response.error.reasonCode ?? response.error.code}`);
   return response.result as Result<O>;
 }
@@ -73,12 +78,13 @@ export async function confirmDelegatedLaunch(config: Readonly<ManagerConfig>, in
   await call(config, "confirm", { intentId, target, expectedIntentRevision, localProof: proof });
 }
 
-async function scan(config: Readonly<ManagerConfig>) {
+async function scan(config: Readonly<ManagerConfig>, stopped: () => boolean) {
   let page = await call(config, "scan", {});
   const binding = page.scanBinding;
   const records = new Map<string, DelegatedRecoveryRecord>();
   const cursors = new Set<string>();
   do {
+    if (stopped()) return;
     for (const record of page.records) {
       if (records.has(record.intentId)) throw new Error("delegated recovery scan repeats an intent");
       records.set(record.intentId, record);
@@ -92,26 +98,32 @@ async function scan(config: Readonly<ManagerConfig>) {
   const members = [...records.values()];
   if (members.length !== binding.memberCount || hash(members.map(r => [r.intentId, r.recoveryRevision, r.descriptorDigest])) !== binding.membersDigest)
     throw new Error("delegated recovery scan membership could not be verified");
+  const aliases = members.filter(record => record.phase !== "terminal").map(record => record.target.actor);
+  if (new Set(aliases).size !== aliases.length) throw new Error("delegated recovery scan repeats a nonterminal alias");
   return { binding, members };
 }
 
 type RecoveryDeps = {
   runtime(kind: string): Promise<Runtime>;
-  bind(agent: ManagedAgent): void;
-  occupied(name: string): boolean;
+  bind(agent: ManagedAgent): boolean;
+  occupant(target: DelegatedRecoveryRecord["target"]): "bound" | "conflict" | "free";
+  scanned(records: DelegatedRecoveryRecord[]): boolean;
   hold(target: DelegatedRecoveryRecord["target"], detail: string): void;
+  stopped(): boolean;
 };
 
 async function bindClaim(config: Readonly<ManagerConfig>, deps: RecoveryDeps, record: DelegatedRecoveryRecord, claimId: string): Promise<ManagedAgent | DelegatedRecoveryReason> {
   const { target, descriptor, localProof: expected, authority, startedAt, executionIdentityDigest } = record;
   if (!descriptor || !expected || !authority || !startedAt || !executionIdentityDigest) return "descriptor-incomplete";
   try {
-    if (hash(await localProof(config, target)) !== hash(expected)) return "store-unavailable";
+    if (hash(await withTimeout(localProof(config, target), 10_000, "delegated recovery local proof timed out")) !== hash(expected)) return "store-unavailable";
   } catch {
     return "store-unavailable";
   }
   try {
-    const runtime = await deps.runtime(descriptor.runtimeKind);
+    if (deps.stopped()) return "scope-changed";
+    const runtime = await withTimeout(deps.runtime(descriptor.runtimeKind), 10_000, "delegated recovery runtime load timed out");
+    if (deps.stopped()) return "scope-changed";
     if (runtime.kind !== descriptor.runtimeKind || !runtime.rebindDelegated) return "provider-unknown";
     const bound = await withTimeout(runtime.rebindDelegated({ target: { space: config.space, ...target }, runtimeKey: descriptor.runtimeKey, intentId: record.intentId, claimId, expectedExecutionIdentityDigest: executionIdentityDigest }), 10_000, "the runtime did not answer delegated recovery");
     if (bound.state === "held") return bound.reason;
@@ -130,38 +142,51 @@ async function bindClaim(config: Readonly<ManagerConfig>, deps: RecoveryDeps, re
   }
 }
 
-async function recoverMember(config: Readonly<ManagerConfig>, deps: RecoveryDeps, binding: DelegatedRecoveryScanBinding, record: DelegatedRecoveryRecord): Promise<DelegatedRecoveryReason | undefined> {
+async function recoverMember(config: Readonly<ManagerConfig>, deps: RecoveryDeps, binding: DelegatedRecoveryScanBinding, record: DelegatedRecoveryRecord): Promise<string | undefined> {
   if (record.phase === "terminal") return;
   if ((record.phase !== "bound" && record.phase !== "eligible") || !record.descriptor)
     return record.phase === "retiring" ? "retiring" : record.reasonCode ?? "descriptor-incomplete";
-  if (deps.occupied(record.target.actor)) return "scope-changed";
+  const occupant = deps.occupant(record.target);
+  if (occupant === "bound" && record.phase === "bound") return;
+  if (occupant !== "free") return "scope-changed";
   const { claimId, record: claimed } = await call(config, "claim", { scanBinding: binding, intentId: record.intentId, target: record.target,
     expectedRecoveryRevision: record.recoveryRevision, expectedOrigin: record.descriptor.origin, attemptId: mintLifecycleUid() });
+  if (deps.stopped()) return "scope-changed";
   const agent = claimed.descriptorDigest === record.descriptorDigest && claimed.executionIdentityDigest === record.executionIdentityDigest && (claimed.phase === "bound" || claimed.phase === "eligible")
     ? await bindClaim(config, deps, claimed, claimId) : "scope-changed";
-  await call(config, "settle", { claimId, expectedRecoveryRevision: claimed.recoveryRevision, settleId: mintLifecycleUid(),
-    ...(typeof agent === "string" ? { observation: "held", reasonCode: agent } : { observation: "bound", executionIdentityDigest: claimed.executionIdentityDigest! }),
-  });
+  if (deps.stopped()) return "scope-changed";
+  try {
+    await call(config, "settle", { claimId, expectedRecoveryRevision: claimed.recoveryRevision, settleId: mintLifecycleUid(),
+      ...(typeof agent === "string" ? { observation: "held", reasonCode: agent } : { observation: "bound", executionIdentityDigest: claimed.executionIdentityDigest! }),
+    });
+  } catch (error) {
+    if (typeof agent === "string") return `${agent}. The host did not confirm this hold: ${rejectionText(error)}`;
+    throw error;
+  }
   if (typeof agent === "string") return agent;
-  deps.bind(agent);
+  if (!deps.bind(agent)) return "scope-changed";
 }
 
 /** No local launch form participates in recovery. The host's durable scan owns admission until finish. */
 export async function recoverDelegatedAgents(config: Readonly<ManagerConfig>, deps: RecoveryDeps): Promise<boolean> {
-  const { binding, members } = await scan(config);
-  let held = false;
+  const snapshot = await scan(config, deps.stopped);
+  if (!snapshot || deps.stopped()) return false;
+  const { binding, members } = snapshot;
+  let held = !deps.scanned(members);
   for (const record of members) {
-    const reason = await recoverMember(config, deps, binding, record).catch(() => "authority-unavailable");
+    if (deps.stopped()) return false;
+    const reason = await recoverMember(config, deps, binding, record).catch(rejectionText);
+    if (deps.stopped()) return false;
     if (!reason) continue;
-    const detail = `delegated recovery is held (${reason}). No replacement was started.`;
-    deps.hold(record.target, detail);
-    console.error(`! ${record.target.actor}: ${detail}`);
+    deps.hold(record.target, reason);
     held = true;
   }
   if (held) return false;
+  if (deps.stopped()) return false;
   const watched = await call(config, "watch", { afterRevision: binding.sourceRevision });
   if (watched.scanInvalidated || watched.revision < binding.sourceRevision)
     throw new Error("the delegated recovery inventory changed while it was being verified");
+  if (deps.stopped()) return false;
   await call(config, "finish", { scanBinding: binding, finishId: mintLifecycleUid(), expectedScopeRevision: binding.sourceRevision });
   return true;
 }

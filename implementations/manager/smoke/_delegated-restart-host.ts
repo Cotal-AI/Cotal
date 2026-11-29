@@ -24,7 +24,7 @@ function wireRow({ tokenDigest: _token, sentinelDigest: _sentinel, claim: _claim
   return row;
 }
 
-export function composeRestartHost(root: string, space: string, intents: Record<string, string>, remote: Remote, registrationProof: string) {
+export function composeRestartHost(root: string, space: string, intents: Record<string, string>, remote: Remote, registrationProof: string, badClaim?: string) {
   const epoch = remote.serveGrant.epoch, revision = remote.serveGrant.registrationRevision;
   const accountPublicKey = remote.accountPublicKey!;
   let scan: { binding: DelegatedRecoveryScanBinding; records: DelegatedRecoveryRecord[] } | undefined;
@@ -62,6 +62,9 @@ export function composeRestartHost(root: string, space: string, intents: Record<
     assert.equal(request.currentRegistrationRevision, revision);
     assert.equal(request.registrationProof, registrationProof);
     assert.equal(request.assignmentRevision, 1);
+    if (request.operation === "claim" && request.body.target.actor === badClaim && !existsSync(join(root, "permit-claim"))) {
+      return { ...reply(request, act(request)), serveEpoch: epoch + 1 };
+    }
     return reply(request, act(request));
   } };
 
@@ -107,7 +110,7 @@ export function composeRestartHost(root: string, space: string, intents: Record<
       }
       case "settle": {
         const { claimId, settleId, expectedRecoveryRevision, observation } = request.body;
-        const row = Object.keys(intents).map(name => hostRow(root, name)).find(row => row.claim?.id === claimId)!;
+        const row = scan!.records.map(({ target }) => hostRow(root, target.actor)).find(row => row.claim?.id === claimId)!;
         assert.equal(row.claim?.epoch, epoch);
         assert.equal(row.recoveryRevision, expectedRecoveryRevision);
         if (request.body.observation === "bound") assert.equal(request.body.executionIdentityDigest, row.executionIdentityDigest);

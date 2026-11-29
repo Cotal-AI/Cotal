@@ -13,6 +13,7 @@ import { makeManagerHolderLivenessProbe } from "./holder-liveness.js";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
 import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
+import { withTimeout } from "./manager-timeout.js";
 import { GateReconcileRefused, reconcileEndpointGate } from "./reconcile-gate.js";
 import { RunHosting } from "./run-hosting.js";
 import { hostMachine } from "./status-and-models.js";
@@ -495,13 +496,8 @@ export class ManagerBoot {
     // rides the serve grant's epoch + the family-staged session-ledger cred), on its own standing
     // connection disjoint from both the serve and goal-writer creds.
     await this.parts.servePlane.startSessionPlane();
-    if (this.remoteAuthority?.delegatedRecovery && this.config.execution === "runtime") {
-      this.state.delegatedRecoveryReady = await this.parts.preservation.adoptDelegatedAgents().catch((error) => {
-        console.error(`! delegated recovery could not finish: ${rejectionText(error)}. New launches remain held.`);
-        return false;
-      });
-      if (!this.state.delegatedRecoveryReady || this.staticLifecycle.stopping) return;
-    }
+    if (this.remoteAuthority?.delegatedRecovery && this.config.execution === "runtime") await this.recoverDelegatedAtBoot();
+    if (this.staticLifecycle.stopping) return;
     // Reconcile any accepted-but-unterminal goals inherited from a predecessor
     // BEFORE spawn-as-action begins accepting (the goalReconcileDone gate) — a fresh incarnation
     // never drops a goal a dead predecessor accepted. Never fatal; the gate opens either way.
@@ -563,6 +559,42 @@ export class ManagerBoot {
     // membership registry, and serves the runtime durable join/leave/list ops (on `ctl.delivery`). The
     // manager records each agent's read ACL at spawn (`commitAcl`, in provisionAgent) so the daemon can
     // re-authorize it; that is the only Plane-3 state the manager touches, and it rides minting.
+  }
+
+  private async recoverDelegatedAtBoot(): Promise<void> {
+    const signal = this.config.shutdownReadiness.signal;
+    let lastFailure: string | undefined;
+    const recover = async () => {
+      try {
+        this.state.delegatedRecoveryReady = await this.parts.preservation.adoptDelegatedAgents();
+        lastFailure = undefined;
+      } catch (error) {
+        const failure = rejectionText(error);
+        if (!signal.aborted && failure !== lastFailure)
+          console.error(`! Delegated recovery could not finish: ${failure}. The Manager will retry; only new delegated intents are blocked.`);
+        lastFailure = failure;
+      }
+    };
+    const attempt = async () => {
+      await recover();
+      if (!signal.aborted && this.parts.goalWriter.goalReconcileDone) await this.parts.goalWriter.reconcileDeferredRecoveryGoals();
+    };
+    const schedule = (delay: number) => {
+      if (signal.aborted || this.state.delegatedRecoveryReady) return;
+      const cancel = () => clearTimeout(timer);
+      const timer = setTimeout(() => {
+        signal.removeEventListener("abort", cancel);
+        if (signal.aborted) return;
+        void attempt().catch((error) => console.error(`! Deferred goal reconciliation failed: ${rejectionText(error)}`))
+          .finally(() => schedule(Math.min(delay * 2, 30_000)));
+      }, delay);
+      timer.unref();
+      signal.addEventListener("abort", cancel, { once: true });
+    };
+    const initial = attempt().finally(() => schedule(1_000));
+    // A large inventory must not serialize unrelated startup behind per-member timeouts.
+    await withTimeout(initial, 10_000, "the initial delegated recovery scan is still in progress")
+      .catch((error) => { if (!signal.aborted) console.error(`! ${rejectionText(error)}. Unrelated startup will continue.`); });
   }
 
   /** Complete a crashed predecessor's FROZEN registration gate before this incarnation starts a

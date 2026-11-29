@@ -17,6 +17,7 @@ import type { ManagedAgent } from "./seat-types.js";
 import { ownedBySibling } from "./static-lifecycle.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
+import { recoveryHoldRefusal } from "./delegated-recovery.js";
 
 /** Scope written by local user-mode provisioning from the persona capabilities. */
 export function localUserAgentScope(capabilities: readonly string[] = []): string[] {
@@ -675,6 +676,11 @@ export class PreservedResume {
     const entries: ManagerResumeAgent[] = [];
     const heldReplies: ManagerResumeResult["agents"] = [];
     for (const entry of inventory) {
+      const recovering = this.state.delegatedRecoveryHolds?.get(entry.name);
+      if (recovering) {
+        heldReplies.push({ name: entry.name, reply: { ok: false, code: "unavailable", error: recoveryHoldRefusal(recovering) } });
+        continue;
+      }
       try {
         checkSeatRecordLaunch(this.config.workspaceRoot, this.config.space, entry.name, entry.identity.lifecycleUid);
         entries.push(entry);
@@ -936,6 +942,8 @@ export class PreservedResume {
         return { ok: false, error: `retained agent ${entry.name} requires runtime "${entry.launch.runtime}", which this manager cannot resolve` };
       const nameErr = this.nameError(entry.name);
       if (nameErr) return { ok: false, error: nameErr };
+      const recovering = this.state.delegatedRecoveryHolds?.get(entry.name);
+      if (recovering) return { ok: false, code: "unavailable", error: recoveryHoldRefusal(recovering) };
       if (this.agents.has(entry.name) || (!batchReserved && this.namesCapacity.isReserved(entry.name)))
         return { ok: false, error: `retained agent "${entry.name}" is already managed or reserved; same-principal resume never auto-numbers` };
       const occupancy = batchReserved ? undefined : this.occupancy();

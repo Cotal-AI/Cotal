@@ -919,6 +919,7 @@ export class Manager {
   protected executionRefusal(): string {
     return EXECUTION_NONE_REFUSAL;
   }
+
   /** A defensive last barrier, not a substitute Runtime. Entry admission runs before effects. */
   protected get requiredRuntime(): Runtime {
     if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal());
@@ -1093,6 +1094,8 @@ export class Manager {
   protected executionRecordPath(instanceId: string): string {
     return join(this.config.workspaceRoot, ".cotal", `manager-execution.${spaceKey(this.config.space)}.${instanceId}.json`);
   }
+
+
   /** The delivery shard whose lease names the process that reloads the standing credentials.
    *  Delivery is single-shard today and the endpoint's own responder reads row 0; naming it here
    *  keeps the manager's binding check and that reply arguing about the same row. */
@@ -1189,6 +1192,8 @@ export class Manager {
 
   /** {@link Preservation.isProcessBoundSeat}. */
   protected isProcessBoundSeat(...args: Parameters<Preservation["isProcessBoundSeat"]>): ReturnType<Preservation["isProcessBoundSeat"]> { return this.preservationComponent.isProcessBoundSeat(...args); }
+
+
 
   private async stopRetainedAgentsOnExit(): Promise<void> {
     const managed = [...this.agents.values()];
@@ -1795,8 +1800,8 @@ export class Manager {
    *  ledger (own-children despawn + reap-on-parent-exit). */
   async startAgent(opts: StartAgentOpts, spawner?: string, hooks?: SpawnHooks, authenticatedCaller?: EpCaller): Promise<ControlReply> {
     if (this.execution === "none") return { ok: false, error: this.executionRefusal() };
-    if (this.config.remoteAuthority?.delegatedRecovery && !this.startState.delegatedRecoveryReady)
-      return { ok: false, code: "unavailable", error: "the manager has not completed delegated agent recovery; new launches are held" };
+    if (opts.delegatedIntent && this.config.remoteAuthority?.delegatedRecovery && !this.startState.delegatedRecoveryReady)
+      return { ok: false, code: "unavailable", error: "delegated launch admission is held while the Manager retries recovery. Retry this intent after recovery completes." };
     const release = this.beginLifecycle();
     if (!release) return { ok: false, error: this.maintenanceError() };
     try {

@@ -5,7 +5,7 @@ import { agentFilePath, chatStream, checkEventStartup, controlReplyFromThrown, c
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, isTrustedProject, materializeSecretToFile, mergeLaunchOptions, retainConnectorSeat } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
 import { CHAT_ALIAS_PREFIX } from "./chat-session.js";
-import { delegatedLaunchPlan } from "./delegated-recovery.js";
+import { delegatedLaunchPlan, recoveryHoldRefusal } from "./delegated-recovery.js";
 import { readContinuityAssignment, writeInlineSnapshot } from "./launch.js";
 import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
@@ -521,14 +521,9 @@ export class SeatStart {
     // outstanding. All the teardown ops are idempotent, and the rail request is single-flighted.
     if (this.staticLifecycle.isReconciling(identityName))
       return { ok: false, error: `the name "${identityName}" is still reconciling at manager startup; its prior lifecycle terminal owns this alias until it completes. Retry shortly.` };
-    const held = this.retirement.held(identityName);
+    const held = this.spawnAliasHold(identityName, hooks);
     if (held !== undefined) {
-      hooks?.onEffect?.();
-      void this.retirement.deprovision(held.target).catch(() => {});
-      const err = lifecycleBlocked("failed-precondition",
-        `the name "${identityName}" is reserved pending retirement: its previous agent's despawn started that lifecycle's teardown (footprint + standing-authority revoke + auth-side retirement), and the name frees only when all of it completes${held.lastError !== undefined ? ` (last attempt: ${held.lastError})` : ""}. NEXT: wait a moment and retry this spawn (retrying re-drives the whole teardown), or pick another name.`,
-        { blockedOp: "retirement", opId: held.opId, remedy: "retry" });
-      return { ok: false, error: renderLifecycleBlocked(err.message, err), details: err.details };
+      return held;
     }
     // A manifest `continuity: exact` agent reopens the session this manager last bound to its
     // declared name. Refused before any reserve or mint when the connector cannot reopen an exact
@@ -1254,5 +1249,18 @@ export class SeatStart {
     this.stopAndTrack(managed, "supervise-record-failed");
     await hooks?.onOutcome?.({ kind: "failed", data: { error: detail } });
     return { ok: false, error: detail };
+  }
+
+  private spawnAliasHold(name: string, hooks?: SpawnHooks): ControlReply | undefined {
+    const recovering = this.state.delegatedRecoveryHolds?.get(name);
+    if (recovering) return { ok: false, code: "unavailable", error: recoveryHoldRefusal(recovering) };
+    const held = this.retirement.held(name);
+    if (!held) return;
+    hooks?.onEffect?.();
+    void this.retirement.deprovision(held.target).catch(() => {});
+    const err = lifecycleBlocked("failed-precondition",
+      `the name "${name}" is reserved pending retirement: its previous agent's despawn started that lifecycle's teardown (footprint + standing-authority revoke + auth-side retirement), and the name frees only when all of it completes${held.lastError !== undefined ? ` (last attempt: ${held.lastError})` : ""}. NEXT: wait a moment and retry this spawn (retrying re-drives the whole teardown), or pick another name.`,
+      { blockedOp: "retirement", opId: held.opId, remedy: "retry" });
+    return { ok: false, error: renderLifecycleBlocked(err.message, err), details: err.details };
   }
 }

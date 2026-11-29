@@ -10,6 +10,7 @@ import type { TeardownTarget } from "./retirement.js";
 import type { ManagedAgent } from "./seat-types.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
+import { recoveryHoldRefusal } from "./delegated-recovery.js";
 import type { ManagerParts } from "./manager-parts.js";
 
 /** The stop family of {@link FreeSlotCause}: the causes a manager-initiated stop records. */
@@ -503,7 +504,7 @@ export class SeatStop {
 
   /** Retire one agent this manager launched under a delegated user intent, through the host
    *  (SPEC 13.16). It sends the user's retirement intent for the UID of the running slot or its
-   *  retirement hold, and only on `retired: true` for that exact target stops the slot, shreds the
+   *  retirement or recovery hold, and only on `retired: true` for that exact target stops the slot, shreds the
    *  seat's local secret family and frees the name; every other answer leaves the slot running or
    *  the name held, and a failed shred keeps the name held. It never calls the holder's own prepare
    *  or requester. */
@@ -515,8 +516,9 @@ export class SeatStop {
     try {
       const live = this.agents.get(name);
       const held = live ? undefined : this.retirement.held(name);
-      const principal = live?.delegated ? parsePrincipalKey(live.id) : held?.target.delegated ? held : null;
-      const lifecycleUid = live?.lifecycleUid ?? held?.target.lifecycleUid;
+      const recovery = live ? undefined : this.state.delegatedRecoveryHolds?.get(name)?.target;
+      const principal = live?.delegated ? parsePrincipalKey(live.id) : held?.target.delegated ? held : recovery;
+      const lifecycleUid = live?.lifecycleUid ?? held?.target.lifecycleUid ?? recovery?.lifecycleUid;
       if (!principal || !lifecycleUid) return { ok: false, error: `no agent named "${name}" was launched on this manager under a delegated user intent` };
       const target = { owner: principal.owner, actor: principal.actor, lifecycleUid };
       try {
@@ -534,6 +536,15 @@ export class SeatStop {
       }
       // The host's retirement closed this UID's provider handle before its barrier, so the stop only
       // reaps the slot, and its hold clears with the confirmation.
+      const recoveryHold = this.state.delegatedRecoveryHolds?.get(name);
+      if (recoveryHold?.target.lifecycleUid === target.lifecycleUid) {
+        // Now there is real retirement evidence. Fence a rebind already in flight and keep the
+        // alias reserved through local cleanup, even if the next scan sees a terminal record.
+        const { owner, actor, lifecycleUid } = target;
+        this.retirement.hold(name, { owner, actor, opId: managedRetirementOpId(lifecycleUid), startedAt: Date.now(),
+          target: { id: principalKey(owner, actor).key, name, lifecycleUid, userOwner: owner, delegated: true } });
+        this.state.delegatedRecoveryHolds?.delete(name);
+      }
       const slot = this.agents.get(name);
       if (slot?.lifecycleUid === target.lifecycleUid) await this.despawnAuthorized(slot, true, false, `delegated retirement ${intentId}`);
       // The host owns the grant and the footprint, but the secret family enrollUserAgent wrote here
@@ -602,6 +613,9 @@ export class SeatStop {
           ? `the caller's lifecycle ${a.lifecycleUid} is terminalizing; control is refused from the first terminal step`
           : undefined;
     }
+    const principal = parsePrincipalKey(caller);
+    const hold = principal && this.state.delegatedRecoveryHolds?.get(principal.actor);
+    if (hold && hold.target.owner === principal?.owner) return recoveryHoldRefusal(hold);
     return this.retirement.membershipRefusal(caller);
   }
 

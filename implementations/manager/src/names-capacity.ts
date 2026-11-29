@@ -158,7 +158,7 @@ export class NamesCapacity {
    *  reserves/manages/retires it OR a roster-live occupant already holds it. Pass a pre-built
    *  {@link liveRosterNames} set when checking many names in one allocation. */
   nameInUse(name: string, live: Set<string> = this.liveRosterNames()): boolean {
-    return this.deps.hasAgent(name) || this.reserved.has(name) || this.deps.hasRetirementHold(name) || live.has(name);
+    return this.deps.hasAgent(name) || this.reserved.has(name) || this.deps.hasRetirementHold(name) || this.state.delegatedRecoveryHolds?.has(name) === true || live.has(name);
   }
 
   /** First free name in the series `base`, `base_2`, `base_3`, … - checked against live slots,
