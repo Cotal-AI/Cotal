@@ -77,7 +77,7 @@ import {
   isReachable, createSpaceAuth, serverConfig, setupSpaceStreams, mintCreds, newIdentity,
   mintLifecycleUid, standaloneConnectOpts, principalKey, DEV_OWNER,
   epCall, EpEnvelopeError, resolveService, invokeCommand, registry,
-  type Connector, type EpCaller, type LaunchOpts, type LaunchSpec,
+  type Connector, type EpCaller, type LaunchOpts, type LaunchSpec, type Presence,
 } from "@cotal-ai/core";
 import { authDir, saveSpaceAuth, recordMesh } from "@cotal-ai/workspace";
 import { Manager } from "../src/manager.js";
@@ -193,9 +193,10 @@ type PrivHandle = { status: () => "running" | "exited"; kind: string; write?: (d
 const M = mgr as unknown as {
   managerInstanceId: string;
   agents: Map<string, { id: string; lifecycleUid: string; handle: PrivHandle }>;
+  ep: { getRoster(): Presence[] };
 };
 
-type Call = (c: string, a?: Record<string, unknown>, t?: { actor: string; lifecycleUid: string }) => Promise<{ reply: { ok: boolean; data?: unknown; error?: { code?: string; message?: string; outcome?: string } } }>;
+type Call = (c: string, a?: Record<string, unknown>, t?: { actor: string; lifecycleUid: string }) => Promise<{ reply: { ok: boolean; data?: unknown; error?: { code?: string; message?: string; outcome?: string; details?: { kind: string }[] } } }>;
 
 /** `spawn` is an ACTION: its reply is the acceptance, returned before the child is live. Poll `ps`
  *  for the allocated row, which carries the id + lifecycle uid a targeted call needs. */
@@ -313,6 +314,23 @@ try {
     sinkBytes(typist.name).length === 0, sinkBytes(typist.name).toString("hex"));
   check("...and the child has announced its tty is in RAW mode with a reader attached, so a keystroke can be graded at all",
     existsSync(readyFor(typist.name)), readyFor(typist.name));
+
+  {
+    const roster = M.ep.getRoster;
+    const address = { actor: typist.id, lifecycleUid: typist.lifecycleUid };
+    const id = principalKey(DEV_OWNER, typist.id).key;
+    const row: Presence = { card: { id, name: typist.name, kind: "agent" }, status: "asleep", ts: Date.now(), lifecycleUid: typist.lifecycleUid };
+    M.ep.getRoster = () => [row, ...roster.call(M.ep).filter(peer => peer.card.id !== id)];
+    try {
+      const r = await A.call("input", { text: "must not type" }, address);
+      check("authorized input to an exact sleeper refuses before writing",
+        !r.reply.ok && r.reply.error?.code === "failed-precondition" && r.reply.error.outcome === "not-executed"
+        && r.reply.error.details?.some(d => d.kind === "ai.cotal.manager.agent-asleep" && "code" in d && d.code === "L4030") === true, r.reply);
+      check("the exact sleeper's terminal received no bytes", sinkBytes(typist.name).length === 0);
+    } finally {
+      M.ep.getRoster = roster;
+    }
+  }
 
   console.log("\n2. owner reach: the spawner types into its OWN seat and the exact bytes reach the child");
   {
@@ -757,9 +775,8 @@ try {
 // entirely (the #1649 guards) leaves 29 passed, 0 failed, exit 0 - measured, not supposed. The
 // tally has nothing to compare itself against, so a refactor that skips a block removes the
 // evidence without removing the green. Bumping this number is the deliberate edit that makes such
-// a drop impossible to miss. The count is read BEFORE this cell is tallied, so it is the number of
-// preceding cells (46), not 47.
-const EXPECTED_CELLS = 46;
+// a drop impossible to miss. The count is read before this cell is tallied.
+const EXPECTED_CELLS = 48;
 check(`every cell ran (a silently skipped cell must not read as green): expected ${EXPECTED_CELLS}`,
   pass + fail === EXPECTED_CELLS, { ran: pass + fail, expected: EXPECTED_CELLS });
 

@@ -7,8 +7,9 @@
  *  no-op. Shared registry and credential cleanup follow only a complete confirmed stop. Nothing
  *  outside the recorded members is touched. The whole apply holds the root's maintenance lock. */
 import { displayCmd } from "../lib/self-exec.js";
+import { reportKeptStopSeatRecords } from "../lib/held-seat-records.js";
 import { accessSync, constants, lstatSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import * as prompts from "../lib/prompts.js";
 import { CotalEndpoint, DEFAULT_SPACE, deliveryLeaseHolderFor, MANAGER_START_PAYLOAD_FLOOR, mintCreds, newIdentity, type ParsedArgs } from "@cotal-ai/core";
@@ -61,13 +62,24 @@ export function stackRootElsewhere(space: string, root: string): string | undefi
 }
 
 /** The same `down`, without `--space`, for a refusal that names the folder to run it from. */
-export const sameDown = (values: ParsedArgs["values"]): string =>
-  [`${displayCmd()} down`, ...["dry-run", "with-agents", "preserve-state", "yes"].filter((flag) => values[flag] === true).map((flag) => `--${flag}`)].join(" ");
+export const sameDown = (values: ParsedArgs["values"], fromAnyFolder = false): string =>
+  [`${displayCmd({ fromAnyFolder })} down`, ...["dry-run", "with-agents", "preserve-state", "yes"].filter((flag) => values[flag] === true).map((flag) => `--${flag}`)].join(" ");
 
 /** A preview can keep its output format at either a legacy or controller stack's root. */
 export function downInOwningRoot(root: string | undefined, values: ParsedArgs["values"]): string {
   const mode = values["dry-run"] === true ? presentationOf(values) : "rich";
-  const retry = sameDown(values) + (mode === "rich" ? "" : ` --${mode}`);
+  const { "store-dir": store, "session-store": sessions } = values as { "store-dir"?: string; "session-store"?: string[] };
+  const words = [sameDown(values, store !== undefined || Boolean(sessions?.length))];
+  for (const [flag, paths] of [["store-dir", store === undefined ? [] : [store]], ["session-store", sessions ?? []]] as const) {
+    for (const path of paths) {
+      const absolute = path && resolve(path);
+      const word = oneLine(absolute) !== absolute ? undefined : process.platform === "win32" ? windowsShellWord(absolute) : shellWord(absolute);
+      if (word === undefined) return "verify the original project folder and repeat the request there with the same store selections as absolute paths; this path cannot be shown in a copyable command";
+      words.push(`--${flag}=${word}`);
+    }
+  }
+  if (mode !== "rich") words.push(`--${mode}`);
+  const retry = words.join(" ");
   if (root === undefined) return `run ${codeSpan(retry)} in the project that started the stack`;
   return blockedDownRootRemedy(root, retry) ?? `run ${codeSpan(retry)} from ${root}`;
 }
@@ -232,7 +244,7 @@ function scopedStackCommand(command: string, space: string, values: ParsedArgs["
 function scopeRefusals(journal: StackJournal, values: ParsedArgs["values"]): string | undefined {
   const maintenance = stackMaintenanceFence(journal.root, journal);
   if (maintenance.fenced) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "this root retains a maintenance attempt; the controller stack was not stopped under it", { target: { root: journal.root } });
-  stackScopeRefusals(journal, `${scopedStackCommand(sameDown(values), journal.space, values)} from this stack's project folder`);
+  stackScopeRefusals(journal, `${scopedStackCommand(sameDown(values), journal.space, values)} from this stack's project folder`, { presentation: presentationOf(values) });
   return maintenance.admittedRestore;
 }
 
@@ -699,6 +711,7 @@ async function applyStackStop(root: string, values: ParsedArgs["values"], presen
       const stopped = await stopProcessService(member.definition, current, holds, { plan: role === "manager" ? member.native : undefined, withAgents: role === "manager" && withAgents }, { plan: kernel });
       mark(role, { state: stopped.noOp ? "already-stopped" : "stopped" });
       if (!stopped.noOp) changed.push(instanceProjection(stopped.instance));
+      if (role === "manager" && withAgents && !stopped.noOp && "nativeStop" in stopped && stopped.nativeStop?.nativeStop === "returned") reportKeptStopSeatRecords(target, member.native?.subjects ?? []);
       const stop = stopped.instance.record.value.processStop;
       if (!stopped.noOp && stop?.signal === "SIGKILL") killed.push({ role, instanceId: stopped.instance.record.value.instanceId, pid: stop.process.pid });
       if (role === "delivery" && !stopped.noOp) deliveryLease = await deliveryLeaseAfterStop(journal.root, journal.space, journal.server);

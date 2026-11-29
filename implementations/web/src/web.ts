@@ -839,7 +839,7 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
     }
     // Post as the operator: a message to one channel, or a DM to one roster member.
     if (path === "/api/send" && req.method === "POST") {
-      const answer = await sendAsOperator(post, poster, (id) => ep.getRoster().some((p) => p.card.id === id), () => readBody(req));
+      const answer = await sendAsOperator(post, poster, (id) => ep.getRoster().find((p) => p.card.id === id), () => readBody(req));
       return json(res, answer.body, answer.status);
     }
 

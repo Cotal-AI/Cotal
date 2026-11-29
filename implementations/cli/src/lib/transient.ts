@@ -104,7 +104,7 @@ export async function openTransient(
   values: ConnectValues,
   name: string,
   opts: { throwOnRefusal?: boolean; senderActor?: string; watch?: boolean; presenceOnly?: boolean; report?: (level: "error" | "warning", e: Error) => void } = {},
-): Promise<{ ep: CotalEndpoint; space: string; connection: Connection }> {
+): Promise<{ ep: CotalEndpoint; space: string; connection: Connection; readOnce: boolean }> {
   const conn = opts.throwOnRefusal ? await connectOrThrow(values, "operator", { operatorActor: opts.senderActor }) : await resolveConnect(values);
   // Match the principal just minted by this connection's account signer, never a launch identity.
   // Raw credentials and user-mode retain their existing path.
@@ -172,7 +172,7 @@ export async function openTransient(
     if (once && noResponders(e)) throw await chatStreamGoneAt(conn) ? streamsAbsent(conn) : jetStreamUnanswered(conn);
     throw e;
   }
-  return { ep, space: conn.space, connection: conn };
+  return { ep, space: conn.space, connection: conn, readOnce: once };
 }
 
 /** A failure after the transient endpoint's connection opened, which is not a refused or timed-out

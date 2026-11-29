@@ -24,6 +24,7 @@ import {
   preparedNeverStarted,
   preparedSpaceAt,
   presentationOf,
+  processStopped,
   projectRootProblem,
   resolveSeatControlTarget,
   targetFlags,
@@ -58,7 +59,7 @@ import { completingFlagValue } from "../lib/completion.js";
 import { displayCmd } from "../lib/self-exec.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { targetWords } from "../lib/confirmation-required.js";
-import { legacyBrokerPidfileBlock, runningStackManagerPid, stackManagerAbsent, stackManagerStarting, unusableStackJournal } from "../lib/stack-journal.js";
+import { legacyBrokerPidfileBlock, readStackJournal, runningStackManagerPid, stackManagerAbsent, stackManagerStarting, unusableStackJournal } from "../lib/stack-journal.js";
 import { connectorHarnesses, defaultLaunchBlock } from "../lib/status.js";
 import { defaultPersonaPin, directPersonaPath } from "../lib/spawn-defaults.js";
 import { channelSeedRestartBlock } from "../lib/channel-seed.js";
@@ -142,7 +143,7 @@ export function managedTarget(args: ParsedArgs, operation: "stop" | "attach", al
     try { mode = resolveMeshTarget(process.cwd(), { space: typeof v.space === "string" ? v.space : undefined, server: typeof server === "string" ? server : undefined, readOnly: true }).mode; }
     catch { /* an unresolved target does not establish support for manager names or hosts */ }
     if (mode !== "user") {
-      const roster = codeSpan(onRerun("cotal ps", v));
+      const roster = codeSpan(rosterCommand(v));
       const retry = codeSpan(onRerun(`${verb} <name> --on <instance>`, v, options));
       throw new CommandFailure("refused", "USAGE_INVALID", `--on ${JSON.stringify(on)} is not a valid manager instance id. A manager's name or host is taken only on a user-auth mesh`, { remedy: `run ${roster}, then ${retry}`, selfContained: true });
     }
@@ -157,7 +158,7 @@ export function managedTarget(args: ParsedArgs, operation: "stop" | "attach", al
   }
   if (name !== undefined && /[\u0000-\u001f\u007f]/u.test(name)) throw new CommandFailure("refused", "USAGE_INVALID", "the agent name contains terminal control characters");
   if (!name?.trim()) {
-    const roster = codeSpan(onRerun("cotal ps", v));
+    const roster = codeSpan(rosterCommand(v, pin));
     const retry = codeSpan(onRerun(`${verb} <name>`, v, [...pin, ...options]));
     throw new CommandFailure("refused", "USAGE_INVALID", `name the agent to ${operation}`, { remedy: `run ${roster}, then ${retry}` });
   }
@@ -346,7 +347,7 @@ async function pinForTarget(v: FlagValues<typeof stopFlags>, verb: string, rest:
   const named = onRemedyVerb(verb, v, rest);
   const on = await managerPin(v, named);
   if (on !== undefined) return { instanceId: on };
-  const loc = await locateSeat(cliControl, v, String(v.name), { onRefusal: options.onRefusal });
+  const loc = await locateSeat(cliControl, v, String(v.name), { onRefusal: options.onRefusal, freshRelay: verb === "cotal input" });
   if (loc.kind === "pin") return { instanceId: loc.instanceId, expectedSeat: loc.expectedSeat };
   if (loc.kind === "unpinned") return {};
   // Refused before anything is sent, as `ps` refuses, rather than after a describe no manager can answer.
@@ -978,7 +979,7 @@ export async function readSeats(v: ConnectFlags & FlagValues<typeof psFlags>, co
       const { root, space } = e.details;
       const sameServer = v.server === undefined || (typeof space === "string" && stoppedStack(root, space, v.server) !== undefined);
       const store = sameServer ? rootStoreProblem(root) : undefined;
-      if (store) throw new CommandFailure("refused", "PERMISSION_DENIED", store.message, { target: { space: space ?? null, root }, remedy: store.remedy });
+      if (store) throw localDiagnostic(new CommandFailure("refused", "PERMISSION_DENIED", store.message, { target: { space: space ?? null, root }, remedy: store.remedy }));
     }
     if (isConnectRefusal(e) && e.code === "TARGET_UNAVAILABLE" && typeof e.target?.root === "string") {
       const { root, space } = e.target;
@@ -988,7 +989,7 @@ export async function readSeats(v: ConnectFlags & FlagValues<typeof psFlags>, co
         ? entry.root === root && brokerUrlKey(entry.server) === brokerUrlKey(v.server)
         : stopped && typeof space === "string" && stoppedStack(root, space, v.server) !== undefined);
       const store = sameServer && (stopped || entry?.origin === "up") ? rootStoreProblem(root) : undefined;
-      if (store) throw new CommandFailure("refused", "PERMISSION_DENIED", store.message, { target: e.target, remedy: store.remedy });
+      if (store) throw localDiagnostic(new CommandFailure("refused", "PERMISSION_DENIED", store.message, { target: e.target, remedy: store.remedy }));
     }
     if (isConnectRefusal(e) && e.code === "TARGET_UNAVAILABLE" && e.target?.root === undefined && v.space !== undefined && v.server !== undefined) {
       // The explicit broker did not answer. Check the named local stack's retained address without dialing again.
@@ -997,7 +998,7 @@ export async function readSeats(v: ConnectFlags & FlagValues<typeof psFlags>, co
       if (isWorkspaceTargetError(local) && local.code === "not-started" && local.details.lastRun && local.details.root !== undefined
         && local.details.server !== undefined && brokerUrlKey(local.details.server) === brokerUrlKey(v.server)) {
         const store = rootStoreProblem(local.details.root);
-        if (store) throw new CommandFailure("refused", "PERMISSION_DENIED", store.message, { target: e.target, remedy: store.remedy });
+        if (store) throw localDiagnostic(new CommandFailure("refused", "PERMISSION_DENIED", store.message, { target: e.target, remedy: store.remedy }));
       }
     }
     // The exchange refused to pick one of your several live managers and named them, so each is
@@ -1046,6 +1047,16 @@ export async function readSeats(v: ConnectFlags & FlagValues<typeof psFlags>, co
   return seatCensus(target, scatter.instances, command, t.mode, v);
 }
 
+/** Local Manager state can explain a failed roster read only at that stack's broker. */
+function stackAtRosterBroker(root: string, space: string, server: string): boolean {
+  try {
+    const stack = readStackJournal(root)?.journal;
+    if (stack) return stack.space === space && brokerUrlKey(stack.server) === brokerUrlKey(server);
+    const entry = findMesh(space);
+    return !!entry && entry.origin !== "manual" && entry.origin !== "catalog" && canonicalRoot(entry.root) === canonicalRoot(root) && brokerUrlKey(entry.server) === brokerUrlKey(server);
+  } catch { return false; }
+}
+
 /** Classify a failed `ps` / `slots` scatter against this root's local stack state without
  *  mistaking an unanswered registered standalone manager for an absent stack manager. */
 export function throwScatterFailure(
@@ -1059,16 +1070,21 @@ export function throwScatterFailure(
   // a known boundary with a remedy; the registry's own failure stays the cause. So is a registry
   // that still lists that manager after its process died: no manager answered the read. While an
   // `up` is still starting that manager, the answer is to wait for it, not to start another.
-  if ((scatter.code === "failed-precondition" || scatter.unanswered === true) && t.root !== undefined) {
+  if ((scatter.code === "failed-precondition" || scatter.unanswered === true) && t.root !== undefined && stackAtRosterBroker(t.root, t.space, t.server)) {
     const native = { code: scatter.code, ...(scatter.error ? { detail: scatter.error } : {}) };
     if (stackManagerStarting(t.root, t.space))
       throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the stack's manager is starting, so it has no managed agents to list yet", { target, native, remedy: `run ${psRerun(v, command === "slots")} again once \`cotal up\` reports the manager started` });
     if (stackManagerAbsent(t.root, t.space, { unanswered: scatter.unanswered === true }))
       throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "no manager is running for this space, so it has no managed agents to list", { target, native, remedy: psManagerStartRemedy(t) });
+    const silentPid = scatter.unanswered === true ? runningStackManagerPid(t.root, t.space) : undefined;
+    if (silentPid !== undefined) {
+      const suspended = processStopped(silentPid);
+      throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `this space's stack manager (pid ${silentPid}) is ${suspended ? "suspended" : "running"} but did not answer, so no agents were listed`, {
+        target, native,
+        remedy: suspended ? `when ready to resume it, use kill -CONT ${silentPid} and retry the read` : `if it stays unresponsive, end that process with kill -KILL ${silentPid}; then bare \`cotal up\` starts the manager again`,
+      });
+    }
   }
-  const silentPid = scatter.unanswered === true && t.root !== undefined ? runningStackManagerPid(t.root, t.space) : undefined;
-  if (silentPid !== undefined)
-    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `this space's stack manager (pid ${silentPid}) is running but did not answer, so no agents were listed`, { target, native: { code: scatter.code, ...(scatter.error ? { detail: scatter.error } : {}) }, remedy: `if it stays unresponsive, end that process with kill -KILL ${silentPid}; then bare \`cotal up\` starts the manager again` });
   // Anywhere else, a registry that was read and lists no live manager is the same boundary: no
   // manager was asked. It is not proof that no manager process runs, since one that is starting or
   // cannot register is not listed, so the refusal says only what the registry showed.
@@ -1091,7 +1107,7 @@ function psManagerStartRemedy(t: { root?: string; space: string; server: string 
 /** A census from the slots of a scatter: each answered instance's rows as it returned them, every
  *  instance's answer, a warning for each one that did not return its rows, and the partial notice
  *  when any did not. */
-function seatCensus(target: SeatCensus["target"], slots: readonly ScatterInstanceReply[], command: "ps" | "slots", mode: string | undefined, flags: ConnectFlags): SeatCensus {
+function seatCensus(target: SeatCensus["target"], slots: readonly ScatterInstanceReply[], command: "ps" | "slots", mode: string | undefined, flags: FlagValues<typeof psFlags>): SeatCensus {
   // Stable ordering: reachable instances first, then by instance id.
   const instances = [...slots].sort(
     (a, b) => Number(b.reachable) - Number(a.reachable) || a.instanceId.localeCompare(b.instanceId),
@@ -1132,6 +1148,7 @@ function seatCensus(target: SeatCensus["target"], slots: readonly ScatterInstanc
   const unread = managers.filter((m) => m.state !== "answered").length;
   const silent = managers.filter((m) => m.state === "silent").map((m) => m.instanceId);
   const kind = command === "slots" ? "slots" : "seats";
+  const pinnedRead = unread ? psCommand({ ...flags, on: "<instance>" }, command === "slots") : undefined;
   const partial = unread
     ? {
         message: `Incomplete manager census: ${unread} of ${managers.length} instances did not return ${kind}. Rows above are partial, not a complete list.`,
@@ -1139,7 +1156,7 @@ function seatCensus(target: SeatCensus["target"], slots: readonly ScatterInstanc
           ? `Managers in this space serve different ps contracts. ${mismatches.join("; ")}. Align the manager versions and retry.`
           : target.scope === "your-managers" && silent.length
             ? silentManagersNext(silent, target.space)
-            : `retry, or read one manager with ${codeSpan(onRerun("cotal ps --on <instance>", flags, command === "slots" ? ["--slots"] : []))}`,
+            : pinnedRead ? `retry, or read one manager with ${codeSpan(pinnedRead)}` : "retry, or add --on <instance> to the original read to ask one manager",
       }
     : undefined;
   return { target, items, managers, warnings, rowsOf, mode, ...(partial ? { partial } : {}) };

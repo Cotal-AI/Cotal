@@ -20,23 +20,28 @@ try {
     check("restoring read access recovers the intact inventory", original.equals(readFileSync(path)) && cotal(cfg, ["version", "--json"]).status === 0);
   }
   // ── 4. corrupt manifest with connectors still on disk → --repair rebuilds (not "kept removed") ────
-  for (const args of [["ext", "seed", "--repair"], ["ext", "--repair", "seed"]]) {
+  for (const { args, damaged } of [
+    { args: ["ext", "seed", "--repair"], damaged: "{ broken" },
+    { args: ["ext", "--repair", "seed"], damaged: JSON.stringify({ extensions: [{ pkg: "example-extension", commands: [] }] }) },
+    { args: ["ext", "seed", "--repair"], damaged: Buffer.from('{"extensions":[{"pkg":"damaged-\xff","version":"1.0.0","commands":[]}]}', "latin1") },
+  ]) {
     const cfg = track(freshCfg());
     listNames(cfg);
-    writeFileSync(manifestPath(cfg), "{ broken");
+    const bytes = typeof damaged === "string" ? Buffer.from(damaged) : damaged;
+    writeFileSync(manifestPath(cfg), bytes);
     for (const refused of [["ext", "list", "--plain"], ["ext", "add", "@cotal-ai/tmux"]]) {
       const result = cotal(cfg, refused);
       check(`${refused.join(" ")} names the preserving repair command`, result.status === 1 && result.stdout === "" &&
         result.stderr.includes(manifestPath(cfg)) && /run `cotal ext seed --repair` to preserve the damaged file/.test(result.stderr) &&
-        readFileSync(manifestPath(cfg), "utf8") === "{ broken", result.stderr);
+        readFileSync(manifestPath(cfg)).equals(bytes), result.stderr);
     }
     const rep = cotal(cfg, args);
-    const label = args.join(" ");
+    const label = Buffer.isBuffer(damaged) ? "repair of invalid UTF-8" : args.join(" ");
     check(`on-disk rebuild: ${label} exits 0 over a corrupt manifest`, rep.status === 0, rep.stderr);
     check(`on-disk rebuild: ${label} rebuilds connectors still on disk, not reported removed`, listNames(cfg).length === 6);
     const dir = dirname(manifestPath(cfg));
     const quarantined = readdirSync(dir).filter((name) => name.startsWith("extensions.json.corrupt."));
-    check(`on-disk rebuild: ${label} preserves the corrupt manifest in quarantine`, quarantined.length === 1 && readFileSync(join(dir, quarantined[0]!), "utf8") === "{ broken");
+    check(`on-disk rebuild: ${label} preserves the corrupt manifest in quarantine`, quarantined.length === 1 && readFileSync(join(dir, quarantined[0]!)).equals(bytes));
   }
 } finally {
   finishScenario();

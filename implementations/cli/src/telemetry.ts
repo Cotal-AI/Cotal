@@ -21,6 +21,7 @@ import {
   type TelemetryLevel,
   type TelemetrySettings,
 } from "@cotal-ai/workspace";
+import { SERVICE_LOG_QUOTE } from "./lib/private-log.js";
 import { metadataPositionals } from "./lib/command-path.js";
 import { cliVersion, SeedWriterRefusal } from "./seed/paths.js";
 
@@ -89,9 +90,13 @@ export function localDiagnostic<T extends Error>(error: T): T {
 }
 
 export function telemetryErrorText(command: string, error: unknown, flags: readonly string[] = [], subcommand: string | null = null): ErrorText {
+  // Restart and stack commands can wrap the original failure, but the quoted log line stays private.
+  if ((error instanceof Error ? error.message : String(error)).includes(SERVICE_LOG_QUOTE)) return { message: null, stack: null };
   // A pinned input usage error can repeat the terminal text in the original command's retry.
   if (command === "input" && flags.includes("--on") && isCommandFailure(error) && error.code === "USAGE_INVALID") return { message: null, stack: null };
   if (error instanceof Error && (localDiagnostics.has(error) || error instanceof SeedWriterRefusal || error.cause instanceof SeedWriterRefusal)) return { message: null, stack: null };
+  // A preferences validation or read error can include a path and text from the operator's file.
+  if (isCommandFailure(error) && error.target !== null && typeof error.target === "object" && "preferencesFile" in error.target) return { message: null, stack: null };
   // Credential-file refusals name the local file, even after a command restates the connection error.
   if (flags.includes("--creds") && (isConnectRefusal(error) || isCommandFailure(error)) && error.target !== null &&
       typeof error.target === "object" && "path" in error.target && typeof error.target.path === "string") return { message: null, stack: null };
