@@ -325,13 +325,9 @@ pub async fn move_to_applications(app: AppHandle, for_update: Option<bool>, for_
         let destination = PathBuf::from("/Applications/Cotal.app");
         // Reserve the destination exclusively before copying. Never overwrite another installation.
         // Each failure names its own code, so the window shows its own true sentence and step.
-        fs::create_dir(&destination).map_err(|error| match error.kind() {
-            std::io::ErrorKind::AlreadyExists => "MOVE_DESTINATION_EXISTS: Cotal is already in Applications. Quit this copy and open Cotal from Applications.".to_string(),
-            std::io::ErrorKind::PermissionDenied => "MOVE_NOT_PERMITTED: This account can't add apps to Applications. Ask an administrator to install Cotal.".to_string(),
-            _ => "MOVE_COPY_FAILED: Cotal could not be copied to Applications. Try again.".to_string(),
+        crate::presence::copy_into_new(&destination, || {
+            std::process::Command::new("/usr/bin/ditto").arg(&source).arg(&destination).status().is_ok_and(|status| status.success())
         })?;
-        let status = std::process::Command::new("/usr/bin/ditto").arg(&source).arg(&destination).status().map_err(|_| "MOVE_COPY_INCOMPLETE: Cotal could not be copied. A partial copy remains in Applications; remove it in Finder before trying again.".to_string())?;
-        if !status.success() { return Err("MOVE_COPY_INCOMPLETE: Cotal could not be copied. A partial copy remains in Applications; remove it in Finder before trying again.".into()); }
         tauri_plugin_single_instance::destroy(&app);
         // Best effort: without the record the reopened copy just waits for Connect, and the copy
         // already in Applications is never left behind by a failed write here.

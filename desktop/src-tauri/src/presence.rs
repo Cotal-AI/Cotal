@@ -100,6 +100,22 @@ where
     (fresh && !record.space.is_empty()).then_some(record.space)
 }
 
+/// Copy into `destination`, which this call creates exclusively, so another installation is never
+/// replaced. A copy that fails leaves nothing behind: this call made the folder a moment before, so it
+/// removes it, and the next Move works. Only a removal that fails too leaves a partial copy.
+pub fn copy_into_new(destination: &Path, copy: impl FnOnce() -> bool) -> Result<(), String> {
+    std::fs::create_dir(destination).map_err(|error| match error.kind() {
+        std::io::ErrorKind::AlreadyExists => "MOVE_DESTINATION_EXISTS: Cotal is already in Applications. Quit this copy and open Cotal from Applications.".to_string(),
+        std::io::ErrorKind::PermissionDenied => "MOVE_NOT_PERMITTED: This account can't add apps to Applications. Ask an administrator to install Cotal.".to_string(),
+        _ => "MOVE_COPY_FAILED: Cotal could not be copied to Applications. Try again.".to_string(),
+    })?;
+    if copy() { return Ok(()); }
+    match std::fs::remove_dir_all(destination) {
+        Ok(()) => Err("MOVE_COPY_FAILED: Cotal could not be copied to Applications. Try again.".into()),
+        Err(_) => Err("MOVE_COPY_INCOMPLETE: Cotal could not be copied. A partial copy remains in Applications; remove it in Finder before trying again.".into()),
+    }
+}
+
 /// The moved copy is reopened with this exact argument so setup can continue.
 pub fn launched_relocated<I, S>(args: I) -> bool
 where
@@ -296,6 +312,25 @@ mod tests {
         for (bundle, mount, temporary) in rows {
             assert_eq!(temporary_copy(Path::new(bundle), mount), temporary, "{bundle} on {mount:?}");
         }
+    }
+    #[test]
+    fn a_failed_copy_leaves_nothing_so_the_next_move_works() {
+        let root = std::env::temp_dir().join(format!("cotal-move-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let destination = root.join("Cotal.app");
+        // The copy fails partway: it wrote a file, then stopped.
+        let failed = copy_into_new(&destination, || { std::fs::write(destination.join("partial"), b"x").unwrap(); false });
+        assert!(failed.unwrap_err().starts_with("MOVE_COPY_FAILED: "));
+        assert!(!destination.exists(), "the folder this move made is gone");
+        assert_eq!(copy_into_new(&destination, || true), Ok(()), "the next Move succeeds");
+        // An existing installation is never replaced, and its copy never runs.
+        let mut ran = false;
+        let existing = copy_into_new(&destination, || { ran = true; true });
+        assert!(existing.unwrap_err().starts_with("MOVE_DESTINATION_EXISTS: "));
+        assert!(!ran);
+        assert!(destination.is_dir(), "the existing copy is kept");
+        let _ = std::fs::remove_dir_all(&root);
     }
     #[test]
     fn only_setups_move_continues_setup_after_a_reopen() {
