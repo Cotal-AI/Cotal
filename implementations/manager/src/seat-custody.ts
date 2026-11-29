@@ -7,7 +7,7 @@ import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, retainConnectorSe
 import { isCustodialRuntime, requireRuntimeReap, RuntimeReapUnproven, watchProvedExit, type AgentHandle, type Runtime } from "./runtime/index.js";
 import type { RuntimeReference } from "@cotal-ai/core";
 import type { ManagedAgent, ManagerResumeAgent, SupervisedRestart } from "./manager.js";
-import { readSeatRecord, removeReleasedSeatReference, removeSeatRecord, writeSeatRecord, type SeatRecord } from "./resume.js";
+import { checkV2SeatRecordLaunch, HeldSeatRecordError, readSeatRecord, removeReleasedSeatReference, removeSeatRecord, reportHeldSeatRecord, seatRecordPath, writeSeatRecord, type SeatRecord } from "./resume.js";
 import { optInLaunchFields } from "./harness-resolution.js";
 import { casStaticSlot, readStaticSlot } from "./static-lifecycle.js";
 import { RESTART_WORK_EXIT_MS, withTimeout } from "./manager-timeout.js";
@@ -172,6 +172,10 @@ export class SeatCustody {
     try {
       this.recordSeat(a);
     } catch (error) {
+      if (error instanceof HeldSeatRecordError) {
+        reportHeldSeatRecord(this.state, error);
+        return;
+      }
       console.error(`! ${a.name}: its seat record could not be updated (${rejectionText(error)}); a manager restart now retires it`);
       this.dropSeatRecord(a);
     }
@@ -182,24 +186,39 @@ export class SeatCustody {
       removeSeatRecord(this.config.workspaceRoot, this.config.space, a.name, a.lifecycleUid);
       removeReleasedSeatReference(this.config.workspaceRoot, this.config.space, a.name, a.lifecycleUid);
     } catch (error) {
-      console.error(`! ${a.name}: its seat record could not be removed: ${rejectionText(error)}`);
+      if (error instanceof HeldSeatRecordError) reportHeldSeatRecord(this.state, error);
+      else console.error(`! ${a.name}: its seat record could not be removed: ${rejectionText(error)}`);
     }
   }
 
-  /** The seat record behind one active slot this instance owns, when it describes that exact
-   *  incarnation on this runtime. Anything else is left to the ordinary terminal. */
-  seatRecordFor(row: StaticManagedSlotRow): SeatRecord | undefined {
+  /** An exact asleep record holds the active slot. Only an unlinked live record can authorize recovery. */
+  seatRecordFor(row: StaticManagedSlotRow, recoverLive: boolean): SeatRecord | "held" | undefined {
     let record: SeatRecord | undefined;
     try {
       record = readSeatRecord(this.config.workspaceRoot, this.config.space, row.alias);
     } catch (error) {
-      console.error(`! ${row.alias}: ${rejectionText(error)}; the lifecycle is retired, not restarted`);
+      if (error instanceof HeldSeatRecordError) {
+        reportHeldSeatRecord(this.state, error);
+        return "held";
+      }
+      if (recoverLive) console.error(`! ${row.alias}: ${rejectionText(error)}; the lifecycle is retired, not restarted`);
       return undefined;
     }
     if (record === undefined) return undefined;
     const identity = record.agent.identity;
     if (identity.mode !== "static" || identity.id !== row.actor || identity.lifecycleUid !== row.lifecycleUid) return undefined;
     if (record.instanceId !== this.managerInstanceId || record.agent.space !== this.config.space) return undefined;
+    if (record.state !== "asleep" || row.phase === "active") {
+      try {
+        if (record.state !== "ended" || record.agentUid !== undefined)
+          checkV2SeatRecordLaunch(seatRecordPath(this.config.workspaceRoot, this.config.space, row.alias), record, row.lifecycleUid);
+      } catch (error) {
+        if (!(error instanceof HeldSeatRecordError)) throw error;
+        reportHeldSeatRecord(this.state, error);
+        return "held";
+      }
+    }
+    if (!recoverLive || record.state !== "live") return undefined;
     let runtimeMatches = record.agent.launch.runtime === row.runtime?.kind;
     if (row.runtime === undefined) {
       // Non-custodial backends such as pty record no slot reference. A custodial backend still
@@ -283,6 +302,15 @@ export class SeatCustody {
     };
     this.deps.registerAgent(entry.name, managed);
     this.deps.watchExit(managed);
+    if (record.version === "cotal-seat-record/v2") {
+      const { instanceId, supervise, crashes, agent } = record;
+      try {
+        writeSeatRecord(this.config.workspaceRoot, { version: "cotal-seat-record/v1", instanceId, supervise, crashes, agent });
+      } catch (error) {
+        if (error instanceof HeldSeatRecordError) reportHeldSeatRecord(this.state, error);
+        else console.error(`! ${entry.name}: its adopted seat record could not be refreshed: ${rejectionText(error)}`);
+      }
+    }
     console.error(`! ${entry.name}: adopted the seat its previous manager left (${row.runtime.kind}:${row.runtime.id})`);
     await this.deps.bindOnceSeat(managed);
     // A credential that came close to its expiry while no manager ran is renewed now, not at the

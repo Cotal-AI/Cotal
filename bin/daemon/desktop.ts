@@ -463,6 +463,34 @@ async function desktopLogout(
   return { ...reply, event: "result" };
 }
 
+/** Only fixed text belongs in a window. Native diagnostics can contain commands, paths and task IDs. */
+function servicePowerRefusal(op: "stop" | "start", code: string, error: unknown) {
+  if (!(error instanceof CommandFailure)) return { code };
+  const native = error.native ? { code: error.native.code } : undefined;
+  const safeText = op === "stop" && code === "TARGET_UNAVAILABLE" && (
+    error.message === "the running agents could not be read, so the background service was not stopped" ||
+    error.message === "the running agents could not be read again, so the background service was not stopped"
+  ) ? error.message : op === "stop" && native?.code === "STOP_NOT_SENT" ? stopNotSentText(error.message)
+    : op === "start" && code === "CONFLICT" && (
+      error.message === "the owned task is disabled; startup did not enable it" ||
+      error.message === "the disabled owned task still has native instances; startup was refused" ||
+      error.message === "the native daemon source names another installation; startup refused"
+    ) ? error.message : undefined;
+  const message = safeText && safeText[0]!.toUpperCase() + safeText.slice(1) + (safeText.endsWith(".") ? "" : ".");
+  return { code, ...(native ? { native } : {}), ...(message ? { message } : {}) };
+}
+
+function stopNotSentText(message: string): string | undefined {
+  switch (message) {
+    case "the background service could not be asked to exit, so it was not stopped":
+    case "the daemon changed while its stop was prepared, so it was not stopped": return message;
+    case "the background service was not stopped. Automatic start is still on. Run `cotal daemon stop` again.":
+      return "the background service was not stopped. Automatic start is still on.";
+    case "automatic start was turned off, and it could not be turned back on. The background service is still running. Run `cotal daemon stop` again.":
+      return "automatic start was turned off, and it could not be turned back on. The background service is still running.";
+    default: return undefined;
+  }
+}
 /** Run one app operation through the stock local client. Closing the UI never stops the service. */
 export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void> {
   const output = opts.output ?? process.stdout;
@@ -725,6 +753,10 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     emit({ ...reply, event: "result" });
   } catch (e) {
     const code = e instanceof EndpointRefusal || e instanceof CommandFailure ? e.code : daemonConnectionLost(e) ? "DAEMON_LOST" : "OPERATION_FAILED";
+    if (req.op === "stop" || req.op === "start") {
+      emit({ v: 1, event: "result", ok: false, error: servicePowerRefusal(req.op, code, e) });
+      return;
+    }
     // The app tells a stopped service (offer Start service) from one not set up yet (sign-in sets it up).
     const stoppedService = code === "NOT_RUNNING" && target !== undefined && serviceInstalled(target);
     const stoppedByYou = stoppedService && (req.op === "status" || req.op === "status-watch") && target !== undefined && intentionalStop(target);

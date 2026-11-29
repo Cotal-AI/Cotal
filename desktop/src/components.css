@@ -104,7 +104,8 @@ details pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
 #account-outcome-detail { margin: 4px 0 0; color: var(--dim); font-size: 11px; }
 #settings-panel:is(.confirming-account, .account-outcome-view) > section:not(:has(#account-confirmation)) { display: none; }
 #settings-panel:has(#service-log[open]) > section:not(:has(#service-log)),
-#settings-panel:has(#service-log[open]) .row-group:has(#service-log) > :not(#service-log) { display: none; }
+#settings-panel:has(#service-log[open]) .row-group:has(#service-log) > :not(#settings-service-tools),
+#settings-service-tools:has(#service-log[open]) > :not(#service-log) { display: none; }
 .confirming-account #settings-account, .confirming-account #settings-spaces, .confirming-account #account-outcome,
 .account-outcome-view #settings-account, .account-outcome-view #settings-spaces,
 .confirming-account .account-actions:has(#settings-signout), .account-outcome-view .account-actions:has(#settings-signout) { display: none; }
@@ -112,7 +113,12 @@ details pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
 #settings-startup > p, #pin-offer > p { margin: 4px 0; font-size: 12px; }
 #pin-offer .actions { margin: 4px 0; }
 #service-log { min-height: 44px; margin-top: 0; padding: 6px 12px; }
-.row-group > #service-log[open] { border-top: 0; }
+#service-log:not([open]) > :not(summary) { display: none; }
+.row-group > #settings-service-tools { border-top: 0; }
+.row-group > #settings-service-tools:not(:has(#service-log[open])) { box-shadow: inset 0 1px var(--rule); }
+#settings-service-tools { display: flex; justify-content: space-between; align-items: start; }
+#service-controls, #service-stop-result { padding: 6px 12px; }
+#settings-service-tools:has(#service-log[open], #service-confirmation:not([hidden]), #service-stop-refusal:not([hidden]), #service-stop-result:not([hidden])) { display: block; }
 #service-log-text { padding: 8px; background: var(--paper); border: 1px solid var(--rule); }
 #computer-name-form { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; padding: 6px 12px; }
 #computer-name-form button, #computer-name-input { min-height: 30px; padding: 4px 8px; border: 1px solid var(--ink); border-radius: 8px; background: var(--card); }

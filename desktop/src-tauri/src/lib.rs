@@ -54,6 +54,13 @@ pub enum DesktopRequest {
     Install {},
     #[serde(rename = "start")]
     Start {},
+    #[serde(rename = "stop")]
+    Stop {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        confirm: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        agents: Option<Vec<String>>,
+    },
     #[serde(rename = "name")]
     Name {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -110,6 +117,11 @@ pub enum DesktopRequest {
 impl DesktopRequest {
     pub fn validate(&self) -> Result<(), String> {
         match self {
+            Self::Stop { confirm, agents } => match (confirm, agents) {
+                (None, None) => {},
+                (Some(true), Some(names)) if !names.is_empty() && names.iter().all(|name| !name.is_empty() && name.encode_utf16().count() <= 256) => {},
+                _ => return Err("Invalid background service stop confirmation.".into()),
+            },
             Self::SpaceRecover { space, candidate, holder } => {
                 Self::ConnectCheck { space: space.clone() }.validate()?;
                 if candidate.len() != 64 || !candidate.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) || holder.len() > 2048 {
@@ -267,6 +279,17 @@ mod tests {
             ("b".repeat(64), "file:///tmp/auth", false),
         ] {
             assert_eq!(DesktopRequest::SpaceRecover { space: "team".into(), candidate, holder: holder.into() }.validate().is_ok(), valid);
+        }
+    }
+    #[test]
+    fn background_service_stop_accepts_only_plain_stop_or_named_confirmation() {
+        for input in [r#"{"op":"stop"}"#, r#"{"op":"stop","confirm":true,"agents":["alpha","beta"]}"#] {
+            let request = serde_json::from_str::<DesktopRequest>(input).unwrap();
+            assert!(request.validate().is_ok());
+            assert_eq!(serde_json::to_value(request).unwrap(), serde_json::from_str::<serde_json::Value>(input).unwrap());
+        }
+        for input in [r#"{"op":"stop","force":true}"#, r#"{"op":"stop","confirm":false}"#, r#"{"op":"stop","confirm":true}"#, r#"{"op":"stop","agents":["alpha"]}"#, r#"{"op":"stop","confirm":true,"agents":[""]}"#] {
+            assert!(serde_json::from_str::<DesktopRequest>(input).map_or(true, |request| request.validate().is_err()), "{input}");
         }
     }
     #[test]

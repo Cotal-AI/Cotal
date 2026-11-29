@@ -28,7 +28,7 @@ import { admitSeatCheckpoints } from "../../cli/src/lib/seat-admission.js";
 import { restoreSeatCheckpoints } from "../../cli/src/lib/seat-restore.js";
 import { admitAndRestoreSeatCheckpoints } from "../../cli/src/lib/seat-resume.js";
 import { Manager, type ManagerResumeIdentity, type ManagerResumeAgent, type ManagerResumeInventory } from "../src/manager.js";
-import { MAX_RESUME_CONTROL_BYTES, parseResumeControlArgs } from "../src/resume.js";
+import { MAX_RESUME_CONTROL_BYTES, parseResumeControlArgs, readReleasedSeatReference, seatRecordPath } from "../src/resume.js";
 
 let failures = 0;
 function check(label: string, condition: boolean, extra?: unknown): void {
@@ -581,6 +581,68 @@ let openInventory: ManagerResumeAgent;
   // durables are named by it, and the readiness fence matches presence on it.
   check("open resume threads the recovered incarnation uid into launch", capturedLaunch?.lifecycleUid === uidFor("resume"), capturedLaunch?.lifecycleUid);
   check("open resume threads the backfill floor into launch", capturedLaunch?.backfillFloor === 4242, capturedLaunch?.backfillFloor);
+}
+
+{
+  const attemptId = "resume-held-seat";
+  const started: string[] = [];
+  const manager = managerWith((name) => { started.push(name); return fakeHandle(name); }, { resumeAttemptId: attemptId });
+  const entry = (name: string): ManagerResumeAgent => ({
+    ...openInventory, name, identity: { mode: "open", id: name, lifecycleUid: uidFor(name) },
+    launch: { ...openInventory.launch, source: { kind: "persona", ref: "worker", configPath: personaPath, configSha256: digest(personaPath) } },
+    dependencies: [personaPath],
+  });
+  const held = entry("held_resume");
+  const path = seatRecordPath(root, held.space, held.name);
+  mkdirSync(dirname(path), { recursive: true });
+  const bytes = JSON.stringify({ version: "cotal-seat-record/v2", instanceId: "fixture", state: "pending", crashes: [], agent: held });
+  writeFileSync(path, bytes);
+  const inventory = inventoryOf(entry("resume_left"), held, entry("resume_right"));
+  const resumed = await control(manager, "admin", "resumePreserved", { attemptId, inventory });
+  const replies = (resumed.data as { agents?: Array<{ name: string; reply: Reply }> })?.agents ?? [];
+  const refusal = replies.find(({ name }) => name === held.name)?.reply;
+  check("resume launches both good entries while reporting the held name, path and reason", resumed.ok &&
+    started.join(",") === "resume_left,resume_right" && replies.filter(({ reply }) => reply.ok).length === 2 &&
+    refusal?.ok === false && refusal.error?.includes(path) === true && refusal.error.includes("state:") && readFileSync(path, "utf8") === bytes, resumed.data);
+  const commit = await control(manager, "admin", "commitResume", { attemptId });
+  const token = (commit.data as { durableCommitToken?: string })?.durableCommitToken;
+  const finalized = await control(manager, "admin", "finalizeResume", { attemptId, durableCommitToken: token });
+  check("resume commits and finalizes just the two live entries", commit.ok && finalized.ok, finalized.error);
+  rmSync(path);
+}
+
+{
+  const alias = "held_release";
+  const manager = managerWith((name) => fakeHandle(name));
+  const m = manager as unknown as {
+    userMode: boolean;
+    agents: Map<string, unknown>;
+    preservationComponent: { releaseManagedAgents(): { stop: unknown[]; failures: string[] } };
+  };
+  m.userMode = true;
+  const handle = Object.assign(fakeHandle(alias), { reference: { kind: "fake", id: "hold-me" } });
+  m.agents.set(alias, { ...managed(alias, "local.fixture", handle), userOwner: "local",
+    secretPaths: { actorToken: "/unused/actor", sentinelCreds: "/unused/sentinel", health: "/unused/health" },
+  });
+  const space = "preserve-smoke";
+  const path = seatRecordPath(root, space, alias);
+  mkdirSync(dirname(path), { recursive: true });
+  const heldBytes = JSON.stringify({ version: "cotal-seat-record/v3" });
+  writeFileSync(path, heldBytes);
+  const errors: string[] = [];
+  const originalError = console.error;
+  console.error = (...args: unknown[]) => { errors.push(args.join(" ")); };
+  try {
+    const release = m.preservationComponent.releaseManagedAgents();
+    m.preservationComponent.releaseManagedAgents();
+    check("user-mode release keeps the running held seat and its record untouched and reports the file once",
+      release.stop.length === 0 && release.failures.length === 0 && handle.stops === 0 && handle.releases === 0 &&
+      m.agents.has(alias) && readReleasedSeatReference(root, space, alias) === undefined && readFileSync(path, "utf8") === heldBytes &&
+      errors.filter((line) => line.includes(path) && line.includes("unsupported version")).length === 1, errors);
+  } finally {
+    console.error = originalError;
+    rmSync(path);
+  }
 }
 
 {

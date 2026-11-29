@@ -450,6 +450,25 @@ try {
   const add = cli("meshes", "add", SPACE, "--server", server, "--root", root, "--mode", "open");
   check("fixture mesh registered", add.status === 0, `${add.stdout}${add.stderr}`);
 
+  if (process.platform !== "win32") {
+    const worker = join(root, "ordinary-worker");
+    writeFileSync(worker, "#!/bin/sh\nexec sleep 2\n", { mode: 0o700 });
+    check("save an ordinary service named web", cli("service", "add", "web", "--space", SPACE, "--exec", JSON.stringify(worker)).status === 0);
+    check("start the ordinary service", cli("service", "start", "web", "--space", SPACE).status === 0);
+    let gone = false;
+    for (let i = 0; i < 10 && !gone; i++) {
+      const observed = cli("service", "status", "web", "--space", SPACE, "--json");
+      const row = JSON.parse(observed.stdout).result;
+      gone = observed.status === 0 && row.observedProcess === "gone" && row.adapter === null;
+      if (!gone) await sleep(100);
+    }
+    check("the service's own status sees its exit", gone);
+    const health = cli("status", "--components", "--space", SPACE, "--server", server);
+    check("an exited ordinary service named web is not an absent dashboard", /web\s+not-installed · optional/.test(health.stdout));
+    check("settle the exited fixture service", cli("service", "stop", "web", "--space", SPACE, "--yes").status === 0);
+    check("remove the stopped fixture definition", cli("service", "remove", "web", "--space", SPACE, "--yes").status === 0);
+  }
+
   const ready = join(root, "holder.json");
   holder = spawn(process.execPath, ["--import", TSX_LOADER, HOLDER, server, SPACE, INSTANCE], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
   holder.stdout?.on("data", (chunk) => {
