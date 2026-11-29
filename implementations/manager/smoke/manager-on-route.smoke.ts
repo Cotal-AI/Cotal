@@ -75,8 +75,19 @@ try {
   const ps1 = await invokeCommand(nc, SPACE, s1, "ps", undefined, { deadlineMs: 8_000 });
   check("ps --on <inst1> is answered by instance 1", ps1.reply.ok === true, ps1.reply);
 
+  let interceptReply: ((deliver: () => void) => void) | undefined;
   const endpoint = new CotalEndpoint({ space: SPACE, servers: SERVER,
-    card: { name: "held-ps-caller", kind: "endpoint" }, consume: false, registerPresence: false, watchPresence: false });
+    card: { name: "held-ps-caller", kind: "endpoint" }, consume: false, registerPresence: false, watchPresence: false,
+    onConnection(native) {
+      const subscribe = native.subscribe.bind(native);
+      native.subscribe = (subject, opts) => {
+        const intercept = interceptReply;
+        const callback = opts?.callback;
+        if (!intercept || !callback) return subscribe(subject, opts);
+        interceptReply = undefined;
+        return subscribe(subject, { ...opts, callback: (err, message) => intercept(() => callback(err, message)) });
+      };
+    } });
   endpoint.on("error", () => {});
   let arrived!: () => void;
   let answer!: () => void;
@@ -89,10 +100,17 @@ try {
     const first = endpoint.invokeService(MANAGER_ENDPOINT, "ps", undefined, { instanceId: IID1, deadlineMs: 5_000 });
     const sawRequest = await Promise.race([requestArrived.then(() => true), first.then(() => false)]);
     assert.equal(sawRequest, true, "Manager received the request before reconnect started");
+    const describeReply = new Promise<() => void>((resolve) => { interceptReply = resolve; });
+    const unsent = endpoint.invokeService(MANAGER_ENDPOINT, "ps", undefined, { instanceId: IID1, deadlineMs: 5_000 });
+    const unsentOutcome = unsent.then(() => "replied", (e: unknown) => (e as { code?: string }).code);
+    const deliverDescribe = await Promise.race([describeReply, unsentOutcome.then(() => { throw new Error("expected held describe reply"); })]);
     const reconnecting = endpoint.reconnect();
+    deliverDescribe();
     await wait(250);
     answer();
     const [result] = await Promise.all([first, reconnecting]);
+    const verdict = await unsentOutcome;
+    check("a command still resolving at reconnect never reaches the Manager", verdict === "unavailable" && psCalls === 1, { verdict, psCalls });
     check("a pending pinned ps gets its original reply exactly once during caller reconnect",
       result.reply.ok && result.responder.instanceId === IID1 && psCalls === 1, { reply: result.reply, psCalls });
   } finally {

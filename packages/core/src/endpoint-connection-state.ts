@@ -34,9 +34,9 @@ export interface ConnectionState {
   readonly watchDeletePermissions: WeakMap<object, () => IssuedSubjectPermission | undefined>;
   /** Includes detached predecessors until their actual connection reports closed. */
   readonly ownedConnections: Set<NatsConnection>;
-  readonly requestsAwaitingReply: Map<NatsConnection, Map<(error: Error) => void, Promise<void>>>;
-  /** Old connection that still listens for replies but takes no new named requests. */
-  retiringRequests?: NatsConnection;
+  readonly requestsAwaitingReply: Map<NatsConnection, Map<(error: Error) => void, { reply: string; settled: Promise<void> }>>;
+  /** Detached connection owned by the rebuild until its bounded reply wait ends. */
+  retiringConnection?: { nc: NatsConnection; stop: AbortController };
   /** The issuer-bound generation, learned once per connection from the accepted row. */
   issuedGeneration?: string;
   /** Whether the current connection has a binding to report: the last `transport` edge, cleared

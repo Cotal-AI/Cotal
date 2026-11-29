@@ -1,6 +1,5 @@
 ---
 "@cotal-ai/core": patch
-"@cotal-ai/manager": patch
 ---
 
-Let pending control requests, liveness probes, and service invocations receive their original replies before a manual reconnect replaces a live connection.
+When you manually reconnect, stop new work on the old connection and allow up to five seconds for replies to control, delivery, delivery-admin, anycast take, liveness, and service requests already sent by the endpoint.
