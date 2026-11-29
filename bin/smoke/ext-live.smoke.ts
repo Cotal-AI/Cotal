@@ -9,7 +9,8 @@
  *     re-add is a clean refresh; a corrupt manifest is ONE red line, not a stack dump.
  *  D. version-skew: on-disk version ≠ manifest pin → loud error prescribing re-add.
  *  E. failed adds are loud AND rolled back: builtin name collision, ext-vs-ext name collision
- *     (checked against the manifest cache), unsupported core versions, and missing declarations.
+ *     (checked against the manifest cache), unsupported core versions, invalid declarations,
+ *     and legacy packages that register nothing.
  *  F. non-command providers: runtime-only install + lazy supervise resolution; a contributed
  *     local process is not a named `down` target, and only bare `down` stops it, with the stack.
  *  E3. aliases: an extension's alias runs its command; an alias or name a built-in or another
@@ -444,6 +445,17 @@ process.on("exit", () => {
 }
 
 
+// A declarationless package follows the legacy import path and must register a provider.
+{
+  const name = "cotal-ext-legacy-no-registration";
+  const path = fixture(name, GOOD, { legacy: true });
+  const refused = cotal(["ext", "add", path]);
+  const diagnostic = `${name} imported cleanly but registered no extensions in THIS CLI's registry - if it bundles its own @cotal-ai/core, make core a peerDependency`;
+  const lines = refused.stderr.replace(/\x1b\[[0-9;]*m/g, "").split(/\r?\n/);
+  ok("a declarationless package that registers nothing exits 1 with the legacy diagnostic",
+    refused.status === 1 && lines.includes(`✗ ${diagnostic}`), refused.stderr.slice(-400));
+}
+
 // -- E4: a refused NEW package is staged, so the live prefix is never replaced ------------------
 {
   const live = fixture("cotal-ext-live-link", GOOD.replace('name: "hello-ext"', 'name: "live-link"'));
@@ -461,15 +473,18 @@ process.on("exit", () => {
     });
   const linksBefore = links(join(extDir, "node_modules"));
   ok("the refusal identity census includes pre-existing npm launcher links", linksBefore.length > 0 || process.platform === "win32");
-  const filesBefore = files.map((path) => ({ path, ino: statSync(path).ino, dev: statSync(path).dev, sha: createHash("sha256").update(readFileSync(path)).digest("hex") }));
-  const refused = fixture("cotal-ext-refused-new", GOOD, { legacy: true });
+  const filesBefore = files.map((path) => ({ path, ino: statSync(path).ino, dev: statSync(path).dev, bytes: readFileSync(path) }));
+  const refusedName = "cotal-ext-refused-new";
+  const refused = fixture(refusedName, GOOD, { provides: [] });
   const add = cotal(["ext", "add", refused]);
 
   ok(
-    "a new package without a plugin declaration exits 1 with the upgrade remedy",
-    add.status === 1 && /ext add cotal-ext-refused-new@latest/.test(add.stderr),
+    "a new package with an invalid declaration exits 1 and names the invalid field",
+    add.status === 1 && add.stderr.includes(`${refusedName}: the package has an invalid cotal declaration (provides)`),
     add.stderr.slice(-400),
   );
+  ok("the refused declared package is absent from the live extensions folder",
+    !lstatSync(join(extDir, "node_modules", refusedName), { throwIfNoEntry: false }));
   const linkAfter = statSync(link);
   ok("the refused new add leaves the live package inode and target", linkBefore.ino === linkAfter.ino && linkBefore.dev === linkAfter.dev && linkBefore.target === realpathSync(link));
   ok("the refused new add preserves every pre-existing link inode and target", linksBefore.every((before) => {
@@ -478,11 +493,13 @@ process.on("exit", () => {
   }), { links: linksBefore.length });
   for (const file of filesBefore) {
     const after = statSync(file.path);
-    const sha = createHash("sha256").update(readFileSync(file.path)).digest("hex");
-    ok("refused new add leaves " + file.path.split("/").pop() + " inode and bytes", file.ino === after.ino && file.dev === after.dev && file.sha === sha, { before: file.ino, after: after.ino, shaSame: file.sha === sha });
+    const bytesMatch = file.bytes.equals(readFileSync(file.path));
+    ok("refused new add leaves " + file.path.split("/").pop() + " inode and bytes", file.ino === after.ino && file.dev === after.dev && bytesMatch, { before: file.ino, after: after.ino, bytesMatch });
   }
   const leftovers = readdirSync(join(configDir, "cotal")).filter((name) => name.startsWith(".extensions.stage-") || name.startsWith(".extensions.rollback-"));
   ok("the refused new add leaves no stage or rollback directory", leftovers.length === 0, leftovers);
+  const loaded = cotal(["live-link", "rollback"]);
+  ok("the pre-existing extension still loads after the refusal", loaded.status === 0 && loaded.stdout.includes("hello rollback"), loaded.stdout + loaded.stderr.slice(-200));
   const removed = cotal(["ext", "remove", "cotal-ext-live-link"]);
   ok("the pre-existing package still removes after the refusal", removed.status === 0, removed.stderr.slice(-200));
 }
