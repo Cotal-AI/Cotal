@@ -451,12 +451,13 @@ function jwtCacheUntil(jwt: string, now: number): number {
  *  The JWT is held in memory within the bounds above and never written anywhere; a failure is
  *  never held, so a rate-limited or unreachable IdP is retried on the next call. Concurrent
  *  callers without a cancel signal share one proof fetch; a cancellable call makes its own fetch,
- *  so one caller's abort rejects nobody else. */
-async function fetchIdpJwtResponse(idpUrl: string, sessionToken: string, cancel?: AbortSignal): Promise<IdpJwtResult> {
+ *  so one caller's abort rejects nobody else. `fresh` skips both the held JWT and a fetch another
+ *  caller already started, for a check that must see a revocation at once. */
+async function fetchIdpJwtResponse(idpUrl: string, sessionToken: string, cancel?: AbortSignal, fresh = false): Promise<IdpJwtResult> {
   const base = normalizeIdpUrl(idpUrl);
   const key = `${base}\0${sessionToken}`;
   const now = Date.now();
-  const hit = jwtCache.get(key);
+  const hit = fresh ? undefined : jwtCache.get(key);
   if (hit) {
     if ("inflight" in hit) {
       if (!cancel) return hit.inflight;
@@ -521,8 +522,8 @@ async function fetchIdpJwtUncached(base: string, sessionToken: string, cancel?: 
   }
 }
 
-export async function fetchIdpJwt(idpUrl: string, sessionToken: string, signal?: AbortSignal): Promise<string> {
-  return (await fetchIdpJwtResponse(idpUrl, sessionToken, signal)).jwt;
+export async function fetchIdpJwt(idpUrl: string, sessionToken: string, signal?: AbortSignal, fresh = false): Promise<string> {
+  return (await fetchIdpJwtResponse(idpUrl, sessionToken, signal, fresh)).jwt;
 }
 
 /** Optional expected identity claims checked before a staged login can be committed.

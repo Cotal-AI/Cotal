@@ -6,12 +6,10 @@ import { validateCatalogSnapshot, type SpaceCatalogSnapshot } from "@cotal-ai/cl
 import type { AccountComputerStatus } from "./account-state.js";
 import type { createAccountReconciler } from "./account-reconcile.js";
 
-export const ACCOUNT_RETRY_DELAYS_MS = [0, 5_000, 10_000, 20_000, 30_000] as const;
-export const ACCOUNT_RETRY_CEILING_MS = 300_000;
+const ACCOUNT_RETRY_EARLY_WINDOW_MS = 600_000;
+const ACCOUNT_RETRY_CEILING_MS = 300_000;
 /** A Cloud problem stays quiet for the first minute, then names itself. */
 export const ACCOUNT_CLOUD_QUIET_MS = 60_000;
-/** Two consecutive refusals with no code stop. A short outage is asked again. */
-export const ACCOUNT_BARE_REFUSAL_LIMIT = 2;
 
 export type AccountCloudReason = "refused" | "unreachable" | "rate-limited";
 
@@ -23,13 +21,13 @@ export interface AccountCloud {
   notice?: string;
 }
 
-export type AccountReadOutcome =
+type AccountReadOutcome =
   | { kind: "answered" }
   | { kind: "transient"; reason: AccountCloudReason; retryAfterMs?: number }
   | { kind: "sign-in"; reason?: "computer-removed" };
 
 /** A route refusal during an outage is transient. A removed computer, or a session the provider rejected, is not. */
-export function classifyAccountRead(status: number, body: unknown, sessionRejected: boolean, retryAfterMs?: number): AccountReadOutcome {
+function classifyAccountRead(status: number, body: unknown, sessionRejected: boolean, retryAfterMs?: number): AccountReadOutcome {
   if (sessionRejected) return { kind: "sign-in" };
   if (accountRemoval(body)) return { kind: "sign-in", reason: "computer-removed" };
   if (status === 429) return { kind: "transient", reason: "rate-limited", ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) };
@@ -43,12 +41,13 @@ function accountRemoval(body: unknown): boolean {
   return code === "computer-removed";
 }
 
-/** Delay before the next attempt. The first retry is immediate, then 5, 10, 20 and 30 seconds, then the five minute ceiling. A rate limit waits at least as long as the host asks, and every later wait spreads by up to 30 seconds. */
-export function accountRetryDelayMs(failures: number, retryAfterMs?: number): number {
-  const stepped = failures <= 1 ? ACCOUNT_RETRY_DELAYS_MS[0] : failures - 1 < ACCOUNT_RETRY_DELAYS_MS.length ? ACCOUNT_RETRY_DELAYS_MS[failures - 1]! : ACCOUNT_RETRY_CEILING_MS;
-  const asked = retryAfterMs !== undefined ? Math.min(Math.max(retryAfterMs, stepped), ACCOUNT_RETRY_CEILING_MS) : stepped;
-  const spread = failures <= 1 || asked === 0 ? 0 : Math.floor(Math.random() * Math.min(asked, 30_000));
-  return asked + spread;
+/** Delay before the next attempt, read from this function by the account smoke. The first retry is immediate, then 5, 10 and 20 seconds. From 30 seconds on, the first ten minutes of the outage wait a random 15 to 45 seconds. After ten minutes each wait is a random 150 to 450 seconds. A rate limit waits at least as long as the host asks, and never longer than 450 seconds. */
+export function accountRetryDelayMs(failures: number, retryAfterMs?: number, elapsedMs = 0): number {
+  const early = elapsedMs < ACCOUNT_RETRY_EARLY_WINDOW_MS;
+  const base = failures <= 1 ? 0 : failures === 2 ? 5_000 : failures === 3 ? 10_000 : failures === 4 ? 20_000 : early ? 30_000 : ACCOUNT_RETRY_CEILING_MS;
+  const spread = failures <= 4 || retryAfterMs !== undefined ? 0 : Math.floor((Math.random() - 0.5) * base);
+  const stepped = base + spread;
+  return retryAfterMs !== undefined ? Math.min(Math.max(retryAfterMs, base), ACCOUNT_RETRY_CEILING_MS + ACCOUNT_RETRY_CEILING_MS / 2) : stepped;
 }
 
 /** The one sentence for this retry, once the quiet minute has passed. Absent before that. */
@@ -67,7 +66,8 @@ export function noteAccountRetry(cloud: AccountCloud | undefined, failures: numb
   const count = failures + 1;
   const next: AccountCloud = { state: "retrying", since, reason };
   next.notice = accountCloudNotice(next, now, agentsRunning);
-  return { cloud: next, failures: count, retryAt: now + accountRetryDelayMs(count, retryAfterMs), logged: `read is retrying (${reason})` };
+  const elapsed = Math.max(0, now - Date.parse(since));
+  return { cloud: next, failures: count, retryAt: now + accountRetryDelayMs(count, retryAfterMs, elapsed), logged: `read is retrying (${reason})` };
 }
 
 /** A successful read drops the retry. The caller logs only when one was running. */
@@ -82,7 +82,7 @@ export function accountSignInRequired(reason?: "computer-removed"): { mode: "sig
     : { mode: "sign-in-required", message: "sign in again", logged: "needs a sign-in" };
 }
 
-export interface AccountPollContext {
+interface AccountPollContext {
   state: AccountComputerStatus;
   etag?: string;
   lastHeartbeat: number;
@@ -94,22 +94,20 @@ export interface AccountPollContext {
   cloud?: AccountCloud;
   failures: number;
   retryAt: number;
-  /** Consecutive 401 or 403 replies that carried no code. A removed computer does not count. */
-  bareRefusals: number;
 }
 
-export interface AccountPollHooks {
+interface AccountPollHooks {
   beginRetry: (context: AccountPollContext, reason: AccountCloudReason, retryAfterMs?: number) => void;
   finishRetry: (context: AccountPollContext) => void;
   requireSignIn: (context: AccountPollContext, reason?: "computer-removed") => void;
 }
 
-/** Ask the token route whether this cached session still stands. A rejection is final. A transport problem is not. */
-export async function accountSessionRejected(home: string, idpUrl: string, signal: AbortSignal): Promise<boolean> {
+/** Ask the token route whether this cached session still stands. The call carries a cancel signal, so the answer is not a JWT held from an earlier call. A rejection is final. A transport problem is not. */
+async function accountSessionRejected(home: string, idpUrl: string, signal: AbortSignal): Promise<boolean> {
   const session = loadIdpSession(home, idpUrl);
   if (!session?.token) return true;
   try {
-    await fetchIdpJwt(idpUrl, session.token, signal);
+    await fetchIdpJwt(idpUrl, session.token, signal, true);
     return false;
   } catch (error) {
     if (error instanceof IdpSessionRejectedError) return true;
@@ -127,15 +125,10 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
   const call = (method: "PUT" | "GET") => requestAccountMachine({ dir: home, idpUrl: account.idpUrl, machineId, method, signal: AbortSignal.any([signal, context.abort.signal]),
     ...(method === "GET" ? { etag: context.etag } : { metadata: { name, platform: process.platform as "linux" | "darwin" | "win32", daemonVersion: version, managers: hosted, ...(sampled && !vitalsError ? { vitals: sampled as never } : {}) } }) });
   const settle = async (result: { status: number; body?: unknown; retryAfterMs?: number }): Promise<AccountReadOutcome> => {
-    const outcome = classifyAccountRead(result.status, result.body, false, result.retryAfterMs);
-    if (outcome.kind === "sign-in") { context.bareRefusals = 0; hooks.requireSignIn(context, outcome.reason); return outcome; }
-    if ((result.status === 401 || result.status === 403) && outcome.kind === "transient") {
-      context.bareRefusals += 1;
-      if (await accountSessionRejected(home, account.idpUrl, AbortSignal.any([signal, context.abort.signal])) || context.bareRefusals >= ACCOUNT_BARE_REFUSAL_LIMIT) {
-        hooks.requireSignIn(context);
-        return { kind: "sign-in" };
-      }
-    } else context.bareRefusals = 0;
+    const bareRefusal = result.status === 401 || result.status === 403;
+    const rejected = bareRefusal && await accountSessionRejected(home, account.idpUrl, AbortSignal.any([signal, context.abort.signal]));
+    const outcome = classifyAccountRead(result.status, result.body, rejected, result.retryAfterMs);
+    if (outcome.kind === "sign-in") { hooks.requireSignIn(context, outcome.reason); return outcome; }
     if (outcome.kind === "transient") hooks.beginRetry(context, outcome.reason, outcome.retryAfterMs);
     return outcome;
   };
@@ -158,7 +151,6 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
   if (result.status === 304) {
     if (context.snapshot && context.revision !== undefined) await withSession(home, () => reconciler.apply(account, context.snapshot!, context.revision!, context.bindingRevisions!, false, context.abort.signal));
     // The host answered and nothing changed, so an earlier failed request no longer describes this computer.
-    context.bareRefusals = 0;
     hooks.finishRetry(context);
     delete state.message;
     return { transient: false };

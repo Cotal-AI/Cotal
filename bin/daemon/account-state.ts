@@ -6,6 +6,7 @@ export interface AccountComputerStatus {
   label?: string;
   computer?: string;
   accounts?: AccountComputerStatus[];
+  sessions?: { idpUrl?: string; sub?: string; mode: AccountComputerStatus["mode"]; cloud?: AccountComputerStatus["cloud"]; reason?: string }[];
   mode: "signed-out" | "account" | "per-space" | "sign-in-required" | "account-selection-required" | "unavailable";
   hostSupport: "unknown" | "supported" | "unsupported";
   lastRegistration?: string;
@@ -25,6 +26,7 @@ export function validAccountComputerStatus(raw: unknown): raw is AccountComputer
   return (r.machineId === undefined || (typeof r.machineId === "string" && /^[0-9a-f-]{36}$/.test(r.machineId)))
     && [r.idpUrl, r.sub, r.label, r.computer].every(value => value === undefined || typeof value === "string")
     && (r.accounts === undefined || (Array.isArray(r.accounts) && r.accounts.every(validAccountComputerStatus)))
+    && validAccountSessions(r.sessions)
     && ["signed-out", "account", "per-space", "sign-in-required", "account-selection-required", "unavailable"].includes(String(r.mode))
     && ["unknown", "supported", "unsupported"].includes(String(r.hostSupport))
     && (r.lastRegistration === undefined || (typeof r.lastRegistration === "string" && Number.isFinite(Date.parse(r.lastRegistration))))
@@ -39,6 +41,19 @@ export function validAccountComputerStatus(raw: unknown): raw is AccountComputer
       if (recovery !== undefined && (!recovery || typeof recovery !== "object" || typeof recovery.holder !== "string" || typeof recovery.candidate !== "string" || !/^[0-9a-f]{64}$/.test(recovery.candidate))) return false;
       return typeof s.space === "string" && typeof s.desired === "boolean" && typeof s.observed === "string" && (s.machineService === undefined || typeof s.machineService === "string") && (s.lastRefusal === undefined || typeof s.lastRefusal === "string");
     });
+}
+
+function validAccountSessions(raw: unknown): boolean {
+  if (raw === undefined) return true;
+  return Array.isArray(raw) && raw.every(row => {
+    if (!row || typeof row !== "object" || Array.isArray(row)) return false;
+    const session = row as Record<string, unknown>;
+    return (session.idpUrl === undefined || typeof session.idpUrl === "string")
+      && (session.sub === undefined || typeof session.sub === "string")
+      && ["signed-out", "account", "per-space", "sign-in-required", "account-selection-required", "unavailable"].includes(String(session.mode))
+      && validAccountCloud(session.cloud)
+      && (session.reason === undefined || typeof session.reason === "string");
+  });
 }
 
 function validAccountCloud(raw: unknown): boolean {

@@ -43,6 +43,7 @@ let registration: Record<string, unknown> | undefined;
 let sent: unknown;
 let malformed = false;
 let mode = 200, puts = 0, gets = 0, tokens = 0;
+let tokenStatus = 200;
 let refusal: Record<string, unknown> | undefined;
 let retryAfter: string | undefined;
 let tokenBody: Record<string, unknown> = { token: "fixture-jwt" };
@@ -57,7 +58,7 @@ const fixture = createServer((req, res) => {
   res.setHeader("content-type", "application/json");
   assert.equal(req.headers.authorization, "Bearer fixture-session");
   const machine = req.url?.match(/^\/api\/cli\/machines\/([0-9a-f-]+)(\/spaces)?$/);
-  if (req.url === "/api/auth/token") { tokens++; res.writeHead(tokenBody.token ? 200 : 401); res.end(JSON.stringify(tokenBody)); return; }
+  if (req.url === "/api/auth/token") { tokens++; res.writeHead(tokenBody.token ? tokenStatus : 401); res.end(JSON.stringify(tokenBody.token ? tokenBody : {})); return; }
   if (!machine) { res.writeHead(404); res.end("{}"); return; }
   if (req.method === "PUT") {
     let body = "";
@@ -155,25 +156,39 @@ try {
   console.log("ok a quiet minute names the outage and a status read waits");
   mode = 304; const recovered = gets;
   await until(() => gets > recovered && daemon.status().account?.cloud === undefined && daemon.status().account?.message === undefined, "a later unchanged poll clears the retry", 360_000);
-  mode = 401; const denied = gets; const deniedTokens = tokens;
+  mode = 401; const denied = gets; const deniedTokens = tokens; const deniedAt = Date.now();
   await until(() => gets > denied && tokens > deniedTokens && daemon.status().account?.cloud?.state === "retrying" && daemon.status().account?.mode === "account", "one bare 401 keeps the account and checks the session");
   assert.equal(daemon.status().account!.cloud?.reason, "refused");
-  const second = gets;
-  await until(() => gets > second && daemon.status().account?.mode === "sign-in-required", "a second bare 401 asks for a sign-in", 15_000);
-  assert.equal(daemon.status().account!.message, "sign in again");
-  assert.equal(tokens, deniedTokens + 2, "two bare refusals ask the token route twice and then stop");
-  const stoppedBare = gets; await sleep(5_500); assert.equal(gets, stoppedBare, "a bare refusal stops after two");
-  await daemon.close(); mode = 200; refusal = undefined; const fresh = gets;
+  const ten = gets;
+  await until(() => gets + puts >= ten + 9 && tokens >= deniedTokens + 10 && daemon.status().account?.mode === "account" && daemon.status().account?.cloud?.state === "retrying", "ten bare refusals keep a confirmed session signed in", 720_000);
+  const notice = "Cotal Cloud refused this computer. Cotal asks again by itself.";
+  assert.equal(daemon.status().account?.cloud?.notice, notice, "the notice is shown after the quiet minute");
+  assert.equal(daemon.status().account?.message, notice);
+  const tokenRequests = tokens - deniedTokens;
+  const tokenMinutes = (Date.now() - deniedAt) / 60_000;
+  assert.ok(tokenRequests / tokenMinutes < 12, `token requests stayed bounded: ${tokenRequests} in ${tokenMinutes.toFixed(2)} minutes`);
+  console.log(`ok ten refusals stayed signed in after ${tokenRequests} token requests`);
+  await daemon.close(); mode = 401; tokenBody = {}; const rejectedTokens = tokens;
   daemon = await serveDaemon({ paths, version: "0.157.2", sessionDir: machineHome });
-  await until(() => gets > fresh, "a fresh sign-in asks the host again", 20_000);
-  mode = 403; const forbidden = gets;
-  await until(() => gets > forbidden && daemon.status().account?.mode === "account" && daemon.status().account?.cloud?.state === "retrying", "one 403 keeps the account");
-  tokenBody = {}; mode = 403; const rejected = gets;
-  await until(() => gets > rejected && daemon.status().account?.mode === "sign-in-required" && daemon.status().account?.message === "sign in again", "a rejected session asks for a sign-in and stops");
-  const stoppedRejected = gets; await sleep(5_500); assert.equal(gets, stoppedRejected);
+  await until(() => tokens > rejectedTokens && daemon.status().account?.mode === "sign-in-required" && daemon.status().account?.message === "sign in again", "a rejected session asks for a sign-in after the refusal whose token check fails", 30_000);
+  const stoppedRejected = gets; await sleep(5_500); assert.equal(gets, stoppedRejected, "a rejected session stops");
   await daemon.close(); mode = 200; tokenBody = { token: "fixture-jwt" }; const returned = gets;
   daemon = await serveDaemon({ paths, version: "0.157.2", sessionDir: machineHome });
   await until(() => gets > returned, "registration is asked again after the rejected session", 20_000);
+  for (const status of [429, 503]) {
+    tokenStatus = status; mode = 401; const troubled = tokens;
+    await until(() => tokens > troubled && daemon.status().account?.mode === "account" && daemon.status().account?.cloud?.state === "retrying", `a ${status} from the token route keeps the session`, 90_000);
+    tokenStatus = 200; mode = 200;
+    await until(() => daemon.status().account?.cloud === undefined, `a token route that answers ${status} and then confirms clears the retry`, 90_000);
+  }
+  const schedule = (await import("../daemon/account-retry.js")).accountRetryDelayMs;
+  assert.deepEqual([1, 2, 3, 4].map(failures => schedule(failures, undefined, 0)), [0, 5_000, 10_000, 20_000], "the first four waits are fixed");
+  const early = Array.from({ length: 80 }, () => schedule(6, undefined, 0));
+  assert.ok(early.every(wait => wait >= 15_000 && wait < 45_000), "the first ten minutes wait 15 to 45 seconds");
+  assert.ok(new Set(early).size > 1, "the early wait is not fixed");
+  const late = Array.from({ length: 80 }, () => schedule(6, undefined, 10 * 60_000));
+  assert.ok(late.every(wait => wait >= 150_000 && wait < 450_000), "after ten minutes the wait is 150 to 450 seconds");
+  console.log("ok the schedule is read from the product function");
   mode = 429; retryAfter = "9"; const limited = gets; const limitedAt = Date.now();
   await until(() => gets > limited && daemon.status().account?.cloud?.reason === "rate-limited", "a rate limit keeps the account");
   let held = gets; const heldUntil = Date.now() + 3_000;

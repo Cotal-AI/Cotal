@@ -303,6 +303,7 @@ let exchangeGate: ((view: unknown, res: ServerResponse) => Promise<boolean>) | u
 const exchangeReads: Array<{ view: unknown; managerInstanceId: unknown }> = [];
 let unsupportedComputerReads = 0;
 let custodyOldFails = false;
+let custodyStatus = 503;
 const custodySubject = (host?: string) => process.argv.includes("--account-recovery-repro") && host !== new URL(idpOrigin).host
   ? { sub: "replacement-owner" }
   : {};
@@ -343,14 +344,17 @@ const idp = createHttpServer(async (req: IncomingMessage, res: ServerResponse) =
     res.end(JSON.stringify({ v: 1, machineId: req.url.split("/")[3], revision: accountRevision })); return;
   }
   if (accountOnly && req.url?.startsWith("/api/cli/machines/")) {
-    if (process.argv.includes("--account-custody-repro") && req.headers.host === new URL(idpOrigin).host && custodyOldFails) { res.writeHead(503); res.end("{}"); return; }
+    if (process.argv.includes("--account-custody-repro") && req.headers.host === new URL(idpOrigin).host && custodyOldFails) {
+      if (custodyStatus === 429) res.setHeader("retry-after", "1");
+      res.writeHead(custodyStatus); res.end("{}"); return;
+    }
     const machineId = req.url.split("/")[4];
     if (req.method === "PUT" && process.argv.includes("--account-unsupported")) { res.writeHead(404); res.end("{}"); return; }
     if (req.method === "PUT") {
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(Buffer.from(chunk));
       accountRegistration = JSON.parse(Buffer.concat(chunks).toString()) as typeof accountRegistration;
-      res.end(JSON.stringify({ v: 1, machine: { id: machineId, lastSeenAt: new Date().toISOString() } })); return;
+      res.writeHead(200); res.end(JSON.stringify({ v: 1, machine: { id: machineId, lastSeenAt: new Date().toISOString() } })); return;
     }
     await accountGetGate?.();
     if (accountHang && req.method === "GET") { accountHangs++; return; }
@@ -2749,10 +2753,10 @@ process.stdin.once('data', () => {
             return;
           }
           const observed = async () => resultOf(await ask(paths.socket, { op: "status" }, 25_000));
-          const waitAccount = async (predicate: (s: Record<string, any>) => boolean, label: string) => {
+          const waitAccount = async (predicate: (s: Record<string, any>) => boolean, label: string, detail: (s: Record<string, any>) => unknown = s => s) => {
             let value: Record<string, any> = {};
             for (let i = 0; i < 120; i++) { value = await observed(); if (predicate(value)) break; await sleep(500); }
-            check(label, predicate(value), value); return value;
+            check(label, predicate(value), detail(value)); return value;
           };
           const hostedShape = process.argv.includes("--account-hosted");
           const stopStatusPoll = retiredAppRuntime ? pollStartupStatus(paths.socket) : undefined;
@@ -2820,6 +2824,14 @@ process.stdin.once('data', () => {
             check("same account computer is listed once", status.account.accounts.length === 1 && status.account.accounts[0].machineId === status.account.machineId, status.account);
             const human = await plainCommand("status");
             check("CLI lists same account computer once and names the holder", human.code === 0 && human.out.split("Account computer:").length === 2 && human.out.includes(`The local space connection is held by ${idpUrl}.`), human);
+            for (const code of [408, 429, 401] as const) {
+              custodyStatus = code;
+              custodyOldFails = true;
+              const reason = code === 429 ? "rate-limited" : "refused";
+              await waitAccount(s => s.account?.sessions?.some((row: any) => row.idpUrl === idpUrl && row.mode === "account" && row.cloud?.state === "retrying" && row.cloud?.reason === reason), `a ${code} holder stays signed in and retries`, s => s.account?.sessions);
+              custodyOldFails = false;
+              await waitAccount(s => s.account?.sessions?.every((row: any) => row.cloud === undefined), `a ${code} holder that answers again clears the retry`);
+            }
             return;
           }
           const onCatalogId = (catalog as { spaces: { id: string; slug: string }[] }).spaces.find(row => row.slug === ON)!.id;
