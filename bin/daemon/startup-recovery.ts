@@ -11,15 +11,17 @@
  * builds without weakening ordinary update or service-start guarantees:
  *
  *  1. On Linux, when native `daemon serve` (`COTAL_DAEMON_NATIVE_SERVICE === "1"`) spawns the
- *     restored reconcile child before opening `daemon.sock`, it holds `service-repair.lock` and
- *     parks `<state>/service-unit.json` at `<state>/service-startup-recovery.json` for the span of
- *     that reconcile child, restoring it immediately when the child exits (and automatically if a
+ *     restored reconcile child before opening `daemon.sock`, it acquires
+ *     `<state>/service-startup-recovery.lock`, verifies `service-repair.lock` under a brief take,
+ *     and parks `<state>/service-unit.json` at `<state>/service-startup-recovery.json` for the span
+ *     of that reconcile child, restoring it immediately when the child exits (and automatically if a
  *     later command inspects the daemon state after an interrupted recovery). Every published and
- *     current reconcile child keeps its unchanged environment: `reportRunningManager` verifies
- *     continuity normally through `daemonPaths()`, while `waitForInstalledDaemonGeneration` sees no
- *     `service-unit.json` and returns immediately without starting its own unit or waiting 120s on
- *     itself. Foreground `cotal daemon serve`, `cotal update` children, and macOS and Windows keep
- *     the receipt and the wait.
+ *     current reconcile child keeps its unchanged environment and sees `service-repair.lock` free
+ *     during `preflightInstalledDaemon`: `reportRunningManager` verifies continuity normally through
+ *     `daemonPaths()`, while `waitForInstalledDaemonGeneration` sees no `service-unit.json` and
+ *     returns immediately without starting its own unit or waiting 120s on itself. Foreground
+ *     `cotal daemon serve`, `cotal update` children, and macOS and Windows keep the receipt and the
+ *     wait.
  *
  *  2. `systemctl --user start` for an installed daemon uses a 65-second call timeout derived from
  *     the unit's `TimeoutStartSec=60` plus a 5-second margin. When `systemctl --user start` fails
@@ -302,6 +304,11 @@ export async function claimSuspendableServiceRepairLock(
   };
 }
 
+/** Lock held by native Linux startup recovery while `service-unit.json` is parked. */
+export function startupRecoveryReceiptLockFile(paths: Pick<DaemonPaths, "state">): string {
+  return join(paths.state, "service-startup-recovery.lock");
+}
+
 /** Where native Linux startup recovery parks `service-unit.json` while its reconcile child runs. */
 export function startupRecoveryParkedReceiptFile(paths: Pick<DaemonPaths, "state">): string {
   return join(paths.state, "service-startup-recovery.json");
@@ -326,12 +333,7 @@ function validReceiptBuffer(raw: Buffer | undefined): boolean {
   return row.mechanism === undefined || row.mechanism === "systemd-user" || row.mechanism === "launchd-agent" || row.mechanism === "scheduled-task";
 }
 
-/**
- * Restore `<state>/service-unit.json` from `<state>/service-startup-recovery.json` if an earlier
- * native Linux startup recovery died while its reconcile child was running.
- */
-export function restoreParkedStartupReceipt(paths: Pick<DaemonPaths, "state">): void {
-  if (process.platform !== "linux") return;
+function restoreParkedStartupReceiptUnlocked(paths: Pick<DaemonPaths, "state">): void {
   const parked = startupRecoveryParkedReceiptFile(paths);
   try {
     if (!lstatSync(parked, { throwIfNoEntry: false })) return;
@@ -352,11 +354,33 @@ export function restoreParkedStartupReceipt(paths: Pick<DaemonPaths, "state">): 
 }
 
 /**
+ * Restore `<state>/service-unit.json` from `<state>/service-startup-recovery.json` if an earlier
+ * native Linux startup recovery died while its reconcile child was running, refusing if a live
+ * native startup recovery still holds `service-startup-recovery.lock`.
+ */
+export function restoreParkedStartupReceipt(paths: Pick<DaemonPaths, "state">, allowLiveStartupRecovery = false): void {
+  if (process.platform !== "linux") return;
+  try {
+    if (!lstatSync(startupRecoveryParkedReceiptFile(paths), { throwIfNoEntry: false })) return;
+  } catch {
+    return;
+  }
+  const held = inspectLock(startupRecoveryReceiptLockFile(paths));
+  if (held.state === "active" && held.owner.pid !== process.pid) {
+    if (allowLiveStartupRecovery) return;
+    throw new CommandFailure("refused", "CONFLICT", "the daemon service is recovering an interrupted update; retry once startup recovery finishes");
+  }
+  restoreParkedStartupReceiptUnlocked(paths);
+}
+
+/**
  * Run the startup recovery `reconcile` child for native Linux `daemon serve` with
- * `<state>/service-unit.json` parked under `service-repair.lock`, without changing the child's
- * environment. Every published and current reconcile child keeps `daemonPaths()` intact for
- * `reportRunningManager` (`preparedRestart: true` and deferred-admission alike) and returns
- * immediately from `waitForInstalledDaemonGeneration` because `service-unit.json` is absent.
+ * `<state>/service-unit.json` parked under `service-startup-recovery.lock` (releasing
+ * `service-repair.lock` before spawning so the child's `preflightInstalledDaemon` check passes),
+ * without changing the child's environment. Every published and current reconcile child keeps
+ * `daemonPaths()` intact for `reportRunningManager` (`preparedRestart: true` and deferred-admission
+ * alike) and returns immediately from `waitForInstalledDaemonGeneration` because `service-unit.json`
+ * is absent.
  */
 export async function withNativeStartupRecoveryReconcile<T>(
   run: () => Promise<T>,
@@ -378,28 +402,51 @@ export async function withNativeStartupRecoveryReconcile<T>(
   const parked = startupRecoveryParkedReceiptFile({ state });
   if (!existsSync(receipt) && !existsSync(parked)) return await run();
   const acquire = opts.acquire ?? acquireLockAsync;
-  const lock = await acquire(join(state, "service-repair.lock"), {
-    label: "the daemon service lock",
+  const parkLock = await acquire(startupRecoveryReceiptLockFile({ state }), {
+    label: "the daemon startup recovery lock",
     waitMs: DAEMON_SYSTEMD_RECOVERY_WAIT_MS,
   });
   let moved = false;
   try {
-    restoreParkedStartupReceipt({ state });
-    if (existsSync(receipt)) {
-      const raw = readLocalRecordSource(receipt, 64 * 1024, true);
-      if (validReceiptBuffer(raw)) {
-        renameSync(receipt, parked);
-        moved = true;
+    const repairLock = await acquire(join(state, "service-repair.lock"), {
+      label: "the daemon service lock",
+      waitMs: DAEMON_SYSTEMD_RECOVERY_WAIT_MS,
+    });
+    try {
+      restoreParkedStartupReceiptUnlocked({ state });
+      if (existsSync(receipt)) {
+        const raw = readLocalRecordSource(receipt, 64 * 1024, true);
+        if (validReceiptBuffer(raw)) {
+          renameSync(receipt, parked);
+          moved = true;
+        }
       }
+    } finally {
+      repairLock.release();
     }
     return await run();
   } finally {
     try {
-      if (moved && !existsSync(receipt) && existsSync(parked)) {
-        renameSync(parked, receipt);
+      if (moved) {
+        let repairLock: HeldLock | undefined;
+        try {
+          repairLock = await acquire(join(state, "service-repair.lock"), {
+            label: "the daemon service lock",
+            waitMs: 5_000,
+          });
+        } catch {
+          /* Restore parked receipt even if another caller is waiting on service-repair.lock. */
+        }
+        try {
+          if (!existsSync(receipt) && existsSync(parked)) {
+            renameSync(parked, receipt);
+          }
+        } finally {
+          repairLock?.release();
+        }
       }
     } finally {
-      lock.release();
+      parkLock.release();
     }
   }
 }

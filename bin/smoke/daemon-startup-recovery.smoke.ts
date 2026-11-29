@@ -95,7 +95,6 @@ import {
   readUpdateRecovery,
   SEEDED_EXTENSIONS,
   writeUpdateRecovery,
-  type UpdateRecovery,
 } from "@cotal-ai/workspace";
 import { createSuite, killAndAwaitExit, skipSuite } from "@cotal-ai/smoke-kit";
 import { queryDaemon } from "../daemon/client.js";
@@ -113,12 +112,11 @@ import {
   restoreParkedStartupReceipt,
   startSystemdDaemonUnit,
   startupRecoveryParkedReceiptFile,
+  startupRecoveryReceiptLockFile,
   withNativeStartupRecoveryReconcile,
 } from "../daemon/startup-recovery.js";
 
-for (const key of Object.keys(process.env)) {
-  if (key.startsWith("COTAL_")) delete process.env[key];
-}
+for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
 
 if (process.platform !== "linux") skipSuite("daemon-startup-recovery: Linux only");
 
@@ -246,18 +244,21 @@ try {
 
     const nativeEnv2: NodeJS.ProcessEnv = { ...env2, COTAL_DAEMON_NATIVE_SERVICE: "1" };
     let parkedDuringNative = false;
-    let serviceLockHeldDuringNative = false;
+    let parkLockHeldDuringNative = false;
+    let serviceLockFreeDuringNative = false;
     await withNativeStartupRecoveryReconcile(
       async () => {
         parkedDuringNative = !existsSync(receiptPath2) && existsSync(parkedPath2);
-        serviceLockHeldDuringNative = inspectLock(join(paths2.state, "service-repair.lock")).state === "active";
+        parkLockHeldDuringNative = inspectLock(startupRecoveryReceiptLockFile(paths2)).state === "active";
+        serviceLockFreeDuringNative = inspectLock(join(paths2.state, "service-repair.lock")).state !== "active";
       },
       { stateDir: paths2.state, env: nativeEnv2, platform: "linux" },
     );
     check(
-      "native Linux startup recovery parks service-unit.json under service-repair.lock and restores it on return",
+      "native Linux startup recovery parks service-unit.json under service-startup-recovery.lock with service-repair.lock free for child preflight, then restores it on return",
       parkedDuringNative &&
-        serviceLockHeldDuringNative &&
+        parkLockHeldDuringNative &&
+        serviceLockFreeDuringNative &&
         existsSync(receiptPath2) &&
         !existsSync(parkedPath2) &&
         readFileSync(receiptPath2, "utf8") === receiptText2 &&
@@ -313,11 +314,31 @@ try {
     // Orphaned parked receipt (e.g. SIGKILL mid-reconcile) is automatically restored by preflightInstalledDaemon / restoreParkedStartupReceipt
     writeFileSync(parkedPath2, receiptText2, { mode: 0o600 });
     rmSync(receiptPath2, { force: true });
+    const nativeBin2 = join(dir2, "native");
+    mkdirSync(nativeBin2, { recursive: true, mode: 0o700 });
+    writeFileSync(
+      join(nativeBin2, "systemctl"),
+      `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args.join(" ") === "--user show-environment") {
+  console.log(${JSON.stringify(`XDG_CONFIG_HOME=${env2.XDG_CONFIG_HOME}`)});
+  process.exit(0);
+}
+if (args.some(a => a.includes("UnitFileState"))) {
+  console.log("enabled");
+  process.exit(0);
+}
+process.exit(0);
+`,
+      { mode: 0o700 },
+    );
     const savedXdg2 = process.env.XDG_CONFIG_HOME;
+    const savedPath2 = process.env.PATH;
     const savedArgv2 = process.argv[1];
     const savedExecArgv2 = process.execArgv;
     try {
       process.env.XDG_CONFIG_HOME = env2.XDG_CONFIG_HOME;
+      process.env.PATH = `${nativeBin2}:${savedPath2 ?? ""}`;
       process.argv[1] = cli;
       process.execArgv = [];
       const preflighted = preflightInstalledDaemon(paths2);
@@ -328,6 +349,8 @@ try {
     } finally {
       if (savedXdg2 === undefined) delete process.env.XDG_CONFIG_HOME;
       else process.env.XDG_CONFIG_HOME = savedXdg2;
+      if (savedPath2 === undefined) delete process.env.PATH;
+      else process.env.PATH = savedPath2;
       process.argv[1] = savedArgv2;
       process.execArgv = savedExecArgv2;
     }
@@ -1127,7 +1150,7 @@ process.exit(code ?? 1);
               ],
               {
                 cwd: dir8c,
-                env: { ...process.env, COTAL_HOME: dir8c },
+                env: cleanBaseEnv(dir8c),
                 stdio: ["ignore", "pipe", "pipe"],
                 timeout: 10_000,
                 killSignal: "SIGKILL",
@@ -1165,16 +1188,16 @@ process.exit(code ?? 1);
       else process.env.COTAL_HOME = savedCotalHome8;
     }
 
-    // (d) Contended service-repair.lock re-acquire announces wait, respects remaining budget, and converts timeout into clean CommandFailure refusal
+    // (d) Contended service-repair.lock re-acquire announces wait on stderr, respects remaining budget, and converts timeout into clean CommandFailure refusal
     const serviceLockFile = join(root, "contended-service-repair.lock");
+    const origErr8d = console.error;
     const serviceAnnouncements: string[] = [];
+    console.error = (...args: unknown[]) => {
+      serviceAnnouncements.push(args.map(String).join(" "));
+    };
     let foreignServiceChild: ReturnType<typeof spawn> | undefined;
     try {
-      const serviceScope = await claimSuspendableServiceRepairLock(serviceLockFile, true, {
-        onWait: () => {
-          serviceAnnouncements.push("waiting for another daemon service operation to finish");
-        },
-      });
+      const serviceScope = await claimSuspendableServiceRepairLock(serviceLockFile, true);
       let serviceReacquireErr: unknown;
       const serviceStart = Date.now();
       try {
@@ -1193,7 +1216,7 @@ process.exit(code ?? 1);
               ],
               {
                 cwd: root,
-                env: process.env,
+                env: cleanBaseEnv(root),
                 stdio: ["ignore", "pipe", "pipe"],
                 timeout: 10_000,
                 killSignal: "SIGKILL",
@@ -1223,11 +1246,12 @@ process.exit(code ?? 1);
           serviceReacquireErr.message.includes("could not reacquire the daemon service lock") &&
           typeof serviceReacquireErr.remedy === "string" &&
           serviceReacquireErr.remedy.length > 0 &&
-          serviceAnnouncements.length === 1 &&
+          serviceAnnouncements.includes("waiting for another daemon service operation to finish") &&
           serviceElapsed < 3_000,
         { serviceReacquireErr, serviceElapsed, serviceAnnouncements },
       );
     } finally {
+      console.error = origErr8d;
       if (foreignServiceChild) await killAndAwaitExit(foreignServiceChild, "SIGKILL");
       rmSync(serviceLockFile, { force: true });
     }
@@ -1322,10 +1346,10 @@ process.exit(code ?? 1);
                 "--input-type=module",
                 "-e",
                 `const { acquireLock } = await import(${JSON.stringify(workspaceHref9)});
-                 const lock = acquireLock(${JSON.stringify(join(paths.state, "service-repair.lock"))}, { waitMs: 1000 });
-                 setTimeout(() => { lock.release(); process.exit(0); }, 1800);`,
+                 const lock = acquireLock(${JSON.stringify(join(paths.state, "service-repair.lock"))}, { waitMs: 2000 });
+                 setTimeout(() => { lock.release(); process.exit(0); }, 4500);`,
               ],
-              { cwd: dir, env, stdio: "ignore", timeout: 10_000, killSignal: "SIGKILL" },
+              { cwd: dir, env, stdio: "ignore", timeout: 15_000, killSignal: "SIGKILL" },
             );
           }
           setTimeout(() => {
@@ -1918,10 +1942,9 @@ console.log(JSON.stringify({ result, lines }));
     }
   }
 
-  // ---- Cell 11: Interrupted upgrade from stock previous release (0.184.1) to head for BOTH preparedRestart: true and deferred admission ----
+  // ---- Cell 11: Interrupted upgrade from stock previous release to head for BOTH preparedRestart: true and deferred admission ----
   {
     const fixtureRoot = join(root, "cell11-shared-fixture");
-    mkdirSync(fixtureRoot, { recursive: true, mode: 0o700 });
     const built = spawnSync(
       process.execPath,
       [join(repo, "bin/smoke/build-daemon-upgrade-fixture.mjs"), fixtureRoot, "--workspace-source"],
@@ -1930,7 +1953,7 @@ console.log(JSON.stringify({ result, lines }));
     check(
       "upgrade fixture built offline",
       built.status === 0,
-      { status: built.status, signal: built.signal, error: built.error?.message },
+      { status: built.status, signal: built.signal, error: built.error?.message, stderr: built.stderr },
     );
 
     const reversionTree = (treeDir: string, ver: string): void => {
@@ -1975,10 +1998,24 @@ console.log(JSON.stringify({ result, lines }));
       walkFirstParty(join(treeDir, "node_modules"));
     };
 
-    const baselineVersion = "0.184.1";
+    const baselineVersion = "0.185.2";
     const headVersion = "0.999.0";
     const baseTree = join(fixtureRoot, "hoisted-fix2-0.151.2");
     reversionTree(baseTree, baselineVersion);
+    // Strip this branch's parked-receipt helper from baseTree so the baseline reconcile child
+    // matches published stock releases (plain `assertNoServiceRepair` and plain `preflightInstalledDaemon`)
+    // and would fail or self-wait 120s if `withNativeStartupRecoveryReconcile` did not park
+    // `service-unit.json` and release `service-repair.lock` before spawning it.
+    const baseInstallPath = join(baseTree, "dist/daemon/install.js");
+    const baseInstallSrc = readFileSync(baseInstallPath, "utf8");
+    const strippedBaseInstall = baseInstallSrc
+      .replace(/if\s*\(!otherOwner\s*&&\s*process\.platform\s*===\s*"linux"\)\s*restoreParkedStartupReceipt\([^)]*\);/g, "")
+      .replace(/const startupReconcileChild\s*=\s*[^;]+;\s*assertNoServiceRepair\(paths,\s*undefined,\s*startupReconcileChild\);/g, "assertNoServiceRepair(paths);");
+    check(
+      `Cell 11 baseTree stripped of branch startup-recovery helpers to match published ${baselineVersion}`,
+      strippedBaseInstall !== baseInstallSrc && !strippedBaseInstall.includes("restoreParkedStartupReceipt("),
+    );
+    writeFileSync(baseInstallPath, strippedBaseInstall);
     const headTree = join(fixtureRoot, "hoisted-fix2-0.151.3");
     reversionTree(headTree, headVersion);
 
