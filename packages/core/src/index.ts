@@ -130,6 +130,7 @@ export * from "./runtime.js";
 export * from "./startup-confirm.js";
 export * from "./loopback.js";
 export * from "./managed-handoff.js";
+export * from "./agent-identity.js";
 export * from "./environment.js";
 export * from "./registry.js";
 export * from "./auth-provider.js";

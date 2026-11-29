@@ -1,5 +1,52 @@
 # cotal-ai
 
+## 0.185.4
+
+### Patch Changes
+
+- b13abf5: `cotal daemon stop` turns off automatic start and then stops the background service. The service, its sign-in and its spaces stay in place. `cotal daemon start` turns automatic start back on and starts it. While agents are running, stop names them, including a Manager that is still starting, and asks. Without a terminal it refuses with exit 1 unless `--yes` is given. `cotal daemon status` says you stopped it and names `cotal daemon start`.
+- daba066: Show what happens when you check for desktop updates, let you install an update with automatic updates turned off, and offer to move a Mac disk-image copy to Applications before updating.
+- fe79188: Say when Desktop can't read the automatic update setting instead of saying it's off. You can check again or install an available update yourself.
+- d9031a2: Updates started directly by `node` preserve `npm_config_*` environment variables whose names are not shell identifiers, including registry bearer tokens, scoped registries, proxy settings and TLS flags, across the POSIX process-group gate when `/bin/sh` is `dash`. On Linux hosts where `/bin/sh` is `dash`, the `cotal` launcher script still drops those names before Cotal runs.
+- 06c75b4: When the CLI is already current, `cotal update --self` on a fresh installation leaves built-in connector setup to the first command that needs it, without printing internal store paths on first use.
+- 23cc41b: When a space stops because Cotal couldn't set up the agent app connectors on this computer, Repair now fixes it: it sets the connectors up again through the background service, then starts the space, with no terminal. Before, Repair only tried to start the space again, which failed the same way. If the connector setup still fails, Repair says so in plain words, and Details no longer shows a command line.
+- be25507: Repair now recognises a failed agent app connector setup by the background service's own failure code, the same one Cotal Cloud shows, instead of by the wording of the message. If that message changes, Repair still offers to set the connectors up again. The background service's status now reports that code for each space whose agent host has not started.
+- 8866109: Remove group and other write permissions from entries you own in Linux and macOS global npm `cotal-ai` package installations during `cotal update` and `cotal update --self`, with an already-current `cotal update --self` repairing modes when the registry answers, and warn instead of failing when a mode change, directory read, or active-generation record update fails during the repair.
+- Updated dependencies [4e43e49]
+- Updated dependencies [bc98da9]
+- Updated dependencies [5c8b67a]
+- Updated dependencies [276a45c]
+- Updated dependencies [954cf6d]
+- Updated dependencies [65ec7eb]
+- Updated dependencies [ebec939]
+- Updated dependencies [dbcb82e]
+- Updated dependencies [9eab67e]
+- Updated dependencies [8df6cad]
+- Updated dependencies [44b4504]
+- Updated dependencies [4af830b]
+- Updated dependencies [0a49187]
+- Updated dependencies [d9031a2]
+- Updated dependencies [6fd843a]
+- Updated dependencies [06c75b4]
+- Updated dependencies [179b53e]
+- Updated dependencies [5efc1e9]
+- Updated dependencies [a5312ef]
+- Updated dependencies [8866109]
+- Updated dependencies [27f9aed]
+- Updated dependencies [a503892]
+- Updated dependencies [45b09be]
+- Updated dependencies [81b6d59]
+  - @cotal-ai/cli@0.185.4
+  - @cotal-ai/workspace@0.185.4
+  - @cotal-ai/core@0.185.4
+  - @cotal-ai/manager@0.185.4
+  - @cotal-ai/connector-core@0.185.4
+  - @cotal-ai/auth@0.185.4
+  - @cotal-ai/delivery@0.185.4
+  - @cotal-ai/runtime@0.185.4
+  - @cotal-ai/registry@0.185.4
+  - @cotal-ai/seat@0.185.4
+
 ## 0.185.3
 
 ### Patch Changes
