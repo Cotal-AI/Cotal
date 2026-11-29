@@ -78,7 +78,8 @@ async function checkForegroundManagerLog(): Promise<void> {
   try {
     const status = () => cotal(["manager", "status", "--space", SPACE, "--json"]);
     let running = status();
-    for (let i = 0; i < 30 && running.status !== 0 && manager.exitCode === null; i++) {
+    for (let i = 0; i < 30 && manager.exitCode === null && manager.signalCode === null
+      && (running.status !== 0 || JSON.parse(running.stdout).result?.observedProcess !== "running"); i++) {
       await sleep(250);
       running = status();
     }
