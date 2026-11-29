@@ -456,6 +456,9 @@ jobs:
           bash desktop/scripts/check-command-line-macos.sh "$(find desktop/src-tauri/target/release/bundle/dmg -name '*.dmg' -print -quit)"
       - name: Reproduce a temporary copy and a quarantined reopen on this Mac
         if: runner.os == 'macOS'
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           # Runner-only: a throwaway hosted Mac. This deliberately clears the copy the earlier steps
@@ -463,6 +466,14 @@ jobs:
           # a machine where a person's Cotal is installed.
           rm -rf /Applications/Cotal.app
           bash desktop/scripts/check-temporary-copy-macos.sh "$(find desktop/src-tauri/target/release/bundle/dmg -name '*.dmg' -print -quit)"
+      - name: Upload the temporary copy reproduction evidence
+        if: always() && runner.os == 'macOS'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: desktop-temporary-copy-${{ runner.os }}-${{ runner.arch }}
+          path: ${{ runner.temp }}/desktop-temporary-copy/
+          if-no-files-found: warn
+          retention-days: 7
       - name: Verify installed Windows shortcuts and taskbar presence
         if: runner.os == 'Windows'
         shell: pwsh

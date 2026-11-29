@@ -1,12 +1,20 @@
 #!/bin/bash
-# Reproduces, on a real Mac, the two things #11097 claims about a temporary copy, and changes nothing
-# about the quarantine attribute:
+# Reproduces, on a real Mac, what #11097 claims about a temporary copy, and changes nothing about the
+# quarantine attribute in the app:
 #   1. temporaryCopy, run by the app's own bundled runtime against the live mount table, calls the
 #      copy on the mounted disk image temporary and /Applications ordinary.
 #   2. A quarantined copy moved to /Applications with ditto (as Move to Applications does) and
-#      reopened with `open` runs from /Applications or from an App Translocation folder.
-# Gatekeeper translocates only when assessments are on. With them off, step 2 proves nothing about
-# translocation, so it reports SKIP and names that reason instead of passing.
+#      reopened with `open`: what a person sees, and where the reopened copy runs. Two variants:
+#        plain     the quarantine a download leaves (0083, never opened);
+#        approved  the state an approved first launch leaves (flag bit 0x40 set: 0083 -> 00c3).
+#                  Source: Howard Oakley, "Ventura has changed app quarantine with a new xattr",
+#                  The Eclectic Light Company, 13 March 2023 (a cleared flag gains 0x40; AirDrop's
+#                  0081 becomes 00c1).
+#      Phase 2 runs on a notarized app. If this build isn't notarized (`spctl -a` rejects it), it
+#      runs on the released 0.185.4 dmg instead: translocation is macOS behaviour, not this PR's code.
+# Every outside call is bounded and names itself when it runs out. A reopen that doesn't return
+# within 60 s is reported as that observation, with a screenshot, and the step fails. It never
+# passes or skips on that.
 #
 #   check-temporary-copy-macos.sh <Cotal.dmg>
 set -euo pipefail
@@ -24,7 +32,7 @@ created=
 opened=
 cleanup() {
   [ -z "$opened" ] || kill $opened 2>/dev/null || true
-  hdiutil detach "$mount" -quiet 2>/dev/null || true
+  hdiutil detach "$mount" -quiet -force 2>/dev/null || true
   [ -z "$created" ] || rm -rf "$app"
 }
 trap cleanup EXIT
@@ -33,62 +41,105 @@ cotal_pids() { pgrep -x cotal-desktop | sort || true; }
 
 checks=0 failures=0
 check() { checks=$((checks + 1)); if [ "$2" = "$3" ]; then echo "ok   $1"; else failures=$((failures + 1)); echo "FAIL $1: expected [$3], got [$2]"; fi; }
+# Run "$@" for at most $1 seconds. On expiry it prints which call ran out and returns 124.
+bounded() {
+  local limit=$1 label=$2; shift 2
+  "$@" & local pid=$!
+  ( sleep "$limit"; kill -TERM "$pid" 2>/dev/null ) & local timer=$!
+  local status=0
+  wait "$pid" || status=$?
+  kill "$timer" 2>/dev/null || true
+  wait "$timer" 2>/dev/null || true
+  if [ "$status" -eq 143 ]; then echo "TIMEOUT $label did not return within ${limit}s"; return 124; fi
+  return "$status"
+}
+attach() { bounded 120 "hdiutil attach $1" hdiutil attach "$1" -readonly -mountpoint "$mount" -nobrowse -quiet; }
+detach() { bounded 60 "hdiutil detach" hdiutil detach "$mount" -quiet; }
 
-# Gatekeeper's state first: it decides whether step 2 can say anything.
-spctl --status 2>&1 | tee "$out/spctl-status.txt"
+# Gatekeeper's state first: it decides whether phase 2 can say anything.
+bounded 30 "spctl --status" spctl --status 2>&1 | tee "$out/spctl-status.txt"
 assessments=$(grep -q 'assessments enabled' "$out/spctl-status.txt" && echo on || echo off)
 
 # 1. The live mount table, read by the bundled runtime's own temporaryCopy.
-hdiutil attach "$dmg" -readonly -mountpoint "$mount" -nobrowse -quiet
-/sbin/mount | tee "$out/mount.txt" >/dev/null
+attach "$dmg"
+bounded 30 "mount" /sbin/mount > "$out/mount.txt"
 node_bin="$mount/Cotal.app/Contents/MacOS/cotal-node"
 module="$mount/Cotal.app/Contents/Resources/runtime/dist/daemon/temporary-copy.js"
 judge() {
-  "$node_bin" --input-type=module -e "const { pathToFileURL } = await import('node:url'); const m = await import(pathToFileURL(process.argv[1]).href); console.log(m.temporaryCopy(process.argv[2]) ? 'temporary' : 'ordinary')" "$module" "$1"
+  bounded 60 "cotal-node temporaryCopy($1)" "$node_bin" --input-type=module -e "const { pathToFileURL } = await import('node:url'); const m = await import(pathToFileURL(process.argv[1]).href); console.log(m.temporaryCopy(process.argv[2]) ? 'temporary' : 'ordinary'); process.exit(0)" "$module" "$1"
 }
 check "the copy on the mounted disk image is temporary" "$(judge "$mount/Cotal.app/Contents/Resources/runtime/dist/cotal.js")" temporary
-/usr/bin/ditto "$mount/Cotal.app" "$app"
+bounded 300 "ditto to /Applications" /usr/bin/ditto "$mount/Cotal.app" "$app"
 created=1
 check "the copy in /Applications is ordinary" "$(judge "$app/Contents/Resources/runtime/dist/cotal.js")" ordinary
 check "the app runtime marker is present, so a new registration from the image is refused" "$([ -f "$mount/Cotal.app/Contents/Resources/runtime/desktop-runtime.json" ] && echo yes || echo no)" yes
-hdiutil detach "$mount" -quiet
+detach
+rm -rf "$app"; created=
 
-# 2. Quarantine a copy, move it as Move to Applications does, reopen it, and see where it runs.
-rm -rf "$app"
-staged="$work/Downloads/Cotal.app"
-mkdir -p "$(dirname "$staged")"
-hdiutil attach "$dmg" -readonly -mountpoint "$mount" -nobrowse -quiet
-/usr/bin/ditto "$mount/Cotal.app" "$staged"
-hdiutil detach "$mount" -quiet
-xattr -w com.apple.quarantine "0083;$(printf '%x' "$(date +%s)");Safari;" "$staged"
-/usr/bin/ditto "$staged" "$app"
-created=1
-xattr -p com.apple.quarantine "$app" > "$out/quarantine-after-ditto.txt" 2>&1 || echo "(none)" > "$out/quarantine-after-ditto.txt"
-echo "quarantine on the moved copy: $(cat "$out/quarantine-after-ditto.txt")"
-# A translocated copy runs from a randomized path, not from $app, so the reopened instance is the
-# cotal-desktop process that is new since just before `open`.
-before=$(cotal_pids)
-/usr/bin/open -n "$app" --args --relocated
-running=
-for _ in $(seq 1 40); do
-  opened=$(comm -13 <(echo "$before") <(cotal_pids) | tr '\n' ' ')
-  [ -n "${opened// /}" ] && { running=$(ps -o command= -p "${opened%% *}" || true); break; }
-  opened=
-  sleep 1
-done
-echo "$running" | tee "$out/reopened.txt"
-case "$running" in
-  *AppTranslocation*) where=translocated ;;
-  *"$app/Contents/MacOS/cotal-desktop"*) where=applications ;;
-  "") where=not-running ;;
-  *) where=elsewhere ;;
-esac
-echo "the reopened copy runs from: $where" | tee "$out/reopened-where.txt"
-if [ "$assessments" = off ]; then
-  echo "SKIP the reopened copy is not translocated: Gatekeeper assessments are off on this runner (spctl --status), so a reopen here proves nothing about translocation"
-else
-  check "the quarantined copy moved to /Applications reopens from /Applications, not translocated" "$where" applications
+# 2. Which app to reopen: this build if Gatekeeper accepts it, otherwise the notarized release.
+source_dmg=$dmg
+attach "$dmg"
+echo "== this build: codesign -dv"; bounded 30 "codesign -dv" codesign -dv "$mount/Cotal.app" 2>&1 | grep -E "^(Identifier|Authority|TeamIdentifier|Timestamp|Notarization)" || true
+echo "== this build: spctl -a -vv"
+if bounded 60 "spctl -a -vv" spctl -a -vv -t exec "$mount/Cotal.app" > "$out/spctl-build.txt" 2>&1; then accepted=yes; else accepted=no; fi
+cat "$out/spctl-build.txt"
+detach
+if [ "$accepted" = no ]; then
+  echo "this build is not accepted by Gatekeeper; phase 2 uses the notarized 0.185.4 release"
+  source_dmg="$work/Cotal-0.185.4.dmg"
+  bounded 300 "download 0.185.4 dmg" gh release download v0.185.4 --repo "${GITHUB_REPOSITORY:-Cotal-AI/Cotal}" --pattern "*$(uname -m | sed 's/x86_64/x64/;s/arm64/aarch64/')*.dmg" --output "$source_dmg"
+  attach "$source_dmg"
+  echo "== 0.185.4: spctl -a -vv"; bounded 60 "spctl -a -vv (0.185.4)" spctl -a -vv -t exec "$mount/Cotal.app" 2>&1 || true
+  detach
 fi
+
+reopen() {
+  local variant=$1 flag=$2
+  echo "== variant $variant (quarantine flag $flag)"
+  local staged="$work/$variant/Downloads/Cotal.app"
+  mkdir -p "$(dirname "$staged")"
+  attach "$source_dmg"
+  bounded 300 "ditto from image ($variant)" /usr/bin/ditto "$mount/Cotal.app" "$staged"
+  detach
+  xattr -w com.apple.quarantine "$flag;$(printf '%x' "$(date +%s)");Safari;" "$staged"
+  bounded 300 "ditto to /Applications ($variant)" /usr/bin/ditto "$staged" "$app"
+  created=1
+  echo "quarantine on the moved copy: $(xattr -p com.apple.quarantine "$app" 2>&1 || echo '(none)')"
+  local before; before=$(cotal_pids)
+  local result
+  if bounded 60 "open -n $app ($variant)" /usr/bin/open -n "$app" --args --relocated; then result=returned; else result=timeout; fi
+  local running="" pid=""
+  for _ in $(seq 1 20); do
+    opened=$(comm -13 <(echo "$before") <(cotal_pids) | tr '\n' ' ')
+    pid=${opened%% *}
+    [ -n "${pid// /}" ] && { running=$(ps -o command= -p "$pid" || true); break; }
+    opened=
+    sleep 1
+  done
+  /usr/sbin/screencapture -x "$out/reopen-$variant.png" 2>/dev/null || true
+  echo "translocation mounts: $(/sbin/mount | grep -i translocation || echo none)"
+  echo "reopened PID ${pid:-none}: ${running:-not running}"
+  local where
+  case "$running" in
+    *AppTranslocation*) where=translocated ;;
+    *"$app/Contents/MacOS/cotal-desktop"*) where=applications ;;
+    "") where=not-running ;;
+    *) where=elsewhere ;;
+  esac
+  if [ "$result" = timeout ]; then
+    failures=$((failures + 1)); checks=$((checks + 1))
+    echo "FAIL open did not return within 60 s ($variant); screenshot reopen-$variant.png; the copy runs from: $where"
+  elif [ "$assessments" = off ]; then
+    echo "SKIP $variant: Gatekeeper assessments are off on this runner (spctl --status), so a reopen here proves nothing about translocation; the copy runs from: $where"
+  else
+    check "the $variant copy moved to /Applications reopens from /Applications, not translocated" "$where" applications
+  fi
+  [ -z "$opened" ] || kill $opened 2>/dev/null || true
+  opened=
+  rm -rf "$app"; created=
+}
+reopen plain 0083
+reopen approved 00c3
 
 echo "$checks checks, $failures failed"
 [ "$failures" -eq 0 ]
