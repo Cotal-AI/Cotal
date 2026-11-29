@@ -1447,7 +1447,7 @@ try {
       return roots.flatMap((dir) => existsSync(dir) ? readdirSync(dir, { recursive: true }).map((name) => join(dir, String(name))) : [])
         .filter((name) => name.endsWith("service-unit.json") || name.endsWith("service-task.xml") || name.endsWith(".service") || name.endsWith(".plist"));
     };
-    const shared = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") && !["NODE_OPTIONS", "NODE_PATH", "LOCALAPPDATA", "APPDATA", "USERPROFILE", "SystemRoot", "windir"].includes(key)));
+    const shared = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") && !["NODE_OPTIONS", "NODE_PATH", "LOCALAPPDATA", "APPDATA", "USERPROFILE"].includes(key)));
     const fixtureConfig = join(base, "config");
     const fixtureCalls = join(base, "calls.jsonl");
     const fixtureNative = join(base, "native");
@@ -1458,17 +1458,8 @@ try {
     const tool = readFileSync(new URL("fixtures/daemon-systemd-tool.mjs", import.meta.url), "utf8");
     for (const name of ["systemctl", "loginctl"]) writeFileSync(join(fixtureNative, name), `#!${process.execPath}\n${tool}`, { mode: 0o700 });
     if (process.platform === "win32") {
-      const realSystem = join(process.env.SystemRoot || "C:\\Windows", "System32");
-      const system = join(base, "Windows", "System32");
-      mkdirSync(system, { recursive: true });
-      // The install reads the task through PowerShell under this system directory. Only the two
-      // account reads are replaced, and those executables answer from the fixture file.
-      const powershell = join(realSystem, "WindowsPowerShell");
-      if (existsSync(powershell)) symlinkSync(powershell, join(system, "WindowsPowerShell"), "junction");
-      // Node seeds its random source from SystemRoot\System32\bcryptprimitives.dll. The scratch
-      // system directory has to carry that file or the child aborts before it prints JSON.
-      const cryptoProvider = join(realSystem, "bcryptprimitives.dll");
-      if (existsSync(cryptoProvider)) copyFileSync(cryptoProvider, join(system, "bcryptprimitives.dll"));
+      // The child keeps the real SystemRoot. A scratch one aborts Node while it seeds its random
+      // source, before the command can print JSON. The account stand-ins sit beside the fixture.
       const built = join(base, "daemon-account.exe");
       const source = fileURLToPath(new URL("fixtures/daemon-account-fixture.go", import.meta.url));
       const prebuilt = process.env.N10_ACCOUNT_FIXTURE;
@@ -1476,12 +1467,12 @@ try {
       if (compiled && compiled.status !== 0) throw new Error(`N10 account fixture did not build: ${compiled.stderr || compiled.error?.message || compiled.status}`);
       if (!compiled && prebuilt) copyFileSync(prebuilt, built);
       const fixtureExe = readFileSync(built);
-      for (const name of ["whoami.exe", "reg.exe"]) writeFileSync(join(system, name), fixtureExe, { mode: 0o700 });
+      for (const name of ["whoami.exe", "reg.exe"]) writeFileSync(join(base, name), fixtureExe, { mode: 0o700 });
       writeFileSync(fixtureContext, JSON.stringify({ home: fixtureHome, config: fixtureConfig, calls: fixtureCalls, sid: "S-1-5-21-1-2-3-1001", profile, units: ["cotal-daemon.service"] }), { mode: 0o600 });
       writeFileSync(join(base, "equal-context.json"), JSON.stringify({ home: fixtureHome, config: fixtureConfig, calls: fixtureCalls, sid: "S-1-5-21-1-2-3-1001", profile, accountEnv: { COTAL_HOME: join(fixtureHome, ".cotal") }, units: ["cotal-daemon.service"] }), { mode: 0o600 });
       writeFileSync(join(base, "expand-context.json"), JSON.stringify({ home: fixtureHome, config: fixtureConfig, calls: fixtureCalls, sid: "S-1-5-21-1-2-3-1001", profile, accountEnv: { COTAL_HOME: "%USERPROFILE%\\.cotal" }, expand: { COTAL_HOME: true }, units: ["cotal-daemon.service"] }), { mode: 0o600 });
     }
-    Object.assign(shared, { HOME: fixtureHome, USER: "smoke", LOGNAME: "smoke", USERPROFILE: process.platform === "win32" ? profile : fixtureHome, APPDATA: join(profile, "AppData", "Roaming"), ...(process.platform === "win32" ? { SystemRoot: join(base, "Windows"), windir: join(base, "Windows") } : {}), XDG_CONFIG_HOME: fixtureConfig, XDG_RUNTIME_DIR: base, PATH: `${fixtureNative}${process.platform === "win32" ? ";" : ":"}/usr/bin:/bin`, DAEMON_UNIT_FIXTURE: fixtureContext, DO_NOT_TRACK: "1", NO_COLOR: "1" });
+    Object.assign(shared, { HOME: fixtureHome, USER: "smoke", LOGNAME: "smoke", USERPROFILE: process.platform === "win32" ? profile : fixtureHome, APPDATA: join(profile, "AppData", "Roaming"), XDG_CONFIG_HOME: fixtureConfig, XDG_RUNTIME_DIR: base, PATH: `${fixtureNative}${process.platform === "win32" ? ";" : ":"}/usr/bin:/bin`, DAEMON_UNIT_FIXTURE: fixtureContext, DO_NOT_TRACK: "1", NO_COLOR: "1" });
     const invoke = (name: string, args: string[], env: NodeJS.ProcessEnv): { status: number | null; output: string; doc?: { outcome?: string; error?: { code?: string; message?: string; remedy?: string }; result?: { state?: string } } } => {
       const before = receipts();
       const child = spawnSync(process.execPath, [cli, "daemon", "install", ...args], { cwd: base, env, encoding: "utf8", timeout: 30_000, maxBuffer: 256 * 1024 });

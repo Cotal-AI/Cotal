@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { canonicalRoot, codeSpan, CommandFailure, homeCotalDir, resolveOnPath, shellPath, windowsShellWord, type Presentation } from "@cotal-ai/workspace";
 import { nativeRun } from "./install-native-run.js";
 import type { NativeResult } from "./install.js";
@@ -67,14 +67,13 @@ function linuxServiceEnvironment(env: NodeJS.ProcessEnv): Map<string, string> | 
 /** The account profile and the account environment Task Scheduler starts with. Only `%SystemDrive%`
  *  in the profile path is expanded here. Any other expandable value is uncertain. */
 function windowsServiceEnvironment(env: NodeJS.ProcessEnv): Map<string, string> | undefined {
-  const system = windowsSystemRoot(env);
-  const identity = serviceRead(join(system, "System32", "whoami.exe"), ["/user", "/fo", "csv", "/nh"], env);
+  const identity = serviceRead(windowsAccountTool(env, "whoami.exe"), ["/user", "/fo", "csv", "/nh"], env);
   const sid = identity?.status === 0 ? identity.stdout.trim().split(",").pop()?.replace(/^"|"$/g, "").trim() : undefined;
   if (!sid || !/^S-1-[0-9]+(?:-[0-9]+)+$/.test(sid)) return undefined;
-  const profile = windowsProfile(system, sid, env);
+  const profile = windowsProfile(sid, env);
   if (profile === undefined) return undefined;
   const values = new Map<string, string>([["USERPROFILE", profile]]);
-  const listed = serviceRead(join(system, "System32", "reg.exe"), ["query", "HKCU\\Environment"], env);
+  const listed = serviceRead(windowsAccountTool(env, "reg.exe"), ["query", "HKCU\\Environment"], env);
   if (listed === undefined) return undefined;
   if (listed.status === 0) {
     for (const match of listed.stdout.matchAll(/^\s{4}(\S+)\s{4}REG_(?:EXPAND_)?SZ\s{4}(\S.*)$/gm)) {
@@ -88,8 +87,8 @@ function windowsServiceEnvironment(env: NodeJS.ProcessEnv): Map<string, string> 
 }
 
 /** ProfileImagePath with only its `%SystemDrive%` prefix expanded. Anything else is uncertain. */
-function windowsProfile(system: string, sid: string, env: NodeJS.ProcessEnv): string | undefined {
-  const listed = serviceRead(join(system, "System32", "reg.exe"), ["query", `HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\${sid}`, "/v", "ProfileImagePath"], env);
+function windowsProfile(sid: string, env: NodeJS.ProcessEnv): string | undefined {
+  const listed = serviceRead(windowsAccountTool(env, "reg.exe"), ["query", `HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\${sid}`, "/v", "ProfileImagePath"], env);
   if (listed === undefined || listed.status !== 0) return undefined;
   const recorded = /^\s{4}ProfileImagePath\s{4}REG_(?:EXPAND_)?SZ\s{4}(\S.*)$/m.exec(listed.stdout)?.[1]?.trim();
   if (!recorded) return undefined;
@@ -133,6 +132,18 @@ function serviceRead(file: string, args: readonly string[], env: NodeJS.ProcessE
 
 function windowsSystemRoot(env: NodeJS.ProcessEnv): string {
   return env.SystemRoot || env.windir || "C:\\Windows";
+}
+
+/** `whoami` and `reg` from System32. A stand-in beside `DAEMON_UNIT_FIXTURE` is the smoke's account
+ *  fixture: the child keeps the real `SystemRoot`, because replacing it aborts Node before it can
+ *  seed its random source. */
+function windowsAccountTool(env: NodeJS.ProcessEnv, name: string): string {
+  const fixture = env.DAEMON_UNIT_FIXTURE;
+  if (fixture) {
+    const standIn = join(dirname(fixture), name);
+    if (existsSync(standIn)) return standIn;
+  }
+  return join(windowsSystemRoot(env), "System32", name);
 }
 
 /** Decode systemctl's shell_maybe_quote(..., SHELL_ESCAPE_POSIX), never shell evaluation. A value
