@@ -223,6 +223,21 @@ outcomes stay distinct: an error reply is a refusal; a goal accepted but not see
 outcome `unknown` and is read back, never submitted again; a request no instance answered throws
 the stock unanswered error (`unansweredRequest`).
 
+### Agent contract in a browser [#agent-contract-in-a-browser]
+
+`@cotal-ai/core/agent-contract` is what a page needs to read an agent's own endpoint
+([SPEC §13.22](../SPEC.md#1322-the-agent-endpoint)) with no Node built-in: the command names and
+bounds, the input and output types, the closed schemas as data and the command rows
+(`AGENT_COMMANDS`), the AG-UI frame kind, and `eventChannel`, `eventChannelPrincipal` and
+`isEventChannel`, which check the sender of a frame on an agent's event channel. Loading it
+computes no digest. `agentPromptDigestAsync(content)` recomputes a prompt's digest with Web Crypto
+and equals the package root's synchronous `agentPromptDigest` on every input. The compiled
+contracts, the cluster document and the synchronous digest stay on the package root.
+
+A host generates the agent cluster's validators at its build as it does the Manager's: pass
+`agentBrowserContractSource()` from `@cotal-ai/core` to `generateBrowserContracts`. It returns the
+cluster document, its closure digest and each distinct schema root.
+
 ### Manager instance list
 
 `POST /manager-instances` on the auth service lists the signed-in person's own Manager instances. It

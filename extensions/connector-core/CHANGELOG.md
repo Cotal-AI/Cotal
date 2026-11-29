@@ -1,5 +1,12 @@
 # @cotal-ai/connector-core
 
+## 0.186.0
+
+### Patch Changes
+
+- 04c782f: Show asleep agents in rosters, explain why fresh prompts cannot reach them, and confirm that direct messages are stored without claiming delivery.
+- e03bb24: Keep new channel posts eligible to wake an agent after a wide join overflows its inbox.
+
 ## 0.185.4
 
 ### Patch Changes

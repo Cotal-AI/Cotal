@@ -358,9 +358,12 @@ An unresolved 429 throws `IdpRateLimitedError` from `@cotal-ai/auth`, with `stat
 zero hint, and undefined when neither hint is usable. It does not include the client's one-second
 retry floor.
 The exchange or Manager operation that consumes the proof is never replayed by this retry.
-A provider that cannot be reached, or that stops answering, refuses with
-`DEPENDENCY_UNAVAILABLE` (exit 2) and caches no session. `logout` revokes the IdP session, clears
-its cache, and removes only that
+If the identity provider rejects the cached session, the command refuses with `AUTH_REQUIRED`
+(exit 2). Sign in again with the same provider before retrying.
+If a command cannot reach the identity provider for its proof, it refuses with
+`DEPENDENCY_UNAVAILABLE` (exit 2). Check the connection to the provider and retry the original
+command. A failed proof read leaves the cached sign-in intact. A sign-in that ends with this
+refusal saves no new session. `logout` revokes the IdP session, clears its cache, and removes only that
 account's discovered registry entries. Logout does not enumerate open terminal sessions or
 send their detach frames. Those session grants stay in the attach process, not the login cache.
 Detach the terminal to end its session. Signing out at the provider on another machine also

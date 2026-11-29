@@ -25,13 +25,14 @@ const operations = (file: string): string[] => existsSync(file)
   : [];
 function isolated(name: string, runNativeOnStart = false) {
   const dir = join(root, name);
+  const cotalHome = join(dir, "cotal");
   for (const leaf of ["home", "cotal", "cotal/daemon", "config", "rt", "native", "cache", "data", "state"]) mkdirSync(join(dir, leaf), { recursive: true, mode: 0o700 });
   const calls = join(dir, "calls.jsonl");
   const context = join(dir, "context.json");
   writeFileSync(context, JSON.stringify({
     home: join(dir, "home"),
     config: join(dir, "config"),
-    cotal: join(dir, "cotal"),
+    cotalHome,
     rt: join(dir, "rt"),
     calls,
     ...(runNativeOnStart ? { nativeEntry } : {}),
@@ -40,7 +41,7 @@ function isolated(name: string, runNativeOnStart = false) {
   for (const tool of ["systemctl", "loginctl"]) writeFileSync(join(dir, "native", tool), `#!${process.execPath}\n${fixture}`, { mode: 0o700 });
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") && !["NODE_OPTIONS", "NODE_PATH"].includes(key)));
   Object.assign(env, {
-    HOME: join(dir, "home"), COTAL_HOME: join(dir, "cotal"), XDG_CONFIG_HOME: join(dir, "config"), XDG_RUNTIME_DIR: join(dir, "rt"),
+    HOME: join(dir, "home"), COTAL_HOME: cotalHome, XDG_CONFIG_HOME: join(dir, "config"), XDG_RUNTIME_DIR: join(dir, "rt"),
     XDG_CACHE_HOME: join(dir, "cache"), XDG_DATA_HOME: join(dir, "data"), XDG_STATE_HOME: join(dir, "state"),
     PATH: `${join(dir, "native")}:/usr/local/bin:/usr/bin:/bin`, DAEMON_UNIT_FIXTURE: context, DO_NOT_TRACK: "1",
   });
@@ -246,6 +247,11 @@ assert.equal(terminalEnvelope.outcome, "refused");
 assert.equal(terminalEnvelope.error?.code, "UNSUPPORTED");
 assert.equal(terminalEnvelope.error?.message, "the daemon unit needs an absolute, pinned PATH; a relative or empty entry was not inherited");
 assert.ok(!existsSync(relativePath.receipt) && !existsSync(relativePath.unit));
+const serviceEnvironment = spawnSync(join(relativePath.dir, "native", "systemctl"), ["--user", "show-environment"], {
+  env: relativePath.env, encoding: "utf8", timeout: 5_000,
+});
+assert.equal(serviceEnvironment.status, 0, serviceEnvironment.stderr);
+assert.ok(serviceEnvironment.stdout.split("\n").includes(`COTAL_HOME=${relativePath.env.COTAL_HOME}`), "the user manager reports the test's Cotal home");
 console.log("terminal install: relative PATH entry stays refused by design");
 
 // App bridge install with a relative login-shell PATH entry leaves it out, names it in setup-progress,

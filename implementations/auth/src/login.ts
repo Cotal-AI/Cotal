@@ -166,7 +166,10 @@ export function idpTimeoutMs(): number {
 }
 
 /** An IdP request that got no answer: the transport failed or the per-request timeout fired. */
-export class IdpUnreachableError extends Error {}
+export class IdpUnreachableError extends Error {
+  readonly code = "unavailable";
+  readonly remedy = "check that this computer can reach the identity provider, then retry the original command";
+}
 
 /** The IdP answered a token request with a server error. */
 export class IdpTokenServerError extends Error {}
@@ -175,7 +178,9 @@ export class IdpTokenServerError extends Error {}
 export class IdpDeviceAuthorizationRefusedError extends Error {}
 
 /** The IdP answered 401 to a cached session: it expired or was revoked there. */
-export class IdpSessionRejectedError extends Error {}
+export class IdpSessionRejectedError extends Error {
+  readonly code = "session-rejected";
+}
 
 /** A token read still answered 429. The provider's minimum delay is in seconds, without the
  *  client's retry floor, or undefined when neither retry header is usable. */
