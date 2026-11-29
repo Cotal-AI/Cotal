@@ -126,8 +126,7 @@ credential with `--allow-publish <channel>` on the machine that signs the space'
 A broker whose JetStream store holds more
 than its cap refuses every write with JetStream error 10023 and stores nothing, so `send` refuses
 `DEPENDENCY_UNAVAILABLE` (exit 2), naming the store and the `--max-file-store` cap this machine
-recorded for it. Its Next is `cotal history clear --yes`, which purges the space's channel history;
-a larger cap applies after that through `cotal down` and `cotal up --max-file-store <bytes>`. Any other unconfirmed publish outcome is
+recorded for it. Increase JetStream storage capacity on the selected broker, or ask its operator to do so, then retry the original send. Any other unconfirmed publish outcome is
 unknown and never retried automatically. A lost acknowledgement stays `OPERATION_UNKNOWN` (exit 3)
 even if the stream is later found missing: the message may have been stored before deletion.
 A missing space confirmed while opening the sender still refuses before publishing.

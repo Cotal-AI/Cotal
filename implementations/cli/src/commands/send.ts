@@ -375,7 +375,7 @@ function storeFullRefusal(error: unknown, root: string | undefined, space: strin
   try { store = root ? recordedStore(root, space) : undefined; } catch { store = undefined; }
   return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the broker's JetStream store${store ? ` ${store.path}` : ""} is full${store?.cap !== undefined ? ` at its --max-file-store cap of ${store.cap} bytes` : ""}, so it refused the message; nothing was stored`, {
     target, native: { code: "10023" },
-    remedy: `make room with \`cotal history clear --yes\`, which purges this space's channel history (--dms also purges its direct messages), then send again${store?.cap !== undefined ? "; to raise the cap afterwards, run `cotal down` and `cotal up --max-file-store <bytes>`" : ""}`,
+    remedy: "increase JetStream storage capacity on the selected broker, or ask its operator to do so, then retry the original send",
   });
 }
 
