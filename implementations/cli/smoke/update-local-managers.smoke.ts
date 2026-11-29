@@ -443,43 +443,58 @@ async function checkRenamedGeneration({ space, pid, otherEntry, entries }: {
 
 interface MappedUpdateFixture { entry: string; space: string; project: string; env: NodeJS.ProcessEnv; pid: number }
 
-/** Every fixture updater is a group leader, so a timed-out npm call dies with the command. */
+/** Let the updater forward SIGTERM to the detached seed npm group before forcing it to stop. */
 function ownUpdateGroup(child: ChildProcess, timeoutMs: number): () => Promise<void> {
-  const killGroup = () => {
-    if (!child.pid) return;
-    try { process.kill(-child.pid, "SIGKILL"); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+  const signalGroup = (signal: NodeJS.Signals): boolean => {
+    if (!child.pid) return false;
+    try { process.kill(-child.pid, signal); return true; }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+      return false;
+    }
+  };
+  let stopping = false;
+  const stopGroup = () => {
+    if (stopping) return;
+    stopping = true;
+    if (!signalGroup("SIGTERM")) return;
+    // The exit hook cannot await a timer. The updater can forward the signal while we wait.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1_000);
+    signalGroup("SIGKILL");
   };
   const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
-  for (const signal of signals) process.prependListener(signal, killGroup);
-  process.prependListener("exit", killGroup);
-  const timer = setTimeout(killGroup, timeoutMs);
+  for (const signal of signals) process.prependListener(signal, stopGroup);
+  process.prependListener("exit", stopGroup);
+  const timer = setTimeout(stopGroup, timeoutMs);
   return async () => {
     clearTimeout(timer);
-    try { killGroup(); await killAndAwaitExit(child); }
+    try { stopGroup(); await killAndAwaitExit(child, "SIGKILL"); }
     finally {
-      process.off("exit", killGroup);
-      for (const signal of signals) process.off(signal, killGroup);
+      process.off("exit", stopGroup);
+      for (const signal of signals) process.off(signal, stopGroup);
     }
   };
 }
 
 async function checkUpdateGroupTimeout(): Promise<void> {
   const child = spawn(process.execPath, ["-e", `const {spawn} = require('node:child_process');
-    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {stdio: 'ignore'});
-    child.on('spawn', () => console.log(child.pid)); setInterval(() => {}, 1000);`],
+    const npm = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], {detached: true, stdio: 'ignore'});
+    process.on('SIGTERM', () => process.kill(-npm.pid, 'SIGTERM'));
+    npm.on('spawn', () => console.log(npm.pid)); setInterval(() => {}, 1000);`],
     { detached: true, stdio: ["ignore", "pipe", "pipe"] });
   const close = once(child, "close");
   const cleanup = ownUpdateGroup(child, 5000);
   try {
-    const [data] = await once(child.stdout!, "data");
-    const descendant = Number(String(data).trim());
-    assert.ok(processGroupMembers(child.pid!).includes(descendant), "the disposable npm-like descendant shares the updater group");
-    assert.deepEqual(await close, [null, "SIGKILL"], "the timeout fired on the detached updater");
-    const deadline = Date.now() + 5000;
-    while (processGroupMembers(child.pid!).length && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
-    assert.deepEqual(processGroupMembers(child.pid!), [], "updater timeout reaps its descendant as well");
-    console.log("update custody timeout: updater and descendant stopped");
+    const descendant = await Promise.race([
+      once(child.stdout!, "data").then(([data]) => Number(String(data).trim())),
+      close.then(() => 0),
+    ]);
+    assert.ok(descendant > 0 && descendant !== child.pid, "the updater started a disposable npm-like descendant");
+    assert.ok(processGroupMembers(descendant).includes(descendant), "the npm-like descendant leads its own process group");
+    assert.deepEqual(await close, [null, "SIGKILL"], "the timeout escalated to SIGKILL for the updater");
+    assert.deepEqual(processGroupMembers(child.pid!), [], "the updater group stopped");
+    assert.deepEqual(processGroupMembers(descendant), [], "the forwarded SIGTERM stopped the detached npm group");
+    console.log("update custody timeout: updater and detached npm-like group stopped");
   } finally { await cleanup(); }
 }
 
