@@ -177,7 +177,7 @@ export const cotalAuthProvider: AuthProvider = {
     } catch (error) {
       if (isRunAuthorityOutage(error, request.space)) {
         if (request.operator && request.operator.answers === undefined) {
-          const message = error instanceof ManagerAuthorityRefusal && isManagerAuthorityOutage(error.status)
+          const message = error instanceof ManagerAuthorityRefusal && isGatewayOutage(error.status)
             ? "the run authority is temporarily unavailable; retry the read in a few seconds" : error.message;
           throw new EpEnvelopeError("unavailable", message, undefined, "not-executed");
         }
@@ -1032,7 +1032,7 @@ async function postManagerAuthority(
   // A stand-in object would reach the caller as a result the endpoint never sent.
   const body = await response.json().catch((error: unknown) => {
     const message = `the ${what} endpoint at ${endpoint} answered HTTP ${response.status} with a body that could not be read as JSON`;
-    if (isManagerAuthorityOutage(response.status)) throw new ManagerAuthorityRefusal(message, response.status, undefined);
+    if (isGatewayOutage(response.status)) throw new ManagerAuthorityRefusal(message, response.status, undefined);
     if (response.ok && isManagerAuthorityTransportOutage(error)) throw new ManagerAuthorityTransportError(message, { cause: error });
     // A rate-limit answer whose body is not JSON keeps this message and carries its status beside it.
     if (response.status === 429) {
@@ -1050,7 +1050,7 @@ async function postManagerAuthority(
  *  version of the manager whose requests this client sends. */
 const COTAL_VERSION = (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
 
-function isManagerAuthorityOutage(status: number): boolean {
+function isGatewayOutage(status: number): boolean {
   return status === 502 || status === 503 || status === 504;
 }
 
@@ -1066,9 +1066,8 @@ function isRunAuthorityOutage(error: unknown, space: string): error is Error {
   if (error instanceof ManagerAuthorityTransportError || error instanceof IdpTokenServerError || error instanceof IdpUnreachableError) return true;
   if (!(error instanceof ManagerAuthorityRefusal)) return false;
   // Some issuers report a restart as 403. Only the exact restart refusal is temporary.
-  // A 429 or 501 is not an outage here: the caller receives the same refusal main returns, and
-  // recovery reads the status off that refusal.
-  return isManagerAuthorityOutage(error.status) || (error.status === 403 && (error.body as { error?: unknown } | null)?.error ===
+  // A 429 or 501 is not an outage here: the caller receives the refusal, and recovery reads its status.
+  return isGatewayOutage(error.status) || (error.status === 403 && (error.body as { error?: unknown } | null)?.error ===
     `the auth service for space "${space}" is momentarily unavailable (it detected a fault and is restarting); retry shortly`);
 }
 
@@ -1232,6 +1231,10 @@ async function remoteUserCredentials(request: UserCredentialsRequest): Promise<U
         );
       }
       res = undefined;
+    }
+    if (res && deadline === undefined && isGatewayOutage(res.status)) {
+      await res.body?.cancel().catch(() => {});
+      throw credentialFailure("unavailable", `the credential exchange for space "${space}" answered HTTP ${res.status}`, "check the space's auth service and gateway, then retry once the exchange is available");
     }
     if (res && (deadline === undefined || res.status < 500 || res.status > 599)) {
       try { body = await readAuthResponseJson(res, `the exchange at ${exchangeUrl}`); break; }

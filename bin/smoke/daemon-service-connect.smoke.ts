@@ -5043,6 +5043,8 @@ process.exit(result.status ?? 93);
           for (const failure of ["denied", "expired", "unreachable"] as const) {
             deviceFailure = failure;
             try {
+              const account = await cli("setup", "--idp", idpUrl, "--no-browser", "--daemon-home", managedHome);
+              check(`H7 account setup retains ${failure} without saving a session`, account.code === 2 && account.doc.error?.code === (failure === "unreachable" ? "DEPENDENCY_UNAVAILABLE" : "PERMISSION_DENIED") && account.doc.error?.cause?.code === failure.toUpperCase() && !existsSync(join(managedHome, "idp-sessions.json")), account.doc.error?.code);
               const rejected = await cli("setup", "--space", `${ON}-missing`, "--idp", idpUrl, "--daemon-home", managedHome);
               check(`H7 discovery ${failure} retains native reason and actionable refusal`, rejected.code === 2 && rejected.doc.error?.code === (failure === "unreachable" ? "DEPENDENCY_UNAVAILABLE" : "PERMISSION_DENIED") && rejected.doc.error?.cause?.code === failure.toUpperCase() && rejected.doc.error?.remedy?.includes("daemon login"), rejected);
             } finally { deviceFailure = undefined; }

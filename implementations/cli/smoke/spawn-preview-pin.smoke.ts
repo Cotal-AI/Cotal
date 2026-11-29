@@ -111,6 +111,16 @@ try {
   check.equal(unpinned.envelope.outcome, "ok");
   check.equal(unpinned.envelope.result?.requested?.instanceId, null);
 
+  const emptyModel = preview([...base, "-m", "  "]);
+  check.deepEqual([emptyModel.status, emptyModel.envelope.error?.code, emptyModel.envelope.error?.message], [1, "USAGE_INVALID", "--model cannot be empty"]);
+  check.match(emptyModel.envelope.error?.remedy ?? "", /remove the model option and its value/);
+  const textBase = base.filter((word) => word !== "--json");
+  for (const [flags, expected] of [[["--plain", "--model", "preview-fixture"], "preview-fixture"], [[], "no override"]] as const) {
+    const display = cli([...textBase, ...flags]);
+    check.equal(display.status, 0, display.stderr);
+    check.match(display.stdout.replace(/\x1b\[[\d;]*m/g, ""), new RegExp(`Model request:?\\s+${expected}`));
+  }
+
   const restart = ["--restarts", "1", "--restart-window", "60000"];
   for (const [flags, advice] of [
     [[], /^add -d to keep restart supervision/],

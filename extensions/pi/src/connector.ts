@@ -93,9 +93,8 @@ async function piCatalog(ask: PiAsk): Promise<ModelCatalog> {
       ...(listed.levels.length ? { variants: listed.levels.map((name) => ({ name })) } : {}),
     });
   }
-  // pi lists only the models of providers it holds credentials for.
   if (models.length === 0)
-    throw new Error("pi lists no models because it holds no provider credentials; sign in with /login in pi or set a provider API key");
+    throw new Error("pi returned no models; check the model definitions and sign-in for the intended provider on the machine running pi");
   return { source: "pi --mode rpc get_available_models", models };
 }
 

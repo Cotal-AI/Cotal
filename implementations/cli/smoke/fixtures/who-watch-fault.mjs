@@ -13,7 +13,7 @@ const waitSnapshot = proto.waitForPresenceSnapshot;
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 proto.start = function (...args) {
-  if (this.card.name === 'who') {
+  if (this.card.name === (process.env.SMOKE_WATCH_ENDPOINT ?? 'who')) {
     let release, errorSeen;
     const state = { fault, watches: 0, events: [], gate: new Promise(resolve => { release = resolve; }),
       error: new Promise(resolve => { errorSeen = resolve; }), release };

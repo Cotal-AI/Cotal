@@ -304,7 +304,8 @@ function identityLabel(candidate: PeerCandidate, p: Presence | undefined): strin
 
 async function directPeer({ ep, space, readOnce }: Awaited<ReturnType<typeof openTransient>>, name: string, use: "to" | "mention", values: Values): Promise<Presence> {
   // Only a live watch can gain a participant after the initial lookup.
-  for (let attempt = 0; attempt < 20; attempt++) {
+  for (let attempt = 0; attempt < (readOnce ? 1 : 20); attempt++) {
+    if (attempt > 0) await delay(100);
     try {
       const peer = resolvePeer(ep.getRoster(), name);
       if (peer) return peer;
@@ -313,11 +314,13 @@ async function directPeer({ ep, space, readOnce }: Awaited<ReturnType<typeof ope
       const roster = ep.getRoster();
       throw new CommandFailure("refused", "TARGET_AMBIGUOUS", "several participants have this name", { target: { space, name, candidates: error.candidates }, remedy: sharedNameRemedy(use, error.candidates.map((candidate) => identityLabel(candidate, roster.find((p) => p.card.id === candidate.id)))) });
     }
-    if (readOnce) break;
-    await new Promise((resolve) => setTimeout(resolve, 100));
   }
   const output = presentationOf(values);
   const roster = ["cotal who --all", ...targetOptions({ ...values, space }), ...(output === "rich" ? [] : [`--${output}`])].join(" ");
+  if (!readOnce) {
+    const { state } = ep.presenceView();
+    if (state !== "current") throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `the live participant list is ${state}, so the recipient could not be confirmed; nothing was sent`, { target: { space, name }, remedy: `check the participant list with ${codeSpan(roster)}, then retry when it is current` });
+  }
   throw new CommandFailure("refused", "TARGET_NOT_FOUND", "no matching participant was found in the authorized presence view", { target: { space, name }, remedy: `list the participants with ${codeSpan(roster)}, then use one name or full identity` });
 }
 
