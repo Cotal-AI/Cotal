@@ -4,6 +4,7 @@
  * file it copies the old one beside it, and it writes the new one atomically, through a temporary
  * file renamed over the old. A file it cannot parse is refused, never rewritten.
  */
+import { isUtf8 } from "node:buffer";
 import { randomBytes } from "node:crypto";
 import { chmodSync, closeSync, constants, copyFileSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
 import { dirname } from "node:path";
@@ -25,10 +26,16 @@ export interface SettingsChange {
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
+function readSettingsText(path: string): string {
+  const bytes = readFileSync(path);
+  if (!isUtf8(bytes)) throw new Error(`${path} is not valid UTF-8, so Cotal left it alone. Save the settings as UTF-8, then retry.`);
+  return bytes.toString("utf8");
+}
+
 /** The settings at `path`, `{}` when there is none. `app` names the application in a refusal. */
 export function readSettings(path: string, app: string): SettingsFile {
   if (!existsSync(path)) return { path, text: undefined, value: {} };
-  const text = readFileSync(path, "utf8");
+  const text = readSettingsText(path);
   const errors: ParseError[] = [];
   const value: unknown = text.trim() ? parse(text, errors, { allowTrailingComma: true }) : {};
   const first = errors[0];
@@ -107,7 +114,7 @@ export function writeSettings(file: SettingsFile, changes: readonly SettingsChan
     } finally {
       closeSync(fd);
     }
-    const now = existsSync(target) ? readFileSync(target, "utf8") : undefined;
+    const now = existsSync(target) ? readSettingsText(target) : undefined;
     if (now !== file.text) throw new Error(`${file.path} changed while Cotal was editing it, so Cotal left the new version alone. Run \`cotal setup\` again.`);
     renameSync(tmp, target);
   } catch (e) {

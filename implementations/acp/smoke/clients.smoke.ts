@@ -186,6 +186,20 @@ check("Zed refresh repairs missing direct and Node Cotal launchers",
   JSON.stringify(refreshedAgents["Cotal (project)"]?.args) === JSON.stringify([entry, "acp", "--space", "project"]) &&
   JSON.stringify(refreshedAgents["Cotal (demo)"]?.args) === JSON.stringify([entry, "acp", "--space=demo"]), refreshedAgents);
 check("a second Zed refresh writes nothing", zedRefresh() === "agents for project, demo are current" && readFileSync(zed, "utf8") === zedRefreshed);
+// An unrelated JSON string may contain a valid replacement character, or a byte a lossy read would replace with it.
+const { readSettings, writeSettings } = await import("../src/setup/settings-file.js");
+const valid = '{"label":"�"}';
+writeFileSync(zed, valid);
+const observed = readSettings(zed, "Zed");
+const invalid = Buffer.concat([Buffer.from('{"label":"'), Buffer.from([0xff]), Buffer.from('"}')]);
+writeFileSync(zed, invalid);
+const beforeBackups = backups(zed).length;
+check("Zed setup refuses invalid UTF-8 without rewriting or backing up the file", throws(() => zedRun("demo"))?.includes("not valid UTF-8") === true &&
+  readFileSync(zed).equals(invalid) && backups(zed).length === beforeBackups);
+check("settings changed to invalid bytes since the read are not replaced", throws(() => writeSettings(observed, [{ path: ["new"], value: true }]))?.includes("not valid UTF-8") === true && readFileSync(zed).equals(invalid));
+writeFileSync(zed, valid);
+zedRun("demo");
+check("a valid replacement character survives the settings edit", JSON.parse(readFileSync(zed, "utf8")).label === "�");
 // A settings file kept in a dotfiles folder and linked into place.
 const dotfiles = join(home, "dotfiles");
 mkdirSync(dotfiles);

@@ -50,6 +50,7 @@ An entry that already runs `cotal acp` for the space, such as one you added by h
 In T3 Code, setup uses a different provider ID if another provider already has the ID Cotal would use.
 Setup keeps your other settings, and in Zed it keeps your comments.
 Before it changes a settings file, it copies it next to the original as `settings.json.cotal-backup-<time>`.
+Setup and update refuse a settings file that is not valid UTF-8 and leave its bytes unchanged. Save it as UTF-8 before retrying.
 Both apps load the change without a restart.
 When a settings file cannot be read or written, setup says which one and why, saves the rest, and reports the run as partial.
 
