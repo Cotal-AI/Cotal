@@ -1963,7 +1963,7 @@ try {
         const localState = join(home, "daemon", spaceSegment(localSpace));
         const refusal = join(localState, "manager-refusal.json");
         const localGuidance = (text: unknown) => /cotal up/.test(String(text)) && !/cotal daemon (setup|register)|cotal manager start/.test(String(text));
-        recordMesh({ space: localSpace, server: "nats://127.0.0.1:1", root, mode: "auth", ts: new Date().toISOString() });
+        recordMesh({ space: localSpace, server: "nats://127.0.0.1:1", root, mode: "auth", origin: "up", ts: new Date().toISOString() });
         try {
           const setup = await cli("setup", "--space", localSpace);
           check("H2 static setup refuses at the connection check without writing per-space state", setup.code === 2
@@ -1979,8 +1979,15 @@ try {
 
           await killAndAwaitExit(child, "SIGTERM");
           child = await start();
+          const restartedAll = await cli("status");
           const restarted = await cli("status", "--space", localSpace);
-          check("H2 restarting the daemon does not reveal a static setup refusal", restarted.code === 0 && !existsSync(localState), restarted.doc);
+          check("H2 restarting the daemon does not reveal a static setup refusal", restartedAll.code === 0
+            && restartedAll.doc.result?.managers?.length === 0 && restarted.code === 2
+            && restarted.doc.error?.code === "TARGET_NOT_FOUND" && restarted.doc.error?.cause?.code === "NOT_REQUESTED"
+            && String(restarted.doc.error?.message).includes("The background service does not run local spaces")
+            && String(restarted.doc.error?.message).includes(root)
+            && restarted.doc.error?.remedy === `Run \`cotal status --space ${localSpace}\` to inspect its local stack in ${root}.`
+            && !existsSync(localState), { all: restartedAll.doc, space: restarted.doc });
 
           // Earlier versions persisted this refusal. Disconnect still has to clear it.
           const seedRefusal = () => {
@@ -2594,18 +2601,73 @@ process.stdin.once('data', () => {
             await killAndAwaitExit(child, "SIGTERM");
             rmSync(pathUnit);
             rmSync(pathReceipt);
-            writeFileSync(join(pathBin, "loginctl"), `#!${process.execPath}\nconsole.log('Linger=yes');\n`, { mode: 0o700 });
-            writeFileSync(join(pathBin, "systemctl"), `#!${process.execPath}\nconst args=process.argv.slice(2);if(args.join(' ')==='--user show-environment'){console.log(${JSON.stringify(`XDG_CONFIG_HOME=${join(root, "config")}`)});process.exit(0)}const op=args.includes('daemon-reload')?'daemon-reload':args.includes('enable')?'daemon-reload':args.at(-2);if(!['stop','start','disable','daemon-reload'].includes(op))process.exit(99);fetch('http://127.0.0.1:${(pathControl!.address() as AddressInfo).port}/'+op).then(r=>{if(!r.ok)process.exit(99)}).catch(()=>process.exit(99));\n`, { mode: 0o700 });
+            const enabledFlag = join(pathBin, "enabled");
+            writeFileSync(join(pathBin, "systemctl"), `#!${process.execPath}\nconst fs=require('node:fs');const args=process.argv.slice(2);if(args.join(' ')==='--user show-environment'){console.log(${JSON.stringify(`XDG_CONFIG_HOME=${join(root, "config")}`)});process.exit(0)}if(args.includes('--property=UnitFileState')){console.log(fs.existsSync(${JSON.stringify(enabledFlag)})?'enabled':'disabled');process.exit(0)}if(args.includes('enable'))fs.writeFileSync(${JSON.stringify(enabledFlag)},'');const op=args.includes('daemon-reload')||args.includes('enable')?'daemon-reload':args.at(-2);if(!['stop','start','disable','daemon-reload'].includes(op))process.exit(99);fetch('http://127.0.0.1:${(pathControl!.address() as AddressInfo).port}/'+op).then(r=>{if(!r.ok)process.exit(99)}).catch(()=>process.exit(99));\n`, { mode: 0o700 });
             check("J0 clean setup starts with no installed service", !existsSync(pathUnit) && !existsSync(pathReceipt));
+            const cancelSetup = async (signal: NodeJS.Signals, ...args: string[]) => {
+              const proc = spawn(cliNode, [cliEntry, "daemon", "setup", ...args, "--json"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"], timeout: 15_000 });
+              let out = "", err = "", signalled = false;
+              proc.stdout.on("data", b => { out += String(b); });
+              proc.stderr.on("data", b => {
+                err += String(b);
+                if (!signalled && err.includes("Approval code:")) { signalled = true; proc.kill(signal); }
+              });
+              const code = await new Promise<number | null>((resolve, reject) => { proc.once("error", reject); proc.once("close", resolve); });
+              return { code, doc: JSON.parse(out) as Record<string, any>, prompted: signalled };
+            };
+            writeFileSync(join(pathBin, "loginctl"), `#!${process.execPath}\nif(process.argv[2]==='show-user'){console.log('Linger=no');process.exit(0)}process.exit(99);\n`, { mode: 0o700 });
+            const noNativeChange = pathCalls.length;
+            const noNewService = () => !existsSync(pathUnit) && !existsSync(pathReceipt) && loadIdpSession(home, idpUrl) === undefined && pathCalls.length === noNativeChange;
+            for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+              const cancelled = await cancelSetup(signal);
+              check(`J0 ${signal} leaves a fresh account signed out and the service absent`, cancelled.code === 1 && cancelled.doc.error?.cause?.code === "CANCELLED" && cancelled.prompted && noNewService(), cancelled);
+            }
+            for (const failure of ["denied", "expired", "unreachable"] as const) {
+              deviceFailure = failure;
+              try {
+                const { code, doc } = await cli("setup");
+                check(`J0 ${failure} approval leaves a fresh account signed out and the service absent`, code === 2 && doc.error?.code === (failure === "unreachable" ? "DEPENDENCY_UNAVAILABLE" : "PERMISSION_DENIED") && doc.error?.cause?.code === failure.toUpperCase() && noNewService(), { code, doc });
+              } finally { deviceFailure = undefined; }
+            }
             const before = deviceCodeRequests;
             // Other registered fixture spaces still identify this provider, even without a sign-in.
+            const { code: installCode, doc: installDoc } = await cli("setup");
+            check("J0 approved setup records the service but does not start it when linger fails", installCode === 2 && installDoc.error?.code === "PERMISSION_DENIED" && deviceCodeRequests === before + 1 && existsSync(pathUnit) && existsSync(pathReceipt) && !existsSync(enabledFlag) && loadIdpSession(home, idpUrl) !== undefined && pathCalls.length === noNativeChange, { code: installCode, error: installDoc.error });
+            const partialReceipt = readFileSync(pathReceipt, "utf8");
+            const { code: retryCode, doc: retryDoc } = await cli("setup");
+            check("J0 bare retry identifies the linger blocker without a second approval", retryCode === 2 && retryDoc.error?.code === "PERMISSION_DENIED" && retryDoc.error?.remedy.includes("sudo loginctl enable-linger") && !retryDoc.error?.message.includes("--idp") && deviceCodeRequests === before + 1 && !existsSync(enabledFlag) && pathCalls.length === noNativeChange, { code: retryCode, error: retryDoc.error });
+            writeFileSync(join(pathBin, "loginctl"), `#!${process.execPath}\nconsole.log('Linger=yes');\n`, { mode: 0o700 });
+            const sessionFile = join(home, "idp-sessions.json");
+            const savedSession = readFileSync(sessionFile);
+            const recordedUnit = readFileSync(pathUnit);
+            const damagedSession = '{"fixture-marker":';
+            writeFileSync(sessionFile, damagedSession);
+            try {
+              const { code, doc, err } = await cli("setup");
+              check("J0 bare retry refuses an unreadable sign-in cache without changing local setup state",
+                code === 2 && doc.error?.code === "DEPENDENCY_UNAVAILABLE" && doc.error?.cause?.code === "LOCAL-STATE-ERROR"
+                && doc.error?.message === "the local sign-in cache (idp-sessions.json) could not be read; no approval was requested"
+                && doc.error?.remedy === "inspect and restore the sign-in cache before retrying; its contents were not printed or replaced"
+                && !(JSON.stringify(doc) + err).includes("fixture-marker") && readFileSync(sessionFile, "utf8") === damagedSession
+                && readFileSync(pathUnit).equals(recordedUnit) && readFileSync(pathReceipt, "utf8") === partialReceipt
+                && !existsSync(enabledFlag) && pathCalls.length === noNativeChange && deviceCodeRequests === before + 1,
+                { code, error: doc.error });
+            } finally { writeFileSync(sessionFile, savedSession); }
+            const resumed = await cli("setup");
+            check("J0 bare retry enables the recorded service and registers once linger is on", resumed.code === 0 && resumed.doc.target?.idp === idpUrl && deviceCodeRequests === before + 1 && existsSync(enabledFlag) && readFileSync(pathReceipt, "utf8") === partialReceipt && pathCalls.includes("/start"), { code: resumed.code, doc: resumed.doc });
+            await killAndAwaitExit(child, "SIGTERM");
+            rmSync(pathUnit);
+            rmSync(pathReceipt);
+            deleteIdpSession(home, idpUrl);
+            const beforeFresh = deviceCodeRequests;
             const fresh = await cli("setup");
-            check("J0a no installed daemon selects the sole known provider", fresh.code === 0 && fresh.doc.target?.idp === idpUrl && existsSync(pathUnit) && existsSync(pathReceipt), fresh);
-            check("J1 account setup registers with one device approval", fresh.code === 0 && deviceCodeRequests === before + 1 && typeof fresh.doc.result?.machineId === "string" && fresh.doc.result.steps?.some((step: { step: string; outcome: string }) => step.step === "sign-in" && step.outcome === "signed-in"), fresh);
+            check("J0a no installed daemon selects the sole known provider", fresh.code === 0 && fresh.doc.target?.idp === idpUrl && existsSync(pathUnit) && existsSync(pathReceipt), { code: fresh.code, doc: fresh.doc });
+            check("J1 account setup registers with one device approval", fresh.code === 0 && deviceCodeRequests === beforeFresh + 1 && typeof fresh.doc.result?.machineId === "string" && fresh.doc.result.steps?.some((step: { step: string; outcome: string }) => step.step === "sign-in" && step.outcome === "signed-in"), { code: fresh.code, doc: fresh.doc });
+            check("J1 JSON reports approval before installation in the order they ran", fresh.doc.result?.steps?.map((step: { step: string }) => step.step).join(",") === "sign-in,install,register");
             const initial = (await cli("status")).doc.result;
             check("J2 account setup turns on no space", initial?.account?.hostSupport === "supported" && initial.account.spaces.length === 0 && !accountDesired, initial);
             const again = await cli("setup", "--idp", idpUrl);
-            check("J3 explicit provider reuses approval and computer identity", again.code === 0 && deviceCodeRequests === before + 1 && again.doc.result?.machineId === fresh.doc.result?.machineId && again.doc.result?.steps?.some((step: { step: string; outcome: string }) => step.step === "sign-in" && step.outcome === "already-signed-in"), again);
+            check("J3 explicit provider reuses approval and computer identity", again.code === 0 && deviceCodeRequests === beforeFresh + 1 && again.doc.result?.machineId === fresh.doc.result?.machineId && again.doc.result?.steps?.some((step: { step: string; outcome: string }) => step.step === "sign-in" && step.outcome === "already-signed-in"), again);
             const human = await plainCommand("setup", "--idp", idpUrl);
             check("J4 human output names account computer and provider dashboard", human.code === 0 && human.out.includes("Connected to your account") && human.out.includes("operator@example.test") && !human.out.includes("machine-owner") && human.out.includes("in your provider's dashboard") && !human.out.includes("Account computers") && !human.out.includes("Machines page"), human);
             check("J4a zero-space JSON explains launch state and carries setup Next", fresh.doc.result.spaces.length === 0 && fresh.doc.result.message === "No space uses this computer yet, so no agents can be launched on it until you connect a space." && fresh.doc.result.next?.command === `cotal daemon setup --space '<space>' --idp '${idpUrl}'` && fresh.doc.result.next?.description.includes("Replace <space>") && fresh.doc.result.dashboard === "You can also choose spaces for this computer in your provider's dashboard.", fresh);
@@ -2626,13 +2688,13 @@ process.stdin.once('data', () => {
             const missing = await plainCommand("status");
             check("J6 no-application status provides install and setup Next", /Next:[\s\S]*Install an agent application/.test(missing.out) && missing.out.includes("cotal daemon setup"), missing);
             const hinted = await cli("setup");
-            check("J6a status setup hint works without arguments", hinted.code === 0 && deviceCodeRequests === before + 1, hinted);
+            check("J6a status setup hint works without arguments", hinted.code === 0 && deviceCodeRequests === beforeFresh + 1, hinted);
             const newApplicationBin = join(root, "new-application-bin");
             mkdirSync(newApplicationBin, { mode: 0o700 });
             writeFileSync(join(newApplicationBin, "cotal-owned-missing-harness"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
             env.PATH = `${newApplicationBin}:${env.PATH}`;
             const refreshed = await cli("setup");
-            check("J7 account rerun refreshes without approval", refreshed.code === 0 && deviceCodeRequests === before + 1, refreshed);
+            check("J7 account rerun refreshes without approval", refreshed.code === 0 && deviceCodeRequests === beforeFresh + 1, refreshed);
             let ready: Record<string, any> = {};
             for (let i = 0; i < 120; i++) {
               ready = (await cli("status")).doc.result ?? {};
@@ -2654,11 +2716,19 @@ process.stdin.once('data', () => {
             const otherProvider = `${idpUrl}/other`;
             saveIdpSession(home, otherProvider, { token: SESSION, expiresAt: Math.floor(Date.now() / 1000) + 3600, sub: "machine-owner" });
             const multiple = await cli("setup");
-            check("J11 several providers require an explicit choice", multiple.code !== 0 && multiple.doc.error?.message.includes("--idp <url>") && multiple.doc.error.message.includes(idpUrl) && multiple.doc.error.message.includes(otherProvider) && deviceCodeRequests === before + 1, multiple);
+            check("J11 several providers require an explicit choice", multiple.code !== 0 && multiple.doc.error?.message.includes("--idp <url>") && multiple.doc.error.message.includes(idpUrl) && multiple.doc.error.message.includes(otherProvider) && deviceCodeRequests === beforeFresh + 1, multiple);
             deleteIdpSession(home, otherProvider);
             deleteIdpSession(home, idpUrl);
             const unsigned = await cli("setup");
-            check("J12 no sign-in names provider flag without approval", unsigned.code !== 0 && unsigned.doc.error?.message.includes("not signed in") && unsigned.doc.error.message.includes("--idp <url>") && deviceCodeRequests === before + 1, unsigned);
+            check("J12 no sign-in names provider flag without approval", unsigned.code !== 0 && unsigned.doc.error?.message.includes("not signed in") && unsigned.doc.error.message.includes("--idp <url>") && deviceCodeRequests === beforeFresh + 1, unsigned);
+            const callsWithService = pathCalls.length;
+            const installedReceipt = readFileSync(pathReceipt, "utf8");
+            const abandoned = await cancelSetup("SIGINT", "--idp", idpUrl);
+            check("J13 abandoned sign-in leaves a preexisting service unchanged", abandoned.code === 1 && abandoned.doc.error?.cause?.code === "CANCELLED" && existsSync(pathUnit) && readFileSync(pathReceipt, "utf8") === installedReceipt && pathCalls.length === callsWithService && (await cli("status")).doc.result?.pid === child.pid, abandoned);
+            const installedSource = readFileSync(pathUnit, "utf8");
+            await killAndAwaitExit(child, "SIGTERM");
+            const stopped = await cancelSetup("SIGINT", "--idp", idpUrl);
+            check("J14 setup starts an existing stopped service without replacing it", stopped.code === 1 && stopped.doc.error?.cause?.code === "CANCELLED" && readFileSync(pathUnit, "utf8") === installedSource && readFileSync(pathReceipt, "utf8") === installedReceipt && pathCalls.slice(callsWithService).join(",") === "/start" && (await cli("status")).doc.result?.pid === child.pid, stopped);
             return;
           }
           if (process.argv.includes("--account-setup-gaps")) {
@@ -5436,6 +5506,98 @@ process.exit(result.status ?? 93);
       check("C11 `service-connect` with no register request refuses TARGET_NOT_FOUND (exit 2)", off.status === 2 && off.doc!.error?.code === "TARGET_NOT_FOUND" && off.doc!.error?.cause?.code === "NOT_REQUESTED", { status: off.status, out: off.out.slice(0, 400) });
       const dis = await cli(["service-disconnect", "--space", OFF]);
       check("C11 `cotal daemon service-disconnect` answers disconnected (exit 0)", dis.status === 0 && dis.doc!.result?.state === "disconnected", { status: dis.status, out: dis.out.slice(0, 400) });
+
+      const acctHome = join(root, "acct-desired-home");
+      mkdirSync(acctHome, { mode: 0o700 });
+      const acctPaths = daemonPathsFor(acctHome, { XDG_RUNTIME_DIR: rtDir });
+      let acctRevision = 1;
+      let enteredStartingNow = false;
+      let releaseStartingNow: (() => void) | undefined;
+      const reconcileGate = new Promise<void>(resolve => { releaseStartingNow = resolve; });
+      const failingSpace = "acct-failing";
+      const startingNowSpace = "acct-on-its-way";
+      const acctServer = createHttpServer(async (req, res) => {
+        for await (const _ of req) { /* drain */ }
+        res.setHeader("content-type", "application/json");
+        if (req.url === "/api/auth/token") {
+          enteredStartingNow = true;
+          await reconcileGate;
+          res.writeHead(401).end("{}");
+          return;
+        }
+        const machine = req.url?.match(/^\/api\/cli\/machines\/([0-9a-f-]+)(\/spaces)?$/);
+        if (machine && !machine[2] && req.method === "PUT") {
+          res.end(JSON.stringify({ v: 1, machine: { id: machine[1], lastSeenAt: new Date().toISOString(), revision: acctRevision } }));
+          return;
+        }
+        if (machine?.[2] && req.method === "GET") {
+          res.setHeader("etag", JSON.stringify(acctRevision));
+          const spaces = acctRevision === 1
+            ? [{ id: failingSpace, slug: failingSpace, name: failingSpace, kind: "team", role: "owner", unavailable: "fixture authority unavailable" }]
+            : [{ id: startingNowSpace, slug: startingNowSpace, name: startingNowSpace, kind: "team", role: "owner", registration: { space: startingNowSpace, server: "nats://127.0.0.1:1", tlsRequired: false, sentinelCreds: "fixture-sentinel", userAuth: { provider: "cotal", idp: { url: acctIdp, issuer: acctOrigin, audience: acctOrigin }, endpoints: { url: `${acctOrigin}/space/${startingNowSpace}` } } } }];
+          const bindingRevisions = acctRevision === 1 ? { [failingSpace]: 1 } : { [startingNowSpace]: 1 };
+          res.end(JSON.stringify({ v: 1, machineId: machine[1], revision: acctRevision, account: { idpUrl: acctIdp, issuer: acctOrigin, sub: "machine-owner" }, spaces, bindingRevisions }));
+          return;
+        }
+        res.writeHead(404).end("{}");
+      });
+      await new Promise<void>(resolve => acctServer.listen(0, "127.0.0.1", resolve));
+      const acctOrigin = `http://127.0.0.1:${(acctServer.address() as AddressInfo).port}`;
+      const acctIdp = `${acctOrigin}/api/auth`;
+      saveIdpSession(acctHome, acctIdp, { token: SESSION, sub: "machine-owner", expiresAt: Math.floor(Date.now() / 1000) + 3600 });
+      let acctDaemon: Awaited<ReturnType<typeof serveDaemon>> | undefined;
+      try {
+        acctDaemon = await serveDaemon({ paths: acctPaths, version: fixtureVersion, peerUid, sessionDir: acctHome } as Parameters<typeof serveDaemon>[0]);
+        for (let i = 0; i < 200 && !acctDaemon.status().account?.spaces.some(row => row.space === failingSpace && row.lastRefusal); i++) await sleep(50);
+
+        // Cell 1 (failing): account.spaces marks failingSpace desired: true with lastRefusal and it is not in managers.
+        const failingJson = await cli(["status", "--space", failingSpace, "--daemon-home", acctHome]);
+        const failingPlain = await cli(["status", "--space", failingSpace, "--daemon-home", acctHome], "--plain");
+        check("C11 account-desired failing space refuses LIFECYCLE_BLOCKED / ACCOUNT_DESIRED naming lastRefusal instead of NOT_REQUESTED / setup",
+          failingJson.status === 2
+          && failingJson.doc!.outcome === "refused"
+          && failingJson.doc!.target?.space === failingSpace
+          && failingJson.doc!.error?.code === "LIFECYCLE_BLOCKED"
+          && failingJson.doc!.error?.cause?.code === "ACCOUNT_DESIRED"
+          && String(failingJson.doc!.error?.message).includes(`Space ${failingSpace} is turned on for this computer, but its Manager could not start. Reason: account space is currently unavailable.`)
+          && String(failingJson.doc!.error?.message).endsWith("The background service is not hosting any spaces.")
+          && String(failingJson.doc!.error?.remedy).includes("cotal daemon status --daemon-home")
+          && !String(failingJson.doc!.error?.remedy).includes("cotal daemon setup")
+          && failingPlain.status === 2
+          && failingPlain.err.includes("account space is currently unavailable")
+          && !failingPlain.err.includes("cotal daemon setup"),
+          { failingJson, failingPlain });
+
+        // Cell 2 (on its way): advance revision and hold reconciliation before Manager startup completes or refuses.
+        acctRevision = 2;
+        for (let i = 0; i < 300 && !enteredStartingNow; i++) await sleep(50);
+        try {
+          const onItsWayJson = await cli(["status", "--space", startingNowSpace, "--daemon-home", acctHome]);
+          const onItsWayPlain = await cli(["status", "--space", startingNowSpace, "--daemon-home", acctHome], "--plain");
+          check("C11 account-desired on-its-way space refuses LIFECYCLE_BLOCKED / ACCOUNT_DESIRED and says nothing needs to be run",
+            enteredStartingNow
+            && onItsWayJson.status === 2
+            && onItsWayJson.doc!.outcome === "refused"
+            && onItsWayJson.doc!.target?.space === startingNowSpace
+            && onItsWayJson.doc!.error?.code === "LIFECYCLE_BLOCKED"
+            && onItsWayJson.doc!.error?.cause?.code === "ACCOUNT_DESIRED"
+            && String(onItsWayJson.doc!.error?.message).includes(`Space ${startingNowSpace} is turned on for this computer, and the background service hasn't started its Manager yet.`)
+            && String(onItsWayJson.doc!.error?.message).endsWith("The background service is not hosting any spaces.")
+            && String(onItsWayJson.doc!.error?.remedy).startsWith("Nothing needs to be run. Check `cotal daemon status")
+            && !String(onItsWayJson.doc!.error?.remedy).includes("cotal daemon setup")
+            && onItsWayPlain.status === 2
+            && onItsWayPlain.err.includes("Nothing needs to be run.")
+            && !onItsWayPlain.err.includes("cotal daemon setup"),
+            { enteredStartingNow, onItsWayJson, onItsWayPlain });
+        } finally {
+          releaseStartingNow?.();
+        }
+      } finally {
+        releaseStartingNow?.();
+        await acctDaemon?.close();
+        await new Promise<void>(resolve => acctServer.close(() => resolve()));
+        for (const space of [failingSpace, startingNowSpace]) rmSync(meshFile(space), { force: true });
+      }
     });
 
     await cell("C10 nothing secret crosses the endpoint or the CLI", async () => {

@@ -100,6 +100,11 @@ import {
   spaceStreamsExpected,
   connectOrThrow,
   isConnectRefusal,
+  isWorkspaceTargetError,
+  spaceRootTarget,
+  targetErrorCode,
+  targetErrorSpace,
+  workspaceErrorParts,
   SHOWN_VALUE_MAX,
   shellPath,
 } from "@cotal-ai/workspace";
@@ -838,7 +843,17 @@ const OPEN_READ_WITHOUT_MANAGER = Symbol();
  *  ({@link invokeRepairingSplit}). The reply's data on success; a refusal throws as
  *  {@link managerRefusal} classifies it. */
 async function askHost(values: RunValues, command: string, args: Record<string, unknown> | undefined, resolved: (target: ControlTarget) => void, firstJournalRun?: string): Promise<unknown> {
-  const { target: t, seat } = await resolveRunControlTarget(values);
+  const { target: t, seat } = await resolveRunControlTarget(values).catch((error: unknown) => {
+    const cause = isConnectRefusal(error) ? error.cause : error;
+    if (command !== "run-start" || !isWorkspaceTargetError(cause) || cause.code !== "not-started" ||
+        !cause.details.stopped?.noManager || cause.details.unsettled) throw error;
+    const hosting = (remedy: string) => `${remedy}. This restarts only the broker. Before retrying the hosted workflow start, make sure a Manager can host runs in this space`;
+    if (isConnectRefusal(error)) throw error.failure(hosting);
+    const { message, remedy } = workspaceErrorParts({ kind: "target", error: cause });
+    if (!remedy) throw error;
+    const target = spaceRootTarget({ root: cause.details.root, space: targetErrorSpace(cause.details) });
+    throw new CommandFailure("refused", targetErrorCode(cause.code), message, { target, remedy: hosting(remedy) });
+  });
   resolved(t);
   const who = controlCaller(t.auth);
   // A raw --creds file carries no endpoint-caller triple, and this route cannot mint one. Without
@@ -1205,9 +1220,11 @@ const ANSWER_VALUE_DEPTH = 1000;
 /** `--value` as the answer record carries it, refused before anything is sent when the record
  *  would differ from what was typed: JSON keeps only the last of two equal names, writes a number
  *  past the double range as null, and cannot send a value nested past the serializer's stack. */
-function checkAnswerValue(text: string, usage: (message: string) => never): void {
+function checkAnswerValue(text: string, usage: (message: string, remedy?: string) => never): void {
   let value: unknown;
-  try { value = JSON.parse(text); } catch { usage("--value must be valid JSON"); }
+  try { value = JSON.parse(text); } catch {
+    usage("--value must be valid JSON", 'replace only the value of --value and rerun the original command. For text, pass a JSON string with its double quotes, such as `"yes"`');
+  }
   const refuse = (message: string): never => { throw new CommandFailure("refused", "SCHEMA_INVALID", `${message}; nothing was sent`); };
   const duplicate = hasDuplicateNames(text);
   if (duplicate.duplicate) refuse(`--value names "${duplicate.name}" twice in one object, and JSON keeps only the last`);
