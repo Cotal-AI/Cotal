@@ -710,6 +710,14 @@ const START_HOSTED = "Launch the default agent on the registered space's manager
 
 // Exercise the Quickstart's keys before the scripted checks install tmux in this home.
 if (process.platform !== "win32") {
+  const unsafe = mkdtempSync(join(home, "unsafe-guided-"));
+  chmodSync(unsafe, 0o777);
+  const guided = terminal(project("pty-unsafe-cancel"), ["--configure-only"], { XDG_CONFIG_HOME: unsafe });
+  const prompted = await guided.answer(DESTINATION, "\x03");
+  check("unsafe preferences do not replace guided setup prompts or the cancellation exit",
+    prompted && (await guided.exited()) && guided.s.code === 130 && readdirSync(unsafe).length === 0,
+    { code: guided.s.code, out: guided.s.text().slice(-600) });
+  if (!prompted) await guided.exited();
   const dir = project("pty-only");
   const t = terminal(dir, ["--configure-only"]);
   await t.answer(DESTINATION, ENTER);
