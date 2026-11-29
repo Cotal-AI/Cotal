@@ -551,7 +551,7 @@ if (process.argv[2] === "__daemon-auth-service") {
       await until(() => mixed.out.join("").includes("✓ auth callout host up") || mixed.child.exitCode !== null, `the mixed host did not come up: ${mixed.out.join("")}`);
       const retries = () => mixed.out.join("").split("\n").filter((l) => l.includes(`space "${E.name}" could not be served`) && l.includes("admits service endpoints")).length;
       check("a host naming a space with open service endpoint admission starts and answers for every other space",
-        mixed.child.exitCode === null && mixed.out.join("").includes(`(2 of 3 space(s) answering: ${spaces[0].name}, ${spaces[1].name}; retrying ${E.name})`),
+        mixed.child.exitCode === null && mixed.out.join("").includes(`(2 of 3 space(s) answering: ${aSpace.name}, ${bSpace.name}; retrying ${E.name})`),
         mixed.out.join("").trim().slice(0, 300));
       await until(() => retries() >= 2, `the host did not retry ${E.name} twice: ${mixed.out.join("").slice(-400)}`, 30_000);
       check("the refused space is named with its admission and retried", retries() >= 2, retries());
