@@ -272,6 +272,19 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   const r = await s.run(["history", "--json"], { XDG_CONFIG_HOME: config }), event = r.sent.find(row => row.event === "command");
   check("invalid preferences name the file and parse error only locally", r.status === 1 && r.stdout.includes(marker) && r.stdout.includes("not JSON") && readFileSync(file, "utf8") === "{" &&
     event?.errorCode === "SCHEMA_INVALID" && event.errorMessage === null && event.errorStack === null && !JSON.stringify(r.sent).includes(marker), shown(r));
+  if (process.platform !== "win32" && process.getuid?.() !== 0) {
+    const body = JSON.stringify({ schemaVersion: 1, revision: 3, defaults: { color: "never" }, spaces: {} });
+    writeFileSync(file, body);
+    chmodSync(file, 0);
+    try {
+      const denied = await s.run(["config", "get", "color", "--json"], { XDG_CONFIG_HOME: config });
+      const report = JSON.parse(denied.stdout), sent = denied.sent.find(row => row.event === "command");
+      check("unreadable preferences name the file and access remedy only locally", denied.status === 2 && report.error?.code === "PERMISSION_DENIED" && report.error?.remedy?.includes(`read access to ${file}`) && !denied.stdout.includes("fix or remove") &&
+        sent?.errorCode === "PERMISSION_DENIED" && sent.errorMessage === null && sent.errorStack === null && !JSON.stringify(denied.sent).includes(marker), shown(denied));
+    } finally { chmodSync(file, 0o600); }
+    const restored = await s.run(["config", "get", "color", "--json"], { XDG_CONFIG_HOME: config });
+    check("restoring read access recovers the saved preference without replacing it", restored.status === 0 && JSON.parse(restored.stdout).result?.setting?.value === "never" && readFileSync(file, "utf8") === body, shown(restored));
+  }
 }
 
 {
