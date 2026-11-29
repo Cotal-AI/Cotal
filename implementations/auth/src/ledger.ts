@@ -160,6 +160,24 @@ function rowPath(dir: string, kind: ActorKind, owner: string, actor: string): st
   return join(spaceDir(dir, kind), `${owner}.${actor}.json`);
 }
 
+/** An upsert only protects a readable version 2 marker. It does not authorize from the old row. */
+function managedRowHasLinkedVersion(dir: string, owner: string, actor: string): boolean {
+  const path = rowPath(dir, "managed-agent", owner, actor);
+  try {
+    if (!assertRowSpaceDirectory(dir, "managed-agent")) return false;
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      return fstatSync(fd).isFile()
+        && (JSON.parse(readFileSync(fd, "utf8")) as { ver?: unknown } | null)?.ver === LINKED_LEDGER_VER;
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    // If the version cannot be read, leave repair to the normal atomic upsert.
+    return false;
+  }
+}
+
 /** Read + validate one row file against ITS space's shape. FAIL-CLOSED: unreadable/malformed/
  *  unknown-version/wrong-shape throws a sentence naming the file — never a skip, never a
  *  reclassification (an interactive row carrying a token hash was written by the wrong path; a
@@ -539,7 +557,7 @@ function rawGrantManaged(dir: string, row: ManagedGrantInput, pluginChannelsEnab
   const shadowRefusal = () =>
     new Error(`actor "${row.actor}" already has an interactive grant - a managed agent cannot shadow it; revoke it first (\`cotal actor revoke ${row.actor}\`) or spawn under another name`);
   if (findIn(dir, "interactive", row.owner, row.actor)) throw shadowRefusal();
-  if (findIn(dir, "managed-agent", row.owner, row.actor)?.agentUid !== undefined)
+  if (managedRowHasLinkedVersion(dir, row.owner, row.actor))
     throw new Error("cannot replace a version 2 managed-agent grant with a version 1 grant");
   // The managed space REFUSES an absent lifecycle uid: the uid is the coordinate the spawn path
   // provisioned broker durables under and stamps into the bearer, so a server-minted one would

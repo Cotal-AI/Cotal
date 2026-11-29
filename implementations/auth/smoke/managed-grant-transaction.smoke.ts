@@ -107,10 +107,25 @@ try {
     ]);
   });
   check("a managed upsert cannot downgrade a version 2 grant", () => {
-    const before = readFileSync(linkedFile, "utf8");
-    assert.throws(() => grantManagedActor(versionsDir, { ...input, actor: "linked" }), /cannot replace a version 2 managed-agent grant with a version 1 grant/);
-    assert.equal(readFileSync(linkedFile, "utf8"), before);
+    for (const fields of [{}, { agentUid: undefined }]) {
+      putLinked(fields);
+      const before = readFileSync(linkedFile, "utf8");
+      assert.throws(() => grantManagedActor(versionsDir, { ...input, actor: "linked" }), /cannot replace a version 2 managed-agent grant with a version 1 grant/);
+      assert.equal(readFileSync(linkedFile, "utf8"), before);
+    }
+    putLinked({});
   });
+  for (const [label, bytes] of [
+    ["a damaged version 1 row", JSON.stringify({ ...managedV1, tokenHash: "corrupt" })],
+    ["a row with unreadable JSON", "{"],
+  ]) {
+    check(`a managed respawn replaces ${label}`, () => {
+      writeFileSync(workerFile, bytes);
+      grantManagedActor(versionsDir, input);
+      assert.equal(findManagedActor(versionsDir, owner, "worker")?.tokenHash, input.tokenHash);
+      assert.equal(JSON.parse(readFileSync(workerFile, "utf8")).ver, 1);
+    });
+  }
   for (const [field, value] of Object.entries({ agentUid, linkOperationId })) {
     check(`version 1 rows cannot carry ${field} in either row space`, () => {
       writeFileSync(workerFile, JSON.stringify({ ...managedV1, [field]: value }));
