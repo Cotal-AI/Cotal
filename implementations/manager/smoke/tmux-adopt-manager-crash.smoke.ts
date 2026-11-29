@@ -3,11 +3,10 @@
  *
  * Live: a JWT-auth scratch broker, the real Manager in a child process on the real tmux runtime
  * (its own tmux server under a private TMUX_TMPDIR), and stub seats that join presence. The first
- * manager spawns `keeper` and `lost` and accepts a turn for `keeper`, then is SIGKILLed; both panes
- * keep running. While no manager runs, `lost`'s process is killed and its dead pane is kept. The
- * successor must adopt `keeper`'s live pane without closing or relaunching it, serve it the turn the
- * dead manager accepted, and drive it afterwards (a despawn closes its window). `lost` is retired,
- * not adopted.
+ * manager spawns `keeper`, `lost` and `converted` and accepts a turn for `keeper`, then is killed.
+ * While no manager runs, `lost`'s process is killed and its dead pane is kept, and `converted` gets
+ * an unlinked v2 live record. The successor adopts the live panes without relaunch, serves the
+ * accepted turn and closes `keeper` on despawn. It retires `lost` rather than adopting it.
  *
  * Run: pnpm smoke:manager-tmux-adopt   (needs nats-server, tmux and node on PATH)
  */
@@ -17,10 +16,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { connect } from "@nats-io/transport-node";
 import {
   DEV_OWNER, createSpaceAuth, epCall, invokeCommand, isReachable, mintConnectionEvictorCreds, mintCreds,
-  mintMembershipObserverCreds, newIdentity, readAcceptedRow, resolveService, serverConfig,
+  mintAgentUid, mintMembershipObserverCreds, newIdentity, readAcceptedRow, resolveService, serverConfig,
   setupSpaceStreams, standaloneConnectOpts, type EpCaller, type IssuedCaller,
 } from "@cotal-ai/core";
 import { agentLifecycleSecretFilePaths, authDir, mintControlInstrument, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
@@ -34,17 +34,21 @@ if (spawnSync("tmux", ["-V"]).status !== 0) skipSuite("tmux is not installed");
 // Every cell, in order. A cell an earlier failure left unreachable is graded failed, so the suite
 // always reaches its completion line.
 const CELLS = [
-  "the first manager spawns two tmux seats and records both",
+  "the first manager spawns three tmux seats and records them in v1",
   "a turn is accepted against the seat that will survive",
   "both panes outlive the manager's SIGKILL",
   "the successor is the same logical manager instance",
   "the successor adopts the surviving seat",
   "the adopted seat is the same pane process, neither closed nor relaunched",
+  "an unlinked v2 live seat is adopted without relaunch and refreshed to v1 with every retained field",
   "the adopted seat pulls the turn the dead manager accepted",
   "the adopted seat yields that turn",
   "a seat whose process died while no manager ran is retired, not adopted",
   "a despawn through the successor closes the adopted seat's window",
   "the adopted seat's record is removed at its despawn",
+  "a pinned launch replaces an unlinked ended seat with its own v1 record",
+  "a pinned launch refuses a linked ended record by path and keeps its bytes",
+  "an unpinned launch uses the next name and reports the held file once",
 ];
 let pass = 0, fail = 0;
 const graded = new Set<string>();
@@ -81,7 +85,7 @@ const port = await freePort(); const servers = `nats://127.0.0.1:${port}`; const
 const auth = await createSpaceAuth(space); const observerCreds = await mintMembershipObserverCreds(auth, newIdentity()); const evictorCreds = await mintConnectionEvictorCreds(auth, newIdentity());
 const dir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN)); const root = join(dir, "ws");
 mkdirSync(join(root, ".cotal", "agents"), { recursive: true }); saveSpaceAuth(authDir(root), auth);
-for (const name of ["keeper", "lost"]) writeFileSync(join(root, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nrole: worker\nsubscribe: []\nallowSubscribe: []\nallowPublish: []\n---\n`);
+for (const name of ["keeper", "lost", "converted", "ended_plain", "ended_linked"]) writeFileSync(join(root, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nrole: worker\nsubscribe: []\nallowSubscribe: []\nallowPublish: []\n---\n`);
 writeFileSync(join(dir, "server.conf"), serverConfig(auth, [auth], { transport: { kind: "plaintext" }, port, storeDir: join(dir, "js") }));
 const broker = spawn("nats-server", ["-c", join(dir, "server.conf")], { stdio: "ignore" }); const releaseBroker = teardownOnSignal(broker, dir);
 let daemon: DeliveryDaemon | undefined; const managers: ChildProcess[] = [];
@@ -134,7 +138,7 @@ try {
     }, { deadlineMs: 20_000, currentEpoch: async () => epoch }).then((r) => r.reply, asValue);
   const seats: Record<string, { actor: string; uid: string; acceptedToken: string }> = {};
   const spawned: unknown[] = [];
-  for (const name of ["keeper", "lost"]) {
+  for (const name of ["keeper", "lost", "converted"]) {
     spawned.push(await call("spawn", { name, agent: "tmux-adopt-stub", cwd: repo, events: false }, { id: `spawn-${name}`.padEnd(43, "s") }));
     // The record is written once the seat is ready, so it is the readiness signal here.
     let record: ReturnType<typeof readSeatRecord>;
@@ -142,8 +146,11 @@ try {
     const identity = record?.agent.identity;
     if (identity?.mode === "static") seats[name] = { actor: identity.id, uid: identity.lifecycleUid, acceptedToken: identity.issued?.acceptedToken ?? "" };
   }
-  check("the first manager spawns two tmux seats and records both",
-    spawned.every((r) => (r as { ok?: boolean }).ok === true) && !!seats.keeper && !!seats.lost && readSeatRecord(root, space, "keeper")?.supervise === undefined,
+  check("the first manager spawns three tmux seats and records them in v1",
+    spawned.every((r) => (r as { ok?: boolean }).ok === true) && ["keeper", "lost", "converted"].every((name) => {
+      const record = readSeatRecord(root, space, name);
+      return !!seats[name] && record?.version === "cotal-seat-record/v1" && record.supervise === undefined;
+    }),
     { spawned, seats, stderr: first.stderr().slice(-2000) });
   const keeper = seats.keeper!;
 
@@ -164,6 +171,11 @@ try {
   tmux("set-option", "-w", "-t", windowOf("lost")!, "remain-on-exit", "on");
   stopGroup(lostPid);
   await until(() => panes().get(lostPane ?? "")?.dead === true, 10_000);
+  const convertedPath = seatRecordPath(root, space, "converted");
+  const original = JSON.parse(readFileSync(convertedPath, "utf8"));
+  const converted = JSON.stringify({ ...original, version: "cotal-seat-record/v2", state: "live" });
+  writeFileSync(convertedPath, converted);
+  const convertedPane = paneOf(windowOf("converted")) ?? "";
 
   const successor = await startHost();
   epoch = 1;
@@ -172,6 +184,12 @@ try {
   check("the successor adopts the surviving seat", adopted, successor.stderr().slice(-3000));
   const after = panes().get(keeperPane ?? "");
   check("the adopted seat is the same pane process, neither closed nor relaunched", after !== undefined && after.pid === keeperPid && !after.dead && alive(keeperPid), { after, keeperPid });
+  const adoptedV2 = await until(() => successor.stderr().includes("converted: adopted the seat its previous manager left"), 15_000);
+  const afterV2 = panes().get(convertedPane);
+  check("an unlinked v2 live seat is adopted without relaunch and refreshed to v1 with every retained field",
+    adoptedV2 && !!afterV2 && afterV2.pid === before.get(convertedPane)?.pid && !afterV2.dead &&
+    isDeepStrictEqual(JSON.parse(readFileSync(convertedPath, "utf8")), original),
+    successor.stderr().slice(-3000));
 
   const seatNc = await connect({ servers, ...standaloneConnectOpts({ creds: readFileSync(agentLifecycleSecretFilePaths(root, space, "keeper", keeper.uid).creds, "utf8"), tls: false }), maxReconnectAttempts: 0 });
   try {
@@ -199,6 +217,33 @@ try {
   const closed = await until(() => !panes().has(keeperPane ?? "") && !alive(keeperPid), 30_000);
   check("a despawn through the successor closes the adopted seat's window", (despawned as { ok?: boolean }).ok === true && closed, { despawned, panes: [...panes().entries()] });
   check("the adopted seat's record is removed at its despawn", await until(() => !existsSync(seatRecordPath(root, space, "keeper")), 30_000));
+
+  for (const name of ["ended_plain", "ended_linked"]) {
+    const path = seatRecordPath(root, space, name);
+    const linked = name === "ended_linked";
+    const bytes = JSON.stringify({ ...original, version: "cotal-seat-record/v2", state: "ended", agent: { ...original.agent, name },
+      ...(linked ? { agentUid: mintAgentUid() } : {}) });
+    writeFileSync(path, bytes);
+    const launch = (suffix: string, pinned: boolean) => call("spawn", { name, ...(pinned ? { identity: name } : {}), agent: "tmux-adopt-stub", cwd: repo, events: false },
+      { id: `${name}-${suffix}`.padEnd(43, "s") }) as Promise<{ ok?: boolean; error?: { message?: string }; message?: string; data?: { name?: string; uid?: string } }>;
+    const pinned = await launch("pinned", true);
+    if (linked) {
+      const reason = pinned.error?.message ?? pinned.message ?? "";
+      check("a pinned launch refuses a linked ended record by path and keeps its bytes",
+        pinned.ok !== true && reason === `seat record ${path} is held: its ended agent ID cannot be verified for compaction. ` +
+          "The record was kept and nothing was deleted. Upgrade this Manager to a release that can continue that agent, " +
+          "or start a new agent under another name." && readFileSync(path, "utf8") === bytes, pinned);
+      const unpinned = await launch("auto", false);
+      check("an unpinned launch uses the next name and reports the held file once", unpinned.ok === true && unpinned.data?.name === `${name}_2` &&
+        successor.stderr().split("\n").filter((line) => line.includes(path) && line.includes("ended agent ID")).length === 1 &&
+        readFileSync(path, "utf8") === bytes, { unpinned, stderr: successor.stderr().slice(-1500) });
+    } else {
+      await until(() => readSeatRecord(root, space, name)?.version === "cotal-seat-record/v1", 30_000);
+      const fresh = readSeatRecord(root, space, name);
+      check("a pinned launch replaces an unlinked ended seat with its own v1 record", pinned.ok === true && fresh?.version === "cotal-seat-record/v1" &&
+        fresh.agent.identity.lifecycleUid === pinned.data?.uid && fresh.agent.identity.lifecycleUid !== original.agent.identity.lifecycleUid, pinned);
+    }
+  }
 } catch (error) {
   for (const name of CELLS) if (!graded.has(name)) check(name, false, `not reached: ${(error as Error).message}`);
 } finally {
