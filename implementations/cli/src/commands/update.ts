@@ -678,8 +678,8 @@ export async function executeUpdate(self: boolean, rt: UpdateRuntime = updateRun
     }, true);
   }
 
-  return reconcileCurrent(current, rt, target, (reconciled) => {
-    const latest = latestVersion(rt);
+  return reconcileCurrent(current, rt, target, (reconciled, _deferred, passLatest) => {
+    const latest = passLatest ?? latestVersion(rt);
     reportVersion(current, latest.ok ? latest.version : undefined, rt, reconciled);
     return reconciled ? 0 : 1;
   });
@@ -687,7 +687,7 @@ export async function executeUpdate(self: boolean, rt: UpdateRuntime = updateRun
 
 async function reconcileCurrent(
   current: string, rt: UpdateRuntime, target: Record<string, unknown>,
-  finish: (reconciled: boolean, deferred?: boolean) => number, selfUpdate = false,
+  finish: (reconciled: boolean, deferred?: boolean, latest?: ReturnType<typeof latestVersion>) => number, selfUpdate = false,
 ): Promise<number> {
   if (!await admitReconciliation(current, rt, target)) return finish(false, true);
 
@@ -716,17 +716,17 @@ async function reconcileCurrent(
     rt.err(c.red(`✗ could not reserve the extension update pass: ${message(e)}`));
     return finish(false);
   }
-
-  let extensionsCurrent: boolean;
+  let extensionsCurrent: boolean, latest: ReturnType<typeof latestVersion> | undefined;
   try {
     extensionsCurrent = await updateOperatorExtensions(rt, current);
     if (extensionsCurrent && rt.env.COTAL_AUTO_UPDATE !== "1") {
       rt.out("Cotal updates the managed pi connector, not your standalone pi extension. If you copied it, wait for the update to succeed, then reinstall `@cotal-ai/pi` at the version shown by `cotal --version` and repeat the copy. See https://docs.cotal.ai/docs/connect-pi/#load-the-extension-into-your-own-host");
     }
+    if (!selfUpdate) latest = latestVersion(rt);
   } finally {
     releaseMutation();
   }
-  return finish(extensionsCurrent && await refreshClients(rt));
+  return finish(extensionsCurrent && await refreshClients(rt), false, latest);
 }
 
 /** Point the ACP clients' Cotal entries at this Cotal. A client provider
