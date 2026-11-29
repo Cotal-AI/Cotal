@@ -122,7 +122,10 @@ The package manifest and original dependencies stay as npm or pnpm installed the
 package-manager install therefore sees its own original record, replaces the package normally,
 and retires the superseded active descriptor.
 On Linux and macOS, self-update refreshes an existing npm launcher when it can safely preserve its recorded Node path. If that recorded Node is no longer on disk, the refresh records the supported Node that ran the update. If the launcher cannot be refreshed, the update keeps it unchanged.
-Self-update keeps the npm selected on `PATH`, including when it installs built-in connectors.
+Self-update uses the npm selected on `PATH` when that file exists, including when its engine range cannot be read.
+If that npm states that it does not support the running Node, or PATH has no npm, Linux and macOS use the npm package shipped beside the running Node when its own range accepts that Node.
+One notice names that Node. If that package is also missing, self-update keeps the npm it found on `PATH`, or reports that npm is not on `PATH`.
+This lookup is not used on Windows.
 If that npm requires a different Node version, Cotal tries the Node recorded by its installation
 launcher, when present, and then looks for a compatible Node alongside npm or on `PATH`.
 Cotal checks whether the Node it chooses for Corepack can also run the npm that Corepack selects.
@@ -151,8 +154,12 @@ and consent checks.
 
 All execution generations are retained. The update that first installs this support still runs the
 older updater. The desktop app's bundled runtime updates through its signed platform installer
-and refuses staged execution retention. Windows keeps its existing in-place update route and
-does not use retained publication.
+and refuses staged execution retention. The desktop service uses the same npm selection as connector
+setup to look up the latest version for status and installer-only notices. It can use the app's
+bundled npm if npm is missing from `PATH`. The lookup does not install an update.
+The app's bundled npm reads your `~/.npmrc` and `npm_config_*` environment variables, but it does
+not read the global `npmrc` from a separate npm installation.
+Windows keeps its existing in-place update route and does not use retained publication.
 
 ## Plan the upgrade
 
@@ -275,7 +282,7 @@ Run `cotal version` and confirm that the selected binary is the target version b
 
 ## Reconcile the installation
 
-After an interrupted update, a successful `cotal update --self` reclaims private scratch that has been idle for more than an hour and contains only the Node compile cache. On Linux, it also reclaims that scratch if the reconciliation cache holds only records that prove the updater and child process group have exited. Cotal keeps unrecorded reconciliation caches.
+While `cotal update --self` installs a newer release, a terminal hangup during package staging, replacement or reconciliation waits for the step in progress to finish without starting the next step, removes its private scratch at once, and exits 129. Plain `cotal update`, and `cotal update --self` when no newer release is available, do not catch a terminal hangup. After an interrupted update, a successful `cotal update --self` reclaims private scratch that has been idle for more than an hour and contains only the Node compile cache. On Linux, it also reclaims that scratch after an hour if the reconciliation cache holds only records that prove the updater and child process group have exited, or after 24 hours of inactivity when npm left cache data after an uncatchable kill. Cotal keeps unrecorded reconciliation caches, group- or other-writable cache data, and scratch with unrelated entries.
 
 On versions 0.159.1 through 0.160.7, a home that was never configured can refuse `cotal update --self` with `update snapshot refused: ENOENT` because its configuration directory does not exist. Rerun the installer:
 
@@ -375,6 +382,9 @@ If it refuses, follow the reported remedy instead of removing credentials or rei
 `cotal update --check` reports registry availability, recorded extension versions and whether an
 interrupted connector seed needs manual repair.
 It installs and restarts nothing, so it does not replace this reconciliation step.
+A newer release retries a connector seed that an older release recorded as failed.
+The machine daemon and Manager also retry a failure from the current release once per start.
+If that attempt fails, they report the new failure.
 `cotal update --self` selects the validated latest release; use the pinned install commands above when you need a specific target.
 A machine service restarted during an update answers local status while the updater still owns
 its installation transaction. It matches the updater's process ID, start token and lock nonce
@@ -586,6 +596,12 @@ one hour from the first observed contents. Retrying does not reset that wait.
 Retired records stay in a timestamped `update-recovery-retained-<timestamp>-<suffix>` folder in the
 Cotal home, normally `~/.cotal`. The command prints that folder. It never changes the snapshot
 named by a retired record. Daemon startup uses the same rules for restoring or retaining a rollback snapshot.
+
+On Linux and macOS, if two installations share a Cotal home, `cotal spawn --detach` can
+still reach an existing local Manager when the interrupted update record and snapshot both identify
+the other installation and the local connectors are ready. The installation that owns the record
+still needs recovery. If Cotal cannot establish ownership or an update is still running, this
+exception does not apply.
 
 If the interrupted update prevented `cotal up` from starting any member, run `cotal update --self`
 before trying `cotal up` again. The update can reconcile the installation without starting the

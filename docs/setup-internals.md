@@ -31,8 +31,7 @@ writes anything. **Change an answer** asks every question again with the answers
 **Cancel** saves nothing.
 
 Without a terminal, or with `--yes`, `--no-input`, or `--json`, `scriptedInputs` takes the inputs
-from the flags and refuses a missing one. That refusal (`MissingFlags`) prints the scripted form
-without the command help.
+from the flags and refuses a missing one. That refusal (`MissingFlags`) names the options to add to the original command, using the value placeholders from `setupFlags`.
 
 On a terminal the destination question also offers Cloud. `askCloud` lists the registered spaces
 whose catalog came from the Cotal Cloud sign-in. With none it runs the registered `login` command
@@ -470,9 +469,11 @@ record:
 - It compares the prefix tree with its lock once. An optional entry can leave this host out through
   its `os`, `cpu`, or `libc` list, under npm's own `checkPlatform` rule with negations and `any`
   included. Such an entry is absent by design, and verify mode does not count it as missing.
-- Extension installs and removals explicitly include optional dependencies, even when npm configuration
-  sets `omit=optional`. Host-compatible native packages are installed, and npm still excludes packages
-  for other platforms. The operator's npm configuration is not rewritten.
+- Extension installs and removals explicitly include optional dependencies and enable the prefix
+  lockfile, even when npm configuration sets `omit=optional` or `package-lock=false`. Host-compatible
+  native packages are installed, npm still excludes packages for other platforms, and
+  `package-lock.json` stays current in the extensions prefix. The operator's npm configuration is
+  not rewritten.
 - It reinstalls a built-in only when something differs, so a current install pays no reinstall. An
   operator-managed entry always counts as a difference.
 

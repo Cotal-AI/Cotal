@@ -55,9 +55,7 @@ and waits for your approval, as `cotal login` does. With several spaces it asks 
 that no project uses yet asks for the project folder your agents work in. A space already set up in
 a project keeps that project.
 
-Without a terminal, or with `--yes`, `--no-input` or `--json`, every input is a flag. A missing one
-is `USAGE_INVALID` naming each missing flag, before anything is written. The refusal prints the
-scripted form for the destination and not the full command help. For local setup, use the example for
+Without a terminal, or with `--yes`, `--no-input`, `--plain` or `--json`, every input is a flag. A missing input refuses with `USAGE_INVALID` before anything is written. Add the missing flags to your original command so its project, destination and other options stay the same. For local setup, use the example for
 your shell. Each creates the project folder first. The example uses Claude Code, which must be installed
 for its setup to complete.
 
@@ -102,7 +100,9 @@ when it can. For an unknown `--harness`, setup lists the known ones and points t
 
 A local space is prepared as `cotal space create` prepares it. A self-hosted space is one already
 registered with `cotal space add` or a signed-in catalog, or one `--connection-file` registers. A
-hand-added registration keeps its recorded root. On the first setup of a signed-in catalog space,
+hand-added registration keeps its recorded root. If a connection file names a different broker, inspect the named registration. If it points to the broker you intend, repeat setup without the connection file. Otherwise confirm the address with the space operator before changing the registration.
+
+On the first setup of a signed-in catalog space,
 `--project` binds its project root while its provider-owned sentinel credential stays under the
 machine-home catalog directory. A later setup must name the same project. Setup then seeds the
 `default` persona into `<project>/.cotal/agents`, the catalog `cotal spawn` reads for that space,
@@ -238,7 +238,7 @@ request the manifest again on **Check now** rather than using the automatic dail
 They download and replace the installation only before a window appears, with all windows hidden,
 or after **Restart to update**. Sign-in, setup and connection operations hold that work back.
 The app relaunches after replacement, then waits for the target background service and ready
-inventories before reporting success. Linux deb/rpm builds still use the installer.
+inventories before reporting success. Linux deb/rpm builds still use the [package installer](installation.mdx#install-the-desktop-app-on-linux).
 There is no automatic rollback.
 The app does not change a separately installed command line.
 
@@ -256,10 +256,17 @@ disposable prefix. The dependency check, package installation and reconciliation
 npm caches that are removed afterwards. After a successful self-update on Linux or macOS, Cotal also
 removes earlier archive caches in its temporary location when it can verify that their owner and
 npm workers have exited. On Linux, the same cleanup removes earlier staged npm install caches
-after their recorded owner and npm process group have exited. A successful retry also reclaims
-private update scratch idle for more than an hour when it contains only the Node compile cache.
-On Linux, it also removes that scratch if the reconciliation cache holds only records that prove
-the updater and child process group have exited. Cotal keeps unrecorded reconciliation caches.
+after their recorded owner and npm process group have exited. While `cotal update --self`
+installs a newer release, a terminal hangup during package staging, replacement or
+reconciliation waits for the step in progress to finish without starting the next step, removes
+its temporary scratch at once, and exits 129. Plain `cotal update`, and `cotal update --self`
+when no newer release is available, do not catch a terminal hangup. A
+successful retry also reclaims private update scratch idle for more than an hour when it contains
+only the Node compile cache. On Linux, it also removes that scratch after an hour if the
+reconciliation cache holds only records that prove the updater and child process group have exited,
+or after 24 hours of inactivity when npm left cache data after an uncatchable kill. Cotal keeps
+unrecorded reconciliation caches, group- or other-writable cache data, and scratch with unrelated
+entries.
 An unwritable cache configured in `.npmrc` does not block the update. Cotal leaves that cache and
 its permissions unchanged and still applies your registry,
 authentication, proxy and TLS settings. An unavailable dependency stops the update before replacement.
@@ -395,14 +402,19 @@ the binary ships, byte for byte, and reinstalls one that differs in any way (a m
 extra file, a link where the installed copy should be, an entry at another version, or an
 extensions prefix whose lock no longer matches what is on disk), brings what a
 connector installed in its harness to this release (the `cotal` plugin copy Claude Code sessions
-load, and its Claude Desktop entry), then checks other `@cotal-ai/*` operator extensions against
+load, and its Claude Desktop entry), then checks other first-party registry extensions against
 npm's own record in the extensions prefix. One recorded at the binary's exact version with the spec
 `update` installs (`<package>@<version>`) is kept when the prefix lock records it at that version
 and every package the lock records is on disk at its recorded version. The extension's entry file
-must also be present and loadable. The extension check does not compare file contents. Cotal keeps a working
-local-path extension at the binary's version under the same lock and entry checks. If it needs
-repair at that version, Cotal reinstalls it from the recorded path. A registry extension that
-needs repair is reinstalled at the binary's exact version. A built-in or extension
+must also be present and loadable. The extension check does not compare file contents. A registry extension that
+needs repair is reinstalled at the binary's exact version. A local `@cotal-ai/*` extension at the
+binary's exact version is verified under the same checks and repaired from its recorded path if needed.
+An extension recorded from a local folder, a tarball, Git, or a URL keeps its recorded source and
+is not reconciled to a different version from the registry. On releases from `0.159.1` through
+`0.183.1`, `cotal update --self` checks
+every `@cotal-ai/*` package against npm before upgrading, so an installation holding an unpublished
+local `@cotal-ai/*` package upgrades once with `npm i -g cotal-ai@<version>` followed by
+`cotal update`. A built-in or extension
 that passes is reported as verified. `cotal ext seed --force`
 remains the unconditional reinstall of the built-ins, and `cotal ext add <package>` of one extension.
 Each reinstall runs in an isolated child, so one failure cannot poison later replays. It then
@@ -438,8 +450,11 @@ For an npm-managed installation, use its existing npm prefix. After saving and s
 seats, restart the recorded daemon service, then run `cotal update` to reconcile matching extensions.
 The direct npm installation does not call the older updater's Manager-state check.
 
-For Managers hosted by the machine daemon, `update` checks every active hosted instance before
-reconciliation, even with `--space`, because restarting the global installation affects them all.
+On Linux, plain `cotal update` can refresh integrations without checking hosted Manager custody
+when the package closure is current and the daemon already runs that version with its hosted
+Managers answering. It does not ask to stop those agents or restart the daemon in that case.
+When the update may change the package closure or restart the global installation, it checks all
+active hosted Managers before reconciliation, even with `--space`.
 It pins each status request to its instance and refuses unreadable custody or a non-answering
 Manager. A hosted `legacy` Manager with running agents blocks update because restarting it would
 end them. The refusal names agents from the Manager's status and gives `cotal stop <name>` and
@@ -895,8 +910,11 @@ It refuses an invalid or incompatible range without changing the installed exten
 extension build that supports your core or a CLI release that satisfies the declared range.
 `*` allows any version. The check compares prerelease versions at their actual precedence and ignores
 build metadata. In a source checkout, a `0.0.0` placeholder, with or without a prerelease label, cannot
-establish a mismatch. This check does not apply to official `@cotal-ai/*` releases selected by
-registry name, version, range, or tag. Seeding and self-update reconciliation do not apply this check.
+establish a mismatch. Non-release `@cotal-ai/*` extensions (such as local folders, tarballs, Git, or URL
+specs) re-check their declared `@cotal-ai/core` peer range at load time in the CLI and Manager, so an
+incompatible build refuses to load after a CLI upgrade until you update or reinstall it. This check does
+not apply to official `@cotal-ai/*` releases selected by registry name, version, range, or tag. Seeding
+and self-update reconciliation do not apply this check.
 
 When a package needs an export its linked `@cotal-ai/*` peer does not have,
 `add` rolls back. Both `add` and a later load name the missing export and identify the older install
@@ -915,6 +933,9 @@ Removing an extension or cleaning up a failed add keeps unrelated file-based ext
 installed copies, rather than turning them into links to their source or the built-in seed store.
 Removal uses the same peer policy as installation. Cotal relinks its shared packages without npm
 looking up peer dependencies for the remaining extensions in the registry.
+Extension installs, updates and removals maintain `package-lock.json` inside Cotal's extensions
+prefix even when npm configuration sets `package-lock=false`, without changing your `.npmrc` or
+other projects.
 On Windows, background extension installs and seeding do not open a terminal window.
 
 One command at a time changes the installed connectors and extensions. While `setup`, `ext add`,
