@@ -61,7 +61,7 @@ import { chatSessionAliasPresent } from "./chat-session-row.js";
 import type { ActorGrant } from "./idp.js";
 import type { ValidatedUserToken } from "./token.js";
 import type { AclResolver } from "./permissions.js";
-import { isAgentUid } from "./linked-agent-uid.js";
+import { isAgentUid, isLinkOperationId } from "./linked-agent-uid.js";
 
 const ACTORS_DIR = "actors";
 const MANAGED_DIR = "managed-actors";
@@ -172,10 +172,11 @@ function readRow(path: string, kind: ActorKind): ActorRow {
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
     if (!fstatSync(fd).isFile()) throw new Error("actor grant must be a regular non-symlink file");
     parsed = JSON.parse(readFileSync(fd, "utf8")) as RowFile;
-    if (parsed?.ver === LINKED_LEDGER_VER) {
+    if (parsed?.ver === LEDGER_VER) {
+      assertUnlinkedRow(parsed);
+    } else if (parsed?.ver === LINKED_LEDGER_VER) {
       if (kind !== "managed-agent" || parsed.custody === undefined || !isAgentUid(parsed.agentUid)
-        || typeof parsed.lifecycleUid !== "string" || typeof parsed.linkOperationId !== "string"
-        || !/^[0-9a-f]{32}$/.test(parsed.linkOperationId))
+        || typeof parsed.lifecycleUid !== "string" || !isLinkOperationId(parsed.linkOperationId))
         throw new Error("invalid linked managed-agent grant");
       assertLifecycleToken(parsed.lifecycleUid);
     }
@@ -185,7 +186,7 @@ function readRow(path: string, kind: ActorKind): ActorRow {
     if (fd !== undefined) closeSync(fd);
   }
   if (parsed === null || typeof parsed !== "object" || (parsed.ver !== LEDGER_VER && parsed.ver !== LINKED_LEDGER_VER))
-    throw new Error(`${path}: unknown actor-grant version ${String((parsed as { ver?: unknown })?.ver)} (expected ${LEDGER_VER}) - refusing to guess at an authorization row`);
+    throw new Error(`${path}: unknown actor-grant version ${String((parsed as { ver?: unknown })?.ver)} (expected ${LEDGER_VER} or ${LINKED_LEDGER_VER}) - refusing to guess at an authorization row`);
   assertDerivedOwnerToken(parsed.owner);
   if (parsed.eventPayloads !== undefined && parsed.eventPayloads !== false)
     throw new Error(`${path}: eventPayloads restriction must be false`);
@@ -279,7 +280,7 @@ function writeRow(dir: string, kind: ActorKind, row: ActorRow): void {
   mkSecretDir(dir);
   mkSecretDir(spaceDir(dir, kind));
   const tmp = `${path}.${process.pid}.tmp`;
-  writeSecretFile(tmp, JSON.stringify({ ver: LEDGER_VER, ...row } satisfies RowFile, null, 2));
+  writeSecretFile(tmp, JSON.stringify({ ...row, ver: LEDGER_VER } satisfies RowFile, null, 2));
   renameSync(tmp, path);
 }
 
@@ -291,7 +292,13 @@ function assertNotChatAlias(dir: string, owner: string, actor: string, writer: s
     throw new Error(`${writer}: actor "${actor}" is a chat session - a chat session is admitted only by the auth service, never granted; pick another actor name`);
 }
 
-function assertRowInputs(row: Omit<ActorRow, "grantedAt">): void {
+function assertUnlinkedRow(row: ActorGrantInput): void {
+  if (Object.hasOwn(row, "agentUid") || Object.hasOwn(row, "linkOperationId"))
+    throw new Error("agentUid and linkOperationId require a version 2 managed-agent grant");
+}
+
+function assertRowInputs(row: ActorGrantInput): void {
+  assertUnlinkedRow(row);
   if (row.eventPayloads !== undefined && row.eventPayloads !== false)
     throw new Error("grantActor: eventPayloads restriction must be false");
   if (row.parent !== undefined) {
@@ -532,6 +539,8 @@ function rawGrantManaged(dir: string, row: ManagedGrantInput, pluginChannelsEnab
   const shadowRefusal = () =>
     new Error(`actor "${row.actor}" already has an interactive grant - a managed agent cannot shadow it; revoke it first (\`cotal actor revoke ${row.actor}\`) or spawn under another name`);
   if (findIn(dir, "interactive", row.owner, row.actor)) throw shadowRefusal();
+  if (findIn(dir, "managed-agent", row.owner, row.actor)?.agentUid !== undefined)
+    throw new Error("cannot replace a version 2 managed-agent grant with a version 1 grant");
   // The managed space REFUSES an absent lifecycle uid: the uid is the coordinate the spawn path
   // provisioned broker durables under and stamps into the bearer, so a server-minted one would
   // name a lifecycle nobody runs. Only the interactive grantActor mints its own.

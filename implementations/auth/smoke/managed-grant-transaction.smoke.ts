@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mintLifecycleUid } from "@cotal-ai/core";
 import {
-  actorLedgerDir, findActorUnified, findManagedActor, grantActor, grantManagedActor,
+  actorLedgerDir, findActorUnified, findInteractiveActor, findManagedActor, grantActor, grantManagedActor,
   loadActorLedger, managedActorLedgerDir, revokeManagedActorIf,
   withManagedGrantTransaction, type ManagedGrantTransaction,
 } from "../src/ledger.js";
@@ -106,18 +106,56 @@ try {
       ["human", "interactive"], ["linked", "managed-agent"], ["worker", "managed-agent"],
     ]);
   });
-  for (const [field, value] of Object.entries({ agentUid: "ag_bad", linkOperationId: "bad", lifecycleUid: undefined, custody: undefined })) {
+  check("a managed upsert cannot downgrade a version 2 grant", () => {
+    const before = readFileSync(linkedFile, "utf8");
+    assert.throws(() => grantManagedActor(versionsDir, { ...input, actor: "linked" }), /cannot replace a version 2 managed-agent grant with a version 1 grant/);
+    assert.equal(readFileSync(linkedFile, "utf8"), before);
+  });
+  for (const [field, value] of Object.entries({ agentUid, linkOperationId })) {
+    check(`version 1 rows cannot carry ${field} in either row space`, () => {
+      writeFileSync(workerFile, JSON.stringify({ ...managedV1, [field]: value }));
+      writeFileSync(humanFile, JSON.stringify({ ...interactiveV1, [field]: value }));
+      try {
+        assert.throws(() => findManagedActor(versionsDir, owner, "worker"), /require a version 2 managed-agent grant/);
+        assert.throws(() => findInteractiveActor(versionsDir, owner, "human"), /require a version 2 managed-agent grant/);
+      } finally {
+        writeFileSync(workerFile, JSON.stringify(managedV1));
+        writeFileSync(humanFile, JSON.stringify(interactiveV1));
+      }
+    });
+    check(`both version 1 writers refuse ${field} before writing`, () => {
+      const extra = { [field]: value };
+      const managed = { ...input, actor: "bad_managed", ...extra };
+      const interactive = { ...input, actor: "bad_human", tokenHash: undefined, custody: undefined, ...extra };
+      assert.throws(() => grantManagedActor(versionsDir, managed), /require a version 2 managed-agent grant/);
+      assert.throws(() => grantActor(versionsDir, interactive), /require a version 2 managed-agent grant/);
+      assert.equal(findManagedActor(versionsDir, owner, "bad_managed"), undefined);
+      assert.equal(findInteractiveActor(versionsDir, owner, "bad_human"), undefined);
+    });
+  }
+  for (const [field, value] of Object.entries({ agentUid: "ag_bad", linkOperationId: "bad" })) {
     check(`version 2 managed row with invalid ${field} fails both lookup and listing`, () => {
       putLinked({ [field]: value });
       assert.throws(() => findManagedActor(versionsDir, owner, "linked"), /linked\.json: unreadable actor grant/);
       assert.throws(() => loadActorLedger(versionsDir), /linked\.json: unreadable actor grant/);
     });
   }
-  check("version 3 is refused without skipping the row", () => {
-    putLinked({ ver: 3 });
-    assert.throws(() => loadActorLedger(versionsDir), /unknown actor-grant version 3 \(expected 1\)/);
-    putLinked({});
-  });
+  for (const field of ["agentUid", "linkOperationId", "lifecycleUid", "custody"]) {
+    check(`version 2 managed row without ${field} fails both lookup and listing`, () => {
+      putLinked({ [field]: undefined });
+      assert.throws(() => findManagedActor(versionsDir, owner, "linked"), /linked\.json: unreadable actor grant/);
+      assert.throws(() => loadActorLedger(versionsDir), /linked\.json: unreadable actor grant/);
+    });
+  }
+  for (const ver of [3, undefined]) {
+    check(`version ${ver ?? "absent"} is refused in lookup and listing`, () => {
+      putLinked({ ver });
+      const reason = new RegExp(`unknown actor-grant version ${ver} \\(expected 1 or 2\\)`);
+      assert.throws(() => findManagedActor(versionsDir, owner, "linked"), reason);
+      assert.throws(() => loadActorLedger(versionsDir), reason);
+    });
+  }
+  putLinked({});
   check("version 2 is refused in the interactive row space", () => {
     writeFileSync(humanFile, JSON.stringify({ ...interactiveV1, ver: 2, agentUid, linkOperationId }));
     assert.throws(() => loadActorLedger(versionsDir), /human\.json: unreadable actor grant/);

@@ -159,17 +159,19 @@ check("issued owner is a well-formed derived token", assertDerivedOwnerToken(v1.
 {
   const now = Math.floor(Date.now() / 1000);
   const act = { owner, actor: "linked", lifecycleUid: "a".repeat(26), agentUid: `ag_${"b".repeat(26)}`, credentialId: "root0001" };
-  const sign = (ver: number, claims: object) => new SignJWT({ scope: [], ver, act: claims })
+  const sign = (ver: number, claims: object, signingKey = key2.privateKey) => new SignJWT({ scope: [], ver, act: claims })
     .setProtectedHeader({ alg: USER_TOKEN_ALG, kid: key2.kid })
     .setSubject(owner).setIssuer(ISS).setAudience(SPACE)
-    .setIssuedAt(now).setNotBefore(now).setExpirationTime(now + 60).sign(key2.privateKey);
+    .setIssuedAt(now).setNotBefore(now).setExpirationTime(now + 60).sign(signingKey);
   const linked = await validateUserToken(await sign(2, act), V);
   check("version 2 bearer preserves the signed lifecycle, credential and permanent agent ID",
     linked.ver === 2 && linked.act.agentUid === act.agentUid && linked.act.lifecycleUid === act.lifecycleUid && linked.credentialId === act.credentialId);
   check("version 1 still discards the extra agentUid claim", (await validateUserToken(await sign(1, act), V)).act.agentUid === undefined);
+  await rejects("version 2 bearer with a bad signature is refused", async () =>
+    validateUserToken(await sign(2, act, key1.privateKey), V), "signature verification failed");
   for (const [claim, value] of Object.entries({ agentUid: "ag_bad", lifecycleUid: undefined, view: "admin" })) {
     await rejects(`version 2 bearer with invalid ${claim} is refused`, async () =>
-      validateUserToken(await sign(2, { ...act, [claim]: value }), V), "user token: ver 2 != 1");
+      validateUserToken(await sign(2, { ...act, [claim]: value }), V), "user token: version 2 requires act.agentUid and act.lifecycleUid without a view");
   }
   await rejects("version 3 bearer keeps the existing unsupported-shape refusal", async () =>
     validateUserToken(await sign(3, act), V), "user token: ver 3 != 1");

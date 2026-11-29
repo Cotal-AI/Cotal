@@ -244,9 +244,11 @@ export async function validateUserToken(token: string, opts: ValidateUserTokenOp
     throw new Error(`user token: lifetime ${payload.exp - payload.iat}s exceeds the ${maxTtl}s cap - short-lived tokens are the revocation lever`);
 
   const ver = payload.ver;
-  if (ver !== USER_TOKEN_VER && (ver !== LINKED_USER_TOKEN_VER || !act || !isAgentUid(act.agentUid)
-    || typeof act.lifecycleUid !== "string" || act.view !== undefined))
+  if (ver !== USER_TOKEN_VER && ver !== LINKED_USER_TOKEN_VER)
     throw new Error(`user token: ver ${String(payload.ver)} != ${USER_TOKEN_VER} - stale or unknown token shape (downgrade defense)`);
+  if (ver === LINKED_USER_TOKEN_VER && (!act || !isAgentUid(act.agentUid)
+    || typeof act.lifecycleUid !== "string" || act.view !== undefined))
+    throw new Error("user token: version 2 requires act.agentUid and act.lifecycleUid without a view");
 
   if (typeof payload.sub !== "string") throw new Error("user token: sub must be a string token - no coercion at a trust boundary");
   const owner = assertDerivedOwnerToken(payload.sub);
