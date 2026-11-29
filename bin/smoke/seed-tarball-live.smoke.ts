@@ -147,9 +147,9 @@ async function checkPackageLockCellsAndUpgrade(
   const realNpm = resolveOnPath("npm", noNpmEnv);
   if (!realNpm) throw new Error("the smoke needs npm on PATH");
   const root = mkdtempSync(join(tmpdir(), "cotal-package-lock-"));
-  const builtInPkgs = [
+  const seededConnectorPkgs = [
     "@cotal-ai/connector-claude-code", "@cotal-ai/connector-opencode", "@cotal-ai/connector-codex",
-    "@cotal-ai/connector-hermes", "@cotal-ai/connector-jcode", "@cotal-ai/pi", "@cotal-ai/web",
+    "@cotal-ai/connector-hermes", "@cotal-ai/connector-jcode", "@cotal-ai/pi",
   ];
   const makeCase = (name: string) => {
     const dir = join(root, name);
@@ -190,7 +190,8 @@ async function checkPackageLockCellsAndUpgrade(
   const lockHasAllBuiltIns = (lockPath: string, ver: string): boolean => {
     if (!existsSync(lockPath)) return false;
     const lock = JSON.parse(readFileSync(lockPath, "utf8")) as { packages?: Record<string, { version?: string }> };
-    return builtInPkgs.every(pkg => lock.packages?.[`node_modules/${pkg}`]?.version === ver);
+    return seededConnectorPkgs.every(pkg => lock.packages?.[`node_modules/${pkg}`]?.version === ver)
+      && lock.packages?.["node_modules/@cotal-ai/web"] === undefined;
   };
 
   // Pack head packages both at current version (from packedTgzDir) and bumped strictly above both local and registry latest for real self-update.
@@ -233,12 +234,19 @@ async function checkPackageLockCellsAndUpgrade(
   }
   for (const rel of allDirs) {
     const srcRoot = rel === "packages/seat" ? seatClone : join(REPO, rel);
-    const meta = JSON.parse(readFileSync(join(srcRoot, "package.json"), "utf8")) as Record<string, unknown> & { name?: string };
+    const meta = JSON.parse(readFileSync(join(srcRoot, "package.json"), "utf8")) as Record<string, unknown> & {
+      name?: string; version: string; cotal?: { contract: number; core: string };
+    };
     if (!meta.name || !fixedNames.has(meta.name)) continue;
     const dst = join(cloneWs, rel);
     mkdirSync(dirname(dst), { recursive: true });
     cpSync(srcRoot, dst, { recursive: true, filter: (s) => !s.split(sep).includes("node_modules") && !s.endsWith("seeded-connectors") });
     if (existsSync(join(REPO, rel, "node_modules"))) symlinkSync(join(REPO, rel, "node_modules"), join(dst, "node_modules"), "dir");
+    // The private fixture renumbers the same built package closure, including each bundled core stamp.
+    if (meta.cotal !== undefined) {
+      if (meta.cotal.contract !== 1 || meta.cotal.core !== meta.version) throw new Error(`${meta.name}: source package has a mismatched core declaration`);
+      meta.cotal.core = targetVer;
+    }
     meta.version = targetVer;
     for (const field of ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] as const) {
       const map = meta[field] as Record<string, string> | undefined;
