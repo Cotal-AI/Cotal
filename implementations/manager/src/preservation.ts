@@ -3,7 +3,7 @@ import type { CotalEndpoint } from "@cotal-ai/core";
 import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { credRenewIntervalMs } from "./credential-renewal.js";
-import { recoverDelegatedAgents } from "./delegated-recovery.js";
+import { recoverDelegatedAgents, recoveryHoldRefusal } from "./delegated-recovery.js";
 import { optInLaunchFields } from "./harness-resolution.js";
 import { inlineSnapshotPath } from "./launch.js";
 import { withTimeout } from "./manager-timeout.js";
@@ -618,24 +618,26 @@ export class Preservation {
         }
         for (const { phase, target } of records) {
           if (phase !== "terminal" && !holds.has(target.actor) && this.delegatedOccupant(target) !== "bound")
-            holds.set(target.actor, { target, detail: "verification is pending" });
+            holds.set(target.actor, { target, pending: true, detail: "verification is pending" });
         }
         this.state.delegatedRecoveryScanned = true;
         for (const hold of missing) {
           if (hold.detail !== "the latest verified inventory omitted this held lifecycle") {
-            hold.detail = "the latest verified inventory omitted this held lifecycle";
-            console.error(`! ${hold.target.actor}: ${hold.detail}. The Manager will retry without starting a replacement.`);
+            const missingHold = { target: hold.target, detail: "the latest verified inventory omitted this held lifecycle" };
+            holds.set(hold.target.actor, missingHold);
+            console.error(`! ${recoveryHoldRefusal(missingHold)}`);
           }
         }
         return missing.length === 0;
       },
-      hold: (target, detail) => {
+      hold: (target, failure) => {
         const holds = this.state.delegatedRecoveryHolds!;
         const prior = holds.get(target.actor);
         const predecessor = this.deps.retirement().predecessor(target.actor);
         if (predecessor?.lifecycleUid === target.lifecycleUid || (prior && prior.target.lifecycleUid !== target.lifecycleUid)) return;
-        if (prior?.detail !== detail) console.error(`! ${target.actor}: delegated recovery is held (${detail}). The Manager will retry without starting a replacement.`);
-        holds.set(target.actor, { target, detail });
+        const hold = { target, ...failure };
+        if (prior?.detail !== hold.detail) console.error(`! ${recoveryHoldRefusal(hold)}`);
+        holds.set(target.actor, hold);
       },
       stopped: () => this.config.shutdownReadiness.signal.aborted,
     });

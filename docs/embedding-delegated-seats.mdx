@@ -93,15 +93,17 @@ reply. The manager confirms the original actor token and sentinel by digest befo
 to the runtime. The host and runtime retain execution evidence independently of the manager.
 
 On start, the manager gives recovery up to ten seconds before continuing the rest of startup.
-Missing storage or unverified child identity holds only the affected alias. Unrelated
-launches, goal reconciliation and workflow runs continue. New delegated intents remain blocked
-until the host verifies the complete inventory. The runtime leaves a paused child paused and
-never delivers a turn during recovery.
+Non-delegated launches, unrelated goal reconciliation and workflow runs continue. The host
+keeps new delegated launches closed for every owner on that manager until it verifies the
+complete inventory. A child that cannot be recovered can keep this fence closed indefinitely.
+Only authoritative retirement or host compensation can resolve such a record. The runtime
+leaves a paused child paused and never delivers a turn during recovery.
 
 The manager retries automatically after one second and doubles the delay up to 30 seconds. It
 continues until recovery completes or the manager shuts down. If proof remains unavailable, the
 affected lifecycle stays held and requests for it report the current reason. The manager does not
-start a replacement or infer that the child retired. Retirement still requires the user's intent.
+start a replacement or infer that the child retired. The lifecycle owner can submit a retirement
+intent for a changed execution. Ask the host operator to resolve an incomplete launch record.
 
 ## Related contracts
 

@@ -15,7 +15,7 @@ import { composeRestartHost, hashExecution, hostRow, observeCreate } from "./_de
 
 const runtime = "restart-delegated-fixture";
 const names = ["restart_running", "restart_paused"] as const;
-type Parameters = { space: string; servers: string; root: string; exchangeUrl: string; origin: string; token: string; intents: Record<string, string>; refuseRebind?: string; badClaim?: string; observeOnly?: string };
+type Parameters = { space: string; servers: string; root: string; exchangeUrl: string; origin: string; token: string; otherOwner: string; intents: Record<string, string>; refuseRebind?: string; badClaim?: string; observeOnly?: string; slowScan?: boolean };
 type ProviderProcess = { pid: number; birth: string; uid?: string; key?: string };
 
 function observe(child: ProviderProcess): string | undefined {
@@ -23,7 +23,7 @@ function observe(child: ProviderProcess): string | undefined {
   return stat && stat[0] !== "Z" && stat[19] === child.birth ? stat[0] : undefined;
 }
 
-function provider(root: string, refuseRebind?: string): RuntimeProvider {
+function provider({ root, refuseRebind, slowScan }: Parameters): RuntimeProvider {
   const path = (name: string) => join(root, `${name}.provider.json`);
   const read = (name: string): ProviderProcess => JSON.parse(readFileSync(path(name), "utf8"));
   const digest = (child: ProviderProcess) => hashExecution(child.pid, child.birth);
@@ -50,7 +50,17 @@ function provider(root: string, refuseRebind?: string): RuntimeProvider {
       const retained = hostRow(root, request.target.actor);
       assert.equal(retained.claim?.id, request.claimId);
       assert.equal(retained.intentId, request.intentId);
-      if (request.target.actor === refuseRebind && !existsSync(join(root, "permit-rebind"))) return { state: "held", reason: "identity-unverified" };
+      if (request.target.actor === names[1] && slowScan) {
+        while (!existsSync(join(root, "permit-pending"))) await delay(25);
+      }
+      if (request.target.actor === refuseRebind && !existsSync(join(root, "permit-rebind"))) {
+        if (!existsSync(join(root, "runtime-delayed"))) {
+          writeFileSync(join(root, "runtime-delayed"), "yes\n");
+          await delay(12_000);
+        }
+        if (!existsSync(join(root, "permit-runtime"))) throw new Error("fixture runtime rebind failed");
+        return { state: "held", reason: "identity-unverified" };
+      }
       if (!observe(child)) return { state: "held", reason: "identity-changed" };
       if (child.key !== request.runtimeKey || child.uid !== request.target.lifecycleUid
           || digest(child) !== request.expectedExecutionIdentityDigest) return { state: "held", reason: "identity-unverified" };
@@ -77,10 +87,10 @@ async function managerProcess(input: Parameters, startAgents: boolean) {
     userAuth: { provider: "cotal", idp: { url: `${input.origin}/api/auth`, issuer: input.origin, audience: input.origin }, endpoints: { url: input.exchangeUrl } } });
   const connector: Connector = { kind: "connector", name: runtime, requires: ["node"], readinessTimeoutMs: 500,
     buildLaunch: () => { throw new Error("delegated launch must not build a local spec"); } };
-  registry.register(connector, provider(input.root, input.refuseRebind));
+  registry.register(connector, provider(input));
   const { manager, owner, state } = await nativeRemoteManager({ ...input, runtime, execution: "runtime", ManagerClass: ObservedManager,
     configureRemote(remote, { registrationProof }) {
-      composeRestartHost(input.root, input.space, input.intents, remote, registrationProof, input.badClaim);
+      composeRestartHost(input.root, input.space, input.intents, remote, registrationProof, input);
     }, call: async (request) => {
     const response = await fetch(`${input.exchangeUrl}/manager-service-authority`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ idpToken: input.token, request }) });
     const body = await response.json() as { error?: string };
@@ -96,16 +106,19 @@ async function managerProcess(input: Parameters, startAgents: boolean) {
   const observed = manager as ObservedManager;
   const ordinary = input.refuseRebind ? await manager.startAgent({ name: "restart_ordinary", owner, events: false }) : undefined;
   const refused = input.refuseRebind ? await manager.startAgent({ name: input.refuseRebind, owner, events: false }) : undefined;
-  const newIntent = input.refuseRebind ? await manager.startAgent({ name: "restart_other_intent", owner, events: false,
-    delegatedIntent: { intentId: input.intents.restart_other_intent!, owner, parent: `${owner}.cli` } }) : undefined;
   const blockedName = input.refuseRebind ?? input.observeOnly;
-  const report = () => process.send!({ instance: state.instanceId, rows: observed.observeManagedRows(), inventory: observed.hostedAgents(), hold: observed.observeHold(blockedName), refused, ordinary, newIntent, probe: blockedName ? observed.probeRecovery(owner, blockedName) : undefined });
-  report();
-  process.on("message", report);
+  const launch = (name: string, owning = owner) => manager.startAgent({ name, owner: owning, events: false,
+    delegatedIntent: { intentId: input.intents[name]!, owner: owning, parent: `${owning}.cli` } });
+  const report = (prepared?: ProbeReply, newIntent?: ProbeReply) => process.send!({ instance: state.instanceId, rows: observed.observeManagedRows(), inventory: observed.hostedAgents(), hold: observed.observeHold(blockedName), refused, ordinary, newIntent, prepared, probe: blockedName ? observed.probeRecovery(owner, blockedName) : undefined, preparedProbe: observed.probeRecovery(owner, "restart_prepared").membership });
+  report(undefined, input.refuseRebind || input.observeOnly === names[0] ? await launch("restart_other_intent", input.otherOwner) : undefined);
+  process.on("message", message => {
+    if (message === "prepare") void launch("restart_prepared").then(result => report(result));
+    else report();
+  });
 }
 
 type ProbeReply = { ok: boolean; code?: string; error?: string };
-type Snapshot = { instance: string; rows: ReturnType<ObservedManager["observeManagedRows"]>; inventory: ReturnType<ObservedManager["hostedAgents"]>; hold?: string; refused?: ProbeReply; ordinary?: ProbeReply; newIntent?: ProbeReply; probe?: ReturnType<ObservedManager["probeRecovery"]> };
+type Snapshot = { instance: string; rows: ReturnType<ObservedManager["observeManagedRows"]>; inventory: ReturnType<ObservedManager["hostedAgents"]>; hold?: string; refused?: ProbeReply; ordinary?: ProbeReply; newIntent?: ProbeReply; prepared?: ProbeReply; preparedProbe?: string; probe?: ReturnType<ObservedManager["probeRecovery"]> };
 function launchManager(input: Parameters, startAgents: boolean) {
   const child = spawn(process.execPath, [...process.execArgv, import.meta.filename, "manager", startAgents ? "start" : "resume"], {
     env: { ...process.env, COTAL_HOME: join(input.root, "home"), DELEGATED_RESTART_FIXTURE: JSON.stringify(input) },
@@ -126,26 +139,31 @@ function snapshot(child: ChildProcess): Promise<Snapshot> {
   });
 }
 
-async function waitForSnapshot(child: ChildProcess, predicate: (snapshot: Snapshot) => boolean) {
-  for (let i = 0; i < 100; i++) {
+async function waitForSnapshot(child: ChildProcess, expected: string, predicate: (snapshot: Snapshot) => boolean) {
+  // One probe can span the capped 30 s retry delay plus the fixture's bounded provider call.
+  const deadline = Date.now() + 60_000;
+  while (Date.now() < deadline) {
     const next = snapshot(child);
     child.send("snapshot");
     const current = await next;
     if (predicate(current)) return current;
     await delay(100);
   }
-  assert.fail("the running Manager did not reach the expected recovery state");
+  assert.fail(`the running Manager did not reach ${expected}`);
 }
 
 export async function delegatedRestartSmoke(base: Omit<Parameters, "intents">, passed: (name: string) => void) {
-  const input = { ...base, intents: Object.fromEntries([...names, "restart_other_intent"].map(name => [name, mintLifecycleUid()])) };
+  const input = { ...base, intents: Object.fromEntries([...names, "restart_other_intent", "restart_prepared"].map(name => [name, mintLifecycleUid()])) };
   assert.equal(process.platform, "linux", "fixture observes Linux process identity and pause state");
   mkdirSync(join(input.root, ".cotal", "agents"), { recursive: true });
   const children: ChildProcess[] = [];
   const managers: ChildProcess[] = [];
+  const failures: string[] = [];
+  const check = (name: string, ok: boolean) => { if (ok) passed(name); else failures.push(name); };
   try {
-    for (const name of [...names, "restart_ordinary"]) {
+    for (const name of [...names, "restart_ordinary", "restart_prepared"]) {
       writeFileSync(join(input.root, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nagent: ${runtime}\n---\n`);
+      if (name === "restart_prepared") continue;
       const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
       teardownOnSignal(child);
       children.push(child);
@@ -167,15 +185,16 @@ export async function delegatedRestartSmoke(base: Omit<Parameters, "intents">, p
     assert.equal(first.child.exitCode, 0, "sparing Manager stop completed");
     assert(observe(records[0]!), "the running child survived the old Manager");
     assert.equal(observe(records[1]!), "T", "the paused child survived the old Manager and stayed paused");
-    const second = launchManager(input, false);
+    const second = launchManager({ ...input, slowScan: true, observeOnly: names[1] }, false);
     managers.push(second.child);
-    let after = await second.ready;
-    for (let i = 0; i < 20 && after.rows.length !== before.rows.length; i++) {
-      await delay(100);
-      const next = snapshot(second.child);
-      second.child.send("snapshot");
-      after = await next;
-    }
+    const initial = await second.ready;
+    assert(initial.probe?.goalReady && initial.probe.runReady && !initial.probe.delegatedReady);
+    const pending = await waitForSnapshot(second.child, "pending verification after the slow scan", snap => snap.hold === "verification is pending");
+    console.log("recovery while verification is pending:", pending.probe?.membership);
+    check("pending verification is not reported as a recovery failure", /is verifying/.test(pending.probe?.membership ?? ""));
+    writeFileSync(join(input.root, "permit-pending"), "yes\n");
+    const after = await waitForSnapshot(second.child, "open admission after the slow scan", snap => snap.probe?.delegatedReady === true);
+    passed("a timed-out host scan does not block unrelated startup and its successor scan recovers");
     assert.equal(after.instance, before.instance, "the same logical Manager instance restarted");
     console.log("delegated after SIGTERM and restart:", JSON.stringify(after.rows), "provider states:", records.map(observe).join(","));
     const expected = before.rows.map(row => ({ ...row, startedAt: Date.parse(hostRow(input.root, row.name).startedAt!) }));
@@ -193,7 +212,7 @@ export async function delegatedRestartSmoke(base: Omit<Parameters, "intents">, p
     assert.match(held.ordinary?.error ?? "", /launch status uncertain/);
     assert.deepEqual(held.rows.filter(row => row.delegated), expected.filter(row => row.name === names[0]));
     assert.equal(held.newIntent?.code, "unavailable");
-    assert.match(held.newIntent?.error ?? "", /delegated launch admission is held/);
+    assert.match(held.newIntent?.error ?? "", /delegated launch admission is held/i);
     passed("a held lifecycle leaves ordinary launches, goal reconciliation and run hosting open");
     assert.match(held.hold ?? "", /invalid delegated recovery claim reply.*serveEpoch/);
     assert.match(held.probe?.membership ?? "", /could not recover.*invalid delegated recovery claim reply/);
@@ -202,16 +221,33 @@ export async function delegatedRestartSmoke(base: Omit<Parameters, "intents">, p
     assert.match(held.refused?.error ?? "", /could not recover/);
     assert.equal(observe(records[1]!), "T", "unverified recovery must not retire or wake the paused child");
     writeFileSync(join(input.root, "permit-claim"), "yes\n");
-    const retriedHold = await waitForSnapshot(third.child, snap => snap.hold === "identity-unverified");
+    const timeout = await waitForSnapshot(third.child, "a settled runtime timeout", snap => /timed out|provider-unknown/.test(snap.hold ?? ""));
+    const timeoutRow = hostRow(input.root, names[1]);
+    const timeoutReason = timeoutRow.lastHeld;
+    console.log("slow runtime recovery:", timeout.probe?.membership, "host reason:", timeoutReason);
+    check("a runtime timeout reports the timeout locally and unverified identity to the host", /runtime rebind timed out/.test(timeout.probe?.membership ?? "") && timeoutReason === "identity-unverified");
+    const thrown = await waitForSnapshot(third.child, "a settled runtime failure", snap => /runtime rebind failed|provider-unknown/.test(snap.hold ?? "")
+      && hostRow(input.root, names[1]).recoveryRevision >= timeoutRow.recoveryRevision + 2);
+    console.log("failed runtime recovery:", thrown.probe?.membership, "host reason:", hostRow(input.root, names[1]).lastHeld);
+    check("a thrown rebind reports the failure locally and unverified identity to the host", /runtime rebind failed/.test(thrown.probe?.membership ?? "") && hostRow(input.root, names[1]).lastHeld === "identity-unverified");
+    writeFileSync(join(input.root, "permit-runtime"), "yes\n");
+    const retriedHold = await waitForSnapshot(third.child, "the provider's identity refusal", snap => snap.hold === "identity-unverified");
     assert.match(retriedHold.probe?.membership ?? "", /could not recover.*identity-unverified/);
     writeFileSync(join(input.root, "permit-rebind"), "yes\n");
-    const recovered = await waitForSnapshot(third.child, snap => snap.probe?.delegatedReady === true);
+    const recovered = await waitForSnapshot(third.child, "open admission after proof returns", snap => snap.probe?.delegatedReady === true);
     assert.deepEqual(recovered.rows.filter(row => row.delegated).sort((a, b) => a.name.localeCompare(b.name)), expected);
     assert.equal(recovered.hold, undefined);
     assert.equal(observe(records[1]!), "T", "automatic recovery after SIGKILL leaves the same child paused");
     console.log("delegated after automatic recovery from SIGKILL:", JSON.stringify(recovered.rows.filter(row => row.delegated)), "provider states:", records.map(observe).join(","));
     passed("SIGTERM and SIGKILL preserve original delegated lifecycles and paused state");
     passed("a held caller sees the parser or identity refusal and automatic retry rebinds it");
+
+    const preparedReply = snapshot(third.child);
+    third.child.send("prepare");
+    assert.equal((await preparedReply).prepared?.ok, false);
+    const prepared = hostRow(input.root, "restart_prepared");
+    assert.equal(prepared.phase, "prepared");
+    assert.equal(prepared.executionIdentityDigest, null);
 
     await killAndAwaitExit(children[0]!, "SIGKILL");
     await killAndAwaitExit(third.child, "SIGTERM");
@@ -222,8 +258,15 @@ export async function delegatedRestartSmoke(base: Omit<Parameters, "intents">, p
     assert.match(exited.hold ?? "", /identity-changed/);
     assert(exited.probe?.goalReady && exited.probe.runReady && !exited.probe.delegatedReady);
     assert.equal(observe(records[0]!), undefined, "the exited provider process was not replaced");
-    console.log("delegated after provider exit:", JSON.stringify({ rows: exited.rows, probe: exited.probe, hold: exited.hold }));
+    assert.equal(exited.newIntent?.code, "unavailable");
+    assert.notEqual(input.otherOwner, hostRow(input.root, names[0]).target.owner);
+    assert(!existsSync(join(input.root, "restart_other_intent.host.json")));
+    console.log("delegated after provider exit:", JSON.stringify({ rows: exited.rows, probe: exited.probe, hold: exited.hold, otherOwner: input.otherOwner, newIntent: exited.newIntent, prepared: exited.preparedProbe }));
     passed("an exited child stays held without a replacement or closing unrelated work");
+    check("an exited lifecycle directs its owner to retirement, not a recovery retry", /retirement intent/.test(exited.probe?.membership ?? ""));
+    check("a prepared record with no execution directs the owner to the host", /descriptor-incomplete.*host/.test(exited.preparedProbe ?? ""));
+    check("the cross-owner delegated refusal states what clears the host fence", /every owner.*host.*(?:retire|compensat)/.test(exited.newIntent?.error ?? ""));
+    assert.deepEqual(failures, [], "recovery diagnostics that did not pass");
   } finally {
     await Promise.all(managers.map(child => killAndAwaitExit(child)));
     await Promise.all(children.map(child => killAndAwaitExit(child, "SIGKILL")));

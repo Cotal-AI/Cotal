@@ -7,10 +7,25 @@ import type { ManagedAgent } from "./seat-types.js";
 import type { Runtime } from "./runtime/index.js";
 
 export type DelegatedLaunchPlan = RemoteDelegatedRecoveryLaunchRequest["execute"]["recoveryPlan"];
-export type DelegatedRecoveryHold = { target: DelegatedRecoveryRecord["target"]; detail: string };
+type RecoveryFailure = { reasonCode?: DelegatedRecoveryReason; detail: string };
+type CodedFailure = RecoveryFailure & { reasonCode: DelegatedRecoveryReason };
+export type DelegatedRecoveryHold = { target: DelegatedRecoveryRecord["target"] } & (RecoveryFailure | { pending: true; detail: "verification is pending" });
 
 export function recoveryHoldRefusal(hold: DelegatedRecoveryHold): string {
-  return `The Manager could not recover "${hold.target.actor}" (lifecycle ${hold.target.lifecycleUid}): ${hold.detail}. Retry after the Manager recovers this lifecycle.`;
+  const child = `"${hold.target.actor}" (lifecycle ${hold.target.lifecycleUid})`;
+  if ("pending" in hold) return `The Manager is verifying ${child} for recovery. Wait for verification to finish.`;
+  return `The Manager could not recover ${child}: ${hold.detail}. ${recoveryNextStep(hold.reasonCode)}`;
+}
+
+function recoveryNextStep(reason?: DelegatedRecoveryReason): string {
+  if (reason === "identity-changed") return "The lifecycle owner must submit a retirement intent.";
+  if (reason === "descriptor-incomplete") return "Ask the host operator to resolve the incomplete launch record.";
+  if (reason === "retiring") return "Wait for the host to finish retirement.";
+  return "The Manager will retry verification automatically.";
+}
+
+function failure(reasonCode: DelegatedRecoveryReason, detail: string = reasonCode): CodedFailure {
+  return { reasonCode, detail };
 }
 
 /** A trusted embedding routes requests directly to the current assignment's §13.18 host. */
@@ -108,63 +123,74 @@ type RecoveryDeps = {
   bind(agent: ManagedAgent): boolean;
   occupant(target: DelegatedRecoveryRecord["target"]): "bound" | "conflict" | "free";
   scanned(records: DelegatedRecoveryRecord[]): boolean;
-  hold(target: DelegatedRecoveryRecord["target"], detail: string): void;
+  hold(target: DelegatedRecoveryRecord["target"], failure: RecoveryFailure): void;
   stopped(): boolean;
 };
 
-async function bindClaim(config: Readonly<ManagerConfig>, deps: RecoveryDeps, record: DelegatedRecoveryRecord, claimId: string): Promise<ManagedAgent | DelegatedRecoveryReason> {
-  const { target, descriptor, localProof: expected, authority, startedAt, executionIdentityDigest } = record;
-  if (!descriptor || !expected || !authority || !startedAt || !executionIdentityDigest) return "descriptor-incomplete";
-  try {
-    if (hash(await withTimeout(localProof(config, target), 10_000, "delegated recovery local proof timed out")) !== hash(expected)) return "store-unavailable";
-  } catch {
-    return "store-unavailable";
-  }
-  try {
-    if (deps.stopped()) return "scope-changed";
-    const runtime = await withTimeout(deps.runtime(descriptor.runtimeKind), 10_000, "delegated recovery runtime load timed out");
-    if (deps.stopped()) return "scope-changed";
-    if (runtime.kind !== descriptor.runtimeKind || !runtime.rebindDelegated) return "provider-unknown";
-    const bound = await withTimeout(runtime.rebindDelegated({ target: { space: config.space, ...target }, runtimeKey: descriptor.runtimeKey, intentId: record.intentId, claimId, expectedExecutionIdentityDigest: executionIdentityDigest }), 10_000, "the runtime did not answer delegated recovery");
-    if (bound.state === "held") return bound.reason;
-    const { handle } = bound;
-    if (bound.executionIdentityDigest !== executionIdentityDigest || handle.name !== target.actor || handle.kind !== descriptor.runtimeKind || handle.reference !== undefined || handle.release !== undefined || handle.status() !== "running") return "identity-unverified";
-    const launch = descriptor.launchIdentity;
-    return { name: target.actor, id: principalKey(target.owner, target.actor).key, lifecycleUid: target.lifecycleUid, userOwner: target.owner,
-      role: launch.role, agent: launch.agent, spawner: launch.spawner, authorityParent: launch.authorityParent, startedAt: Date.parse(startedAt),
-      handedOff: true, delegated: true, handle,
-      secretPaths: agentLifecycleSecretFilePaths(config.workspaceRoot, config.space, target.actor, target.lifecycleUid),
-      launch: { runtime: descriptor.runtimeKind, model: launch.model, variant: launch.variant, events: launch.events,
-        allowSubscribe: authority.allowSubscribe, allowPublish: authority.allowPublish, capabilities: authority.scope },
-    };
-  } catch {
-    return "provider-unknown";
-  }
+async function verifyRuntime<T>(stage: string, run: () => Promise<T>): Promise<{ value: T; failure?: never } | { failure: CodedFailure }> {
+  const result = Promise.resolve().then(run).then(value => ({ value }), () => ({ failure: failure("identity-unverified", `${stage} failed`) }));
+  return withTimeout(result, 10_000, `${stage} timed out`)
+    .catch(error => ({ failure: failure("identity-unverified", rejectionText(error)) }));
 }
 
-async function recoverMember(config: Readonly<ManagerConfig>, deps: RecoveryDeps, binding: DelegatedRecoveryScanBinding, record: DelegatedRecoveryRecord): Promise<string | undefined> {
+async function bindClaim(config: Readonly<ManagerConfig>, deps: RecoveryDeps, record: DelegatedRecoveryRecord, claimId: string): Promise<ManagedAgent | CodedFailure> {
+  const { target, descriptor, localProof: expected, authority, startedAt, executionIdentityDigest } = record;
+  if (!descriptor || !expected || !authority || !startedAt || !executionIdentityDigest) return failure("descriptor-incomplete");
+  try {
+    if (hash(await withTimeout(localProof(config, target), 10_000, "delegated recovery local proof timed out")) !== hash(expected)) return failure("store-unavailable");
+  } catch {
+    return failure("store-unavailable");
+  }
+  if (deps.stopped()) return failure("scope-changed");
+  const loaded = await verifyRuntime("runtime load", () => deps.runtime(descriptor.runtimeKind));
+  if (loaded.failure) return loaded.failure;
+  if (deps.stopped()) return failure("scope-changed");
+  const runtime = loaded.value;
+  if (runtime.kind !== descriptor.runtimeKind || !runtime.rebindDelegated) return failure("provider-unknown");
+  const rebound = await verifyRuntime("runtime rebind", () => runtime.rebindDelegated!({ target: { space: config.space, ...target }, runtimeKey: descriptor.runtimeKey, intentId: record.intentId, claimId, expectedExecutionIdentityDigest: executionIdentityDigest }));
+  if (rebound.failure) return rebound.failure;
+  const bound = rebound.value;
+  if (bound.state === "held") return failure(bound.reason);
+  const { handle } = bound;
+  if (bound.executionIdentityDigest !== executionIdentityDigest || handle.name !== target.actor || handle.kind !== descriptor.runtimeKind || handle.reference !== undefined || handle.release !== undefined) return failure("identity-unverified");
+  try {
+    if (handle.status() !== "running") return failure("identity-unverified");
+  } catch {
+    return failure("identity-unverified", "runtime handle status check failed");
+  }
+  const launch = descriptor.launchIdentity;
+  return { name: target.actor, id: principalKey(target.owner, target.actor).key, lifecycleUid: target.lifecycleUid, userOwner: target.owner,
+    role: launch.role, agent: launch.agent, spawner: launch.spawner, authorityParent: launch.authorityParent, startedAt: Date.parse(startedAt),
+    handedOff: true, delegated: true, handle,
+    secretPaths: agentLifecycleSecretFilePaths(config.workspaceRoot, config.space, target.actor, target.lifecycleUid),
+    launch: { runtime: descriptor.runtimeKind, model: launch.model, variant: launch.variant, events: launch.events,
+      allowSubscribe: authority.allowSubscribe, allowPublish: authority.allowPublish, capabilities: authority.scope },
+  };
+}
+
+async function recoverMember(config: Readonly<ManagerConfig>, deps: RecoveryDeps, binding: DelegatedRecoveryScanBinding, record: DelegatedRecoveryRecord): Promise<RecoveryFailure | undefined> {
   if (record.phase === "terminal") return;
   if ((record.phase !== "bound" && record.phase !== "eligible") || !record.descriptor)
-    return record.phase === "retiring" ? "retiring" : record.reasonCode ?? "descriptor-incomplete";
+    return failure(record.phase === "retiring" ? "retiring" : record.reasonCode ?? "descriptor-incomplete");
   const occupant = deps.occupant(record.target);
   if (occupant === "bound" && record.phase === "bound") return;
-  if (occupant !== "free") return "scope-changed";
+  if (occupant !== "free") return failure("scope-changed");
   const { claimId, record: claimed } = await call(config, "claim", { scanBinding: binding, intentId: record.intentId, target: record.target,
     expectedRecoveryRevision: record.recoveryRevision, expectedOrigin: record.descriptor.origin, attemptId: mintLifecycleUid() });
-  if (deps.stopped()) return "scope-changed";
+  if (deps.stopped()) return;
   const agent = claimed.descriptorDigest === record.descriptorDigest && claimed.executionIdentityDigest === record.executionIdentityDigest && (claimed.phase === "bound" || claimed.phase === "eligible")
-    ? await bindClaim(config, deps, claimed, claimId) : "scope-changed";
-  if (deps.stopped()) return "scope-changed";
+    ? await bindClaim(config, deps, claimed, claimId) : failure("scope-changed");
+  if (deps.stopped()) return;
   try {
     await call(config, "settle", { claimId, expectedRecoveryRevision: claimed.recoveryRevision, settleId: mintLifecycleUid(),
-      ...(typeof agent === "string" ? { observation: "held", reasonCode: agent } : { observation: "bound", executionIdentityDigest: claimed.executionIdentityDigest! }),
+      ...("reasonCode" in agent ? { observation: "held", reasonCode: agent.reasonCode } : { observation: "bound", executionIdentityDigest: claimed.executionIdentityDigest! }),
     });
   } catch (error) {
-    if (typeof agent === "string") return `${agent}. The host did not confirm this hold: ${rejectionText(error)}`;
+    if ("reasonCode" in agent) return { ...agent, detail: `${agent.detail}. The host did not confirm this hold: ${rejectionText(error)}` };
     throw error;
   }
-  if (typeof agent === "string") return agent;
-  if (!deps.bind(agent)) return "scope-changed";
+  if ("reasonCode" in agent) return agent;
+  if (!deps.bind(agent)) return failure("scope-changed");
 }
 
 /** No local launch form participates in recovery. The host's durable scan owns admission until finish. */
@@ -175,7 +201,7 @@ export async function recoverDelegatedAgents(config: Readonly<ManagerConfig>, de
   let held = !deps.scanned(members);
   for (const record of members) {
     if (deps.stopped()) return false;
-    const reason = await recoverMember(config, deps, binding, record).catch(rejectionText);
+    const reason = await recoverMember(config, deps, binding, record).catch(error => ({ detail: rejectionText(error) }));
     if (deps.stopped()) return false;
     if (!reason) continue;
     deps.hold(record.target, reason);

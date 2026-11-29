@@ -1801,7 +1801,7 @@ export class Manager {
   async startAgent(opts: StartAgentOpts, spawner?: string, hooks?: SpawnHooks, authenticatedCaller?: EpCaller): Promise<ControlReply> {
     if (this.execution === "none") return { ok: false, error: this.executionRefusal() };
     if (opts.delegatedIntent && this.config.remoteAuthority?.delegatedRecovery && !this.startState.delegatedRecoveryReady)
-      return { ok: false, code: "unavailable", error: "delegated launch admission is held while the Manager retries recovery. Retry this intent after recovery completes." };
+      return { ok: false, code: "unavailable", error: "Delegated launch admission is held for every owner on this Manager until the host verifies the complete inventory. If an agent cannot be recovered, the host must confirm retirement or compensation before admission can reopen. Ask the host operator to check recovery." };
     const release = this.beginLifecycle();
     if (!release) return { ok: false, error: this.maintenanceError() };
     try {

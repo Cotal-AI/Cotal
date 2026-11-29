@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { contractDigest, managedRuntimeKey, mintLifecycleUid, parseRemoteDelegatedRecoveryRequest, rawDigest, type DelegatedRecoveryRecord, type DelegatedRecoveryScanBinding, type RemoteDelegatedRecoveryRequest } from "@cotal-ai/core";
 import type { ManagerOptions } from "../dist/index.js";
 
 type Remote = NonNullable<ManagerOptions["remoteAuthority"]>;
-type HostRow = DelegatedRecoveryRecord & { tokenDigest: string; sentinelDigest: string; claim?: { id: string; epoch: number }; settledEpoch?: number };
+type HostRow = DelegatedRecoveryRecord & { tokenDigest: string; sentinelDigest: string; claim?: { id: string; epoch: number }; settledEpoch?: number; lastHeld?: DelegatedRecoveryRecord["reasonCode"] };
 const hash = (value: unknown) => contractDigest(value).slice("sha256:".length);
 export const hashExecution = (pid: number, birth: string) => rawDigest(`${pid}:${birth}`).slice("sha256:".length);
 const path = (root: string, name: string) => join(root, `${name}.host.json`);
@@ -20,11 +21,11 @@ export function observeCreate(root: string, name: string, executionIdentityDiges
   assert.equal(row.phase, "prepared", "the provider call must follow host confirmation");
   save(root, { ...row, phase: "eligible", startedAt: new Date().toISOString(), executionIdentityDigest, recoveryRevision: row.recoveryRevision + 1 });
 }
-function wireRow({ tokenDigest: _token, sentinelDigest: _sentinel, claim: _claim, settledEpoch: _settled, ...row }: HostRow): DelegatedRecoveryRecord {
+function wireRow({ tokenDigest: _token, sentinelDigest: _sentinel, claim: _claim, settledEpoch: _settled, lastHeld: _held, ...row }: HostRow): DelegatedRecoveryRecord {
   return row;
 }
 
-export function composeRestartHost(root: string, space: string, intents: Record<string, string>, remote: Remote, registrationProof: string, badClaim?: string) {
+export function composeRestartHost(root: string, space: string, intents: Record<string, string>, remote: Remote, registrationProof: string, { badClaim, slowScan }: { badClaim?: string; slowScan?: boolean }) {
   const epoch = remote.serveGrant.epoch, revision = remote.serveGrant.registrationRevision;
   const accountPublicKey = remote.accountPublicKey!;
   let scan: { binding: DelegatedRecoveryScanBinding; records: DelegatedRecoveryRecord[] } | undefined;
@@ -62,6 +63,16 @@ export function composeRestartHost(root: string, space: string, intents: Record<
     assert.equal(request.currentRegistrationRevision, revision);
     assert.equal(request.registrationProof, registrationProof);
     assert.equal(request.assignmentRevision, 1);
+    if (request.operation === "scan" && slowScan) {
+      slowScan = false;
+      const result = act(request);
+      await delay(12_000);
+      return reply(request, result);
+    }
+    if (request.operation === "confirm" && request.body.target.actor === "restart_prepared") {
+      act(request);
+      throw new Error("fixture loses the reply after durable confirmation");
+    }
     if (request.operation === "claim" && request.body.target.actor === badClaim && !existsSync(join(root, "permit-claim"))) {
       return { ...reply(request, act(request)), serveEpoch: epoch + 1 };
     }
@@ -115,7 +126,8 @@ export function composeRestartHost(root: string, space: string, intents: Record<
         assert.equal(row.recoveryRevision, expectedRecoveryRevision);
         if (request.body.observation === "bound") assert.equal(request.body.executionIdentityDigest, row.executionIdentityDigest);
         const recoveryRevision = row.recoveryRevision + 1;
-        save(root, { ...row, phase: observation === "bound" ? "bound" : row.phase, recoveryRevision, ...(observation === "bound" ? { settledEpoch: epoch } : {}) });
+        save(root, { ...row, phase: observation === "bound" ? "bound" : row.phase, recoveryRevision,
+          ...(request.body.observation === "bound" ? { settledEpoch: epoch } : { lastHeld: request.body.reasonCode }) });
         return { claimId, settleId, recoveryRevision, observation };
       }
       case "finish": {
