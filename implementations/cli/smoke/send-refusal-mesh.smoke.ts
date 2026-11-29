@@ -35,6 +35,7 @@ import { jetstreamManager } from "@nats-io/jetstream";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
 import { AgentAlreadyRunning, settleHeldName } from "../src/lib/held-name.js";
+import { openTelemetryIntake } from "./_telemetry-intake.js";
 
 const BIN = join(import.meta.dirname, "..", "..", "..", "bin", "dist", "cotal.js");
 if (!existsSync(BIN)) {
@@ -456,6 +457,43 @@ CotalEndpoint.prototype.getRoster = function() { appendFileSync(${JSON.stringify
   recordMesh({ space: hereSpace, server: openServers, root: hereRoot, mode: "open", ts: new Date().toISOString() });
   const gone = run(["send", "-c", "general", "never-stored", "--space", hereSpace, "--json"], hereRoot);
   check("open: a space this machine started whose streams are gone still refuses TARGET_UNAVAILABLE, exit 2", gone.status === 2 && gone.envelope?.error?.code === "TARGET_UNAVAILABLE" && gone.envelope.error.message?.includes(`the streams of ${hereSpace} are not on its broker`) === true, shown(gone));
+
+  const capPort = await freePort(), capServer = `nats://127.0.0.1:${capPort}`;
+  const capSpace = `${hereSpace}-cap`, capStore = join(dir, "cap-js private fixture"), capConfig = join(dir, "cap.conf");
+  writeFileSync(capConfig, `jetstream {\n  store_dir: ${JSON.stringify(capStore)}\n  max_file_store: 1\n}\n`);
+  const capBroker = spawn("nats-server", ["-c", capConfig, "-a", "127.0.0.1", "-p", String(capPort)], { stdio: "ignore" });
+  const releaseCapBroker = teardownOnSignal(capBroker, dir);
+  try {
+    await awaitBrokerReady(() => isReachable(capServer), { servers: capServer, attempts: 25, delayMs: 200 });
+    const sendToCap = (text: string) => run(["send", "-c", "general", text, "--space", capSpace, "--server", capServer, "--json"], hereRoot);
+    const initial = sendToCap("retained fixture message");
+    check("fixture stores one message on the small broker", initial.status === 0 && initial.envelope?.result?.stored === true, shown(initial));
+    const local = { space: capSpace, root: hereRoot, mode: "open", origin: "up", ts: new Date().toISOString() } as const;
+    const otherStore = join(dir, "other-broker-store");
+    recordMesh({ ...local, server: openServers, storeDir: otherStore, maxFileStore: 12345 });
+    const override = sendToCap("refused fixture message");
+    check("capacity refusal for an override excludes the other broker's recorded store and cap", override.status === 2 &&
+      override.envelope?.error?.code === "DEPENDENCY_UNAVAILABLE" && override.envelope.error.cause?.code === "10023" &&
+      !override.envelope.error.message?.includes(otherStore) && !override.envelope.error.message?.includes("12345"), shown(override));
+    recordMesh({ ...local, server: capServer, storeDir: capStore, maxFileStore: 1 });
+    const intake = await openTelemetryIntake();
+    try {
+      const args = [BIN, "send", "-c", "general", "another refused fixture message", "--space", capSpace, "--server", capServer, "--json"];
+      const telemetryEnv = { ...env, DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url };
+      const matched = await new Promise<{ status: number | string; stdout: string }>(resolve =>
+        execFile(process.execPath, args, { env: telemetryEnv, cwd: hereRoot, timeout: 60_000 }, (error, stdout) => resolve({ status: error ? error.code ?? "failed" : 0, stdout })));
+      const refusal = (JSON.parse(matched.stdout) as Envelope).error;
+      check("capacity refusal on the recorded broker still names its store and cap", matched.status === 2 && refusal?.cause?.code === "10023" &&
+        refusal.message?.includes(`${capStore} is full at its --max-file-store cap of 1 bytes`) === true);
+      const event = intake.received.find(body => body.event === "command" && body.command === "send");
+      check("the full-store refusal sends its stable code without any local path text or stack", event?.outcome === "refused" &&
+        event.errorCode === "DEPENDENCY_UNAVAILABLE" && event.errorMessage === null && event.errorStack === null && !JSON.stringify(intake.received).includes("private fixture"));
+    } finally { intake.server.close(); }
+  } finally {
+    await killAndAwaitExit(capBroker);
+    releaseCapBroker();
+    removeMesh(capSpace);
+  }
 } catch (error) {
   check("scenario completed", false, (error as Error).stack ?? String(error));
 } finally {
