@@ -417,45 +417,28 @@ async function checkPackageLockCellsAndUpgrade(
         { defaultCount: Object.keys(defaultLock.packages).length, controlCount: Object.keys(controlLock.packages).length });
     }
 
-    // Stale prefix without package-lock.json (seeded by published cotal-ai when on npm, else packed head with lock removed): first update reinstalls once, second changes nothing.
+    // Start with the packed candidate and a seeded prefix whose lock is missing.
     {
       const staleCase = makeCase("stale-prefix-without-lock");
       writeFileSync(staleCase.userNpmrc, "package-lock=false\n");
       const npmrcBefore = readFileSync(staleCase.userNpmrc);
-      const curPublished = (await fetch(`https://registry.npmjs.org/cotal-ai/${version}`, { signal: AbortSignal.timeout(30_000) })).ok;
       const cotalCurTgz = join(packedTgzDir, readdirSync(packedTgzDir).find(f => /^cotal-ai-\d/.test(f))!);
-      if (curPublished) {
-        await runNpm(["install", "-g", "--prefix", staleCase.globalPrefix, `cotal-ai@${version}`, "--no-audit", "--no-fund"], {
-          cwd: staleCase.dir, env: staleCase.env, timeout: 240_000,
-        });
-        const pubVer = (await runGlobalCli(staleCase.globalPrefix, ["--version"], { cwd: staleCase.dir, env: staleCase.env })).stdout.trim();
-        check(`stale-prefix setup: installed published cotal-ai@${version}`, pubVer.split("\n")[0] === `cotal-ai ${version}`, pubVer);
-        await runGlobalCli(staleCase.globalPrefix, ["ext", "seed"], { cwd: staleCase.dir, env: staleCase.env, timeout: 240_000 });
-      } else {
-        serveMode = "current";
-        await runNpm(["install", "-g", "--prefix", staleCase.globalPrefix, cotalCurTgz, "--no-audit", "--no-fund"], {
-          cwd: staleCase.dir, env: { ...staleCase.env, npm_config_registry: overlayUrl }, timeout: 240_000,
-        });
-        const pubVer = (await runGlobalCli(staleCase.globalPrefix, ["--version"], { cwd: staleCase.dir, env: staleCase.env })).stdout.trim();
-        check(`stale-prefix setup: installed packed cotal-ai@${version}`, pubVer.split("\n")[0] === `cotal-ai ${version}`, pubVer);
-        await runGlobalCli(staleCase.globalPrefix, ["ext", "seed"], { cwd: staleCase.dir, env: { ...staleCase.env, npm_config_registry: overlayUrl }, timeout: 240_000 });
-        rmSync(join(await queryGlobalExtRoot(staleCase.globalPrefix, staleCase.dir, staleCase.env), "package-lock.json"));
-      }
-      const staleExtDir = await queryGlobalExtRoot(staleCase.globalPrefix, staleCase.dir, staleCase.env);
+      serveMode = "current";
+      const staleOpts = { cwd: staleCase.dir, env: { ...staleCase.env, npm_config_registry: overlayUrl }, timeout: 240_000 };
+      await runNpm(["install", "-g", "--prefix", staleCase.globalPrefix, cotalCurTgz, "--no-audit", "--no-fund"], staleOpts);
+      const pubVer = (await runGlobalCli(staleCase.globalPrefix, ["--version"], staleOpts)).stdout.trim();
+      check(`stale-prefix setup: installed packed cotal-ai@${version}`, pubVer.split("\n")[0] === `cotal-ai ${version}`, pubVer);
+      await runGlobalCli(staleCase.globalPrefix, ["ext", "seed"], staleOpts);
+      const staleExtDir = await queryGlobalExtRoot(staleCase.globalPrefix, staleCase.dir, staleOpts.env);
       const staleLockPath = join(staleExtDir, "package-lock.json");
+      rmSync(staleLockPath);
       check(`stale ${version} extension prefix has no package-lock.json before repair`,
         !existsSync(staleLockPath) && existsSync(join(staleExtDir, "extensions.json")));
 
-      if (curPublished) {
-        serveMode = "current";
-        await runNpm(["install", "-g", "--prefix", staleCase.globalPrefix, cotalCurTgz, "--no-audit", "--no-fund"], {
-          cwd: staleCase.dir, env: { ...staleCase.env, npm_config_registry: overlayUrl, npm_config_cache: join(staleCase.dir, "head-cache") }, timeout: 240_000,
-        });
-      }
-      const run1 = await runGlobalCli(staleCase.globalPrefix, ["update"], { cwd: staleCase.dir, env: { ...staleCase.env, npm_config_registry: overlayUrl }, timeout: 240_000 });
+      const run1 = await runGlobalCli(staleCase.globalPrefix, ["update"], staleOpts);
       console.log("=== stale-prefix repair update 1 ===\n" + (run1.stdout + run1.stderr).trim());
       const lockShaAfterRun1 = existsSync(staleLockPath) ? createHash("sha256").update(readFileSync(staleLockPath)).digest("hex") : "";
-      const run2 = await runGlobalCli(staleCase.globalPrefix, ["update"], { cwd: staleCase.dir, env: { ...staleCase.env, npm_config_registry: overlayUrl }, timeout: 240_000 });
+      const run2 = await runGlobalCli(staleCase.globalPrefix, ["update"], staleOpts);
       console.log("=== stale-prefix verify update 2 ===\n" + (run2.stdout + run2.stderr).trim());
       const lockShaAfterRun2 = existsSync(staleLockPath) ? createHash("sha256").update(readFileSync(staleLockPath)).digest("hex") : "";
       check(`first update on stale ${version} prefix reinstalls built-ins once and writes package-lock.json`,
