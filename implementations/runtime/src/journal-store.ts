@@ -91,6 +91,13 @@ export class RunJournalUnavailable extends Error {
   }
 }
 
+const appendGuards = new WeakMap<RunJournalStore, (entry: JournalEntry) => Promise<void> | undefined>();
+
+/** Configure the hosted store's settling guard without widening the public constructor. */
+export function guardJournalAppend(store: RunJournalStore, guard: (entry: JournalEntry) => Promise<void> | undefined): void {
+  appendGuards.set(store, guard);
+}
+
 export class RunJournalStore implements JournalStore {
   private anchoring: Promise<void> = Promise.resolve();
 
@@ -103,7 +110,6 @@ export class RunJournalStore implements JournalStore {
   constructor(
     private readonly appender: RunJournalAppender,
     private readonly anchor?: (journalHigh: number) => Promise<void>,
-    private readonly beforeAppend?: (entry: JournalEntry) => Promise<void> | undefined,
   ) {}
 
   /** True once the underlying appender is finished. A driver polls this to stop early rather than
@@ -122,7 +128,7 @@ export class RunJournalStore implements JournalStore {
       );
     }
     try {
-      const ready = this.beforeAppend?.(entry);
+      const ready = appendGuards.get(this)?.(entry);
       if (ready !== undefined) await ready;
       // The stamp is the entry's own clock — its end when it has one, its start while it is pending
       // — carried so a record is readable on its own. It is NOT the journal's ordering: the PubAck

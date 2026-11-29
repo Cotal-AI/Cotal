@@ -4,7 +4,7 @@ import { EpfSettleWatcher, MeshHandler, type MeshHandlerBinding } from "./mesh-h
 import { createRunPauseHost } from "./run-pause-host.js";
 import { createRunWaitHost } from "./run-wait-host.js";
 import { RunScopeAuthority, isHold } from "./run-scope-authority.js";
-import { TURN_RECONNECT_GRACE_MS, waitForTurnConnection, watchTurnTransport } from "./turn-transport.js";
+import { TURN_RECONNECT_GRACE_MS, TurnTransportInterrupted, waitForTurnConnection, watchTurnTransport } from "./turn-transport.js";
 
 export interface RunEffectHost extends EffectHandler {
   adopted(entries: readonly JournalEntry[]): Promise<string[]>;
@@ -21,6 +21,7 @@ export function createRunEffectHost(
   authority: RunScopeAuthority,
   admission: () => Promise<RunAdmissionView>,
   cancellationObserved?: () => string | undefined,
+  interrupted?: (requestId: string, reason: TurnTransportInterrupted) => void,
 ): RunEffectHost {
   const pinned = structuredClone(binding);
   const pauses = createRunPauseHost(broker, pinned, authority);
@@ -56,7 +57,13 @@ export function createRunEffectHost(
     now: () => handler.now(),
     participant: (req, ctx) => dispatch("participant", req, ctx, (request, current) => handler.participant(request, current)),
     spawn: (req, ctx) => dispatch("spawn", req, ctx, (request, current) => handler.spawn(request, current)),
-    turn: (req, ctx) => dispatch("turn", req, ctx, (request, current) => handler.turn(request, current)),
+    turn: async (req, ctx) => {
+      try { return await dispatch("turn", req, ctx, (request, current) => handler.turn(request, current)); }
+      catch (error) {
+        if (error instanceof TurnTransportInterrupted) interrupted?.(ctx.requestId, error);
+        throw error;
+      }
+    },
     ask: (req, ctx) => dispatch("ask", req, ctx, (request, current) => handler.ask(request, current)),
     checkpoint: (req, ctx) => dispatch("checkpoint", req, ctx, (request, current) => handler.checkpoint(request, current)),
     sleep: (req, ctx) => dispatch("sleep", req, ctx, (request, current) => handler.sleep(request, current)),

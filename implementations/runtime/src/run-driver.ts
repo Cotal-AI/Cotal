@@ -68,8 +68,9 @@ import {
   type RunResult,
 } from "@cotal-ai/lang";
 import { runOnHostedEngine } from "./engine-host.js";
-import { RunJournalStore, RunJournalUnavailable, replayOwnJournal } from "./journal-store.js";
+import { RunJournalStore, RunJournalUnavailable, guardJournalAppend, replayOwnJournal } from "./journal-store.js";
 import { releasableSeats } from "./run-scope-authority.js";
+import { TurnTransportInterrupted } from "./turn-transport.js";
 
 /**
  * What an entry in the engine table is handed: everything `drive()` prepared, with the pieces the
@@ -286,8 +287,6 @@ export interface DriveRequest {
   /** Keep a hosted attempt's terminal status pending across transport failures until its
    *  connection closes. The host keeps this connection and its credential alive until drive ends. */
   readonly statusConnection?: Pick<NatsConnection, "isClosed">;
-  readonly beforeTurnAppend?: (entry: JournalEntry) => Promise<void> | undefined;
-  readonly turnStatusUnavailable?: () => boolean;
   readonly seed?: string;
   readonly file?: string;
   readonly effectCeiling?: number;
@@ -488,11 +487,13 @@ export async function driveRun(
   return await drive(js, jsm, req, "existing");
 }
 
-async function drive(
+/** Internal host entry; the settling guard is not a language handler hook. */
+export async function drive(
   js: JetStreamClient,
   jsm: JetStreamManager,
   req: DriveRequest,
   expect: "new" | "existing",
+  beforeTurnAppend?: (entry: JournalEntry) => Promise<void> | undefined,
 ): Promise<DriveOutcome> {
   // The record FIRST, because two of the things it holds decide whether this attempt may proceed at
   // all: the pins the run was started under, and how far its journal is known to have got.
@@ -589,9 +590,9 @@ async function drive(
   let anchor: ((journalHigh: number) => Promise<void>) | undefined;
   const store = new RunJournalStore(appender, async (high) => {
     if (anchor !== undefined) await anchor(high);
-  }, (entry) => {
-    if (entry.kind === "turn" && entry.state === "settled") return req.beforeTurnAppend?.(entry);
   });
+  if (beforeTurnAppend !== undefined) guardJournalAppend(store, entry =>
+    entry.kind === "turn" && entry.state === "settled" ? beforeTurnAppend(entry) : undefined);
   let flipped: ReadonlySet<string>;
   try {
     // The explicit callback wins; otherwise a handler that declares `adopted` repairs its own state.
@@ -743,7 +744,6 @@ async function drive(
     await noteFinal(req, "completed", appender.journalHigh, specRevision, statusRevision);
     return { status: "completed", result };
   } catch (e) {
-    if (e instanceof RunReleased && req.turnStatusUnavailable?.()) return { status: "released", reason: e };
     // L5010 is the journal saying it could not record — the run is not this driver's any more. It
     // arrives here rather than at the append because the interpreter is what was holding the stack.
     if (e instanceof JournalAppendRejected) {
@@ -754,8 +754,10 @@ async function drive(
       const cause = e.reason instanceof RunJournalUnavailable ? e.reason.cause : e.reason;
       const brokerInterrupted = recorded && req.statusConnection !== undefined && shouldStop() === undefined
         && req.cancellation?.reason === undefined && req.cancellationObserved?.() === undefined
-        && isBrokerInterruption(cause instanceof RunJournalStalled ? cause.cause : cause);
-      return { status: "released", reason: e, ...(brokerInterrupted ? { brokerInterrupted: true } : {}) };
+        && (cause instanceof TurnTransportInterrupted ? cause.recover
+          : isBrokerInterruption(cause instanceof RunJournalStalled ? cause.cause : cause));
+      return { status: "released", reason: cause instanceof TurnTransportInterrupted ? cause : e,
+        ...(brokerInterrupted ? { brokerInterrupted: true } : {}) };
     }
     // The host stopping is the same kind of answer: this driver no longer holds the run, and the
     // program has neither failed nor finished.

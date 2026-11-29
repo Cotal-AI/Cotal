@@ -234,11 +234,13 @@ The host waits for its turn client to reconnect up to 30 seconds past the accept
 up to 30 seconds if the turn has no accepted deadline yet. A disconnected journal can delay a
 settling append for up to 30 seconds. Cancellation interrupts either reconnect wait. If either
 wait ends on cancellation or at its bound while disconnected, the host releases the attempt
-without recording a turn outcome. A permanently closed turn client raises L4000 and names the
-closure.
+without recording a turn outcome. If the wait reaches its bound, the host records the release when
+the journal is reachable and automatically resumes from the durable journal, unless the run was
+cancelled or the host is stopping. A permanently closed turn client raises L4000 and names the closure.
 
 A NATS client timeout reading the result, deadline or presence on a connected client is retried
-with bounded backoff. The diagnostic names `readGoalResult`, `expired` or `presenceDeath`.
+with bounded backoff. The diagnostic names `readGoalResult`, `expired`, `presenceDeath`,
+`armTurnTimer` or `claimTurnTimer`.
 Six unanswered attempts on a connected client fail with L4026. Six attempts affected by measured
 host starvation fail with L4025. The counters are separate and neither resets during a read's retries.
 Other read errors are not retried. Except when the turn client is permanently closed, a turn

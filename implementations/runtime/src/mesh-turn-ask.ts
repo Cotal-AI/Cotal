@@ -8,7 +8,7 @@ import {
   type GoalResultFact, type ResolvedService,
 } from "@cotal-ai/core";
 import {
-  Cancelled, EffectError, RunReleased, askSchemaShape, conformsToAskSchema, parseDuration, stepKeyString,
+  Cancelled, EffectError, askSchemaShape, conformsToAskSchema, parseDuration, stepKeyString,
   type AgentHandleValue, type AskFieldKind, type AskRequest, type CancelSignal, type EffectContext, type TurnRequest,
   type TurnResultValue,
 } from "@cotal-ai/lang";
@@ -24,7 +24,7 @@ import type { DeathWatch } from "./mesh-seat-watch.js";
 import { askAttemptToken } from "./pause-tokens.js";
 import { PauseOverdue } from "./run-pause-host.js";
 import { renderRunContext } from "./run-context.js";
-import { TURN_RECONNECT_GRACE_MS, TurnConnectionClosed, TurnTransportRelease, waitForTurnConnection, watchTurnTransport } from "./turn-transport.js";
+import { TURN_RECONNECT_GRACE_MS, TurnConnectionClosed, TurnTransportInterrupted, waitForTurnConnection, watchTurnTransport } from "./turn-transport.js";
 
 type AskSeat = SeatAddress & { schema: unknown };
 const rereadTurnResult = Symbol("reread turn result after reconnect");
@@ -105,6 +105,7 @@ export interface TurnAskDeps {
   invokeManager(service: ResolvedService, command: string, args: Record<string, unknown> | undefined, opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string }): Promise<EpAttributedReply>;
   relayManagerBeforeSubmit(host: string | undefined, command: string, ref: GoalRef, kind: "turn" | "ask" | "checkpoint", label: string): Promise<ResolvedService>;
   arm(ref: CheckpointRef, deadline: number): Promise<void>;
+  armTurn(ref: CheckpointRef, deadline: number): Promise<void>;
   expired(ref: CheckpointRef | undefined): Promise<CheckpointSettleFact | undefined>;
   cancelTimer(ref: CheckpointRef): Promise<void>;
   settle(ref: CheckpointRef, signal?: CancelSignal, relayed?: boolean): Promise<CheckpointSettleFact>;
@@ -339,7 +340,7 @@ export class TurnAsk {
     try {
       // Restore the primary pause before polling, so an abandoned read can still claim it.
       // A re-entry past an unminted pause's deadline must read the relay's durable result instead.
-      try { await poll("armTurnTimer", () => this.arm(primary, deadlineAt), true); }
+      try { await poll("armTurnTimer", () => this.deps.armTurn(primary, deadlineAt), true); }
       catch (error) { if (!(error instanceof PauseOverdue)) throw error; }
       for (;;) {
         if (ctx.signal.cancelled) throw new Cancelled(ctx.signal.reason ?? "cancelled");
@@ -369,9 +370,9 @@ export class TurnAsk {
         await delay(WAIT_POLL_MS);
       }
     } catch (e) {
-      if (e instanceof RunReleased) throw e;
+      if (e instanceof TurnTransportInterrupted) throw e;
       if (e instanceof Cancelled && transport.reconnecting())
-        throw new TurnTransportRelease(e.reason);
+        throw new TurnTransportInterrupted(e.reason, false);
       // A turn that ends on the run's side without a yield the run accepted (its deadline, the
       // seat's death, a refused handoff, a cancellation) is not a reply, whatever the relay
       // records later: `wait(replied)` reads the verdict this branch raised, never a stale yield.
