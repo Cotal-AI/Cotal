@@ -317,6 +317,16 @@ channels:
       check(`space ${label} names the unreadable manifest and its read-access remedy`,
         r.status === 2 && r.stdout === "" && r.stderr.includes("PERMISSION_DENIED") && r.stderr.includes(manifest) && r.stderr.includes(remedy) && locked(), shown(r));
     }
+    const receipt = join(home, ".cotal", "update-recovery.json");
+    const pending = JSON.stringify({ v: 1, previous: "0.1.0", target: VERSION, installed: VERSION, phase: "replacing", reason: "fixture", recordedAt: "2026-11-23T08:00:00.000Z" });
+    writeFileSync(receipt, pending, { flag: "wx", mode: 0o600 });
+    for (const arg of ["version", "--version", "-V"]) {
+      const r = run([arg], offline);
+      check(`${arg} keeps update recovery and the separate inventory read-access remedy`,
+        r.status === 4 && r.stdout.startsWith(`cotal-ai ${VERSION}\n`) && r.stdout.includes("cotal update --self") &&
+        r.stderr.includes(remedy) && !r.stderr.includes("ext seed --repair") && locked() && readFileSync(receipt, "utf8") === pending, shown(r));
+    }
+    rmSync(receipt);
     chmodUnreadable(manifest, 0o600);
     const readableAgain = run(["space", "--json"], offline);
     check("space --json succeeds again once the manifest is readable",

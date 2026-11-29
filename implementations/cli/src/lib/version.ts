@@ -77,7 +77,7 @@ export function readExtensionVersions(): { versions: ExtensionVersion[]; unreada
 
 /** Print the same metadata for the version command and the standalone flags. */
 export function printVersion(exts?: ExtensionVersion[]): void {
-  const { versions, unreadable, unreadableSelection } = exts === undefined ? readExtensionVersions() : { versions: exts };
+  const { versions, unreadable, unreadableSelection, remedy } = exts === undefined ? readExtensionVersions() : { versions: exts };
   const current = cliVersion();
   const update = cachedUpdateSummary(current);
   const pending = readUpdatePending(current);
@@ -89,6 +89,8 @@ export function printVersion(exts?: ExtensionVersion[]): void {
   console.log(lines.join("\n"));
   if (unreadable !== undefined && !unreadableSelection) {
     stderrLine("✗ ", unreadable, c.red);
+    if (remedy && (pending.kind === "receipt" || (pending.kind === "unreadable" && pending.source === "receipt")))
+      stderrLine("  ", `If the inventory is still unreadable after update recovery: ${remedy}`, c.dim);
     process.exitCode = exitCode("partial", "OPERATION_PARTIAL");
   }
 }
