@@ -469,6 +469,18 @@ const noName = cotal("spawn", "nosuch", "--dry-run", "--json");
 check("spawn --dry-run of a missing name is TARGET_NOT_FOUND, naming the catalog and --file",
   noName.status === 2 && noName.envelope?.error?.code === "TARGET_NOT_FOUND" && noName.envelope.error.message === `no persona "nosuch" in ${catalog} (mesh "opsp")`
     && noName.envelope.error.remedy === "list the catalog with `cotal persona --space opsp --json`, then pass a name from it, or a persona file with `--file <persona.md>`", shown(noName));
+if (process.platform !== "win32") {
+  const path = mkdtempSync(join(home, "no-launcher-"));
+  symlinkSync(process.execPath, join(path, "node"));
+  const isolated = { ...env, PATH: path };
+  for (const style of [[], ["--plain"]]) {
+    const miss = outcome(spawnSync(process.execPath, [BIN, "spawn", "nosuch", "--dry-run", ...style], { cwd: root, env: isolated, encoding: "utf8" }));
+    const command = /list the catalog with `([^`]+)`/.exec(miss.stderr)?.[1];
+    const list = command && spawnSync("/bin/sh", ["-c", command], { cwd: alternate, env: isolated, encoding: "utf8" });
+    check(`missing launch persona: the ${style.length ? "plain" : "rich"} catalog command runs from another space without cotal on PATH`,
+      miss.status === 2 && miss.stderr.includes("TARGET_NOT_FOUND") && !!list && list.status === 0 && /\brev\b/.test(list.stdout));
+  }
+}
 const noFile = cotal("spawn", "--file", "missing.md", "--dry-run", "--json");
 check("spawn --dry-run of a missing --file names the file it checked",
   noFile.status === 2 && noFile.envelope?.error?.code === "TARGET_NOT_FOUND" && noFile.envelope.error.message === `no persona "missing.md": ${join(root, "missing.md")} was not found`, shown(noFile));
