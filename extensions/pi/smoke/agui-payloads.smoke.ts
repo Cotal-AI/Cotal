@@ -87,6 +87,9 @@ console.log("Pi tool payloads through the shared emitter");
     check("the public channel carries no tool input or output", !text.includes("TOOL_CALL_ARGS") && !text.includes("TOOL_CALL_RESULT") &&
       !text.includes("pi-was-here") && !text.includes("exited with code"));
     check("the run closes once its last answer is read", pub.at(-1)?.type === "RUN_FINISHED", pub.map((e) => e.type));
+    const viewOf = (id: string) => (rail.find((e) => e.type === "TOOL_CALL_ARGS" && (e as { toolCallId?: string }).toolCallId === id) as { cotal?: { view?: unknown } } | undefined)?.cotal?.view;
+    check("the payload rail carries the bash call's view, its command", JSON.stringify(viewOf("toolu_ok")) === JSON.stringify({ kind: "execute", title: "echo pi-was-here" }), viewOf("toolu_ok"));
+    check("no view reaches the public channel", !text.includes("\"view\""));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -103,6 +106,21 @@ console.log("Pi thinking blocks");
   check("thinking is not published by default", !types().some((e) => e.type.startsWith("REASONING")), types().map((e) => e.type));
   const on = types(true).filter((e) => e.type === "REASONING_MESSAGE_CONTENT").map((e) => (e as { delta?: string }).delta);
   check("the reasoning option publishes thinking, and never a redacted placeholder", JSON.stringify(on) === JSON.stringify(["Check the file first."]), on);
+}
+
+console.log("Pi tool views");
+{
+  const entry = assistant("view-turn", 1_795_432_945_229, [
+    { type: "toolCall", id: "v-edit", name: "edit", arguments: { path: "/w/a.ts", edits: [{ oldText: "one", newText: "two" }, { oldText: "three", newText: "four" }] } },
+    { type: "toolCall", id: "v-read", name: "read", arguments: { path: "/w/b.ts", offset: 4 } },
+    { type: "toolCall", id: "v-ext", name: "subagent", arguments: { task: "x" } },
+  ], "toolUse");
+  const evs = ((createPiMapper("view")({ harness: entry }) as { events: AguiEvent[] } | null)?.events ?? []) as unknown as { type: string; toolCallId?: string; cotal?: { view?: unknown } }[];
+  const viewOf = (id: string) => evs.find((e) => e.type === "TOOL_CALL_ARGS" && e.toolCallId === id)?.cotal?.view;
+  check("an edit with two spans carries both as diffs", JSON.stringify(viewOf("v-edit")) === JSON.stringify({
+    kind: "edit", title: "Edit /w/a.ts", locations: [{ path: "/w/a.ts" }], diffs: [{ path: "/w/a.ts", oldText: "one", newText: "two" }, { path: "/w/a.ts", oldText: "three", newText: "four" }] }), viewOf("v-edit"));
+  check("a read names its file and line, and an extension's tool carries no view",
+    JSON.stringify(viewOf("v-read")) === JSON.stringify({ kind: "read", title: "Read /w/b.ts", locations: [{ path: "/w/b.ts", line: 4 }] }) && viewOf("v-ext") === undefined, [viewOf("v-read"), viewOf("v-ext")]);
 }
 
 console.log(`\n${failed === 0 ? "PI-AGUI-PAYLOADS SMOKE OK" : "PI-AGUI-PAYLOADS SMOKE FAILED"}  (${passed} passed, ${failed} failed)`);
