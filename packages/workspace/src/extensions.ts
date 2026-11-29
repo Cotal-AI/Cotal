@@ -172,6 +172,15 @@ export function extensionMutationLockState(): ExtensionMutationLockState {
   return found.state === "active" ? { state: "active", owner: found.owner.pid } : { state: found.state };
 }
 
+/** A regular file blocks the inventory before the manifest itself can be read. */
+export class BlockedExtensionsDirectoryError extends CommandFailure {
+  constructor(dir: string) {
+    super("refused", "CONFLICT", "a file occupies the extensions folder", {
+      target: { path: dir }, remedy: `move ${oneLine(dir)} aside to an unused name, restore the original extensions folder if one existed, then retry`,
+    });
+  }
+}
+
 export class CorruptExtensionsManifestError extends Error {
   readonly diagnosis: string;
   readonly remedy: string;
@@ -191,13 +200,13 @@ export class CorruptExtensionsManifestError extends Error {
  *  silently vanish from help). */
 export function loadExtensionsManifest(): ExtensionsManifest {
   const p = extensionsManifestPath();
-  let parsed: unknown;
+  let bytes: Buffer;
   try {
     if (!statSync(p).isFile()) throw new Error("not a regular file");
     const fd = openSync(p, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
     try {
       if (!fstatSync(fd).isFile()) throw new Error("not a regular file");
-      parsed = JSON.parse(readFileSync(fd, "utf8"));
+      bytes = readFileSync(fd);
     } finally {
       closeSync(fd);
     }
@@ -209,14 +218,18 @@ export function loadExtensionsManifest(): ExtensionsManifest {
     if (code === "ENOTDIR" && globalConfigDirProblem()) return { extensions: [] };
     if (code === "ENOTDIR" || code === "ENOENT") {
       const dir = dirname(p);
-      if (lstatSync(dir, { throwIfNoEntry: false })?.isFile()) throw new CommandFailure("refused", "CONFLICT", "a file occupies the extensions folder", {
-        target: { path: dir }, remedy: `move ${oneLine(dir)} aside to an unused name, restore the original extensions folder if one existed, then retry`,
-      });
+      if (lstatSync(dir, { throwIfNoEntry: false })?.isFile()) throw new BlockedExtensionsDirectoryError(dir);
       if (code === "ENOENT" && !lstatSync(p, { throwIfNoEntry: false })) return { extensions: [] };
     }
     throw new CorruptExtensionsManifestError(p, (e as Error).message);
   }
-  const m = parsed as ExtensionsManifest | null;
+  let m: ExtensionsManifest | null;
+  try {
+    // Keep a leading BOM visible to JSON.parse, as it was before strict decoding.
+    m = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes));
+  } catch {
+    throw new CorruptExtensionsManifestError(p, "not valid UTF-8 JSON");
+  }
   if (!Array.isArray(m?.extensions)) throw new CorruptExtensionsManifestError(p, 'no "extensions" array');
   const nonblank = (value: unknown) => typeof value === "string" && value.trim().length > 0;
   const invalid = m.extensions.findIndex((entry) => {

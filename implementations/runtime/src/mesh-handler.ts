@@ -93,6 +93,7 @@ import {
   parseAgentHandle,
   readPermits,
   SPAWN_ACCEPT_DEADLINE_MS,
+  SPAWN_CWD_DESCRIBE_DEADLINE_MS,
   spawnDespawnTarget,
   WAIT_POLL_MS,
 } from "./mesh-handler-shared.js";
@@ -162,7 +163,9 @@ export class MeshHandler {
     // this item removes. A wrong, unavailable or replaced instance therefore fails to resolve —
     // before a child exists — instead of quietly succeeding somewhere else.
     if (instanceId !== undefined)
-      return resolveService(this.nc, this.binding.space, this.binding.endpoint, this.binding.caller, { instanceId, commands: [command] });
+      return resolveService(this.nc, this.binding.space, this.binding.endpoint, this.binding.caller, {
+        instanceId, commands: [command], ...(command === "resolve-cwd" ? { deadlineMs: SPAWN_CWD_DESCRIBE_DEADLINE_MS } : {}),
+      });
     let service = this.managerServices.get(command);
     if (service === undefined) {
       service = resolveService(this.nc, this.binding.space, this.binding.endpoint, this.binding.caller, { commands: [command] })

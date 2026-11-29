@@ -208,15 +208,34 @@ channels:
   mkdirSync(dirname(dir), { recursive: true });
   writeFileSync(dir, "blocking file");
   const ino = lstatSync(dir).ino;
-  for (const [args, status, code] of [[["ext", "list", "--json"], 2, "CONFLICT"], [["version", "--json"], 4, "OPERATION_PARTIAL"]] as const) {
+  for (const [args, status, code] of [[["ext", "list", "--json"], 2, "CONFLICT"], [["version", "--json"], 4, "OPERATION_PARTIAL"], [["space", "--json"], 2, "CONFLICT"], [["persona", "--json"], 2, "CONFLICT"]] as const) {
     const r = run([...args]);
     const receipt = JSON.parse(r.stdout);
     const diagnosis = receipt.warnings?.[0]?.message ?? receipt.error?.message;
     check(`${args[0]} identifies a file occupying the extensions folder without treating the manifest as corrupt`,
       r.status === status && receipt.error?.code === code && diagnosis?.includes("a file occupies the extensions folder") &&
       receipt.error.remedy.includes(`move ${dir} aside to an unused name`) && receipt.error.remedy.includes("restore the original extensions folder") && !r.stdout.includes("ext seed --repair") &&
-      lstatSync(dir).ino === ino && readFileSync(dir, "utf8") === "blocking file", shown(r));
+      r.stderr === "" && lstatSync(dir).ino === ino && readFileSync(dir, "utf8") === "blocking file", shown(r));
   }
+  const watch = run(["watch", "--space", "absent", "--json"]);
+  const records = watch.stdout.trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
+  check("a blocked inventory returns the watch setup error and end records", watch.status === 2 && watch.stderr === "" && records.length === 2 &&
+    records[0]?.type === "error" && records[0].data?.code === "CONFLICT" && records[0].data?.remedy?.includes(dir) &&
+    records[1]?.type === "end" && records[1].data?.reason === "setup-failed", shown(watch));
+  for (const args of [["space", "--plain"], ["help", "space"], ["missing-fixture-command"]]) {
+    const r = run(args);
+    check(`${args[0]} keeps the inventory conflict and recovery advice on stderr`, r.status === 2 && r.stdout === "" && r.stderr.includes("CONFLICT") && r.stderr.includes(dir), shown(r));
+  }
+  for (const args of [["config", "get", "harness", "--json"], ["completion", "--json"]]) {
+    const r = run(args);
+    check(`${args[0]} can read independent settings despite a blocked inventory`, r.status === 0 && r.stderr === "" && JSON.parse(r.stdout).outcome === "ok", shown(r));
+  }
+  const override = run(["config", "get", "harness", "--json"], { COTAL_DEFAULT_AGENT: "fixture-harness" });
+  check("a setting that needs the inventory still refuses", override.status === 2 && JSON.parse(override.stdout).error?.code === "CONFLICT", shown(override));
+  const status = run(["status", "--json"]);
+  check("status keeps its infrastructure report and names the inventory gap", status.status === 4 && status.stderr === "" &&
+    JSON.parse(status.stdout).warnings.some((w: { code: string; message: string }) => w.code === "EXTENSIONS_UNREADABLE" && w.message.includes(dir)), shown(status));
+  check("dispatch never replaces the blocking file or seeds connectors", lstatSync(dir).ino === ino && readFileSync(dir, "utf8") === "blocking file" && !existsSync(join(xdg, "cotal", "seed")));
 }
 
 {
@@ -358,6 +377,22 @@ channels:
     error?.code === "SCHEMA_INVALID" && error.message?.includes(`corrupt extensions manifest ${manifest}: invalid extension inventory entry at index 0`) === true && error.remedy === repair;
   const pkg = { pkg: "example-extension", version: "1.0.0" };
   const row = { ...pkg, commands: [] };
+  const unicode = Buffer.from(JSON.stringify({ extensions: [{ ...row, commands: [{ name: "démo�" }] }] }));
+  writeFileSync(manifest, unicode);
+  const valid = run(["version"], offline);
+  check("version preserves a correctly encoded replacement character in a label", valid.status === 0 && valid.stdout.includes("démo�"), shown(valid));
+  for (const [label, bytes] of [
+    ["invalid UTF-8 in a package name", Buffer.from('{"extensions":[{"pkg":"tool-\xff","version":"1.0.0","commands":[]}]}', "latin1")],
+    ["invalid JSON syntax", Buffer.from("PRIVATE_FIXTURE invalid JSON")],
+    ["leading byte order mark", Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), unicode])],
+  ] as const) {
+    writeFileSync(manifest, bytes);
+    const r = run(["version", "--json"], offline);
+    const receipt = JSON.parse(r.stdout);
+    check(`version reports ${label} as unreadable without quoting the inventory`, r.status === 4 && r.stderr === "" && receipt.outcome === "partial" &&
+      receipt.result.extensions.length === 0 && receipt.error.remedy === repair && receipt.warnings[0]?.message.endsWith(": not valid UTF-8 JSON") &&
+      !r.stdout.includes("PRIVATE_FIXTURE") && readFileSync(manifest).equals(bytes), shown(r));
+  }
   for (const entry of [
     null, {}, pkg, { ...pkg, commands: [null] }, { pkg: pkg.pkg, commands: [] }, { ...row, version: "" }, { ...row, version: 1 },
     { ...row, provides: {} }, { ...row, provides: [null] }, { ...row, provides: [{ kind: "command" }] },
