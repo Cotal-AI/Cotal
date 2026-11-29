@@ -462,21 +462,40 @@ try {
   }
   await restartAuthority(root, runIds, remote);
   let current = await dial();
+  const call = async (command: string, data: Record<string, unknown>, deadlineMs: number) => {
+    const once = () => invokeCommand(current.nc, a.space, current.selected, command, data, { deadlineMs });
+    try {
+      return await once();
+    } catch (error) {
+      // A closed broker connection is this call waiting for a new one.
+      if (!(error instanceof Error && error.name === "ClosedConnectionError")) throw error;
+      try { await current.nc.close(); } catch { /* the broker already dropped it */ }
+      current = await dial();
+      return await once();
+    }
+  };
   const start = async () => {
-    const reply = await invokeCommand(current.nc, a.space, current.selected, "run-start", {
-      source: 'await sleep("8s", { name: "before" }); await sleep("1s", { name: "after" });',
-    }, { deadlineMs: 15_000 });
-    assert.equal(reply.reply.ok, true, JSON.stringify(reply.reply.error ?? reply.reply).slice(0, 400));
-    return (reply.reply.data as { runId: string }).runId;
+    const end = Date.now() + 30_000;
+    for (;;) {
+      try {
+        const reply = await call("run-start", {
+          source: 'await sleep("8s", { name: "before" }); await sleep("1s", { name: "after" });',
+        }, 15_000);
+        assert.equal(reply.reply.ok, true, JSON.stringify(reply.reply.error ?? reply.reply).slice(0, 400));
+        return (reply.reply.data as { runId: string }).runId;
+      } catch (error) {
+        if (!(error instanceof Error && error.name === "ClosedConnectionError") || Date.now() >= end) throw error;
+        await wait(1_000);
+      }
+    }
   };
   const show = async (runId: string): Promise<RunStatusView> => {
-    const read = () => invokeCommand(current.nc, a.space, current.selected, "run-status", { runId }, { deadlineMs: 5_000 });
-    let reply = await read();
+    let reply = await call("run-status", { runId }, 5_000);
     if (reply.reply.ok !== true && JSON.stringify(reply.reply.error ?? "").includes("expired")) {
       saveIdpSession(homeCotalDir(), `${origin}/api/auth`, { token: "fixture-session", expiresAt: Math.floor(Date.now() / 1000) + 600, sub: "keyed-human" });
       try { await current.nc.close(); } catch { /* the broker already dropped it */ }
       current = await dial();
-      reply = await read();
+      reply = await call("run-status", { runId }, 5_000);
     }
     assert.equal(reply.reply.ok, true, JSON.stringify(reply.reply.error ?? reply.reply).slice(0, 400));
     return reply.reply.data as RunStatusView;
@@ -491,7 +510,7 @@ try {
       await current.nc.close();
       current = await dial();
     } : undefined, outcome === "cancel-wait" ? async () => {
-      const reply = await invokeCommand(current.nc, a.space, current.selected, "run-cancel", { runId: recoveryRunId, reason: "stop the waiting retry" }, { deadlineMs: 15_000 });
+      const reply = await call("run-cancel", { runId: recoveryRunId, reason: "stop the waiting retry" }, 15_000);
       assert.equal(reply.reply.ok, true, JSON.stringify(reply.reply.error ?? reply.reply).slice(0, 500));
     } : undefined);
   }
