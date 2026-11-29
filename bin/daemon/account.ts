@@ -247,11 +247,6 @@ export function createAccountComputer(home: string, version: string, reconciler:
       notify();
       run();
     },
-    async awaitIdle() {
-      await work;
-      await Promise.all([...tasks]);
-      await reconciler.settled();
-    },
     status: (): AccountComputerStatus => {
       const ordered = [...contexts.values()].sort((a, b) => Number(b.state.hostSupport === "supported") - Number(a.state.hostSupport === "supported") || (a.state.idpUrl ?? "").localeCompare(b.state.idpUrl ?? "") || (a.state.sub ?? "").localeCompare(b.state.sub ?? ""));
       const computers = new Map<string | undefined, typeof ordered[number]>();

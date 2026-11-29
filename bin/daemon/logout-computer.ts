@@ -7,7 +7,7 @@
  * 4. End the session (`signOutIdpSession`) and record the signed-out computer state.
  */
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadIdpSession, normalizeIdpUrl, signOutIdpSession, withIdpSessionDir } from "@cotal-ai/auth";
 import { COTAL_CLOUD_IDP, isCommandFailure, readMeshRegistry, spaceSegment } from "@cotal-ai/workspace";
@@ -39,6 +39,17 @@ function hasServiceArtifacts(home: string, space: string, services: ReturnType<t
     .some(name => existsSync(join(dir, name)));
 }
 
+function validateSavedAccountSpacesOnDisk(home: string): Record<string, { owner: string; id: string; removedAt?: number }> {
+  const file = join(home, "daemon", "account-spaces.json");
+  if (!existsSync(file)) return {};
+  const raw = JSON.parse(readFileSync(file, "utf8")) as { v?: unknown; spaces?: Record<string, { owner?: unknown; id?: unknown; revision?: unknown; removedAt?: unknown }> };
+  if (raw.v !== 1 || !raw.spaces || typeof raw.spaces !== "object" || Array.isArray(raw.spaces)
+    || Object.values(raw.spaces).some(row => !row || typeof row.owner !== "string" || typeof row.id !== "string" || !Number.isSafeInteger(row.revision) || Number(row.revision) < 0 || (row.removedAt !== undefined && (!Number.isSafeInteger(row.removedAt) || Number(row.removedAt) < 0)))) {
+    throw new Error("invalid account space state");
+  }
+  return raw.spaces as Record<string, { owner: string; id: string; removedAt?: number }>;
+}
+
 function targetSpacesForLogout(
   home: string,
   idp: string,
@@ -49,11 +60,16 @@ function targetSpacesForLogout(
 ): string[] {
   const normalized = normalizeIdpUrl(idp);
   const spaces = new Set<string>();
-  const { entries } = readMeshRegistry();
+  const savedSpaces = validateSavedAccountSpacesOnDisk(home);
+  const { entries, unusable } = readMeshRegistry();
+  if (unusable.length > 0) throw new Error("unusable mesh records");
   const bySpace = new Map(entries.map(entry => [entry.space, entry]));
   if (sub) {
     const owner = ownerKeyFor(normalized, sub);
     for (const space of reconciler.spacesForOwner(owner)) spaces.add(space);
+    for (const [space, row] of Object.entries(savedSpaces)) {
+      if (row.owner === owner && row.removedAt === undefined) spaces.add(space);
+    }
     for (const entry of entries) {
       if (entry.catalogOwner === owner) spaces.add(entry.space);
     }
@@ -139,35 +155,47 @@ function stripCommandLine(text: string): string {
   return text.replace(/\n*Next:\s*[\s\S]*$/i, "").replace(/`[^`]*`/g, "").replace(/\s{2,}/g, " ").trim();
 }
 
+function formatPriorEffects(disconnectedSpaces: readonly string[], stoppedAgents: readonly LogoutRunningAgent[]): string {
+  return [
+    ...(disconnectedSpaces.length ? [`disconnected spaces: ${disconnectedSpaces.join(", ")}`] : []),
+    ...(stoppedAgents.length ? [`stopped agents: ${stoppedAgents.map(a => `${a.name} (${a.space})`).join(", ")}`] : []),
+  ].join("; ");
+}
+
 async function disconnectSpacesForLogout(
   home: string,
+  local: boolean,
   spaces: readonly string[],
   disconnectedSpaces: string[],
+  stoppedAgents: LogoutRunningAgent[],
+  skippedManagerServices: string[],
   managers: ReturnType<typeof createHostedManagers>,
   services: ReturnType<typeof createServiceConnections>,
 ): Promise<LogoutErrorEnvelope | undefined> {
   const preAgents = await runningAgentsBySpace(spaces, managers);
-  const stoppedAgents: LogoutRunningAgent[] = [];
   for (const space of spaces) {
     try {
-      await managers.preflightDisconnect(space);
+      await managers.preflightDisconnect(space, { local });
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       const remedy = error instanceof HostedManagerRefusal ? error.remedy : undefined;
+      const sessionInvalid = /expired or been revoked|not signed in to/.test(msg);
       return {
         code: "MANAGER_UNAVAILABLE",
         outcome: "refused",
-        message: `could not disconnect ${space} before sign-out (${msg}). Nothing was disconnected and your sign-in was kept`,
-        ...(remedy && !remedy.includes("`") ? { remedy } : {}),
+        message: sessionInvalid
+          ? `could not disconnect ${space} before sign-out (${msg}). Nothing was stopped or disconnected, and the cached login was not cleared`
+          : `could not disconnect ${space} before sign-out (${msg}). Nothing was disconnected and your sign-in was kept`,
+        ...(remedy ? { remedy } : {}),
         detail: { failedSpace: space, stillConnectedSpaces: [...spaces], stoppedAgents: [], rawReason: stripCommandLine(msg) },
       };
     }
   }
   for (const space of spaces) {
     const remaining = spaces.filter(s => s !== space && !disconnectedSpaces.includes(s));
-    const stillConnectedSpaces = [space, ...remaining];
-    const remainNote = [
+    const remainNote = () => [
       ...(disconnectedSpaces.length ? [`already disconnected: ${disconnectedSpaces.join(", ")}`] : []),
+      ...(stoppedAgents.length ? [`stopped agents: ${stoppedAgents.map(a => `${a.name} (${a.space})`).join(", ")}`] : []),
       ...(remaining.length ? [`still connected: ${remaining.join(", ")}`] : []),
       "your sign-in was kept",
     ].join(", ");
@@ -175,8 +203,9 @@ async function disconnectSpacesForLogout(
       || existsSync(join(home, "daemon", spaceSegment(space), "manager-host.json"));
     const hadService = hasServiceArtifacts(home, space, services);
     const spaceAgents = preAgents.get(space) ?? [];
+    let mgrOut: Awaited<ReturnType<typeof managers.disconnect>>;
     try {
-      await managers.disconnect(space, { account: true });
+      mgrOut = await managers.disconnect(space, { account: true, local });
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       const remedy = error instanceof HostedManagerRefusal ? error.remedy : undefined;
@@ -184,32 +213,36 @@ async function disconnectSpacesForLogout(
       return {
         code: "MANAGER_UNAVAILABLE",
         outcome: "refused",
-        message: `disconnecting ${space} did not finish (${msg}). Sign-out stopped (${remainNote})`,
-        ...(remedy && !remedy.includes("`") ? { remedy } : {}),
-        detail: { failedSpace: space, stillConnectedSpaces, stoppedAgents, rawReason: stripCommandLine(msg) },
+        message: `disconnecting ${space} did not finish (${msg}). Sign-out stopped (${remainNote()})`,
+        ...(remedy ? { remedy } : {}),
+        detail: { failedSpace: space, stillConnectedSpaces: [...remaining], stoppedAgents, rawReason: stripCommandLine(msg) },
       };
     }
     const afterManager = managers.status(space);
     if (afterManager.state === "stopped" && spaceAgents.length) stoppedAgents.push(...spaceAgents);
+    if (mgrOut?.skippedRemoteInstanceId) {
+      skippedManagerServices.push(`${space}: local Manager stopped; remote registration ${mgrOut.skippedRemoteInstanceId} stays at the space authority (--local)`);
+    }
     if (afterManager.state !== "stopped" || afterManager.registrationCleanup !== undefined) {
       const raw = afterManager.reason ?? `Manager cleanup ${afterManager.registrationCleanup ?? afterManager.state}`;
       return {
         code: "MANAGER_UNAVAILABLE",
         outcome: "refused",
-        message: `disconnecting ${space} left Manager cleanup ${afterManager.registrationCleanup ?? afterManager.state}. Sign-out stopped (${remainNote})`,
-        ...(afterManager.next && !afterManager.next.includes("`") ? { remedy: afterManager.next } : {}),
-        detail: { failedSpace: space, stillConnectedSpaces, stoppedAgents, rawReason: stripCommandLine(raw) },
+        message: `disconnecting ${space} left Manager cleanup ${afterManager.registrationCleanup ?? afterManager.state}. Sign-out stopped (${remainNote()})`,
+        ...(afterManager.next ? { remedy: afterManager.next } : {}),
+        detail: { failedSpace: space, stillConnectedSpaces: [...remaining], stoppedAgents, rawReason: stripCommandLine(raw) },
       };
     }
     if (hadService) {
       const svc = await services.disconnect(space);
       if (svc.state !== "disconnected") {
+        const remedy = svc.remedy ?? `repair local permissions and run \`cotal daemon service-disconnect --space ${space}\`, then retry \`cotal logout\``;
         return {
           code: "DEPENDENCY_UNAVAILABLE",
           outcome: "refused",
-          message: `disconnecting ${space} failed (${svc.message}). Sign-out stopped (${remainNote})`,
-          ...(svc.remedy && !svc.remedy.includes("`") ? { remedy: svc.remedy } : {}),
-          detail: { failedSpace: space, stillConnectedSpaces, stoppedAgents, rawReason: stripCommandLine(svc.message) },
+          message: `disconnecting ${space} failed (${svc.message}). Sign-out stopped (${remainNote()})`,
+          remedy,
+          detail: { failedSpace: space, stillConnectedSpaces: [...remaining], stoppedAgents, rawReason: stripCommandLine(svc.message) },
         };
       }
     }
@@ -264,9 +297,11 @@ export async function runDaemonLogout(opts: {
     }
 
     const disconnectedSpaces: string[] = [];
+    const stoppedAgents: LogoutRunningAgent[] = [];
+    const skippedManagerServices: string[] = [];
     if (spaces.length > 0) {
       const disconnectError = await reconciler.serial(() =>
-        withIdpSessionDir(home, () => disconnectSpacesForLogout(home, spaces, disconnectedSpaces, managers, services)));
+        withIdpSessionDir(home, () => disconnectSpacesForLogout(home, local, spaces, disconnectedSpaces, stoppedAgents, skippedManagerServices, managers, services)));
       notifyStatusWatchers();
       if (disconnectError) return { ok: false, error: disconnectError };
     }
@@ -277,11 +312,26 @@ export async function runDaemonLogout(opts: {
       if ("localLoginCleared" in result && owner) reconciler.logoutOwner(owner);
       account.signedIn("localLoginCleared" in result ? normalized : undefined);
       notifyStatusWatchers();
+      if ("skippedServices" in result) {
+        return {
+          ok: true,
+          result: {
+            ...result,
+            skippedServices: [...result.skippedServices, ...skippedManagerServices],
+            ...(disconnectedSpaces.length ? { disconnectedSpaces } : {}),
+          },
+        };
+      }
       return {
         ok: true,
-        result: { ...result, ...(disconnectedSpaces.length ? { disconnectedSpaces } : {}) },
+        result: {
+          ...result,
+          ...(disconnectedSpaces.length ? { disconnectedSpaces } : {}),
+          ...(skippedManagerServices.length ? { skippedServices: skippedManagerServices } : {}),
+        },
       };
     } catch (error: unknown) {
+      const prior = formatPriorEffects(disconnectedSpaces, stoppedAgents);
       if (isCommandFailure(error) && (error.code === "SCHEMA_INVALID" || error.code === "OPERATION_UNKNOWN" || error.code === "OPERATION_PARTIAL" || error.code === "DEPENDENCY_UNAVAILABLE")) {
         const changed: LogoutChange[] = [];
         for (const change of error.changed ?? []) {
@@ -301,7 +351,7 @@ export async function runDaemonLogout(opts: {
           ok: false,
           error: {
             code: error.code,
-            message: error.message,
+            message: prior ? `${prior}; ${error.message}` : error.message,
             ...(error.remedy ? { remedy: error.remedy } : {}),
             outcome: error.outcome,
             ...(changed.length ? { changed } : {}),
@@ -313,7 +363,9 @@ export async function runDaemonLogout(opts: {
         error: {
           code: "OPERATION_UNKNOWN",
           outcome: "unknown",
-          message: "the sign-out outcome could not be confirmed; no success is assumed",
+          message: prior
+            ? `${prior}; the sign-out outcome could not be confirmed; no success is assumed`
+            : "the sign-out outcome could not be confirmed; no success is assumed",
         },
       };
     }

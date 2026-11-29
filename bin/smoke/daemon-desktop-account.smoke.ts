@@ -131,6 +131,13 @@ try {
     assert.ok(!refused.ok);
     assert.equal(refused.error.code, "UNKNOWN_FIELD");
   }
+  for (const invalid of [{ ...request, local: "yes" }, { ...request, stopAgents: 1 }] as unknown as (typeof request)[]) {
+    assert.equal(parseRequest(JSON.stringify({ v: 1, id: "bad-type", ...invalid })).ok, false);
+    const refused = await exchangeDesktopRequest({ paths }, invalid);
+    secretFree(refused);
+    assert.ok(!refused.ok);
+    assert.equal(refused.error.code, "BAD_FIELD");
+  }
   assert.equal(signOuts, 2, "refused requests do not contact sign-out");
   assert.deepEqual(loadIdpSession(machineHome, idp), selected);
   assert.deepEqual(loadIdpSession(machineHome, otherIdp), other);

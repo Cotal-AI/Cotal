@@ -20,30 +20,83 @@ function ownerKeyFor(idpUrl: string, sub: string): string {
 
 function accountSpacesWithDaemonArtifacts(home: string, idp: string): string[] {
   const normalized = normalizeIdpUrl(idp);
-  const session = loadIdpSession(home, normalized);
+  let session: ReturnType<typeof loadIdpSession>;
+  try {
+    session = loadIdpSession(home, normalized);
+  } catch {
+    throw new CommandFailure("refused", "SCHEMA_INVALID", "the cached login could not be read; nothing was cleared", { target: { idp } });
+  }
   const owner = session?.sub ? ownerKeyFor(normalized, session.sub) : undefined;
   const savedFile = join(home, "daemon", "account-spaces.json");
   const accountSpaces = new Set<string>();
-  if (owner && existsSync(savedFile)) {
+  if (existsSync(savedFile)) {
+    let raw: { v?: unknown; spaces?: Record<string, { owner?: unknown; id?: unknown; revision?: unknown; removedAt?: unknown }> };
     try {
-      const raw = JSON.parse(readFileSync(savedFile, "utf8")) as { spaces?: Record<string, { owner?: string; removedAt?: number }> };
-      for (const [space, row] of Object.entries(raw.spaces ?? {})) {
-        if (row?.owner === owner && row.removedAt === undefined) accountSpaces.add(space);
-      }
-    } catch { /* Handled if artifacts exist below. */ }
-  }
-  try {
-    for (const entry of readMeshRegistry().entries) {
-      if ((owner && entry.catalogOwner === owner)
-        || (entry.mode === "user" && entry.userAuth?.idp.url && normalizeIdpUrl(entry.userAuth.idp.url) === normalized)) {
-        accountSpaces.add(entry.space);
+      raw = JSON.parse(readFileSync(savedFile, "utf8")) as typeof raw;
+    } catch {
+      throw new CommandFailure(
+        "refused",
+        "DEPENDENCY_UNAVAILABLE",
+        "this computer's saved space state could not be read before sign-out; nothing was disconnected or cleared",
+        { target: { idp }, remedy: "inspect `~/.cotal/daemon/account-spaces.json` or start `cotal daemon serve`, then retry `cotal logout`" },
+      );
+    }
+    if (raw.v !== 1 || !raw.spaces || typeof raw.spaces !== "object" || Array.isArray(raw.spaces)
+      || Object.values(raw.spaces).some(row => !row || typeof row.owner !== "string" || typeof row.id !== "string" || !Number.isSafeInteger(row.revision) || Number(row.revision) < 0 || (row.removedAt !== undefined && (!Number.isSafeInteger(row.removedAt) || Number(row.removedAt) < 0)))) {
+      throw new CommandFailure(
+        "refused",
+        "DEPENDENCY_UNAVAILABLE",
+        "this computer's saved space state could not be read before sign-out; nothing was disconnected or cleared",
+        { target: { idp }, remedy: "inspect `~/.cotal/daemon/account-spaces.json` or start `cotal daemon serve`, then retry `cotal logout`" },
+      );
+    }
+    if (owner) {
+      for (const [space, row] of Object.entries(raw.spaces)) {
+        if (row.owner === owner && row.removedAt === undefined) accountSpaces.add(space);
       }
     }
-  } catch { /* Checked by signOutIdpSession or daemon. */ }
+  }
+  let entries;
+  let unusable;
+  try {
+    ({ entries, unusable } = readMeshRegistry());
+  } catch {
+    throw new CommandFailure(
+      "refused",
+      "DEPENDENCY_UNAVAILABLE",
+      "the local space registry could not be read before sign-out; nothing was disconnected or cleared",
+      { target: { idp }, remedy: "run `cotal daemon spaces` to inspect unreadable records, then retry `cotal logout`" },
+    );
+  }
+  if (unusable.length > 0) {
+    throw new CommandFailure(
+      "refused",
+      "DEPENDENCY_UNAVAILABLE",
+      "the local space registry could not be read before sign-out; nothing was disconnected or cleared",
+      { target: { idp }, remedy: "run `cotal daemon spaces` to inspect unreadable records, then retry `cotal logout`" },
+    );
+  }
+  for (const entry of entries) {
+    if ((owner && entry.catalogOwner === owner)
+      || (entry.mode === "user" && entry.userAuth?.idp.url && normalizeIdpUrl(entry.userAuth.idp.url) === normalized)) {
+      accountSpaces.add(entry.space);
+    }
+  }
   const daemonRoot = join(home, "daemon");
   if (!existsSync(daemonRoot)) return [];
+  let names: string[];
+  try {
+    names = readdirSync(daemonRoot);
+  } catch {
+    throw new CommandFailure(
+      "refused",
+      "DEPENDENCY_UNAVAILABLE",
+      "this computer's daemon directory could not be read before sign-out; nothing was disconnected or cleared",
+      { target: { idp } },
+    );
+  }
   const held: string[] = [];
-  for (const name of readdirSync(daemonRoot)) {
+  for (const name of names) {
     const space = spaceFromSegment(name);
     if (!space || !accountSpaces.has(space)) continue;
     const dir = join(daemonRoot, name);
@@ -65,7 +118,14 @@ const coordinator: DaemonLogoutCoordinator = {
       paths = daemonPaths();
     } catch (error) {
       if (error instanceof EndpointRefusal && ["UNSUPPORTED_PLATFORM", "NO_RUNTIME_DIR"].includes(error.code)) {
-        return { handled: false };
+        const heldSpaces = accountSpacesWithDaemonArtifacts(home, idp);
+        if (!heldSpaces.length) return { handled: false };
+        throw new CommandFailure(
+          "refused",
+          "DEPENDENCY_UNAVAILABLE",
+          `${error.message}; ${heldSpaces.join(", ")} ${heldSpaces.length === 1 ? "has" : "have"} saved connections on this computer, so sign-out stopped before changing anything`,
+          { target: { idp }, ...(error.remedy ? { remedy: error.remedy } : {}) },
+        );
       }
       throw error;
     }
@@ -85,7 +145,7 @@ const coordinator: DaemonLogoutCoordinator = {
           {
             target: { idp },
             remedy: installed
-              ? "start the Cotal daemon user service first so it can disconnect this computer's spaces while signed in, then run `cotal logout` again"
+              ? "run `cotal daemon start` so the background service can disconnect this computer's spaces while signed in, then run `cotal logout` again"
               : "start `cotal daemon serve` so it can disconnect this computer's spaces while signed in, then run `cotal logout` again",
           },
         );
@@ -96,7 +156,7 @@ const coordinator: DaemonLogoutCoordinator = {
       throw error;
     }
     if (reply.ok) {
-      return { handled: true, result: reply.result as Awaited<ReturnType<typeof import("@cotal-ai/auth").signOutIdpSession>> & { readonly disconnectedSpaces?: readonly string[] } };
+      return { handled: true, result: reply.result as Awaited<ReturnType<typeof import("@cotal-ai/auth").signOutIdpSession>> & { readonly disconnectedSpaces?: readonly string[]; readonly skippedServices?: readonly string[] } };
     }
     if (reply.code === "AGENTS_RUNNING" && reply.agents?.length) {
       return { handled: true, needsConfirm: true, agents: reply.agents };

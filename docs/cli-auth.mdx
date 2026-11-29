@@ -620,11 +620,16 @@ install problem does not keep the cached login.
 
 Signing out on a computer logs that computer out. If agents are running for the account's
 spaces on this computer, `cotal logout` names them and asks first in a terminal (declining
-changes nothing); without a terminal, it refuses unless `--stop-agents` is passed. It then
-disconnects this computer from each of the account's spaces while still signed in, stopping
-before anything else changes if a disconnect cannot finish, and finally revokes the provider
-session and clears the local login. On next sign-in, the spaces enabled for this computer
-reconnect automatically.
+changes nothing); without a terminal, it refuses unless `--stop-agents` is passed. It checks
+each space before stopping anything (including verifying that the provider session can still
+authorize Manager deregistration unless `--local` is passed), then disconnects this computer
+from each of the account's spaces while still signed in. If a disconnect fails partway
+through, it stops before revoking the provider session or clearing the cached login and
+prints the recovery command; if the provider session has already expired or been revoked,
+`cotal logout --local` stops local hosting and clears the cached login while leaving remote
+Manager registrations at the space authority. After all disconnects finish, `cotal logout`
+revokes the provider session and clears the local login. On next sign-in, the spaces enabled
+for this computer reconnect automatically.
 
 
 `endpoints --json` and `endpoints --plain` show the authorized live presence snapshot, including
