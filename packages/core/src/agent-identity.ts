@@ -1,36 +1,29 @@
 import { assertDerivedOwnerToken, assertLifecycleToken, assertValidOwnerToken } from "./subject-grammar.js";
 
 const BASE32 = "abcdefghijklmnopqrstuvwxyz234567";
-const AGENT_UID_BODY = /^[a-z2-7]{26}$/;
-const agentUidBody = (value: unknown): value is string =>
-  typeof value === "string" && value.length === 26 && AGENT_UID_BODY.test(value);
+const AGENT_UID = /^ag_[a-z2-7]{26}$/;
 
-/** Parse a permanent agent ID into its canonical base32 body. It carries no authority. */
+/** Read the canonical permanent agent ID. It carries no authority. */
 export function parseAgentUid(value: unknown): string {
-  const body = typeof value === "string" && value.startsWith("ag_") ? value.slice(3) : null;
-  if (!agentUidBody(body)) {
+  if (typeof value !== "string" || value.length !== 29 || !AGENT_UID.test(value)) {
     throw new TypeError("Expected an agent ID with ag_ and 26 lowercase base32 characters.");
   }
-  return body;
+  return value;
 }
 
-/** Format a canonical base32 body without normalizing or accepting any other shape. */
-export function formatAgentUid(body: unknown): string {
-  if (!agentUidBody(body)) {
-    throw new TypeError("Expected 26 lowercase base32 characters for an agent ID.");
-  }
-  return `ag_${body}`;
+/** Test the operation ID shared by identity linking and the managed actor ledger. */
+export function isLinkOperationId(value: unknown): value is string {
+  return typeof value === "string" && value.length === 32 && /^[0-9a-f]{32}$/.test(value);
 }
 
 /** Draw a random ID with 130 bits of entropy. This does not reserve it or issue anything. */
 export function mintAgentUid(): string {
   const bytes = globalThis.crypto.getRandomValues(new Uint8Array(26));
-  return formatAgentUid(Array.from(bytes, byte => BASE32[byte & 31]).join(""));
+  return `ag_${Array.from(bytes, byte => BASE32[byte & 31]).join("")}`;
 }
 
 export function agentIdentityKey(agentUid: string): string {
-  parseAgentUid(agentUid);
-  return `agentid.${agentUid}`;
+  return `agentid.${parseAgentUid(agentUid)}`;
 }
 
 /** The last committed link. The lifecycle, not the actor alias, identifies the run. */
@@ -52,7 +45,7 @@ export interface AgentIdentityRecord {
   createdAt: number;
   revokedAt?: number;
   /** Registration that first launched this agent, when recorded by the authority. */
-  launcherRegistrationId?: string;
+  firstLaunchRegistrationId?: string;
 }
 
 function closed(value: unknown, required: string[], optional: string[] = []): value is Record<string, unknown> {
@@ -67,7 +60,8 @@ function closed(value: unknown, required: string[], optional: string[] = []): va
 }
 
 const positiveInt = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n > 0;
-const opaqueId = (s: unknown): s is string => typeof s === "string" && s.length > 0 && !/[^A-Za-z0-9_-]/.test(s);
+const registrationId = (s: unknown): s is string =>
+  typeof s === "string" && s.length > 0 && s.length <= 32 && !/[^A-Za-z0-9_-]/.test(s);
 
 function validRun(run: { lifecycleUid: unknown; actor: unknown }): boolean {
   if (typeof run.lifecycleUid !== "string" || typeof run.actor !== "string") return false;
@@ -89,15 +83,19 @@ function validLink(link: unknown): link is AgentIdentityLink {
 /** Read a v1 record against its storage key. Unknown fields or versions are errors. */
 export function parseAgentIdentityRecord(key: string, raw: unknown): AgentIdentityRecord {
   if (!closed(raw, ["v", "agentUid", "owner", "state", "linkSeq", "current", "createdAt"],
-    ["revokedAt", "launcherRegistrationId"]) || raw.v !== 1 || typeof raw.agentUid !== "string" ||
+    ["revokedAt", "firstLaunchRegistrationId"]) || raw.v !== 1 || typeof raw.agentUid !== "string" ||
     key !== agentIdentityKey(raw.agentUid) || typeof raw.owner !== "string" || !positiveInt(raw.linkSeq) ||
     !positiveInt(raw.createdAt) || !validLink(raw.current) ||
-    (Object.hasOwn(raw, "launcherRegistrationId") && !opaqueId(raw.launcherRegistrationId)) ||
+    (Object.hasOwn(raw, "firstLaunchRegistrationId") && !registrationId(raw.firstLaunchRegistrationId)) ||
     (raw.state === "active" ? Object.hasOwn(raw, "revokedAt") :
       raw.state !== "revoked" || !Object.hasOwn(raw, "revokedAt") || !positiveInt(raw.revokedAt))) {
     throw new TypeError("Expected a closed v1 agent identity record matching its key.");
   }
-  assertDerivedOwnerToken(raw.owner);
+  try {
+    assertDerivedOwnerToken(raw.owner);
+  } catch {
+    throw new TypeError("Expected a derived owner token in the agent identity record.");
+  }
   return raw as unknown as AgentIdentityRecord;
 }
 
@@ -121,7 +119,7 @@ export interface AgentLinkRequest {
  * before release. This function does not authenticate, reserve, persist or issue credentials.
  */
 export function decideAgentLink(record: AgentIdentityRecord, req: AgentLinkRequest):
-  { kind: "link"; record: AgentIdentityRecord; changed: boolean } | { kind: "conflict" } | { kind: "refuse" } {
+  { kind: "link"; record: AgentIdentityRecord; changed: boolean } | { kind: "conflict" } | { kind: "refuse" } | { kind: "unavailable" } {
   const via = req.authority;
   if (via !== "owner" && via !== "launcher") return { kind: "refuse" };
   let stored: AgentIdentityRecord;
@@ -131,22 +129,23 @@ export function decideAgentLink(record: AgentIdentityRecord, req: AgentLinkReque
     return { kind: "refuse" };
   }
   if (stored.owner !== req.owner || stored.state !== "active" || !validRun(req) ||
-    !positiveInt(req.now) || !opaqueId(req.operationId)) return { kind: "refuse" };
+    !positiveInt(req.now) || !isLinkOperationId(req.operationId)) return { kind: "refuse" };
 
   const { current } = stored;
   const { winner } = req;
-  if (winner !== null && (!winner || !validRun(winner) || !opaqueId(winner.operationId))) return { kind: "refuse" };
+  if (winner !== null && (!winner || !validRun(winner) || !isLinkOperationId(winner.operationId))) return { kind: "refuse" };
   const exactWinner = winner !== null && winner.operationId === req.operationId &&
     winner.lifecycleUid === req.lifecycleUid && winner.actor === req.actor;
   if (winner?.state === "occupied") {
-    if (req.predecessor !== "live" || winner.lifecycleUid !== current.lifecycleUid || winner.actor !== current.actor) {
-      return { kind: "refuse" };
-    }
+    if (winner.lifecycleUid !== current.lifecycleUid || winner.actor !== current.actor) return { kind: "refuse" };
+    if (req.predecessor === "unknown") return { kind: "unavailable" };
+    if (req.predecessor !== "live") return { kind: "refuse" };
     if (exactWinner) return { kind: "link", record: stored, changed: false };
     return { kind: "conflict" };
   }
   if (winner !== null && (winner.state !== "pending" || !exactWinner)) return { kind: "refuse" };
   if (req.predecessor === "live") return { kind: "conflict" };
+  if (req.predecessor === "unknown") return { kind: "unavailable" };
   if (req.predecessor !== "settled" || !Number.isSafeInteger(stored.linkSeq + 1)) return { kind: "refuse" };
   if (req.lifecycleUid === current.lifecycleUid) return { kind: "conflict" };
   return {
