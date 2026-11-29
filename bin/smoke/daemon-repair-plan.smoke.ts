@@ -204,6 +204,19 @@ await cell("a recorded service that can't run (gone, under App Translocation or 
   }
 });
 
+await cell("Repair from a temporary copy of this app refuses up front: no takeover, no setup, the one fix is Move", () => {
+  const here = { status: undefined, statusUnknown: false, thisTemporary: true } as const;
+  for (const service of [other("2.3.0"), { kind: "none" as const }, { kind: "other" as const, installed: "/opt/cotal", entry: "/opt/cotal/dist/cotal.js", missing: true }]) {
+    const owner = planFrom({ ...here, service }, VERSION).steps.find(item => item.step === "service-owner")!;
+    assert.equal(owner.outcome, "cannot", service.kind);
+    assert.equal(owner.action, "move");
+    assert.equal(owner.consent, undefined, "nothing to consent to: nothing would stop");
+    assert.match(owner.found, /^This copy is running from a disk image or a temporary App Translocation folder/);
+  }
+  const running = planFrom({ ...here, status: status(), service: { kind: "this" } }, VERSION).steps.find(item => item.step === "service-owner")!;
+  assert.equal(running.outcome, "ok", "a service this copy already runs is not refused");
+});
+
 await cell("one table for a temporary copy: translocation and a read-only volume are temporary; Applications, Downloads, a writable disk and an admin-owned folder are not", () => {
   const rows: Array<[string, boolean]> = [
     ["/private/var/folders/xy/abc/T/AppTranslocation/1234-5678/d/Cotal.app/Contents/Resources/runtime/dist/cotal.js", true],
@@ -221,5 +234,5 @@ await cell("one table for a temporary copy: translocation and a read-only volume
   assert.deepEqual(readMounts("linux"), [], "no Mac, no disk images");
 });
 
-const CELLS = 16;
+const CELLS = 17;
 if (failed.length) { console.log(`${failed.length} of ${CELLS} cells failed`); process.exit(1); }

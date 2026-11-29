@@ -1,6 +1,8 @@
 /** One definition of a temporary copy of Cotal, shared by setup's refusal and Repair, so they can't disagree. */
 import { execFileSync } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { CommandFailure } from "@cotal-ai/workspace";
 
 /** A mounted file system: where it is mounted and whether it is mounted read-only. */
 export interface Mount { readonly at: string; readonly readOnly: boolean }
@@ -41,4 +43,26 @@ export function temporaryCopy(entry: string, mounts: readonly Mount[] = readMoun
   try { real = realpathSync.native(entry); } catch { /* gone: judge the recorded path */ }
   if ([entry, real].some((path) => path.split(/[\\/]/).includes("AppTranslocation"))) return true;
   return mountOf(real, mounts)?.readOnly === true;
+}
+
+/** The app's packaged runtime, not a terminal install: only the app can be moved to Applications. */
+export function appCopy(entry: string): boolean {
+  return existsSync(join(dirname(dirname(entry)), "desktop-runtime.json"));
+}
+
+/** A copy of the app that can't keep running from where it is. A terminal install is left as on main
+ *  wherever it is: it has no app to move, and a CLI on a disk that stays mounted is durable. */
+export function temporaryAppCopy(entry: string, mounts?: readonly Mount[]): boolean {
+  return appCopy(entry) && temporaryCopy(entry, mounts);
+}
+
+/** Refuse a NEW background service registration from a temporary app copy, before anything is written
+ *  or stopped. Updating or repairing an already-registered service never calls this, so it completes as
+ *  on main wherever this copy is. */
+export function refuseTemporaryRegistration(entry: string, mounts?: readonly Mount[]): void {
+  if (!temporaryAppCopy(entry, mounts)) return;
+  throw new CommandFailure("refused", "CONFLICT", "this copy is on a disk image or in an App Translocation folder, so its background service was not registered", {
+    remedy: "Move Cotal to Applications, then set it up from there.",
+    native: { code: "TRANSIENT_LOCATION" },
+  });
 }

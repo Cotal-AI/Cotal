@@ -19,7 +19,7 @@ import { CommandFailure } from "@cotal-ai/workspace";
 import type { DaemonPaths, PeerPid, PeerUid } from "./endpoint.js";
 import { EndpointRefusal } from "./endpoint.js";
 import { managerViaDaemon, queryDaemon } from "./client.js";
-import { answeringAt, applyInstall, applyMove, installationOwner, installedDaemonIdentity, preflightInstalledDaemon, restartInstalled, startInstalled } from "./install.js";
+import { answeringAt, applyInstall, applyMove, installationOwner, installedDaemonIdentity, preflightInstalledDaemon, restartInstalled, startInstalled, thisCopyTemporary } from "./install.js";
 import { unitReceiptFile } from "./install-receipt.js";
 import { temporaryCopy } from "./temporary-copy.js";
 import { desktopAppRequest } from "./desktop-app-routing.js";
@@ -53,7 +53,7 @@ export interface RepairStep {
   /** The spaces the spaces step starts. It starts these and no others. */
   readonly spaces?: readonly string[];
   /** The one thing in the app that fixes a "cannot" step. */
-  readonly action?: "update" | "reinstall";
+  readonly action?: "update" | "reinstall" | "move";
   /** A stale-registration step for a space the person disconnected: it stays disconnected. */
   readonly disconnected?: true;
   readonly owner?: ServiceOwner;
@@ -103,6 +103,8 @@ export interface RepairProbe {
     | { readonly kind: "other"; readonly installed: string; readonly entry: string; readonly version?: string; readonly missing?: boolean; readonly temporary?: boolean }
     /** The service record could not be verified, so nothing about it can be changed safely. */
     | { readonly kind: "unverified" };
+  /** This app itself runs from a disk image or App Translocation, so it can't take a service over. */
+  readonly thisTemporary?: boolean;
 }
 
 async function readStatus(opts: RepairOptions): Promise<{ readonly status?: DaemonStatus; readonly unknown: boolean }> {
@@ -139,10 +141,11 @@ export async function probeRepair(opts: RepairOptions): Promise<RepairProbe> {
 
 async function readProbe(opts: RepairOptions): Promise<RepairProbe> {
   const { status, unknown } = await readStatus(opts);
-  if (!preflightInstalledDaemon(opts.paths, opts.daemonHome)) return { status, statusUnknown: unknown, service: { kind: "none" } };
+  const here = thisCopyTemporary() ? { thisTemporary: true as const } : {};
+  if (!preflightInstalledDaemon(opts.paths, opts.daemonHome)) return { status, statusUnknown: unknown, service: { kind: "none" }, ...here };
   const identity = installedDaemonIdentity(opts.paths, opts.daemonHome);
-  if (identity.same) return { status, statusUnknown: unknown, service: { kind: "this" } };
-  return { status, statusUnknown: unknown, service: { kind: "other", installed: identity.installed, entry: identity.installedEntry, version: status?.version ?? packageVersion(identity.installedEntry), ...(existsSync(identity.installedEntry) ? {} : { missing: true }), ...(temporaryCopy(identity.installedEntry) ? { temporary: true } : {}) } };
+  if (identity.same) return { status, statusUnknown: unknown, service: { kind: "this" }, ...here };
+  return { status, statusUnknown: unknown, ...here, service: { kind: "other", installed: identity.installed, entry: identity.installedEntry, version: status?.version ?? packageVersion(identity.installedEntry), ...(existsSync(identity.installedEntry) ? {} : { missing: true }), ...(temporaryCopy(identity.installedEntry) ? { temporary: true } : {}) } };
 }
 
 /** Order two release versions; undefined when either is not one. A prerelease sorts before its release. */
@@ -176,6 +179,10 @@ function runningAgents(status: DaemonStatus | undefined): NonNullable<RepairStep
     : []);
 }
 
+/** This app runs from a disk image or App Translocation, so its service would stop working once the
+ *  copy is gone. Moving the app is the fix; Repair changes nothing. */
+const temporaryHere: RepairStep = { step: "service-owner", outcome: "cannot", action: "move", found: "This copy is running from a disk image or a temporary App Translocation folder, so Repair won't set up its background service. Move Cotal to Applications, then repair again from there." };
+
 /** The service step: is the background service installed by this installation? */
 function ownerStep(probe: RepairProbe, version: string): RepairStep {
   const { status, service } = probe;
@@ -183,9 +190,12 @@ function ownerStep(probe: RepairProbe, version: string): RepairStep {
   if (service.kind === "none") {
     // Started by hand or by a container, with no unit to stop: nothing here can stop it safely.
     if (status) return { step: "service-owner", outcome: "cannot", found: "A background service is running that Cotal did not set up, so Repair can't change it. Restart this computer to stop it, then choose Repair." };
+    if (probe.thisTemporary) return temporaryHere;
     return { step: "service-owner", outcome: "fix", found: "The background service is not set up.", change: "Set up the background service." };
   }
   if (service.kind === "this") return { step: "service-owner", outcome: "ok", found: "This copy of Cotal runs the background service." };
+  // A move to this copy would stop a working service, then be refused: refuse before anything stops.
+  if (probe.thisTemporary) return temporaryHere;
   const owner = installationOwner(service.entry);
   // A copy that is gone, or sits under App Translocation or on a read-only volume such as a disk image,
   // can't keep running, so Repair moves the service to this app whatever its version. A copy in Downloads

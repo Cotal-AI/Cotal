@@ -727,8 +727,12 @@ one whose version Repair cannot read or compare: the step is then `cannot` and n
 app. The exception is a recorded program that can't run where it is: one that no longer exists (an
 ejected disk image, say), one under App Translocation, or one on a volume mounted read-only, such as a
 disk image. Repair moves that service to this installation whatever its version. A copy in
-`~/Downloads` or on a writable external disk is an ordinary copy and keeps the version check. Setup
-refuses to register a background service from the same two temporary places (`TRANSIENT_LOCATION`).
+`~/Downloads` or on a writable external disk is an ordinary copy and keeps the version check. When
+this app itself runs from one of those two temporary places, the step is `cannot` with action `move`:
+Repair stops nothing and sets up nothing, and moving Cotal to Applications is the fix. A new
+registration from such an app copy (`daemon install`, setup) is refused with `TRANSIENT_LOCATION`
+before anything is written. A terminal install is never refused for where it is, and updating or
+repairing a service that is already registered completes wherever this copy is.
 A move stops the recorded service through the
 same verified path as `uninstall`, but keeps every
 record in the daemon home: sign-in, this computer's account identity and each space's service records.

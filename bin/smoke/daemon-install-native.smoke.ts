@@ -51,7 +51,7 @@ import { serviceApplicationPath } from "../daemon/desktop-path.js";
 import { upgradedSystemdOomPolicy } from "../daemon/install-linux-repair.js";
 import { nativeRun } from "../daemon/install-native-run.js";
 import { launchAgentLabel, launchAgentService, missingLaunchAgentProgram, renderLaunchAgent, xmlText } from "../daemon/install-darwin.js";
-import { parseDarwinMounts } from "../daemon/temporary-copy.js";
+import { parseDarwinMounts, refuseTemporaryRegistration } from "../daemon/temporary-copy.js";
 import { assertServiceRepairPair, readServiceRepair, servicePolicyRepairFile, serviceRepairFile, sourceDigest, type ServiceRepairIntent } from "../daemon/service-repair.js";
 import { renderScheduledTask, scheduledTaskName, scheduledTaskService, windowsArgument } from "../daemon/install-win32.js";
 
@@ -209,13 +209,30 @@ try {
       "/dev/disk4s1 on /Volumes/Cotal (hfs, local, nodev, nosuid, read-only, noowners, quarantine, mounted by a)",
       "/dev/disk5s1 on /Volumes/Work (apfs, local, nodev, nosuid, journaled, noowners, mounted by a)",
     ].join("\n"));
-    const render = (entry: string) => renderLaunchAgent({ label: "ai.cotal.daemon", argv: [node, entry, "daemon", "serve"], searchPath: "/bin", workingDirectory: "/Users/a", logPath: "/log" }, mounts);
-    for (const entry of ["/Volumes/Cotal/Cotal.app/Contents/Resources/runtime/dist/cotal.js", "/private/var/folders/xx/AppTranslocation/x/d/Cotal.app/Contents/Resources/runtime/dist/cotal.js"]) {
-      check(`a temporary copy (read-only disk image or App Translocation) refuses TRANSIENT_LOCATION: ${entry}`, nativeCode(() => render(entry)) === "TRANSIENT_LOCATION");
+    // Rendering a unit never refuses by location, so updating or repairing a recorded service from
+    // anywhere completes as on main.
+    const render = (entry: string) => renderLaunchAgent({ label: "ai.cotal.daemon", argv: [node, entry, "daemon", "serve"], searchPath: "/bin", workingDirectory: "/Users/a", logPath: "/log" });
+    for (const entry of ["/Volumes/Cotal/Cotal.app/Contents/Resources/runtime/dist/cotal.js", "/private/var/folders/xx/AppTranslocation/x/d/Cotal.app/Contents/Resources/runtime/dist/cotal.js", "/Users/a/Downloads/Cotal.app/Contents/Resources/runtime/dist/cotal.js", "/Volumes/Work/lib/node_modules/cotal-ai/dist/cotal.js"]) {
+      check(`rendering a unit never refuses by location: ${entry}`, code(() => render(entry)) === "none");
     }
-    for (const entry of ["/Applications/Cotal.app/Contents/Resources/runtime/dist/cotal.js", "/Users/a/Applications/Cotal.app/Contents/Resources/runtime/dist/cotal.js", "/Users/a/Downloads/Cotal.app/Contents/Resources/runtime/dist/cotal.js", "/Volumes/Work/Cotal.app/Contents/Resources/runtime/dist/cotal.js"]) {
-      check(`an ordinary copy (Applications, Downloads, a writable external disk) is set up: ${entry}`, code(() => render(entry)) === "none");
-    }
+    // A NEW registration is refused only for an app copy that is temporary. A terminal install is left
+    // as on main wherever it is. The app copy is told by its packaged runtime marker.
+    const fixture = mkdtempSync(join(tmpdir(), "cotal-temp-copy-"));
+    const copyAt = (folder: string, app: boolean) => {
+      const runtime = join(fixture, folder, app ? "Cotal.app/Contents/Resources/runtime" : "lib/node_modules/cotal-ai");
+      mkdirSync(join(runtime, "dist"), { recursive: true });
+      if (app) writeFileSync(join(runtime, "desktop-runtime.json"), "{}");
+      return join(runtime, "dist", "cotal.js");
+    };
+    const imageMounts = [...mounts, { at: join(fixture, "image"), readOnly: true }, { at: join(fixture, "work"), readOnly: false }];
+    const registration = (entry: string) => nativeCode(() => refuseTemporaryRegistration(entry, imageMounts));
+    check("a new registration from an app on a read-only image refuses TRANSIENT_LOCATION", registration(copyAt("image", true)) === "TRANSIENT_LOCATION");
+    check("a new registration from a translocated app refuses TRANSIENT_LOCATION", registration(copyAt("AppTranslocation/C0FFEE/d", true)) === "TRANSIENT_LOCATION");
+    check("an app on a writable external disk registers", registration(copyAt("work", true)) === "none");
+    check("an app in Downloads registers", registration(copyAt("Downloads", true)) === "none");
+    check("a terminal install on a read-only volume is left as on main", registration(copyAt("image", false)) === "none");
+    check("a terminal install under AppTranslocation is left as on main", registration(copyAt("AppTranslocation/C0FFEE/e", false)) === "none");
+    rmSync(fixture, { recursive: true, force: true });
   }
 
   console.log("N2 LaunchAgent lifecycle");

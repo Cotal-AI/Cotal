@@ -49,6 +49,7 @@ import { excludeLifetime, processBirth, readLifetimeRecord, type DaemonPeerLifet
 import { darwinLaunchdJob, lockExclusiveNb, windowsUserSid } from "@cotal-ai/seat";
 import { encode, type DaemonResponse } from "./protocol.js";
 import { launchAgentService, missingLaunchAgentProgram, renderLaunchAgent, xmlText } from "./install-darwin.js";
+import { refuseTemporaryRegistration, temporaryAppCopy } from "./temporary-copy.js";
 import { finishRecordedOomPolicyIntent, missingSystemdProgram, observeSystemdRepairUnit, reconcileInstalledSystemdOomPolicy as reconcileSystemdOomPolicy } from "./install-linux-repair.js";
 import { scheduledTaskName, scheduledTaskService } from "./install-win32.js";
 import { daemonCommandCopy, windowsDaemonFirstStart } from "./guidance.js";
@@ -148,6 +149,25 @@ export function renderDaemonUnit(unitDirectory: string, daemonHome: string | und
   ].join("\n");
   if (Buffer.byteLength(bytes) > 64 * 1024) throw new CommandFailure("refused", "USAGE_INVALID", "the daemon unit exceeds its bounded source size");
   return { unit, unitPath: join(unitDirectory, unit), bytes, sha256: createHash("sha256").update(bytes).digest("hex") };
+}
+
+/** This installation's own entry, the program a new registration would name. */
+function ownEntry(): string | undefined {
+  const entry = daemonArgv().at(-1);
+  return entry && isAbsolute(entry) ? entry : undefined;
+}
+
+/** This copy of the app can't keep running from where it is (`temporaryAppCopy`). */
+export function thisCopyTemporary(): boolean {
+  const entry = ownEntry();
+  return entry !== undefined && temporaryAppCopy(entry);
+}
+
+/** A new registration names this CLI's entry; refuse it from a temporary copy before anything is
+ *  written or stopped. Updating or repairing a recorded service never comes here. */
+export function refuseTemporaryEntry(): void {
+  const entry = ownEntry();
+  if (entry) refuseTemporaryRegistration(entry);
 }
 
 /** The command every mechanism runs: `daemonArgv()` (the durable Node binary, the daemon heap flags
@@ -404,6 +424,7 @@ interface InstallResult extends InstallPlan {
  * leaves a unit `uninstall` can find and remove, never an enabled unit nothing records.
  */
 export function applyInstall(paths: DaemonPaths, daemonHome: string | undefined, omittedRelativePathEntries?: readonly string[]): InstallResult {
+  refuseTemporaryEntry();
   if (process.platform !== "darwin" && process.platform !== "linux" && process.platform !== "win32") return applyInstallUnlocked(paths, daemonHome, omittedRelativePathEntries);
   // First-time Linux setup must confirm the service manager before creating daemon state.
   if (process.platform === "linux" && !existsSync(paths.state)) planInstall(paths, daemonHome);
@@ -1360,6 +1381,8 @@ export async function applyMove(paths: DaemonPaths, daemonHome: string | undefin
     const identity = recordedDaemonIdentity(before);
     if (identity.same) throw changed("the background service already belongs to this installation");
     if (identity.installed !== expected.from) throw changed("the background service changed since it was checked");
+    // A move from a copy that can't keep running would stop a working service only to be refused.
+    refuseTemporaryEntry();
     const previous = { receipt: readFileSync(unitReceiptFile(paths)), source: readFileSync(before.receipt.unitPath), parsed: before.receipt, plan: before.plan, service: before.service };
     let spaces: string[] = [];
     try { const status = await queryDaemon({ paths }); if (status.ok) spaces = (status.result.managers ?? []).filter(manager => manager.state !== "stopped").map(manager => manager.space); }

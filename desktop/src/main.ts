@@ -9,7 +9,7 @@ import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
 import { refreshPresence, setLoginPreference, startPresence } from "./presence";
 import { forTerminal, canonicalProvider, activeComputerAccount, catalogRefreshNotice, keptCredentialsNotice, type ComputerAccount, approvalUrl, connectionView, refusalView, moveFailure, requireResult, onboardingLink, launchReady, machinesUrl, COTAL_CLOUD_IDP, isCotalCloudIdp, DaemonRefusal, initialSpace, computerSpaces, computerSpaceState, computerSummary, spaceRowRefusal, CONNECTION_COPY, networkState, surfaceState, surfaceInputs, type SurfaceFrame, shownSpaceLabel, shownSpaceKind, shownAccountLabel, type ComputerSpace, type AccountSpace, type Frame, type Request, type SurfaceState } from "./model";
 import { icon, type Icon } from "./icons";
-import { consents, failedDetail, readPlan, reinstallNeeded, renderRepair, resultNotice, resultSteps, signInNeeded, updateNeeded, type RepairPlanView, type RepairResultView } from "./repair";
+import { consents, failedDetail, moveNeeded, readPlan, reinstallNeeded, renderRepair, resultNotice, resultSteps, signInNeeded, updateNeeded, type RepairPlanView, type RepairResultView } from "./repair";
 import { reportFirstPaint } from "./first-paint";
 import "./style.css";
 import "./components.css";
@@ -847,10 +847,12 @@ el("repair-apply").addEventListener("click", () => {
     const signIn = !repairDone && signInNeeded(plan);
     const update = !repairDone && updateNeeded(plan);
     const reinstall = !repairDone && reinstallNeeded(plan);
+    const move = !repairDone && moveNeeded(plan);
     closeRepair();
     if (signIn) { beginSignIn(); el<HTMLFormElement>("login-form").requestSubmit(); }
     else if (update) { openSettings(); void settingsAction({ op: "update-check" }); }
     else if (reinstall) void invoke("open_browser", { url: el<HTMLAnchorElement>("setup-installer").href }).catch(refusal);
+    else if (move) void invoke("move_to_applications").catch(error => refusal(moveFailure(error)));
     else {
       // A problem the last status read raised is read again from scratch, as the Try again button does.
       if (statusProblem) clearDetails();

@@ -852,6 +852,19 @@ test("W3: a service Repair can't verify offers one button that downloads the ins
   } finally { a.dom.window.close(); }
 });
 
+test("Repair from a temporary copy offers one Move to Applications button, never Repair or a takeover", async () => {
+  const a = await app({ installed: true, connected: true, repairPlan: { digest: DIGEST, steps: [{ step: "service-owner", outcome: "cannot", action: "move", found: "This copy is running from a disk image or a temporary App Translocation folder, so Repair won't set up its background service. Move Cotal to Applications, then repair again from there." }] } });
+  try {
+    await a.click("login"); await a.login();
+    await a.emit("desktop-open-repair");
+    assert.equal(a.node("repair-apply").textContent, "Move to Applications");
+    const before = a.calls.length;
+    await a.click("repair-apply");
+    assert.equal(a.calls.slice(before).filter(call => call.op === "repair-plan" || call.op === "repair-apply").length, 0, "no Repair loop, nothing applied");
+    assert.equal(a.nativeCalls.filter(call => call === "move_to_applications").length, 1, "the one move command");
+  } finally { a.dom.window.close(); }
+});
+
 test("W6: one approval names every change it approves", async () => {
   const move = { step: "service-owner", outcome: "fix", consent: "takeover", agents: [], owner: { kind: "app" }, found: "Another copy of the Cotal app runs the background service.", change: "Use this app for the background service." };
   const left = { step: "stale-registration", outcome: "fix", consent: "remove-old-registration", space: "research", disconnected: true, found: "An old copy of this computer's agent host is still registered in research.", change: "Remove the old registration. This space stays disconnected from this computer." };
