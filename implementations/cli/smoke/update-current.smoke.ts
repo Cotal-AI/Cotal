@@ -112,19 +112,23 @@ for (const [label, env, target, recovering] of [
   assert.deepEqual(actions, label === "fresh" ? [] : ["custody", "reconcile"], label);
   assert.equal(lines.some(line => line.includes("set up by the first command that needs them")), label === "fresh", label);
 }
-for (const broken of [true, false]) {
+for (const outcome of ["failed", "partial", "ready"]) {
+  const broken = outcome !== "ready";
   let held = false;
   const lines: string[] = [];
   const clients: UpdateRuntime = { ...rt, env: { COTAL_AUTO_UPDATE: "1" }, isCurrent: () => false,
     reportRunningManager: async () => "none", reconcile: async () => {}, refreshConnectors: async () => {}, extensions: () => [],
     claimUpdatePass: () => { held = true; return () => { held = false; }; },
-    refreshClients: async () => {
+    refreshClients: async (onFailure) => {
       assert.equal(held, false, "client refresh runs after the extension pass is released");
-      if (broken) throw new Error("unreadable client settings");
+      if (outcome === "failed") throw new Error("unreadable client settings");
+      if (outcome === "partial") onFailure?.("first client: unreadable client settings");
       return ["client settings current"];
     }, out: line => lines.push(line), err: line => lines.push(line),
   };
   assert.equal(await executeUpdate(true, clients), broken ? 1 : 0);
+  assert.equal(lines.some(line => line.includes("client settings current")), outcome !== "failed", "completed clients are reported even after a sibling failed");
+  assert.equal(lines.some(line => line.includes("unreadable client settings")), broken, "a partial refresh reports the client failure");
   const attempt = JSON.parse(readFileSync(join(process.env.COTAL_HOME!, "update-attempt.json"), "utf8"));
   assert.equal(attempt.result, broken ? "reconciliation failed at 0.13.1" : "updated to 0.13.1", "the receipt includes the client refresh outcome");
   assert.equal(lines.some(line => line.includes("Inspect the machine and selected space")), !broken, "only completed reconciliation shows the success next step");
