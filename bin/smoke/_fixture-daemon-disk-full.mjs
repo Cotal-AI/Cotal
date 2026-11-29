@@ -25,6 +25,7 @@ assert.notEqual(statSync(home).dev, statSync(records).dev, "name and settings mu
 const cli = fileURLToPath(new URL("../dist/cotal.js", import.meta.url));
 const atomicMessage = "The disk is full, so this change wasn't saved. Free up space on this computer, then try again.";
 const multiMessage = "The disk is full, so Cotal can't tell whether this change was saved. Free up space on this computer, then try again.";
+const diskRemedy = "free up space on this computer, then run the same command again";
 const daemon = spawn(process.execPath, [cli, "daemon", "serve"], { stdio: ["ignore", "inherit", "inherit"] });
 let exited = false;
 daemon.once("exit", () => { exited = true; });
@@ -145,7 +146,7 @@ async function settingsCell() {
   const before = snapshot(file);
   assert.deepEqual(before.files, ["update-settings.json"]);
   const fill = exhaust(disk);
-  assert.deepEqual(await update(true), { v: 1, id: "probe", ok: false, error: { code: "OPERATION_FAILED", message: atomicMessage } });
+  assert.deepEqual(await update(true), { v: 1, id: "probe", ok: false, error: { code: "OPERATION_FAILED", message: atomicMessage, remedy: diskRemedy } });
   assert.deepEqual(snapshot(file), before, "failed dual-field update preserves bytes and record count");
   assert.equal((await status()).diskFull, true);
   const rename = await frame("name", { name: "healthy-mount" });
@@ -185,7 +186,15 @@ async function managerCell() {
   const before = snapshot(file);
   const inode = statSync(file).ino;
   const inodes = exhaustInodes();
-  assert.deepEqual(await start(), { v: 1, id: "probe", ok: false, error: { code: "OPERATION_FAILED", message: multiMessage } });
+  assert.deepEqual(await start(), { v: 1, id: "probe", ok: false, error: { code: "OPERATION_FAILED", message: multiMessage, remedy: diskRemedy } });
+  const { managerViaDaemon } = await import("../dist/daemon/client.js");
+  const { daemonPaths } = await import("../dist/daemon/endpoint.js");
+  await assert.rejects(managerViaDaemon({ paths: daemonPaths() }, { op: "manager-start", space }), error => {
+    assert.match(error.message, /OPERATION_FAILED The disk is full/);
+    assert.equal(error.remedy, diskRemedy);
+    assert.doesNotMatch(JSON.stringify(error), /inspect the daemon's hosting records/);
+    return true;
+  });
   assert.deepEqual(snapshot(file), before);
   assert.equal((await status()).diskFull, true, "free blocks do not clear inode exhaustion");
   const json = JSON.parse(run(["status", "--json"], 0)).result;
@@ -208,9 +217,90 @@ async function managerCell() {
   console.log("  ✓ inode ENOSPC keeps the Disk row and typed Manager refusal together, then the same daemon recovers");
 }
 
+async function accountCleanupCell() {
+  const { createAccountReconciler } = await import("../dist/daemon/account-reconcile.js");
+  const { createServiceConnections } = await import("../dist/daemon/service.js");
+  const { createHostedManagers } = await import("../dist/daemon/manager.js");
+  const { createDiskFullState, diskFullRefusal } = await import("../dist/daemon/disk-state.js");
+  const { writeManagerCleanup, managerCleanupFile } = await import("../dist/daemon/manager-cleanup.js");
+  const { workspaceSecretStore } = await import("@cotal-ai/workspace");
+  const space = "disk-full-cleanup", ownerKey = "private-fixture-owner";
+  const saved = join(records, "account-spaces.json");
+  writeFileSync(saved, JSON.stringify({ v: 1, spaces: { [space]: { owner: ownerKey, id: "fixture-binding", revision: 1 } } }), { mode: 0o600, flag: "wx" });
+  writeManagerCleanup(home, { version: 1, space, provider: "fixture", root: home, storeIdentity: workspaceSecretStore(home).identity, instanceId: "cotalfixtureinstance00000000", phase: "hosted" });
+  const cleanup = managerCleanupFile(home, space), prior = snapshot(cleanup), custody = snapshot(saved);
+  const observed = [];
+  const state = createDiskFullState(() => {});
+  const services = createServiceConnections(home);
+  const managers = createHostedManagers(home, "0.0.0", undefined, undefined, { failed(error, folder) { observed.push({ error, folder }); state.observe(error, folder); } });
+  const account = createAccountReconciler(home, services, managers, state.observe);
+  const inodes = exhaustInodes();
+  try {
+    await account.apply({ ownerKey }, { spaces: [] }, 2, {});
+    assert.match(account.view().find(row => row.space === space).lastRefusal, /disconnect refused/);
+    assert.ok(observed.some(({ error, folder }) => error.code === "ENOSPC" && folder === dirname(cleanup)), "Manager cleanup observes the actual refused write before account code catches it");
+    assert.equal(state.full(), true);
+    assert.deepEqual(snapshot(cleanup), prior);
+    assert.deepEqual(snapshot(saved), custody);
+    assert.equal(diskFullRefusal("service-status").message, "Cotal couldn't complete this because the disk is full. Free up space on this computer, then try again.");
+  } finally {
+    rmSync(inodes, { recursive: true });
+    await managers.close();
+    await services.close();
+  }
+  state.recheck();
+  assert.equal(state.full(), false);
+  console.log("  ✓ account withdrawal keeps the cleanup and custody records, observes native ENOSPC and clears after free space");
+}
+
+async function handoffAndMountCell() {
+  const { createDiskFullState } = await import("../dist/daemon/disk-state.js");
+  const { updateHandoffRefusal } = await import("../dist/daemon/auto-update.js");
+  const { writeSecretFileCreateOnly } = await import("@cotal-ai/core");
+  const source = join(records, "handoff-source"), mounted = join(disk, "handoff-mount");
+  mkdirSync(source, { mode: 0o700 });
+  mkdirSync(mounted, { mode: 0o700 });
+  const mount = (command, args) => {
+    const result = spawnSync(command, args, { encoding: "utf8", timeout: 5000 });
+    assert.equal(result.status, 0, result.stderr || String(result.error));
+  };
+  mount("mount", ["--bind", source, mounted]);
+  const inodes = exhaustInodes();
+  const state = createDiskFullState(() => {});
+  const handoff = join(mounted, "cotal-update-private.xml");
+  assert.throws(() => writeSecretFileCreateOnly(handoff, "task source"), error => {
+    assert.equal(error.code, "ENOSPC");
+    assert.equal(dirname(error.path), mounted);
+    assert.match(basename(error.path), /^\.cotal-create\..*\.tmp$/);
+    assert.ok(error.message.includes(error.path));
+    state.observe(error, mounted);
+    for (const platform of ["Windows", "launchd"]) assert.equal(updateHandoffRefusal(platform, error), "The automatic update could not start because the disk is full. Free up space on this computer.");
+    return true;
+  });
+  assert.equal(state.full(), true);
+  const device = statSync(mounted).dev;
+  mount("umount", [mounted]);
+  assert.notEqual(statSync(mounted).dev, device);
+  state.recheck();
+  assert.equal(state.full(), true, "probe cannot clear on the underlying healthy filesystem");
+  writeFileSync(handoff, "healthy replacement");
+  state.wrote(mounted);
+  assert.equal(state.full(), true, "a successful write to the same path on another device cannot clear");
+  rmSync(handoff);
+  mount("mount", ["--bind", source, mounted]);
+  rmSync(inodes, { recursive: true });
+  assert.equal(statSync(mounted).dev, device);
+  state.recheck();
+  assert.equal(state.full(), false);
+  mount("umount", [mounted]);
+  console.log("  ✓ real handoff source error carries its path but the Updates copy omits it; only the original device can clear");
+}
+
 await waitReady();
 await nameCell();
 await settingsCell();
 await managerCell();
+await accountCleanupCell();
+await handoffAndMountCell();
 // Exiting PID 1 reaps the daemon and any descendants, even after a failed assertion.
 process.exit(0);

@@ -3,7 +3,7 @@ import { readFileSync, existsSync, closeSync, ftruncateSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { openPrivateAppend, writeSecretFileAtomic } from "@cotal-ai/core";
-import { homeCotalDir, loadExtensionsManifest, logicalExecutionEntry, newerUpdate, readUpdateCheck, readUpdateRecovery, readUpdateSettings, recoveryDisposition, UPDATE_DAY_MS, UPDATE_HOUR_MS } from "@cotal-ai/workspace";
+import { homeCotalDir, isDiskFull, loadExtensionsManifest, logicalExecutionEntry, newerUpdate, readUpdateCheck, readUpdateRecovery, readUpdateSettings, recoveryDisposition, UPDATE_DAY_MS, UPDATE_HOUR_MS } from "@cotal-ai/workspace";
 import type { DaemonUpdateStatus } from "./protocol.js";
 import { checkInstalledRegistry } from "../update-registry.js";
 import { cleanWindowsUpdate, startWindowsUpdate } from "./update-windows.js";
@@ -26,6 +26,13 @@ interface UpdateHost {
   prepare(): Promise<void>;
   abort(): Promise<void>;
   report(line: string): void;
+}
+
+/** An automatic update runs without a person to act on a native filesystem error. */
+export function updateHandoffRefusal(platform: "Windows" | "launchd", error: unknown): string {
+  if (isDiskFull(error)) return "The automatic update could not start because the disk is full. Free up space on this computer.";
+  const message = `${platform} automatic update handoff refused: ${error instanceof Error ? error.message : String(error)}`;
+  return platform === "launchd" ? `${message}. Run \`cotal update --self\`` : message;
 }
 
 /** Schedule only the existing updater. Manager preparation holds its native empty-seat admission fence. */
@@ -146,13 +153,13 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
       persist();
       if (process.platform === "win32") {
         try { windowsPending = true; observeWrite(observe, home, () => startWindowsUpdate(state.failures)); }
-        catch (error) { state = { ...state, result: `Windows automatic update handoff refused: ${error instanceof Error ? error.message : String(error)}`, next: Date.now() + UPDATE_HOUR_MS }; persist(); host.report(state.result); }
+        catch (error) { state = { ...state, result: updateHandoffRefusal("Windows", error), next: Date.now() + UPDATE_HOUR_MS }; persist(); host.report(state.result); }
         return;
       }
       if (process.platform === "darwin") {
         try { launchdPending = true; observeWrite(observe, home, () => startLaunchUpdate(state.failures)); }
         catch (error) {
-          state = { ...state, result: `launchd automatic update handoff refused: ${error instanceof Error ? error.message : String(error)}. Run \`cotal update --self\``, next: Date.now() + UPDATE_HOUR_MS };
+          state = { ...state, result: updateHandoffRefusal("launchd", error), next: Date.now() + UPDATE_HOUR_MS };
           persist(); host.report(state.result);
         }
         return;

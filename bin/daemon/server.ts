@@ -30,7 +30,8 @@ import { CommandFailure, homeCotalDir, isCommandFailure, isConnectRefusal, isDis
 import { desktopSpaces } from "./desktop-state.js";
 import { idpTimeoutMs, signOutIdpSession, withIdpSessionDir } from "@cotal-ai/auth";
 import { createHostedManagers, HostedManagerRefusal } from "./manager.js";
-import { createDiskFullState, daemonStatusFrame, diskFullRefusal, updateDaemonSettings, writeFailureFolder, type ObserveDiskFull } from "./disk-state.js";
+import { createDiskFullState, daemonStatusFrame, diskFullRefusal, updateDaemonSettings } from "./disk-state.js";
+import { writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { serviceRequest } from "./service-request.js";
 import { createAccountReconciler } from "./account-reconcile.js";
 import { createAccountComputer } from "./account.js";
@@ -113,7 +114,7 @@ export interface RunningDaemon {
   /** Whether the socket directory was created by this start; `none` for a Windows pipe. */
   readonly dirOutcome: "created" | "existing" | "none";
   status(): DaemonStatus;
-  readonly observeDiskFull: ObserveDiskFull;
+  readonly observeDiskFull: ObserveWrite;
   generationSeats(): Promise<{ space: string; seats: number }[]>;
   generationPending(installed: string | undefined, waiting?: string): void;
   prepareGenerationRestart(): Promise<void>;
@@ -204,7 +205,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   const diskFull = createDiskFullState(() => notifyStatusWatchers());
   const observeDiskFull = diskFull.observe;
   const observeRequest = (error: unknown, space?: string) => {
-    if (isDiskFull(error)) observeDiskFull(error, writeFailureFolder(error, space === undefined ? records : join(records, spaceSegment(space))));
+    if (isDiskFull(error)) observeDiskFull(error, writeDirectory(error, space === undefined ? records : join(records, spaceSegment(space))));
   };
   const login = opts.login ?? createLoginCoordinator({ sessionDir: machineHome });
   let loginActive = false;

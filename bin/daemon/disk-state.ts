@@ -1,44 +1,74 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join } from "node:path";
+import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { homeCotalDir, isDiskFull, readUpdateSettings, saveUpdateSettings } from "@cotal-ai/workspace";
 import { DAEMON_PROTOCOL_VERSION } from "./endpoint.js";
 import type { DaemonStatus } from "./protocol.js";
+import type { ObserveWrite } from "./write-observation.js";
 
-export type ObserveDiskFull = (error: unknown, folder: string) => void;
+function deviceOf(folder: string): bigint | undefined {
+  try { return statSync(folder, { bigint: true }).dev; } catch { return undefined; }
+}
 
-function makeProbeDirectory(folder: string): string {
+function destinationDevice(folder: string): bigint | undefined {
+  const stat = statSync(folder, { bigint: true, throwIfNoEntry: false });
+  if (stat) return stat.dev;
+  const parent = dirname(folder);
+  return parent === folder ? undefined : destinationDevice(parent);
+}
+
+function makeProbeDirectory(folder: string, device: bigint): string {
+  const current = statSync(folder, { bigint: true, throwIfNoEntry: false });
+  if (current && current.dev !== device) throw new Error("disk probe crossed a filesystem boundary");
+  if (!current) {
+    const parent = dirname(folder);
+    if (parent === folder) throw new Error("disk probe destination is unavailable");
+    return makeProbeDirectory(parent, device);
+  }
   try { return mkdtempSync(join(folder, ".disk-full-probe-")); }
   catch (error) {
     // A failed mkdir can leave part of the record path absent. Probe its nearest parent.
     const parent = dirname(folder);
     if ((error as NodeJS.ErrnoException).code !== "ENOENT" || parent === folder) throw error;
-    return makeProbeDirectory(parent);
+    return makeProbeDirectory(parent, device);
   }
 }
 
-function probeWrite(folder: string): void {
-  const probe = makeProbeDirectory(folder);
-  try { writeFileSync(join(probe, "probe"), "1", { mode: 0o600, flag: "wx" }); }
+function probeWrite(folder: string, device: bigint): void {
+  const probe = makeProbeDirectory(folder, device);
+  try {
+    if (deviceOf(probe) !== device) throw new Error("disk probe crossed a filesystem boundary");
+    writeFileSync(join(probe, "probe"), "1", { mode: 0o600, flag: "wx" });
+  }
   finally { rmSync(probe, { recursive: true, force: true }); }
 }
 
 /** One flag on the wire, backed by the destinations that could not be written. An unrelated
  * successful write, free-space estimate or read is not evidence that a destination recovered. */
 export function createDiskFullState(notify: () => void) {
-  const pending = new Set<string>();
+  const pending = new Map<string, bigint | undefined>();
   const full = () => pending.size > 0;
-  const observe: ObserveDiskFull = (error, folder) => {
+  const observe: ObserveWrite = (error, folder) => {
     if (!isDiskFull(error)) return;
     const wasFull = full();
-    pending.add(folder);
+    if (!pending.has(folder)) {
+      let device: bigint | undefined;
+      try { device = destinationDevice(folder); } catch { /* No probe without a known device. */ }
+      pending.set(folder, device);
+    }
     if (!wasFull) notify();
   };
-  const wrote = (folder: string) => { if (pending.delete(folder) && !full()) notify(); };
+  const clear = (folder: string) => { if (pending.delete(folder) && !full()) notify(); };
+  const wrote = (folder: string) => {
+    const device = pending.get(folder);
+    if (device !== undefined && deviceOf(folder) !== device) return;
+    clear(folder);
+  };
   const recheck = () => {
-    for (const folder of pending) {
-      try { probeWrite(folder); }
+    for (const [folder, device] of pending) {
+      if (device === undefined) continue; // Only an actual destination write can prove recovery.
+      try { probeWrite(folder, device); }
       catch { continue; }
-      wrote(folder);
+      clear(folder);
     }
   };
   return {
@@ -63,17 +93,6 @@ export function createDiskFullState(notify: () => void) {
 
 type DiskFullState = ReturnType<typeof createDiskFullState>;
 
-/** For request-level fallback observation, prefer a real failing path to an inferred directory. */
-export function writeFailureFolder(error: unknown, fallback: string): string {
-  for (let depth = 0; error && typeof error === "object" && depth < 4; depth++) {
-    const source = error as NodeJS.ErrnoException & { cause?: unknown; dest?: string };
-    const path = source.dest ?? source.path;
-    if (typeof path === "string" && isAbsolute(path)) return dirname(path);
-    error = source.cause;
-  }
-  return fallback;
-}
-
 /** One atomic publication for a request that changes either or both preferences. */
 export function updateDaemonSettings(disk: DiskFullState, { auto, notify }: { auto?: boolean; notify?: boolean }): void {
   const settings = readUpdateSettings();
@@ -84,10 +103,10 @@ export function updateDaemonSettings(disk: DiskFullState, { auto, notify }: { au
 export function diskFullRefusal(op: string) {
   const message = op === "name" || op === "update-settings"
     ? "The disk is full, so this change wasn't saved. Free up space on this computer, then try again."
-    : ["status", "manager-status", "update-check", "connect-check"].includes(op)
+    : ["status", "manager-status", "service-status", "update-check", "connect-check"].includes(op)
       ? "Cotal couldn't complete this because the disk is full. Free up space on this computer, then try again."
       : "The disk is full, so Cotal can't tell whether this change was saved. Free up space on this computer, then try again.";
-  return { code: "OPERATION_FAILED" as const, message };
+  return { code: "OPERATION_FAILED" as const, message, remedy: "free up space on this computer, then run the same command again" };
 }
 
 /** Assemble the one DaemonStatus frame every surface reads, keeping the disk-full field with the

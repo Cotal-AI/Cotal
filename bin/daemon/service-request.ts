@@ -3,7 +3,8 @@ import { findMesh, isDiskFull, isMeshRegistryError, meshFile, readMeshRegistry, 
 import { join } from "node:path";
 import type { createAccountComputer } from "./account.js";
 import type { createAccountReconciler } from "./account-reconcile.js";
-import { diskFullRefusal, writeFailureFolder, type ObserveDiskFull } from "./disk-state.js";
+import { diskFullRefusal } from "./disk-state.js";
+import { writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { missingSpaceRemedy, NON_USER_AUTH_MESSAGE, NON_USER_AUTH_REMEDY } from "./guidance.js";
 import type { createHostedManagers } from "./manager.js";
 import type { DaemonRequest, ServiceConnectionResult } from "./protocol.js";
@@ -16,7 +17,7 @@ type Dependencies = {
   managers: ReturnType<typeof createHostedManagers>;
   account: ReturnType<typeof createAccountComputer>;
   reconciler: ReturnType<typeof createAccountReconciler>;
-  observeDiskFull: ObserveDiskFull;
+  observeDiskFull: ObserveWrite;
 };
 
 export async function serviceRequest({ op, space }: Request, { home, services, managers, account, reconciler, observeDiskFull }: Dependencies): Promise<ServiceConnectionResult> {
@@ -51,7 +52,7 @@ export async function serviceRequest({ op, space }: Request, { home, services, m
   const result = await run().catch((error: unknown): ServiceConnectionResult => {
     if (op === "service-status") throw error;
     if (isDiskFull(error)) {
-      observeDiskFull(error, writeFailureFolder(error, join(home, "daemon", spaceSegment(space))));
+      observeDiskFull(error, writeDirectory(error, join(home, "daemon", spaceSegment(space))));
       return { space, state: "unavailable", message: diskFullRefusal(op).message };
     }
     return { space, state: "unavailable", message: error instanceof Error ? error.message : "The connection could not be changed. Check daemon status and try again." };

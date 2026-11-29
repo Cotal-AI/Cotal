@@ -25,11 +25,12 @@ import { readManagerCleanup, writeManagerCleanup, validateManagerCleanupAuthorit
 import { repairStaleCleanup, type StaleCleanup, type StaleCleanupDeps, type StaleCleanupOutcome } from "./manager-stale-cleanup.js";
 import { processBirth } from "./lifetime.js";
 import { probeLiveness } from "@cotal-ai/workspace/liveness";
-import { diskFullRefusal, writeFailureFolder, type ObserveDiskFull } from "./disk-state.js";
-import { observeWrite } from "./write-observation.js";
+import { observeWrite, writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { plainManagerReason } from "./manager-reason.js";
 import { hostedManagerChildren, managerLogLines, safeDiagnostic } from "./manager-children.js";
 import { isManagerStartFailureCode, ManagerStartupError, managerStartupCode, type ManagerStartFailureCode } from "./manager-start-failure.js";
+
+const diskFullRestartReason = "The disk is full. Free up space on this computer so Cotal can restart the hosted Manager.";
 
 export const daemonManagerRoot = (space: string, home: string) => join(home, "daemon", spaceSegment(space), "manager");
 export const daemonManagerIntentFile = (space: string, home: string) => join(home, "daemon", spaceSegment(space), "manager-host.json");
@@ -116,7 +117,7 @@ function hostedAgentActions(home: string, live: ReadonlyMap<string, Live>) {
   };
 }
 
-type ManagerWriteObserver = { failed: ObserveDiskFull; wrote?: (folder: string) => void };
+type ManagerWriteObserver = { failed: ObserveWrite; wrote?: (folder: string) => void };
 
 function hostedLogWriter(l: Live, root: string, append: (text: string) => void, notify: () => void, writes?: ManagerWriteObserver) {
   return (text: string) => {
@@ -548,8 +549,8 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   const tryLaunch = (l: Live): Promise<HostedManager> => launch(l).catch((error: unknown) => {
     const { space } = l.view;
     if (!isDiskFull(error)) return refuse(l, (error as Error).message, `correct the cause and run \`cotal daemon setup --space ${space}\``, managerStartupCode(error));
-    l.view = { ...l.view, reason: diskFullRefusal("manager-start").message };
-    writes?.failed(error, writeFailureFolder(error, dirname(daemonManagerIntentFile(space, home))));
+    l.view = { ...l.view, reason: diskFullRestartReason };
+    writes?.failed(error, writeDirectory(error, dirname(daemonManagerIntentFile(space, home))));
     if (l.view.state !== "refused" && !l.child) schedule(l);
     throw error;
   }).finally(() => { l.starting = undefined; });
@@ -732,8 +733,8 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         }
       } catch (error) {
         last = error;
-        if (isDiskFull(error)) writes?.failed(error, writeFailureFolder(error, dirname(daemonManagerIntentFile(space, home))));
-        const reason = isDiskFull(error) ? diskFullRefusal("manager-start").message
+        if (isDiskFull(error)) writes?.failed(error, writeDirectory(error, dirname(daemonManagerIntentFile(space, home))));
+        const reason = isDiskFull(error) ? diskFullRestartReason
           : plainManagerReason(safeDiagnostic(error instanceof Error ? error.message : String(error)), "the hosted Manager did not answer status").slice(0, 1500);
         l.view = isRateLimited(error)
           ? { ...l.view, state: "starting", reason, next: `wait for the CLI connect limit to refill, then run \`cotal daemon status --space ${space}\` again` }
@@ -962,8 +963,12 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     async disconnect(space: string, options?: { account?: boolean }) {
       // A crash during child shutdown must not restore a withdrawn hosting intent.
       const intent = daemonManagerIntentFile(space, home);
+      const cleanupFile = managerCleanupFile(home, space);
+      const saveCleanup = (cleanup: Parameters<typeof writeManagerCleanup>[1]) =>
+        observeWrite(writes?.failed, dirname(cleanupFile), () => writeManagerCleanup(home, cleanup));
+      const remove = (file: string) => observeWrite(writes?.failed, dirname(file), () => rmSync(file, { force: true }));
       const hadIntent = existsSync(intent);
-      rmSync(intent, { force: true });
+      remove(intent);
       const l = live.get(space);
       if (l) {
         l.stopping = true;
@@ -983,7 +988,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         refuse(held, reason, remedy());
         if (held.view.registrationCleanup === "pending") {
           held.view = { ...held.view, state: "stopped", pid: undefined };
-          rmSync(refusalFile(space), { force: true });
+          remove(refusalFile(space));
         }
         throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", reason, command(remedy()));
       };
@@ -1009,7 +1014,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         if (cleanup.instanceId !== instanceId) return incomplete("Manager cleanup identity differs from its recorded instance");
         if (cleanup.phase === "unknown") return incomplete("Manager registration removal is unconfirmed; no automatic request was repeated");
         cleanup = { ...cleanup, phase: "pending" };
-        writeManagerCleanup(home, cleanup);
+        saveCleanup(cleanup);
         held.view = { ...held.view, state: "stopped", registrationCleanup: "pending" };
         try { validateManagerCleanupAuthority(cleanup); }
         catch { return incomplete("Manager registration cleanup is pending; its original authority is unavailable or changed"); }
@@ -1018,7 +1023,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         const deregister = provider.deregisterEndpoint.bind(provider);
         const request = { v: 1, kind: "endpoint-deregister", space, endpoint: "manager", instanceId } as const;
         // A process death or lost response after this write is an unknown outcome on restart.
-        writeManagerCleanup(home, { ...cleanup, phase: "unknown" });
+        saveCleanup({ ...cleanup, phase: "unknown" });
         held.view = { ...held.view, registrationCleanup: "unknown" };
         refuse(held, "Manager registration removal is unconfirmed", remedy());
         let result;
@@ -1028,28 +1033,28 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
           })), request);
         } catch (error) {
           if (isCommandFailure(error) && error.outcome === "refused") {
-            writeManagerCleanup(home, { ...cleanup, phase: "pending" });
+            saveCleanup({ ...cleanup, phase: "pending" });
             held.view = { ...held.view, registrationCleanup: "pending" };
           }
           return incomplete(`Manager registration is left behind; guarded removal did not confirm its deletion: ${safeDiagnostic(error instanceof Error ? error.message : String(error)).slice(0, 400)}`);
         }
         if (result.state === "unknown") return incomplete(`Manager registration removal is unconfirmed: ${result.condition}; no automatic request will be repeated`);
         if (result.state !== "removed" && result.condition !== "not-registered") {
-          writeManagerCleanup(home, { ...cleanup, phase: "pending" });
+          saveCleanup({ ...cleanup, phase: "pending" });
           held.view = { ...held.view, registrationCleanup: "pending" };
           incomplete(`Manager registration is left behind; guarded removal refused: ${result.condition}`);
         }
-        rmSync(managerCleanupFile(home, space), { force: true });
+        remove(cleanupFile);
         held.view = { ...held.view, registrationCleanup: undefined };
       }
       held.view = { ...held.view, state: "stopped", pid: undefined, reason: undefined, lastRefusal: undefined, next: options?.account ? "enable this space for this computer in the dashboard to host its Manager again" : `run \`cotal daemon setup --space ${space}\` to host its Manager again` };
       held.agents = undefined; held.startupFailure = undefined;
-      rmSync(refusalFile(space), { force: true });
+      remove(refusalFile(space));
       notify();
     },
     async resume() {
       const recordRefusal = (space: string, error: unknown, code = managerStartupCode(error)) => {
-        if (isDiskFull(error)) return writes?.failed(error, writeFailureFolder(error, dirname(daemonManagerIntentFile(space, home))));
+        if (isDiskFull(error)) return writes?.failed(error, writeDirectory(error, dirname(daemonManagerIntentFile(space, home))));
         const reason = safeDiagnostic(`could not resume hosted Manager: ${error instanceof Error ? error.message : String(error)}`).slice(0, 1500);
         // Keep the original records intact for diagnosis, and trust only the directory's identity.
         live.set(space, { view: { space, state: "refused", restarts: 0, reason, lastRefusal: reason, next: `inspect the hosted Manager records in ${join(home, "daemon", spaceSegment(space))}, then run \`cotal daemon setup --space ${space}\`` }, stopping: false, failures: 0, startupFailure: code });

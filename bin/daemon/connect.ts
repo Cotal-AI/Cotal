@@ -23,7 +23,8 @@ import { claimIdentityRecord, codeSpan, findMesh, findPreparedSpace, hasUserAuth
 import { fetchIdpJwt, IdpSessionRejectedError, IdpUnreachableError, loadIdpSession } from "@cotal-ai/auth";
 import type { ConnectCheckResult } from "./protocol.js";
 import { daemonCommandCopy, NON_USER_AUTH_MESSAGE, NON_USER_AUTH_REMEDY } from "./guidance.js";
-import { diskFullRefusal, type ObserveDiskFull } from "./disk-state.js";
+import { diskFullRefusal } from "./disk-state.js";
+import type { ObserveWrite } from "./write-observation.js";
 
 /** The service name the daemon proposes for itself. Single-label names are reserved for reference
  *  endpoints and a third-party name must be reverse-DNS, so this is the reverse-DNS of cotal.ai.
@@ -83,7 +84,7 @@ const SENTENCE = {
 
 /** Check readiness for `space`. `home` is the machine home where the stock session and the daemon's
  *  own state live. */
-export async function connectCheck(space: string, home: string = homeCotalDir(), signal?: AbortSignal, observeRefusal?: (cause: "sign-in-required" | "permission-denied") => void, observe?: ObserveDiskFull): Promise<ConnectCheckResult> {
+export async function connectCheck(space: string, home: string = homeCotalDir(), signal?: AbortSignal, observeRefusal?: (cause: "sign-in-required" | "permission-denied") => void, observe?: ObserveWrite): Promise<ConnectCheckResult> {
   signal?.throwIfAborted();
   const entry = findMesh(space);
   if (!entry) {

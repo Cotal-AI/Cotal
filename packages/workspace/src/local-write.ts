@@ -1,6 +1,13 @@
 import { constants } from "node:os";
 import { CommandFailure } from "./output.js";
 
+function nativeWriteCode(error: unknown): string | undefined {
+  const native = error as NodeJS.ErrnoException | null;
+  // libuv may omit EDQUOT from its symbolic error table. On POSIX it still preserves -errno.
+  const quota = constants.errno.EDQUOT;
+  return process.platform !== "win32" && typeof quota === "number" && native?.errno === -quota ? "EDQUOT" : native?.code;
+}
+
 /** Whether a failed write or read reports that the destination filesystem is out of space:
  *  ENOSPC, or EDQUOT including the raw POSIX errno libuv can leave unclassified on some
  *  platforms. One classification for every surface that must say "Disk full". A wrapped
@@ -9,10 +16,7 @@ import { CommandFailure } from "./output.js";
 export function isDiskFull(error: unknown): boolean {
   const codes: unknown[] = [];
   for (let seen: unknown = error, depth = 0; seen !== null && seen !== undefined && typeof seen === "object" && depth < 2; seen = (seen as { cause?: unknown }).cause, depth++) {
-    const native = seen as NodeJS.ErrnoException | { native?: { code?: unknown } } | null;
-    const quota = constants.errno.EDQUOT;
-    if (process.platform !== "win32" && typeof quota === "number" && (native as NodeJS.ErrnoException)?.errno === -quota) return true;
-    codes.push((native as NodeJS.ErrnoException)?.code, (native as { native?: { code?: unknown } })?.native?.code);
+    codes.push(nativeWriteCode(seen), (seen as { native?: { code?: unknown } }).native?.code);
   }
   return codes.some(code => code === "ENOSPC" || code === "EDQUOT");
 }
@@ -20,10 +24,7 @@ export function isDiskFull(error: unknown): boolean {
 /** Report a failed local save at its destination, keeping storage errors separate from bad input.
  *  Call only where the requested save is known not to have completed. Unrecognized errors propagate. */
 export function localWriteFailure(error: unknown, path: string, target: object = {}): CommandFailure {
-  const native = error as NodeJS.ErrnoException | null;
-  // libuv may omit EDQUOT from its symbolic error table. On POSIX it still preserves -errno.
-  const quota = constants.errno.EDQUOT;
-  const code = process.platform !== "win32" && typeof quota === "number" && native?.errno === -quota ? "EDQUOT" : native?.code;
+  const code = nativeWriteCode(error);
   const reasons: Record<string, { reason: string; remedy: string }> = {
     ENOSPC: { reason: "no space left on the device", remedy: "free space on the destination's filesystem, then retry" },
     EDQUOT: { reason: "the disk quota was exceeded", remedy: "free space or raise the disk quota, then retry" },

@@ -26,7 +26,8 @@ import { claimIdentityRecord, codeSpan, findMesh, FsSecretStore, homeCotalDir, i
 import { ACCOUNT_MISMATCH_MESSAGE, connectCheck, DAEMON_ENDPOINT, readDaemonServiceIdentity } from "./connect.js";
 import type { RegisterResult } from "./protocol.js";
 import { daemonCommandCopy } from "./guidance.js";
-import { diskFullRefusal, type ObserveDiskFull } from "./disk-state.js";
+import { diskFullRefusal } from "./disk-state.js";
+import type { ObserveWrite } from "./write-observation.js";
 
 /** The daemon's existing void liveness contract. It reports no machine metadata or vitals.
  *  It is ephemeral, untargeted and ungoverned, the shape the service door admits. */
@@ -99,7 +100,7 @@ const registerBody = (space: string, identity: { accountPublicKey: string; endpo
   registration: DAEMON_REGISTRATION, expected: { state: "unregistered" as const },
 });
 
-export async function registerDaemon(space: string, home: string = homeCotalDir(), signal?: AbortSignal, observe?: ObserveDiskFull): Promise<RegisterResult> {
+export async function registerDaemon(space: string, home: string = homeCotalDir(), signal?: AbortSignal, observe?: ObserveWrite): Promise<RegisterResult> {
   const sent = await sendRegister(space, home, signal, observe);
   return "outcome" in sent ? sent : registerAnswer(sent.result, sent.ids);
 }
@@ -145,7 +146,7 @@ async function renewalWitness(space: string, home: string): Promise<ServiceRegis
 
 /** Use a stored service proof before considering human sign-in. Without renewal material, replay
  *  the persisted register request unchanged. Neither path mints a new registration request. */
-export async function daemonWitness(space: string, home: string = homeCotalDir(), signal?: AbortSignal, observe?: ObserveDiskFull): Promise<{ witness: ServiceRegistrationWitness } | RegisterResult> {
+export async function daemonWitness(space: string, home: string = homeCotalDir(), signal?: AbortSignal, observe?: ObserveWrite): Promise<{ witness: ServiceRegistrationWitness } | RegisterResult> {
   let witness: ServiceRegistrationWitness | undefined;
   try { witness = await renewalWitness(space, home); } catch {
     return { outcome: "local-state-error", space, message: "the daemon could not use its local service records; restore the original identity, registration and renewal records before retrying" };
@@ -173,7 +174,7 @@ export async function daemonWitness(space: string, home: string = homeCotalDir()
   return registerAnswer(sent.result, sent.ids);
 }
 
-async function sendRegister(space: string, home: string, signal?: AbortSignal, observe?: ObserveDiskFull): Promise<RegisterResult | { result: ServiceAuthorityResult; ids: Ids }> {
+async function sendRegister(space: string, home: string, signal?: AbortSignal, observe?: ObserveWrite): Promise<RegisterResult | { result: ServiceAuthorityResult; ids: Ids }> {
   const ready = await connectCheck(space, home, signal, undefined, observe);
   signal?.throwIfAborted();
   if (ready.outcome !== "ready-to-register") return ready;

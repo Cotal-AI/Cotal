@@ -4,7 +4,7 @@ export type ObserveWrite = (error: unknown, directory: string) => void;
 
 /** For operations spanning multiple records, prefer the failed syscall's destination. */
 export function writeDirectory(error: unknown, fallback: string): string {
-  for (let e = error, depth = 0; e && typeof e === "object" && depth < 2; depth++) {
+  for (let e = error, depth = 0; e && typeof e === "object" && depth < 4; depth++) {
     const { dest, path, cause } = e as { dest?: unknown; path?: unknown; cause?: unknown };
     const target = dest ?? path;
     if (typeof target === "string" && isAbsolute(target)) return dirname(target);
