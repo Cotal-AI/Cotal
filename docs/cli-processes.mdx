@@ -1711,7 +1711,7 @@ look up the space's host) or `SPACE_UNREACHABLE` (it can, and the space does not
 answer or saved register request, a space that is not registered locally reports `NOT_REGISTERED`
 (`TARGET_NOT_FOUND`). Check the name or use the suggested `cotal daemon spaces` command to read the same daemon's registry without refreshing it. A registered
 user-auth space without a request reports `NOT_REQUESTED` (`TARGET_NOT_FOUND`), including after a
-restart. A registered static-auth or open space instead
+restart. If the stored registration request cannot be read or parsed, the machine service reports a local state error. Restore the original record before retrying. A registered static-auth or open space instead
 reports `UNSUPPORTED` and points to `cotal up`. `service-disconnect` clears any old daemon hosting
 refusal for that space without stopping its local stack or recommending setup again.
 A saved request alone reports `disconnected`;

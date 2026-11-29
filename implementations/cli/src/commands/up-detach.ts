@@ -340,7 +340,8 @@ function exitedBeforeReady(l: { child: ChildProcess; executable: NatsServer; ser
 /** The next step for a listener that exited before it answered: read its output, then fix a
  *  nats-server found on PATH or take it off PATH, and start again. */
 export function listenerExitRemedy(executable: NatsServer, log: string): string {
-  return executable.source === "path" ? `read ${log}, then fix ${executable.path} or take it off PATH so cotal uses its bundled nats-server, and run \`cotal up\` again` : `read ${log}, then run \`cotal up\` again`;
+  const fix = executable.source === "path" ? `, then fix ${executable.path} or take it off PATH so cotal uses its bundled nats-server` : "";
+  return `read ${log}${fix}, then repeat the original \`cotal up\` command with all its options`;
 }
 
 /**
