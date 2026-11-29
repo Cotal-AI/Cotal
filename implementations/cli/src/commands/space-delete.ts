@@ -27,7 +27,7 @@ function scopedDeletionStream(space: string, name: string): boolean {
 
 function pluginDeletionFailure(error: unknown, space: string, streams: readonly string[], action: string): CommandFailure | undefined {
   const denied = (cause: unknown) => cause instanceof PermissionViolationError
-    || (cause instanceof JetStreamApiError && cause.api_error.code === 403)
+    || (cause instanceof JetStreamApiError && cause.status === 403)
     || (cause instanceof CommandFailure && (cause.code === "AUTH_REQUIRED" || cause.code === "PERMISSION_DENIED"));
   if (!denied(error) && !(error instanceof Error && denied(error.cause))) return undefined;
   const plugin = spacePluginStreams(space).find((name) => streams.includes(name));
