@@ -495,6 +495,13 @@ export class ManagerBoot {
     // rides the serve grant's epoch + the family-staged session-ledger cred), on its own standing
     // connection disjoint from both the serve and goal-writer creds.
     await this.parts.servePlane.startSessionPlane();
+    if (this.remoteAuthority?.delegatedRecovery && this.config.execution === "runtime") {
+      this.state.delegatedRecoveryReady = await this.parts.preservation.adoptDelegatedAgents().catch((error) => {
+        console.error(`! delegated recovery could not finish: ${rejectionText(error)}. New launches remain held.`);
+        return false;
+      });
+      if (!this.state.delegatedRecoveryReady || this.staticLifecycle.stopping) return;
+    }
     // Reconcile any accepted-but-unterminal goals inherited from a predecessor
     // BEFORE spawn-as-action begins accepting (the goalReconcileDone gate) — a fresh incarnation
     // never drops a goal a dead predecessor accepted. Never fatal; the gate opens either way.

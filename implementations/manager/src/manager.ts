@@ -295,8 +295,10 @@ export interface ManagerOptions {
     /** Host-owned execution of one admitted delegated user intent (SPEC 13.16). Absent: a delegated
      * spawn and a delegated retirement are refused before any request. */
     executeDelegatedUserIntent?: (
-      execute: import("@cotal-ai/core").RemoteDelegatedUserIntentExecutionRequest["execute"] & { intentId: string },
-    ) => Promise<import("@cotal-ai/core").RemoteDelegatedUserIntentExecutionResult>;
+      execute: import("@cotal-ai/core").RemoteDelegatedUserIntentExecutionRequest["execute"] & { intentId: string; recoveryPlan?: import("./delegated-recovery.js").DelegatedLaunchPlan },
+    ) => Promise<import("@cotal-ai/core").RemoteDelegatedUserIntentExecutionResult & { recoveryIntentRevision?: number }>;
+    /** Opt in to the host's fenced delegated recovery protocol for this assignment. */
+    delegatedRecovery?: import("./delegated-recovery.js").DelegatedRecoveryHost;
   };
 }
 
@@ -917,7 +919,6 @@ export class Manager {
   protected executionRefusal(): string {
     return EXECUTION_NONE_REFUSAL;
   }
-
   /** A defensive last barrier, not a substitute Runtime. Entry admission runs before effects. */
   protected get requiredRuntime(): Runtime {
     if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal());
@@ -1092,8 +1093,6 @@ export class Manager {
   protected executionRecordPath(instanceId: string): string {
     return join(this.config.workspaceRoot, ".cotal", `manager-execution.${spaceKey(this.config.space)}.${instanceId}.json`);
   }
-
-
   /** The delivery shard whose lease names the process that reloads the standing credentials.
    *  Delivery is single-shard today and the endpoint's own responder reads row 0; naming it here
    *  keeps the manager's binding check and that reply arguing about the same row. */
@@ -1190,8 +1189,6 @@ export class Manager {
 
   /** {@link Preservation.isProcessBoundSeat}. */
   protected isProcessBoundSeat(...args: Parameters<Preservation["isProcessBoundSeat"]>): ReturnType<Preservation["isProcessBoundSeat"]> { return this.preservationComponent.isProcessBoundSeat(...args); }
-
-
 
   private async stopRetainedAgentsOnExit(): Promise<void> {
     const managed = [...this.agents.values()];
@@ -1718,7 +1715,7 @@ export class Manager {
    *  file with the recorded digest. */
   protected inlineSnapshotChange(a: ManagedAgent): string | undefined {
     const source = a.launch.source;
-    if (source.kind !== "inline") return undefined;
+    if (source?.kind !== "inline") return undefined;
     const path = resolve(inlineSnapshotPath(this.config.workspaceRoot, a.lifecycleUid));
     if (resolve(source.configPath) !== path)
       return `its recorded inline persona snapshot ${source.configPath} is not this lifecycle's snapshot path`;
@@ -1798,6 +1795,8 @@ export class Manager {
    *  ledger (own-children despawn + reap-on-parent-exit). */
   async startAgent(opts: StartAgentOpts, spawner?: string, hooks?: SpawnHooks, authenticatedCaller?: EpCaller): Promise<ControlReply> {
     if (this.execution === "none") return { ok: false, error: this.executionRefusal() };
+    if (this.config.remoteAuthority?.delegatedRecovery && !this.startState.delegatedRecoveryReady)
+      return { ok: false, code: "unavailable", error: "the manager has not completed delegated agent recovery; new launches are held" };
     const release = this.beginLifecycle();
     if (!release) return { ok: false, error: this.maintenanceError() };
     try {

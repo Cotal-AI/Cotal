@@ -39,7 +39,9 @@ const rejects = async (name: string, fn: () => Promise<unknown> | unknown, msgPa
 const dir = mkdtempSync(join(tmpdir(), "cotal-secret-store-"));
 try {
   const store = new FsSecretStore(dir);
+  check("looking for retained store identity does not initialize it", store.existingIdentity() === undefined && !existsSync(join(dir, "store.id")));
   check("direct filesystem store declares its exact store root", store.identity.kind === "fs" && store.identity.root === resolve(dir));
+  check("looking up retained store identity returns the initialized identity", JSON.stringify(store.existingIdentity()) === JSON.stringify(store.identity));
 
   // Roundtrip + layout
   check("absent key → undefined", (await store.get("delivery.creds")) === undefined);

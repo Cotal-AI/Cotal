@@ -268,9 +268,11 @@ export class PreservedResume {
             return { mode: "static" as const, id: principal.actor, lifecycleUid: a.lifecycleUid, credential: { kind: "file" as const, path: files.creds, sha256: this.parts.preservation.fileDigestOrEmpty(files.creds) }, ...(a.issued ? { issued: a.issued } : {}) };
           })()
         : { mode: "open", id: principal.actor, lifecycleUid: a.lifecycleUid };
-    const dependencies = [a.launch.source.configPath];
-    if (a.launch.source.kind === "manifest" && a.launch.source.runId)
-      dependencies.unshift(join(this.config.workspaceRoot, ".cotal", "run", `${a.launch.source.runId}.json`));
+    const { source, cwd } = a.launch;
+    if (!source || !cwd) throw new Error("the retained agent has no local launch form");
+    const dependencies = [source.configPath];
+    if (source.kind === "manifest" && source.runId)
+      dependencies.unshift(join(this.config.workspaceRoot, ".cotal", "run", `${source.runId}.json`));
     return structuredClone({
       space: this.config.space,
       name: a.name,
@@ -280,8 +282,8 @@ export class PreservedResume {
       launch: {
         connector: a.agent,
         runtime: a.handle.kind,
-        cwd: a.launch.cwd,
-        source: a.launch.source,
+        cwd,
+        source,
         model: a.launch.model,
         variant: a.launch.variant,
         ...(a.launch.modes ? { modes: a.launch.modes } : {}),
@@ -1221,7 +1223,9 @@ export class PreservedResume {
       if (asked !== undefined && managed.launch.sessionId !== asked)
         throw new Error(`continuity: exact asked for session ${asked}, the connector bound ${managed.launch.sessionId}`);
       if (prepared.exact) {
-        managed.continuity = { space: this.config.space, name: managed.name, connector: managed.agent, cwd: managed.launch.cwd };
+        const cwd = managed.launch.cwd;
+        if (!cwd) throw new Error("continuity: exact requires the original working directory");
+        managed.continuity = { space: this.config.space, name: managed.name, connector: managed.agent, cwd };
         this.recordContinuity(managed, managed.launch.sessionId);
       }
       return undefined;

@@ -1,8 +1,9 @@
-import { EpEnvelopeError, principalKey, rejectionText, STANDING_RENEWABLE_TTL_SEC } from "@cotal-ai/core";
+import { EpEnvelopeError, managedRetirementOpId, principalKey, rejectionText, STANDING_RENEWABLE_TTL_SEC } from "@cotal-ai/core";
 import type { CotalEndpoint } from "@cotal-ai/core";
 import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { credRenewIntervalMs } from "./credential-renewal.js";
+import { recoverDelegatedAgents } from "./delegated-recovery.js";
 import { optInLaunchFields } from "./harness-resolution.js";
 import { inlineSnapshotPath } from "./launch.js";
 import { withTimeout } from "./manager-timeout.js";
@@ -42,6 +43,8 @@ export interface PreservationDeps {
   executionRefusal: (...args: Parameters<Manager["executionRefusal"]>) => ReturnType<Manager["executionRefusal"]>;
   fileDigest: (...args: Parameters<Manager["fileDigest"]>) => ReturnType<Manager["fileDigest"]>;
   logSeatReaped: (...args: Parameters<Manager["logSeatReaped"]>) => ReturnType<Manager["logSeatReaped"]>;
+  loadSeatRuntime: (...args: Parameters<Manager["loadSeatRuntime"]>) => ReturnType<Manager["loadSeatRuntime"]>;
+  retirement: () => Manager["retirement"];
   onAgentExit: (...args: Parameters<Manager["onAgentExit"]>) => ReturnType<Manager["onAgentExit"]>;
   recordContinuityAtStop: (...args: Parameters<Manager["recordContinuityAtStop"]>) => ReturnType<Manager["recordContinuityAtStop"]>;
   renewDaemonCreds: (...args: Parameters<Manager["renewDaemonCreds"]>) => ReturnType<Manager["renewDaemonCreds"]>;
@@ -82,6 +85,8 @@ export function preservationDeps(m: Manager): PreservationDeps {
     executionRefusal: (...args) => m["executionRefusal"](...args),
     fileDigest: (...args) => m["fileDigest"](...args),
     logSeatReaped: (...args) => m["logSeatReaped"](...args),
+    loadSeatRuntime: (...args) => m["loadSeatRuntime"](...args),
+    retirement: () => m["retirement"],
     onAgentExit: (...args) => m["onAgentExit"](...args),
     recordContinuityAtStop: (...args) => m["recordContinuityAtStop"](...args),
     renewDaemonCreds: (...args) => m["renewDaemonCreds"](...args),
@@ -487,7 +492,7 @@ export class Preservation {
     await Promise.allSettled(
       managed.filter((a) => !a.suppressCleanup).map((a) => {
         // Retired here on every mesh, the open mesh included, which runs no teardown of its own.
-        const settled = a.launch.source.kind !== "inline" || this.dropInlineSnapshot(a.name, a.lifecycleUid);
+        const settled = a.launch.source?.kind !== "inline" || this.dropInlineSnapshot(a.name, a.lifecycleUid);
         return this.deprovision({ ...this.parts.seatStop.teardownTarget(a), ...(settled ? { snapshotSettled: true as const } : {}) }).catch((e) => console.error(`deprovision ${a.name} (${a.id}) on shutdown: ${rejectionText(e)}`));
       }),
     );
@@ -522,6 +527,12 @@ export class Preservation {
     const failures: string[] = [];
     const stop: ManagedAgent[] = [];
     for (const a of [...this.agents.values()]) {
+      if (a.delegated && a.handedOff && this.config.remoteAuthority?.delegatedRecovery) {
+        // The host already retained the launch descriptor and proof before provider dispatch.
+        a.suppressCleanup = true;
+        this.agents.delete(a.name);
+        continue;
+      }
       if (this.hasHeldSeatRecord(a)) continue;
       if (this.isProcessBoundSeat(a)) {
         stop.push(a);
@@ -582,6 +593,19 @@ export class Preservation {
         else console.error(`! ${name}: the released seat was not adopted: ${rejectionText(e)}`);
       }
     }
+  }
+
+  async adoptDelegatedAgents(): Promise<boolean> {
+    return recoverDelegatedAgents(this.config, {
+      runtime: async (kind) => { await this.deps.loadSeatRuntime(kind); return this.runtimeFor(kind); },
+      occupied: (name) => this.agents.has(name) || this.deps.retirement().held(name) !== undefined,
+      bind: (agent) => { this.agents.set(agent.name, agent); this.watchExit(agent); },
+      hold: ({ owner, actor, lifecycleUid }, detail) => {
+        if (this.agents.has(actor) || this.deps.retirement().held(actor)) return;
+        this.deps.retirement().hold(actor, { owner, actor, opId: managedRetirementOpId(lifecycleUid), startedAt: Date.now(), lastError: detail,
+          target: { id: principalKey(owner, actor).key, name: actor, lifecycleUid, userOwner: owner, delegated: true } });
+      },
+    });
   }
 
   private async adoptReleasedSeat(name: string): Promise<void> {

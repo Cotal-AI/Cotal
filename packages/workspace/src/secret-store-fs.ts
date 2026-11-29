@@ -78,7 +78,16 @@ export class FsSecretStore implements SecretStore {
    *  name one store by it alone (#2580). The id is random and lives inside the store, so only the
    *  same directory carries it. It is written the first time a process names this store or puts a key. */
   get identity(): SecretStoreIdentity {
-    const vetted = this.idFile();
+    return this.readIdentity(this.idFile());
+  }
+
+  /** Read the identity of an initialized store without creating an identity for a missing store. */
+  existingIdentity(): SecretStoreIdentity | undefined {
+    const vetted = idFileStat(this.idPath);
+    return vetted && this.readIdentity(vetted);
+  }
+
+  private readIdentity(vetted: BigIntStats): SecretStoreIdentity {
     const fd = openSync(this.idPath, "r");
     try {
       // The name can be replaced between lstat and open, so only the file lstat vetted is read.

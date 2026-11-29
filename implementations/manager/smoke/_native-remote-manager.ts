@@ -8,6 +8,7 @@ export async function nativeRemoteManager(args: {
   execution: "runtime" | "none";
   runtime?: string;
   ManagerClass?: typeof Manager;
+  configureRemote?: (remote: NonNullable<ManagerOptions["remoteAuthority"]>, context: { epoch: number; state: ReturnType<typeof r.loadOrCreateRemoteManagerIdentity>; registrationProof: string }) => void;
   call: (request: any) => Promise<any>;
 }) {
   const state = r.loadOrCreateRemoteManagerIdentity(args.root, args.space);
@@ -39,6 +40,7 @@ export async function nativeRemoteManager(args: {
     scanGoalIndex: async () => { const q = r.remoteManagerGoalIndexScanRequest(state, "cli", proof, epoch); return r.remoteManagerGoalIndexEntries(await args.call(q), q, owner); },
     ...(args.execution === "runtime" ? { runHosting: r.remoteRunHosting({ state, owner, registrationProof: proof, accountPublicKey: standing.accountPublicKey, processEpoch: epoch, requestRunAdmission: args.call, requestRunSubmission: args.call, requestRunAttempt: args.call, requestRunRevoke: args.call, call: args.call }) } : {}),
   };
+  args.configureRemote?.(remote, { epoch, state, registrationProof: proof });
   const ManagerClass = args.ManagerClass ?? Manager;
   const manager = new ManagerClass({ space: args.space, servers: args.servers, workspaceRoot: args.root, execution: args.execution,
     ...(args.execution === "none" ? { pooled: true } : { runtime: args.runtime ?? "pty" }), remoteAuthority: remote });

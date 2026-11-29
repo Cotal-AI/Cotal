@@ -5,6 +5,7 @@ import { agentFilePath, chatStream, checkEventStartup, controlReplyFromThrown, c
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, isTrustedProject, materializeSecretToFile, mergeLaunchOptions, retainConnectorSeat } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
 import { CHAT_ALIAS_PREFIX } from "./chat-session.js";
+import { delegatedLaunchPlan } from "./delegated-recovery.js";
 import { readContinuityAssignment, writeInlineSnapshot } from "./launch.js";
 import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
@@ -143,6 +144,8 @@ export class SeatStart {
    *  before enrollment, and named rather than dropped. */
   private delegatedRefusal(runtime: Runtime, opts: StartAgentOpts, hostFields: ReturnType<Manager["hostLaunchFields"]>): string | undefined {
     const delegatedBy = `runtime "${runtime.kind}" starts seats outside this host`;
+    if (opts.delegatedIntent && this.remoteAuthority?.delegatedRecovery && !runtime.rebindDelegated)
+      return "delegated recovery requires a runtime that can rebind the original child";
     if (!this.remoteAuthority?.enrollManagedAgent)
       return `${delegatedBy}, which needs a host that enrolls managed agents (remoteAuthority.enrollManagedAgent); a delegated seat has no local grant path`;
     try {
@@ -158,6 +161,14 @@ export class SeatStart {
     if (shared.length)
       return `${delegatedBy}, so it cannot share MCP servers that run on this host (${shared.join(", ")}); pass --share-tools none`;
     return undefined;
+  }
+
+  private prepareDelegatedRecovery(opts: StartAgentOpts, runtime: Runtime, launch: { agent: string; events: boolean; model?: string; variant?: string }, configPath: string | undefined, inlineBody: string | undefined) {
+    if (!opts.delegatedIntent || !this.remoteAuthority?.delegatedRecovery) return {};
+    const persona = configPath === undefined ? undefined : readFileSync(configPath, "utf8");
+    const { agent, events, model, variant } = launch;
+    return { persona, plan: delegatedLaunchPlan(this.config, runtime.kind,
+      { agent, events, ...(model !== undefined ? { model } : {}), ...(variant !== undefined ? { variant } : {}) }, persona ?? inlineBody ?? "") };
   }
 
   async startActive(opts: StartAgentOpts, spawner?: string, hooks?: SpawnHooks, authenticatedCaller?: EpCaller): Promise<ControlReply> {
@@ -185,6 +196,7 @@ export class SeatStart {
     if (opts.delegatedIntent) {
       if (!this.remoteAuthority?.executeDelegatedUserIntent)
         return { ok: false, error: `"${opts.name}" names a delegated user intent, and this manager has no host execution for one` };
+      if (this.remoteAuthority.delegatedRecovery && !runtime.spawnDelegated) return { ok: false, code: "failed-precondition", error: "delegated recovery requires a runtime that starts the child outside the manager" };
       if (opts.supervise) return { ok: false, error: `"${opts.name}" names a delegated user intent, and a delegated agent is never restarted (SPEC 13.16)` };
       // A delegated launch's spawner is the user's principal, never the composition root's call.
       spawner = opts.delegatedIntent.parent;
@@ -762,6 +774,7 @@ export class SeatStart {
       let userLaunch: UserAuthLaunch | undefined;
       let userOwner: string | undefined;
       let enrolled: ProvisionedUserAgent["enrolled"];
+      const recovery = this.prepareDelegatedRecovery(opts, runtime, { agent, events, model, variant }, configPath, def?.persona);
       if (this.userMode) {
         const prep = await this.provisionUserAgent(name, {
           eventPayloads,
@@ -776,6 +789,7 @@ export class SeatStart {
           lifecycleUid,
           enrollmentCaller: authenticatedCaller ? { owner: authenticatedCaller.owner, actor: authenticatedCaller.actor } : undefined,
           delegatedIntent: opts.delegatedIntent,
+          delegatedRecoveryPlan: recovery.plan,
           ...(opts.served !== undefined ? { spawnRequest: this.userProvision.servedSpawnRequest(opts.served, authenticatedCaller) } : {}),
           // Hold the name at the UID the host enrolled for the intent's user before any later local
           // step runs, so no later failure, its refusal included, releases a lifecycle that only that
@@ -949,7 +963,7 @@ export class SeatStart {
         this.delegatedLaunched.add(lifecycleUid);
         const holder = retainConnectorSeat(this.managerInstanceId, name);
         handle = runtime.spawnDelegated(
-          { agent, persona: readFileSync(configPath, "utf8"), managerInstanceId: this.managerInstanceId, role, model, variant, prompt, launchOptions: launchOptions as Record<string, string> | undefined, events, eventPayloads },
+          { agent, persona: recovery.persona ?? readFileSync(configPath, "utf8"), managerInstanceId: this.managerInstanceId, role, model, variant, prompt, launchOptions: launchOptions as Record<string, string> | undefined, events, eventPayloads },
           handoff,
         );
         watchConnectorHolder(handle, holder);

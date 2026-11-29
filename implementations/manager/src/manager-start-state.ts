@@ -10,4 +10,5 @@ export interface ManagerStartState {
   userMode: boolean;
   /** This manager's persisted instance id, restored or minted at start (or the remote authority's). */
   managerInstanceId?: string;
+  delegatedRecoveryReady?: boolean;
 }

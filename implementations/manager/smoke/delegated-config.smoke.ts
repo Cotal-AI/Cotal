@@ -1,6 +1,7 @@
 // Public-door containment of explicit persona config paths on delegated execution.
 import * as core from "../../../packages/core/dist/index.js";
 import * as auth from "../../auth/dist/index.js";
+import { delegatedRestartSmoke } from "./_delegated-restart.js";
 // Issued spawn-only views exercise every public persona-config door through a real broker.
 // Observers delegate filesystem calls unchanged and count only the caller-selected paths.
 const assert: typeof import("node:assert/strict") = (await import("node:assert/strict")).default;
@@ -203,6 +204,10 @@ try {
   } finally {
     for (const restore of restorers.reverse()) restore();
     syncBuiltinESMExports();
+  }
+  if (process.platform === "linux") {
+    await delegatedRestartSmoke({ space: a.space, servers: fx.servers, root: join(fx.dir, "restart"), exchangeUrl: service.publicUrl!, origin, token });
+    cell("a sparing Manager restart rebinds running and paused delegated agents and holds unverified children", true);
   }
 } catch (error) {
   failed++; console.log(`FAIL fixture: ${(error as Error).message}`);

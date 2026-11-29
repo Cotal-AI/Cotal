@@ -315,7 +315,9 @@ export class SessionRecovery {
         if (this.deps.agentFor(a.name) !== a || a.terminalizing || this.deps.maintenanceState() !== "active") return;
         const connector = await this.deps.resolveConnector(a.agent);
         if (this.deps.agentFor(a.name) !== a || a.terminalizing || this.deps.maintenanceState() !== "active") return;
-        const unavailable = connector.launchUnavailable?.({ cwd: a.launch.cwd });
+        const cwd = a.launch.cwd;
+        if (!cwd) throw new Error("the managed agent has no local working directory");
+        const unavailable = connector.launchUnavailable?.({ cwd });
         if (unavailable !== undefined) throw new Error(unavailable);
         await this.parts.connectorInventory.refreshConnectors(connector.name, true);
         if (this.deps.agentFor(a.name) !== a || a.terminalizing || this.deps.maintenanceState() !== "active") return;
@@ -343,7 +345,7 @@ export class SessionRecovery {
           discardLaunchArtifacts(spec.artifacts); // No spawn was attempted, so no child can use them.
           return;
         }
-        const handle = await this.deps.spawnCustodied(runtime, a.name, spec, a.launch.cwd, custody);
+        const handle = await this.deps.spawnCustodied(runtime, a.name, spec, cwd, custody);
         replacement = handle;
         restart.sessionStatePath = spec.sessionStatePath ?? restart.sessionStatePath;
         if (continueSession !== undefined) {

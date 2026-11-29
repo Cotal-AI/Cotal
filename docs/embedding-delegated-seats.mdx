@@ -63,8 +63,8 @@ binds an identifier to the key; one derived from the key or found by name or lis
 or adopted, and while the response is unknown the launch stays held. Every stop, the reap of a child
 whose parent exited and `Manager.stop({ withAgents: true })` included, runs `prepareAgentRetirement`
 for the UID-exact target, then `stop()` on the handle `spawnDelegated` returned, then the terminal
-barrier. `preparePreservation` refuses a cut that holds a delegated seat, and a `Manager.stop()` after
-a refused cut retires the seat through the same steps. After the manager is gone
+barrier. `preparePreservation` refuses a cut that holds a delegated seat. The default `Manager.stop()`
+leaves a recoverable child with its host and does not stop or wake it. After the manager is gone
 the host runs the same steps, makes the same fenced close by `managedRuntimeKey`, and finishes at
 `MANAGED_RETIRE_PATH`. Supply `spawnDelegated` only from a runtime whose host can make that fenced
 close without the manager. The enrollment redeem
@@ -75,18 +75,27 @@ mint one for a manager-enrolled lifecycle because it holds only the digest.
 
 Core exports `RemoteDelegatedRecoveryRequest`, `RemoteDelegatedRecoveryResult`,
 `RemoteDelegatedRecoveryLaunchRequest`, their closed parsers, and
-`parseDelegatedRecoveryDescriptor`. `Runtime.rebindDelegated` describes an optional same-child
-rebind. These are contracts for SPEC §13.18, not an enabled recovery path. The current Manager
-does not call the new method or reconstruct delegated rows. Its public `adoptRuntimeHandle`
-returns a native handle without inserting a managed row.
+`parseDelegatedRecoveryDescriptor`. `Runtime.rebindDelegated` rebinds the same child under a current
+host claim. Use the recovery contract in SPEC §13.18 for agents launched through a §13.16 user
+intent. Ordinary hosted enrollment does not recover across a Manager restart.
 
 A supporting host retains the descriptor in the original user-intent consuming CAS, binds each
 claim to the original instance and current registration, and supplies complete fenced scans.
 The manager needs its original persistent secret store and a runtime that can verify the same
-child execution after process loss. It must retain held aliases before reconciling accepted goals.
-Missing storage or unverified child identity keeps recovery held; neither permits another launch.
-The request parsers validate data, not fresh host authority or durable transactions. Existing
-hosts continue to refuse the opt-in launch extension rather than silently ignore it.
+child execution after process loss. Supply `remoteAuthority.delegatedRecovery` with the current
+assignment revision, registration proof and host caller. A host that cannot support recovery must
+refuse the opt-in fields rather than accept an ordinary launch.
+
+Forward the `recoveryPlan` passed to `executeDelegatedUserIntent` in the existing §13.18 launch
+request. After validating the launch reply, return the host's enrolled intent revision as
+`recoveryIntentRevision` in the embedding callback result. It is not a field in the closed launch
+reply. The manager confirms the original actor token and sentinel by digest before dispatching
+to the runtime. The host and runtime retain execution evidence independently of the manager.
+
+On start, the manager scans, claims and rebinds the original executions before it reconciles
+accepted goals or retakes workflow runs. The runtime leaves a paused child paused. Missing storage
+or unverified child identity holds the alias, preserves the child, and keeps new launches closed.
+Retirement still requires the user's retirement intent.
 
 ## Related contracts
 
