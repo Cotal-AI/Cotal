@@ -1,5 +1,12 @@
 # @cotal-ai/example-07-issue-orchestrator
 
+## 0.0.54
+
+### Patch Changes
+
+- Updated dependencies [04c782f]
+  - @cotal-ai/lang@0.186.0
+
 ## 0.0.53
 
 ### Patch Changes
