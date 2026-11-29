@@ -742,29 +742,31 @@ export function readCurrentSelection(): CurrentSelection | undefined {
   }
 }
 
-function readSavedSelection(): CurrentSelection | undefined {
-  const file = currentFile();
-  const remedy = "clear the selection with `cotal use --clear`, or select a known space again";
-  let space: string;
+const resetSelection = "clear the selection with `cotal use --clear`, or select a known space again";
+
+function readSelectionFile(file: string): string | undefined {
   try {
-    space = readFileSync(file, "utf8").trim();
+    return readFileSync(file, "utf8").trim();
   } catch (cause) {
-    if ((cause as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    const code = (cause as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return undefined;
     const summary = `${file} could not be read: ${(cause as Error).message}`;
-    throw new MeshRegistryError(file, summary, { cause, summary, remedy });
+    if (code === "EACCES" || code === "EPERM") {
+      const remedy = `restore this account's read access to ${shellPath(file)}, then retry. The selection is kept.`;
+      throw new MeshRegistryError(file, `${summary}. ${remedy}`, { cause, summary, remedy, refusal: "PERMISSION_DENIED" });
+    }
+    throw new MeshRegistryError(file, summary, { cause, summary, remedy: resetSelection });
   }
+}
+
+function readSavedSelection(): CurrentSelection | undefined {
+  const file = currentFile(), space = readSelectionFile(file);
+  if (space === undefined) return undefined;
   if (!space) {
     const summary = `${file} is empty - select a mesh with \`cotal use <space>\` or remove the file`;
-    throw new MeshRegistryError(file, summary, { summary, remedy });
+    throw new MeshRegistryError(file, summary, { summary, remedy: resetSelection });
   }
-  const marker = `${file}.adopted`;
-  try {
-    return { space, source: readFileSync(marker, "utf8").trim() === space ? "adopted" : "explicit" };
-  } catch (cause) {
-    if ((cause as NodeJS.ErrnoException).code === "ENOENT") return { space, source: "explicit" };
-    const summary = `${marker} could not be read: ${(cause as Error).message}`;
-    throw new MeshRegistryError(marker, summary, { cause, summary, remedy });
-  }
+  return { space, source: readSelectionFile(`${file}.adopted`) === space ? "adopted" : "explicit" };
 }
 
 /** Record a selection made by the person, including promotion of an adopted selection. */
