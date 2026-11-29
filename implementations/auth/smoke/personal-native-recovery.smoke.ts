@@ -41,10 +41,12 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
   process.stdin.on("end", end);
   process.on("SIGTERM", end);
 } else {
+  const policyOnly = process.argv.includes("--restart-policy");
   const restartModes = process.env.NATIVE_RESTART_LEGACY_CLI ? ["restart"] : ["claude", "codex"].flatMap((host) =>
-    ["reconnect", "availability"].map((group) => `restart:${host}:${group}`));
-  const modes = process.argv.includes("--restart-matrix") ? restartModes
+    (policyOnly ? ["availability"] : ["reconnect", "availability"]).map((group) => `restart:${host}:${group}`));
+  const modes = process.argv.includes("--restart-matrix") || policyOnly ? restartModes
     : process.argv.includes("--resume-approval") ? ["resume"] : ["basic", "resume", ...restartModes];
+  let restartChecks = 0;
   for (const mode of modes) {
   const resumeCases = mode !== "basic", restartMatrix = mode.startsWith("restart");
   const { spawn } = await import("node:child_process");
@@ -297,7 +299,8 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
         writeFileSync(join(corrupt, "identity.json"), "not a conversation record", { mode: 0o600 });
       };
       const [, native, group] = mode.split(":");
-      await observeNativeRestarts({ home, space, foreign, openSpace, deviceHome, sessions, gateway, stopped, record, granted, pendingOf, authority, idpUrl, withCorruptRecord, withChangedPins }, native, group);
+      const revoke = (actor: string) => revokeManagedActor(stateDir, owner, actor);
+      restartChecks += await observeNativeRestarts({ home, space, foreign, openSpace, deviceHome, sessions, gateway, stopped, record, granted, pendingOf, authority, idpUrl, withCorruptRecord, withChangedPins, revoke }, native, group);
       continue;
     }
 
@@ -676,5 +679,9 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
     await new Promise<void>((resolve) => idp.close(() => resolve()));
     rmSync(home, { recursive: true, force: true });
   }
+  }
+  if (restartChecks) {
+    const { emitSentinel } = await import("@cotal-ai/smoke-kit");
+    emitSentinel({ passed: restartChecks, failed: 0 });
   }
 }

@@ -353,11 +353,15 @@ If the signed-in space supports conversation approval resume, reopen the same na
 and call `cotal_connect` with the saved name and space. Omit `channels`, `role` and `capabilities`
 to take back only what the person approved, even if they edited the original proposal. The
 original proposal and an exact restatement of the approved selection also work. An explicitly
-empty selection is refused. A different name or selection is refused without removing the saved
-approval. If the saved space can still resume it, a request to join another signed-in space is
-also refused. To change access, reconnect, call `cotal_disconnect` with the returned ID, then
-connect with the new request. If the saved space cannot resume, you can request a separate
-approval in another signed-in space. A saved approval does not block a connection to a local mesh.
+empty selection is refused. While the saved approval can resume, a different name or selection is
+refused without removing it. To change access, reconnect, call `cotal_disconnect` with the returned
+ID, then connect with the new request. If the original authority still offers new approvals but
+withdraws resume or changes the event policy, request a different name or selection on that space.
+Cotal asks for fresh approval only after the authority confirms retirement of the old identity.
+If the resume exchange is temporarily unavailable, Cotal keeps the approval and tells you to wait.
+Use a new conversation to request fresh approval if the problem persists.
+A move to another signed-in space is refused while the saved space can confirm compatible resume.
+If it cannot, you can request a separate approval there. A saved approval does not block a local mesh.
 An old `connection_id` is refused. When the connector can identify this conversation's saved approval,
 the refusal names its approved access and how to reconnect. Use the new ID that `cotal_connect` returns.
 The connector keeps an owner-private proof on this computer and requires an unexpired local sign-in

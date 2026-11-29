@@ -101,7 +101,7 @@ function secureUrl(value: string): URL {
  *  client saw. */
 export function checkConversationMaterial(
   value: unknown, authority: ConversationAuthority, requestId: string, selection?: ConversationSelection,
-  approval?: { required: true; id?: string },
+  approval?: { required: true; id?: string }, use: "connect" | "retire" = "connect",
 ): ConversationMaterial {
   const body = object(value);
   const known = ["v", "requestId", "space", "owner", "actor", "lifecycleUid", "grant", "policy", "sentinelCreds", "exchangeUrl", "retire", "approval"];
@@ -123,7 +123,8 @@ export function checkConversationMaterial(
     if (canonicalJson(object(body.grant)) !== canonicalJson(conversationGrant(principal, decision.approved)))
       throw new Error("conversation identity grant is not the exact grant the person approved");
   }
-  if (JSON.stringify(body.policy ?? null) !== JSON.stringify(authority.bundle.policy ?? null))
+  // Ending an exact lifecycle does not adopt its event policy. Every grant and trust pin still binds it.
+  if (use === "connect" && canonicalJson(body.policy ?? null) !== canonicalJson(authority.bundle.policy ?? null))
     throw new Error("conversation identity response changed the selected event policy");
   if (body.sentinelCreds !== authority.bundle.sentinelCreds || body.exchangeUrl !== authority.bundle.userAuth.endpoints.url)
     throw new Error("conversation identity response changed the sentinel or exchange pin");

@@ -256,7 +256,7 @@ async function provisionOnSpace(
   }
   const authority = infra ? undefined : await discoverConversationAuthority(target).catch((error: unknown) => {
     if (saved?.proof && saved.state === "ready")
-      throw new Error(`Conversation identity discovery did not confirm the saved authority. The saved identity was retained. ${oneLine((error as Error).message)}`, { cause: error });
+      throw new Error(`Conversation identity discovery did not confirm the saved authority. The saved identity was retained. ${oneLine((error as Error).message)}${FRESH_CONVERSATION}`, { cause: error });
     throw error;
   });
   const policy = authority?.bundle.policy ?? target.policy;
@@ -382,7 +382,10 @@ async function prepareSavedIdentity(dir: string, expected: {
 }, authority: ConversationAuthority | undefined): Promise<{ reason?: string; resumed?: string }> {
   if (!existsSync(join(dir, RECORD))) return {};
   const previous = read(dir);
-  if (previous.state === "retiring") return {};
+  if (previous.state === "retiring") {
+    const reason = savedApprovalIncompatibility(previous, authority);
+    return reason ? { reason: `${reason} Fresh approval is required.` } : {};
+  }
   const selectionChanged = canonicalJson(previous.selection ?? null) !== canonicalJson(expected.selection ?? null);
   const changed = previous.label !== expected.name || selectionChanged;
   if (previous.proof) {
@@ -402,26 +405,16 @@ async function prepareSavedIdentity(dir: string, expected: {
       await retireUserApp(dir);
       return { reason: "The saved approval does not identify its approving account. Fresh approval is required." };
     }
-    if (previous.state === "ready") requireResumeAuthority(previous, authority);
     if (!resumeToken({ ...previous, proof: previous.proof })) {
+      if (previous.state === "ready") requireResumeAuthority(previous, authority);
       try { await retireUserApp(dir); }
       catch (error) { throw new Error(`The saved approval could not be used on this computer, and retirement is not confirmed. ${oneLine((error as Error).message)}`); }
       return { reason: "The saved approval could not be used on this computer." };
     }
     if (previous.state === "ready") {
       const approved = previous.remote?.material?.approval?.approved;
-      if (previous.label !== expected.name || (expected.selection && selectionChanged && canonicalJson(approved ?? null) !== canonicalJson(expected.selection)))
-        throw savedApprovalMismatch(previous);
-      const lock = acquireLock(`${dir}.lock`, { waitMs: 0 });
-      try {
-        const current = read(dir);
-        if (current.state !== "ready" || current.requestId !== previous.requestId) return {};
-        if (await resumeSavedIdentity(current, authority)) return { resumed: current.requestId };
-        current.state = "retiring";
-        save(dir, current);
-      } finally { lock.release(); }
-      await retireUserApp(dir);
-      return { reason: "The authority did not accept the saved approval." };
+      const mismatch = previous.label !== expected.name || !!(expected.selection && selectionChanged && canonicalJson(approved ?? null) !== canonicalJson(expected.selection));
+      return prepareReadyApproval(dir, previous, authority, mismatch);
     }
   }
   if (previous.session !== expected.session || previous.trust !== expected.trust) return {};
@@ -434,7 +427,44 @@ async function prepareSavedIdentity(dir: string, expected: {
   return {};
 }
 
-const RESUME_UNAVAILABLE = "The space does not currently offer resume at the saved authority and trust pins. The saved identity was retained.";
+async function prepareReadyApproval(dir: string, previous: SavedIdentity, authority: ConversationAuthority | undefined, mismatch: boolean): Promise<{ reason?: string; resumed?: string }> {
+  let reason = "The authority did not accept the saved approval.";
+  const lock = acquireLock(`${dir}.lock`, { waitMs: 0 });
+  try {
+    const current = read(dir);
+    if (current.state !== "ready" || current.requestId !== previous.requestId) return {};
+    const why = savedApprovalIncompatibility(current, authority);
+    if (why && authority) {
+      checkedSavedMaterial(current, authority, "retire");
+      if (!mismatch) throw new Error(`${why} The saved identity was retained. To request fresh approval, call \`cotal_connect\` with a different name or permission selection.`);
+      reason = `${why} Fresh approval is required.`;
+    } else {
+      if (await resumeSavedIdentity(current, authority)) {
+        if (mismatch) throw savedApprovalMismatch(current);
+        return { resumed: current.requestId };
+      }
+    }
+    current.state = "retiring";
+    save(dir, current);
+  } finally { lock.release(); }
+  try { await retireUserApp(dir); }
+  catch (error) {
+    const message = `The previous identity has not finished retiring. No fresh approval was requested. Connect again to retry retirement. ${oneLine((error as Error).message)}`;
+    throw error instanceof ConversationRequestError ? new ConversationRequestError(message, error.retryable) : new Error(message);
+  }
+  return { reason };
+}
+
+function savedApprovalIncompatibility(record: SavedIdentity, authority: ConversationAuthority | undefined): string | undefined {
+  const material = record.remote?.material;
+  if (!record.proof || !material || !authority?.approval || !matchesSavedAuthority(record, authority)) return undefined;
+  if (!authority.resume) return "The space does not currently offer resume at the saved authority and trust pins.";
+  if (canonicalJson(material.policy ?? null) !== canonicalJson(authority.bundle.policy ?? null)) return "The space changed its event policy.";
+  return undefined;
+}
+
+const FRESH_CONVERSATION = " If the problem persists, use a new conversation to request fresh approval without replacing this saved approval.";
+const RESUME_UNAVAILABLE = `The space does not currently offer resume at the saved authority and trust pins. The saved identity was retained.${FRESH_CONVERSATION}`;
 
 function savedApprovalDescription(record: SavedIdentity): string | undefined {
   const decision = record.remote?.material?.approval;
@@ -499,21 +529,36 @@ function requireResumeLogin(record: SavedIdentity): void {
     throw new Error("This conversation was approved by another account. Sign in with the original account or connect a different conversation for fresh approval. The saved identity was retained.");
 }
 
+function matchesSavedAuthority(record: SavedIdentity, authority: ConversationAuthority): boolean {
+  return record.remote?.url === authority.url && record.remote.idpUrl === authority.bundle.userAuth.idp.url;
+}
+
 function requireResumeAuthority(record: SavedIdentity, authority: ConversationAuthority | undefined): ConversationAuthority {
-  if (!authority?.resume || record.remote?.url !== authority.url || record.remote.idpUrl !== authority.bundle.userAuth.idp.url)
+  if (!authority?.resume || !matchesSavedAuthority(record, authority))
     throw new Error(RESUME_UNAVAILABLE);
   return authority;
+}
+
+function checkedSavedMaterial(record: SavedIdentity, authority: ConversationAuthority, use: "connect" | "retire"): ConversationMaterial {
+  const remote = record.remote!;
+  if (!remote.material) throw new Error(`The saved approval has no issued identity. The saved record was retained.${FRESH_CONVERSATION}`);
+  try { return checkConversationMaterial(remote.material, authority, record.requestId, record.selection, approvalExpectation(remote), use); }
+  catch (error) {
+    throw new Error(`${oneLine((error as Error).message)}. The saved identity was retained.${FRESH_CONVERSATION}`, { cause: error });
+  }
 }
 
 async function resumeSavedIdentity(record: SavedIdentity, discovered: ConversationAuthority | undefined): Promise<boolean> {
   if (!record.accountKey) throw new Error("The saved approval does not identify its approving account. Fresh approval is required.");
   requireResumeLogin(record);
-  const authority = requireResumeAuthority(record, discovered);
-  const remote = record.remote!;
-  if (!remote.material) throw new Error("The saved approval has no issued identity. The saved record was retained.");
-  const material = checkConversationMaterial(remote.material, authority, record.requestId, record.selection, approvalExpectation(remote));
+  const material = checkedSavedMaterial(record, requireResumeAuthority(record, discovered), "connect");
   const token = record.proof && resumeToken({ ...record, proof: record.proof });
-  return !!token && !!material.approval && await confirmConversationResume(material, token);
+  if (!token || !material.approval) return false;
+  try { return await confirmConversationResume(material, token); }
+  catch (error) {
+    if (error instanceof ConversationRequestError) throw new ConversationRequestError(`${error.message}${FRESH_CONVERSATION}`, error.retryable);
+    throw new ConversationRequestError(`The conversation resume exchange could not be reached. The saved identity was retained. Wait before trying again.${FRESH_CONVERSATION}`, true);
+  }
 }
 
 /** Remove a creation record the authority refused before writing anything. */
@@ -687,7 +732,7 @@ async function retire(dir: string, when?: (record: SavedIdentity) => boolean, ho
           record.remote.material = material;
           save(dir, record);
         }
-        material = checkConversationMaterial(material, authority, record.requestId, record.selection, approvalExpectation(record.remote));
+        material = checkConversationMaterial(material, authority, record.requestId, record.selection, approvalExpectation(record.remote), "retire");
         const expected = new URL(`${authority.url}/${material.actor}`);
         expected.searchParams.set("lifecycleUid", assertLifecycleToken(material.lifecycleUid));
         if (material.retire.url !== expected.href) throw new Error("saved retirement URL does not name the exact lifecycle");

@@ -175,10 +175,13 @@ If Codex offers the plugin's tools in a reopened personal thread, call `cotal_co
 name and space. Omit `channels`, `role` and `capabilities` to take back the person's approved access.
 On a space that supports approval resume, the same thread gets its original identity and a new
 connection ID if the space still accepts the approval. A new thread needs its own approval.
-A mismatch on the saved space, or a request to move away from a space that can resume the approval,
-is refused without ending it. To change access, reconnect and use `cotal_disconnect` before
-making the new request. If the saved space cannot resume, another signed-in space needs its own
-approval. Local meshes do not use the saved signed-in approval.
+A mismatch is refused without ending a saved approval that can resume. To change access, reconnect
+and use `cotal_disconnect` before making the new request. If the original authority still offers new
+approvals but withdraws resume or changes the event policy, request a different name or selection on
+that space. Cotal confirms retirement of the old identity before asking for fresh approval. If the
+resume exchange is temporarily unavailable, the saved approval stays. Use a new thread to request
+fresh approval if the problem persists. Another signed-in space needs its own approval if the saved
+space cannot confirm compatible resume. Local meshes do not use the saved signed-in approval.
 
 Codex starts the plugin's server once for each conversation.
 The server binds to the conversation Codex names in each tool call's request metadata, not to a tool argument, and reads that conversation's record from Codex itself.

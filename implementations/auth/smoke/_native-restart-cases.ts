@@ -20,6 +20,7 @@ interface Observation {
   gateway(names: string[], userHome: string, native: Native, cli?: string[]): Promise<Gateway>;
   withCorruptRecord(enabled: boolean): void;
   withChangedPins(enabled: boolean): void;
+  revoke(actor: string): void;
   stopped(child: ChildProcess, signal?: NodeJS.Signals): Promise<void>;
   record(session: string): { state: string; requestId: string; proof?: unknown; remote: { material?: { actor: string; lifecycleUid: string } } } | undefined;
   granted(actor: string): Promise<boolean>;
@@ -37,7 +38,7 @@ const cases = [
   { label: "fewer permissions", next: { channels, role: permissions.role, capabilities: ["run"] } },
   { label: "more permissions", next: { ...permissions, channels: [...channels, { channel: "other", access: "read" }] } },
   { label: "changed name", next: permissions, rename: true },
-  { label: "changed space", next: permissions, move: true },
+  { label: "changed space", next: {}, move: true },
   { label: "no permissions passed", next: {}, resumes: true },
   { label: "person approved less than was proposed", next: {}, approvedLess: true, resumes: true },
   { label: "exact approved selection instead of original proposal", next: { capabilities: ["run"] }, approvedLess: true, resumes: true },
@@ -51,6 +52,10 @@ const cases = [
   { label: "saved space changed its event policy", unavailable: "policy", next: {} },
   { label: "another signed-in space after saved policy changed", unavailable: "policy", move: true, newRequest: true, next: {} },
   { label: "another signed-in space after saved pins changed", unavailable: "pins", move: true, newRequest: true, next: {} },
+  { label: "changed request on the saved space after policy changed", unavailable: "policy", replace: true, next: { capabilities: ["run"] } },
+  { label: "changed request on the saved space after resume was withdrawn", unavailable: "resume", replace: true, next: { capabilities: ["run"] } },
+  { label: "changed request while the resume exchange is unavailable", unavailable: "exchange", next: { capabilities: ["run"] } },
+  { label: "move after revocation of the saved approval", move: true, revoked: true, next: {} },
 ] as const;
 const connectionId = (reply: Reply) => /^connection_id: (\S+)$/m.exec(reply.text)?.[1];
 const modelReply = (reply: Reply) => reply.text.split("\n").filter((line) => !line.startsWith('{"v":1,"status":"pending"')).slice(0, 8);
@@ -59,7 +64,8 @@ const build = [process.execPath, fileURLToPath(new URL("../../../bin/dist/cotal.
 interface RestartCase {
   label: string; signal?: NodeJS.Signals; next: object; expired?: boolean; fork?: boolean;
   rename?: boolean; move?: boolean; approvedLess?: boolean; resumes?: boolean; open?: boolean;
-  unavailable?: "resume" | "discovery" | "policy" | "pins"; corrupt?: boolean; newRequest?: boolean; proofless?: boolean;
+  unavailable?: "resume" | "discovery" | "policy" | "pins" | "exchange"; corrupt?: boolean; newRequest?: boolean; proofless?: boolean;
+  replace?: boolean; revoked?: boolean;
 }
 
 function bindFixtureSession(o: Observation, id: string): void {
@@ -79,14 +85,43 @@ function observeReleaseSweep(home: string, cli: string): { argv: string[]; finis
   } };
 }
 
-async function checkChangeAccess(g: Gateway, name: string, space: string, o: Observation): Promise<void> {
+async function checkChangeAccess(g: Gateway, name: string, space: string, o: Observation, target = space): Promise<void> {
   const resumed = await g.call("cotal_connect", { name, space });
   const id = connectionId(resumed);
   assert(id, resumed.text);
   const departed = await g.call("cotal_disconnect", { connection_id: id });
   assert(!departed.error, departed.text);
-  const changed = await g.call("cotal_connect", { name: `${name}_new`, space, capabilities: ["run"] });
-  assert(o.pendingOf(changed.text), changed.text);
+  const changed = await g.call("cotal_connect", { name: target === space ? `${name}_new` : name, space: target, ...(target === space ? { capabilities: ["run"] } : {}) });
+  const pending = o.pendingOf(changed.text);
+  assert(pending && o.authority.requests.get(pending.requestId)?.space === target, changed.text);
+}
+
+async function checkRevokedMove(g: Gateway, name: string, o: Observation): Promise<void> {
+  const retry = await g.call("cotal_connect", { name, space: o.space });
+  assert(o.pendingOf(retry.text) && retry.text.includes("authority did not accept the saved approval"), retry.text);
+  const moved = await g.call("cotal_connect", { name, space: o.foreign });
+  const request = o.pendingOf(moved.text);
+  assert(request && o.authority.requests.get(request.requestId)?.space === o.foreign, moved.text);
+}
+
+async function checkReplacement(o: Observation, g: Gateway, name: string, session: string, test: RestartCase, reply: Reply,
+  before: NonNullable<ReturnType<Observation["record"]>>, savedAfterExit: boolean, retained: boolean, requests: number): Promise<void> {
+  const replacement = o.pendingOf(reply.text);
+  assert(!connectionId(reply) && !reply.error && replacement && replacement.requestId !== before.requestId, reply.text);
+  const reason = test.unavailable === "policy" ? "changed its event policy" : "does not currently offer resume";
+  assert(reply.text.includes(reason) && reply.text.includes("Fresh approval is required"), reply.text);
+  assert(savedAfterExit && !retained && o.record(session)?.requestId === replacement.requestId, reply.text);
+  assert.equal(o.authority.requests.size, requests + 1);
+  assert.equal(o.authority.requests.get(before.requestId)?.phase, "terminal");
+  const row = o.authority.requests.get(replacement.requestId)!;
+  assert.equal(row.space, o.space);
+  assert(row.proposed && row.proposed.capabilities.includes("run") && !row.proposed.capabilities.includes("spawn"));
+  o.authority.decide(row.requestId, { approve: row.proposed });
+  const opened = await g.call("cotal_connect", { name, space: o.space, ...test.next });
+  const id = connectionId(opened);
+  assert(id && row.actor && row.actor !== before.remote.material?.actor && await o.granted(row.actor), opened.text);
+  assert(!(await g.call("cotal_connection_status", { connection_id: id })).error);
+  assert(!(await g.call("cotal_disconnect", { connection_id: id })).error);
 }
 
 function checkRestartReply(o: Observation, test: RestartCase, reply: Reply, id: string | undefined, oldId: string, live: boolean): void {
@@ -102,9 +137,11 @@ function checkRestartReply(o: Observation, test: RestartCase, reply: Reply, id: 
     }
   } else {
     assert(reply.error && !o.pendingOf(reply.text), reply.text);
-    const reason = test.expired ? "Sign in again" : test.unavailable === "policy" ? "response changed the selected event policy"
+    const reason = test.expired ? "Sign in again" : test.unavailable === "policy" ? "changed its event policy"
+      : test.unavailable === "exchange" ? "HTTP 503"
       : test.label === "explicit empty selection" ? "an explicit empty selection selects no permissions" : "This request differs from the saved approval.";
     assert(reply.text.includes(reason), reply.text);
+    if (test.unavailable === "exchange") assert(reply.text.includes("use a new conversation") && !reply.text.includes("call `cotal_disconnect`"), reply.text);
     if (test.rename) assert(reply.text.includes("call `cotal_disconnect` with the returned connection ID"), reply.text);
   }
 }
@@ -143,6 +180,8 @@ async function observe(o: Observation, native: Native, test: RestartCase, index:
   if (test.unavailable === "resume") authority.availability.resume = false;
   if (test.unavailable === "discovery") authority.availability.unavailableSpace = space;
   if (test.unavailable === "policy") authority.availability.withheldSpace = space;
+  if (test.unavailable === "exchange") authority.availability.resumeReply = { status: 503 };
+  if (test.revoked) o.revoke(actor);
   if (test.unavailable === "pins") o.withChangedPins(true);
   if (test.corrupt) o.withCorruptRecord(true);
   try {
@@ -150,6 +189,18 @@ async function observe(o: Observation, native: Native, test: RestartCase, index:
     const second = await o.gateway([fork], o.deviceHome, native, comparison ? [comparison] : build);
     const requests = authority.requests.size, probes = authority.counts.resumeProbes;
     const previous = await second.call("cotal_connection_status", { connection_id: oldId });
+    if (test.replace) {
+      const exact = await second.call("cotal_connect", { name, space });
+      assert(exact.error && !o.pendingOf(exact.text) && await o.granted(actor), exact.text);
+      assert(exact.text.includes("with a different name or permission selection"), exact.text);
+      console.log(JSON.stringify({ native, case: "exact reconnect with incompatible saved approval", reply: modelReply(exact) }));
+      if (test.unavailable === "policy") {
+        authority.availability.retirement = false;
+        const blocked = await second.call("cotal_connect", { name, space, ...test.next });
+        assert(blocked.error && !o.pendingOf(blocked.text) && await o.granted(actor) && authority.requests.size === requests, blocked.text);
+        authority.availability.retirement = true;
+      }
+    }
     const reply = await second.call("cotal_connect", { name: test.rename ? `${name}_new` : name, space: test.open ? o.openSpace : test.move ? o.foreign : space, ...test.next });
     const id = connectionId(reply);
     const saved = o.record(session);
@@ -163,18 +214,24 @@ async function observe(o: Observation, native: Native, test: RestartCase, index:
     }));
     assert(previous.error && previous.text.startsWith("CONNECTION_REQUIRED"), previous.text);
     if (release) {
-      assert.doesNotMatch(reply.text, /no resume proof/);
       if (release === "0.180.0" && test.signal === "SIGTERM") {
         assert(!savedAfterExit && o.pendingOf(reply.text) && !retained && !id, reply.text);
+        assert.equal(authority.requests.size, requests + 1, "a clean exit starts exactly one ordinary approval");
       } else {
         assert(savedAfterExit && id && id !== oldId && live && retained && saved?.requestId === before.requestId, reply.text);
         assert.deepEqual(saved.remote.material, before.remote.material);
         assert.equal(authority.requests.size, requests);
       }
+    } else if (test.replace) {
+      await checkReplacement(o, second, name, session, test, reply, before, savedAfterExit, retained, requests);
+    } else if (test.revoked) {
+      assert(reply.error && !retained && saved?.requestId === before.requestId && authority.requests.size === requests, reply.text);
+      assert(reply.text.includes("differs from the saved approval"), reply.text);
+      await checkRevokedMove(second, name, o);
     } else {
       const expectedChannels = test.approvedLess ? "none" : "#team.> (read-post)";
       const expectedCapabilities = test.approvedLess ? "run" : "run, spawn";
-      if (test.fork || test.expired || test.unavailable) assert(!previous.text.includes("Saved approval:"), previous.text);
+      if (test.fork || test.expired || (test.unavailable && test.unavailable !== "exchange")) assert(!previous.text.includes("Saved approval:"), previous.text);
       else {
         for (const expected of [`name "${name}", space "${space}"`, `Channels: ${expectedChannels}.`,
           `Role: ${test.approvedLess ? "none" : "default"}.`, `Capabilities: ${expectedCapabilities}.`]) assert(previous.text.includes(expected), previous.text);
@@ -205,11 +262,20 @@ async function observe(o: Observation, native: Native, test: RestartCase, index:
       const departed = await second.call("cotal_disconnect", { connection_id: id });
       assert(!departed.error, departed.text);
     }
-    if (test.rename) await checkChangeAccess(second, name, space, o);
+    if (test.unavailable === "exchange") {
+      delete authority.availability.resumeReply;
+      const recovered = await second.call("cotal_connect", { name, space });
+      const recoveredId = connectionId(recovered);
+      assert(recoveredId && await o.granted(actor) && o.record(session)?.requestId === before.requestId, recovered.text);
+      assert(!(await second.call("cotal_disconnect", { connection_id: recoveredId })).error);
+    }
+    if (test.rename || (test.move && !test.unavailable && !test.revoked)) await checkChangeAccess(second, name, space, o, test.move ? o.foreign : space);
     await o.stopped(second.child);
   } finally {
     if (test.expired) saveIdpSession(o.home, o.idpUrl, login);
     authority.availability.resume = true;
+    authority.availability.retirement = true;
+    delete authority.availability.resumeReply;
     delete authority.availability.withheldSpace;
     delete authority.availability.unavailableSpace;
     if (test.corrupt) o.withCorruptRecord(false);
@@ -217,10 +283,11 @@ async function observe(o: Observation, native: Native, test: RestartCase, index:
   }
 }
 
-export async function observeNativeRestarts(o: Observation, host?: string, group?: string): Promise<void> {
+export async function observeNativeRestarts(o: Observation, host?: string, group?: string): Promise<number> {
   const release = process.env.NATIVE_RESTART_LEGACY_CLI;
   if (!release) {
     assert(host === "claude" || host === "codex");
+    let passed = 0;
     if (group === "reconnect") {
       const session = `fresh-empty-${host}`;
       bindFixtureSession(o, session);
@@ -228,14 +295,17 @@ export async function observeNativeRestarts(o: Observation, host?: string, group
       for (const space of [o.space, o.openSpace]) {
         const empty = await g.call("cotal_connect", { name: "first_connection", space, channels: [] });
         assert(empty.error && empty.text.includes("target's default selection") && !o.pendingOf(empty.text), empty.text);
+        passed++;
       }
       await o.stopped(g.child);
     }
     for (const [index, test] of cases.entries()) {
+      if (process.argv.includes("--restart-policy") && test.label !== "changed request on the saved space after policy changed") continue;
       if ((group === "availability") !== ("unavailable" in test)) continue;
       await observe(o, host, test, index);
+      passed++;
     }
-    return;
+    return passed;
   }
   const native = process.env.NATIVE_RESTART_HOST;
   const signal = process.env.NATIVE_RESTART_SIGNAL;
@@ -245,4 +315,5 @@ export async function observeNativeRestarts(o: Observation, host?: string, group
   const proofless = process.env.NATIVE_RESTART_PROOFLESS === "1";
   await observe(o, native, { label: `${version} ${proofless ? "proofless " : ""}approval then current CLI after ${signal}`,
     signal, proofless, next: version === "0.180.0" || proofless ? permissions : {} }, cases.length, [release], version);
+  return 1;
 }

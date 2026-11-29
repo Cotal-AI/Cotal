@@ -95,6 +95,7 @@ export async function startApprovalAuthority(o: { home: string; human: string })
   const retirement = { driverRan: true, slow: 0, served: 0 };
   const availability: ApprovalAuthority["availability"] = { resume: true, retirement: true, humanSession: true };
   let base = "";
+  const eventPolicy = (space: string) => ({ events: "required", ...(availability.withheldSpace === space ? { eventPayloads: "withheld" } : {}) });
 
   const issue = async (row: FixtureRequest, mesh: Mesh) => {
     const actor = `pa_${base32(26)}`, lifecycleUid = mintLifecycleUid(), owner = mesh.owner;
@@ -107,7 +108,7 @@ export async function startApprovalAuthority(o: { home: string; human: string })
         { subscribe: [], allowSubscribe: grant.allowSubscribe, ...(grant.role ? { role: grant.role } : {}) });
     }
     Object.assign(row, { state: "issued", actor, lifecycleUid, phase: "live", material: {
-      v: 1, requestId: row.requestId, space: row.space, owner, actor, lifecycleUid, grant, policy: { events: "required" },
+      v: 1, requestId: row.requestId, space: row.space, owner, actor, lifecycleUid, grant, policy: eventPolicy(row.space),
       sentinelCreds: mesh.bundle.sentinelCreds, exchangeUrl: `${base}/s/${row.space}`,
       retire: { url: `${base}/api/spaces/${row.space}/conversation-identities/${actor}?lifecycleUid=${lifecycleUid}` },
       approval: { id: row.approval.id, decidedAt: row.decidedAt, approved: row.approved } } });
@@ -135,8 +136,7 @@ export async function startApprovalAuthority(o: { home: string; human: string })
       if (req.method === "GET" && discovery && meshes.has(discovery[1]!)) {
         const bundle = meshes.get(discovery[1]!)!.bundle;
         if (availability.unavailableSpace === discovery[1]) return send(503, {});
-        if (availability.withheldSpace === discovery[1]) return send(200, { ...bundle, policy: { events: "required", eventPayloads: "withheld" } });
-        if (availability.resume) return send(200, bundle);
+        if (availability.resume) return send(200, { ...bundle, policy: eventPolicy(discovery[1]!) });
         const capabilities = { ...bundle.cloudCapabilities as Record<string, unknown> };
         delete capabilities.conversationResume;
         return send(200, { ...bundle, cloudCapabilities: capabilities });

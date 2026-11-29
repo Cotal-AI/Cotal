@@ -166,6 +166,8 @@ try {
       const material = structuredClone(saved.remote.material);
       mutate(material);
       assert.throws(() => checkConversationMaterial(material, authority, saved.requestId));
+      if (label === "policy") assert.deepEqual(checkConversationMaterial(material, authority, saved.requestId, undefined, undefined, "retire"), material);
+      else assert.throws(() => checkConversationMaterial(material, authority, saved.requestId, undefined, undefined, "retire"));
     });
   }
   await check("provider refuses authenticated redirects", async () => {
