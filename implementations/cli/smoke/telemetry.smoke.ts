@@ -117,6 +117,21 @@ if (process.platform !== "win32") {
     event?.outcome === "refused" && event.errorCode === "PERMISSION_DENIED" && event.errorMessage === null && event.errorStack === null && !JSON.stringify(r.sent).includes("fixture-update-config"), shown(r));
 }
 
+{
+  const s = sandbox(), dir = join(s.env.COTAL_HOME, "meshes"), name = "fixture private registration.json";
+  const file = join(dir, name);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(file, "{", { mode: 0o600 });
+  const r = await s.run(["update"], { npm_config_offline: "true" });
+  const event = r.sent.find(row => row.event === "command");
+  check("update reports a blocked Manager continuity check without collecting the registry path",
+    r.status === 1 && r.stderr.includes("running manager continuity check:") && r.stderr.includes(name) &&
+    !r.stdout.includes("Built-in connectors and extensions") && readFileSync(file, "utf8") === "{" &&
+    event?.outcome === "refused" && event.errorCode === "SCHEMA_INVALID" &&
+    event.errorMessage === "the mesh registry could not be read during the Manager continuity check" &&
+    event.errorStack === null && !JSON.stringify(r.sent).includes(name), shown(r));
+}
+
 // ---- regular: the first command of the day sends the install event, then its own ----
 {
   const s = sandbox();
