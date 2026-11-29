@@ -563,7 +563,11 @@ try {
         assert.equal(reply.reply.ok, true, JSON.stringify(reply.reply.error ?? reply.reply).slice(0, 400));
         return (reply.reply.data as { runId: string }).runId;
       } catch (error) {
-        if (!(error instanceof Error && error.name === "ClosedConnectionError") || Date.now() >= end) throw error;
+        // The identity-provider 501 cell renews the serve connection out from under this call.
+        // A late or missing reply is the next start waiting for the replacement endpoint.
+        const code = (error as { code?: string }).code;
+        const waiting = error instanceof Error && (error.name === "ClosedConnectionError" || code === "unavailable" || code === "deadline-exceeded");
+        if (!waiting || Date.now() >= end) throw error;
         await wait(1_000);
       }
     }
