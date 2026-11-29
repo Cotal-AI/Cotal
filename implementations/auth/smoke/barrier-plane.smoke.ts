@@ -35,6 +35,7 @@ import { authorityBarrierGrants, barrierExecutorSettlementGrants, openAuthorityC
 import { makeDeliveryAdminEvictor } from "../src/barrier-evict.js";
 import { ensureRootCredential } from "../src/root-credential.js";
 import { renewAgentRoot } from "../src/agent-root-renewal.js";
+import { rootRenewalDue } from "../src/root-renewal-write.js";
 import { authorizeConnectCredential, openConnectReader } from "../src/connect-reader.js";
 import type { ValidatedUserToken } from "../src/token.js";
 import { isCasLoss } from "@cotal-ai/core";
@@ -137,21 +138,30 @@ async function checkRootRenewalAcrossTakeover(wreg: LifecycleRegistry, breg: Lif
 async function checkRootRenewalAgainstRowMovement(wreg: LifecycleRegistry) {
   const day = 86_400_000;
   const { authKv } = registryStores(wreg);
-  for (const outcome of ["extend", "near_expiry", "revoke"] as const) {
+  const now = Date.now();
+  check("the renewal window excludes exactly 60 seconds and includes exactly 30 days",
+    !rootRenewalDue(now + 60_000, now) && rootRenewalDue(now + 60_001, now)
+    && rootRenewalDue(now + 30 * day, now) && !rootRenewalDue(now + 30 * day + 1, now));
+  for (const outcome of ["returning", "near_expiry", "revoke"] as const) {
     const args = { owner: OWNER, actor: `renewal_${outcome}`, lifecycleUid: mintLifecycleUid(), managerInstance: "smoke" };
-    const age = outcome === "near_expiry" ? 89 : 70;
-    const credentialId = await ensureRootCredential(wreg, { ...args, now: () => Date.now() - age * day });
+    const remaining = outcome === "near_expiry" ? 45_000 : outcome === "returning" ? 5 * day : 20 * day;
+    const credentialId = await ensureRootCredential(wreg, { ...args, now: () => Date.now() - 90 * day + remaining });
     const key = credRowKey(args.lifecycleUid, credentialId), before = (await authKv.get(key))!;
     let checks = 0;
-    const error = await renewAgentRoot(wreg, { ...args, credentialId }, 90 * day, async () => {
-      if (++checks === 1 && outcome === "revoke") await markLedgerRowRevoked(authKv, key);
-    }).then(() => undefined, (error: unknown) => error);
+    let seenId: string | undefined, error: unknown;
+    try {
+      const recheck = async () => { if (++checks === 1 && outcome === "revoke") await markLedgerRowRevoked(authKv, key); };
+      if (outcome === "revoke") await renewAgentRoot(wreg, { ...args, credentialId }, 90 * day, recheck);
+      else seenId = await ensureRootCredential(wreg, args, undefined, recheck);
+    } catch (err) { error = err; }
     const after = (await authKv.get(key))!, original = parseLedgerRow(before.value, key), current = parseLedgerRow(after.value, key);
-    if (outcome === "extend") {
-      check("authorized renewal changes only the expiration of the exact stamped root",
-        error === undefined && after.revision > before.revision && current.exp > original.exp && JSON.stringify({ ...current, exp: original.exp }) === JSON.stringify(original), error);
+    if (outcome === "returning") {
+      check("authenticated use with five days left extends the exact stamped root",
+        error === undefined && seenId === credentialId && after.revision > before.revision && current.exp > original.exp
+        && JSON.stringify({ ...current, exp: original.exp }) === JSON.stringify(original), error);
     } else if (outcome === "near_expiry") {
-      check("renewal does not start inside the seven-day margin", checks === 0 && after.revision === before.revision && error === undefined);
+      check("the last minute still permits exchange without renewing the root",
+        seenId === credentialId && checks === 0 && after.revision === before.revision && error === undefined, error);
     } else {
       check("the expected root revision prevents overwriting a revocation that precedes the gate touch",
         isCasLoss(error) && current.state === "revoked" && current.exp === original.exp, error);

@@ -49,10 +49,12 @@ error text. Expiry has no clock tolerance.
 ## Renewal source [#renewal-source]
 
 Authenticated activation and renewal can extend the same native root to 90 days from use when
-the gate's current root expiry is more than 7 days and at most 30 days away. The host writes the
-root first. Until it also updates the gate, fresh credentials use the earlier expiry. If the
-instance misses its renewal window, a fresh owner login cannot renew an expired root. A copied
-renewal proof that remains in use can sustain the root until the approval is revoked or expires.
+the gate's current root expiry is more than 60 seconds and at most 30 days away. The host does
+not attempt renewal in the last minute, leaving room for clock differences and broker delays.
+The host writes the root first. Until it also updates the gate, fresh credentials use the earlier
+expiry. If the instance misses its renewal window, a fresh owner login cannot renew an expired
+root. A copied renewal proof that remains in use can sustain the root until the approval is revoked
+or expires.
 
 For a serving connection, the auth provider's `serviceEndpointRenewal({ store, dir, witness })` hook
 returns that loop as a bearer function. It is an `AuthProvider` method, not a package export. Pass

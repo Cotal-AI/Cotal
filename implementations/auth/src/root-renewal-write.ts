@@ -2,7 +2,9 @@ import { epAuthBucket } from "@cotal-ai/core";
 import { registryStores, type LifecycleRegistry } from "./lifecycle-registry.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-const MIN_REMAINING_MS = 7 * DAY_MS;
+// Leave room for clock error and delayed broker delivery beyond the 1 s attempt budget.
+// The broker does not enforce this margin or cancel a publish when the host stops waiting.
+const MIN_REMAINING_MS = 60_000;
 const MAX_REMAINING_MS = 30 * DAY_MS;
 export const ROOT_RENEWAL_BUDGET_MS = 1_000;
 

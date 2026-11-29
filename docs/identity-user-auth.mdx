@@ -297,8 +297,9 @@ material but leave revocation to the issuer. Managed despawn follows the retirem
 Manifest deploys (`up -f`) stamp the logged-in owner into the launch, so those agents are yours too.
 
 The auth host can extend a managed agent's existing root when the agent exchanges its own
-secret and the root has more than 7 days and at most 30 days left. A successful renewal gives
-the same root 90 days from that use. An agent that misses the renewal window still expires.
+secret and the root has more than 60 seconds and at most 30 days left. A successful renewal gives
+the same root 90 days from that use. The host stops attempting renewal in the last minute to leave
+room for clock differences and broker delays. An agent that misses the renewal window still expires.
 Someone who copies the agent's secret and keeps using it can also keep its root alive. Revoke
 the grant to stop that use. A seat held asleep by its manager does not renew until it makes
 that exchange. Chat sessions keep their own fixed lifetime.

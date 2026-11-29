@@ -1909,9 +1909,10 @@ async function cell(f: Fixture, label: string, run: () => Promise<void>) {
     const digestOf = (r: { state: string; witness?: ServiceRegistrationWitness }) => (r.witness ? serviceWitnessDigest(r.witness) : undefined);
     const current = (r: { state: string; witness?: ServiceRegistrationWitness }) => r.state === "current" && digestOf(r) === serviceWitnessDigest(w);
 
+    const renewId = rid();
     await cell(f, "W1", async () => {
       // One renew request, as a serving client keeps it: the same requestId and body, replayed on every refresh.
-      const renewId = rid(), renew = () => serve("renew", renewId, w);
+      const renew = () => serve("renew", renewId, w);
       const replies: string[] = [];
       for (let n = 0; n < 80; n++) { const r = await renew(); replies.push(current(r) ? "current" : JSON.stringify(r)); }
       const idx = await indexOf(), ids = new Set(idx.map((x) => x.operationId));
@@ -1951,7 +1952,7 @@ async function cell(f: Fixture, label: string, run: () => Promise<void>) {
       const key = epgateKey(f.endpoint, instanceId);
       const existing = (await f.auth.get(key))!;
       const gate = JSON.parse(new TextDecoder().decode(existing.value));
-      const now = Math.floor(Date.now() / 1000), oldExpiry = now + 10 * 86_400;
+      const now = Math.floor(Date.now() / 1000), oldExpiry = now + 5 * 86_400;
       // Fixture image of an interrupted pair. Reconciliation must not rewrite the root.
       const rootBefore = (await f.auth.get(rootKey))!;
       const setExpiry = async (exp: number) => await f.auth.update(key,
@@ -1972,10 +1973,20 @@ async function cell(f: Fixture, label: string, run: () => Promise<void>) {
       c.check("W3 an expired mirror is never revived from a live native root",
         refused.state === "denied" && refused.reason === "expired" && (await f.auth.get(key))?.revision === expired, refused);
 
-      // Give both fixture rows the same eligible deadline, then run the real owner revoke at
-      // the root-publish boundary. The competing publish still goes through the real broker.
       const rootRecord = JSON.parse(new TextDecoder().decode(rootBefore.value));
-      const oldRootRevision = await f.auth.update(rootKey, bytesOf({ ...rootRecord, exp: oldExpiry * 1000 }), rootBefore.revision);
+      const seedRoot = async () => await f.auth.update(rootKey, bytesOf({ ...rootRecord, exp: oldExpiry * 1000 }), (await f.auth.get(rootKey))!.revision);
+      const aboutToRenew = await seedRoot();
+      await setExpiry(oldExpiry);
+      const renewed = await serve("renew", renewId, w);
+      const renewedRoot = (await f.auth.get(rootKey))!;
+      const renewedExp = Math.floor(JSON.parse(new TextDecoder().decode(renewedRoot.value)).exp / 1000);
+      const renewedGate = await f.value(f.auth, key) as { serviceAuthority: { rootExpiresAt: number } } | null;
+      c.check("W3 service renewal with five days left extends both deadlines and keeps the witness",
+        renewed.state === "current" && current(renewed) && renewedRoot.revision > aboutToRenew && renewedExp > oldExpiry
+        && renewed.rootExpiresAt === renewedExp && renewedGate?.serviceAuthority.rootExpiresAt === renewedExp, renewed);
+
+      // Reset the fixture deadlines for the independent owner cancellation at the root-publish boundary.
+      const oldRootRevision = await seedRoot();
       await setExpiry(oldExpiry);
       const cancelling = await engine(f, dir, { serving: { readContractArtifact } });
       let ran = false;

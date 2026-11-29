@@ -1401,11 +1401,13 @@ exclusively a lifecycle barrier's job, never a bare re-mint. A bearer MAY carry 
 every connect. The callout then mints the connection as that closed profile instead of `agent`.
 
 Authenticated managed-agent exchange and service activation or renewal MAY extend the active
-root in place without changing its id. They may start a renewal only with more than 7 days and at
-most 30 days remaining and give that root 90 days from use. The host touches the observed open
+root in place without changing its id. They may start a renewal only with more than 60 seconds and
+at most 30 days remaining and give that root 90 days from use. The host touches the observed open
 issuance gate before changing the root. The update checks both the observed root revision and the
-auth stream sequence acknowledged by the touch. It makes one bounded attempt and does not resend
-an ambiguous write. A broker write delayed beyond the margin could still land. Service renewal
+auth stream sequence acknowledged by the touch. The host gives the writes one second and does not
+resend an ambiguous write. It checks the 60-second margin before each publish to leave room for
+clock differences and delayed delivery. Neither the host timeout nor the margin bounds when the
+broker commits: a write delayed beyond the margin could still land. Service renewal
 writes the native root before its endpoint gate expiry. Newly issued service and caller material
 must keep the earlier of those two expiries and any approval deadline. Neither an expired root
 nor an expired endpoint gate authorizes renewal. Chat lifetimes do not change.
