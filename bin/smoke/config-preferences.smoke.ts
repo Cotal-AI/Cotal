@@ -25,7 +25,7 @@ import { basename, join, relative } from "node:path";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import {
   assertPreferencesFolderProtected, assertProtectedEntry, isCommandFailure, localWriterGap, meshFile,
-  recordMesh, removeMesh, removeSpacePreferences, trustProject, writePreference,
+  recordMesh, removeMesh, removeSpacePreferences, shellPath, trustProject, writePreference,
 } from "@cotal-ai/workspace";
 
 const BIN = join(import.meta.dirname, "..", "dist", "cotal.js");
@@ -53,7 +53,7 @@ type Envelope = {
   command: string;
   target: unknown;
   result: Record<string, unknown> | null;
-  warnings: { code: string; message: string }[];
+  warnings: { code: string; message: string; target?: unknown }[];
   error?: { code: string; message: string; remedy?: string };
 };
 const sandboxEnv = (extra: NodeJS.ProcessEnv) => ({ ...HOST_ENV, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: xdg, COTAL_HOME: cotalHome, COTAL_SKIP_CONNECTOR_SEED: "1", ...extra });
@@ -85,6 +85,38 @@ const ansi = /\x1b\[/;
   // The file is in the Storage section, which only --verbose prints.
   const plain = run(["config", "--plain", "--verbose"]);
   check("the plain view names the file, the scope and each key's source", plain.status === 0 && !ansi.test(plain.stdout) && plain.stdout.includes(file) && /^ {2}your defaults$/m.test(plain.stdout) && /Setting\s+Value\s+Source/.test(plain.stdout) && /harness\s+claude\s+the default/.test(plain.stdout), shown(plain));
+}
+
+if (process.platform !== "win32") {
+  const parent = mkdtempSync(join(home, "two unsafe folders-"));
+  const leaf = join(parent, "cotal");
+  mkdirSync(leaf, { mode: 0o700 });
+  const existing = join(leaf, "preferences.json");
+  const before = JSON.stringify({ schemaVersion: 1, revision: 1, defaults: { editor: "vi" }, spaces: {} });
+  writeFileSync(existing, before, { mode: 0o600 });
+  chmodSync(leaf, 0o777);
+  chmodSync(parent, 0o777);
+  const env = { XDG_CONFIG_HOME: parent };
+  const args = ["config", "set", "editor", "ed", "--json"];
+  const refusal = run(args, env);
+  const both = `${leaf} and ${parent} are writable by every local account`;
+  const remedy = refusal.envelope?.error?.remedy;
+  const expectedRemedy = `chmod go-w ${shellPath(leaf)} ${shellPath(parent)}`;
+  const paths = (target: unknown): unknown => (target as { paths?: string[] } | undefined)?.paths;
+  check("a write names both unsafe folders and gives one chmod for both without changing the saved file",
+    refusal.status === 2 && refusal.envelope?.error?.code === "PERMISSION_DENIED" &&
+    refusal.envelope.error.message.includes(both) && remedy === expectedRemedy &&
+    JSON.stringify(paths(refusal.envelope.target)) === JSON.stringify([leaf, parent]) &&
+    readFileSync(existing, "utf8") === before, shown(refusal));
+  const read = run(["config", "--json"], env);
+  const warning = read.envelope?.warnings.find((w) => w.code === "PREFERENCES_FOLDER_UNPROTECTED");
+  check("the read warning names both unsafe folders and carries both target paths",
+    read.status === 0 && warning?.message.includes(both) && warning.message.endsWith(expectedRemedy) &&
+    JSON.stringify(paths(warning.target)) === JSON.stringify([leaf, parent]), shown(read));
+  const repaired = remedy === expectedRemedy ? spawnSync("sh", ["-c", remedy], { cwd: home, env: sandboxEnv(env), encoding: "utf8", timeout: 10_000 }) : undefined;
+  const retried = run(args, env);
+  check("after running the printed chmod once, the same config write succeeds",
+    repaired?.status === 0 && retried.status === 0 && readFileSync(existing, "utf8").includes('"ed"'), { chmod: repaired?.stderr, retry: shown(retried) });
 }
 
 // ── set, get, a repeated set, unset ──────────────────────────────────────────────────────────────
@@ -773,6 +805,11 @@ else if (args.join(" ") === "plugin marketplace list --json") {
   }
   const unsafeXdg = mkdtempSync(join(home, "unsafe-setup-"));
   chmodSync(unsafeXdg, 0o777);
+  const badSpaceArgs = setupArgs.map((arg, index) => setupArgs[index - 1] === "--space" ? "bad name" : arg);
+  const setupBadSpace = run(badSpaceArgs, { XDG_CONFIG_HOME: unsafeXdg });
+  check("setup reports an invalid space name before unsafe preferences, with exit 1 and no writes",
+    setupBadSpace.status === 1 && setupBadSpace.envelope?.error?.code === "USAGE_INVALID" &&
+    setupBadSpace.envelope.error.message.includes("not a space name") && readdirSync(unsafeXdg).length === 0, shown(setupBadSpace));
   const setupUnsafe = run(setupArgs, { XDG_CONFIG_HOME: unsafeXdg, COTAL_SKIP_CONNECTOR_SEED: undefined, COTAL_ALLOW_CHECKOUT_SEED: "1" });
   check("setup refuses an unsafe non-link config path before seeding with a preferences-folder diagnostic",
     setupUnsafe.status === 2 && setupUnsafe.envelope?.error?.code === "PERMISSION_DENIED" &&

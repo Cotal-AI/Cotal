@@ -380,7 +380,7 @@ export function protectedResolvedDirectory(path: string, what = "the path"): str
   return resolveProtectedDirectory(path, what, false);
 }
 
-function resolveProtectedDirectory(path: string, what: string, config: boolean): string {
+function resolveProtectedDirectory(path: string, what: string, config: boolean, leaf?: string): string {
   if (requireLocalRecordAccess() !== "posix") return realpathSync(path);
   let pending = resolve(path), links = 0, link: string | undefined;
   for (;;) {
@@ -417,8 +417,10 @@ function resolveProtectedDirectory(path: string, what: string, config: boolean):
       parent = entry;
     }
     if (followed) continue;
-    checkLocalDirectory(parent, what, config);
-    return parent;
+    // Check the final directory chain as a unit, including any leaf we must not follow.
+    const directory = leaf === undefined ? parent : join(parent, leaf);
+    checkLocalDirectory(directory, what, config);
+    return directory;
   }
 }
 
@@ -432,7 +434,7 @@ function checkConfigLink(entry: string, stat: Stats, parent: string, what: strin
 
 /** Link traversal and ownership-sensitive remedies for preferences and trust files only. */
 export const configLinkChecks: ProtectedLinkChecks = {
-  resolved: (path, what) => resolveProtectedDirectory(path, what, true),
+  resolved: (path, what, leaf) => resolveProtectedDirectory(path, what, true, leaf),
   spelled: (path, what) => checkLocalDirectory(path, what, true),
 };
 

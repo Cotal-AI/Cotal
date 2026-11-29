@@ -6,7 +6,7 @@ import { localRecordAccess } from "./local-record-source.js";
 /** The checks a protected-link write uses, passed in so this module does not import the file
  *  that defines them. */
 export interface ProtectedLinkChecks {
-  readonly resolved: (path: string, what: string) => string;
+  readonly resolved: (path: string, what: string, leaf?: string) => string;
   readonly spelled: (path: string, what: string) => void;
 }
 
@@ -26,11 +26,7 @@ export function assertProtectedLinkWrite(path: string, what: string, checks: Pro
       checks.spelled(dir, what);
       return path;
     }
-    if (dir === path) {
-      const physical = join(checks.resolved(dirname(path), what), basename(path));
-      checks.spelled(physical, what);
-      return physical;
-    }
+    if (dir === path) return checks.resolved(dirname(path), what, basename(path));
     const physical = checks.resolved(dir, what);
     const rest = relative(dir, path);
     return rest && !rest.startsWith("..") && !isAbsolute(rest) ? join(physical, rest) : physical;

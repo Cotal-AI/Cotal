@@ -1173,7 +1173,7 @@ async function dispatchCli(registry: Registry, argv: string[], opts: RunCliOptio
   // Help, shell completion, version and docs use none of them.
   if (configFolder && cmd && parsed && !cmd.name.startsWith("__") && !["help", "completion", "version", "docs"].includes(cmd.name))
     failureExit(cmd, configFolderRefusal(configFolder), structured(cmd, parsed.positionals[0]) && parsed.values.json === true, parsed.values.plain === true, undefined, rest, parsed);
-  if (cmd?.name === "setup" && parsed && parsed.values.skills !== true) {
+  if (cmd?.name === "setup" && parsed && parsed.values.skills !== true && !(await import("./commands/setup.js")).setupCanPrompt(parsed.values)) {
     try { assertPreferencesFolderProtected(); }
     catch (error) {
       if (!isCommandFailure(error)) throw error;
