@@ -624,6 +624,9 @@ check("following that printed command removes the store that was named and leave
   followed.status === 0 && !existsSync(join(twoStores, "custom", "jetstream")) && existsSync(join(twoStores, ".cotal", "nats", "jetstream")),
   { printed, followed: shown(followed) });
 
+const unknownHelpOption = run(["help", "--no-such-option"]);
+const bareHelp = run(["help"]);
+check("a stray option on bare help points back to the command list", unknownHelpOption.status === 1 && unknownHelpOption.stderr.includes("drop the unknown option to list the commands") && bareHelp.status === 0 && bareHelp.stdout.includes("Help does not check services."), shown(unknownHelpOption));
 const helpPath = run(["help", "service", "nosuch"]);
 check("help with an unknown subcommand names it and lists the command's subcommands", usageShape(helpPath, /cotal service has no subcommand "nosuch"/) && /\bstart\b/.test(helpPath.stderr) && /\bstop\b/.test(helpPath.stderr), shown(helpPath));
 
