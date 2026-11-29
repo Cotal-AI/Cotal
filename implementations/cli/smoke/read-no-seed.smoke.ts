@@ -345,6 +345,7 @@ channels:
     null, {}, pkg, { ...pkg, commands: [null] }, { pkg: pkg.pkg, commands: [] }, { ...row, version: "" }, { ...row, version: 1 },
     { ...row, provides: {} }, { ...row, provides: [null] }, { ...row, provides: [{ kind: "command" }] },
     { ...row, provides: [{ name: "inspect" }] }, { ...pkg, commands: [{ name: "" }] },
+    { ...row, version: " \t" }, { ...row, provides: [{ kind: "command", name: "  " }] },
   ]) {
     const body = `${JSON.stringify({ extensions: [entry] })}\n`;
     writeFileSync(manifest, body);
