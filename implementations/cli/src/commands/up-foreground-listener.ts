@@ -14,10 +14,11 @@ import { failedListeners, listenerExitRemedy } from "./up-detach.js";
 
 type StopSignal = "SIGINT" | "SIGTERM";
 
-export function holdForegroundListener({ child, server, space, executable, log, resuming, restored, releaseStartupLock }: {
+export function holdForegroundListener({ child, server, space, noManager, executable, log, resuming, restored, releaseStartupLock }: {
   child: ChildProcess;
   server: string;
   space: string;
+  noManager: boolean;
   executable: NatsServer;
   log: string;
   resuming: boolean;
@@ -98,7 +99,7 @@ export function holdForegroundListener({ child, server, space, executable, log, 
         // External `down` owns its own registry cleanup. Startup reports an early exit itself.
         if (listenerReady && activationFinished) process.exit(0);
       } else {
-        reportListenerCrash(space, server, executable, log, code, signal);
+        reportListenerCrash(space, server, noManager, executable, log, code, signal);
         if (activationFinished) process.exit(exitCode("failed", "OPERATION_FAILED"));
       }
     })();
@@ -138,9 +139,9 @@ function unrecordListener(space: string, server: string): void {
   }
 }
 
-function reportListenerCrash(space: string, server: string, executable: NatsServer, log: string, code: number | null, signal: NodeJS.Signals | null): void {
+function reportListenerCrash(space: string, server: string, noManager: boolean, executable: NatsServer, log: string, code: number | null, signal: NodeJS.Signals | null): void {
   const detail = signal ? `signal ${signal}` : `code ${code}`;
-  const repair = `log: see ${log}; repair: ${codeSpan(`cotal up --server ${shellWord(server)} --space ${shellWord(space)}`)}`;
+  const repair = `log: see ${log}; repair: ${codeSpan(`cotal up --foreground${noManager ? " --no-manager" : ""} --server ${shellWord(server)} --space ${shellWord(space)}`)}`;
   let outcome: string;
   try {
     const mine = findMesh(space);

@@ -1,5 +1,20 @@
 # @cotal-ai/manager
 
+## 0.185.1
+
+### Patch Changes
+
+- ef44699: Report a missing installed connector as a lookup refusal when reading its model catalog, and identify the Manager machine as the place to install it.
+- 8ffcff5: Prepare isolated plugin channel permissions without changing grants in existing spaces.
+- Updated dependencies [ec13d0c]
+- Updated dependencies [8ffcff5]
+- Updated dependencies [8ffcff5]
+- Updated dependencies [33722af]
+- Updated dependencies [816333b]
+  - @cotal-ai/workspace@0.185.1
+  - @cotal-ai/core@0.185.1
+  - @cotal-ai/seat@0.185.1
+
 ## 0.185.0
 
 ### Patch Changes

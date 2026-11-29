@@ -1,5 +1,36 @@
 # @cotal-ai/cli
 
+## 0.185.1
+
+### Patch Changes
+
+- ec13d0c: When an attached spawn names a Manager that is no longer running, suggest the remaining Manager's ID without offering to drop the pin and switch launch placement.
+- 7f88b3b: On Linux, `cotal update` refreshes integrations without asking to stop agents when the installation and its background service are current, even when Claude Code has generated TypeScript files for the installed connector.
+- 6a8b9c7: Keep the requested output format in the inventory command suggested when no endpoint instance answers a contract read.
+- 56a1e3c: Point to the selected endpoint subcommand's help when correcting a pasted dash would still leave an unsupported option. Distinguish the work lease and commit commands.
+- 8ffcff5: Prepare backup, restore, retention, and deletion for isolated plugin channel history without enabling it in any space.
+- bd366ad: Extension installs, updates, and removals now pass `--package-lock=true` for Cotal's managed extensions prefix so `package-lock.json` stays current when npm configuration sets `package-lock=false`, without changing the user's npm configuration.
+- 8c55f5b: Point to subcommand help when a pasted option would still be invalid after correcting its dash on history clear, history limit or service status.
+- f48ca9d: Preserve unsaved persona edits when a shell editor changes the draft before exiting with status 126 or 127, or the CLI cannot read the draft. If the editor moved the file, point to its save location instead of suggesting a catalog lookup.
+- 8ffcff5: Prepare isolated plugin channel permissions without changing grants in existing spaces.
+- 33722af: Keep local, tarball, Git, and URL `@cotal-ai/*` extensions on their recorded source instead of fetching `<pkg>@<cli-version>` from npm during `cotal update`, `cotal update --self`, seed reconciliation, and offline extension repair, and validate non-release `@cotal-ai/*` `@cotal-ai/core` peer ranges when loading them in the CLI or Manager. An install on `0.159.1` through `0.183.1` that holds a local `@cotal-ai/*` package the registry does not publish is still refused by that old release's own preflight on `cotal update --self`: upgrade once with `npm i -g cotal-ai@<new>` followed by `cotal update` so the local path already recorded in `extensions.json` is preserved for future self-updates.
+- 2fafa44: While `cotal update --self` installs a newer release, a terminal hangup during package staging, replacement or reconciliation waits for the step in progress to finish without starting the next step, removes its temporary scratch, and exits 129, and on Linux a later `cotal update --self` reclaims Node compile-cache scratch holding a populated reconciliation cache once its recorded updater and worker group have exited and every entry has been idle for 24 hours.
+- 9e51483: Refuse scripted setup before connector preparation if a file blocks the project directory. Suggest another directory instead of telling the operator to create a folder at the blocked path.
+- f0236ab: Keep the requested JSON or plain output in the roster command suggested when a direct recipient or explicit mention is absent.
+- d479f8e: Keep private child output out of command telemetry when a service exits before readiness, including when a restart reports the failure. The local report still shows the diagnostic line and exit status.
+- 53f4c7b: Point a stopped stack member's service-list restart command at the stack's own project and space, even when the list is read from another project.
+- b09f930: Keep the selected space, broker and output format in the Manager roster command suggested for an empty or principal-style spawn pin.
+- 1df62f7: Keep the selected space and output format in the inventory command suggested for a missing team deployment ID.
+- 63a58eb: Record the permission refusal when update cannot use the config folder's parent. Keep the path and repair instructions local.
+- Updated dependencies [ec13d0c]
+- Updated dependencies [8ffcff5]
+- Updated dependencies [8ffcff5]
+- Updated dependencies [33722af]
+- Updated dependencies [816333b]
+  - @cotal-ai/workspace@0.185.1
+  - @cotal-ai/core@0.185.1
+  - @cotal-ai/seat@0.185.1
+
 ## 0.185.0
 
 ### Patch Changes
