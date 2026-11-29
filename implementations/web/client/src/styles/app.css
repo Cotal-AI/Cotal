@@ -44,6 +44,7 @@
 .ui-st-waiting { background: linear-gradient(90deg, var(--gold) 50%, var(--ring-bg, var(--bg)) 50%); border: 1.6px solid var(--gold); }
 .ui-st-idle { background: var(--ring-bg, var(--bg)); border: 1.6px solid var(--idle); }
 .ui-st-offline { background: var(--ring-bg, var(--bg)); border: 1.6px dashed var(--faint); }
+.ui-st-asleep { background: var(--ring-bg, var(--bg)); border-right: 2px solid var(--faint); }
 .ui-stack .ui-av .ui-st { width: 8px; height: 8px; right: -1px; bottom: -1px; }
 .ui-stack { display: flex; }
 .ui-stack .ui-av { margin-left: -6px; }
@@ -181,6 +182,7 @@
 .ui-tst-waiting .ui-tst-ring { fill: none; stroke: var(--gold); }
 .ui-tst-idle circle { fill: var(--bg); stroke: var(--idle); }
 .ui-tst-offline circle { fill: var(--bg); stroke: var(--faint); stroke-dasharray: 2 2; }
+.ui-tst-asleep path { fill: var(--faint); }
 .ui-orbit-ring { fill: none; stroke: var(--any); stroke-width: 2; opacity: .18; }
 .ui-orbit { fill: none; stroke: var(--any); stroke-width: 2; stroke-linecap: round; transform-box: fill-box; transform-origin: center; animation: ox-rot 3.2s linear infinite; }
 .ui-col-wide { max-width: 1040px; }

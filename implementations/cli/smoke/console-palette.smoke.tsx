@@ -3,7 +3,7 @@ import { PassThrough, Writable } from "node:stream";
 import { useState } from "react";
 import { render } from "ink";
 import type { MeshSnapshot } from "@cotal-ai/workspace/view";
-import { runCommand, type CommandCtx } from "../src/console/commands.js";
+import { COMMANDS, runCommand, type CommandCtx } from "../src/console/commands.js";
 import { CommandPalette } from "../src/console/ui/CommandPalette.js";
 import type { PsReply } from "@cotal-ai/workspace/control";
 
@@ -141,6 +141,20 @@ const notices = (line: string, canWrite: boolean, canControl: boolean): string[]
   runCommand(line, { notify: (msg: string) => out.push(msg) } as unknown as CommandCtx, canWrite, canControl);
   return out;
 };
+for (const [verb, rest, body] of [["dm", "@sleeper hello", "hello"], ["call", "@sleeper", "👋 ping"]]) {
+  const sent: string[][] = [];
+  const out: string[] = [];
+  const ctx = {
+    snapshot: { agents: [{ card: { id: "agent-sleep", name: "sleeper" }, status: "asleep" }], endpoints: [] },
+    ensureParticipant: async () => true,
+    ep: { unicast: async (...args: string[]) => sent.push(args) },
+    setMode: () => {},
+    notify: (text: string) => out.push(text),
+  } as unknown as CommandCtx;
+  await COMMANDS.find((c) => c.name === verb)!.run(ctx, rest);
+  assert.deepEqual(sent, [["agent-sleep", body]]);
+  assert.ok(out[0]?.endsWith("The recipient is asleep. Delivery is not confirmed."), `${verb} should warn without refusing the send`);
+}
 for (const command of ["msg", "dm", "call", "ask"]) {
   await scenario(command, async () => {
     await screen("read-only");

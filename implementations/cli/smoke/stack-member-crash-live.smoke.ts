@@ -35,8 +35,8 @@
  *     with that refusal. Once that service stops, `down` stops the stack and removes the record.
  *  7. Started again with its delivery member stopped with SIGSTOP, as a hang, `down --yes` sends
  *     SIGKILL once 15 seconds pass after SIGTERM, and a `STOP_ESCALATED` warning names the member
- *     and its pid. It keeps the delivery credential, since that daemon never released its lease, so
- *     an `up` right after waits the lease out and starts the stack.
+ *     and its pid. When the lease has expired before the stop, the receipt reports that the delivery
+ *     credential was removed, and the next `up` starts the stack.
  *  8. With the delivery member stopped with SIGSTOP again, once its lease expires `status` names
  *     its pid as alive with no lease, starting or not responding, never `cotal up`, and its Next
  *     names `cotal service status stack-delivery`, then `cotal down --yes` and `cotal up`.
@@ -56,7 +56,7 @@ import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
-import { canonicalLocalProcessPath, DELIVERY_PIDFILE, identityRecord, readProcessCommand } from "@cotal-ai/workspace";
+import { canonicalLocalProcessPath, deliveryCredsKey, DELIVERY_PIDFILE, identityRecord, readProcessCommand } from "@cotal-ai/workspace";
 
 const PORT = await freePort();
 const WT = resolve(import.meta.dirname, "..", "..", "..");
@@ -310,14 +310,16 @@ try {
   if (hung !== undefined) process.kill(hung, "SIGSTOP");
   const hungStatus = cli("status");
   check("status reports a stopped stack manager as not answering, by pid", hung !== undefined && hungStatus.out.includes(`not answering · stack-manager pid ${hung}`), hungStatus.out);
-  check("...and leads its Next with ending that process", (hungStatus.out.split("\nNext\n")[1]?.split("\n")[0] ?? "").includes(`kill -KILL ${hung}`), hungStatus.out);
+  check("...and suggests resuming the suspended process", (hungStatus.out.split("\nNext\n")[1]?.split("\n")[0] ?? "").includes(`kill -CONT ${hung}`) && !hungStatus.out.includes(`kill -KILL ${hung}`), hungStatus.out);
   const refused = cli("down", "--yes");
   check("down refuses a manager that does not answer, naming its pid", refused.status === 2 && refused.out.includes("LIFECYCLE_BLOCKED") && refused.out.includes(`the manager process ${hung} is running but did not answer its endpoint`) && refused.out.includes("no stop was submitted"), refused.out);
   check("...and its Next ends that process", refused.out.includes(`end that process with kill -KILL ${hung}; the same command then finds it gone and goes on`), refused.out);
   const silentPs = cli("ps");
-  check("ps names the running manager that did not answer, by pid, with the way out", silentPs.status === 2 && silentPs.out.includes("TARGET_UNAVAILABLE") && silentPs.out.includes(`this space's stack manager (pid ${hung}) is running but did not answer`) && silentPs.out.includes(`end that process with kill -KILL ${hung}; then bare \`cotal up\` starts the manager again`), silentPs.out);
+  check("ps identifies the suspended manager and suggests resuming it", silentPs.status === 2 && silentPs.out.includes("TARGET_UNAVAILABLE") && silentPs.out.includes(`this space's stack manager (pid ${hung}) is suspended`) && silentPs.out.includes(`kill -CONT ${hung}`) && !silentPs.out.includes("kill -KILL"), silentPs.out);
   const silentRun = cli("run", "ps");
-  check("run ps refuses TARGET_UNAVAILABLE, exit 2, and points to status", silentRun.status === 2 && silentRun.out.includes("TARGET_UNAVAILABLE") && silentRun.out.includes("cotal status shows whether this space's manager answers"), silentRun.out);
+  check("run ps refuses TARGET_UNAVAILABLE, exit 2, and points to status for the same space", silentRun.status === 2 && silentRun.out.includes("TARGET_UNAVAILABLE") && silentRun.out.includes("`cotal status --space crash`"), silentRun.out);
+  if (hung !== undefined) process.kill(hung, "SIGCONT");
+  check("the same manager answers ps after resume", hung !== undefined && cli("ps").status === 0 && managerPid() === hung);
   if (hung !== undefined) process.kill(hung, "SIGKILL");
   for (let i = 0; i < 50 && hung !== undefined && alive(hung); i++) await sleep(100);
 
@@ -400,14 +402,25 @@ try {
   const once = cli("up");
   check("up starts the stack once more", once.status === 0, once.out);
   const frozen = Number(readFileSync(record, "utf8").trim());
+  const credential = join(root, ".cotal", deliveryCredsKey("crash", { injected: false, root }));
+  const credentialBefore = existsSync(credential);
   process.kill(frozen, "SIGSTOP");
+  // A frozen daemon cannot renew. Establish that the lease row is absent, not merely unready.
+  let leaseProbe = "";
+  const leaseAbsent = () => /^\s*delivery\s+not-serving[^\n]* · ready lease absent(?: ·|$)/m.test(leaseProbe);
+  for (const deadline = Date.now() + 60_000; Date.now() < deadline && !leaseAbsent();) {
+    leaseProbe = cli("status", "--components").out;
+    if (!leaseAbsent()) await sleep(1_000);
+  }
   const killed = cli("down", "--yes", "--json");
   const escalated = doc(killed)?.warnings?.find((w) => w.code === "STOP_ESCALATED");
   check("down --yes stops a hung delivery member with SIGKILL and names it in a STOP_ESCALATED warning",
     killed.status === 0 && escalated?.message === `the delivery member, pid ${frozen}, did not exit within 15 s of SIGTERM, so it was stopped with SIGKILL` && !alive(frozen), killed.out);
-  check("...and keeps the delivery credential, as for a daemon already gone", (doc(killed)?.result as { cleanup?: string } | undefined)?.cleanup === "registration-removed-delivery-credential-kept", killed.out);
-  const waited = cli("up");
-  check("up right after waits out the killed daemon's lease and starts the stack", waited.status === 0, waited.out);
+  check("the escalated stop removes the delivery credential when its lease has expired",
+    leaseAbsent() && credentialBefore && !existsSync(credential) &&
+    (doc(killed)?.result as { cleanup?: string } | undefined)?.cleanup === "delivery-credential-and-registration-removed", { leaseProbe, credentialBefore, stop: killed.out });
+  const afterExpiry = cli("up");
+  check("up starts the stack after the expired lease and credential removal", afterExpiry.status === 0, afterExpiry.out);
 
   // 8. A delivery member that runs but holds no lease: status names its pid and the way out.
   const silent = Number(readFileSync(record, "utf8").trim());

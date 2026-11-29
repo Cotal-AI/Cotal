@@ -1,7 +1,7 @@
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
-import { globalConfigDir, type FlagSpec, type ParsedArgs } from "@cotal-ai/core";
+import { type FlagSpec, type ParsedArgs } from "@cotal-ai/core";
 import {
   CommandFailure,
   isCommandFailure,
@@ -26,10 +26,7 @@ import {
   recordUpdateReleaseHold,
   recordUpdateRefusal,
   recordUpdateReplacement,
-  setUpdateSetting,
-  bindExtensionPeers,
-  claimGlobalNpmUpdateLock,
-  launcherInstallRoot,
+  setUpdateSetting, bindExtensionPeers, claimGlobalNpmUpdateLock,
   logicalExecutionEntry,
   loadExtensionsManifest,
   provenance,
@@ -45,23 +42,25 @@ import {
 import { resumePublishedUpdate, retainUnusableRecovery } from "../lib/update-recovery-state.js";
 import { readUpdatePending } from "../lib/update-pending.js";
 import { snapshotUpdateClosure, type UpdateSnapshot } from "../lib/update-snapshot.js";
-import { assertConfigAncestorProtected, connectorConfigPreflightFailure, manifestAccessReporter, prepareUpdateConnectorConfig, repairCurrentUpdateConnectorSelection, repairUpdateConnectorSelection, restoreUpdateManifestAccess } from "../lib/update-connector-config.js";
+import { assertConfigAncestorProtected, connectorBootstrapPending, connectorConfigPreflightFailure, manifestAccessReporter, prepareUpdateConnectorConfig, repairCurrentUpdateConnectorSelection, repairUpdateConnectorSelection, restoreUpdateManifestAccess } from "../lib/update-connector-config.js";
 import { reclaimPreviousExtensionStages } from "../lib/extension-stage.js";
 import { EXT_UPDATE_PARENT_ENV } from "./ext.js";
 import { collectUpdateCaches } from "./update-caches.js";
+import { repairOwnedModes } from "./update-modes.js";
 import { repairOfflineExtensions } from "./update-offline.js";
 import { claimExtensionUpdatePass } from "../lib/ext-mutation.js";
 import { selfArgv } from "../lib/self-exec.js";
 import { repairInstallModes } from "../lib/install-umask.js";
 import { cliVersion, installedCliVersion } from "../lib/version.js";
 import { runSeed, compareSemver, seedInstallationCurrent, assertReadableSeedState, readSeedRepairRefusal } from "../seed/reconcile.js";
-import { operatorInstallDiffers, operatorUpdateSpec } from "../seed/verify.js";
+import { operatorInstallDiffers, operatorUpdateSpec, reconcilesOperatorExtension } from "../seed/verify.js";
 import { cliPackageRoot, entryScript, seedWriterKind } from "../seed/paths.js";
 import { refreshClientInstalls, refreshConnectorInstalls } from "./setup.js";
-import { reportCurrentConnectorState } from "./setup-current-connectors.js";
+import { reportWithoutConnectorReconciliation } from "./setup-current-connectors.js";
 import { c } from "../ui.js";
 import { refreshOwnedCompletions } from "../lib/completion-install.js";
 import { onFlag } from "../lib/control.js";
+import { ownStdoutErrors } from "../lib/stdout-owner.js";
 import {
   type CommandResult,
   STRICT_SEMVER,
@@ -71,6 +70,8 @@ import {
   runNpm,
   runProcess,
   runGlobalProcess,
+  pinPosixGateIfNeeded,
+  withPosixGateScratch,
   latestNotAvailable,
   failure,
   message,
@@ -91,7 +92,7 @@ import {
   offlineUpdateMessage,
   waitForReleasePreflight,
 } from "./update-release.js";
-import { admitReconciliation, refusal, reportRunningManagers, reportUncheckedPreparedRecords } from "./update-continuity.js";
+import { admitReconciliation, refusal, reportRunningManagers } from "./update-continuity.js";
 export { isStoppedLocalMesh, reportRunningManagers, readUpdateManagerContinuity, readManagerContinuity, printLegacyReport } from "./update-continuity.js";
 
 export { parseNpmVersion, installedUpdatePrefix, verifyGlobalEntry } from "./update-process.js";
@@ -142,7 +143,7 @@ export interface UpdateRuntime {
   preflightExecution?(): boolean | void;
   executionGlobalRoot?(): string;
   /** Preserve the selected execution binding while hardening installer-owned modes. */
-  repairInstallModes?(root: string): number;
+  repairInstallModes?(root: string, onError?: (error: NodeJS.ErrnoException) => void): number;
   /** Prepare a complete retained target under the held global root lock, without publication. */
   prepareExecution?(version: string, root: string): Promise<ExecutionReplacement>;
   /** Reopen only a journal already validated against this logical installation. */
@@ -150,6 +151,7 @@ export interface UpdateRuntime {
   version(): string;
   /** Read package consistency only, without refreshing external harness integrations. */
   isCurrent?(): boolean;
+  canDeferConnectorBootstrap?(): boolean;
   reconcile(selfUpdate: boolean): Promise<void>;
   /** Preserve native custody of an authenticated automatic update child before reconciliation. */
   adoptUpdateChild?(): Promise<boolean | void>;
@@ -158,8 +160,8 @@ export interface UpdateRuntime {
   /** Bring what connectors installed in their harnesses to this release; report each completed refresh. */
   refreshConnectors(report: (line: string) => void, selfUpdate: boolean): Promise<void>;
   /** Bring the entries client setup wrote in ACP clients to this release, once the operator
-   *  extensions that provide them are current; one line per client. */
-  refreshClients(): Promise<readonly string[]>;
+   *  extensions that provide them are current. Return completed refreshes and report individual failures. */
+  refreshClients(onFailure?: (problem: string, error?: unknown) => void): Promise<readonly string[]>;
   reportRunningManager(target: Record<string, unknown>): Promise<"none" | "legacy">;
   /** Authenticate and retain an installed same-version repair before its connector writes. */
   prepareReconciliation?(target: Record<string, unknown>): Promise<void>;
@@ -216,12 +218,13 @@ export const updateRuntime: UpdateRuntime = {
   parentPid: process.ppid,
   nodePath: process.execPath,
   version: cliVersion,
+  canDeferConnectorBootstrap: connectorBootstrapPending,
   isCurrent: () => {
     if (process.platform !== "linux") return false;
     if (!seedInstallationCurrent()) return false;
     try {
       const builtIns = new Set(Object.values(SEEDED_EXTENSIONS).map(entry => entry.pkg));
-      return updateRuntime.extensions().filter(entry => entry.pkg.startsWith("@cotal-ai/") && !builtIns.has(entry.pkg))
+      return updateRuntime.extensions().filter(entry => reconcilesOperatorExtension(entry, cliVersion()) && !builtIns.has(entry.pkg))
         .every(entry => operatorInstallDiffers(entry, cliVersion()) === undefined);
     } catch { return false; }
   },
@@ -319,16 +322,18 @@ export async function update(args: ParsedArgs, rt: UpdateRuntime = updateRuntime
   });
   const environments = [...new Set([process.env, rt.env])];
   const previous = environments.map(env => ({ env, values: { TMPDIR: env.TMPDIR, TMP: env.TMP, TEMP: env.TEMP } }));
+  const releaseOutput = args.values.check === true ? undefined : ownStdoutErrors(() => {});
   let continuation: string | undefined;
   try {
     for (const env of environments) Object.assign(env, { TMPDIR: scratch, TMP: scratch, TEMP: scratch });
-    continuation = await (args.values.self === true ? withWindowsUpdateIdentity(() => updateInstallation(args, rt)) : updateInstallation(args, rt));
+    continuation = await withPosixGateScratch(scratch, () => args.values.self === true ? withWindowsUpdateIdentity(() => updateInstallation(args, rt)) : updateInstallation(args, rt));
   } finally {
     for (const { env, values } of previous) for (const [key, value] of Object.entries(values)) {
       if (value === undefined) delete env[key];
       else env[key] = value;
     }
     rmSync(scratch, { recursive: true, force: true, maxRetries: 3 });
+    releaseOutput?.();
   }
   if (continuation) {
     const result = rt.spawn(rt.nodePath, [continuation, "update", ...args.raw], rt.env, true);
@@ -356,7 +361,7 @@ async function updateInstallation(args: ParsedArgs, rt: UpdateRuntime): Promise<
   let connectorSelection: UnreadableConnectorSelection | undefined;
   let preflightChanged = false;
   let permissionsRestored = false;
-  let promotionRecovered = false;
+  let promotionRecovered = false, hadUpdateRecovery = false;
   if (args.values.self === true) {
     const reportManifestAccess = manifestAccessReporter(line => { preflightChanged = true; rt.out(line); });
     try { preflightChanged = rt.preflightExecution?.() === true; }
@@ -388,7 +393,7 @@ async function updateInstallation(args: ParsedArgs, rt: UpdateRuntime): Promise<
       }
     }
   }
-  const restored = await recoverInterruptedUpdate(rt, false, targetArgv(args.values));
+  const restored = await recoverInterruptedUpdate(rt, false, targetArgv(args.values), () => { hadUpdateRecovery = true; });
   if (restored && (args.values.self !== true || restored.resumed)) return;
   if (restored && restored.version !== rt.version()) return restored.entry;
   // A folder above the config folder is not one this command repairs. Refuse it before the mode
@@ -403,28 +408,21 @@ async function updateInstallation(args: ParsedArgs, rt: UpdateRuntime): Promise<
   // Removing group and other write from Cotal's install and config folder changes nothing a running
   // manager reads, so their modes are repaired before the continuity check rather than only when the
   // reconcile is allowed to run.
-  const install = launcherInstallRoot();
-  for (const { what, root } of args.values.self === true && rt.prepareExecution ? [] : [...(install ? [{ what: "install", root: install }] : []), { what: "config", root: globalConfigDir() }]) {
-    const repaired = (rt.repairInstallModes ?? repairInstallModes)(root);
-    if (repaired) {
-      preflightChanged = true;
-      rt.out(c.green(`✓ removed group and other write from ${repaired} ${repaired === 1 ? "entry" : "entries"} in Cotal's ${what} at ${root}`));
-    }
-  }
+  if (!(args.values.self === true && rt.prepareExecution) && repairOwnedModes(rt)) preflightChanged = true;
   if (childBinding(rt).kind === "none") reclaimPreviousExtensionStages();
-  const code = await executeUpdate(Boolean(args.values.self), rt, args.values, restored ? undefined : connectorSelection, preflightChanged, promotionRecovered, permissionsRestored);
+  const code = await executeUpdate(Boolean(args.values.self), rt, args.values, restored ? undefined : connectorSelection, preflightChanged, promotionRecovered, permissionsRestored, hadUpdateRecovery);
   if (code !== 0) process.exitCode = code;
   else if (args.values.self !== true && childBinding(rt).kind !== "bound") {
     clearUpdateRecovery();
     recordUpdateCompletion(rt.version(), "manual update reconciled", true);
   }
 }
-
 /** Resume an abandoned replacement before a command or daemon can activate its closure. */
-export async function recoverInterruptedUpdate(rt: UpdateRuntime = updateRuntime, startup = false, flags: string[] = []): Promise<{ entry: string; version: string; resumed?: true } | undefined> {
+export async function recoverInterruptedUpdate(rt: UpdateRuntime = updateRuntime, startup = false, flags: string[] = [], onRecovery?: () => void): Promise<{ entry: string; version: string; resumed?: true } | undefined> {
   if (childBinding(rt).kind === "bound") return;
   const observed = readUpdateRecovery();
   if (!observed) return;
+  onRecovery?.();
   if (startup) {
     // A restarted daemon must answer the updater that still owns the closure. It may only
     // observe that live transaction here, never compete with it for restoration authority.
@@ -452,9 +450,11 @@ export async function recoverInterruptedUpdate(rt: UpdateRuntime = updateRuntime
     if (startup && (decision.action === "wait" || decision.action === "active" || decision.action === "restore" && record.phase === "paused")) return;
     if (decision.action !== "restore") throw new CommandFailure("refused", decision.action === "active" ? "LIFECYCLE_BLOCKED" : decision.action === "wait" ? "CONFLICT" : "DEPENDENCY_UNAVAILABLE", decision.instruction, { native: { code: decision.action === "active" ? "UPDATE_RECOVERY_OWNER_ACTIVE" : decision.action === "wait" ? "UPDATE_RECOVERY_OBSERVATION_WAIT" : "UPDATE_RECOVERY_INSPECTION_FAILED" }, ...(decision.action === "active" ? {} : { remedy: "follow the recovery instruction above, then run `cotal update --self`" }) });
     if (!record.owner) return;
-    try {
-      if (!record.snapshot) throw new Error("interrupted update has no closure snapshot");
-      writeUpdateRecovery({ ...record, owner: updateClosureOwner(), phase: "restoring" });
+    return await withPosixGateScratch(undefined, async () => {
+      try {
+        if (!record.snapshot) throw new Error("interrupted update has no closure snapshot");
+        pinPosixGateIfNeeded(rt.env);
+        writeUpdateRecovery({ ...record, owner: updateClosureOwner(), phase: "restoring" });
       const snapshot = snapshotUpdateClosure(record.snapshot);
       const completedRollback = !record.execution && !startup && record.phase === "paused" && record.installed === record.previous
         && record.renames !== undefined && record.renames.length > 0 && record.renames.every(entry => entry.done);
@@ -512,10 +512,11 @@ export async function recoverInterruptedUpdate(rt: UpdateRuntime = updateRuntime
         rt.out(`Restored cotal-ai@${record.previous} after an interrupted update.`);
         return { entry, version: record.previous };
       } finally { releaseGlobal(); }
-    } catch (error) {
-      writeUpdateRecovery({ ...readUpdateRecovery()!, phase: "paused", reason: `interrupted update restore failed: ${message(error)}` });
-      throw error;
-    }
+      } catch (error) {
+        writeUpdateRecovery({ ...readUpdateRecovery()!, phase: "paused", reason: `interrupted update restore failed: ${message(error)}` });
+        throw error;
+      }
+    });
   } finally { release(); }
 }
 
@@ -585,7 +586,7 @@ function checkUpdate(args: ParsedArgs, rt: UpdateRuntime): void {
   ] }));
 }
 /** Injectable command body: production keeps one process seam; the smoke covers every decision branch. */
-export async function executeUpdate(self: boolean, rt: UpdateRuntime = updateRuntime, target: Record<string, unknown> = {}, unreadableSelection?: UnreadableConnectorSelection, preflightChanged = false, promotionRecovered = false, permissionsRestored = false): Promise<number> {
+export async function executeUpdate(self: boolean, rt: UpdateRuntime = updateRuntime, target: Record<string, unknown> = {}, unreadableSelection?: UnreadableConnectorSelection, preflightChanged = false, promotionRecovered = false, permissionsRestored = false, hadUpdateRecovery = false): Promise<number> {
   const current = rt.version();
   const child = childBinding(rt);
   if (child.kind === "invalid") {
@@ -647,10 +648,11 @@ export async function executeUpdate(self: boolean, rt: UpdateRuntime = updateRun
     }
     if (upgrading) {
       reportConnectorAccessRestored(rt, permissionsRestored);
-      const code = await upgradeAndReconcile(latest.version, current, rt, target, preflightChanged, !permissionsRestored);
+      const code = await withPosixGateScratch(undefined, () => upgradeAndReconcile(latest.version, current, rt, target, preflightChanged, !permissionsRestored));
       if (code === 0 && rt.env.COTAL_AUTO_UPDATE !== "1") rt.generationWaited = true;
       return code;
     }
+    if (rt.prepareExecution) repairOwnedModes(rt);
     if (unreadableSelection) {
       const repaired = repairCurrentUpdateConnectorSelection(Boolean(rt.prepareExecution), unreadableSelection, line => rt.err(line), () => { permissionsRestored = true; });
       reportConnectorAccessRestored(rt, permissionsRestored);
@@ -659,9 +661,7 @@ export async function executeUpdate(self: boolean, rt: UpdateRuntime = updateRun
       return 0;
     }
     reportConnectorAccessRestored(rt, permissionsRestored);
-    if (rt.isCurrent?.()) {
-      reportUncheckedPreparedRecords(rt, target);
-      await reportCurrentConnectorState(current, rt);
+    if (await reportWithoutConnectorReconciliation(current, rt, target, hadUpdateRecovery || promotionRecovered)) {
       if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateCompletion(current, "up to date", true);
       reportVersion(current, latest.version, rt, false);
       return 0;
@@ -695,11 +695,12 @@ async function reconcileCurrent(
 ): Promise<number> {
   if (!await admitReconciliation(current, rt, target)) return finish(false, true);
 
-  rt.out(c.bold("Built-in connectors"));
+  rt.out(c.bold("Built-in connectors and extensions"));
   try {
     await rt.reconcile(selfUpdate);
   } catch (e) {
-    rt.err(c.red(`✗ built-in connectors: ${message(e)}`));
+    rt.err(c.red(`✗ connector and extension reconciliation: ${refusal(e)}`));
+    if (isCommandFailure(e)) recordOperationContext({ reportedFailure: { outcome: e.outcome, code: e.code } });
     return finish(false);
   }
   try {
@@ -720,32 +721,33 @@ async function reconcileCurrent(
     return finish(false);
   }
 
-  let code: number;
+  let extensionsCurrent: boolean;
   try {
-    const ok = await updateOperatorExtensions(rt, current);
-    if (ok && rt.env.COTAL_AUTO_UPDATE !== "1") {
+    extensionsCurrent = await updateOperatorExtensions(rt, current);
+    if (extensionsCurrent && rt.env.COTAL_AUTO_UPDATE !== "1") {
       rt.out("Cotal updates the managed pi connector, not your standalone pi extension. If you copied it, wait for the update to succeed, then reinstall `@cotal-ai/pi` at the version shown by `cotal --version` and repeat the copy. See https://docs.cotal.ai/docs/connect-pi/#load-the-extension-into-your-own-host");
     }
-    code = finish(ok);
   } finally {
     releaseMutation();
   }
-  return code === 0 ? refreshClients(rt) : code;
+  return finish(extensionsCurrent && await refreshClients(rt));
 }
 
-/** Point the ACP clients' Cotal entries at this Cotal, and return the exit status. A client provider
+/** Point the ACP clients' Cotal entries at this Cotal. A client provider
  *  ships in an operator extension, so this runs once the pass has made them current, and after the
  *  pass is released, because loading a provider takes the extension lock the pass holds. */
-async function refreshClients(rt: UpdateRuntime): Promise<number> {
+async function refreshClients(rt: UpdateRuntime): Promise<boolean> {
+  const failures: unknown[] = [];
+  const failed = (problem: string, error?: unknown) => { failures.push(error); rt.err(c.red(`✗ client integrations: ${problem}`)); };
   try {
-    const lines = await rt.refreshClients();
+    const lines = await rt.refreshClients(failed);
     if (lines.length > 0) rt.out(c.bold("Client integrations"));
     for (const line of lines) rt.out(c.green(`✓ ${line}`));
-    return 0;
-  } catch (e) {
-    rt.err(c.red(`✗ client integrations: ${message(e)}`));
-    return 1;
-  }
+  } catch (e) { failed(message(e), e); }
+  const first = failures[0];
+  if (isCommandFailure(first) && failures.every(e => isCommandFailure(e) && e.code === first.code && e.outcome === first.outcome))
+    recordOperationContext({ reportedFailure: { outcome: first.outcome, code: first.code } });
+  return failures.length === 0;
 }
 
 /** Bring every first-party operator extension to `current`, under the update pass the caller holds,
@@ -767,7 +769,7 @@ async function updateOperatorExtensions(rt: UpdateRuntime, current: string): Pro
   if (!entries.length) rt.out(c.dim("operator extensions: none installed"));
   for (const entry of entries) {
     const recordedSpec = typeof entry.spec === "string" ? ` (recorded spec: ${entry.spec})` : "";
-    if (!entry.pkg.startsWith("@cotal-ai/")) {
+    if (!reconcilesOperatorExtension(entry, current)) {
       rt.out(c.dim(`${entry.pkg}@${entry.version} - not auto-updated in v1${recordedSpec}`));
       continue;
     }
@@ -850,6 +852,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
   let repairedSelection = false, selectionAccessRestored = false;
   const releaseChecksStarted = Date.now();
   try {
+    pinPosixGateIfNeeded(rt.env);
     const release = await waitForReleasePreflight(targetVersion, current, rt, () => {
       try {
         repairedSelection = repairUpdateConnectorSelection(Boolean(rt.prepareExecution), line => rt.err(line), () => { selectionAccessRestored = true; });
@@ -966,8 +969,20 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
     return 1;
   }
 
-  let execution: ExecutionReplacement | undefined;
+  let interrupted = 0, hangup = false;
+  const interrupt = (code: number): void => {
+    if (interrupted) return;
+    interrupted = code;
+    rt.err(c.yellow("Interrupt received; finishing installation and reconciliation before exiting."));
+  };
+  const onInt = (): void => interrupt(130), onTerm = (): void => interrupt(143);
+  const onHup = (): void => { hangup = true; interrupted ||= 129; };
+  const releaseOutput = ownStdoutErrors(() => {});
+  process.on("SIGHUP", onHup);
+  let execution: ExecutionReplacement | undefined, releaseAdmission: (() => Promise<void>) | undefined;
+  let releaseClosure: (() => void) | undefined, snapshot: UpdateSnapshot;
   let stagedExecution = false;
+  try {
   if (rt.prepareExecution) {
     stagedExecution = true;
     const prepareStarted = Date.now();
@@ -975,30 +990,32 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
       rt.out(c.bold("cotal-ai binary"));
       rt.out(c.dim(`installing cotal-ai@${targetVersion} beside the running version; this ${current} process stays loaded until the new version is verified`));
       execution = await rt.prepareExecution(targetVersion, root);
+      if (hangup) { execution.discard?.(); return 129; }
       await execution.preflight(target);
+      if (hangup) { execution.discard?.(); return 129; }
       if (await rt.reportRunningManager(target) === "legacy") throw new Error("running Manager requires a restart that cannot preserve its agents");
+      if (hangup) { execution.discard?.(); return 129; }
       rt.out(`✓ new version installed and verified (${((Date.now() - prepareStarted) / 1000).toFixed(1)} s)`);
     } catch (error) {
       try { execution?.discard?.(); } catch { /* an unpublished copy left behind selects nothing */ }
-      releaseGlobal();
+      if (hangup) return 129;
       if (!execution && deferStagingFailure(error, targetVersion, rt, preflightChanged || repairedSelection)) return 0;
       recordUpdateDeferral(targetVersion, `staged pre-install check refused: ${preflightDetail(error)}`);
       rt.err(`staged pre-install check refused: ${message(error)}; no installed packages were replaced`);
       return 1;
     }
   }
-  let releaseAdmission: (() => Promise<void>) | undefined;
+  if (hangup) { execution?.discard?.(); return 129; }
   try {
     releaseAdmission = await rt.prepareReplacement?.();
   } catch (error) {
     try { execution?.discard?.(); } catch { /* an unpublished copy left behind selects nothing */ }
-    releaseGlobal();
+    if (hangup) return 129;
     recordUpdateDeferral(targetVersion, "waiting for agents to stop");
     rt.err(`update admission refused: ${message(error)}`);
     return 1;
   }
-  let releaseClosure: (() => void) | undefined;
-  let snapshot: UpdateSnapshot;
+  if (hangup) { execution?.discard?.(); return 129; }
   const snapshotStarted = Date.now();
   try {
     releaseClosure = claimUpdateClosureAccess();
@@ -1007,30 +1024,18 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
     rt.out(`✓ recovery snapshot saved (${((Date.now() - snapshotStarted) / 1000).toFixed(1)} s)`);
   } catch (error) {
     try { execution?.discard?.(); } catch { /* an unpublished copy left behind selects nothing */ }
-    releaseClosure?.();
-    await releaseAdmission?.();
-    releaseGlobal();
+    if (hangup) return 129;
     const detail = preflightDetail(error);
     recordUpdateDeferral(targetVersion, `update snapshot refused: ${detail}`);
     rt.err(`update snapshot refused: ${message(error)}`);
     return 1;
   }
+  if (hangup) { snapshot.discard(); execution?.discard?.(); return 129; }
   // npm replaces the live package tree. Keep custody until it and the verified reconcile
   // finish, even when the terminal sends Ctrl-C during that replacement.
-  let interrupted = 0;
-  const interrupt = (code: number): void => {
-    if (interrupted) return;
-    interrupted = code;
-    rt.err(c.yellow("Interrupt received; finishing installation and reconciliation before exiting."));
-  };
-  const onInt = (): void => interrupt(130);
-  const onTerm = (): void => interrupt(143);
-  process.on("SIGINT", onInt);
-  process.on("SIGTERM", onTerm);
-  try {
-  if (execution) {
-    rt.out(`Switching to cotal-ai@${targetVersion}`);
-  } else {
+  process.on("SIGINT", onInt); process.on("SIGTERM", onTerm);
+  if (execution) rt.out(`Switching to cotal-ai@${targetVersion}`);
+  else {
     rt.out(c.bold("cotal-ai binary"));
     rt.out(c.dim(`installing cotal-ai@${targetVersion} into npm's global installation; this ${current} process remains loaded until the verified global copy takes over`));
   }
@@ -1060,7 +1065,8 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
     rt.out(reason);
     return interrupted;
   }
-  if (installed.stderr) rt.stderr(installed.stderr);
+  if (hangup) return 129;
+  if (installed.stderr) rt.stderr(installed.scrub?.(installed.stderr) ?? installed.stderr);
   if (installed.status !== 0) {
     rt.err(c.red(`✗ global cotal-ai@${targetVersion} install failed: ${failure(installed)}`));
     return await repairReplacement(`global install failed: ${failure(installed)}`);
@@ -1075,17 +1081,13 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
     rt.err(c.red(`✗ installed global cotal-ai could not be verified: ${message(e)}`));
     return await repairReplacement(`installed entry verification failed: ${message(e)}`);
   }
-  const env: NodeJS.ProcessEnv = {
-    ...rt.env,
-    ...(prefix ? { npm_config_prefix: prefix } : {}),
-    [UPDATE_TARGET_ENV]: targetVersion,
-    [UPDATE_PARENT_ENV]: String(rt.pid),
-    ...(rt.env.COTAL_AUTO_UPDATE !== "1" ? { [UPDATE_PARENT_WAITS_ENV]: "1" } : {}),
-  };
+  const env: NodeJS.ProcessEnv = { ...rt.env, ...(prefix ? { npm_config_prefix: prefix } : {}), [UPDATE_TARGET_ENV]: targetVersion, [UPDATE_PARENT_ENV]: String(rt.pid), ...(rt.env.COTAL_AUTO_UPDATE !== "1" ? { [UPDATE_PARENT_WAITS_ENV]: "1" } : {}) };
   delete env[EXT_UPDATE_PARENT_ENV];
+  if (hangup) return 129;
   rt.out(`Reconciling installed cotal-ai@${targetVersion}`);
   const reconcileStarted = Date.now();
   const child = await rt.spawnGlobal(root, "reconcile", rt.nodePath, [entry, "update", ...targetArgv(target)], env, true);
+  if (hangup) return 129;
   rt.out(`✓ installed reconciliation finished (${((Date.now() - reconcileStarted) / 1000).toFixed(1)} s)`);
   if (child.stderr) rt.stderr(child.stderr);
   if (child.stdout) rt.stdout(child.stdout);
@@ -1100,10 +1102,12 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
       if (recovery && recovery.phase !== "verified-ready") writeUpdateRecovery({ ...recovery, installed: targetVersion, phase: "verified-ready" });
       activationDeferred = await rt.waitForInstalledGeneration?.(targetVersion);
     } catch (error) {
+      if (hangup) return 129;
       rt.err(c.red(`✗ installed daemon generation: ${refusal(error)}`));
       return await repairReplacement(`installed daemon generation: ${message(error)}`, 1, true);
     }
   }
+  if (hangup) return 129;
   try { execution?.verify(targetVersion); }
   catch (error) { return await repairReplacement(`selected execution after reconciliation: ${message(error)}`, 1, true); }
   rt.out("Removing completed update recovery snapshot");
@@ -1137,6 +1141,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
   }
 
   async function repairReplacement(reason: string, failureStatus = 1, skipTargetRetry = false): Promise<number> {
+    if (hangup) return 129;
     if (!skipTargetRetry) {
       rt.err(c.yellow("Retrying reconciliation of the installed generation before rollback."));
       try {
@@ -1150,6 +1155,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
         }
       } catch (error) { rt.err(`reconcile retry: ${message(error)}`); }
     }
+    if (hangup) return 129;
     rt.err(c.yellow(`Restoring verified cotal-ai@${current} through the global updater.`));
     try {
       const recovery = readUpdateRecovery();
@@ -1159,14 +1165,17 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
         execution.restore();
       } else {
         await checkReleaseArchives(current, rt);
+        if (hangup) return 129;
         const restored = await rt.spawnGlobal(root, "install", "npm", ["install", "-g", ...prefixArgs, `cotal-ai@${current}`], rt.env, true);
         if (restored.status !== 0) throw new Error(failure(restored));
         rt.verifyGlobalEntry(root, current);
       }
+      if (hangup) return 129;
       snapshot.restore();
       if (execution) execution.verify(current);
       await releaseAdmission?.();
       releaseAdmission = await rt.prepareReplacement?.();
+      if (hangup) return 129;
       if (!await reconcileVersion(current)) throw new Error("previous generation reconciliation failed");
       snapshot.discard();
       clearUpdateRecovery();
@@ -1188,8 +1197,8 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
       try { await releaseAdmission?.(); }
       finally { try { releaseClosure?.(); } finally { releaseGlobal(); } }
     } finally {
-      process.off("SIGINT", onInt);
-      process.off("SIGTERM", onTerm);
+      process.off("SIGINT", onInt); process.off("SIGTERM", onTerm); process.off("SIGHUP", onHup);
+      releaseOutput();
     }
   }
 }

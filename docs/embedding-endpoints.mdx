@@ -70,13 +70,13 @@ A missing observation means unknown. A change to runtime metadata notifies prese
 The endpoint rejects a presence row when any of these checks fails:
 
 - The row and `card` are objects, and `card.id` equals the KV key.
-- `card.name` is a non-blank string, and `status` is one of `idle`, `waiting`, `working`, or `offline`.
+- `card.name` is a non-blank string, and `status` is one of `idle`, `waiting`, `working`, `asleep`, or `offline`.
 - `ts` is a finite number.
 - Each present `card.role`, `activity`, and `attention` is a string.
 - A present `condition` is an object with a string `code`.
 - A present `prompts` is an object with non-negative integer `open` and `seq`.
 
-A rejection uses the recoverable warning path.
+A rejection uses the recoverable warning path. An unknown status is reported once per key and status instead of on each heartbeat.
 A `condition` of `null`, a bare string, or an object without `code` is rejected.
 These checks prevent a malformed timestamp from leaving a row live indefinitely and a nonstring display value from breaking roster rendering.
 They are separate from the timestamp checks used to render optional ages.

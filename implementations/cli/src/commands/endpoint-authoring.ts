@@ -4,6 +4,7 @@ import { oneLine, realDirNoSymlink, type ParsedArgs } from "@cotal-ai/core";
 import { codeSpan, CommandFailure, endpointContractTemplate, MAX_ENDPOINT_CONTRACT_BYTES, parseEndpointContract, presentationOf, writeResult, type Presentation, type Report } from "@cotal-ai/workspace";
 import { localDiagnostic } from "../telemetry.js";
 import { shellWord } from "../lib/endpoint-errors.js";
+import { displayCmd } from "../lib/self-exec.js";
 import { readLocalRecordSource } from "../lib/protected-records.js";
 
 const HANDLER = `#!/usr/bin/env node
@@ -28,7 +29,8 @@ const AUTHORING_CONTROLS = /[\u0000-\u001f\u007f]/u;
 const RETRY_WITH_CONTRACT = "retry with the path to an existing endpoint contract file";
 
 function endpointCheckCommand(file: string, presentation: Presentation): string {
-  return `cotal endpoint check ${shellWord(file)}${presentation === "rich" ? "" : ` --${presentation}`}`;
+  const cli = presentation === "json" ? "cotal" : displayCmd({ fromAnyFolder: true });
+  return `${cli} endpoint check ${shellWord(file)}${presentation === "rich" ? "" : ` --${presentation}`}`;
 }
 
 function checkScaffoldManually(presentation: Presentation): string {
@@ -172,9 +174,9 @@ export async function endpointAuthoring(args: ParsedArgs): Promise<void> {
     if (error instanceof CommandFailure) throw error;
     throw new CommandFailure("refused", "PERMISSION_DENIED", "the scaffold files could not be created exclusively; no handler or service was started");
   }
-  const next = scaffoldCheckCommand(destination);
+  const next = scaffoldCheckCommand(destination, presentation);
   writeResult(presentation, { command: "endpoint init", target: { path: destination }, result: { kind: "endpoint-scaffold", endpoint: source.endpoint, directory: destination, files: files.map((file) => ({ path: file.path, name: basename(file.path) })), changed, registered: false, handlerExecuted: false } }, (data): Report => ({ sections: [
     { title: "Endpoint files created", blocks: [{ kind: "fields", rows: [["Directory", data.directory], ["Example endpoint", data.endpoint], ...data.changed.filter((change) => change.kind === "directory" && change.path !== data.directory).map((change) => ["Created parent", change.path] as const), ...data.files.map((file) => [file.name, file.path] as const)] }, { kind: "lines", lines: [{ text: "The template declares one echo command. Choose your own reverse-DNS namespace before requesting serving authority. No handler was executed and nothing was registered or started.", tone: "hint" }] }] },
-    { title: "Next", blocks: [next ? { kind: "commands", items: [{ command: next, description: "Compile the edited contract offline before serving it" }] } : { kind: "lines", lines: [checkScaffoldManually("rich")] }] },
+    { title: "Next", blocks: [next ? { kind: "commands", items: [{ command: next, description: "Compile the edited contract offline before serving it" }] } : { kind: "lines", lines: [checkScaffoldManually(presentation)] }] },
   ] }));
 }
