@@ -680,33 +680,57 @@ writes: `.cotal/seat-records/<space>/<name>.json` (`implementations/manager/src/
 That record carries the full resume entry (`implementations/manager/src/preserved-resume.ts:241-312`),
 with every secret by file reference and digest, never by value.
 
-### `cotal-seat-record/v2` (shared with the permanent agent ID design, #10893)
+### `cotal-seat-record/v2`, the shape shared with #10893
 
-Both designs carry this shape. `reopen` was added for the reason in section 7, and #10893 carries
-it too.
+#10893 does not yet carry the `sleep` fields this step adds. The two designs must hold one shape,
+word for word, before the reader (step 1) is built. The text below is the shape this design
+proposes. Where #10893 already says something, its words are used. Until #10893 carries the same
+text, the seat record reader waits (section 9).
 
-```ts
-{
-  version: "cotal-seat-record/v2",
-  instanceId, supervise?, crashes, agent,        // v1 fields, unchanged
-  state: "live" | "asleep" | "ended",            // required
-  agentUid?: string,                             // permanent ID, server-acknowledged; absent when unlinked
-  sleep?: { at: number, sessionId: string, reopen: boolean, sessionDigest?: string,
-           wakeBy?: number, keptUntil?: number, reason?: string },
-}
-```
+One strict record per seat, keyed by space and name: `.cotal/seat-records/<space>/<name>.json`
+(`implementations/manager/src/resume.ts:229-231`).
 
-- `sleep` is required when `state` is `asleep` and absent otherwise.
-- `wakeBy` is the earlier of the credential bound (section 6, by custody) and the runtime's
-  `keptUntil` (section 7). It is absent when neither applies.
-- `sessionDigest` is set for a `stop` sleep whose conversation was persisted (`reopen` true).
-- `reason` is set when the runtime put the seat to sleep without the Manager asking (section 7).
-- A v1 record reads as `state: "live"`, unlinked.
-- This step writes `live` and `asleep`, and writes `ended` only from a runtime's `ended` report
-  (section 7). The rest of `ended` belongs to the permanent-ID steps.
-- `asleep` keeps the exact resume entry and lifecycle and wakes the same run. It does not count
-  against the seat cap or the Manager ceiling, and it holds its alias the way a reservation does
-  (`implementations/manager/src/names-capacity.ts:118`).
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `version` | `"cotal-seat-record/v2"` | yes | |
+| `instanceId` | string | yes | as v1 |
+| `supervise` | `{ restarts, windowMs }` | no | as v1 |
+| `crashes` | number[] | yes | as v1 |
+| `agent` | resume entry | yes | as v1 |
+| `state` | `"live" \| "asleep" \| "ended"` | yes | |
+| `agentUid` | string | no | server-acknowledged agent ID; absent for legacy and unlinked seats |
+| `sleep` | object | only when `state` is `asleep` | absent otherwise |
+| `sleep.at` | number (epoch ms) | yes | when the sleep was recorded |
+| `sleep.sessionId` | string | yes | the harness session the seat slept in |
+| `sleep.wakeBy` | number (epoch ms) | no | **same meaning as 10893:** the root credential's latest wake time on user-auth (root expiry minus one hour); absent on static auth. It is the credential bound only. |
+| `sleep.reopen` | boolean | yes | **10988 adds.** True when the harness had persisted the conversation at sleep. Wake then opens it with `reopenSession` and never recreates it empty under the same id. False for a seat that never took a turn. A recorded fact, not a policy. |
+| `sleep.sessionDigest` | string (`sha256:<hex>`) | no | **10988 adds.** sha256 of the session file at sleep. Present when `reopen` is true. Detects a conversation changed while asleep. |
+| `sleep.sessionCopy` | string (path) | no | **10988 adds.** A private copy of the session file taken at sleep, beside the seat record as `<name>.<lifecycleUid>.session`, mode 0600. Present only when `wake.conversationMoved` is `copy`, and skipped under `refuse`. Removed at wake, at stop, and with the record. |
+| `sleep.keptUntil` | number (epoch ms) | no | **10988 adds.** The runtime's own limit, from `pause` (pause runtimes only). Kept apart from `wakeBy`, so `wakeBy` keeps the 10893 meaning. A wake compares against both and names the one that passed. |
+| `sleep.reason` | string | no | **10988 adds.** Present when the runtime put the seat to sleep without the Manager asking. |
+
+Rules, in the 10893 words where they exist:
+
+1. Read v1 as `live` and unlinked.
+2. `asleep` retains the exact resume entry and lifecycle, occupies its ID, holds its alias and does
+   not count against the seat ceiling. Wake starts the same run.
+3. **The sleep writer writes only `live` and `asleep`, never `ended`.** In 10988, a runtime's
+   `ended` report runs the ordinary terminal (the same path as `stop`), and the record is then
+   removed as on every terminal today. Sleep never writes `ended`. This changes the earlier 10988
+   text, which said "this step writes `ended` from a runtime report".
+4. An `ended` record cannot be adopted or resumed, does not hold the alias and can be compacted
+   only after its retained launch reference is safe (10893's writer only).
+5. The common reader ships one release before either writer. It is strict: it parses exactly
+   the fields above. It leaves a record whose `version` or `state` it does not know alone, and the
+   same for a record with a field it does not know: no adoption, cleanup, deletion or lifecycle
+   retirement. Because the reader is strict, all seven `sleep` fields must be in it from its
+   first release. A malformed v1 record keeps its current handling.
+6. `cotal-manager-resume/v3` (10893 A4.1) carries optional `agentUid` and the seat state in resume
+   entries. An asleep entry is never started during retained resume. **10988 adopts this as is.**
+   `cotal down --preserve-state` keeps asleep seats as asleep entries, and `up` restores them asleep.
+7. Older Manager: refuse in the updater preflight with "This Manager cannot resume this seat
+   record. Upgrade the Manager. The record was kept." **10988 adopts this as is**, in place of its
+   earlier "leave unknown records alone" only.
 
 ### Across a Manager restart
 
@@ -718,7 +742,11 @@ A user-auth Manager today writes seat records only at release
 `.runtime-ref` (`:556-568`). It will read `asleep` records from the same directory at boot and hold
 them the same way. A sleeping seat holds no process, so a Manager stop or `update` has nothing to
 stop or release for it. The legacy update report lists `ps` rows (`implementations/cli/src/commands/update-continuity.ts:434-450`).
-An asleep row will be listed under its own heading as kept, not as a seat that ends.
+An asleep row will be listed under its own heading, "Asleep, kept", not as a seat that ends. The
+report adds: "While this Manager restarts, its sleeping agents read `offline` to others; they
+read `asleep` again once it is back." `cotal down --preserve-state` writes asleep seats into the
+resume inventory as asleep entries (rule 6 above). `up` restores them asleep, and retained resume
+never starts one.
 
 ### Update from a release without sleep, and back
 
@@ -727,13 +755,14 @@ An asleep row will be listed under its own heading as kept, not as a seat that e
   so a v2 record throws. For a static slot, `seatRecordFor` turns that throw into "the lifecycle is
   retired, not restarted" (`implementations/manager/src/seat-custody.ts:191-198`). A rollback would
   therefore retire every sleeping agent. So the order is:
-  1. **Reader release.** It reads v1 and v2. A record whose `version` or `state` it does not know
-     is left alone: no adopt, no cleanup, no retirement. It writes v1 only. A malformed v1 record
-     is handled as today.
+  1. **Reader release.** It reads v1 and v2 and leaves what it does not know alone (rule 5). It
+     writes v1 only. It also adds the updater preflight of rule 7, so that an update to an older
+     Manager is refused before that Manager starts and can remove a record it cannot read
+     (`implementations/manager/src/resume.ts:257-268`).
   2. **Writer release, one release later.** This step's `sleep`, and the permanent-ID writer, write v2.
   A rollback from the writer release to the reader release keeps every asleep record, unwoken and
-  unretired, until the writer release returns. A rollback past the reader release is the one case
-  this cannot cover, and the writer release's changeset says so.
+  unretired, until the writer release returns. A rollback past the reader release is refused by
+  the preflight while any v2 record exists.
 
 ## 6. The three requirements from the measurements on #10943
 
@@ -788,12 +817,44 @@ the exchange with the expiry in UTC and a repair that depends on the seat's cust
 repair text at `:65-74`, both from #10853). For a Manager seat that repair is to stop the seat and
 spawn it again, so a new lifecycle starts. Until #10836 lands:
 
-- `sleep` reads the root's expiry and records `wakeBy` = expiry minus one hour. The Manager has no
-  read of the root's expiry today (the exchange answer is `{ bearer, sentinelCreds, authority? }`,
-  `packages/core/src/auth-provider.ts:588-592`). The reader release adds an optional `rootExpiresAt`
-  to the agent bearer exchange answer. An older auth service omits it, and `sleep` then refuses:
-  "this Manager cannot tell when `<name>`'s credential expires, so it cannot sleep it safely;
-  update the auth service".
+- `sleep` reads the root's expiry and records `sleep.wakeBy` = expiry minus one hour. The Manager
+  has no read of the root's expiry today, and it must not get one by minting the seat's bearer. The
+  agent bearer exchange answers `{ token, owner, exp }`
+  (`implementations/auth/src/service-exchange-routes.ts:302-303`), and its only caller is the
+  seat's own `cotal agent-bearer`, which prints only the token
+  (`implementations/auth/src/agent-bearer.ts:133-136`). For the Manager to read the expiry there,
+  it would have to exchange the seat's actor token itself, and so hold a bearer that acts as the
+  run. A delegated seat's Manager may not even hold the token after the handoff. The `{ bearer,
+  sentinelCreds, authority? }` shape the earlier draft cited is the person's credential read
+  (`packages/core/src/auth-provider.ts:588-592`), not this one.
+- **The channel: the retained-agent validation the Manager already runs.** Sleep runs it as the
+  wake does (`implementations/manager/src/preserved-resume.ts:667`). Its answer,
+  `RetainedAgentAuthority` (`packages/core/src/auth-provider.ts:688-700`), gains an optional
+  `rootExpiresAt` (epoch ms), read on the authority side from the lifecycle head's
+  `currentCredentialId` and its credential row. `ensureRootCredential` reads the same row
+  (`implementations/auth/src/root-credential.ts:112-128`). The read mints nothing and stamps
+  nothing. When the incarnation has no root yet, because it never exchanged, the field is absent.
+  That validation has two paths, and both carry it:
+  - **Local:** `validateRetainedManagedAgent` (`implementations/auth/src/continuity.ts:137-167`)
+    reads the auth store the Manager's process already opens.
+  - **Remote:** `manager-retained-agent-validation` answers through
+    `RemoteRetainedAgentValidationResult.authority`
+    (`packages/core/src/remote-manager-authority.ts:201-214`), on the Manager's own standing
+    authority. The host fills in the field.
+
+  The Manager sends the actor token it already holds for that validation, as today. It is
+  proof of the row, not a bearer, and no second party ends up able to act as the run.
+  - A delegated seat's Manager hands the actor token into the handoff
+    (`implementations/manager/src/seat-start.ts:937`) and may not keep it, so it takes the expiry
+    from the enrollment answer instead. `RemoteManagedAgentEnrollmentResult.material` gains
+    `rootExpiresAt` (`packages/core/src/remote-manager-authority.ts:376-392`), which the Manager
+    records with the seat. The root is minted at the first exchange, after enrollment, so the
+    enrollment answer carries a lower bound: the enrollment time plus 90 days. The real root is
+    minted a little later and expires a little later, so a `wakeBy` taken from the bound is never
+    past the real expiry. Sleep refreshes it through retained validation when the Manager still
+    holds the token.
+  - An older auth side omits the field. `sleep` then refuses: "this Manager cannot tell when
+    `<name>`'s credential expires, so it cannot sleep it safely; update the auth service".
 - `sleep` refuses with 24 hours or less left (section 1).
 - The CLI prints "`<name>` can stay asleep until `<UTC>`".
 - `wake` after `wakeBy` refuses as in section 1.
@@ -802,15 +863,18 @@ A static-auth seat's credential is renewed by the Manager from its seed
 (`implementations/manager/src/credential-renewal.ts:524`). There is no root, so the credential
 adds nothing to `wakeBy`. The renewal loop will include asleep seats.
 
-| Custody | Credential bound in `wakeBy` |
+| Custody | Credential bound in `sleep.wakeBy` |
 |---|---|
 | Static-auth seat | none |
 | User-auth seat on this Manager | its incarnation root's expiry minus one hour |
 | Delegated seat (SPEC 13.16) | the same: its incarnation root's expiry minus one hour |
 
-`wakeBy` is the earlier of that bound and the runtime's `keptUntil` (section 7). When the runtime
-states no `keptUntil`, `wakeBy` is the credential bound alone. When there is no credential bound
-either (a static-auth seat), `wakeBy` is absent and the sleep has no stated end.
+`sleep.wakeBy` holds the credential bound only, which is the meaning #10893 uses. The runtime's own
+limit is a separate field, `sleep.keptUntil` (section 7). A wake compares against both, refuses
+once either has passed, and names the bound that passed (section 1, wake step 2). When there is
+no credential bound (a static-auth seat), `wakeBy` is absent. When the runtime states no
+`keptUntil` either, the sleep has no stated end. The CLI's "`<name>` can stay asleep until
+`<UTC>`" prints the earlier of the two that are present.
 
 ### The presence writer
 
