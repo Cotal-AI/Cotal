@@ -63,6 +63,8 @@ moment the id prints. The run continues on the manager through every pause. On r
 takes back eligible runs recorded as running, using the journal to continue under a new epoch.
 If the startup scan fails, the manager keeps serving requests and retries the scan in the background.
 If it logs that retries are exhausted, use `cotal run resume <runId>` after the broker is reachable.
+If a stopped stack last ran without a Manager, the restart suggestion preserves that choice.
+Before retrying a hosted start, make sure the selected space has a Manager that can host runs.
 
 `resume` names a run the manager recorded and is refused while the manager is already driving it, and for
 a run recorded `completed` or `failed`, whose journal already holds its outcome. Bare
