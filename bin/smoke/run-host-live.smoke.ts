@@ -203,7 +203,12 @@ async function turnOutageCells(manager: InstanceType<typeof Manager>, broker: ty
     if (!lateSlot || !await until(async () => late.reached() ? true : undefined, 15_000))
       throw new Error("the late-entry turn did not reach the handler");
     const bounded = await prepare("turn-bounded", "90s");
-    const boundedAppend = observeTurnAppend(bounded.runId);
+    let refusedWhileAway = false;
+    let refusedAt = 0;
+    const boundedAppend = observeTurnAppend(bounded.runId, () => {
+      refusedWhileAway = !turnClient(bounded.mediator).connected;
+      refusedAt = Date.now();
+    });
     stopObserving = boundedAppend.stop;
     const ordered = await prepare("turn-ordered", "40s");
     const short = await prepare("turn-expires", "10s");
@@ -240,19 +245,23 @@ async function turnOutageCells(manager: InstanceType<typeof Manager>, broker: ty
     c("a deadline elapsed during the broker stop settles from durable evidence after reconnect",
       stoppedAcrossDeadline && expired?.errorCode === "L4003" && (expired.endedAt ?? 0) >= short.deadlineAt, expired);
     const refusal = await until(async () => boundedAppend.refusal(), Math.max(0, bounded.deadlineAt + TURN_RECONNECT_GRACE_MS + 10_000 - Date.now()));
-    const boundedView = await show(bounded.runId);
     c("an unavailable mediator past the deadline and recovery grace declines the turn verdict",
-      boundedDisconnectedAt !== undefined && boundedDisconnectedAt < bounded.deadlineAt && !turnClient(bounded.mediator).connected
-        && refusal?.message.includes("recovery window") === true && turnStillPending(boundedView), { refusal: refusal?.message, boundedDisconnectedAt, deadlineAt: bounded.deadlineAt, status: boundedView?.status });
+      boundedDisconnectedAt !== undefined && boundedDisconnectedAt < bounded.deadlineAt && refusedWhileAway
+        && refusedAt >= bounded.deadlineAt + TURN_RECONNECT_GRACE_MS - 250
+        && refusal?.message.includes("recovery window") === true,
+      { refusal: refusal?.message, boundedDisconnectedAt, deadlineAt: bounded.deadlineAt, refusedAt, refusedWhileAway });
     unblockBound();
     const bound = await outcomeWithin(bounded.drive, 20_000);
     const recovered = await until(async () => {
       const view = await show(bounded.runId);
       return view?.status?.state === "failed" ? view : undefined;
     }, 40_000);
+    const successor = recovered?.journal.find(row => row.kind === "activation" && row.epoch === 2);
+    const verdict = terminal(recovered);
     c("the manager automatically resumes after the mediator bound and records the durable expiry",
       bound?.status === "released" && bound.brokerInterrupted === true && recovered?.status?.epoch === 2
-        && terminal(recovered)?.errorCode === "L4003", { bound, status: recovered?.status, turn: terminal(recovered) });
+        && successor !== undefined && verdict?.errorCode === "L4003" && verdict.n > successor.n,
+      { bound, status: recovered?.status, successor, verdict });
   } finally { stopObserving(); unblock(); late.open(); }
   const cancelAppend = observeTurnAppend(cancelled.runId);
   try { await broker.interrupt(async () => {
@@ -280,7 +289,7 @@ function turnStillPending(view: RunStatusViewT | undefined): boolean {
   return turns?.some(row => row.state === "pending") === true && !turns.some(row => row.state === "settled");
 }
 
-function observeTurnAppend(runId: string) {
+function observeTurnAppend(runId: string, onRefusal?: () => void) {
   const append = RunJournalStore.prototype.append;
   let enteredAt: number | undefined;
   let refusal: Error | undefined;
@@ -288,7 +297,7 @@ function observeTurnAppend(runId: string) {
     const result = append.call(this, entry);
     if (entry.run === runId && entry.kind === "turn" && entry.state === "settled") {
       enteredAt = performance.now();
-      void result.catch((error: Error) => { refusal = error; });
+      void result.catch((error: Error) => { refusal = error; onRefusal?.(); });
     }
     return result;
   };
