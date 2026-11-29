@@ -119,6 +119,16 @@ function hostedAgentActions(home: string, live: ReadonlyMap<string, Live>) {
 
 type ManagerWriteObserver = { failed: ObserveWrite; wrote?: (folder: string) => void };
 
+function observedCleanupWrites(home: string, space: string, observe?: ObserveWrite) {
+  const file = managerCleanupFile(home, space);
+  return {
+    file,
+    saveCleanup: (record: Parameters<typeof writeManagerCleanup>[1]) =>
+      observeWrite(observe, dirname(file), () => writeManagerCleanup(home, record)),
+    remove: (path: string) => observeWrite(observe, dirname(path), () => rmSync(path, { force: true })),
+  };
+}
+
 function hostedLogWriter(l: Live, root: string, append: (text: string) => void, notify: () => void, writes?: ManagerWriteObserver) {
   return (text: string) => {
     const previous = l.view.logError;
@@ -963,10 +973,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     async disconnect(space: string, options?: { account?: boolean }) {
       // A crash during child shutdown must not restore a withdrawn hosting intent.
       const intent = daemonManagerIntentFile(space, home);
-      const cleanupFile = managerCleanupFile(home, space);
-      const saveCleanup = (cleanup: Parameters<typeof writeManagerCleanup>[1]) =>
-        observeWrite(writes?.failed, dirname(cleanupFile), () => writeManagerCleanup(home, cleanup));
-      const remove = (file: string) => observeWrite(writes?.failed, dirname(file), () => rmSync(file, { force: true }));
+      const { file: cleanupFile, saveCleanup, remove } = observedCleanupWrites(home, space, writes?.failed);
       const hadIntent = existsSync(intent);
       remove(intent);
       const l = live.get(space);
