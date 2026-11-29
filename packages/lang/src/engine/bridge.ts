@@ -39,7 +39,7 @@ import type { MessagePort } from "node:worker_threads";
 import type { EffectContext, EffectHandler } from "../effects.js";
 import { Cancelled, EffectError, EffectRefused } from "../effects.js";
 import type { EntryState, JournalEntry, JournalStore } from "../journal.js";
-import { EffectResultTooLarge, JournalAppendRejected } from "../journal.js";
+import { EffectResultTooLarge, JournalAppendRejected, TurnSettlementReleased } from "../journal.js";
 import type { StepKey } from "../keys.js";
 import { messageOf, nameOf } from "../errors.js";
 
@@ -83,6 +83,7 @@ type WireError = { readonly name: string; readonly message: string } & (
   | { readonly class: "too-large"; readonly stepKey: string; readonly bytes: number; readonly bound: number }
   // `indeterminate` is read off the store's throw by `JournalAppendRejected`, so it crosses on the cause.
   | { readonly class: "rejected"; readonly stepKey: string; readonly state: EntryState; readonly reason: string; readonly indeterminate?: true }
+  | { readonly class: "turn-settlement-release"; readonly reason: string; readonly recover: boolean }
   // Graded on shape, not class: the identifying fields cross, and `indeterminate` must survive for
   // the journal's L5010 text to say the honest thing about an append nobody saw land.
   | { readonly class: "error"; readonly code?: string; readonly indeterminate?: true }
@@ -110,7 +111,9 @@ type ToThread =
   | { readonly kind: "answer"; readonly seq: number; readonly ok: false; readonly error: WireError }
   | { readonly kind: "bind"; readonly bseq: number; readonly seq: number; readonly external: Readonly<Record<string, unknown>> };
 
-function flatten(e: unknown): WireError {
+function flatten(e: unknown, settlingTurn = false): WireError {
+  if (settlingTurn && e instanceof TurnSettlementReleased)
+    return { class: "turn-settlement-release", name: e.name, message: e.message, reason: e.reason, recover: e.recover };
   if (e instanceof EffectError) {
     return {
       class: "effect",
@@ -156,6 +159,8 @@ function flatten(e: unknown): WireError {
 /** The thread's side of a flattened error, as the class the grading site expects. */
 function rehydrate(w: WireError): Error {
   switch (w.class) {
+    case "turn-settlement-release":
+      return new TurnSettlementReleased(w.reason, w.recover);
     case "effect":
       return new EffectError(w.code, w.kind, w.message, w.detail);
     case "refused":
@@ -361,7 +366,8 @@ export function serviceBridge(
     if (m.kind === "append") {
       void seam.store.append(m.entry).then(
         () => toThread({ kind: "answer", seq: m.seq, ok: true, value: undefined } satisfies ToThread),
-        (e: unknown) => toThread({ kind: "answer", seq: m.seq, ok: false, error: flatten(e) } satisfies ToThread),
+        (e: unknown) => toThread({ kind: "answer", seq: m.seq, ok: false,
+          error: flatten(e, m.entry.kind === "turn" && m.entry.state === "settled") } satisfies ToThread),
       );
       return;
     }

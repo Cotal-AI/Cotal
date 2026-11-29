@@ -10,7 +10,7 @@
  */
 import { InterpreterDefect, RunDivergence, RuntimeFault, ScopeBranchMissing, UnwalkableScope, isStackExhaustion, messageOf, stackOf } from "./errors.js";
 import { atMostOnce, digest, holdRequestId, requestId, scopePathString, scopeTraits, stepKeyString, type JournalKind, type KeyScope, type PathKind, type ScopeFrame, type ScopeKind, type StepKey } from "./keys.js";
-import { Journal, JournalAppendRejected, RunClock, type EntryError, type JournalEntry, type LookupVerdict } from "./journal.js";
+import { Journal, JournalAppendRejected, RunClock, TurnSettlementReleased, type EntryError, type JournalEntry, type LookupVerdict } from "./journal.js";
 import { NotCrossable, assertCrossable, assertScopeValueCrossable, deepFreeze } from "./values.js";
 import { type EffectKind } from "./primitives.js";
 import { simScopeFaults } from "./sim-scope-faults.js";
@@ -208,8 +208,10 @@ export async function enterStep(
       if (verdict.entry.endedAt !== undefined) frame.clock.advance(verdict.entry.endedAt);
       return verdict.entry.result;
     case "replay-failed": {
-      if (verdict.entry.endedAt !== undefined) frame.clock.advance(verdict.entry.endedAt);
       const e = verdict.entry.error as EntryError;
+      // A failure while withdrawing a loser is journalled, but cannot decide the race on replay.
+      if (kind === "turn" && e.kind === "turn-withdrawal") throw new Cancelled(e.message);
+      if (verdict.entry.endedAt !== undefined) frame.clock.advance(verdict.entry.endedAt);
       throw new EffectError(e.code, e.kind, e.message, e.detail);
     }
     case "replay-cancelled":
@@ -832,7 +834,8 @@ export async function performScope(
     // after every scope whose last-to-land effect was not the handler's last stamp, and a program
     // that branches on `now()` takes a path on resume that the live run never took.
     const endedAt = frame.clock.now();
-    if (reason instanceof JournalAppendRejected) throw reason;
+    if (reason instanceof JournalAppendRejected || reason instanceof TurnSettlementReleased) throw reason;
+    await settleReplayLoserTurns(host.journal, scopeKey, verdict, facts.cancel, endedAt);
     // A close that did not acknowledge settles NOTHING. The entry stays pending, which is exactly
     // what "a close is still owed" looks like in a journal, and the underlying handler error is
     // what the caller sees.
@@ -926,6 +929,8 @@ export async function performScope(
     throw reason instanceof Error ? reason : scopeFailure(err);
   }
 
+  await settleReplayLoserTurns(host.journal, scopeKey, verdict, outcome.cancel, frame.clock.now());
+
   // THE FACTS A SETTLED SCOPE CARRIES, assembled ONCE. Both the fence below and the success settle
   // write them, and a scope that fails its own value rule still owes the cancel intent it issued.
   // Assembling them twice is how the two settles would drift the day a fourth fact is added.
@@ -979,6 +984,15 @@ export async function performScope(
   return value;
 }
 
+/** A replayed winner can cut a loser before dispatch. Settle its pending turns so the hosted
+ *  guard can withdraw their relays before the scope lets work continue. */
+async function settleReplayLoserTurns(
+  journal: Journal, key: StepKey, verdict: LookupVerdict, cancel: ScopeFacts["cancel"], endedAt: number,
+): Promise<void> {
+  if (verdict.verdict === "pending" && cancel !== undefined)
+    await journal.consumeScope(stepKeyString(key), endedAt, new Set(cancel.losers), "turn");
+}
+
 /**
  * A HOST STACK EXHAUSTION AMONG THE JOINED BRANCHES leaves the scope bare (§9.2), whichever branch
  * raised it and whatever another branch did first: a failure or a winner that settled earlier would
@@ -987,6 +1001,12 @@ export async function performScope(
 function throwIfStackExhausted(settled: readonly PromiseSettledResult<unknown>[]): void {
   const exhausted = settled.find((r): r is PromiseRejectedResult => r.status === "rejected" && isStackExhaustion(r.reason));
   if (exhausted !== undefined) throw exhausted.reason as Error;
+}
+
+function turnSettlementRelease(settled: readonly PromiseSettledResult<unknown>[]): TurnSettlementReleased | undefined {
+  for (const result of settled)
+    if (result.status === "rejected" && result.reason instanceof TurnSettlementReleased) return result.reason;
+  return undefined;
 }
 
 export async function runScope(
@@ -1077,15 +1097,17 @@ export async function runScope(
         // divergence is the same non-fact about the branches: it says the program is not the one
         // that wrote this journal, so cancelling a sibling would record a consequence of the
         // disagreement on a run the program has no standing to speak for.
-        if (e instanceof RunReleased || e instanceof RunHeld || e instanceof JournalAppendRejected || e instanceof RunDivergence || isStackExhaustion(e)) {
-          await Promise.allSettled(running);
-          throw e;
+        if (e instanceof RunReleased || e instanceof RunHeld || e instanceof JournalAppendRejected || e instanceof TurnSettlementReleased || e instanceof RunDivergence || isStackExhaustion(e)) {
+          throw turnSettlementRelease(await Promise.allSettled(running)) ?? e;
         }
         // The first rejection cancels the rest, then rethrows. The intent travels WITH the
         // failure, because a rejecting branch cancels its siblings and can crash before they
         // hear it, so a failed scope owes its losers exactly as a winning one does.
         for (const f of frames) f.signal.cancel("a sibling branch failed");
-        throwIfStackExhausted(await Promise.allSettled(running));
+        const settled = await Promise.allSettled(running);
+        throwIfStackExhausted(settled);
+        const release = turnSettlementRelease(settled);
+        if (release !== undefined) throw release;
         frame.clock.join(frames.map((f) => f.clock));
         const losers = branches.filter((k) => k !== failed);
         throw new ScopeFailed(e, { branches, cancel: { losers, issued: false } });
@@ -1150,6 +1172,7 @@ export async function runScope(
               e instanceof RunReleased ||
               e instanceof RunHeld ||
               e instanceof JournalAppendRejected ||
+              e instanceof TurnSettlementReleased ||
               e instanceof RunDivergence ||
               isStackExhaustion(e),
           ),
@@ -1182,6 +1205,8 @@ export async function runScope(
     throwIfStackExhausted(settled);
     // Every arm has settled, so whatever cut it did not get earlier no longer matters; the
     // signal still says cancelled, which is what a nested branch that outlives this line reads.
+    const release = turnSettlementRelease(settled);
+    if (release !== undefined) throw release;
     for (const f of frames) f.signal.cancel("a sibling branch won the race");
     frame.clock.join(frames.map((f) => f.clock));
 
@@ -1312,12 +1337,14 @@ export async function runScope(
     } catch (e) {
       // The same host-side rule as `parallel`: a release, a held run, a refused append, or a
       // divergence cancels nothing.
-      if (e instanceof RunReleased || e instanceof RunHeld || e instanceof JournalAppendRejected || e instanceof RunDivergence || isStackExhaustion(e)) {
-        await Promise.allSettled(launched);
-        throw e;
+      if (e instanceof RunReleased || e instanceof RunHeld || e instanceof JournalAppendRejected || e instanceof TurnSettlementReleased || e instanceof RunDivergence || isStackExhaustion(e)) {
+        throw turnSettlementRelease(await Promise.allSettled(launched)) ?? e;
       }
       for (const f of frames) f.signal.cancel("a sibling branch failed");
-      throwIfStackExhausted(await Promise.allSettled(launched));
+      const settled = await Promise.allSettled(launched);
+      throwIfStackExhausted(settled);
+      const release = turnSettlementRelease(settled);
+      if (release !== undefined) throw release;
       frame.clock.join(frames.map((f) => f.clock));
       const losers = branchKeys.filter((k) => k !== failed);
       throw new ScopeFailed(e, { branches: branchKeys, cancel: { losers, issued: false } });
@@ -1379,6 +1406,7 @@ export async function runScope(
       bodyError instanceof RunReleased ||
       bodyError instanceof RunHeld ||
       bodyError instanceof JournalAppendRejected ||
+      bodyError instanceof TurnSettlementReleased ||
       isStackExhaustion(bodyError)
     )
       throw bodyError;

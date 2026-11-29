@@ -121,6 +121,9 @@ export { EpfSettleWatcher, outstandingPauseTokens, rearmOutstandingPauses } from
  * `wait(down)` perform). Named once so the refusals cannot drift apart.
  */
 
+/** The hosted settling guard withdraws a recorded turn under this handler's run identity. */
+export const withdrawSettlingTurn = Symbol("withdrawSettlingTurn");
+
 export class MeshHandler {
   constructor(
     private readonly nc: NatsConnection,
@@ -144,7 +147,7 @@ export class MeshHandler {
      * starvation from one that was never starved at all.
      */
     private readonly onStarved: (note: string) => void = (note) => console.error(note),
-  ) {}
+  ) { if (nc != null) this.turnAsk.watchConnection(); }
 
   /**
    * Resolved manager commands, each memoized as a PROMISE so concurrent branches asking for the
@@ -153,7 +156,7 @@ export class MeshHandler {
    * contract closures.
    */
   private readonly managerServices = new Map<string, Promise<ResolvedService>>();
-  private manager(command: string, instanceId?: string): Promise<ResolvedService> {
+  private manager(command: string, instanceId?: string, signal?: AbortSignal): Promise<ResolvedService> {
     // #1616 ITEM 3 — PINNED DISPATCH. An explicit placement target resolves through the EXISTING
     // instance-dispatch API: `resolveService`'s `instanceId` opt becomes
     // `EpRoute { mode: "inst", instanceId }`, and the handle it returns carries
@@ -166,6 +169,8 @@ export class MeshHandler {
       return resolveService(this.nc, this.binding.space, this.binding.endpoint, this.binding.caller, {
         instanceId, commands: [command], ...(command === "resolve-cwd" ? { deadlineMs: SPAWN_CWD_DESCRIBE_DEADLINE_MS } : {}),
       });
+    if (signal !== undefined)
+      return resolveService(this.nc, this.binding.space, this.binding.endpoint, this.binding.caller, { commands: [command], signal });
     let service = this.managerServices.get(command);
     if (service === undefined) {
       service = resolveService(this.nc, this.binding.space, this.binding.endpoint, this.binding.caller, { commands: [command] })
@@ -205,11 +210,11 @@ export class MeshHandler {
     service: ResolvedService,
     command: string,
     args: Record<string, unknown> | undefined,
-    opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string },
+    opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string; signal?: AbortSignal },
   ): Promise<EpAttributedReply> {
     return invokeRepairingSplit(this.nc, this.binding.space, service, command, args, opts, () => {
       this.managerServices.delete(command);
-      return this.manager(command);
+      return this.manager(command, undefined, opts.signal);
     });
   }
 
@@ -434,7 +439,9 @@ export class MeshHandler {
       await this.endPause(e);
       // A relay to a seat rides its step's pause token (a turn's goal, an ask's attempt, an
       // escalation), and a decision the run withdrew must not reach the seat afterwards.
-      if (e.kind === "turn" || e.kind === "ask" || e.kind === "checkpoint")
+      // A turn already recorded a final refusal, so repeating that withdrawal cannot finish it.
+      const finalTurnRefusal = e.kind === "turn" && e.status === "failed" && e.error?.kind === "turn-withdrawal";
+      if (!finalTurnRefusal && (e.kind === "turn" || e.kind === "ask" || e.kind === "checkpoint"))
         for (const token of pauseTokens(e)) await this.withdrawRelay(token);
       if (e.kind === "spawn") {
         await this.dischargeSpawn(e);
@@ -1168,7 +1175,7 @@ export class MeshHandler {
     actionCtx: () => this.actionCtx(),
     presenceRegistry: () => this.presenceRegistry(),
     seatAddress: (name, uid) => this.seatAddress(name, uid),
-    manager: (command, instanceId) => this.manager(command, instanceId),
+    manager: (command, instanceId, signal) => this.manager(command, instanceId, signal),
     invokeManager: (service, command, args, opts) => this.invokeManager(service, command, args, opts),
     relayManagerBeforeSubmit: (host, command, ref, kind, label) => this.relayManagerBeforeSubmit(host, command, ref, kind, label),
   });
@@ -1176,6 +1183,22 @@ export class MeshHandler {
   private async relayEscalation(req: CheckpointRequest, ctx: EffectContext, token: string, deadlineAt: number): Promise<void> { return this.seatWatch.relayEscalation(req, ctx, token, deadlineAt); }
   private async relayToSeat(seat: SeatAddress, goalId: string, payload: string, deadlineAt: number, kind: "ask" | "checkpoint", step: string): Promise<void> { return this.seatWatch.relayToSeat(seat, goalId, payload, deadlineAt, kind, step); }
   private async withdrawRelay(goalId: string): Promise<void> { return this.seatWatch.withdrawRelay(goalId); }
+  async [withdrawSettlingTurn](entry: JournalEntry & { readonly requestId: string }, signal: AbortSignal): Promise<void> {
+    let refusal: EffectError | undefined;
+    try { await this.seatWatch.withdrawRelay(entry.requestId, signal); }
+    catch (error) {
+      if (!(error instanceof EpEnvelopeError) || unansweredRequest(error)
+        || error.code === "unavailable" || error.code === "deadline-exceeded") throw error;
+      refusal = new EffectError("L4000", "turn-withdrawal", error.message, { code: error.code });
+    }
+    signal.throwIfAborted();
+    await this.cancelTimer({ endpoint: this.binding.endpoint, token: entry.requestId });
+    signal.throwIfAborted();
+    const bound = entry.external;
+    if (typeof bound?.name === "string" && typeof bound.uid === "string")
+      this.turnGoals.get(`${bound.name}#${bound.uid}`)?.delete(entry.requestId);
+    if (refusal !== undefined) throw refusal;
+  }
   private async withdrawCancelledRelay(goalId: string, deadlineAt?: number): Promise<void> { return this.seatWatch.withdrawCancelledRelay(goalId, deadlineAt); }
   private async presenceRows(): Promise<Presence[]> { return this.seatWatch.presenceRows(); }
   private async presenceDeath(name: string, uid: string, watch: DeathWatch, decided: () => Promise<boolean>): Promise<"superseded" | "lapsed" | undefined> { return this.seatWatch.presenceDeath(name, uid, watch, decided); }
@@ -1186,6 +1209,7 @@ export class MeshHandler {
   private readonly turnAsk = new TurnAsk({
     self: () => this,
     binding: () => this.binding,
+    nc: () => this.nc,
     kv: () => this.kv,
     services: () => this.services,
     lag: () => this.lag,
@@ -1200,6 +1224,7 @@ export class MeshHandler {
     invokeManager: (service, command, args, opts) => this.invokeManager(service, command, args, opts),
     relayManagerBeforeSubmit: (host, command, ref, kind, label) => this.relayManagerBeforeSubmit(host, command, ref, kind, label),
     arm: (ref, deadline) => this.arm(ref, deadline),
+    armTurn: (ref, deadline) => this.services ? this.services.pauses.arm(ref.token, deadline) : this.arm(ref, deadline),
     expired: (ref) => this.expired(ref),
     cancelTimer: (ref) => this.cancelTimer(ref),
     settle: (ref, signal, relayed) => this.settle(ref, signal, relayed),

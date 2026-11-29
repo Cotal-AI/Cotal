@@ -40,6 +40,7 @@ import {
   EffectResultTooLarge,
   Journal,
   JournalAppendRejected,
+  TurnSettlementReleased,
   RunReleased,
   RunHeld,
   assertNodeFloor,
@@ -132,6 +133,7 @@ class WitnessedStore implements JournalStore {
       await this.inner.append(entry);
     } catch (e) {
       this.failure = { entry, reason: e as Error };
+      if (e instanceof TurnSettlementReleased) this.beforeAppend();
       throw e;
     }
   }
@@ -155,6 +157,8 @@ function rehydrate(failed: WorkerRunFailed, store: WitnessedStore): Error {
       return new Cancelled(failed.reason);
     case "released":
       return new RunReleased(failed.reason);
+    case "turn-settlement-release":
+      return new TurnSettlementReleased(failed.reason, failed.recover);
     case "held":
       return new RunHeld(failed.step, failed.reason, failed.pending);
     // An effect failure carries its domain across whole, because callers branch on `kind` exactly as

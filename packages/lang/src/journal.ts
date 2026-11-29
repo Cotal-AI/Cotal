@@ -17,6 +17,7 @@ import { NotCrossable, assertCrossable, assertScopeValueCrossable, deepFreeze } 
 import { RuntimeFault } from "./errors.js";
 import { type JournalKind, type StepKey, scopeTraits, stepKeyString } from "./keys.js";
 import { EFFECT_KINDS, type EffectKind } from "./primitives.js";
+import { EffectError } from "./effects.js";
 
 export type EntryState = "pending" | "settled";
 export type EntryStatus = "ok" | "failed" | "cancelled" | "refused";
@@ -256,6 +257,16 @@ export class JournalAppendRejected extends Error {
     );
     this.indeterminate = indeterminate;
     this.name = "JournalAppendRejected";
+  }
+}
+
+/** The host stopped at the settling boundary of a turn without writing an outcome. */
+export class TurnSettlementReleased extends Error {
+  readonly code = "L5026";
+
+  constructor(readonly reason: string, readonly recover: boolean) {
+    super(`L5026 ${reason}`);
+    this.name = "TurnSettlementReleased";
   }
 }
 
@@ -551,11 +562,20 @@ export class Journal {
    * With no store there is nothing to refuse: `persist` returns, the map is updated, and nothing is
    * awaited that could fail.
    */
-  private async persist(k: string, entry: JournalEntry): Promise<void> {
-    if (this.store === undefined) return;
+  private async persist(k: string, entry: JournalEntry): Promise<JournalEntry> {
+    if (this.store === undefined) return entry;
     try {
       await this.store.append(entry);
+      return entry;
     } catch (e) {
+      if (entry.kind === "turn" && entry.state === "settled" && e instanceof TurnSettlementReleased) throw e;
+      // The hosted guard runs before any write. A final withdrawal refusal is an effect result,
+      // so append that result and fold the same entry on both sides of the worker bridge.
+      if (entry.kind === "turn" && entry.state === "settled" && entry.status === "cancelled"
+        && e instanceof EffectError && e.kind === "turn-withdrawal") {
+        const { code, kind, message, detail } = e;
+        return this.persist(k, { ...entry, status: "failed", error: { code, kind, message, ...(detail === undefined ? {} : { detail }) } });
+      }
       throw new JournalAppendRejected(k, entry.state, e as Error);
     }
   }
@@ -725,9 +745,9 @@ export class Journal {
       const bytes = Buffer.byteLength(canonicalize(outcome.result ?? null), "utf8");
       if (bytes > this.resultBytes) throw new EffectResultTooLarge(k, bytes, this.resultBytes);
     }
-    await this.persist(k, settled);
-    this.byKey.set(k, settled);
-    return settled;
+    const recorded = await this.persist(k, settled);
+    this.byKey.set(k, recorded);
+    return recorded;
   }
 
   /**
@@ -755,6 +775,8 @@ export class Journal {
      * never entered it.
      */
     only?: ReadonlySet<string>,
+    /** Before a resumed scope settles, account only for the pending effects of this kind. */
+    pendingKind?: JournalKind,
   ): Promise<readonly string[]> {
     const prefix = `${scopeKeyString}/b:`;
     const wanted = only === undefined ? undefined : new Set([...only].map((b) => `${prefix}${b}/`));
@@ -762,13 +784,13 @@ export class Journal {
     for (const k of this.order) {
       if (!k.startsWith(prefix)) continue;
       if (wanted !== undefined && ![...wanted].some((w) => k.startsWith(w))) continue;
+      const entry = this.byKey.get(k);
+      if (pendingKind !== undefined && (entry?.kind !== pendingKind || entry.state !== "pending")) continue;
       this.consumed.add(k);
       touched.push(k);
-      const entry = this.byKey.get(k);
       if (entry === undefined || entry.state !== "pending") continue;
       const cancelled: JournalEntry = { ...entry, state: "settled", status: "cancelled", endedAt };
-      await this.persist(k, cancelled);
-      this.byKey.set(k, cancelled);
+      this.byKey.set(k, await this.persist(k, cancelled));
     }
     return touched;
   }

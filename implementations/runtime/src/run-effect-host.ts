@@ -1,11 +1,13 @@
 import type { RunHostPlanes, RunAdmissionView } from "@cotal-ai/core";
 import { digest, type EffectContext, type EffectHandler, type JournalEntry } from "@cotal-ai/lang";
-import { EpfSettleWatcher, MeshHandler, type MeshHandlerBinding } from "./mesh-handler.js";
+import { EpfSettleWatcher, MeshHandler, withdrawSettlingTurn, type MeshHandlerBinding } from "./mesh-handler.js";
 import { createRunPauseHost } from "./run-pause-host.js";
 import { createRunWaitHost } from "./run-wait-host.js";
 import { RunScopeAuthority, isHold } from "./run-scope-authority.js";
+import { TURN_RECONNECT_GRACE_MS, TurnTransportInterrupted, waitForTurnConnection, watchTurnTransport } from "./turn-transport.js";
 
 export interface RunEffectHost extends EffectHandler {
+  withdrawTurn(entry: JournalEntry, signal: AbortSignal): Promise<void>;
   adopted(entries: readonly JournalEntry[]): Promise<string[]>;
   discharge(entries: readonly JournalEntry[]): Promise<void>;
   release(entries: readonly JournalEntry[]): Promise<void>;
@@ -20,16 +22,24 @@ export function createRunEffectHost(
   authority: RunScopeAuthority,
   admission: () => Promise<RunAdmissionView>,
   cancellationObserved?: () => string | undefined,
+  interrupted?: (requestId: string, reason: TurnTransportInterrupted) => void,
+  settleTurnWithdrawal?: true,
 ): RunEffectHost {
   const pinned = structuredClone(binding);
   const pauses = createRunPauseHost(broker, pinned, authority);
   const waits = createRunWaitHost(broker, authority, admission, cancellationObserved);
-  const handler = new MeshHandler(broker.nc, broker.kv, broker.js, broker.jsm, pinned, new EpfSettleWatcher((ref) => pauses.pollSettle(ref.token)), Date.now, { pauses, waits, authority, admission, ...(cancellationObserved !== undefined ? { cancellationObserved } : {}) });
+  const handler = new MeshHandler(broker.nc, broker.kv, broker.js, broker.jsm, pinned, new EpfSettleWatcher((ref) => pauses.pollSettle(ref.token)), Date.now, {
+    pauses, waits, authority, admission,
+    ...(cancellationObserved !== undefined ? { cancellationObserved } : {}),
+    ...(settleTurnWithdrawal === true ? { settleTurnWithdrawal } : {}),
+  });
 
   async function dispatch<R, T>(kind: string, req: R, ctx: EffectContext, call: (request: R, context: EffectContext) => Promise<T>): Promise<T> {
     const request = structuredClone(req);
     const key = structuredClone(ctx.key);
     const captured = { ...ctx, key };
+    if (kind === "turn")
+      await waitForTurnConnection(watchTurnTransport(broker.nc), captured.signal, performance.now() + TURN_RECONNECT_GRACE_MS);
     const entry = await authority.effect(kind, captured);
     const held = isHold(kind, entry, captured);
     // Before the hold's first bind, end the pause the held step's first dispatch armed, so the hold
@@ -51,9 +61,20 @@ export function createRunEffectHost(
 
   return Object.freeze({
     now: () => handler.now(),
+    async withdrawTurn(entry: JournalEntry, signal: AbortSignal) {
+      const pending = await authority.settlingTurn(entry);
+      signal.throwIfAborted();
+      await handler[withdrawSettlingTurn](pending, signal);
+    },
     participant: (req, ctx) => dispatch("participant", req, ctx, (request, current) => handler.participant(request, current)),
     spawn: (req, ctx) => dispatch("spawn", req, ctx, (request, current) => handler.spawn(request, current)),
-    turn: (req, ctx) => dispatch("turn", req, ctx, (request, current) => handler.turn(request, current)),
+    turn: async (req, ctx) => {
+      try { return await dispatch("turn", req, ctx, (request, current) => handler.turn(request, current)); }
+      catch (error) {
+        if (error instanceof TurnTransportInterrupted) interrupted?.(ctx.requestId, error);
+        throw error;
+      }
+    },
     ask: (req, ctx) => dispatch("ask", req, ctx, (request, current) => handler.ask(request, current)),
     checkpoint: (req, ctx) => dispatch("checkpoint", req, ctx, (request, current) => handler.checkpoint(request, current)),
     sleep: (req, ctx) => dispatch("sleep", req, ctx, (request, current) => handler.sleep(request, current)),

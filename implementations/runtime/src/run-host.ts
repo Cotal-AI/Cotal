@@ -48,11 +48,12 @@ import {
   type RunValidation,
   EpEnvelopeError,
 } from "@cotal-ai/core";
-import { CATALOG, codeFrame, primitiveDoc, validate, LangErrors, RootCancellation, journalEntryKeyString, programHashOf, stepPauseToken, type JournalEntry } from "@cotal-ai/lang";
-import { startRun, driveRun, PauseToken, type DriveOutcome } from "./run-driver.js";
+import { CATALOG, codeFrame, primitiveDoc, validate, LangErrors, RootCancellation, TurnSettlementReleased, journalEntryKeyString, programHashOf, stepPauseToken, type JournalEntry } from "@cotal-ai/lang";
+import { drive, PauseToken, type DriveOutcome } from "./run-driver.js";
 import { createRunEffectHost } from "./run-effect-host.js";
 import { createRunScopeAuthority } from "./run-scope-authority.js";
 import { createRunRecordHost, runRecordView } from "./run-record-host.js";
+import { TurnTransportInterrupted, waitForTurnJournal, watchTurnTransport } from "./turn-transport.js";
 import { locateOpenCheckpoint, answerOpenCheckpoint, locateAcceptedAnswer, amendAcceptedAnswer } from "./resolve-checkpoint.js";
 import type { KV, KvEntry } from "@nats-io/kv";
 import { Kvm } from "@nats-io/kv";
@@ -329,12 +330,19 @@ export const cotalLangRunHost: RunHost = {
     if (admitted.space !== planes.space || admitted.endpoint !== req.endpoint || admitted.runId !== req.runId)
       throw new Error(`run ${req.runId}: the admission handed to the drive names ${admitted.space}/${admitted.endpoint}/${admitted.runId}; refused (SPEC 14.8)`);
     const admission = () => readRunAdmission(mediator.jsm, planes.space, req.endpoint, req.runId);
+    // The language asks to settle a thrown handler error as usual. Refuse only the matching
+    // turn's settling append so concurrent effects cannot consume another turn's interruption.
+    const interruptedTurns = new Map<string, TurnTransportInterrupted>();
     const handler = createRunEffectHost(mediator, {
       space: planes.space, endpoint: req.endpoint, runId: req.runId,
       caller: runDriverCaller(req.runId, admitted.caller.owner), instanceId: req.instanceId, epoch: req.epoch,
       holder: req.holder, defaultCheckpointTimeout: req.defaultCheckpointTimeout,
-    }, authority, admission, cancellationObserved);
+    }, authority, admission, cancellationObserved, (id, error) => { interruptedTurns.set(id, error); }, true);
     const records = createRunRecordHost(mediator, req.endpoint, req.runId);
+    const journalTransport = watchTurnTransport(planes.nc);
+    const recordsTransport = watchTurnTransport(mediator.nc);
+    const journalReconnecting = () => !journalTransport.closed()
+      && (journalTransport.reconnecting() || recordsTransport.reconnecting());
     const driveReq = {
       space: planes.space,
       endpoint: req.endpoint,
@@ -353,8 +361,27 @@ export const cotalLangRunHost: RunHost = {
     };
     // A program that FAILS is rethrown by the driver after its `failed` note; the host reads it as
     // an outcome, never as its own crash.
-    const done = (req.mode === "new" ? startRun(planes.js, planes.jsm, driveReq) : driveRun(planes.js, planes.jsm, driveReq))
-      .then(outcomeOf, failureOf);
+    const done = drive(planes.js, planes.jsm, driveReq, req.mode, async entry => {
+      if (entry.requestId !== undefined) {
+        const reason = interruptedTurns.get(entry.requestId);
+        if (reason !== undefined) {
+          interruptedTurns.delete(entry.requestId);
+          throw new TurnSettlementReleased(reason.message, reason.recover);
+        }
+      }
+      const stop = () => cancellationObserved() ?? pause.reason;
+      // A branch must withdraw its relay before the cancelled append can unblock the scope.
+      // Run cancellation keeps its existing release path when the connections are away.
+      const withdraw = stop() === undefined && entry.status === "cancelled" && entry.requestId !== undefined;
+      if (!withdraw && !journalReconnecting()) return;
+      try {
+        await waitForTurnJournal(journalReconnecting, stop, withdraw ? signal => handler.withdrawTurn(entry, signal) : undefined);
+      }
+      catch (error) {
+        if (error instanceof TurnTransportInterrupted) throw new TurnSettlementReleased(error.message, error.recover);
+        throw error;
+      }
+    }).then(outcomeOf, failureOf);
     return {
       done,
       release: (reason: string) => pause.pause(reason),

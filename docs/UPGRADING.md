@@ -1,5 +1,13 @@
 # Upgrading a running deployment
 
+## Hosted turn settlement in 0.186.0
+
+`WorkerRunFailed`, the failed result of `runInWorker` in `@cotal-ai/lang`, can now have
+`class: "turn-settlement-release"`. Handle that class as L5026: the host released the attempt
+without recording a turn outcome. The result carries `reason` and `recover`, not `code`.
+The existing mappings still apply: `released` for L5012 and `held` for L5025. A running mesh
+needs no separate upgrade for the worker protocol because the host and worker ship together.
+
 ## Ended terminal sessions on user-auth spaces
 
 A user-auth terminal connection closes when the full auth service or a callout replica confirms

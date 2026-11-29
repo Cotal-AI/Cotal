@@ -130,6 +130,20 @@ export class RunScopeAuthority {
     return entry;
   }
 
+  /** A cancelled append may come from a live effect or a scope settling an unwalked loser. */
+  async settlingTurn(proposed: JournalEntry): Promise<JournalEntry & { readonly requestId: string }> {
+    const key = journalEntryKeyString(proposed);
+    const pending = (await this.entries()).find(entry => journalEntryKeyString(entry) === key);
+    const id = pending?.requestId;
+    if (proposed.run !== this.runId || proposed.kind !== "turn" || proposed.state !== "settled" || proposed.status !== "cancelled"
+      || pending?.state !== "pending" || id === undefined || !this.owns(pending) || id !== proposed.requestId
+      || (pending.attempt ?? 0) !== (proposed.attempt ?? 0) || pending.inputHash !== proposed.inputHash
+      || (pending.external?.goalId !== undefined && pending.external.goalId !== id)
+      || proposed.external?.goalId !== pending.external?.goalId)
+      throw new RunScopeDenied(this.runId, key, "withdraw its settling turn");
+    return { ...pending, requestId: id };
+  }
+
   private cleanup(entries: readonly JournalEntry[]): Set<string> {
     const owed = new Set<string>();
     for (const parent of entries) {

@@ -233,13 +233,30 @@ itself once due. An accept the manager cannot finish is unwound to a failed term
 it bound, and a retry of that submission is refused naming the terminal rather than accepted a
 second time.
 
-While a turn waits, a NATS client timeout reading its result, deadline or presence is retried
-with bounded backoff. The diagnostic names `readGoalResult`, `expired` or `presenceDeath`.
-Six unanswered attempts fail with L4026. Six attempts affected by measured host starvation
-fail with L4025. The counters are separate and neither resets during a read's retries.
-Other read errors are not retried. A turn that fails on a read claims its primary timer and
-withdraws its relay before returning, so a later yield cannot report that it continued an
-abandoned turn. A cleanup failure reports both errors without replacing L4025 or L4026 with
+A known broker disconnect pauses the turn's reads without extending its relay deadline. On
+reconnect, a durable yield accepted before the deadline wins even if reconnect comes later. The
+host reports L4003 only when durable evidence shows the deadline expired without a result. It
+cannot observe presence death while disconnected. Missing presence storage after reconnect is not
+evidence that the seat died.
+
+The host waits for its turn client to reconnect up to 30 seconds past the accepted deadline, or
+up to 30 seconds if the turn has no accepted deadline yet. A disconnected mediator or journal
+connection can delay a settling append for up to 30 seconds. Before recording a branch's turn as
+`cancelled`, the host confirms withdrawal or an existing terminal verdict within the same bound.
+At the bound, the host releases the attempt with L5026 without recording a turn outcome. Other branches stop at their next effect
+boundary. The host records the release when the journal is reachable and automatically resumes
+from it unless the run was cancelled or the host is stopping. A permanently closed turn client
+raises L4000 and names the closure.
+
+A NATS client timeout reading the result, deadline or presence on a connected client is retried
+with bounded backoff. The diagnostic names `readGoalResult`, `expired`, `presenceDeath`,
+`armTurnTimer` or `claimTurnTimer`.
+Six unanswered attempts on a connected client fail with L4026. Six attempts affected by measured
+host starvation fail with L4025. The counters are separate and neither resets during a read's retries.
+Other read errors are not retried. Except when the turn client is permanently closed, a turn
+that fails on a read claims its primary timer and withdraws its relay before returning, so a
+later yield cannot report that it continued an abandoned turn. A cleanup failure reports both
+errors without replacing L4025 or L4026 with
 L4000. Withdrawal must finish before the failure returns and can wait until the relay's
 deadline if the manager is unreachable.
 
@@ -274,21 +291,28 @@ under the same name has the same principal, so its messages still match.
 
 ## Cancellation [#cancellation]
 
-A cancelled branch also withdraws what it relayed to a seat before its cancellation completes: its
-turn, its ask attempt or its escalation ends `cancelled` through the manager's reserved `cancel`
+A cancelled branch also withdraws what it relayed to a seat before its cancellation completes.
+Unless the manager refuses, its turn, ask attempt or escalation ends `cancelled` through `cancel`
 (SPEC §13.6), so the seat is not shown it after the branch's scope settles and the next turn to
 that seat does not wait behind it. Only the manager that accepted the relay holds it, so in a
-space with more than one manager the run sends the cancel again while another manager refuses it,
-until the accepting one answers. A cancel refused as `unavailable`, such as by a manager still
-reconciling at boot, or one whose reply is lost (`deadline-exceeded`) is sent again until it
-lands or the relay's deadline passes, so the branch's cancellation does not complete while the
-seat can still be shown the relay. Any other refusal fails the branch's step at once under its
-code, since sending it again changes nothing: a manager that serves no `cancel` is refused
+space with more than one manager the run sends the cancel again while another manager refuses it.
+A cancel refused as `unavailable`, such as by a manager still reconciling at boot, or one whose
+reply is lost (`deadline-exceeded`) is sent again. For a hosted `turn`, reconnecting and
+confirming withdrawal share a 30-second bound. If confirmation does not arrive in time, the host
+releases the attempt with L5026, leaving the turn pending. The next attempt confirms withdrawal or
+an existing terminal verdict before it records the branch cancellation and continues. A final
+withdrawal refusal records L4000 on the losing hosted turn without releasing the run. A local
+run withdraws the relay from the turn handler before settling the cancelled turn. Ask attempts
+and escalations retry until the withdrawal lands or the relay's deadline passes. Those steps fail
+at once on a refusal that retrying cannot change: a manager that serves no `cancel` is refused
 `not-found` before anything is sent, and an accepting manager with no such relay pending refuses
 `failed-precondition`. The run reads the relay's deadline from its goal and retries a failed
 read, since the relay may still be served until the deadline is known. A goal record
 that can never yield a deadline, such as one that is not JSON, fails the branch's step at once,
-and so does a refusal that lasts past the deadline.
+and so does a refusal that lasts past the deadline. If a turn is waiting for its mediator or journal
+connection to reconnect, cancelling the run releases the attempt with L5026 without settling the
+turn or automatically resuming the run. The host does not withdraw the relay, which stays until
+its own deadline unless it becomes terminal first.
 
 
 ## Placement [#worktrees-and-placement]

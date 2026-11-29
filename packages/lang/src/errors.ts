@@ -224,6 +224,7 @@ export const CATALOG = Object.freeze({
   // and this is what the program cannot catch (§9.2). Its own code because the run has not failed
   // and has not been released: it is held, with one `refused` entry a capable host re-performs.
   L5025: "Effect refused; run held for a capable host",
+  L5026: "Hosted run released before recording a turn outcome",
 
   // ---- L6xxx: simulation -------------------------------------------------------------------------
   L6001: "Unscripted effect in simulation",

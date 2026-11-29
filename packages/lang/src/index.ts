@@ -153,6 +153,7 @@ export {
   EffectResultTooLarge,
   Journal,
   JournalAppendRejected,
+  TurnSettlementReleased,
   JournalReadOnlyError,
   RunClock,
   journalEntryKeyString,

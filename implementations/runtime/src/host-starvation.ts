@@ -369,15 +369,18 @@ export async function servedDespiteStarvation<T>(
   lag: LoopLagObserver,
   what: string,
   onStarved: (note: string) => void = (note) => console.error(note),
+  transport?: { beforeRead: () => Promise<void>; interrupted: () => boolean },
 ): Promise<T> {
   let last: LoopLagWindow | undefined;
   let starved = 0;
   let unanswered = 0;
   for (let attempt = 1; ; attempt += 1) {
+    if (transport !== undefined) await transport.beforeRead();
     const mark = lag.mark();
     try {
       return await operation();
     } catch (error) {
+      if (isDeadlineShaped(error) && transport?.interrupted()) continue;
       const verdict = classifyPauseFailure(error, lag.since(mark));
       // The genuine fault: out by the same door it used before this wrapper existed, carrying its
       // own error, so the journal records what it always recorded.

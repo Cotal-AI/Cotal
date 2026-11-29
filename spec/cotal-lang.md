@@ -514,7 +514,23 @@ keys in a placement record are not projected, and key order never matters (§4.4
 - **`turn`** wakes an agent for one turn; it reads its own channels and speaks for itself. The
   result is its yield status: `done`, `blocked`, or `handoff` (with `to`), and `at`. The handler
   reports a handoff to an agent outside the run as L4005, one across worktrees as L4004, an elapsed
-  `deadline` as L4003, and a dead agent as L4002. Two concurrent `turn`s on one handle (two
+  `deadline` as L4003, and a dead agent as L4002. A known broker disconnect pauses the host's reads
+  without extending the relay deadline. On reconnect, a durable yield accepted before that deadline
+  wins. The host reports L4003 only from durable expiry evidence after checking for a result.
+  The host cannot observe presence death while disconnected, and missing presence storage after
+  reconnect is not evidence of death. Only unanswered reads on a connected client count toward L4026.
+  The host waits up to 30 seconds past the accepted deadline for its turn client to reconnect, or
+  up to 30 seconds if the turn has no accepted deadline yet. A disconnected mediator or journal
+  connection can delay a settling append for up to 30 seconds. Within that same bound, the host
+  confirms that a cancelled branch's turn relay is withdrawn or already terminal before recording
+  `cancelled`. A final refusal of withdrawal records an L4000 failure for the losing turn only,
+  without releasing the run or changing which branch won. At the bound, or if the run itself is
+  cancelled while disconnected, the host releases the attempt with L5026 without recording a
+  turn outcome. Siblings stop at their next effect boundary. The host records the release when it
+  can reach the journal and automatically resumes from it unless the run was cancelled or the host
+  is stopping. On resume, cancellation settles a pending loser using the same withdrawal rule.
+  A permanently closed turn client raises L4000 and names the closure.
+  Two concurrent `turn`s on one handle (two
   branches turning the same agent) MUST be serialized at the dispatch: the second begins when the
   first settles, in dispatch order, so an agent is never asked to take two turns at once and no
   handler has to defend against it.
@@ -704,7 +720,7 @@ the write, so the effect is still not dispatched and the entry settles `cancelle
 reaches a branch asynchronously, but from the moment it is raised no new effect starts. Work
 already in flight is
 the handler's: an agent reply already in progress completes and is ignored. Cancellation is issued only by the scope's own semantics: a race's decision, and a
-branch's failure cancelling its siblings. A host release (L5012), a refused append (L5010,
+branch's failure cancelling its siblings. A host release (L5012 or L5026), a refused append (L5010,
 L5006) and a divergence (L5001) are not failures of a branch: a scope such an unwind passes
 through cancels no sibling and settles nothing, its in-flight branches run to their own next
 boundary (where each releases in turn), and the journal stays exactly where it was (§9.2, §10.5). A `catch` never sees a
@@ -934,7 +950,9 @@ try {
 A `catch` MUST NOT see, and an implementation MUST unwind the run through, six things that are not
 the program's to handle: a **cancellation** (§7.6); a **journal append the store refused** (L5010:
 the run has lost its ability to have a result, and effects performed past it would exist only in the
-world; L5006, the result-size refusal ahead of the append, travels the same way); a **host release** (L5012: the driver stopped, the program did not); a
+world; L5006, the result-size refusal ahead of the append, travels the same way); a **host release**
+(L5012 before the next effect, or L5026 at a hosted turn's settling boundary: the driver stopped,
+the program did not); a
 **capability refusal's halt** (L5025, §10.7: this host cannot perform the step, the entry is
 settled `refused`, and the run is held for a capable host); a **divergence**
 (L5001, §11.1: the journal is saying this program is not the one that wrote it); and a **migration
@@ -1108,6 +1126,10 @@ failure domain: a handler that completed and a store that refused to record the 
 **durability failure** (L5010), never a recorded `failed` step. A journal belongs to one run; an
 entry from another run is refused (L5011).
 
+A hosted turn's settling boundary can determine the outcome before the append (§6.5). A final
+relay withdrawal refusal is a turn failure, not an append failure. The host can instead leave the
+entry pending and release with L5026 without recording an outcome.
+
 ### 10.6 Scope entries
 
 A scope writes one entry of its own kind, keyed in the namespace that opened it, beside the effects
@@ -1184,7 +1206,8 @@ walk entering a SETTLED scope, §11.2; a `pending` scope records no arm names to
 re-entered by a resume.) A resume performs live every
 effect the journal has not settled, so a run that stops before its next effect (L5012, the host's
 release, asked before every unrecorded effect and never inside one) is exactly where its journal
-says it is. A **capability refusal** is the same shape one step later: the handler attempted
+says it is. L5026 also leaves a pending entry for replay, but stops at the turn's settling boundary
+instead (§10.5). A **capability refusal** is the same shape one step later: the handler attempted
 nothing, the entry settles `refused` under the handler's code, and the run unwinds with L5025
 rather than recording a failure; a resume on a host that can perform the step finds the `refused`
 verdict (§10.7) and performs it live.
@@ -1369,6 +1392,7 @@ time, L5xxx durability, L6xxx simulation.
 | L5023 | No engine in this build serves this record's language version |
 | L5024 | A recorded value has no canonical form |
 | L5025 | Effect refused; run held for a capable host |
+| L5026 | Hosted run released before recording a turn outcome |
 | L6001 | Unscripted effect in simulation |
 | L6002 | Simulation script entry unused |
 
@@ -1424,3 +1448,4 @@ answer; simulation is a tool, not part of this language, and this document does 
 | 2026-11-04 | A client deadline is an instance of the NATS client's `TimeoutError`, not an error that carries that name. The client's request and API deadlines reject that class with no cause. `AbortSignal.timeout` raises a `DOMException` of the same name, and any error can be renamed to it; matching the name retried those and, after the bound, failed the step as L4026. They are not a client deadline, so they fail on the first attempt as `L4000`. |
 | 2026-11-04 | An inline persona takes `endpoints`, a list of `{ endpoint, commands, instanceId? }` records naming the endpoint commands handed to the helper (§6.1). A malformed entry is refused with L3049 before the step key is minted, and the list is hashed with the rest of the definition (§6.4). |
 | 2026-11-17 | The free `map`, `filter`, `find`, `some` and `every` read the array's length once, before the first call, as their methods do (§5.2). Measured before it: a callback that pushed onto the array it walked was called for the appended element, so `map([1, 2], f)` with a push in the first call answered `[10, 20, 30]` where `xs.map(f)` answered `[10, 20]`, and a callback that pushed on every call ran until the run failed with L4013. |
+| 2026-11-28 | A hosted `turn` pauses its reads while its broker client reconnects (§6.5). Durable yield and expiry, not the host's clock, decide the result. Reconnect and branch relay withdrawal share a bound when recording the outcome. The host releases with L5026 if that bound runs out and resumes when it can record the release. A permanently closed turn client is an L4000 fault. |
