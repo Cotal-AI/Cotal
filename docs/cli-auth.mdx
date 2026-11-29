@@ -358,6 +358,8 @@ An unresolved 429 throws `IdpRateLimitedError` from `@cotal-ai/auth`, with `stat
 zero hint, and undefined when neither hint is usable. It does not include the client's one-second
 retry floor.
 The exchange or Manager operation that consumes the proof is never replayed by this retry.
+If the identity provider rejects the cached session, the command refuses with `AUTH_REQUIRED`
+(exit 2). Sign in again with the same provider before retrying.
 If a command cannot reach the identity provider for its proof, it refuses with
 `DEPENDENCY_UNAVAILABLE` (exit 2). Check the connection to the provider and retry the original
 command. A failed proof read leaves the cached sign-in intact. A sign-in that ends with this
