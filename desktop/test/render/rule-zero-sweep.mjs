@@ -4,10 +4,10 @@
 // states also assert the shared word in the pill and the approved title.
 //
 // Run: pnpm --dir desktop build && node --import tsx desktop/test/render/rule-zero-sweep.mjs
-// Narrow it with CASES=rule0-disk-full,rule0-code-CONFLICT (names below).
+// Narrow it with CASES=rule0-disk-full,rule0-code-CONFLICT,rule0-stop-LOCK_HELD (names below).
 import assert from "node:assert/strict";
 import { scenarios } from "./fixtures.mjs";
-import { ADDRESS_TEXT, COMMAND_TEXT, REFUSAL_CODES, STATUS_FIELD_CASES } from "../rule-zero-cases.ts";
+import { ADDRESS_TEXT, COMMAND_TEXT, REFUSAL_CODES, STATUS_FIELD_CASES, STOP_SCREEN_CODES, STOP_TERMINAL_SENTENCES, STOP_UNCONFIRMED } from "../rule-zero-cases.ts";
 
 const visibleText = page => page.evaluate(() => {
   const read = id => document.getElementById(id)?.textContent ?? "";
@@ -61,5 +61,96 @@ const statusCases = STATUS_FIELD_CASES.map(item => ({
   },
 }));
 
-scenarios.splice(0, scenarios.length, ...refusalCases, ...statusCases);
+// The Stop screen, driven through Settings' real Stop button and the stub's answer to {op:"stop"}.
+// Every refusal carries terminal text and a path in its message, so the screen must show its own
+// sentence instead. powerRequests and powerStatusReads count what the window actually sent.
+const STOP_STATE = { installed: true, connected: true, signedIn: true };
+const TERMINAL_MESSAGE = "Run `cotal daemon stop` for /Users/ada/Library/LaunchAgents/ai.cotal.daemon.plist";
+const stopRefusalFor = code => code === "STOP_NOT_SENT"
+  ? { code: "OPERATION_UNKNOWN", native: { code: "STOP_NOT_SENT" }, message: TERMINAL_MESSAGE }
+  : { code, message: TERMINAL_MESSAGE };
+const pressStop = async page => { await page.click("#view-settings"); await page.click("#stop-service"); };
+const settingsText = page => page.locator("#settings-panel").innerText();
+const noTerminalInSettings = async (name, page) => {
+  const text = await settingsText(page);
+  assert.doesNotMatch(text, COMMAND_TEXT, `${name}: Settings carries terminal text`);
+  assert.doesNotMatch(text, ADDRESS_TEXT, `${name}: Settings names a web address or path`);
+};
+
+const stopCodeCases = Object.entries(STOP_SCREEN_CODES).map(([code, action]) => ({
+  name: `rule0-stop-${code}`,
+  state: { ...STOP_STATE, stopRefusal: stopRefusalFor(code) },
+  act: pressStop,
+  expect: async page => {
+    const again = page.getByRole("button", { name: "Stop again", exact: true });
+    if (action === "stop") {
+      await again.waitFor({ timeout: 3500 });
+      assert.deepEqual(await page.locator("#service-controls").getByRole("button").allTextContents(), ["Stop again"], `${code}: one Stop again`);
+      assert.ok((await page.locator("#service-stop-refusal-copy").textContent())?.trim(), `${code}: the Stop screen has a sentence`);
+      await noTerminalInSettings(code, page);
+    } else {
+      // Handed to the shared table: a second Stop can't clear this cause, so it must not be offered.
+      await page.waitForTimeout(1500);
+      assert.equal(await again.count(), 0, `${code}: offers Stop again, which can't fix it`);
+      const actions = await enabledActions(page);
+      if (action === "none") assert.deepEqual(actions, [], `${code}: no button is offered`);
+      else assert.equal(actions.length, 1, `${code}: exactly one enabled action, got ${JSON.stringify(actions)}`);
+      noTerminalOrAddress(code, await visibleText(page));
+    }
+    assert.equal(await page.evaluate(() => window.__renderState.powerStatusReads ?? 0), 0, `${code}: a coded refusal is not re-read`);
+    assert.deepEqual(await page.evaluate(() => window.__renderState.powerRequests), [{ op: "stop" }], `${code}: one Stop sent`);
+  },
+}));
+
+// Answers that don't say whether the service stopped: one status read, then an ending that matches it.
+const unconfirmedAnswers = [
+  ...STOP_UNCONFIRMED.map(kind => ({ kind, state: kind === "no-reply" ? { stopNoReply: true } : { stopRefusal: { code: kind } } })),
+  ...STOP_TERMINAL_SENTENCES.map((message, index) => ({ kind: `OPERATION_UNKNOWN-sentence${index + 1}`, state: { stopRefusal: { code: "OPERATION_UNKNOWN", message } } })),
+];
+const stopUnconfirmedCases = unconfirmedAnswers.flatMap(({ kind, state }) => ["running", "stopped", "unreadable"].map(ending => ({
+  name: `rule0-stop-${kind}-${ending}`,
+  state: { ...STOP_STATE, ...state },
+  act: async page => {
+    await pressStop(page);
+    await page.locator("#service-stop-result").waitFor({ timeout: 3500 });
+    await page.evaluate(value => {
+      if (value === "stopped") Object.assign(window.__renderState, { serviceStopped: true, stoppedByYou: true });
+      if (value === "unreadable") window.__renderState.powerStatusUnavailable = true;
+    }, ending);
+    await page.locator("#service-stop-result").waitFor({ state: "hidden", timeout: 6000 });
+  },
+  expect: async page => {
+    const name = `${kind}-${ending}`;
+    if (ending === "running") {
+      assert.equal(await page.locator("#service-stop-refusal-copy").textContent(), "The background service is still running. It wasn't stopped.", `${name}: the ending says what it saw`);
+      assert.deepEqual(await page.locator("#service-controls").getByRole("button").allTextContents(), ["Stop again"], `${name}: one Stop again`);
+      await noTerminalInSettings(name, page);
+    } else {
+      const label = ending === "stopped" ? "Start service" : "Repair";
+      await page.getByRole("button", { name: label, exact: true }).first().waitFor({ timeout: 3500 });
+      assert.deepEqual(await enabledActions(page), [label], `${name}: the one action`);
+    }
+    noTerminalOrAddress(name, await visibleText(page));
+    assert.equal(await page.evaluate(() => window.__renderState.powerStatusReads), 1, `${name}: exactly one status read`);
+    assert.deepEqual(await page.evaluate(() => window.__renderState.powerRequests), [{ op: "stop" }], `${name}: no second Stop`);
+  },
+})));
+
+// Start keeps the shared table: a coded refusal of Start is that code's own screen.
+const startCases = ["CONFLICT"].map(code => ({
+  name: `rule0-start-${code}`,
+  state: { installed: true, serviceStopped: true, stoppedByYou: true, connected: true, signedIn: true, startRefusal: { code, message: TERMINAL_MESSAGE } },
+  act: page => page.click("#recover"),
+  expect: async page => {
+    await page.locator("#service-start-result").waitFor({ state: "hidden", timeout: 3500 });
+    await page.waitForTimeout(500);
+    const actions = await enabledActions(page);
+    if (REFUSAL_CODES[code] === "none") assert.deepEqual(actions, [], `start ${code}: no button is offered`);
+    else assert.equal(actions.length, 1, `start ${code}: exactly one enabled action, got ${JSON.stringify(actions)}`);
+    noTerminalOrAddress(`start ${code}`, await visibleText(page));
+    assert.deepEqual(await page.evaluate(() => window.__renderState.powerRequests), [{ op: "start" }], `start ${code}: one Start sent`);
+  },
+}));
+
+scenarios.splice(0, scenarios.length, ...refusalCases, ...statusCases, ...stopCodeCases, ...stopUnconfirmedCases, ...startCases);
 await import("./run.mjs");

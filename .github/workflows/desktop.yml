@@ -53,6 +53,9 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm --dir desktop exec playwright-core install --with-deps chromium
       - run: pnpm --dir desktop test:render
+      - name: Verify rule 0 (one true sentence and one fixing button on every error screen)
+        working-directory: desktop
+        run: node --import tsx test/render/rule-zero-sweep.mjs
       - name: Verify desktop motion
         run: pnpm --dir desktop test:render
         env:

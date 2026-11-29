@@ -1,7 +1,7 @@
 /** Rule 0's refusal-code table: the one action each error screen offers. A render sweep imports the
  *  same list, and status-field states (space-row sentences, Disk full, Service stopped and the rest)
  *  live in a second exported list beside it, so no state is written twice. */
-export type RuleZeroAction = "repair" | "login" | "install" | "connect" | "spaces" | "refresh" | "installer" | "none";
+export type RuleZeroAction = "repair" | "login" | "install" | "connect" | "spaces" | "refresh" | "installer" | "stop" | "none";
 
 export const REFUSAL_CODES: Readonly<Record<string, RuleZeroAction>> = {
   // The service belongs to another installation, answers without a unit, or cannot be verified.
@@ -52,9 +52,34 @@ export const STATUS_FIELD_CASES: readonly StatusFieldCase[] = [
   { name: "every-space-refused", state: { ...ready, account: account([held("acme-team"), held("research")]) }, word: "Can't connect", title: "Can't connect to your spaces" },
   { name: "one-refused-one-connected", state: { ...ready, account: account([held("acme-team"), connected("research")]) }, word: "Connected", title: "This computer is connected" },
   { name: "disk-full", state: { ...ready, account: account([connected("acme-team")]), statusFields: { diskFull: true } }, word: "Disk full", title: "Your disk is full", action: "Check again" },
-  { name: "service-stopped-by-you", state: { installed: true, signedIn: true, serviceStopped: true, stoppedByYou: true }, word: "Service stopped", title: "The background service is stopped", action: "Start" },
+  { name: "service-stopped-by-you", state: { installed: true, signedIn: true, serviceStopped: true, stoppedByYou: true }, word: "Service stopped", title: "The background service is stopped", action: "Start service" },
   { name: "update-waiting", state: { ...ready, account: account([connected("acme-team")]), statusFields: { generation: { installed: "0.184.0", running: "0.183.0", waiting: "preparing activation" } } }, word: "Updating", title: "Cotal is updating" },
   // Only a computer without an account writes a Manager's next into Details; an account computer
   // returns before that line, so this case must use the single-space path.
   { name: "manager-next-names-a-command", state: { installed: true, signedIn: true, managers: [{ space: "acme-team", state: "starting", reason: "the hosted Manager parent IPC probe did not answer", next: "inspect `cotal daemon status --space acme-team`" }] }, word: "Starting", title: "This computer is starting" },
+];
+
+/** A refusal the Stop request answers with, keyed by its code (the native code for STOP_NOT_SENT).
+ *  "stop" is Settings' one "Stop again" button, which sends a fresh Stop. Any other action means the
+ *  Stop screen hands the refusal to the shared refusal table, whose one button is REFUSAL_CODES[code].
+ *  Only a cause that a second Stop can clear gets "Stop again" (decided 10:46, item 17 of #11231). */
+export const STOP_SCREEN_CODES: Readonly<Record<string, RuleZeroAction>> = {
+  // Not sent, not readable, or another operation held the service: trying Stop again can work.
+  STOP_NOT_SENT: "stop", TARGET_UNAVAILABLE: "stop", LOCK_HELD: "stop",
+  // A second Stop meets the same cause, so each takes the shared table's own button.
+  CONFLICT: REFUSAL_CODES.CONFLICT!, TARGET_NOT_FOUND: REFUSAL_CODES.TARGET_NOT_FOUND!,
+  PERMISSION_DENIED: REFUSAL_CODES.PERMISSION_DENIED!, PEER_UID_MISMATCH: REFUSAL_CODES.PEER_UID_MISMATCH!,
+};
+
+/** A Stop answer that doesn't say whether the service stopped. The window reads status once and ends on
+ *  what it saw: still running gives one "Stop again", stopped gives the stopped service's "Start
+ *  service", unreadable gives Repair. The service's own sentence is never shown for these. */
+export const STOP_UNCONFIRMED = ["OPERATION_UNKNOWN", "DAEMON_LOST", "no-reply"] as const;
+
+/** Sentences the service really sends with OPERATION_UNKNOWN from Stop that carry terminal text in the
+ *  sentence itself (bin/daemon/install-darwin.ts:141 via stop's disable, bin/daemon/service-stop.ts:195).
+ *  None of it may reach the window. */
+export const STOP_TERMINAL_SENTENCES: readonly string[] = [
+  "launchctl disable gui/501/ai.cotal.daemon did not confirm completion (exit 5); it was not retried",
+  "systemctl --user show cotal-daemon.service did not confirm UnitFileState after disable (exit 1); the service was not stopped",
 ];
