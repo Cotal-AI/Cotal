@@ -7,6 +7,7 @@ import type { LifecycleState } from "./endpoint-lifecycle-state.js";
 import type { ConnectionState } from "./endpoint-connection-state.js";
 import type { TransportState } from "./endpoint-options.js";
 import type { EndpointParts } from "./endpoint-parts.js";
+import { setTimeout as delay } from "node:timers/promises";
 
 /** What the reconnect component reads from its endpoint. State is read when it is used, never copied, a
  *  field it reassigns is written back through its setter, and every method is looked up on the endpoint
@@ -27,7 +28,7 @@ export class EndpointReconnect {
   private backoffResolve?: () => void;
   private backoffTimer?: ReturnType<typeof setTimeout>;
 
-  constructor(private readonly conn: ConnectionState, private readonly lifecycle: LifecycleState, private readonly deps: EndpointReconnectDeps, private readonly parts: Pick<EndpointParts, "connection" | "credentials" | "deliveryLease">) {}
+  constructor(private readonly conn: ConnectionState, private readonly lifecycle: LifecycleState, private readonly deps: EndpointReconnectDeps, private readonly parts: Pick<EndpointParts, "connection" | "controlPlane" | "credentials" | "deliveryLease">) {}
 
   private emit(event: string, ...args: unknown[]) { return this.deps.emit(event, ...args); }
 
@@ -35,7 +36,7 @@ export class EndpointReconnect {
     if (this.lifecycle.stopped) throw new Error("endpoint stopped - cannot reconnect");
     this.kickBackoff();
     try {
-      await this.rebuild();
+      await this.rebuild(true);
     } catch (e) {
       void this.parts.connection.reestablishLoop(); // background retry until success or stop
       throw e;
@@ -46,24 +47,39 @@ export class EndpointReconnect {
    *  guarded so concurrent triggers (manual {@link reconnect}, the supervisor's closed(), the
    *  retry loop) coalesce onto ONE in-flight rebuild instead of racing two connectAndBinds and
    *  leaking a connection. Returns the shared promise; a second caller gets the in-flight one. */
-  rebuild(): Promise<void> {
+  rebuild(drainRequests = false): Promise<void> {
     if (this.lifecycle.rebuildPromise) return this.lifecycle.rebuildPromise;
-    const p = this.doRebuild().finally(() => {
+    const p = this.doRebuild(drainRequests).finally(() => {
       if (this.lifecycle.rebuildPromise === p) this.lifecycle.rebuildPromise = undefined;
     });
     this.lifecycle.rebuildPromise = p;
     return p;
   }
 
-  /** The transition: stop the connection-scoped timers FIRST (so nothing live touches
-   *  this.nc during the null window), drop the connection refs, close the old nc, then
-   *  rebind + re-arm the supervisor on the fresh connection. clearConnectionScoped is
-   *  idempotent, so connectAndBind's own call here is a noop. */
-  private async doRebuild(): Promise<void> {
+  /** Keep the original reply subscriptions alive during a voluntary rebuild, but do not
+   *  let a missing reply block recovery. A terminal close or stop ends the wait too. */
+  private async drainReplies(nc: NonNullable<ConnectionState["nc"]>, pending: Promise<void>[]): Promise<void> {
+    const timer = new AbortController();
+    this.conn.retiringRequests = nc;
+    try {
+      await Promise.race([Promise.all(pending), nc.closed(), delay(5_000, undefined, { signal: timer.signal })]);
+    } finally {
+      timer.abort();
+    }
+  }
+
+  /** Settle requests on the live manual path, then stop the timers, drop the old
+   *  connection refs, close the connection and bind the replacement. */
+  private async doRebuild(drainRequests: boolean): Promise<void> {
     const oldNc = this.conn.nc;
-    if (oldNc) this.parts.credentials.disableLibraryReconnect(oldNc);
     this.lifecycle.reconnecting = true;
     try {
+      if (drainRequests && oldNc && this.conn.nativeBound && !oldNc.isClosed()) {
+        const pending = this.parts.controlPlane.pendingReplies(oldNc);
+        if (pending.length) await this.drainReplies(oldNc, pending);
+      }
+      if (this.lifecycle.stopped) return;
+      if (oldNc) this.parts.credentials.disableLibraryReconnect(oldNc);
       this.parts.connection.clearConnectionScoped();
       // Manual reconnect still has a live old epoch: complete broker-consumer cleanup before close.
       // Terminal self-heal has an already-closed epoch: disarm retains stream/name for fresh cleanup,
@@ -108,6 +124,7 @@ export class EndpointReconnect {
       if (await this.parts.connection.tearDownIfStopped()) return;
       this.parts.connection.superviseConnection();
     } finally {
+      this.conn.retiringRequests = undefined;
       this.lifecycle.reconnecting = false;
     }
   }

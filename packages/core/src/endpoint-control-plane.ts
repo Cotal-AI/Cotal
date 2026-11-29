@@ -177,23 +177,24 @@ export class EndpointControlPlane {
    *  nats.js can close a no-mux subscription without settling its request. One close observer per
    *  connection avoids retaining a closed-promise callback for every completed request. */
   async requestBoundReply(nc: NatsConnection, subject: string, body: string, reply: string, timeoutMs: number): Promise<Msg> {
+    if (this.conn.retiringRequests === nc) throw new ClosedConnectionError();
     let pending = this.conn.requestsAwaitingReply.get(nc);
     if (!pending) {
-      const waiting = new Set<(error: Error) => void>();
+      const waiting = new Map<(error: Error) => void, Promise<void>>();
       this.conn.requestsAwaitingReply.set(nc, waiting);
       void nc.closed().then((error) => {
         this.conn.requestsAwaitingReply.delete(nc);
         const failure = error ?? new ClosedConnectionError();
-        for (const reject of waiting) reject(failure);
+        for (const reject of waiting.keys()) reject(failure);
         waiting.clear();
       });
       pending = waiting;
     }
     let rejectClosed!: (error: Error) => void;
-    const closed = new Promise<never>((_resolve, reject) => {
-      rejectClosed = reject;
-      pending.add(reject);
-    });
+    let settle!: () => void;
+    const closed = new Promise<never>((_resolve, reject) => { rejectClosed = reject; });
+    const settled = new Promise<void>((resolve) => { settle = resolve; });
+    pending.set(rejectClosed, settled);
     try {
       return await Promise.race([
         nc.request(subject, body, { timeout: timeoutMs, noMux: true, reply }),
@@ -201,7 +202,13 @@ export class EndpointControlPlane {
       ]);
     } finally {
       pending.delete(rejectClosed);
+      settle();
     }
+  }
+
+  /** Snapshot of the work already admitted on the departing connection. */
+  pendingReplies(nc: NatsConnection): Promise<void>[] {
+    return [...(this.conn.requestsAwaitingReply.get(nc)?.values() ?? []), ...(this.serviceInvocations.get(nc) ?? [])];
   }
 
   /** Send a durable-membership request to the SERVER-SIDE delivery daemon (`ctl.delivery`) and await its

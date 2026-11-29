@@ -1,12 +1,12 @@
-/** Real named-reply requests must settle when their connection closes, including a clean stop or
- *  replacement. Preserve normal replies, NoResponders and timeout classification, and release
- *  completed waiters while a connection stays open. Run: pnpm smoke:control-request-close */
+/** Real named-reply requests settle on clean stop and can finish on their original connection before
+ *  a voluntary rebuild. Preserve NoResponders and timeout classification and release completed
+ *  waiters. Run: pnpm smoke:control-request-close */
 import { strict as assert } from "node:assert";
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { connect, ClosedConnectionError, NoRespondersError, RequestError, TimeoutError, type Subscription } from "@nats-io/transport-node";
+import { connect, ClosedConnectionError, NoRespondersError, RequestError, TimeoutError, type Msg, type Subscription } from "@nats-io/transport-node";
 import { awaitBrokerReady, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { CotalEndpoint, newIdentity, setupSpaceStreams, isReachable, controlServiceSubject, livenessSubject, DEV_OWNER, CONTROL_DELIVERY, CONTROL_DELIVERY_ADMIN } from "../src/index.js";
 import { pickFreePort } from "./_free-port.js";
@@ -41,7 +41,7 @@ try {
       const identity = newIdentity();
       const ep = new CotalEndpoint({ space, servers, card: { id: identity.id, name: kind, kind: "endpoint" }, channels: [], consume: false, registerPresence: false, watchPresence: false });
       ep.on("error", () => {});
-      const pending = () => (ep as unknown as { conn: { requestsAwaitingReply: Map<unknown, Set<unknown>> } }).conn.requestsAwaitingReply;
+      const pending = () => (ep as unknown as { conn: { requestsAwaitingReply: Map<unknown, ReadonlyMap<unknown, unknown>> } }).conn.requestsAwaitingReply;
       const waiterCount = () => [...pending().values()].reduce((n, set) => n + set.size, 0);
       const subject = kind === "liveness" ? livenessSubject(space, "manager", DEV_OWNER, identity.id)
         : controlServiceSubject(space, kind === "control" ? "probe" : kind === "admin" ? CONTROL_DELIVERY_ADMIN : CONTROL_DELIVERY, DEV_OWNER, identity.id);
@@ -53,7 +53,7 @@ try {
         : kind === "delivery" ? { ok: true, data: { items: [], complete: true } } : { ok: true };
       const expected = kind === "delivery" ? { items: [], complete: true } : reply;
       let answering = true;
-      let received: (() => void) | undefined;
+      let received: ((message: Msg) => void) | undefined;
       const replySubjects = new Set<string>();
       let bounded = true;
       let sub: Subscription | undefined;
@@ -62,15 +62,15 @@ try {
         assert.ok(message.reply, "native request carries a reply subject");
         bounded &&= message.reply.startsWith(`${subject}.reply.`) && !replySubjects.has(message.reply);
         replySubjects.add(message.reply);
-        received?.();
+        received?.(message);
         if (answering) message.respond(JSON.stringify(reply));
       } });
       const inFlight = async () => {
-        const arrived = new Promise<void>((resolve) => { received = resolve; });
+        const arrived = new Promise<Msg>((resolve) => { received = resolve; });
         const result = outcome(call(10_000));
-        await within(arrived);
+        const message = await within(arrived);
         received = undefined;
-        return { result };
+        return { result, message };
       };
       const closedAsExpected = (result: Outcome) => kind === "liveness"
         ? result.kind === "reply" && JSON.stringify(result.value) === JSON.stringify({ plane: "manager", responder: "unknown" })
@@ -103,13 +103,29 @@ try {
 
         const replacing = await inFlight();
         check(`${kind}: the request really reached its responder before replacement`, waiterCount() === 1);
-        await within(ep.reconnect(), 15_000);
-        check(`${kind}: old-connection request settles on replacement`, closedAsExpected(await within(replacing.result, 1_000)));
+        const countBefore = replySubjects.size;
+        const rebuilding = ep.reconnect();
+        await within(observer.flush());
+        replacing.message.respond(JSON.stringify(reply));
+        const replacementReply = await within(replacing.result, 4_000);
+        await within(rebuilding, 15_000);
+        assert.deepEqual(replacementReply, { kind: "reply", value: expected });
+        check(`${kind}: original reply arrives once during rebuild`, replySubjects.size === countBefore);
         answering = true;
         assert.deepEqual(await within(call()), expected);
         check(`${kind}: a new request uses the replacement connection successfully`, waiterCount() === 0 && pending().size === 1);
 
         answering = false;
+        if (kind === "control") {
+          const unanswered = await inFlight();
+          const started = performance.now();
+          const boundedRebuild = ep.reconnect();
+          const unsent = await within(outcome(call()), 1_000);
+          check("control: a new request is refused while the old connection retires", closedAsExpected(unsent));
+          await within(boundedRebuild, 8_000);
+          check("control: an unanswered request was given a bounded five-second grace", performance.now() - started >= 4_900);
+          check("control: the unanswered request settles when that grace expires", closedAsExpected(await within(unanswered.result, 1_000)));
+        }
         const stopping = await inFlight();
         const concurrent = await inFlight();
         check(`${kind}: concurrent requests share the connection entry`, waiterCount() === 2 && pending().size === 1);
