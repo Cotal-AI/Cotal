@@ -125,7 +125,7 @@ authorized for the destination. For a missing channel grant, the remedy shows ho
 credential with `--allow-publish <channel>` on the machine that signs the space's credentials.
 A broker whose JetStream store holds more
 than its cap refuses every write with JetStream error 10023 and stores nothing, so `send` refuses
-`DEPENDENCY_UNAVAILABLE` (exit 2). It names the local store and `--max-file-store` cap only if the local start record matches the broker that refused the send. Increase JetStream storage capacity on the selected broker, or ask its operator to do so, then retry the original send. Any other unconfirmed publish outcome is
+`DEPENDENCY_UNAVAILABLE` (exit 2). It names the local store and `--max-file-store` cap only if the local start record matches the broker that refused the send. That path stays in the local diagnostic and is omitted from regular telemetry. Increase JetStream storage capacity on the selected broker, or ask its operator to do so, then retry the original send. Any other unconfirmed publish outcome is
 unknown and never retried automatically. A lost acknowledgement stays `OPERATION_UNKNOWN` (exit 3)
 even if the stream is later found missing: the message may have been stored before deletion.
 A missing space confirmed while opening the sender still refuses before publishing.

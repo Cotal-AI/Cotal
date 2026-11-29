@@ -43,6 +43,7 @@ import { brokerStoreWrite, recordedStoreAtBroker, storeRefusedWrite, storeWriteR
 import { shellWord } from "../lib/endpoint-errors.js";
 import { UnusableFile } from "../lib/unusable-file.js";
 import { displayCmd } from "../lib/self-exec.js";
+import { localDiagnostic } from "../telemetry.js";
 
 /**
  * One explicit --to, --channel or --role chooses the native delivery mode. The command
@@ -374,10 +375,11 @@ function storeFullRefusal(error: unknown, connection: Connection, target: unknow
   const { root, space, server } = connection;
   let store: ReturnType<typeof recordedStoreAtBroker>;
   try { store = root ? recordedStoreAtBroker(root, space, server) : undefined; } catch { store = undefined; }
-  return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the broker's JetStream store${store ? ` ${store.path}` : ""} is full${store?.cap !== undefined ? ` at its --max-file-store cap of ${store.cap} bytes` : ""}, so it refused the message; nothing was stored`, {
+  const failure = new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the broker's JetStream store${store ? ` ${store.path}` : ""} is full${store?.cap !== undefined ? ` at its --max-file-store cap of ${store.cap} bytes` : ""}, so it refused the message; nothing was stored`, {
     target, native: { code: "10023" },
     remedy: "increase JetStream storage capacity on the selected broker, or ask its operator to do so, then retry the original send",
   });
+  return store ? localDiagnostic(failure) : failure;
 }
 
 /** An explicit file is never replaced automatically. The default identity only helps if it can
