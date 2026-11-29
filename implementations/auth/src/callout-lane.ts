@@ -140,10 +140,9 @@ export async function openCalloutLaneInternal(options: CalloutLaneOptions, probe
   const closeAll = async (): Promise<void> => {
     // The callout connection goes first: from then on the queue group routes around this lane.
     await calloutNc?.close().catch(() => {});
-    await Promise.all([
-      stopSessionSweep?.(), issuerSession.close(),
-      ...clients.map((client) => client.close().catch(() => {})),
-    ]);
+    await stopSessionSweep?.();
+    await issuerSession.close();
+    for (const client of clients) await client.close().catch(() => {});
   };
   /** The one path off the answering state, for a loss and for a deliberate close alike. */
   const end = (what: string): void => {

@@ -126,12 +126,15 @@ if (process.argv[2] === "__daemon-auth-service") {
   const daemons = new Map<string, { child: ChildProcess; out: string[] }>();
   const loads = new Set<ChildProcess>();
 
-  /** One provisioned space: what a lane loads and what a client needs to connect to it. */
-  interface Space {
+  interface ProvisionedSpace {
     name: string;
     /** The data account users are bound into. Two spaces never share one. */
     dataAccountPub: string;
     sentinelCreds: string;
+    owner: string;
+    actors: Array<{ actor: string; actorToken: string }>;
+  }
+  interface Space extends ProvisionedSpace {
     bearers: string[];
   }
 
@@ -154,6 +157,33 @@ if (process.argv[2] === "__daemon-auth-service") {
     const d = daemons.get(label);
     if (!d || d.child.exitCode !== null) return;
     await killAndAwaitExit(d.child, "SIGTERM");
+  };
+
+  const exchangeBearers = async (space: ProvisionedSpace, primary: ReturnType<typeof startDaemon>): Promise<Space> => {
+    const dir = userAuthStateDir(root, space.name);
+    await until(() => loadAuthServiceInfo(dir)?.pid === primary.child.pid || primary.child.exitCode !== null,
+      `the primary for ${space.name} did not write its auth-service.json: ${primary.out.join("")}`);
+    if (primary.child.exitCode !== null) throw new Error(`the primary for ${space.name} exited ${primary.child.exitCode}: ${primary.out.join("")}`);
+    const info = loadAuthServiceInfo(dir)!;
+    const bearers = await Promise.all(space.actors.map(async ({ actor, actorToken }) => {
+      const res = await fetch(`${info.url}/exchange`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${info.cap}` }, body: JSON.stringify({ owner: space.owner, actor, actorToken }) });
+      const body = await res.json() as { token?: string; error?: string };
+      if (!res.ok || !body.token) throw new Error(`exchange for ${actor} in ${space.name} refused: ${body.error ?? res.status}`);
+      return body.token;
+    }));
+    return { ...space, bearers };
+  };
+
+  // A phase gets fresh bearers without leaving a primary in its callout queue group.
+  const phaseBearers = async (fixtures: ProvisionedSpace[], serviceSpace?: string): Promise<Space[]> => {
+    const spaces: Space[] = [];
+    for (const space of fixtures) {
+      const label = `primary:${space.name}`;
+      const primary = startDaemon(label, ["--space", space.name, ...(space.name === serviceSpace ? ["--service-endpoints"] : [])]);
+      try { spaces.push(await exchangeBearers(space, primary)); }
+      finally { await stopDaemon(label); }
+    }
+    return spaces;
   };
 
   // ---- callouts per callout connection, from the broker's subscription counters -------------------
@@ -233,6 +263,13 @@ if (process.argv[2] === "__daemon-auth-service") {
     renameSync(tmp, manifestPath);
   };
 
+  const signOnOutcome = (signOn: Promise<void>) => signOn.then(() => "connected", () => "refused");
+  const assertSignOnWaiting = async (outcome: Promise<string>, role: string) => {
+    // Starting a broker callout and completing the client handshake are separate events.
+    assert.equal(await Promise.race([outcome, wait(500).then(() => "pending")]), "pending",
+      `sign-on settled before the ${role} proved its stores`);
+  };
+
   const proveRenewal = async (space: Space, auth: Parameters<typeof mintCreds>[0]): Promise<void> => {
     const { openCalloutLaneInternal: openCalloutLane } = await import("../src/callout-lane.js");
     const { encodeUser, fmtCreds } = await import("@nats-io/jwt");
@@ -290,13 +327,12 @@ if (process.argv[2] === "__daemon-auth-service") {
       const expiresAt = await bounded(attempt.promise, "store renewal did not start");
       const attemptedAt = Date.now();
       await bounded(proofStarted.promise, "reader did not reach proof");
-      let completed = false;
-      const gap = signOn().then(() => { completed = true; });
-      void gap.catch(() => {});
+      const gap = signOn();
+      const gapOutcome = signOnOutcome(gap);
       const requests = (view: Connz) => view.connections.find((c) => c.cid === laneCid)?.subscriptions_list_detail?.find((s) => s.subject === "$SYS.REQ.USER.AUTH")?.msgs ?? 0;
       const before = requests(initial);
       await until(async () => requests(await connz()) > before, "broker did not submit the proof-gap sign-on", 1200);
-      assert.equal(completed, false, "sign-on completed before the new reader proved its stores");
+      await assertSignOnWaiting(gapOutcome, "reader");
       releaseProof.resolve();
       await gap;
       while (Date.now() - attemptedAt < 5500) {
@@ -312,11 +348,10 @@ if (process.argv[2] === "__daemon-auth-service") {
       await bounded(storeProofStarted.promise, "store did not reach proof");
       const rebound = await connz();
       assert.ok(cid(rebound, "replica-store") && cid(rebound, "replica-store") !== originalStore);
-      let storeGapFinished = false;
-      const storeGap = signOn().then(() => { storeGapFinished = true; });
-      void storeGap.catch(() => {});
+      const storeGap = signOn();
+      const storeOutcome = signOnOutcome(storeGap);
       await until(async () => requests(await connz()) > requests(rebound), "broker did not submit the store proof-gap sign-on", 1200);
-      assert.equal(storeGapFinished, false, "a sign-on during store reproof must not be admitted");
+      await assertSignOnWaiting(storeOutcome, "store connection");
       releaseStoreProof.resolve();
       await storeGap;
       await signOn();
@@ -360,10 +395,10 @@ if (process.argv[2] === "__daemon-auth-service") {
       reader: { intervalMs: 1200 },
       beforeReaderProof: async () => { rebinding.resolve(); await bounded(releaseLost.promise, "loss proof was not released"); },
     });
-    const sysUser = createUser();
-    const sysJwt = await encodeUser("renewal-kick", sysUser, fromPublic(sys.pub), { pub: { allow: ["$SYS.REQ.SERVER.*.KICK"] }, sub: { allow: ["_INBOX.>"] } }, { signer: fromSeed(enc(sys.signingSeed!)) });
     let sysNc: Awaited<ReturnType<typeof connect>> | undefined;
     try {
+      const sysUser = createUser();
+      const sysJwt = await encodeUser("renewal-kick", sysUser, fromPublic(sys.pub), { pub: { allow: ["$SYS.REQ.SERVER.*.KICK"] }, sub: { allow: ["_INBOX.>"] } }, { signer: fromSeed(enc(sys.signingSeed!)) });
       sysNc = await connect({ servers, authenticator: credsAuthenticator(fmtCreds(sysJwt, sysUser)) });
       await bounded(rebinding.promise, "reader did not reach reproof before the kick");
       const view = await connz();
@@ -403,10 +438,8 @@ if (process.argv[2] === "__daemon-auth-service") {
     await until(async () => broker!.exitCode === null && await isReachable(servers), "the user-auth broker did not bind");
     saveIdpSession(home, idpUrl, { token: "mt-fixture-session", sub: "mt-fixture-human", expiresAt: Math.floor(Date.now() / 1000) + 3600 });
 
-    // Each space gets its streams, its actor grants, and real bearers from its own primary's
-    // exchange (the only writer of the credential ledger rows a connect is checked against). The
-    // primary is stopped once its bearers exist: what is measured is the callout, not the primary.
-    const spaces: Space[] = [];
+    // Provision streams and grants once; the primary's exchange issues each phase's bearers.
+    const fixtures: ProvisionedSpace[] = [];
     for (const auth of spaceAuths) {
       const space = auth.space;
       const stateDir = userAuthStateDir(root, space);
@@ -417,22 +450,9 @@ if (process.argv[2] === "__daemon-auth-service") {
         grantManagedActor(stateDir, { custody: { kind: "foreground" }, owner, actor: `load_${i}`, scope: [], allowSubscribe: ["general"], allowPublish: ["general"], tokenHash, lifecycleUid: mintLifecycleUid() });
         return { actor: `load_${i}`, actorToken };
       });
-      const label = `primary:${space}`;
-      const primary = startDaemon(label, ["--space", space, ...(!MEASURE && spaces.length === 2 ? ["--service-endpoints"] : [])]);
-      await until(() => loadAuthServiceInfo(stateDir)?.pid === primary.child.pid || primary.child.exitCode !== null,
-        `the primary for ${space} did not write its auth-service.json: ${primary.out.join("")}`);
-      if (primary.child.exitCode !== null) throw new Error(`the primary for ${space} exited ${primary.child.exitCode}: ${primary.out.join("")}`);
-      const info = loadAuthServiceInfo(stateDir)!;
-      const bearers = await Promise.all(actors.map(async ({ actor, actorToken }) => {
-        const res = await fetch(`${info.url}/exchange`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${info.cap}` }, body: JSON.stringify({ owner, actor, actorToken }) });
-        const body = await res.json() as { token?: string; error?: string };
-        if (!res.ok || !body.token) throw new Error(`exchange for ${actor} in ${space} refused: ${body.error ?? res.status}`);
-        return body.token;
-      }));
-      await stopDaemon(label);
-      spaces.push({ name: space, dataAccountPub: auth.account.pub, sentinelCreds: (await loadCalloutAuth(store, space))!.sentinelCreds, bearers });
+      fixtures.push({ name: space, dataAccountPub: auth.account.pub, sentinelCreds: (await loadCalloutAuth(store, space))!.sentinelCreds, owner, actors });
     }
-    console.log(`  provisioned ${spaces.length} space(s)`);
+    console.log(`  provisioned ${fixtures.length} space(s)`);
 
     if (MEASURE) {
       // ---- the measured table ---------------------------------------------------------------------
@@ -458,7 +478,7 @@ if (process.argv[2] === "__daemon-auth-service") {
       };
 
       for (const lanes of MEASURE_LANES) {
-        const served = spaces.slice(0, lanes);
+        const served = await phaseBearers(fixtures.slice(0, lanes));
         writeManifest(served.map((s) => s.name));
         const label = `host:${lanes}`;
         const host = startDaemon(label, ["--callout-only", "--spaces", manifestPath]);
@@ -468,6 +488,7 @@ if (process.argv[2] === "__daemon-auth-service") {
         await stopDaemon(label);
       }
 
+      const spaces = await phaseBearers(fixtures);
       const procLabels: string[] = [];
       for (const s of spaces) {
         const label = `replica:${s.name}`;
@@ -493,32 +514,34 @@ if (process.argv[2] === "__daemon-auth-service") {
         console.log(`  note: connects were lost under load (one process ${one16.ok}/${one16.attempts}, ${many16.procs} processes ${many16.ok}/${many16.attempts}); this host's loadavg was ${one16.loadavg} and ${many16.loadavg}`);
       complete = true;
     } else {
-      await proveRenewal(spaces[0]!, spaceAuths[0]!);
+      const [renewing] = await phaseBearers(fixtures.slice(0, 1));
+      await proveRenewal(renewing!, spaceAuths[0]!);
       // ---- startup refusals -----------------------------------------------------------------------
-      writeManifest([spaces[0].name, spaces[1].name]);
+      writeManifest(fixtures.slice(0, 2).map((s) => s.name));
       for (const [why, args, expect] of [
         ["--spaces without --callout-only (the full host) on a version 1 manifest", ["--spaces", manifestPath], "version must be 2"],
-        ["--space with --spaces", ["--callout-only", "--space", spaces[0].name, "--spaces", manifestPath], "are alternatives"],
+        ["--space with --spaces", ["--callout-only", "--space", fixtures[0].name, "--spaces", manifestPath], "are alternatives"],
       ] as Array<[string, string[], string]>) {
         const refused = startDaemon(`refused:${why}`, args);
         const code = await exited(refused.child);
         check(`${why} refuses`, code !== 0 && refused.out.join("").includes(expect), refused.out.join("").trim().slice(0, 140));
       }
       const unprovisioned = join(home, "unprovisioned.json");
-      writeFileSync(unprovisioned, JSON.stringify({ version: 1, spaces: [spaces[0].name, "never-provisioned"] }));
+      writeFileSync(unprovisioned, JSON.stringify({ version: 1, spaces: [fixtures[0].name, "never-provisioned"] }));
       const servable = startDaemon("servable:unprovisioned", ["--callout-only", "--spaces", unprovisioned]);
       await until(() => servable.out.join("").includes("✓ auth callout host up") || servable.child.exitCode !== null, `the host did not come up: ${servable.out.join("")}`);
       check("a manifest naming a never-provisioned space starts the host, answering for the other space and retrying the missing one",
-        servable.child.exitCode === null && servable.out.join("").includes(`(1 of 2 space(s) answering: ${spaces[0].name}; retrying never-provisioned)`)
+        servable.child.exitCode === null && servable.out.join("").includes(`(1 of 2 space(s) answering: ${fixtures[0].name}; retrying never-provisioned)`)
           && servable.out.join("").includes('space "never-provisioned" could not be served'),
         servable.out.join("").trim().slice(0, 300));
       await stopDaemon("servable:unprovisioned");
 
       // ---- a space whose service endpoint admission is open -------------------------------------------
-      // E's primary ran with --service-endpoints during provisioning and is stopped, as A's and B's
-      // are, so this host is the only callout member A and B have, and nothing answers E.
-      const E = spaces[2];
-      writeManifest([spaces[0].name, spaces[1].name, E.name]);
+      // E's primary opens service admission while issuing its bearers. All primaries stop before
+      // the mixed host starts, so this host is the only callout member for A and B and nothing answers E.
+      const mixedSpaces = await phaseBearers(fixtures, fixtures[2].name);
+      const [aSpace, bSpace, E] = mixedSpaces;
+      writeManifest(mixedSpaces.map((s) => s.name));
       // The soak below reads this host's RSS. V8 grows its young generation to as much as 128 MB and
       // maps and releases those pages, and the buffers that die there, on its own schedule, which
       // moved RSS by up to 60 MB with nothing retained. An object a retry keeps survives into the old
@@ -532,10 +555,10 @@ if (process.argv[2] === "__daemon-auth-service") {
         mixed.out.join("").trim().slice(0, 300));
       await until(() => retries() >= 2, `the host did not retry ${E.name} twice: ${mixed.out.join("").slice(-400)}`, 30_000);
       check("the refused space is named with its admission and retried", retries() >= 2, retries());
-      const members = Object.fromEntries(await Promise.all(spaces.map(async (s) => [s.name, await calloutMembers(s.name)])));
+      const members = Object.fromEntries(await Promise.all(mixedSpaces.map(async (s) => [s.name, await calloutMembers(s.name)])));
       check("the broker counts a callout member from this host for each plain space and none for the refused space",
-        members[spaces[0].name].length === 1 && members[spaces[1].name].length === 1 && members[E.name].length === 0, members);
-      const plain = await loadAll(spaces.slice(0, 2), 2, 4);
+        members[aSpace.name].length === 1 && members[bSpace.name].length === 1 && members[E.name].length === 0, members);
+      const plain = await loadAll([aSpace, bSpace], 2, 4);
       check("every connect to the plain spaces is answered by this host alone", plain.ok === plain.attempts && plain.ok > 0, { ok: plain.ok, attempts: plain.attempts, byReason: plain.byReason });
       // Each attempt names its connection, so the broker's record of every connection it ever admitted
       // says whether any was authorized. The host's callout writes one journal line per request it
@@ -560,8 +583,8 @@ if (process.argv[2] === "__daemon-auth-service") {
         eRefusals.length === eAttempts && eSeen.length >= eAttempts && eAuthorized === 0 && eSeen.every((c) => c.account !== E.dataAccountPub),
         { attempts: eAttempts, refused: eRefusals.length, authorized: eAuthorized, broker: eSeen, sample: eRefusals[0]?.slice(0, 60) });
       check("this host answered no callout for the refused space and answered the plain spaces' callouts",
-        journalFor(E.name) === 0 && journalFor(spaces[0].name) > 0 && journalFor(spaces[1].name) > 0,
-        { [E.name]: journalFor(E.name), [spaces[0].name]: journalFor(spaces[0].name), [spaces[1].name]: journalFor(spaces[1].name) });
+        journalFor(E.name) === 0 && journalFor(aSpace.name) > 0 && journalFor(bSpace.name) > 0,
+        { [E.name]: journalFor(E.name), [aSpace.name]: journalFor(aSpace.name), [bSpace.name]: journalFor(bSpace.name) });
       // Across every retry the lane opened its store connection, read the admission and closed it: the
       // broker has seen at least one store connection per retry line and never a callout or reader
       // connection for E, so no callout for E, a service-endpoint one included, ever reached this host.
@@ -575,10 +598,10 @@ if (process.argv[2] === "__daemon-auth-service") {
       // Issuer sessions retire while idle and reopen only for a later issuance. Their disappearance
       // is not a lost serving lane: check the store, reader and callout connections by name instead.
       const hostPid = mixed.child.pid!;
-      const plainNames = spaces.slice(0, 2).flatMap((s) => [
+      const plainNames = [aSpace, bSpace].flatMap((s) => [
         `cotal:auth-replica-store:${s.name}`, `cotal:auth-replica-reader:${s.name}`, `cotal:auth-callout-replica:${s.name}`,
       ]).sort();
-      const issuerNames = spaces.slice(0, 2).map((s) => `cotal:auth-replica-issuer:${s.name}`);
+      const issuerNames = [aSpace, bSpace].map((s) => `cotal:auth-replica-issuer:${s.name}`);
       const liveConns = async () => {
         const names = (await connz()).connections.map((c) => c.name ?? "").filter((n) => n.startsWith("cotal:auth-replica") || n.startsWith("cotal:auth-callout-replica"));
         const plain = names.filter((n) => !n.endsWith(`:${E.name}`));
@@ -613,15 +636,15 @@ if (process.argv[2] === "__daemon-auth-service") {
       check("the host's RSS does not grow across the retries", rssGrowth <= 16, { rssGrowthMb: Number(rssGrowth.toFixed(1)) });
 
       const primaryE = startDaemon("primary-again:E", ["--space", E.name, "--service-endpoints"]);
-      await until(() => loadAuthServiceInfo(userAuthStateDir(root, E.name))?.pid === primaryE.child.pid || primaryE.child.exitCode !== null, `E's primary did not come up: ${primaryE.out.join("")}`);
-      await connectOnce(E, E.bearers[0]);
+      const resumedE = await exchangeBearers(E, primaryE);
+      await connectOnce(resumedE, resumedE.bearers[0]);
       check("with its full service back the refused space connects, and its callout queue group is that service alone",
         JSON.stringify(await calloutMembers(E.name)) === JSON.stringify([`cotal:auth-service:${E.name}`]) && (await everNamed(`cotal:auth-callout-replica:${E.name}`)).length === 0,
         await calloutMembers(E.name));
       await stopDaemon("primary-again:E");
-      const answers = Object.fromEntries(await Promise.all(spaces.map(async (s) => [s.name, await admitsServiceEndpoints({ space: s.name, server: servers, secrets: store })])));
+      const answers = Object.fromEntries(await Promise.all(mixedSpaces.map(async (s) => [s.name, await admitsServiceEndpoints({ space: s.name, server: servers, secrets: store })])));
       check("admitsServiceEndpoints answers true for the space the host retries and false for each space it answers",
-        answers[E.name] === true && answers[spaces[0].name] === false && answers[spaces[1].name] === false, answers);
+        answers[E.name] === true && answers[aSpace.name] === false && answers[bSpace.name] === false, answers);
       await stopDaemon("mixed");
       const single = startDaemon("refused:single-E", ["--callout-only", "--space", E.name]);
       const singleCode = await exited(single.child);
@@ -629,6 +652,7 @@ if (process.argv[2] === "__daemon-auth-service") {
         singleCode !== 0 && single.out.join("").includes(`space "${E.name}" admits service endpoints`), single.out.join("").trim().slice(0, 200));
 
       // ---- one process, two spaces -----------------------------------------------------------------
+      const spaces = await phaseBearers(fixtures.slice(0, 2));
       writeManifest([spaces[0].name, spaces[1].name]);
       const host = startDaemon("host", ["--callout-only", "--spaces", manifestPath]);
       await until(() => host.out.join("").includes("✓ auth callout host up") || host.child.exitCode !== null, `the host did not come up: ${host.out.join("")}`);
