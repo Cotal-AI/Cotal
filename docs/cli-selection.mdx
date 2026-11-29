@@ -152,7 +152,7 @@ When the name belongs to a registration this machine started or a catalog lists,
 and adds a `--server` space without checking its broker, which suits a
 space that is down right now; a user-auth space is always checked. Such a registration records that
 its mode was not checked: `space` and `space show` show the mode as not checked, with
-`modeChecked: false` in `--json`. `whoami` reports conditional access and points to `cotal space show <name>`.
+`modeChecked: false` in `--json`. `whoami` reports conditional access. Its `space show` command inspects that registration and keeps `--json` or `--plain` when requested.
 If its broker does not answer, `space show` tells you to wait and check again. Once the broker
 answers, `space show` prints a `space add` command without `--force` that checks the recorded broker,
 root, mode and transport settings in place. A trailing slash on a NATS URL or another path to the
@@ -1494,6 +1494,7 @@ When `--server` matches several registered spaces, add `--space <name>` to choos
 Selecting a default with `cotal use <name>` applies only after removing `--server`.
 `whoami` recognizes equivalent registered URL spellings, including a trailing slash or
 scheme case, without treating another transport as the same registered address.
+If `--server` points elsewhere, the suggested `whoami` command drops the override and keeps the registered space and the requested output format.
 
 An unreadable component PID file is `refused`, and its row names the file path and read error.
 A malformed PID file is not a stopped process. Bare status names the uncertain record and exits
