@@ -111,7 +111,7 @@ if (process.platform !== "win32") {
   const read = run(["config", "--json"], env);
   const warning = read.envelope?.warnings.find((w) => w.code === "PREFERENCES_FOLDER_UNPROTECTED");
   check("the read warning names both unsafe folders and carries both target paths",
-    read.status === 0 && warning?.message.includes(both) && warning.message.endsWith(expectedRemedy) &&
+    read.status === 0 && warning !== undefined && warning.message.includes(both) && warning.message.endsWith(expectedRemedy) &&
     JSON.stringify(paths(warning.target)) === JSON.stringify([leaf, parent]), shown(read));
   const repaired = remedy === expectedRemedy ? spawnSync("sh", ["-c", remedy], { cwd: home, env: sandboxEnv(env), encoding: "utf8", timeout: 10_000 }) : undefined;
   const retried = run(args, env);
