@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { parse } from 'yaml';
 import { planRelease } from './upgrade-matrix-plan.mjs';
+import { hasPluginContract } from './plugin-cut.mjs';
 import { expectedTrustRemedy } from './project-trust-upgrade.mjs';
 import { knownRefusals } from './upgrade-matrix-refusals.mjs';
 import { matchSource16410Refusal, source16410Refusals } from './source-16410-refusal.mjs';
@@ -800,6 +801,7 @@ function writeTrustCensusCell(root, cell, plan, harness) {
   const report = {
     id, tier: 'candidate-B (synthetic registry, real native processes)', platform: cell.platform,
     source: cell.sourceVersion, sourceRequested: cell.sourceVersion, target: cell.targetVersion,
+    contracts: { source: Number(hasPluginContract(cell.sourceVersion)), target: Number(hasPluginContract(cell.targetVersion)) },
     layout: 'npm', state: 'configured', method: 'self', result: 'passed', ...harness,
     cleanupSafety: { passed: true }, environment: { hostedDisposable: true, registryOverridden: true },
     candidate: { source: plan.sourceSHA, direction: 'B' },
@@ -848,6 +850,7 @@ test('the summary step grades every planned project-trust coordinate', () => {
     writeFileSync(join(root, 'summary.mjs'), program
       .replace("'./scripts/upgrade-matrix-plan.mjs'", JSON.stringify(new URL('./upgrade-matrix-plan.mjs', import.meta.url).href))
       .replace("'./scripts/upgrade-matrix-refusals.mjs'", JSON.stringify(new URL('./upgrade-matrix-refusals.mjs', import.meta.url).href))
+      .replace("'./scripts/plugin-cut.mjs'", JSON.stringify(new URL('./plugin-cut.mjs', import.meta.url).href))
       .replace("'./scripts/candidate-next-evidence.mjs'", JSON.stringify(new URL('./candidate-next-evidence.mjs', import.meta.url).href))
       .replace("'./scripts/project-trust-upgrade.mjs'", JSON.stringify(new URL('./project-trust-upgrade.mjs', import.meta.url).href))
       .replace("'./scripts/daemon-manual-acceptance.mjs'", JSON.stringify(new URL('./daemon-manual-acceptance.mjs', import.meta.url).href)));
