@@ -359,11 +359,17 @@ async function checkRenamedManagerInstall(): Promise<void> {
               const retainedEntry = join(updater, "dist/cotal.js");
               const update = { entry: retainedEntry, space, project, env, pid: child.pid! };
               await checkRenamedPlainUpdate(update);
-              await checkRenamedPlainUpdate({ ...update, entry: join(installed, "dist/cotal.js") });
+              const plainUpdate = { ...update, entry: join(installed, "dist/cotal.js") };
+              await checkRenamedPlainUpdate(plainUpdate);
+              mkdirSync(join(movedPrefix, "bin"));
+              symlinkSync("../lib/node_modules/cotal-ai/dist/cotal.js", join(movedPrefix, "bin/cotal"));
+              const selfConfig = join(root, "self-config");
+              mkdirSync(selfConfig, { mode: 0o700 });
+              const selfUpdate = { ...plainUpdate, env: { ...env, XDG_CONFIG_HOME: selfConfig } };
               const fresh = join(dirname(dirname(updater)), "fedcba9876543210fedcba9876543210", "cotal-ai");
               mkdirSync(dirname(fresh), { recursive: true });
               cpSync(installed, fresh, { recursive: true, verbatimSymlinks: true });
-              await checkUnansweredMappedUpdate(update, { ...update, entry: join(fresh, "dist/cotal.js") }, port, server, root, child, broker);
+              await checkUnansweredMappedUpdate(update, selfUpdate, { ...update, entry: join(fresh, "dist/cotal.js") }, port, server, root, child, broker);
             } else {
               mkdirSync(prefix);
               assert.throws(() => localUpdateManagers({ space }, own.entry), new RegExp(`local Manager continuity cannot be established: Manager pid ${child.pid}`), "a directory at the old prefix is not inferred as a rename");
@@ -473,7 +479,7 @@ async function checkUpdateGroupTimeout(): Promise<void> {
   } finally { await cleanup(); }
 }
 
-async function checkUnansweredMappedUpdate(update: MappedUpdateFixture, freshUpdater: MappedUpdateFixture, port: number, server: string, root: string,
+async function checkUnansweredMappedUpdate(update: MappedUpdateFixture, selfUpdate: MappedUpdateFixture, installedChild: MappedUpdateFixture, port: number, server: string, root: string,
   manager: import("node:child_process").ChildProcess, broker: import("node:child_process").ChildProcess): Promise<void> {
   const { spawn } = await import("node:child_process");
   manager.kill("SIGSTOP");
@@ -490,12 +496,12 @@ async function checkUnansweredMappedUpdate(update: MappedUpdateFixture, freshUpd
     try {
       await awaitBrokerReady(() => isReachable(server), { servers: server, attempts: 50, delayMs: 100 });
       await checkRenamedPlainUpdate(update, true);
-      await checkUnansweredSelfAndChild(freshUpdater, root);
+      await checkUnansweredSelfAndChild(selfUpdate, installedChild, root);
     } finally { await killAndAwaitExit(fresh); release(); }
   } finally { manager.kill("SIGCONT"); }
 }
 
-async function checkUnansweredSelfAndChild(fixture: MappedUpdateFixture, root: string): Promise<void> {
+async function checkUnansweredSelfAndChild(fixture: MappedUpdateFixture, installedChild: MappedUpdateFixture, root: string): Promise<void> {
   const version = JSON.parse(readFileSync(join(fixture.entry, "../../package.json"), "utf8")).version as string;
   let reads = 0;
   const registry = createServer((req, res) => {
@@ -519,7 +525,7 @@ async function checkUnansweredSelfAndChild(fixture: MappedUpdateFixture, root: s
     assert.match(output, /Built-in connectors/, "the same-version update did not take the current-package fast path");
     console.log("update custody current --self: exit=0 notice=1 Manager unchanged");
   } finally { registry.closeAllConnections(); await new Promise<void>(resolve => registry.close(() => resolve())); }
-  const output = await checkRenamedPlainUpdate({ ...fixture, env: { ...fixture.env,
+  const output = await checkRenamedPlainUpdate({ ...installedChild, env: { ...installedChild.env,
     COTAL_UPDATE_PARENT: String(process.pid), COTAL_UPDATE_TARGET_VERSION: version } }, true);
   assert.match(output, /Built-in connectors/, "parent-bound installed child reached reconciliation");
   assert.doesNotMatch(output, /Registry latest/, "the installed child did not take ordinary update dispatch");
