@@ -620,7 +620,7 @@ export function bearerCommandFailure(err: ExecFileException, stderr: string, tim
       /^agent exchange refused: unknown agent or wrong secret\b/.test(reason)
       || /^agent "[^"]+"(?:: (?:spawner .* is no longer granted|its delegation chain contains a cycle|its ancestor "[^"]+" exceeds its spawner's CURRENT grant)| exceeds its spawner's CURRENT grant| cannot be delegated by spawner )/.test(reason)
       || /^actor "[^"]+" has no lifecycleUid on its ledger row\b/.test(reason)
-      || /^the root credential for .* (?:is \S+; rotating a root credential|expired at\b)/.test(reason)
+      || /^[Tt]he root credential for .* (?:is \S+; rotating a root credential|expired at\b)/.test(reason)
       || /^the credential row \S+ carries a \S+ marker;/.test(reason)
       || /^uid \S+ (?:has a terminally retired issuance gate|is reserved by|has immutable service custody)\b/.test(reason)
       || /^lifecycle (?:"[^"]+" is (?:retiring \(op |active at uid )|\S+ has immutable service custody\b)/.test(reason)

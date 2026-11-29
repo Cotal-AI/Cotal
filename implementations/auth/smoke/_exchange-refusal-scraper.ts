@@ -36,7 +36,7 @@ const BASE_ENV: ReadonlyArray<readonly [string, string[]]> = [
   ["claims.notAfter", ["1700000000"]], ["expectedRevision", ["2"]], ["args.opId", ["op000000000000000000000001"]],
   ["opId", ["op000000000000000000000001"]], ["seen", ["1"]], ["pin.revision", ["2"]], ["detail", ["conflict"]],
   ["path", ["/tmp/ledger/u_owner.seat.json"]], ["p", ["/tmp/ledger/u_owner.seat.json"]],
-  ["LEDGER_VER", ["1"]], ["USER_TOKEN_VER", ["1"]], ["entry.operation", ["DEL"]], ["head.operation", ["DEL"]],
+  ["LEDGER_VER", ["1"]], ["LINKED_LEDGER_VER", ["2"]], ["USER_TOKEN_VER", ["1"]], ["entry.operation", ["DEL"]], ["head.operation", ["DEL"]],
   ["reservation.operation", ["DEL"]], ["e.op", ["DEL"]], ["row.state", ["revoked"]], ["row.exp", ["1700000000"]],
   ["row.holderPrincipal", ["u_other.seat"]], ["row.lifecycleUid", ["uid00000000000000000000002"]],
   ["row.owner", ["u_other"]], ["row.actor", ["other"]], ["gate.row.state", ["frozen"]], ["current.row.state", ["open"]],
@@ -111,6 +111,7 @@ function renderKnownCall(node: ts.CallExpression, sf: ts.SourceFile, env: Map<st
   if (callee.endsWith(".join")) return ["a, b"];
   if (callee === "rowPath" || callee === "sessionsDir" || callee === "spaceDir") return ["/tmp/ledger/u_owner.seat.json"];
   if (callee === "widenGrantCommand") return ["cotal actor grant cli --allow-publish general"];
+  if (callee === "new Date(row.exp).toISOString") return ["2023-11-14T22:13:20.000Z"];
   if (callee === "stageIntentKey" || callee === "gateKey" || callee === "credRowKey" || callee === "headKey") return ["key.sample"];
   if (callee === "invalid" && node.arguments[0]) {
     const inner = renderAstExpr(node.arguments[0], sf, env, unrendered, site);
