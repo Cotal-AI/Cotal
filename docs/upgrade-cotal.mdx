@@ -356,8 +356,17 @@ finishes a pending extension reconciliation even when the CLI is already at the 
 It checks running-manager continuity before installation repair.
 On Linux, a supervisor in another user's installation or an isolated container does not add local
 custody. A supervisor that resolves to this installation still counts, including one launched
-through sudo. If attribution remains uncertain, update refuses with the process ID, numeric user
-ID and stop command before contacting an unselected remote Manager.
+through sudo. After an npm prefix is renamed within its parent directory, update can identify it
+from the supervisor's live native PTY mapping and the prefix directory's identity. It checks
+custody for a supervisor from the installation being updated, whether it loaded the installed
+package or a retained generation. A supervisor from a separate installation does not count.
+If update cannot read custody from a supervisor identified only by its native mapping, it
+preserves the loaded connector files and asks you to check the Manager's connection. This applies
+to unpinned updates, including `cotal update --self`. Update waits up to 10 seconds per Manager
+in each update process for the Manager to describe its endpoint. An explicit `--on` still
+requires a custody reply.
+If attribution remains uncertain, update refuses with the process ID, numeric user ID and stop
+command before contacting an unselected remote Manager.
 From 0.167.1, an update run inside another account's controller project leaves that project's
 records and processes untouched and reports that continuity was not checked. It does not borrow
 the account's credentials or reconcile its configuration. Explicit space, server, credential and
