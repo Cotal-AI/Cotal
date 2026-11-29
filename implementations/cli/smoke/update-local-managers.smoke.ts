@@ -298,7 +298,7 @@ async function checkRenamedManagerInstall(): Promise<void> {
         bindAliasCount.passed++;
       } else {
         bindAliasCount.skipped++;
-        console.log(`update custody: bind alias cell skipped because rootless user and mount namespaces are unavailable (${probe.error?.code ?? (probe.stderr.trim() || probe.status)})`);
+        console.log(`update custody: bind alias cell skipped because rootless user and mount namespaces are unavailable (${probe.error?.message ?? (probe.stderr.trim() || probe.status)})`);
       }
       for (const [entry, mapping, mode] of [
         [generated.entry, generatedMapping, "generation"], [aliasEntry, own.mapping, "alias"],
