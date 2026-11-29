@@ -13,7 +13,7 @@ export interface UpdateStatus {
 export function lastChecked(value: string | undefined, now = new Date()): string {
   if (!value || !Number.isFinite(Date.parse(value))) return "Not checked yet";
   const date = new Date(value);
-  const time = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" }).format(date);
+  const time = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" }).format(date);
   return date.toDateString() === now.toDateString() ? `Last checked today at ${time}` : `Last checked ${new Intl.DateTimeFormat(undefined, { dateStyle: "medium" }).format(date)} at ${time}`;
 }
 
