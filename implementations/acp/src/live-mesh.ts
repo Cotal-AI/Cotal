@@ -502,7 +502,7 @@ function agentCalls(c: Connected): Pick<Mesh, "agentCall" | "promptCounter" | "s
   /** The seat's current presence row, when it is live and is the incarnation the bridge holds. */
   const row = (seat: SeatRef) => {
     const id = principalKey(seat.owner, seat.actor).key;
-    return observer.getRoster().find((s) => s.card.id === id && s.lifecycleUid === seat.lifecycleUid && s.status !== "offline");
+    return observer.getRoster().find((s) => s.card.id === id && s.lifecycleUid === seat.lifecycleUid && s.status !== "offline" && s.status !== "asleep");
   };
   return {
     async agentCall(seat, command, args) {

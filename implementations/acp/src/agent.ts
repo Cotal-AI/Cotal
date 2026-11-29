@@ -648,6 +648,7 @@ function turnRunner(b: Bridge, startMs: number, settleMs: number) {
           return;
         }
         turn.lastSeen = now;
+        if (status === "asleep") return;
         // Settle only once the prompt was typed, so a refusal still fails the prompt.
         if (until !== "idle" || !begun) return;
         // An ask still open in the client holds the turn, so the request stays within it.

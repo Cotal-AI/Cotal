@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1164,
+    "total": 1191,
     "honest-text": 71,
-    "presence-only-glyph/count": 138,
+    "presence-only-glyph/count": 141,
     "command-ack": 13,
-    "non-render/control": 942
+    "non-render/control": 966
   },
   "classRationales": {
     "non-render/control": "This candidate handles presence state without making a human work-progress claim. Status tokens, routing, component inputs and presentation metadata are control data; exceptions that report a different kind of status carry an entry-specific reason."
@@ -1063,18 +1063,6 @@
     },
     {
       "path": "implementations/cli/src/console/ui/topo/Map.tsx",
-      "kind": "status-token",
-      "anchor": "| (agentNode?.status ?? \"offline\") === \"offline\";\n    con",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/cli/src/console/ui/topo/Map.tsx",
-      "kind": "status-token",
-      "anchor": "tatus ?? \"offline\") === \"offline\";\n    const row = hubRow",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/cli/src/console/ui/topo/Map.tsx",
       "kind": "indexed-map",
       "anchor": "== n.key) {\n      stamp(grid[p.y], x, label, { color: \"cy",
       "class": "non-render/control"
@@ -1560,48 +1548,6 @@
     {
       "path": "implementations/web/client/src/lib/roster.ts",
       "kind": "status-token",
-      "anchor": "pe Status = \"working\" | \"waiting\" | \"idle\" | \"offline\";\n\n",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/web/client/src/lib/roster.ts",
-      "kind": "status-token",
-      "anchor": "\"working\" | \"waiting\" | \"idle\" | \"offline\";\n\n/** Waiti",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/web/client/src/lib/roster.ts",
-      "kind": "status-token",
-      "anchor": " | \"waiting\" | \"idle\" | \"offline\";\n\n/** Waiting first: th",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/web/client/src/lib/roster.ts",
-      "kind": "status-token",
-      "anchor": "ATUS_ORDER: Status[] = [\"waiting\", \"working\", \"idle\", \"of",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/web/client/src/lib/roster.ts",
-      "kind": "status-token",
-      "anchor": " Status[] = [\"waiting\", \"working\", \"idle\", \"offline\"];\n\ne",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/web/client/src/lib/roster.ts",
-      "kind": "status-token",
-      "anchor": " [\"waiting\", \"working\", \"idle\", \"offline\"];\n\nexport in",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/web/client/src/lib/roster.ts",
-      "kind": "status-token",
-      "anchor": "ng\", \"working\", \"idle\", \"offline\"];\n\nexport interface Ros",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/web/client/src/lib/roster.ts",
-      "kind": "status-token",
       "anchor": "Offline || p.status !== \"offline\")\n    .sort((a, b) => ra",
       "class": "non-render/control"
     },
@@ -1630,12 +1576,6 @@
       "path": "implementations/web/client/src/lib/roster.ts",
       "kind": "status-token",
       "anchor": "ter((r) => r.status === \"waiting\");\n\n/** Stalest heartbea",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/web/client/src/lib/roster.ts",
-      "kind": "status-token",
-      "anchor": "ter((r) => r.status !== \"offline\" && typeof r.ts === \"num",
       "class": "non-render/control"
     },
     {
@@ -1775,42 +1715,8 @@
     },
     {
       "path": "implementations/web/client/src/ui/views/AgentsView.tsx",
-      "kind": "status-token",
-      "anchor": "ter((r) => r.status !== \"offline\").length;\n  const lastSe",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/web/client/src/ui/views/AgentsView.tsx",
-      "kind": "derived-output",
-      "anchor": "{!empty && (\n          <span className=\"ui-topic\">\n            {lastSeen ? (\n              <><span className=\"ui-num\">{live}</span> last seen</>\n            ) : (\n              <><span className=\"ui-num\">{live}</span> live, <span className=\"ui-num\">{agents.length - live}</span> offline{space === null ? \"\" : ` on ${space}`}</>\n            )}\n          </span>\n        )}",
-      "class": "presence-only-glyph/count",
-      "rationale": "Header counts of live and offline agents: an aggregate count that makes no textual progress claim."
-    },
-    {
-      "path": "implementations/web/client/src/ui/views/AgentsView.tsx",
-      "kind": "derived-output",
-      "anchor": "{lastSeen ? (\n              <><span className=\"ui-num\">{live}</span> last seen</>\n            ) : (\n              <><span className=\"ui-num\">{live}</span> live, <span className=\"ui-num\">{agents.length - live}</span> offline{space === null ? \"\" : ` on ${space}`}</>\n            )}",
-      "class": "presence-only-glyph/count",
-      "rationale": "Header counts of live and offline agents: an aggregate count that makes no textual progress claim."
-    },
-    {
-      "path": "implementations/web/client/src/ui/views/AgentsView.tsx",
       "kind": "derived-output",
       "anchor": "span className=\"ui-num\">{live}</span> last seen</>\n   ",
-      "class": "presence-only-glyph/count",
-      "rationale": "Header counts of live and offline agents: an aggregate count that makes no textual progress claim."
-    },
-    {
-      "path": "implementations/web/client/src/ui/views/AgentsView.tsx",
-      "kind": "derived-output",
-      "anchor": "span className=\"ui-num\">{live}</span> live, <span clas",
-      "class": "presence-only-glyph/count",
-      "rationale": "Header counts of live and offline agents: an aggregate count that makes no textual progress claim."
-    },
-    {
-      "path": "implementations/web/client/src/ui/views/AgentsView.tsx",
-      "kind": "derived-output",
-      "anchor": "{agents.length - live}",
       "class": "presence-only-glyph/count",
       "rationale": "Header counts of live and offline agents: an aggregate count that makes no textual progress claim."
     },
@@ -2530,34 +2436,6 @@
       "anchor": "characterMarkup(node.vendor, status)",
       "class": "presence-only-glyph/count",
       "rationale": "Draws the agent's character with the face its status gives it, as an aria-hidden SVG: a presence glyph with no textual progress claim."
-    },
-    {
-      "path": "implementations/web/client/src/ui/graph/TopologyGraph.tsx",
-      "kind": "derived-output",
-      "anchor": "{model.links.map((l) => {\n          const a = place(l.source);\n          const b = place(l.target);\n          return (\n            <line\n              key={`${l.source}\\u0000${l.target}`}\n              data-link={`${l.source}>${l.target}`}\n              className={linkClass(l.kind, l.hot, byId.get(l.source)?.status === \"offline\")}\n              x1={a.x}\n              y1={a.y}\n              x2={b.x}\n              y2={b.y}\n            />\n          );\n        })}",
-      "class": "non-render/control",
-      "rationale": "Styling: link classes in the topology graph, dimmed where the source agent is offline; no text is rendered from the status."
-    },
-    {
-      "path": "implementations/web/client/src/ui/graph/TopologyGraph.tsx",
-      "kind": "derived-output",
-      "anchor": "className={linkClass(l.kind, l.hot, byId.get(l.source)?.status === \"offline\")}",
-      "class": "non-render/control",
-      "rationale": "Styling: link classes in the topology graph, dimmed where the source agent is offline; no text is rendered from the status."
-    },
-    {
-      "path": "implementations/web/client/src/ui/graph/TopologyGraph.tsx",
-      "kind": "derived-output",
-      "anchor": "{linkClass(l.kind, l.hot, byId.get(l.source)?.status === \"offline\")}",
-      "class": "non-render/control",
-      "rationale": "Styling: link classes in the topology graph, dimmed where the source agent is offline; no text is rendered from the status."
-    },
-    {
-      "path": "implementations/web/client/src/ui/graph/TopologyGraph.tsx",
-      "kind": "status-token",
-      "anchor": "t(l.source)?.status === \"offline\")}\n              x1={a.x",
-      "class": "non-render/control",
-      "rationale": "Styling: link classes in the topology graph, dimmed where the source agent is offline; no text is rendered from the status."
     },
     {
       "path": "implementations/web/client/src/ui/graph/TopologyGraph.tsx",
@@ -3576,12 +3454,6 @@
       "rationale": "The run turn's yield status (done, blocked or handoff) the manager accepted, kept so a later yield is refused with it; it is not presence status."
     },
     {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "status-token",
-      "anchor": "\"waiting\" ? \"◐\" : s === \"idle\" ? \"○\" : \"·\";\n}\n\n/** The",
-      "class": "non-render/control"
-    },
-    {
       "path": "extensions/connector-core/src/feedback.ts",
       "kind": "derived-output",
       "anchor": "receipt(res.status, reply)",
@@ -3999,12 +3871,6 @@
     {
       "path": "packages/workspace/src/view/mesh-view.ts",
       "kind": "status-token",
-      "anchor": "ter((p) => p.status !== \"offline\");\n    return {\n      co",
-      "class": "non-render/control"
-    },
-    {
-      "path": "packages/workspace/src/view/mesh-view.ts",
-      "kind": "status-token",
       "anchor": "d.id === id)?.status ?? \"offline\";\n    const roleOf = (id",
       "class": "non-render/control"
     },
@@ -4065,12 +3931,6 @@
       "path": "implementations/cli/src/commands/who.ts",
       "kind": "status-token",
       "anchor": "waiting || p.status === \"waiting\" || p.condition !== unde",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/cli/src/commands/who.ts",
-      "kind": "status-token",
-      "anchor": "working: \"ok\", waiting: \"waiting\", idle: undefined, offli",
       "class": "non-render/control"
     },
     {
@@ -5451,13 +5311,6 @@
       "anchor": "list(post)",
       "class": "non-render/control",
       "rationale": "Send refusal remedy: formats the identity's post ACL; not presence."
-    },
-    {
-      "path": "implementations/cli/src/commands/send.ts",
-      "kind": "status-token",
-      "anchor": "Map((p) => p.status !== \"offline\" && p.card.role ? [p.car",
-      "class": "non-render/control",
-      "rationale": "Send role warning: names the roles present participants hold; presence only filters the roster, and no status word is rendered."
     },
     {
       "path": "implementations/cli/src/commands/send.ts",
@@ -6862,13 +6715,6 @@
     {
       "path": "packages/workspace/src/control/seat.ts",
       "kind": "status-token",
-      "anchor": "eer) => peer.status !== \"offline\");\n      const address =",
-      "class": "non-render/control",
-      "rationale": "Seat resolution excludes offline peers from live name lookup before deciding whether to offer a foreground remedy."
-    },
-    {
-      "path": "packages/workspace/src/control/seat.ts",
-      "kind": "status-token",
       "anchor": "ome((p) => p.status !== \"offline\" && p.card.kind === \"end",
       "class": "non-render/control",
       "rationale": "The seat ownership check uses live manager presence to qualify the census result, without rendering the status."
@@ -7072,13 +6918,6 @@
     {
       "path": "implementations/tui/src/app.tsx",
       "kind": "indexed-map",
-      "anchor": "({ working: theme.text.feedback.success.base, waiting: theme.text.feedback.warning.base, idle: theme.text.muted, offline: theme.text.faint })[p.status]",
-      "class": "presence-only-glyph/count",
-      "rationale": "App tree row: the status glyph color; presence emphasis only."
-    },
-    {
-      "path": "implementations/tui/src/app.tsx",
-      "kind": "indexed-map",
       "anchor": "STATUS[p.status]",
       "class": "presence-only-glyph/count",
       "rationale": "App tree row: the status glyph alone, beside the agent name; it makes no textual progress claim."
@@ -7209,13 +7048,6 @@
     {
       "path": "implementations/tui/src/screen.ts",
       "kind": "status-token",
-      "anchor": "ter((a) => a.status !== \"offline\").length\n  items.push({ ",
-      "class": "non-render/control",
-      "rationale": "App agents header: the offline filter feeding the live-agent count; routing only."
-    },
-    {
-      "path": "implementations/tui/src/screen.ts",
-      "kind": "status-token",
       "anchor": "\"chat\" || (p.status !== \"offline\" && p.card.id !== self))",
       "class": "non-render/control",
       "rationale": "App tree endpoints: the offline filter that leaves an ended chat session out of the tree; it picks rows and renders no status word."
@@ -7294,13 +7126,6 @@
       "anchor": "us].word}${p.status === \"working\" ? \" · progress unknown\"",
       "class": "non-render/control",
       "rationale": "App overview status: the working check that adds the unknown-progress qualifier; routing only."
-    },
-    {
-      "path": "implementations/tui/src/screen.ts",
-      "kind": "status-token",
-      "anchor": " 0))\n    : p.status !== \"offline\" && p.runtime\n      ? du",
-      "class": "non-render/control",
-      "rationale": "App overview uptime: the offline check picks the unmanaged uptime branch; no status word is rendered."
     },
     {
       "path": "implementations/tui/src/screen.ts",
@@ -7477,19 +7302,6 @@
       "anchor": "return talk",
       "class": "non-render/control",
       "rationale": "App chat session: returns the session object, whose /status method sets presence; the return renders nothing."
-    },
-    {
-      "path": "extensions/connector-core/src/agent.ts",
-      "kind": "status-token",
-      "anchor": "== role && p.status !== \"offline\").map((p) => ({ id: p.ca",
-      "class": "non-render/control",
-      "rationale": "Anycast bookkeeping: counts the role's non-offline holders at send for the result; the status is a filter predicate, not rendered."
-    },
-    {
-      "path": "extensions/connector-core/src/agent.ts",
-      "kind": "status-token",
-      "anchor": "ilter(p => p.status !== \"offline\" &&\n        (!this.confi",
-      "class": "non-render/control"
     },
     {
       "path": "extensions/connector-core/src/agent.ts",
@@ -8247,6 +8059,356 @@
       "anchor": "d, env) === resolved && npmEngine(resolved) ? { resolved } : {};\n}\n",
       "class": "non-render/control",
       "rationale": "Update npm resolution: accepts `asdf which npm` / `asdf where` output only when `npmEngine` recognises it as npm or Corepack; executable identity check, not peer presence."
+    },
+    {
+      "path": "extensions/connector-core/src/agent.ts",
+      "kind": "status-token",
+      "anchor": "== role && p.status !== \"offline\" && p.status !== \"asleep",
+      "class": "non-render/control"
+    },
+    {
+      "path": "extensions/connector-core/src/agent.ts",
+      "kind": "status-token",
+      "anchor": "ffline\" && p.status !== \"asleep\").map((p) => ({ id: p.ca",
+      "class": "non-render/control"
+    },
+    {
+      "path": "extensions/connector-core/src/agent.ts",
+      "kind": "status-token",
+      "anchor": "ilter(p => p.status !== \"offline\" && p.status !== \"asleep",
+      "class": "non-render/control"
+    },
+    {
+      "path": "extensions/connector-core/src/agent.ts",
+      "kind": "status-token",
+      "anchor": "ffline\" && p.status !== \"asleep\" &&\n        (!this.confi",
+      "class": "non-render/control"
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs.ts",
+      "kind": "status-token",
+      "anchor": "\"waiting\" ? \"◐\" : s === \"idle\" ? \"○\" : s === \"asleep\" ",
+      "class": "non-render/control"
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs.ts",
+      "kind": "status-token",
+      "anchor": "== \"idle\" ? \"○\" : s === \"asleep\" ? \"☾\" : \"·\";\n}\n\n/** The",
+      "class": "non-render/control"
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs.ts",
+      "kind": "status-token",
+      "anchor": "cipientStatusAtSend === \"asleep\" ? \" The recipient is as",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/cli/src/commands/send.ts",
+      "kind": "status-token",
+      "anchor": "Map((p) => p.status !== \"offline\" && p.status !== \"asleep",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/cli/src/commands/send.ts",
+      "kind": "status-token",
+      "anchor": "ffline\" && p.status !== \"asleep\" && p.card.role ? [p.car",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/cli/src/commands/send.ts",
+      "kind": "status-token",
+      "anchor": "ome((p) => p.status === \"asleep\") ? \"No running particip",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/cli/src/commands/send.ts",
+      "kind": "status-token",
+      "anchor": "leep = peer?.status === \"asleep\";\n    let messageId: str",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/cli/src/commands/who.ts",
+      "kind": "status-token",
+      "anchor": "working: \"ok\", waiting: \"waiting\", idle: undefined, aslee",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/cli/src/console/ui/theme.ts",
+      "kind": "status-token",
+      "anchor": "\"asleep\"",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/cli/src/console/ui/topo/Map.tsx",
+      "kind": "status-token",
+      "anchor": "| (agentNode?.status ?? \"offline\") === \"offline\" || agent",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/cli/src/console/ui/topo/Map.tsx",
+      "kind": "status-token",
+      "anchor": "tatus ?? \"offline\") === \"offline\" || agentNode?.status ==",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/cli/src/console/ui/topo/Map.tsx",
+      "kind": "status-token",
+      "anchor": "\"asleep\"",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/cli/src/ui.ts",
+      "kind": "status-token",
+      "anchor": "\"asleep\"",
+      "class": "non-render/control"
+    },
+    {
+      "path": "packages/workspace/src/view/mesh-view.ts",
+      "kind": "status-token",
+      "anchor": "ter((p) => p.status !== \"offline\" && p.status !== \"asleep",
+      "class": "non-render/control"
+    },
+    {
+      "path": "packages/workspace/src/view/mesh-view.ts",
+      "kind": "status-token",
+      "anchor": "\"asleep\"",
+      "class": "non-render/control"
+    },
+    {
+      "path": "packages/workspace/src/control/seat-presence.ts",
+      "kind": "status-token",
+      "anchor": "\"asleep\"",
+      "class": "non-render/control"
+    },
+    {
+      "path": "packages/workspace/src/control/seat.ts",
+      "kind": "status-token",
+      "anchor": "eer) => peer.status !== \"offline\" && peer.status !== \"asl",
+      "class": "non-render/control"
+    },
+    {
+      "path": "packages/workspace/src/control/seat.ts",
+      "kind": "status-token",
+      "anchor": "\"asleep\"",
+      "class": "non-render/control"
+    },
+    {
+      "path": "packages/workspace/src/chat/session.ts",
+      "kind": "status-token",
+      "anchor": "\"asleep\"",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/web/client/src/lib/roster.ts",
+      "kind": "status-token",
+      "anchor": "pe Status = \"working\" | \"waiting\" | \"idle\" | \"asleep\" | \"",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/web/client/src/lib/roster.ts",
+      "kind": "status-token",
+      "anchor": "\"working\" | \"waiting\" | \"idle\" | \"asleep\" | \"offline\";",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/web/client/src/lib/roster.ts",
+      "kind": "status-token",
+      "anchor": " | \"waiting\" | \"idle\" | \"asleep\" | \"offline\";\n\n/** Waiti",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/web/client/src/lib/roster.ts",
+      "kind": "status-token",
+      "anchor": "\" | \"idle\" | \"asleep\" | \"offline\";\n\n/** Waiting first: th",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/web/client/src/lib/roster.ts",
+      "kind": "status-token",
+      "anchor": "ATUS_ORDER: Status[] = [\"waiting\", \"working\", \"idle\", \"as",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/web/client/src/lib/roster.ts",
+      "kind": "status-token",
+      "anchor": " Status[] = [\"waiting\", \"working\", \"idle\", \"asleep\", \"off",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/web/client/src/lib/roster.ts",
+      "kind": "status-token",
+      "anchor": " [\"waiting\", \"working\", \"idle\", \"asleep\", \"offline\"];\n",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/web/client/src/lib/roster.ts",
+      "kind": "status-token",
+      "anchor": "ng\", \"working\", \"idle\", \"asleep\", \"offline\"];\n\nexport in",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/web/client/src/lib/roster.ts",
+      "kind": "status-token",
+      "anchor": "ing\", \"idle\", \"asleep\", \"offline\"];\n\nexport interface Ros",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/web/client/src/lib/roster.ts",
+      "kind": "status-token",
+      "anchor": "ter((r) => r.status !== \"offline\" && r.status !== \"asleep",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/web/client/src/lib/roster.ts",
+      "kind": "status-token",
+      "anchor": "ffline\" && r.status !== \"asleep\" && typeof r.ts === \"num",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/web/client/src/ui/graph/TopologyGraph.tsx",
+      "kind": "derived-output",
+      "anchor": "{status === \"asleep\" && <path d={`M${x + 2} ${y - 4} a4.4 4.4 0 1 0 0 8 a5 5 0 0 1 0 -8`} />}",
+      "class": "presence-only-glyph/count",
+      "rationale": "The topology marker distinguishes sleeping agents by shape."
+    },
+    {
+      "path": "implementations/web/client/src/ui/graph/TopologyGraph.tsx",
+      "kind": "status-token",
+      "anchor": "} />}\n      {status === \"asleep\" && <path d={`M${x + 2} ",
+      "class": "non-render/control",
+      "rationale": "Topology links dim for offline or asleep agents; link styling does not report work progress."
+    },
+    {
+      "path": "implementations/web/client/src/ui/graph/TopologyGraph.tsx",
+      "kind": "derived-output",
+      "anchor": "{model.links.map((l) => {\n          const a = place(l.source);\n          const b = place(l.target);\n          return (\n            <line\n              key={`${l.source}\\u0000${l.target}`}\n              data-link={`${l.source}>${l.target}`}\n              className={linkClass(l.kind, l.hot, byId.get(l.source)?.status === \"offline\" || byId.get(l.source)?.status === \"asleep\")}\n              x1={a.x}\n              y1={a.y}\n              x2={b.x}\n              y2={b.y}\n            />\n          );\n        })}",
+      "class": "non-render/control",
+      "rationale": "Topology links dim for offline or asleep agents; link styling does not report work progress."
+    },
+    {
+      "path": "implementations/web/client/src/ui/graph/TopologyGraph.tsx",
+      "kind": "derived-output",
+      "anchor": "className={linkClass(l.kind, l.hot, byId.get(l.source)?.status === \"offline\" || byId.get(l.source)?.status === \"asleep\")}",
+      "class": "non-render/control",
+      "rationale": "Topology links dim for offline or asleep agents; link styling does not report work progress."
+    },
+    {
+      "path": "implementations/web/client/src/ui/graph/TopologyGraph.tsx",
+      "kind": "derived-output",
+      "anchor": "{linkClass(l.kind, l.hot, byId.get(l.source)?.status === \"offline\" || byId.get(l.source)?.status === \"asleep\")}",
+      "class": "non-render/control",
+      "rationale": "Topology links dim for offline or asleep agents; link styling does not report work progress."
+    },
+    {
+      "path": "implementations/web/client/src/ui/graph/TopologyGraph.tsx",
+      "kind": "status-token",
+      "anchor": "t(l.source)?.status === \"offline\" || byId.get(l.source)?.",
+      "class": "non-render/control",
+      "rationale": "Topology links dim for offline or asleep agents; link styling does not report work progress."
+    },
+    {
+      "path": "implementations/web/client/src/ui/graph/TopologyGraph.tsx",
+      "kind": "status-token",
+      "anchor": "t(l.source)?.status === \"asleep\")}\n              x1={a.x",
+      "class": "non-render/control",
+      "rationale": "Topology links dim for offline or asleep agents; link styling does not report work progress."
+    },
+    {
+      "path": "implementations/web/client/src/ui/views/AgentsView.tsx",
+      "kind": "status-token",
+      "anchor": "ter((r) => r.status !== \"offline\" && r.status !== \"asleep",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/web/client/src/ui/views/AgentsView.tsx",
+      "kind": "status-token",
+      "anchor": "ffline\" && r.status !== \"asleep\").length;\n  const asleep",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/web/client/src/ui/views/AgentsView.tsx",
+      "kind": "status-token",
+      "anchor": "ter((r) => r.status === \"asleep\").length;\n  const lastSe",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/web/client/src/ui/views/AgentsView.tsx",
+      "kind": "derived-output",
+      "anchor": "{!empty && (\n          <span className=\"ui-topic\">\n            {lastSeen ? (\n              <><span className=\"ui-num\">{live}</span> last seen</>\n            ) : (\n              <><span className=\"ui-num\">{live}</span> live, {asleep > 0 && <><span className=\"ui-num\">{asleep}</span> asleep, </>}<span className=\"ui-num\">{agents.length - live - asleep}</span> offline{space === null ? \"\" : ` on ${space}`}</>\n            )}\n          </span>\n        )}",
+      "class": "presence-only-glyph/count",
+      "rationale": "Header counts of running, asleep and offline agents, without a claim about work progress."
+    },
+    {
+      "path": "implementations/web/client/src/ui/views/AgentsView.tsx",
+      "kind": "derived-output",
+      "anchor": "{lastSeen ? (\n              <><span className=\"ui-num\">{live}</span> last seen</>\n            ) : (\n              <><span className=\"ui-num\">{live}</span> live, {asleep > 0 && <><span className=\"ui-num\">{asleep}</span> asleep, </>}<span className=\"ui-num\">{agents.length - live - asleep}</span> offline{space === null ? \"\" : ` on ${space}`}</>\n            )}",
+      "class": "presence-only-glyph/count",
+      "rationale": "Header counts of running, asleep and offline agents, without a claim about work progress."
+    },
+    {
+      "path": "implementations/web/client/src/ui/views/AgentsView.tsx",
+      "kind": "derived-output",
+      "anchor": "span className=\"ui-num\">{live}</span> live, {asleep > ",
+      "class": "presence-only-glyph/count",
+      "rationale": "Header counts of running, asleep and offline agents, without a claim about work progress."
+    },
+    {
+      "path": "implementations/web/client/src/ui/views/AgentsView.tsx",
+      "kind": "derived-output",
+      "anchor": "{asleep > 0 && <><span className=\"ui-num\">{asleep}</span> asleep, </>}",
+      "class": "presence-only-glyph/count",
+      "rationale": "Header counts of running, asleep and offline agents, without a claim about work progress."
+    },
+    {
+      "path": "implementations/web/client/src/ui/views/AgentsView.tsx",
+      "kind": "derived-output",
+      "anchor": "{asleep}",
+      "class": "presence-only-glyph/count",
+      "rationale": "Header counts of running, asleep and offline agents, without a claim about work progress."
+    },
+    {
+      "path": "implementations/web/client/src/ui/views/AgentsView.tsx",
+      "kind": "derived-output",
+      "anchor": "{agents.length - live - asleep}",
+      "class": "presence-only-glyph/count",
+      "rationale": "Header counts of running, asleep and offline agents, without a claim about work progress."
+    },
+    {
+      "path": "implementations/tui/src/app.tsx",
+      "kind": "indexed-map",
+      "anchor": "({ working: theme.text.feedback.success.base, waiting: theme.text.feedback.warning.base, idle: theme.text.muted, asleep: theme.text.muted, offline: theme.text.faint })[p.status]",
+      "class": "presence-only-glyph/count",
+      "rationale": "App tree row: the status glyph color; presence emphasis only."
+    },
+    {
+      "path": "implementations/tui/src/screen.ts",
+      "kind": "status-token",
+      "anchor": "ter((a) => a.status !== \"offline\" && a.status !== \"asleep",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/tui/src/screen.ts",
+      "kind": "status-token",
+      "anchor": "ffline\" && a.status !== \"asleep\").length\n  items.push({ ",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/tui/src/screen.ts",
+      "kind": "status-token",
+      "anchor": "eep: { mark: \"☾\", word: \"asleep\" },\n  offline: { mark: \"",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/tui/src/screen.ts",
+      "kind": "status-token",
+      "anchor": " 0))\n    : p.status !== \"offline\" && p.status !== \"asleep",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/tui/src/screen.ts",
+      "kind": "status-token",
+      "anchor": "ffline\" && p.status !== \"asleep\" && p.runtime\n      ? du",
+      "class": "non-render/control"
     }
   ]
 }

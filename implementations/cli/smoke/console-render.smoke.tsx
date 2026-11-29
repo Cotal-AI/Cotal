@@ -305,6 +305,8 @@ console.log("7. short detail overlays clip the tail without squeezing any rows")
     card: { id: "local.probe", name: "probe-seat", kind: "agent", role: "reviewer" },
     status: "waiting", activity: "checking the detail overlay", ts: now - 86_400_000,
   };
+  const asleep = await paint(<Detail target={{ kind: "agent", agent: { ...agent, status: "asleep", activity: undefined } }} feed={[]} width={120} height={24} />, 120, 24);
+  check("the console inspector renders asleep with its own mark", asleep.includes("☾ asleep"));
   const entry: FeedEntry = {
     id: "detail-message", ts: now, from: agent.card, delivery: "multicast", channel: "general",
     text: Array.from({ length: 12 }, (_, i) => `body line ${i + 1}`).join("\n"),

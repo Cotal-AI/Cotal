@@ -333,11 +333,13 @@ const ROSTER_MS = 2_000;
 async function unheldRole(ep: Awaited<ReturnType<typeof openTransient>>["ep"], role: string, target: { space: string }): Promise<OutputWarning | undefined> {
   await ep.waitForPresenceSnapshot(ROSTER_MS);
   if (ep.presenceView().state !== "current") return undefined;
-  const held = [...new Set(ep.getRoster().flatMap((p) => p.status !== "offline" && p.card.role ? [p.card.role] : []))].sort();
+  const roster = ep.getRoster();
+  const held = [...new Set(roster.flatMap((p) => p.status !== "offline" && p.status !== "asleep" && p.card.role ? [p.card.role] : []))].sort();
   if (held.includes(role)) return undefined;
   const nearest = closestRole(role, held);
   const hint = nearest !== undefined ? `Did you mean ${nearest}? It is the closest role a present participant holds.`
-    : held.length ? `Present participants hold ${held.join(", ")}.` : "No participant is present.";
+    : held.length ? `Present participants hold ${held.join(", ")}.`
+    : roster.some((p) => p.status === "asleep") ? "No running participant holds a role." : "No participant is present.";
   return { code: "ROLE_NOT_HELD", target: { ...target, heldRoles: held, nearest: nearest ?? null }, message: `No present participant holds role ${role}; the message waits on that role's queue until one takes it. ${hint}` };
 }
 
@@ -480,6 +482,7 @@ export async function send(args: ParsedArgs): Promise<void> {
     channelPolicy: { registered: boolean; replay: boolean; window: string | null; delivery: string } | null;
   } | undefined;
   let failure: unknown;
+  let recipientAsleep = false;
   try {
     // A channel post is stored on the chat stream, a direct message on the DM stream, and a role
     // send on the task stream. Confirmed absence of that stream refuses before publication. An
@@ -523,6 +526,7 @@ export async function send(args: ParsedArgs): Promise<void> {
       mentions.push(peer.card.name);
     }
     const peer = input.mode === "dm" ? await directPeer(opened, input.target, "to", values) : undefined;
+    recipientAsleep = peer?.status === "asleep";
     let messageId: string;
     let sequence: number | null = null;
     try {
@@ -570,7 +574,10 @@ export async function send(args: ParsedArgs): Promise<void> {
       ["Space", space], ["To", input.mode === "msg" ? `#${input.target}` : input.mode === "ask" ? `role ${input.target}` : input.target],
       ["Message", result.messageId], ...(result.sequence === null ? [] : [["Stored sequence", String(result.sequence)]] as [string, string][]),
       ["Delivery", "not confirmed"], ...(values.verbose ? [["Sending principal", result.sender.principal], ["Sender kind", result.sender.kind]] as [string, string][] : []),
-    ] }, { kind: "lines", lines: [{ text: "No active reply listener. Storage is not delivery, acceptance or completion.", tone: "hint" }] }] },
+    ] }, { kind: "lines", lines: [
+      ...(recipientAsleep ? [{ text: "The recipient is asleep. Delivery is not confirmed.", tone: "hint" as const }] : []),
+      { text: "No active reply listener. Storage is not delivery, acceptance or completion.", tone: "hint" },
+    ] }] },
   ] }));
 }
 

@@ -201,8 +201,8 @@ export function whoLabel(name: string, id: string, role?: string | null): string
   return peerLabel({ name: name.trim() ? name : id, ...(role ? { role } : {}) });
 }
 
-const STATUS_TONE: Record<Presence["status"], Styled["tone"]> = { working: "ok", waiting: "waiting", idle: undefined, offline: "hint" };
-const STATUS_MARK: Record<Presence["status"], string> = { working: "●", waiting: "◐", idle: "○", offline: "⨯" };
+const STATUS_TONE: Record<Presence["status"], Styled["tone"]> = { working: "ok", waiting: "waiting", idle: undefined, asleep: "hint", offline: "hint" };
+const STATUS_MARK: Record<Presence["status"], string> = { working: "●", waiting: "◐", idle: "○", asleep: "☾", offline: "⨯" };
 
 function whoView(r: WhoResult, space: string, scope: "all" | "waiting" | "agents", shared: ReadonlySet<string>, roster: readonly Presence[], { waiting, rosterComplete }: { waiting: boolean; rosterComplete: boolean }): Report {
   const all = scope === "all";

@@ -176,7 +176,7 @@ export function refuseAnyArgs(name: string, args: unknown): string | undefined {
 }
 
 function statusGlyph(s: PresenceStatus): string {
-  return s === "working" ? "●" : s === "waiting" ? "◐" : s === "idle" ? "○" : "·";
+  return s === "working" ? "●" : s === "waiting" ? "◐" : s === "idle" ? "○" : s === "asleep" ? "☾" : "·";
 }
 
 /** The endpoint-instance pin of `cotal_describe` and `cotal_invoke`, for any endpoint. */
@@ -657,7 +657,7 @@ export function cotalToolSpecs(
             : "";
           const offline = recipientStatusAtSend === "offline"
             ? ` ${who} is offline. The message is stored, but delivery is not confirmed. Only the same lifecycle can receive it, and only if its inbox still exists. A new session with the same name does not receive it.`
-            : "";
+            : recipientStatusAtSend === "asleep" ? " The recipient is asleep. Delivery is not confirmed." : "";
           return ok(`Sent to ${who}.${unrostered}${offline} Other agents can't read it. If others could use it, post it on the task's channel.${dup}`);
         } catch (e) {
           if (e instanceof AmbiguousPeerError) {

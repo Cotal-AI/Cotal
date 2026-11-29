@@ -32,6 +32,7 @@ import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, killAndAwa
 import { authDir, recordMesh, removeMesh, saveSpaceAuth } from "@cotal-ai/workspace";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
+import { Kvm } from "@nats-io/kv";
 
 const BIN = join(import.meta.dirname, "..", "..", "..", "bin", "dist", "cotal.js");
 if (!existsSync(BIN)) {
@@ -44,6 +45,7 @@ interface Envelope {
   outcome: string;
   target: { space?: string; name?: string; post?: string[] | null; file?: string } | null;
   result?: { stored?: boolean; messageId?: string; sender?: { principal: string } };
+  warnings?: { code: string }[];
   error?: { code: string; message?: string; remedy?: string };
 }
 
@@ -328,6 +330,23 @@ CotalEndpoint.prototype.getRoster = function() { appendFileSync(${JSON.stringify
     check("open: an unmatched loopback host inside the registered project refuses without creating a chat stream for main",
       alias.status === 2 && alias.envelope?.error?.code === "TARGET_NOT_FOUND" && alias.envelope.error.message?.includes(`${openSpace} (${openServers})`) === true
         && streamNames.includes(chatStream(openSpace)) && !streamNames.includes(chatStream(DEFAULT_SPACE)), { reply: shown(alias), streamNames });
+
+    await setupSpaceStreams({ servers: openServers, space: openSpace });
+    const kv = await new Kvm(openInspector).open(presenceBucket(openSpace));
+    const sleeper = "local.sleeper";
+    const writeSleeper = () => kv.put(sleeper, JSON.stringify({ card: { id: sleeper, name: "sleeper", kind: "agent", role: "sleeper-role" }, status: "asleep", ts: Date.now() }));
+    const target = ["--space", openSpace, "--server", openServers];
+    await writeSleeper();
+    const sleepingWho = run(["who", ...target, "--plain"], empty);
+    check("who shows asleep as its own state", sleepingWho.status === 0 && /sleeper\/sleeper-role\s+asleep/.test(sleepingWho.stdout), shown(sleepingWho));
+    await writeSleeper();
+    const sleepingDm = run(["send", ...target, "-t", "sleeper", "hello", "--plain"], empty);
+    check("send resolves an asleep agent by name and shows sleep without claiming delivery",
+      sleepingDm.status === 0 && sleepingDm.stdout.includes("Message stored") && sleepingDm.stdout.includes("The recipient is asleep. Delivery is not confirmed."), shown(sleepingDm));
+    await writeSleeper();
+    const sleepingRole = run(["send", ...target, "--role", "sleeper-role", "hello", "--json"], empty);
+    check("a sleeping seat is not an online role holder, but the task still queues",
+      sleepingRole.status === 0 && sleepingRole.envelope?.result?.stored === true && sleepingRole.envelope.warnings?.some((w) => w.code === "ROLE_NOT_HELD") === true, shown(sleepingRole));
   } finally {
     await openInspector.close();
   }

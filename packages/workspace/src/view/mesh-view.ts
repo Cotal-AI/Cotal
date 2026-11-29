@@ -127,7 +127,7 @@ export interface MeshViewOptions {
 
 // ---- internals -------------------------------------------------------------
 
-const STATUS_ORDER: Record<string, number> = { working: 0, waiting: 1, idle: 2, offline: 3 };
+const STATUS_ORDER: Record<string, number> = { working: 0, waiting: 1, idle: 2, asleep: 3, offline: 4 };
 const BURST_MS = 400; // unicast burst-coalescing window
 const TICK_MS = 75; // batch every source into one "change"
 const CHANNELS_MS = 2000; // listChannels() refresh
@@ -636,7 +636,7 @@ export class MeshView extends EventEmitter {
     const waiting = agents
       .filter((p) => p.status === "waiting")
       .sort((a, b) => a.card.name.localeCompare(b.card.name) || a.card.id.localeCompare(b.card.id));
-    const live = agents.filter((p) => p.status !== "offline");
+    const live = agents.filter((p) => p.status !== "offline" && p.status !== "asleep");
     return {
       counts,
       waiting,

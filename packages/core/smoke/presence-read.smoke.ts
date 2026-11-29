@@ -24,7 +24,7 @@ import { connect } from "@nats-io/transport-node";
 import { Kvm, type KV } from "@nats-io/kv";
 import {
   CotalEndpoint, composeSpaceAuth, createBrokerAuth, createSpaceAccountAuth, isReachable, mintCreds,
-  lastKvEntries, mintLifecycleUid, newIdentity, presenceBucket, provisionAgent, serverConfig,
+  lastKvEntries, mintLifecycleUid, newIdentity, presenceBucket, provisionAgent, resolvePeer, serverConfig,
   setupSpaceStreams, type Presence,
 } from "../src/index.js";
 import { pickFreePort } from "./_free-port.js";
@@ -50,6 +50,49 @@ async function brokerUp(servers: string, proc: ChildProcess): Promise<void> {
     await wait(50);
   }
   throw new Error(`fixture broker never came up on ${servers} - refusing to report on a server that never started`);
+}
+
+async function sleepingRows(kv: KV, reader: CotalEndpoint, watcher: CotalEndpoint): Promise<void> {
+  const id = "local.sleeper";
+  const warnings: string[] = [];
+  const watchWarnings: string[] = [];
+  const capture = (out: string[]) => (e: Error) => {
+    if (e.message.startsWith('dropped presence entry for key "local.')) out.push(e.message);
+  };
+  reader.on("warning", capture(warnings));
+  watcher.on("warning", capture(watchWarnings));
+  const put = (status: string, ts = Date.now(), key = id) => kv.put(key, JSON.stringify({ card: { id: key, name: key.slice(6), kind: "agent" }, status, ts }));
+  const awaitWatch = async (test: () => boolean): Promise<boolean> => {
+    for (let i = 0; i < 100 && !test(); i++) await wait(20);
+    return test();
+  };
+  const lifecycleUid = mintLifecycleUid();
+  const sleeping = await kv.put(id, JSON.stringify({
+    card: { id, name: "sleeper", kind: "agent" }, status: "asleep", ts: Date.now(), lifecycleUid,
+    prompts: { open: 1, seq: 1 }, agentEndpoint: { interrupt: true, turn: true, images: false, usage: false },
+  }));
+  const raw = await kv.get(id);
+  const direct = await reader.readPresence();
+  const peer = resolvePeer(direct, "sleeper");
+  check("asleep round trips from the broker and resolves by name under the same lifecycle", raw?.revision === sleeping && raw.json<Presence>().status === "asleep" && peer?.status === "asleep" && peer.lifecycleUid === lifecycleUid);
+  check("a sleeping record cannot advertise a process serving turns or prompts", peer !== undefined && peer.agentEndpoint === undefined && peer.prompts === undefined);
+  check("the watch also sees a fresh sleeper as asleep", await awaitWatch(() => byName(watcher.getRoster(), "sleeper")?.status === "asleep"));
+  await put("idle", Date.now(), "local.legacy");
+  check("an older-shape presence row still reads idle", byName(await reader.readPresence(), "legacy")?.status === "idle");
+  await put("asleep", Date.now() - TTL_MS - 100, "local.stale_sleeper");
+  check("an aged asleep record reads offline", byName(await reader.readPresence(), "stale_sleeper")?.status === "offline");
+
+  const drops = watcher.presenceBindingDropCount;
+  for (let i = 0; i < 3; i++) {
+    await put("unknown-future", Date.now(), "local.unknown");
+    check("the direct read drops the unknown status", !byName(await reader.readPresence(), "unknown"));
+  }
+  check("the watch counts all unknown rows without surfacing any", await awaitWatch(() => watcher.presenceBindingDropCount === drops + 3) && !byName(watcher.getRoster(), "unknown"));
+  check("each reader warns once for a repeated key and status", warnings.length === 1 && watchWarnings.length === 1, { warnings, watchWarnings });
+  await put("different-future", Date.now(), "local.unknown");
+  await put("unknown-future", Date.now(), "local.other");
+  await reader.readPresence();
+  check("another rejected status or key gets its own warning", warnings.length === 3 && await awaitWatch(() => watchWarnings.length === 3), { warnings, watchWarnings });
 }
 
 const dirs: string[] = [];
@@ -221,6 +264,12 @@ try {
       check("the reader's own record is in the read", byName(all, "reader")?.status === "idle");
       check("a record whose card.id is not its key is dropped and counted", !byName(all, "mallory") && reader.presenceBindingDropCount === drops + 1, { drops: reader.presenceBindingDropCount - drops });
       check("a record past the liveness window reads offline", byName(all, "stale")?.status === "offline", byName(all, "stale"));
+
+      const watcher = new CotalEndpoint({ space, servers, channels: [], consume: false, watchPresence: true, registerPresence: false, heartbeatMs: HEARTBEAT_MS, ttlMs: TTL_MS, card: { name: "watcher", kind: "endpoint" } });
+      endpoints.push(watcher);
+      await watcher.start();
+      if (await watcher.waitForPresenceSnapshot(5_000) !== "snapshot") throw new Error("open presence fixture watch did not finish its snapshot");
+      await sleepingRows(kv, reader, watcher);
     } finally {
       await nc.close();
     }

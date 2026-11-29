@@ -163,7 +163,7 @@ export async function locateSeat(
   catch (error) {
     if (!isCommandFailure(error)) throw error;
     if (error.code === "TARGET_UNAVAILABLE") {
-      const live = roster.filter((peer) => peer.status !== "offline");
+      const live = roster.filter((peer) => peer.status !== "offline" && peer.status !== "asleep");
       const address = live.some((peer) => peer.card.id === `${DEV_OWNER}.${name}`) ? `${DEV_OWNER}.${name}` : name;
       const peer = resolvePeer(live, address);
       if (peer?.card.kind === "agent" && peer.lifecycleUid && peer.card.meta?.["ai.cotal.manager.instance"] === undefined) {

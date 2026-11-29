@@ -639,11 +639,12 @@
       "type": "string"
     },
     "PresenceStatus": {
-      "description": "Lifecycle status of a participant.\n- `idle`: connected, no active task\n- `waiting`: blocked — awaiting input, approval, or a peer\n- `working`: actively executing a task / in a turn\n- `offline`: disconnected or heartbeat lapsed (derived by observers, not self-set while live)",
+      "description": "Lifecycle status of a participant.\n- `idle`: connected, no active task\n- `waiting`: blocked — awaiting input, approval, or a peer\n- `working`: actively executing a task / in a turn\n- `asleep`: addressable under the same lifecycle, but not running\n- `offline`: disconnected or heartbeat lapsed (derived by observers, not self-set while live)",
       "enum": [
         "idle",
         "waiting",
         "working",
+        "asleep",
         "offline"
       ],
       "type": "string"

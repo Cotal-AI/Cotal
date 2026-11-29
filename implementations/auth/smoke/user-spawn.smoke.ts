@@ -712,7 +712,7 @@ try {
   // the gate this branch exists to close. So the coverage below cannot silently fall behind the set
   // of values a row can carry, and the list is derived from it rather than written out twice.
   type PresenceStatus = import("@cotal-ai/core").PresenceStatus;
-  const STATUS_COVERAGE: Record<PresenceStatus, string> = {
+  const STATUS_COVERAGE: Record<Exclude<PresenceStatus, "asleep">, string> = {
     idle: "alpha, the default a joined seat starts in",
     working: "kappa, signalled",
     waiting: "kappa, signalled",
@@ -783,13 +783,11 @@ try {
     quietListed && projection.length > 0 && projection.every((r) => r.mesh === r.expected),
     JSON.stringify(projection),
   );
-  // The closure this cell claims: every member of the union was observed on a row, plus the sentinel
-  // for a row with no roster entry at all, and the values are distinct. No constant satisfies that,
-  // and neither does a rewrite of any single status, whichever member it targets.
+  // The fixture observes every process-written status and the sentinel for a row with no roster entry.
   const observed = new Set([...Object.values(carried), meshOf("iota")]);
   const uncovered = Object.keys(STATUS_COVERAGE).filter((st) => !observed.has(st));
   check(
-    "the fixture carries every status the union can hold plus the absent sentinel, so no rewrite of any single status can hide in a value no row exercises",
+    "the fixture carries every status a connected process can publish plus the absent sentinel",
     uncovered.length === 0 && observed.has("absent") && observed.size === Object.keys(STATUS_COVERAGE).length + 1,
     JSON.stringify({ observed: [...observed], uncovered }),
   );

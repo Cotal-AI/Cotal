@@ -1102,7 +1102,7 @@ export class MeshHandler {
       throw new EffectError("L4000", "participant", "participant() binds only an issued personal conversation that admitted this run");
     const principal = `${caller.owner}.${caller.actor}`;
     const rows = (await this.presenceRows()).filter((p) =>
-      p.card.id === principal && p.lifecycleUid === caller.uid && p.status !== "offline");
+      p.card.id === principal && p.lifecycleUid === caller.uid && p.status !== "offline" && p.status !== "asleep");
     if (rows.length !== 1)
       throw new EffectError("L4002", "participant", rows.length === 0
         ? `participant() found no live exact presence for ${principal}#${caller.uid}`

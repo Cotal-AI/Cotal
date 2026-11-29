@@ -47,7 +47,7 @@ const renderRoots = [
 ];
 const skipDirs = new Set(["dist", "smoke", "test", "tests", "fixtures", "node_modules"]);
 const sourceExt = /\.(?:ts|tsx|js|mjs|mts)$/;
-const statusTokens = new Set(["working", "waiting", "idle", "offline"]);
+const statusTokens = new Set(["working", "waiting", "idle", "asleep", "offline"]);
 const probeDir = join(root, "implementations/cli/src/commands");
 const webProbeDir = join(root, "implementations/web/src");
 // A probe is [id, fileName, expectedKind, source, dir?]. expectedKind "none" marks a negative

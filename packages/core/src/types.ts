@@ -54,9 +54,10 @@ export interface AgentCard {
  * - `idle`: connected, no active task
  * - `waiting`: blocked — awaiting input, approval, or a peer
  * - `working`: actively executing a task / in a turn
+ * - `asleep`: addressable under the same lifecycle, but not running
  * - `offline`: disconnected or heartbeat lapsed (derived by observers, not self-set while live)
  */
-export type PresenceStatus = "idle" | "waiting" | "working" | "offline";
+export type PresenceStatus = "idle" | "waiting" | "working" | "asleep" | "offline";
 
 /** Closed, provider-neutral categories a connector may relay from its harness's native signal. */
 export type PresenceConditionCode =

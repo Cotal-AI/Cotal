@@ -443,7 +443,7 @@ Presence is a per-space directory keyed by instance id. NATS binding: JetStream 
 | Field | Type | Req | Notes |
 | --- | --- | --- | --- |
 | `card` | `AgentCard` | MUST | identity record |
-| `status` | `PresenceStatus` | MUST | `idle`, `waiting`, `working`, or `offline` |
+| `status` | `PresenceStatus` | MUST | `idle`, `waiting`, `working`, `asleep`, or `offline` |
 | `condition` | `PresenceCondition` | MAY | harness-reported structured condition. Missing means nothing was reported. A connector relays the harness signal and MUST NOT infer a condition itself |
 | `environment` | string | MAY | opaque reference whose meaning belongs to the provider that issued it. Core MUST NOT parse it |
 | `activity` | string | MAY | freeform current activity |
@@ -475,6 +475,16 @@ Presence is a per-space directory keyed by instance id. NATS binding: JetStream 
 An instance MUST refresh its own presence entry on the heartbeat interval, default 2000 ms.
 The liveness window defaults to 6000 ms. A peer whose `ts` is older than the liveness window
 is considered `offline`.
+
+`asleep` means the agent is not running, keeps its lifecycle, and can be woken by the Manager
+that holds it. Its messages are stored for that lifecycle (§8). The record carries no running
+process or harness state. A reader MUST treat an `asleep` agent as addressable: a direct message,
+a mention and a name lookup resolve to it. Its name remains occupied. A reader MUST NOT treat it
+as running: it does not prove readiness, take a turn, or hold an anycast role. An `asleep` record
+past the liveness window reads `offline`, which says nobody is keeping it.
+
+A reader MUST drop a record whose status it does not know and SHOULD report that once per key
+and status rather than on every heartbeat. A reader without `asleep` support drops the record.
 
 Live clients MUST NOT heartbeat as `offline`. A graceful disconnect MAY publish one final
 `offline` presence record. Observers MUST also derive `offline` from stale timestamps and
