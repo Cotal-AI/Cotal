@@ -27,6 +27,7 @@ if (!existsSync(BIN)) {
 const VERSION = (JSON.parse(readFileSync(join(import.meta.dirname, "..", "..", "..", "bin", "package.json"), "utf8")) as { version: string }).version;
 const { check, finish } = createSuite();
 const HOST_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_") && k !== "FORCE_COLOR" && k !== "NO_COLOR"));
+HOST_ENV.DO_NOT_TRACK = "1";
 const roots: string[] = [];
 process.on("exit", () => {
   for (const dir of roots) rmSync(dir, { recursive: true, force: true });
@@ -317,6 +318,16 @@ channels:
       check(`space ${label} names the unreadable manifest and its read-access remedy`,
         r.status === 2 && r.stdout === "" && r.stderr.includes("PERMISSION_DENIED") && r.stderr.includes(manifest) && r.stderr.includes(remedy) && locked(), shown(r));
     }
+    const receipt = join(home, ".cotal", "update-recovery.json");
+    const pending = JSON.stringify({ v: 1, previous: "0.1.0", target: VERSION, installed: VERSION, phase: "replacing", reason: "fixture", recordedAt: "2026-11-23T08:00:00.000Z" });
+    writeFileSync(receipt, pending, { flag: "wx", mode: 0o600 });
+    for (const arg of ["version", "--version", "-V"]) {
+      const r = run([arg], offline);
+      check(`${arg} keeps update recovery and the separate inventory read-access remedy`,
+        r.status === 4 && r.stdout.startsWith(`cotal-ai ${VERSION}\n`) && r.stdout.includes("cotal update --self") &&
+        r.stderr.includes(remedy) && !r.stderr.includes("ext seed --repair") && locked() && readFileSync(receipt, "utf8") === pending, shown(r));
+    }
+    rmSync(receipt);
     chmodUnreadable(manifest, 0o600);
     const readableAgain = run(["space", "--json"], offline);
     check("space --json succeeds again once the manifest is readable",
@@ -328,7 +339,14 @@ channels:
   const repair = "run `cotal ext seed --repair` to preserve the damaged file and rebuild the built-in inventory";
   const entryFailure = (error: { code?: string; message?: string; remedy?: string } | undefined) =>
     error?.code === "SCHEMA_INVALID" && error.message?.includes(`corrupt extensions manifest ${manifest}: invalid extension inventory entry at index 0`) === true && error.remedy === repair;
-  for (const body of ['{"extensions":[null]}\n', '{"extensions":[{}]}\n', '{"extensions":[{"pkg":"example-extension"}]}\n', '{"extensions":[{"pkg":"example-extension","commands":[null]}]}\n']) {
+  const pkg = { pkg: "example-extension", version: "1.0.0" };
+  const row = { ...pkg, commands: [] };
+  for (const entry of [
+    null, {}, pkg, { ...pkg, commands: [null] }, { pkg: pkg.pkg, commands: [] }, { ...row, version: "" }, { ...row, version: 1 },
+    { ...row, provides: {} }, { ...row, provides: [null] }, { ...row, provides: [{ kind: "command" }] },
+    { ...row, provides: [{ name: "inspect" }] }, { ...pkg, commands: [{ name: "" }] },
+  ]) {
+    const body = `${JSON.stringify({ extensions: [entry] })}\n`;
     writeFileSync(manifest, body);
     for (const [command, args] of [["space", ["space", "--json"]], ["ext", ["ext", "list", "--json"]]] as const) {
       const r = run([...args], offline);

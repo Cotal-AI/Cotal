@@ -1,5 +1,49 @@
 # @cotal-ai/cli
 
+## 0.185.3
+
+### Patch Changes
+
+- 5f4a039: Component health reports a registration file it cannot read as a permission failure. Malformed registration data still reports a schema failure.
+- d8ecbea: Report malformed extension contributions as damaged inventory instead of listing unnamed contributions or returning an unknown error. Older inventories that record only command names remain supported.
+- 93503d4: Report a missing or invalid extension version as a damaged inventory entry. Listing extensions no longer blames the installed package for a missing version in the inventory.
+- 8cfdf7a: Show the extension inventory remedy in text version reports even when an update recovery notice is also present.
+- c7dc5ee: When this account cannot read its saved preferences, the CLI tells you to restore read access instead of suggesting you remove the file. The diagnostic stays local.
+- 1dae1e6: When connector setup has failed and invalid preferences block its repair, status names the preferences file to fix before running the repair command.
+- 219c962: On Windows, `cotal completion` reports missing bash, zsh, and fish files without returning a partial result.
+- Updated dependencies [d8ecbea]
+- Updated dependencies [93503d4]
+- Updated dependencies [c7dc5ee]
+- Updated dependencies [d302c96]
+- Updated dependencies [23179fa]
+- Updated dependencies [d9833df]
+  - @cotal-ai/workspace@0.185.3
+  - @cotal-ai/core@0.185.3
+  - @cotal-ai/seat@0.185.3
+
+## 0.185.2
+
+### Patch Changes
+
+- 294227a: After a broker exits before startup finishes, keep the original startup options in the recovery instruction so a foreground restart stays in the terminal.
+- 94b65d8: Keep `--no-manager` in the repair command after a recorded foreground broker exits unexpectedly. Following that command no longer starts a Manager the operator did not request.
+- 3c7946d: Keep an explicit project root in the foreground broker repair command so running it from another project reopens the original store.
+- 4e0a555: Let an existing local Manager launch agents when the interrupted update is proven to belong to a different Cotal installation.
+- 3971f21: Keep JSON or plain output on the Manager roster lookup suggested after an invalid Manager ID.
+- 799617f: Keep the requested refresh, output format and target when correcting a manager ID for a model catalog read.
+- b3160b8: When stop needs an agent name, keep the selected Manager and output format on the suggested roster read. A malformed Manager ID still leads to an unpinned lookup.
+- 6fcfd50: Show separate removal choices when a service has several stopped instance records, so copying one command forgets only the chosen record.
+- a9267f7: Keep the selected catalog and output format when correcting the Manager ID on a remote persona read.
+- 6c38345: Keep JSON or plain output when a failed backup create prints a command to retry the same backup.
+- bc98182: Keep the restarted broker in the foreground when following the repair command after a recorded foreground mesh loses its broker.
+- Updated dependencies [4e0a555]
+- Updated dependencies [109b352]
+- Updated dependencies [5d4ad53]
+- Updated dependencies [003db70]
+  - @cotal-ai/workspace@0.185.2
+  - @cotal-ai/core@0.185.2
+  - @cotal-ai/seat@0.185.2
+
 ## 0.185.1
 
 ### Patch Changes
