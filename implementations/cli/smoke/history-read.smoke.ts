@@ -1607,7 +1607,7 @@ try {
     const dmKept = await messages(dmStream(space));
     const payloadAck = (chatOnly.envelope?.result as { acknowledged?: { stream: string; purged: number }[] } | null)?.acknowledged;
     check("history clear acknowledges EVP with the chat stream gone and leaves direct messages",
-      chatOnly.status === 0 && chatOnly.envelope?.outcome === "ok" && payloadAck?.some(row => row.stream === eventPayloadStream(space) && row.purged === 0)
+      chatOnly.status === 0 && chatOnly.envelope?.outcome === "ok" && payloadAck?.some(row => row.stream === eventPayloadStream(space) && row.purged === 0) === true
         && chatOnly.envelope.warnings.some((w) => w.code === "HISTORY_STREAM_ABSENT" && w.message.includes(chatStream(space))) && before > 0 && dmKept === before,
       { chatOnly: shown(chatOnly), before, dmKept });
     const cleared = await run(["history", "clear", "--yes", "--dms", "--json"]);
