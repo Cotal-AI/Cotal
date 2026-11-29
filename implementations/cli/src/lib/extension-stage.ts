@@ -1,9 +1,11 @@
+import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
-import { connectorConfigDir, canRecoverConnectorConfig, claimExtensionMutationLock, claimUpdateClosureAccess, inspectLock, installationWriter, previousUpdateConnectorConfig, processStartToken, protectedLocalDirectory, protectedResolvedDirectory, assertProtectedFileAccess, readLocalRecordSource } from "@cotal-ai/workspace";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { connectorConfigDir, bindExtensionPeers, canRecoverConnectorConfig, claimExtensionMutationLock, claimUpdateClosureAccess, cmdSpawnSpec, extensionPackageDir, inspectLock, installationWriter, previousUpdateConnectorConfig, processStartToken, protectedLocalDirectory, protectedResolvedDirectory, assertProtectedFileAccess, readLocalRecordSource } from "@cotal-ai/workspace";
 import { claimExtensionMutation } from "./ext-mutation.js";
-import { repairInstallModes } from "./install-umask.js";
+import { repairInstallModes, withInstallUmask } from "./install-umask.js";
+import { npmInvocation, npmLifecycleEnvironment } from "./npm-invocation.js";
 
 interface Promotion {
   readonly v: 1;
@@ -163,6 +165,85 @@ export function stageExtensions(): ExtensionStage {
     discard() { if (!promoted) rmSync(stage, { recursive: true, force: true }); },
   };
 }
+
+function runStageNpm(args: string[], cwd: string): { status: number | null; stdout: string; output: string } {
+  const command = npmInvocation({ ...process.env }, args, cwd);
+  const spawned = cmdSpawnSpec(command.file, command.args, command.env);
+  const lifecycle = npmLifecycleEnvironment(command, cwd);
+  try {
+    const result = withInstallUmask(() => spawnSync(spawned.file, spawned.args, {
+      cwd, env: lifecycle?.env ?? command.env, encoding: "utf8",
+      windowsVerbatimArguments: spawned.windowsVerbatimArguments, windowsHide: true,
+    }));
+    const stdout = result.stdout ?? "";
+    const raw = `${stdout}${result.stderr ?? ""}${result.error?.message ?? ""}`.trim();
+    return { status: result.status, stdout, output: command.config?.scrub(raw) ?? raw };
+  } finally {
+    try { lifecycle?.dispose(); }
+    finally { command.config?.dispose(); }
+  }
+}
+
+/** Pack a bundled directory into `stage`. The archive is what the empty-stage install receives. */
+function packBundled(dir: string, stage: string): string {
+  const packed = runStageNpm(["pack", "--ignore-scripts", "--json", "--pack-destination", stage, dir], stage);
+  if (packed.status !== 0) throw new Error(`extension set npm install failed: ${packed.output || packed.status}`);
+  const start = packed.stdout.indexOf("[");
+  const end = packed.stdout.lastIndexOf("]");
+  const parsed = start >= 0 && end > start ? JSON.parse(packed.stdout.slice(start, end + 1)) as { filename?: string }[] : [];
+  const filename = parsed[0]?.filename;
+  if (!filename) throw new Error("extension set npm install failed: npm pack returned no archive");
+  return isAbsolute(filename) ? filename : join(stage, filename);
+}
+
+/** Install `spec` in an empty `.extensions.stage-` directory and rename only `pkg` into the live
+ *  prefix. npm runs only inside that directory. The live prefix `package.json`, its lockfile, and
+ *  every sibling are not opened. The hidden lockfile is not opened either.
+ *  The previous folder, when one is there, is renamed into the stage first. A crash before the new
+ *  folder is renamed into place leaves the package missing. The next repair installs it again and
+ *  does not read the stage. Reclaim deletes the stage.
+ *  Exported so the offline repair can call it. */
+export function stageExtensionReplacement(pkg: string, spec: string, version: string): void {
+  const config = connectorConfigDir();
+  mkdirSync(config, { recursive: true, mode: 0o700 });
+  protectedLocalDirectory(realpathSync(config));
+  const held = inspectLock(join(config, ".extensions.lock"));
+  if (held.state !== "active" || held.owner.pid !== process.pid) throw new Error("extension set requires its caller's prefix writer lock");
+  const stage = mkdtempSync(join(config, ".extensions.stage-"));
+  let displaced = false;
+  try {
+    writeFileSync(join(stage, "package.json"), `${JSON.stringify({ name: "cotal-extensions", private: true })}\n`);
+    const operand = isAbsolute(spec) ? packBundled(spec, stage) : spec;
+    const install = runStageNpm([
+      "install", "--save", "--no-audit", "--no-fund", "--install-links", "--offline", "--update-notifier=false",
+      operand, "--prefix", stage, "--include=optional", "--package-lock=true", "--legacy-peer-deps",
+    ], stage);
+    if (install.status !== 0) throw new Error(`extension set npm install failed: ${install.output || install.status}`);
+    const installed = join(stage, "node_modules", pkg);
+    const installedStat = lstatSync(installed, { throwIfNoEntry: false });
+    if (!installedStat?.isDirectory() || installedStat.isSymbolicLink()) throw new Error(`extension set npm install failed: ${pkg} is not a directory in the stage`);
+    const meta = JSON.parse(readFileSync(join(installed, "package.json"), "utf8")) as { name?: string; version?: string };
+    if (meta.name !== pkg || meta.version !== version) throw new Error(`staged ${String(meta.name)}@${String(meta.version)}, expected ${pkg}@${version}`);
+    repairInstallModes(installed);
+    const dest = extensionPackageDir(pkg);
+    const parent = dirname(dest);
+    if (!lstatSync(parent, { throwIfNoEntry: false })) mkdirSync(parent, { recursive: true, mode: 0o755 });
+    if (lstatSync(stage).dev !== lstatSync(parent).dev) throw new Error("extension stage is not on the extensions filesystem");
+    if (lstatSync(dest, { throwIfNoEntry: false })) {
+      renameSync(dest, join(stage, "previous"));
+      displaced = true;
+    }
+    renameSync(installed, dest);
+    displaced = false;
+    bindExtensionPeers([pkg], pkg);
+  } catch (error) {
+    if (!displaced) rmSync(stage, { recursive: true, force: true });
+    throw error;
+  }
+  try { rmSync(stage, { recursive: true, force: true }); }
+  catch (error) { console.error(`! could not remove completed extension stage ${stage} (${error instanceof Error ? error.message : String(error)}); remove it by hand`); }
+}
+
 /** Bind an isolated staged verifier to its live parent's original writer lock. */
 export function assertStageVerifier(parent: number, config: string, nonce: string): void {
   const found = inspectLock(join(config, ".extensions.lock"));

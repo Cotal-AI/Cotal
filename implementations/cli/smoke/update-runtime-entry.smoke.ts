@@ -129,6 +129,12 @@ async function assertOfflineRuntimeRepair(
   const count = requests.length;
   const warmCache = env.npm_config_cache!;
   const notifierStamp = join(warmCache, "..", "_update-notifier-last-checked");
+  const prefix = join(entry, "..", "..", "..", "..");
+  const keptDir = join(prefix, "node_modules", "kept-pkg");
+  mkdirSync(keptDir, { recursive: true });
+  writeFileSync(join(keptDir, "package.json"), JSON.stringify({ name: "kept-pkg", version: "1.0.0" }));
+  const marker = join(keptDir, "marker.txt");
+  writeFileSync(marker, "kept\n");
   truncateSync(entry, 0);
   // Keep the package cache warm, but make npm's notifier eligible to check this run.
   rmSync(notifierStamp, { force: true });
@@ -138,6 +144,7 @@ async function assertOfflineRuntimeRepair(
   assert.match(repaired.stdout, /The latest-version check was skipped/);
   assert.doesNotMatch(repaired.output, /Offline extension repair.*did not finish/);
   assert.deepEqual(readFileSync(entry), original);
+  assert.equal(readFileSync(marker, "utf8"), "kept\n");
   const runtimes = await cli("runtimes", "--plain");
   assert.equal(runtimes.status, 0, runtimes.output);
   assert.match(runtimes.output, /tmux\s+installed - (?:un)?reachable/);
@@ -156,6 +163,7 @@ async function assertOfflineRuntimeRepair(
   assert.equal(missed.status, 0, missed.output);
   assert.match(missed.output, /Offline extension repair for @cotal-ai\/tmux@\S+ did not finish: extension set npm install failed/);
   assert.equal(readFileSync(entry).length, 0);
+  assert.equal(readFileSync(marker, "utf8"), "kept\n");
   assert.deepEqual(requests.slice(count), []);
   writeFileSync(entry, original);
   env.npm_config_cache = warmCache;
