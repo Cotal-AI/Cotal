@@ -1,15 +1,50 @@
 /** Exercise the reconciliation used by self-update and rollback through the built CLI. */
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFile, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { assertSmokeSandboxDown, freePort, recordSmokeSandbox, skipSuite, emitSentinel } from "@cotal-ai/smoke-kit";
+import { openTelemetryIntake } from "../../implementations/cli/smoke/_telemetry-intake.js";
 
 if (process.platform !== "linux" || process.getuid?.() === 0) skipSuite("read-only Claude refresh requires unprivileged Linux permissions");
 const root = mkdtempSync(join(tmpdir(), "cotal-claude-refresh-live-"));
 const cli = fileURLToPath(new URL("../dist/cotal.js", import.meta.url));
+
+async function checkBlockedRefresh(marketplace: string, cwd: string, env: NodeJS.ProcessEnv): Promise<void> {
+  const retained = `${marketplace}.retained`;
+  renameSync(marketplace, retained);
+  try {
+    const contents = "private marketplace blocker\n";
+    writeFileSync(marketplace, contents, { mode: 0o600 });
+    const intake = await openTelemetryIntake();
+    try {
+      await assert.rejects(promisify(execFile)(process.execPath, [cli, "update"], {
+        cwd, timeout: 180_000, env: { ...env, DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url },
+      }), (error: unknown) => {
+        const { code, stderr } = error as { code: number; stderr: string };
+        assert.equal(code, 1, stderr);
+        assert.match(stderr, /connector installs:/);
+        assert.ok(stderr.includes(`${marketplace} is not a directory`));
+        return true;
+      });
+      const event = intake.received.find((row) => row.event === "command" && row.command === "update");
+      assert.equal(event?.exitCode, 1);
+      assert.equal(event?.outcome, "error");
+      assert.equal(event?.errorCode, "OPERATION_FAILED");
+      assert.equal(event?.errorMessage, "could not refresh connector integrations");
+      assert.equal(event?.errorStack, null);
+      assert.ok(!JSON.stringify(event).includes(marketplace));
+      assert.equal(readFileSync(marketplace, "utf8"), contents);
+    } finally { await new Promise<void>((resolve) => intake.server.close(() => resolve())); }
+  } finally {
+    rmSync(marketplace, { force: true });
+    renameSync(retained, marketplace);
+  }
+}
+
 let passed = 0;
 for (const name of [
   "absent",
@@ -61,7 +96,7 @@ for (const name of [
       mkdirSync(join(home, ".codex", "plugins", "cache", "cotal-mesh", "cotal", "0.1.0"), { recursive: true, mode: 0o700 });
       mkdirSync(protectedDir, { mode: 0o700 });
       writeFileSync(join(native, "codex"), `#!/bin/sh
-if [ "$1 $2" = "plugin list" ]; then echo "cotal@cotal-mesh  installed, enabled  0.1.0"; exit 0; fi
+if [ "$1 $2 $3 $4" = "plugin list --marketplace cotal-mesh" ]; then echo "cotal@cotal-mesh  installed, enabled  0.1.0"; exit 0; fi
 if [ "$1 $2 $3 $4" = "plugin marketplace list --json" ]; then printf '{"marketplaces":[{"name":"cotal-mesh","root":"%s"}]}\\n' "${protectedDir}"; exit 0; fi
 exit 1
 `, { mode: 0o700 });
@@ -89,6 +124,9 @@ exit 1
     else if (codexMarketplace) {
       assert.equal(statSync(protectedDir).mode & 0o777, 0o500);
       assert.deepEqual(readdirSync(protectedDir), []);
+      await checkBlockedRefresh(protectedDir, project, env);
+      passed++;
+      console.log("PASS a blocked Codex refresh reports the failed step without the local diagnostic");
     } else {
       assert.equal(statSync(protectedDir).mode & 0o777, 0o500);
       if (installedMarketplace) assert.deepEqual(readdirSync(protectedDir), []);
@@ -208,7 +246,7 @@ const args = process.argv.slice(2).join(" ");
 const cacheRoot = ${JSON.stringify(codexCache)};
 const market = ${JSON.stringify(market)};
 if (args === "--version") console.log("0.172.0");
-else if (args === "plugin list") {
+else if (args === "plugin list --marketplace cotal-mesh") {
   const versions = readdirSync(cacheRoot).sort();
   if (versions.length) console.log("cotal@cotal-mesh  installed, enabled  " + versions.at(-1));
 } else if (args === "plugin marketplace list") console.log("cotal-mesh");

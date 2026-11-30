@@ -982,10 +982,6 @@ export class MeshAgent extends EventEmitter {
     return roster.filter((p) => p.card.role === role && p.status !== "offline" && p.status !== "asleep").map((p) => ({ id: p.card.id, name: p.card.name }));
   }
 
-  private managerCallBearer(argv: string[], signal?: AbortSignal): Promise<string> {
-    return this.managerCalls.managerCallBearer(argv, signal);
-  }
-
   /** Run the spawner's bearer command with this session's environment on every credential path. */
   private async execBearerCmd(argv: string[], signal?: AbortSignal, timeoutMs?: number): Promise<string> {
     return this.managerCalls.execBearerCmd(argv, signal, timeoutMs);
@@ -1004,8 +1000,9 @@ export class MeshAgent extends EventEmitter {
     let ownerInstance = opts.instanceId;
     const seatRead = endpoint === BASELINE_LIFECYCLE_ENDPOINT &&
       command === "inspect" && typeof args?.name === "string";
-    const pauseAnswer = this.config.userAuth?.bearerCmd !== undefined && this.config.managerInstanceId !== undefined &&
-      endpoint === BASELINE_LIFECYCLE_ENDPOINT && command === "run-answer" && opts.target?.mode === "self" &&
+    const user = this.config.userAuth;
+    const pauseAnswer = (user?.bearerCmd !== undefined || user?.managerBearer !== undefined) &&
+      this.config.managerInstanceId !== undefined && endpoint === BASELINE_LIFECYCLE_ENDPOINT && command === "run-answer" && opts.target?.mode === "self" &&
       opts.instanceId === undefined && opts.classInstanceId === undefined && args?.amend !== true &&
       (args?.endpoint === undefined || args.endpoint === endpoint) && this.turns.hasPendingPause(args?.runId, args?.stepKey);
     if (pauseAnswer) ownerInstance = this.config.managerInstanceId;
@@ -1029,17 +1026,16 @@ export class MeshAgent extends EventEmitter {
     }
     try {
       let reply: EpAttributedReply;
-      if ((seatRead || pauseAnswer) && this.config.userAuth) {
-        const bearerCmd = this.config.userAuth.bearerCmd;
-        if (!bearerCmd)
+      if ((seatRead || pauseAnswer) && user) {
+        const credential = this.managerCalls.managerCredential(ownerInstance);
+        if (!credential)
           throw new EpEnvelopeError("failed-precondition", `${command}: this agent's bearer comes from its host, which issues no manager-call bearer, so manager operations are unavailable`, undefined, "not-executed");
-        const bearerArgv = [...bearerCmd, "--manager-call", "--manager-instance", ownerInstance!];
-        const bearer = (signal?: AbortSignal) => this.managerCallBearer(bearerArgv, signal).catch((e: unknown) => {
-          if (e instanceof Error && e.message.startsWith("agent-bearer: exchange refused:"))
+        const bearer = (signal?: AbortSignal) => credential.bearer(signal).catch((e: unknown) => {
+          if (user.bearerCmd && e instanceof Error && e.message.startsWith("agent-bearer: exchange refused:"))
             throw new EpEnvelopeError("permission-denied", e.message, undefined, "not-executed");
           throw e;
         });
-        dropBearer = () => { this.managerCalls.dropBearer(bearerArgv); };
+        dropBearer = credential.drop;
         const { instanceId: _instanceId, classInstanceId: _classInstanceId, follow: _follow, ...invokeOpts } = opts;
         reply = await invokeUserManager({ ...this.config, managerInstanceId: ownerInstance }, bearer, command, args, invokeOpts);
       } else {

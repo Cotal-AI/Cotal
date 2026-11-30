@@ -60,7 +60,7 @@ export interface GatewayConnection {
   readonly id: string;
   readonly agent: MeshAgent;
   readonly config: AgentConfig;
-  /** The tools this connection may call, when its host grants it more than {@link GATEWAY_TOOLS}.
+  /** The tools this connection may call. Defaults to {@link GATEWAY_TOOLS}.
    *  Only tools the embedder registers count (see {@link GatewayOptions.tools}). */
   readonly tools?: ReadonlySet<string>;
 }
@@ -99,9 +99,8 @@ export interface GatewayHost {
   participate?(account: string, connection: GatewayConnection): Promise<NativeTurnParticipationLease>;
 }
 
-/** The mesh tools a remote conversation may call. Process and seat authority (spawn, despawn,
- *  persona, run, yield, reconnect) belongs to a supervised local seat and is not offered here; a
- *  native embedder may offer part of it per connection with {@link NATIVE_GATEWAY_TOOLS}. */
+/** The mesh tools a remote conversation may call by default. An embedder may explicitly offer
+ *  more per connection, within {@link NATIVE_GATEWAY_TOOLS}. */
 export const GATEWAY_TOOLS: ReadonlySet<string> = new Set([
   "cotal_orientation",
   "cotal_connection_status",
@@ -119,7 +118,7 @@ export const GATEWAY_TOOLS: ReadonlySet<string> = new Set([
   "cotal_leave",
 ]);
 
-/** What a native embedder may register beyond {@link GATEWAY_TOOLS}: process, workflow and
+/** What an embedder may register beyond {@link GATEWAY_TOOLS}: process, workflow and
  *  reconnect tools. A connection calls one only when its host lists it in
  *  {@link GatewayConnection.tools}, and the manager or endpoint that serves the call still decides
  *  it from the connection's own grant. `cotal_yield` is not here: a conversation is not a managed
@@ -136,13 +135,13 @@ export const NATIVE_GATEWAY_TOOLS: ReadonlySet<string> = new Set([
   "cotal_reconnect",
 ]);
 
-const READ_ONLY = { readOnlyHint: true, destructiveHint: false };
-const ADDITIVE = { readOnlyHint: false, destructiveHint: false };
-const UPDATING = { readOnlyHint: false, destructiveHint: true };
+const READ_ONLY = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
+const ADDITIVE = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
+const UPDATING = { readOnlyHint: false, destructiveHint: true, openWorldHint: false };
 
 // Inbox and wait consume messages, and anycast can cancel a request. Status can change attention,
 // and disconnect, leave and channel mode can remove a connection or subscription. None of those are
-// read-only queries.
+// read-only queries. Sends cannot be recalled, and spawn starts a process on the person's behalf.
 const GATEWAY_ANNOTATIONS: Readonly<Record<string, ToolAnnotations>> = {
   cotal_connect: ADDITIVE,
   cotal_disconnect: UPDATING,
@@ -152,8 +151,8 @@ const GATEWAY_ANNOTATIONS: Readonly<Record<string, ToolAnnotations>> = {
   cotal_roster: READ_ONLY,
   cotal_docs: READ_ONLY,
   cotal_inbox: UPDATING,
-  cotal_send: ADDITIVE,
-  cotal_dm: ADDITIVE,
+  cotal_send: UPDATING,
+  cotal_dm: UPDATING,
   cotal_anycast: UPDATING,
   cotal_status: UPDATING,
   cotal_channel_info: READ_ONLY,
@@ -161,7 +160,7 @@ const GATEWAY_ANNOTATIONS: Readonly<Record<string, ToolAnnotations>> = {
   cotal_channel_mode: UPDATING,
   cotal_join: ADDITIVE,
   cotal_leave: UPDATING,
-  cotal_spawn: ADDITIVE,
+  cotal_spawn: UPDATING,
   cotal_persona: UPDATING,
   cotal_personas: READ_ONLY,
   cotal_despawn: UPDATING,
@@ -779,17 +778,19 @@ export function registerCotalGatewayTools(
 /** How a conversation hears messages when nothing can wake it: the last part of
  *  {@link GATEWAY_INSTRUCTIONS}. */
 export const GATEWAY_LISTENING =
-  "Messages reach you only when you call a tool: to listen, call cotal_wait, which returns as soon as a " +
-  "message arrives. When the person asks you to stay on Cotal or keep listening, call cotal_wait again each " +
-  "time it returns and handle each message as it arrives, until they ask you to stop.";
+  "Without automatic delivery, messages reach you only when you call a tool. When asked to listen, call " +
+  "`cotal_wait`, which returns as soon as a message arrives. If asked to keep listening or stay on Cotal, " +
+  "call it again each time it returns and handle each message as it arrives, until the person asks you to stop.";
 
 /** How a conversation joins and names its connection: the first part of {@link GATEWAY_INSTRUCTIONS}. */
 export const GATEWAY_CONNECTING =
-  "Cotal connects this conversation to the person's Cotal space after they approve its permissions. " +
-  "Call cotal_connect with a short name. If approval is pending, show the person its link and wait for " +
-  "their decision; do not approve for them or poll. Then resume the same request as directed. Only a " +
-  "successful connection returns connection_id, required on every other cotal tool call. Each conversation " +
-  "needs its own connection. Never reuse another conversation's connection_id or approval_id.";
+  "Cotal connects this chat to the person's agents. Use the Cotal tools, never the `cotal` command line. " +
+  "If not connected, call `cotal_connect` first with a short name on the server for the intended mesh. " +
+  "If approval is pending, show the approval link and wait for the person's decision. Never approve for them or poll. " +
+  'For "who is here", call `cotal_roster` after connecting. Call `cotal_wait` only when asked to listen. ' +
+  "After approval, resume the same request as directed. Only a successful connection returns `connection_id`, " +
+  "required on every other Cotal tool call. Each conversation needs its own connection. Never reuse another " +
+  "conversation's `connection_id` or `approval_id`.";
 
 /** The server instructions {@link handleGatewayRequest} sends when the embedder gives none. */
 export const GATEWAY_INSTRUCTIONS = `${GATEWAY_CONNECTING} ${GATEWAY_LISTENING}`;
@@ -827,6 +828,8 @@ export interface GatewayRequest {
   instructions?: string;
   /** See {@link GatewayOptions.connectContext}. */
   connectContext?: boolean;
+  /** See {@link GatewayOptions.tools}. */
+  tools?: ReadonlySet<string>;
   /** See {@link GatewayOptions.approvalResume}. */
   approvalResume?: boolean;
   /** See {@link GatewayOptions.selection}. */
@@ -865,7 +868,10 @@ export async function handleGatewayRequest(host: GatewayHost, r: GatewayRequest)
   const server = new McpServer({ name: "cotal", version: DOCS_VERSION }, { instructions: r.instructions ?? GATEWAY_INSTRUCTIONS });
   const approvalHoldSeconds = r.approvalHoldSeconds
     ?? (r.approvalResume ? Math.max(0, (r.waitSeconds ?? GATEWAY_WAIT_SECONDS) - APPROVAL_SETTLE_SECONDS) : 0);
-  registerCotalGatewayTools(server, host, r.source, { approvalResume: r.approvalResume, selection: r.selection, space: r.space, approvalHoldSeconds, ...(r.waitSeconds === undefined ? {} : { waitSeconds: r.waitSeconds }) });
+  registerCotalGatewayTools(server, host, r.source, {
+    approvalResume: r.approvalResume, selection: r.selection, space: r.space, approvalHoldSeconds, tools: r.tools,
+    ...(r.waitSeconds === undefined ? {} : { waitSeconds: r.waitSeconds }),
+  });
   if (r.events) {
     // MCP Events is a draft extension not yet named by the SDK's capability type.
     const capabilities: Parameters<typeof server.server.registerCapabilities>[0] & { events: Record<string, never> } = { events: {} };
