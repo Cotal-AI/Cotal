@@ -17,7 +17,8 @@
  *     are offered and answer; connect names the connection's own access;
  *   - overview stays short with a large roster, leaves directed mail unread in open and focus,
  *     and only an authenticated host viewer can answer without a connection;
- *   - cotal_wait returns a message as soon as it arrives, at once when one is waiting, and after its
+ *   - cotal_wait returns a message as soon as it arrives (from ChatGPT, with the line that ends the
+ *     model's tool run), at once when one is waiting, and after its
  *     bound with none, saying when it could only read the local buffer because the broker is
  *     unreachable; it follows attention, counts a focus @mention that landed between waits,
  *     ignores a run turn the gateway cannot surface, ends when its connection closes, and leaves
@@ -43,7 +44,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { MeshAgent } from "../src/agent.js";
 import type { AgentConfig } from "../src/config.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { ApprovalRequired, GATEWAY_INSTRUCTIONS, GATEWAY_TOOLS, NameTaken, handleGatewayRequest, registerCotalGatewayTools, serveGatewayStdio, type GatewayConnection, type GatewayHost } from "../src/gateway.js";
+import { ApprovalRequired, GATEWAY_INSTRUCTIONS, GATEWAY_TOOLS, NameTaken, WAIT_REPORT_NOW, handleGatewayRequest, registerCotalGatewayTools, serveGatewayStdio, type GatewayConnection, type GatewayHost } from "../src/gateway.js";
 import { DOCS_VERSION } from "../src/docs.js";
 import { REPLY_ETIQUETTE } from "../src/briefing.js";
 import { pickFreePort } from "./_free-port.js";
@@ -721,6 +722,17 @@ try {
   const woke = await listening;
   const wokeMs = Date.now() - started;
   check("a direct message ends the wait and comes back with it", !woke.isError && woke.text.includes("wake-up-listener") && wokeMs < 5000, { woke, wokeMs });
+  check("a wait from a client other than ChatGPT does not tell the model to stop listening", !woke.text.includes(WAIT_REPORT_NOW), woke);
+  // ChatGPT names every tool call's conversation in _meta["openai/session"], and shows a reply only when the tool run ends.
+  const chatGptListening = (async (): Promise<CallResult> => {
+    const r = (await a.callTool({ name: "cotal_wait", arguments: { connection_id: listener }, _meta: { "openai/session": "v1/gateway-smoke" } })) as { content?: { type: string; text?: string }[]; isError?: boolean };
+    return { text: (r.content ?? []).map((c) => c.text ?? "").join("\n"), isError: r.isError === true };
+  })();
+  await sleep(500);
+  await call(a, "cotal_dm", { connection_id: talker, to: "listener", text: "wake-chatgpt-listener" });
+  const chatGptWoke = await chatGptListening;
+  check("a ChatGPT wait woken by a message returns it and ends with the line that ends the run",
+    !chatGptWoke.isError && chatGptWoke.text.includes("wake-chatgpt-listener") && chatGptWoke.text.endsWith(`\n\n${WAIT_REPORT_NOW}`), chatGptWoke);
   const cleared = await call(a, "cotal_inbox", { connection_id: listener, peek: true });
   check("the message the wait returned was cleared", cleared.text.startsWith("Inbox empty"), cleared);
 
