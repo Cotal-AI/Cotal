@@ -204,7 +204,17 @@ const reply = (runtime: string, seq: number, open: PromptSummary[]): PromptsOutp
     f("events", "e", 1, [{ type: "TOOL_CALL_ARGS", toolCallId: "on-events", cotal: { view } }]),
     f("payloads", "e", 2, [args("p1", { view }), args("p2"), args("p3", { view: { kind: "nope", title: "t" } })]),
   ]);
-  check("toolViews keys the payload rail's valid views by call id and skips the rest", JSON.stringify([...views.keys()]) === JSON.stringify(["p1"]), [...views.keys()]);
+  check("toolViews keeps the payload rail's valid views and skips the rest", views.size === 1 && [...views.values()][0]?.title === "Edit a.ts", [...views.keys()]);
+  // Two runs that reuse one call id each keep their own view. Read through the values, so the cell
+  // holds whatever the map's key is.
+  const first = { ...view, title: "First" };
+  const second = { ...view, title: "Second" };
+  const reused = toolViews([
+    { ...f("payloads", "e", 3, [args("call-1", { view: first })]), runId: "run-a" },
+    { ...f("payloads", "e", 4, [args("call-1", { view: second })]), runId: "run-b" },
+  ]);
+  const titles = [...reused.values()].map((v) => v.title).sort();
+  check("two runs that reuse a call id each keep their own view", JSON.stringify(titles) === '["First","Second"]', titles);
 }
 
 finish();
