@@ -22,7 +22,7 @@
   "scripts": {
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.smoke.json",
     "build": "tsc -p tsconfig.json",
-    "test": "tsx smoke/reader.smoke.ts && tsx smoke/session.smoke.ts && tsx smoke/browser-bundle.smoke.ts"
+    "test": "tsx smoke/reader.smoke.ts && tsx smoke/session.smoke.ts && tsx smoke/steer-options.smoke.ts && tsx smoke/browser-bundle.smoke.ts"
   },
   "dependencies": {
     "@cotal-ai/core": "workspace:*"
