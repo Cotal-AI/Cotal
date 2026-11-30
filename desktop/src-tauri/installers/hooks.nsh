@@ -15,6 +15,7 @@ Var CotalSilenced
 Var CotalCopyAttempt
 Var CotalCopyRetry
 Var CotalSkipped
+Var CotalLastCheck
 
 Function CotalSetupMessage
   ClearErrors
@@ -96,18 +97,23 @@ Function CotalDrain
   ${If} $CotalPrepared = 1
     Call CotalClearPhaseResult
     StrCpy $CotalPhase "drain"
-    nsExec::ExecToLog /TIMEOUT=120000 '"$PLUGINSDIR\node.exe" "$PLUGINSDIR\service-update.mjs" drain "$INSTDIR" "$CotalVersion"'
+    DetailPrint "Waiting for Cotal to close before replacing its files."
+    ; Drain's own worst case is 45 s of waiting and a census, then a rollback that can take as long as
+    ; abort's, so it gets abort's bound: the helper is never killed in the middle of a rollback.
+    nsExec::ExecToLog /TIMEOUT=360000 '"$PLUGINSDIR\node.exe" "$PLUGINSDIR\service-update.mjs" drain "$INSTDIR" "$CotalVersion"'
     Pop $CotalCode
     Call CotalHelperExit
     ${If} $CotalCode != "0"
-      ; drain restored the previous service itself, so nothing is left prepared.
+      ; drain restored the previous service when this run prepared it, or left the handover open after
+      ; a recovery, so nothing is left for abort to do here.
       StrCpy $CotalPrepared 0
       Call CotalSetupRefused
     ${EndIf}
   ${EndIf}
   ; A file the copy cannot write must never wait on a dialog in passive or update mode. Silent mode
   ; answers the copy's error box itself: it skips the file and sets the error flag, which
-  ; CotalCopied turns into a refusal, so a skipped file never counts as installed.
+  ; CotalCopied turns into a retry or a refusal, so a skipped file never counts as installed. Silence
+  ; covers every pass of the copy, the app executable included, and ends only when all of it is written.
   StrCpy $CotalSilenced 0
   ${If} $CotalPassiveMode = 1
   ${OrIf} $CotalUpdateMode = 1
@@ -119,12 +125,25 @@ Function CotalDrain
   ClearErrors
 FunctionEnd
 
-; Every file was written, or one was skipped. A skipped file is retried by copying everything again,
-; a few times with a pause, which covers a file another program holds for a moment. If one is still
-; skipped, setup stops with code 25 and does not start the service on a mix of old and new files: the
-; handover stays open, and the app, which is still the previous version because its executable is
-; copied last, offers the same update again.
+; Before each pass of the copy: end this installation's app windows the person opened again since the
+; running-app check (Start menu, a link, sign-in start). They hold the app executable, which is written
+; last. The background service's launcher is never ended; neither is anything else.
+Function CotalCloseReopenedApp
+  ${If} $CotalPrepared = 1
+    nsExec::ExecToLog /TIMEOUT=60000 '"$PLUGINSDIR\node.exe" "$PLUGINSDIR\service-update.mjs" close-app "$INSTDIR" "$CotalVersion"'
+    Pop $0
+  ${EndIf}
+  ClearErrors
+FunctionEnd
+
+; After the runtime pass and after the app executable: a file was skipped, or none was. A skipped file
+; is retried by copying everything again, a few times with a pause, which covers a file another
+; program holds for a moment. If one is still skipped, setup stops with code 25 and does not start the
+; service on a mix of old and new files: the handover stays open, and the app, which is still the
+; previous version because its executable is copied last, offers the same update again.
+; $CotalLastCheck is 1 only after the app executable, the copy's last file, which is when silence ends.
 Function CotalCopied
+  Pop $CotalLastCheck
   ; Testing the error flag clears it, so it is read once.
   StrCpy $CotalCopyRetry 0
   StrCpy $CotalSkipped 0
@@ -143,19 +162,37 @@ Function CotalCopied
     StrCpy $CotalPrepared 0
     CreateDirectory "$LOCALAPPDATA\CotalSetup"
     FileOpen $0 "$LOCALAPPDATA\CotalSetup\result.json" w
-    FileWrite $0 '{$\"schema$\":1,$\"outcome$\":$\"refused$\",$\"code$\":25,$\"message$\":$\"Setup could not replace a file and stopped partway. Run the installer again to finish.$\",$\"activeAgents$\":0,$\"fromVersion$\":null,$\"toVersion$\":$\"$CotalVersion$\",$\"phase$\":$\"copy$\"}'
+    FileWrite $0 '{$\"schema$\":1,$\"outcome$\":$\"refused$\",$\"code$\":25,$\"message$\":$\"Setup could not replace a file and stopped partway. Cotal opens so you can finish the update.$\",$\"activeAgents$\":0,$\"fromVersion$\":null,$\"toVersion$\":$\"$CotalVersion$\",$\"phase$\":$\"copy$\"}'
     FileClose $0
     FileOpen $0 "$LOCALAPPDATA\CotalSetup\message.txt" w
-    FileWrite $0 "Setup could not replace a file and stopped partway. Run the installer again to finish.$\r$\n"
+    FileWrite $0 "Setup could not replace a file and stopped partway. Cotal opens so you can finish the update.$\r$\n"
     FileClose $0
-    ; Relaunches the app in update mode, so it opens on the interrupted setup and its one button.
     StrCpy $CotalCode "25"
-    Call CotalSetupRefused
+    Call CotalStoppedPartway
   ${EndIf}
-  ${If} $CotalSilenced = 1
+  ${If} $CotalLastCheck = 1
+  ${AndIf} $CotalSilenced = 1
     SetSilent normal
     StrCpy $CotalSilenced 0
   ${EndIf}
+FunctionEnd
+
+; Code 25 leaves the background service off until the update is finished, so the app always opens to
+; say so, even after an automatic update, which otherwise relaunches it hidden. A manual run that is
+; not silent also says why the window closes.
+Function CotalStoppedPartway
+  Call CotalSetupMessage
+  DetailPrint "$CotalMessage"
+  SetErrorLevel 25
+  ${If} ${FileExists} "$INSTDIR\cotal-desktop.exe"
+    nsis_tauri_utils::RunAsUser "$INSTDIR\cotal-desktop.exe" ""
+  ${EndIf}
+  ${If} $CotalUpdateMode <> 1
+  ${AndIf} $CotalSilenced <> 1
+  ${AndIfNot} ${Silent}
+    MessageBox MB_ICONSTOP|MB_OK "$CotalMessage"
+  ${EndIf}
+  Quit
 FunctionEnd
 
 !macro NSIS_HOOK_PREINSTALL

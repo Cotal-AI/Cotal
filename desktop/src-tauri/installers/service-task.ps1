@@ -92,7 +92,7 @@ try {
     foreach ($file in (Get-ChildItem -LiteralPath $root -Recurse -File -Filter '*.exe')) {
       $null = $exeSet.Add([string]$file.Name)
     }
-    $rows = @(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,ExecutablePath,Name,CreationDate)
+    $rows = @(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,ExecutablePath,Name,CreationDate,CommandLine)
     $savedCurrentDir = [Environment]::CurrentDirectory
     try {
       [Environment]::CurrentDirectory = $PSHOME
@@ -228,7 +228,9 @@ public static class CensusProcess {
         }
         $birth = $creationTime.ToString()
         if ($finalImagePath.StartsWith($finalRoot+'\',[StringComparison]::OrdinalIgnoreCase)) {
-          $owned += @{ pid=[int]$row.ProcessId; parentPid=[int]$row.ParentProcessId; name=[string]$row.Name; path=($root + $finalImagePath.Substring($finalRoot.Length)); birth=$birth }
+          # The service launcher is the installed app started with its --daemon argument; setup never ends it.
+          $daemonLauncher = [bool]([string]$row.CommandLine -match '(^|\s)--daemon(\s|$)')
+          $owned += @{ pid=[int]$row.ProcessId; parentPid=[int]$row.ParentProcessId; name=[string]$row.Name; path=($root + $finalImagePath.Substring($finalRoot.Length)); birth=$birth; daemon=$daemonLauncher }
         }
       } finally {
         [CensusProcess]::CloseHandle($handle) | Out-Null
@@ -290,6 +292,9 @@ public static class CensusProcess {
     } else {
       if ($state.installed -and (!$owned -or $owned.foreign -or $owned.receiptDigest -cne $state.receiptDigest)) { throw 'The owned task changed during interrupted setup.' }
       $state.phase='copying'
+      # A recovered handover was not prepared by this run, so drain never rolls it back.
+      $state.PSObject.Properties.Remove('preparedHere')
+      $state.PSObject.Properties.Remove('preparedBy')
       $state.targetVersion=$env:COTAL_SETUP_VERSION
       $state | Add-Member -NotePropertyName skippedProcesses -NotePropertyValue @($scan.skipped) -Force
       $state | Add-Member -NotePropertyName executableNames -NotePropertyValue @($scan.executableNames) -Force

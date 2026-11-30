@@ -6,7 +6,7 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const [mode, rawRoot, targetVersion] = process.argv.slice(2);
-if (process.platform !== 'win32' || !['prepare', 'drain', 'finish', 'abort'].includes(mode) || !rawRoot || !/^\d+\.\d+\.\d+$/.test(targetVersion ?? '')) throw new Error('Unsupported installer service invocation.');
+if (process.platform !== 'win32' || !['prepare', 'drain', 'close-app', 'finish', 'abort'].includes(mode) || !rawRoot || !/^\d+\.\d+\.\d+$/.test(targetVersion ?? '')) throw new Error('Unsupported installer service invocation.');
 const root = resolve(rawRoot);
 for (const key of Object.keys(process.env)) if (key.startsWith('COTAL_')) delete process.env[key];
 process.env.COTAL_SKIP_CONNECTOR_SEED = '1';
@@ -179,6 +179,8 @@ function census(servicePid) {
   // Never the service, its launcher, a Manager, an agent, or anything the service started. Each is
   // recorded by its process lifetime, so drain never mistakes a reused process id for it.
   if (state) state.appBridges = appBridges(rows, launcher?.pid);
+  // The launcher is the one installed cotal-desktop.exe that close-app must never end.
+  if (state && launcher) state.launcher = { pid: launcher.pid, birth: launcher.birth };
 }
 function appBridges(rows, launcherPid) {
   const desktop = join(root, 'cotal-desktop.exe').toLowerCase();
@@ -186,13 +188,29 @@ function appBridges(rows, launcherPid) {
   const apps = new Set(rows.filter(row => row.path.toLowerCase() === desktop && row.pid !== launcherPid).map(row => row.pid));
   return rows.filter(row => row.path.toLowerCase() === node && apps.has(row.parentPid)).map(({ pid, birth }) => ({ pid, birth }));
 }
+/** The installed app windows the person opened after the running-app check: every installed
+ *  cotal-desktop.exe except the background service's launcher, which prepare recorded by lifetime. The
+ *  running-app check already ends these at its start; setup ends any that came back the same way. */
+function reopenedApps(rows, launcher) {
+  const desktop = join(root, 'cotal-desktop.exe').toLowerCase();
+  // A launcher this setup did not identify (no running service when prepare looked) is still never an
+  // app window: the census tells it apart by its parent, the Task Scheduler, never another Cotal process.
+  return rows.filter(row => row.path.toLowerCase() === desktop && !(launcher && row.pid === launcher.pid && row.birth === launcher.birth) && !(row.daemon === true));
+}
+function endReopenedApps(rows) {
+  let ended = 0;
+  for (const row of reopenedApps(rows, state.launcher)) { try { process.kill(row.pid); ended++; } catch { /* It exited, or the next census reports it. */ } }
+  return ended;
+}
 /**
  * Runs after setup has closed the app and before it replaces any file. A bridge the app started can
  * outlive the app (an app from before its bridges joined its job), and a running one keeps the
  * installation's Node and native modules open, so the copy would stop on a file it cannot write.
- * Wait for everything to leave the installation. After the grace period, end the bridges prepare
- * recorded, and only those (same pid, same start time). Refuse only if something still runs from the
- * installation at the limit: a program setup did not record, which is not setup's to end.
+ * Wait for everything to leave the installation. An app window the person opened again is Cotal's own
+ * and is ended at once, so the update completes as it would have before. After the grace period, end
+ * the bridges prepare recorded, and only those (same pid, same start time). Refuse only if something
+ * still runs from the installation at the limit: a program setup did not start and did not record,
+ * such as a cotal command still running in a terminal, which is not setup's to end.
  */
 async function drain() {
   lastStep = 'drain';
@@ -204,7 +222,8 @@ async function drain() {
   for (;;) {
     const scan = task('census');
     if (!Array.isArray(scan?.processes)) throw new Error('The owned task returned an invalid census response.');
-    const running = scan.processes.filter(row => row.pid !== process.pid);
+    let running = scan.processes.filter(row => row.pid !== process.pid);
+    if (endReopenedApps(running)) running = running.filter(row => !reopenedApps([row], state.launcher).length);
     if (running.length === 0) return;
     const elapsed = Date.now() - started;
     if (!ended && elapsed >= DRAIN_GRACE_MS) {
@@ -222,7 +241,14 @@ async function drain() {
 }
 const DRAIN_GRACE_MS = 15_000;
 const DRAIN_LIMIT_MS = 45_000;
-async function finish(rollback = false) {
+/** What the rollback after a drain refusal actually confirmed, in one sentence for the result. */
+function rollbackSentence(result) {
+  if (result === 'running') return ' The previous version is still installed and its background service is running again.';
+  if (result === 'unconfirmed') return ' The previous version is still installed. Its background service was started, but did not confirm it was ready.';
+  return ' The previous version is still installed. Its background service was not running before the update, so it was left off.';
+}
+/** `quiet` returns what happened instead of writing a result, for a caller that writes its own. */
+async function finish(rollback = false, quiet = false) {
   lastStep = rollback ? 'rollback' : 'finish';
   state = JSON.parse(readFileSync(stateFile, 'utf8'));
   if (state.schema !== 1 || state.installPath !== root || state.targetVersion !== targetVersion || !['preparing', 'copying', 'ready'].includes(state.phase)) throw new Error('The setup handover is missing, invalid or belongs to another installation. Run the installer again.');
@@ -253,6 +279,7 @@ async function finish(rollback = false) {
         const reply = await modules.client.queryDaemon({ paths: modules.paths, timeoutMs: 1000 });
         if (reply.ok && reply.result.version === version && reply.result.state === 'ready') {
           rmSync(stateFile);
+          if (quiet) return 'running';
           outcome(0, rollback ? 'Setup cancelled. The previous background service is running.' : `Cotal ${version} is installed and its background service is running.`, rollback ? 'cancelled' : 'updated');
           return;
         }
@@ -261,22 +288,41 @@ async function finish(rollback = false) {
       }
       await delay(500);
     } while (Date.now() < deadline);
+    if (quiet) { rmSync(stateFile); return 'unconfirmed'; }
     rmSync(stateFile);
     outcome(23, `Cotal ${version} is installed and service startup was requested, but readiness was not confirmed within 60 seconds. Check cotal daemon status.`, 'started-unconfirmed');
     return;
   }
   rmSync(stateFile);
+  if (quiet) return 'off';
   outcome(0, state.recoveryMessage ?? (state.foreign ? `Cotal ${version} is installed. The service from another installation was left unchanged.` : state.installed ? `Cotal ${version} is installed. The background service remains stopped.` : `Cotal ${version} is installed. No background service was installed.`));
 }
 try {
   if (mode === 'drain') {
     try { await drain(); process.stdout.write('Nothing runs from this installation. Setup can replace the files.\n'); }
     catch (error) {
-      // No file has been replaced yet, so the previous service is restored exactly as abort restores it.
-      let recovery = ' The previous version is still installed and its background service is running.';
-      try { await finish(true); } catch (rollback) { recovery = ` Recovery was not confirmed: ${rollback.message}. Run the installer again.`; }
-      outcome(error.code === 'STILL_RUNNING' ? 24 : 21, `${error.message} No files were replaced.${recovery}`, 'refused');
+      const code = error.code === 'STILL_RUNNING' ? 24 : 21;
+      if (state?.preparedHere !== true || state.preparedBy !== process.ppid) {
+        // A recovered handover: earlier files may already be the new version, so restarting the previous
+        // service could run it on a mix. Leave the handover open; the next run of setup finishes it.
+        outcome(code, `${error.message} No files were replaced by this run. The background service stays off until setup finishes, so run the update again once that program has closed.`, 'refused');
+      } else {
+        // This run prepared the handover and has replaced no file yet, so restoring the previous service
+        // is exactly what abort would do. The message says only what the rollback confirmed.
+        let recovery;
+        try { recovery = rollbackSentence(await finish(true, true)); }
+        catch (rollback) { recovery = ` Restoring the previous background service was not confirmed: ${rollback.message}. Run the installer again.`; }
+        outcome(code, `${error.message} No files were replaced.${recovery}`, 'refused');
+      }
     }
+  } else if (mode === 'close-app') {
+    // Ends installed app windows opened again during the copy; never the launcher, never anything else.
+    state = JSON.parse(readFileSync(stateFile, 'utf8'));
+    if (state.schema !== 1 || state.installPath !== root || state.phase !== 'copying') throw new Error('The setup handover is missing or not copying.');
+    const scan = task('census');
+    if (!Array.isArray(scan?.processes)) throw new Error('The owned task returned an invalid census response.');
+    const ended = endReopenedApps(scan.processes);
+    if (ended) { await delay(1000); process.stdout.write(`Closed ${ended} Cotal window(s) opened during the update.\n`); }
   } else if (mode === 'finish' || mode === 'abort') {
     if (mode === 'abort' && !existsSync(stateFile)) { outcome(0, 'Setup cancelled. No service state changed.', 'cancelled'); }
     else await finish(mode === 'abort');
@@ -319,6 +365,10 @@ try {
       }
     } else census();
     state.phase = 'copying';
+    // Drain may roll back only a handover this setup process prepared and has not copied over. Recovery
+    // rewrites the handover without this mark, and a later setup run has another process id.
+    state.preparedHere = true;
+    state.preparedBy = process.ppid;
     write(stateFile, state);
     process.stdout.write('Background service prepared. Setup can replace the files.\n');
   }

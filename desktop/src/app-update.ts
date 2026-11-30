@@ -21,10 +21,16 @@ export interface AppUpdateReceipt {
   reason?: string;
 }
 
-/** Setup refused because programs from this installation were still running when it was ready to
- *  replace files. Nothing changed and the previous version runs, so the update can simply run again. */
+/** Setup found a program from this installation still running that it neither started nor may end, such
+ *  as a cotal command left running in a terminal: code 24 once the wait ran out, or code 21 when setup
+ *  is run again while that program still runs. The previous version keeps running. The one fix is to
+ *  close that program, then run the update again. */
 export function updateStillClosing(receipt: AppUpdateReceipt | undefined): boolean {
-  return receipt?.phase === "failed" && /^Setup code 24:/.test(receipt.reason ?? "");
+  return receipt?.phase === "failed" && /^Setup code (24|21: Close programs using this installation)/.test(receipt.reason ?? "");
+}
+/** Whether the rollback after code 24 confirmed that nothing changed. */
+function rollbackConfirmed(receipt: AppUpdateReceipt): boolean {
+  return /background service is running again|was not running before the update/.test(receipt.reason ?? "") || /^Setup code 21:/.test(receipt.reason ?? "");
 }
 
 /** Setup stopped partway through replacing files. Its executable is written last, so this app is still
@@ -57,7 +63,7 @@ export function stoppedPartwayRecovery(receipt: AppUpdateReceipt | undefined, up
 export function appliedUpdateSummary(receipt: AppUpdateReceipt | undefined, appVersion: string | undefined, status: Record<string, unknown> | undefined): string | undefined {
   if (!receipt) return undefined;
   // The helper's own message names processes, which belong in Details, not on this row (rule 0).
-  if (updateStillClosing(receipt)) return `Cotal ${receipt.target} wasn't installed because Cotal was still closing. Nothing changed. Choose Try again.`;
+  if (updateStillClosing(receipt)) return `Cotal ${receipt.target} wasn't installed because a Cotal command or program is still running from this installation.${rollbackConfirmed(receipt) ? " Nothing changed." : ""} Close it, then choose Try again.`;
   if (updateStoppedPartway(receipt)) return `Cotal ${receipt.target} stopped partway through installing, so its background service is off. Choose Install again to finish.`;
   if (receipt.phase === "failed") return `Desktop update failed: ${receipt.reason ?? "Installation did not complete"}. Run the installer or try again.`;
   if (appVersion !== receipt.target) return `Cotal ${receipt.target} has not been confirmed. Run the installer or check again.`;

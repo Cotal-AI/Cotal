@@ -318,6 +318,9 @@ mod configured {
         let saved = state.receipt.lock().map_err(|_| "Desktop update result is unavailable.")?;
         let version = app.package_info().version.to_string();
         match saved.as_ref() {
+            // Setup stopped partway: the background service stays off until the update finishes, so the
+            // window always opens to say so and offer the fix, even after an automatic update.
+            Some(Ok(receipt)) if receipt.phase == "failed" && crate::update_receipt::stopped_partway(receipt) => Ok(Some(true)),
             Some(Ok(receipt)) if receipt.relaunch_pending && (receipt.target == version || (cfg!(target_os = "windows") && receipt.phase == "failed" && receipt.from == version)) => Ok(Some(receipt.reopen)),
             _ => Ok(None),
         }

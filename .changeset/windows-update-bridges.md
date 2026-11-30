@@ -2,4 +2,4 @@
 "cotal-ai": patch
 ---
 
-On Windows, the app's own update no longer stops on a dialog. Closing the app now also ends the background helpers it started, and setup waits for anything still running from Cotal before it replaces files. If something setup didn't start is still running from Cotal at that point, setup changes nothing and the app offers Try again. If a file still can't be replaced after a few retries, setup stops instead of skipping it. The app is replaced last, so it can offer Install again to finish the update.
+On Windows, the app's own update no longer stops on a dialog. Closing the app now ends the background helpers it started, and setup closes any Cotal window reopened during the update before it replaces files. If a Cotal command is still running from the installation, setup changes nothing and the app asks you to close it, then Try again. If a file still can't be replaced after a few retries, setup stops instead of skipping it, the app opens on its own, and it finishes the update by itself once, or with Install again.

@@ -55,6 +55,12 @@ pub fn clear_failed(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Setup stopped partway through replacing files (code 25): the background service is off until the
+/// update is finished, so the app must never stay hidden in this state.
+pub fn stopped_partway(receipt: &Receipt) -> bool {
+    receipt.reason.as_deref().is_some_and(|reason| reason.starts_with("Setup code 25:"))
+}
+
 /// Reconciles an out-of-process Windows NSIS setup result with the pending session receipt.
 pub fn reconcile_setup(mut receipt: Receipt, app_version: &str, setup_result: Result<Option<&serde_json::Value>, &str>) -> (Receipt, Option<String>) {
     if receipt.phase != "installing" { return (receipt, None); }

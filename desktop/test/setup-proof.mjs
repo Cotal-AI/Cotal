@@ -18,11 +18,18 @@ const baseCandidate = process.env.COTAL_SETUP_CANDIDATE;
 // app-update-bridge is app-update-mode with an outlived app bridge, the shape a real app update meets.
 // drain-unrelated is the same update with a program setup never recorded, started from the installed Node
 // after prepare: drain must leave it alone and refuse with code 24, the one way that code is reached.
-const updateMode = ['app-update-mode', 'app-update-bridge', 'drain-unrelated'].includes(cell);
-const nextHop = ['installed-candidate-to-next', 'app-installed', 'app-update-mode', 'app-update-bridge', 'drain-unrelated'].includes(cell);
-const appInstalled = ['app-installed', 'app-update-mode', 'app-update-bridge', 'drain-unrelated', 'app-installed-0.164.9', 'app-installed-latest'].includes(cell);
+// drain-reopen opens the app again while setup waits, which setup ends and completes (main completes it too).
+// copy-exe-held and copy-held hold a file open across the copy: the app executable (B1, no dialog may
+// appear) and a runtime file (code 25 is reached, the service stays off, and the app opens to say so).
+const holdCells = ['copy-exe-held', 'copy-held', 'recover-drain-unrelated'];
+// recover-drain-unrelated first stops a copy partway (code 25), then runs the update again while a program
+// setup never recorded runs from the installation: drain must refuse without restarting the previous
+// service on the partly replaced files, and leave the handover open (B5).
+const updateMode = ['app-update-mode', 'app-update-bridge', 'drain-unrelated', 'drain-reopen', ...holdCells].includes(cell);
+const nextHop = ['installed-candidate-to-next', 'app-installed', 'app-update-mode', 'app-update-bridge', 'drain-unrelated', 'drain-reopen', ...holdCells].includes(cell);
+const appInstalled = ['app-installed', 'app-update-mode', 'app-update-bridge', 'drain-unrelated', 'drain-reopen', ...holdCells, 'app-installed-0.164.9', 'app-installed-latest'].includes(cell);
 const candidateNextChecks = ['installed-candidate-to-next', 'app-installed', 'app-update-mode', 'app-update-bridge', 'app-installed-0.164.9', 'app-installed-latest'].includes(cell);
-let unrelated;
+let unrelated, reopened, holder;
 const expectedVersion = nextHop ? nextVersion : candidateVersion;
 const candidate = nextHop ? process.env.COTAL_SETUP_NEXT : baseCandidate;
 assert.ok(candidate && existsSync(candidate));
@@ -721,6 +728,40 @@ try {
           }
         })();
       }
+      if (cell === 'drain-reopen') {
+        // Reopen the installed app once setup has prepared, as the Start menu or a link would.
+        const started = Date.now();
+        void (async () => {
+          while (Date.now() - started < 120_000 && !reopened) {
+            if (existsSync(join(setupHome, 'service-update.json')) && JSON.parse(readText(join(setupHome, 'service-update.json'))).phase === 'copying') {
+              reopened = spawn(join(root, 'cotal-desktop.exe'), [], { env, stdio: 'ignore', windowsHide: false });
+              report.reopened = { pid: reopened.pid, startedAt: new Date().toISOString() };
+              reopened.once('exit', (code, signal) => { report.reopened.exitedAt = new Date().toISOString(); report.reopened.code = code; report.reopened.signal = signal; save(); });
+              save();
+              return;
+            }
+            await delay(100);
+          }
+        })();
+      }
+      if (holdCells.includes(cell)) {
+        // Open the file with no sharing once drain is done (the copy is next), and keep it open for 60 s:
+        // longer than every retry together, so setup must stop without a dialog. Logged for the report.
+        const target = cell === 'copy-exe-held' ? join(root, 'cotal-desktop.exe') : join(runtime, 'package.json');
+        const script = `$f=[IO.File]::Open('${target.replaceAll("'", "''")}','Open','Read','None'); Start-Sleep -Seconds 60; $f.Close()`;
+        const started = Date.now();
+        void (async () => {
+          while (Date.now() - started < 120_000 && !holder) {
+            if (existsSync(join(setupHome, 'helper.log')) && readText(join(setupHome, 'helper.log')).includes('"mode":"drain","code":0')) {
+              holder = spawn(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], { env, windowsHide: true, stdio: 'ignore' });
+              report.holder = { file: target, pid: holder.pid, startedAt: new Date().toISOString() };
+              save();
+              return;
+            }
+            await delay(50);
+          }
+        })();
+      }
       result = await runUpdateModeSetup(candidate, app);
     } else result = await runUser(candidate, ['/S'], 420_000);
     if (stopExternalSpawner) stopExternalSpawner();
@@ -759,13 +800,51 @@ try {
       const startMenu = JSON.parse((await required(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', "@(Get-ChildItem -LiteralPath ([Environment]::GetFolderPath('Programs')) -Recurse -Filter 'Cotal.lnk' -ErrorAction SilentlyContinue).Count | ConvertTo-Json"])).stdout.trim());
       check('The Start menu shortcut is still created', startMenu >= 1);
     }
+    if (cell === 'drain-reopen') {
+      check('The app was reopened while setup prepared', report.reopened?.pid !== undefined);
+      check('Setup ended the reopened app window and completed', report.reopened?.exitedAt !== undefined && result.code === 0 && diagnostic?.code === 0);
+    }
+    if (holdCells.includes(cell)) {
+      check('A file was held open across the copy', report.holder?.pid !== undefined);
+      // runUpdateModeSetup fails at its 360 s bound if setup waits on a box, so reaching here is the proof;
+      // this also records that no setup window is left open.
+      const windows = await required(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `@(Get-Process | Where-Object { $_.MainWindowTitle -like '*Setup*' } | ForEach-Object { $_.MainWindowTitle }) | ConvertTo-Json -Compress`]);
+      report.setupWindowsAfter = windows.stdout.trim();
+      check('Setup ended on its own, with no setup window left waiting', report.setupWindowsAfter === '' || report.setupWindowsAfter === '[]' || report.setupWindowsAfter === 'null');
+      check('Setup stopped partway with code 25', result.code === 25 && diagnostic?.code === 25);
+      const opened = await pollRelaunchedApp(report.appUpdateModeBefore.pid, report.appUpdateModeBefore.birth, 30_000);
+      report.stoppedRelaunch = opened;
+      check('The app opened visibly after code 25, not in the background', opened.appInstances.length === 1 && !opened.appInstances[0]?.commandLine?.includes('--background'));
+      const handover = existsSync(join(setupHome, 'service-update.json')) ? JSON.parse(readText(join(setupHome, 'service-update.json'))) : null;
+      check('The handover stays open for the next run to finish', handover?.phase === 'copying');
+      check('The background service was not started on a partial install', !(await daemon('status')).stdout.includes('"state":"ready"'));
+    }
     if (cell === 'drain-unrelated') {
       check('The unrelated program started after prepare, from the installed Node', report.unrelated?.pid !== undefined);
+      // Every shipped file is still the previous version's, byte for byte.
+      compare(before, inventory());
       check('Setup refused with code 24 and replaced nothing', result.code === 24 && diagnostic?.code === 24 && diagnostic.message.includes(`node.exe (${unrelated?.pid})`) && diagnostic.message.includes('No files were replaced'));
       check('Drain left the unrelated program running', unrelated?.exitCode === null && unrelated?.signalCode === null);
       check('The installed version is still the previous one', JSON.parse(readText(join(runtime, 'package.json'))).version === sourceVersion);
       const restored = await ready(sourceVersion);
       check('The previous background service is running again', restored.version === sourceVersion);
+    } else if (cell === 'recover-drain-unrelated') {
+      await delay(65_000); // let the holder from the first run end, so only the recorded-less program remains
+      const again = spawn(node, ['-e', 'setInterval(()=>{},1000)'], { env, windowsHide: true, stdio: 'ignore' });
+      report.unrelatedOnRecover = { pid: again.pid };
+      try {
+        const second = await runUser(candidate, ['/P', '/UPDATE'], 420_000);
+        report.recoverRun = second;
+        const recovered = existsSync(join(setupHome, 'result.json')) ? JSON.parse(readText(join(setupHome, 'result.json'))) : null;
+        report.recoverDiagnostic = recovered;
+        check('The recovered run refused with code 24', second.code === 24 && recovered?.code === 24);
+        check('The recovered run did not restart the previous service on a partly replaced install', !(await daemon('status')).stdout.includes('"state":"ready"'));
+        const open = existsSync(join(setupHome, 'service-update.json')) ? JSON.parse(readText(join(setupHome, 'service-update.json'))) : null;
+        check('The handover stays open for a later run to finish', open?.phase === 'copying');
+        check('The unrelated program was left running', again.exitCode === null);
+      } finally { if (again.exitCode === null) { const ended = new Promise(resolve => again.once('exit', resolve)); again.kill(); await ended; } }
+    } else if (holdCells.includes(cell)) {
+      // Checked above: code 25, no window left waiting, the app opened, the handover open, the service off.
     } else if (['occupied', 'occupied-ui', 'locker', 'locker-filtered', 'locker-short', 'early', 'cannot-start'].includes(cell)) {
       check('Setup refuses before replacing files', result.code !== 0);
       compare(before, inventory());
@@ -923,6 +1002,8 @@ finally {
   if (app?.exitCode === null) { const ended = new Promise(resolve => app.once('exit', resolve)); app.kill(); await ended; }
   if (bridge?.timer) clearInterval(bridge.timer);
   if (unrelated?.exitCode === null) { const ended = new Promise(resolve => unrelated.once('exit', resolve)); unrelated.kill(); await ended; }
+  if (holder?.exitCode === null) { const ended = new Promise(resolve => holder.once('exit', resolve)); holder.kill(); await ended; }
+  if (reopened?.exitCode === null) { const ended = new Promise(resolve => reopened.once('exit', resolve)); reopened.kill(); await ended; }
   if (updateMode) {
     await run(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `Get-CimInstance Win32_Process -Filter "Name = 'cotal-desktop.exe'" | Where-Object { $_.CommandLine -notlike '*--daemon*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`], 15_000);
   }

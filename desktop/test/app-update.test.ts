@@ -50,15 +50,27 @@ test("Updated requires target service, readable agents and ready Manager invento
   assert.match(appliedUpdateSummary({ ...receipt, phase: "failed", reason: "Permission denied" }, "0.164.8", ready)!, /Permission denied/);
 });
 
-test("setup finding Cotal still closing says nothing changed and offers one Try again", () => {
-  const receipt: AppUpdateReceipt = { schema: 1, from: "0.164.8", target: "0.164.9", phase: "failed", reopen: false, reason: "Setup code 24: Programs from this installation were still running when setup was ready to replace its files: node.exe (5724). No files were replaced. The previous version is still installed and its background service is running." };
+test("a program still running from the installation is named as the thing to close, with one Try again", () => {
+  const receipt: AppUpdateReceipt = { schema: 1, from: "0.164.8", target: "0.164.9", phase: "failed", reopen: false, reason: "Setup code 24: Programs from this installation were still running when setup was ready to replace its files: node.exe (5724). No files were replaced. The previous version is still installed and its background service is running again." };
   assert.equal(updateStillClosing(receipt), true);
   const row = appliedUpdateSummary(receipt, "0.164.8", undefined)!;
-  assert.equal(row, "Cotal 0.164.9 wasn't installed because Cotal was still closing. Nothing changed. Choose Try again.");
+  assert.equal(row, "Cotal 0.164.9 wasn't installed because a Cotal command or program is still running from this installation. Nothing changed. Close it, then choose Try again.");
   // Rule 0: the row names no process, file, code or command.
   assert.doesNotMatch(row, /\.exe|setup code|\b24\b|\(\d+\)/i);
   assert.equal(forTerminal(row), false);
-  assert.equal(updateStillClosing({ ...receipt, reason: "Setup code 21: Close programs using this installation before retrying." }), false);
+  // Try again while that program still runs gives prepare's code 21; the row stays the same, with no process id.
+  const again = { ...receipt, reason: "Setup code 21: Close programs using this installation before retrying: node.exe (5724). No files were replaced." };
+  assert.equal(updateStillClosing(again), true);
+  assert.equal(appliedUpdateSummary(again, "0.164.8", undefined), row);
+  // "Nothing changed" only when the rollback confirmed it.
+  for (const reason of [
+    "Setup code 24: x. No files were replaced. The previous version is still installed. Its background service was started, but did not confirm it was ready.",
+    "Setup code 24: x. No files were replaced. Restoring the previous background service was not confirmed: denied. Run the installer again.",
+    "Setup code 24: x. No files were replaced by this run. The background service stays off until setup finishes, so run the update again once that program has closed.",
+  ]) assert.doesNotMatch(appliedUpdateSummary({ ...receipt, reason }, "0.164.8", undefined)!, /Nothing changed/);
+  assert.match(appliedUpdateSummary({ ...receipt, reason: "Setup code 24: x. No files were replaced. The previous version is still installed. Its background service was not running before the update, so it was left off." }, "0.164.8", undefined)!, /Nothing changed/);
+  // Other code-21 refusals keep their own row.
+  assert.equal(updateStillClosing({ ...receipt, reason: "Setup code 21: Another Cotal setup is running. Wait for it to finish, then retry." }), false);
   assert.equal(updateStillClosing({ ...receipt, phase: "installed" }), false);
   assert.equal(updateStillClosing(undefined), false);
   const partway = appliedUpdateSummary({ ...receipt, reason: "Setup code 25: Setup could not replace a file and stopped partway. Run the installer again to finish." }, "0.164.8", undefined)!;

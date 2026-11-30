@@ -68,6 +68,13 @@ mod bridge_job {
     }
 }
 
+/// The system this app runs on, from the app itself. The bridge's `about` answers it too, but every bridge
+/// request is refused while setup is incomplete, and the updater, which fixes that state, needs it.
+#[tauri::command]
+fn app_platform() -> &'static str {
+    match std::env::consts::OS { "windows" => "win32", "macos" => "darwin", other => other }
+}
+
 pub(crate) fn stop_watch(app: &AppHandle) {
     if let Ok(mut active) = app.state::<ActiveWatch>().0.lock() {
         if let Some((_, prev)) = active.take() {
@@ -396,6 +403,7 @@ pub fn run() {
         .plugin(autostart.build())
         .invoke_handler(tauri::generate_handler![
             daemon_request,
+            app_platform,
             open_browser,
             set_connection_state,
             first_paint,

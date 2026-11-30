@@ -279,6 +279,7 @@ test('nothing from the installation runs when setup replaces files, and a copy e
   const drain = source.indexOf('Call CotalDrain', install);
   const copying = source.indexOf('StrCpy $CotalCopying 1', install);
   const loop = source.indexOf('cotal_copy:', install);
+  const closeApp = source.indexOf('Call CotalCloseReopenedApp', install);
   const firstResource = source.indexOf('File /a', install);
   const runtimeChecked = source.indexOf('Call CotalCopied', install);
   const appFile = source.indexOf('File "${MAINBINARYSRCPATH}"', install);
@@ -286,7 +287,12 @@ test('nothing from the installation runs when setup replaces files, and a copy e
   const associations = source.indexOf('; Create file associations', install);
   // Drain, then the runtime, then a check, then the app executable last, then a check: a stop partway
   // leaves the previous app in place, which reports the previous version and offers the update again.
-  assert.ok(appCheck > install && drain > appCheck && copying > drain && loop > copying && firstResource > loop && runtimeChecked > source.lastIndexOf('File /a', appFile) && appFile > runtimeChecked && appChecked > appFile && associations > appChecked);
+  assert.ok(appCheck > install && drain > appCheck && copying > drain && loop > copying && closeApp > loop && firstResource > closeApp && runtimeChecked > source.lastIndexOf('File /a', appFile) && appFile > runtimeChecked && appChecked > appFile && associations > appChecked);
+  // B2: every pass, retries included, first ends app windows reopened since the running-app check.
+  assert.equal(source.split('Call CotalCloseReopenedApp').length, 2);
+  // B1: the first check is not the last, so silence stays on for the app executable and for every retry.
+  assert.ok(source.slice(0, runtimeChecked).endsWith('  Push 0\n  '), 'the runtime check is not the last one');
+  assert.ok(source.slice(0, appChecked).endsWith('  Push 1\n  '), 'the check after the app executable is the last one');
   assert.equal(source.split('File "${MAINBINARYSRCPATH}"').length, 2, 'the app executable is written once, after the runtime');
   assert.equal(source.split('Call CotalDrain').length, 2);
   assert.equal(source.split('Call CotalCopied').length, 3);
@@ -306,17 +312,33 @@ test('nothing from the installation runs when setup replaces files, and a copy e
   assert.match(done, /\$\{If\} \$\{Errors\}\n    StrCpy \$CotalSkipped 1\n  \$\{EndIf\}/);
   assert.equal(done.split('${Errors}').length, 2);
   assert.match(done, /\$\{If\} \$CotalSkipped = 1\n  \$\{AndIf\} \$CotalCopyAttempt < 5\n    IntOp \$CotalCopyAttempt \$CotalCopyAttempt \+ 1\n[\s\S]*Sleep 3000\n    StrCpy \$CotalCopyRetry 1\n    Return/);
-  assert.match(done, /\$\{If\} \$CotalSkipped = 1\n    StrCpy \$CotalPrepared 0[\s\S]*\$\\"code\$\\":25[\s\S]*StrCpy \$CotalCode "25"\n    Call CotalSetupRefused\n  \$\{EndIf\}/);
-  assert.ok(done.indexOf('SetSilent normal') > done.indexOf('Call CotalSetupRefused'));
+  assert.match(done, /\$\{If\} \$CotalSkipped = 1\n    StrCpy \$CotalPrepared 0[\s\S]*\$\\"code\$\\":25[\s\S]*StrCpy \$CotalCode "25"\n    Call CotalStoppedPartway\n  \$\{EndIf\}/);
+  // B1: silence ends only after the last check, the one after the app executable.
+  assert.match(done, /^  Pop \$CotalLastCheck$/m);
+  assert.match(done, /\$\{If\} \$CotalLastCheck = 1\n  \$\{AndIf\} \$CotalSilenced = 1\n    SetSilent normal/);
+  assert.equal(done.split('SetSilent').length, 2, 'CotalCopied only ever turns silence off, and only there');
+  // B4: code 25 opens the app visibly, whatever the update was started by, and the manual window says why.
+  const stopped = hooks.slice(hooks.indexOf('Function CotalStoppedPartway'), hooks.indexOf('FunctionEnd', hooks.indexOf('Function CotalStoppedPartway')));
+  assert.match(stopped, /nsis_tauri_utils::RunAsUser "\$INSTDIR\\cotal-desktop\.exe" ""/);
+  assert.doesNotMatch(stopped, /\/ARGS/, 'never relaunched with --background');
+  assert.match(stopped, /MessageBox MB_ICONSTOP\|MB_OK "\$CotalMessage"/);
   assert.doesNotMatch(hooks, /AllowSkipFiles/);
   assert.match(hooks, /\$\{AndIf\} \$CotalCode != "24"/);
   // Drain waits for the app tree prepare recorded, ends only those same lifetimes, and restores the service on refusal.
-  assert.match(helper, /\['prepare', 'drain', 'finish', 'abort'\]/);
+  assert.match(helper, /\['prepare', 'drain', 'close-app', 'finish', 'abort'\]/);
   assert.match(helper, /state\.appBridges = appBridges\(rows, launcher\?\.pid\)/);
   assert.match(helper, /recorded\.get\(row\.pid\) === row\.birth/);
   assert.match(helper, /error\.code === 'STILL_RUNNING' \? 24 : 21/);
-  assert.match(helper, /await finish\(true\)/);
-  assert.ok(Number(/DRAIN_LIMIT_MS = (\d+)_000/.exec(helper)?.[1]) * 1000 + 30_000 < Number(/\/TIMEOUT=(\d+) '"\$PLUGINSDIR\\node\.exe" "\$PLUGINSDIR\\service-update\.mjs" drain/.exec(hooks)?.[1]));
+  // B5: drain rolls back only a handover this same setup process prepared; a recovered one stays open.
+  assert.match(helper, /state\.preparedHere = true;\n    state\.preparedBy = process\.ppid;/);
+  assert.match(helper, /if \(state\?\.preparedHere !== true \|\| state\.preparedBy !== process\.ppid\) \{/);
+  assert.match(readText('service-task.ps1'), /\$state\.phase='copying'\n      # [^\n]*\n      \$state\.PSObject\.Properties\.Remove\('preparedHere'\)/);
+  assert.match(helper, /rollbackSentence\(await finish\(true, true\)\)/);
+  // B6: drain's bound covers its wait, one census pass, and a full rollback (task calls plus readiness).
+  const drainBound = Number(/\/TIMEOUT=(\d+) '"\$PLUGINSDIR\\node\.exe" "\$PLUGINSDIR\\service-update\.mjs" drain/.exec(hooks)?.[1]);
+  const drainLimit = Number(/DRAIN_LIMIT_MS = (\d+)_000/.exec(helper)?.[1]) * 1000;
+  const census = 30_000, rollbackTasks = 3 * 30_000, readiness = 60_000;
+  assert.ok(drainLimit + census + rollbackTasks + readiness < drainBound, `${drainBound} ms covers drain and its rollback`);
 });
 test('the app ends its bridges with it on Windows', () => {
   const app = readText('../src/app.rs');
@@ -356,7 +378,24 @@ test('drain may end only the app window\'s own bridge children, never the servic
   assert.equal(JSON.stringify(appBridges(rows, 20)), JSON.stringify([{ pid: 11, birth: 'bridge-a' }, { pid: 12, birth: 'bridge-b' }]));
   // With no service launcher found, its node.exe is still not a bridge: only children of an app window count.
   assert.equal(JSON.stringify(appBridges(rows.filter(row => row.pid !== 20), undefined).map(row => row.pid)), '[11,12]');
+  // The launcher row present but not identified (no service socket): its node.exe child would then count
+  // as a bridge. That branch refuses before recording whenever a native instance exists, and with none
+  // the service is not running, so no service node can be in the census to be recorded.
+  assert.equal(JSON.stringify(appBridges(rows, undefined).map(row => row.pid)), '[11,12,21]');
+  assert.match(helper, /census\(\);\n        if \(native\.instances !== 0\) throw new Error/);
+  // Reopened app windows: every installed cotal-desktop.exe except the launcher recorded by lifetime.
+  const reopenedStart = helper.indexOf('function reopenedApps(');
+  const reopenedApps = runInNewContext(`${helper.slice(reopenedStart, helper.indexOf('\n}\n', reopenedStart) + 2)}\nreopenedApps;`, { root, join }) as (rows: unknown[], launcher?: { pid: number; birth: string }) => { pid: number }[];
+  assert.equal(JSON.stringify(reopenedApps(rows, { pid: 20, birth: 'launcher' }).map(row => row.pid)), '[10]');
+  // A reused process id with another start time is not the launcher, so it is a window to end.
+  assert.equal(JSON.stringify(reopenedApps(rows, { pid: 20, birth: 'earlier-launcher' }).map(row => row.pid)), '[10,20]');
+  // Unless the census saw its --daemon argument: a launcher setup did not record is never ended either.
+  assert.equal(JSON.stringify(reopenedApps(rows.map(row => row.pid === 20 ? { ...row, daemon: true } : row), undefined).map(row => row.pid)), '[10]');
+  assert.match(readText('service-task.ps1'), /\$daemonLauncher = \[bool\]\(\[string\]\$row\.CommandLine -match '\(\^\|\\s\)--daemon\(\\s\|\$\)'\)/);
+  assert.match(helper, /if \(state && launcher\) state\.launcher = \{ pid: launcher\.pid, birth: launcher\.birth \};/);
   // Drain ends a process only when both its pid and its start time match what prepare recorded.
   assert.match(helper, /if \(recorded\.get\(row\.pid\) === row\.birth\) \{ try \{ process\.kill\(row\.pid\); \}/);
-  assert.equal(helper.split('process.kill(').length, 2, 'drain is the only place setup ends a process');
+  // Setup ends processes in two places only: recorded bridges in drain, and reopened app windows.
+  assert.equal(helper.split('process.kill(').length, 3);
+  assert.match(helper, /for \(const row of reopenedApps\(rows, state\.launcher\)\) \{ try \{ process\.kill\(row\.pid\)/);
 });
