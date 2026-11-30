@@ -17,7 +17,7 @@ import {
   type ConversationSelection, type CotalEndpoint,
 } from "@cotal-ai/core";
 import { recordMesh, type assertUserAuthInfo } from "@cotal-ai/workspace";
-import { grantManagedActor } from "@cotal-ai/auth";
+import { grantManagedActor, loadAuthServiceInfo } from "@cotal-ai/auth";
 import { revokeManagedActorIf, supersedeConversationGrant } from "../src/ledger.js";
 
 type Approved = ConversationSelection;
@@ -30,6 +30,18 @@ export interface LocalIssuer {
   provisioner: CotalEndpoint;
   auth: Parameters<typeof mintCreds>[0];
   servers: string;
+}
+
+async function retirePredecessor(stateDir: string, owner: string, actor: string, lifecycleUid: string): Promise<void> {
+  const service = loadAuthServiceInfo(stateDir);
+  if (!service) throw new Error("fixture auth service did not publish its loopback endpoint");
+  const response = await fetch(`${service.url}/managed-lifecycle/retire`, {
+    method: "POST", headers: { authorization: `Bearer ${service.cap}`, "content-type": "application/json" },
+    body: JSON.stringify({ owner, actor, lifecycleUid }), signal: AbortSignal.timeout(20_000),
+  });
+  const receipt = await response.json() as { retired?: boolean; lifecycleUid?: string; error?: string };
+  if (!response.ok || receipt.retired !== true || receipt.lifecycleUid !== lifecycleUid)
+    throw new Error(`fixture predecessor retirement was not confirmed (HTTP ${response.status}): ${receipt.error ?? "no exact terminal receipt"}`);
 }
 
 export interface FixtureRequest {
@@ -114,7 +126,9 @@ export async function startApprovalAuthority(o: { home: string; human: string })
         { subscribe: [], allowSubscribe: grant.allowSubscribe, ...(grant.role ? { role: grant.role } : {}) });
       if (predecessor) {
         supersedeConversationGrant(mesh.local.stateDir, { owner, actor, previousLifecycleUid: predecessor.lifecycleUid!, next });
+        await retirePredecessor(mesh.local.stateDir, owner, actor, predecessor.lifecycleUid!);
         predecessor.phase = "retired";
+        await retire(predecessor, mesh);
       }
     }
     Object.assign(row, { state: "issued", actor, lifecycleUid, phase: "live", material: {

@@ -63,8 +63,8 @@ if (process.argv[2] === "child-renewal") {
   mkdirSync(root);
   for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
   process.env.COTAL_HOME = home;
-  const { CotalEndpoint, createSpaceAuth, isReachable, mintCreds, newIdentity, registry, serverConfig, setupSpaceStreams } = await import("@cotal-ai/core");
-  const { authDir, assertUserAuthInfo, findMesh, recordMesh, saveSpaceAuth, userAuthStateDir, workspaceSecretStore } = await import("@cotal-ai/workspace");
+  const { CotalEndpoint, createSpaceAuth, isReachable, mintConnectionEvictorCreds, mintCreds, mintMembershipObserverCreds, newIdentity, registry, serverConfig, setupSpaceStreams } = await import("@cotal-ai/core");
+  const { authDir, assertUserAuthInfo, findMesh, recordMesh, saveSpaceAuth, spaceMaterialDir, userAuthStateDir, workspaceSecretStore } = await import("@cotal-ai/workspace");
   const { cotalAuthProvider, grantActor, loadCalloutAuth, revokeManagedActor } = await import("@cotal-ai/auth");
   const { deleteIdpSpaceCatalog, loadIdpSession, saveIdpSession } = await import("../src/login.js");
   const { conversationAccountKey } = await import("../src/login.js");
@@ -118,6 +118,7 @@ if (process.argv[2] === "child-renewal") {
   let openBroker: Child | undefined;
   let releaseOpenBroker: (() => void) | undefined;
   let authService: Child | undefined;
+  let delivery: Child | undefined;
   let renewalManager: Awaited<ReturnType<typeof import("./_native-child-renewal.js").startRenewalManager>> | undefined;
   let releaseBroker: (() => void) | undefined;
   const gateways: Child[] = [];
@@ -307,6 +308,25 @@ if (process.argv[2] === "child-renewal") {
     if (restartMatrix) {
       retirement.driverRan = true;
       if (childMode) {
+        if (childMode === "mismatch") {
+          const dir = spaceMaterialDir(root, space);
+          mkdirSync(dir, { recursive: true, mode: 0o700 });
+          for (const [file, contents] of [
+            ["delivery.creds", await mintCreds(auth, newIdentity(), "delivery")],
+            ["membership-rw.creds", await mintCreds(auth, newIdentity(), "membership-rw")],
+            ["membership-observer.creds", await mintMembershipObserverCreds(auth, newIdentity())],
+            ["connection-evictor.creds", await mintConnectionEvictorCreds(auth, newIdentity())],
+            ["membership.json", JSON.stringify({ accountId: auth.account.pub })],
+          ] as const) writeFileSync(join(dir, file), contents, { mode: 0o600 });
+          delivery = spawn(process.execPath, [new URL("../../../bin/dist/cotal.js", import.meta.url).pathname, "deliver", "--space", space,
+            "--server", servers, "--creds", join(dir, "delivery.creds")], { cwd: root, env: childEnv, stdio: ["ignore", "pipe", "pipe"] });
+          let output = "";
+          for (const pipe of [delivery.stdout!, delivery.stderr!]) pipe.on("data", (part) => { output = (output + String(part)).slice(-8192); });
+          await until(() => {
+            if (delivery!.exitCode !== null) throw new Error(`fixture delivery exited: ${output}`);
+            return output.includes("delivery daemon up") && output.includes("membership feed up");
+          }, "fixture delivery administration never became ready");
+        }
         const { startRenewalManager } = await import("./_native-child-renewal.js");
         const released = process.env.NATIVE_RESTART_LEGACY_CLI;
         const remote = findMesh(space)!;
@@ -716,6 +736,7 @@ if (process.argv[2] === "child-renewal") {
     await renewalManager?.stop().catch(() => {});
     for (const endpoint of endpoints.reverse()) await endpoint.stop().catch(() => {});
     await stopped(authService);
+    await stopped(delivery);
     await stopped(openBroker);
     releaseOpenBroker?.();
     await stopped(broker);
