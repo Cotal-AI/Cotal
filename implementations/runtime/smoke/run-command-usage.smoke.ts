@@ -231,6 +231,14 @@ const gate = (positionals: string[], values: Record<string, string | boolean> = 
     const target = ` --space beta --server '${server}' --on ${on} --json`;
     c("the suggested list and show read the requested manager", isCommandFailure(got) && got.remedy === `\`cotal run${target}\` lists the runs; run \`cotal run show <run-id>${target}\``, got);
   }
+  for (const [verb, ids, output] of [["show", [], "json"], ["journal", ["bad/id"], "plain"]] as const) {
+    const got = gate([verb, ...ids], { space: "beta", server, on: "short", [output]: true });
+    c(`${verb} corrects an invalid pin before suggesting a run ID lookup`, usageRefusal(got, "--on requires a full Manager instance ID") &&
+      isCommandFailure(got) && got.remedy === `find the full Manager instance ID with \`cotal ps --space beta --server '${server}' --${output}\`, then repeat the original command with --on <instance> and all other options unchanged`, got);
+  }
+  const conflicting = gate(["show"], { local: true, on, json: true });
+  c("a missing journal ID does not suggest keeping a Manager pin on a local read", usageRefusal(conflicting, "local and offline commands take no manager instance") &&
+    isCommandFailure(conflicting) && conflicting.remedy === undefined, conflicting);
   for (const [kind, ids, correction] of [
     ["missing", [], "Then add a run ID after `run resume` in the original command"],
     ["malformed", ["bad/id"], "Then replace only the run ID in the original command"],
