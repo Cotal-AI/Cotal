@@ -312,7 +312,9 @@ takes a host's `SessionTransport` for one seat and gives one state a UI subscrib
   list shows whether its words arrived, and sending them again is a new steer that may hand them
   over twice. The session keeps its steer keys apart from the rows it shows, at most
   `STEER_KEYS_MAX`, and sends a lookup only for a key it made, with the same words and run, to the
-  same process, within `STEER_KEY_HELD_MS`, and not while another request under it is out.
+  same process, within `STEER_KEY_HELD_MS`, and not while another request under it is out. That
+  age is measured on a monotonic clock (`performance.now()`, or the host's `elapsed`), so a wall
+  clock set back never makes an expired key young.
 - The session holds its transport's one seat. Frames of another seat are refused and counted, and
   with the delivery subject the decoder checks the sender the broker polices. Frames are ordered by
   epoch, as history lists them, and by sequence, kept once, and paired. A payload frame that names
@@ -325,6 +327,11 @@ takes a host's `SessionTransport` for one seat and gives one state a UI subscrib
   rather than empty. `unavailable` retires the prompts shown. The settings and the read-back list
   follow the same rule, and a read-back list that contradicts the one held is read again. A read a
   reconnect or a second presence move overtook is read again, up to four reads.
+- Every reply is judged against the newest runtime and counter the session has seen, also while a
+  read is out: a reply from a process presence has replaced is not shown as the seat's, for the
+  prompts, the read-back list, the settings, `commands` and `usage`. A prompt a list drops keeps its
+  state while a read that started earlier is out, so a late full read never takes it back from
+  `closed`.
 - It is bounded: 2000 event frames, 256 waiting payload frames, 256 sent items, and a 30 s
   deadline on its own reads. It notifies a subscriber only when the state it shows changed.
 
