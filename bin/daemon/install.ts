@@ -46,9 +46,10 @@ import { assertSystemdSource, assertSystemdSourceDirectory, createSystemdSource,
 import { checkDir, daemonUserServiceEnv, EndpointRefusal, DAEMON_PROTOCOL_VERSION, type DaemonPaths } from "./endpoint.js";
 import { ClosedPeerRefusal, isStoppingLifetime, openVerified, queryDaemon, readLine } from "./client.js";
 import { excludeLifetime, processBirth, readLifetimeRecord, type DaemonPeerLifetime } from "./lifetime.js";
-import { darwinLaunchdJob, lockExclusiveNb, windowsUserSid } from "@cotal-ai/seat";
+import { darwinLaunchdJob, drainLinuxSharedPty, lockExclusiveNb, windowsUserSid } from "@cotal-ai/seat";
 import { encode, type DaemonResponse } from "./protocol.js";
 import { launchAgentService, missingLaunchAgentProgram, renderLaunchAgent, xmlText } from "./install-darwin.js";
+import { assertDeferredRestartIdentity, type DeferredRestartIdentity } from "./install-deferred-restart.js";
 import { finishRecordedOomPolicyIntent, missingSystemdProgram, observeSystemdRepairUnit, reconcileInstalledSystemdOomPolicy as reconcileSystemdOomPolicy } from "./install-linux-repair.js";
 import { scheduledTaskName, scheduledTaskService } from "./install-win32.js";
 import { daemonCommandCopy, windowsDaemonFirstStart } from "./guidance.js";
@@ -1238,11 +1239,14 @@ export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: s
 }
 
 /** Restart only the source and native job recorded for this daemon. */
-export async function restartInstalled(paths: DaemonPaths, daemonHome?: string, reload = false, expectedVersion?: string, report?: (detail: string) => void, automatic?: WindowsAutomaticRestart): Promise<DaemonStartPlan> {
-  const lock = await claimSuspendableServiceRepairLock(join(paths.state, "service-repair.lock"));
+export async function restartInstalled(paths: DaemonPaths, daemonHome?: string, reload = false, expectedVersion?: string, report?: (detail: string) => void, automatic?: WindowsAutomaticRestart, deferred?: DeferredRestartIdentity): Promise<DaemonStartPlan> {
+  const lock = await claimSuspendableServiceRepairLock(join(paths.state, "service-repair.lock"), undefined,
+    deferred ? { acquire: (path, opts) => acquireLockAsync(path, opts ?? { waitMs: 0 }) } : undefined);
   try {
   if (process.platform === "win32") return restartWindowsInstalled(paths, daemonHome, expectedVersion, report, false, automatic);
-  const { receipt, plan, service } = recordedUnit(paths, daemonHome);
+  const recorded = recordedUnit(paths, daemonHome);
+  const { receipt, plan, service } = recorded;
+  if (deferred) assertDeferredRestartIdentity(paths.lock, receipt, service !== undefined, deferred, () => recordedDaemonIdentity(recorded).same);
   if (service) {
     service.restart(receipt, reload);
     return plan;
@@ -1387,8 +1391,12 @@ async function stopAndDeregister<T>(paths: DaemonPaths, daemonHome: string | und
     try { const probe = await openVerified({ paths, timeoutMs: 1000 }); probe.destroy(); throw uncertain("a daemon endpoint still answers"); }
     catch (error) { if (!(error instanceof EndpointRefusal && error.code === "NOT_RUNNING")) throw error; }
     // The wait above must not turn a changed source/receipt into deletion authority.
-    const current = recordedUnit(paths, daemonHome, nativeRun, recovered === true).receipt;
-    if (current.unitSha256 !== receipt.unitSha256 || current.installedAt !== receipt.installedAt) throw uncertain("the daemon installation changed during shutdown");
+    const current = recordedUnit(paths, daemonHome, nativeRun, recovered === true);
+    if (current.receipt.unitSha256 !== receipt.unitSha256 || current.receipt.installedAt !== receipt.installedAt) throw uncertain("the daemon installation changed during shutdown");
+    if (process.platform === "linux") {
+      try { await drainLinuxSharedPty(recordedDaemonIdentity(current).installedEntry, undefined, false, undefined, daemonHome ?? dirname(paths.state)); }
+      catch { throw uncertain("stopping the installation's PTY hosts was not confirmed"); }
+    }
     return await finish(plan, service, receipt);
   } finally { socket?.destroy(); exclusion?.release(); }
 }

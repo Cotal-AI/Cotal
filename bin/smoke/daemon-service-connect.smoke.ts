@@ -138,6 +138,8 @@ const restoreObstructed = process.argv.includes("--rollback-obstruction");
 const manualAdmissionRace = manualAdmissionEmpty || process.argv.includes("--manual-admission-race-repro");
 const deferredActivationRepro = process.argv.includes("--deferred-activation-repro");
 const deferredActivationEmpty = process.argv.includes("--deferred-activation-empty");
+const ordinaryActivation = process.argv.includes("--ordinary-activation");
+const ordinaryStartRefused = ordinaryActivation && process.argv.includes("--ordinary-start-refused");
 if (manualAdmissionRace && (!process.argv.includes("--hosting-only") || !process.argv.includes("--update-repro"))) throw new Error("manual admission repro requires --hosting-only --update-repro");
 const setupHintsOnly = process.argv.includes("--setup-hints-only");
 const cancelOnly = process.argv.includes("--cancel-only");
@@ -180,6 +182,34 @@ let pass = 0, fail = 0;
 const check = (name: string, cond: boolean, extra?: unknown) => {
   if (cond) { pass++; console.log(`  ✓ ${name}`); } else { fail++; console.log(`  ✗ FAIL: ${name}`, JSON.stringify(extra ?? "")?.slice(0, 600)); }
 };
+
+function recordActivationNativeUnit(dir: string, config: string, entry: string, port: number): void {
+  const unit = "cotal-daemon.service", fragment = join(config, "systemd", "user", unit);
+  const url = `http://127.0.0.1:${port}`;
+  // Model the exact loaded unit and kernel PID of the owned daemon, not the test host's unit.
+  writeFileSync(join(dir, "systemctl"), `#!${process.execPath}
+(async()=>{
+  const a=process.argv.slice(2).filter(s=>!['--no-ask-password','--no-pager'].includes(s));
+  if(a.join(' ')==='--user show-environment'){console.log(${JSON.stringify(`XDG_CONFIG_HOME=${config}`)});return;}
+  if(a[0]!=='--user'||a[2]!==${JSON.stringify(unit)})process.exit(99);
+  if(a.slice(1).join(' ')==='show cotal-daemon.service --property=UnitFileState --value'){console.log('enabled');return;}
+  if(a[1]==='show'&&a[3]==='--all'){
+    const pid=Number(await (await fetch(${JSON.stringify(url + "/pid")})).text());
+    const fields={Id:${JSON.stringify(unit)},LoadState:'loaded',FragmentPath:${JSON.stringify(fragment)},DropInPaths:'',NeedDaemonReload:'no',Transient:'no',MainPID:pid,ControlPID:0,ActiveState:pid?'active':'inactive',SubState:pid?'running':'dead',UnitFileState:'enabled',InvocationID:'1'.repeat(32),WorkingDirectory:'',Job:0};
+    for(const [key,value] of Object.entries(fields))console.log(key+'='+value);
+    return;
+  }
+  if(!['start','stop'].includes(a[1])||a.length!==3)process.exit(99);
+  if(!(await fetch(${JSON.stringify(url)}+'/'+a[1])).ok)process.exit(99);
+})().catch(()=>process.exit(99));\n`, { mode: 0o700 });
+  writeFileSync(join(dir, "busctl"), `#!${process.execPath}
+(async()=>{
+  const pid=Number(await (await fetch(${JSON.stringify(url + "/pid")})).text());
+  const argv=${JSON.stringify([process.execPath, entry, "daemon", "serve"])};
+  for(const data of [[[argv[0],argv,[],0,0,0,0,pid,0,0]],[],[]])console.log(JSON.stringify({type:'a(sasasttttuii)',data}));
+})().catch(()=>process.exit(99));\n`, { mode: 0o700 });
+}
+
 async function exerciseRestoreWait(opts: {
   root: string; home: string; space: string; managerPid: number; bound: boolean;
   start(name: string): Promise<{ ok: boolean; error?: string }>;
@@ -2133,7 +2163,12 @@ try {
       writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "daemon-smoke-connector", version: "1.0.0", type: "module", main: "index.js", peerDependencies: { "@cotal-ai/core": ">=0.1.0" } }));
       const coreUrl = pathToFileURL(upgrading ? join(root, "global-cli/lib/node_modules/cotal-ai/node_modules/@cotal-ai/core/dist/index.js") : join(repo, "packages/core/dist/index.js")).href;
       const seatScript = join(root, "seat.mjs");
-      writeFileSync(seatScript, `import {CotalEndpoint} from ${JSON.stringify(coreUrl)}; import {readFileSync} from 'node:fs'; import {execFile} from 'node:child_process';
+      const ordinaryJoinGate = join(root, "ordinary-activation-join");
+      writeFileSync(seatScript, `import {CotalEndpoint} from ${JSON.stringify(coreUrl)}; import {existsSync,readFileSync} from 'node:fs'; import {execFile} from 'node:child_process'; import {setTimeout} from 'node:timers/promises';
+if (${ordinaryActivation} && process.env.COTAL_NAME === 'ordinary_activation_reserved') {
+  const deadline=Date.now()+30000;
+  while (!existsSync(${JSON.stringify(ordinaryJoinGate)})) { if (Date.now()>deadline) throw Error('fixture join gate timed out'); await setTimeout(20); }
+}
 const cmd=JSON.parse(process.env.COTAL_BEARER_CMD); const bearer=()=>new Promise((resolve,reject)=>execFile(cmd[0],cmd.slice(1),(e,out)=>e?reject(e):resolve(out.trim())));
 const ep=new CotalEndpoint({space:process.env.COTAL_SPACE,servers:process.env.COTAL_SERVERS,bearer,sentinelCreds:readFileSync(process.env.COTAL_SENTINEL_CREDS,'utf8'),lifecycleUid:process.env.COTAL_LIFECYCLE_UID,channels:[],consume:false,card:{owner:process.env.COTAL_OWNER,actor:process.env.COTAL_ACTOR,name:process.env.COTAL_NAME,kind:'agent'}});ep.on('error',()=>{});await ep.start();`);
       // A self-update rebinds the extension's core peer to the generation importing it.
@@ -2556,10 +2591,14 @@ process.stdin.once('data', () => {
       });
       if (recordingRestart) watchRecordedRestart(child);
       let upgradeControl: ReturnType<typeof createHttpServer> | undefined;
+      const nativeActivation: string[] = [];
       if (process.argv.includes("--update-repro") || process.argv.includes("--setup-upgrade-repro")) {
         const recorder = join(root, "upgrade-native");
         mkdirSync(recorder, { mode: 0o700 });
         upgradeControl = createHttpServer(async (request, response) => {
+          if (ordinaryActivation && request.url === "/pid") { response.end(String(child.exitCode === null && child.signalCode === null ? child.pid : 0)); return; }
+          if (ordinaryActivation && (request.url === "/stop" || request.url === "/start")) nativeActivation.push(request.url.slice(1));
+          if (ordinaryStartRefused && request.url === "/start" && nativeActivation.length === 2) { response.writeHead(503).end("fixture refused native start"); return; }
           if (request.url === "/stop") { recordingRestart = false; await killAndAwaitExit(child, "SIGTERM"); }
           else if (request.url === "/start") { child = await startDaemon(); recordingRestart = true; watchRecordedRestart(child); }
           else { response.writeHead(404).end(); return; }
@@ -2568,6 +2607,7 @@ process.stdin.once('data', () => {
         await new Promise<void>((resolve) => upgradeControl!.listen(0, "127.0.0.1", resolve));
         const controlPort = (upgradeControl.address() as AddressInfo).port;
         writeFileSync(join(recorder, "systemctl"), `#!${process.execPath}\n(async()=>{const args=process.argv.slice(2).join(' ');if(args==='--user show-environment'){console.log(${JSON.stringify(`XDG_CONFIG_HOME=${join(root, "config")}`)});process.exit(0)}if(${deferredActivationEmpty}&&args==='--user --no-ask-password --no-pager show cotal-daemon.service --property=UnitFileState --value'){console.log('enabled');process.exit(0)}if(!['--user --no-ask-password --no-pager stop cotal-daemon.service','--user --no-ask-password --no-pager start cotal-daemon.service'].includes(args))process.exit(99);const op=args.includes(' stop ')?'stop':'start';const r=await fetch('http://127.0.0.1:${controlPort}/'+op);if(!r.ok)process.exit(99);})();\n`, { mode: 0o700 });
+        if (ordinaryActivation) recordActivationNativeUnit(recorder, join(root, "config"), cliEntry, controlPort);
         env.PATH = `${recorder}:${env.PATH}`;
       }
       if (pathRecording) {
@@ -3778,14 +3818,14 @@ process.stdin.once('data', () => {
           const request = (command: "start" | "stop" | "managerStatus", body?: Record<string, unknown>) =>
             askManager(caller, ON, target.server, command, body, target.auth, "owner", 40_000, { instanceId: manager.instanceId });
           const runInstalled = async (extraEnv: NodeJS.ProcessEnv, args: string[], onStdout?: (text: string) => void) => {
-            const proc = spawn(join(globalPrefix, "bin", "cotal"), args, { cwd: root, env: { ...env, ...extraEnv, npm_config_prefix: globalPrefix }, stdio: ["ignore", "pipe", "pipe"], timeout: 360_000, killSignal: "SIGKILL" });
+            const proc = spawn(join(globalPrefix, "bin", "cotal"), args, { cwd: root, env: { ...env, PATH: `${join(globalPrefix, "bin")}:${env.PATH}`, ...extraEnv, npm_config_prefix: globalPrefix }, stdio: ["ignore", "pipe", "pipe"], timeout: 360_000, killSignal: "SIGKILL" });
             let text = "";
-            let stdout = "";
+            let stdout = "", stderr = "";
             proc.stdout.on("data", b => { const chunk = String(b); text += chunk; stdout += chunk; onStdout?.(stdout); });
-            proc.stderr.on("data", b => { text += String(b); });
+            proc.stderr.on("data", b => { const chunk = String(b); text += chunk; stderr += chunk; });
             const code = await new Promise<number | null>((resolve, reject) => { proc.once("error", reject); proc.once("close", resolve); });
             console.log("DEFERRED_ACTIVATION command", JSON.stringify({ args, code, text }));
-            return { code, text };
+            return { code, text, stdout, stderr };
           };
           const installedWithEnv = (extraEnv: NodeJS.ProcessEnv, ...args: string[]) => runInstalled(extraEnv, args);
           const installed = (...args: string[]) => installedWithEnv({}, ...args);
@@ -3811,6 +3851,63 @@ process.stdin.once('data', () => {
             assert.ok(activationRecord, "staged update must leave an activation record");
             const record = join(home, activationRecord);
             const validRecord = readFileSync(record, "utf8");
+            if (ordinaryActivation) {
+              const { pendingLaunchDeferral } = await import("../daemon/pending-launch-deferral.js");
+              const { cachedDaemonStatus, inspectHostedLaunches } = await import("../daemon/client.js");
+              const activate = () => installed("version", "--json");
+              writeFileSync(record, JSON.stringify({ ...JSON.parse(validRecord), reason: pendingLaunchDeferral }));
+              const plain = await installed("update");
+              assert.equal(plain.code, 0, plain.text);
+              assert.match(plain.text, /^machine daemon activation deferred: running agents were not stopped; run `cotal update` after they finish; software update finished$/m);
+              assert.equal((await daemon()).pid, before.pid);
+              assert.ok((await request("stop", { name: seat })).ok);
+              const reservedName = "ordinary_activation_reserved";
+              const reserved = request("start", { name: reservedName, agent: "daemon-smoke", events: false, persona: { prompt: "Hold readiness before deferred activation.", subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: [] } });
+              try {
+                const reservation = () => inspectHostedLaunches(paths, ON, manager.instanceId!, 3000);
+                for (let attempt = 0; attempt < 80 && (await reservation())?.reserved !== 1; attempt++) await sleep(100);
+                assert.equal((await reservation())?.reserved, 1);
+                const busy = await activate();
+                assert.equal(busy.code, 0, busy.text);
+                assert.doesNotMatch(busy.text, /Activating installed Cotal/);
+                assert.equal((await reservation())?.reserved, 1);
+                assert.deepEqual(nativeActivation, []);
+                assert.ok(existsSync(record));
+                writeFileSync(ordinaryJoinGate, "ready");
+                assert.ok((await reserved).ok);
+                assert.ok((await request("stop", { name: reservedName })).ok);
+                const locallyEmpty = async () => (await cachedDaemonStatus({ paths }))?.agents?.some(row => row.space === ON && row.state === "read" && row.agents.length === 0);
+                for (let attempt = 0; attempt < 80 && !await locallyEmpty(); attempt++) await sleep(100);
+                assert.ok(await locallyEmpty());
+                const activation = await activate();
+                assert.equal(activation.code, 0, activation.text);
+                assert.equal(JSON.parse(activation.stdout).result.version, "0.151.3");
+                assert.equal(activation.stderr.split(/\r?\n/).filter(line => line === "Activating installed Cotal 0.151.3: this update was deferred for a hosted launch and the background service appears idle.").length, 1, activation.text);
+                assert.deepEqual(nativeActivation, ["stop", "start"]);
+                if (ordinaryStartRefused) {
+                  assert.match(activation.stderr, /^Could not finish activating installed Cotal 0\.151\.3 .* Run `cotal update` to finish activation\.$/m);
+                  assert.ok(existsSync(record));
+                  assert.ok(!await cachedDaemonStatus({ paths }));
+                  const retry = await installed("update");
+                  assert.equal(retry.code, 0, retry.text);
+                  assert.equal((await daemon()).version, "0.151.3");
+                  assert.deepEqual(nativeActivation, ["stop", "start", "start"]);
+                  check("An ordinary command reports a failed native start and plain update starts the enabled service", true);
+                  return;
+                }
+                assert.doesNotMatch(activation.text, /Could not finish activating/);
+                const after = await daemon();
+                assert.equal(after.version, "0.151.3");
+                assert.notEqual(after.pid, before.pid);
+                assert.ok(!existsSync(record));
+                check("An ordinary command announces and activates once, only after the launch and its seat finish", true);
+              } finally {
+                writeFileSync(ordinaryJoinGate, "ready");
+                await reserved.catch(() => {});
+                await request("stop", { name: reservedName }).catch(() => {});
+              }
+              return;
+            }
             if (deferredActivationEmpty) {
               const quotedEntry = `'${join(globalPrefix, "bin", "cotal").replaceAll("'", "'\\''")}'`;
               const terminal = spawn("script", ["-qefc", `${quotedEntry} update --self`, "/dev/null"], { cwd: root, env: { ...env, TERM: "xterm", npm_config_prefix: globalPrefix }, stdio: ["pipe", "pipe", "pipe"], timeout: 90_000 });

@@ -14,7 +14,7 @@ import { validAccountComputerStatus } from "./account-state.js";
 import { randomUUID } from "node:crypto";
 import { connectPipe, windowsUserSid, type PipePeer } from "@cotal-ai/seat";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal, adoptPipe, assertSupportedPlatform, checkDir, checkSocket, defaultPeerPid, defaultPeerUid, type DaemonPaths, type PeerPid, type PeerUid } from "./endpoint.js";
-import { encode, type ConnectCheckResult, type DaemonRequest, type DaemonResponse, type DaemonStatus, type HostedManager, type LoginPrompt, type LoginResult, type RegisterResult, type ServiceConnectionResult } from "./protocol.js";
+import { encode, validHostedLaunches, type ConnectCheckResult, type DaemonRequest, type DaemonResponse, type DaemonStatus, type HostedLaunches, type HostedManager, type LoginPrompt, type LoginResult, type RegisterResult, type ServiceConnectionResult } from "./protocol.js";
 import { observeLifetimeRecord, processBirth, readLifetimeRecord } from "./lifetime.js";
 import { CommandFailure } from "@cotal-ai/workspace";
 
@@ -68,10 +68,42 @@ export interface ClientCounters {
   bytesWritten: number;
 }
 
-/** Send a bounded machine-control request after authenticating the daemon's live process. */
-export async function managerViaDaemon(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "timeoutMs">, request: { op: "manager-start" | "manager-status" | "manager-repair-cleanup"; space: string } | { op: "managers-stop" | "managers-prepare-restart" | "managers-abort-restart" | "connectors-repair" }): Promise<HostedManager | DaemonStatus> {
-  const sock = await openVerified(opts);
+/** Read the updater-only observation through the authenticated local daemon. Older daemons or
+ * children may omit support, in which case the updater keeps its instance-pinned status read. */
+export async function inspectHostedLaunches(paths: DaemonPaths, space: string, instanceId: string, timeoutMs: number): Promise<HostedLaunches | undefined> {
+  const deadline = performance.now() + timeoutMs;
+  const sock = await openVerified({ paths, timeoutMs });
   try {
+    const id = randomUUID().replaceAll("-", "");
+    sock.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, op: "manager-launch-inspect", space }));
+    const reply = JSON.parse(await readLine(sock, Math.max(1, Math.ceil(deadline - performance.now())))) as DaemonResponse;
+    if (reply.v !== DAEMON_PROTOCOL_VERSION || reply.id !== id || "event" in reply) throw new Error("invalid launch inspection reply");
+    if (!reply.ok) {
+      // Released peers validate fields before dispatch and may reject the operation's only field first.
+      if (reply.error.code === "UNKNOWN_OP" || (reply.error.code === "UNKNOWN_FIELD" && reply.error.message === 'unknown request field "space"')) return undefined;
+      throw new Error(reply.error.message);
+    }
+    if (!("instanceId" in reply.result) || reply.result.instanceId !== instanceId) throw new Error("hosted Manager identity changed during launch inspection");
+    const launches = "launches" in reply.result ? reply.result.launches : undefined;
+    if (launches !== undefined && !validHostedLaunches(launches)) throw new Error("hosted Manager returned invalid launch counts");
+    return launches;
+  } finally { sock.destroy(); }
+}
+
+/** Send a bounded machine-control request after authenticating the daemon's live process. */
+export async function managerViaDaemon(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid"> & { readonly expectedLifetime?: { pid: number; start: string }; readonly timeoutMs?: number }, request: { op: "manager-start" | "manager-status" | "manager-repair-cleanup"; space: string } | { op: "managers-stop" | "managers-prepare-restart" | "managers-abort-restart" | "connectors-repair" }): Promise<HostedManager | DaemonStatus> {
+  const expected = opts.expectedLifetime;
+  const sock = await openVerified(expected && process.platform !== "win32" ? { ...opts, peerPid: socket => {
+    const pid = (opts.peerPid ?? defaultPeerPid)(socket);
+    if (pid !== expected.pid || processBirth(pid) !== expected.start) throw new Error("the machine daemon changed before the request was sent");
+    return pid;
+  } } : opts);
+  try {
+    if (expected) {
+      const { pid, start } = expected;
+      const current = observeLifetimeRecord(opts.paths.lock).record;
+      if (current?.pid !== pid || current.start !== start || processBirth(pid) !== start) throw new Error("the machine daemon changed before the request was sent");
+    }
     const id = randomUUID().replaceAll("-", "");
     sock.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, ...request } as DaemonRequest));
     // A start or a connector repair may reconcile connectors for up to ten minutes.
@@ -180,14 +212,14 @@ type QueryReply = Extract<DaemonResponse, { ok: false }> | { readonly v: DaemonR
  * that frame. A missing daemon, a peer that does not hold this installation's lifetime lock, or a
  * reply that is not that frame yields nothing. It never sends `status`, which does refresh.
  */
-export async function cachedDaemonStatus(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "uid">): Promise<DaemonStatus | undefined> {
+export async function cachedDaemonStatus(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "uid" | "timeoutMs">): Promise<DaemonStatus | undefined> {
   let sock: Socket;
   try { sock = await openVerified({ ...opts, timeoutMs: 1000 }); }
   catch { return undefined; }
   const id = randomUUID().replaceAll("-", "");
   try {
     sock.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, op: "status-watch" }));
-    const reply = JSON.parse(await readLine(sock, 1000)) as DaemonResponse;
+    const reply = JSON.parse(await readLine(sock, opts.timeoutMs ?? 1000)) as DaemonResponse;
     if (reply.v !== DAEMON_PROTOCOL_VERSION || reply.id !== id || !reply.ok || !("event" in reply) || reply.event !== "status") return undefined;
     if (reply.result.account !== undefined && !validAccountComputerStatus(reply.result.account)) return undefined;
     return reply.result;

@@ -5,12 +5,47 @@ import { randomUUID } from "node:crypto";
 import { type ChildProcess } from "node:child_process";
 import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import type { Readable } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
+import { Worker } from "node:worker_threads";
 import { drainAndClose } from "@cotal-ai/core";
-import { isConnectRefusal, spaceFromSegment } from "@cotal-ai/workspace";
+import { isConnectRefusal, liveUpdateClosureOwner, readUpdateRecovery, spaceFromSegment } from "@cotal-ai/workspace";
 import { managerCleanupFile } from "./manager-cleanup.js";
 import type { Live, ProbeSession } from "./manager.js";
+import { validHostedLaunches, type HostedLaunches } from "./protocol.js";
 
 export const safeDiagnostic = (text: string) => text.replace(/\u001b\[[0-9;]*m/g, "").replace(/eyJ[A-Za-z0-9_.-]*/g, "<redacted>");
+
+/** Delegate update custody only from the verified journal for this generation. */
+export function managerChildEnvironment(version: string): NodeJS.ProcessEnv {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") || ["COTAL_HOME", "COTAL_SKIP_CONNECTOR_SEED", "COTAL_TELEMETRY"].includes(key)));
+  const recovery = readUpdateRecovery();
+  if (recovery?.phase === "verified-ready" && recovery.installed === version && recovery.owner && liveUpdateClosureOwner(recovery)) {
+    env.COTAL_UPDATE_CLOSURE_OWNER = String(recovery.owner.pid);
+    env.COTAL_UPDATE_CLOSURE_NONCE = recovery.owner.nonce;
+    env.COTAL_UPDATE_CLOSURE_START = recovery.owner.start;
+    env.COTAL_UPDATE_CLOSURE_TRANSACTION = "1";
+  }
+  return { ...env, COTAL_SKIP_CONNECTOR_SEED: "1" };
+}
+
+export function retainDesktopManagerRuntime(home: string, source: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(new URL("./manager-runtime-worker.js", import.meta.url), { workerData: { home, source }, execArgv: [] });
+    worker.once("message", resolve);
+    worker.once("error", reject);
+    worker.once("exit", (code) => reject(new Error(`desktop Manager runtime worker exited without a result (${code})`)));
+  });
+}
+
+export function sendManagerPtyInstall(child: ChildProcess, entry: string | undefined): void {
+  if (process.platform === "linux" && entry && child.connected) child.send({ kind: "machine-pty-install", entry }, () => {});
+}
+
+/** Bound the wait for the exact child's stderr if a descendant still holds the pipe. */
+export async function drainManagerStopOutput(stderr: Readable): Promise<void> {
+  await Promise.race([new Promise<void>(done => stderr.once("end", done)), delay(250)]);
+}
 
 // Each pipe has its own line boundary. Discard oversized lines in full so a split credential cannot be reconstructed.
 export function managerLogLines(accept: (line: string) => void) {
@@ -41,17 +76,28 @@ export interface HostedManagerChildrenDeps {
 }
 
 export interface HostedManagerChildren {
-  generationCall: (child: ChildProcess, attemptId: string, op: "inspect" | "prepare" | "abort") => Promise<number | undefined>;
+  generationCall: (child: ChildProcess, attemptId: string, op: "inspect" | "prepare" | "abort", launches?: (value: HostedLaunches | undefined) => void) => Promise<number | undefined>;
   isRateLimited: (error: unknown) => boolean;
   closeProbeSession: (l: Live, expected?: ProbeSession) => void;
   stopChild: (l: Live) => Promise<void>;
   spaces: (refusals?: boolean) => string[];
 }
 
+/** Observe only the child that still holds the Manager's registered instance. */
+export async function inspectManagerLaunches(live: ReadonlyMap<string, Live>, space: string, generationCall: HostedManagerChildren["generationCall"]) {
+  const l = live.get(space), child = l?.child, instanceId = l?.view.instanceId;
+  if (!l || !child || !instanceId || l.stopping) throw new Error("hosted Manager is not available for launch inspection");
+  let launches: HostedLaunches | undefined;
+  const seats = await generationCall(child, randomUUID(), "inspect", value => { launches = value; });
+  if (seats === undefined || live.get(space) !== l || l.child !== child || l.view.instanceId !== instanceId || l.stopping)
+    throw new Error("hosted Manager changed during launch inspection");
+  return { instanceId, ...(launches === undefined ? {} : { launches }) };
+}
+
 /** The child-control helpers over one daemon's hosted Managers. Bodies read their deps by the closure's names. */
 export function hostedManagerChildren(deps: HostedManagerChildrenDeps): HostedManagerChildren {
   const { home, notify } = deps;
-  const generationCall = (child: ChildProcess, attemptId: string, op: "inspect" | "prepare" | "abort") => new Promise<number | undefined>((resolve, reject) => {
+  const generationCall: HostedManagerChildren["generationCall"] = (child, attemptId, op, launches) => new Promise<number | undefined>((resolve, reject) => {
     if (child.exitCode !== null || child.signalCode !== null) { resolve(undefined); return; }
     const finish = (error?: Error) => {
       clearTimeout(timer);
@@ -59,9 +105,11 @@ export function hostedManagerChildren(deps: HostedManagerChildrenDeps): HostedMa
       error ? reject(error) : resolve(seats);
     };
     const receive = (raw: unknown) => {
-      const frame = raw as { kind?: unknown; attemptId?: unknown; op?: unknown; ok?: unknown; seats?: unknown } | null;
+      const frame = raw as { kind?: unknown; attemptId?: unknown; op?: unknown; ok?: unknown; seats?: unknown; launches?: unknown } | null;
       if (frame?.kind === "machine-generation-result" && frame.attemptId === attemptId && frame.op === op) {
         if (op === "inspect" && (!Number.isSafeInteger(frame.seats) || Number(frame.seats) < 0)) { finish(new Error("hosted Manager did not confirm its seat count")); return; }
+        if (launches && frame.launches !== undefined && !validHostedLaunches(frame.launches)) { finish(new Error("hosted Manager returned invalid launch counts")); return; }
+        if (frame.ok === true && launches) launches(frame.launches as HostedLaunches | undefined);
         seats = op === "inspect" ? Number(frame.seats) : undefined;
         finish(frame.ok === true ? undefined : new Error("hosted Manager still holds seats or cannot confirm an idle preservation fence"));
       }

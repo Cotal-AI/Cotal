@@ -22,7 +22,7 @@ import { createServer, type Server, type Socket } from "node:net";
 import { localPeerCredentials, listenPipe, windowsUserSid, type PipeListener, type PipePeer, type PipeRefused } from "@cotal-ai/seat";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal, adoptPipe, assertSocketPathFits, assertSupportedPlatform, checkDir, checkSocket, defaultPeerUid, ensureDir, ensureStateDir, type DaemonPaths, type PeerUid } from "./endpoint.js";
 import { claimSocketPath, generationOf, holdLifetime, processBirth, type DaemonPeerLifetime, type HeldLifetime } from "./lifetime.js";
-import { encode, parseRequest, type ConnectCheckResult, type DaemonResponse, type DaemonStatus, type HostedManager, type LogoutChange, type RegisterResult, type ServiceConnectionResult } from "./protocol.js";
+import { encode, parseRequest, type ConnectCheckResult, type DaemonRequest, type DaemonResponse, type DaemonStatus, type HostedLaunchInspection, type HostedManager, type LogoutChange, type RegisterResult, type ServiceConnectionResult } from "./protocol.js";
 import { createLoginCoordinator, type LoginCoordinator } from "./login.js";
 import { connectCheck } from "./connect.js";
 import { createServiceConnections } from "./service.js";
@@ -39,7 +39,22 @@ import { serviceCloudRepair } from "./cloud-repair-service.js";
 import { agentAppRequest, type AgentAppRequest } from "./desktop-agent-apps.js";
 import { withAppMutation } from "./agent-app-admission.js";
 
-type ManagerResult = DaemonStatus | HostedManager | ServiceConnectionResult | { argv: string[] };
+type ManagerResult = DaemonStatus | HostedManager | HostedLaunchInspection | ServiceConnectionResult | { argv: string[] };
+type HostedManagerRequest = Extract<DaemonRequest, { op: "manager-start" | "manager-status" | "manager-launch-inspect" | "manager-repair-cleanup" }>;
+
+function isHostedManagerRequest(req: DaemonRequest): req is HostedManagerRequest {
+  return req.op === "manager-start" || req.op === "manager-status" || req.op === "manager-launch-inspect" || req.op === "manager-repair-cleanup";
+}
+
+function hostedManagerRequest(req: HostedManagerRequest, managers: ReturnType<typeof createHostedManagers>): Promise<HostedManager | HostedLaunchInspection> {
+  switch (req.op) {
+    case "manager-start": return managers.start(req.space);
+    case "manager-status": return managers.refresh(req.space);
+    case "manager-launch-inspect": return managers.inspectLaunches(req.space);
+    case "manager-repair-cleanup": return managers.repairCleanup(req.space);
+  }
+}
+
 function managerResultError(op: string, error: unknown, log: (message: string) => void) {
   if (isDiskFull(error)) return diskFullRefusal(op);
   const clean = (value: string) => value.replace(/\u001b\[[0-9;]*m/g, "").replace(/eyJ[A-Za-z0-9_.-]*/g, "<redacted>").slice(0, 1000);
@@ -387,7 +402,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
       }
       const managerResult = (run: () => ManagerResult | Promise<ManagerResult>) => {
         replyTask(Promise.resolve().then(run).then((result) => {
-          if (req.op !== "status") notifyStatusWatchers();
+          if (req.op !== "status" && req.op !== "manager-launch-inspect") notifyStatusWatchers();
           return write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: true, result });
         }, (error: unknown) => {
           if (req.op !== "name" && req.op !== "update-settings") observeRequest(error, "space" in req ? req.space : undefined);
@@ -395,10 +410,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
           return write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: false, error: managerResultError(req.op, error, log) });
         }));
       };
-      if (req.op === "manager-start" || req.op === "manager-status" || req.op === "manager-repair-cleanup") {
-        managerResult(() => req.op === "manager-start" ? managers.start(req.space) : req.op === "manager-repair-cleanup" ? managers.repairCleanup(req.space) : managers.refresh(req.space));
-        return;
-      }
+      if (isHostedManagerRequest(req)) return managerResult(() => hostedManagerRequest(req, managers));
       if (req.op === "managers-stop" || req.op === "connectors-repair") {
         managerResult(async () => { if (req.op === "connectors-repair") await managers.repairConnectors(); else await Promise.all(managers.all().map((manager) => managers.disconnect(manager.space))); return status(); });
         return;

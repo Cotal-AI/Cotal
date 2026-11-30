@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beginGlobalUpdateChild, claimGlobalNpmUpdateLock, inspectGlobalUpdateChild, updateCustodyPrivateGroup, type UpdateCustodyAccounts } from "../src/extension-mutation.js";
+import { beginGlobalUpdateChild, claimGlobalNpmUpdateLock, claimIdleGlobalUpdateRoot, inspectGlobalUpdateChild, updateCustodyPrivateGroup, type UpdateCustodyAccounts } from "../src/extension-mutation.js";
 import { acquireLock, processStartToken } from "../src/advisory-lock.js";
 
 const uid = process.getuid!(), gid = process.getgid!();
@@ -33,6 +33,7 @@ try {
   chmodSync(ancestor, 0o775);
   const lock = acquireLock(join(root, ".cotal-update.lock"), { label: "fixture update" });
   try {
+    assert.throws(() => claimIdleGlobalUpdateRoot(root), /held by a live process/);
     const mutation = beginGlobalUpdateChild(root, "reconcile");
     const markerPath = join(root, ".cotal-update-child");
     const pending = inspectGlobalUpdateChild(root, accounts);
@@ -58,6 +59,8 @@ try {
   const markerPath = join(root, ".cotal-update-child");
   const marker = { phase: "ambiguous", owner: process.pid, nonce: "a".repeat(24), operation: "global reconcile", reason: "interrupted" };
   writeFileSync(markerPath, JSON.stringify(marker));
+  assert.equal(claimIdleGlobalUpdateRoot(root), undefined);
+  assert.equal(readFileSync(markerPath, "utf8"), JSON.stringify(marker));
   assert.throws(() => claimGlobalNpmUpdateLock(root, { repairAmbiguous: () => assert.fail("live owner must not enter repair") }), /owner is still running/);
   writeFileSync(markerPath, JSON.stringify({ ...marker, owner: 2147483647 }));
   assert.throws(() => claimGlobalNpmUpdateLock(root), /ended ambiguously/);
@@ -70,6 +73,10 @@ try {
     assert.equal(readdirSync(root).filter(name => name.startsWith(".cotal-update-child.retained-")).length, 1);
     assert.throws(() => claimGlobalNpmUpdateLock(root), /another cotal-ai update/);
   } finally { release(); }
+  const idle = claimIdleGlobalUpdateRoot(root);
+  assert.ok(idle);
+  try { assert.throws(() => claimGlobalNpmUpdateLock(root), /another cotal-ai update/); }
+  finally { idle(); }
   if (process.platform === "linux") {
     // The recorded leader is gone, but the process-group probe must still block repair.
     const group = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });

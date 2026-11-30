@@ -42,11 +42,11 @@ export async function serviceRequest({ op, space }: Request, { home, services, m
         reconciler.localAddition(space);
         return services.connect(space);
       }
-      let disconnected: ServiceConnectionResult;
+      let disconnected: ServiceConnectionResult, stopNotice: string | undefined;
       reconciler.localRemoval(space);
-      try { await managers.disconnect(space); }
+      try { stopNotice = await managers.disconnect(space); }
       finally { disconnected = await disconnect!; }
-      return disconnected;
+      return stopNotice ? { ...disconnected, message: `${disconnected.message} ${stopNotice}` } : disconnected;
     }));
   };
   const result = await run().catch((error: unknown): ServiceConnectionResult => {

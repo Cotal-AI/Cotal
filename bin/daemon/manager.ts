@@ -3,7 +3,6 @@ import { randomUUID } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { appendFileSync, chmodSync, existsSync, lstatSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { Worker } from "node:worker_threads";
 import {
   assertLifecycleToken, BASELINE_LIFECYCLE_ENDPOINT, controlReplyFrom, dialerFor, drainAndClose,
   invokeRepairingSplit, issuedUserCaller, jwtFromCreds, mkSecretDir, parseRemoteEndpointDeregisterResult,
@@ -13,21 +12,22 @@ import {
 import { daemonArgv } from "@cotal-ai/cli/self-exec";
 import { writeDefaultPersonaForLaunch } from "@cotal-ai/cli/default-persona";
 import { loadIdpSession, retainManagerAuthorityRoute, withIdpSessionDir } from "@cotal-ai/auth";
-import { CommandFailure, controlCaller, findMesh, homeCotalDir, isCommandFailure, isDiskFull, liveUpdateClosureOwner, readUpdateRecovery, resolveControlTarget, spaceFromSegment, spaceSegment, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
+import { CommandFailure, controlCaller, findMesh, homeCotalDir, isCommandFailure, isDiskFull, logicalExecutionEntry, resolveControlTarget, spaceFromSegment, spaceSegment, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { DIAL_TIMEOUT_MS, DialNotAdmitted, askManager, dialWithRetry, epRailFailure, managerFailure, notAdmittedRefusal } from "@cotal-ai/workspace/control";
 import { installedGenerationVersion, reconcileHostedConnectors, repairInstalledConnectors, ReplacedDaemonGeneration } from "./generation.js";
 import { daemonPaths, daemonPathsFor } from "./endpoint.js";
 import { daemonStartedByOwnedService, installedDaemonIdentity, unitReceiptFile } from "./install.js";
-import { CONNECTOR_SETUP_REFUSAL, type HostedManager, type HostedAgents, type ManagerConnection } from "./protocol.js";
+import { CONNECTOR_SETUP_REFUSAL, type HostedManager, type HostedAgents, type HostedLaunchInspection, type ManagerConnection } from "./protocol.js";
 import { readHostedAgents, readServeBound } from "./agents.js";
 import { lostConnection } from "./lost-connection.js";
 import { readManagerCleanup, writeManagerCleanup, validateManagerCleanupAuthority, managerCleanupFile, rebindRemovedManagerCleanup } from "./manager-cleanup.js";
 import { repairStaleCleanup, type StaleCleanup, type StaleCleanupDeps, type StaleCleanupOutcome } from "./manager-stale-cleanup.js";
 import { processBirth } from "./lifetime.js";
 import { probeLiveness } from "@cotal-ai/workspace/liveness";
+import { awaitLinuxSharedPtyPredecessor, drainLinuxSharedPty, SharedLaunchHeld } from "@cotal-ai/seat";
 import { observeWrite, writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { plainManagerReason } from "./manager-reason.js";
-import { hostedManagerChildren, managerLogLines, safeDiagnostic } from "./manager-children.js";
+import { drainManagerStopOutput, hostedManagerChildren, inspectManagerLaunches, managerChildEnvironment, managerLogLines, retainDesktopManagerRuntime, safeDiagnostic, sendManagerPtyInstall } from "./manager-children.js";
 import { isManagerStartFailureCode, ManagerStartupError, managerStartupCode, type ManagerStartFailureCode } from "./manager-start-failure.js";
 import { daemonManagerRoot } from "./manager-root.js";
 
@@ -74,6 +74,7 @@ export interface Live {
   healthTask?: Promise<void>;
   stopping: boolean;
   stopTask?: Promise<void>;
+  launchHoldDrained?: boolean;
   failures: number;
   healthFailures?: number;
   /** Consecutive health checks in which the Manager graded its serve connection unbound. */
@@ -211,8 +212,14 @@ async function staleCleanupDeps(home: string, space: string, live: {
   };
 }
 
+function hasRunningHostedChild(live: ReadonlyMap<string, Live>, space: string): boolean {
+  const child = live.get(space)?.child;
+  return Boolean(child?.pid && child.exitCode === null && child.signalCode === null);
+}
+
 export function createHostedManagers(home = homeCotalDir(), version = installedGenerationVersion(), daemonHome?: string, onChange?: () => void, writes?: ManagerWriteObserver) {
   const notify = () => { try { onChange?.(); } catch {} };
+  const install = process.platform === "linux" ? logicalExecutionEntry() : undefined;
   const { generationCall, isRateLimited, closeProbeSession, stopChild, spaces } = hostedManagerChildren({ home, notify });
   const homeArg = daemonHome === undefined ? undefined : /^[A-Za-z0-9_./-]+$/.test(daemonHome) ? daemonHome : JSON.stringify(daemonHome);
   const command = (text: string) => homeArg === undefined ? text : text.replace(/cotal daemon (setup|status|login|serve)\b(?! --daemon-home)/g, (match) => `${match} --daemon-home ${homeArg}`);
@@ -226,12 +233,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     await task;
   };
   let runtimeTask: Promise<string> | undefined;
-  const retainAppRuntime = (source: string): Promise<string> => runtimeTask ??= new Promise<string>((resolve, reject) => {
-    const worker = new Worker(new URL("./manager-runtime-worker.js", import.meta.url), { workerData: { home, source }, execArgv: [] });
-    worker.once("message", resolve);
-    worker.once("error", reject);
-    worker.once("exit", (code) => reject(new Error(`desktop Manager runtime worker exited without a result (${code})`)));
-  }).finally(() => { runtimeTask = undefined; });
+  const retainAppRuntime = (source: string): Promise<string> => runtimeTask ??= retainDesktopManagerRuntime(home, source).finally(() => { runtimeTask = undefined; });
   const connectors = (data: unknown): HostedManager["connectors"] => (data as { connectors?: HostedManager["connectors"] } | undefined)?.connectors;
   const live = new Map<string, Live>();
   let closed = false;
@@ -590,6 +592,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     if (!entry) return refuse(l, "this space is no longer registered on this machine", `run \`cotal daemon setup --space ${space} --idp <url>\` to discover it again`, "space-unavailable");
     if (entry.mode !== "user" || entry.userAuth?.remote !== true) return refuse(l, "hosted Managers require a registered user-auth participant space", "use `cotal manager start` from the folder that hosts the space", "space-unavailable");
     if (!loadIdpSession(home, entry.userAuth.idp.url)) return refuse(l, "the daemon has no sign-in for this space's provider", `run \`cotal daemon login --idp ${entry.userAuth.idp.url}\`, then \`cotal daemon setup --space ${space}\``, "sign-in-required");
+    await awaitLinuxSharedPtyPredecessor(install, space, home);
     try { await reconcile(); }
     catch (error) {
       const reason = `${CONNECTOR_SETUP_REFUSAL}: ${error instanceof Error ? error.message : String(error)}`;
@@ -647,10 +650,12 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       chmodSync(logFile, 0o600);
     };
     let [node, ...argv] = daemonArgv();
+    let desktopInstall: string | undefined;
     const source = dirname(dirname(argv.at(-1)!));
     if ((process.platform === "darwin" || process.platform === "linux") && existsSync(join(source, "desktop-runtime.json"))) {
       const retained = await retainAppRuntime(source);
       if (closed || generationPending || l.stopping) return l.view;
+      desktopInstall = argv.at(-1);
       node = join(retained, "cotal-node");
       argv[argv.length - 1] = join(retained, "runtime", "dist", "cotal.js");
     }
@@ -662,26 +667,18 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     let authorityTerminal = false;
     let authorityStatus: number | undefined;
     let stderr = "";
-    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") || ["COTAL_HOME", "COTAL_SKIP_CONNECTOR_SEED", "COTAL_TELEMETRY"].includes(key)));
-    // The native service does not inherit the updater's environment. Delegate only from the
-    // verified journal for this generation, so boot can materialize connectors under its closure.
-    const recovery = readUpdateRecovery();
-    if (recovery?.phase === "verified-ready" && recovery.installed === version && recovery.owner && liveUpdateClosureOwner(recovery)) {
-      env.COTAL_UPDATE_CLOSURE_OWNER = String(recovery.owner.pid);
-      env.COTAL_UPDATE_CLOSURE_NONCE = recovery.owner.nonce;
-      env.COTAL_UPDATE_CLOSURE_START = recovery.owner.start;
-      env.COTAL_UPDATE_CLOSURE_TRANSACTION = "1";
-    }
     const child = spawn(node!, [...argv, "__machine-manager", "--space", space, "--runtime", "pty", "--console-port", "0", "--session-directory", home, "--expected-connector-generation", version], {
-      cwd: root, env: { ...env, COTAL_SKIP_CONNECTOR_SEED: "1" }, windowsHide: true, stdio: ["ignore", "pipe", "pipe", "ipc"],
+      cwd: root, env: managerChildEnvironment(version), windowsHide: true, stdio: ["ignore", "pipe", "pipe", "ipc"],
     });
     l.child = child;
+    l.launchHoldDrained = false;
     l.view = { ...l.view, pid: child.pid };
     let instanceId: string | undefined;
     let ready = false;
     child.on("message", (message: unknown) => {
       if (!message || typeof message !== "object") return;
       const frame = message as { kind?: unknown; instanceId?: unknown; reason?: unknown; terminal?: unknown; status?: unknown; code?: unknown };
+      if (frame.kind === "machine-pty-install-request") return sendManagerPtyInstall(child, desktopInstall);
       if ((frame.kind === "manager-refusal" || frame.kind === "manager-start-failure") && isManagerStartFailureCode(frame.code)) nativeCode = frame.code;
       if (frame.kind === "manager-refusal" && typeof frame.reason === "string") {
         nativeReason = safeDiagnostic(frame.reason).slice(0, 1500);
@@ -704,8 +701,9 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     let ended = false;
     l.exited = new Promise<void>((resolve) => {
       child.once("error", (error) => { closeProbeSession(l); nativeReason = safeDiagnostic(error.message).slice(0, 1500); nativeCode = managerStartupCode(error); ended = true; resolve(); });
-      child.once("exit", (code, signal) => {
+      child.once("exit", async (code, signal) => {
         closeProbeSession(l);
+        if (l.stopping && child.stderr && !child.stderr.readableEnded) await drainManagerStopOutput(child.stderr);
         stdoutLine("", true);
         stderrLine("", true);
         child.stdout?.destroy();
@@ -730,6 +728,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     const stdoutLine = managerLogLines(logged);
     const stderrLine = managerLogLines((line) => {
       logged(line);
+      if (l.stopping && l.child === child && line.trim() === SharedLaunchHeld.stoppedNotice) l.launchHoldDrained = true;
       stderr = (stderr + line).slice(-8192);
       if (!authorityTerminal && /✗|remote supervision.*refused|the manager did not start/.test(line)) nativeReason = line.slice(0, 1500);
     });
@@ -855,8 +854,9 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     return l.starting;
   };
   return {
-    start, status, refresh, repairConnectors, startupFailure, hasLiveChild: (space: string) => { const child = live.get(space)?.child; return !!child?.pid && child.exitCode === null && child.signalCode === null; },
+    start, status, refresh, repairConnectors, startupFailure, hasLiveChild: (space: string) => hasRunningHostedChild(live, space),
     serviceStatus: localServiceStatus({ live, status, refresh, describeLoss, generationPending: () => generationPending }), ...hostedAgentActions(home, live),
+    inspectLaunches: (space: string): Promise<HostedLaunchInspection> => inspectManagerLaunches(live, space, generationCall),
     async agents(cachedOnly = false): Promise<HostedAgents[]> {
       const observations = await Promise.all([...live.values()].filter(l => l.view.state !== "stopped").map(async l => {
         if (cachedOnly && l.agents && l.child && !l.stopping) return l.agents;
@@ -895,6 +895,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       return { prepared: generationPrepared, managers: rows };
     },
     async generationSeats(): Promise<{ space: string; seats: number }[]> {
+      await drainLinuxSharedPty(install, undefined, false, new Set([...live.values()].flatMap(l => l.child?.pid ?? [])), home);
       return Promise.all([...live.values()].filter((l) => l.child).map(async (l) => {
         const child = l.child!;
         const seats = await generationCall(child, randomUUID(), "inspect");
@@ -918,6 +919,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
           generationAttempts.delete(child);
         }
         await Promise.all([...live.values()].map((l) => l.starting));
+        await drainLinuxSharedPty(install, undefined, false, new Set([...live.values()].flatMap(l => l.child?.pid ?? [])), home);
         for (const l of live.values()) {
           if (!l.child) continue;
           const seats = await generationCall(l.child, randomUUID(), "inspect");
@@ -952,6 +954,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
           generationAttempts.set(l.child, attemptId);
           await generationCall(l.child, attemptId, "prepare");
         }
+        await drainLinuxSharedPty(install, undefined, false, new Set([...generationAttempts.keys()].flatMap(child => child.pid ?? [])), home);
         // Keep empty-manager admission fences held through the caller's close.
         generationPrepared = true;
         generationOwners.add(owner);
@@ -1004,6 +1007,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         await l.healthTask;
         await l.starting;
       }
+      await drainLinuxSharedPty(install, space, false, undefined, home);
       const held = l ?? { view: status(space), stopping: true, failures: 0 };
       let instanceId = held.view.instanceId ?? readManagerCleanup(home, space)?.instanceId;
       const remedy = () => instanceId
@@ -1077,6 +1081,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       held.agents = undefined; held.startupFailure = undefined;
       remove(refusalFile(space));
       notify();
+      if (l?.launchHoldDrained) { l.launchHoldDrained = false; return SharedLaunchHeld.stoppedNotice; }
     },
     async resume() {
       const recordRefusal = (space: string, error: unknown, code = managerStartupCode(error)) => {
@@ -1119,6 +1124,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         await l.starting?.catch(() => {});
         await l.refreshing;
       }));
+      await drainLinuxSharedPty(install, undefined, false, undefined, home);
     },
   };
 }

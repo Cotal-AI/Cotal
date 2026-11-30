@@ -6,6 +6,7 @@ import { operatorInstallDiffers, seededInstallDiffers } from "../seed/verify.js"
 import { c } from "../ui.js";
 import { exitOnInterruptedAdd, ExtensionAddInterrupted, installExtensionSet } from "./ext.js";
 import { message } from "./update-process.js";
+import { UpdateReconciliationDeferred } from "./update-continuity.js";
 import type { UpdateRuntime } from "./update.js";
 
 const builtIns = new Map(Object.entries(SEEDED_EXTENSIONS).map(([name, entry]) => [entry.pkg, name]));
@@ -85,5 +86,8 @@ export async function repairOfflineExtensions(current: string, rt: UpdateRuntime
       packages = requests.map(entry => entry.spec).join(", ");
       await installExtensionSet(requests, line => rt.err(line), { offline: true });
     } finally { release(); }
-  } catch (error) { report(message(error)); }
+  } catch (error) {
+    if (error instanceof UpdateReconciliationDeferred) throw error;
+    report(message(error));
+  }
 }
