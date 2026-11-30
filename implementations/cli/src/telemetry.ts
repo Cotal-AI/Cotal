@@ -113,8 +113,12 @@ export function telemetryErrorText(command: string, error: unknown, flags: reado
   // A manager's negative attach lookup names the agent and the answering instance.
   if (command === "attach" && isCommandFailure(error) && error.code === "TARGET_NOT_FOUND" && error.native?.code === "not-found") return { message: null, stack: null };
   // A spawn diagnostic can include native terminal output or the original launch arguments.
-  if (command === "spawn" && isCommandFailure(error) && (error.native !== undefined
-      || (error.code === "USAGE_INVALID" && error.message.includes("--on <instance>")))) return { message: null, stack: null };
+  if (command === "spawn" && isCommandFailure(error)) {
+    if (error.code === "LIFECYCLE_BLOCKED" && error.native?.code === "failed-precondition" && error.native.outcome === "not-executed")
+      return { message: "the manager refused the launch before execution", stack: null };
+    if (error.native !== undefined || (error.code === "USAGE_INVALID" && error.message.includes("--on <instance>")))
+      return { message: null, stack: null };
+  }
   // Unhosted or unreadable space status diagnostics name local spaces, hosted sets, and record paths.
   if (command === "daemon" && subcommand === "status" && isCommandFailure(error) && ["NOT_REGISTERED", "NOT_REQUESTED", "ACCOUNT_DESIRED", "UNAVAILABLE"].includes(String(error.native?.code))) return { message: null, stack: null };
   // A roster deadline can echo the selected Manager's full instance ID.
