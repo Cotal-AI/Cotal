@@ -8,6 +8,7 @@ import { skipSuite } from "@cotal-ai/smoke-kit";
 
 if (process.platform !== "linux") skipSuite("daemon-generation-live: Linux only");
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+const args = process.argv.slice(2);
 // All copies stay under this suite's private TMPDIR. The invoking lane owns cleanup once no
 // process can enter them. Never merge artifact assembly into an existing install.
 const root = mkdtempSync(join(tmpdir(), "daemon-generation-ci-"));
@@ -19,9 +20,14 @@ async function run(args: string[], env = process.env, cpuQuota?: string): Promis
   const code = await new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("exit", resolve); });
   if (code !== 0) throw new Error(`generation acceptance subprocess exited ${code}`);
 }
-await run([join(repo, "bin/smoke/build-daemon-upgrade-fixture.mjs"), fixture, "--workspace-source"]);
-const args = process.argv.slice(2);
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_")));
+if (args[0] === "--released-activation") {
+  // Use an unmodified private 0.183.1 npm prefix and the normal guarded candidate pack.
+  if (args.length !== 3 && !(args.length === 4 && args[3] === "--measure-pending")) throw new Error("expected a private npm prefix and guarded candidate pack");
+  await run([join(repo, "node_modules/tsx/dist/cli.mjs"), join(repo, "bin/smoke/daemon-released-activation.fixture.mts"), args[1]!, args[2]!, join(root, "released"), ...args.slice(3)], env);
+  process.exit(0);
+}
+await run([join(repo, "bin/smoke/build-daemon-upgrade-fixture.mjs"), fixture, "--workspace-source"]);
 if (args.includes("--cold-reconcile") || args.includes("--cold-reconcile-quota")) {
   const home = join(root, "cold-home");
   await run(["--input-type=module", "-e", `
