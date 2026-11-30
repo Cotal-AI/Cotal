@@ -11,7 +11,7 @@ import { withIdpSessionDir, withRemoteExchangeRetry } from "@cotal-ai/auth";
 import { brokerAddressKey, assertRecordIdentity, CommandFailure, homeCotalDir, isWaitingRestore, readUpdateRecovery, claimUpdateClosureAccess, recordUpdateActivation, writeUpdateRecovery, resolveControlTarget, type UpdateAdmission } from "@cotal-ai/workspace";
 import { askManager } from "@cotal-ai/workspace/control";
 import { daemonPaths, daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
-import { managerViaDaemon, queryDaemon } from "./client.js";
+import { managerViaDaemon, pendingHostedWorkflow, queryDaemon } from "./client.js";
 import { installedDaemonIdentity, linuxMissingProgram, planUninstall, preflightInstalledDaemon, reconcileInstalledSystemdOomPolicy, reconcileMissingShellRuntime, repairMissingInstalledProgram, restartInstalled, startEnabledInstalled, unitReceiptFile } from "./install.js";
 import { excludeLifetime, processBirth, readLifetimeRecord } from "./lifetime.js";
 import { isDaemonStatusInterrupted, waitForInstalledDaemonGeneration } from "./update-generation.js";
@@ -19,11 +19,11 @@ import { cleanupExecutionStore } from "../execution-store.js";
 import { repairExecutionInstallModes } from "../execution-transaction.js";
 import { prepareExecutionUpdate, preflightExecutionUpdate, recoverExecutionUpdate, executionInstallRoot } from "./execution-update.js";
 import type { ExecutionPreinstallReceipt } from "./execution-preinstall-client.js";
-import { findMesh, logicalExecutionEntry, pruneRetainedConnectorConfig, retainConnectorConfig, shellPath } from "@cotal-ai/workspace";
+import { findMesh, isWorkflowUpdateWait, logicalExecutionEntry, pruneRetainedConnectorConfig, retainConnectorConfig, shellPath } from "@cotal-ai/workspace";
 import { hasUnreadMappedUpdateManager, reportRunningManagers } from "@cotal-ai/cli/update";
 import { adoptAutomaticUpdateChild } from "./update-scope.js";
 import { captureWindowsGeneration, closeWindowsGeneration, windowsGenerationLifecycle } from "./update-generation-win32.js";
-import { hasUpdateDaemonLifetime, observeUpdateDaemon, sameUpdateDaemon } from "./update-lifetime.js";
+import { assertUpdateDaemon, hasUpdateDaemonLifetime, observeUpdateDaemon, sameUpdateDaemon } from "./update-lifetime.js";
 import { reclaimInterruptedUpdateSnapshots } from "./update-snapshot-cleanup.js";
 import { daemonEndpointFailure, daemonServiceRequirement, foreignDaemonUpdateReport } from "./guidance.js";
 import { finishNativeStartupRollback, hasParkedNativeStartupRollback, withStartupReceiptForUpdate } from "./startup-recovery.js";
@@ -233,7 +233,7 @@ async function restartHostedGeneration(paths: DaemonPaths, expectedVersion: stri
     try { await managerViaDaemon({ paths }, { op: "managers-prepare-restart" }); }
     catch (error) {
       if (!(error instanceof CommandFailure) || error.native?.code !== "GENERATION_PENDING") throw error;
-      console.log(`machine daemon activation deferred: ${error.remedy ?? error.message}`);
+      console.log(error.remedy ?? error.message);
       return false;
     }
   }
@@ -248,6 +248,62 @@ async function restartHostedGeneration(paths: DaemonPaths, expectedVersion: stri
   return true;
 }
 
+function deferForWorkflow(reason: string, standalone: boolean, defer: (reason: string) => void): "none" {
+  if (!standalone) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", reason, { native: { code: "GENERATION_PENDING" }, remedy: reason });
+  defer(reason);
+  return "none";
+}
+
+function updateStopConsent() {
+  let asked = false;
+  return async (flags: Record<string, unknown>, describe: () => string): Promise<boolean> => {
+    if (process.env.COTAL_AUTO_UPDATE === "1") return false;
+    if (flags["stop-agents"] === true) return true;
+    if (asked || process.env.COTAL_UPDATE_PARENT || !process.stdin.isTTY || !process.stdout.isTTY) return false;
+    asked = true;
+    console.log(`These agents cannot survive this update: ${describe()}`);
+    const input = createInterface({ input: process.stdin, output: process.stdout });
+    try { return /^(y|yes)$/i.test((await input.question("Stop these agents and continue the update? [y/N] ")).trim()); }
+    finally { input.close(); }
+  };
+}
+
+async function releaseConsentHold(paths: DaemonPaths, daemon: Awaited<ReturnType<typeof observeUpdateDaemon>>): Promise<void> {
+  try {
+    if (daemon && sameUpdateDaemon(daemon, await observeUpdateDaemon(paths))) await managerViaDaemon({ paths }, { op: "managers-abort-restart" });
+  } catch (error) {
+    if (!(error instanceof EndpointRefusal) || !["NOT_RUNNING", "PEER_NOT_LOCK_OWNER"].includes(error.code)) throw error;
+  }
+}
+
+async function stopConsentInventory(plan: Extract<UpdateAdmission, { disposition: "consent-stop" }>): Promise<void> {
+  for (const manager of plan.inventory) await withIdpSessionDir(homeCotalDir(), async () => {
+    const target = await resolveControlTarget({ space: manager.space }, "control-caller-privileged", manager.instanceId, { onRefusal: "throw", readOnly: true });
+    const client = { versionSkew: (text: string) => text, roster: async () => [] };
+    const fresh = await askManager(client, manager.space, target.server, "ps", undefined, target.auth, "owner", 3000, { instanceId: manager.instanceId });
+    const rows = fresh.data as { name: string; id: string; lifecycleUid: string }[];
+    if (!fresh.ok || !Array.isArray(rows) || rows.length !== manager.agents.length || manager.agents.some(agent => !rows.some(row => row.name === agent.name && row.id === agent.id && row.lifecycleUid === agent.lifecycleUid))) throw new Error("target-issued agent inventory changed after consent; no further stops authorized");
+    for (const agent of manager.agents) {
+      const result = await askManager(client, manager.space, target.server, "stop", { name: agent.name }, target.auth, "owner", 20_000, { instanceId: manager.instanceId, expectedTarget: { id: agent.id, lifecycleUid: agent.lifecycleUid } });
+      if (!result.ok) throw new Error(result.error ?? `could not stop ${agent.name}`);
+    }
+  });
+}
+
+async function waitForHostedGeneration(paths: DaemonPaths, expectedVersion: string, hostedSpaces: readonly string[]): Promise<void> {
+  const deadline = Date.now() + 120_000;
+  for (;;) {
+    try {
+      const reply = await queryDaemon({ paths, timeoutMs: Math.min(20_000, Math.max(1, deadline - Date.now())) });
+      if (reply.ok && reply.result.version === expectedVersion && hostedSpaces.every((space) => reply.result.managers?.some((manager) => manager.space === space && manager.state === "answering"))) return;
+    } catch (error) {
+      if (!isDaemonStatusInterrupted(error) && !(error instanceof EndpointRefusal && ["NOT_RUNNING", "PEER_NOT_LOCK_OWNER"].includes(error.code))) throw error;
+    }
+    if (Date.now() >= deadline) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the updated daemon did not restore its hosted Managers before the deadline", { remedy: "read \`cotal daemon status\` and the recorded daemon user service" });
+    await new Promise((resolve) => setTimeout(resolve, Math.min(250, Math.max(0, deadline - Date.now()))));
+  }
+}
+
 const command = registry.resolve<Command>("command", "update");
 registry.unregister("command", "update");
 const composed: Command = { ...command, async run(args) {
@@ -258,8 +314,9 @@ const composed: Command = { ...command, async run(args) {
   let preparedRestart = false;
   let packageCheck: "current" | "offline" | undefined;
   let releaseCurrentReconciliation: (() => void) | undefined;
+  let releaseWorkflowHold: (() => Promise<void>) | undefined;
   let retainedReconciliation = false;
-  let askedToStop = false;
+  const consentToStop = updateStopConsent();
   let targetReceipt: ExecutionPreinstallReceipt | undefined;
   let replacementVersion: string | undefined;
   let targetAdmissionChecked = false;
@@ -282,29 +339,25 @@ const composed: Command = { ...command, async run(args) {
   const deferActivation = (reason: string, occupied: number | null = null) => {
     admission = { disposition: "deferred", occupied, hostedSpaces: admission?.hostedSpaces ?? [], reason: reason.slice(0, 2000) };
   };
-  const consumeAdmission = async (flags: Record<string, unknown>): Promise<boolean> => {
+  const consentWorkflow = async (hold = false): Promise<string | undefined> => {
+    const paths = daemonPaths();
+    const daemon = hold ? await observeUpdateDaemon(paths) : undefined;
+    if (hold) releaseWorkflowHold = () => releaseConsentHold(paths, daemon);
+    const reason = await pendingHostedWorkflow(paths, hold);
+    if (hold) assertUpdateDaemon(daemon, paths);
+    if (reason) deferActivation(reason);
+    return reason;
+  };
+  const consumeAdmission = async (flags: Record<string, unknown>): Promise<boolean | string> => {
     if (admission?.disposition !== "consent-stop") return false;
     const plan = admission;
-    let consent = flags["stop-agents"] === true && process.env.COTAL_AUTO_UPDATE !== "1";
-    if (!consent && !askedToStop && !process.env.COTAL_UPDATE_PARENT && process.env.COTAL_AUTO_UPDATE !== "1" && process.stdin.isTTY && process.stdout.isTTY) {
-      askedToStop = true;
-      console.log(`These agents cannot survive this update: ${plan.inventory.flatMap(manager => manager.agents.map(agent => `${manager.space}: ${agent.name}`)).join(", ")}`);
-      const input = createInterface({ input: process.stdin, output: process.stdout });
-      try { consent = /^(y|yes)$/i.test((await input.question("Stop these agents and continue the update? [y/N] ")).trim()); }
-      finally { input.close(); }
-    }
+    const workflow = await consentWorkflow();
+    if (workflow) return workflow;
+    const consent = await consentToStop(flags, () => plan.inventory.flatMap(manager => manager.agents.map(agent => `${manager.space}: ${agent.name}`)).join(", "));
     if (!consent) { deferActivation(declinedAgentStop, plan.occupied); return false; }
-    for (const manager of plan.inventory) await withIdpSessionDir(homeCotalDir(), async () => {
-      const target = await resolveControlTarget({ space: manager.space }, "control-caller-privileged", manager.instanceId, { onRefusal: "throw", readOnly: true });
-      const client = { versionSkew: (text: string) => text, roster: async () => [] };
-      const fresh = await askManager(client, manager.space, target.server, "ps", undefined, target.auth, "owner", 3000, { instanceId: manager.instanceId });
-      const rows = fresh.data as { name: string; id: string; lifecycleUid: string }[];
-      if (!fresh.ok || !Array.isArray(rows) || rows.length !== manager.agents.length || manager.agents.some(agent => !rows.some(row => row.name === agent.name && row.id === agent.id && row.lifecycleUid === agent.lifecycleUid))) throw new Error("target-issued agent inventory changed after consent; no further stops authorized");
-      for (const agent of manager.agents) {
-        const result = await askManager(client, manager.space, target.server, "stop", { name: agent.name }, target.auth, "owner", 20_000, { instanceId: manager.instanceId, expectedTarget: { id: agent.id, lifecycleUid: agent.lifecycleUid } });
-        if (!result.ok) throw new Error(result.error ?? `could not stop ${agent.name}`);
-      }
-    });
+    const afterConsent = await consentWorkflow(true);
+    if (afterConsent) return afterConsent;
+    await stopConsentInventory(plan);
     admission = { disposition: "restart-empty", occupied: 0, hostedSpaces: plan.hostedSpaces };
     return true;
   };
@@ -636,6 +689,8 @@ const composed: Command = { ...command, async run(args) {
     const active = managers.filter((manager) => manager.pid !== undefined);
     hostedSpaces = active.map((manager) => manager.space);
     if (!active.length) return reportsRetainedExecution() ? retainedReport(flags) : updateRuntime.reportRunningManager(flags);
+    const workflow = await pendingHostedWorkflow(daemonPaths());
+    if (workflow) return deferForWorkflow(workflow, standaloneReconcile, deferActivation);
     const blockedAgents: { space: string; describe: string; stop(): Promise<void> }[] = [];
     if (standaloneReconcile && process.env.COTAL_INSTALL_RECONCILE !== "1" &&
         active.every(manager => manager.state === "answering" && manager.instanceId)) {
@@ -708,15 +763,10 @@ const composed: Command = { ...command, async run(args) {
     if (localVerdict === "legacy" || (packageCheck === "offline" && blockedAgents.length > 0)) return "legacy";
     if (blockedAgents.length) {
       const summary = blockedAgents.map(row => `${row.space}: ${row.describe}`).join("; ");
-      let consent = flags["stop-agents"] === true && process.env.COTAL_AUTO_UPDATE !== "1";
-      if (!consent && !askedToStop && process.env.COTAL_AUTO_UPDATE !== "1" && !process.env.COTAL_UPDATE_PARENT && process.stdin.isTTY && process.stdout.isTTY) {
-        askedToStop = true;
-        console.log(`These agents cannot survive this update: ${summary}`);
-        const input = createInterface({ input: process.stdin, output: process.stdout });
-        try { consent = /^(y|yes)$/i.test((await input.question("Stop these agents and continue the update? [y/N] ")).trim()); }
-        finally { input.close(); }
-      }
+      const consent = await consentToStop(flags, () => summary);
       if (!consent) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `cannot preserve running agents on this computer during update (${summary}); restarting would end them`, { remedy: "save their work, then run `cotal update --self --stop-agents` to stop them and finish the update" });
+      const afterConsent = await consentWorkflow(true);
+      if (afterConsent) return deferForWorkflow(afterConsent, standaloneReconcile, deferActivation);
       for (const row of blockedAgents) await row.stop();
     }
     return localVerdict;
@@ -740,14 +790,14 @@ const composed: Command = { ...command, async run(args) {
       console.log(`machine daemon: ${admission.reason}. Activation was not attempted.`);
       return;
     }
-    console.log(`machine daemon activation deferred: ${admission.reason}; software update finished`);
+    console.log(isWorkflowUpdateWait(admission.reason) ? admission.reason : `machine daemon activation deferred: ${admission.reason}; software update finished`);
     return;
   }
   if (process.env.COTAL_AUTO_UPDATE === "1") return;
   // Only an explicitly deferred activation needs a Manager census. Keep the guarded service start.
   if (packageCheck === "current") {
     const entry = logicalExecutionEntry();
-    if (staged && entry && args.values.self === true && !process.env.COTAL_UPDATE_PARENT && await activateDeferredUpdate(entry, updateRuntime.version(), args.values, plan => { admission = plan; return consumeAdmission(args.values); })) return;
+    if (staged && entry && !process.env.COTAL_UPDATE_PARENT && await activateDeferredUpdate(entry, updateRuntime.version(), args.values, plan => { admission = plan; return consumeAdmission(args.values); }, args.values.self !== true)) return;
     const state = join(homeCotalDir(), "daemon");
     if (daemonObserved || !existsSync(unitReceiptFile({ state })) || await observeUpdateDaemon()) return;
   }
@@ -782,20 +832,11 @@ const composed: Command = { ...command, async run(args) {
     const hosted = (current.result.managers ?? []).some((manager) => manager.pid !== undefined);
     if (!await restartHostedGeneration(paths, expectedVersion, hosted)) return;
   }
-  const deadline = Date.now() + 120_000;
-  for (;;) {
-    try {
-      const reply = await queryDaemon({ paths, timeoutMs: Math.min(20_000, Math.max(1, deadline - Date.now())) });
-      if (reply.ok && reply.result.version === expectedVersion && hostedSpaces.every((space) => reply.result.managers?.some((manager) => manager.space === space && manager.state === "answering"))) return;
-    } catch (error) {
-      if (!isDaemonStatusInterrupted(error) && !(error instanceof EndpointRefusal && ["NOT_RUNNING", "PEER_NOT_LOCK_OWNER"].includes(error.code))) throw error;
-    }
-    if (Date.now() >= deadline) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the updated daemon did not restore its hosted Managers before the deadline", { remedy: "read \`cotal daemon status\` and the recorded daemon user service" });
-    await new Promise((resolve) => setTimeout(resolve, Math.min(250, Math.max(0, deadline - Date.now()))));
-  }
+  await waitForHostedGeneration(paths, expectedVersion, hostedSpaces);
   } finally {
     releaseCurrentReconciliation?.();
     closeWindowsGeneration();
+    await releaseWorkflowHold?.();
     if (repairService) {
       if (repairServiceStopped) await startEnabledInstalled(repairService, undefined);
       try { await managerViaDaemon({ paths: repairService }, { op: "managers-abort-restart" }); }

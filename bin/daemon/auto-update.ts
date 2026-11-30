@@ -3,7 +3,7 @@ import { readFileSync, existsSync, closeSync, ftruncateSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { openPrivateAppend, writeSecretFileAtomic } from "@cotal-ai/core";
-import { homeCotalDir, isDiskFull, isWaitingRestore, loadExtensionsManifest, logicalExecutionEntry, newerUpdate, readUpdateCheck, readUpdateRecovery, readUpdateSettings, recoveryDisposition, UPDATE_DAY_MS, UPDATE_HOUR_MS } from "@cotal-ai/workspace";
+import { homeCotalDir, isDiskFull, isWaitingRestore, isWorkflowUpdateWait, loadExtensionsManifest, logicalExecutionEntry, newerUpdate, readUpdateCheck, readUpdateRecovery, readUpdateSettings, recoveryDisposition, UPDATE_DAY_MS, UPDATE_HOUR_MS } from "@cotal-ai/workspace";
 import type { DaemonUpdateStatus } from "./protocol.js";
 import { checkInstalledRegistry } from "../update-registry.js";
 import { cleanWindowsUpdate, startWindowsUpdate } from "./update-windows.js";
@@ -20,10 +20,25 @@ function reconciliationPending(version: string): boolean {
 }
 
 interface Attempt { version?: string; failures: number; result: string; next: number; }
+function idleAttempt(state: Attempt, error: unknown): Attempt {
+  const reason = error instanceof Error ? error.message : String(error);
+  return { ...state, result: isWorkflowUpdateWait(reason) ? reason : `waiting for idle Managers: ${reason}`, next: Date.now() + 60_000 };
+}
+async function refreshWorkflowAttempt(state: Attempt, file: string, read?: () => Promise<string | undefined>): Promise<Attempt> {
+  if (!read || !isWorkflowUpdateWait(state.result)) return state;
+  const reason = await read();
+  if (reason === state.result) return state;
+  try {
+    const recorded = JSON.parse(readFileSync(file, "utf8"));
+    if (recorded.version === state.version && recorded.result === state.result && recorded.next === state.next) return { ...state, result: reason ?? "Hosted workflow finished. Waiting for the next update attempt." };
+  } catch { /* Leave an unreadable or removed attempt untouched. */ }
+  return state;
+}
 interface UpdateHost {
   version: string;
   eligible(): boolean | "pending";
   prepare(): Promise<void>;
+  workflowWait?(): Promise<string | undefined>;
   abort(): Promise<void>;
   report(line: string): void;
 }
@@ -126,6 +141,8 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
       const recorded = JSON.parse(readFileSync(file, "utf8"));
       if (recorded && Number.isInteger(recorded.failures) && recorded.failures >= 0 && typeof recorded.result === "string" && Number.isFinite(recorded.next)) state = recorded;
     } catch { /* Keep the last validated attempt state when unreadable. */ }
+    const refreshed = await refreshWorkflowAttempt(state, file, host.workflowWait);
+    if (refreshed !== state) { state = refreshed; persist(); }
     const recovery = readUpdateRecovery();
     const decision = recovery && recoveryDisposition(recovery);
     const restoring = decision?.action === "restore" && isWaitingRestore(recovery);
@@ -149,7 +166,7 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
       if (!retiring && !reconciling && Date.now() - (cached?.firstSeenAt ?? Date.now()) < UPDATE_HOUR_MS) { state = { ...state, result: "waiting for release hold", next: (cached?.firstSeenAt ?? Date.now()) + UPDATE_HOUR_MS }; persist(); return; }
     }
     try { await host.prepare(); }
-    catch (error) { state = { ...state, result: `waiting for idle Managers: ${error instanceof Error ? error.message : String(error)}`, next: Date.now() + 60_000 }; persist(); return; }
+    catch (error) { state = idleAttempt(state, error); persist(); return; }
     try {
       if (closed || host.eligible() !== true || !status().automatic) return;
       state = { ...state, failures: state.failures, result: restoring ? "finishing pending update restore" : `updating to ${latest}`, next: Date.now() + UPDATE_HOUR_MS };

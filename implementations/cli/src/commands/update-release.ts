@@ -69,7 +69,7 @@ export function reportRestartAdmission(error: unknown, targetVersion: string, rt
   if (isCommandFailure(error) && error.native?.code === "GENERATION_PENDING") {
     const reason = error.remedy ?? error.message;
     recordUpdateDeferral(targetVersion, reason);
-    rt.out(`Update deferred: ${reason}`);
+    rt.out(reason);
     return 0;
   }
   recordUpdateDeferral(targetVersion, "waiting for agents to stop");

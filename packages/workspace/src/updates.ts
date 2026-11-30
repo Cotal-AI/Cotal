@@ -2,9 +2,21 @@ import { clearWindowsUpdateAfterManualSuccess } from "./update-windows-state.js"
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { mkSecretDir, writeSecretFileAtomic, writeSecretFileCreateOnly } from "@cotal-ai/core";
+import { mkSecretDir, oneLine, writeSecretFileAtomic, writeSecretFileCreateOnly } from "@cotal-ai/core";
 import { homeCotalDir } from "./cotal-home.js";
 import { recoveryOwner, recoverySnapshotProblem } from "./update-recovery.js";
+import { shellPath } from "./local-record-source.js";
+
+const workflowUpdatePrefix = "The new Cotal version is waiting for ";
+export function workflowUpdateWait(space: string, runId?: string): string {
+  const where = `in space ${oneLine(space)}`;
+  const inspect = runId === undefined ? "" : `, and you can use \`cotal run show ${runId} --space ${shellPath(oneLine(space))}\` to find an open checkpoint to answer with \`cotal run answer\``;
+  return `${workflowUpdatePrefix}${runId === undefined ? "a hosted workflow" : `workflow run ${runId}`} ${where} to finish, which can take days if the run is paused${inspect}.`;
+}
+
+export function isWorkflowUpdateWait(reason: string | undefined): reason is `${typeof workflowUpdatePrefix}${string}` {
+  return reason?.startsWith(workflowUpdatePrefix) === true;
+}
 
 /** Shared CLI and daemon update preferences, independent of telemetry. */
 export interface UpdateSettings {

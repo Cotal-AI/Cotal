@@ -865,7 +865,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
   try {
     if (!rt.prepareExecution && await rt.reportRunningManager(target) === "legacy") { recordUpdateDeferral(targetVersion, "waiting for agents to stop"); return 1; }
   } catch (e) {
-    recordUpdateDeferral(targetVersion, "waiting for agents to stop");
+    if (isCommandFailure(e) && e.native?.code === "GENERATION_PENDING") return reportRestartAdmission(e, targetVersion, rt); recordUpdateDeferral(targetVersion, "waiting for agents to stop");
     rt.err(c.red(`✗ running manager continuity check: ${refusal(e)}`));
     return 1;
   }

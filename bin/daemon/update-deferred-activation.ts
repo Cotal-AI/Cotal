@@ -1,5 +1,5 @@
 import { dirname } from "node:path";
-import { claimGlobalNpmUpdateLock, claimUpdateClosureAccess, CommandFailure, deferredUpdateActivation, recordUpdateActivation, type UpdateAdmission } from "@cotal-ai/workspace";
+import { claimGlobalNpmUpdateLock, claimUpdateClosureAccess, CommandFailure, deferredUpdateActivation, isWorkflowUpdateWait, recordUpdateActivation, type UpdateAdmission } from "@cotal-ai/workspace";
 import { observeExecutionVersion, selectExecutionProgram } from "../cotal.js";
 import { managerViaDaemon, queryDaemon } from "./client.js";
 import { daemonPaths } from "./endpoint.js";
@@ -13,7 +13,7 @@ export const declinedAgentStop = "running agents were not stopped; save their wo
 type ConsentStop = Extract<UpdateAdmission, { disposition: "consent-stop" }>;
 
 function reportPending(reason: string): true {
-  console.log(`machine daemon activation is still waiting: ${reason}`);
+  console.log(isWorkflowUpdateWait(reason) ? reason : `machine daemon activation is still waiting: ${reason}`);
   return true;
 }
 
@@ -26,8 +26,9 @@ function pendingActivation(entry: string, version: string): string | undefined {
 }
 
 /** Retry a daemon activation that a completed update left pending, without reinstalling packages. */
-export async function activateDeferredUpdate(entry: string, version: string, flags: Record<string, unknown>, stopAgents: (plan: ConsentStop) => Promise<boolean>): Promise<boolean> {
-  if (!pendingActivation(entry, version)) return false;
+export async function activateDeferredUpdate(entry: string, version: string, flags: Record<string, unknown>, stopAgents: (plan: ConsentStop) => Promise<boolean | string>, workflowOnly = false): Promise<boolean> {
+  const pending = pendingActivation(entry, version);
+  if (!pending || workflowOnly && !isWorkflowUpdateWait(pending)) return false;
   const installation = dirname(dirname(entry));
   let releaseGlobal: (() => void) | undefined;
   let restarting = false;
@@ -54,7 +55,10 @@ export async function activateDeferredUpdate(entry: string, version: string, fla
     const target = selectExecutionProgram(installation);
     const { admission, daemon } = await targetExecutionPreinstall(target.root, entry, daemonServeArgv(undefined), flags);
     if (!pendingActivation(entry, version)) return false;
-    if (admission.disposition === "deferred") return reportPending(admission.reason);
+    if (admission.disposition === "deferred") {
+      if (isWorkflowUpdateWait(admission.reason)) recordUpdateActivation(entry, version, admission.reason);
+      return reportPending(admission.reason);
+    }
     if (!daemon) return false; // The reader proved absence. Use the guarded, enabled-only start.
     const paths = daemonPaths();
     const status = await queryDaemon({ paths });
@@ -64,7 +68,9 @@ export async function activateDeferredUpdate(entry: string, version: string, fla
     if (status.result.version === version) return clearConfirmed();
     if (admission.disposition === "consent-stop") {
       stopping = true;
-      if (!await stopAgents(admission)) return reportPending(declinedAgentStop);
+      const reason = await stopAgents(admission);
+      if (typeof reason === "string") { recordUpdateActivation(entry, version, reason); return reportPending(reason); }
+      if (!reason) return reportPending(declinedAgentStop);
       stopping = false;
     }
     assertUpdateDaemon(daemon, paths);
@@ -87,7 +93,10 @@ export async function activateDeferredUpdate(entry: string, version: string, fla
     }
   } catch (error) {
     if (restarting || stopping) throw error;
-    if (error instanceof CommandFailure && error.native?.code === "GENERATION_PENDING" && error.remedy) return reportPending(error.remedy);
+    if (error instanceof CommandFailure && error.native?.code === "GENERATION_PENDING" && error.remedy) {
+      if (isWorkflowUpdateWait(error.remedy)) recordUpdateActivation(entry, version, error.remedy);
+      return reportPending(error.remedy);
+    }
     return reportPending(error instanceof Error ? error.message : String(error));
   } finally { releaseGlobal?.(); }
 }

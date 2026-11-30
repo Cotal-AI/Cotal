@@ -7852,6 +7852,14 @@ A migration keeps the original seat's recorded host through its new binding and 
 A receiving placement request cannot move that seat or invent a host missing from older records.
 Refusing that placement leaves the kept hand-over available for a later valid spawn.
 
+A machine daemon preparing to replace its hosted Manager generation treats a claimed or
+recovering workflow as live, including an attempt waiting on a durable checkpoint. Its private
+parent `machine-generation` reply names a blocking run with `runId` when known. A same-user
+`managers-prepare-restart` request may set `checkWorkflowsOnly: true` for a read-only check, or
+`holdWorkflowsOnly: true` to pause workflow admission before a separately authorized agent stop.
+The hold allows agent controls, grants no authority to restart, and releases on abort or when the
+updater process exits. Full restart preparation drains admitted work and rechecks workflow liveness.
+
 ### 14.2 The language and its version
 
 Programs, values, primitives, the step key grammar, the input hash, the request id and the entry

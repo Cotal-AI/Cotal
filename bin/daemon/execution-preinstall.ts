@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { withIdpSessionDir } from "@cotal-ai/auth";
 import { homeCotalDir, resolveControlTarget, type UpdateAdmission } from "@cotal-ai/workspace";
 import { askManager } from "@cotal-ai/workspace/control";
-import { queryDaemon } from "./client.js";
+import { pendingHostedWorkflow, queryDaemon } from "./client.js";
 import { daemonPaths } from "./endpoint.js";
 import { installedDaemonIdentity, preflightInstalledDaemon } from "./install.js";
 import { observeUpdateDaemon, sameUpdateDaemon } from "./update-lifetime.js";
@@ -37,6 +37,11 @@ export async function readExecutionPreinstall(request: ExecutionPreinstallReques
       if (reply.result.pid !== daemon.pid) throw new Error("daemon status differs from its authenticated lifetime");
       if (!Array.isArray(reply.result.managers)) throw new Error("hosted Manager inventory is unknown");
       const active = reply.result.managers.filter(manager => manager.pid !== undefined);
+      const workflow = active.length ? await pendingHostedWorkflow(daemonPaths()) : undefined;
+      if (workflow) {
+        if (!sameUpdateDaemon(daemon, await observeUpdateDaemon())) throw new Error("machine daemon lifetime changed during target admission");
+        return { daemon, hostedSpaces: active.map(manager => manager.space), occupied: 0, admission: { ...deferred(workflow), hostedSpaces: active.map(manager => manager.space) } };
+      }
       const inventory: Extract<UpdateAdmission, { disposition: "consent-stop" }>["inventory"][number][] = [];
       let occupied = 0;
       for (const manager of active) {

@@ -73,7 +73,7 @@ import { deliveryResponderState, deliveryRowSuffix, type DeliveryResponderState 
 import { brokerStoreWrite, storeFull } from "../lib/broker-store-health.js";
 import { pidfileState, type PidfileState } from "./down.js";
 import { selectResetTarget } from "./reset-store-apply.js";
-import { displayCmd, serviceHiddenApplicationNames } from "../lib/self-exec.js";
+import { displayCmd, serviceHiddenApplicationNames, serviceWorkflowUpdate } from "../lib/self-exec.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { readPersonas } from "../lib/personas.js";
 import { defaultPersonaPin, directPersonaPath } from "../lib/spawn-defaults.js";
@@ -201,7 +201,7 @@ export async function status(args: ParsedArgs): Promise<void> {
     : [...checks.values()].flatMap(({ entry, check }) => check === "reachable" ? [] : [entry.space]);
   const selected = resolveSelected(cwd, values, offline);
   const gaps = new Gaps();
-  const hints: string[] = [];
+  const hints = [serviceWorkflowUpdate()].filter((hint): hint is string => hint !== undefined);
   // A folder this account cannot read hides everything in it, so that is the one gap reported for it.
   const blocked = folderReadProblem(root);
   if (blocked) {

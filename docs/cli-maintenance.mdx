@@ -42,7 +42,10 @@ For empty Managers hosted by the machine daemon, `cotal update --self` acquires 
 admission fence for the restart. If a seat starts after the custody report, the staged updater can
 publish the new software but defers daemon activation and leaves the seat running. Run
 `cotal update` after the seats exit to activate the installed release. A hosted workflow run also
-defers activation until it finishes. An in-place replacement still requires an idle Manager.
+defers activation, without asking to stop agents. On a recorded service, a workflow-only deferral
+retries automatically when all runs and seats are idle. `cotal daemon status` names the blocking run
+and space, even if a checkpoint can hold activation for days. An in-place update returns successfully
+without installing while a hosted run is active. Retry `cotal update --self` after it finishes.
 If verification fails after deferred activation, the
 updater restores the previous release without restarting the daemon. Existing seats keep running,
 and the same Manager can accept new work after reconciliation.
