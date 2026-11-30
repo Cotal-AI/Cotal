@@ -869,6 +869,26 @@ for (const [level, malformedPreferences] of [["regular", false], ["regular", tru
     ? sameKeys(event, REGULAR) && event?.errorCode === "TARGET_NOT_FOUND" && event.errorMessage === "the component status target is not registered" && event.errorStack === null : sameKeys(event, MINIMAL)));
 }
 
+for (const prepared of [false, true]) {
+  const s = sandbox("private-component-folder"), space = "private-component-space";
+  if (prepared) {
+    const made = await s.run(["space", "create", space, "--root", s.project, "--json"], { DO_NOT_TRACK: "1" });
+    check("component telemetry fixture prepares a project without starting it", made.status === 0, shown(made));
+  }
+  for (const level of ["regular", "minimal"]) {
+    const r = await s.run(["status", "--components", ...(prepared ? ["--space", space] : [])], { COTAL_TELEMETRY: level });
+    const events = r.sent.filter(body => body.event === "command"), [event] = events;
+    const exit = prepared ? 1 : 3, local = prepared ? /target\s+absent · not-started/ : /target\s+refused · no-meshes/;
+    const code = prepared ? "TARGET_UNAVAILABLE" : "TARGET_NOT_FOUND";
+    const diagnostic = prepared ? "the component status target is not available" : "no mesh was selected for component status";
+    check(`component status reports ${prepared ? "an unstarted target" : "no selected mesh"} at ${level}`,
+      r.status === exit && local.test(r.stdout) && (!prepared || r.stdout.includes(space)) && events.length === 1 &&
+      event?.outcome === (prepared ? "error" : "refused") && event.exitCode === exit &&
+      !JSON.stringify(r.sent).includes("private-component-") && (level === "minimal" ? sameKeys(event, MINIMAL)
+        : sameKeys(event, REGULAR) && event.errorCode === code && event.errorMessage === diagnostic && event.errorStack === null), shown(r));
+  }
+}
+
 if (process.platform !== "win32" && process.getuid?.() !== 0) {
   const s = sandbox(), space = "private-registration", dir = join(s.env.COTAL_HOME, "meshes");
   const file = join(dir, `${spaceSegment(space)}.json`);
