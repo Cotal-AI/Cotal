@@ -417,7 +417,9 @@ A switch applies from the next turn. Jcode holds a switch asked for during a tur
 ends, and answers only then, which can be after the SDK's request timeout. So a switch while a turn
 runs, or while the host is starting one, is refused as `failed-precondition`, and the owner asks
 again when the turn ends. A switch before the session exists or while the host replaces its Jcode
-connection is refused the same way. The switch belongs to the session, so turns typed in the
+connection is refused the same way. While Jcode has not answered a switch, the host starts no turn,
+and a second switch is refused. Messages that arrive meanwhile go in the turn after Jcode answers.
+The switch belongs to the session, so turns typed in the
 attached TUI run on it too. Jcode saves it with the session and leaves the operator's own Jcode
 defaults as they were. When the Manager starts the seat again, it launches Jcode on the switched
 model and variant.
