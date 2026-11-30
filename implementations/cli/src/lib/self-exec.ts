@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { accessSync, constants, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
 import { cmdSpawnSpec, codeSpan, isWorkspaceTargetError, logicalExecutionEntry, resolveOnPath, windowsShellWord } from "@cotal-ai/workspace";
 import { cliPackageRoot, entryScript, seedWriterKind } from "../seed/paths.js";
 import { shellWord } from "./endpoint-errors.js";
@@ -73,18 +73,47 @@ export function selfArgv(): string[] {
  *  passes the same flag. */
 export const DAEMON_NODE_FLAGS: readonly string[] = ["--max-semi-space-size=1"];
 
-/** {@link selfArgv} for a long-lived daemon: the same verified entry, under {@link DAEMON_NODE_FLAGS}.
- *  The flags come before any inherited loader flag, so a node flag the operator passed explicitly
- *  still wins. Keep a same-directory alias of this runtime, so a distribution's stable `node`
- *  symlink can move to its next supported version without pinning a shell's transient directory. */
-export function daemonArgv(): string[] {
-  const [node, ...self] = selfArgv();
+/** Choose an alias that can follow an upgrade without binding persistent launchers to a shell's PATH. */
+function durableNode(node: string, installedAliases: boolean): string {
+  const matches = (path: string): boolean => {
+    try { return resolveOnPath(path) !== undefined && realpathSync(path) === node; }
+    catch { return false; }
+  };
+  const prefix = installedAliases && process.env.COTAL_LAUNCHER === "1" ? process.env.npm_config_prefix : undefined;
+  if (prefix && isAbsolute(prefix)) {
+    const pinned = join(prefix, "nodebin", "node");
+    if (matches(pinned)) return pinned;
+  }
+  // Homebrew keeps the running Node in a versioned keg and its stable entry in the prefix's bin.
+  const keg = dirname(dirname(node));
+  const formula = dirname(keg);
+  const cellar = dirname(formula);
+  if (installedAliases && process.platform !== "win32" && basename(cellar) === "Cellar" && /^node(?:@\d+)?$/.test(basename(formula))) {
+    const linked = join(dirname(cellar), "bin", "node");
+    if (matches(linked)) return linked;
+  }
   const invoked = resolveOnPath(process.argv0);
   // Only preserve a sibling alias, never a directory alias such as fnm's per-shell PATH entry.
   // A custom argv0 or another runtime on PATH is not authority to change the running runtime.
-  const executable = invoked && dirname(invoked) === dirname(node!) && realpathSync(invoked) === node ? invoked : node!;
-  const logical = logicalExecutionEntry();
-  return [executable, ...DAEMON_NODE_FLAGS, ...self.slice(0, -1), logical ?? self.at(-1)!];
+  return invoked && dirname(invoked) === dirname(node) && matches(invoked) ? invoked : node;
+}
+
+function persistentArgv(installedAliases: boolean): string[] {
+  const [node, ...self] = selfArgv();
+  return [durableNode(node!, installedAliases), ...self.slice(0, -1), logicalExecutionEntry() ?? self.at(-1)!];
+}
+
+/** The CLI invocation recorded by connector assets that run with an application's own PATH. */
+export function connectorArgv(): string[] {
+  return persistentArgv(true);
+}
+
+/** {@link selfArgv} for a long-lived daemon: the same verified entry, under {@link DAEMON_NODE_FLAGS}.
+ *  The flags come before any inherited loader flag, so a node flag the operator passed explicitly
+ *  still wins. */
+export function daemonArgv(): string[] {
+  const [node, ...self] = persistentArgv(false);
+  return [node!, ...DAEMON_NODE_FLAGS, ...self];
 }
 
 /** True when launched via `npx` — the package is unpacked under `~/.npm/_npx/<hash>/…`. */

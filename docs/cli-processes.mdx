@@ -724,7 +724,8 @@ When a hosted Manager refused because its connector setup failed, the `connector
 connectors up again before the spaces step starts that space. The step reads the Manager's
 `startupFailure` code, `connector-setup-failed`, the same code the account report carries, and never
 the refusal's wording. The service runs its own installed CLI's `ext seed --repair`, so no terminal is
-needed, and a running connector setup finishes first. A refusal from a replaced installation is
+needed, and a running connector setup finishes first. If seed records are corrupt, repair keeps
+built-in packages it can verify against the installed CLI's payload. A refusal from a replaced installation is
 `update-pending`, not this step's: the service-running step restarts the service with this version.
 The step stops nothing, so it asks nothing. The daemon request is `connectors-repair`, with no
 fields. A failed step's `detail` that names a command or a path stays out of the desktop app's
