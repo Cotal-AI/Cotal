@@ -1,8 +1,10 @@
 /** The stock foreground Manager, scoped to its machine daemon's sign-in and parent lifetime. */
 import { registry, resolveAuthProvider, type Command } from "@cotal-ai/core";
 import { IdpSessionRejectedError, withIdpSessionDir } from "@cotal-ai/auth";
+import { runMachineManager } from "@cotal-ai/manager";
 import { CommandFailure } from "@cotal-ai/workspace";
 import { checkDir } from "./endpoint.js";
+import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
 import { bindManagerCleanup } from "./manager-cleanup.js";
 import { daemonCommandCopy } from "./guidance.js";
 import { managerStartupCode } from "./manager-start-failure.js";
@@ -50,7 +52,14 @@ const command: Command = {
     };
     const { "session-directory": _, ...values } = args.values;
     const machineSetup = typeof values.space === "string" ? daemonCommandCopy("setup", home, [["--space", values.space]]) : undefined;
-    await withIdpSessionDir(home, () => stock.run({ ...args, values: { ...values, "machine-parent": true, "machine-setup-command": machineSetup } }));
+    await withIdpSessionDir(home, () => runMachineManager({ ...args, values: { ...values, "machine-parent": true, "machine-setup-command": machineSetup } }, readApplicationPath));
   },
 };
 registry.register(command);
+
+/** Share the desktop bridge's filtered, same-user application search path. */
+async function readApplicationPath(): Promise<string> {
+  // Manager status is probed with a three-second request deadline.
+  const { path } = await discoverDesktopApplicationPath(1500);
+  return process.platform === "win32" ? path : serviceApplicationPath(path);
+}

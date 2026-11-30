@@ -93,6 +93,9 @@ try {
     { rel: ".opencode/bin", connector: "late-opencode", binary: "late-opencode-bin", seat: "seat_late_opencode" },
     { rel: ".pi/agent/bin", connector: "late-pi", binary: "late-pi-bin", seat: "seat_late_pi" },
   ] as const;
+  const newPath = join(home, "programs-added-after-setup");
+  const latePathConnector = { rel: "programs-added-after-setup", connector: "late-account-path", binary: "late-account-path-bin", seat: "seat_late_account_path" };
+  const lateApps = [...folders, latePathConnector];
   for (const item of folders) {
     check(`installer folder ~/${item.rel} does not exist before service install`, !existsSync(join(home, item.rel)));
   }
@@ -319,6 +322,7 @@ await ep.close();
       binDir: `~/${item.rel}`,
       script: `https://example.com/${item.connector}/install.sh`,
     })),
+    { name: latePathConnector.connector, bin: latePathConnector.binary },
     { name: "caller-existing", bin: "caller-precedence-app", binDir: "~/.local/bin", script: "https://example.com/caller/install.sh" },
   ];
   writeFileSync(
@@ -331,14 +335,14 @@ for (const item of items) {
     kind: "connector",
     name: item.name,
     requires: [item.bin],
-    install: {
+    ...(item.binDir ? { install: {
       title: item.name,
       maker: "Fixture",
       installers: {
         darwin: { script: item.script, shell: "sh", binDir: item.binDir },
         linux: { script: item.script, shell: "sh", binDir: item.binDir },
       },
-    },
+    } } : {}),
     buildLaunch(o) {
       return {
         command: ${JSON.stringify(process.execPath)},
@@ -354,7 +358,7 @@ for (const item of items) {
           COTAL_SENTINEL_CREDS: o.userAuth.sentinelCredsPath,
           COTAL_BEARER_CMD: JSON.stringify(o.userAuth.bearerCmd),
           COTAL_LIFECYCLE_UID: o.lifecycleUid,
-          LATE_HARNESS_BIN: item.bin,
+          LATE_HARNESS_BIN: o.resolvedBinaries?.[item.bin] ?? item.bin,
           LATE_READY_FILE: ${JSON.stringify(join(root, "ready-"))} + o.name + ".json",
           LATE_RELEASE_FILE: ${JSON.stringify(join(root, "release-"))} + o.name,
         },
@@ -371,6 +375,7 @@ for (const item of items) {
 
   // Start `daemon serve` with the exact pinned service PATH (before any ~/.local/bin, ~/.opencode/bin, or ~/.pi/agent/bin exists).
   const serviceEnv: NodeJS.ProcessEnv = { ...env, PATH: pinnedServicePath, COTAL_DAEMON_NATIVE_SERVICE: "1" };
+  check("the later account PATH entry is not pinned into the service", !pinnedServicePath.split(":").includes(newPath));
   daemon = spawn(process.execPath, [cli, "daemon", "serve"], { env: serviceEnv, cwd: home, stdio: ["ignore", "pipe", "pipe"] });
   let daemonErr = "";
   daemon.stderr?.on("data", chunk => { daemonErr += String(chunk); });
@@ -399,7 +404,7 @@ for (const item of items) {
 
   const beforeStatus = await readStatus();
   const beforeConnectors = beforeStatus.managers[0]!.connectors;
-  for (const item of folders) {
+  for (const item of lateApps) {
     const row = beforeConnectors.find(entry => entry.agent === item.connector);
     check(`${item.connector} is unavailable before its binary is installed in ~/${item.rel}`, row?.state === "unavailable" && Boolean(row.reason?.includes(item.binary)), row);
   }
@@ -411,12 +416,16 @@ for (const item of items) {
 
   // Now create each per-user installer folder and install its stub executable (plus a shadow of caller-precedence-app in ~/.local/bin)
   // WITHOUT restarting the daemon, Manager, or running `daemon setup`.
-  for (const item of folders) {
+  for (const item of lateApps) {
     const absDir = join(home, item.rel);
     mkdirSync(absDir, { recursive: true, mode: 0o700 });
     const binPath = join(absDir, item.binary);
     writeFileSync(binPath, `#!/bin/sh\necho "${item.binary}-ready"\n`, { mode: 0o700 });
     chmodSync(binPath, 0o755);
+  }
+  const pathLine = `export PATH=${JSON.stringify(`${newPath}:${callerPath}`)}\n`;
+  for (const profile of [".bash_profile", ".bashrc", ".zshrc", ".profile"]) {
+    writeFileSync(join(home, profile), pathLine, { mode: 0o600 });
   }
   const shadowTool = join(home, ".local/bin", "caller-precedence-app");
   writeFileSync(shadowTool, "#!/bin/sh\necho shadow-loses\n", { mode: 0o755 });
@@ -429,14 +438,14 @@ for (const item of items) {
   const afterStatus = await readStatus();
   check("daemon PID is unchanged after installing applications", afterStatus.pid === daemonPidBefore);
   check("hosted Manager PID and instanceId are unchanged after installing applications", afterStatus.managers[0]?.pid === managerPidBefore && afterStatus.managers[0]?.instanceId === managerInstance);
-  for (const item of folders) {
+  for (const item of lateApps) {
     const row = afterStatus.managers[0]!.connectors.find(entry => entry.agent === item.connector);
     check(`${item.connector} becomes available on the next status read with no restart`, row?.state === "available", row);
   }
 
   // Spawn a real seat from each newly populated folder (~/.local/bin, ~/.opencode/bin, ~/.pi/agent/bin) and from callerBin.
   for (const item of [
-    ...folders.map(f => ({ connector: f.connector, seat: f.seat, expectedOut: `${f.binary}-ready` })),
+    ...lateApps.map(f => ({ connector: f.connector, seat: f.seat, expectedOut: `${f.binary}-ready` })),
     { connector: "caller-existing", seat: "seat_caller_precedence", expectedOut: "caller-wins" },
   ]) {
     const spawned = await callCli(
@@ -455,6 +464,21 @@ for (const item of items) {
 
   const finalStatus = await readStatus();
   check("daemon and Manager PIDs remain unchanged after spawning from all folders", finalStatus.pid === daemonPidBefore && finalStatus.managers[0]?.pid === managerPidBefore);
+
+  // Leave the selected executable on disk. A different PATH copy must not replace its pin.
+  const profiles = [".bash_profile", ".bashrc", ".zshrc", ".profile"];
+  const substitute = join(home, "substitute-apps");
+  mkdirSync(substitute, { mode: 0o700 });
+  writeFileSync(join(substitute, latePathConnector.binary), "#!/bin/sh\necho wrong-copy\n", { mode: 0o700 });
+  for (const profile of profiles) writeFileSync(join(home, profile), `export PATH=${JSON.stringify(`${substitute}:${callerPath}`)}\n`, { mode: 0o600 });
+  const drift = await readStatus();
+  const driftRow = drift.managers[0]?.connectors?.find(row => row.agent === latePathConnector.connector);
+  check("removing the pinned directory from PATH does not change the Manager target or select the substitute", drift.managers[0]?.instanceId === managerInstance && driftRow?.state === "unavailable" && Boolean(driftRow.reason?.includes("pinned")), driftRow);
+  const refused = await callCli(["spawn", "--on", managerInstance, "--space", fixture.space, "--harness", latePathConnector.connector, "--name", "seat_drift_refusal", "--no-events", "--detach", "--json"], fixture.participant);
+  check("a fresh launch refuses PATH drift instead of using a substitute", refused.code !== 0 && /pinned/.test(refused.stdout + refused.stderr) && !existsSync(join(root, "ready-seat_drift_refusal.json")), refused.stdout || refused.stderr);
+  for (const profile of profiles) writeFileSync(join(home, profile), pathLine, { mode: 0o600 });
+  const restored = await readStatus();
+  check("restoring the original PATH restores readiness without a restart", restored.pid === daemonPidBefore && restored.managers[0]?.pid === managerPidBefore && restored.managers[0]?.instanceId === managerInstance && restored.managers[0]?.connectors?.some(row => row.agent === latePathConnector.connector && row.state === "available"), restored.managers[0]?.connectors);
 } finally {
   if (daemon && daemon.exitCode === null && daemon.signalCode === null) {
     await killAndAwaitExit(daemon, "SIGTERM");

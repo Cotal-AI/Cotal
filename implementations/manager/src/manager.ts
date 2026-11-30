@@ -150,6 +150,8 @@ export interface ManagerOptions {
   installedExtensions?: boolean;
   /** The machine daemon's command for repairing host setup. Absent outside daemon hosting. */
   machineSetupCommand?: string;
+  /** Optional, same-user application PATH reader supplied by the hosted composition root. */
+  readApplicationPath?: () => Promise<string>;
   /** The {@link SecretStore} for EVERY secret this manager touches — the daemon-cred renewal write side
    *  (`remintDaemonCreds`) AND the per-agent standing-secret kinds (static creds / actor tokens /
    *  sentinel creds). ONE store, so a hosted composition (KMS/Vault) can never end up with the manager
@@ -878,7 +880,7 @@ export class Manager {
       opts.attachHost ?? "127.0.0.1",
     );
     this.connectorInventory = new ConnectorInventory(
-      { execution: this.execution, installedExtensions: this.installedExtensions, machineSetupCommand: this.config.machineSetupCommand, expectedConnectorGeneration: this.config.expectedConnectorGeneration },
+      { execution: this.execution, installedExtensions: this.installedExtensions, machineSetupCommand: this.config.machineSetupCommand, expectedConnectorGeneration: this.config.expectedConnectorGeneration, readApplicationPath: opts.readApplicationPath },
       this.parts,
       (resumeOperation) => this.beginLifecycle(resumeOperation),
     );
@@ -1880,6 +1882,9 @@ export class Manager {
 
   /** {@link StatusAndModels.hostedAgents}. */
   hostedAgents(...args: Parameters<StatusAndModels["hostedAgents"]>): ReturnType<StatusAndModels["hostedAgents"]> { return this.statusAndModelsComponent.hostedAgents(...args); }
+
+  /** {@link StatusAndModels.hostedConnectors}. */
+  hostedConnectors(...args: Parameters<StatusAndModels["hostedConnectors"]>): ReturnType<StatusAndModels["hostedConnectors"]> { return this.statusAndModelsComponent.hostedConnectors(...args); }
 
   /** {@link StatusAndModels.managerStatusData}. */
   protected managerStatusData(...args: Parameters<StatusAndModels["managerStatusData"]>): ReturnType<StatusAndModels["managerStatusData"]> { return this.statusAndModelsComponent.managerStatusData(...args); }

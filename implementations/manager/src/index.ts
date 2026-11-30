@@ -1,5 +1,5 @@
 import "./service-adapter.js"; // self-registers native service metadata and guarded lifecycle hooks
-import "./commands.js"; // self-registers the control-plane commands on import
+export { runMachineManager } from "./commands.js"; // also registers the control-plane commands
 
 export {
   Manager,
