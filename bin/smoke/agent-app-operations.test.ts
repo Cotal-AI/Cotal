@@ -7,11 +7,30 @@ import { checkedDeviceApproval } from "../daemon/agent-app-approval.js";
 import { agentAppSessionFrames } from "../daemon/agent-app-session-frames.js";
 import { runNativeAgentAppSession } from "../daemon/agent-app-native-session.js";
 import { decodeAgentAppSessionRequest } from "../daemon/agent-app-session-request.js";
+import { createAgentAppRequest } from "../daemon/agent-app-request.js";
 
 const remote = { kind: "manager", caller: "owner", instance: "manager-a" } as const;
 const others: AgentAppRequester[] = [
   { ...remote, caller: "other" }, { ...remote, instance: "manager-b" }, { kind: "native", session: "owner" },
 ];
+
+test("Manager rows do not certify a legacy local sign-in or allow a third-party installer", async () => {
+  const host = createAgentAppRequest({
+    list: async () => ({ management: "service", apps: [
+      { name: "claude", title: "Claude Code", state: "signed-in", signIn: true, update: { state: "unknown" } },
+      { name: "third-party", title: "Third-party app", state: "missing", package: "custom-extension", install: { source: "example.invalid" }, update: { state: "unknown" } },
+    ] }),
+    install: async () => assert.fail("unverified install reached the maker"),
+  });
+  const rows = await host.request({ op: "list" }, remote);
+  assert.equal(rows.kind, "list");
+  assert.equal(rows.apps[0]?.state, "installed");
+  assert.ok(!Object.hasOwn(rows.apps[0]!, "auth"));
+  assert.deepEqual(rows.apps[1]?.actions, []);
+  const attempt = await host.request({ op: "install", app: "third-party" }, remote);
+  assert.equal(attempt.kind, "refusal");
+  assert.equal(attempt.reason.code, "unsupported");
+});
 
 test("only the original caller and exact Manager instance can read, answer or cancel", async () => {
   const ops = new AgentAppOperations<string, string, string>();

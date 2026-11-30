@@ -32,10 +32,12 @@ function reply(snapshot: Snapshot | undefined): AgentAppReply {
 
 function publicApp(app: AgentApp, writable: boolean, caller: AgentAppRequester): AgentAppRow {
   const { signIn: _, ...fields } = app;
+  // The legacy status command proves neither the launched profile nor stored-login origin.
+  const state = caller.kind === "manager" && (app.state === "signed-in" || app.state === "signed-out") ? "installed" : app.state;
   // Desktop has a separate, explicit install confirmation for third-party declarations.
   const canInstall = writable && app.state === "missing" && !!app.install && !app.install.needs?.length &&
     (caller.kind === "native" || !app.package);
-  return { ...fields, actions: canInstall ? ["install"] : [], ...(canInstall ? { nextAction: "install" } : {}) };
+  return { ...fields, state, actions: canInstall ? ["install"] : [], ...(canInstall ? { nextAction: "install" } : {}) };
 }
 
 /** One instance per retained host. The transport supplies identity outside the request. */
