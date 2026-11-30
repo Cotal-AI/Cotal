@@ -88,6 +88,42 @@ const MINIMAL = [...COMMON, "command", "outcome", "exitCode", "durationMs"];
 const REGULAR = [...MINIMAL, "account", "subcommand", "flags", "errorCode", "errorMessage", "errorStack", "interactive", "shell", "terminal"];
 const INSTALL = [...COMMON, "account", "osRelease", "packageManager", "installMethod", "connectors", "extensions", "runtimes", "meshes", "hostedMesh", "uptimeDays"];
 
+{
+  const marker = "fixture-private-login-approval";
+  let port: number, status: number, reply: string, polls: number;
+  const provider = createServer((req, res) => {
+    req.resume();
+    const grant = req.url === `/api/${marker}/device/code`;
+    if (!grant && req.url !== `/api/${marker}/device/token`) { res.writeHead(404).end(); return; }
+    if (!grant) polls++;
+    const verification = `http://127.0.0.1:${port}/${marker}`;
+    res.writeHead(grant ? 200 : status, { "content-type": "application/json" }).end(JSON.stringify(grant ? {
+      device_code: marker, user_code: marker, verification_uri: verification,
+      verification_uri_complete: `${verification}?code=${marker}`, expires_in: 2.5, interval: 1,
+    } : { error: reply, error_description: marker }));
+  });
+  servers.push(provider);
+  port = await onFreePort(p => listenOn(provider, p));
+  for (const [label, pollStatus, pollReply, level] of [
+    ["local deadline", 400, "authorization_pending", "regular"],
+    ["provider expiry", 400, "expired_token", "regular"],
+    ["provider expiry", 400, "expired_token", "minimal"],
+    ["unanswered provider", 503, "fixture_unavailable", "regular"],
+  ] as const) {
+    status = pollStatus; reply = pollReply; polls = 0;
+    const r = await sandbox().run(["login", "--idp", `http://127.0.0.1:${port}/api/${marker}`, "--no-browser", "--plain"], { COTAL_TELEMETRY: level });
+    const events = r.sent.filter(row => row.event === "command"), [event] = events;
+    const expiry = pollStatus === 400;
+    check(`login keeps ${label} classified at ${level}`, polls > 0 && events.length === 1 && event?.command === "login" &&
+      event.outcome === "refused" && event.exitCode === r.status && (expiry
+        ? r.status === 1 && r.stderr.includes("the device code expired") && r.stderr.includes(marker) &&
+          !JSON.stringify(r.sent).includes(marker) && (level === "minimal" ? sameKeys(event, MINIMAL)
+            : event.errorCode === "AUTH_REQUIRED" && event.errorMessage === "the device code expired before approval" && event.errorStack === null)
+        : r.status === 2 && r.stderr.includes("answered HTTP 503 while waiting for approval") && event.errorCode === "DEPENDENCY_UNAVAILABLE"),
+    { exit: r.status, polls, outcome: event?.outcome, code: event?.errorCode });
+  }
+}
+
 for (const level of ["regular", "minimal"]) {
   const s = sandbox(), runtime = join(s.home, "runtime"), space = "fixture-private-update-space";
   mkdirSync(runtime, { mode: 0o700 });
