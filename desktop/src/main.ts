@@ -473,7 +473,7 @@ async function runAccountAction(): Promise<void> {
   } finally {
     busy = false; refreshGeneration++; pendingAccountAction = undefined;
     if (signedOutSuccess) {
-      if (!isSignedOutComputerAccount(computerAccount) && (!computerAccount?.idpUrl || sameProvider(computerAccount.idpUrl, target.provider))) {
+      if (computerAccount?.mode !== "signed-out" && (!computerAccount?.idpUrl || sameProvider(computerAccount.idpUrl, target.provider))) {
         computerAccount = { idpUrl: target.provider, mode: "signed-out", hostSupport: "unknown", spaces: [] };
       }
       clearAccountOutcomeState(); listOpened = true;
