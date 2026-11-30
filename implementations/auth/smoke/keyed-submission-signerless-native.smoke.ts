@@ -560,7 +560,21 @@ async function restartAuthority(root: string, runIds: string[], manager: Awaited
   let firstStatus: number | undefined;
   let adoption: number | undefined;
   let duringRefusal: string | undefined;
+  // A run show can use the whole 15s probe. Adoption is the assignment of the renewed
+  // supervisor credential, so that clock is not the moment the show returns.
+  const watchAdoption = (async () => {
+    while (adoption === undefined && Date.now() < restoredAt + 12_000) {
+      if (renewedSupervisor() !== supervisorCreds) adoption = Date.now() - restoredAt;
+      else await wait(200);
+    }
+  })();
   while (Date.now() < restoredAt + 12_000) {
+    // The refusal is already in hand. Another read started now cannot finish
+    // until after restoration, and that wait pushes the recovery sample past 10s.
+    if (duringRefusal && Date.now() < restoredAt) {
+      await wait(restoredAt - Date.now());
+      continue;
+    }
     const at = Date.now() - restoredAt;
     const [results, managerStatus] = await Promise.all([probe(), at < -10_000 ? cli(["ps", "--json"]) : undefined]);
     if (managerStatus && typeof managerStatus.code === "number") assert.equal(managerStatus.code, 0, `Manager ps must still answer: ${managerStatus.text}`);
@@ -569,11 +583,11 @@ async function restartAuthority(root: string, runIds: string[], manager: Awaited
       ?? results.find((result) => result.code === "timeout" && result.text.includes('"code":"unavailable"'));
     if (at < 0 && refusal) duringRefusal ??= refusal.text;
     if (at >= 0 && allOk) firstStatus ??= Date.now() - restoredAt;
-    if (renewedSupervisor() !== supervisorCreds) adoption ??= Date.now() - restoredAt;
     console.log(`run show at ${at}ms from authority restoration: ${results.map(result => result.code).join(",")}${allOk ? "" : ` ${results.find(result => result.code !== 0)?.text}`}`);
     if (firstStatus !== undefined && adoption !== undefined) break;
     await wait(1_000);
   }
+  await watchAdoption;
   console.log("standing renewal HTTP results (ms from restoration):", standingRequests.map(row => [row.at - restoredAt, row.status]));
   assert.ok(standingRequests.some(row => row.status === 503), "scheduled renewal must hit the restart");
   assert.match(duringRefusal ?? "", /"cause":\{"code":"unavailable"\}/, "the outage must return a retryable native code");
