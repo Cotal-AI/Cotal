@@ -413,6 +413,48 @@ export interface SentItemOutput {
   cut?: { text?: SentCut; output?: SentCut };
 }
 
+const utf8Bytes = (s: string): number => new TextEncoder().encode(s).length;
+const lonesReplaced = (s: string): string => s.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "\uFFFD");
+
+/** Why a `sent` reply that passed its schema must not be used, or undefined when it may (SPEC 13.22,
+ *  the checks the schema cannot make): each `id` once, `n` strictly ascending, every `n` at most
+ *  `accepted`, and `items.length + dropped === accepted`, so the list is the whole retained set. The
+ *  agent runs it before it replies and a reader before it uses a reply. */
+export function sentListDefect(out: SentOutput): string | undefined {
+  if (out.items.length + out.dropped !== out.accepted) return `items (${out.items.length}) and dropped (${out.dropped}) do not add up to accepted (${out.accepted})`;
+  const ids = new Set<string>();
+  let last = 0;
+  for (const it of out.items) {
+    if (ids.has(it.id)) return `item ${it.id} is listed twice`;
+    ids.add(it.id);
+    if (it.n <= last) return `item ${it.id} has n ${it.n}, not above the item before it`;
+    if (it.n > out.accepted) return `item ${it.id} has n ${it.n}, above accepted ${out.accepted}`;
+    last = it.n;
+  }
+  return undefined;
+}
+
+/** Why a `sent-item` reply that passed its schema must not be used, or undefined when it may (SPEC
+ *  13.22): its `id` is the one requested, a marked body's `kept` is its UTF-8 size and below `of`,
+ *  bodies are well formed, and when `preview` (the item's preview from `sent`) is given, an unmarked
+ *  text begins with exactly it and a marked text agrees with it on their common prefix. */
+export function sentItemDefect(out: SentItemOutput, requested: string, preview?: string): string | undefined {
+  if (out.id !== requested) return `the reply names item ${out.id}, not ${requested}`;
+  for (const f of ["text", "output"] as const) {
+    const body = out[f];
+    const mark = out.cut?.[f];
+    if (body === undefined) continue;
+    if (lonesReplaced(body) !== body) return `its ${f} holds a lone surrogate`;
+    if (mark && (mark.kept !== utf8Bytes(body) || mark.kept >= mark.of)) return `its ${f} is marked ${mark.kept} of ${mark.of} bytes but carries ${utf8Bytes(body)}`;
+  }
+  if (preview !== undefined && out.text !== undefined) {
+    const text = out.text;
+    if (out.cut?.text === undefined ? !text.startsWith(preview) : !(text.startsWith(preview) || preview.startsWith(text)))
+      return "its text does not begin with the item's preview";
+  }
+  return undefined;
+}
+
 const COMMAND_NAME_PATTERN = "^[^\\s\\p{C}]{1,128}$";
 const COMMAND_NAME_RE = new RegExp(COMMAND_NAME_PATTERN, "u");
 
