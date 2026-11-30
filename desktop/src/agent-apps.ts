@@ -3,7 +3,8 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { DaemonRefusal, requireResult, type Frame } from "./model";
 import { icon } from "./icons";
-import { appManagementMessages, appManagementRefusals, installedMessage, orderedApps, otherCopyMessage, parseApps, refusalDetail, refusalMessage, rowView, serviceOwnerOf, signInUrl, unknownAppChange, type Activity, type AgentApp, type AppManagement, type RowView, type ServiceOwner, type ServiceRefresh } from "./agent-apps-model";
+import { appManagementMessages, appManagementRefusals, installedMessage, orderedApps, otherCopyMessage, parseApps, refusalDetail, refusalMessage, rowView, serviceOwnerOf, signInUrl, unknownAppChange, type Activity, type AgentApp, type RowView, type ServiceOwner } from "./agent-apps-model";
+import { retainedAppInstall, retainedAppList, type AppResult } from "./agent-app-native";
 import claudeLogo from "../../assets/agents/claude-code.svg";
 import codexLogo from "../../assets/agents/codex.svg";
 import opencodeLogo from "../../assets/agents/opencode.svg";
@@ -28,17 +29,13 @@ function logo(name: string): HTMLElement {
   return box;
 }
 
-export interface AppResult { app?: AgentApp; apps?: AgentApp[]; management?: AppManagement; serviceOwner?: ServiceOwner; serviceRefresh?: ServiceRefresh; pathAdded?: string }
-
 /** One bridge request; progress lines arrive through `onLine`. */
-export async function appRequest(request: { op: "agent-apps"; refresh?: boolean } | { op: "agent-app-install" | "agent-app-sign-in"; name: string }, onLine?: (line: string) => void): Promise<AppResult> {
+async function appSignIn(name: string, onLine: (line: string) => void): Promise<AppResult> {
   const events = new Channel<Frame & { name?: string }>();
   events.onmessage = frame => { if ((frame.event as string) === "agent-app-progress" && typeof frame.line === "string") onLine?.(frame.line); };
-  const result = requireResult(await invoke<Frame>("daemon_request", { request, onEvent: events }));
-  if (request.op === "agent-apps" && result.management !== "local" && result.management !== "service" && (typeof result.management !== "string" || !Object.hasOwn(appManagementMessages, result.management))) {
-    throw new Error("Cotal could not confirm how this copy can manage agent apps.");
-  }
-  return { ...result, serviceOwner: serviceOwnerOf(result.serviceOwner), ...(Array.isArray(result.apps) ? { apps: parseApps(result) } : {}), ...(result.app ? { app: parseApps({ apps: [result.app] })[0] } : {}) } as AppResult;
+  const result = requireResult(await invoke<Frame>("daemon_request", { request: { op: "agent-app-sign-in", name }, onEvent: events }));
+  const app = result.app ? parseApps({ apps: [result.app] })[0] : undefined;
+  return app ? { app } : {};
 }
 
 /** Render one row into `row`, reusing its nodes so a progress line does not rebuild it. */
@@ -151,7 +148,7 @@ export class AgentApps {
     const observeOnly = this.unknownChange;
     this.loading = (async () => {
       try {
-        const result = await appRequest({ op: "agent-apps", ...(!observeOnly && (refresh || this.waitingForAgents) ? { refresh: true } : {}) });
+        const result = await retainedAppList(!observeOnly && (refresh || this.waitingForAgents));
         this.apps = orderedApps(result.apps ?? []); this.error = undefined;
         this.management = result.management;
         this.serviceOwner = result.serviceOwner;
@@ -210,7 +207,7 @@ export class AgentApps {
     this.lastIdlePickup = -Infinity;
     this.host.announce(`Installing ${title}.`);
     try {
-      const result = await appRequest({ op: "agent-app-install", name }, this.progress(name, "installing"));
+      const result = await retainedAppInstall(name, this.progress(name, "installing"));
       this.activity.delete(name);
       if (result.app) this.replace(result.app);
       if (result.serviceOwner) {
@@ -238,7 +235,7 @@ export class AgentApps {
     this.activity.set(name, { kind: "signing-in" }); this.host.changed();
     this.host.announce(`Sign in to ${title} in your browser.`);
     try {
-      const result = await appRequest({ op: "agent-app-sign-in", name }, this.progress(name, "signing-in"));
+      const result = await appSignIn(name, this.progress(name, "signing-in"));
       this.activity.delete(name);
       if (result.app) this.replace(result.app);
       if (result.app?.state === "signed-out") this.activity.set(name, { kind: "failed", action: "sign-in", message: "the sign-in finished, but the app still reports it is signed out" });

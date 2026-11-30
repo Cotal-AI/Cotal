@@ -4,7 +4,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "kebab-case", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub(crate) enum AgentAppRequest {
-    List {},
+    List {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        refresh: Option<bool>,
+    },
     Install { app: String },
     Update { app: String },
     Remove { app: String },
@@ -23,7 +26,9 @@ pub(crate) enum AgentAppRequest {
 impl AgentAppRequest {
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
         match self {
-            Self::List {} => {},
+            Self::List { refresh } => {
+                if *refresh == Some(false) { return Err("Invalid agent app refresh."); }
+            },
             Self::Install { app } | Self::Update { app } | Self::Remove { app } | Self::SignIn { app }
             | Self::SignOut { app } | Self::Switch { app } => {
                 let bytes = app.as_bytes();
@@ -68,7 +73,7 @@ mod tests {
 
     #[test]
     fn only_closed_native_requests_are_serialized() {
-        for request in [json!({"op":"list"}), json!({"op":"install","app":"claude"}),
+        for request in [json!({"op":"list"}), json!({"op":"list","refresh":true}), json!({"op":"install","app":"claude"}),
                         json!({"op":"operation","operationId":"fixture-1","after":0}),
                         json!({"op":"cancel","operationId":"fixture-1"}),
                         json!({"op":"answer","operationId":"fixture-1","code":"fixture-only"})] {

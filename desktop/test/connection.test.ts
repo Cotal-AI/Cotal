@@ -47,6 +47,7 @@ test("launch readiness, connector recovery and polling follow the selected space
       if (cmd === "set_connection_state") return;
       if (cmd === "app_update_receipt") return undefined;
       if (cmd === "app_update_check") return { phase: "unconfigured" };
+      if (cmd === "agent_app_request") return { kind: "list", management: "service", apps: [] };
       if (cmd === "open_browser") { browserUrls.push(args.url!); return; }
       assert.equal(cmd, "daemon_request");
       const req = args.request!;
@@ -72,7 +73,6 @@ test("launch readiness, connector recovery and polling follow the selected space
           result = { space: req.space, state: states.get(req.space!), manager: managers.get(req.space!) };
           break;
         }
-        case "agent-apps": result = { management: "service", apps: [] }; break;
         // Repair reads a plan; nothing here needs fixing once the agent host answers.
         case "repair-plan": result = { digest: "0".repeat(64), steps: [] }; break;
         default: throw new Error(`Unexpected request ${req.op}`);

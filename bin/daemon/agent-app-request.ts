@@ -1,8 +1,8 @@
-import type { AgentApp, AgentAppResult } from "./desktop-agent-apps.js";
+import type { AgentApp, AgentAppResult, AppManagement } from "./desktop-agent-apps.js";
 import { AgentAppOperations, type AgentAppRequester, type OperationSnapshot } from "./agent-app-operations.js";
 import type { AgentAppAction, AgentAppSessionRequest } from "./agent-app-session-request.js";
 
-export interface AgentAppRow extends Omit<AgentApp, "signIn"> {
+export interface AgentAppRow extends AgentApp {
   readonly actions: readonly AgentAppAction[];
   readonly nextAction?: "install" | "update" | "sign-in";
 }
@@ -10,15 +10,18 @@ export interface AgentAppRow extends Omit<AgentApp, "signIn"> {
 type ReasonCode = "not-found" | "unsupported" | "local-sign-in-required" | "prerequisite-missing" | "busy" | "conflict" | "failed";
 type Reason = { readonly code: ReasonCode };
 type Progress = { readonly stage: "started" | "checking" | "downloading" | "applying" | "verifying" | "finished" };
-type Snapshot = OperationSnapshot<AgentAppRow, Progress, Reason>;
+type List = Extract<AgentAppResult, { apps: readonly AgentApp[] }>;
+type Install = Extract<AgentAppResult, { app: AgentApp }>;
+type InstallDetails = Omit<Install, "app">;
+type Snapshot = OperationSnapshot<AgentAppRow, Progress, Reason, InstallDetails>;
 export type AgentAppReply =
-  | { readonly kind: "list"; readonly apps: readonly AgentAppRow[] }
-  | { readonly kind: "operation"; readonly operationId: string; readonly app: AgentAppRow; readonly state: Snapshot["state"]; readonly events: readonly (Progress & { readonly seq: number })[]; readonly lostBefore?: number; readonly reason?: Reason }
+  | { readonly kind: "list"; readonly apps: readonly AgentAppRow[]; readonly management?: AppManagement; readonly serviceRefresh?: List["serviceRefresh"]; readonly serviceOwner?: List["serviceOwner"] }
+  | { readonly kind: "operation"; readonly operationId: string; readonly app: AgentAppRow; readonly state: Snapshot["state"]; readonly events: readonly (Progress & { readonly seq: number })[]; readonly lostBefore?: number; readonly reason?: Reason; readonly result?: InstallDetails }
   | { readonly kind: "refusal"; readonly reason: Reason; readonly app?: AgentAppRow };
 
 interface Host {
-  list(): Promise<Extract<AgentAppResult, { apps: readonly AgentApp[] }>>;
-  install(app: string, stage: (stage: "downloading" | "verifying") => void, signal: AbortSignal): Promise<Extract<AgentAppResult, { app: AgentApp }>>;
+  list(refresh?: true): Promise<List>;
+  install(app: string, stage: (stage: "downloading" | "verifying") => void, signal: AbortSignal): Promise<Install>;
 }
 
 function refusal(code: ReasonCode, app?: AgentAppRow): AgentAppReply {
@@ -37,12 +40,12 @@ function publicApp(app: AgentApp, writable: boolean, caller: AgentAppRequester):
   // Desktop has a separate, explicit install confirmation for third-party declarations.
   const canInstall = writable && app.state === "missing" && !!app.install && !app.install.needs?.length &&
     (caller.kind === "native" || !app.package);
-  return { ...fields, state, actions: canInstall ? ["install"] : [], ...(canInstall ? { nextAction: "install" } : {}) };
+  return { ...fields, state, ...(caller.kind === "native" && app.signIn ? { signIn: true } : {}), actions: canInstall ? ["install"] : [], ...(canInstall ? { nextAction: "install" } : {}) };
 }
 
 /** One instance per retained host. The transport supplies identity outside the request. */
 export function createAgentAppRequest(host: Host) {
-  const operations = new AgentAppOperations<AgentAppRow, Progress, Reason>();
+  const operations = new AgentAppOperations<AgentAppRow, Progress, Reason, InstallDetails>();
   const request = async (req: AgentAppSessionRequest, caller: AgentAppRequester, signal?: AbortSignal): Promise<AgentAppReply> => {
     if (signal?.aborted) return refusal("conflict");
     switch (req.op) {
@@ -52,9 +55,10 @@ export function createAgentAppRequest(host: Host) {
         return operations.answer(caller, req.operationId, req.code)
           ? reply(operations.read(caller, req.operationId)) : refusal("not-found");
     }
-    const { apps, management } = await host.list();
+    const { apps, management, serviceOwner, serviceRefresh } = await host.list(caller.kind === "native" && req.op === "list" ? req.refresh : undefined);
     const writable = management === "local" || management === "service";
-    if (req.op === "list") return { kind: "list", apps: apps.map(app => publicApp(app, writable, caller)) };
+    if (req.op === "list") return { kind: "list", apps: apps.map(app => publicApp(app, writable, caller)),
+      ...(caller.kind === "native" ? { management, ...(serviceOwner ? { serviceOwner } : {}), ...(serviceRefresh ? { serviceRefresh } : {}) } : {}) };
     const observed = apps.find(app => app.name === req.app);
     if (!observed) return refusal("not-found");
     const app = publicApp(observed, writable, caller);
@@ -67,9 +71,12 @@ export function createAgentAppRequest(host: Host) {
       if (work.signal.aborted) return { state: "cancelled" };
       work.event({ stage: "started" });
       try {
-        const result = await host.install(req.app, stage => work.event({ stage }), work.signal);
+        const { app: installed, pathAdded, serviceRefresh, serviceOwner } = await host.install(req.app, stage => work.event({ stage }), work.signal);
         work.event({ stage: "finished" });
-        return { state: "succeeded", app: publicApp(result.app, true, caller) };
+        const result = caller.kind === "native" && (pathAdded || serviceRefresh || serviceOwner) ? {
+          ...(pathAdded ? { pathAdded } : {}), ...(serviceRefresh ? { serviceRefresh } : {}), ...(serviceOwner ? { serviceOwner } : {}),
+        } : undefined;
+        return { state: "succeeded", app: publicApp(installed, !serviceOwner, caller), ...(result ? { result } : {}) };
       } catch {
         // A killed installer may have written before it exited. Never claim rollback.
         return work.signal.aborted ? { state: "unknown" } : { state: "failed", reason: { code: "failed" } };
