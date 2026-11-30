@@ -9,6 +9,7 @@ import { createModelLane } from "./agent-model.js";
 import { createNameLane } from "./agent-name.js";
 import { PROMPT_DESK_MIN_MAX_PAYLOAD, createPromptDesk, type PromptDesk } from "./prompt-desk.js";
 import { steerHandler, steerLaneFor } from "./agent-steer.js";
+import type { SteerAttachment } from "./steer-lane.js";
 import { optionHandlers, optionLaneFor } from "./agent-options.js";
 import { createSentStore, type SentReports } from "./sent-store.js";
 
@@ -75,26 +76,37 @@ export async function openAgentEndpoint(
   });
   const lane = createCommandLane(opts.dispatcher, opts.onQueued ?? (() => {}), opts.first, store.serves ? store : undefined);
   const naming = createNameLane(ep, warn, opts.onNamed);
-  // The settings lane is the runtime's, and `set-model` runs through it. Attach before serving,
-  // detach when the close starts.
+  // The settings lane is the runtime's, and `set-model` runs through it. A serve attaches only once
+  // `servePrincipal` accepted it, so a second serve this endpoint refuses leaves the first serve's
+  // connector in place, and detaches when the close starts.
   let showOptions = (): void => {};
   const options = optionLaneFor(ep.runtimeId, { warn });
-  const detachOptions = options.attach(opts.dispatcher?.options, () => showOptions());
   const model = createModelLane(opts.dispatcher, { show: opts.showModel ?? ((s) => ep.setCardModel(s.model, s.variant)), warn, policed: opts.policed, exclusive: (fn) => options.runExclusive(fn) });
-  // The steer lane is the runtime's: attach before serving, detach when the close starts, so no steer
-  // is handed over while the serve drains.
-  const steer = steerLaneFor(ep.runtimeId, warn).attach(opts.dispatcher?.steer);
-  const serve = ep.servePrincipal({ handlers: [...desk.handlers(), ...lane.handlers, ...naming.handlers, model.handler, ...store.handlers, steerHandler(steer), ...optionHandlers(options)] });
+  // The steer lane is the runtime's: attach once the serve is accepted, detach when the close starts,
+  // so no steer is handed over while the serve drains.
+  const steerLane = steerLaneFor(ep.runtimeId, warn);
+  let steer: SteerAttachment | undefined;
+  const steerFor: SteerAttachment = {
+    served: () => steer?.served() ?? false,
+    steer: (req, budget, signal) => steer!.steer(req, budget, signal),
+    detach: () => steer?.detach(),
+  };
+  const serve = ep.servePrincipal({ handlers: [...desk.handlers(), ...lane.handlers, ...naming.handlers, model.handler, ...store.handlers, steerHandler(steerFor), ...optionHandlers(options)] });
+  steer = steerLane.attach(opts.dispatcher?.steer);
+  const detachOptions = options.attach(opts.dispatcher?.options, () => showOptions());
   desk.served(serve.ready);
 
   let closing: Promise<void> | undefined;
   const showServed = (): void => {
     if (closing) return;
-    ep.setAgentEndpointPresence({ ...servedCommands(opts.dispatcher), sent: store.serves, steer: steer.served(), ...options.flags() }).catch((e) => warn(`presence does not show what the agent endpoint serves: ${(e as Error).message}`));
+    ep.setAgentEndpointPresence({ ...servedCommands(opts.dispatcher), sent: store.serves, steer: steerFor.served(), ...options.flags() }).catch((e) => warn(`presence does not show what the agent endpoint serves: ${(e as Error).message}`));
+    // The settings counter is shown exactly while the flag says `options` is served (SPEC §6).
+    showOptions();
   };
   showOptions = (): void => {
-    if (closing || !options.flags().options) return;
-    ep.setOptionsPresence({ seq: options.seq }).catch((e) => warn(`presence does not show the settings counter: ${(e as Error).message}`));
+    if (closing) return;
+    const cursor = options.flags().options ? { seq: options.seq } : undefined;
+    ep.setOptionsPresence(cursor).catch((e) => warn(`presence does not show the settings counter: ${(e as Error).message}`));
   };
   showSent = (): void => {
     if (closing || !store.serves) return;
@@ -102,11 +114,10 @@ export async function openAgentEndpoint(
   };
   showServed();
   showSent();
-  showOptions();
   opts.dispatcher?.watch?.(showServed);
   const close = (): Promise<void> => (closing ??= (() => {
     ep.off("transport", onTransport);
-    steer.detach();
+    steerFor.detach();
     detachOptions();
     desk.close();
     lane.close();

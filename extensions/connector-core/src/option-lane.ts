@@ -274,10 +274,12 @@ export class OptionLane {
     return { options, setOption };
   }
 
-  /** A serve attaches before it subscribes, with its own connector (undefined when it serves no
-   *  settings) and a listener for `seq`, and calls the returned detach when its close starts. While
-   *  nothing is attached the lane admits nothing and refuses what waits; the writes still outstanding
-   *  keep their records, so a re-serve of the same runtime shows them. */
+  /** A serve attaches after the broker accepted its subscription, with its own connector (undefined
+   *  when it serves no settings) and a listener for `seq`, and calls the returned detach when its close
+   *  starts. While nothing is attached the lane admits nothing and refuses what waits; the writes still
+   *  outstanding keep their records, so a re-serve of the same runtime shows them. Each attach moves
+   *  `seq`: the connector may have changed while no serve watched it, so a list read under the new
+   *  serve never carries a counter an earlier serve's read carried. */
   attach(dispatcher: OptionDispatcher | undefined, onSeq?: (seq: number) => void): () => void {
     this.attached++;
     this.dispatcher = dispatcher;
@@ -288,8 +290,9 @@ export class OptionLane {
       this.watched = d;
       const f = optionFlags(d);
       if (f.fault) this.opts.warn?.(f.fault);
-      d?.watchOptions?.(() => this.bump());
+      d?.watchOptions?.(() => { if (this.watched === d) this.bump(); });
     }
+    this.bump();
     let done = false;
     return () => {
       if (done) return;
@@ -341,32 +344,60 @@ export class OptionLane {
   }
 
   /** Run `fn` as one operation in the lane, as `set-model` does: in FIFO order with reads and
-   *  writes, with no deadline of its own. */
+   *  writes. The lane waits at most {@link OPTION_WRITE_MS} for it, as for a setting write: then the
+   *  slot is free for the next operation, and `fn` still settles its own caller whenever it ends. */
   runExclusive<T>(fn: () => Promise<T>): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       this.fifo.push({
         kind: "model", budget: { deadlineMs: Number.MAX_SAFE_INTEGER, receivedAt: this.now() },
-        start: (release) => { fn().then(resolve, reject).finally(release); },
+        start: (release) => {
+          const bound = setTimeout(() => {
+            this.opts.warn?.(`set-model: the harness did not answer within ${OPTION_WRITE_MS} ms; the lane goes on`);
+            release();
+          }, OPTION_WRITE_MS);
+          bound.unref?.();
+          let run: Promise<T>;
+          try { run = fn(); } catch (e) { run = Promise.reject(e); }
+          run.then(resolve, reject).finally(() => { clearTimeout(bound); release(); });
+        },
         refuse: () => reject(new EpEnvelopeError("unavailable", "this agent is stopping", undefined, "not-executed")),
       });
       this.next();
     });
   }
 
-  /** The lane's overlay on a connector read, sampled together with `seq` in one step. */
-  private sample(): { seq: number; unsettled: Map<string, OptionValue> } {
+  /** The lane's overlay on a connector read. */
+  private overlayState(): Map<string, OptionValue> {
     const unsettled = new Map<string, OptionValue>();
     for (const r of this.records.values()) if (r.phase === "unsettled") unsettled.set(r.id, r.value);
-    return { seq: this.seqValue, unsettled };
+    return unsettled;
+  }
+
+  /** Read the connector so that the reply's `seq` names exactly that read: `seq` is sampled before
+   *  and after, and a read during which `seq` moved is read again, at most twice. The overlay is
+   *  taken after the read, in the same step as the final `seq`. */
+  private async snapshot(d: OptionDispatcher, bound: () => number): Promise<{ read: unknown; seq: number; unsettled: Map<string, OptionValue> }> {
+    for (let attempt = 0; ; attempt++) {
+      const before = this.seqValue;
+      const read = await withBound(d.options!(), Math.max(1, bound()));
+      if (this.seqValue === before || attempt === 2) {
+        // A read that raced three changes takes the counter after it: higher, never a counter an
+        // earlier read carried.
+        return { read, seq: this.seqValue, unsettled: this.overlayState() };
+      }
+    }
   }
 
   private overlay(read: OptionRead, s: { seq: number; unsettled: Map<string, OptionValue> }): OptionsOutput {
     const listed = new Set<string>();
     const options = read.supported
       ? read.options.map((o) => {
-          listed.add(o.id);
           const u = s.unsettled.get(o.id);
-          return u === undefined || typeof u !== typeof o.value ? o : ({ ...o, unsettled: u } as SessionOption);
+          // An attempt whose value no longer fits the listed setting (its type changed under the same
+          // id) stays visible in `unlisted`.
+          if (u === undefined || typeof u !== typeof o.value) return o;
+          listed.add(o.id);
+          return { ...o, unsettled: u } as SessionOption;
         })
       : [];
     const unlisted = [...s.unsettled].filter(([id]) => !listed.has(id)).map(([id, value]) => ({ id, value }));
@@ -374,24 +405,32 @@ export class OptionLane {
     return read.supported ? { supported: true, ...base, options } : { supported: false, ...base };
   }
 
+  /** Why a connector's read breaks the settings contract, or undefined. The envelope is closed: a
+   *  connector never supplies `unlisted` or anything else beside `supported` and `options`. */
+  private readFault(read: unknown): string | undefined {
+    if (typeof read !== "object" || read === null || Array.isArray(read)) return "the read is not an object";
+    const r = read as Record<string, unknown>;
+    if (r.supported !== true && r.supported !== false) return "the read is neither supported nor unsupported";
+    const extra = Object.keys(r).find((k) => k !== "supported" && !(k === "options" && r.supported === true));
+    if (extra !== undefined) return `the read carries ${extra === "unlisted" ? "unlisted, which is the lane's to write" : `unknown field ${extra}`}`;
+    if (r.supported) return listFault(r.options);
+    return undefined;
+  }
+
   /** One dispatcher read with its bound; a connector fault is `internal`. */
   private async readOnce(bound: number): Promise<OptionAnswer<OptionsOutput>> {
     const d = this.dispatcher!;
     if (bound <= 0) return fail("unavailable", "too little of the request's time is left to read the settings");
-    const s = this.sample();
-    let read: OptionRead;
+    const started = this.now();
+    let s: { read: unknown; seq: number; unsettled: Map<string, OptionValue> };
     try {
-      read = await withBound(d.options!(), bound);
+      s = await this.snapshot(d, () => bound - (this.now() - started));
     } catch (e) {
       return fail("unavailable", `the harness did not answer the read: ${String((e as Error)?.message ?? e)}`);
     }
-    if (typeof read !== "object" || read === null || (read.supported !== true && read.supported !== false))
-      return this.fault("the read is neither supported nor unsupported");
-    if (read.supported) {
-      const f = listFault(read.options);
-      if (f) return this.fault(f);
-    }
-    return { ok: true, data: this.overlay(read, s) };
+    const f = this.readFault(s.read);
+    if (f) return this.fault(f);
+    return { ok: true, data: this.overlay(s.read as OptionRead, s) };
   }
 
   private fault(why: string): OptionFailure {
@@ -401,23 +440,32 @@ export class OptionLane {
 
   private refusalBefore(self: boolean | undefined, what: string): OptionFailure | undefined {
     if (self) return fail("permission-denied", `an agent never ${what} its own settings`);
+    return this.refusalNow();
+  }
+
+  /** The refusals that follow the connector's state, checked at admission and again when a queued
+   *  operation's turn comes, since the connector can stop serving settings while it waits. */
+  private refusalNow(signal?: AbortSignal): OptionFailure | undefined {
     const d = this.dispatcher;
     const cause = d?.unsupported?.();
     if (cause !== undefined) return fail("unimplemented", `this agent's connector cannot read or write its settings now: ${cause}`);
     if (d === undefined || typeof d.options !== "function") return fail("unimplemented", "this agent's connector does not serve settings");
-    if (this.attached === 0) return fail("unavailable", "this agent is stopping");
+    if (this.attached === 0 || signal?.aborted) return fail("unavailable", "this agent is stopping");
     return undefined;
   }
 
-  /** `options`: steps 1 to 3, then a read in its turn. */
-  options(budget: OptionBudget, self?: boolean): Promise<OptionAnswer<OptionsOutput>> {
-    const early = this.refusalBefore(self, "reads");
+  /** `options`: steps 1 to 3, then a read in its turn. `signal` is the serve's: once it aborts, the
+   *  read is refused rather than started. */
+  options(budget: OptionBudget, self?: boolean, signal?: AbortSignal): Promise<OptionAnswer<OptionsOutput>> {
+    const early = this.refusalBefore(self, "reads") ?? (signal?.aborted ? fail("unavailable", "this agent is stopping") : undefined);
     if (early) return Promise.resolve(early);
     if (this.remaining(budget) - OPTION_REPLY_RESERVE_MS <= 0) return Promise.resolve(fail("unavailable", "too little of the request's time is left to read the settings"));
     return new Promise((resolve) => {
       this.enqueue({
         kind: "read", budget,
         start: (release) => {
+          const now = this.refusalNow(signal);
+          if (now) { release(); resolve(now); return; }
           const bound = Math.min(OPTION_READ_MS, this.remaining(budget) - OPTION_REPLY_RESERVE_MS);
           void this.readOnce(bound).then((a) => { release(); resolve(a); });
         },
@@ -426,15 +474,16 @@ export class OptionLane {
     });
   }
 
-  /** `set-option`: admission in order, a reserved record, then the write in its turn. */
-  setOption(id: string, value: OptionValue, budget: OptionBudget, self?: boolean): Promise<OptionAnswer<SetOptionOutput>> {
-    const early = this.refusalBefore(self, "writes");
+  /** `set-option`: admission in order, a reserved record, then the write in its turn. `signal` is the
+   *  serve's: once it aborts, a write not yet handed over is refused and never sent. */
+  setOption(id: string, value: OptionValue, budget: OptionBudget, self?: boolean, signal?: AbortSignal): Promise<OptionAnswer<SetOptionOutput>> {
+    const early = this.refusalBefore(self, "writes") ?? (signal?.aborted ? fail("unavailable", "this agent is stopping") : undefined);
     if (early) return Promise.resolve(early);
     const d = this.dispatcher!;
     if (!optionFlags(d).setOption) return Promise.resolve(fail("unimplemented", "this agent's connector reads its settings but does not write them"));
     const held = this.records.get(id);
     if (held) return Promise.resolve(fail("failed-precondition", "an earlier write to this option is not settled yet", "not-executed", { kind: OPTION_UNSETTLED_DETAIL, id, value: held.value }));
-    if (this.records.size >= OPTION_RECORDS_MAX) return Promise.resolve(fail("resource-exhausted", `this agent holds ${OPTION_RECORDS_MAX} unsettled writes`));
+    if (this.records.size >= OPTION_RECORDS_MAX) return Promise.resolve(fail("resource-exhausted", `this agent holds ${OPTION_RECORDS_MAX} writes not yet settled`));
     if (this.remaining(budget) < OPTION_WRITE_MIN_BUDGET_MS) return Promise.resolve(fail("unavailable", "too little of the request's time is left to write the setting"));
     const record: WriteRecord = { id, value, phase: "reserved" };
     this.records.set(id, record);
@@ -442,21 +491,23 @@ export class OptionLane {
       const drop = () => { if (this.records.get(id) === record) { this.records.delete(id); } };
       this.enqueue({
         kind: "write", budget,
-        start: (release) => this.take(record, budget, release, resolve),
+        start: (release) => this.take(record, budget, release, resolve, signal),
         refuse: () => { drop(); resolve(fail("unavailable", "the write did not get its turn in time")); },
       }, OPTION_WRITE_MIN_BUDGET_MS);
     });
   }
 
-  private take(record: WriteRecord, budget: OptionBudget, release: () => void, resolve: (a: OptionAnswer<SetOptionOutput>) => void): void {
-    const d = this.dispatcher!;
-    // A write whose turn comes after the last serve began to stop never reaches the harness.
-    if (!this.open) {
+  private take(record: WriteRecord, budget: OptionBudget, release: () => void, resolve: (a: OptionAnswer<SetOptionOutput>) => void, signal?: AbortSignal): void {
+    // The connector may have stopped serving settings, or the serve may have begun to stop, while the
+    // write waited: then it never reaches the harness.
+    const now = this.refusalNow(signal) ?? (optionFlags(this.dispatcher).setOption ? undefined : fail("unimplemented", "this agent's connector does not write its settings now"));
+    if (now) {
       if (this.records.get(record.id) === record) this.records.delete(record.id);
       release();
-      resolve(fail("unavailable", "this agent is stopping"));
+      resolve(now);
       return;
     }
+    const d = this.dispatcher!;
     record.phase = "active";
     let replied = false;
     const end = () => { if (this.records.get(record.id) === record) { this.records.delete(record.id); this.bump(); } };
@@ -481,18 +532,23 @@ export class OptionLane {
         if (replied) { this.opts.warn?.(`set-option ${record.id}: a late confirmation ended its record`); end(); return; }
         replied = true;
         end();
-        // The snapshot: a read in the same lane slot, so nothing runs between the write and it.
-        const s = this.sample();
-        let read: OptionRead | undefined;
-        try { read = await withBound(d.options!(), Math.max(1, Math.min(OPTION_READ_MS, this.remaining(budget) - OPTION_REPLY_RESERVE_MS))); } catch { read = undefined; }
-        release();
-        const fault = read === undefined || (read.supported && listFault(read.options) !== undefined);
-        if (fault || !read!.supported || !read!.options.some((o) => o.id === record.id)) {
-          resolve(fail("internal", "the harness confirmed the write, but the settings could not be read back", "executed"));
-          return;
+        // The snapshot: a read in the same lane slot, so nothing runs between the write and it. Any
+        // failure from here on is after the harness confirmed, so the answer is `executed`.
+        const confirmedButUnread = () => fail("internal", "the harness confirmed the write, but the settings could not be read back", "executed");
+        try {
+          const s = await this.snapshot(d, () => Math.min(OPTION_READ_MS, this.remaining(budget) - OPTION_REPLY_RESERVE_MS));
+          release();
+          const read = s.read as OptionRead;
+          if (this.readFault(s.read) !== undefined || !read.supported || !read.options.some((o) => o.id === record.id)) {
+            resolve(confirmedButUnread());
+            return;
+          }
+          const out = this.overlay(read, s) as Extract<OptionsOutput, { supported: true }>;
+          resolve({ ok: true, data: { runtime: out.runtime, seq: out.seq, written: record.id, options: out.options, ...(out.unlisted ? { unlisted: out.unlisted } : {}) } });
+        } catch {
+          release();
+          resolve(confirmedButUnread());
         }
-        const out = this.overlay(read!, s) as Extract<OptionsOutput, { supported: true }>;
-        resolve({ ok: true, data: { runtime: out.runtime, seq: out.seq, written: record.id, options: out.options, ...(out.unlisted ? { unlisted: out.unlisted } : {}) } });
       },
       (e: unknown) => {
         clearTimeout(timer);
@@ -507,7 +563,7 @@ export class OptionLane {
         this.opts.warn?.(`set-option ${record.id}: the harness failed: ${String((e as Error)?.message ?? e)}`);
         leaveUnknown("the harness failed");
       },
-    );
+    ).catch((e: unknown) => this.opts.warn?.(`set-option ${record.id}: ${String((e as Error)?.message ?? e)}`));
   }
 }
 
