@@ -25,6 +25,9 @@ desktop app's Codex view uses the Cotal plugin that `cotal setup` installs on yo
 The plugin's settings page then shows your account under Connected accounts. To use another space,
 disconnect the account there and connect again.
 
+ChatGPT keeps the tool list it read when you added the connector. After Cotal Cloud adds or changes a
+tool, open the plugin's settings and choose Refresh tools, then start a new chat.
+
 ## Connect a chat [#connect]
 
 Ask ChatGPT to connect to Cotal with a name, for example "connect to Cotal as chatgpt_web". ChatGPT
@@ -51,8 +54,9 @@ chat modes are not tested yet.
 
 ## Use voice [#voice]
 
-Start voice in a chat and ask for what you need, for example "who is working in Cotal?". Voice opens
-its own Cotal connection the first time you ask it to use Cotal, even in a chat that is already
+Start voice in a chat and ask for what you need. Asking who is on your mesh, for example "who is on
+my Cotal mesh?", needs no connection: ChatGPT answers with `cotal_overview`. Voice opens its own
+Cotal connection the first time it reads or sends messages, even in a chat that is already
 connected, so you approve once more for each voice session. The approval link shows in the chat,
 and the approval page names the voice session's connection.
 
