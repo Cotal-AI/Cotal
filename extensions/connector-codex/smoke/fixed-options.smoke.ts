@@ -72,7 +72,8 @@ check("a launch that names only the sandbox, starting inside it, is built", refu
 const tampered = join(mkdtempSync(join(tmpdir(), "codex-fixed-mat-")), "material.json");
 writeFileSync(tampered, JSON.stringify({ servers: "nats://x", fixedOptions: { sandbox: [] } }), { mode: 0o600 });
 check("the session refuses material whose map lists no value for a setting", /invalid fixedOptions/.test(refusal(() => readLaunchMaterial(tampered))));
-writeFileSync(tampered, JSON.stringify({ servers: "nats://x", fixedOptions: { sandbox: ["read-only"] } }), { mode: 0o644 });
+writeFileSync(tampered, JSON.stringify({ servers: "nats://x", fixedOptions: { sandbox: ["read-only"] } }));
+chmodSync(tampered, 0o644);
 check("and material readable beyond its owner", /readable beyond its owner/.test(refusal(() => readLaunchMaterial(tampered))));
 
 // --- The seat against the scripted app-server.
