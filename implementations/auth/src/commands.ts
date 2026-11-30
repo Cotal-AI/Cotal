@@ -20,6 +20,7 @@ import {
   signedInMachineAccounts,
   deleteIdpSpaceCatalog,
   establishIdpSession,
+  IdpDeviceApprovalDeniedError,
   IdpDeviceCodeExpiredError,
   IdpUnreachableError,
   listIdpAccounts,
@@ -50,8 +51,13 @@ async function legibly(fn: () => Promise<void>, failure?: () => CommandFailure):
     if (isCommandFailure(e)) throw e;
     if (failure) throw failure();
     console.error(e instanceof Error ? e.message : String(e));
-    if (e instanceof IdpDeviceCodeExpiredError) {
-      recordOperationContext({ reportedFailure: { outcome: "refused", code: "AUTH_REQUIRED", diagnostic: "the device code expired before approval" } });
+    const denied = e instanceof IdpDeviceApprovalDeniedError;
+    if (denied || e instanceof IdpDeviceCodeExpiredError) {
+      recordOperationContext({ reportedFailure: {
+        outcome: "refused",
+        code: denied ? "PERMISSION_DENIED" : "AUTH_REQUIRED",
+        diagnostic: denied ? "the device approval was denied" : "the device code expired before approval",
+      } });
       process.exitCode = 1;
       return;
     }

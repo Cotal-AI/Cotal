@@ -180,6 +180,9 @@ export class IdpTokenServerError extends Error {}
 /** The provider refused the initial device-code request, before approval or persistence. */
 export class IdpDeviceAuthorizationRefusedError extends Error {}
 
+/** The provider explicitly denied this device approval. */
+export class IdpDeviceApprovalDeniedError extends Error {}
+
 /** The device approval grant expired without a session. An unanswered provider is a separate failure. */
 export class IdpDeviceCodeExpiredError extends Error {}
 
@@ -429,7 +432,8 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
       intervalSec += 5;
       continue;
     }
-    if (e.error === "access_denied") throw new Error("idp login: the sign-in was denied at the verification page");
+    if (e.error === "access_denied")
+      throw new IdpDeviceApprovalDeniedError("idp login: the sign-in was denied at the verification page");
     if (e.error === "expired_token")
       throw new IdpDeviceCodeExpiredError(`idp login: the device code expired before the sign-in was approved - ${retry}`);
     throw new Error(
