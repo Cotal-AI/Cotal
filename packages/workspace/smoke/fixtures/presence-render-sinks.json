@@ -6822,16 +6822,16 @@
     {
       "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
       "kind": "derived-output",
-      "anchor": "`add it where that manager runs, such as ${extAddFor(name)}, ${restart}`",
+      "anchor": "missingManagerConnectorRemedy(absent)",
       "class": "non-render/control",
       "rationale": "Spawn refusal remedy: how to add the missing connector; the spawn reply is tainted only through the local `mesh` registry target used to release a held name; no peer presence is rendered."
     },
     {
       "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
       "kind": "derived-output",
-      "anchor": "extAddFor(absent)",
+      "anchor": "recordConfirmedLaunchFailure(reply)",
       "class": "non-render/control",
-      "rationale": "Spawn refusal remedy: builds the ext add command for the missing connector; the spawn reply is tainted only through the local `mesh` registry target used to release a held name; no peer presence is rendered."
+      "rationale": "Telemetry classification: records that the manager confirmed a failed launch, from the reply's own outcome fields; it writes a fixed sentence to local telemetry and renders no peer presence."
     },
     {
       "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
