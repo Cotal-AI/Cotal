@@ -84,7 +84,7 @@ pub(crate) async fn agent_app_request(
     let mut slot = session.0.try_lock().map_err(|_| "Wait for the current agent app request.")?;
     if slot.is_none() {
         // An expired handle must not silently move to a new process or replay a mutation.
-        if !matches!(&request, AgentAppRequest::List {}) { return Err(UNCONFIRMED.into()); }
+        if !matches!(&request, AgentAppRequest::List { .. }) { return Err(UNCONFIRMED.into()); }
         *slot = Some(Session::open(&app)?);
     }
     // Take ownership while awaiting a reply. If the invoke is cancelled, dropping this
