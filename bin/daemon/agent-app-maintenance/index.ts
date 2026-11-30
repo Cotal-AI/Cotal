@@ -4,6 +4,7 @@
 import type { HarnessInstall } from "@cotal-ai/core";
 import type { AgentAppUpdate } from "../desktop-agent-apps.js";
 import { claudeNative } from "./claude-native.js";
+import { codexStandalone } from "./codex-standalone.js";
 
 export type MaintenanceOp = "update" | "remove";
 
@@ -37,6 +38,10 @@ export interface MaintenanceContext {
   /** How many agents run this app right now. Undefined when that cannot be known, and then
    *  nothing is removed. */
   runningAgents?(app: string): Promise<number | undefined>;
+  /** Run the maker's declared installer for this system again, as the install does: no terminal,
+   *  bounded in time, output never forwarded. Absent where the host cannot, and then no maker
+   *  whose update is its installer offers Update. */
+  runMakerInstaller?(app: MaintenanceApp): Promise<{ code: number | null; timedOut: boolean }>;
 }
 
 export interface MaintenanceProbe {
@@ -63,6 +68,7 @@ const UNKNOWN: MaintenanceProbe = Object.freeze({ update: Object.freeze({ state:
 function maker(app: MaintenanceApp): MakerMaintenance | undefined {
   if (!app.official) return undefined;
   if (app.name === "claude") return claudeNative;
+  if (app.name === "codex") return codexStandalone;
   return undefined;
 }
 

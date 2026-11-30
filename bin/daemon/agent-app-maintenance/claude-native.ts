@@ -8,10 +8,10 @@ import { resolveOnPath } from "@cotal-ai/workspace";
 import { fullIdentity, ownedDirectory, quickIdentity, sameFull, sameQuick, type FileIdentity } from "./artifact.js";
 import type { MaintenanceApp, MaintenanceContext, MaintenanceOutcome, MaintenanceProbe, MakerMaintenance } from "./index.js";
 import { deleteRecord, readRecord, writeRecord } from "./record.js";
+import { SEMVER, updateState } from "./version.js";
 
 const METHOD = "claude-native";
 const FEED = "https://downloads.claude.ai/claude-code-releases";
-const SEMVER = /^(\d{1,6})\.(\d{1,6})\.(\d{1,6})$/;
 const UNKNOWN: MaintenanceProbe = { update: { state: "unknown" }, actions: [] };
 
 /** The native installation as found now: the launcher link, the build it names, and its version. */
@@ -21,12 +21,6 @@ interface Native {
   readonly target: string;
   readonly version: string;
   readonly identity: FileIdentity;
-}
-
-function compare(a: string, b: string): number {
-  const x = SEMVER.exec(a)!.slice(1).map(Number), y = SEMVER.exec(b)!.slice(1).map(Number);
-  for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i]! - y[i]!;
-  return 0;
 }
 
 /** The native layout, or undefined when anything about it differs from the maker's installer. */
@@ -90,10 +84,7 @@ async function inspect(app: MaintenanceApp, ctx: MaintenanceContext) {
   if (!native || !await answers(native, ctx)) return undefined;
   const which = channel(ctx);
   const offered = which ? await released(ctx, which) : undefined;
-  const order = offered ? compare(offered, native.version) : undefined;
-  const update: MaintenanceProbe["update"] = order === undefined || order < 0 ? { state: "unknown" }
-    : order === 0 ? { state: "current" } : { state: "available", version: offered! };
-  return { native, update };
+  return { native, update: updateState(native.version, offered) };
 }
 
 async function probe(app: MaintenanceApp, ctx: MaintenanceContext): Promise<MaintenanceProbe> {

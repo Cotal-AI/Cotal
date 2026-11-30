@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { probeMaintenance, recordInstalled, runMaintenance, type MaintenanceApp, type MaintenanceContext } from "../daemon/agent-app-maintenance/index.js";
+import { codexCells } from "./agent-app-maintenance-codex.js";
 
 if (process.platform !== "linux" && process.platform !== "darwin") skipSuite("daemon-desktop-agent-app-maintenance: the native Claude Code layout is macOS and Linux only");
 if (existsSync(process.platform === "darwin" ? "/Library/Application Support/ClaudeCode" : "/etc/claude-code")) skipSuite("daemon-desktop-agent-app-maintenance: this host has a managed Claude Code policy, which decides the channel");
@@ -322,6 +323,7 @@ try {
   await updateCells();
   await runUpdateCells();
   await removeCells();
+  await codexCells({ root, check, account: name => account(name), context: (target, signal, hook) => context(target as Account, signal, hook) });
   await abortCell();
   console.log(`daemon-desktop-agent-app-maintenance: ${checks} checks passed`);
 } finally {
