@@ -1,5 +1,44 @@
 # @cotal-ai/cli
 
+## 0.191.0
+
+### Patch Changes
+
+- 3eae065: Report a timed-out one-shot channel sender discovery read as `TARGET_UNAVAILABLE`. The refusal occurs before publishing, so the command no longer reports an unknown send outcome for this timeout.
+- 43ce161: Classify failed extension update reservations with a fixed telemetry diagnostic. Keep the existing exit status and leave lock paths and owner details local.
+- 9b4514b: Report when component status has no selected mesh or the target has not started. Keep the existing verdict and exit code, and leave space names and paths out of telemetry.
+- 7e5d390: Keep the refusal code and a fixed diagnostic when a foreground stack refuses to stop after a signal. Leave signal exit statuses, startup errors, and process ownership unchanged.
+- 50b013e: Report foreground agent start failures as `OPERATION_FAILED` without sending executable paths or system errors in telemetry.
+- 9bc7622: Record guided prompt cancellations with a fixed telemetry diagnostic. Preserve exit 130 and keep prompt contents local.
+- f400595: Exit after writing the terminal JSON records when a history follow cannot start, even if the broker leaves its socket open.
+- 9b02985: Report `TARGET_UNAVAILABLE` when the history reader's connection to the broker times out before any messages can be read.
+- 00b77f7: Report `TARGET_UNAVAILABLE` when a channel membership reader's broker connection times out before opening. Both a finite read and a follow retain the requested space and channel.
+- db90e1a: Report a broker connection timeout before endpoint describe or invoke as `TARGET_UNAVAILABLE`. Keep the selected endpoint and distinguish it from a request that was sent and did not answer.
+- 07626df: When a JSON watch or membership follow cannot start, write its terminal records and exit even if the broker keeps the reader socket open.
+- 73b7ba3: Let plain `watch` print its setup failure and exit even when the broker keeps the reader socket open.
+- da23916: Report `TARGET_UNAVAILABLE` when the last Manager registration disappears between the two roster registry reads. Preserve the native cause and make clear that no roster request was sent.
+- e7361b3: Keep Manager registry keys and instance IDs local when a roster registry read times out, while retaining the refusal code in telemetry.
+- 5acff39: Record fixed telemetry reasons when `who` cannot read the Manager census or `endpoint list --live` cannot read the live inventory. Keep partial results, the existing exit code, and private warning details on the local machine.
+- f60784e: Classify client integration refresh failures in update telemetry without sending client names or settings diagnostics. Keep a shared typed refusal when the client failures agree.
+- c23364e: Preserve daemon endpoint refusal codes in update telemetry when Manager continuity cannot be checked. Keep local runtime paths and permission details out of the event.
+- 3ddee76: Classify npm global directory lookup failures and invalid paths in self-update telemetry without sending npm output or local paths.
+- 07768d9: Report a timed-out broker connection before watch starts as `TARGET_UNAVAILABLE` (exit 2) in JSON and as a connection timeout in plain output. Watch still reports failures after it connects separately.
+- Updated dependencies [1a05f34]
+- Updated dependencies [c090b36]
+- Updated dependencies [d147eb7]
+- Updated dependencies [937fcd5]
+- Updated dependencies [6a5dabc]
+- Updated dependencies [72ef791]
+- Updated dependencies [da23916]
+- Updated dependencies [4f09783]
+- Updated dependencies [8e2ac82]
+- Updated dependencies [07768d9]
+- Updated dependencies [c8b942f]
+- Updated dependencies [a5b4ca9]
+  - @cotal-ai/workspace@0.191.0
+  - @cotal-ai/core@0.191.0
+  - @cotal-ai/seat@0.191.0
+
 ## 0.190.0
 
 ### Patch Changes
