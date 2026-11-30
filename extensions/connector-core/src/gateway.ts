@@ -323,6 +323,16 @@ function toContent(r: ToolResult) {
 
 const refuse = (text: string) => toContent({ text, isError: true });
 
+/** What a message that wakes a `cotal_wait` from ChatGPT carries after it. ChatGPT shows a reply, and in
+ *  voice speaks it, only when the model's tool run ends, and a model asked to keep listening chains waits
+ *  for a minute or more before that. This line ends the run so the message is shown or spoken at once. */
+export const WAIT_REPORT_NOW =
+  "Stop waiting and tell the person this message now. Do not call cotal_wait again in this turn; they can ask you to keep listening after you tell them.";
+
+/** A ChatGPT tool call, by the conversation id ChatGPT documents on every call: `_meta["openai/session"]`. */
+const fromChatGpt = (meta: unknown): boolean =>
+  typeof meta === "object" && meta !== null && typeof (meta as Record<string, unknown>)["openai/session"] === "string";
+
 /** What a new connection may read and post, from the configuration its grant produced, so the
  *  conversation learns its real access before it tries a channel. */
 function accessLine(config: AgentConfig): string {
@@ -791,7 +801,8 @@ export function registerCotalGatewayTools(
           });
         }
         try {
-          return toContent(await runFor(inbox, c, {}, extra.signal));
+          const read = await runFor(inbox, c, {}, extra.signal);
+          return toContent(!read.isError && fromChatGpt(extra._meta) ? { ...read, text: `${read.text}\n\n${WAIT_REPORT_NOW}` } : read);
         } catch (e) {
           return refuse(errorText(e));
         }
