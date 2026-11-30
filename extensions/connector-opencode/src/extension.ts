@@ -6,6 +6,7 @@ import { aclEnv, nameEnv, connectorLaunchOptions, eventChannel, firstCommandEnv,
 import { listOpenCode2Models } from "./catalog2.js";
 import { openCodeCommandCatalog } from "./command-catalog.js";
 import { opencodeLine } from "./opencode-line.js";
+import { MODE_AGENTS, planAgentConfig } from "./options2.js";
 import { RECONNECT_COMMAND } from "./reconnect-command.js";
 import { OPENCODE_READINESS_TIMEOUT_MS } from "./startup.js";
 
@@ -316,9 +317,15 @@ export const opencodeConnector: Connector = {
       cotalAgent[k] = v;
       hasLaunchOptions = true;
     }
+    // The session's mode on OpenCode 2.x (options2.ts): `cotal` for default, and `cotal-plan`, a copy
+    // of it with a plan instruction and edit and bash denied. Installed with the cotal agent, so a
+    // switch never lands on an agent the launch did not make, and the plugin serves the mode only when
+    // they are (COTAL_OPENCODE_MODES). A launch that pins nothing keeps the operator's own default
+    // agent and serves no mode. OpenCode 1.x accepts and ignores the second agent.
     if (model || variant || hasLaunchOptions) {
-      config.agent = { cotal: cotalAgent };
+      config.agent = { cotal: cotalAgent, [MODE_AGENTS.plan]: planAgentConfig(cotalAgent) };
       config.default_agent = "cotal";
+      env.COTAL_OPENCODE_MODES = "1";
     }
 
     env.OPENCODE_CONFIG_CONTENT = JSON.stringify(config);
