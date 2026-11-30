@@ -64,6 +64,8 @@ if (args.includes("--cold-reconcile") || args.includes("--cold-reconcile-quota")
        ["--update-repro", "--manual-admission-empty-repro", "--rollback-obstruction"]]
     : args.includes("--deferred-activation-repros")
     ? [["--update-repro", "--deferred-activation-repro"], ["--update-repro", "--deferred-activation-repro", "--deferred-activation-empty"]]
+    : args.includes("--manager-update-repros")
+    ? [["--update-repro", "--broker-update-repro"], ["--update-repro", "--invalid-manager-update-repro"]]
     : [args.length ? args : ["--upgrade-active-repro", "--watcher-seat-repro"]];
   const failures: unknown[] = [];
   for (const flags of cases) {

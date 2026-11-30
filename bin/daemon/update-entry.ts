@@ -14,7 +14,7 @@ import { daemonPaths, daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } 
 import { managerViaDaemon, queryDaemon } from "./client.js";
 import { installedDaemonIdentity, linuxMissingProgram, planUninstall, preflightInstalledDaemon, reconcileInstalledSystemdOomPolicy, reconcileMissingShellRuntime, repairMissingInstalledProgram, restartInstalled, startEnabledInstalled, unitReceiptFile } from "./install.js";
 import { excludeLifetime, processBirth, readLifetimeRecord } from "./lifetime.js";
-import { isDaemonStatusInterrupted, waitForInstalledDaemonGeneration } from "./update-generation.js";
+import { hostedContinuitySettled, isDaemonStatusInterrupted, waitForInstalledDaemonGeneration } from "./update-generation.js";
 import { cleanupExecutionStore } from "../execution-store.js";
 import { repairExecutionInstallModes } from "../execution-transaction.js";
 import { prepareExecutionUpdate, preflightExecutionUpdate, recoverExecutionUpdate, executionInstallRoot } from "./execution-update.js";
@@ -555,6 +555,7 @@ const composed: Command = { ...command, async run(args) {
     await waitForInstalledDaemonGeneration(version, {
       lifecycle: (paths: DaemonPaths, deadline: number) => process.platform === "win32" ? windowsGenerationLifecycle(paths, deadline, currentParent) : posixGenerationLifecycle(paths, currentParent),
       quiet: currentParent,
+      reportConnection: !currentParent && !(process.platform === "linux" && process.env.COTAL_AUTO_UPDATE === "1" && process.env.COTAL_UPDATE_PARENT === String(process.ppid)),
       restartPrepared,
     });
   }, reportRunningManager: (flags: Record<string, unknown>) => withRemoteExchangeRetry(async () => {
@@ -773,7 +774,7 @@ const composed: Command = { ...command, async run(args) {
   for (;;) {
     try {
       const reply = await queryDaemon({ paths, timeoutMs: Math.min(20_000, Math.max(1, deadline - Date.now())) });
-      if (reply.ok && reply.result.version === expectedVersion && hostedSpaces.every((space) => reply.result.managers?.some((manager) => manager.space === space && manager.state === "answering"))) return;
+      if (reply.ok && reply.result.version === expectedVersion && hostedContinuitySettled(reply.result.managers, hostedSpaces, standaloneReconcile && !runtime.generationWaited)) return;
     } catch (error) {
       if (!isDaemonStatusInterrupted(error) && !(error instanceof EndpointRefusal && ["NOT_RUNNING", "PEER_NOT_LOCK_OWNER"].includes(error.code))) throw error;
     }

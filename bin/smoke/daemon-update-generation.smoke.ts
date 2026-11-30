@@ -51,6 +51,21 @@ function scripted(steps: (Reply | Error)[]) {
   assert.equal(run.calls(), 6, "the wait continued through two status refusals, an endpoint gap, the old generation and a starting Manager");
 }
 
+// A confirmed broker outage settles only the affected space, not another Manager that is starting.
+{
+  const withManagers = (state: "restarting" | "answering"): Reply => ({
+    ok: true, v: 1, id: null,
+    result: { state: "ready", protocol: 1, version: "2.0.0", pid: 1, startedAt: new Date().toISOString(), uptimeMs: 0,
+      managers: [
+        { space: "alpha", state: "restarting", pid: 2, restarts: 1, connection: { state: "offline", reason: "broker lookup failed" } },
+        { space: "beta", state, pid: 3, restarts: 1 },
+      ] },
+  });
+  const run = scripted([withManagers("restarting"), withManagers("answering")]);
+  await waitForInstalledDaemonGeneration("2.0.0", { installed: () => true, query: run.query, timeoutMs: 5_000 });
+  assert.equal(run.calls(), 2, "the unrelated startup must still settle");
+}
+
 // A refusal that never clears ends at the bound and names the daemon's own reason.
 {
   const run = scripted([refused("MANAGER_UNAVAILABLE", "the daemon could not complete status: hosted Manager parent channel is unavailable")]);

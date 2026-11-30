@@ -6,6 +6,7 @@ import { daemonPaths, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
 import { installedDaemonIdentity, linuxMissingProgram, reconcileMissingShellRuntime, requestInstalledDaemon, unitReceiptFile } from "./install.js";
 import { daemonManagerIntentFile } from "./manager.js";
 import { foreignDaemonUpdateReport } from "./guidance.js";
+import type { HostedManager } from "./protocol.js";
 
 /** Test hooks: the installed-service check, the daemon query and the wait bound. */
 interface GenerationWaitProbe {
@@ -14,6 +15,8 @@ interface GenerationWaitProbe {
   readonly timeoutMs?: number;
   /** A child whose parent will print the same line waits without printing it. */
   readonly quiet?: boolean;
+  /** The publishing updater reports disconnected Managers after its child succeeds. */
+  readonly reportConnection?: boolean;
   /** A verified manual reconcile child has authority to release the already fenced Linux daemon. */
   readonly restartPrepared?: boolean;
   readonly lifecycle?: (paths: DaemonPaths, deadline: number) => Promise<{
@@ -27,6 +30,23 @@ export function isDaemonStatusInterrupted(error: unknown): boolean {
     ["daemon closed the connection without a reply", "timed out waiting for the daemon's reply"].includes(error.message) ||
     ["ECONNRESET", "EPIPE"].includes((error as NodeJS.ErrnoException).code ?? "") || error.message.startsWith("timed out connecting to ")
   );
+}
+
+function managerContinuitySettled(manager: HostedManager): boolean {
+  return manager.state === "answering" || (manager.state === "restarting" && manager.connection !== undefined);
+}
+
+function reportDisconnectedManagers(managers: readonly HostedManager[]): void {
+  for (const { space, connection } of managers) {
+    if (connection) console.warn(`machine daemon: hosted Manager for ${space} is not connected: ${connection.reason}`);
+  }
+}
+
+export function hostedContinuitySettled(managers: readonly HostedManager[] | undefined, spaces: readonly string[], report: boolean): boolean {
+  const hosted = managers?.filter(manager => spaces.includes(manager.space)) ?? [];
+  if (!spaces.every(space => hosted.some(manager => manager.space === space && managerContinuitySettled(manager)))) return false;
+  if (report) reportDisconnectedManagers(hosted);
+  return true;
 }
 
 export async function waitForInstalledDaemonGeneration(version: string, probe: GenerationWaitProbe = {}): Promise<void> {
@@ -88,9 +108,10 @@ export async function waitForInstalledDaemonGeneration(version: string, probe: G
           } finally { socket.destroy(); }
         }
       } else {
-        const pending = (reply.result.managers ?? []).filter(manager =>
-          (manager.pid !== undefined || existsSync(daemonManagerIntentFile(manager.space, homeCotalDir()))) && manager.state !== "answering");
-        if (!pending.length) return;
+        const hosted = (reply.result.managers ?? []).filter(manager =>
+          manager.pid !== undefined || existsSync(daemonManagerIntentFile(manager.space, homeCotalDir())));
+        const pending = hosted.filter(manager => !managerContinuitySettled(manager));
+        if (!pending.length) { if (probe.reportConnection !== false) reportDisconnectedManagers(hosted); return; }
         waiting = pending.map(manager => `hosted Manager ${manager.space}: ${manager.state}${manager.reason ? ` (${manager.reason})` : ""}`).join("; ");
       }
     } catch (error) {
