@@ -1576,6 +1576,7 @@ test("sign-out damaged local files offer Sign out on this computer only with exp
       assert.equal(logouts.length, 2);
       assert.equal(logouts[1]?.localOnly, true);
       assert.equal(a.node("connection-title").textContent, "You signed out");
+      assert.equal(a.node("notice").textContent, "Signed out on this computer. Your provider session was not revoked.");
     } finally { a.dom.window.close(); }
   }
   const unknownPairApp = await app({

@@ -1450,7 +1450,13 @@ export async function runStoppedDaemonLogout(opts: {
       }
     }
     if (localOnly) {
-      if (!exclusion) return localOnlyFailure("Cotal couldn't secure the stopped service's settings before sign-out.", []);
+      if (!exclusion) {
+        const folder = lstatSync(dirname(paths.lock), { throwIfNoEntry: false });
+        const message = folder && !folder.isDirectory()
+          ? "A file is in the way of the background service's settings folder. Cotal kept your saved sign-in."
+          : "Cotal couldn't secure the stopped service's settings before sign-out. It kept your saved sign-in.";
+        return localOnlyFailure(message, []);
+      }
       return await executeStoppedLocalOnlyLogout(home, normalized, version, daemonHome);
     }
     const services = createServiceConnections(home);

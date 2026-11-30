@@ -799,18 +799,19 @@ try {
     const beforeDaemonDamagedReqs = signOutRequests;
     const refusedDaemonDamaged = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true });
     const localDaemonOut = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true, localOnly: true });
-    check("G11d Desktop bridge damaged daemon folder returns {file:'daemon', fix:'damaged'} with exact sentence and localOnly clears login without moving daemon file",
+    check("G11d damaged daemon location prevents safe lifetime exclusion and leaves the login and record intact",
       refusedDaemonDamaged.ok === false
       && refusedDaemonDamaged.error?.detail?.file === "daemon"
       && refusedDaemonDamaged.error?.detail?.fix === "damaged"
       && refusedDaemonDamaged.error?.message === "The background service's records on this computer are damaged, so Cotal can't disconnect your spaces."
       && bridgeReplyClean(refusedDaemonDamaged)
-      && localDaemonOut.ok === true
-      && localDaemonOut.result?.localLoginCleared === true
+      && localDaemonOut.ok === false
+      && localDaemonOut.error?.detail?.localOnlyFailed === true
+      && String(localDaemonOut.error?.message).includes("A file is in the way of the background service's settings folder")
       && signOutRequests === beforeDaemonDamagedReqs
       && readFileSync(daemonRoot, "utf8") === "not-a-directory"
       && !existsSync(`${daemonRoot}.bak`)
-      && loadIdpSession(home, idpUrl) === undefined,
+      && loadIdpSession(home, idpUrl) !== undefined,
       { refusedDaemonDamaged, localDaemonOut });
   } finally {
     rmSync(daemonRoot, { recursive: true, force: true });
