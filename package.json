@@ -298,6 +298,7 @@
     "smoke:acp-space-reads": "tsx implementations/acp/smoke/space-reads.smoke.ts",
     "smoke:acp-seat-options": "pnpm --filter @cotal-ai/workspace build && tsx implementations/acp/smoke/seat-options.smoke.ts",
     "smoke:acp-session-ops": "pnpm --filter @cotal-ai/workspace build && tsx implementations/acp/smoke/session-ops.smoke.ts",
+    "smoke:acp-load-sent": "pnpm --filter @cotal-ai/workspace build && tsx implementations/acp/smoke/load-sent.smoke.ts",
     "smoke:acp-codex-options": "pnpm --filter @cotal-ai/workspace --filter @cotal-ai/connector-codex... build && tsx implementations/acp/smoke/codex-options.smoke.ts",
     "smoke:acp-turn-error": "tsx implementations/acp/smoke/codex-turn-error.smoke.ts",
     "smoke:grant-bound": "tsx packages/core/smoke/grant-bound.smoke.ts",
