@@ -266,6 +266,29 @@ mock.timers.reset();
   check("and empty when nothing is queued at settlement", same([await third, await last], ["dispatched", "empty"]));
 }
 {
+  // The overlap answers from the queue at settlement. Two queued, one take and one overlap; the first
+  // call's own continuation takes the second before the overlap resumes. The overlap still saw one
+  // entry queued when the take settled, so it answers busy, not empty.
+  const gates: (() => void)[] = [];
+  const dispatcher: CommandDispatcher = {
+    targets: new Set(["command"]),
+    async list() { return []; },
+    dispatch: () => new Promise<void>((resolve) => gates.push(resolve)),
+  };
+  const lane = createCommandLane(dispatcher, () => {});
+  for (const name of ["q0", "q1"]) await call(lane, "command", { target: "command", name });
+  let third: Promise<string> | undefined;
+  const first = lane.dispatchNext().then((v) => { third = lane.dispatchNext(); return v; });
+  const overlap = lane.dispatchNext();
+  await new Promise((r) => setImmediate(r));
+  gates.shift()!();
+  const answers: string[] = [await first, await overlap];
+  gates.shift()!();
+  answers.push(await third!);
+  check("an overlap answers from the queue at settlement, even when the first call's continuation takes next",
+    same(answers, ["dispatched", "busy", "dispatched"]), answers);
+}
+{
   // A take that fails does not stop the next one.
   let first = true;
   const ran: string[] = [];

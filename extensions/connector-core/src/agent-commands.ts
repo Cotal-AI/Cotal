@@ -8,6 +8,7 @@
  * connector takes each queued one with {@link CommandQueue.dispatchNext}.
  */
 import { randomBytes } from "node:crypto";
+import type { SentAdmission } from "./sent-store.js";
 import {
   AGENT_COMMAND_MESSAGE_MAX, AGENT_COMMAND_STATE_DETAIL, AGENT_CONTRACTS, EpEnvelopeError, fitCommandEntries,
   type CommandEntry, type CommandIdInput, type CommandInput, type CommandOutput, type CommandState, type CommandStateOutput, type CommandTarget,
@@ -64,6 +65,9 @@ export interface CommandDispatcher {
    *  {@link CommandRefused} when the harness refused it and nothing started; any other throw leaves
    *  the outcome unknown. */
   dispatch(command: AgentCommand): Promise<void>;
+  /** The connector publishes an owner's turn as a user message on the seat's event channel, as
+   *  Claude Code does. The agent's read-back store marks such turns `published` (SPEC 13.22). */
+  readonly publishesTurns?: boolean;
   /** Stop the turn the harness is running, resolving once the harness answered: `interrupted` when it
    *  stopped one, `idle` when none ran. The connector then ends that turn as it ends one its user
    *  stopped, so the next queued command can start. Without it, `interrupt` is `unimplemented`. A
@@ -134,9 +138,9 @@ function cut(text: string, max: number): string {
 
 /** Mark `e` taken, hand it to the dispatcher, and end it with what the harness did: started when it
  *  accepted, refused when it refused, unknown when it failed in another way. */
-async function runEntry(e: Entry | undefined, dispatcher: CommandDispatcher | undefined, end: (e: Entry, state: CommandState) => void): Promise<CommandDispatch> {
+async function runEntry(e: Entry | undefined, dispatcher: CommandDispatcher | undefined, end: (e: Entry, state: CommandState) => void, taken: (e: Entry) => void): Promise<CommandDispatch> {
   if (!e) return "empty";
-  e.state = { kind: "taken" };
+  taken(e);
   try {
     if ("turn" in e.job) await dispatcher!.turn!(e.job.turn);
     else await dispatcher!.dispatch(e.job.command);
@@ -154,27 +158,32 @@ async function runEntry(e: Entry | undefined, dispatcher: CommandDispatcher | un
 /**
  * The lane's one-take rule. A call made while a take is in flight takes nothing, whatever is queued.
  * It answers once that take settles, so a connector that calls again in a loop waits on the harness
- * and does not spin: `empty` if nothing is queued then, else `busy`, so the connector checks again
- * that the harness is free before the next take. `closed` answers it too, with `empty` once close
- * has refused everything queued. The guard is set before `take` enters the dispatcher, so a
- * dispatcher that calls back from inside its own dispatch is an overlapping call too.
+ * and does not spin: `empty` if nothing was queued when the take settled, else `busy`, so the
+ * connector checks again that the harness is free before the next take. The answer is the queue at
+ * settlement, sampled before any code that runs after the take, so a take started from the first
+ * call's continuation does not change it. `closed` answers it too, with `empty` once close has
+ * refused everything queued. The guard is set before `take` enters the dispatcher, so a dispatcher
+ * that calls back from inside its own dispatch is an overlapping call too.
  */
 function takeGate(queuedCount: () => number, take: () => Promise<CommandDispatch>, closed: Promise<void>): () => Promise<CommandDispatch> {
-  let inFlight: Promise<void> | undefined;
+  // The take in flight, which resolves with the queue length at the moment the take settled.
+  let inFlight: Promise<number> | undefined;
+  let closedNow = false;
+  void closed.then(() => { closedNow = true; });
   return async () => {
     if (inFlight) {
-      await Promise.race([inFlight, closed]);
-      return queuedCount() === 0 ? "empty" : "busy";
+      const atSettlement = await Promise.race([inFlight, closed.then(() => 0)]);
+      return closedNow || atSettlement === 0 ? "empty" : "busy";
     }
     if (queuedCount() === 0) return "empty";
-    let settle!: () => void;
-    inFlight = new Promise<void>((resolve) => { settle = resolve; });
+    let settle!: (queued: number) => void;
+    inFlight = new Promise<number>((resolve) => { settle = resolve; });
     try {
       // The entry is taken before this returns, as a connector closing the lane right after expects.
       return await take();
     } finally {
       inFlight = undefined;
-      settle();
+      settle(queuedCount());
     }
   };
 }
@@ -229,9 +238,17 @@ async function readUsage(dispatcher: CommandDispatcher | undefined): Promise<Usa
   return { supported: true, ...(got?.context ? { context: got.context } : {}), ...(got?.cost ? { cost: got.cost } : {}) };
 }
 
+/** What the lane tells an observer, the read-back store: each item it accepted, before the reply that
+ *  names its id, and each state change after. `admit` answers false when the observer can take no
+ *  more, and the lane then refuses the request. */
+export interface LaneObserver {
+  admit(item: SentAdmission): boolean;
+  state(id: string, state: CommandState): void;
+}
+
 /** `first` is the command the launch handed this agent. It is queued before any other, under the
  *  id its spawn named, and waits until the harness runs commands. */
-export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQueued: () => void, first?: FirstCommand): CommandLane {
+export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQueued: () => void, first?: FirstCommand, observer?: LaneObserver): CommandLane {
   // Every command not yet forgotten, in the order it was queued, so the first queued entry is the oldest.
   const entries = new Map<string, Entry>();
   const ended: string[] = [];
@@ -250,13 +267,23 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
   };
   function end(e: Entry, state: CommandState): void {
     e.state = state;
+    observer?.state(e.id, state);
     ended.push(e.id);
     while (ended.length > ENDED_COMMANDS_KEPT) entries.delete(ended.shift()!);
   }
+  function taken(e: Entry): void {
+    e.state = { kind: "taken" };
+    observer?.state(e.id, e.state);
+  }
+  const admission = (id: string, job: Entry["job"]): SentAdmission => ("turn" in job
+    ? { kind: "turn", id, text: job.turn.text, images: job.turn.images.length, published: dispatcher?.publishesTurns === true }
+    : { kind: "command", id, target: job.command.target, name: job.command.name, args: job.command.args });
 
   function seed(f: FirstCommand): void {
     const e: Entry = { id: f.id, job: { command: { target: f.target, name: f.name, args: f.args ?? "" } }, state: { kind: "queued" } };
     entries.set(e.id, e);
+    // The seeded command is item 1 of the store, also when it is refused at once.
+    observer?.admit(admission(e.id, e.job));
     const refuse = (message: string): void => end(e, { kind: "refused", code: "failed-precondition", message: cut(message, AGENT_COMMAND_MESSAGE_MAX) });
     if (!dispatcher || dispatcher.targets.size === 0) return refuse("this agent's connector runs no commands or skills");
     if (!dispatcher.targets.has(f.target)) return refuse(`this agent's connector runs no ${f.target}s`);
@@ -281,6 +308,10 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
     if (waiting() >= MAX_QUEUED_COMMANDS) throw refused("resource-exhausted", `${MAX_QUEUED_COMMANDS} commands and turns are already queued`);
     let id: string;
     do id = Array.from(randomBytes(26), (b) => B32[b & 31]).join(""); while (entries.has(id));
+    // The store gives the item its `n` before the reply names the id, so an item the caller never
+    // heard about is still listed.
+    if (observer && !observer.admit(admission(id, job)))
+      throw refused("resource-exhausted", "this agent's read-back store has used its sequence numbers; it takes nothing more until it restarts");
     entries.set(id, { id, job, state: { kind: "queued" } });
     onQueued();
     return { id };
@@ -322,7 +353,7 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
   }
 
   /** Take the oldest queued entry, hand it to the dispatcher, and end it with what the harness did. */
-  const take = (): Promise<CommandDispatch> => runEntry(queued()[0], dispatcher, end);
+  const take = (): Promise<CommandDispatch> => runEntry(queued()[0], dispatcher, end, taken);
   // Settles on close, so a call waiting on a take that never settles still answers.
   let closing!: () => void;
   const closed$ = new Promise<void>((resolve) => { closing = resolve; });

@@ -30,8 +30,9 @@ import {
   type CotalMessage,
   type InlinePersona,
   type PersonaEndpoint,
+  type SentRun,
 } from "@cotal-ai/core";
-import { eventPlaneArmed, type AgentConfig } from "./config.js";
+import { eventPlaneArmed, isAuthed, type AgentConfig } from "./config.js";
 import { checkEventStartup, EventStateConflictError } from "./event-startup.js";
 import { claimOnceHandoff } from "./once.js";
 import { AgentManagerCalls, invokeUserManager } from "./manager-call.js";
@@ -543,6 +544,7 @@ export class MeshAgent extends EventEmitter {
         onNamed: () => this.naming?.end(),
         showModel: ({ model, variant }) => this.presence.switchModel(model, variant),
         policed: this.config.modelPolicy,
+        authed: isAuthed(this.config),
         dispatcher: this.options.commands,
         onQueued: () => this.emit("command"),
         first: takeFirstCommand(),
@@ -572,6 +574,18 @@ export class MeshAgent extends EventEmitter {
   /** Hand the oldest waiting command to the connector's dispatcher. Call it only while no turn runs. */
   dispatchNextCommand(): Promise<CommandDispatch> {
     return this.agentEndpoint?.commands.dispatchNext() ?? Promise.resolve("empty");
+  }
+
+  /** Tell the read-back store which run an owner's turn or command shows in (SPEC 13.22), once the
+   *  connector tied the id it dispatched to the run its mapper displays. Dropped for an id the store
+   *  no longer keeps, and on a mesh where the agent keeps no read-back copy. */
+  reportSentRun(id: string, run: SentRun): void {
+    this.agentEndpoint?.sent.run(id, run);
+  }
+
+  /** Tell the read-back store what a command answered (SPEC 13.22). Dropped as {@link reportSentRun}. */
+  reportSentOutput(id: string, output: string): void {
+    this.agentEndpoint?.sent.output(id, output);
   }
 
   private stopFlight?: Promise<void>;

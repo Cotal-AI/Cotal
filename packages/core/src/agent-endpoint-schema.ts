@@ -1,5 +1,5 @@
 /**
- * The node-free half of the `agent` endpoint, revision 7 (SPEC 13.22): its command names, bounds,
+ * The node-free half of the `agent` endpoint, revision 8 (SPEC 13.22): its command names, bounds,
  * types, closed schemas as data and command rows, and the Web Crypto prompt digest. A browser loads
  * this module through `@cotal-ai/core/agent-contract`, so it imports nothing that needs Node, and it
  * computes no digest when it loads. `agent-endpoint.ts` re-exports all of it beside the compiled
@@ -15,7 +15,7 @@ import type { PrincipalAuthority } from "./endpoint-subjects.js";
 
 export const AGENT_ENDPOINT = "agent";
 export const AGENT_CLUSTER_URN = "ai.cotal.agent";
-export const AGENT_CLUSTER_REVISION = 7;
+export const AGENT_CLUSTER_REVISION = 8;
 
 export const AGENT_CMD_PROMPTS = "prompts";
 export const AGENT_CMD_PROMPT = "prompt";
@@ -30,6 +30,8 @@ export const AGENT_CMD_SET_LABEL = "set-label";
 export const AGENT_CMD_TURN = "turn";
 export const AGENT_CMD_USAGE = "usage";
 export const AGENT_CMD_SET_MODEL = "set-model";
+export const AGENT_CMD_SENT = "sent";
+export const AGENT_CMD_SENT_ITEM = "sent-item";
 
 /** The canonical `content` of one prompt is at most this many bytes (SPEC 13.22). */
 export const AGENT_PROMPT_CONTENT_MAX_BYTES = 262144;
@@ -56,6 +58,14 @@ export const AGENT_MODEL_ID_MAX = 256;
 export const AGENT_MODEL_VARIANT_MAX = 64;
 /** The image types a `turn` carries. */
 export const AGENT_TURN_IMAGE_TYPES = Object.freeze(["image/png", "image/jpeg", "image/gif", "image/webp"] as const);
+/** The read-back store keeps at most this many items, and `sent` lists all of them (SPEC 13.22). */
+export const AGENT_SENT_ITEMS_MAX = 128;
+/** An item's `preview` is at most this many code points of its text. */
+export const AGENT_SENT_PREVIEW_MAX = 200;
+/** The read-back store holds at most this many bytes of bodies, the UTF-8 of stored text and answers. */
+export const AGENT_SENT_BODY_BYTES_MAX = 4 * 1024 * 1024;
+/** A run id, thread id or message id on an item is at most this many code points. */
+export const AGENT_SENT_RUN_ID_MAX = 128;
 
 /** `details[].kind` on a `conflict`, and on a `failed-precondition` for a closed prompt: `{ state }`. */
 export const AGENT_PROMPT_STATE_DETAIL = "ai.cotal.agent.prompt-state";
@@ -319,6 +329,65 @@ export interface SetLabelIO {
   label: string;
 }
 
+/** The status of a sent item: a {@link CommandState} kind. */
+export type SentStatus = CommandState["kind"];
+
+/** Where an item's turn shows in the transcript, once its connector tied it to a run (SPEC 13.22). */
+export interface SentRun {
+  threadId: string;
+  runId: string;
+  messageId?: string;
+}
+
+interface SentItemBase {
+  /** The id `turn`, `command` or `steer` answered with, or the launch's first command id. */
+  id: string;
+  /** The acceptance number in this endpoint's store: 1 for the first item, one higher for each. */
+  n: number;
+  status: SentStatus;
+  /** The state's code, only with `refused` and `unknown`. */
+  code?: "not-found" | "failed-precondition" | "unavailable" | "internal";
+  /** When the agent accepted the item. */
+  at: string;
+  run?: SentRun;
+}
+
+/** One item of `sent` (SPEC 13.22). A turn has a `preview` or `images`. A steer is revision 9's and
+ *  no revision 8 agent lists one. */
+export type SentItem =
+  | (SentItemBase & { kind: "turn"; preview?: string; images?: number; published?: true })
+  | (SentItemBase & { kind: "command"; target: CommandTarget; name: string; args?: true; output?: { bytes: number } })
+  | (SentItemBase & { kind: "steer"; preview: string; key: string });
+
+/** What `sent` answers: every item the store keeps, in ascending `n`. `accepted` is the highest `n`
+ *  given and `dropped` the items evicted, so `items.length + dropped === accepted`. */
+export interface SentOutput {
+  runtime: { id: string; startedAt: number };
+  seq: number;
+  accepted: number;
+  dropped: number;
+  items: SentItem[];
+}
+
+/** How much of a body a `sent-item` reply returns: the UTF-8 bytes the agent accepted, and the bytes
+ *  returned here. Present exactly when the body returned is shorter than the one accepted. */
+export interface SentCut {
+  of: number;
+  kept: number;
+}
+
+/** What `sent-item` answers: the item's state with its message, its text (the words of a turn or
+ *  steer, the args of a command) and a command's answer, each cut to fit when it must be. */
+export interface SentItemOutput {
+  runtime: { id: string; startedAt: number };
+  seq: number;
+  id: string;
+  state: CommandState;
+  text?: string;
+  output?: string;
+  cut?: { text?: SentCut; output?: SentCut };
+}
+
 const COMMAND_NAME_PATTERN = "^[^\\s\\p{C}]{1,128}$";
 const COMMAND_NAME_RE = new RegExp(COMMAND_NAME_PATTERN, "u");
 
@@ -345,8 +414,8 @@ function deepFreeze<T>(value: T): T {
   return value;
 }
 
-const closed = (required: string[], properties: Record<string, unknown>) =>
-  ({ type: "object", additionalProperties: false, ...(required.length ? { required } : {}), properties });
+const closed = (required: string[], properties: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
+  ({ type: "object", additionalProperties: false, ...(required.length ? { required } : {}), properties, ...extra });
 const text = (max: number) => ({ type: "string", minLength: 1, maxLength: max });
 const anyString = { type: "string" };
 const uint = { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER };
@@ -540,11 +609,63 @@ export const AGENT_USAGE_OUTPUT_SCHEMA = deepFreeze({
   ],
 });
 
-/** The command rows of revision 7. Every command is untargeted. The prompt commands admit both
+const RUNTIME = closed(["id", "startedAt"], { id: { type: "string", pattern: "^[A-Za-z0-9_-]{1,64}$" }, startedAt: uint });
+const RUN_TOKEN = { type: "string", pattern: `^[^\\s\\p{C}]{1,${AGENT_SENT_RUN_ID_MAX}}$` };
+const SENT_RUN = closed(["threadId", "runId"], { threadId: RUN_TOKEN, runId: RUN_TOKEN, messageId: RUN_TOKEN });
+const SENT_PREVIEW = { type: "string", minLength: 1, maxLength: AGENT_SENT_PREVIEW_MAX };
+const REFUSAL_CODE = { enum: ["not-found", "failed-precondition", "unavailable"] };
+const SENT_COMMON = {
+  id: COMMAND_ID, n: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER }, at: TIMESTAMP, run: SENT_RUN,
+  code: { enum: ["not-found", "failed-precondition", "unavailable", "internal"] },
+};
+// The code an item carries is the one its state carries: one of three with `refused`, `internal` with
+// `unknown`, and none otherwise.
+const SENT_CODE_RULE = { oneOf: [
+  { properties: { status: { const: "refused" }, code: REFUSAL_CODE }, required: ["code"] },
+  { properties: { status: { const: "unknown" }, code: { const: "internal" } }, required: ["code"] },
+  { properties: { status: { enum: ["queued", "taken", "started", "cancelled"] } }, not: { required: ["code"] } },
+] };
+const ALL_STATUSES = { enum: ["queued", "taken", "started", "cancelled", "refused", "unknown"] };
+const SENT_ITEM = { oneOf: [
+  // A turn carries a preview, images, or both, as the lane admits it.
+  closed(["id", "n", "kind", "status", "at"], {
+    ...SENT_COMMON, kind: { const: "turn" }, status: ALL_STATUSES, preview: SENT_PREVIEW,
+    images: { type: "integer", minimum: 1, maximum: AGENT_TURN_IMAGES_MAX }, published: { const: true },
+  }, { allOf: [SENT_CODE_RULE, { anyOf: [{ required: ["preview"] }, { required: ["images"] }] }] }),
+  closed(["id", "n", "kind", "status", "at", "target", "name"], {
+    ...SENT_COMMON, kind: { const: "command" }, status: ALL_STATUSES, target: TARGET, name: COMMAND_NAME,
+    args: { const: true }, output: closed(["bytes"], { bytes: uint }),
+  }, { allOf: [SENT_CODE_RULE] }),
+  // Revision 9's steer, reserved so `sent` keeps its digest. A steer is non-empty text, is handed to a
+  // named run, waits as `taken` and has no cancel (plan 5.2), so it always has `run` and is never
+  // `queued` or `cancelled`. No revision 8 agent lists one.
+  closed(["id", "n", "kind", "status", "at", "preview", "key", "run"], {
+    ...SENT_COMMON, kind: { const: "steer" }, status: { enum: ["taken", "started", "refused", "unknown"] },
+    preview: SENT_PREVIEW, key: { type: "string", pattern: "^[A-Za-z0-9_-]{16,64}$" },
+  }, { allOf: [SENT_CODE_RULE] }),
+] };
+const SENT_CUT = closed(["of", "kept"], { of: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER }, kept: uint });
+export const AGENT_SENT_INPUT_SCHEMA = deepFreeze(closed([], {}));
+export const AGENT_SENT_OUTPUT_SCHEMA = deepFreeze(closed(["runtime", "seq", "accepted", "dropped", "items"], {
+  runtime: RUNTIME, seq: uint, accepted: uint, dropped: uint,
+  items: { type: "array", maxItems: AGENT_SENT_ITEMS_MAX, items: SENT_ITEM },
+}));
+export const AGENT_SENT_ITEM_INPUT_SCHEMA = deepFreeze(closed(["id"], { id: COMMAND_ID }));
+export const AGENT_SENT_ITEM_OUTPUT_SCHEMA = deepFreeze(closed(["runtime", "seq", "id", "state"], {
+  runtime: RUNTIME, seq: uint, id: COMMAND_ID, state: COMMAND_STATE,
+  text: { type: "string" }, output: { type: "string" },
+  cut: closed([], { text: SENT_CUT, output: SENT_CUT }, { minProperties: 1 }),
+}, { allOf: [
+  // A cut names a body the reply carries.
+  { if: { required: ["cut"], properties: { cut: { required: ["text"] } } }, then: { required: ["text"] } },
+  { if: { required: ["cut"], properties: { cut: { required: ["output"] } } }, then: { required: ["output"] } },
+] }));
+
+/** The command rows of revision 8. Every command is untargeted. The prompt commands admit both
  *  authority words; `commands`, `command`, `command-cancel`, `command-state`, `interrupt`,
- *  `set-name`, `turn`, `usage`, `set-model` and `set-label` admit `owner` only, so only the owner's
- *  interactive session runs an agent's commands, gives it a turn, stops its turn, reads its usage,
- *  switches its model, renames it or labels it. */
+ *  `set-name`, `turn`, `usage`, `set-model`, `set-label`, `sent` and `sent-item` admit `owner` only,
+ *  so only the owner's interactive session runs an agent's commands, gives it a turn, stops its turn,
+ *  reads its usage, switches its model, renames it, labels it or reads back what it sent. */
 export const AGENT_COMMANDS = deepFreeze([
   { name: AGENT_CMD_PROMPTS, capability: "agent.prompts.read", authorities: ["owner", "grant"], input: AGENT_PROMPTS_INPUT_SCHEMA, output: AGENT_PROMPTS_OUTPUT_SCHEMA },
   { name: AGENT_CMD_PROMPT, capability: "agent.prompts.read", authorities: ["owner", "grant"], input: AGENT_PROMPT_INPUT_SCHEMA, output: AGENT_PROMPT_OUTPUT_SCHEMA },
@@ -559,4 +680,6 @@ export const AGENT_COMMANDS = deepFreeze([
   { name: AGENT_CMD_USAGE, capability: "agent.usage.read", authorities: ["owner"], input: AGENT_USAGE_INPUT_SCHEMA, output: AGENT_USAGE_OUTPUT_SCHEMA },
   { name: AGENT_CMD_SET_MODEL, capability: "agent.model.write", authorities: ["owner"], input: AGENT_SET_MODEL_INPUT_SCHEMA, output: AGENT_SET_MODEL_OUTPUT_SCHEMA },
   { name: AGENT_CMD_SET_LABEL, capability: "agent.profile.write", authorities: ["owner"], input: AGENT_SET_LABEL_INPUT_SCHEMA, output: AGENT_SET_LABEL_OUTPUT_SCHEMA },
+  { name: AGENT_CMD_SENT, capability: "agent.sent.read", authorities: ["owner"], input: AGENT_SENT_INPUT_SCHEMA, output: AGENT_SENT_OUTPUT_SCHEMA },
+  { name: AGENT_CMD_SENT_ITEM, capability: "agent.sent.read", authorities: ["owner"], input: AGENT_SENT_ITEM_INPUT_SCHEMA, output: AGENT_SENT_ITEM_OUTPUT_SCHEMA },
 ].map((row) => ({ ...row, targeted: false, authorities: row.authorities as PrincipalAuthority[] })));
