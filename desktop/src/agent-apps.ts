@@ -225,7 +225,6 @@ export class AgentApps {
       this.waitingForAgents = result.serviceRefresh?.state === "pending" && result.serviceRefresh.reason === "agents-running";
       this.message = installedMessage(title, result);
       this.host.announce(this.message);
-      if (result.app?.state === "signed-out") await this.signIn(name, result);
     } catch (error) {
       if (this.recheckAfterRefusal(name, error)) return;
       this.activity.set(name, { kind: "failed", action: "install", message: refusalMessage(error), ...(refusalDetail(error) ? { detail: refusalDetail(error)! } : {}) });
@@ -233,8 +232,7 @@ export class AgentApps {
     } finally { this.host.changed(); }
   }
 
-  /** `installed` is the install this sign-in follows, whose service state the message keeps. */
-  async signIn(name: string, installed: AppResult = {}): Promise<void> {
+  async signIn(name: string): Promise<void> {
     if (this.busy || this.readOnly) return;
     const title = this.apps?.find(app => app.name === name)?.title ?? name;
     this.activity.set(name, { kind: "signing-in" }); this.host.changed();
@@ -244,7 +242,13 @@ export class AgentApps {
       this.activity.delete(name);
       if (result.app) this.replace(result.app);
       if (result.app?.state === "signed-out") this.activity.set(name, { kind: "failed", action: "sign-in", message: "the sign-in finished, but the app still reports it is signed out" });
-      else { this.message = installedMessage(title, installed, true); this.host.announce(this.message); }
+      else if (result.app?.state === "signed-in") {
+        const serviceRefresh = this.servicePending ? { state: "pending" as const, reason: this.waitingForAgents ? "agents-running" as const : "unconfirmed" as const } : undefined;
+        this.message = installedMessage(title, { serviceRefresh }, true);
+        this.host.announce(this.message);
+      } else {
+        this.activity.set(name, { kind: "failed", action: "sign-in", message: "Cotal couldn’t confirm that you signed in" });
+      }
     } catch (error) {
       if (this.recheckAfterRefusal(name, error)) return;
       this.activity.set(name, { kind: "failed", action: "sign-in", message: refusalMessage(error), ...(refusalDetail(error) ? { detail: refusalDetail(error)! } : {}) });

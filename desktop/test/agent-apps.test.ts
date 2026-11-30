@@ -46,6 +46,18 @@ test("the list is refused unless every row has a known shape", () => {
     assert.throws(() => parseApps({ apps } as Record<string, unknown>), /unsupported/);
 });
 
+test("agent app update availability comes from the host", () => {
+  const row = app("claude", "installed", { version: "2.1.4" });
+  const read = (update?: unknown) => parseApps({ apps: [{ ...row, update }] })[0]?.update;
+  assert.deepEqual(read(), { state: "unknown" });
+  assert.deepEqual(read({ state: "current" }), { state: "current" });
+  assert.deepEqual(read({ state: "available", version: "2.1.5" }), { state: "available", version: "2.1.5" });
+  assert.deepEqual(read({ state: "available", version: "installer output" }), { state: "unknown" });
+  assert.deepEqual(read({ state: "available" }), { state: "unknown" });
+  assert.equal(rowView({ ...row, update: { state: "available", version: "2.1.5" } }, undefined, "linux").status, "Installed · version 2.1.4 · Version 2.1.5 is available");
+  assert.equal(rowView({ ...row, update: { state: "current" } }, undefined, "linux").status, "Installed · version 2.1.4 · Up to date");
+});
+
 test("sign-in pages are only https addresses the CLI printed", () => {
   assert.equal(signInUrl("https://claude.ai/oauth/authorize?code=true&state=abc"), "https://claude.ai/oauth/authorize?code=true&state=abc");
   assert.equal(signInUrl("If the browser didn't open, visit: https://auth.openai.com/x \"quoted\""), "https://auth.openai.com/x");

@@ -398,13 +398,16 @@ const appsScenarios = [
     assert.equal(await appButton(page, "Install: Codex").isDisabled(), true);
     assert.deepEqual((await page.evaluate(() => window.__renderState.appActions)), ["agent-app-install:claude"]);
   } },
-  { name: "agent-apps-install-signs-in", state: { ...accountOnly, agentApps: noApps, signInHold: true }, act: async page => { await installClaude(page); await page.locator('[data-app="claude"] .app-status:has-text("Finish signing in")').waitFor(); }, expect: async page => {
+  { name: "agent-apps-install-asks-before-sign-in", state: { ...accountOnly, agentApps: noApps, signInHold: true }, act: async page => { await installClaude(page); await appButton(page, "Sign in: Claude Code").waitFor(); }, expect: async page => {
+    assert.deepEqual((await page.evaluate(() => window.__renderState.appActions)), ["agent-app-install:claude"]);
+    await appButton(page, "Sign in: Claude Code").click();
+    await page.locator('[data-app="claude"] .app-status:has-text("Finish signing in")').waitFor();
     assert.deepEqual((await page.evaluate(() => window.__renderState.appActions)), ["agent-app-install:claude", "agent-app-sign-in:claude"]);
     assert.equal(await appButton(page, "Open sign-in page: Claude Code").isVisible(), true);
     await appButton(page, "Open sign-in page: Claude Code").click();
   } },
-  { name: "agent-apps-install-signs-in-service-failed", state: { ...accountOnly, agentApps: noApps, appService: { state: "pending", reason: "unconfirmed" } }, act: async page => { await installClaude(page); await page.locator('[data-app="claude"][data-state="ready"]').waitFor(); }, expect: async page => {
-    // The automatic sign-in keeps the reason the service has not picked Claude Code up; only a refresh that ran clears it.
+  { name: "agent-apps-sign-in-keeps-service-check", state: { ...accountOnly, agentApps: noApps, appService: { state: "pending", reason: "unconfirmed" } }, act: async page => { await installClaude(page); await appButton(page, "Sign in: Claude Code").click(); await page.locator('[data-app="claude"][data-state="ready"]').waitFor(); }, expect: async page => {
+    // Signing in does not confirm the service can use the app. Only a fresh observation clears it.
     assert.deepEqual((await page.evaluate(() => window.__renderState.appActions)), ["agent-app-install:claude", "agent-app-sign-in:claude"]);
     const reason = "Claude Code is signed in. Cotal couldn't confirm that the background service can use it. Choose Check again.";
     assert.equal(await page.locator("#apps-message").textContent(), reason);
