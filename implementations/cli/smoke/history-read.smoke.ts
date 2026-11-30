@@ -167,12 +167,20 @@ async function checkHistoryReaderDial(): Promise<void> {
       connections === 3 && stalled.status === 2 && stalled.envelope?.outcome === "refused" && stalled.envelope.result === null &&
       (stalled.envelope.target as { space?: string } | null)?.space === openSpace && stalled.envelope.error?.code === "TARGET_UNAVAILABLE" &&
       stalled.envelope.error.message === "the history reader's broker connection timed out", { connections, ...shown(stalled) });
+    connections = 0;
+    forwarded = 2;
+    const members = await run(["channel", "members", "general", "--json", ...target], shell, {}, 45_000);
+    const memberTarget = members.envelope?.target as { space?: string; channel?: string } | null | undefined;
+    check("a timed-out membership reader connection returns unavailable without a census",
+      connections === 3 && members.status === 2 && members.envelope?.outcome === "refused" && members.envelope.result === null &&
+      memberTarget?.space === openSpace && memberTarget.channel === "general" && members.envelope.error?.code === "TARGET_UNAVAILABLE" &&
+      members.envelope.error.message === "the membership reader's broker connection timed out", { connections, ...shown(members) });
     for (const fixture of [
       { label: "history follow", words: ["history", "general", "--follow"], stream: "history", status: 2,
         code: "TARGET_UNAVAILABLE", reason: "setup-failed", message: stalled.envelope?.error?.message },
       { label: "watch", words: ["watch"], stream: "watch", status: 4, code: "OPERATION_PARTIAL", reason: "observer-failed" },
-      { label: "membership follow", words: ["channel", "members", "general", "--follow"], stream: "membership", status: 3,
-        code: "OPERATION_UNKNOWN", reason: "setup-failed" },
+      { label: "membership follow", words: ["channel", "members", "general", "--follow"], stream: "membership", status: 2,
+        code: "TARGET_UNAVAILABLE", reason: "setup-failed", message: members.envelope?.error?.message },
     ]) {
       connections = 0;
       forwarded = 2;

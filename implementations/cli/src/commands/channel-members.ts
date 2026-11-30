@@ -1,4 +1,5 @@
 import { CotalEndpoint, durableCovers, subjectMatches, type DeliveryClass, type FlagValues, type MembershipChange, type MembershipSnapshot } from "@cotal-ai/core";
+import { TimeoutError } from "@nats-io/transport-node";
 import { brokerAddressForDisplay, codeSpan, CommandFailure, exitCode, isCommandFailure, isConnectRefusal, isMeshRegistryError, streamRecord, writeStreamRecord, writeResult, renderReport, userViewAuthOrThrow, type ConnectRefusal, type Presentation, type Report } from "@cotal-ai/workspace";
 import { targetWords } from "../lib/confirmation-required.js";
 import { connectOrThrow, credentialEnded, userViewAuthOrExit } from "../lib/connect.js";
@@ -42,11 +43,13 @@ async function readMembers(values: Values, channel: string, presentation: Presen
   if (connection.mode === "open")
     throw new CommandFailure("refused", "UNSUPPORTED", "an open mesh runs no delivery service, so it has no membership feed", { target: { space: connection.space, channel }, remedy: `${codeSpan(onRerun("cotal who", { ...values, space: connection.space }))} lists who is present; channel membership is observed on a static-auth or user-auth space` });
   const user = connection.bearer ? await (state ? userViewAuthOrThrow : userViewAuthOrExit)(connection, "admin") : undefined;
+  let opened = false;
   const ep = new CotalEndpoint({
     space: connection.space, servers: connection.server,
     ...(user ? { bearer: user.source, sentinelCreds: user.sentinelCreds, card: { owner: user.owner, actor: user.actor, name: "channel-members", kind: "endpoint" as const } }
       : { creds: connection.creds, card: { name: "channel-members", kind: "endpoint" as const } }),
     channels: [], consume: false, registerPresence: false, watchPresence: true,
+    onConnection: () => { opened = true; },
   });
   const target = { space: connection.space, channel };
   // A family follower (`team.>`) holds stored copies only on the durable-class channels under it.
@@ -178,6 +181,10 @@ async function readMembers(values: Values, channel: string, presentation: Presen
       await ended;
     }
   } catch (error) {
+    if (!opened && error instanceof TimeoutError)
+      throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the membership reader's broker connection timed out", {
+        target, cause: error, remedy: "Check the broker connection, then retry.",
+      });
     if (!streaming) throw error;
     reason = "error";
     process.exitCode = 4;
