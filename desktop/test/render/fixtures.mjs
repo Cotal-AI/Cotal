@@ -327,6 +327,15 @@ const appOwnerRefusals = [
   ["no-user-services", "Cotal can't reach this Linux session's user services. Open Cotal from a desktop session, then choose Check again.", "Check again"],
 ];
 const appsScenarios = [
+  { name: "agent-apps-update-unknown-reason", state: { ...accountOnly, platform: "win32", agentApps: [
+    appState("claude", "installed", { update: { state: "unknown", reason: "Cotal can't confirm this Claude Code install on Windows yet, so it won't update it from here." } }),
+  ] }, act: openApps, expect: async page => {
+    const row = page.locator('[data-app="claude"]');
+    const reason = row.getByText("Cotal can't confirm this Claude Code install on Windows yet, so it won't update it from here.", { exact: true });
+    assert.equal(await reason.isVisible(), true, "show the host's unknown-update reason as its own sentence");
+    assert.equal(await row.getByRole("button").count(), 0, "no row button when Cotal can't update it here");
+    assert.equal(await reason.evaluate(node => node.scrollWidth <= node.clientWidth), true, "reason fits within the row");
+  } },
   ...["success", "lost"].map(outcome => ({
     name: `agent-apps-retained-install-${outcome}`,
     state: { ...accountOnly, agentApps: noApps, retainedInstall: outcome },
