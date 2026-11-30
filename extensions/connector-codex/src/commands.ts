@@ -5,16 +5,18 @@
  * skills only. An owner's turn starts with `turn/start` on the same thread, `usage` answers
  * what Codex last reported in `thread/tokenUsage/updated`, and `set-model` switches the thread with
  * `thread/settings/update` (see model-switch.ts). `steer` hands an owner's words to the running turn
- * with `turn/steer` on a seat that publishes its activity (see steer.ts).
+ * with `turn/steer` on a seat that publishes its activity (see steer.ts). `options` and `set-option`
+ * read and write the thread's collaboration mode (see options.ts).
  */
 import { CommandRefused, type CommandDispatcher } from "@cotal-ai/connector-core";
 import type { CommandEntry } from "@cotal-ai/core";
 import { AppServerRpcError, type AppServerDriver, type CodexSkill } from "./app-server.js";
 import { switchModel } from "./model-switch.js";
+import { codexOptionDispatcher, type SettingsHost } from "./options.js";
 import { codexSkillEntries, enabledSkills } from "./skills.js";
 import { codexSteer, type CodexSteerHost } from "./steer.js";
 
-type ThreadHost = Pick<AppServerDriver, "listSkills" | "startSkillTurn" | "startTurn" | "interruptTurn" | "contextUsage" | "model" | "listModels" | "switchModel" | "thread" | "steerTurn">;
+type ThreadHost = Pick<AppServerDriver, "listSkills" | "startSkillTurn" | "startTurn" | "interruptTurn" | "contextUsage" | "model" | "listModels" | "switchModel" | "thread" | "steerTurn"> & SettingsHost;
 
 /** Start a turn. An error answer means Codex refused it; a request it never answered may have
  *  started one. */
@@ -56,5 +58,6 @@ export function codexCommands(host: () => ThreadHost, steer?: Omit<CodexSteerHos
     },
     setModel: (model, variant) => switchModel(host(), model, variant),
     ...(steer ? { steer: codexSteer({ ...steer, driver: host }) } : {}),
+    options: codexOptionDispatcher(host),
   };
 }
