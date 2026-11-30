@@ -478,6 +478,20 @@ for (const [invalidVersion, level] of [[true, "regular"], [false, "regular"], [f
     { exit: r.status, code: event?.errorCode, lookupReached: existsSync(trace) });
 }
 
+for (const [invalid, level] of [[false, "regular"], [true, "regular"], [false, "minimal"]] as const) {
+  const s = sandbox(), marker = "private fixture npm root";
+  const fixture = ["--import", import.meta.resolve("tsx"), join(import.meta.dirname, "update-npm-root-telemetry.fixture.ts")];
+  mkdirSync(s.env.XDG_CONFIG_HOME, { mode: 0o700 });
+  const r = await s.run([], { COTAL_TELEMETRY: level, SMOKE_INVALID_NPM_ROOT: invalid ? "1" : "0", APPDATA: s.home, LOCALAPPDATA: s.home }, fixture);
+  const events = r.sent.filter(body => body.event === "command"), [event] = events;
+  const local = invalid ? "npm returned an invalid global root" : "could not resolve npm's global root before install";
+  const diagnostic = invalid ? "npm returned an invalid global installation directory" : "npm could not resolve the global installation directory";
+  check(`self-update reports ${invalid ? "an invalid global root" : "a failed npm root lookup"} at ${level}`,
+    r.status === 1 && r.stderr.includes(local) && r.stderr.includes(marker) && !r.stdout.includes("Saving update recovery snapshot") &&
+    events.length === 1 && event?.command === "update" && event.outcome === "error" && event.exitCode === 1 && !JSON.stringify(event).includes(marker) &&
+    (level === "minimal" ? sameKeys(event, MINIMAL) : event.errorCode === "OPERATION_FAILED" && event.errorMessage === diagnostic && event.errorStack === null), shown(r));
+}
+
 {
   const r = await sandbox().run(["ext", "add", "./missing-extension"]);
   const commands = r.sent.filter((body) => body.event === "command");

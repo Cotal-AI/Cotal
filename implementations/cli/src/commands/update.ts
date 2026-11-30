@@ -934,11 +934,13 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
   const prefixArgs = prefix ? ["--prefix", prefix] : [];
   const rootResult = rt.executionGlobalRoot ? { status: 0, stdout: rt.executionGlobalRoot(), stderr: "" } : rt.npm(["root", "-g", ...prefixArgs]);
   if (rootResult.status !== 0) {
+    recordTelemetryFailure("failed", "OPERATION_FAILED", "npm could not resolve the global installation directory");
     rt.err(c.red(`✗ could not resolve npm's global root before install: ${failure(rootResult)}`));
     return 1;
   }
   const root = rootResult.stdout.trim();
   if (!isAbsolute(root) || /[\r\n]/.test(root)) {
+    recordTelemetryFailure("failed", "OPERATION_FAILED", "npm returned an invalid global installation directory");
     rt.err(c.red(`✗ npm returned an invalid global root: ${JSON.stringify(rootResult.stdout)}`));
     return 1;
   }
