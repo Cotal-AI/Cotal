@@ -166,7 +166,8 @@ async function reinstallAfterStop(): Promise<void> {
       showStage(stage);
     }
     if (appUpdate?.version && ["available", "ready", "failed"].includes(appUpdate.phase)) await applyAppUpdate(true);
-    else notice(appUpdate?.phase === "current" ? "No newer verified version was found to finish the update. Try again in a moment." : "The update could not be checked. Try again.", true);
+    // Nothing offered: the card turns into the installer download by itself. A failed check keeps Install again.
+    else if (appUpdate?.phase !== "current") notice("The update could not be checked. Try again.", true);
   } catch (error) { notice(error instanceof Error ? error.message : String(error), true); }
   finally { reinstallRunning = false; showStage(stage); }
 }

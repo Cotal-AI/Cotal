@@ -1034,6 +1034,24 @@ export const scenarios = [
       assert.match(await page.locator("main").innerText(), /Downloading Cotal 0\.161\.0 \(40%\)/);
       assert.equal(await page.locator("#setup-installer").isVisible(), false);
     } },
+  // The check finds nothing for this build (the stopped release was withdrawn): no in-app path is left,
+  // so after one check the card names the cause and offers the installer, never a repeat of the empty check.
+  { name: "update-stopped-partway-withdrawn",
+    state: { recordApplyVersion: true, installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: true, update,
+      statusRefusal: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." },
+      appReceipt: { schema: 1, from: "0.156.0", target: "0.161.0", phase: "failed", reopen: true, reason: "Setup code 25: Setup could not replace a file and stopped partway. Run the installer again to finish." },
+      appUpdate: { phase: "idle" }, appUpdateAfterCheck: { phase: "current" } },
+    expect: async page => {
+      await page.waitForFunction(() => document.querySelector("#recover")?.textContent === "Install again");
+      await page.click("#recover");
+      await page.waitForFunction(() => document.querySelector("#recover")?.textContent === "Download installer");
+      const main = await page.locator("main").innerText();
+      assert.match(main, /Cotal 0\.161\.0 is no longer offered as an update\./);
+      assert.doesNotMatch(main, /Install again/);
+      assert.equal(await page.evaluate(() => (window.__renderState.appApplies ?? []).length), 0);
+      await page.click("#recover");
+      await page.waitForFunction(() => (window.__renderState.openedUrls ?? []).length === 1);
+    } },
   // A build whose updater is not configured has no in-app path, so the card keeps the installer download.
   { name: "update-stopped-partway-unconfigured",
     state: { installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: true, update,

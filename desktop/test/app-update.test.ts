@@ -72,6 +72,13 @@ test("setup finding Cotal still closing says nothing changed and offers one Try 
   assert.equal(stoppedPartwayRecovery(stopped, undefined)?.label, "Install again");
   assert.equal(stoppedPartwayRecovery(stopped, { phase: "available", version: "0.165.0" })?.label, "Install again");
   assert.equal(stoppedPartwayRecovery(stopped, { phase: "unconfigured" }), undefined);
+  // A finished check that offers nothing leaves no in-app path; a failed check still offers Install again.
+  const withdrawn = stoppedPartwayRecovery(stopped, { phase: "current" })!;
+  assert.equal(withdrawn.label, "Download installer");
+  assert.equal(withdrawn.action, "installer");
+  assert.match(withdrawn.description, /^Cotal 0\.164\.9 is no longer offered as an update\./);
+  assert.equal(stoppedPartwayRecovery(stopped, { phase: "failed", reason: "offline" })?.label, "Install again");
+  assert.equal(stoppedPartwayRecovery(stopped, { phase: "current" }, true)?.label, "Install again");
   assert.equal(stoppedPartwayRecovery(stopped, { phase: "downloading", version: "0.164.9", downloaded: 1, total: 4 })?.busy, true);
   assert.match(stoppedPartwayRecovery(stopped, { phase: "downloading", version: "0.164.9", downloaded: 1, total: 4 })!.description, /Downloading Cotal 0\.164\.9 \(25%\)/);
   assert.equal(stoppedPartwayRecovery(stopped, { phase: "available", version: "0.164.9" }, true)?.busy, true);
