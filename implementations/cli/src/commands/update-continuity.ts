@@ -139,6 +139,8 @@ export async function admitReconciliation(current: string, rt: UpdateRuntime, ta
       recordTelemetryFailure(outcome, code, "the mesh registry could not be read during the Manager continuity check");
     } else if (isConnectRefusal(e)) {
       recordTelemetryFailure("refused", e.code, "the Manager continuity check could not access its target");
+    } else if (isCommandFailure(e)) {
+      recordTelemetryFailure(e.outcome, e.code, "the Manager continuity check stopped the update");
     }
     return false;
   }

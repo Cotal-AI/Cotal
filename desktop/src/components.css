@@ -20,13 +20,16 @@
 
 /* The Repair panel inside the Connection view. */
 .repair-panel { margin-top: 16px; }
-.repair-panel h2 { font-size: var(--t-small); margin: 0 0 8px; }
+.repair-panel h2 { font-size: var(--t-small); margin: 0 0 8px; overflow-wrap: anywhere; }
 .repair-panel ol { list-style: none; padding: 0; margin: 0 0 12px; display: grid; gap: 8px; }
 .repair-panel li { display: grid; gap: 2px; font-size: 12px; overflow-wrap: anywhere; }
 .repair-panel li small { color: var(--dim); }
 .repair-panel li[data-outcome="cannot"], .repair-panel li[data-outcome="needs-you"], .repair-panel li[data-outcome="failed"] { font-weight: 600; }
 .repair-panel ul { margin: 4px 0 12px; padding-left: 20px; max-height: 100px; overflow-y: auto; font-size: 12px; overflow-wrap: anywhere; }
 .repair-panel li[data-outcome="unchecked"] { color: var(--dim); }
+.repair-panel li.repair-left { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; font-size: 13px; }
+.repair-panel li.repair-left span { flex: 1 1 220px; min-width: 0; }
+.repair-panel li.repair-left .button { flex: none; }
 #space-panel .actions { margin-top: 0; }
 #add-space-panel:not(:empty) { padding: 6px 12px 12px; }
 #add-space-panel:empty { display: none; }

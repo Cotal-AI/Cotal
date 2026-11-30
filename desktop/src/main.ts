@@ -9,7 +9,7 @@ import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
 import { refreshPresence, setLoginPreference, startPresence } from "./presence";
 import { forTerminal, canonicalProvider, sameProvider, disconnectSpacesForProvider, activeComputerAccount, isSignedOutComputerAccount, logoutConfirmationCopy, localOnlyLogoutConfirmationCopy, logoutFailureOutcome, type LogoutRecoveryAction, catalogRefreshNotice, keptCredentialsNotice, type ComputerAccount, approvalUrl, connectionView, refusalView, requireResult, onboardingLink, launchReady, machinesUrl, COTAL_CLOUD_IDP, isCotalCloudIdp, DaemonRefusal, initialSpace, computerSpaces, computerSpaceState, computerSummary, spaceRowRefusal, CONNECTION_COPY, networkState, surfaceState, surfaceInputs, SERVICE_START, type SurfaceFrame, shownSpaceLabel, shownSpaceKind, shownAccountLabel, type ComputerSpace, type AccountSpace, type Frame, type Request, type SurfaceState } from "./model";
 import { icon, type Icon } from "./icons";
-import { consents, failedDetail, readPlan, reinstallNeeded, renderRepair, resultNotice, resultSteps, signInNeeded, updateNeeded, type RepairPlanView, type RepairResultView } from "./repair";
+import { approvedAlready, consents, failedDetail, readPlan, reinstallNeeded, renderRepair, renderRepairResult, resultScreen, signInNeeded, updateNeeded, type RepairPlanView, type RepairResultView, type RepairRowAction } from "./repair";
 import { reportFirstPaint } from "./first-paint";
 import { servicePowerUnconfirmed, stopOutcomeView } from "./model";
 import "./style.css";
@@ -89,6 +89,8 @@ let manualCheckRunning = false;
 let acknowledgedCheck = false;
 let appApplyRunning = false;
 let appMoveRunning = false;
+/** A Move to Applications started from the main-screen banner is still copying. */
+let bannerMoving = false;
 const busyCheckMessage = "Finish the current operation, then check for updates again.";
 const updatingCheckMessage = "An app update or move is already in progress.";
 let nextAppApplyTick = 0;
@@ -142,8 +144,14 @@ async function applyAppUpdate(explicit = false, tick = false): Promise<void> {
   appApplyRunning = true;
   if (explicit) { appliedUpdate = undefined; text("settings-message", ""); }
   renderSettings();
-  try { appUpdate = await invoke<AppUpdate>("app_update_apply", { explicit }); }
-  catch (error) { text("settings-message", error instanceof Error ? error.message : String(error)); }
+  // A choice made from the main-screen banner (Settings closed) gets its refusal on the main screen too.
+  const fromBanner = explicit && !settingsOpen;
+  try {
+    appUpdate = await invoke<AppUpdate>("app_update_apply", { explicit });
+    // A failed update keeps Restart to update in the banner, so its reason ends with that step.
+    if (fromBanner && appUpdate.reason && ["available", "ready", "failed"].includes(appUpdate.phase)) notice(appUpdate.phase === "failed" ? `Desktop update failed: ${appUpdate.reason}. Choose Restart to update to try again.` : appUpdate.reason, true);
+  }
+  catch (error) { const message = error instanceof Error ? error.message : String(error); text("settings-message", message); if (fromBanner) notice(message, true); }
   finally { if (!explicit) nextAppApplyTick = Date.now() + 600_000; appApplyRunning = false; renderSettings(); }
 }
 async function readAutoUpdates(): Promise<void> {
@@ -282,7 +290,6 @@ function renderSettings(): void {
   const nextTray = configured ? latest : undefined;
   if (isTauri() && nextTray !== trayUpdate) { trayUpdate = nextTray; void invoke("set_update_notice", { version: nextTray ?? null }).catch(error => notice(String(error), true)); }
   el("update-banner").hidden = !configured || settingsOpen || !latest;
-  text("update-banner-copy", latest ? `Cotal ${latest} is available.` : "");
   text("settings-computer", savedComputerName);
   text("settings-versions", `App ${appVersion ?? "Unavailable"} · Service ${daemonVersion}`);
   const applied = appliedUpdateSummary(appliedUpdate, appVersion, serviceStatus);
@@ -293,9 +300,21 @@ function renderSettings(): void {
   const canRestart = !moveRequired && ["darwin", "win32"].includes(appPlatform) && appUpdate?.version && ["available", "ready", "failed"].includes(appUpdate.phase);
   el("restart-update").hidden = !canRestart;
   el("move-update").hidden = !moveRequired;
+  // The banner offers the same action as Settings. Where the built-in updater runs (macOS and Windows) the
+  // installer is offered only while the newest release is still being prepared: otherwise it is Restart to
+  // update, Move to Applications for a temporary copy, or no action while the verified download is still
+  // arriving. A build that cannot update itself always downloads.
+  const selfUpdating = appUpdaterConfigured() && ["darwin", "win32"].includes(appPlatform);
+  // While the newest release is still being prepared the updater has nothing to install yet, so the banner
+  // says what Settings says and offers the installer Settings offers.
+  const preparing = selfUpdating && appUpdate?.phase === "preparing";
+  const bannerAction = moveRequired ? "move" : canRestart ? "restart" : selfUpdating && !preparing ? undefined : "download";
+  text("update-banner-copy", !latest ? "" : bannerMoving ? "Moving Cotal to Applications…" : preparing ? "The newest release is still being prepared." : selfUpdating && appUpdate?.phase === "downloading" ? `Cotal ${latest} is downloading.` : moveRequired ? `Cotal ${latest} is available. Move Cotal to Applications to update it.` : `Cotal ${latest} is available.`);
+  el("update-restart").hidden = bannerAction !== "restart";
+  el("update-move").hidden = bannerAction !== "move";
+  el("update-download").hidden = bannerAction !== "download";
   const updateActionBusy = busy || loginActive || setupActive || appApplyRunning || appMoveRunning || appCheckRunning || manualCheckRunning;
-  el<HTMLButtonElement>("restart-update").disabled = updateActionBusy;
-  el<HTMLButtonElement>("move-update").disabled = updateActionBusy;
+  for (const id of ["restart-update", "move-update", "update-restart", "update-move"]) el<HTMLButtonElement>(id).disabled = updateActionBusy;
   if (checking) {
     text("settings-update-summary", acknowledgedCheck ? "Already checking for updates…" : "Checking for updates…");
     el("settings-update-summary").dataset.updateState = "checking";
@@ -324,7 +343,8 @@ function renderSettings(): void {
   text("check-updates", appUpdaterConfigured() && autoUpdates === "unreadable" ? "Check again" : "Check now");
   const offered = offeredVersion();
   const available = appVersion && newerVersion(offered, appVersion);
-  if (available && offered && (!el("update-banner").hidden || (!moveRequired && !canRestart)) && releaseVersion !== offered && releaseLoading !== offered && releaseFailed !== offered) void loadRelease(offered);
+  // The installer list is read only where a download button can be shown.
+  if (available && offered && !moveRequired && !canRestart && releaseVersion !== offered && releaseLoading !== offered && releaseFailed !== offered) void loadRelease(offered);
   const download = offered && releaseVersion === offered ? installerLink(offered, appPlatform, appArch, releaseAssets, linuxPackage) : undefined;
   for (const id of ["update-download", "settings-download"]) { text(id, download?.label ?? "Checking release…"); el<HTMLButtonElement>(id).disabled = !download; }
   el("settings-download-row").hidden = moveRequired || !!canRestart || !available;
@@ -955,6 +975,8 @@ async function request(body: Request): Promise<Record<string, unknown>> {
 }
 let repairPlan: RepairPlanView | undefined;
 let repairDone = false;
+/** The plan the person last approved, so Repair again runs at once only on exactly that approval. */
+let repairApproved: RepairPlanView | undefined;
 /** The plan whose apply stopped at a failed step, so opening the same plan again says so. */
 let repairFailedDigest: string | undefined;
 /** Open the Repair panel with a fresh plan. Nothing changes until the person chooses its button. */
@@ -963,54 +985,67 @@ async function openRepair(): Promise<void> {
   repairPlan = readPlan(await request({ op: "repair-plan" }));
   // The same plan already stopped at a step: say so, and don't offer its apply button again unchanged.
   const retried = repairFailedDigest === repairPlan.digest;
-  renderRepair(el("repair-panel"), repairPlan, undefined, retried);
-  el("repair-panel").hidden = false; el("recovery-panel").hidden = true;
+  renderRepair(el("repair-panel"), repairPlan, retried);
+  el("repair-panel").hidden = false; el("recovery-panel").hidden = true; el("connection-description").hidden = false;
   el("repair-title").focus();
   if (retried) notice("Repair tried this and could not finish. Details shows what the background service said.");
 }
 function closeRepair(): void {
-  repairPlan = undefined; el("repair-panel").hidden = true;
+  repairPlan = undefined; el("repair-panel").hidden = true; el("connection-description").hidden = false;
   showStage(stage);
+}
+/** A button that sends the person where only they can act: sign in, update, the installer, or a fresh status read. */
+function repairFollowUp(next: RepairRowAction | "refresh"): void {
+  closeRepair();
+  if (next === "sign-in") { beginSignIn(); el<HTMLFormElement>("login-form").requestSubmit(); }
+  else if (next === "update") { openSettings(); void settingsAction({ op: "update-check" }); }
+  else if (next === "reinstall") void invoke("open_browser", { url: el<HTMLAnchorElement>("setup-installer").href }).catch(refusal);
+  else {
+    // A problem the last status read raised is read again from scratch, as the Try again button does.
+    if (statusProblem) clearDetails();
+    void action(refresh);
+  }
+}
+/** Repair again: a fresh plan runs at once only when every change in it was approved exactly as it
+ *  stands (the same steps, spaces and agents). Anything new or different is shown with its approval. */
+async function repairAgain(): Promise<void> {
+  await openRepair();
+  const plan = repairPlan!;
+  if (repairFailedDigest !== plan.digest && repairApproved && approvedAlready(plan, repairApproved)) await applyRepair(plan);
+}
+async function applyRepair(plan: RepairPlanView): Promise<void> {
+  try {
+    const consent = consents(plan);
+    const raw = await request({ op: "repair-apply", digest: plan.digest, consent });
+    const result: RepairResultView = { steps: Array.isArray(raw.steps) ? raw.steps : [], repaired: raw.repaired === true, ...(Array.isArray(raw.remaining) ? { remaining: raw.remaining } : {}) };
+    repairDone = true; repairApproved = plan;
+    const failed = result.steps.find(step => step.failed);
+    repairFailedDigest = failed ? plan.digest : undefined;
+    problem = undefined; clearDetails();
+    await refresh();
+    // What the service said about a failed step goes to Details only, and never a command line (rule 0).
+    if (failed?.detail) showRefusalDetail(new DaemonRefusal("OPERATION_FAILED", failedDetail(failed)));
+    // One line in the heading's place says what was fixed; no subtitle or boxed sentence repeats it.
+    notice("");
+    renderRepairResult(el("repair-panel"), resultScreen(result), next => { if (busy) return; if (next === "repair") void action(repairAgain); else repairFollowUp(next); });
+    el("repair-panel").hidden = false; el("recovery-panel").hidden = true; el("connection-description").hidden = true;
+    announce(el("repair-title").textContent ?? "");
+    el("repair-title").focus();
+  } catch (error) {
+    // A plan that went stale is read again, so the person approves what is true now.
+    if (error instanceof DaemonRefusal && error.native === "PLAN_CHANGED") { await openRepair(); notice("This computer changed since Repair checked it. Check the list again."); return; }
+    closeRepair(); throw error;
+  }
 }
 el("repair-cancel").addEventListener("click", () => { if (!busy) closeRepair(); });
 el("repair-apply").addEventListener("click", () => {
   const plan = repairPlan;
   if (!plan || busy) return;
   if (repairDone || repairFailedDigest === plan.digest || !plan.steps.some(step => step.outcome === "fix")) {
-    const signIn = !repairDone && signInNeeded(plan);
-    const update = !repairDone && updateNeeded(plan);
-    const reinstall = !repairDone && reinstallNeeded(plan);
-    closeRepair();
-    if (signIn) { beginSignIn(); el<HTMLFormElement>("login-form").requestSubmit(); }
-    else if (update) { openSettings(); void settingsAction({ op: "update-check" }); }
-    else if (reinstall) void invoke("open_browser", { url: el<HTMLAnchorElement>("setup-installer").href }).catch(refusal);
-    else {
-      // A problem the last status read raised is read again from scratch, as the Try again button does.
-      if (statusProblem) clearDetails();
-      void action(refresh);
-    }
+    repairFollowUp(repairDone ? "refresh" : signInNeeded(plan) ? "sign-in" : updateNeeded(plan) ? "update" : reinstallNeeded(plan) ? "reinstall" : "refresh");
     return;
   }
-  void action(async () => {
-    try {
-      const raw = await request({ op: "repair-apply", digest: plan.digest, consent: consents(plan) });
-      const result: RepairResultView = { steps: Array.isArray(raw.steps) ? raw.steps : [], repaired: raw.repaired === true, ...(Array.isArray(raw.remaining) ? { remaining: raw.remaining } : {}) };
-      repairDone = true;
-      const failed = result.steps.find(step => step.failed);
-      repairFailedDigest = failed ? plan.digest : undefined;
-      renderRepair(el("repair-panel"), plan, resultSteps(result));
-      problem = undefined; clearDetails();
-      await refresh();
-      // What the service said about a failed step goes to Details only, and never a command line (rule 0).
-      if (failed?.detail) showRefusalDetail(new DaemonRefusal("OPERATION_FAILED", failedDetail(failed)));
-      notice(resultNotice(result));
-      el("repair-panel").hidden = false; el("recovery-panel").hidden = true;
-    } catch (error) {
-      // A plan that went stale is read again, so the person approves what is true now.
-      if (error instanceof DaemonRefusal && error.native === "PLAN_CHANGED") { await openRepair(); notice("This computer changed since Repair checked it. Check the list again."); return; }
-      closeRepair(); throw error;
-    }
-  });
+  void action(() => applyRepair(plan));
 });
 function state(value: string, space = selectedSpace()): void {
   if (space !== selectedSpace()) return;
@@ -1710,16 +1745,22 @@ async function settingsAction(body: Request): Promise<void> {
   } catch (error) { text("settings-message", error instanceof Error ? error.message : String(error)); }
   finally { busy = false; refreshGeneration++; renderSettings(); }
 }
-el("restart-update").addEventListener("click", () => void applyAppUpdate(true));
-el("move-update").addEventListener("click", async () => {
-  if (el<HTMLButtonElement>("move-update").disabled || !appUpdate?.moveRequired) return;
+async function moveForUpdate(button: string): Promise<void> {
+  if (el<HTMLButtonElement>(button).disabled || !appUpdate?.moveRequired) return;
+  const fromBanner = !settingsOpen;
   appMoveRunning = true;
+  // Copying the whole app takes a while: the person sees it where they pressed the button.
+  bannerMoving = fromBanner;
   text("settings-message", "Moving Cotal to Applications…");
   renderSettings();
   try { await invoke("move_to_applications", { forUpdate: true }); text("settings-message", ""); }
-  catch (error) { text("settings-message", error instanceof Error ? error.message : String(error)); }
-  finally { appMoveRunning = false; renderSettings(); }
-});
+  catch (error) { const message = error instanceof Error ? error.message : String(error); text("settings-message", message); if (fromBanner) notice(message, true); }
+  finally { appMoveRunning = false; bannerMoving = false; renderSettings(); }
+}
+el("restart-update").addEventListener("click", () => void applyAppUpdate(true));
+el("update-restart").addEventListener("click", () => { if (!el<HTMLButtonElement>("update-restart").disabled) void applyAppUpdate(true); });
+el("move-update").addEventListener("click", () => void moveForUpdate("move-update"));
+el("update-move").addEventListener("click", () => void moveForUpdate("update-move"));
 el("check-updates").addEventListener("click", () => void manualUpdateCheck());
 el("update-preference").addEventListener("change", () => {
   const preference = el<HTMLInputElement>("update-preference");
