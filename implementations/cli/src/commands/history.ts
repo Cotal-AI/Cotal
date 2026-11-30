@@ -1,5 +1,5 @@
 import { CotalEndpoint, formatChatAge, parseSubject, partsToText, spacePrefix, chatSubject, chatSubjectPrefix, chatWildcard, type CompletionResult, type CotalMessage, type FlagSpec, type FlagValues, type ParsedArgs, type Subcommand, DEV_OWNER, chatHistDurable, chatStream, credsClaims, idFromCreds, subjectMatches } from "@cotal-ai/core";
-import { PermissionViolationError } from "@nats-io/transport-node";
+import { PermissionViolationError, TimeoutError } from "@nats-io/transport-node";
 import {
   brokerAddressForDisplay,
   CommandFailure,
@@ -334,6 +334,7 @@ async function readHistory(v: FlagValues<typeof historyFlags>, channel: string |
   recordOperationSpace(conn.space);
   const errors: string[] = [];
   const reader = credentialReader(conn);
+  let connected = false;
   const ep = new CotalEndpoint({
     space: conn.space,
     servers: conn.server,
@@ -343,6 +344,7 @@ async function readHistory(v: FlagValues<typeof historyFlags>, channel: string |
     consume: false,
     registerPresence: false,
     omitFromLiveMembership: true,
+    onConnection: () => { connected = true; },
     // A DM carries only its recipient's principal, so the roster names a recipient that sent nothing.
     watchPresence: Boolean(v.dms),
     card: { name: "history", kind: "endpoint" },
@@ -352,6 +354,10 @@ async function readHistory(v: FlagValues<typeof historyFlags>, channel: string |
     await ep.start();
   } catch (e) {
     await ep.stop().catch(() => {});
+    if (!connected && e instanceof TimeoutError)
+      throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the history reader's broker connection timed out", {
+        target, cause: e, remedy: "Check the broker connection, then retry.",
+      });
     throw e;
   }
   let stopping = false;
