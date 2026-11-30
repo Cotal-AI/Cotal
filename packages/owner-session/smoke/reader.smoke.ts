@@ -121,6 +121,21 @@ const id = (x: SessionFrame) => `${x.plane[0]}${x.epoch}${x.seq}`;
   try { joinHistory(SEAT, { error: "event history unreadable" }, { frames: [] }); } catch (e) { threw = (e as Error).message; }
   check("a failed event read is the history's own failure", threw === "event history unreadable", threw);
 }
+// Review-3 D1: the slot is the epoch and seq, but a companion also keeps its event frame's thread and run.
+{
+  const log = new FrameLog(SEAT);
+  log.add(f("events", "e1", 1));
+  log.add({ ...f("payloads", "e1", 1), runId: "other" });
+  log.add(f("events", "e1", 3));
+  log.add({ ...f("payloads", "e1", 3), threadId: "elsewhere" });
+  check("a payload frame whose run or thread contradicts the event frame at its slot is not placed in the transcript", log.frames().map(id).join(",") === "ee11,ee13", log.frames().map((x) => [id(x), x.threadId, x.runId]));
+  check("...and it is counted as contradicted, one per frame", (log as unknown as { contradicted?: number }).contradicted === 2, (log as unknown as { contradicted?: number }).contradicted);
+  log.add(f("payloads", "e1", 2));
+  log.add(f("events", "e1", 2));
+  check("an agreeing companion still goes right before its event frame (control)", log.frames().map(id).join(",") === "ee11,pe12,ee12,ee13", log.frames().map(id));
+  const joined = joinHistory(SEAT, { frames: [f("events", "e2", 1)] }, { frames: [{ ...f("payloads", "e2", 1), runId: "other" }] });
+  check("joinHistory leaves out a contradicting companion too", joined.frames.map(id).join(",") === "ee21", joined.frames.map(id));
+}
 
 // ── prompts ──
 const content: PromptContent = {

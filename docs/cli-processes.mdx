@@ -623,13 +623,24 @@ If the updater cannot reconcile or restore a complete generation, automatic upda
 and status names the installed version and `cotal update --self` as the repair command.
 Use `cotal update --auto off` to disable automatic installation while keeping CLI notices.
 
-The closed local `logout` request takes the selected provider's `idp` URL. It uses the same
-session revocation and cached sign-in cleanup as `cotal logout`, in the daemon's login directory.
-An active browser sign-in refuses the request. An unconfirmed provider response keeps the local
-login and reports an unknown outcome. Local cleanup failures report partial progress.
-Signing out does not stop existing hosted Managers or machine-service connections.
-The desktop's confirmed disconnect action uses `service-disconnect` for each named space.
-It reports incomplete outcomes per space and does not claim credential erasure or remote revocation.
+The closed local `logout` request takes the selected provider's `idp` URL and optional `local`,
+`stopAgents`, `fixPermissions`, and `localOnly` booleans. It checks running agents for that
+account's spaces (refusing with `AGENTS_RUNNING` unless `stopAgents` is true), disconnects each of
+the account's spaces on this computer while still signed in (stopping before session revocation if
+a disconnect cannot finish), and then runs the same session revocation and cached sign-in cleanup as
+`cotal logout` in the daemon's login directory (`local: true` skips provider revocation and remote
+Manager deregistration). Over the desktop bridge, `logout` also disconnects this computer's spaces
+and clears login in-process when the background service is stopped, without starting the service or
+clearing its stopped marker. On Linux and macOS, when local permissions prevent reading sign-in or
+space state, `fixPermissions: true` restores only the current user's own access bits on that single
+unreadable entry inside `COTAL_HOME` without following symlinks before signing out once (or leaves
+everything unchanged if the state changed in between). On Windows, where POSIX owner mode bits do
+not control access, `fixPermissions` makes no changes and the desktop app offers `localOnly: true`
+instead; when local records are damaged (or unreadable on Windows), `localOnly: true` clears this
+computer's saved sign-in after confirmation without moving files or contacting the provider. An active browser sign-in refuses the request. An unconfirmed provider
+response keeps the local login and reports an unknown outcome. Local cleanup failures report
+partial progress. The desktop's separate disconnect action uses `service-disconnect` for each
+named space and reports incomplete outcomes per space without signing out.
 
 ```bash
 cotal daemon setup [--cloud | --idp <auth URL or name>] [--no-browser] [--client-id <id>] [--daemon-home <dir>] [--json|--plain]
@@ -1474,6 +1485,8 @@ unknown outcome and retains the source and receipt for inspection and retry. A c
 during shutdown is rechecked within that bound, never counted as endpoint absence.
 Native stop can also close the pinned connection before its reply. That transport loss still
 requires confirmation that the original process is gone and the endpoint no longer answers.
+On Linux, uninstall retries once if the recorded daemon's socket is busy before shutdown starts.
+It checks the new connection against the same daemon lifetime and never retries a shutdown request.
 When the daemon is not running, uninstall takes its lifetime exclusion before native removal and
 confirms endpoint absence under that exclusion before deleting the source and receipt. A live
 recorded process without a verified answering endpoint remains an uncertain outcome.

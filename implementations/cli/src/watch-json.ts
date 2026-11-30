@@ -1,15 +1,19 @@
 import type { CotalEndpoint, Presence } from "@cotal-ai/core";
+import { TimeoutError } from "@nats-io/transport-node";
 import { oneLine, renderReport, streamRecord, writeStreamRecord, type StreamRecord } from "@cotal-ai/workspace";
 import { feedLine, isFeedView, matchesWatchFilter, observedText, watchReport, type WatchFilter } from "./watch-data.js";
 import { MeshView, type FeedEntry, type MeshSnapshot } from "@cotal-ai/workspace/view";
 import { outputFailed, ownStdoutErrors } from "./lib/stdout-owner.js";
 import { exitAfterStreamSetupFailure } from "./lib/stream-setup-failure.js";
-import { recordTelemetryError } from "./telemetry.js";
+import { recordTelemetryError, recordTelemetryFailure } from "./telemetry.js";
 
 const WINDOW = 300;
 
 /** Snapshot metadata and attributed coalesced rows, never an invented complete event history. */
-export async function runWatchStream(ep: CotalEndpoint, space: string, tapSubject: string | undefined, filter: WatchFilter, presentation: "json" | "plain" = "json"): Promise<void> {
+export async function runWatchStream(
+  ep: CotalEndpoint, space: string, tapSubject: string | undefined, filter: WatchFilter,
+  presentation: "json" | "plain", readerOpened: () => boolean,
+): Promise<void> {
   const view = new MeshView(ep, { tapSubject, window: WINDOW });
   const target = { space };
   const seen = new Map<string, string>();
@@ -91,14 +95,17 @@ export async function runWatchStream(ep: CotalEndpoint, space: string, tapSubjec
     emit("gap", { reason: "This view has bounded prefill and retention; it is not a complete event-history export." });
     changed(view.snapshot());
     await ended;
-  } catch {
+  } catch (error) {
     reason = "observer-failed";
-    process.exitCode = 4;
-    const message = "Observer setup or observation failed. No complete snapshot or history is implied.";
+    const dialTimedOut = !readerOpened() && currentSnapshot === undefined && error instanceof TimeoutError;
+    const message = dialTimedOut ? "the observer's broker connection timed out"
+      : "Observer setup or observation failed. No complete snapshot or history is implied.";
+    process.exitCode = dialTimedOut ? 2 : 4;
     if (presentation === "json" && !closed && !wroteRecord) terminalRecords = [];
     plainSetupFailed = presentation === "plain" && !closed && currentSnapshot === undefined;
-    recordTelemetryError(message);
-    emit("error", { code: "OPERATION_PARTIAL", message });
+    if (dialTimedOut) recordTelemetryFailure("refused", "TARGET_UNAVAILABLE", message);
+    else recordTelemetryError(message);
+    emit("error", { code: dialTimedOut ? "TARGET_UNAVAILABLE" : "OPERATION_PARTIAL", message });
   } finally {
     stopped = true;
     view.off("change", changed);

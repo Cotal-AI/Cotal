@@ -160,7 +160,8 @@ is omitted or its value is missing or blank, even if a later `--space` supplies 
 From the project folder of a stopped open space, `watch --space <name>` names the same restart step
 as bare `watch` when the name matches the last run.
 If the plain observer fails before taking a snapshot, it prints the failure and exits without
-waiting for the broker to close its socket.
+waiting for the broker to close its socket. If the reader's broker connection times out before
+opening, plain and JSON watch exit 2. JSON reports `TARGET_UNAVAILABLE` without a snapshot.
 After a controller stack stops cleanly, the next step is `cotal up --no-manager` in its project
 folder if the stop records no manager or the broker's payload limit is too low to start one.
 

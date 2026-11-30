@@ -1,11 +1,6 @@
-import {
-  DiscardPolicy,
-  RetentionPolicy,
-  StorageType,
-  StoreCompression,
-  type StreamConfig,
-} from "@nats-io/jetstream";
+import { DiscardPolicy, RetentionPolicy } from "@nats-io/jetstream";
 import { nanos } from "@nats-io/transport-node";
+import { baseConfig, DEFAULT_DUPLICATE_WINDOW_MS, type CanonicalBackupStreamConfig } from "./space-resource-creation.js";
 import { endpointAuthorityStoreDefinitions, endpointPlaneStreamNames, recordsKvStreamName, wfjStreamName } from "./endpoint-binding.js";
 import { recordsBucket } from "./endpoint-records.js";
 import { admissionBucket, admissionStoreDefinition } from "./run-admission.js";
@@ -33,6 +28,8 @@ import {
   isTransferStream,
   objectStoreStream,
 } from "./subjects.js";
+
+export { spaceStreamCreationBase, type CanonicalBackupStreamConfig } from "./space-resource-creation.js";
 
 export type SpaceBackupSelection = "full" | "registry";
 /** `workflow` is the state a workflow run resumes from: its step journal, its records and its
@@ -171,37 +168,6 @@ export interface BackupStreamState {
   lost?: { msgs?: number[] | null; bytes?: number };
 }
 
-/** The NATS 2.10 stream-config surface Cotal permits in an artifact or restore request. */
-export type CanonicalBackupStreamConfig = Pick<
-  StreamConfig,
-  | "name"
-  | "subjects"
-  | "retention"
-  | "storage"
-  | "max_consumers"
-  | "max_msgs"
-  | "max_bytes"
-  | "max_age"
-  | "max_msgs_per_subject"
-  | "max_msg_size"
-  | "discard"
-  | "num_replicas"
-  | "duplicate_window"
-  | "allow_direct"
-  | "mirror_direct"
-  | "discard_new_per_subject"
-  | "allow_rollup_hdrs"
-  | "deny_delete"
-  | "deny_purge"
-  | "sealed"
-  | "consumer_limits"
-> & {
-  no_ack: boolean;
-  compression: typeof StoreCompression.None;
-};
-
-const DEFAULT_DUPLICATE_WINDOW_MS = 2 * 60 * 1000;
-const DEFAULT_DUPLICATE_WINDOW = nanos(DEFAULT_DUPLICATE_WINDOW_MS);
 /** The count a new space's INBOX and DLV streams keep per subject, where a subject is one agent
  *  lifecycle across every channel: its newest copies, delivered ones included, since the reader acks
  *  an entry without deleting it. An operator may set another with `cotal history limit`. It is also
@@ -308,40 +274,6 @@ export function historyLimitStreamName(space: string, stream: StoredHistoryLimit
   if (stream === "inbox") return inboxStream(space);
   if (stream === "plugin-history") return pluginChannelStream(space);
   return stream === "dlv" ? dlvStream(space) : dmStream(space);
-}
-
-function baseConfig(name: string, subjects: string[]): CanonicalBackupStreamConfig {
-  return {
-    name,
-    subjects,
-    retention: RetentionPolicy.Limits,
-    storage: StorageType.File,
-    max_consumers: -1,
-    max_msgs: -1,
-    max_bytes: -1,
-    max_age: 0,
-    max_msgs_per_subject: -1,
-    max_msg_size: -1,
-    discard: DiscardPolicy.Old,
-    num_replicas: 1,
-    no_ack: false,
-    duplicate_window: DEFAULT_DUPLICATE_WINDOW,
-    compression: StoreCompression.None,
-    allow_direct: false,
-    mirror_direct: false,
-    discard_new_per_subject: false,
-    allow_rollup_hdrs: false,
-    deny_delete: false,
-    deny_purge: false,
-    sealed: false,
-    consumer_limits: {},
-  };
-}
-
-/** First-party creation baseline shared by bootstrap and backup definitions. These are desired
- *  native fields, not defaults filled into a broker observation or authorization to create. */
-export function spaceStreamCreationBase(name: string, subjects: string[]): CanonicalBackupStreamConfig {
-  return baseConfig(name, [...subjects]);
 }
 
 /** Current canonical config for one of the backed-up streams. Restore callers must use this config,
