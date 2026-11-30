@@ -216,22 +216,29 @@ function listFailure(reply: ManagerReply, what: string): Error {
   return reply.code === "permission-denied" ? new LaunchListsRefused(`${what}: ${reply.error ?? "permission denied"}`) : failure(reply, what);
 }
 
+const filled = (v: unknown): v is string => typeof v === "string" && v.length > 0;
+
 /** The frame a message carries, or undefined when it carries none. Only the agent publishes on
  *  its own event channel and payload rail, so a frame from any other sender is none. A payload
- *  frame's envelope names the event channel it belongs to. */
+ *  frame's envelope names the event channel it belongs to. A frame the agent's emitter could not
+ *  have written is none too: its thread, run and epoch are non-empty strings and its seq a
+ *  non-negative integer. The payload rail's parts reach here unread, so any shape is none, never
+ *  a throw. */
 export function frameOf(msg: CotalMessage, plane: SeatFrame["plane"] = "events"): SeatFrame | undefined {
   const seat = msg.channel === undefined ? null : eventChannelPrincipal(msg.channel);
   if (!seat || msg.from?.id !== principalKey(seat.owner, seat.actor).key) return undefined;
-  const part = (msg.parts as readonly Record<string, unknown>[]).find((p) => p.kind === AGUI_FRAME_KIND);
-  if (!part || typeof part.runId !== "string" || typeof part.threadId !== "string" || typeof part.seq !== "number" || !Array.isArray(part.events)) return undefined;
+  const parts: unknown = msg.parts;
+  if (!Array.isArray(parts)) return undefined;
+  const part = parts.find((p): p is Record<string, unknown> => typeof p === "object" && p !== null && (p as { kind?: unknown }).kind === AGUI_FRAME_KIND);
+  if (!part || !filled(part.runId) || !filled(part.threadId) || !filled(part.epoch) || !Number.isSafeInteger(part.seq) || (part.seq as number) < 0 || !Array.isArray(part.events)) return undefined;
   return {
     plane,
     owner: seat.owner,
     actor: seat.actor,
     threadId: part.threadId,
     runId: part.runId,
-    epoch: typeof part.epoch === "string" ? part.epoch : "",
-    seq: part.seq,
+    epoch: part.epoch,
+    seq: part.seq as number,
     events: (part.events as unknown[]).filter((e): e is AguiEventLike => typeof e === "object" && e !== null && typeof (e as { type?: unknown }).type === "string"),
     ts: msg.ts,
   };
@@ -508,7 +515,7 @@ function launchCalls(options: LiveMeshOptions, c: Connected, p: Controls, defaul
 
 /** The seat's `agent` endpoint (SPEC 13.22), called as its owner. Agents serve it on every space
  *  (SPEC 13.21). */
-function agentCalls(c: Connected): Pick<Mesh, "agentCall" | "promptCounter" | "served"> {
+function agentCalls(c: Connected): Pick<Mesh, "agentCall" | "promptCounter" | "optionsCounter" | "served"> {
   const { observer, caller } = c;
   /** The seat's current presence row, when it is live and is the incarnation the bridge holds. */
   const row = (seat: SeatRef) => {
@@ -534,15 +541,21 @@ function agentCalls(c: Connected): Pick<Mesh, "agentCall" | "promptCounter" | "s
         });
       } catch (e) {
         const code = (e as { code?: unknown }).code;
-        throw new AgentCallFailed(plain(e).message, typeof code === "string" ? code : "internal");
+        const outcome = (e as { outcome?: unknown }).outcome;
+        throw new AgentCallFailed(plain(e).message, typeof code === "string" ? code : "internal", undefined, typeof outcome === "string" ? outcome : undefined);
       }
-      if (!reply.ok) throw new AgentCallFailed(reply.error.message, reply.error.code, reply.error.details);
+      if (!reply.ok) throw new AgentCallFailed(reply.error.message, reply.error.code, reply.error.details, reply.error.outcome);
       return reply.data;
     },
 
     promptCounter(seat) {
       const r = row(seat);
       return r?.prompts && r.runtime ? { runtime: r.runtime.id, open: r.prompts.open, seq: r.prompts.seq } : undefined;
+    },
+
+    optionsCounter(seat) {
+      const r = row(seat);
+      return r?.options && r.runtime ? { runtime: r.runtime.id, seq: r.options.seq } : undefined;
     },
 
     served(seat) {

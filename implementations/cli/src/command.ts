@@ -1366,7 +1366,8 @@ async function executeDispatchedCommand(
       }
       if (cmd.prepare) await cmd.prepare(parsed);
       await cmd.run(parsed);
-      if (scope.reportedFailure) recordTelemetryFailure(scope.reportedFailure.outcome, scope.reportedFailure.code);
+      const failure = scope.reportedFailure;
+      if (failure) recordTelemetryFailure(failure.outcome, failure.code, failure.diagnostic);
     });
   });
   if (opts.startupNotice && cmd.keepsStartupNotice) keepStartupNotice(opts.startupNotice);

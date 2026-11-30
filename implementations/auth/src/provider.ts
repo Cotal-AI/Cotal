@@ -1,6 +1,6 @@
 import { exchangeRateLimit, readAuthResponseJson, type ExchangeRateLimit } from "./response-json.js";
 import { conversationLogoutLogin, idpSessionDir, remoteExchangeRetryDeadline } from "./session-context.js";
-import { loadManagerAuthorityRoute, managerAuthorityRouteUrl, pinManagerAuthorityRoute } from "./manager-authority-route.js";
+import { foldCloudManagerAuthorityRoute, loadManagerAuthorityRoute, managerAuthorityRouteUrl, pinManagerAuthorityRoute } from "./manager-authority-route.js";
 /**
  * The core `auth-provider` extension — how a composition root gets user-mode auth WITHOUT importing
  * this package from the CLI (`bin/cotal.ts` imports `@cotal-ai/auth`; `@cotal-ai/cli` resolves the
@@ -963,6 +963,25 @@ function managerInstanceList(body: unknown, url: string): ManagerInstanceListing
 /** Retain provider-owned nonsecret routing before a hosted Manager can register. */
 export async function retainManagerAuthorityRoute(store: SecretStore, dir: string, space: string): Promise<void> {
   await managerAuthorityEndpoint(store, dir, space, "retaining hosted Manager cleanup authority");
+}
+
+/** The route a space's remote registration names, as {@link managerAuthorityEndpoint} computes it. */
+function registeredManagerAuthorityRoute(space: string): { endpoint: string; idpUrl: string } | undefined {
+  const entry = findMesh(space);
+  const ua = entry?.mode === "user" ? entry.userAuth : undefined;
+  if (ua?.remote !== true || typeof ua.endpoints?.url !== "string" || ua.provider !== AUTH_PROVIDER_NAME) return undefined;
+  pinnedExchangeUrl(ua.endpoints.url, space);
+  return { endpoint: managerAuthorityUrl(managerAuthorityRouteUrl(ua.endpoints.url), space), idpUrl: managerAuthorityRouteUrl(ua.idp.url) };
+}
+
+/** After the Cotal Cloud address fold moved a space's registration, move its retained
+ *  Manager authority route with it. Call ONLY once the registration itself is proven folded: same
+ *  person through the two Cloud addresses, same issuer and stable space id. The route module accepts
+ *  just the old-to-current Cloud origin move with an identical path; any other difference moves
+ *  nothing and the endpoint keeps refusing it. Returns whether the pin moved. */
+export function foldManagerAuthorityRoute(store: SecretStore, dir: string, space: string): boolean {
+  const route = registeredManagerAuthorityRoute(space);
+  return route !== undefined && foldCloudManagerAuthorityRoute(store, dir, space, route);
 }
 
 /** Resolve local authority or the original pinned remote route without substituting credentials. */

@@ -115,6 +115,23 @@ const listInvariant = (l: SentOutput): boolean =>
   check("a command with no args and no answer has neither text nor output", dc.text === undefined && dc.output === undefined && valid("sent-item", dc));
 }
 {
+  // A dispatcher that resolves with `output` has it kept before the command reads started.
+  const s = await seat();
+  let readAtStart: SentItemOutput | undefined;
+  const c = (await s.call("command", { target: "command", name: "compact" })) as { id: string };
+  s.dispatcher.dispatch = async () => ({ output: "Compaction scheduled." });
+  const lane = s.lane as unknown as { dispatchNext(): Promise<string> };
+  const ran = await lane.dispatchNext();
+  readAtStart = await s.detail(c.id);
+  const item = (await s.list()).items.find((x) => x.id === c.id) as { status?: string; output?: { bytes: number } };
+  check("a command whose dispatch answers output keeps it: sent-item has it once the command reads started",
+    ran === "dispatched" && item.status === "started" && readAtStart.output === "Compaction scheduled." && item.output?.bytes === 21 && valid("sent-item", readAtStart), { ran, item, readAtStart });
+  const quiet = (await s.call("command", { target: "command", name: "rewind", args: "1" })) as { id: string };
+  s.dispatcher.dispatch = async () => ({ output: "" });
+  await lane.dispatchNext();
+  check("an empty output is not kept", (await s.detail(quiet.id)).output === undefined);
+}
+{
   // Normalisation and the preview come from one string.
   const s = await seat();
   const t = (await s.call("turn", { text: "\uD800x" })) as { id: string };

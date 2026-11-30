@@ -26,6 +26,7 @@ The plain and terminal reports keep the same space and broker in the `endpoint d
 If the target or caller cannot be carried over, the report names the selectors to supply. A raw
 presence credential is not a paired native caller file.
 The `who` command in Next keeps the explicit target flags from this read.
+If the broker connection opens but a one-shot presence read times out, the command refuses with `TARGET_UNAVAILABLE` (exit 2) and returns no roster. This also applies when `ps` reads presence after no manager answers.
 
 
 ## who [#who]

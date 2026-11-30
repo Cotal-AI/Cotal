@@ -1,7 +1,7 @@
 import { CotalEndpoint, DEV_OWNER, channelBucket, chatStream, credsClaims, dialerFor, dmStream, isPublishPermissionDenied, isStreamNotFound, mintCreds, newIdentity, presenceBucket, standaloneConnectOpts, subjectMatches, taskStream } from "@cotal-ai/core";
 import { CommandFailure, endpointAuth, type Connection } from "@cotal-ai/workspace";
 import { jetstreamManager } from "@nats-io/jetstream";
-import type { NatsConnection } from "@nats-io/transport-node";
+import { TimeoutError, type NatsConnection } from "@nats-io/transport-node";
 import { c } from "../ui.js";
 import { connectOrExit, connectOrThrow } from "./connect.js";
 import { brokerStoreWrite, storeWriteRepair, storeWriteRestart } from "./broker-store-health.js";
@@ -171,6 +171,10 @@ export async function openTransient(
     // nothing answers either while the broker's JetStream is stopped, as nats-server stops it after a
     // store write it could not make. Only the chat stream's own not-found says the streams are gone.
     if (once && noResponders(e)) throw await chatStreamGoneAt(conn) ? streamsAbsent(conn) : jetStreamUnanswered(conn);
+    if (once && opts.presenceOnly && raw instanceof AfterOpen && e instanceof TimeoutError)
+      throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the broker connection opened, but the presence read timed out", {
+        target: { space: conn.space }, cause: e, remedy: "Check the broker's JetStream health, then retry.",
+      });
     throw e;
   }
   return { ep, space: conn.space, connection: conn, readOnce: once };
