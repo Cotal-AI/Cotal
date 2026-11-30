@@ -370,9 +370,9 @@ mod tests {
         assert!(DesktopRequest::UpdateRelease { version: "../latest".into() }.validate().is_err());
         // Names are stdin JSON values, never concatenated into argv or interpreted by a shell.
     }
-    fn assert_native_logout_forwards(option: &str) {
+    fn assert_native_logout_forwards(option: &str, value: bool) {
         let input = format!(
-            r#"{{"op":"logout","idp":"https://example.com/api/auth","{option}":true}}"#
+            r#"{{"op":"logout","idp":"https://example.com/api/auth","{option}":{value}}}"#
         );
         let request = serde_json::from_str::<DesktopRequest>(&input)
             .unwrap_or_else(|error| panic!("native logout rejected {option}: {error}"));
@@ -387,12 +387,32 @@ mod tests {
 
     #[test]
     fn logout_fix_permissions_crosses_native_request_boundary() {
-        assert_native_logout_forwards("fixPermissions");
+        assert_native_logout_forwards("fixPermissions", true);
+        assert_native_logout_forwards("fixPermissions", false);
     }
 
     #[test]
     fn logout_local_only_crosses_native_request_boundary() {
-        assert_native_logout_forwards("localOnly");
+        assert_native_logout_forwards("localOnly", true);
+        assert_native_logout_forwards("localOnly", false);
+    }
+
+    #[test]
+    fn logout_recovery_rejects_non_boolean_and_unknown_fields() {
+        for (field, value, reason) in [
+            ("fixPermissions", r#""yes""#, "invalid type"),
+            ("localOnly", "1", "invalid type"),
+            ("fixPermissions", "null", "invalid type"),
+            ("localOnly", "null", "invalid type"),
+            ("setAsideSession", "true", "unknown field"),
+            ("path", r#""other""#, "unknown field"),
+        ] {
+            let input = format!(
+                r#"{{"op":"logout","idp":"https://example.com/api/auth","{field}":{value}}}"#
+            );
+            let error = serde_json::from_str::<DesktopRequest>(&input).unwrap_err();
+            assert!(error.to_string().contains(reason), "{field}: {error}");
+        }
     }
 
     #[test]
