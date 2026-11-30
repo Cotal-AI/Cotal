@@ -47,7 +47,7 @@ export async function checkWatchOutput(): Promise<void> {
   console.log = (...args: unknown[]) => { lines.push(strip(args.join(" "))); };
   console.error = () => {};
   let settled = false;
-  const stream = runWatchStream(ep as unknown as CotalEndpoint, ep.space, undefined, "roster", "plain").finally(() => { settled = true; });
+  const stream = runWatchStream(ep as unknown as CotalEndpoint, ep.space, undefined, "roster", "plain", () => true).finally(() => { settled = true; });
   try {
     await until(() => working.test(lines.join("\n")) || settled);
     const output = lines.join("\n");
