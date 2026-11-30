@@ -1,5 +1,5 @@
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
-export type Request = { op: string; candidate?: string; holder?: string; space?: string; idp?: string; stopAgents?: boolean; fixPermissions?: boolean; localOnly?: boolean; refresh?: boolean; enabled?: boolean; name?: string; auto?: boolean; notify?: boolean; version?: string; lifecycleUid?: string; digest?: string; consent?: string[]; confirm?: true; agents?: readonly string[] };
+export type Request = { op: string; candidate?: string; holder?: string; space?: string; idp?: string; stopAgents?: boolean; fixPermissions?: boolean; localOnly?: boolean; deleteDamagedSession?: boolean; refresh?: boolean; enabled?: boolean; name?: string; auto?: boolean; notify?: boolean; version?: string; lifecycleUid?: string; digest?: string; consent?: string[]; confirm?: true; agents?: readonly string[] };
 export const COTAL_CLOUD_IDP = "https://cotal.cloud/api/auth";
 export function isCotalCloudIdp(provider: string | undefined): boolean {
   return provider === COTAL_CLOUD_IDP || provider === "https://cloud.cotal.ai/api/auth";
@@ -216,6 +216,7 @@ export type LogoutRecoveryAction =
   | { readonly kind: "sign-out"; readonly label: "Sign out" }
   | { readonly kind: "fix-permissions"; readonly label: "Fix and sign out" }
   | { readonly kind: "local-only"; readonly label: "Sign out on this computer only"; readonly file: "account-spaces" | "meshes" | "daemon" | "session" }
+  | { readonly kind: "delete-damaged-session"; readonly label: "Delete damaged sign-in file and sign out"; readonly names: readonly string[] }
   | { readonly kind: "none" };
 
 export function localOnlyLogoutConfirmationCopy(provider: string | undefined, file: "account-spaces" | "meshes" | "daemon" | "session"): string {
@@ -250,6 +251,16 @@ export function logoutFailureOutcome(
   const raw = error instanceof Error ? error.message : String(error);
   const detailObj = error instanceof DaemonRefusal ? error.detail : undefined;
   const file = detailObj?.file;
+  if (file === "session" && detailObj?.fix === "damaged" && detailObj.canDeleteDamagedSession === true) {
+    const names = Array.isArray(detailObj.affectedAccountNames)
+      ? detailObj.affectedAccountNames.filter((name): name is string => typeof name === "string" && /^[\p{L}\p{M}\p{N} .@_'’+()[\]:-]{1,360}$/u.test(name)).slice(0, 20)
+      : [];
+    return {
+      summary: "Cotal's shared sign-in file is damaged and can't be repaired without losing sign-ins.",
+      detail: "",
+      action: { kind: "delete-damaged-session", label: "Delete damaged sign-in file and sign out", names },
+    };
+  }
   if (detailObj?.stateChanged === true && !("fix" in detailObj) && !("fixFailed" in detailObj) && !("localOnlyFailed" in detailObj)
     && (file === undefined || file === "account-spaces" || file === "meshes" || file === "daemon" || file === "session")) {
     const cleanMsg = cleanDetailText(raw);

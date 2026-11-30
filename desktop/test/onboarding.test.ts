@@ -180,6 +180,8 @@ async function app(options: { logoutError?: Frame["error"] | ((r: Request & Reco
       if (r.op === "service-status") return ok({ state: options.serviceState ?? "disconnected" });
       if (r.op === "service-disconnect") { connected = false; return ok({ state: "disconnected" }); }
       if (r.op === "login") {
+        const loginError = (options as { loginError?: Frame["error"] }).loginError;
+        if (loginError) return { v: 1, event: "result", ok: false, error: loginError } satisfies Frame;
         send({ v: 1, event: "login-prompt", prompt: { verificationUriComplete: "https://example.com/device?user_code=ABCD", userCode: "ABCD", expiresAt: new Date(now + 581000).toISOString() } }, 0);
         await new Promise<void>(resolve => { releaseLogin = resolve; }); return options.loginReason ? ok({ outcome: "failed", reason: options.loginReason, message: `Exact sign-in reason: ${options.loginReason}` }) : ok({ outcome: "signed-in", ...(options.switched || options.credentialsKept ? { previousSub: "previous-account" } : {}), ...(options.credentialsKept ? { credentialsKept: options.credentialsKept } : {}) });
       }
@@ -1599,6 +1601,55 @@ test("sign-out damaged local files offer Sign out on this computer only with exp
     assert.equal(unknownPairApp.node("account-outcome-back").hidden, false);
     assert.equal(unknownPairApp.node("account-outcome-back").textContent, "Done");
   } finally { unknownPairApp.dom.window.close(); }
+});
+
+test("irrecoverable shared sign-in requires a separate confirmation before deletion", async () => {
+  const a = await app({
+    installed: true,
+    connected: true,
+    account: { idpUrl: COTAL_CLOUD_IDP, mode: "account", hostSupport: "supported", spaces: [] },
+    logoutError: r => (r as Request & { deleteDamagedSession?: boolean }).deleteDamagedSession === true ? undefined : {
+      code: "SCHEMA_INVALID", message: "The shared sign-in file is damaged.",
+      detail: { file: "session", fix: "damaged", canDeleteDamagedSession: true, affectedAccountNames: ["Alice (example.com)", "Bob (example.com)"] },
+    },
+  });
+  try {
+    await a.click("view-settings");
+    await a.click("settings-signout");
+    await a.click("account-confirm");
+    assert.equal(a.node("account-outcome-retry").textContent, "Delete damaged sign-in file and sign out");
+    await a.click("account-outcome-retry");
+    assert.match(a.node("account-confirm-copy").textContent ?? "", /every Cotal account signed in on this computer will need to sign in again/i);
+    assert.match(a.node("account-confirm-copy").textContent ?? "", /Alice \(example\.com\).*Bob \(example\.com\)/);
+    assert.equal(a.node("account-confirm").textContent, "Delete damaged sign-in file and sign out");
+    assert.equal(a.calls.filter(r => r.op === "logout").length, 1);
+    await a.click("account-cancel");
+    assert.equal(a.calls.filter(r => r.op === "logout").length, 1);
+    await a.click("account-outcome-retry");
+    await a.click("account-confirm");
+    const requests = a.calls.filter(r => r.op === "logout") as (Request & Record<string, unknown>)[];
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1]?.deleteDamagedSession, true);
+    assert.equal(requests[1]?.localOnly, undefined);
+  } finally { a.dom.window.close(); }
+});
+
+test("irrecoverable shared sign-in is actionable from sign-in even with no readable account", async () => {
+  const loginError = { code: "SCHEMA_INVALID", message: "The shared sign-in file is damaged.", detail: { file: "session", fix: "damaged", canDeleteDamagedSession: true } };
+  const a = await app({ installed: true, count: 0, ...{ loginError } });
+  try {
+    assert.equal(a.node<HTMLButtonElement>("settings-signout").disabled, true);
+    await a.click("login");
+    assert.equal(a.node("account-outcome-retry").hidden, false);
+    assert.equal(a.node("account-outcome-retry").textContent, "Delete damaged sign-in file and sign out");
+    await a.click("account-outcome-retry");
+    assert.equal(a.node("account-confirmation").hidden, false);
+    assert.equal(a.calls.filter(r => r.op === "logout").length, 0);
+    await a.click("account-confirm");
+    const logout = a.calls.find(r => r.op === "logout") as (Request & Record<string, unknown>) | undefined;
+    assert.equal(logout?.idp, COTAL_CLOUD_IDP);
+    assert.equal(logout?.deleteDamagedSession, true);
+  } finally { a.dom.window.close(); }
 });
 
 test("on Windows, unreadable local files never offer Fix and sign out and offer Sign out on this computer only", async () => {

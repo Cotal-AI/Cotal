@@ -1,7 +1,7 @@
 /** Local-only sign-out through the public Desktop bridge and the daemon socket. */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -25,8 +25,25 @@ const savedEnv = new Map(
     .map(key => [key, process.env[key]] as const),
 );
 let revocations = 0;
+const newSessionToken = "test-session-after-cache-deletion";
 const provider = createServer((req, res) => {
   if (req.method === "POST" && req.url === "/api/auth/sign-out") revocations++;
+  const send = (value: unknown) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(value));
+  if (req.method === "POST" && req.url === "/api/auth/device/code") {
+    const verify = `http://${req.headers.host}/verify`;
+    send({ device_code: "fixture-device", user_code: "FIXTURE", verification_uri: verify, verification_uri_complete: `${verify}?code=FIXTURE`, expires_in: 60, interval: 1 });
+    return;
+  }
+  if (req.method === "POST" && req.url === "/api/auth/device/token") {
+    send({ access_token: newSessionToken, expires_in: 3600 });
+    return;
+  }
+  if (req.url === "/api/auth/token" && req.headers.authorization === `Bearer ${newSessionToken}`) {
+    const claims = { sub: "owner-a", name: "Recovered account", iss: `http://${req.headers.host}`, exp: Math.floor(Date.now() / 1000) + 60 };
+    const token = [{ alg: "none" }, claims].map(value => Buffer.from(JSON.stringify(value)).toString("base64url")).join(".") + ".fixture";
+    send({ token });
+    return;
+  }
   res.writeHead(404).end();
 });
 const localOnly = { stopAgents: true, localOnly: true };
@@ -58,8 +75,8 @@ function fixture() {
       input: Readable.from([`${JSON.stringify({ op: "logout", idp, ...options })}\n`]), output });
     return JSON.parse(text.trim().split("\n").at(-1)!) as {
       ok: boolean;
-      result?: { serverRevoked?: boolean; disconnectedSpaces?: string[]; localLoginCleared?: boolean };
-      error?: { code?: string; message?: string; detail?: { file?: string; fix?: string; stateChanged?: boolean } };
+      result?: { serverRevoked?: boolean; disconnectedSpaces?: string[]; localLoginCleared?: boolean; damagedSessionDeleted?: boolean; outcome?: string };
+      error?: { code?: string; message?: string; detail?: { file?: string; fix?: string; stateChanged?: boolean; canDeleteDamagedSession?: boolean; affectedAccountNames?: string[] } };
     };
   }
   function space(name: string, url: string, session: typeof own) {
@@ -197,6 +214,76 @@ try {
       assert.doesNotMatch(reply.error?.message ?? "", /nothing was changed/i);
       assert(!existsSync(marker), "the reconnect intent was already removed");
       assert.deepEqual(loadIdpSession(f.home, f.idp), own, "failed disconnect must keep the login");
+    } finally { await daemon.close(); }
+  });
+
+  await check("confirmed-unreadable-cache-deletion-and-next-sign-in", async f => {
+    const cache = join(f.home, "idp-sessions.json");
+    const damaged = Buffer.from('{"ver":1,"sessions":{broken');
+    const otherDir = f.space("foreign-recovery", f.otherIdp, other);
+    const mesh = meshFile("foreign-recovery");
+    const meshBytes = readFileSync(mesh);
+    const marker = join(otherDir, "service-connect.json");
+    const harness = join(f.home, ".claude.json");
+    writeFileSync(harness, "harness account fixture", { mode: 0o600 });
+    const daemon = await f.start();
+    try {
+      const intent = JSON.stringify({ v: 1, space: "foreign-recovery" });
+      writeFileSync(marker, intent, { mode: 0o600 });
+      writeFileSync(cache, damaged);
+      const refused = await f.request(localOnly);
+      assert.equal(refused.ok, false);
+      assert.deepEqual(readFileSync(cache), damaged);
+      const consent = { stopAgents: true, deleteDamagedSession: true };
+      const deletion = await f.request(consent);
+      expectLocalSignout(deletion);
+      assert.equal(deletion.result?.damagedSessionDeleted, true);
+      assert(!existsSync(cache), "the damaged shared cache must be gone");
+      assert(!readdirSync(f.home).some(name => name.startsWith("idp-sessions.json.")), "confirmed deletion must not make a backup");
+      assert.deepEqual(readFileSync(mesh), meshBytes);
+      assert.equal(readFileSync(marker, "utf8"), intent);
+      assert.equal(readFileSync(harness, "utf8"), "harness account fixture");
+      const login = await f.request({ op: "login" });
+      assert.equal(login.result?.outcome, "signed-in", `the next sign-in failed: ${login.error?.code}: ${login.error?.message}`);
+      assert.equal(loadIdpSession(f.home, f.idp)?.token, newSessionToken);
+      assert.equal(loadIdpSession(f.home, f.idp)?.sub, own.sub);
+    } finally { await daemon.close(); }
+  });
+
+  await check("cold-sign-in-offers-cache-deletion-with-readable-account-name-only", async f => {
+    const cache = join(f.home, "idp-sessions.json");
+    const damaged = JSON.stringify({ ver: 1, sessions: { [f.idp]: { ...own, label: "Alice" }, [f.otherIdp]: null } });
+    writeFileSync(cache, damaged, { mode: 0o600 });
+    const daemon = await f.start();
+    try {
+      const login = await f.request({ op: "login" });
+      assert.equal(login.error?.detail?.canDeleteDamagedSession, true);
+      assert(login.error?.detail?.affectedAccountNames?.includes(`Alice (${new URL(f.idp).host})`));
+      assert(!JSON.stringify(login).includes(own.token));
+      assert.equal(readFileSync(cache, "utf8"), damaged);
+    } finally { await daemon.close(); }
+  });
+
+  await check("deletion-rechecks-readable-cache-and-preserves-working-logins", async f => {
+    const cache = join(f.home, "idp-sessions.json");
+    const original = readFileSync(cache, "utf8");
+    const consent = { stopAgents: true, deleteDamagedSession: true };
+    const daemon = await f.start();
+    try {
+      writeFileSync(cache, '{"ver":1,"sessions":{broken');
+      const refusal = await f.request();
+      assert.equal(refusal.error?.detail?.file, "session");
+      writeFileSync(cache, original);
+      expectLocalSignout(await f.request(consent));
+      assert.equal(loadIdpSession(f.home, f.idp), undefined);
+      assert.deepEqual(loadIdpSession(f.home, f.otherIdp), other);
+      writeFileSync(cache, '{"ver":1,"sessions":{broken');
+      assert.equal((await f.request()).error?.detail?.file, "session");
+      writeFileSync(cache, original.slice(0, -1));
+      expectLocalSignout(await f.request(consent));
+      assert.equal(loadIdpSession(f.home, f.idp), undefined);
+      assert.deepEqual(loadIdpSession(f.home, f.otherIdp), other);
+      assert(!existsSync(`${cache}.bak`));
     } finally { await daemon.close(); }
   });
 } finally {

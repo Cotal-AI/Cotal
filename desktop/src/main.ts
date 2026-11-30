@@ -371,6 +371,7 @@ type AccountAction = {
   trigger: string;
   fixPermissions?: boolean;
   localOnly?: boolean;
+  deleteDamagedSession?: boolean;
 };
 let pendingAccountAction: AccountAction | undefined;
 let accountOutcomeOpen = false, accountOutcomeDetail = "", accountOutcomeRetryProvider: string | undefined;
@@ -443,6 +444,26 @@ function confirmLocalOnlyLogout(provider: string, file: "account-spaces" | "mesh
   text("account-confirm", "Sign out on this computer only");
   renderSettings(); el("account-cancel").focus();
 }
+function confirmDamagedSessionDeletion(provider: string, names: readonly string[]): void {
+  pendingAccountAction = { kind: "logout", provider, spaces: [], trigger: "account-outcome-retry", deleteDamagedSession: true };
+  const known = names.length ? ` Cotal could read these accounts or providers: ${new Intl.ListFormat("en").format(names)}.` : "";
+  text("account-confirm-title", "Delete the damaged sign-in file?");
+  text("account-confirm-copy", `Cotal will delete the damaged file without keeping a copy. Every Cotal account signed in on this computer will need to sign in again.${known} This does not revoke provider sessions or touch other accounts' spaces or agent app sign-ins.`);
+  el("account-confirm-spaces").replaceChildren();
+  text("account-confirm", "Delete damaged sign-in file and sign out");
+  renderSettings(); el("account-cancel").focus();
+}
+function offerDamagedSessionRecovery(error: unknown, provider: string): boolean {
+  const outcome = logoutFailureOutcome(error, space => space, agent => agent.name, appPlatform);
+  if (outcome.action.kind !== "delete-damaged-session") return false;
+  clearAccountOutcomeState();
+  accountOutcomeOpen = true;
+  accountOutcomeAction = outcome.action;
+  accountOutcomeRetryProvider = provider;
+  text("account-outcome", outcome.summary);
+  selectView("view-settings"); renderSettings(); el("account-outcome").focus();
+  return true;
+}
 async function runAccountAction(): Promise<void> {
   const target = pendingAccountAction;
   if (!target || busy || loginActive) return;
@@ -462,22 +483,31 @@ async function runAccountAction(): Promise<void> {
           stopAgents: true,
           ...(target.fixPermissions ? { fixPermissions: true } : {}),
           ...(target.localOnly ? { localOnly: true } : {}),
+          ...(target.deleteDamagedSession ? { deleteDamagedSession: true } : {}),
         });
         if (result.localLoginCleared !== true && result.localLogin !== "absent") throw new Error("Sign-out was not confirmed. Refresh and check before retrying.");
-        if (target.localOnly) {
+        if (result.damagedSessionDeleted === true) {
+          signedInProvider = undefined;
+          signedInProviders = [];
+          signedInProvidersKnown = true;
+          computerAccount = undefined;
+          notice("Cotal deleted the damaged sign-in file. Every Cotal account on this computer needs to sign in again. Provider sessions were not revoked.");
+        } else if (target.localOnly || target.deleteDamagedSession) {
           const uncertain = result.conversationCheck === "unavailable" || (typeof result.unconfirmedConversationCount === "number" && result.unconfirmedConversationCount > 0);
           notice(`Signed out on this computer. Your provider session was not revoked.${uncertain ? " Cotal couldn't confirm that all saved conversations ended." : ""}`);
         }
         signedOutProviders.add(canonicalProvider(target.provider));
         if (sameProvider(signedInProvider, target.provider)) signedInProvider = undefined;
-        const signedOutSpaces = target.localOnly && Array.isArray(result.disconnectedSpaces) ? result.disconnectedSpaces : target.spaces;
+        const signedOutSpaces = target.localOnly || target.deleteDamagedSession
+          ? Array.isArray(result.disconnectedSpaces) ? result.disconnectedSpaces : []
+          : target.spaces;
         for (const space of signedOutSpaces) { if (typeof space === "string") { connections.delete(space); instances.delete(space); applicationRefusals.delete(space); } }
         signedOutSuccess = true;
       } catch (error) {
         const out = logoutFailureOutcome(error, s => shownSpaceLabel(accountSpaces.get(s)?.label, s), a => `${shownAgentName(a.name)} (${applicationName(a.application)})`, appPlatform);
         outcomes.push(out.summary);
         logoutDetail = out.detail;
-        if ((target.fixPermissions && out.action.kind === "fix-permissions") || (target.localOnly && out.action.kind === "local-only")) {
+        if ((target.fixPermissions && out.action.kind === "fix-permissions") || (target.localOnly && out.action.kind === "local-only") || (target.deleteDamagedSession && out.action.kind === "delete-damaged-session")) {
           accountOutcomeAction = { kind: "none" };
           accountOutcomeRetryProvider = undefined;
           accountOutcomeDoneLabel = true;
@@ -1398,8 +1428,9 @@ el("login-form").addEventListener("submit", (event) => {
   event.preventDefault();
   void action(async () => {
     loginActive = true; editing = true; clearDetails(); notice(""); showStage("sign-in", true);
+    let provider: string | undefined;
     try {
-      const provider = canonicalProvider(el<HTMLInputElement>("provider").value.trim());
+      provider = canonicalProvider(el<HTMLInputElement>("provider").value.trim());
       if (!ready) { await startService(); await refresh(); if (!ready) throw new Error("The background service is not ready."); }
       const result = await request({ op: "login", idp: provider });
       problem = undefined;
@@ -1413,6 +1444,8 @@ el("login-form").addEventListener("submit", (event) => {
       // The account switch stands; credential files of the previous account it could not delete are named.
       const kept = keptCredentialsNotice(result);
       if (kept) notice([el("notice-wrap").classList.contains("expanded") ? el("notice").textContent : "", kept].filter(Boolean).join(" "), true);
+    } catch (error) {
+      if (!provider || !offerDamagedSessionRecovery(error, provider)) throw error;
     } finally {
       loginActive = false; approval = undefined;
       if (countdown) clearInterval(countdown);
@@ -1782,6 +1815,10 @@ el("account-outcome-retry").addEventListener("click", () => {
   if (!provider || act.kind === "none" || busy || loginActive) return;
   if (act.kind === "local-only") {
     confirmLocalOnlyLogout(provider, act.file);
+    return;
+  }
+  if (act.kind === "delete-damaged-session") {
+    confirmDamagedSessionDeletion(provider, act.names);
     return;
   }
   if (act.kind === "sign-out") {

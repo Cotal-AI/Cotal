@@ -86,6 +86,8 @@ pub enum DesktopRequest {
         fix_permissions: Option<bool>,
         #[serde(default, deserialize_with = "deserialize_present_bool", skip_serializing_if = "Option::is_none")]
         local_only: Option<bool>,
+        #[serde(default, deserialize_with = "deserialize_present_bool", skip_serializing_if = "Option::is_none")]
+        delete_damaged_session: Option<bool>,
     },
     #[serde(rename = "setup")]
     Setup { space: String, idp: String },
@@ -431,6 +433,29 @@ mod tests {
             );
             let error = serde_json::from_str::<DesktopRequest>(&input).unwrap_err();
             assert!(error.to_string().contains(reason), "{field}: {error}");
+        }
+    }
+
+    #[test]
+    fn logout_confirmed_cache_deletion_is_a_strict_native_boolean() {
+        let idp = "https://example.com/api/auth";
+        for value in [false, true] {
+            let input = serde_json::json!({"op": "logout", "idp": idp, "deleteDamagedSession": value});
+            let request: DesktopRequest = serde_json::from_value(input.clone())
+                .expect("the native request must accept confirmed cache deletion");
+            assert!(request.validate().is_ok());
+            assert_eq!(serde_json::to_value(request).unwrap(), input);
+        }
+        for fields in [
+            serde_json::json!({"deleteDamagedSession": null}),
+            serde_json::json!({"deleteDamagedSession": "true"}),
+            serde_json::json!({"deleteDamagedSession": 1}),
+            serde_json::json!({"setAsideSession": true}),
+            serde_json::json!({"path": "/foreign"}),
+        ] {
+            let mut input = serde_json::json!({"op": "logout", "idp": idp});
+            input.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            assert!(serde_json::from_value::<DesktopRequest>(input).is_err());
         }
     }
 

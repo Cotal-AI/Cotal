@@ -825,12 +825,13 @@ try {
     refusedSess.ok === false
     && refusedSess.error?.detail?.file === "session"
     && refusedSess.error?.detail?.fix === "damaged"
+    && refusedSess.error?.detail?.canDeleteDamagedSession === true
     && bridgeReplyClean(refusedSess),
     refusedSess);
   const localSessOut = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true, localOnly: true });
   check("G12b Desktop bridge refuses to rewrite an irrecoverable multi-provider session store",
     localSessOut.ok === false
-    && localSessOut.error?.detail?.localOnlyFailed === true
+    && localSessOut.error?.detail?.canDeleteDamagedSession === true
     && !existsSync(join(home, "idp-sessions.json.bak"))
     && readFileSync(join(home, "idp-sessions.json"), "utf8") === "{broken-session-cache",
     localSessOut);
