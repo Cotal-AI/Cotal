@@ -3,16 +3,19 @@ import { eventPayloadReadSubjects, eventPayloadStream, eventPayloadSubject } fro
 import { EVENT_CHANNEL_PREFIX } from "./event-channel.js";
 import { spacePrefix, chatSubject, chatWildcard, assertValidChannel, principalKey, assertInboxConnId, unicastSubject, anycastSubject, controlServiceSubject, CONTROL_DELIVERY, CONTROL_DELIVERY_ADMIN, chatStream, dmStream, taskStream, dlvStream, chatHistDurable, historyReaderConsumer, HISTORY_READERS, dmDurable, taskDurable, dlvDurable, presenceBucket, presenceKeySubject, channelBucket, assertLifecycleToken, membershipBucket, deliveryBucket, livenessSubject, takeSubject } from "./subjects.js";
 import { LIVENESS_PLANES } from "./liveness.js";
-import { epCallerGrantRows, epBaselineGrantRows, spawnCallerCapabilities, runCallerCapabilities, epRequestGrantRows, epPrincipalServeGrantRows, epPrincipalOwnerGrantRows, operatorInstrumentCapabilities, epDescribeAllGrantRow } from "./endpoint-grants.js";
+import { epCallerGrantRows, epBaselineGrantRows, spawnCallerCapabilities, runCallerCapabilities, artifactsCallerCapabilities, ARTIFACTS_CAPABILITY, epRequestGrantRows, epPrincipalServeGrantRows, epPrincipalOwnerGrantRows, operatorInstrumentCapabilities, epDescribeAllGrantRow } from "./endpoint-grants.js";
 import { epcStreamName } from "./endpoint-binding.js";
 import { epCallerReplyFilter, AUTH_ENDPOINT, EP_CMD_RETIRE_LIFECYCLE, type EpCaller } from "./endpoint-subjects.js";
 import { acceptedReadGrant } from "./issued-authority.js";
 import { REGISTRY_ENDPOINTS_GRANT } from "./registry-contract.js";
 import { runDriverGrants, runMediatorGrants, runOperatorGrants } from "./run-driver-grants.js";
 import { transferReaderGrants, transferWriterGrants } from "./transfer.js";
+import { artifactDataPermissions, artifactSweeperPermissions } from "./artifact-permissions.js";
 import { environmentManagerPermissions, isEnvironmentManagerProfile } from "./environment-manager-grants.js";
 import { backupProfilePermissions, restoreProfilePermissions } from "./backup.js";
 import type { MintOpts, MintPrincipal } from "./provision-jwt.js";
+import { channelRoute } from "./plugin-channel-route.js";
+import { channelHistoryRows, withLegacyPluginChannelDeny } from "./provision-permission-builders.js";
 import { managerCallerPermissions, agentCallerPermissions, supervisorPermissions, remoteManagerPermissions, operatorPermissions, probePermissions, channelWriterPermissions, channelPurgerPermissions, teardownPermissions, membershipStoreRecreatePermissions, issuedStoreRecreatePermissions, controlCallerPermissions, issuedCallerFor, listingGrantRows, deployerPermissions, purgerPermissions, provisionerPermissions, issuerPermissions, registryReaderPermissions, runAdmitterPermissions, lifecycleExecutorPermissions, goalWriterPermissions, sessionCallerPermissions, dmReaderPermissions, sessionServingPermissions, sessionLedgerPermissions, endpointServeExecutorPermissions, deprovisionerPermissions, deliveryPermissions, membershipRwPermissions } from "./provision-permission-builders.js";
 
 
@@ -33,6 +36,10 @@ export type Profile =
   | "backup"
   | "restore"
   | "delivery"
+  // The delivery daemon's artifacts service: the request-path store credential and the lease
+  // holder's sweeper. Never issuable to a peer ({@link artifactDataPermissions}).
+  | "artifact-data"
+  | "artifact-sweeper"
   | "membership-rw"
   // The scoped CLI-surface profiles.
   | "space-quiescence-reader" // host-only one-shot idle-work census
@@ -131,6 +138,16 @@ export function capabilityRole(token: string): string | undefined {
   return ROLE_CAPABILITY.exec(token)?.[1];
 }
 
+/** The `artifacts` capability (A1, draft): the `artifacts` endpoint's request rows, for an agent
+ *  minted with this token only, appended without duplicates. The baseline never carries them, so a
+ *  credential without the token is byte-identical to one minted before the endpoint existed. */
+function addArtifactsCapabilityRows(space: string, opts: MintOpts, caller: EpCaller, pub: string[], sub: string[]): void {
+  if (!opts.capabilities?.includes(ARTIFACTS_CAPABILITY)) return;
+  const rows = epCallerGrantRows(space, artifactsCallerCapabilities(), caller);
+  for (const p of rows.pub) if (!pub.includes(p)) pub.push(p);
+  for (const s of rows.sub) if (!sub.includes(s)) sub.push(s);
+}
+
 /** The roles whose task queue an agent credential binds: its own role, and the role of each
  *  `role:<r>` token in its capabilities, which lets it hand that role on (SPEC 13.15). */
 export function taskRoles(role: string | undefined, capabilities: readonly string[] | undefined): string[] {
@@ -182,10 +199,16 @@ export function permissionsFor(
   pr: MintPrincipal,
   opts: MintOpts,
 ): Record<string, unknown> {
+  return withLegacyPluginChannelDeny(space, profilePermissions(profile, space, pr, opts), opts.pluginChannelsEnabled);
+}
+
+function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, opts: MintOpts): Record<string, unknown> {
   // Guard the connId BEFORE any profile builds `_INBOX_<connId>.>`: in user mode connId is a client-
   // chosen nonce (untrusted), so a metacharacter here would escalate the inbox grant to every inbox.
   // Assert once, for all profiles (each early-returning profile builds its own inbox from pr.connId).
   assertInboxConnId(pr.connId);
+  if (opts.initializePluginChannelState && profile !== "provisioner")
+    throw new Error("plugin channel state initialization requires the provisioner profile");
   // Extraneous serve-artifact refusal, hoisted ABOVE the profile dispatch: every early-return
   // profile (delivery/supervisor/observer/...) must refuse it too, not just the agent tail, or a
   // misconfigured sensitive mint is silently masked (MintOpts: every other profile refuses it).
@@ -214,12 +237,14 @@ export function permissionsFor(
     throw new Error(`permissionsFor: principalServe decides a static agent mint's serve rows; a ${profile === "agent" ? "callout" : `"${profile}"`} mint refuses it (SPEC 13.21)`);
   if (isEnvironmentManagerProfile(profile)) return environmentManagerPermissions(profile, space, pr, opts.environmentManager);
   if (opts.environmentManager) throw new Error(`permissionsFor: environmentManager pins cannot ride ${profile}`);
-  if (profile === "delivery") return deliveryPermissions(space, pr); // scoped server-side Plane-3 infra
+  if (profile === "delivery") return deliveryPermissions(space, pr, opts.pluginChannelsEnabled); // scoped server-side Plane-3 infra
+  if (profile === "artifact-data") return artifactDataPermissions(space, pr);
+  if (profile === "artifact-sweeper") return artifactSweeperPermissions(space, pr);
   if (profile === "manager-caller") return managerCallerPermissions(space, pr, opts);
   if (profile === "agent-caller") return agentCallerPermissions(space, pr);
   if (profile === "membership-rw") return membershipRwPermissions(space, pr); // scoped graph-feed reader/writer
   if (profile === "supervisor") return supervisorPermissions(space, pr); // always-on daemon
-  if (profile === "provisioner") return provisionerPermissions(space, pr); // ephemeral onboarding authority
+  if (profile === "provisioner") return provisionerPermissions(space, pr, opts); // ephemeral onboarding authority
   if (profile === "deprovisioner") {
     // Ephemeral, TARGET-PINNED teardown — the counterpart to `provisioner`. The target is a
     // full principal dot-form for user-mode agents, or a bare static/dev actor id (keyed under
@@ -279,7 +304,7 @@ export function permissionsFor(
       throw new Error('permissionsFor: "remote-manager" requires opts.remoteManager ({instanceId, owner} of the authorized manager lifecycle)');
     return remoteManagerPermissions(space, pr, opts.remoteManager);
   }
-  if (profile === "space-quiescence-reader") return spaceQuiescenceReaderGrants(space, pr.connId);
+  if (profile === "space-quiescence-reader") return spaceQuiescenceReaderGrants(space, pr.connId, opts.pluginChannelsEnabled);
   if (profile === "issuer") return issuerPermissions(space, pr);
   if (profile === "registry-reader") return registryReaderPermissions(space, pr);
   if (profile === "run-admitter") {
@@ -331,7 +356,7 @@ export function permissionsFor(
     return restoreProfilePermissions(space, pr.connId, opts.restore);
   }
   if (profile === "operator") return operatorPermissions(space, pr); // human-CLI client (send/dm/ask)
-  if (profile === "probe") return probePermissions(pr); // connect-only liveness/auth preflight
+  if (profile === "probe") return probePermissions(pr, opts.pluginChannelsEnabled); // connect-only liveness/auth preflight
   if (profile === "channel-writer") return channelWriterPermissions(space, pr); // channel-registry writes
   if (profile === "channel-purger") return channelPurgerPermissions(space, pr); // channel-writer + CHAT purge
   if (profile === "teardown") return teardownPermissions(space, pr, opts.transferStreams ?? []); // space-wide STREAM.DELETE holder
@@ -497,10 +522,12 @@ export function permissionsFor(
   const chatHistD = chatHistDurable(pr.owner, pr.actor, uid), dmD = dmDurable(pr.owner, pr.actor, uid);
   const DLV = dlvStream(space), dlvD = dlvDurable(pr.owner, pr.actor, uid); // Plane-3 per-member delivery (bind-only when channel-readable)
   const roles = taskRoles(opts.role, opts.capabilities);
+  const mode = opts.pluginChannelsEnabled ? "isolated" : "legacy";
+  const readRoutes = allowSubscribe.map(channel => channelRoute(space, "*", "*", channel, mode));
   const pubAllow = [
     // peer publish — owner+actor identity + channel scope, built from the real builders. Default-deny:
     // ONLY the declared allowPublish channels (none by default) get a chat-publish grant.
-    ...allowPublish.map((ch) => chatSubject(space, pr.owner, pr.actor, ch)),
+    ...allowPublish.map((ch) => channelRoute(space, pr.owner, pr.actor, ch, mode).subject),
     unicastSubject(space, "*", "*", pr.owner, pr.actor), // inst.*.*.<o>.<a> — DM any instance, as me
     anycastSubject(space, "*", pr.owner, pr.actor), //  svc.*.<o>.<a>   — anycast any role, as me
     // Self stop/despawn rides the v0.4 ep baseline (`stop` self-mode) — the manager `ctl` rail is
@@ -544,7 +571,7 @@ export function permissionsFor(
     // old unfiltered DIRECT.GET.<CHAT> (which could fetch ANY message regardless of channel). The
     // name is the agent's own, so info/fetch/delete can't reach a peer's consumer. NO broad
     // CONSUMER.CREATE.<CHAT> / .> deny here: NATS deny beats allow, which would also kill these.
-    ...allowSubscribe.map((ch) => `$JS.API.CONSUMER.CREATE.${CHAT}.${chatHistD}.${chatSubject(space, "*", "*", ch)}`),
+    ...channelHistoryRows(chatHistD, readRoutes),
     `$JS.API.CONSUMER.INFO.${CHAT}.${chatHistD}`,
     `$JS.API.CONSUMER.MSG.NEXT.${CHAT}.${chatHistD}`,
     `$JS.API.CONSUMER.DELETE.${CHAT}.${chatHistD}`,
@@ -671,6 +698,7 @@ export function permissionsFor(
     for (const p of rows.pub) if (!pubAllow.includes(p)) pubAllow.push(p);
     for (const s of rows.sub) if (!epSub.includes(s)) epSub.push(s);
   }
+  addArtifactsCapabilityRows(space, opts, epCaller, pubAllow, epSub);
   if (opts.capabilities?.includes("admin"))
     // The admin capability grants the admin instrument set on the ep rails, the set a
     // `control-caller-admin` holds — the any-mode rows + the `manager.admin` family + the reads. In
@@ -716,7 +744,7 @@ export function permissionsFor(
   // with NO manager: join = nc.subscribe, broker-enforced per-subscribe, no consumer name to confine,
   // so an open ACL needs no enumeration. This sub.allow grant IS the live read path — there is no
   // per-instance chat durable; the durable backstop is Plane-3 (delivery-daemon fan-out → per-member DELIVER).
-  const subChat = allowSubscribe.map((ch) => chatSubject(space, "*", "*", ch));
+  const subChat = readRoutes.map(({ subject }) => subject);
   const payloadReads = eventPayloadReadSubjects(space, pr.owner, allowSubscribe);
   if (opts.eventPayloads !== false) pubAllow.push(eventPayloadSubject(space, pr.owner, pr.actor));
   const payloadReaders = Array.from({ length: HISTORY_READERS }, (_, i) => historyReaderConsumer(pr.readerId ?? pr.connId, i));

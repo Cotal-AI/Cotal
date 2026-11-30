@@ -21,14 +21,15 @@ import {
   type TelemetryLevel,
   type TelemetrySettings,
 } from "@cotal-ai/workspace";
+import { SERVICE_LOG_QUOTE } from "./lib/private-log.js";
 import { metadataPositionals } from "./lib/command-path.js";
 import { cliVersion, SeedWriterRefusal } from "./seed/paths.js";
 
 /**
  * Anonymous usage telemetry for the CLI: one small event per command, sent as the process exits, and
- * at `regular` one install event per UTC day. docs/telemetry.mdx lists every field. Nothing here
- * reads an argument value, a path or a name; the error text a failure carries at `regular` goes
- * through {@link scrubErrorText} first. Nothing here can change a command's outcome: every failure
+ * at `regular` one install event per UTC day. docs/telemetry.mdx lists every field. Error text
+ * at `regular` goes through {@link telemetryErrorText} to omit local diagnostics and mask private
+ * values before sending. Nothing here can change a command's outcome: every failure
  * is swallowed, and the send is bounded by {@link SEND_TIMEOUT_MS}.
  */
 
@@ -88,16 +89,49 @@ export function localDiagnostic<T extends Error>(error: T): T {
   return error;
 }
 
-export function telemetryErrorText(command: string, error: unknown): ErrorText {
+export function telemetryErrorText(command: string, error: unknown, flags: readonly string[] = [], subcommand: string | null = null): ErrorText {
+  // Restart and stack commands can wrap the original failure, but the quoted log line stays private.
+  if ((error instanceof Error ? error.message : String(error)).includes(SERVICE_LOG_QUOTE)) return { message: null, stack: null };
+  // A pinned input usage error can repeat the terminal text in the original command's retry.
+  if (command === "input" && flags.includes("--on") && isCommandFailure(error) && error.code === "USAGE_INVALID") return { message: null, stack: null };
   if (error instanceof Error && (localDiagnostics.has(error) || error instanceof SeedWriterRefusal || error.cause instanceof SeedWriterRefusal)) return { message: null, stack: null };
+  // A preferences validation or read error can include a path and text from the operator's file.
+  if (isCommandFailure(error) && error.target !== null && typeof error.target === "object" && "preferencesFile" in error.target) return { message: null, stack: null };
+  // Credential-file refusals name the local file, even after a command restates the connection error.
+  if (flags.includes("--creds") && (isConnectRefusal(error) || isCommandFailure(error)) && error.target !== null &&
+      typeof error.target === "object" && "path" in error.target && typeof error.target.path === "string") return { message: null, stack: null };
   // The connection error includes the stopped project's local restart instructions in its text.
   if (isConnectRefusal(error) && isWorkspaceTargetError(error.cause) && error.cause.code === "not-started") return { message: null, stack: null };
   // Help shows the requested topic and can suggest commands from local extensions.
   if (command === "help" && isCommandFailure(error) && error.code === "USAGE_INVALID") return { message: null, stack: null };
+  // A negative daemon lookup shows the whole local endpoint path to the operator.
+  if (command === "daemon" && isCommandFailure(error) && error.code === "TARGET_UNAVAILABLE" && error.native?.code === "NOT_RUNNING")
+    return { message: "no daemon answered at the selected local endpoint", stack: null };
+  // An occupied endpoint can disclose the full socket path and its owner's UID.
+  if (command === "daemon" && subcommand === "serve" && isCommandFailure(error) && error.code === "CONFLICT" && error.native?.code === "ALREADY_RUNNING")
+    return { message: "the selected daemon endpoint was already occupied", stack: null };
+  // A manager's negative attach lookup names the agent and the answering instance.
+  if (command === "attach" && isCommandFailure(error) && error.code === "TARGET_NOT_FOUND" && error.native?.code === "not-found") return { message: null, stack: null };
   // A spawn diagnostic can include native terminal output or the original launch arguments.
   if (command === "spawn" && isCommandFailure(error) && (error.native !== undefined
       || (error.code === "USAGE_INVALID" && error.message.includes("--on <instance>")))) return { message: null, stack: null };
-  if (error instanceof Error) return { message: scrubErrorText(error.message), stack: error.stack ? scrubStack(error.stack) : null };
+  // Unhosted or unreadable space status diagnostics name local spaces, hosted sets, and record paths.
+  if (command === "daemon" && subcommand === "status" && isCommandFailure(error) && ["NOT_REGISTERED", "NOT_REQUESTED", "ACCOUNT_DESIRED", "UNAVAILABLE"].includes(String(error.native?.code))) return { message: null, stack: null };
+  // A roster deadline can echo the selected Manager's full instance ID.
+  if (command === "ps" && isCommandFailure(error) && error.code === "TARGET_UNAVAILABLE" && error.native?.code === "deadline-exceeded" &&
+      error.target !== null && typeof error.target === "object" && "managerInstanceId" in error.target &&
+      typeof error.target.managerInstanceId === "string") return { message: "the selected manager did not answer the roster read", stack: null };
+  // A missing Manager pin names the requested instance, its space and any running instances.
+  if (isCommandFailure(error) && (error.code === "TARGET_NOT_FOUND" || error.code === "TARGET_UNAVAILABLE") &&
+      error.target !== null && typeof error.target === "object" && "requestedManagerInstance" in error.target &&
+      typeof error.target.requestedManagerInstance === "string") return { message: null, stack: null };
+  if (error instanceof Error) {
+    // The structured target knows the whole project path, including characters that stop a path regex.
+    const target = isConnectRefusal(error) || isCommandFailure(error) ? error.target : undefined;
+    const root = target !== null && typeof target === "object" && "root" in target ? target.root : undefined;
+    const message = typeof root === "string" && root.length > 0 ? error.message.replaceAll(root, "<path>") : error.message;
+    return { message: scrubErrorText(message), stack: error.stack ? scrubStack(error.stack) : null };
+  }
   return { message: scrubErrorText(String(error)), stack: null };
 }
 
@@ -186,7 +220,7 @@ export function recordTelemetryFailure(outcome: Outcome, code: ErrorCode | null,
 /** Record the error a command threw, once: the first one recorded is the original, and a wrapper
  *  the kernel builds from it afterwards does not replace it. */
 export function recordTelemetryError(error: unknown): void {
-  if (pending && !pending.error) pending.error = telemetryErrorText(pending.command, error);
+  if (pending && !pending.error) pending.error = telemetryErrorText(pending.command, error, pending.flags, pending.subcommand);
 }
 
 /**

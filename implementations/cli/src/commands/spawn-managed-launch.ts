@@ -169,6 +169,7 @@ export async function launchManagedPersona(
   // when `--name` is given it OVERRIDES the file's `name:` (foreground's `requested`), threaded
   // as the op's `identity` so it is never silently dropped in detached mode.
   let on = await managerPin(values, spawnRerun(values, positionals));
+  const pinAdvice = { canOmitPin: values.detach === true };
   // From a managed seat's own shell the launch is the SEAT's, as its `cotal_spawn` tool is: the
   // manager records the seat as the spawner, so the seat can stop the child it asked for (#718).
   // `--on` keeps the pin on that path too.
@@ -190,7 +191,7 @@ export async function launchManagedPersona(
     const probe = await resolveControlTarget(flags, "control-caller-privileged", on, { onRefusal: "throw" });
     const pin = on ?? probe.auth.managerInstanceId;
     if (pin !== undefined) {
-      if (!probe.auth.bearer) await refuseUnregisteredManager(probe.space, probe.server, probe.auth, pin);
+      if (!probe.auth.bearer) await refuseUnregisteredManager(probe.space, probe.server, probe.auth, pin, pinAdvice);
       on = pin;
       const selection = await managerSelection(values, pin, probe);
       if (selection.manager.host !== hostname()) {
@@ -224,7 +225,7 @@ export async function launchManagedPersona(
   }
   const live = on === undefined && !t.auth.bearer ? await refuseWithoutLiveManager(t.space, t.server, t.auth, { space: t.space, managerInstanceId: null, managerEpoch: null }, "launch an agent") : undefined;
   // A pin the registry does not list is refused at once; only a registered manager is waited on.
-  if (on !== undefined && !t.auth.bearer) await refuseUnregisteredManager(t.space, t.server, t.auth, on);
+  if (on !== undefined && !t.auth.bearer) await refuseUnregisteredManager(t.space, t.server, t.auth, on, pinAdvice);
   if (values.runtime !== undefined) await refuseRuntimeHere(values.runtime.trim(), t, on ?? t.auth.managerInstanceId, live);
   migrateProjectTrust();
   const { ref, from: personaFrom } = spawnPersona(values.config, positionals, { space: t.space, preferences: cachedPreferences() });
@@ -451,17 +452,18 @@ async function reportStarting(start: { name: string; managerInstanceId: string; 
 export async function reportAlreadyRunning(running: AgentAlreadyRunning, values: { detach?: boolean; creds?: string; json?: boolean; plain?: boolean; server?: string }, space: string, server: string | undefined): Promise<void> {
   const where = running.manager;
   const explicitServer = values.server === undefined ? undefined : brokerAddressForDisplay(values.server);
-  const attach = where ? `${onRerun(`${displayCmd()} attach`, { space, server: explicitServer }, [running.agent])} --on ${shellWord(where.selector)}` : null;
+  const attach = where && !running.asleep ? `${onRerun(`${displayCmd()} attach`, { space, server: explicitServer }, [running.agent])} --on ${shellWord(where.selector)}` : null;
   const presentation = presentationOf(values);
-  const now = where !== null && !values.detach && presentation !== "json" && canPrompt();
+  const now = attach !== null && !values.detach && presentation !== "json" && canPrompt();
   const place = where ? `on ${where.selector}${where.host && where.host !== where.selector ? ` (${where.host})` : ""}` : "on the mesh, not on a manager of yours";
   writeResult(presentation, {
     command: "spawn",
     target: { space, agent: running.agent, managerInstanceId: where?.instanceId ?? null },
+    // Keep the existing machine-readable no-op kind for both ways a name stays occupied.
     result: { kind: "already-running", name: running.agent, managerInstanceId: where?.instanceId ?? null, host: where?.host ?? null, attach },
     noOp: true,
-  }, (r) => ({ sections: [{ title: "Already running", blocks: [{ kind: "lines", lines: [
-    `${r.name} is already running ${place}; nothing new was launched.`,
+  }, (r) => ({ sections: [{ title: running.asleep ? "Name occupied" : "Already running", blocks: [{ kind: "lines", lines: [
+    running.asleep ? `${r.name} is asleep and still holds its name; nothing new was launched.` : `${r.name} is already running ${place}; nothing new was launched.`,
     { text: now ? "Attaching to it now." : r.attach ? `Attach to it: ${codeSpan(r.attach)}` : "To start a second agent, pick another name with --name <other>.", tone: "hint" },
   ] }] }] }));
   if (!now) return;

@@ -163,7 +163,7 @@ try {
   });
   const msgBody = async () => ({ kind: "msg", channel: "review", text: "hello" });
   const outcome = (p: OperatorPoster, body: () => Promise<unknown> = msgBody) =>
-    sendAsOperator({ mode: "participant" }, p, () => true, body).then((r) => r as { status: number; body: Record<string, unknown> }, (e: unknown) => ({ thrown: e }));
+    sendAsOperator({ mode: "participant" }, p, () => undefined, body).then((r) => r as { status: number; body: Record<string, unknown> }, (e: unknown) => ({ thrown: e }));
 
   const expired = await outcome(poster({ expired: () => true }));
   ok("1.1 an expired operator credential refuses the post with 403 and POST_OFF_EXPIRED, before the poster starts",
@@ -183,6 +183,15 @@ try {
   const early = await outcome(poster({}), async () => ({ kind: "msg", channel: "review.*", text: "hello" }));
   ok("1.4 a refused request never starts the poster, so the operator does not join the roster for a post that did not go out",
     "thrown" in early && early.thrown instanceof BadRequest && ensured === 0, { early: "thrown" in early ? String(early.thrown) : early, ensured });
+  const sleeper = { card: { id: "local.sleeper", name: "sleeper", kind: "agent" }, status: "asleep", ts: Date.now() } as const;
+  const sleeperDm = await sendAsOperator({ mode: "participant" }, poster({ ensure: async () => ({
+    card: { id: "local.operator" },
+    unicastAttributed: async () => ({ msg: { id: "dm-1" }, ack: { seq: 7 } }),
+  }) as unknown as InstanceType<typeof CotalEndpoint> }), (id) => id === sleeper.card.id ? sleeper : undefined,
+  async () => ({ kind: "dm", to: sleeper.card.id, text: "hello" }));
+  ok("1.6 the dashboard's stored DM receipt warns about unconfirmed delivery to a sleeper",
+    sleeperDm.status === 200 && "ok" in sleeperDm.body && sleeperDm.body.seq === 7 &&
+      sleeperDm.body.warning === "The recipient is asleep. Delivery is not confirmed.", sleeperDm);
 
   // ---- 2. an open mesh ---------------------------------------------------------------------------
   console.log("2. an open mesh");

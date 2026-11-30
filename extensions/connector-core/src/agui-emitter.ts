@@ -26,6 +26,8 @@ import {
   runError,
   runFinished,
   parseAguiFrame,
+  payloadToolView,
+  withoutToolView,
   type AguiEvent,
   type AguiFrame,
   type CotalMeta,
@@ -615,7 +617,7 @@ export class AguiEmitter<T> {
         if (event.type === AGUI_EVENT_TYPE.TOOL_CALL_START) payloadCalls[event.toolCallId] = !isCotalPayloadExcludedTool(event.toolCallName);
         if (event.type === AGUI_EVENT_TYPE.TOOL_CALL_ARGS || event.type === AGUI_EVENT_TYPE.TOOL_CALL_RESULT) {
           if (payloadCalls[event.toolCallId] === undefined) throw new Error(`tool payload ${event.toolCallId} has no persisted start classification`);
-          if (payloadCalls[event.toolCallId] && this.payloadFrontier) payloadEvents.push(event);
+          if (payloadCalls[event.toolCallId] && this.payloadFrontier) payloadEvents.push(payloadToolView(event));
           if (event.type === AGUI_EVENT_TYPE.TOOL_CALL_RESULT) delete payloadCalls[event.toolCallId];
         }
       }
@@ -1077,15 +1079,22 @@ export class AguiEmitter<T> {
     });
   }
 
-  /** Preserve whole payloads or replace the whole value with a digest-bearing cut marker. */
+  /**
+   * Preserve whole payloads or replace the whole value with a digest-bearing cut marker. The
+   * arguments and a call's view share one budget, the frame's. A frame that does not fit first
+   * loses its views, which repeat what the arguments say. If it still does not fit, every value is
+   * cut and no view comes back, so a view never sits beside cut arguments and never keeps a frame
+   * off the rail. Runs before the frame is frozen, so a replay publishes what was cut here.
+   */
   private preparePayload(frame: AguiFrame, events: AguiEvent[]) {
     const frontier = this.payloadFrontier;
     const limit = this.payloadLimit;
     if (!frontier || limit === undefined) throw new Error("sibling payload rail is unavailable");
     const sibling = { ...frame, events };
     const measure = () => this.ep.encodedSize({ channel: this.channel, parts: [sibling as unknown as Part], id: SIZING_ID, expectedLastSubjectSeq: SIZING_EXPECTATION });
+    if (measure() > limit) sibling.events = events.map(withoutToolView);
     if (measure() > limit) {
-      sibling.events = events.map(event => {
+      sibling.events = sibling.events.map(event => {
         if (event.type !== AGUI_EVENT_TYPE.TOOL_CALL_ARGS && event.type !== AGUI_EVENT_TYPE.TOOL_CALL_RESULT) return event;
         const field = event.type === AGUI_EVENT_TYPE.TOOL_CALL_ARGS ? "delta" : "content";
         const content = String((event as unknown as Record<string, unknown>)[field]);

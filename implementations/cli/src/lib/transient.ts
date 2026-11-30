@@ -1,9 +1,11 @@
-import { CotalEndpoint, DEV_OWNER, channelBucket, chatStream, credsClaims, dmStream, isPublishPermissionDenied, mintCreds, newIdentity, presenceBucket, subjectMatches, taskStream } from "@cotal-ai/core";
+import { CotalEndpoint, DEV_OWNER, channelBucket, chatStream, credsClaims, dialerFor, dmStream, isPublishPermissionDenied, isStreamNotFound, mintCreds, newIdentity, presenceBucket, standaloneConnectOpts, subjectMatches, taskStream } from "@cotal-ai/core";
 import { CommandFailure, endpointAuth, type Connection } from "@cotal-ai/workspace";
+import { jetstreamManager } from "@nats-io/jetstream";
+import type { NatsConnection } from "@nats-io/transport-node";
 import { c } from "../ui.js";
 import { connectOrExit, connectOrThrow } from "./connect.js";
-import { brokerStoreWrite, storeWriteRepair } from "./broker-store-health.js";
-import { streamGone, streamsAbsent } from "./space-streams.js";
+import { brokerStoreWrite, storeWriteRepair, storeWriteRestart } from "./broker-store-health.js";
+import { streamsAbsent } from "./space-streams.js";
 import { DIAL_TIMEOUT_MS, DialNotAdmitted, dialWithRetry, notAdmittedRefusal } from "@cotal-ai/workspace/control";
 
 /**
@@ -47,33 +49,29 @@ function noResponders(e: unknown): boolean {
   return e instanceof Error && e.name === "JetStreamStatusError" && String((e as { code?: unknown }).code) === "503";
 }
 
-/** Whether `name` is gone, asked over a connection of its own that reads nothing else: an endpoint
- *  whose start failed keeps no connection to ask on. A sender may not read a stream's info. The
- *  chat stream's info is an observer's read. The DM and task streams are not: an observer has no
- *  info grant on either, so those are read with the provisioner, which may check that the stream
- *  exists and holds no message-body read and no delete. Without trust material the connection's
- *  own credential asks. A connection that cannot start or ask answers no. */
-export async function streamGoneAt(conn: Connection, name: string): Promise<boolean> {
-  let probe: CotalEndpoint | undefined;
+/** Read the destination stream on a separate connection, even if the original endpoint failed to
+ *  start. Use the existing observer grant for chat and the existing provisioner grant for DM and
+ *  task stream info. Without trust material the connection's own credential asks. An unread stream
+ *  is neither evidence of absence nor evidence that the operator disabled publish acknowledgements. */
+export async function streamStateAt(conn: Connection, name: string): Promise<"present" | "no-publish-ack" | "missing" | "unread"> {
+  let probe: NatsConnection | undefined;
   try {
-    const id = newIdentity();
     const profile = name === dmStream(conn.space) || name === taskStream(conn.space) ? "provisioner" : "observer";
-    const auth = conn.auth ? { creds: await mintCreds(conn.auth, id, profile), ...(conn.tls ? { tls: true } : {}) } : endpointAuth(conn);
-    probe = new CotalEndpoint({ space: conn.space, servers: conn.server, ...auth, channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false, card: { ...(conn.auth ? { id: id.id } : {}), name: "stream-probe", kind: "endpoint" } });
-    probe.on("error", () => {});
-    probe.on("warning", () => {});
-    await probe.start();
-    return await streamGone(probe, name);
-  } catch {
-    return false;
+    const auth = conn.auth ? { creds: await mintCreds(conn.auth, newIdentity(), profile) } : endpointAuth(conn);
+    probe = await dialerFor(conn.server)({ servers: conn.server, ...standaloneConnectOpts({ ...auth, tls: conn.tls === true }), reconnect: false, timeout: DIAL_TIMEOUT_MS });
+    const { config } = await (await jetstreamManager(probe)).streams.info(name);
+    if (config?.name !== name) return "unread";
+    return config.no_ack === true ? "no-publish-ack" : "present";
+  } catch (e) {
+    return isStreamNotFound(e) ? "missing" : "unread";
   } finally {
-    await probe?.stop().catch(() => {});
+    await probe?.close().catch(() => {});
   }
 }
 
-/** Whether the chat stream of `conn`'s space is gone. Same read as {@link streamGoneAt}. */
+/** Whether the chat stream of `conn`'s space is confirmed missing. */
 async function chatStreamGoneAt(conn: Connection): Promise<boolean> {
-  return streamGoneAt(conn, chatStream(conn.space));
+  return (await streamStateAt(conn, chatStream(conn.space))) === "missing";
 }
 
 /** The refusal for a space whose broker answered no read of it while its chat stream was not found
@@ -84,7 +82,7 @@ function jetStreamUnanswered(conn: Connection): CommandFailure {
   if (failed?.state === "write-failed")
     return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the broker of ${conn.space} has answered no JetStream request since it logged a store write failure at ${failed.at}: ${failed.cause}${failed.path ? ` (${failed.path})` : ""}; nats-server stops JetStream after such a write and keeps the streams and their history in its store`, {
       target: { space: conn.space },
-      remedy: `${storeWriteRepair(failed, conn.root, conn.space)}, then restart the broker with \`cotal down --yes\` and \`cotal up\` in ${conn.root}, which keeps the history`,
+      remedy: `${storeWriteRepair(failed, conn.root, conn.space)}, then restart the broker with \`cotal down --yes\` and \`${storeWriteRestart(conn.root, conn.space, conn.server)}\` in ${conn.root}, which keeps the history`,
     });
   return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the broker of ${conn.space} answered no JetStream read, and the space's streams were not found missing`, { target: { space: conn.space }, remedy: "run `cotal status`, which names a store write failure its broker logged on this machine" });
 }
@@ -104,7 +102,7 @@ export async function openTransient(
   values: ConnectValues,
   name: string,
   opts: { throwOnRefusal?: boolean; senderActor?: string; watch?: boolean; presenceOnly?: boolean; report?: (level: "error" | "warning", e: Error) => void } = {},
-): Promise<{ ep: CotalEndpoint; space: string; connection: Connection }> {
+): Promise<{ ep: CotalEndpoint; space: string; connection: Connection; readOnce: boolean }> {
   const conn = opts.throwOnRefusal ? await connectOrThrow(values, "operator", { operatorActor: opts.senderActor }) : await resolveConnect(values);
   // Match the principal just minted by this connection's account signer, never a launch identity.
   // Raw credentials and user-mode retain their existing path.
@@ -172,7 +170,7 @@ export async function openTransient(
     if (once && noResponders(e)) throw await chatStreamGoneAt(conn) ? streamsAbsent(conn) : jetStreamUnanswered(conn);
     throw e;
   }
-  return { ep, space: conn.space, connection: conn };
+  return { ep, space: conn.space, connection: conn, readOnce: once };
 }
 
 /** A failure after the transient endpoint's connection opened, which is not a refused or timed-out

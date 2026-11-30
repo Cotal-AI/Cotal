@@ -38,6 +38,10 @@ import {
 } from "@cotal-ai/connector-core";
 import type { PresenceCondition, PresenceConditionCode } from "@cotal-ai/core";
 import { createCodeMode, type NestedCall, type StartedCall } from "./agui-nested.js";
+import { codexToolView } from "./tool-views.js";
+
+/** `cotal` carrying a tool call's view, or nothing when it has none. */
+const viewMeta = (view: ReturnType<typeof codexToolView>) => (view ? { cotal: { view } } : {});
 
 /** One rollout line. `payload` is `unknown` on purpose: it crosses in from a file this process did
  *  not write, so every field is checked at the point it is read rather than trusted by its type. */
@@ -195,7 +199,7 @@ function resultEvents(toolCallId: string, payload: Record<string, unknown>, isEr
 function startEvents(call: StartedCall, ts: number): AguiEvent[] {
   return [
     toolCallStart({ toolCallId: call.id, toolCallName: call.name, timestamp: ts }),
-    toolCallArgs({ toolCallId: call.id, delta: JSON.stringify(call.args), timestamp: ts }),
+    toolCallArgs({ toolCallId: call.id, delta: JSON.stringify(call.args), timestamp: ts, ...viewMeta(codexToolView(call.name, call.args)) }),
     toolCallEnd({ toolCallId: call.id, timestamp: ts }),
   ];
 }
@@ -419,7 +423,7 @@ export function createCodexMapper(opts: { threadId: string; mintRunId: () => str
         runId,
         events: [
           toolCallStart({ toolCallId, toolCallName, timestamp: ts }),
-          ...(args.length > 0 ? [toolCallArgs({ toolCallId, delta: args, timestamp: ts })] : []),
+          ...(args.length > 0 ? [toolCallArgs({ toolCallId, delta: args, timestamp: ts, ...viewMeta(codexToolView(toolCallName, args)) })] : []),
           toolCallEnd({ toolCallId, timestamp: ts }),
         ],
       };

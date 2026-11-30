@@ -83,7 +83,7 @@ On POSIX, if you own the regular file and it lacks owner read permission, the re
 `chmod u+r <path>` and a retry. The CLI does not change the file's permissions.
 If an explicit persona path runs through a file where a directory is needed, foreground spawn and
 its preview name the blocking component. The launch exits 1 and the preview refuses with
-`TARGET_NOT_FOUND` (exit 2). Pass the correct persona file path with `--file`.
+`TARGET_NOT_FOUND` (exit 2). Pass the correct persona file path with `--file`. Regular telemetry records `TARGET_NOT_FOUND` for both refusals and omits their diagnostic text and stack.
 If a named persona is a symbolic link with a missing target, both commands name the link and its target.
 Restore the target, or move the link aside and put a regular persona file in its place.
 A persona path with a symbolic-link loop also refuses with `SCHEMA_INVALID`, naming the path.
@@ -275,6 +275,8 @@ this terminal reads the catalog from the application for that check, and only af
 own launch check accepts the variant, so a level the connector rejects gets the preview's refusal and
 starts nothing.
 A managed launch is checked by its manager, against the catalog it read last.
+The managed preview shows the requested model override without checking whether the manager can use it.
+To launch without an override, omit `--model` and its value. An empty value is refused.
 A managed preview warns about an unknown local harness and reports `not-checked`, since the
 selected manager checks its own connectors at launch. On an open or static space, a managed
 preview refuses a `--on` value that cannot be a manager instance id with `USAGE_INVALID`
@@ -502,6 +504,8 @@ cotal models [--json | --plain] [-H | --harness <connector>] [--refresh] [--on <
 | `--json` / `-j` | off | One JSON document: `result.items` holds each catalog as returned; the requested manager ID, answering ID and answering epoch are separate, and `result.notAskedManagerInstanceIds` lists the live managers an unpinned read did not ask, or is `null` when no registry was read |
 | `--plain` | off | The same report without color |
 
+If the manager ID is malformed, the suggested retry keeps the application filter, refresh request and output format. The launch-defaults command in the report reads preferences for the space whose catalog you viewed. In a plain report, it and the catalog follow-up commands keep `--plain`.
+
 Asks the selected manager for each application's model catalog for connectors that expose one: model
 ids, their variants and modes, each model's default variant, and the model the application runs by
 default, marked `(default)`. A mode reads as `--mode` takes it, such as `fast=true|false (default false)`.
@@ -522,8 +526,8 @@ A connector without a catalog says so with `supported: false`, and one whose ins
 catalog it can list gives the reason in `unavailable`; neither is a failed read. A read that lists
 no model a seat could run is a failed read, such as a logged-out Claude Code, a pi without provider
 credentials or an OpenCode 2.x that lists no models. A connector whose catalog could not be
-read, or that the manager could not load, makes an all-catalog read `partial` (exit 4) with one `MODEL_CATALOG_UNREADABLE` warning naming its cause. When `--harness` names that one catalog, the read fails instead (exit 5, `OPERATION_FAILED`) with the connector's reason. The
-screen points to that warning without repeating it inline. The remedy is to correct the stated
+read, or that the manager could not load, makes an all-catalog read `partial` (exit 4) with one `MODEL_CATALOG_UNREADABLE` warning naming its cause. When `--harness` names an application whose connector fails to load or whose catalog read throws, the command exits 5 (`OPERATION_FAILED`) with the cause. An application absent from the Manager's install returns `TARGET_NOT_FOUND` (exit 2).
+For a partial read, the screen points to the warning without repeating it inline. The remedy is to correct the stated
 cause before retrying; a refresh cannot repair missing connector configuration. A manager-level
 refusal is reported separately. When the space's service registry lists no live manager, an
 unpinned operator `models` refuses `TARGET_UNAVAILABLE` (exit 2) at once, as `ps` does, and names
@@ -673,8 +677,10 @@ validation is refused with `SCHEMA_INVALID` and the reason, keeping the draft an
 so the edit is not lost. The retry command keeps any explicit `--space` or `--server` flags
 and the requested `--json` or `--plain` output.
 An editor that exits non-zero, as vim's `:cq` does, cancels the edit. This includes statuses 126 and
-127 from an editor run directly by path. The CLI exits 0 with a `USER_CANCELLED` warning, saves
-nothing, and keeps and names a draft the editor changed.
+127 from an editor run directly by path or from a shell command that changed the draft. The CLI
+exits 0 with a `USER_CANCELLED` warning and names the changed draft so you can recover it.
+If the CLI cannot read the draft, it leaves the private folder in place. If the editor moved the
+file, check its save location. In either case the catalog definition stays unchanged.
 An editor ended by a signal fails with `OPERATION_FAILED` and keeps the draft. A SIGINT, SIGTERM or
 SIGHUP that reaches the CLI while the editor is open is passed to the editor, and the CLI waits for
 it to exit. SIGTERM and SIGHUP then stop the edit, as does a Ctrl-C that ends the editor: nothing is
@@ -759,7 +765,7 @@ launched under a different display name.
 `persona --on <full-manager-instance>` lists that manager's authorized catalog.
 `persona show <name> --on <id>` reads a card only when its native ownership policy allows it.
 A name-only row does not grant access to its instructions or permission to redefine it.
-These operations never substitute the local catalog or another manager.
+These operations never substitute the local catalog or another manager. If the manager ID is malformed, the suggested read keeps the original space, broker and output format.
 
 `persona create <name> --on <id>` accepts one of `--file`, `--prompt` or `--from`.
 Use `--file -` to read a complete persona card from standard input, or `--from -` to read

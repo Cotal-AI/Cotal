@@ -20,7 +20,7 @@
  *
  * The route's 26 security cells, numbered the same in `pnpm smoke:principal-route` (cell 24 needs a
  * registry-authorized serve grant and runs in `pnpm smoke:ep-serve`), a serve and call round trip,
- * cell 27, a malformed nonce; cell 37, a cast; cells 40 and 41, a deadline over 30 s; cell 28, a stored frame a Direct Get delivers on the caller's sentinel;
+ * cell 27, a malformed nonce; cell 37, a cast; cells 40 and 41, a deadline over 30 s; cell 42, a request over the connection's max_payload; cell 28, a stored frame a Direct Get delivers on the caller's sentinel;
  * cell 29, a reply under another head that arrives first; cell 30, stopping the endpoint while a
  * handler runs and while `ready` waits; cells 31 and 32, `seq` across serves and endpoint objects of
  * one runtime, and a second server for one lifecycle in a process; cell 33, stop waits for a handler
@@ -44,8 +44,8 @@ import { encodeUser, fmtCreds } from "@nats-io/jwt";
 import { createUser, fromPublic, fromSeed } from "@nats-io/nkeys";
 import { SignJWT, generateKeyPair, type CryptoKey } from "jose";
 import {
-  AGENT_CLUSTER, AGENT_CONTRACTS, AGENT_ENDPOINT, AGENT_PROMPT_DIGEST_DETAIL, AGENT_PROMPT_STATE_DETAIL, CotalEndpoint, EpEnvelopeError, ContractInvalidError,
-  agentClusterArtifacts, agentPromptDigest, buildClusterDocument, canonicalJson, compileContract, createSpaceAuth, epPrincipalGrantRows,
+  AGENT_CLUSTER, AGENT_CONTRACTS, AGENT_ENDPOINT, AGENT_PROMPT_DIGEST_DETAIL, AGENT_PROMPT_STATE_DETAIL, CotalEndpoint, EpEnvelopeError, ContractInvalidError, EP_REQUEST_SIZE,
+  agentClusterArtifacts, agentPromptDigest, buildClusterDocument, canonicalJson, compileContract, createSpaceAuth, epPrincipalGrantRows, requestSizeFrom,
   epPrincipalNoRespondersSubject, epPrincipalReplySubject, epPrincipalRequestSubject, epServeGrantRows, isReachable, mintCreds, mintLifecycleUid,
   newIdentity, parseClusterDocument, permissionsFor, presenceBucket, presenceKeySubject, processRuntime, provisionAgentDurables, serverConfig, setupSpaceStreams, spacePrefix,
   type AgentPrompt, type DescribeAnswer, type EndpointReply, type EpPrincipal, type EpPrincipalCommandDef, type PrincipalServe,
@@ -555,6 +555,30 @@ try {
     check("cell 41: callPrincipal with deadlineMs 30001 throws bad-request, not-executed, and publishes no request",
       !refusedLong.ok && codeOf(refusedLong.error) === "bad-request/not-executed" && published === 0,
       { published, got: refusedLong.ok ? refusedLong.value : codeOf(refusedLong.error) });
+
+    // cell 42: a request over the connection's max_payload is refused before the publish and before
+    // the reply read opens, with the size and this connection's limit; one that fits goes out.
+    const limit = webNc.info!.max_payload;
+    const subscribe = webNc.subscribe.bind(webNc);
+    let opened = 0;
+    published = 0;
+    webNc.publish = (subject, ...rest) => { if (subject.startsWith(`${P}.ep.prin.`)) published++; return publish(subject, ...rest); };
+    webNc.subscribe = (subject, ...rest) => { if (subject.startsWith(`${P}.ep.prin-reply.`)) opened++; return subscribe(subject, ...rest); };
+    const image = (chars: number) => ({ text: "", images: [{ mimeType: "image/png", data: "A".repeat(chars) }] });
+    const tooBig = await settle(call(webEp, coderAt, "turn", "owner", image(limit)));
+    const sizeDetail = tooBig.ok ? undefined : requestSizeFrom(tooBig.error);
+    check("cell 42: a turn over the connection's max_payload throws resource-exhausted, not-executed, with no publish and no reply read",
+      !tooBig.ok && codeOf(tooBig.error) === "resource-exhausted/not-executed" && published === 0 && opened === 0,
+      { published, opened, got: tooBig.ok ? tooBig.value : codeOf(tooBig.error) });
+    check("cell 42: the refusal names the command, the request's bytes and this connection's max_payload",
+      sizeDetail?.kind === EP_REQUEST_SIZE && sizeDetail.endpoint === AGENT_ENDPOINT && sizeDetail.command === "turn" && sizeDetail.limit === limit && sizeDetail.bytes > limit,
+      sizeDetail);
+    const fits = await settle(call(webEp, coderAt, "turn", "owner", image(limit - 2048)));
+    webNc.publish = publish;
+    webNc.subscribe = subscribe;
+    check("cell 42 control: a turn that fits is published and answered by the agent",
+      fits.ok && !fits.value.ok && fits.value.error.code === "unimplemented" && published === 1 && opened === 1,
+      { published, opened, got: fits.ok ? fits.value : codeOf(fits.error) });
   }
 
   // ── cell 10: the agent publishes a reply under another principal's head ──

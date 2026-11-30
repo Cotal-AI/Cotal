@@ -89,7 +89,7 @@ try {
     const f = fixture("permission-denied");
     mkdirSync(join(cache(f.codex), "0.1.0"), { recursive: true });
     writeFileSync(join(bin, "codex"), "not executable", { mode: 0o600 });
-    try { await assert.rejects(async () => refresh(), /codex plugin list could not run/); }
+    try { await assert.rejects(async () => refresh(), /codex plugin list --marketplace cotal-mesh could not run/); }
     finally { rmSync(join(bin, "codex")); }
   });
   await check("CODEX_HOME selects the native cache instead of the default home", async () => {
@@ -119,9 +119,9 @@ const market = ${JSON.stringify(market)};
 const cacheRoot = ${JSON.stringify(cache(f.codex))};
 const args = process.argv.slice(2).join(" ");
 appendFileSync(${JSON.stringify(calls)}, args + "\\n");
-if (args === "plugin list") {
+if (args === "plugin list --marketplace cotal-mesh") {
   const versions = readdirSync(cacheRoot).sort();
-  if (versions.length) console.log("cotal@cotal-mesh  disabled, installed  " + versions.at(-1));
+  if (versions.length) console.log("cotal@cotal-mesh  installed, disabled  " + versions.at(-1));
 } else if (args === "plugin marketplace list") {
   console.log("cotal-mesh");
 } else if (args === "plugin marketplace list --json") {
@@ -139,7 +139,10 @@ if (args === "plugin list") {
   writeFileSync(cache + "/.mcp.json", "{}");
   writeFileSync(config + ".tmp", readFileSync(config, "utf8").replace("# stale\\n", ""), { mode: 0o600 });
   renameSync(config + ".tmp", config);
-} else process.exit(1);
+} else {
+  console.error("Unexpected Codex command: " + args);
+  process.exit(1);
+}
 `, { mode: 0o755 });
     try {
       const cotal = [process.execPath, join(ROOT, "cotal.js")];
@@ -178,7 +181,9 @@ if (args === "plugin list") {
       assert.notEqual(current, version);
       assert.equal(existsSync(join(cache(f.codex), version)), false);
       assert.deepEqual(readFileSync(join(cache(f.codex), current, ".codex-plugin/plugin.json")), readFileSync(manifest));
-      assert.deepEqual(readFileSync(calls, "utf8").trim().split("\n"), ["plugin list", "plugin marketplace list --json", "plugin list"]);
+      assert.deepEqual(readFileSync(calls, "utf8").trim().split("\n"), [
+        "plugin list --marketplace cotal-mesh", "plugin marketplace list --json", "plugin list --marketplace cotal-mesh",
+      ]);
       assert.equal(statSync(config).mode & 0o777, 0o444);
       assert.equal(readFileSync(config, "utf8"), disabledConfig);
 
@@ -271,9 +276,16 @@ if (args === "plugin list") {
           rmSync(market, { force: true });
         }
         writeFileSync(market, "not a directory\n", { mode: 0o644 });
+        const blockedMode = statSync(market).mode;
+        const callsBeforeBlock = readFileSync(calls);
         try {
-          await assert.rejects(async () => codexSetupProvider.refresh!.run(changed), { code: "EEXIST" });
-          await assert.rejects(async () => codexSetupProvider.connector!.run({ cotal }), { code: "EEXIST" });
+          await assert.rejects(async () => codexSetupProvider.refresh!.run(changed),
+            new Error(`${market} is not a directory. Move that entry aside to an unused path, then run \`cotal update\` again.`));
+          await assert.rejects(async () => codexSetupProvider.connector!.run({ cotal }),
+            new Error(`${market} is not a directory. Move that entry aside to an unused path, then run \`cotal setup\` again.`));
+          assert.equal(readFileSync(market, "utf8"), "not a directory\n");
+          assert.equal(statSync(market).mode, blockedMode);
+          assert.deepEqual(readFileSync(calls), callsBeforeBlock);
         } finally {
           rmSync(market, { force: true });
           renameSync(marketBackup, market);
@@ -287,6 +299,7 @@ if (args === "plugin list") {
   if (process.platform !== "win32") {
     process.env.PATH = before.PATH;
     const codex = (...args: string[]) => spawnSync("codex", args, { encoding: "utf8", timeout: 60_000 });
+    const list = () => codex("plugin", "list", "--marketplace", "cotal-mesh");
     if (codex("--version").status === 0) await check("native Codex keeps a read-only marketplace or cache and refreshes after write access returns", async () => {
       const f = fixture("native");
       const cotal = [process.execPath, join(ROOT, "cotal.js")];
@@ -295,7 +308,7 @@ if (args === "plugin list") {
       chmodSync(config, 0o444);
       const original = readFileSync(config);
       const inode = statSync(config).ino;
-      const beforeRefresh = codex("plugin", "list");
+      const beforeRefresh = list();
       assert.equal(beforeRefresh.status, 0, beforeRefresh.stderr);
       const changed = [process.execPath, join(ROOT, "updated-cotal.js")];
       const marketDir = join(process.env.COTAL_HOME!, "codex-plugin");
@@ -334,14 +347,14 @@ if (args === "plugin list") {
         assert.ok(deferred.includes(`cotal@cotal-mesh remains at ${oldVersion}`), deferred);
         assert.equal(statSync(cacheDir).mode & 0o777, 0o500);
         assert.deepEqual(readdirSync(cacheDir), [oldVersion]);
-        assert.equal(codex("plugin", "list").stdout, beforeRefresh.stdout);
+        assert.equal(list().stdout, beforeRefresh.stdout);
         assert.deepEqual(readFileSync(config), original);
       } finally {
         chmodSync(cacheDir, 0o700);
       }
       chmodSync(config, 0o444);
       await codexSetupProvider.refresh!.run({ cotal: changed });
-      const afterRefresh = codex("plugin", "list");
+      const afterRefresh = list();
       assert.equal(afterRefresh.status, 0, afterRefresh.stderr);
       const manifest = join(process.env.COTAL_HOME!, "codex-plugin/plugins/cotal/.codex-plugin/plugin.json");
       const { version } = JSON.parse(readFileSync(manifest, "utf8")) as { version: string };
@@ -371,7 +384,7 @@ if (args === "plugin list") {
         const missing = join(f.root, "not the Cotal marketplace");
         renameSync(original, missing);
 
-        const broken = codex("plugin", "list");
+        const broken = list();
         assert.notEqual(broken.status, 0);
         assert.match(broken.stderr, /marketplace root does not contain a supported manifest/);
         assert.match(await refresh(), /Restore the Cotal marketplace/);
@@ -400,7 +413,7 @@ if (args === "plugin list") {
         chmodSync(config, 0o600);
         await codexSetupProvider.refresh!.run({ cotal: changed });
 
-        const listed = codex("plugin", "list");
+        const listed = list();
         assert.equal(listed.status, 0, listed.stderr);
         assert.match(listed.stdout, new RegExp(`^cotal@cotal-mesh\\s+installed, ${enabled ? "enabled" : "disabled"}\\s+`, "m"));
         assert.equal(readFileSync(config, "utf8"), originalConfig.replace(original, replacement));

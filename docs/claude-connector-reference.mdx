@@ -588,9 +588,11 @@ the broker redelivers it after the ack wait until a redelivery finds room. A dir
 pending on the session's DM durable, where `cotal deliver pending <name>` counts it. A role request
 stays on its role's shared queue, which that command does not read. A full inbox therefore delays
 directed mail until the session drains it.
-If the bounded live/durable classification guard also fills, the connector fails closed:
-otherwise-normal ambient becomes pull-only until restart. Muted hard-drop and normal focus recall
-still take precedence. Focus also keeps a bounded exclusion list so mode toggles cannot recall
+The connector remembers recent channel message IDs so a late copy can keep its original delivery
+behavior. If an ID falls out of that record, a later copy follows the current attention settings.
+Overflowing the inbox with join history does not change how fresh live posts or fresh stored copies
+wake the agent. Muted hard-drop and normal focus recall still take precedence.
+Focus also keeps a bounded exclusion list so mode toggles cannot recall
 quiet/muted traffic; if that safety bound fills, recall skips the affected channel and reports it
 as incomplete rather than risk resurfacing excluded content. While focus recall is unsafe on a
 channel, a new non-historical mention on that unmuted channel still wakes the agent and its body
@@ -996,6 +998,12 @@ still carries no tool inputs or outputs. It keeps tool boundaries and the `CUSTO
 `cotal.toolResult` with `{ toolCallId, isError }`, so metadata-only readers keep completion status.
 A connector whose harness record does not say whether a call failed leaves `isError` out.
 
+The arguments of `Bash`, `Read`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `Glob`, `Grep`,
+`LS`, `WebFetch`, `WebSearch` and `ExitPlanMode` carry a `cotal.view` on the payload rail: the
+call's kind, a one-line title, the file it touches and, for an edit or a write, its diff
+([SPEC 13.19](../SPEC.md#1319-private-tool-results)). The view is built from the call's own input.
+`TodoWrite`, `TaskCreate`, `TaskUpdate`, MCP tools and every other tool carry none.
+
 On an older host, a missing payload stream or a publish permission refusal on
 `$JS.API.STREAM.INFO.EVP_<space>` keeps the emitter publishing names and times only.
 It logs one warning naming the missing stream or permission and does not retry that read while
@@ -1385,11 +1393,16 @@ commands cannot overwrite a generation while another command verifies it. Disabl
 stay disabled during an update. Claude Code can apply an update run in a project folder to an
 enclosing project that has its own installation, so the folder's local or project installation stays
 old. That installation does not stop the refresh or later commands: Cotal prints a warning naming the
-folder and the `claude plugin uninstall` command to run there to remove it. A user-scope installation
-that does not update is still an error. `cotal status` checks the resolved payload's manifest version and
-file contents. A folder-backed plugin can retain older version metadata in Claude's installation
-records; that metadata does not override the files Claude loads. Running sessions keep the
-code they loaded; reload plugins or reopen Claude to load the update.
+folder and the `claude plugin uninstall` command to run there to remove it. If neither `claude` on
+`PATH` nor Desktop's bundled Code executable is available, an update leaves the installed plugins
+unchanged and reports that the refresh was deferred. Run `cotal update` from a shell that has
+`claude`, then reopen Claude Code. If Claude Code can run but a user-scope plugin fails to update,
+the command still reports an error. `cotal status` checks the resolved payload's manifest version and
+file contents. If Claude Code cannot run, status can report a plugin version mismatch from the
+on-disk records without claiming to have checked the payload Claude loads. A folder-backed plugin
+can retain older version metadata in Claude's installation records; that metadata does not override
+the files Claude loads. Running sessions keep the code they loaded; reload plugins or reopen Claude
+to load the update.
 The `cotal-mesh` marketplace and user MCP entry `cotal` belong to one Cotal home per Claude
 profile. Setup, skills installation and refresh refuse a registration pointing into another
 home before changing either registration. The error names the existing home. Run with that
