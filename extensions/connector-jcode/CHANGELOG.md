@@ -1,5 +1,11 @@
 # @cotal-ai/connector-jcode
 
+## 0.189.0
+
+### Patch Changes
+
+- 49ee070: A connector's `dispatch` may now resolve with `{ output }`, the text a command answered for its owner. The agent keeps it on `sent-item` before the command reads `started`, so an owner's client, such as the ACP bridge, can show it. It never goes on the event channel. Jcode's `compact` answers with the line Jcode gives when it schedules the compaction.
+
 ## 0.188.0
 
 ### Patch Changes
