@@ -122,4 +122,45 @@ const order = (frames: readonly SessionFrame[]) => frames.map((x) => `${x.plane[
   s.close();
 }
 
+// ── a reconnect whose history returns only a suffix ──
+{
+  const seat = new FakeSeat();
+  let read = 0;
+  seat.historyRead = async () => {
+    read++;
+    // First read: the old epoch then the new one. Later reads: the space has dropped the old one.
+    return read === 1
+      ? { events: { frames: [f("old", 1), f("old", 2), f("new", 1)] }, payloads: { frames: [] } }
+      : { events: { frames: [f("new", 1), f("new", 2)] }, payloads: { frames: [] } };
+  };
+  const s = openSession(seat);
+  await settle();
+  seat.reconnect();
+  await settle();
+  check("a reconnect whose history lists only the newer epoch keeps the older one first",
+    order(s.state().frames) === "eold:1,eold:2,enew:1,enew:2", order(s.state().frames));
+  s.close();
+}
+
+// ── a reconnect while a history read is out ──
+{
+  const seat = new FakeSeat();
+  let release!: (h: History) => void;
+  let read = 0;
+  seat.historyRead = () => {
+    read++;
+    if (read === 1) return new Promise((_, reject) => { release = () => reject(new Error("the space did not answer")); });
+    return Promise.resolve({ events: { frames: [f("e1", 1)] }, payloads: { frames: [] } });
+  };
+  const s = openSession(seat);
+  await settle();
+  seat.reconnect();
+  await settle();
+  release(undefined as unknown as History);
+  await settle();
+  check("a reconnect while a history read is out reads the history again once that read ends",
+    seat.historyReads === 2 && s.state().historyUnread === undefined && order(s.state().frames) === "ee1:1", { reads: seat.historyReads, note: s.state().historyUnread, frames: order(s.state().frames) });
+  s.close();
+}
+
 finish();
