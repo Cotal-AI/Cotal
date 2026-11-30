@@ -1428,7 +1428,6 @@ export async function applyMove(paths: DaemonPaths, daemonHome: string | undefin
     const identity = recordedDaemonIdentity(before);
     if (identity.same) throw changed("the background service already belongs to this installation");
     if (identity.installed !== expected.from) throw changed("the background service changed since it was checked");
-    refuseTemporaryEntry();
     const previous = { receipt: readFileSync(unitReceiptFile(paths)), source: readFileSync(before.receipt.unitPath), parsed: before.receipt, plan: before.plan, service: before.service };
     let spaces: string[] = [];
     try { const status = await queryDaemon({ paths }); if (status.ok) spaces = (status.result.managers ?? []).filter(manager => manager.state !== "stopped").map(manager => manager.space); }

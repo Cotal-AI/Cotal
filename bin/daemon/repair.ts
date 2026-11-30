@@ -20,7 +20,7 @@ import type { DaemonPaths, PeerPid, PeerUid } from "./endpoint.js";
 import { EndpointRefusal } from "./endpoint.js";
 import { managerViaDaemon, queryDaemon } from "./client.js";
 import { answeringAt, applyInstall, applyMove, installationOwner, installedDaemonIdentity, preflightInstalledDaemon, restartInstalled, startInstalled } from "./install.js";
-import { thisCopyTemporary, temporaryCopy } from "./temporary-copy.js";
+import { refuseTemporaryEntry, thisCopyTemporary, temporaryCopy } from "./temporary-copy.js";
 import { unitReceiptFile } from "./install-receipt.js";
 import { desktopAppRequest } from "./desktop-app-routing.js";
 import type { AgentAppResult } from "./desktop-agent-apps.js";
@@ -436,6 +436,7 @@ async function fix(opts: RepairOptions, step: RepairStep): Promise<string> {
   if (step.step === "service-owner" && step.consent === "takeover") {
     // The new service's startup never takes the admission gate, so waiting for it to answer cannot deadlock.
     const identity = installedDaemonIdentity(opts.paths, opts.daemonHome);
+    refuseTemporaryEntry();
     const moved = await applyMove(opts.paths, opts.daemonHome, { from: identity.installed, version: opts.version }, line => opts.report?.(line));
     return `This app now runs the background service. ${moved.spaces.length === 1 ? "1 space was" : `${moved.spaces.length} spaces were`} kept.`;
   }
