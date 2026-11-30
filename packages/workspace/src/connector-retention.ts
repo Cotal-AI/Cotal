@@ -184,14 +184,22 @@ function retentionEntryKey(logicalEntry: string): string {
   return logicalEntry.replace(/([/\\]pnpm[/\\]dlx[/\\][^/\\]+[/\\])[^/\\]+(?=[/\\]node_modules[/\\])/, "$1*");
 }
 const retentionKey = (entry: string) => createHash("sha256").update(retentionEntryKey(entry)).digest("hex");
+/** Platforms where connector retention is on. */
+function retentionOs(): boolean {
+  return process.platform === "linux" || process.platform === "darwin";
+}
+/** The desktop app's bundled runtime has no retention identity yet: it keeps one connector root. */
+function desktopRuntime(loaded: string, logical: string): boolean {
+  return existsSync(join(loaded, "desktop-runtime.json")) || existsSync(join(logical, "desktop-runtime.json"));
+}
 function identity(): { entry: string; version: string; path: string } | undefined {
-  if (process.platform !== "linux" && process.platform !== "darwin") return;
+  if (!retentionOs()) return;
   const execution = executionIdentity();
   if (!execution) return;
   const loaded = dirname(dirname(execution.loadedEntry));
   const logical = dirname(dirname(execution.logicalEntry));
   if ([loaded, logical].some(root => basename(root) === "bin" && (existsSync(join(dirname(root), "implementations")) || existsSync(join(dirname(root), "pnpm-workspace.yaml"))))) return;
-  if (existsSync(join(loaded, "desktop-runtime.json")) || existsSync(join(logical, "desktop-runtime.json"))) return;
+  if (desktopRuntime(loaded, logical)) return;
   const meta = JSON.parse(readFileSync(join(loaded, "package.json"), "utf8")) as { version?: unknown };
   if (typeof meta.version !== "string" || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(meta.version)) throw new Error("connector selection has no valid loaded version");
   const entry = retentionEntryKey(execution.logicalEntry);
