@@ -69,6 +69,7 @@ try {
   const applyCurrent = async (slugs: string[], rows = slugs.map(slug => row(CURRENT, slug)), revision = 1) => {
     const reconciler = createAccountReconciler(home, services as never, managers as never);
     await reconciler.apply(account(CURRENT) as never, { v: 1, account: account(CURRENT), spaces: rows } as never, revision, Object.fromEntries(rows.map(item => [item.id, 1]))).catch(() => undefined);
+    return reconciler;
   };
 
   // 1. The owner's computer before the fold: the space registered through the OLD address, with the
@@ -137,6 +138,24 @@ try {
   const absentRenews = async () => { try { await retainManagerAuthorityRoute(absentStore, absentDir, "absent"); return "ok"; } catch (error) { return error instanceof Error ? error.message : String(error); } };
   check("the next read pins the current route and renews", await renews("absent") === "ok" && await absentRenews() === "ok", { daemon: await renews("absent"), manager: await absentRenews() });
   check("both copies now name the current address", JSON.stringify(pinned("absent")) === JSON.stringify(authority("https://cotal.cloud")) && JSON.stringify(loadManagerAuthorityRoute(absentStore, absentDir, "absent")) === JSON.stringify(authority("https://cotal.cloud")), { daemon: pinned("absent"), manager: loadManagerAuthorityRoute(absentStore, absentDir, "absent") });
+
+  // 3d. A damaged kept route file on a folding space: the fold leaves it byte-for-byte, the
+  //     registration import and the custody save still happen, and renewal still refuses.
+  importAccountComputerSpace(account(OLD), row(OLD, "damaged"));
+  saveCustody({ damaged: keyOf(OLD) });
+  const damagedFile = join(where("damaged").dir, "manager-authority-route.json");
+  mkdirSync(where("damaged").dir, { recursive: true, mode: 0o700 });
+  writeFileSync(damagedFile, "{ not json", { mode: 0o600 });
+  const damagedRun = await applyCurrent(["damaged"], undefined, 6);
+  const damagedRefusal = damagedRun.view().find(item => item.space === "damaged")?.lastRefusal;
+  const custodyAfter = JSON.parse(readFileSync(join(home, "daemon", "account-spaces.json"), "utf8")).spaces.damaged;
+  check("a damaged kept route: the registration still folds", readMesh("damaged")?.catalogOwner === keyOf(CURRENT) && readMesh("damaged")?.userAuth?.idp.url === CURRENT, readMesh("damaged")?.catalogOwner);
+  check("and custody is still saved under the current owner", custodyAfter?.owner === keyOf(CURRENT), custodyAfter);
+  // The fixture hosts nothing, so every space here ends on a hosting refusal. A thrown fold would
+  // instead end the run at the import with the generic refusal, before custody or hosting.
+  check("and the run goes past the import to its hosting steps", damagedRefusal !== "space connection refused; inspect daemon status", damagedRefusal);
+  check("and the damaged file is left byte-for-byte", readFileSync(damagedFile, "utf8") === "{ not json", readFileSync(damagedFile, "utf8"));
+  check("and renewal still refuses it", (await renews("damaged")) !== "ok", await renews("damaged"));
 
   // 4. Negative cells. Every one is a folded registration whose retained route differs in a way the
   //    fold does not cover, or a registration that never folded. Each must still refuse.

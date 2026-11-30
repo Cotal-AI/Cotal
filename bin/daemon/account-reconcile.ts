@@ -98,9 +98,15 @@ function foldCloudAuthorityRoute(home: string, row: { slug: string; id: string }
   // custody root when setup moved the registration to a project folder, and under the hosted
   // Manager's own daemon root, which every renewal reads. Each one present moves; an absent one is
   // pinned fresh from the registration on its next read, as on any first start.
+  // A kept route file that can't be read (damaged, wrong store, not a regular file) is left exactly
+  // as it is: the fold never fails the registration import or the custody save. The Manager's own
+  // read of it keeps refusing as before, so nothing is hidden.
   let moved = false;
-  for (const root of new Set([entry.root, entry.catalogRoot ?? entry.root, daemonManagerRoot(row.slug, home)]))
-    if (existsSync(join(root, ".cotal"))) moved = foldManagerAuthorityRoute(workspaceSecretStore(root), userAuthStateDir(root, row.slug, { readOnly: true }), row.slug) || moved;
+  for (const root of new Set([entry.root, entry.catalogRoot ?? entry.root, daemonManagerRoot(row.slug, home)])) {
+    if (!existsSync(join(root, ".cotal"))) continue;
+    try { moved = foldManagerAuthorityRoute(workspaceSecretStore(root), userAuthStateDir(root, row.slug, { readOnly: true }), row.slug) || moved; }
+    catch { /* left as is; renewal reports it */ }
+  }
   return moved;
 }
 
