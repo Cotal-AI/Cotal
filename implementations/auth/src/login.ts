@@ -177,6 +177,9 @@ export class IdpTokenServerError extends Error {}
 /** The provider refused the initial device-code request, before approval or persistence. */
 export class IdpDeviceAuthorizationRefusedError extends Error {}
 
+/** The device approval grant expired without a session. An unanswered provider is a separate failure. */
+export class IdpDeviceCodeExpiredError extends Error {}
+
 /** The IdP answered 401 to a cached session: it expired or was revoked there. */
 export class IdpSessionRejectedError extends Error {
   readonly code = "session-rejected";
@@ -351,7 +354,7 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
         userCode: grant.user_code,
         expiresInSec: grant.expires_in,
       }),
-      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(expired)), deadline - Date.now()); }),
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new IdpDeviceCodeExpiredError(expired)), deadline - Date.now()); }),
       stop.promise,
     ]);
   } finally {
@@ -369,7 +372,7 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
     const remaining = Math.max(0, deadline - Date.now());
     const interval = intervalSec * 1000;
     await sleepUnlessCancelled(Math.min(interval, remaining), opts.signal);
-    if (remaining <= interval || Date.now() >= deadline) throw unanswered ?? new Error(expired);
+    if (remaining <= interval || Date.now() >= deadline) throw unanswered ?? new IdpDeviceCodeExpiredError(expired);
     let poll: Response;
     try {
       poll = await idpFetch(`${base}/device/token`, {
@@ -422,7 +425,7 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
     }
     if (e.error === "access_denied") throw new Error("idp login: the sign-in was denied at the verification page");
     if (e.error === "expired_token")
-      throw new Error(`idp login: the device code expired before the sign-in was approved - ${retry}`);
+      throw new IdpDeviceCodeExpiredError(`idp login: the device code expired before the sign-in was approved - ${retry}`);
     throw new Error(
       `idp login: ${base} rejected the poll (${e.error ?? `HTTP ${poll.status}`}: ${e.error_description ?? "no detail"})`,
     );
