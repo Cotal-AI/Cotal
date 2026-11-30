@@ -4,8 +4,8 @@
  *
  * The connector is the single authority on what the settings are: the lane keeps no copy of them.
  * Every `options` reply is a fresh connector read. The lane adds only what it alone knows: its
- * outstanding writes, as `unsettled` on a listed option or `unlisted` for one the read no longer
- * shows, and the `seq` it samples with them. `seq` rises when the connector reports a change it made
+ * outstanding writes, as `unsettled` on a listed option or `unlisted` for one the read does not
+ * show, and the `seq` it samples with them. `seq` rises when the connector reports a change it made
  * visible to reads and whenever a write record starts or ends, so presence's `options.seq` tells a
  * client to read again.
  *
@@ -393,7 +393,7 @@ export class OptionLane {
     const options = read.supported
       ? read.options.map((o) => {
           const u = s.unsettled.get(o.id);
-          // An attempt whose value no longer fits the listed setting (its type changed under the same
+          // An attempt whose value does not fit the listed setting (its type changed under the same
           // id) stays visible in `unlisted`.
           if (u === undefined || typeof u !== typeof o.value) return o;
           listed.add(o.id);
