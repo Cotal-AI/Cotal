@@ -949,7 +949,8 @@ console.log("D2) a poll the provider could not answer waits for the next one, un
   // A scripted IdP whose second /device/token poll fails the way a restarting edge does, then approves.
   // `http502` fails every poll after the first; the two stalls leave the first poll open.
   let polls = 0;
-  let failure: "html521" | "drop" | "http502" | "headers" | "body" | "plain" = "plain";
+  let failure: "html521" | "drop" | "http502" | "headers" | "body" | "timeout" | "plain" = "plain";
+  const pollStartedAt: number[] = [], pollClosedAt: number[] = [];
   const jwtFor = (sub: string) =>
     `${Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url")}.${Buffer.from(JSON.stringify({ sub, iss: "x" })).toString("base64url")}.sig`;
   const idp = createServer((req, res) => {
@@ -961,6 +962,15 @@ console.log("D2) a poll the provider could not answer waits for the next one, un
     }
     if (route === "/api/auth/device/token") {
       polls++;
+      if (failure === "timeout") {
+        const index = polls - 1;
+        pollStartedAt[index] = performance.now();
+        if (polls <= 2) {
+          res.once("close", () => { pollClosedAt[index] = performance.now(); });
+          req.resume();
+          return;
+        }
+      }
       if (failure === "headers") return;
       if (failure === "body") return void res.writeHead(200, { "content-type": "application/json" }).write("{");
       if (polls >= 2 && failure === "http502") return void res.writeHead(502, { "content-type": "text/html" }).end("<html>Bad gateway</html>");
@@ -994,6 +1004,13 @@ console.log("D2) a poll the provider could not answer waits for the next one, un
       check(`a device poll stalled at ${kind} is cut off by the grant lifetime`, grantedAt > 0 && elapsed < 8_000 && polls === 1 &&
         error instanceof IdpUnreachableError && /timed out/.test(error.message), { elapsed, polls, err: String(error) });
     }
+    process.env.COTAL_IDP_TIMEOUT_MS = "1200";
+    polls = 0; failure = "timeout";
+    const session = await deviceLogin({ idpUrl: uBase, clientId: CLIENT_ID, onPrompt: () => {} }).then((r) => r, (e) => e);
+    const firstWait = (pollStartedAt[1] ?? 0) - (pollClosedAt[0] ?? Infinity);
+    const secondWait = (pollStartedAt[2] ?? 0) - (pollClosedAt[1] ?? Infinity);
+    check("two device poll timeouts double the waits before retry and approval still works", polls === 3 && firstWait >= 1_800 && secondWait >= 3_800 &&
+      !(session instanceof Error) && session.token === "opaque-unanswered-session", { polls, firstWait, secondWait });
   } finally {
     if (previousTimeout === undefined) delete process.env.COTAL_IDP_TIMEOUT_MS;
     else process.env.COTAL_IDP_TIMEOUT_MS = previousTimeout;
