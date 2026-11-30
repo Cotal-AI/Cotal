@@ -7619,9 +7619,11 @@ that never serves its endpoint never runs it, and `command-state` then gets no a
   agent's fault: the reader keeps the first and reads again. An item it showed and a later valid list
   lacks is no longer kept. Only a list changes an item's status. A detail's state message is shown
   only while its `state.kind` equals the item's status in the list the reader holds and, for a
-  command, its answer's size equals the item's `output.bytes`; otherwise the reader reads the list
+  command, its answer's size equals the item's `output.bytes`, that size being `cut.output.of` for a
+  marked answer and the answer's UTF-8 length otherwise; otherwise the reader reads the list
   again. An error never changes an item. A reader MUST NOT hide a sent item: a `published` turn shows
-  marked as also in the transcript.
+  marked as also in the transcript. A reader that keeps rows no longer kept bounds them (the
+  reference keeps the last 128).
 
 ### 13.23 The `artifacts` endpoint
 
