@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { commitPlugin, LAUNCH_MATERIAL_ENV, readLaunchMaterial, registry, stagePlugin } from "@cotal-ai/core";
 import { configFromEnv, controlFromEnv } from "@cotal-ai/connector-core";
-import registerCodex, { codexConnector, codexSetupProvider } from "../src/index.js";
+import registerCodex, { codexConnector, codexSetupProvider } from "../src/factory.js";
 import { configOverrides } from "../src/codex-config.js";
 
 let pass = 0;

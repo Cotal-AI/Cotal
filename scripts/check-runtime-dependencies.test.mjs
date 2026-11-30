@@ -28,11 +28,12 @@ console.log(B, x, y, z);`, { compilerOptions: { module: ts.ModuleKind.ESNext, ta
 });
 
 test('source-launch loader classification matches only its published Jcode file and specifier', () => {
-  assert.match(runtimeDependencyExemption('@cotal-ai/connector-jcode', 'dist/index.js', 'tsx'), /source-launch branch/);
+  assert.match(runtimeDependencyExemption('@cotal-ai/connector-jcode', 'dist/factory.js', 'tsx'), /source-launch branch/);
   for (const [name, file, specifier] of [
     ['@cotal-ai/connector-core', 'dist/index.js', 'tsx'],
     ['@cotal-ai/connector-jcode', 'dist/host.js', 'tsx'],
-    ['@cotal-ai/connector-jcode', 'dist/index.js', 'tsx/cli'],
+    ['@cotal-ai/connector-jcode', 'dist/index.js', 'tsx'],
+    ['@cotal-ai/connector-jcode', 'dist/factory.js', 'tsx/cli'],
   ]) assert.equal(runtimeDependencyExemption(name, file, specifier), undefined);
 });
 
@@ -64,12 +65,15 @@ test('missing or unparsable built output refuses instead of an empty audit', () 
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('first-party plugin bundles only use declared runtime dependencies and do not import core', () => {
+test('first-party plugins import their declared core peer only in the public wrapper', () => {
   const names = ['connector-claude-code', 'connector-codex', 'connector-hermes', 'connector-jcode',
     'connector-opencode', 'pi', 'cmux', 'herdr', 'orca', 'tmux'];
   for (const name of names) {
     const audit = auditPackage(join(import.meta.dirname, '..', 'extensions', name));
     assert.deepEqual(audit.violations, [], `${audit.name} runtime dependencies`);
-    assert.deepEqual(audit.imports.filter(({ dependency }) => dependency === '@cotal-ai/core'), [], `${audit.name} core imports`);
+    const coreImports = audit.imports.filter(({ dependency }) => dependency === '@cotal-ai/core');
+    assert.deepEqual(coreImports.map(({ file, specifier }) => ({ file, specifier })), [
+      { file: 'dist/index.js', specifier: '@cotal-ai/core' },
+    ], `${audit.name} core imports`);
   }
 });

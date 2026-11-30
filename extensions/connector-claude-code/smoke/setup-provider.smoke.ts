@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { commitPlugin, registry, stagePlugin } from "@cotal-ai/core";
-import registerClaude, { claudeConnector, claudeSetupProvider } from "../src/index.js";
+import registerClaude, { claudeConnector, claudeSetupProvider } from "../src/factory.js";
 
 assert.deepEqual(claudeConnector.setup, { kind: "connector-setup", name: "claude" }, "Claude connector declares its provider ref");
 assert.equal(claudeSetupProvider.kind, "connector-setup", "Claude setup provider uses the declared registry kind");
