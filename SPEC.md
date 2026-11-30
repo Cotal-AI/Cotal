@@ -5021,11 +5021,17 @@ command in both `self` and `owner` modes, plus journaled submissions and per-goa
 scopes for all of them. Minting MUST fail loud before emitting a credential that exceeds the
 policy gate (reference: 16 KiB); the transport bound is the CONNECT control line
 (`max_control_line`, §13.12) and the policy gate MUST be the tighter of the two. The mint
-MUST also refuse, before any issuance record is written, a user JWT whose byte size exceeds the
-control line minus the CONNECT envelope (`MAX_MINTED_JWT_BYTES`), so a composition of individually
-valid grants can never produce a credential the broker drops silently. The fixture agent is
-an interactive ledger row, so it also carries the principal-route rows of §13.21: two serve rows,
-four `owner` request rows and one reply read. The fixture
+MUST also refuse, before any issuance record is written, a user JWT that it releases for the
+CONNECT line whose byte size exceeds the control line minus the CONNECT envelope
+(`MAX_MINTED_JWT_BYTES`), so a composition of individually valid grants can never produce a
+credential the broker drops silently. A user JWT issued by auth callout rides the sealed
+authorization response instead: the callout MUST refuse, with a signed denial, a response larger
+than the smallest `max_payload` asserted for the cluster (§13.12), and the §13.12 operator
+assertion adds the maximum-capability fixture's sealed callout response to its `max_payload`
+check. The fixture agent is an interactive ledger row, so it also carries the principal-route rows
+of §13.21: two serve rows, one `owner` request row for each command the `agent` cluster admits
+with `owner`, and one reply read. Its CONNECT-line member is the static `agent-caller` with the
+same owner rows. The fixture
 set additionally includes a **maximum-command serve credential** (a 12-command endpoint's
 per-command rows, below); the §13.12 operator assertion uses the largest encoded CONNECT
 line in the set.
@@ -5632,7 +5638,9 @@ maximum-capability CONNECT line. The two floors are checked at the tier that can
   checks `max_payload ≥` the largest serialized **bounded decision fact** fixture (the
   maximum `RejectionFact`/`QuarantineFact` under the token and detail bounds, §13.4) AND
   `max_payload ≥` the 256 KiB contract-artifact document bound plus envelope margin
-  (§13.7; a contract artifact is one message on its digest subject), so
+  (§13.7; a contract artifact is one message on its digest subject) AND `max_payload ≥` the
+  sealed auth callout response of the §13.9 maximum-capability agent (the reference: 263,168
+  bytes, the least a manager-backed space starts on), so
   "the rejection fact always fits by construction" and "an artifact is a single message"
   are measured floors, not assumptions.
 
