@@ -255,7 +255,7 @@ catch (error) { try { fs.unlinkSync(tmp); } catch { /* the rename already moved 
 fs.writeSync(1, "HELD\\n");
 const deadline = Date.now() + 160000;
 while (Date.now() < deadline) {
-  const result = spawnSync("systemctl", ["--user", "--no-ask-password", "--no-pager", "show", unit, "--property=ActiveState", "--value"], { encoding: "utf8", timeout: 10000 });
+  const result = spawnSync("systemctl", ["--user", "--no-ask-password", "--no-pager", "show", unit, "--property=ActiveState", "--value"], { encoding: "utf8", timeout: 10000, windowsHide: true });
   const state = String(result.stdout || "").trim();
   if (state !== "activating" && state !== "deactivating") break;
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
