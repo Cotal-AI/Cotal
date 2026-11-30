@@ -19,8 +19,9 @@ type Entry<Row, Event, Reason> = {
   timer: ReturnType<typeof setTimeout>;
   controller: AbortController;
   stop?: "cancelled" | "expired";
+  approval?: { seq: number; event: Event; expiresAt: number; timer: ReturnType<typeof setTimeout> };
   accept?: CodeInput;
-  answered?: true;
+  challenged?: true;
 };
 export type OperationSnapshot<Row, Event, Reason> = {
   readonly operationId: string;
@@ -34,8 +35,8 @@ export type OperationSnapshot<Row, Event, Reason> = {
 type OperationWork<Row, Event, Reason> = (work: {
   readonly signal: AbortSignal;
   event(event: Event): void;
-  /** Supply a synchronous validator and writer bound to this operation's live child stdin. */
-  acceptCode(input: CodeInput): void;
+  /** Challenge data lives beside the event log, never in its retained ring. */
+  approval(event: Event, expiresAt: number, answer?: CodeInput): void;
 }) => Promise<Outcome<Row, Reason>>;
 
 const scopeKey = (scope: AgentAppRequester) => scope.kind === "native"
@@ -64,7 +65,7 @@ export class AgentAppOperations<Row, Event, Reason> {
     this.entries.set(id, entry);
     const finish = (outcome: Outcome<Row, Reason>) => {
       clearTimeout(entry.timer);
-      entry.accept = undefined;
+      clearApproval(entry);
       // Cancellation requests termination, not rollback. Preserve success or uncertainty
       // reported by the worker, and hold admission until it settles.
       entry.state = outcome.state === "cancelled" ? entry.stop ?? "cancelled" : outcome.state;
@@ -80,8 +81,14 @@ export class AgentAppOperations<Row, Event, Reason> {
         entry.events.push({ seq: entry.next++, event });
         if (entry.events.length > this.maxEvents) entry.events.shift();
       },
-      acceptCode: accept => {
-        if (!entry.stop && !entry.accept && !entry.answered && entry.state === "running") entry.accept = accept;
+      approval: (event, expiresAt, answer) => {
+        const delay = expiresAt - Date.now();
+        if (entry.stop || entry.state !== "running" || entry.challenged || !Number.isSafeInteger(expiresAt) || delay <= 0 || delay > timeoutMs) return;
+        const timer = setTimeout(() => clearApproval(entry), delay);
+        timer.unref();
+        entry.approval = { seq: entry.next++, event, expiresAt, timer };
+        entry.accept = answer;
+        entry.challenged = true;
       },
     })).then(finish, () => finish({ state: "unknown" }));
     return this.snapshot(id, entry, 0);
@@ -102,13 +109,13 @@ export class AgentAppOperations<Row, Event, Reason> {
   answer(scope: AgentAppRequester, id: string, code: string): boolean {
     const entry = this.owned(scope, id);
     if (!entry?.accept || entry.stop || entry.state !== "running") return false;
+    if (this.approvalExpired(entry)) return false;
     const accept = entry.accept;
     if (typeof code !== "string" || code.length > 512 || /[\u0000-\u0020\u007f]/u.test(code)) return false;
     try {
       if (!accept.valid(code)) return false;
       // A failed write might still have partly delivered. Consume before writing, not after.
-      entry.accept = undefined;
-      entry.answered = true;
+      clearApproval(entry);
       return accept.send(code);
     } catch { return false; }
   }
@@ -121,7 +128,7 @@ export class AgentAppOperations<Row, Event, Reason> {
   private stop(entry: Entry<Row, Event, Reason>, state: "cancelled" | "expired"): void {
     if (entry.stop || entry.state !== "running") return;
     entry.stop = state;
-    entry.accept = undefined;
+    clearApproval(entry);
     entry.controller.abort();
   }
 
@@ -131,11 +138,28 @@ export class AgentAppOperations<Row, Event, Reason> {
   }
 
   private snapshot(id: string, entry: Entry<Row, Event, Reason>, after: number): OperationSnapshot<Row, Event, Reason> {
-    const first = entry.events[0]?.seq ?? entry.next;
+    this.approvalExpired(entry);
+    const live = entry.approval;
+    const window = live
+      ? [...entry.events, { seq: live.seq, event: live.event }].sort((a, b) => a.seq - b.seq)
+      : entry.events;
+    const first = window[0]?.seq ?? entry.next;
     return { operationId: id, app: entry.app, state: entry.state,
       ...(entry.reason === undefined ? {} : { reason: entry.reason }),
-      events: entry.events.filter(item => item.seq > after),
+      events: window.filter(item => item.seq > after),
       ...(after < first - 1 ? { lostBefore: first } : {}),
     };
   }
+
+  private approvalExpired(entry: Entry<Row, Event, Reason>): boolean {
+    if (!entry.approval || entry.approval.expiresAt > Date.now()) return false;
+    clearApproval(entry);
+    return true;
+  }
+}
+
+function clearApproval<Row, Event, Reason>(entry: Entry<Row, Event, Reason>): void {
+  if (entry.approval) clearTimeout(entry.approval.timer);
+  entry.approval = undefined;
+  entry.accept = undefined;
 }

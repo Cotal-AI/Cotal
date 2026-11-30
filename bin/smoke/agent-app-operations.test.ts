@@ -20,12 +20,14 @@ test("only the original caller and exact Manager instance can read, answer or ca
   const waiting = new Promise<void>(resolve => { done = resolve; });
   let openPrompt!: () => void;
   const started = ops.start(remote, "claude", 2_000, async work => {
-    openPrompt = () => work.acceptCode({ valid: code => /^fixture-[A-Z]{4}$/.test(code), send: code => { sent.push(code); return true; } });
+    openPrompt = () => work.approval("approval-page", Date.now() + 1_000,
+      { valid: code => /^fixture-[A-Z]{4}$/.test(code), send: code => { sent.push(code); return true; } });
     openPrompt();
     await waiting;
     return { state: "succeeded" };
   })!;
   await tick();
+  assert.deepEqual(ops.read(remote, started.operationId)?.events, [{ seq: 1, event: "approval-page" }]);
   for (const other of others) {
     assert.equal(ops.read(other, started.operationId), undefined);
     assert.equal(ops.cancel(other, started.operationId), undefined);
@@ -37,10 +39,37 @@ test("only the original caller and exact Manager instance can read, answer or ca
   openPrompt();
   assert.equal(ops.answer(remote, started.operationId, "fixture-TEST"), false);
   assert.deepEqual(sent, ["fixture-TEST"]);
+  assert.deepEqual(ops.read(remote, started.operationId)?.events, []);
   done();
   await tick();
   assert.equal(ops.read(remote, started.operationId)?.state, "succeeded");
   assert.ok(!JSON.stringify(ops.read(remote, started.operationId)).includes("fixture-TEST"));
+});
+
+test("an approval is purged on expiry, cancellation and completion", async () => {
+  for (const terminal of ["expiry", "cancel", "complete"] as const) {
+    const ops = new AgentAppOperations<string, string, string>();
+    let done!: () => void;
+    const running = new Promise<void>(resolve => { done = resolve; });
+    const started = ops.start(remote, "codex", 2_000, async work => {
+      work.event("started");
+      work.approval("approval-page", Date.now() + (terminal === "expiry" ? 35 : 1_000), {
+        valid: () => true, send: () => assert.fail("expired answer reached the child"),
+      });
+      work.event("waiting");
+      await running;
+      return { state: work.signal.aborted ? "cancelled" : "succeeded" };
+    })!;
+    await tick();
+    assert.deepEqual(ops.read(remote, started.operationId)?.events.map(item => item.event), ["started", "approval-page", "waiting"]);
+    if (terminal === "expiry") await pause(60);
+    if (terminal === "cancel") ops.cancel(remote, started.operationId);
+    if (terminal === "complete") { done(); await tick(); }
+    assert.deepEqual(ops.read(remote, started.operationId)?.events.map(item => item.event), ["started", "waiting"]);
+    assert.equal(ops.answer(remote, started.operationId, "fixture-TEST"), false);
+    done();
+    await tick();
+  }
 });
 
 test("progress windows are bounded and cancellation does not release an unsettled mutation", async () => {
