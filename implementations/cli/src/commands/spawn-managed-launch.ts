@@ -76,6 +76,7 @@ import {
   START_TIMEOUT_MS,
   startStackManagerRemedy,
   withControlConnection,
+  type ManagerReply,
 } from "@cotal-ai/workspace/control";
 import { spawnFlags, spawnModelRetry, spawnRerun } from "./spawn-flags.js";
 
@@ -153,6 +154,13 @@ export function managedLaunchView(r: ManagedLaunchResult, server?: string): Repo
 function meshMode(flags: { space?: string; server?: string }): string | undefined {
   try { return resolveMeshTarget(process.cwd(), { space: flags.space, server: flags.server }).mode; }
   catch { return undefined; }
+}
+
+/** A failed reply for an accepted goal is a terminal result, not a failure to observe the goal.
+ *  The terminal can reflect failed preparation or a child exit; it makes no process effect claim. */
+function recordConfirmedLaunchFailure(reply: ManagerReply): void {
+  if (reply.answered && reply.request?.goalId !== undefined && (reply.nativeOutcome === undefined || reply.nativeOutcome === "executed"))
+    recordTelemetryFailure("failed", "OPERATION_FAILED", "the manager confirmed the launch failed");
 }
 
 /** Shared managed launch. The manager resolves its persona and returns real readiness before
@@ -346,13 +354,9 @@ export async function launchManagedPersona(
         : reply.details?.some((d) => d.kind === EP_UNDECLARED_ARG) ? "nothing was launched; update the side the refusal names, then run the spawn again"
         : "nothing was launched; fix what the manager reported, then run the spawn again" });
     }
-    // A failed terminal can mean preparation failed or a child exited. It is not an effect claim.
     if (reply.code === "failed") {
       const retry = spawnModelRetry(values, positionals, reply.error);
-      // A reply for an accepted goal distinguishes a failed terminal from an observation error.
-      // A composite command reports its own outcome.
-      if (!observer && reply.answered && reply.request?.goalId !== undefined && (reply.nativeOutcome === undefined || reply.nativeOutcome === "executed"))
-        recordTelemetryFailure("failed", "OPERATION_FAILED", "the manager confirmed the launch failed");
+      if (!observer) recordConfirmedLaunchFailure(reply);
       throw new CommandFailure("failed", "OPERATION_FAILED", reply.error ? oneLine(reply.error) : "the manager reported that the launch failed", {
         target, native, ...(retry ? { remedy: retry, remedyIsCommand: true } : { remedy: "fix what the manager reported, then run the spawn again" }),
       });
