@@ -33,14 +33,14 @@ try { calloutLimits({ maxResponseBytes: 0 }); } catch { threw = true; }
 check("a bound below one byte is refused at startup", threw);
 
 
-async function scenario(maxResponseBytes: number | undefined): Promise<{ rejected: boolean; elapsed: number; msg: string; log: string[] }> {
+async function scenario(maxResponseBytes: number | undefined, brokerMaxPayload?: number, channels = ["general"]): Promise<{ rejected: boolean; elapsed: number; msg: string; log: string[] }> {
   const PORT = await pickFreePort();
   const SERVERS = `nats://127.0.0.1:${PORT}`;
   const space = `size-${randomUUID().slice(0, 8)}`;
   const auth = await createSpaceAuth(space);
   const callout = await createCalloutAuth({ space, operatorSeed: auth.operator.seed, accountPub: auth.account.pub });
   const dir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
-  writeFileSync(join(dir, "server.conf"), serverConfig(auth, [auth], { transport: { kind: "plaintext" }, port: PORT, storeDir: join(dir, "js"), extraAccounts: [{ pub: callout.account.pub, jwt: callout.account.jwt }] }));
+  writeFileSync(join(dir, "server.conf"), serverConfig(auth, [auth], { transport: { kind: "plaintext" }, port: PORT, storeDir: join(dir, "js"), ...(brokerMaxPayload !== undefined ? { maxPayload: brokerMaxPayload } : {}), extraAccounts: [{ pub: callout.account.pub, jwt: callout.account.jwt }] }));
   const srv = spawn("nats-server", ["-c", join(dir, "server.conf")], { stdio: "ignore" });
   const releaseBroker = teardownOnSignal(srv, dir);
   const { publicKey, privateKey } = await generateKeyPair("EdDSA");
@@ -61,7 +61,7 @@ async function scenario(maxResponseBytes: number | undefined): Promise<{ rejecte
       token: { key: publicKey as never, issuer: ISS },
       recordIssuance: async () => {},
       authorizeActor: () => {},
-      permissionsFor: calloutPermissions(() => ({ allowSubscribe: ["general"], allowPublish: ["general"], lifecycleUid: smokeUid, scope: [] })),
+      permissionsFor: calloutPermissions(() => ({ allowSubscribe: channels, allowPublish: channels, lifecycleUid: smokeUid, scope: [] })),
       log: (l) => log.push(l),
       ...(maxResponseBytes !== undefined ? { limits: { maxResponseBytes } } : {}),
     });
@@ -96,6 +96,15 @@ try {
   check("the callout logs it as a denial naming the size", over.log.some((l) => /outcome=denied/.test(l) && /over the 256/.test(l)), over.log);
   const under = await scenario(undefined);
   check("a normal response under the default bound connects", !under.rejected, under);
+  // Stock wiring, no limit set: a broker whose max_payload is below the default bound. Many channels
+  // make the minted response larger than that broker carries.
+  const wide = Array.from({ length: 60 }, (_, i) => `team-${String(i).padStart(2, "0")}-${"c".repeat(40)}`);
+  const small = await scenario(undefined, 8192, wide);
+  check("on a broker with max_payload 8192 and no limit set, a larger response is refused promptly, not left to time out",
+    small.rejected && small.elapsed < CONNECT_TIMEOUT_MS / 2 && /authorization violation/i.test(small.msg), { ...small, log: small.log.slice(-2) });
+  check("the callout logs it as a denial naming the broker's limit", small.log.some((l) => /outcome=denied/.test(l) && /over the 8192/.test(l)), small.log.slice(-2));
+  const roomy = await scenario(undefined, 1048576, wide);
+  check("the same permissions on a 1 MiB broker connect", !roomy.rejected, { ...roomy, log: roomy.log.slice(-2) });
 } catch (e) {
   fail++;
   console.error("  ✗ scenario threw:", e);

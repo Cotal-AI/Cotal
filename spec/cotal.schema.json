@@ -689,10 +689,12 @@
       "description": "How many items a process's read-back store holds `queued`, the launch's first command included, and the store's `seq`, which moves on every change `sent` would show. The counter restarts with the store, so it means something only together with `runtime.id`.",
       "properties": {
         "seq": {
-          "type": "number"
+          "type": "integer",
+          "minimum": 0
         },
         "waiting": {
-          "type": "number"
+          "type": "integer",
+          "minimum": 0
         }
       },
       "required": [

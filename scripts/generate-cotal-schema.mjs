@@ -62,12 +62,15 @@ if (!extensionPartKind) {
 }
 extensionPartKind.pattern = "^[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)+$";
 
-// SPEC §6: the presence `prompts` counts are non-negative integers, which TypeScript cannot say.
-const presencePrompts = definitions.PresencePrompts;
-if (!presencePrompts?.properties?.open || !presencePrompts.properties.seq) throw new Error("expected PresencePrompts with open and seq");
-for (const field of ["open", "seq"]) {
-  presencePrompts.properties[field].type = "integer";
-  presencePrompts.properties[field].minimum = 0;
+// SPEC §6: the presence `prompts` and `sent` counts are non-negative integers, which TypeScript
+// cannot say.
+for (const [name, fields] of [["PresencePrompts", ["open", "seq"]], ["PresenceSent", ["waiting", "seq"]]]) {
+  const def = definitions[name];
+  if (!fields.every((field) => def?.properties?.[field])) throw new Error(`expected ${name} with ${fields.join(" and ")}`);
+  for (const field of fields) {
+    def.properties[field].type = "integer";
+    def.properties[field].minimum = 0;
+  }
 }
 
 // SPEC §6: the presence `options.seq` settings counter is a non-negative integer too.

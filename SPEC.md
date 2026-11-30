@@ -499,7 +499,7 @@ is considered `offline`.
 `asleep` means the agent is not running, keeps its lifecycle, and can be woken by the Manager
 that holds it. Its messages are stored for that lifecycle (§8). A reader MUST omit `runtime`,
 `statusSince`, `activity`, `activitySince`, `activeAt`, `condition`, `environment`, `attention`,
-`channelModes`, `prompts`, `agentEndpoint`, and `sent` from an `asleep` record it accepts. A reader MUST
+`channelModes`, `prompts`, `agentEndpoint`, `sent`, and `options` from an `asleep` record it accepts. A reader MUST
 treat an `asleep` agent as addressable: a direct message, a mention and a name lookup resolve
 to it. Its name remains occupied. A reader MUST NOT treat it as running: it does not prove
 readiness, take a turn, or hold an anycast role. An `asleep` record past the liveness window
@@ -5031,7 +5031,9 @@ CONNECT line whose byte size exceeds the control line minus the CONNECT envelope
 (`MAX_MINTED_JWT_BYTES`), so a composition of individually valid grants can never produce a
 credential the broker drops silently. A user JWT issued by auth callout rides the sealed
 authorization response instead: the callout MUST refuse, with a signed denial, a response larger
-than the smallest `max_payload` asserted for the cluster (§13.12), and the §13.12 operator
+than the smallest `max_payload` asserted for the cluster (§13.12) or than its own connection's
+`max_payload`, whichever is smaller, and a minted response the broker refuses to carry MUST be
+answered with that denial rather than left to the client's connect timeout. The §13.12 operator
 assertion adds the maximum-capability fixture's sealed callout response to its `max_payload`
 check. The fixture agent is an interactive ledger row, so it also carries the principal-route rows
 of §13.21: two serve rows, one `owner` request row for `describe` and for each command the `agent`
@@ -7617,9 +7619,11 @@ that never serves its endpoint never runs it, and `command-state` then gets no a
   agent's fault: the reader keeps the first and reads again. An item it showed and a later valid list
   lacks is no longer kept. Only a list changes an item's status. A detail's state message is shown
   only while its `state.kind` equals the item's status in the list the reader holds and, for a
-  command, its answer's size equals the item's `output.bytes`; otherwise the reader reads the list
+  command, its answer's size equals the item's `output.bytes`, that size being `cut.output.of` for a
+  marked answer and the answer's UTF-8 length otherwise; otherwise the reader reads the list
   again. An error never changes an item. A reader MUST NOT hide a sent item: a `published` turn shows
-  marked as also in the transcript.
+  marked as also in the transcript. A reader that keeps rows no longer kept bounds them (the
+  reference keeps the last 128).
 
 ### 13.23 The `artifacts` endpoint
 

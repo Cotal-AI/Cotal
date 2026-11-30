@@ -87,6 +87,8 @@ console.log("\nopenAgentEndpoint shows it and follows the dispatcher");
     nextPromptsSeq: () => 0,
     setPromptsPresence: async () => {},
     setSentPresence: async () => {},
+    nextSentSeqStart: () => 0,
+    noteSentSeq: () => {},
     setAgentEndpointPresence: async (v: PresenceAgentEndpoint) => void shown.push(v),
     runtimeId: "rt-served-1",
     servePrincipal: () => ({ ready: Promise.resolve(), failed: new Promise<Error>(() => {}), stop: async () => {} }),

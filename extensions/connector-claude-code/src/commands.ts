@@ -37,6 +37,10 @@ interface ClaudeCommandsOptions {
   models?: ClaudeModelSwitch;
   /** Hands over what stops the feed's calls to `watch`, to run when the agent stops. */
   onStop?(stop: () => void): void;
+  /** Whether the seat's event plane publishes this session's events, read at each admission. Claude
+   *  Code's transcript records an owner's prompt as a human turn, and the plane publishes it as a user
+   *  message, so a turn admitted while this is true is marked `published` (SPEC 13.22). */
+  publishes?(): boolean;
   bounds?: typeof BOUNDS;
 }
 
@@ -67,6 +71,9 @@ export function claudeCommands(o: ClaudeCommandsOptions): CommandDispatcher {
   };
   return {
     targets: new Set(["command"]),
+    get publishesTurns(): boolean {
+      return o.publishes?.() === true;
+    },
     unsupported,
     watch(changed) {
       const stop = o.feed()?.watch(changed);

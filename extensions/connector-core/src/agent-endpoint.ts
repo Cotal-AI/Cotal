@@ -62,9 +62,16 @@ export async function openAgentEndpoint(
   };
   const desk = createPromptDesk(ep, warn);
   let showSent = (): void => {};
+  // A store opened again under this runtime starts above every `seq` an earlier one used, and records
+  // each step, so a reader never sees a lower counter for one runtime (SPEC 13.22).
+  const authed = opts.authed === true;
   const store = createSentStore({
-    authed: opts.authed === true,
-    changed: () => showSent(),
+    authed,
+    ...(authed ? { seqStart: ep.nextSentSeqStart() } : {}),
+    changed: (now) => {
+      ep.noteSentSeq(now.seq);
+      showSent();
+    },
   });
   const lane = createCommandLane(opts.dispatcher, opts.onQueued ?? (() => {}), opts.first, store.serves ? store : undefined);
   const naming = createNameLane(ep, warn, opts.onNamed);

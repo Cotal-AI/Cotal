@@ -542,6 +542,9 @@ const schema = JSON.parse(readFileSync(fileURLToPath(new URL("../../../spec/cota
 const counts = schema.definitions.PresencePrompts?.properties;
 check("spec/cotal.schema.json gives prompts.open and prompts.seq as non-negative integers",
   ["open", "seq"].every((k) => counts?.[k]?.type === "integer" && counts[k].minimum === 0), counts);
+const sentCounts = (schema.definitions.PresenceSent as { properties?: Record<string, { type?: string; minimum?: number }> } | undefined)?.properties;
+check("spec/cotal.schema.json gives sent.waiting and sent.seq as non-negative integers",
+  ["waiting", "seq"].every((k) => sentCounts?.[k]?.type === "integer" && sentCounts[k].minimum === 0), sentCounts);
 const served = schema.definitions.PresenceAgentEndpoint as { properties: Record<string, { type?: string }>; required?: string[] } | undefined;
 check("spec/cotal.schema.json gives the presence agentEndpoint field four required booleans and optional setModel, sent, steer, options and setOption booleans",
   ["interrupt", "turn", "images", "usage"].every((k) => served?.properties[k]?.type === "boolean" && served.required?.includes(k))
