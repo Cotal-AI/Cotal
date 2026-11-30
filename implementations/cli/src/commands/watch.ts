@@ -5,7 +5,7 @@ import { MeshView, openObserver } from "@cotal-ai/workspace/view";
 import { completingFlagValue } from "../lib/completion.js";
 import { connectOrThrow, userViewAuthOrExit } from "../lib/connect.js";
 import { watchSetupFailureRecords } from "../lib/stream-setup-failure.js";
-import { recordTelemetryFailure } from "../telemetry.js";
+import { recordTelemetryError, recordTelemetryFailure } from "../telemetry.js";
 import { watchViews, type WatchFilter } from "../watch-data.js";
 export type { WatchFilter } from "../watch-data.js";
 
@@ -36,10 +36,9 @@ export async function watch(args: ParsedArgs): Promise<void> {
   const resolved: { space?: string } = {};
   try {
     await watchSession(args, resolved);
-    // A handled signal ends observation with its shell status. If cleanup failed, it has already
-    // replaced that status with a failure, so do not describe the exit as just an interruption.
-    if (process.exitCode === 130) recordTelemetryFailure("error", null, "watch ended after SIGINT");
-    if (process.exitCode === 143) recordTelemetryFailure("error", null, "watch ended after SIGTERM");
+    // Only label a handled signal after observation and cleanup return with its shell status.
+    if (process.exitCode === 130) recordTelemetryError("watch ended after SIGINT");
+    if (process.exitCode === 143) recordTelemetryError("watch ended after SIGTERM");
   } catch (error) {
     if (!args.values.json) throw error;
     // A refusal says why in its own words, as the plain form does. A target that is not running or
