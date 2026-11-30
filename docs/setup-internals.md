@@ -527,8 +527,11 @@ that fails to run still produces an error. A refresh failure leaves the older st
 recovery cursor intact.
 
 When Claude's update does not reach a plugin installation at local or project scope, the refresh
-warns and lets the generation commit. That way, one project's record cannot block every command. A
-user-scope installation that does not update still fails.
+warns and lets the generation commit. That way, one project's record cannot block every command.
+The Claude Code and Codex refresh providers also defer when a file occupies the marketplace path.
+They leave the file untouched and tell the user to move it aside. Explicit setup still fails at that path.
+Other failures to refresh a Claude user-scope installation prevent the generation from committing
+unless the provider defers the refresh.
 
 The reconcile lock stays held while the reconcile releases the extension writer lock for provider
 loading and native refresh. The reconcile then reacquires the writer lock. A manifest change during

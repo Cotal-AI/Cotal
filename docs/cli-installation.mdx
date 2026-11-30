@@ -440,6 +440,9 @@ failed. A failed update does not record a new success or show the next step for 
 If a connector cannot refresh its integration, update still attempts the other connector refreshes.
 It reports completed refreshes and names each failure, then exits nonzero. A Claude marketplace
 owned by another Cotal home stays unchanged, while an independent Codex marketplace can still be repaired.
+If a file occupies the Claude Code or Codex marketplace path, the update defers that plugin refresh
+without failing. Move the named file aside, then run `cotal update` again. Explicit `cotal setup`
+for that harness fails until you clear the path.
 During `cotal update --self`, Cotal reports that it skipped a Claude refresh owned by another Cotal home.
 It leaves that registration unchanged and continues the CLI upgrade and the other refreshes.
 

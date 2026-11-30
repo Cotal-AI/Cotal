@@ -446,8 +446,8 @@ if (args === "plugin list --marketplace cotal-mesh") {
         const blockedMode = statSync(market).mode;
         const callsBeforeBlock = readFileSync(calls);
         try {
-          await assert.rejects(async () => codexSetupProvider.refresh!.run(changed),
-            new Error(`${market} is not a directory. Move that entry aside to an unused path, then run \`cotal update\` again.`));
+          assert.equal(await codexSetupProvider.refresh!.run(changed),
+            `Codex plugin refresh deferred because ${market} is not a directory. Move that entry aside to an unused path, then run \`cotal update\` again.`);
           await assert.rejects(async () => codexSetupProvider.connector!.run({ cotal }),
             new Error(`${market} is not a directory. Move that entry aside to an unused path, then run \`cotal setup\` again.`));
           assert.equal(readFileSync(market, "utf8"), "not a directory\n");
