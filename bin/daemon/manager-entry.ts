@@ -59,7 +59,7 @@ registry.register(command);
 
 /** Share the desktop bridge's filtered, same-user application search path. */
 async function readApplicationPath(): Promise<ApplicationPathRead> {
-  // Leave room for an explicit daemon status to return within its three-second connector deadline.
+  // Leave room for an explicit daemon status to return within its 2.5-second connector deadline.
   const timeoutMs = 1_500;
   try {
     const { path } = await discoverDesktopApplicationPath(timeoutMs, true);
@@ -67,9 +67,10 @@ async function readApplicationPath(): Promise<ApplicationPathRead> {
   } catch (error) {
     // Do not put the shell's output or environment on a connector row.
     const reader = process.platform === "win32" ? "PowerShell" : "the login shell";
-    const result = error instanceof ApplicationPathProbeError ? error.kind : undefined;
-    const detail = result === "timeout" ? `reading PATH timed out after ${timeoutMs / 1_000} seconds`
-      : result === "empty" ? "the read returned no absolute entries" : "the read failed";
+    const failure = error instanceof ApplicationPathProbeError ? error : undefined;
+    const detail = failure?.kind === "timeout" ? `reading PATH timed out after ${timeoutMs / 1_000} seconds`
+      : failure?.kind === "empty" ? "the read returned no absolute entries"
+      : failure?.probeDetail ? `${reader} ${failure.probeDetail}` : "the read failed";
     return { unavailableReason: `Could not refresh the account's application PATH: ${detail}. Check that ${reader} returns an absolute PATH promptly, then try again.` };
   }
 }

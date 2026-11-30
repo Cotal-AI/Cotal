@@ -12,6 +12,7 @@ export type ApplicationPathRead = { path: string } | { unavailableReason: string
 
 const APPLICATION_PATH_UNREADABLE = "Could not read the account's application PATH. Check that the account's startup shell works, then try again.";
 const APPLICATION_PATH_EMPTY = "The account returned no absolute application PATH entries. Check the account's PATH, then try again.";
+const CLAUDE_WAKE_FAILED = "Claude wake channel setup failed:";
 
 /** The construction facts the inventory reads. Every one is fixed once the Manager is built. */
 export interface ConnectorInventorySettings {
@@ -36,7 +37,6 @@ export class ConnectorInventory {
   private claudeWakeRecheck?: Promise<void>;
   private applicationPath?: string;
   private applicationPathFailure?: string;
-  private initialProfilePath?: Set<string>;
   private pathRead?: Promise<void>;
   /** The boot inventory's warnings, printed once start completes, so a refused start prints none. */
   bootNotes: string[] = [];
@@ -110,7 +110,7 @@ export class ConnectorInventory {
       await provider.connector.run({ cotal, machineHost: true, resolvedBinaries });
     } catch (error) {
       const detail = oneLine(rejectionText(error).replace(/eyJ[A-Za-z0-9_.-]*/g, "<redacted>").slice(0, 800)).replace(/[.!?]+$/, "");
-      return `Claude wake channel setup failed: ${detail}. Correct the cause and run \`${this.settings.machineSetupCommand}\` on this computer`;
+      return `${CLAUDE_WAKE_FAILED} ${detail}. Correct the cause and run \`${this.settings.machineSetupCommand}\` on this computer`;
     }
   }
 
@@ -121,8 +121,8 @@ export class ConnectorInventory {
   private resolveApplication(name: string, requires: readonly string[], pinned: Readonly<Record<string, string>> | undefined, env: NodeJS.ProcessEnv) {
     const result = resolveHarness(name, requires, pinned, env);
     if (!result.reason || !this.applicationPathFailure) return result;
-    const refusal = pinned ? "Its pinned executable is not usable on the last known PATH. No substitute will be launched. " : "";
-    return { ...result, reason: `${refusal}${this.applicationPathFailure}` };
+    // Setup and the terminal's hidden-app hint still read the original harness reason.
+    return { ...result, reason: `${result.reason}; ${this.applicationPathFailure}` };
   }
 
   /** Share a read in flight, but do not freeze a successful PATH for the Manager's lifetime. */
@@ -139,13 +139,10 @@ export class ConnectorInventory {
         this.applicationPathFailure = APPLICATION_PATH_EMPTY;
         return;
       }
-      // Keep the service's precedence, but stop considering profile entries that were
-      // inherited at boot and have since been removed from the account's PATH.
+      // The retained service PATH remains authoritative even if the login profile changes.
       const key = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
-      const fromProfile = new Set(entries.map(key));
       const servicePath = process.env.PATH ?? (process.platform === "win32" ? process.env.Path : undefined) ?? "";
-      const initialProfilePath = this.initialProfilePath ??= fromProfile;
-      const serviceEntries = servicePath.split(delimiter).filter(dir => isAbsolute(dir) && (!initialProfilePath.has(key(dir)) || fromProfile.has(key(dir))));
+      const serviceEntries = servicePath.split(delimiter).filter(isAbsolute);
       const seen = new Set<string>();
       this.applicationPath = [...serviceEntries, ...entries].filter(dir => !seen.has(key(dir)) && !!seen.add(key(dir))).join(delimiter);
       this.applicationPathFailure = undefined;
@@ -192,6 +189,9 @@ export class ConnectorInventory {
       } else if (requirements.needsClaudeWake) {
         const release = setupClaude ? this.beginLifecycle(true) : undefined;
         if (!release) continue;
+        const progress = "Claude Code was found. Wake setup is running.";
+        // Preserve the last actionable failure while retrying, rather than briefly hiding it.
+        row.reason = row.reason?.startsWith(CLAUDE_WAKE_FAILED) ? `${row.reason} Wake setup is retrying.` : progress;
         pending = this.claudeWakeRecheck = this.prepareClaudeWake(binaries).then((failure) => {
           const rechecked = this.resolveApplication(row.agent, requirements.requires, pinned ?? binaries, this.applicationEnv());
           row.binaries = rechecked.binaries;
