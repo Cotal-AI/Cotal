@@ -64,7 +64,7 @@ import { assertServiceRepairPair, readServiceRepair, servicePolicyRepairFile, se
 import { renderScheduledTask, scheduledTaskName, scheduledTaskService, windowsArgument } from "../daemon/install-win32.js";
 
 import { recoverPausedTask } from "../daemon/restart-recovery.js";
-import { daemonCommandCopy, parseWindowsHome, serviceHomeMismatch, type WindowsAccountValues } from "../daemon/guidance.js";
+import { daemonCommandCopy, parseWindowsHome, readWindowsAccount, serviceHomeMismatch, type WindowsAccountValues } from "../daemon/guidance.js";
 import { createSuite } from "@cotal-ai/smoke-kit";
 
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
@@ -1793,41 +1793,39 @@ function windowsLocalAppDataAlias(base: string, shellHome: string): void {
 }
 
 /** The real account read while every processor runs two busy loops. Windows PowerShell then takes about five
- *  seconds to start, and the redirected home must still be refused. An unavailable read adds no refusal. */
+ *  seconds to start. The read must answer, and its answer must refuse the redirected home. An empty read and a
+ *  read that does not refuse are separate failures. An unavailable read adds no refusal. */
 function windowsBusyAccountRead(shellHome: string): void {
-  const saved = process.env.COTAL_HOME;
-  process.env.COTAL_HOME = shellHome;
   const spinners = Array.from({ length: availableParallelism() * 2 }, () =>
     spawn(process.execPath, ["-e", "for (;;) {}"], { stdio: "ignore", windowsHide: true }));
-  let decision: CommandFailure | undefined;
+  let account: WindowsAccountValues | undefined;
   let elapsed = 0;
   try {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
     const started = Date.now();
-    decision = serviceHomeMismatch();
+    account = readWindowsAccount({ ...process.env, COTAL_HOME: shellHome });
     elapsed = Date.now() - started;
   } finally {
     for (const spinner of spinners) spinner.kill();
-    if (saved === undefined) delete process.env.COTAL_HOME;
-    else process.env.COTAL_HOME = saved;
   }
-  check("N10 a busy computer still reads the account and refuses the redirected home", decision?.code === "CONFLICT"
-    && decision.message.includes(shellHome) && decision.message.endsWith("Nothing was registered."), { elapsed, spinners: spinners.length, decision: decision?.message });
-  check("N10 an unavailable account read adds no refusal", serviceHomeMismatch({ ...process.env, COTAL_HOME: shellHome }, () => undefined) === undefined);
+  check("N10 a busy computer still reads the account", account !== undefined, { elapsed, spinners: spinners.length });
+  const decision = account === undefined ? undefined : decideHome({ COTAL_HOME: shellHome, LOCALAPPDATA: process.env.LOCALAPPDATA }, account);
+  check("N10 the busy account read refuses the redirected home", account !== undefined && decision?.code === "CONFLICT"
+    && decision.message.includes(shellHome) && decision.message.endsWith("Nothing was registered."), { account, decision: decision?.message });
+  check("N10 an unavailable account read adds no refusal", decideHome({ COTAL_HOME: shellHome, LOCALAPPDATA: process.env.LOCALAPPDATA }, undefined) === undefined);
 }
 
-/** Ask the built CLI about a redirected home without registering a task even if the read fails. */
+/** Ask the built CLI about a redirected home without registering a task even if the read fails.
+ *  The account is read once on its own, so an empty read and a read that does not refuse are named apart. */
 function windowsRedirectedCli(cli: string, base: string, shellHome: string): void {
-  const saved = process.env.COTAL_HOME;
-  process.env.COTAL_HOME = shellHome;
-  let decision: CommandFailure | undefined;
-  try { decision = serviceHomeMismatch(); }
-  finally {
-    if (saved === undefined) delete process.env.COTAL_HOME;
-    else process.env.COTAL_HOME = saved;
+  const account = readWindowsAccount({ ...process.env, COTAL_HOME: shellHome });
+  if (!account) {
+    check("N10 redirected shell home refuses before registration", false, "the account read gave no answer, so the check made no decision and the CLI was not started");
+    return;
   }
+  const decision = decideHome({ COTAL_HOME: shellHome, LOCALAPPDATA: process.env.LOCALAPPDATA }, account);
   if (!decision) {
-    check("N10 redirected shell home refuses before registration", false, "the account read did not refuse, so the CLI was not started");
+    check("N10 redirected shell home refuses before registration", false, { reason: "the account was read and the check did not refuse, so the CLI was not started", account });
     return;
   }
   const marked = (dir: string): string[] => existsSync(dir)
@@ -1852,18 +1850,16 @@ function namesUnder(dir: string): string[] | undefined {
 /** The built CLI again, after the printed line is applied to the shell. `--dry-run` does not register a task.
  *  Observe the account's daemon directory without changing it. */
 function windowsPrintedRemedyCli(cli: string, base: string, shellHome: string): void {
-  const saved = process.env.COTAL_HOME;
-  process.env.COTAL_HOME = shellHome;
-  let decision: CommandFailure | undefined;
-  try { decision = serviceHomeMismatch(); }
-  finally {
-    if (saved === undefined) delete process.env.COTAL_HOME;
-    else process.env.COTAL_HOME = saved;
+  const account = readWindowsAccount({ ...process.env, COTAL_HOME: shellHome });
+  if (!account) {
+    check("N10 printed shell line is not refused", false, "the account read gave no answer, so no line was printed to apply");
+    return;
   }
+  const decision = decideHome({ COTAL_HOME: shellHome, LOCALAPPDATA: process.env.LOCALAPPDATA }, account);
   const shell: NodeJS.ProcessEnv = { ...process.env, COTAL_HOME: shellHome, DO_NOT_TRACK: "1", NO_COLOR: "1" };
   const applied = decision?.remedy ? applyPrintedPowershell(shell, decision.remedy) : undefined;
   if (!applied) {
-    check("N10 printed shell line is not refused", false, decision?.remedy ?? "the account read did not refuse");
+    check("N10 printed shell line is not refused", false, decision?.remedy ?? "the account was read and the check did not refuse");
     return;
   }
   const home = applied.COTAL_HOME ?? (applied.LOCALAPPDATA ? join(applied.LOCALAPPDATA, "Cotal") : "");
