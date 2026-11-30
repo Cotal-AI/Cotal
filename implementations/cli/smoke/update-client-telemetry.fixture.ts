@@ -6,14 +6,15 @@ import { update, updateFlags, updateRuntime, validateUpdateArguments } from "../
 
 const typed = process.env.SMOKE_TYPED_CLIENT_FAILURE === "1";
 for (const name of ["fixture-a", "fixture-b"]) {
-  registry.register({ kind: "client-setup", name, refresh: {
+  const provider: ClientSetupProvider = { kind: "client-setup", name, refresh: {
     name: "refresh", title: name, explain: "Refresh fixture client settings", run: () => {
       if (name === "fixture-b") return "fixture client refreshed";
       const message = "private fixture client diagnostic";
       if (typed) throw new CommandFailure("refused", "SCHEMA_INVALID", message);
       throw new Error(message);
     },
-  } } satisfies ClientSetupProvider);
+  } };
+  registry.register(provider);
 }
 const commands = new Registry();
 const command: Command = {
