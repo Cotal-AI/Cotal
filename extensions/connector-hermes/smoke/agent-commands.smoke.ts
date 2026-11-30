@@ -80,7 +80,9 @@ const config = {
 };
 const agent = new QueueAgent();
 let bridge: BridgeServer | undefined;
-const commands = hermesCommands(() => bridge);
+const commands = hermesCommands(() => bridge, { managedProfile: true });
+// An adopted or standalone profile is the operator's own, which set-model does not edit.
+const ownProfile = hermesCommands(() => bridge);
 agent.turn = commands.turn;
 const drain = drainWhileIdle(agent as unknown as MeshAgent, () => bridge);
 agent.on("command", drain);
@@ -190,6 +192,25 @@ async function interrupt(a: Adapter): Promise<void> {
   check("interrupt reports idle when nothing was in progress", idle.out.ok && idle.out.v === "idle", idle.out);
   const odd = await answered(a, () => commands.interrupt!(), { ok: true, data: { state: "paused" } });
   check("an unknown interrupt state is an error", !odd.out.ok && odd.out.e.message.includes("unknown interrupt state"), odd.out);
+}
+
+async function setModel(a: Adapter): Promise<void> {
+  check("an operator's own profile serves no set-model", ownProfile.setModel === undefined);
+  const both = await answered(a, () => commands.setModel!("m-two", "high"), { ok: true, data: { model: "m-two", variant: "high" } });
+  check("set-model asks the adapter with a model frame carrying the model and variant", both.frame.t === "model" && both.frame.model === "m-two" && both.frame.variant === "high", both.frame);
+  check("it answers the model and variant the gateway resolved", both.out.ok && JSON.stringify(both.out.v) === JSON.stringify({ model: "m-two", variant: "high" }), both.out);
+  const effort = await answered(a, () => commands.setModel!(undefined, "none"), { ok: true, data: { model: "m-two", variant: "none" } });
+  check("a variant-only switch sends no model", effort.frame.t === "model" && !("model" in effort.frame) && effort.frame.variant === "none", effort.frame);
+  const plain = await answered(a, () => commands.setModel!("m-one", undefined), { ok: true, data: { model: "m-one" } });
+  check("a model-only switch sends no variant, and an answer without one names none", !("variant" in plain.frame) && plain.out.ok && JSON.stringify(plain.out.v) === JSON.stringify({ model: "m-one" }), plain);
+  const missing = await answered(a, () => commands.setModel!("nope", undefined), { ok: false, error: "lists no model nope", code: "not-found" });
+  check("a model the provider does not list is refused not-found", !missing.out.ok && missing.out.e instanceof CommandRefused && missing.out.e.code === "not-found" && missing.out.e.message.includes("nope"), missing.out);
+  const effortRefused = await answered(a, () => commands.setModel!(undefined, "bogus"), { ok: false, error: "not \"bogus\"", code: "failed-precondition" });
+  check("an effort Hermes does not take is refused failed-precondition", !effortRefused.out.ok && effortRefused.out.e instanceof CommandRefused && effortRefused.out.e.code === "failed-precondition", effortRefused.out);
+  const broke = await answered(a, () => commands.setModel!("m-two", undefined), { ok: false, error: "disk full" });
+  check("a failure with no refusal code leaves the model unknown, never a refusal", !broke.out.ok && !(broke.out.e instanceof CommandRefused) && broke.out.e.message === "disk full", broke.out);
+  const odd = await answered(a, () => commands.setModel!("m-two", undefined), { ok: true, data: { variant: "high" } });
+  check("an answer naming no model is an error", !odd.out.ok && odd.out.e.message.includes("invalid model"), odd.out);
 }
 
 const LISTED = [
@@ -339,6 +360,7 @@ try {
   await section("turns", () => frames(a));
   await section("usage", () => usage(a));
   await section("interrupt", () => interrupt(a));
+  await section("set-model", () => setModel(a));
   await section("the command list", () => commandList(a));
   await section("command dispatch", () => commandDispatch(a));
   await section("the busy gate", () => busyGate(a));

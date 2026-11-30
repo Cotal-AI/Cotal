@@ -36,6 +36,16 @@ export interface CodexThreadFacts {
 
 interface Queued { id: string; clientUserMessageId: string }
 
+class CodexRpcRefusal extends Error {
+  constructor(readonly kind: "method-unavailable" | "internal-error" | "other") {
+    super("Codex refused the request");
+  }
+}
+
+function hasRpcRefusal(error: unknown, kind: CodexRpcRefusal["kind"]): boolean {
+  return error instanceof Error && error.cause instanceof CodexRpcRefusal && error.cause.kind === kind;
+}
+
 /** The executable of the Codex process that launched this server. The plugin's server is that
  *  process's direct child, so its own binary, and so its own queue semantics, answer for it. */
 export function codexParentBinary(ppid: number = process.ppid): string {
@@ -110,14 +120,17 @@ export class CodexController {
     child.on("close", () => fail(new Error("the Codex controller exited")));
     child.stdin!.on("error", () => {});
     createInterface({ input: child.stdout! }).on("line", (line) => {
-      let m: { id?: number; result?: unknown; error?: unknown };
+      let m: { id?: number; result?: unknown; error?: { code?: unknown } | null };
       try { m = JSON.parse(line); } catch { return; }
       const w = typeof m.id === "number" ? this.waiting.get(m.id) : undefined;
       if (!w) return;
       this.waiting.delete(m.id!);
       clearTimeout(w.timer);
-      if (m.error !== undefined) w.reject(new Error("Codex refused the request"));
-      else w.resolve(m.result);
+      if (m.error !== undefined) {
+        // Keep only the JSON-RPC classifications used for recovery, never the native error text.
+        const code = m.error?.code;
+        w.reject(new CodexRpcRefusal(code === -32601 ? "method-unavailable" : code === -32603 ? "internal-error" : "other"));
+      } else w.resolve(m.result);
     });
     this.ready = this.send("initialize", { clientInfo: { name: "cotal", title: "Cotal", version: "1" }, capabilities: { experimentalApi: true } })
       .then(() => { child.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", method: "initialized" })}\n`); })
@@ -146,7 +159,7 @@ export class CodexController {
   private async call(method: string, params: unknown): Promise<Record<string, unknown>> {
     await this.start();
     try { return (await this.send(method, params)) as Record<string, unknown>; }
-    catch (e) { throw new Error(`${(e as Error).message} (${method})`); }
+    catch (e) { throw new Error(`${(e as Error).message} (${method})`, { cause: e }); }
   }
 
   /** The thread as Codex records it, with its rollout checked to be its own, in this home. */
@@ -179,14 +192,22 @@ export class CodexController {
   /** Refuse unless this Codex serves the queue for the thread. */
   async supported(threadId: string): Promise<void> {
     try { await this.list(threadId); }
-    catch { throw new Error("this Codex cannot queue a turn for this conversation; update Codex to a release with thread/queue/add"); }
+    catch (error) {
+      if (hasRpcRefusal(error, "method-unavailable"))
+        throw new Error("this Codex cannot queue a turn for this conversation; update Codex to a release with thread/queue/add");
+      throw new Error("Codex could not read this conversation's queue; retry cotal_connect in the same conversation");
+    }
   }
 
   /** Queue `text` under `key` unless a submission with that key is already waiting. True when this
-   *  call queued it. */
+   *  call queued it. Retry an internal error only on the read before submission. */
   offer(threadId: string, key: string, text: string): Promise<boolean> {
     return this.alone(threadId, async () => {
-      if ((await this.list(threadId)).some((q) => q.clientUserMessageId.startsWith(key))) return false;
+      const waiting = await this.list(threadId).catch((error: unknown) => {
+        if (!hasRpcRefusal(error, "internal-error")) throw error;
+        return this.list(threadId);
+      });
+      if (waiting.some((q) => q.clientUserMessageId.startsWith(key))) return false;
       await this.call("thread/queue/add", { threadId, clientUserMessageId: `${key}${Date.now().toString(36)}`, input: [{ type: "text", text }] });
       return true;
     });

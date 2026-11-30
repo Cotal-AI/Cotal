@@ -15,7 +15,8 @@
  *  - a frame mapped once maps to nothing the second time, so a history read and a live tap overlap;
  *  - RUN_ERROR ends the frame's run with the seat's message; an interrupt outcome is told apart;
  *  - `closeOpen` closes every tool call still open, once;
- *  - `frameOf` reads the frame part of an event-channel message and nothing else;
+ *  - `frameOf` reads the frame part of an event-channel message and nothing else: a message of any
+ *    shape is no frame rather than a throw, and so is a frame the seat's emitter would refuse;
  *  - `managerPlan` starts new threads where the auth service's own rule would, and reads agents from
  *    every live manager the person may use;
  *  - `runningManagers` offers the listed managers whose rail is not gone, and with none left rejects as
@@ -98,6 +99,16 @@ check("frameOf ignores a message off an event channel", frameOf(message("general
 check("frameOf ignores a message with no frame part", frameOf(message("events.local.a1", [{ kind: "text", text: "x" }])) === undefined);
 const forged = { ...message("events.local.a1", [{ kind: "ag-ui.frame", threadId: "t", runId: "r", seq: 1, events: [] }]), from: { id: "local.a2", name: "a2" } } as unknown as CotalMessage;
 check("frameOf ignores a frame that another sender put on an agent's event channel", frameOf(forged) === undefined);
+// The payload rail's parts reach the reader unread (core checks only the event plane's), so a
+// message of any shape reads as no frame rather than throwing inside the live tap.
+const shaped = (parts: unknown): CotalMessage => ({ ...message("events.local.a1", []), parts }) as unknown as CotalMessage;
+const throwsOn = (parts: unknown): string | undefined => { try { return frameOf(shaped(parts), "payloads") === undefined ? undefined : "read as a frame"; } catch (e) { return (e as Error).message; } };
+for (const [what, parts] of [["parts that are not an array", "not-an-array"], ["no parts", undefined], ["a null part", [null]], ["a part that is a string", ["ag-ui.frame"]]] as const)
+  check(`frameOf reads a payload message with ${what} as no frame, without throwing`, throwsOn(parts) === undefined, throwsOn(parts));
+const good = { kind: "ag-ui.frame", protocol: "ag-ui", threadId: "t", runId: "r", epoch: "e", seq: 3, events: [{ type: "RUN_STARTED" }] };
+for (const [what, over] of [["no epoch", { epoch: undefined }], ["an empty epoch", { epoch: "" }], ["an empty thread", { threadId: "" }], ["an empty run", { runId: "" }], ["seq -1", { seq: -1 }], ["seq 1.5", { seq: 1.5 }], ["seq past the safe integers", { seq: 2 ** 53 }]] as const)
+  check(`frameOf ignores a frame with ${what}, which the seat's emitter refuses to write`, frameOf(message("events.local.a1", [{ ...good, ...over }])) === undefined, frameOf(message("events.local.a1", [{ ...good, ...over }])));
+check("frameOf reads seq 0, which the emitter writes", frameOf(message("events.local.a1", [{ ...good, seq: 0 }]))?.seq === 0);
 
 // The payload rail: arguments and results on the calls they belong to.
 {

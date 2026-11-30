@@ -46,7 +46,7 @@ import {
   type ResolvedService,
   type SpaceAuth,
 } from "@cotal-ai/core";
-import { PermissionViolationError, type NatsConnection } from "@nats-io/transport-node";
+import { PermissionViolationError, TimeoutError, type NatsConnection } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { readBrokerPolicy } from "../broker-policy.js";
 import { c } from "../colors.js";
@@ -516,7 +516,9 @@ export interface ScatterInstanceReply {
   reportedHost?: string;
 }
 /** A failed scatter's `noLiveManager` says the registry was read and lists no live manager. */
-export type ScatterReply = { ok: true; instances: ScatterInstanceReply[] } | { ok: false; error: string; code?: string; unanswered?: boolean; noLiveManager?: true };
+export type ScatterReply =
+  | { ok: true; instances: ScatterInstanceReply[] }
+  | ({ ok: false; error: string; code?: string; unanswered?: boolean; noLiveManager?: true } & Pick<ManagerReply, "preSubmitRefusal" | "targetRefusal">);
 
 /** The instance a REFUSED SUBJECT names, or `undefined` when that subject is not one of this
  *  probe's requests at all.
@@ -799,6 +801,8 @@ async function askManagerScatterEp(
     pinnedIds = frozen;
   } catch (e) {
     const { error, code, unanswered } = epRailFailure(client, e);
+    if (roster && freezing && e instanceof EpEnvelopeError && e.code === "failed-precondition" && e.cause instanceof TimeoutError)
+      return { ok: false, error: error ?? e.message, code: e.code, preSubmitRefusal: true, targetRefusal: "TARGET_UNAVAILABLE" };
     return { ok: false, error: error ?? "error", ...(code === undefined ? {} : { code }), ...(unanswered ? { unanswered } : {}), ...(freezing && noLiveInstances(e) ? { noLiveManager: true as const } : {}) };
   }
 

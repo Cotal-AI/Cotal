@@ -1,5 +1,17 @@
 # @cotal-ai/acp
 
+## 0.190.0
+
+No changes in this release.
+
+## 0.189.0
+
+### Patch Changes
+
+- 51b3d18: A loaded ACP thread, and one that `/open`s a running agent, now shows the owner's own words as well as the agent's answers. The bridge reads them from `sent`, the copy the agent keeps for its owner. A turn the agent tied to its run is replayed as a user message just before that run, whole from `sent-item`. A turn with no such tie is not guessed into place: it is listed after the replay with the time it was sent. Items the agent no longer keeps are counted, images are said as a count, and turns the agent already published on its event channel are not shown twice.
+- 0982c40: An ACP thread that drives a running agent shows the agent's own settings as config options after the launch options, under `seat.` ids, and a change there goes to the agent. A setting that applies from the next turn shows the value the next turn runs and says which value this turn runs. A locked setting shows only its value with the agent's reason. A write the agent has not confirmed is said in the description. On/off settings are offered only to clients that advertise boolean config options. A change made at the agent's own terminal shows in the thread. `AgentCallFailed` carries the reply's `outcome`, and the owner-session `Mesh` can read an agent's settings counter.
+- e71264b: An ACP thread that runs an agent's own command, such as Jcode's `/compact` or `/rewind`, now says what the command answered before the prompt ends. The bridge reads the answer from `sent-item`, the copy the agent keeps for its owner, waits up to 3 s for a command that answers a moment late, and says how much is shown when the agent cut it. A skill runs a turn of its own and is not asked. An agent that keeps no read-back copy is never asked.
+
 ## 0.188.0
 
 No changes in this release.

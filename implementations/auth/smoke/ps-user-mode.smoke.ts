@@ -943,6 +943,21 @@ try {
   check("dead manager: ps completes from presence without reading the channel registry",
     psPresence.status === 0 && presence?.result?.kind === "presence" && presence.completeness === "complete" && observed.presenceRead && !observed.channelAttempt, observed);
 
+  const failedTrace = join(scratch, "ps-presence-timeout-trace");
+  const timedOut = await cotal(["ps", "--space", SPACE, "--json"], 30_000, {
+    NODE_OPTIONS: `--import=${fault}`, SMOKE_CHANNEL_READ_TRACE: failedTrace, SMOKE_CHANNEL_READ_ENDPOINT: "ps", SMOKE_PRESENCE_READ_DROP: "1",
+  });
+  mustHaveRun(timedOut, "the dead-manager presence read with a lost presence batch");
+  const refusal = JSON.parse(timedOut.out.split("\n").find(text => text.startsWith('{"schemaVersion"')) ?? "{}") as {
+    outcome?: string; result?: unknown; target?: { space?: string }; error?: { code?: string; message?: string };
+  };
+  const dropped = existsSync(failedTrace) ? readFileSync(failedTrace, "utf8").trim() : "";
+  check("dead manager: ps names a timed-out presence read without returning an empty roster",
+    dropped === "presence batch dropped" && timedOut.status === 2 && refusal.outcome === "refused" && refusal.result === null &&
+      refusal.target?.space === SPACE && refusal.error?.code === "TARGET_UNAVAILABLE" &&
+      refusal.error.message === "the broker connection opened, but the presence read timed out",
+    { exit: timedOut.status, droppedOnce: dropped === "presence batch dropped", code: refusal.error?.code, message: refusal.error?.message });
+
   console.log(`\nPS USER MODE ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);
 } catch (e) {
   console.error("ps-user-mode threw:", e);

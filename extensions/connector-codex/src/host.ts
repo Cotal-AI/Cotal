@@ -79,6 +79,7 @@ import { ASKING_THREAD, configOverrides, mcpOverrides, reasoningTurn } from "./c
 import { launchTui } from "./tui.js";
 import { codexNaming } from "./naming.js";
 import { hostPresence } from "./host-presence.js";
+import { CodexSentRuns } from "./sent-runs.js";
 
 const ERROR_RETRY_INITIAL_MS = 1_000;
 const ERROR_RETRY_MAX_MS = 30_000;
@@ -288,9 +289,11 @@ export async function runCodexHost(): Promise<void> {
   // Validate the operator's launch config BEFORE anything is listening, so a bad launch throws
   // with nothing left behind to reap.
   const baseOverrides = configOverrides(model, variant, config.askPermissions === true, process.env.COTAL_CODEX_SERVICE_TIER?.trim() || undefined);
+  // Ties each owner turn to the run its event plane shows it in, for the owner's read-back copy.
+  const sentRuns = new CodexSentRuns((id, run) => agent.reportSentRun(id, run));
   const agent = new MeshAgent(config, undefined, {
     writeDiagnostic: writeLogLine,
-    commands: codexCommands(() => driver, { armed: eventPlaneArmed(config), openRun: () => events?.openRun() }),
+    commands: codexCommands(() => driver, { armed: eventPlaneArmed(config), openRun: () => events?.openRun() }, (id, turnId) => sentRuns.turnStarted(id, turnId)),
     naming: codexNaming({ bin: codexBin ?? "codex", codexHome, overrides: baseOverrides, model: () => driver.model, launchPrompt: process.env.COTAL_CODEX_PROMPT }),
   });
   // The cotal_* tools must be LISTENING before the child spawns: the child's config names this
@@ -306,7 +309,7 @@ export async function runCodexHost(): Promise<void> {
    *  exists, and because `start()` reaches the broker, work that must not run for a thread that
    *  never publishes. */
   const eventsArmed = eventPlaneArmed(config);
-  const newEventBinding = codexEventBindings(agent, config, { log, meshReadyTimeoutMs: MESH_READY_TIMEOUT_MS });
+  const newEventBinding = codexEventBindings(agent, config, { log, meshReadyTimeoutMs: MESH_READY_TIMEOUT_MS, onRunOpened: (turnId, run) => sentRuns.runOpened(turnId, run) });
   let events: CodexEventBinding | undefined;
   /** The adopted rollout path. A holder binds to ONE path and dies on a second, so every flush
    *  names the file the emitter is already reading rather than re-deriving it, and a NEW thread

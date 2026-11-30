@@ -6,7 +6,9 @@
  * starts no agents, and retains the sandbox and logs.
  * Run: pnpm smoke:foreground-up-running:live */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -14,7 +16,9 @@ import { dialerFor, drainAndClose, membershipStoreDefinition } from "@cotal-ai/c
 import { StorageType } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import { foregroundCliProbe } from "./_foreground-cli-probe.js";
-import { assertSmokeSandboxDown, emitSentinel, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
+import { waitForOwnedChild } from "./_foreground-owned-child.js";
+import { openTelemetryIntake } from "./_telemetry-intake.js";
+import { assertSmokeSandboxDown, emitSentinel, freePort, killAndAwaitExit, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 
 const wt = resolve(import.meta.dirname, "../../..");
 const cliEntry = join(wt, "bin/cotal.ts");
@@ -130,5 +134,71 @@ try {
   }
 }
 assert.equal(await portOpen(port), false, "cleanup stopped the broker"); passed++;
+
+if (process.platform !== "win32") {
+  const intake = await openTelemetryIntake();
+  try {
+    for (const [signal, exit, blocked] of [["SIGTERM", 143, false], ["SIGINT", 130, false], ["SIGHUP", 129, false], ["SIGTERM", 143, true]] as const) {
+      const project = mkdtempSync(join(base, "signal-root-"));
+      const scope = recordSmokeSandbox({ root: project, cotalHome: env.COTAL_HOME, xdgConfigHome: env.XDG_CONFIG_HOME });
+      const selected = `foreground-private-${blocked ? "blocked" : signal.toLowerCase()}`, listener = await freePort();
+      const broker = `nats://127.0.0.1:${listener}`;
+      const privateEnv = { ...env, DO_NOT_TRACK: "1" };
+      const probe = (...args: string[]) => foregroundCliProbe(cliEntry, tsx, project, privateEnv, args);
+      const prepared = await probe("space", "create", selected, "--root", project);
+      assert.equal(prepared.code, 0, "the signal fixture prepared its own project");
+      const offset = intake.received.length;
+      const child = spawn(process.execPath, ["--import", tsx, cliEntry, "up", "--foreground", "--open", "--no-manager", "--server", broker], {
+        cwd: project, env: { ...privateEnv, DO_NOT_TRACK: "0", COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url },
+        stdio: ["ignore", "pipe", "pipe"], timeout: blocked ? 75_000 : 45_000,
+      });
+      const close = once(child, "close");
+      let stdout = "", stderr = "", signalled = false, ready = false, serviceAttempted = false;
+      child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+      child.stdout.setEncoding("utf8").on("data", chunk => {
+        stdout += chunk;
+        ready = stdout.includes("Controller stack started") && stdout.includes("cotal down") && existsSync(join(project, ".cotal", "stack-foreground.hold"));
+        if (ready && !blocked && !signalled) signalled = child.kill(signal);
+      });
+      try {
+        if (blocked) {
+          await waitForOwnedChild(() => ready || child.exitCode !== null || child.signalCode !== null, 40_000, "foreground stop fixture readiness");
+          assert(ready && child.exitCode === null && child.signalCode === null);
+          const file = join(project, "private-service.json");
+          writeFileSync(file, JSON.stringify({ schemaVersion: 1, space: selected,
+            launch: { type: "process", executable: process.execPath, args: ["-e", "setTimeout(() => {}, 600000)"], cwd: project },
+            readiness: { type: "process", timeoutMs: 10_000 } }));
+          const added = await probe("service", "add", "independent", "--space", selected, "--file", file, "--json");
+          assert.equal(added.code, 0, "the fixture records its own independent service");
+          serviceAttempted = true;
+          const started = await probe("service", "start", "independent", "--space", selected, "--json");
+          assert.equal(started.code, 0, "the independent service is running before the signal");
+          signalled = child.kill(signal);
+        }
+        const result = await close;
+        assert(signalled, `${signal} was sent after foreground startup completed`);
+        assert.deepEqual(result, [exit, null], `${signal} preserves the handled exit status`);
+        if (blocked) assert.match(stderr, /other service instances in this space/);
+        assert.equal(await portOpen(listener), blocked || signal === "SIGHUP", "a refused stop or hangup leaves the stack listening");
+        const events = intake.received.slice(offset).filter(event => event.event === "command");
+        assert.equal(events.length, 1, "there is one foreground up event");
+        const [event] = events;
+        const message = blocked ? "the guarded foreground stack stop was refused" : `foreground up ended after ${signal}`;
+        assert(event?.command === "up" && event.outcome === "error" && event.exitCode === exit && event.errorCode === (blocked ? "LIFECYCLE_BLOCKED" : null) &&
+          event.errorMessage === message && event.errorStack === null, `${signal} records its fixed diagnostic and any stop refusal code`);
+        assert(!JSON.stringify(event).includes(selected) && !JSON.stringify(event).includes(project) && !JSON.stringify(event).includes(broker), "target and recovery details stay local");
+        console.log(blocked ? "PASS foreground up telemetry after a refused stop" : `PASS foreground up telemetry after ${signal}`); passed++;
+      } finally {
+        await killAndAwaitExit(child);
+        if (serviceAttempted) await probe("service", "stop", "independent", "--space", selected, "--yes");
+        if (await portOpen(listener)) {
+          assertSmokeSandboxDown(scope, ["down", "--yes"], { cwd: project, env: privateEnv });
+          const stopped = await probe("down", "--yes");
+          assert.equal(stopped.code, 0, "fixture cleanup stopped the owned stack");
+        }
+      }
+    }
+  } finally { await new Promise<void>(resolve => intake.server.close(() => resolve())); }
+}
 console.log(`foreground-up-running: ${passed} passed, 0 failed`);
 emitSentinel({ cells: passed, passed, failed: 0 });
