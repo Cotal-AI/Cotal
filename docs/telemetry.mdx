@@ -210,7 +210,9 @@ At `regular` the event also carries:
 | `terminal` | string or `null` | `TERM_PROGRAM` as set. |
 
 When `chat` exits 3 from its close report, regular telemetry says whether the report was missing or
-whether connection closure or retirement was not confirmed. It omits the local close text.
+whether connection closure or retirement was not confirmed. When a session cannot continue and
+confirms connection closure, it keeps exit 5 and reports `OPERATION_FAILED` with fixed text. The
+close report and stack stay local.
 
 When `watch` handles `SIGINT` or `SIGTERM` and closes its observer, regular telemetry names the
 signal without a stack. The exit stays 130 or 143, respectively. If setup or observation fails in
