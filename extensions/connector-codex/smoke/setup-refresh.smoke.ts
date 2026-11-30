@@ -463,6 +463,64 @@ if (args === "plugin list --marketplace cotal-mesh") {
       rmSync(join(bin, "codex"));
     }
   });
+  await check("setup replaces a cotal-mesh marketplace added from another source", async () => {
+    const f = fixture("foreign-marketplace");
+    // `codex plugin marketplace add Cotal-AI/Cotal` registers this repository's Claude Code
+    // marketplace as cotal-mesh, and `codex plugin add cotal@cotal-mesh` installs from it.
+    const foreign = join(f.codex, ".tmp/marketplaces/cotal-mesh");
+    mkdirSync(join(foreign, "plugins/cotal/.codex-plugin"), { recursive: true });
+    writeFileSync(join(foreign, "plugins/cotal/.codex-plugin/plugin.json"), '{"name":"cotal","version":"0.1.0"}\n');
+    mkdirSync(join(cache(f.codex), "0.1.0"), { recursive: true });
+    const registration = join(f.root, "registration");
+    writeFileSync(registration, foreign);
+    const calls = join(f.root, "calls");
+    // Modeled on Codex 0.172.0: it refuses another source while the registered root exists, and a
+    // plugin add replaces the cached versions.
+    writeFileSync(join(bin, "codex"), `#!${process.execPath}
+import { appendFileSync, cpSync, existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+const registration = ${JSON.stringify(registration)};
+const cacheRoot = ${JSON.stringify(cache(f.codex))};
+const args = process.argv.slice(2);
+const command = args.join(" ");
+const registered = readFileSync(registration, "utf8");
+appendFileSync(${JSON.stringify(calls)}, command + "\\n");
+if (command === "plugin marketplace list") {
+  if (registered) console.log("MARKETPLACE  ROOT\\ncotal-mesh   " + registered);
+} else if (command === "plugin marketplace list --json") {
+  console.log(JSON.stringify({ marketplaces: registered ? [{ name: "cotal-mesh", root: registered }] : [] }));
+} else if (command === "plugin marketplace remove cotal-mesh" && registered) {
+  writeFileSync(registration, "");
+} else if (command.startsWith("plugin marketplace add ")) {
+  if (registered && registered !== args[3] && existsSync(registered)) {
+    console.error("Error: marketplace 'cotal-mesh' is already added from a different source; remove it before adding this source");
+    process.exit(1);
+  }
+  writeFileSync(registration, args[3]);
+} else if (command === "plugin add cotal@cotal-mesh" && registered) {
+  const plugin = registered + "/plugins/cotal";
+  const { version } = JSON.parse(readFileSync(plugin + "/.codex-plugin/plugin.json", "utf8"));
+  rmSync(cacheRoot, { recursive: true, force: true });
+  cpSync(plugin, cacheRoot + "/" + version, { recursive: true });
+} else if (command === "plugin list --marketplace cotal-mesh") {
+  const versions = existsSync(cacheRoot) ? readdirSync(cacheRoot).sort() : [];
+  if (versions.length) console.log("cotal@cotal-mesh  installed, enabled  " + versions.at(-1));
+} else {
+  console.error("Unexpected Codex command: " + command);
+  process.exit(1);
+}
+`, { mode: 0o755 });
+    try {
+      await codexSetupProvider.connector!.run({ cotal: [process.execPath, join(ROOT, "cotal.js")] });
+      const market = join(process.env.COTAL_HOME!, "codex-plugin");
+      const { version } = JSON.parse(readFileSync(join(market, "plugins/cotal/.codex-plugin/plugin.json"), "utf8")) as { version: string };
+      assert.equal(readFileSync(registration, "utf8"), market);
+      assert.deepEqual(readdirSync(cache(f.codex)), [version]);
+      const ran = readFileSync(calls, "utf8").split("\n");
+      assert.ok(ran.indexOf("plugin marketplace remove cotal-mesh") < ran.indexOf(`plugin marketplace add ${market}`), ran.join("\n"));
+    } finally {
+      rmSync(join(bin, "codex"));
+    }
+  });
   if (process.platform !== "win32") {
     process.env.PATH = before.PATH;
     const codex = (...args: string[]) => spawnSync("codex", args, { encoding: "utf8", timeout: 60_000 });
@@ -555,6 +613,31 @@ if (args === "plugin list --marketplace cotal-mesh") {
       assert.deepEqual(readFileSync(config), original);
       assert.equal(statSync(config).ino, inode);
       assert.equal(statSync(config).mode & 0o777, 0o444);
+    });
+    if (codex("--version").status === 0) await check("native Codex setup replaces a cotal-mesh marketplace added from another source", async () => {
+      const f = fixture("native-foreign");
+      const foreign = join(f.root, "other-cotal-mesh");
+      mkdirSync(join(foreign, ".agents/plugins"), { recursive: true });
+      mkdirSync(join(foreign, "plugins/cotal/.codex-plugin"), { recursive: true });
+      writeFileSync(join(foreign, ".agents/plugins/marketplace.json"), `${JSON.stringify({
+        name: "cotal-mesh",
+        plugins: [{ name: "cotal", source: { source: "local", path: "./plugins/cotal" }, policy: { installation: "AVAILABLE", authentication: "ON_INSTALL" }, category: "Productivity" }],
+      })}\n`);
+      writeFileSync(join(foreign, "plugins/cotal/.codex-plugin/plugin.json"), '{"name":"cotal","version":"0.1.0"}\n');
+      for (const args of [["plugin", "marketplace", "add", foreign], ["plugin", "add", "cotal@cotal-mesh"]]) {
+        const ran = codex(...args);
+        assert.equal(ran.status, 0, ran.stderr);
+      }
+      await codexSetupProvider.connector!.run({ cotal: [process.execPath, join(ROOT, "cotal.js")] });
+      const market = join(process.env.COTAL_HOME!, "codex-plugin");
+      const { version } = JSON.parse(readFileSync(join(market, "plugins/cotal/.codex-plugin/plugin.json"), "utf8")) as { version: string };
+      const listed = list();
+      assert.equal(listed.status, 0, listed.stderr);
+      assert.ok(listed.stdout.split("\n").some((line) => /^cotal@cotal-mesh\s+installed, enabled\s+/.test(line) && line.includes(version)), listed.stdout);
+      const markets = codex("plugin", "marketplace", "list", "--json");
+      const { marketplaces } = JSON.parse(markets.stdout) as { marketplaces: { name: string; root: string }[] };
+      assert.equal(realpathSync(marketplaces.find((entry) => entry.name === "cotal-mesh")!.root), realpathSync(market));
+      assert.ok(existsSync(join(foreign, ".agents/plugins/marketplace.json")), "a local directory the old registration named stays in place");
     });
     if (codex("--version").status === 0) for (const enabled of [true, false]) {
       await check(`native Codex repoints a moved marketplace and keeps the plugin ${enabled ? "enabled" : "disabled"}`, async () => {
