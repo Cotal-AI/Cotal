@@ -65,13 +65,13 @@ export function createTurnDesk(
         pushTurns();
       });
     },
-    ask(request) {
+    ask(request, args) {
       return new Promise((resolve, reject) => {
         const to = adapter();
         if (!to) return reject(new Error("the gateway's cotal adapter is not connected"));
         const id = `${request}-${++frameIds}`;
         requests.set(id, { to, settle: ({ data, error }) => (error ? reject(error) : resolve(data!)) });
-        sendFrame(to, { t: request, id });
+        sendFrame(to, { ...args, t: request, id });
       });
     },
     connectionClosed(sock) {

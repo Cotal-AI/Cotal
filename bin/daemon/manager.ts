@@ -30,10 +30,11 @@ import { plainManagerReason } from "./manager-reason.js";
 import { hostedManagerChildren, managerLogLines, safeDiagnostic } from "./manager-children.js";
 import { attachManagerAgentApps, type ManagerAgentAppHost } from "./manager-agent-apps.js";
 import { isManagerStartFailureCode, ManagerStartupError, managerStartupCode, type ManagerStartFailureCode } from "./manager-start-failure.js";
+import { daemonManagerRoot } from "./manager-root.js";
 
 const diskFullRestartReason = "The disk is full. Free up space on this computer so Cotal can restart the hosted Manager.";
 
-export const daemonManagerRoot = (space: string, home: string) => join(home, "daemon", spaceSegment(space), "manager");
+export { daemonManagerRoot } from "./manager-root.js";
 export const daemonManagerIntentFile = (space: string, home: string) => join(home, "daemon", spaceSegment(space), "manager-host.json");
 
 /** Forget only the daemon's per-space hosting records after its owned service was removed. */

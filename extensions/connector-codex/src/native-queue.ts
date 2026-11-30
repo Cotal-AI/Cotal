@@ -36,7 +36,15 @@ export interface CodexThreadFacts {
 
 interface Queued { id: string; clientUserMessageId: string }
 
-class CodexMethodUnavailable extends Error {}
+class CodexRpcRefusal extends Error {
+  constructor(readonly kind: "method-unavailable" | "internal-error" | "other") {
+    super("Codex refused the request");
+  }
+}
+
+function hasRpcRefusal(error: unknown, kind: CodexRpcRefusal["kind"]): boolean {
+  return error instanceof Error && error.cause instanceof CodexRpcRefusal && error.cause.kind === kind;
+}
 
 /** The executable of the Codex process that launched this server. The plugin's server is that
  *  process's direct child, so its own binary, and so its own queue semantics, answer for it. */
@@ -119,9 +127,9 @@ export class CodexController {
       this.waiting.delete(m.id!);
       clearTimeout(w.timer);
       if (m.error !== undefined) {
-        // JSON-RPC Method not found is the only refusal that establishes an unavailable method.
-        const Refusal = m.error?.code === -32601 ? CodexMethodUnavailable : Error;
-        w.reject(new Refusal("Codex refused the request"));
+        // Keep only the JSON-RPC classifications used for recovery, never the native error text.
+        const code = m.error?.code;
+        w.reject(new CodexRpcRefusal(code === -32601 ? "method-unavailable" : code === -32603 ? "internal-error" : "other"));
       } else w.resolve(m.result);
     });
     this.ready = this.send("initialize", { clientInfo: { name: "cotal", title: "Cotal", version: "1" }, capabilities: { experimentalApi: true } })
@@ -185,17 +193,21 @@ export class CodexController {
   async supported(threadId: string): Promise<void> {
     try { await this.list(threadId); }
     catch (error) {
-      if (error instanceof Error && error.cause instanceof CodexMethodUnavailable)
+      if (hasRpcRefusal(error, "method-unavailable"))
         throw new Error("this Codex cannot queue a turn for this conversation; update Codex to a release with thread/queue/add");
       throw new Error("Codex could not read this conversation's queue; retry cotal_connect in the same conversation");
     }
   }
 
   /** Queue `text` under `key` unless a submission with that key is already waiting. True when this
-   *  call queued it. */
+   *  call queued it. Retry an internal error only on the read before submission. */
   offer(threadId: string, key: string, text: string): Promise<boolean> {
     return this.alone(threadId, async () => {
-      if ((await this.list(threadId)).some((q) => q.clientUserMessageId.startsWith(key))) return false;
+      const waiting = await this.list(threadId).catch((error: unknown) => {
+        if (!hasRpcRefusal(error, "internal-error")) throw error;
+        return this.list(threadId);
+      });
+      if (waiting.some((q) => q.clientUserMessageId.startsWith(key))) return false;
       await this.call("thread/queue/add", { threadId, clientUserMessageId: `${key}${Date.now().toString(36)}`, input: [{ type: "text", text }] });
       return true;
     });

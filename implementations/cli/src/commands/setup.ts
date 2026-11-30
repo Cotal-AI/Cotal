@@ -53,7 +53,7 @@ import { OFFICIAL_CLIENT_APPS, OFFICIAL_RUNTIMES, OFFICIAL_RUNTIME_TOOLS, extens
 import { agentSkillsHome, agentSkillsSkew, canonicalSkillsDir, installAgentSkills, validateAgentSkillsManifest, type AgentSkillsResult } from "../lib/agent-skills.js";
 import { cliVersion } from "../lib/version.js";
 import { seedWriterKind } from "../seed/paths.js";
-import { localDiagnostic } from "../telemetry.js";
+import { localDiagnostic, recordTelemetryError } from "../telemetry.js";
 import { brand, brandBold, dim, note, splash } from "../lib/theme.js";
 import { runSteps, type Step } from "../lib/steps.js";
 import { abortIfCancel } from "../lib/cancel.js";
@@ -755,8 +755,8 @@ async function prepare(plan: SetupPlan, opts: { demo: boolean; interactive: bool
     wrote("onboarded stamp", join(homeCotalDir(), "onboarded.json"));
   }
   if (narrate) await offerGlobalInstall(!opts.interactive);
-
   const failed = actions.failed ?? null;
+  if (candidate.missing.length > 0) recordTelemetryError("the selected agent application was unavailable during setup");
   const problems: Problem[] = [
     ...(candidate.missing.length > 0
       ? [{ message: candidate.unavailable ? `${candidate.value} is unavailable, so its own setup did not run` : `${candidate.value} needs ${candidate.missing.join(", ")} on PATH, so its own setup did not run`, remedy: setupHarnessRemedy(candidate) }]
