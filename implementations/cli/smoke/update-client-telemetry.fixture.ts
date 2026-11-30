@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { Registry, registry, type ClientSetupProvider, type Command } from "@cotal-ai/core";
 import { CommandFailure } from "@cotal-ai/workspace";
 import { runCli } from "../src/command.js";
@@ -34,4 +35,6 @@ const command: Command = {
   }),
 };
 commands.register(command);
+// Providers receive the shipped CLI entry as their command, not this test's script.
+process.argv[1] = join(import.meta.dirname, "../../../bin/dist/cotal.js");
 await runCli(commands, ["update"]);
