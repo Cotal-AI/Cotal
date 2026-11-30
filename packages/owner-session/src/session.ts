@@ -249,7 +249,7 @@ export class OwnerSession {
         list.presence(p?.prompts && p.runtime ? { runtime: p.runtime.id, seq: p.prompts.seq } : undefined);
         list.take(out, ticket);
       },
-      failed: (e) => (e instanceof CallRefused && e.code === "unavailable" ? list.gone(messageOf(e)) : list.failed(messageOf(e))),
+      failed: (e, pin) => (e instanceof CallRefused && e.code === "unavailable" ? list.gone(e.process?.runtimeId ?? pin.runtimeId, messageOf(e)) : list.failed(messageOf(e))),
       conflict: () => false,
     });
   }
@@ -262,7 +262,7 @@ export class OwnerSession {
     prepare(): { dirty: boolean; cursor: string | undefined };
     ticket(): number;
     read(pin: ProcessPin, ticket: number): Promise<void>;
-    failed(e: unknown): void;
+    failed(e: unknown, pin: ProcessPin): void;
     conflict(): boolean;
   }): Promise<void> {
     if (l.busy()) return void (this.again.add(l.name), this.changed());
@@ -277,7 +277,7 @@ export class OwnerSession {
         try {
           await l.read(pin, ticket);
         } catch (e) {
-          l.failed(e);
+          l.failed(e, pin);
         }
         this.changed();
         const moved = l.prepare().cursor !== cursor || l.ticket() !== ticket || this.again.has(l.name);
@@ -460,13 +460,19 @@ export class OwnerSession {
   /** The full prompt, refused when the reply names another prompt, its options repeat an id, its
    *  digest does not match, or its state is not a prompt state. A refused reply changes no state. A
    *  refusal that carries the prompt's state (a `failed-precondition` for a closed prompt) moves the
-   *  state on, and `unavailable` retires the prompts shown, since their process is gone. */
+   *  state on, and `unavailable` retires the prompts of the process asked, since it is gone.
+   *
+   *  The prompt's `state` is the most advanced one the session holds for it, whichever reply carried
+   *  it (SPEC 13.22): a full read that answers an older snapshot than a list already showed comes
+   *  back with the newer state, as `state().prompts` shows it. */
   async prompt(id: string): Promise<AgentPrompt> {
+    const pin = this.need("prompts", "prompts");
+    const ticket = this.promptList.ticket;
     let out: { prompt: AgentPrompt };
     try {
-      out = await this.call<{ prompt: AgentPrompt }>(AGENT_CMD_PROMPT, { id }, this.need("prompts", "prompts"));
+      out = await this.call<{ prompt: AgentPrompt }>(AGENT_CMD_PROMPT, { id }, pin);
     } catch (e) {
-      this.promptRefused(id, e);
+      this.promptRefused(id, e, pin, ticket);
       this.changed();
       throw e;
     }
@@ -474,9 +480,11 @@ export class OwnerSession {
     if (got?.id !== id) throw new Error(`prompt ${id} is not shown: the agent answered with prompt ${String(got?.id)}`);
     const why = (await promptRefusal(out.prompt)) ?? promptStateDefect(out.prompt.state);
     if (why) throw new Error(`prompt ${id} is not shown: ${why}`);
-    this.promptList.observe(id, out.prompt.state);
+    const ranked = this.promptList.observe(id, out.prompt.state, pin.runtimeId, ticket);
     this.changed();
-    return out.prompt;
+    // A full read from a process presence has replaced, or a call found gone, is not shown.
+    if (!this.promptList.holds(pin.runtimeId, ticket)) throw new Error(`prompt ${id} is not shown: it came from a process that is no longer the agent's`);
+    return { ...out.prompt, state: ranked ?? out.prompt.state };
   }
 
   /** Answer a prompt with the digest of the content the caller rendered. The prompt is checked again
@@ -494,13 +502,14 @@ export class OwnerSession {
     if (why) throw new Error(`prompt ${held.prompt.id} is not answered: ${why}`);
     if (!held.prompt.content.options.some((o) => o.id === held.option)) throw new Error(`prompt ${held.prompt.id} is not answered: it has no option ${held.option}`);
     const id = held.prompt.id;
+    const ticket = this.promptList.ticket;
     try {
       const out = await this.call<{ state: unknown }>(AGENT_CMD_PROMPT_ANSWER, { ...held.extra, id, digest: held.prompt.digest, option: held.option }, pin);
       const bad = promptStateDefect((out as { state?: unknown } | null)?.state);
       if (bad) throw new Error(`the answer to prompt ${id} was sent, but its reply is not used: ${bad}`);
-      return this.promptList.observe(id, out.state)!;
+      return this.promptList.observe(id, out.state, pin.runtimeId, ticket) ?? (out.state as PromptState);
     } catch (e) {
-      this.promptRefused(id, e);
+      this.promptRefused(id, e, pin, ticket);
       throw e;
     } finally {
       this.changed();
@@ -508,12 +517,14 @@ export class OwnerSession {
   }
 
   /** What a refused `prompt` or `prompt-answer` says about the prompt list: a `prompt-state` detail is
-   *  a snapshot to rank (SPEC 13.22), and `unavailable` means the process is gone with its prompts. */
-  private promptRefused(id: string, e: unknown): void {
+   *  a snapshot to rank (SPEC 13.22), and `unavailable` means the process asked is gone with its
+   *  prompts. Both apply to the process the call went to, never to one that replaced it. */
+  private promptRefused(id: string, e: unknown, pin: ProcessPin, ticket: number): void {
     if (!(e instanceof CallRefused)) return;
-    if (e.code === "unavailable") return this.promptList.gone(messageOf(e));
+    const runtime = e.process?.runtimeId ?? pin.runtimeId;
+    if (e.code === "unavailable") return this.promptList.gone(runtime, messageOf(e));
     const detail = e.details?.find((d) => d.kind === AGENT_PROMPT_STATE_DETAIL);
-    if (detail) this.promptList.observe(id, detail.state);
+    if (detail) this.promptList.observe(id, detail.state, runtime, ticket);
   }
 
   async commands(): Promise<CommandsOutput> {
