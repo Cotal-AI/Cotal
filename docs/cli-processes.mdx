@@ -686,6 +686,10 @@ search permission to group and other accounts, such as an owned `.config` direct
 Shell-quoted home and config paths, including spaces, are decoded without running a shell.
 Relative paths, control characters and malformed quoting are refused.
 
+The daemon installer accepts long Node options in `--name` or `--name=value` form. Values
+cannot contain whitespace or double quotes. If a wrapper supplies options the service does not
+need, run the original command and Cotal options using the installed `cotal` executable directly.
+
 On Linux, repeating `cotal daemon install` verifies an unchanged recorded service from this installation. It leaves the unit, receipt and running daemon unchanged. It reports `Already installed` when the unit is enabled and linger is on. Otherwise, it reports why autostart is unavailable or could not be verified. `cotal daemon status` reports confirmed autostart problems even when the daemon is running. A modified source or another installation still refuses installation.
 
 On Linux, if a daemon already answers but there is no install receipt or service unit, desktop
