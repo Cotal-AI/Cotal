@@ -250,7 +250,7 @@ class BridgeClient:
             cb = self._on_turn
             if cb:
                 cb(frame)
-        elif t in ("interrupt", "usage", "commands") or (os.name == "nt" and t == "shutdown"):
+        elif t in ("interrupt", "usage", "commands", "model") or (os.name == "nt" and t == "shutdown"):
             cb = self._on_request
             if cb:
                 cb(frame)
@@ -305,9 +305,13 @@ class BridgeClient:
         self._busy = count
         self._send({"t": "busy", "count": count})
 
-    def answer(self, request_id: str, data: Optional[dict] = None, error: Optional[str] = None) -> None:
-        """Answer the sidecar's request ``request_id`` with its data, or why it failed."""
-        self._send({"t": "answer", "id": request_id, "ok": True, "data": data or {}} if error is None else {"t": "answer", "id": request_id, "ok": False, "error": error})
+    def answer(self, request_id: str, data: Optional[dict] = None, error: Optional[str] = None, code: Optional[str] = None) -> None:
+        """Answer the sidecar's request ``request_id`` with its data, or why it failed. ``code`` names a
+        refusal that changed nothing (``not-found`` or ``failed-precondition``)."""
+        if error is None:
+            self._send({"t": "answer", "id": request_id, "ok": True, "data": data or {}})
+        else:
+            self._send({"t": "answer", "id": request_id, "ok": False, "error": error, **({"code": code} if code else {})})
 
     def approval(self, frame: dict) -> bool:
         """Ask the sidecar to put one of Hermes's approvals behind the prompt desk (approvals.py).
