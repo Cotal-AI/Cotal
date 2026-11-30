@@ -75,6 +75,9 @@ const priorHome = process.env.COTAL_HOME;
 const root = realpathSync(mkdtempSync(join(tmpdir(), "cotal-doctor-")));
 // A private registry: `--fix` finds no registered mesh for this space, so it repairs offline.
 process.env.COTAL_HOME = join(root, "home");
+/** What a child of this suite inherits: the caller's environment without its connection settings, plus this
+ *  suite's private home. */
+const ambient: NodeJS.ProcessEnv = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), COTAL_HOME: join(root, "home") };
 mkdirSync(authDir(root), { recursive: true, mode: 0o700 });
 saveSpaceAuth(authDir(root), auth);
 const material = spaceMaterialDir(root, SPACE);
@@ -429,7 +432,7 @@ try {
         for (const flags of [[], ["--fix"]]) {
           const run = spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), bin, "doctor", "auth", "--space", SPACE, "--json", ...flags], {
             cwd: root, encoding: "utf8", timeout: 20_000,
-            env: { ...process.env, DO_NOT_TRACK: "1", COTAL_NO_UPDATE_CHECK: "1" },
+            env: { ...ambient, DO_NOT_TRACK: "1", COTAL_NO_UPDATE_CHECK: "1" },
           });
           assert.ok(run.status !== null && !run.error, "the real CLI exits on its own");
           const result = JSON.parse(run.stdout) as { outcome: string; target?: unknown; error?: { code: string; remedy?: string } };
