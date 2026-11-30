@@ -68,7 +68,7 @@ if (process.argv[2] === "worker") {
       const artifact = process.env.FIXTURE_SIGNAL_FILES === "1"
         ? writeLaunchArtifact(artifacts, "cotal-foreground-signal-", "launch.json", "{}") : "";
       return {
-        command: process.execPath,
+        command: process.env.FIXTURE_EXECUTABLE ?? process.execPath,
         args: ["-e", "console.log('FIXTURE_PID '+process.pid);console.log('FIXTURE_BEARER '+process.env.COTAL_BEARER_CMD);console.log('FIXTURE_CREDS '+process.env.FIXTURE_CREDS_PATH);console.log('FIXTURE_ARTIFACT '+process.env.FIXTURE_ARTIFACT);process.on('SIGTERM',()=>{if(process.env.FIXTURE_IGNORE_SIGNALS!=='1')process.exit(0)});process.on('SIGHUP',()=>{if(process.env.FIXTURE_IGNORE_SIGNALS!=='1')process.exit(0)});process.stdin.on('data',()=>process.exit(Number(process.env.FIXTURE_EXIT_CODE)));process.stdin.resume();console.log('FIXTURE_READY '+process.env.COTAL_NAME+' '+process.env.COTAL_ACTOR+' '+process.env.COTAL_BEARER_ACTOR);"],
         env: {
           COTAL_NAME: options.name,
@@ -433,12 +433,31 @@ try {
       assert(!JSON.stringify(events).includes(name) && event.errorStack === null, "the actor and stack stay out of telemetry");
       results.push({ exit, codeMatches: event.errorCode === code, diagnosticMatches: event.errorMessage === diagnostic });
     }
+    const executable = join(staticRoot, "fixture-private-missing-executable");
+    const name = "fixture_private_exec_failure";
+    const offset = intake.received.length;
+    const worker = launch(["--name", name, "--space", staticSpace], {
+      COTAL_TELEMETRY: "regular", DO_NOT_TRACK: undefined, COTAL_TELEMETRY_URL: intake.url,
+      FIXTURE_EXECUTABLE: executable,
+    }, process.argv[1], staticRoot);
+    assert.equal(await worker.closed, 1, "a failed foreground exec exits 1");
+    assert(!await worker.ready, "the harness never started");
+    assert(worker.output.includes(`failed to launch ${executable}:`) && worker.output.includes("ENOENT"), "a failed exec names the executable and system error locally");
+    assert(worker.output.includes(`retired creds for ${name} (exec failed)`), "a failed exec retires the allocated credentials");
+    const events = intake.received.slice(offset).filter(event => event.event === "command");
+    assert.equal(events.length, 1, "one command event for a failed foreground exec");
+    const [event] = events;
+    assert(event?.command === "spawn" && event.exitCode === 1 && event.outcome === "error");
+    assert(event.errorStack === null && !JSON.stringify(events).includes(name) && !JSON.stringify(events).includes(executable), "the executable, identity and native stack stay out of telemetry");
+    assert.equal(event.errorCode, "OPERATION_FAILED", "foreground exec failure classification");
+    assert.equal(event.errorMessage, "the foreground agent could not be started");
+    console.log("FOREGROUND EXEC TELEMETRY: failed start classified without private details");
   } finally {
     await new Promise<void>((resolve) => intake.server.close(() => resolve()));
   }
   assert.deepEqual(results, exits.map(([exit]) => ({ exit, codeMatches: true, diagnosticMatches: true })), "foreground exit telemetry classification");
   console.log("FOREGROUND ACTOR NAMING: all real-process collision and exit controls passed");
-  emitSentinel({ passed: 51 + relinkChecks + signalChecks + exits.length, failed: 0 });
+  emitSentinel({ passed: 52 + relinkChecks + signalChecks + exits.length, failed: 0 });
   passed = true;
 } finally {
   for (const worker of workers) await stop(worker);
