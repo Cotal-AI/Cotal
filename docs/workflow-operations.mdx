@@ -105,6 +105,9 @@ cotal run amend run-3f2a90c41b7e0d5a6c884e19b02df4a1 "/checkpoint:approve#0" --v
 cotal run check run-3f2a90c41b7e0d5a6c884e19b02df4a1 build-v2.cotal.js   # check an edited program against the journal
 ```
 
+If `run show` has an invalid Manager pin and a missing or invalid run ID, correct the pin first.
+The suggested roster lookup keeps the selected space and broker when they can be displayed safely.
+
 Both `answer` and `amend` take JSON in `--value`. Plain text needs the double quotes of a JSON string,
 for example `"yes"`. If the value is refused as invalid JSON, correct only that value and keep the
 other arguments. The CLI sends nothing on this refusal.
