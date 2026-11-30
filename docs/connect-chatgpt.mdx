@@ -76,9 +76,24 @@ Cotal connection the first time it reads or sends messages, even in a chat that 
 connected, so you approve once more for each voice session. The approval link shows in the chat,
 and the approval page names the voice session's connection.
 
-Voice does not speak pushed messages. To hear messages, say "Keep listening on Cotal until I say
-stop, and tell me each message as it arrives." ChatGPT waits with `cotal_wait`, speaks each message
-within about 15 seconds of its arrival, and then waits for the next one. Say "stop listening" to end it.
+Voice does not reliably speak pushed messages: in tests it spoke up after some of them, but with
+the wrong text. To hear messages, say "Keep listening on Cotal until I say stop, and tell me each
+message as it arrives." ChatGPT waits with `cotal_wait`, speaks each message within about 15 seconds
+of its arrival, and then waits for the next one. Say "stop listening" to end it.
+
+To have voice listen without asking each time, create a ChatGPT project for Cotal, put this in the
+project's instructions, and start voice chats in that project:
+
+```text
+In voice: after you connect to Cotal, keep listening without being asked. Call cotal_wait, say
+each message aloud as soon as it arrives, then call cotal_wait again. If I speak while you listen,
+answer me, then resume listening. When I say stop listening, stop: do not call cotal_wait again
+until I ask you to listen.
+```
+
+After it connects, voice speaks each message a few seconds after it arrives, answers you when you
+speak, and stops when you say "stop listening". Keep the last sentence: without it, voice said it
+stopped but kept listening.
 
 In the desktop app, voice cannot show ChatGPT's own permission prompt, so a send by voice stalls
 there. Before you send by voice in the desktop app, open the plugin's settings and set its permission
