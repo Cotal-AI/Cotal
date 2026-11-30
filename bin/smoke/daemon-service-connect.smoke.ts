@@ -110,7 +110,7 @@ import {
   deleteIdpSession, deriveOwnerForIdpSubject, ensureCalloutAuth, ensureIssuer, ensureOwnerSecret, ensurePinnedIdp, grantActor, loadIdpSession, loadOwnerSecret, saveIdpSession,
   saveServiceKeys, startAuthService, cotalAuthProvider, mintServiceCallerPayloadObserverCreds, type AuthServiceHandle,
 } from "@cotal-ai/auth";
-import { connectionEvictorCredsKey, deliveryCredsKey, membershipObserverCredsKey, membershipRwCredsKey, findMesh, meshFile, readUpdateRecovery, removeMesh, recordMesh, resolveControlTarget, spaceSegment, userAuthStateDir, workspaceSecretStore, type MeshEntry } from "@cotal-ai/workspace";
+import { claimGlobalNpmUpdateLock, connectionEvictorCredsKey, deliveryCredsKey, membershipObserverCredsKey, membershipRwCredsKey, findMesh, meshFile, readUpdateRecovery, removeMesh, recordMesh, resolveControlTarget, spaceSegment, userAuthStateDir, workspaceSecretStore, type MeshEntry } from "@cotal-ai/workspace";
 import { askManager } from "@cotal-ai/workspace/control";
 import { startDeliveryService } from "@cotal-ai/delivery";
 import { freePort, killAndAwaitExit, skipSuite, teardownOnSignal, SMOKE_BROKER_TOKEN } from "@cotal-ai/smoke-kit";
@@ -3726,14 +3726,17 @@ process.stdin.once('data', () => {
           const seat = "deferred_activation_seat";
           const request = (command: "start" | "stop" | "managerStatus", body?: Record<string, unknown>) =>
             askManager(caller, ON, target.server, command, body, target.auth, "owner", 40_000, { instanceId: manager.instanceId });
-          const installedWithEnv = async (extraEnv: NodeJS.ProcessEnv, ...args: string[]) => {
+          const runInstalled = async (extraEnv: NodeJS.ProcessEnv, args: string[], onStdout?: (text: string) => void) => {
             const proc = spawn(join(globalPrefix, "bin", "cotal"), args, { cwd: root, env: { ...env, ...extraEnv, npm_config_prefix: globalPrefix }, stdio: ["ignore", "pipe", "pipe"], timeout: 360_000, killSignal: "SIGKILL" });
             let text = "";
-            proc.stdout.on("data", b => { text += String(b); }); proc.stderr.on("data", b => { text += String(b); });
+            let stdout = "";
+            proc.stdout.on("data", b => { const chunk = String(b); text += chunk; stdout += chunk; onStdout?.(stdout); });
+            proc.stderr.on("data", b => { text += String(b); });
             const code = await new Promise<number | null>((resolve, reject) => { proc.once("error", reject); proc.once("close", resolve); });
             console.log("DEFERRED_ACTIVATION command", JSON.stringify({ args, code, text }));
             return { code, text };
           };
+          const installedWithEnv = (extraEnv: NodeJS.ProcessEnv, ...args: string[]) => runInstalled(extraEnv, args);
           const installed = (...args: string[]) => installedWithEnv({}, ...args);
           const daemon = async () => {
             const observed = await cli("status");
@@ -3784,7 +3787,26 @@ process.stdin.once('data', () => {
                 check("Pending activation leaves a daemon without a recorded service running", unrecorded.code === 0 && unrecorded.text.includes("has no recorded service") && readFileSync(record, "utf8") === validRecord && same.pid === before.pid && same.agents?.some((row: any) => row.agents?.some((agent: any) => agent.name === seat)), { unrecorded, same });
               } finally { renameSync(`${receipt}.saved`, receipt); }
             }
-            const retry = await installed("update", "--self");
+            const lockWaitLine = "Waiting for another updater to release npm's global root";
+            let sawHeldWaitLine = false;
+            const retry = await (async () => {
+              if (!deferredActivationEmpty) return installed("update", "--self");
+              const release = claimGlobalNpmUpdateLock(join(globalPrefix, "lib", "node_modules"));
+              let notify!: () => void;
+              const announced = new Promise<void>(resolve => { notify = resolve; });
+              const running = runInstalled({}, ["update", "--self"], text => {
+                if (text.split(/\r?\n/).includes(lockWaitLine)) notify();
+              });
+              let timer: ReturnType<typeof setTimeout> | undefined;
+              try {
+                sawHeldWaitLine = await Promise.race([
+                  announced.then(() => true), running.then(() => false),
+                  new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), 20_000); }),
+                ]);
+              } finally { clearTimeout(timer); release(); }
+              return running;
+            })();
+            if (deferredActivationEmpty) check("A contended activation retry prints one npm lock wait line before release and still exits successfully", sawHeldWaitLine && retry.code === 0 && retry.text.split(/\r?\n/).filter(line => line === lockWaitLine).length === 1, { sawHeldWaitLine, retry });
             const pending = await daemon();
             const occupied = await request("managerStatus");
             check("Current self-update without consent keeps activation pending and preserves the same seat", retry.code === 0 && retry.text.includes(currentPackages) && retry.text.includes("activation is still waiting") && hint.test(retry.text) && pending.pid === before.pid && pending.version === "0.151.2" && pending.generation?.installed === "0.151.3" && pending.generation?.running === "0.151.2" && hint.test(pending.generation.waiting) && occupied.ok && (occupied.data as any).stopImpact?.agents?.some((agent: any) => agent.name === seat && agent.lifecycleUid === (started.data as any).lifecycleUid), { retry, pending, occupied });
@@ -3824,7 +3846,7 @@ if (process.argv.includes('update')) net.Socket.prototype.write = function(chunk
             check(deferredActivationEmpty ? "Current self-update activates after the seat exits without a flag" : "Current self-update with consent stops the seat and activates the installed daemon", activation.code === 0 && activation.text.includes(currentPackages) && activation.text.includes("activated installed Cotal 0.151.3") && ready.pid !== before.pid && ready.version === "0.151.3" && ready.generation === undefined && ready.managers?.some((row: any) => row.space === ON && row.state === "answering") && ready.agents?.some((row: any) => row.space === ON && row.state === "read" && row.agents.length === 0), { activation, ready });
             const current = await installed("update", "--self", "--stop-agents");
             const after = await daemon();
-            check("Current self-update without deferred activation keeps the existing fast path", current.code === 0 && current.text.includes(currentPackages) && !/activation is still waiting|activated installed Cotal|Built-in connectors/.test(current.text) && after.pid === ready.pid && after.version === ready.version && after.generation === undefined, { current, after });
+            check("Current self-update without deferred activation keeps the existing fast path", current.code === 0 && current.text.includes(currentPackages) && !current.text.includes(lockWaitLine) && !/activation is still waiting|activated installed Cotal|Built-in connectors/.test(current.text) && after.pid === ready.pid && after.version === ready.version && after.generation === undefined, { current, after });
             if (deferredActivationEmpty) {
               const stopWithPendingRecord = async () => {
                 writeFileSync(record, validRecord, { mode: 0o600 });

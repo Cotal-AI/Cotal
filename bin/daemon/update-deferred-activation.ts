@@ -33,7 +33,10 @@ export async function activateDeferredUpdate(entry: string, version: string, fla
   let restarting = false;
   let stopping = false;
   try {
-    releaseGlobal = claimGlobalNpmUpdateLock(dirname(installation), { waitMs: 10 * 60_000, renew: true });
+    releaseGlobal = claimGlobalNpmUpdateLock(dirname(installation), {
+      waitMs: 10 * 60_000, renew: true,
+      onWait: () => console.log("Waiting for another updater to release npm's global root"),
+    });
     if (!pendingActivation(entry, version)) return false;
     const unchanged = () => observeExecutionVersion(installation) === version;
     if (!unchanged()) return reportPending("the installed release changed during the update. Retry `cotal update --self`.");
