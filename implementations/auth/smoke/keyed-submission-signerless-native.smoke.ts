@@ -17,6 +17,7 @@ import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { execFile } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { availableParallelism, loadavg } from "node:os";
 import { createServer } from "node:http";
 import { connect as connectSocket, createServer as createRelay, type AddressInfo, type Socket } from "node:net";
 import { setTimeout as wait } from "node:timers/promises";
@@ -596,12 +597,13 @@ async function restartAuthority(root: string, runIds: string[], manager: Awaited
   await watchAdoption;
   console.log("standing renewal HTTP results (ms from restoration):", standingRequests.map(row => [row.at - restoredAt, row.status]));
   assert.ok(standingRequests.some(row => row.status === 503), "scheduled renewal must hit the restart");
-  assert.match(duringRefusal ?? "", /"cause":\{"code":"unavailable"\}/, "the outage must return a retryable native code");
+  const load = () => `host load ${loadavg().map((value) => value.toFixed(1)).join(" ")} on ${availableParallelism()} processors`;
+  assert.match(duringRefusal ?? "", /"cause":\{"code":"unavailable"\}/, `the outage must return a retryable native code (${load()})`);
   assert.match(duringRefusal ?? "", /retry the read in a few seconds/);
   const renewed = standingRequests.find(row => row.at >= restoredAt && row.status === 200);
   assert.ok(renewed && renewed.at - restoredAt < 8_000, "standing renewal must retry within 8 seconds of restoration");
-  assert.ok(adoption !== undefined && adoption >= 0 && adoption < 10_000, `standing family adoption after authority restoration: ${adoption}ms`);
-  assert.ok(firstStatus !== undefined && firstStatus < 10_000, `run show recovery after authority restoration: ${firstStatus}ms`);
+  assert.ok(adoption !== undefined && adoption >= 0 && adoption < 10_000, `standing family adoption after authority restoration: ${adoption}ms (${load()})`);
+  assert.ok(firstStatus !== undefined && firstStatus < 10_000, `run show recovery after authority restoration: ${firstStatus}ms (${load()})`);
   console.log(`PASS Manager adopted the renewed family within ${adoption}ms and all three run-status reads recovered within ${firstStatus}ms of authority restoration`);
 }
 async function post<T>(path: string, body: unknown): Promise<T> {
