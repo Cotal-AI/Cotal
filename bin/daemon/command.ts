@@ -715,10 +715,26 @@ async function serve(args: ParsedArgs): Promise<void> {
     const disposition = cleanWindowsUpdate();
     automaticCustodyPaused = disposition === "paused" || disposition === "pending";
   }
+  const { finishNativeStartupRollback, recordNativeStartupRollback, withNativeStartupRecoveryReconcile } = await import("./startup-recovery.js");
   const deferredRecovery = readUpdateRecovery();
   const observedLiveUpdater = !automaticCustodyPaused && deferredRecovery !== undefined && liveUpdateClosureOwner(deferredRecovery);
   const recoveryRuntime = { ...updateRuntime, recoverExecution: recoverExecutionUpdate };
-  const restoredAtStartup = !automaticCustodyPaused && await recoverInterruptedUpdate(recoveryRuntime, true);
+  const daemonHomeRaw = (args.values as { "daemon-home"?: string })["daemon-home"];
+  let rollbackRecorded = false;
+  const startupRecoveryRuntime: typeof updateRuntime = {
+    ...recoveryRuntime,
+    recoverExecution: (journal) => {
+      rollbackRecorded = recordNativeStartupRollback(daemonHomeRaw);
+      return recoverExecutionUpdate(journal);
+    },
+    spawnGlobal: (root, operation, file, spawnArgs, env, inherit, windowsVerbatimArguments, staging) => {
+      const invoke = () => recoveryRuntime.spawnGlobal(root, operation, file, spawnArgs, env, inherit, windowsVerbatimArguments, staging);
+      if (operation === "install") rollbackRecorded = recordNativeStartupRollback(daemonHomeRaw);
+      return operation === "reconcile" && rollbackRecorded ? withNativeStartupRecoveryReconcile(invoke) : invoke();
+    },
+  };
+  const restoredAtStartup = !automaticCustodyPaused && await recoverInterruptedUpdate(startupRecoveryRuntime, true);
+  if (daemonHomeRaw === undefined) finishNativeStartupRollback();
   if (restoredAtStartup && !(isWaitingRestore(deferredRecovery) && restoredAtStartup.version === binVersion())) throw new Error("interrupted update restored the previous installation; restart the daemon with the restored CLI");
   if (!updateRuntime.checkout() && logicalExecutionEntry()) cleanupExecutionStore(executionInstallRoot());
   const { paths, home } = resolveTarget(args);

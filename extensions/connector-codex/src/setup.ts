@@ -119,6 +119,13 @@ function materializeCodexPlugin(cotal: readonly string[], version: string, wrote
   return paths;
 }
 
+/** Codex can still list an installed version with missing or damaged plugin files. */
+function cachedPluginMatches(dir: string, cotal: readonly string[], version: string): boolean {
+  return Object.entries(pluginFiles(cotal, version)).every(([path, text]) =>
+    snapshotFile(join(dir, path))?.equals(Buffer.from(text))) &&
+    ASSETS.every(path => snapshotFile(join(dir, path))?.equals(readFileSync(join(PACKAGE_ROOT, path))));
+}
+
 /** Allow Codex command output beyond spawnSync's default 1 MiB buffer. */
 const CODEX_OUTPUT_LIMIT = 64 * 1024 * 1024;
 
@@ -388,7 +395,8 @@ export const codexSetupProvider: ConnectorSetupProvider = {
         if (typeof installed === "string") return installed;
         const version = pluginVersion(pluginFiles(cotal, ""));
         const cache = pluginCache();
-        if (installed.version !== version && isConfigProtected(cache)) {
+        const needsRefresh = installed.version !== version || !cachedPluginMatches(join(cache, version), cotal, version);
+        if (needsRefresh && isConfigProtected(cache)) {
           return `Codex plugin refresh deferred because ${cache} is read-only. ${PLUGIN}@${MARKETPLACE} remains at ${installed.version}. Make that directory writable, then run \`cotal update\`.`;
         }
         materializeCodexPlugin(cotal, version);
@@ -396,7 +404,7 @@ export const codexSetupProvider: ConnectorSetupProvider = {
         const desired = codexMarketplaceDir();
         const needsRegistration = marketplaceRegistrationStale(marketplace);
         let deferred: string | undefined;
-        if (installed.version !== version) refreshCache(cache, version);
+        if (needsRefresh) refreshCache(cache, version);
         if (needsRegistration) {
           const config = join(codexHome(), "config.toml");
           // The config path is only checked when the existing registration really needs an edit.
@@ -414,7 +422,7 @@ export const codexSetupProvider: ConnectorSetupProvider = {
               throw new Error(`Codex did not register marketplace ${MARKETPLACE} at ${desired}`);
           }
         }
-        if (installed.version !== version || needsRegistration) {
+        if (needsRefresh || needsRegistration) {
           const current = installedPlugin(codex(...COTAL_PLUGIN_LIST));
           if (current?.version !== version || current.disabled !== installed.disabled)
             throw new Error(`Codex did not retain ${PLUGIN}@${MARKETPLACE} ${version} with its previous enablement`);
