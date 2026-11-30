@@ -51,26 +51,48 @@ export function updateNeeded(plan: RepairPlanView): boolean {
   return plan.steps.some(step => step.outcome === "cannot" && step.action === "update");
 }
 
-/** The list after applying: what changed, where Repair stopped, and what a new check still finds. */
-export function resultSteps(result: RepairResultView): RepairStepView[] {
-  const acted = result.steps.filter(step => step.changed || step.failed);
-  const stopped = result.steps.some(step => step.failed);
-  // After a failed step the new check repeats what the failed step names, so it is not listed twice.
-  return stopped ? acted : [...acted, ...(result.remaining ?? [])];
+/** What a row left after Repair offers: its one button. */
+export type RepairRowAction = "repair" | "sign-in" | "update" | "reinstall";
+export interface RepairResultRow { key: string; text: string; outcome: string; action?: RepairRowAction }
+/** The screen after applying: one line for what was fixed, then only what still needs the person. */
+export interface RepairResultScreen { line: string; rows: RepairResultRow[] }
+
+const ROW_BUTTON: Record<RepairRowAction, string> = { repair: "Repair again", "sign-in": "Sign in", update: "Check for updates", reinstall: "Download installer" };
+/** One row per step and space: a step named by the run and again by the new check is one row. */
+export const stepKey = (step: RepairStepView): string => `${step.step}|${step.space ?? ""}|${(step.spaces ?? []).join(",")}`;
+
+function rowAction(step: RepairStepView): RepairRowAction | undefined {
+  if (step.outcome === "fix") return "repair";
+  if (step.step === "account" && step.outcome === "needs-you") return "sign-in";
+  return step.outcome === "cannot" ? step.action : undefined;
+}
+
+export function resultScreen(result: RepairResultView): RepairResultScreen {
+  const failed = result.steps.find(step => step.failed);
+  // A repaired computer was checked again and nothing was left.
+  const remaining = result.remaining ?? (result.repaired ? [] : undefined);
+  const left = new Set((remaining ?? []).map(stepKey));
+  // Fixed: the step changed something and the new check no longer finds it.
+  const fixed = result.steps.flatMap(step => step.changed && !left.has(stepKey(step)) && !/^Nothing needed/.test(step.changed) ? [step.changed] : []);
+  const rows = new Map<string, RepairResultRow>();
+  // After a failed step the new check repeats what that step names, so only the failed step is listed.
+  if (failed) rows.set(stepKey(failed), { key: stepKey(failed), text: failed.failed!, outcome: "failed" });
+  else for (const step of remaining ?? []) {
+    if (step.outcome === "ok" || step.outcome === "unchecked" || rows.has(stepKey(step))) continue;
+    const action = rowAction(step);
+    rows.set(stepKey(step), { key: stepKey(step), text: step.found, outcome: step.outcome, ...(action ? { action } : {}) });
+  }
+  const count = rows.size;
+  const tail = failed ? (fixed.length ? "Then Repair stopped at a step it couldn't finish." : "Repair stopped at a step it couldn't finish.")
+    : !remaining ? "Repair couldn't check this computer again."
+    : fixed.length ? "" : count ? (count === 1 ? "1 step still needs you." : `${count} steps still need you.`) : "Nothing needed to change.";
+  return { line: [...fixed, tail].filter(Boolean).join(" "), rows: [...rows.values()] };
 }
 
 /** What Details shows for a failed step: the service's words, unless they are written for a terminal
  *  (a command, a path or an address), in which case the step's own plain words (rule 0). */
 export function failedDetail(step: RepairStepView): string {
   return step.detail && !forTerminal(step.detail) ? step.detail : step.failed ?? "Repair could not finish this step.";
-}
-
-/** The sentence above the list after applying. */
-export function resultNotice(result: RepairResultView): string {
-  if (result.repaired) return "This computer is repaired.";
-  if (result.steps.some(step => step.failed)) return "Repair stopped at a step it could not finish. The list shows what changed before it.";
-  if (!result.remaining) return "Repair made its changes but could not check this computer again.";
-  return "Repair fixed what it could. The list shows what is left.";
 }
 
 /** A sign-in only the person can give: Repair cannot fix it, so its one button is Sign in. */
@@ -83,9 +105,11 @@ export function consents(plan: RepairPlanView): NonNullable<RepairStepView["cons
   return [...new Set(plan.steps.flatMap(step => step.outcome === "fix" && step.consent ? [step.consent] : []))];
 }
 
-export function renderRepair(root: HTMLElement, plan: RepairPlanView, result?: RepairStepView[], retried = false): void {
+export function renderRepair(root: HTMLElement, plan: RepairPlanView, retried = false): void {
+  root.querySelector("#repair-title")!.textContent = "Repair this computer";
+  root.querySelector<HTMLElement>("#repair-cancel")!.hidden = false;
   const list = root.querySelector<HTMLOListElement>("#repair-steps")!;
-  list.replaceChildren(...(result ?? plan.steps).map(step => {
+  list.replaceChildren(...plan.steps.map(step => {
     const li = document.createElement("li");
     li.dataset.outcome = step.outcome;
     const found = document.createElement("span"); found.textContent = step.found;
@@ -97,13 +121,32 @@ export function renderRepair(root: HTMLElement, plan: RepairPlanView, result?: R
   }));
   const consent = root.querySelector<HTMLElement>("#repair-consent")!;
   const agents = root.querySelector<HTMLUListElement>("#repair-agents")!;
-  const copy = result || retried ? "" : consentCopy(plan);
+  const copy = retried ? "" : consentCopy(plan);
   consent.textContent = copy; consent.hidden = !copy;
-  const stopping = result || retried ? [] : plan.steps.find(step => step.consent === "takeover" && step.outcome === "fix")?.agents ?? [];
+  const stopping = retried ? [] : plan.steps.find(step => step.consent === "takeover" && step.outcome === "fix")?.agents ?? [];
   agents.replaceChildren(...stopping.map(agent => { const li = document.createElement("li"); li.textContent = `${agent.name} (${agent.application}) in ${agent.space}`; return li; }));
   agents.hidden = !stopping.length;
-  const apply = root.querySelector<HTMLButtonElement>("#repair-apply")!;
-  apply.textContent = result ? "Done" : applyLabel(plan, retried);
+  root.querySelector<HTMLButtonElement>("#repair-apply")!.textContent = applyLabel(plan, retried);
+}
+
+/** The finished screen: the line in the heading's place, each row left with its one button, and Done. */
+export function renderRepairResult(root: HTMLElement, screen: RepairResultScreen, act: (action: RepairRowAction) => void): void {
+  root.querySelector("#repair-title")!.textContent = screen.line;
+  root.querySelector<HTMLOListElement>("#repair-steps")!.replaceChildren(...screen.rows.map(row => {
+    const li = document.createElement("li");
+    li.dataset.outcome = row.outcome; li.className = "repair-left";
+    const text = document.createElement("span"); text.textContent = row.text;
+    li.append(text);
+    if (row.action) {
+      const action = row.action, button = document.createElement("button");
+      button.type = "button"; button.className = "button"; button.textContent = ROW_BUTTON[action];
+      button.addEventListener("click", () => act(action));
+      li.append(button);
+    }
+    return li;
+  }));
+  for (const id of ["#repair-consent", "#repair-agents", "#repair-cancel"]) root.querySelector<HTMLElement>(id)!.hidden = true;
+  root.querySelector<HTMLButtonElement>("#repair-apply")!.textContent = "Done";
 }
 
 export type RepairRequest = (request: Request & { digest?: string; consent?: string[] }) => Promise<Record<string, unknown>>;

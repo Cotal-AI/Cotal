@@ -27,6 +27,9 @@
 .repair-panel li[data-outcome="cannot"], .repair-panel li[data-outcome="needs-you"], .repair-panel li[data-outcome="failed"] { font-weight: 600; }
 .repair-panel ul { margin: 4px 0 12px; padding-left: 20px; max-height: 100px; overflow-y: auto; font-size: 12px; overflow-wrap: anywhere; }
 .repair-panel li[data-outcome="unchecked"] { color: var(--dim); }
+.repair-panel li.repair-left { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; font-size: 13px; }
+.repair-panel li.repair-left span { flex: 1 1 220px; min-width: 0; }
+.repair-panel li.repair-left .button { flex: none; }
 #space-panel .actions { margin-top: 0; }
 #add-space-panel:not(:empty) { margin: 12px 0; }
 #connected-space { display: none; }
