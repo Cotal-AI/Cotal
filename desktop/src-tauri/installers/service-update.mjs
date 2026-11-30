@@ -174,21 +174,31 @@ function census(servicePid) {
   const foreign = rows.filter(row => !allowed.has(row.pid));
   if (foreign.length) throw new Error(`Close programs using this installation before retrying: ${foreign.map(row => `${row.name} (${row.pid})`).join(', ')}. No files were replaced.`);
   // The app and its bridges are allowed to run now, but they must be gone before any file is replaced.
-  // Each is recorded by its process lifetime, so drain never mistakes a reused process id for it.
-  if (state) state.appTree = rows.filter(row => allowed.has(row.pid) && row.pid !== servicePid && row.pid !== launcher?.pid).map(({ pid, birth }) => ({ pid, birth }));
+  // Only the app's own bridges are ever recorded for drain to end: the installation's node.exe whose
+  // parent is the app window process (an installed cotal-desktop.exe that is not the service launcher).
+  // Never the service, its launcher, a Manager, an agent, or anything the service started. Each is
+  // recorded by its process lifetime, so drain never mistakes a reused process id for it.
+  if (state) state.appBridges = appBridges(rows, launcher?.pid);
+}
+function appBridges(rows, launcherPid) {
+  const desktop = join(root, 'cotal-desktop.exe').toLowerCase();
+  const node = join(root, 'node.exe').toLowerCase();
+  const apps = new Set(rows.filter(row => row.path.toLowerCase() === desktop && row.pid !== launcherPid).map(row => row.pid));
+  return rows.filter(row => row.path.toLowerCase() === node && apps.has(row.parentPid)).map(({ pid, birth }) => ({ pid, birth }));
 }
 /**
  * Runs after setup has closed the app and before it replaces any file. A bridge the app started can
- * outlive the app (an older app does not end its bridges with it), and a running one keeps the
+ * outlive the app (an app from before its bridges joined its job), and a running one keeps the
  * installation's Node and native modules open, so the copy would stop on a file it cannot write.
- * Wait for the app tree to exit, end what is left of it after a while, and refuse, with the previous
- * service restored, if anything still runs from the installation once the bound is reached.
+ * Wait for everything to leave the installation. After the grace period, end the bridges prepare
+ * recorded, and only those (same pid, same start time). Refuse only if something still runs from the
+ * installation at the limit: a program setup did not record, which is not setup's to end.
  */
 async function drain() {
   lastStep = 'drain';
   state = JSON.parse(readFileSync(stateFile, 'utf8'));
   if (state.schema !== 1 || state.installPath !== root || state.targetVersion !== targetVersion || state.phase !== 'copying') throw new Error('The setup handover is missing, invalid or belongs to another installation. Run the installer again.');
-  const recorded = new Map((state.appTree ?? []).map(row => [row.pid, row.birth]));
+  const recorded = new Map((state.appBridges ?? []).map(row => [row.pid, row.birth]));
   const started = Date.now();
   let ended = false;
   for (;;) {
@@ -199,8 +209,6 @@ async function drain() {
     const elapsed = Date.now() - started;
     if (!ended && elapsed >= DRAIN_GRACE_MS) {
       ended = true;
-      // Only processes this setup saw in the app's own tree, still in the same lifetime. Anything else
-      // started after prepare and is not setup's to end.
       for (const row of running) if (recorded.get(row.pid) === row.birth) { try { process.kill(row.pid); } catch { /* It exited, or the next pass reports it. */ } }
     }
     if (elapsed >= DRAIN_LIMIT_MS) {

@@ -278,13 +278,19 @@ test('nothing from the installation runs when setup replaces files, and a copy e
   const appCheck = source.indexOf('!insertmacro CheckIfAppIsRunning', install);
   const drain = source.indexOf('Call CotalDrain', install);
   const copying = source.indexOf('StrCpy $CotalCopying 1', install);
-  const firstFile = source.indexOf('File "${MAINBINARYSRCPATH}"', install);
-  const copied = source.indexOf('Call CotalCopied', install);
+  const loop = source.indexOf('cotal_copy:', install);
+  const firstResource = source.indexOf('File /a', install);
+  const runtimeChecked = source.indexOf('Call CotalCopied', install);
+  const appFile = source.indexOf('File "${MAINBINARYSRCPATH}"', install);
+  const appChecked = source.indexOf('Call CotalCopied', appFile);
   const associations = source.indexOf('; Create file associations', install);
-  assert.ok(appCheck > install && drain > appCheck && copying > drain && firstFile > copying && copied > firstFile && associations > copied);
-  assert.ok(source.lastIndexOf('File /a', associations) < copied, 'every runtime file is written before CotalCopied');
+  // Drain, then the runtime, then a check, then the app executable last, then a check: a stop partway
+  // leaves the previous app in place, which reports the previous version and offers the update again.
+  assert.ok(appCheck > install && drain > appCheck && copying > drain && loop > copying && firstResource > loop && runtimeChecked > source.lastIndexOf('File /a', appFile) && appFile > runtimeChecked && appChecked > appFile && associations > appChecked);
+  assert.equal(source.split('File "${MAINBINARYSRCPATH}"').length, 2, 'the app executable is written once, after the runtime');
   assert.equal(source.split('Call CotalDrain').length, 2);
-  assert.equal(source.split('Call CotalCopied').length, 2);
+  assert.equal(source.split('Call CotalCopied').length, 3);
+  assert.equal(source.split('Goto cotal_copy').length, 3);
   // In passive or update mode the copy runs silent, so its error box answers itself instead of waiting.
   const body = hooks.slice(hooks.indexOf('Function CotalDrain'), hooks.indexOf('FunctionEnd', hooks.indexOf('Function CotalDrain')));
   assert.match(body, /drain "\$INSTDIR" "\$CotalVersion"/);
@@ -294,16 +300,19 @@ test('nothing from the installation runs when setup replaces files, and a copy e
   // The hooks are included before the template declares $PassiveMode, so they keep their own copy.
   assert.ok(source.indexOf('!include "{{installer_hooks}}"') < source.indexOf('Var PassiveMode'));
   assert.match(hooks, /StrCpy \$CotalPassiveMode \$PassiveMode/);
-  // A skipped file is never reported as installed: setup stops with code 25 before the service starts,
-  // and the normal mode returns only when every file was written.
+  // A skipped file is retried by copying again, a bounded number of times, then stops with code 25
+  // before the service starts. The error flag is read once, since testing it clears it.
   const done = hooks.slice(hooks.indexOf('Function CotalCopied'), hooks.indexOf('FunctionEnd', hooks.indexOf('Function CotalCopied')));
-  assert.match(done, /^  \$\{If\} \$\{Errors\}\n    StrCpy \$CotalPrepared 0[\s\S]*\$\\"code\$\\":25[\s\S]*StrCpy \$CotalCode "25"\n    Call CotalSetupRefused\n  \$\{EndIf\}/m);
+  assert.match(done, /\$\{If\} \$\{Errors\}\n    StrCpy \$CotalSkipped 1\n  \$\{EndIf\}/);
+  assert.equal(done.split('${Errors}').length, 2);
+  assert.match(done, /\$\{If\} \$CotalSkipped = 1\n  \$\{AndIf\} \$CotalCopyAttempt < 5\n    IntOp \$CotalCopyAttempt \$CotalCopyAttempt \+ 1\n[\s\S]*Sleep 3000\n    StrCpy \$CotalCopyRetry 1\n    Return/);
+  assert.match(done, /\$\{If\} \$CotalSkipped = 1\n    StrCpy \$CotalPrepared 0[\s\S]*\$\\"code\$\\":25[\s\S]*StrCpy \$CotalCode "25"\n    Call CotalSetupRefused\n  \$\{EndIf\}/);
   assert.ok(done.indexOf('SetSilent normal') > done.indexOf('Call CotalSetupRefused'));
   assert.doesNotMatch(hooks, /AllowSkipFiles/);
   assert.match(hooks, /\$\{AndIf\} \$CotalCode != "24"/);
   // Drain waits for the app tree prepare recorded, ends only those same lifetimes, and restores the service on refusal.
   assert.match(helper, /\['prepare', 'drain', 'finish', 'abort'\]/);
-  assert.match(helper, /state\.appTree = rows\.filter/);
+  assert.match(helper, /state\.appBridges = appBridges\(rows, launcher\?\.pid\)/);
   assert.match(helper, /recorded\.get\(row\.pid\) === row\.birth/);
   assert.match(helper, /error\.code === 'STILL_RUNNING' \? 24 : 21/);
   assert.match(helper, /await finish\(true\)/);
@@ -317,4 +326,37 @@ test('the app ends its bridges with it on Windows', () => {
   const job = app.slice(app.indexOf('mod bridge_job'), app.indexOf('pub(crate) fn stop_watch'));
   assert.match(job, /JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE \| JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK/);
   assert.match(job, /OnceLock/);
+});
+test('drain may end only the app window\'s own bridge children, never the service, a Manager, an agent or anything else', () => {
+  const helper = readText('service-update.mjs');
+  const start = helper.indexOf('function appBridges(');
+  const end = helper.indexOf('\n}\n', start) + 2;
+  assert.ok(start > 0 && end > start);
+  const root = 'C:\\Users\\person\\AppData\\Local\\Cotal';
+  const join = (...parts: string[]) => parts.join('\\');
+  const appBridges = runInNewContext(`${helper.slice(start, end)}\nappBridges;`, { root, join }) as (rows: unknown[], launcher?: number) => { pid: number; birth: string }[];
+  const at = (file: string) => join(root, file);
+  const rows = [
+    { pid: 10, parentPid: 1, name: 'cotal-desktop.exe', path: at('cotal-desktop.exe'), birth: 'app' },
+    { pid: 11, parentPid: 10, name: 'node.exe', path: at('node.exe'), birth: 'bridge-a' },
+    { pid: 12, parentPid: 10, name: 'node.exe', path: at('node.exe'), birth: 'bridge-b' },
+    // The service: its launcher is also cotal-desktop.exe, and the service runs the installed Node.
+    { pid: 20, parentPid: 1, name: 'cotal-desktop.exe', path: at('cotal-desktop.exe'), birth: 'launcher' },
+    { pid: 21, parentPid: 20, name: 'node.exe', path: at('node.exe'), birth: 'service' },
+    // A Manager the service hosts, and an agent under it.
+    { pid: 22, parentPid: 21, name: 'node.exe', path: at('node.exe'), birth: 'manager' },
+    { pid: 23, parentPid: 22, name: 'node.exe', path: at('node.exe'), birth: 'agent' },
+    // A bridge's own child, and an unrelated program started from the installation's Node.
+    { pid: 13, parentPid: 11, name: 'node.exe', path: at('node.exe'), birth: 'grandchild' },
+    { pid: 30, parentPid: 2, name: 'node.exe', path: at('node.exe'), birth: 'unrelated' },
+    // Something else the app window started that is not the installation's Node.
+    { pid: 14, parentPid: 10, name: 'msedgewebview2.exe', path: 'C:\\Program Files (x86)\\Microsoft\\EdgeWebView\\msedgewebview2.exe', birth: 'webview' },
+  ];
+  // The helper runs in its own realm, so results are compared as plain JSON.
+  assert.equal(JSON.stringify(appBridges(rows, 20)), JSON.stringify([{ pid: 11, birth: 'bridge-a' }, { pid: 12, birth: 'bridge-b' }]));
+  // With no service launcher found, its node.exe is still not a bridge: only children of an app window count.
+  assert.equal(JSON.stringify(appBridges(rows.filter(row => row.pid !== 20), undefined).map(row => row.pid)), '[11,12]');
+  // Drain ends a process only when both its pid and its start time match what prepare recorded.
+  assert.match(helper, /if \(recorded\.get\(row\.pid\) === row\.birth\) \{ try \{ process\.kill\(row\.pid\); \}/);
+  assert.equal(helper.split('process.kill(').length, 2, 'drain is the only place setup ends a process');
 });

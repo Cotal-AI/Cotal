@@ -27,13 +27,26 @@ export function updateStillClosing(receipt: AppUpdateReceipt | undefined): boole
   return receipt?.phase === "failed" && /^Setup code 24:/.test(receipt.reason ?? "");
 }
 
+/** Setup stopped partway through replacing files. Its executable is written last, so this app is still
+ *  the previous version and its updater offers the same signed update again: running it is the fix. */
+export function updateStoppedPartway(receipt: AppUpdateReceipt | undefined): boolean {
+  return receipt?.phase === "failed" && /^Setup code 25:/.test(receipt.reason ?? "");
+}
+
+/** The interrupted-setup screen after setup stopped partway: one in-app button that runs the same
+ *  signed update again, which the updater downloads and verifies as usual. Undefined when the updater
+ *  holds no verified update for that version, so the screen keeps offering the installer download. */
+export function stoppedPartwayRecovery(receipt: AppUpdateReceipt | undefined, update: AppUpdate | undefined): { title: string; description: string; action: "reinstall"; label: string } | undefined {
+  if (!updateStoppedPartway(receipt) || !update?.version || update.version !== receipt!.target || !["available", "ready", "failed"].includes(update.phase) || update.moveRequired) return undefined;
+  return { title: "Cotal didn't finish updating", description: `Cotal ${receipt!.target} stopped partway through installing, so its background service is off. Install again finishes the update.`, action: "reinstall", label: "Install again" };
+}
+
 /** Installed app bytes alone do not prove that the service has activated the target. */
 export function appliedUpdateSummary(receipt: AppUpdateReceipt | undefined, appVersion: string | undefined, status: Record<string, unknown> | undefined): string | undefined {
   if (!receipt) return undefined;
   // The helper's own message names processes, which belong in Details, not on this row (rule 0).
   if (updateStillClosing(receipt)) return `Cotal ${receipt.target} wasn't installed because Cotal was still closing. Nothing changed. Choose Try again.`;
-  // Setup stopped partway through replacing files; the interrupted-setup screen offers the installer.
-  if (receipt.phase === "failed" && /^Setup code 25:/.test(receipt.reason ?? "")) return `Cotal ${receipt.target} stopped partway through installing. Download the installer and run it again.`;
+  if (updateStoppedPartway(receipt)) return `Cotal ${receipt.target} stopped partway through installing, so its background service is off. Choose Install again to finish.`;
   if (receipt.phase === "failed") return `Desktop update failed: ${receipt.reason ?? "Installation did not complete"}. Run the installer or try again.`;
   if (appVersion !== receipt.target) return `Cotal ${receipt.target} has not been confirmed. Run the installer or check again.`;
   const generation = status?.generation as { waiting?: string; reason?: string } | undefined;

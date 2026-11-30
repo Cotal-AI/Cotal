@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createRequire } from "node:module";
 import { forTerminal } from "../src/model";
-import { appUpdateNotice, renderAppUpdate, appliedUpdateSummary, updateStillClosing, type AppUpdate, type AppUpdateReceipt } from "../src/app-update";
+import { appUpdateNotice, renderAppUpdate, appliedUpdateSummary, updateStillClosing, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt } from "../src/app-update";
 const { JSDOM } = createRequire(import.meta.url)("jsdom");
 
 for (const [state, automatic, expected] of [
@@ -62,6 +62,11 @@ test("setup finding Cotal still closing says nothing changed and offers one Try 
   assert.equal(updateStillClosing({ ...receipt, phase: "installed" }), false);
   assert.equal(updateStillClosing(undefined), false);
   const partway = appliedUpdateSummary({ ...receipt, reason: "Setup code 25: Setup could not replace a file and stopped partway. Run the installer again to finish." }, "0.164.8", undefined)!;
-  assert.equal(partway, "Cotal 0.164.9 stopped partway through installing. Download the installer and run it again.");
+  assert.equal(partway, "Cotal 0.164.9 stopped partway through installing, so its background service is off. Choose Install again to finish.");
   assert.equal(forTerminal(partway), false);
+  // The interrupted-setup screen offers Install again only when the updater holds that same version.
+  assert.equal(stoppedPartwayRecovery({ ...receipt, reason: "Setup code 25: x" }, { phase: "available", version: "0.164.9" })?.label, "Install again");
+  assert.equal(stoppedPartwayRecovery({ ...receipt, reason: "Setup code 25: x" }, { phase: "current" }), undefined);
+  assert.equal(stoppedPartwayRecovery({ ...receipt, reason: "Setup code 25: x" }, { phase: "available", version: "0.165.0" }), undefined);
+  assert.equal(stoppedPartwayRecovery(receipt, { phase: "available", version: "0.164.9" }), undefined);
 });

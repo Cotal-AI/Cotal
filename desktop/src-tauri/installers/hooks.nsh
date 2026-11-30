@@ -12,6 +12,9 @@ Var CotalPhase
 Var CotalUpdateMode
 Var CotalPassiveMode
 Var CotalSilenced
+Var CotalCopyAttempt
+Var CotalCopyRetry
+Var CotalSkipped
 
 Function CotalSetupMessage
   ClearErrors
@@ -116,11 +119,27 @@ Function CotalDrain
   ClearErrors
 FunctionEnd
 
-; Every file was written, or one was skipped. A skipped file leaves the old one beside new ones, so
-; setup stops with code 25 and does not start the service on it: the handover stays open, the app
-; reports setup as interrupted, and the next run of the installer finishes it.
+; Every file was written, or one was skipped. A skipped file is retried by copying everything again,
+; a few times with a pause, which covers a file another program holds for a moment. If one is still
+; skipped, setup stops with code 25 and does not start the service on a mix of old and new files: the
+; handover stays open, and the app, which is still the previous version because its executable is
+; copied last, offers the same update again.
 Function CotalCopied
+  ; Testing the error flag clears it, so it is read once.
+  StrCpy $CotalCopyRetry 0
+  StrCpy $CotalSkipped 0
   ${If} ${Errors}
+    StrCpy $CotalSkipped 1
+  ${EndIf}
+  ${If} $CotalSkipped = 1
+  ${AndIf} $CotalCopyAttempt < 5
+    IntOp $CotalCopyAttempt $CotalCopyAttempt + 1
+    DetailPrint "A file could not be replaced yet. Trying again ($CotalCopyAttempt of 5)."
+    Sleep 3000
+    StrCpy $CotalCopyRetry 1
+    Return
+  ${EndIf}
+  ${If} $CotalSkipped = 1
     StrCpy $CotalPrepared 0
     CreateDirectory "$LOCALAPPDATA\CotalSetup"
     FileOpen $0 "$LOCALAPPDATA\CotalSetup\result.json" w

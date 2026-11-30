@@ -33,7 +33,10 @@ const patched = source
   .replace(welcomeAnchor, welcomeShow)
   .replace(confirmAnchor, confirmAnchor + '\n  ${If} $PassiveMode <> 1\n  ${AndIfNot} ${Silent}\n    System::Call "user32::SetWindowPos(p $HWNDPARENT, p -1, i 0, i 0, i 0, i 0, i 0x13)"\n    System::Call "user32::SetWindowPos(p $HWNDPARENT, p -2, i 0, i 0, i 0, i 0, i 0x13)"\n  ${EndIf}')
   .replace(anchor, guard + anchor)
-  .replace(copyAnchor, '  Call CotalDrain\n  StrCpy $CotalCopying 1\n\n' + copyAnchor)
-  .replace(copiedAnchor, '  Call CotalCopied\n\n' + copiedAnchor);
+  .replace(copyAnchor, '  Call CotalDrain\n  StrCpy $CotalCopying 1\n  StrCpy $CotalCopyAttempt 0\n  cotal_copy:\n  ClearErrors\n\n')
+  // The app executable goes last, and only once every runtime file is written: a copy that stops
+  // partway leaves the previous app, which still reports the previous version, so its updater offers
+  // the same signed update again.
+  .replace(copiedAnchor, '  Call CotalCopied\n  ${If} $CotalCopyRetry = 1\n    Goto cotal_copy\n  ${EndIf}\n\n  ; Copy main executable\n  File "${MAINBINARYSRCPATH}"\n\n  Call CotalCopied\n  ${If} $CotalCopyRetry = 1\n    Goto cotal_copy\n  ${EndIf}\n\n' + copiedAnchor);
 writeFileSync(new URL('installer.nsi', base), patched);
 console.log(`Prepared guarded NSIS template: ${fileURLToPath(new URL('installer.nsi', base))}`);

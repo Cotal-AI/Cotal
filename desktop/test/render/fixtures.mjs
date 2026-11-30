@@ -143,6 +143,7 @@ export function nativeStub(scenario) {
       if (!state.installed) return fail("NOT_RUNNING", "The background service is not running on this computer. Choose Start service to set it up and start it.");
       const statusPayload = () => ({ state: "ready", version: state.version ?? "0.156.0", managers: state.managers ?? (state.accountAction || state.readyAccountSpaces ? state.account.spaces.filter(row => row.desired).map(row => ({ ...manager(), space: row.space })) : state.connected ? [manager()] : []), ...(state.omitAgents ? {} : { agents: state.agents ?? [] }), ...(state.agentTerminal ? { agentTerminal: true } : {}), ...(state.update ? { update: state.update } : {}), ...(state.account && !state.signedOut ? { account: state.account } : {}), ...(state.signedOut ? { account: { mode: "signed-out", hostSupport: "unknown", spaces: [] } } : {}), ...(state.diskFull ? { diskFull: true } : {}), ...(state.generation ? { generation: state.generation } : {}), ...(state.recovery ? { recovery: state.recovery } : {}), ...state.statusFields, ...(!state.recovery && state.serviceOwner && state.appManagement === "other-copy" ? { recovery: { reason: "another-installation", owner: { kind: state.serviceOwner.kind } } } : {}) });
       if ((request.op === "status" || request.op === "status-watch") && state.offline) return fail(state.offlineCode ?? "UNREACHABLE", "The background service did not answer. Check the host connection before retrying.");
+      if ((request.op === "status" || request.op === "status-watch") && state.statusRefusal) return fail(state.statusRefusal.code, state.statusRefusal.message);
       if (request.op === "status") { state.statusRequests = (state.statusRequests ?? 0) + 1; if (state.missingAfterSignIn && state.signedIn && state.statusRequests > 1) state.installed = false; return ok(statusPayload()); }
       if (request.op === "status-watch") {
         state.statusWatchRequests = (state.statusWatchRequests ?? 0) + 1;
@@ -971,6 +972,50 @@ export const scenarios = [
       assert.equal(await page.evaluate(() => window.__renderState.appChecks.at(-1).manual), true);
     } },
 
+  // A real code-25 receipt, as the app reads it after Windows setup stopped partway: the handover stays
+  // open, so the service reports SETUP_INTERRUPTED, and the updater still offers the same signed version.
+  { name: "update-stopped-partway",
+    state: { installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: true, update,
+      statusRefusal: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." },
+      appReceipt: { schema: 1, from: "0.156.0", target: "0.161.0", phase: "failed", reopen: true, reason: "Setup code 25: Setup could not replace a file and stopped partway. Run the installer again to finish." },
+      appUpdate: { phase: "available", version: "0.161.0" } },
+    expect: async page => {
+      await page.waitForFunction(() => document.querySelector("#recover")?.textContent === "Install again");
+      const main = await page.locator("main").innerText();
+      assert.match(main, /Cotal 0\.161\.0 stopped partway through installing, so its background service is off\. Install again finishes the update\./);
+      // One visible action: no installer link beside it, and the receipt's own wording never shows.
+      assert.equal(await page.locator("#setup-installer").isVisible(), false);
+      assert.equal(main.split("stopped partway through installing").length, 2, "the sentence shows once");
+      assert.doesNotMatch(main, /Setup code|Download installer/i);
+      assert.equal(await page.locator("#recover").isVisible(), true);
+      await page.click("#recover");
+      await page.waitForFunction(() => (window.__renderState.appApplies ?? []).length === 1);
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies), [{ explicit: true }]);
+      assert.equal(await page.evaluate(() => (window.__renderState.openedUrls ?? []).length), 0);
+    } },
+  // Without a verified update for that version the in-app button cannot work, so the screen keeps the installer.
+  { name: "update-stopped-partway-no-update",
+    state: { installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: true, update,
+      statusRefusal: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." },
+      appReceipt: { schema: 1, from: "0.156.0", target: "0.161.0", phase: "failed", reopen: true, reason: "Setup code 25: Setup could not replace a file and stopped partway. Run the installer again to finish." },
+      appUpdate: { phase: "current" } },
+    expect: async page => {
+      await page.waitForFunction(() => document.querySelector("#recover")?.textContent === "Download installer");
+      assert.equal(await page.locator("#recover").isVisible(), true);
+    } },
+  { name: "update-still-closing",
+    state: { installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: true, update,
+      appReceipt: { schema: 1, from: "0.156.0", target: "0.161.0", phase: "failed", reopen: true, reason: "Setup code 24: Programs from this installation were still running when setup was ready to replace its files: node.exe (5724). No files were replaced. The previous version is still installed and its background service is running." },
+      appUpdate: { phase: "available", version: "0.161.0" } },
+    expect: async page => {
+      await page.waitForFunction(() => !document.querySelector("#applied-update")?.hidden);
+      assert.equal(await page.locator("#applied-update").textContent(), "Cotal 0.161.0 wasn't installed because Cotal was still closing. Nothing changed. Choose Try again.");
+      await page.click("#view-settings");
+      assert.equal(await page.locator("#restart-update").textContent(), "Try again");
+      await page.click("#restart-update");
+      await page.waitForFunction(() => (window.__renderState.appApplies ?? []).length === 1);
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies), [{ explicit: true }]);
+    } },
   ...["checking", "current", "downloading", "ready", "preparing", "unconfigured", "failed", "off"].map(phase => ({
     name: `app-updater-${phase}`,
     state: { installed: true, signedIn: true, connected: true, autoUpdates: phase !== "off", update,

@@ -16,10 +16,13 @@ const nextVersion = baseVersion.replace(/\d+$/, patch => String(Number(patch) + 
 const cell = process.argv[2];
 const baseCandidate = process.env.COTAL_SETUP_CANDIDATE;
 // app-update-bridge is app-update-mode with an outlived app bridge, the shape a real app update meets.
-const updateMode = cell === 'app-update-mode' || cell === 'app-update-bridge';
-const nextHop = ['installed-candidate-to-next', 'app-installed', 'app-update-mode', 'app-update-bridge'].includes(cell);
-const appInstalled = ['app-installed', 'app-update-mode', 'app-update-bridge', 'app-installed-0.164.9', 'app-installed-latest'].includes(cell);
+// drain-unrelated is the same update with a program setup never recorded, started from the installed Node
+// after prepare: drain must leave it alone and refuse with code 24, the one way that code is reached.
+const updateMode = ['app-update-mode', 'app-update-bridge', 'drain-unrelated'].includes(cell);
+const nextHop = ['installed-candidate-to-next', 'app-installed', 'app-update-mode', 'app-update-bridge', 'drain-unrelated'].includes(cell);
+const appInstalled = ['app-installed', 'app-update-mode', 'app-update-bridge', 'drain-unrelated', 'app-installed-0.164.9', 'app-installed-latest'].includes(cell);
 const candidateNextChecks = ['installed-candidate-to-next', 'app-installed', 'app-update-mode', 'app-update-bridge', 'app-installed-0.164.9', 'app-installed-latest'].includes(cell);
+let unrelated;
 const expectedVersion = nextHop ? nextVersion : candidateVersion;
 const candidate = nextHop ? process.env.COTAL_SETUP_NEXT : baseCandidate;
 assert.ok(candidate && existsSync(candidate));
@@ -702,6 +705,22 @@ try {
         bridge = await watchAppBridge(app.pid);
         check('The app started its status bridge on the installed Node before the update', bridge.pid !== undefined && bridge.executablePath?.toLowerCase() === node.toLowerCase());
       }
+      if (cell === 'drain-unrelated') {
+        // Started once prepare has taken its census (its helper is running), so setup never recorded it.
+        const started = Date.now();
+        void (async () => {
+          while (Date.now() - started < 120_000 && !unrelated) {
+            const prepared = existsSync(join(setupHome, 'service-update.json')) && JSON.parse(readText(join(setupHome, 'service-update.json'))).phase === 'copying';
+            if (prepared) {
+              unrelated = spawn(node, ['-e', 'setInterval(()=>{},1000)'], { env, windowsHide: true, stdio: 'ignore' });
+              report.unrelated = { pid: unrelated.pid, startedAt: new Date().toISOString() };
+              save();
+              return;
+            }
+            await delay(100);
+          }
+        })();
+      }
       result = await runUpdateModeSetup(candidate, app);
     } else result = await runUser(candidate, ['/S'], 420_000);
     if (stopExternalSpawner) stopExternalSpawner();
@@ -740,7 +759,14 @@ try {
       const startMenu = JSON.parse((await required(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', "@(Get-ChildItem -LiteralPath ([Environment]::GetFolderPath('Programs')) -Recurse -Filter 'Cotal.lnk' -ErrorAction SilentlyContinue).Count | ConvertTo-Json"])).stdout.trim());
       check('The Start menu shortcut is still created', startMenu >= 1);
     }
-    if (['occupied', 'occupied-ui', 'locker', 'locker-filtered', 'locker-short', 'early', 'cannot-start'].includes(cell)) {
+    if (cell === 'drain-unrelated') {
+      check('The unrelated program started after prepare, from the installed Node', report.unrelated?.pid !== undefined);
+      check('Setup refused with code 24 and replaced nothing', result.code === 24 && diagnostic?.code === 24 && diagnostic.message.includes(`node.exe (${unrelated?.pid})`) && diagnostic.message.includes('No files were replaced'));
+      check('Drain left the unrelated program running', unrelated?.exitCode === null && unrelated?.signalCode === null);
+      check('The installed version is still the previous one', JSON.parse(readText(join(runtime, 'package.json'))).version === sourceVersion);
+      const restored = await ready(sourceVersion);
+      check('The previous background service is running again', restored.version === sourceVersion);
+    } else if (['occupied', 'occupied-ui', 'locker', 'locker-filtered', 'locker-short', 'early', 'cannot-start'].includes(cell)) {
       check('Setup refuses before replacing files', result.code !== 0);
       compare(before, inventory());
       const postSetupStatus = await ready(sourceVersion);
@@ -896,6 +922,7 @@ finally {
   if (seat && !seatStopped) { await seat.stop(report.manager.instanceId).catch(error => { report.seatCleanupFailure = error.message; process.exitCode = 1; }); }
   if (app?.exitCode === null) { const ended = new Promise(resolve => app.once('exit', resolve)); app.kill(); await ended; }
   if (bridge?.timer) clearInterval(bridge.timer);
+  if (unrelated?.exitCode === null) { const ended = new Promise(resolve => unrelated.once('exit', resolve)); unrelated.kill(); await ended; }
   if (updateMode) {
     await run(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `Get-CimInstance Win32_Process -Filter "Name = 'cotal-desktop.exe'" | Where-Object { $_.CommandLine -notlike '*--daemon*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`], 15_000);
   }
