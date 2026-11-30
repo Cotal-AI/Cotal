@@ -78,6 +78,10 @@ console.log("Jcode commands");
   fresh();
   check("compact starts Jcode's compaction", (await outcome(run("compact"))) === "started" && JSON.stringify(calls) === JSON.stringify([["compact", "session_1"]]), calls);
   fresh();
+  const answered = await run("compact");
+  check("compact answers Jcode's own line for its owner's read-back copy", JSON.stringify(answered) === JSON.stringify({ output: "compaction scheduled" }), answered);
+  check("rewind, which Jcode answers with nothing, answers no output", (await run("rewind", "2")) === undefined);
+  fresh();
   compactAnswer = async () => { throw new HarnessError("invalid_request", TOO_LITTLE); };
   check("Jcode's refusal to compact is the command's refusal, with Jcode's reason",
     (await outcome(run("compact"))) === `failed-precondition: invalid_request: ${TOO_LITTLE}`, calls);

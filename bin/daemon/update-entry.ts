@@ -25,7 +25,7 @@ import { adoptAutomaticUpdateChild } from "./update-scope.js";
 import { captureWindowsGeneration, closeWindowsGeneration, windowsGenerationLifecycle } from "./update-generation-win32.js";
 import { hasUpdateDaemonLifetime, observeUpdateDaemon, sameUpdateDaemon } from "./update-lifetime.js";
 import { reclaimInterruptedUpdateSnapshots } from "./update-snapshot-cleanup.js";
-import { daemonServiceRequirement, foreignDaemonUpdateReport } from "./guidance.js";
+import { daemonEndpointFailure, daemonServiceRequirement, foreignDaemonUpdateReport } from "./guidance.js";
 import { finishNativeStartupRollback, hasParkedNativeStartupRollback, withStartupReceiptForUpdate } from "./startup-recovery.js";
 import { observeExecutionVersion, selectExecutionProgram } from "../cotal.js";
 import { activateDeferredUpdate, declinedAgentStop } from "./update-deferred-activation.js";
@@ -165,7 +165,8 @@ async function readHostedUpdateStatus(standalone: boolean, expected: boolean) {
     if (process.platform === "win32") await captureWindowsGeneration(paths);
     return reply.result;
   } catch (error) {
-    if (expected || !(error instanceof EndpointRefusal) || !["NOT_RUNNING", "NO_RUNTIME_DIR"].includes(error.code)) throw error;
+    if (!(error instanceof EndpointRefusal)) throw error;
+    if (expected || !["NOT_RUNNING", "NO_RUNTIME_DIR"].includes(error.code)) throw daemonEndpointFailure(error);
     if (error.code === "NOT_RUNNING" && process.platform === "win32") await captureWindowsGeneration(daemonPaths());
   }
 }

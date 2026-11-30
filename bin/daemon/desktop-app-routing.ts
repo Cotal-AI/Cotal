@@ -212,8 +212,8 @@ export function desktopAgentAppHost(target: Target) {
       if (!("apps" in result)) throw new Error("Cotal could not read agent apps.");
       return result;
     },
-    async install(app: string, stage: TypedAppInstall["stage"], signal: AbortSignal) {
-      const result = await installApp(target, { op: "agent-app-install", name: app }, () => {}, { stage, signal });
+    async install(app: string, stage: TypedAppInstall["stage"], signal: AbortSignal, confirmation?: string) {
+      const result = await installApp(target, { op: "agent-app-install", name: app }, () => {}, { stage, signal, confirmation });
       if (!("app" in result)) throw new Error("Cotal could not confirm the installation.");
       return result;
     },

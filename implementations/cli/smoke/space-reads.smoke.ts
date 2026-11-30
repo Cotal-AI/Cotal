@@ -13,11 +13,13 @@
  */
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { accessSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SMOKE_BROKER_TOKEN, assertSmokeSandboxDown, createSuite, freePort, killAndAwaitExit, listenOn, recordSmokeSandbox, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { openTelemetryIntake } from "./_telemetry-intake.js";
 
 const BIN = join(import.meta.dirname, "..", "..", "..", "bin", "dist", "cotal.js");
 if (!existsSync(BIN)) {
@@ -387,6 +389,34 @@ for (let i = 0; i < 50; i++) {
   await new Promise((r) => setTimeout(r, 100));
 }
 checkConfigScope(LIVE);
+
+// This broker answers NATS connections but does not run JetStream. Use the real watch CLI and
+// keep the loopback collector responsive while the command exits.
+{
+  const intake = await openTelemetryIntake();
+  const space = "watch-private-partial-fixture";
+  try {
+    const child = spawn(process.execPath, [BIN, "watch", "--json", "--view", "roster", "--server", LIVE, "--space", space], {
+      cwd: home, env: { ...HOST_ENV, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: xdgConfigHome, XDG_RUNTIME_DIR: xdgRuntimeDir,
+        COTAL_HOME: cotalHome, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "0", COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url },
+      stdio: ["ignore", "pipe", "ignore"], timeout: 15_000,
+    });
+    let stdout = "";
+    child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
+    const [status] = await once(child, "close");
+    const records = stdout.trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
+    const [error, end] = records;
+    const events = intake.received.filter(event => event.event === "command"), [event] = events;
+    check("watch reports an incomplete observation without sending broker details",
+      status === 4 && records.length === 2 && error?.type === "error" && error.data?.code === "OPERATION_PARTIAL" &&
+      end?.type === "end" && end.data?.reason === "observer-failed" && events.length === 1 && event?.command === "watch" &&
+      event.outcome === "error" && event.exitCode === 4 && event.errorCode === "OPERATION_PARTIAL" &&
+      event.errorMessage === error.data.message && event.errorStack === null && !JSON.stringify(events).includes(space) && !JSON.stringify(events).includes(LIVE),
+      { status, code: event?.errorCode, reportedDiagnostic: typeof event?.errorMessage === "string" });
+  } finally {
+    await new Promise<void>(resolve => intake.server.close(() => resolve()));
+  }
+}
 
 const ts = new Date().toISOString();
 const root = mkdtempSync(join(home, "root-"));

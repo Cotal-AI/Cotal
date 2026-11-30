@@ -97,6 +97,32 @@ const resultOf = (frames: Frame[]) => frames.at(-1)!;
 const appsOf = (frames: Frame[]) => (resultOf(frames).result!.apps as App[]);
 const progressOf = (frames: Frame[], name: string) => frames.filter(frame => frame.event === "agent-app-progress" && frame.name === name).map(frame => frame.line!);
 
+async function signInApprovalCell() {
+  const target = isolated("sign-in-approval");
+  const approval = new URL("https://claude.ai/oauth/authorize");
+  approval.search = new URLSearchParams({ client_id: "fixture", response_type: "code", redirect_uri: "https://claude.ai/oauth/code/callback", code_challenge_method: "S256", code_challenge: "a".repeat(43), state: "b".repeat(64), code: "true" }).toString();
+  const privateLine = "private_fixture_sign_in_output";
+  const bin = join(target.home, ".local", "bin");
+  mkdirSync(bin, { recursive: true, mode: 0o700 });
+  writeFileSync(join(bin, "claude"), `#!/bin/sh
+case "$1 $2" in
+  "--version ") echo "9.8.7 (Claude Code)";;
+  "auth status") [ -f "$HOME/.signed-in" ];;
+  "auth login")
+    echo '${privateLine}'
+    echo 'https://claude.ai/oauth/code/callback?code=private_fixture_callback' >&2
+    printf 'Open %s\n' '${approval.href}' >&2
+    touch "$HOME/.signed-in";;
+  *) exit 2;;
+esac\n`, { mode: 0o700 });
+  const frames = await request(target, { op: "agent-app-sign-in", name: "claude" });
+  const result = resultOf(frames);
+  check(result.ok === true && (result.result?.app as App).state === "signed-in", "fixture signs in through the built local CLI host");
+  const lines = progressOf(frames, "claude");
+  check(lines.filter(line => line.includes("https://")).join() === approval.href, "live host relays exactly the checked maker approval URL");
+  check(!JSON.stringify(frames).includes(privateLine) && !JSON.stringify(frames).includes("private_fixture_callback"), "arbitrary maker output and callback are absent");
+}
+
 async function retainedSessionCells() {
   const target = isolated("retained-session");
   const sentinel = "private_vendor_fixture_value_native_session";
@@ -139,7 +165,7 @@ async function retainedSessionCells() {
       return reply.state !== "running" ? reply : undefined;
     }, "retained installation");
     check(finished.state === "succeeded" && finished.app.state === "signed-out", "fixture installed without automatic sign-in");
-    check(finished.events.map(event => event.stage).join(",") === "started,downloading,verifying,finished", "retained replies carry ordered host progress");
+    check(finished.events.map(event => event.stage).join(",") === "started,checking,downloading,verifying,finished", "retained replies distinguish account PATH checks from maker execution");
     check(!stderr.includes(sentinel), "maker output does not enter CLI stderr");
   } finally {
     child.stdin.end();
@@ -424,6 +450,7 @@ async function foreignOwnerCells() {
 }
 
 const focused = new Map([
+  ["--sign-in-approval", signInApprovalCell],
   ["--retained-session", retainedSessionCells],
   ["--owned-install", ownedInstall], ["--deferred-pickup", oldPickupDoesNotRestart],
   ["--startup-during-install", startupDuringInstall], ["--bridge-crash", bridgeDeathDuringInstall],

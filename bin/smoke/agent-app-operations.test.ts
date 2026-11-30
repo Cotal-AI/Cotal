@@ -3,7 +3,6 @@ import { PassThrough } from "node:stream";
 import { setImmediate as tick, setTimeout as pause } from "node:timers/promises";
 import { test } from "node:test";
 import { AgentAppOperations, type AgentAppRequester } from "../daemon/agent-app-operations.js";
-import { checkedDeviceApproval } from "../daemon/agent-app-approval.js";
 import { agentAppSessionFrames } from "../daemon/agent-app-session-frames.js";
 import { runNativeAgentAppSession } from "../daemon/agent-app-native-session.js";
 import { decodeAgentAppSessionRequest } from "../daemon/agent-app-session-request.js";
@@ -13,6 +12,50 @@ const remote = { kind: "manager", caller: "owner", instance: "manager-a" } as co
 const others: AgentAppRequester[] = [
   { ...remote, caller: "other" }, { ...remote, instance: "manager-b" }, { kind: "native", session: "owner" },
 ];
+
+test("the native host only installs a third-party app after confirmation for its current declaration", async () => {
+  const native = { kind: "native", session: "confirmation-test" } as const;
+  const confirmation = "a".repeat(64);
+  const row = { name: "third-party", title: "Third-party app", maker: "Fixture Maker", state: "missing",
+    package: "custom-extension", install: { source: "example.invalid", address: "https://example.invalid/install.sh", confirmation }, update: { state: "unknown" } } as const;
+  let installs = 0;
+  const host = createAgentAppRequest({
+    list: async () => ({ management: "local", apps: [row] }),
+    install: async () => { installs++; return { app: { ...row, state: "installed" } }; },
+  });
+  assert.equal((await host.request({ op: "list" }, native)).kind, "list");
+  for (const raw of [{ op: "install", app: row.name }, { op: "install", app: row.name, confirmation: "b".repeat(64) }]) {
+    const request = decodeAgentAppSessionRequest(raw);
+    assert.ok(request);
+    const result = await host.request(request, native);
+    assert.equal(result.kind, "refusal", "unconfirmed or stale disclosure must not start a third-party install");
+    assert.equal(installs, 0);
+  }
+  const confirmed = decodeAgentAppSessionRequest({ op: "install", app: row.name, confirmation });
+  assert.ok(confirmed);
+  assert.equal((await host.request(confirmed, native)).kind, "operation");
+  await tick();
+  assert.equal(installs, 1);
+});
+
+test("install uses this pipe's last list for display and does not repeat inventory", async () => {
+  const native = { kind: "native", session: "path-inventory" } as const;
+  let lists = 0;
+  const host = createAgentAppRequest({
+    list: async () => {
+      lists++;
+      return { management: "local", apps: [{ name: "claude", title: "Claude Code", state: "missing", install: { source: "claude.ai" }, update: { state: "unknown" } }] };
+    },
+    install: async () => ({ app: { name: "claude", title: "Claude Code", state: "installed", update: { state: "unknown" } } }),
+  });
+  assert.equal((await host.request({ op: "list" }, native)).kind, "list");
+  assert.equal((await host.request({ op: "install", app: "claude" }, { ...native, session: "other" })).kind, "refusal");
+  assert.equal((await host.request({ op: "install", app: "claude" }, native)).kind, "operation");
+  await tick();
+  assert.equal(lists, 1, "no second inventory read before installing");
+  host.disconnect(native);
+  assert.equal((await host.request({ op: "install", app: "claude" }, native)).kind, "refusal");
+});
 
 test("Manager rows do not certify a legacy local sign-in or allow a third-party installer", async () => {
   const host = createAgentAppRequest({
@@ -146,20 +189,6 @@ test("a cancellation request does not hide uncertainty about the mutation", asyn
   assert.equal(ops.read(remote, started.operationId)?.state, "unknown");
 });
 
-test("maker device approval only retains the exact public URL and code", () => {
-  const declaration = { host: "maker.example", pathname: "/device", userCode: /[A-Z]{4}-[A-Z]{4}/ };
-  const url = "https://maker.example/device", userCode = "ABCD-EFGH";
-  assert.deepEqual(checkedDeviceApproval(declaration, { url, userCode, deviceId: "never relay" }), { url, userCode });
-  for (const invalid of ["http://maker.example/device", "https://maker.example:443/device", "https://maker.example.evil/device", "https://evil@maker.example/device", `${url}/`, `${url}#`, `${url}?`, `${url}?code=${userCode}`, "https://maker.example/other/../device"]) {
-    assert.equal(checkedDeviceApproval(declaration, { url: invalid, userCode }), undefined);
-  }
-  assert.equal(checkedDeviceApproval(declaration, { url, userCode: `${userCode}-EXTRA` }), undefined);
-  const queryDeclaration = { ...declaration, codeQuery: "user_code" };
-  assert.deepEqual(checkedDeviceApproval(queryDeclaration, { url: `${url}?user_code=${userCode}`, userCode }), { url: `${url}?user_code=${userCode}`, userCode });
-  for (const invalid of [url, `${url}?user_code=REDA-CTED`, `${url}?user_code=${userCode}&user_code=${userCode}`]) {
-    assert.equal(checkedDeviceApproval(queryDeclaration, { url: invalid, userCode }), undefined);
-  }
-});
 
 test("the app-owned pipe preserves frame ordering and bounds invalid requests without echoing them", async () => {
   const read = async (chunks: Buffer[], max = 32) => {

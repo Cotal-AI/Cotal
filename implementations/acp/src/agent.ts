@@ -40,9 +40,10 @@ import { answer, permissionRequest, plainOptions, PromptFollower } from "./promp
 import { deregisterRemedy, LaunchListsRefused, NoLaunchManager, NoManagerRegistered, SignInRequired, type ManagerChoice, type Mesh, type SeatFrame, type SeatList, type SeatRef, type SeatRow } from "@cotal-ai/workspace/owner-session";
 import { launchManagers } from "./manager-start.js";
 import type { ClientTitle } from "./thread-title.js";
+import { placeWords, readOwnerWords, unplacedNote } from "./sent-replay.js";
 import { OptionWatch, projectOptions, SEAT_OPTION_PREFIX, setSeatOption, takesBooleans, type SeatOption } from "./seat-options.js";
 import { Titles } from "./titles.js";
-import { awaitTaken, promptParts, takeTurn, turnFailure, usageUpdate } from "./turns.js";
+import { awaitTaken, commandAnswer, promptParts, takeTurn, turnFailure, usageUpdate } from "./turns.js";
 import { applyOption, configOptions, cutShort, modelState, DEFAULT_PERSONA, DEFAULT_VARIANT, defaultManager, initialSelection, NO_CHANNEL, noMachine, parseModel, reconcile, refusal, seatRefusal, seatSelection, spawnModel, type Offer, type Selection } from "./options.js";
 
 /** The slash commands every session offers. */
@@ -722,11 +723,13 @@ function slashCommands(b: Bridge, offers: Offers, runTurn: ReturnType<typeof tur
   const open = openCommand(b, offers);
   const choose = chooseCommand(b);
 
-  /** Queue a seat command and wait until the seat started it, as {@link awaitTaken} does. */
-  const queue = async (m: Mesh, seat: SeatRef, entry: CommandEntry, args: string, signal: AbortSignal): Promise<number> => {
+  /** Queue a seat command and wait until the seat started it, as {@link awaitTaken} does. `queued`
+   *  hears the id the seat gave it. */
+  const queue = async (m: Mesh, seat: SeatRef, entry: CommandEntry, args: string, signal: AbortSignal, queued: (id: string) => void): Promise<number> => {
     const label = entry.target === "skill" ? `the ${entry.name} skill` : `/${entry.name}`;
     const since = Date.now();
     const { id } = (await m.agentCall(seat, AGENT_CMD_COMMAND, { target: entry.target, name: entry.name, ...(args ? { args } : {}) })) as { id: string };
+    queued(id);
     return awaitTaken(m, seat, id, label, since, signal);
   };
 
@@ -741,7 +744,12 @@ function slashCommands(b: Bridge, offers: Offers, runTurn: ReturnType<typeof tur
       const seat = session.seat;
       b.options.log(`session ${session.id}: ${seat.name} runs its ${theirs.entry.target} ${theirs.entry.name}`);
       // A command that runs no turn, such as one that clears the session, ends its prompt soon.
-      return runTurn(session, m, "idle", (signal) => queue(m, seat, theirs.entry, theirs.args, signal), { startMs: settleMs * 2, quiet: true }).then(async (stop) => {
+      let id: string | undefined;
+      return runTurn(session, m, "idle", (signal) => queue(m, seat, theirs.entry, theirs.args, signal, (got) => (id = got)), { startMs: settleMs * 2, quiet: true }).then(async (stop) => {
+        // What a command answered, which the seat keeps for its owner on `sent-item` (SPEC 13.22). A
+        // skill runs a turn, whose reply is in the transcript.
+        const answer = id === undefined || theirs.entry.target !== "command" ? undefined : await commandAnswer(m, seat, id, (line) => b.options.log(`session ${session.id}: ${line}`));
+        if (answer) await say(answer);
         await b.reportUsage(session, m);
         return stop;
       }, async (e: Error) => {
@@ -870,10 +878,13 @@ function openCommand(b: Bridge, offers: Offers) {
     if (other && other !== session) unbind(other);
     Object.assign(session, opened, { mapper: new FrameMapper(row.agent, row.cwd), open: new Map() });
     await send(session, { sessionUpdate: "config_option_update", configOptions: shownOptions(session, b.client) });
-    const history = await m.frameHistory(row);
+    const [history, owned] = await Promise.all([m.frameHistory(row), readOwnerWords(m, row, (line) => options.log(`session ${session.id}: ${line}`))]);
     if (history.payloadsUnread) options.log(`session ${session.id}: ${history.payloadsUnread}`);
-    const replay = [...history.frames.flatMap((frame) => session.mapper.map(frame).updates), ...session.mapper.closeOpen("completed")];
+    const { updates: replayed, unplaced } = placeWords(history.frames, owned?.words ?? [], (frame) => session.mapper.map(frame).updates);
+    const replay = [...replayed, ...session.mapper.closeOpen("completed")];
     for (const update of replay) await send(session, update);
+    const note = owned ? unplacedNote(row.display ?? row.name, unplaced, owned.dropped) : undefined;
+    if (note) await send(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: note } });
     bind(session, row, m);
     options.links.add(m.space, { thread: session.id, lifecycleUid: row.lifecycleUid });
     void b.announce(session).catch(() => {});
@@ -1063,12 +1074,13 @@ function historyHandlers(b: Bridge, offers: Offers) {
       sessions.set(params.sessionId, session);
       // Replay what the space still holds, then follow live. The mapper drops a frame it already sent.
       // A payload history that cannot be read leaves the transcript, and the thread says what is missing.
-      const history = await m.frameHistory(row);
-      for (const frame of history.frames) {
-        const { updates } = session.mapper.map(frame);
-        for (const update of updates) await send(session, update, true);
-      }
+      // The owner's own words, which the seat keeps on its endpoint, go before the runs they started.
+      const [history, owned] = await Promise.all([m.frameHistory(row), readOwnerWords(m, row, (line) => options.log(`session ${session.id}: ${line}`))]);
+      const { updates: replayed, unplaced } = placeWords(history.frames, owned?.words ?? [], (frame) => session.mapper.map(frame).updates);
+      for (const update of replayed) await send(session, update, true);
       for (const update of session.mapper.closeOpen("completed")) await send(session, update, true);
+      const note = owned ? unplacedNote(row.display ?? row.name, unplaced, owned.dropped) : undefined;
+      if (note) await send(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: note } }, true);
       if (history.payloadsUnread) {
         options.log(`session ${session.id}: ${history.payloadsUnread}`);
         await send(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `\n\n${unreadNote(history.payloadsUnread)}\n\n` } }, true);

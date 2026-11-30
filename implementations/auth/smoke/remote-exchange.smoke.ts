@@ -403,11 +403,10 @@ try {
   const unavailableId = mintLifecycleUid();
   await putManager({ instanceId: unavailableId, principal: `${unavailableOwner}.${remoteManagerActors(unavailableId).serve}`, owner: unavailableOwner, state: "frozen" });
   const unavailable = await post(`${PUBLIC}/exchange`, { owner: unavailableOwner, actor: unavailableActor, actorToken: unavailableSecret.actorToken, view: "manager-caller" });
-  // Cloud #210: naming an instance cannot revive a dead gate, so the remedy is to start a manager.
-  // The live local manager above is still not selected.
-  check("an owner whose remote manager gates are all dead is refused with the start-a-manager remedy, not routed to the local manager",
-    unavailable.status === 401 && String(unavailable.body.error).includes("none live") && String(unavailable.body.error).includes("`cotal manager start`")
-      && !String(unavailable.body.error).includes("managerInstanceId"), unavailable);
+  check("one stopped remote manager is refused with service and manual start remedies, without local routing advice",
+    unavailable.status === 401 && unavailable.body.error ===
+      `the remote manager for owner ${unavailableOwner} is unavailable (1 gate, none live). On the computer that hosts it, start the Cotal background service or run \`cotal manager start\` if you manage it manually. Then retry.`,
+    unavailable);
   const wrongLocalOwner = "u_" + "y".repeat(26);
   const wrongLocalActor = "wronglocal";
   const wrongLocalSecret = newActorToken();

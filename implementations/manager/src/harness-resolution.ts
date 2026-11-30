@@ -1,6 +1,6 @@
 import { delimiter, resolve } from "node:path";
 import { catalogChoiceRefusal, connectorServers, readModelCatalog, registry, spawnEnvAllow } from "@cotal-ai/core";
-import type { CommandInput, Connector, CotalConfig, LaunchChoice, LaunchModes, LaunchOpts, ModelCatalog } from "@cotal-ai/core";
+import type { CommandInput, Connector, CotalConfig, FixedOptions, LaunchChoice, LaunchModes, LaunchOpts, ModelCatalog } from "@cotal-ai/core";
 import { connectorInstallHint, manifestExtensionNames, materializeFromManifest, resolveOnPath } from "@cotal-ai/workspace";
 import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
@@ -10,9 +10,21 @@ import type { ManagerConfig } from "./manager-config.js";
 export class ConnectorNotInstalled extends Error {}
 
 /** The opt-in launch fields a seat keeps, each present only when asked, so a launch without them is
- *  built and recorded as before and every relaunch of the seat asks as its spawn did. */
-export function optInLaunchFields(launch: { askPermissions?: boolean; reasoningEvents?: boolean }): { askPermissions?: true; reasoningEvents?: true } {
-  return { ...(launch.askPermissions ? { askPermissions: true } : {}), ...(launch.reasoningEvents ? { reasoningEvents: true } : {}) };
+ *  built and recorded as before and every relaunch of the seat asks as its spawn did. Fixed options
+ *  are kept as named, and absent when none were named. */
+export function optInLaunchFields(launch: { askPermissions?: boolean; reasoningEvents?: boolean; fixedOptions?: FixedOptions }): { askPermissions?: true; reasoningEvents?: true; fixedOptions?: FixedOptions } {
+  return {
+    ...(launch.askPermissions ? { askPermissions: true } : {}),
+    ...(launch.reasoningEvents ? { reasoningEvents: true } : {}),
+    ...(launch.fixedOptions && Object.keys(launch.fixedOptions).length ? { fixedOptions: launch.fixedOptions } : {}),
+  };
+}
+
+/** The fixed options a launch this Manager builds hands its seat, from the Manager's own launch record
+ *  (SPEC 13.22 Settings). Absent when none were named, and the seat then keeps every widening setting
+ *  as launched. */
+export function launchFixedOptions(launch: { fixedOptions?: FixedOptions }): { fixedOptions?: FixedOptions } {
+  return launch.fixedOptions && Object.keys(launch.fixedOptions).length ? { fixedOptions: launch.fixedOptions } : {};
 }
 
 /** The harness files and spawn.env names a catalog was read with, so a kept catalog serves only a
@@ -162,7 +174,7 @@ export class HarnessResolution {
    *  a seat's launch is built, so a rule changed here holds on both paths. */
   capabilityRefusal(
     connector: Connector,
-    launch: { variant?: string; modes?: LaunchModes; prompt?: string; firstCommand?: CommandInput; exact: boolean; askPermissions?: boolean; reasoningEvents?: boolean; events: boolean },
+    launch: { variant?: string; modes?: LaunchModes; prompt?: string; firstCommand?: CommandInput; exact: boolean; askPermissions?: boolean; reasoningEvents?: boolean; fixedOptions?: FixedOptions; events: boolean },
   ): string | undefined {
     if (launch.variant && !connector.supportsModelVariant)
       return `${connector.name} connector does not support model variants (variant)`;
@@ -176,6 +188,9 @@ export class HarnessResolution {
       return `${connector.name} connector does not support reasoning events (reasoningEvents)`;
     if (launch.reasoningEvents && !launch.events)
       return "reasoningEvents needs the event plane, and this launch has none (events: false)";
+    const unenforced = Object.keys(launch.fixedOptions ?? {}).filter((id) => !connector.fixedOptions?.includes(id));
+    if (unenforced.length)
+      return `${connector.name} seats do not enforce fixed values for ${unenforced.join(", ")} (fixedOptions)${connector.fixedOptions?.length ? `; they enforce ${connector.fixedOptions.join(", ")}` : ""}`;
     if (launch.firstCommand && !connector.commands?.targets.includes(launch.firstCommand.target))
       return `${connector.name} seats run no ${launch.firstCommand.target}s, so a spawn cannot name one as their first command (firstCommand)`;
     if (launch.exact && (!connector.supportsSessionReopen || !connector.supportsSessionContinuation))

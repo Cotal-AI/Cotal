@@ -103,6 +103,8 @@ export {
   assertExternalCredentialExport, decodeLocalJson, ProtectedRecordStore,
   type LocalRecordAccess, type SavedLocalRecord, type LocalRecordSnapshot, type AccountDatabase, type ProtectedPathPolicy,
 } from "./protected-records.js";
+export { windowsWriterGap, type WindowsAce, type WindowsSecurity } from "./windows-writer-gap.js";
+export { localWriterGapWin32 } from "./windows-writer-check.js";
 export * from "./agent-grants.js";
 export * from "./signer-export.js";
 export * from "./credential-actions.js";

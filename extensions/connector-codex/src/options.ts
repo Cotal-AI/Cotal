@@ -9,22 +9,23 @@
  *   answers the write and then reports it, and the thread takes it from its next turn, so it applies
  *   `next-turn`. It widens nothing: Plan mode adds instructions that keep the model in planning, and
  *   Default removes them (measured against codex-cli 0.170.0).
- * - `approval-policy` and `sandbox` are shown as Codex reports them and are `locked`. Changing either
- *   can widen what Codex may do without asking, and the seat cannot yet learn which values its
- *   launcher fixed (the `fixedOptions` launch field is not specified). A seat under a role's
- *   `modelPolicy` would refuse them in any case.
+ * - `approval-policy` and `sandbox` widen what Codex may do without asking. Each is writable only to
+ *   the values its launch allows (`fixedOptions`, see fixed-options.ts); with none allowed it is
+ *   `locked`. Codex answers such a write and takes it from the next turn (measured on 0.170.0).
  */
 import { OptionRefused, type OptionDispatcher, type OptionRead, type SessionOption } from "@cotal-ai/connector-core";
 import { AppServerRpcError, CODEX_COLLABORATION_MODES, type CodexCollaborationMode, type CodexThreadSettings } from "./app-server.js";
+import { currentValue, settingsWrite, writeRefusal, type CodexWideningId, type FixedPolicy } from "./fixed-options.js";
 
 /** The driver as the settings need it. */
 export interface SettingsHost {
   readonly threadSettings: CodexThreadSettings | undefined;
   setCollaborationMode(mode: CodexCollaborationMode): Promise<void>;
+  writeSettings(fields: Record<string, unknown>, remember?: { id: string; fields: Record<string, unknown> }): Promise<void>;
   on(event: "settingsChanged", listener: () => void): unknown;
 }
 
-const LOCKED = "Changing this can widen what Codex may do without asking. It is fixed at launch until the launcher can name the values it allows.";
+const LOCKED = "Changing this can widen what Codex may do without asking. Its launch did not allow another value.";
 
 const MODE_CHOICES = [
   { value: "default", name: "Default", description: "Codex works on the task." },
@@ -38,24 +39,33 @@ const APPROVAL_NAMES: Record<string, string> = {
   granular: "Per kind of request",
 };
 const SANDBOX_NAMES: Record<string, string> = {
-  readOnly: "Read only",
-  workspaceWrite: "Write in the workspace",
-  dangerFullAccess: "Full access",
-  externalSandbox: "External sandbox",
+  "read-only": "Read only",
+  "workspace-write": "Write in the workspace",
+  "danger-full-access": "Full access",
+  "external-sandbox": "External sandbox",
 };
 /** Codex's names as option values: tokens, lower case with hyphens. */
 const token = (s: string): string => s.replace(/([a-z])([A-Z])/g, "$1-$2").toLowerCase();
 
-function lockedSelect(id: string, name: string, description: string, value: string, names: Record<string, string>): SessionOption {
-  const choices = Object.entries(names).map(([v, n]) => ({ value: token(v), name: n }));
-  const current = token(value);
-  if (!choices.some((c) => c.value === current)) choices.push({ value: current, name: value });
-  return { id, name, description, category: "mode", type: "select", applies: "next-turn", value: current, choices, locked: LOCKED };
+const WIDENING: Record<CodexWideningId, { name: string; description: string; names: Record<string, string> }> = {
+  "approval-policy": { name: "Approvals", description: "When Codex asks before it runs a command or edits a file.", names: APPROVAL_NAMES },
+  sandbox: { name: "Sandbox", description: "What Codex's commands may touch.", names: SANDBOX_NAMES },
+};
+
+/** A widening setting as the thread runs it, with the choices its launch allows besides the current
+ *  value, and `locked` when it allows no other. */
+function wideningOption(id: CodexWideningId, value: string, policy: FixedPolicy): SessionOption {
+  const { name, description, names } = WIDENING[id];
+  const writable = Object.keys(names).filter((v) => writeRefusal(policy, id, v) === undefined);
+  const choices = Object.entries(names).filter(([v]) => v === value || writable.includes(v)).map(([v, n]) => ({ value: v, name: n }));
+  if (!choices.some((c) => c.value === value)) choices.push({ value, name: value });
+  const open = writable.some((v) => v !== value);
+  return { id, name, description, category: "mode", type: "select", applies: "next-turn", value, choices, ...(open ? {} : { locked: LOCKED }) };
 }
 
 /** The options a thread's reported settings make. The mode a turn runs is `value`; one Codex took for
  *  the next turn is `pending` until a turn starts with it. */
-export function codexOptions(s: CodexThreadSettings): SessionOption[] {
+export function codexOptions(s: CodexThreadSettings, policy: FixedPolicy = { fixed: undefined }): SessionOption[] {
   const choices: { value: string; name: string; description?: string }[] = MODE_CHOICES.map((c) => ({ ...c }));
   // A TUI on the same thread can choose a mode the seat does not offer; show it as it is.
   for (const m of [s.turnMode, s.mode]) if (!choices.some((c) => c.value === token(m))) choices.push({ value: token(m), name: m });
@@ -64,37 +74,52 @@ export function codexOptions(s: CodexThreadSettings): SessionOption[] {
     id: "collaboration-mode", name: "Collaboration mode", description: "How Codex works with you, from the next turn.",
     category: "mode", type: "select", applies: "next-turn", value, ...(next !== value ? { pending: next } : {}), choices,
   }];
-  if (s.approvalPolicy !== undefined) options.push(lockedSelect("approval-policy", "Approvals", "When Codex asks before it runs a command or edits a file.", s.approvalPolicy, APPROVAL_NAMES));
-  if (s.sandbox !== undefined) options.push(lockedSelect("sandbox", "Sandbox", "What Codex's commands may touch.", s.sandbox, SANDBOX_NAMES));
+  for (const id of ["approval-policy", "sandbox"] as const) {
+    const current = currentValue(s, id);
+    if (current !== undefined) options.push(wideningOption(id, current, policy));
+  }
   return options;
 }
 
-/** `host` is read at each call, because the driver is built after the agent that owns the dispatcher. */
-export function codexOptionDispatcher(host: () => SettingsHost): OptionDispatcher {
+/** `host` is read at each call, because the driver is built after the agent that owns the dispatcher.
+ *  `policy` is what the seat's launch allows, read once from its launch material. */
+export function codexOptionDispatcher(host: () => SettingsHost, policy: FixedPolicy = { fixed: undefined }): OptionDispatcher {
   return {
     async options(): Promise<OptionRead> {
       const s = host().threadSettings;
       // Before the thread starts there is nothing to read; reads fail as `unavailable` rather than
       // say Codex has no settings.
       if (!s) throw new Error("the Codex thread has not started");
-      return { supported: true, options: codexOptions(s) };
+      return { supported: true, options: codexOptions(s, policy) };
     },
     async setOption(id, value) {
       const s = host().threadSettings;
       if (!s) throw new OptionRefused("the Codex thread has not started", "unavailable");
-      if (id === "approval-policy" || id === "sandbox") throw new OptionRefused(LOCKED);
+      if (id === "approval-policy" || id === "sandbox") return writeWidening(host(), policy, id, value);
       if (id !== "collaboration-mode") throw new OptionRefused(`Codex has no setting "${id}"`, "not-found");
       if (typeof value !== "string" || !(CODEX_COLLABORATION_MODES as readonly string[]).includes(value))
         throw new OptionRefused(`"${String(value)}" is not one of Codex's collaboration modes (${CODEX_COLLABORATION_MODES.join(", ")})`, "bad-request");
       // An error answer is Codex refusing the write, so nothing changed. A request it never answered
       // leaves the outcome unknown, which the lane reports.
-      await host().setCollaborationMode(value as CodexCollaborationMode).catch((e: unknown) => {
-        if (e instanceof AppServerRpcError) throw new OptionRefused(`Codex refused the mode: ${e.message}`);
-        throw e;
-      });
+      await host().setCollaborationMode(value as CodexCollaborationMode).catch(refused("the mode"));
     },
     watchOptions(changed) {
       host().on("settingsChanged", changed);
     },
   };
+}
+
+const refused = (what: string) => (e: unknown): never => {
+  if (e instanceof AppServerRpcError) throw new OptionRefused(`Codex refused ${what}: ${e.message}`);
+  throw e;
+};
+
+/** Write an approval policy or sandbox the launch allows, and keep it for a restarted thread. */
+async function writeWidening(host: SettingsHost, policy: FixedPolicy, id: CodexWideningId, value: unknown): Promise<void> {
+  const names = WIDENING[id].names;
+  if (typeof value !== "string" || !(value in names)) throw new OptionRefused(`"${String(value)}" is not one of Codex's values for ${id} (${Object.keys(names).join(", ")})`, "bad-request");
+  const why = writeRefusal(policy, id, value);
+  if (why) throw new OptionRefused(`Codex's ${id} cannot be set to ${value}: ${why}`);
+  const fields = settingsWrite(id, value);
+  await host.writeSettings(fields, { id, fields }).catch(refused(`the ${id}`));
 }

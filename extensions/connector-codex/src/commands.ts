@@ -13,16 +13,17 @@ import type { CommandEntry } from "@cotal-ai/core";
 import { AppServerRpcError, type AppServerDriver, type CodexSkill } from "./app-server.js";
 import { switchModel } from "./model-switch.js";
 import { codexOptionDispatcher, type SettingsHost } from "./options.js";
+import type { FixedPolicy } from "./fixed-options.js";
 import { codexSkillEntries, enabledSkills } from "./skills.js";
 import { codexSteer, type CodexSteerHost } from "./steer.js";
 
 type ThreadHost = Pick<AppServerDriver, "listSkills" | "startSkillTurn" | "startTurn" | "interruptTurn" | "contextUsage" | "model" | "listModels" | "switchModel" | "thread" | "steerTurn"> & SettingsHost;
 
 /** Start a turn. An error answer means Codex refused it; a request it never answered may have
- *  started one. */
-async function started(start: () => Promise<void>): Promise<void> {
+ *  started one. Resolves with what `start` resolved with. */
+async function started<T>(start: () => Promise<T>): Promise<T> {
   try {
-    await start();
+    return await start();
   } catch (e) {
     if (e instanceof AppServerRpcError) throw new CommandRefused("failed-precondition", e.message);
     throw e;
@@ -30,8 +31,10 @@ async function started(start: () => Promise<void>): Promise<void> {
 }
 
 /** `host` is read at each call, because the driver is built after the agent that owns the dispatcher.
- *  `steer` is the event plane's view the steer lane reads (see steer.ts). */
-export function codexCommands(host: () => ThreadHost, steer?: Omit<CodexSteerHost, "driver">): CommandDispatcher {
+ *  `steer` is the event plane's view the steer lane reads (see steer.ts). `turnStarted` hears each
+ *  owner turn's store id with the Codex turn it started (see sent-runs.ts). `policy` is what the
+ *  seat's launch allows for its approval policy and sandbox (see fixed-options.ts). */
+export function codexCommands(host: () => ThreadHost, steer?: Omit<CodexSteerHost, "driver">, turnStarted?: (id: string, turnId: string) => void, policy: FixedPolicy = { fixed: undefined }): CommandDispatcher {
   const skills = async (): Promise<Map<string, CodexSkill>> => enabledSkills(await host().listSkills());
   return {
     targets: new Set(["skill"]),
@@ -51,13 +54,16 @@ export function codexCommands(host: () => ThreadHost, steer?: Omit<CodexSteerHos
     },
     interrupt: () => host().interruptTurn(),
     images: true,
-    turn: ({ text, images }) => started(() => host().startTurn(text, images)),
+    turn: async ({ text, images, id }) => {
+      const turnId = await started(() => host().startTurn(text, images));
+      if (id !== undefined && turnId !== undefined) turnStarted?.(id, turnId);
+    },
     async usage() {
       const context = host().contextUsage;
       return context ? { context } : {};
     },
     setModel: (model, variant) => switchModel(host(), model, variant),
     ...(steer ? { steer: codexSteer({ ...steer, driver: host }) } : {}),
-    options: codexOptionDispatcher(host),
+    options: codexOptionDispatcher(host, policy),
   };
 }

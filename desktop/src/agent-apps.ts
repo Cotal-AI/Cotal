@@ -3,7 +3,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { DaemonRefusal, requireResult, type Frame } from "./model";
 import { icon } from "./icons";
-import { appManagementMessages, appManagementRefusals, installedMessage, orderedApps, otherCopyMessage, parseApps, refusalDetail, refusalMessage, rowView, serviceOwnerOf, signInUrl, unknownAppChange, type Activity, type AgentApp, type RowView, type ServiceOwner } from "./agent-apps-model";
+import { appManagementMessages, appManagementRefusals, installedMessage, installerDisclosure, orderedApps, otherCopyMessage, parseApps, refusalDetail, refusalMessage, rowView, serviceOwnerOf, signInUrl, unknownAppChange, type Activity, type AgentApp, type RowView, type ServiceOwner } from "./agent-apps-model";
 import { retainedAppInstall, retainedAppList, type AppResult } from "./agent-app-native";
 import claudeLogo from "../../assets/agents/claude-code.svg";
 import codexLogo from "../../assets/agents/codex.svg";
@@ -63,6 +63,11 @@ export function renderRow(row: HTMLElement, app: AgentApp, view: RowView, act: (
     status.dataset.text = `${mark}:${view.status}`;
     status.replaceChildren(...(mark ? [icon(mark)] : []), document.createTextNode(view.status));
   }
+  let updateReason = copy.querySelector<HTMLElement>(".app-update-reason");
+  if (view.updateReason) {
+    if (!updateReason) { updateReason = document.createElement("p"); updateReason.className = "app-update-reason"; status.after(updateReason); }
+    if (updateReason.textContent !== view.updateReason) updateReason.textContent = view.updateReason;
+  } else updateReason?.remove();
   let line = copy.querySelector<HTMLElement>(".app-line");
   if (view.line || view.tone === "busy") {
     if (!line) { line = document.createElement("p"); line.className = "app-line"; copy.append(line); const bar = document.createElement("div"); bar.className = "app-bar"; bar.setAttribute("aria-hidden", "true"); copy.append(bar); }
@@ -180,12 +185,13 @@ export class AgentApps {
     return line => {
       const current = this.activity.get(name);
       const url = kind === "signing-in" ? signInUrl(line) : undefined;
-      this.activity.set(name, { kind, line, ...(current && "url" in current && current.url ? { url: current.url } : {}), ...(url ? { url } : {}) });
+      const currentLine = current?.kind === kind ? current.line : undefined;
+      this.activity.set(name, { kind, line: url ? currentLine : line, ...(current && "url" in current && current.url ? { url: current.url } : {}), ...(url ? { url } : {}) });
       this.host.changed();
     };
   }
 
-  private recheckAfterRefusal(name: string, error: unknown): boolean {
+  private recheckAfterRefusal(name: string, error: unknown, fromNativeInstall = false): boolean {
     if (!(error instanceof DaemonRefusal)) return false;
     const management = error.native ? appManagementRefusals[error.native] : undefined;
     if (error.code === "OPERATION_UNKNOWN") this.unknownChange = true;
@@ -195,19 +201,35 @@ export class AgentApps {
     }
     else return false;
     this.activity.delete(name);
-    this.message = this.unknownChange ? unknownAppChange : "";
+    this.message = this.unknownChange ? (fromNativeInstall ? error.message : unknownAppChange) : "";
     if (this.unknownChange) this.host.announce(this.message);
     return true;
   }
 
   async install(name: string): Promise<void> {
     if (this.busy || this.readOnly) return;
-    const title = this.apps?.find(app => app.name === name)?.title ?? name;
+    const app = this.apps?.find(app => app.name === name);
+    const title = app?.title ?? name;
+    let confirmation: string | undefined;
+    if (app?.package) {
+      const disclosure = installerDisclosure(app);
+      if (!disclosure) return;
+      const dialog = document.querySelector<HTMLDialogElement>("#app-install-confirmation")!;
+      if (dialog.open) return;
+      dialog.querySelector("#app-install-title")!.textContent = `Install ${title}?`;
+      const publisher = app.maker ? `${app.maker} (declared by ${app.package})` : app.package;
+      dialog.querySelector("#app-install-source")!.textContent = `${publisher} provides this installer at ${disclosure.address}. Cotal downloads and runs it without a signature or checksum check.`;
+      dialog.returnValue = "cancel";
+      const choice = new Promise<string>(resolve => dialog.addEventListener("close", () => resolve(dialog.returnValue), { once: true }));
+      dialog.showModal();
+      if (await choice !== "install" || this.busy || this.readOnly) return;
+      confirmation = disclosure.confirmation;
+    }
     this.activity.set(name, { kind: "installing" }); this.message = ""; this.host.changed();
     this.lastIdlePickup = -Infinity;
     this.host.announce(`Installing ${title}.`);
     try {
-      const result = await retainedAppInstall(name, this.progress(name, "installing"));
+      const result = await retainedAppInstall(name, this.progress(name, "installing"), confirmation);
       this.activity.delete(name);
       if (result.app) this.replace(result.app);
       if (result.serviceOwner) {
@@ -223,7 +245,7 @@ export class AgentApps {
       this.message = installedMessage(title, result);
       this.host.announce(this.message);
     } catch (error) {
-      if (this.recheckAfterRefusal(name, error)) return;
+      if (this.recheckAfterRefusal(name, error, true)) return;
       this.activity.set(name, { kind: "failed", action: "install", message: refusalMessage(error), ...(refusalDetail(error) ? { detail: refusalDetail(error)! } : {}) });
       this.host.announce(`${title} could not be installed.`);
     } finally { this.host.changed(); }

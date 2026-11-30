@@ -34,14 +34,16 @@ function desktopPreload(folder: string): string {
 import cp from "node:child_process";
 import { join } from "node:path";
 import { syncBuiltinESMExports } from "node:module";
-const paths = new Set(${JSON.stringify(Object.values(desktopPaths))});
+const paths = new Set(${JSON.stringify([...Object.values(desktopPaths), "/usr/lib/chatgpt", "/Applications/ChatGPT.app"])});
 const map = file => paths.has(file) ? join(${JSON.stringify(folder)}, file) : file;
-for (const method of ["statSync", "accessSync"]) {
+for (const method of ["statSync", "lstatSync", "accessSync"]) {
   const original = fs[method];
   fs[method] = (file, ...args) => original(map(file), ...args);
 }
-const spawn = cp.spawnSync;
-cp.spawnSync = (file, ...args) => spawn(map(file), ...args);
+for (const method of ["spawnSync", "execFile"]) {
+  const original = cp[method];
+  cp[method] = (file, ...args) => original(map(file), ...args);
+}
 syncBuiltinESMExports();
 `);
   return preload;
@@ -93,7 +95,7 @@ function runSetupCase(root: string, platform: keyof typeof desktopPaths | "path"
     writeFileSync(preload, `Object.defineProperty(process, "platform", { value: ${JSON.stringify(platform)} });\n`, { flag: "a" });
     const provider = fileURLToPath(new URL("../dist/index.js", import.meta.url));
     const source = `const { codexSetupProvider: p } = await import(${JSON.stringify(provider)});\n` +
-      `console.log(p.connector.run({ cotal: [process.execPath, "cotal.js"] }));`;
+      `console.log(await p.connector.run({ cotal: [process.execPath, "cotal.js"] }));`;
     const result = run(alias, ["--input-type=module", "-e", source], pathBin);
     assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
     assert.ok(result.stdout.includes(`using Codex from ChatGPT desktop app (${bundledPath})`), result.stdout);
@@ -111,7 +113,7 @@ function runSetupCase(root: string, platform: keyof typeof desktopPaths | "path"
       const check = run(alias, ["--input-type=module", "-e", `import assert from "node:assert/strict";
         const { codexSetupProvider: p } = await import(${JSON.stringify(provider)});
         assert.equal(p.available(), false);
-        assert.throws(() => p.connector.run({ cotal: [process.execPath, "cotal.js"] }), /Install the Codex CLI.*install the ChatGPT desktop app/);`], pathBin);
+        await assert.rejects(() => p.connector.run({ cotal: [process.execPath, "cotal.js"] }), /Install the Codex CLI.*install the ChatGPT desktop app/);`], pathBin);
       assert.equal(check.status, 0, `${check.stdout}\n${check.stderr}`);
       return;
     }
@@ -174,6 +176,181 @@ function checkNodeAliases(root: string): void {
   assert.equal(run(node, nodeDir, true), node, "an alias to a different runtime cannot replace the running Node");
 }
 
+const desktopEngine = `import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+const profile = process.env.CODEX_HOME;
+const args = process.argv.slice(2);
+const config = join(profile, "config.toml");
+const command = args.join(" ");
+const mode = process.env.FIXTURE_LIST;
+const text = readFileSync(config, "utf8");
+const market = /^source = "(.*)"$/m.exec(text.split('[marketplaces.cotal-mesh]')[1] ?? '')?.[1];
+appendFileSync(process.env.FIXTURE_CALLS, JSON.stringify({ args, profile, cwd: process.cwd() }) + "\\n");
+if (command === "plugin marketplace list --json") {
+  console.log(JSON.stringify({ marketplaces: market ? [{ name: "cotal-mesh", root: market }] : [] }));
+} else if (command.startsWith("plugin marketplace add ")) {
+  appendFileSync(config, '\\n[marketplaces.cotal-mesh]\\nsource = "' + args[3] + '"\\n');
+} else if (command === "plugin add cotal@cotal-mesh" && market) {
+  const manifest = join(market, "plugins/cotal/.codex-plugin/plugin.json");
+  const { version } = JSON.parse(readFileSync(manifest, "utf8"));
+  appendFileSync(config, '\\n[plugins."cotal@cotal-mesh"]\\nenabled = true\\n');
+  appendFileSync(join(profile, "fixture-installed"), version);
+} else if (command === "plugin list --marketplace cotal-mesh") {
+  if (mode === "hang") setInterval(() => {}, 1000);
+  else if (mode === "fail") { console.error("unexpected private output"); process.exitCode = 1; }
+  else if (mode === "malformed" || (mode === "unverified-install" && market)) console.log("unrecognized output");
+  else if (!market && mode !== "available") console.log('No plugins found in marketplace \`cotal-mesh\`.');
+  else {
+    const installed = join(profile, "fixture-installed");
+    const version = mode === "no-version" || !existsSync(installed) ? "" : readFileSync(installed, "utf8");
+    const state = mode === "available" ? "not installed" : text.includes("enabled = false") ? "installed, disabled" : "installed, enabled";
+    const cols = (plugin, status, v, source) => [plugin.padEnd(16), status.padEnd(20), v.padEnd(32), source].join("  ");
+    console.log('Marketplace \`cotal-mesh\`\\n' + (market ?? profile) + "\\n\\n" + cols("PLUGIN", "STATUS", "VERSION", "SOURCE"));
+    console.log(cols("cotal@cotal-mesh", state, version, join(profile, "source with spaces")));
+  }
+} else { console.error("unexpected command: " + command); process.exitCode = 2; }
+`;
+
+function desktopFixture(root: string, runtime: string) {
+  const home = join(root, "home");
+  const profile = join(root, "a different profile");
+  const ambient = join(root, "ambient-profile");
+  const pathBin = join(root, "empty-path");
+  for (const dir of [home, profile, pathBin]) mkdirSync(dir, { recursive: true });
+  for (const file of [".bash_profile", ".bashrc", ".zshrc"]) writeFileSync(join(home, file), `export PATH=${JSON.stringify(pathBin)}\n`);
+  const preload = desktopPreload(root);
+  const engine = join(root, desktopPaths[process.platform === "darwin" ? "darwin" : "linux"]);
+  mkdirSync(dirname(engine), { recursive: true });
+  const runner = join(root, "fake-desktop-engine.mjs");
+  writeFileSync(runner, desktopEngine);
+  const provider = fileURLToPath(new URL("../dist/index.js", import.meta.url));
+  const cli = fileURLToPath(new URL("../../../bin/dist/cotal.js", import.meta.url));
+  const config = join(profile, "config.toml");
+  const calls = join(root, "calls.jsonl");
+  const unrelated = '# Keep the comment and spacing.\n[marketplaces.unrelated]\nsource  =  "/fixture/unrelated"\nsource_type = "local"\n';
+  writeFileSync(config, unrelated);
+  const env = {
+    HOME: home, PATH: pathBin, COTAL_HOME: join(root, "cotal"), XDG_CONFIG_HOME: join(root, "xdg"),
+    XDG_RUNTIME_DIR: runtime, CODEX_HOME: ambient, FIXTURE_CALLS: calls, DO_NOT_TRACK: "1",
+  };
+  const run = (args: string[], mode = "", input?: string, patch: NodeJS.ProcessEnv = {}) => {
+    const result = spawnSync(process.execPath, ["--import", preload, ...args], {
+      env: { ...env, FIXTURE_LIST: mode, ...patch }, cwd: home, encoding: "utf8", timeout: 15_000, input,
+    });
+    assert.equal(result.status, 0, `${result.error ?? ""}\n${result.stderr}\n${result.stdout}`);
+    return result.stdout;
+  };
+  const inspect = (operation: "status" | "connect", mode = "", context: { profile: string } | null = { profile }, patch: NodeJS.ProcessEnv = {}) => {
+    const output = run(["--input-type=module", "-e", `const { chatgptDesktop: app } = await import(${JSON.stringify(provider)});
+      if (app?.id !== "chatgpt-desktop") throw Error("missing ChatGPT desktop declaration");
+      const context = JSON.parse(process.env.FIXTURE_CONTEXT) ?? undefined;
+      const input = { cotal: [process.execPath, process.env.FIXTURE_CLI] };
+      console.log(JSON.stringify(await (process.env.FIXTURE_ACTION === "status" ? app.status(context) : app.connect(input, context))));`], mode, undefined,
+    { FIXTURE_ACTION: operation, FIXTURE_CLI: cli, FIXTURE_CONTEXT: JSON.stringify(context), ...patch });
+    return JSON.parse(output);
+  };
+  const managedRow = () => {
+    const frames = run([cli, "daemon", "desktop"], "", '{"op":"agent-apps"}\n').trim().split("\n").map(line => JSON.parse(line));
+    assert.equal(frames.at(-1).ok, true, JSON.stringify(frames));
+    return frames.at(-1).result.apps.find((row: { name: string }) => row.name === "codex");
+  };
+  const installEngine = () => writeFileSync(engine, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(runner)} "$@"\n`, { mode: 0o700 });
+  return { home, profile, ambient, installEngine, config, calls, unrelated, cotalHome: env.COTAL_HOME, inspect, managedRow };
+}
+
+function checkDesktopIntegration(root: string, runtime: string): void {
+  const { home, profile, ambient, installEngine, config, calls, unrelated, cotalHome, inspect, managedRow } = desktopFixture(root, runtime);
+  // The app root exists without its engine, and then is temporarily moved out of the search path.
+  assert.deepEqual(inspect("status"), { state: "unknown", reason: "engine-unavailable" });
+  const app = join(root, process.platform === "darwin" ? "/Applications/ChatGPT.app" : "/usr/lib/chatgpt");
+  renameSync(app, join(root, "moved-app"));
+  assert.deepEqual(inspect("status"), { state: "not-installed" });
+  renameSync(join(root, "moved-app"), app);
+  installEngine();
+  const codexBefore = managedRow();
+  assert.deepEqual(codexBefore.missing, ["codex"]);
+  assert.equal(codexBefore.state, "missing");
+  const unavailable = { state: "unknown", reason: "profile-unavailable" };
+  for (const invalid of ["", "relative", config]) {
+    assert.deepEqual(inspect("status", "", { profile: invalid }), unavailable);
+  }
+  for (const decoy of [ambient, join(home, ".codex")]) {
+    mkdirSync(decoy);
+    writeFileSync(join(decoy, "config.toml"), `${unrelated}\n[marketplaces.cotal-mesh]\nsource = "/fixture/decoy"\n`);
+    writeFileSync(join(decoy, "fixture-installed"), "9.9.9+decoy");
+  }
+  for (const operation of ["status", "connect"] as const) {
+    assert.deepEqual(inspect(operation, "", null), unavailable);
+    assert.deepEqual(inspect(operation, "", null, { CODEX_HOME: undefined }), unavailable);
+  }
+  assert.equal(existsSync(calls), false, "unproved profiles must not invoke the engine, even with connected ambient profiles");
+  assert.deepEqual(inspect("status"), { state: "not-connected" });
+  assert.deepEqual(inspect("status", "available"), { state: "not-connected" });
+  assert.deepEqual(inspect("status", "malformed"), { state: "unknown", reason: "listing-unrecognized" });
+  assert.deepEqual(inspect("status", "fail"), { state: "unknown", reason: "listing-failed" });
+  assert.deepEqual(inspect("status", "hang"), { state: "unknown", reason: "listing-timeout" });
+  assert.equal(readFileSync(config, "utf8"), unrelated);
+  assert.deepEqual(inspect("connect", "malformed"), { state: "unknown", reason: "listing-unrecognized" });
+  assert.equal(existsSync(join(cotalHome, "codex-plugin")), false);
+  const connected = inspect("connect");
+  const observed = readFileSync(join(profile, "fixture-installed"), "utf8");
+  assert.deepEqual(connected, { state: "connected", version: observed });
+  assert.deepEqual(inspect("status"), connected);
+  assert.deepEqual(inspect("status", "no-version"), { state: "unknown", reason: "listing-unrecognized" });
+  writeFileSync(config, readFileSync(config, "utf8").replace("enabled = true", "enabled = false"));
+  assert.deepEqual(inspect("status"), { state: "not-connected" });
+  assert.deepEqual(readFileSync(config).subarray(0, Buffer.byteLength(unrelated)), Buffer.from(unrelated));
+  assert.deepEqual(managedRow(), codexBefore);
+  const invocations = readFileSync(calls, "utf8").trim().split("\n").map(line => JSON.parse(line));
+  assert.ok(invocations.every(entry => entry.profile === profile && entry.cwd === profile));
+  const filtered = "plugin list --marketplace cotal-mesh";
+  assert.deepEqual(invocations.slice(-8).map(entry => entry.args.join(" ")), [
+    filtered, "plugin marketplace list --json", `plugin marketplace add ${join(cotalHome, "codex-plugin")}`,
+    "plugin add cotal@cotal-mesh", filtered, filtered, filtered, filtered,
+  ]);
+
+  const otherProfile = join(root, "another GUI profile");
+  mkdirSync(otherProfile);
+  writeFileSync(join(otherProfile, "config.toml"), unrelated);
+  const otherBin = join(root, "standalone-bin");
+  const wrongEngine = join(root, "standalone-invoked");
+  mkdirSync(otherBin);
+  writeFileSync(join(otherBin, "codex"), `#!/bin/sh\nprintf '%s' invoked > ${JSON.stringify(wrongEngine)}\nexit 1\n`, { mode: 0o700 });
+  assert.deepEqual(inspect("connect", "unverified-install", { profile: otherProfile }, { CODEX_HOME: undefined, PATH: otherBin }),
+    { state: "unknown", reason: "listing-unrecognized" });
+  assert.equal(existsSync(wrongEngine), false);
+  assert.equal(existsSync(join(otherProfile, "fixture-installed")), true, "the bundled engine ran setup before the unproved read-back");
+}
+
+function checkDesktopFirstUse(root: string, runtime: string): void {
+  const { profile, installEngine, calls, cotalHome, inspect, managedRow } = desktopFixture(root, runtime);
+  installEngine();
+  const before = managedRow();
+  assert.deepEqual(before.missing, ["codex"]);
+  // A usable bundled engine is visible, but the GUI has not created the selected profile yet.
+  assert.deepEqual(inspect("status", "", { profile }), { state: "not-connected" });
+  const beforeCalls = readFileSync(calls);
+  const firstUse = join(root, "first-use-profile");
+  assert.deepEqual(inspect("status", "", { profile: firstUse }), { state: "unknown", reason: "profile-missing" });
+  assert.deepEqual(inspect("connect", "", { profile: firstUse }), { state: "unknown", reason: "profile-missing" });
+  assert.deepEqual(readFileSync(calls), beforeCalls);
+  assert.equal(existsSync(firstUse), false);
+  assert.equal(existsSync(join(cotalHome, "codex-plugin")), false);
+  assert.deepEqual(managedRow(), before);
+}
+
+async function checkWindowsDeclaration(): Promise<void> {
+  const provider = fileURLToPath(new URL("../dist/index.js", import.meta.url));
+  const result = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    import assert from "node:assert/strict";
+    Object.defineProperty(process, "platform", { value: "win32" });
+    const { chatgptDesktop, codexSetupProvider } = await import(${JSON.stringify(provider)});
+    assert.equal(chatgptDesktop, undefined);
+    assert.deepEqual(codexSetupProvider.requires, ["codex"]);
+  `], { encoding: "utf8", timeout: 10_000 });
+  assert.equal(result.status, 0, `${result.error ?? ""}\n${result.stderr}`);
+}
+
 try {
   const { codexSetupProvider } = await import("../src/setup.js");
   const refresh = () => codexSetupProvider.refresh!.run({ cotal: [process.execPath, join(ROOT, "cotal.js")] });
@@ -198,7 +375,16 @@ try {
       await check(`personal plugin setup route: ${platform}`, async () => runSetupCase(join(ROOT, `route-${platform}`), platform));
     }
     await check("plugin Node aliases must target the running runtime and survive their launcher", async () => checkNodeAliases(join(ROOT, "node-aliases")));
+    for (const [name, run] of [
+      ["ChatGPT desktop uses the host profile and leaves the managed Codex row unchanged", checkDesktopIntegration],
+      ["ChatGPT desktop first use leaves a missing host profile untouched", checkDesktopFirstUse],
+    ] as const) await check(name, async () => {
+      const runtime = mkdtempSync(process.platform === "linux" ? "/tmp/cotal-cx-" : join(tmpdir(), "cotal-cx-"));
+      try { run(mkdtempSync(join(ROOT, "chatgpt-desktop-")), runtime); }
+      finally { rmSync(runtime, { recursive: true, force: true }); }
+    });
   }
+  await check("the ChatGPT desktop declaration is absent on Windows", checkWindowsDeclaration);
 
   await check("a host with no Codex installation needs no executable", async () => {
     fixture("absent");
@@ -463,6 +649,64 @@ if (args === "plugin list --marketplace cotal-mesh") {
       rmSync(join(bin, "codex"));
     }
   });
+  await check("setup replaces a cotal-mesh marketplace added from another source", async () => {
+    const f = fixture("foreign-marketplace");
+    // `codex plugin marketplace add Cotal-AI/Cotal` registers this repository's Claude Code
+    // marketplace as cotal-mesh, and `codex plugin add cotal@cotal-mesh` installs from it.
+    const foreign = join(f.codex, ".tmp/marketplaces/cotal-mesh");
+    mkdirSync(join(foreign, "plugins/cotal/.codex-plugin"), { recursive: true });
+    writeFileSync(join(foreign, "plugins/cotal/.codex-plugin/plugin.json"), '{"name":"cotal","version":"0.1.0"}\n');
+    mkdirSync(join(cache(f.codex), "0.1.0"), { recursive: true });
+    const registration = join(f.root, "registration");
+    writeFileSync(registration, foreign);
+    const calls = join(f.root, "calls");
+    // Modeled on Codex 0.172.0: it refuses another source while the registered root exists, and a
+    // plugin add replaces the cached versions.
+    writeFileSync(join(bin, "codex"), `#!${process.execPath}
+import { appendFileSync, cpSync, existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+const registration = ${JSON.stringify(registration)};
+const cacheRoot = ${JSON.stringify(cache(f.codex))};
+const args = process.argv.slice(2);
+const command = args.join(" ");
+const registered = readFileSync(registration, "utf8");
+appendFileSync(${JSON.stringify(calls)}, command + "\\n");
+if (command === "plugin marketplace list") {
+  if (registered) console.log("MARKETPLACE  ROOT\\ncotal-mesh   " + registered);
+} else if (command === "plugin marketplace list --json") {
+  console.log(JSON.stringify({ marketplaces: registered ? [{ name: "cotal-mesh", root: registered }] : [] }));
+} else if (command === "plugin marketplace remove cotal-mesh" && registered) {
+  writeFileSync(registration, "");
+} else if (command.startsWith("plugin marketplace add ")) {
+  if (registered && registered !== args[3] && existsSync(registered)) {
+    console.error("Error: marketplace 'cotal-mesh' is already added from a different source; remove it before adding this source");
+    process.exit(1);
+  }
+  writeFileSync(registration, args[3]);
+} else if (command === "plugin add cotal@cotal-mesh" && registered) {
+  const plugin = registered + "/plugins/cotal";
+  const { version } = JSON.parse(readFileSync(plugin + "/.codex-plugin/plugin.json", "utf8"));
+  rmSync(cacheRoot, { recursive: true, force: true });
+  cpSync(plugin, cacheRoot + "/" + version, { recursive: true });
+} else if (command === "plugin list --marketplace cotal-mesh") {
+  const versions = existsSync(cacheRoot) ? readdirSync(cacheRoot).sort() : [];
+  if (versions.length) console.log("cotal@cotal-mesh  installed, enabled  " + versions.at(-1));
+} else {
+  console.error("Unexpected Codex command: " + command);
+  process.exit(1);
+}
+`, { mode: 0o755 });
+    try {
+      await codexSetupProvider.connector!.run({ cotal: [process.execPath, join(ROOT, "cotal.js")] });
+      const market = join(process.env.COTAL_HOME!, "codex-plugin");
+      const { version } = JSON.parse(readFileSync(join(market, "plugins/cotal/.codex-plugin/plugin.json"), "utf8")) as { version: string };
+      assert.equal(readFileSync(registration, "utf8"), market);
+      assert.deepEqual(readdirSync(cache(f.codex)), [version]);
+      const ran = readFileSync(calls, "utf8").split("\n");
+      assert.ok(ran.indexOf("plugin marketplace remove cotal-mesh") < ran.indexOf(`plugin marketplace add ${market}`), ran.join("\n"));
+    } finally {
+      rmSync(join(bin, "codex"));
+    }
+  });
   if (process.platform !== "win32") {
     process.env.PATH = before.PATH;
     const codex = (...args: string[]) => spawnSync("codex", args, { encoding: "utf8", timeout: 60_000 });
@@ -555,6 +799,31 @@ if (args === "plugin list --marketplace cotal-mesh") {
       assert.deepEqual(readFileSync(config), original);
       assert.equal(statSync(config).ino, inode);
       assert.equal(statSync(config).mode & 0o777, 0o444);
+    });
+    if (codex("--version").status === 0) await check("native Codex setup replaces a cotal-mesh marketplace added from another source", async () => {
+      const f = fixture("native-foreign");
+      const foreign = join(f.root, "other-cotal-mesh");
+      mkdirSync(join(foreign, ".agents/plugins"), { recursive: true });
+      mkdirSync(join(foreign, "plugins/cotal/.codex-plugin"), { recursive: true });
+      writeFileSync(join(foreign, ".agents/plugins/marketplace.json"), `${JSON.stringify({
+        name: "cotal-mesh",
+        plugins: [{ name: "cotal", source: { source: "local", path: "./plugins/cotal" }, policy: { installation: "AVAILABLE", authentication: "ON_INSTALL" }, category: "Productivity" }],
+      })}\n`);
+      writeFileSync(join(foreign, "plugins/cotal/.codex-plugin/plugin.json"), '{"name":"cotal","version":"0.1.0"}\n');
+      for (const args of [["plugin", "marketplace", "add", foreign], ["plugin", "add", "cotal@cotal-mesh"]]) {
+        const ran = codex(...args);
+        assert.equal(ran.status, 0, ran.stderr);
+      }
+      await codexSetupProvider.connector!.run({ cotal: [process.execPath, join(ROOT, "cotal.js")] });
+      const market = join(process.env.COTAL_HOME!, "codex-plugin");
+      const { version } = JSON.parse(readFileSync(join(market, "plugins/cotal/.codex-plugin/plugin.json"), "utf8")) as { version: string };
+      const listed = list();
+      assert.equal(listed.status, 0, listed.stderr);
+      assert.ok(listed.stdout.split("\n").some((line) => /^cotal@cotal-mesh\s+installed, enabled\s+/.test(line) && line.includes(version)), listed.stdout);
+      const markets = codex("plugin", "marketplace", "list", "--json");
+      const { marketplaces } = JSON.parse(markets.stdout) as { marketplaces: { name: string; root: string }[] };
+      assert.equal(realpathSync(marketplaces.find((entry) => entry.name === "cotal-mesh")!.root), realpathSync(market));
+      assert.ok(existsSync(join(foreign, ".agents/plugins/marketplace.json")), "a local directory the old registration named stays in place");
     });
     if (codex("--version").status === 0) for (const enabled of [true, false]) {
       await check(`native Codex repoints a moved marketplace and keeps the plugin ${enabled ? "enabled" : "disabled"}`, async () => {

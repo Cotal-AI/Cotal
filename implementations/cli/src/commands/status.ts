@@ -336,17 +336,17 @@ export async function status(args: ParsedArgs): Promise<void> {
       beyondService: serviceHiddenApplicationNames(),
     }),
   );
-  if (values.components) await printComponentHealth(selected, store, target, meshes, recovery && !recoveringOtherSpace ? recovery : selectedHints[0], !target.resolved && selectedStarting ? target.message : undefined, recoveryBroker, recoveryMembers);
-  recordPartialStatus(gaps.warnings, values.components === true);
+  if (values.components) return printComponentHealth(selected, store, target, meshes, recovery && !recoveringOtherSpace ? recovery : selectedHints[0], !target.resolved && selectedStarting ? target.message : undefined, recoveryBroker, recoveryMembers);
+  recordPartialStatus(gaps.warnings);
 }
 
 /** Report fixed text for an incomplete infrastructure read. Warning details stay local. */
-function recordPartialStatus(warnings: readonly { code: string }[], components: boolean): void {
+function recordPartialStatus(warnings: readonly { code: string }[]): void {
   if (warnings.some((warning) => warning.code === "DEFAULT_PERSONA_UNREADABLE"))
     recordTelemetryFailure("partial", "OPERATION_PARTIAL", "the default launch persona could not be read");
   else if (warnings.some((warning) => warning.code === "PREFERENCES_UNREADABLE"))
     recordTelemetryFailure("partial", "OPERATION_PARTIAL", "the saved agent defaults could not be read");
-  else if (!components && warnings.length)
+  else if (warnings.length)
     recordTelemetryError(warnings.some((warning) => warning.code === "MESH_REGISTRY_UNREADABLE")
       ? "the mesh registry could not be read"
       : "the infrastructure status report was incomplete");

@@ -20,6 +20,7 @@ import { daemonPaths } from "../daemon/endpoint.js";
 import { planInstalledPathRefresh, renderDaemonUnit } from "../daemon/install.js";
 import { launchAgentService } from "../daemon/install-darwin.js";
 import { serviceApplicationPath } from "../daemon/desktop-path.js";
+import { applicationsHiddenByReport } from "../daemon/service-hidden.js";
 import { createFixtureSpace } from "./_fixture-space.mjs";
 
 if (process.platform !== "linux" && process.platform !== "darwin") {
@@ -379,6 +380,7 @@ for (const item of items) {
 
   // Start `daemon serve` with the exact pinned service PATH (before any ~/.local/bin, ~/.opencode/bin, or ~/.pi/agent/bin exists).
   const serviceEnv: NodeJS.ProcessEnv = { ...env, PATH: pinnedServicePath, COTAL_DAEMON_NATIVE_SERVICE: "1" };
+  setProfile(`export PATH=${JSON.stringify(callerPath)}\n`);
   check("the later account PATH entry is not pinned into the service", !pinnedServicePath.split(":").includes(newPath));
   daemon = spawn(process.execPath, [cli, "daemon", "serve"], { env: serviceEnv, cwd: home, stdio: ["ignore", "pipe", "pipe"] });
   let daemonErr = "";
@@ -399,9 +401,10 @@ for (const item of items) {
   const managerPidBefore = initialManager!.pid;
   const managerInstance = initialManager!.instanceId;
 
-  const readStatus = async () => {
+  const readStatus = async (hiddenMarker?: string) => {
     const res = await callCli(["daemon", "status", "--space", fixture!.space, "--json"], fixture!.participant);
     check("daemon status --json succeeds", res.code === 0, res.stderr || res.stdout);
+    if (hiddenMarker) check("successful login PATH reads do not expose profile stdout", !(res.stdout + res.stderr).includes(hiddenMarker));
     const doc = JSON.parse(res.stdout) as { result: { pid: number; managers: Array<{ instanceId: string; pid: number; connectors: Array<{ agent: string; state: string; reason?: string }> }> } };
     return doc.result;
   };
@@ -423,7 +426,7 @@ for (const item of items) {
   const slowStarted = Date.now();
   const slow = await readStatus();
   const slowRow = slow.managers[0]?.connectors?.find(row => row.agent === latePathConnector.connector);
-  check("daemon status reports a timed-out PATH read, not a missing application", slowRow?.state === "unavailable" && /PATH.*timed out after 1\.5 seconds/.test(slowRow.reason ?? "") && !slowRow.reason?.includes("private-path-reader-fixture"), slowRow);
+  check("daemon status reports why PATH could not be refreshed", slowRow?.state === "unavailable" && /PATH.*timed out after 1\.5 seconds/.test(slowRow.reason ?? "") && !slowRow.reason?.includes("private-path-reader-fixture"), slowRow);
   check("status answers before the slow shell exits and leaves the daemon and Manager unchanged", Date.now() - slowStarted < 10_000 && slow.pid === daemonPidBefore && slow.managers[0]?.pid === managerPidBefore && slow.managers[0]?.instanceId === managerInstance, slow);
   check("a previously available app stays available after a failed PATH refresh", slow.managers[0]?.connectors?.some(row => row.agent === "caller-existing" && row.state === "available") === true);
   const slowLaunchStarted = Date.now();
@@ -432,7 +435,7 @@ for (const item of items) {
   check("launch refuses within a bound and explains the failed account PATH read", slowLaunch.code !== 0 && Date.now() - slowLaunchStarted < 12_000 && /PATH.*timed out after 1\.5 seconds/.test(slowReply) && !slowReply.includes("private-path-reader-fixture") && !existsSync(join(root, "ready-seat_slow_path_refusal.json")), slowReply);
 
   for (const probe of [
-    { profile: "printf 'private-path-reader-fixture\n' >&2\nexit 42\n", detail: "the read failed" },
+    { profile: "printf 'private-path-reader-fixture\n' >&2\nexit 42\n", detail: "the login shell exited with status 42" },
     { profile: "export PATH=''\n", detail: "the read returned no absolute entries" },
   ]) {
     setProfile(probe.profile);
@@ -451,7 +454,14 @@ for (const item of items) {
     chmodSync(binPath, 0o755);
   }
   const pathLine = `export PATH=${JSON.stringify(`${newPath}:${callerPath}`)}\n`;
-  setProfile(pathLine);
+  setProfile("exit 42\n");
+  const failedAfterInstall = await readStatus();
+  try {
+    process.env.PATH = `${newPath}:${callerPath}`;
+    check("a failed account read still lets the terminal identify the late app hidden from the service", applicationsHiddenByReport(failedAfterInstall, true).includes(latePathConnector.connector));
+  } finally { process.env.PATH = callerPath; }
+  const stdoutMarker = "private-profile-stdout-fixture";
+  setProfile(`printf '${stdoutMarker}\\n'\n${pathLine}`);
   const shadowTool = join(home, ".local/bin", "caller-precedence-app");
   writeFileSync(shadowTool, "#!/bin/sh\necho shadow-loses\n", { mode: 0o755 });
   check(
@@ -460,7 +470,7 @@ for (const item of items) {
   );
 
   // Next status read must discover all three applications with daemon and Manager PIDs unchanged.
-  const afterStatus = await readStatus();
+  const afterStatus = await readStatus(stdoutMarker);
   check("daemon PID is unchanged after installing applications", afterStatus.pid === daemonPidBefore);
   check("hosted Manager PID and instanceId are unchanged after installing applications", afterStatus.managers[0]?.pid === managerPidBefore && afterStatus.managers[0]?.instanceId === managerInstance);
   for (const item of lateApps) {
@@ -468,7 +478,12 @@ for (const item of items) {
     check(`${item.connector} becomes available on the next status read with no restart`, row?.state === "available", row);
   }
 
-  // Spawn a real seat from each newly populated folder (~/.local/bin, ~/.opencode/bin, ~/.pi/agent/bin) and from callerBin.
+  // Remove callerBin only from the profile. The service PATH still owns this boot pin.
+  setProfile(`export PATH=${JSON.stringify(`${newPath}:${callerPath.split(":").filter(dir => dir !== callerBin).join(":")}`)}\n`);
+  const kept = await readStatus();
+  check("an intact service PATH pin stays available when its folder leaves the login profile", kept.pid === daemonPidBefore && kept.managers[0]?.pid === managerPidBefore && kept.managers[0]?.instanceId === managerInstance && kept.managers[0]?.connectors?.some(row => row.agent === "caller-existing" && row.state === "available") === true, kept.managers[0]?.connectors?.find(row => row.agent === "caller-existing"));
+
+  // Launch from the new folders and from the original service PATH pin.
   for (const item of [
     ...lateApps.map(f => ({ connector: f.connector, seat: f.seat, expectedOut: `${f.binary}-ready` })),
     { connector: "caller-existing", seat: "seat_caller_precedence", expectedOut: "caller-wins" },
@@ -480,15 +495,31 @@ for (const item of items) {
     check(`spawn succeeds for ${item.connector} with service PID unchanged`, spawned.code === 0 && JSON.parse(spawned.stdout).result?.readiness === "joined", spawned.stderr || spawned.stdout);
     const readyFile = join(root, `ready-${item.seat}.json`);
     const waitUntil = Date.now() + 20_000;
-    while (!existsSync(readyFile) && Date.now() < waitUntil) await delay(100);
+    while (spawned.code === 0 && !existsSync(readyFile) && Date.now() < waitUntil) await delay(100);
     check(`${item.seat} executed the expected binary on service PATH`, existsSync(readyFile) && JSON.parse(readFileSync(readyFile, "utf8")).versionOut === item.expectedOut, existsSync(readyFile) ? readFileSync(readyFile, "utf8") : "missing ready file");
-    const stopped = await callCli(["stop", item.seat, "--on", managerInstance, "--space", fixture.space, "--json"], fixture.participant);
-    check(`${item.seat} stops cleanly`, stopped.code === 0, stopped.stderr || stopped.stdout);
+    if (spawned.code === 0) {
+      const stopped = await callCli(["stop", item.seat, "--on", managerInstance, "--space", fixture.space, "--json"], fixture.participant);
+      check(`${item.seat} stops cleanly`, stopped.code === 0, stopped.stderr || stopped.stdout);
+    }
     writeFileSync(join(root, `release-${item.seat}`), "done\n");
   }
+  setProfile(pathLine);
 
   const finalStatus = await readStatus();
   check("daemon and Manager PIDs remain unchanged after spawning from all folders", finalStatus.pid === daemonPidBefore && finalStatus.managers[0]?.pid === managerPidBefore);
+
+  // Unlike the profile-only pin below, this executable was pinned from the original service PATH.
+  // Its shadow in ~/.local/bin still exists and must not run when the pinned file disappears.
+  const callerSource = readFileSync(callerTool);
+  rmSync(callerTool);
+  try {
+    const summary = await readStatus();
+    const row = summary.managers[0]?.connectors?.find(item => item.agent === "caller-existing");
+    const seat = "seat_deleted_service_pin";
+    const launch = await callCli(["spawn", "--on", managerInstance, "--space", fixture.space, "--harness", "caller-existing", "--name", seat, "--no-events", "--detach", "--json"], fixture.participant);
+    if (launch.code === 0) await callCli(["stop", seat, "--on", managerInstance, "--space", fixture.space, "--json"], fixture.participant);
+    check("a deleted original service PATH pin refuses its existing shadow without restarting", row?.state === "unavailable" && row.reason?.includes("pinned") === true && summary.pid === daemonPidBefore && summary.managers[0]?.pid === managerPidBefore && summary.managers[0]?.instanceId === managerInstance && launch.code !== 0 && /pinned/.test(launch.stdout + launch.stderr) && !existsSync(join(root, `ready-${seat}.json`)), { row, launch });
+  } finally { writeFileSync(callerTool, callerSource, { mode: 0o755 }); }
 
   // Leave the selected executable on disk. A different PATH copy must not replace its pin.
   const substitute = join(home, "substitute-apps");
