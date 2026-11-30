@@ -108,6 +108,9 @@ export interface SentStoreOptions {
   changed?(sent: { waiting: number; seq: number }): void;
   /** The highest value `seq` may reach. Tests lower it to exercise the reserve. */
   seqMax?: number;
+  /** The `seq` the store starts at: above every `seq` an earlier store of this runtime used (SPEC
+   *  13.22). Defaults to 0. */
+  seqStart?: number;
   /** The clock, for `at`. */
   now?(): Date;
 }
@@ -132,11 +135,14 @@ export function createSentStore(o: SentStoreOptions): SentStore {
   const rows = new Map<string, Row>();
   const seqMax = o.seqMax ?? Number.MAX_SAFE_INTEGER;
   const now = o.now ?? (() => new Date());
-  let seq = 0;
+  let seq = o.seqStart ?? 0;
   let accepted = 0;
   let dropped = 0;
   let bodyBytes = 0;
-  let stopped = false;
+  /** Whether fewer than the reserve's steps remain: admission has stopped, and each kept row may take
+   *  at most two more reports. `seq` only grows, so once true it stays true, whatever step got it
+   *  there: an admission, a state change or a late report (SPEC 13.22). */
+  const inReserve = (): boolean => seqMax - seq <= SENT_SEQ_RESERVE;
 
   const waiting = (): number => [...rows.values()].filter((r) => r.state.kind === "queued").length;
   const presence = (): { waiting: number; seq: number } => ({ waiting: waiting(), seq });
@@ -176,10 +182,7 @@ export function createSentStore(o: SentStoreOptions): SentStore {
 
   function admit(item: SentAdmission): boolean {
     if (!o.authed) return true;
-    if (stopped || seq + 1 + SENT_SEQ_RESERVE > seqMax) {
-      stopped = true;
-      return false;
-    }
+    if (inReserve() || seq + 1 + SENT_SEQ_RESERVE > seqMax) return false;
     return step(() => {
       makeRoom(1, 0);
       const raw = item.kind === "turn" ? item.text : item.args;
@@ -201,12 +204,14 @@ export function createSentStore(o: SentStoreOptions): SentStore {
     step(() => { r.state = next; });
   }
 
-  /** A late report, at most two per row once admission stopped, so the reserve covers them. */
+  /** A late report. Within the reserve, at most two per row, so the reserve covers them and every
+   *  take and end a kept row still needs. */
   function late(id: string, apply: (r: Row) => void): void {
     const r = rows.get(id);
     if (!r) return;
-    if (stopped && r.lateAfterStop >= 2) return;
-    if (step(() => apply(r)) && stopped) r.lateAfterStop++;
+    const reserved = inReserve();
+    if (reserved && r.lateAfterStop >= 2) return;
+    if (step(() => apply(r)) && reserved) r.lateAfterStop++;
   }
 
   const reports: SentReports = {

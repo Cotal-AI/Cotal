@@ -1805,6 +1805,19 @@ export class CotalEndpoint extends EventEmitter {
     return this.principalServe.setOptionsPresence(options);
   }
 
+  /** The `seq` a new read-back store starts at for this process's runtime (SPEC 13.22): 0 the first
+   *  time, then one above every `sent` `seq` this process showed under its runtime id. Throws without a
+   *  lifecycle UID. */
+  nextSentSeqStart(): number {
+    return this.principalServe.nextSentSeqStart();
+  }
+
+  /** Record that a read-back store of this process's runtime reached `seq`, shown in presence or not,
+   *  so the next store starts above it (SPEC 13.22). Never lowers the record. */
+  noteSentSeq(seq: number): void {
+    this.principalServe.noteSentSeq(seq);
+  }
+
   /**
    * Call one command of a principal's own endpoint on the principal route (SPEC 13.21), as this
    * endpoint's caller triple with the authority word its row covers. `principal` is the addressed

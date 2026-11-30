@@ -24,6 +24,11 @@ import type { NatsConnection, PermissionViolationError } from "@nats-io/transpor
  *  this does too: across a stopped serve, a stopped endpoint and a new endpoint for the lifecycle. */
 const promptsSeqs = new Map<string, number>();
 
+/** The highest `sent` presence `seq` this process showed under each runtime id (SPEC §6, §13.22), so a
+ *  read-back store opened again under the same runtime starts above it and a reader never sees a lower
+ *  counter for one `runtime.id`. Lives as long as the process, as {@link promptsSeqs} does. */
+const sentSeqs = new Map<string, number>();
+
 /** The principal endpoint each `{space, runtime id, endpoint}` is served by in this process. Two
  *  would subscribe the same subject and both answer one request (SPEC 13.21). */
 const principalServers = new Map<string, PrincipalServeIntent>();
@@ -274,6 +279,12 @@ export class EndpointPrincipalServe {
       throw new Error(`the sent presence field belongs to a served "${AGENT_ENDPOINT}" endpoint: call servePrincipal first (SPEC §6)`);
     const was = this.sentPresence;
     if (was?.waiting === sent?.waiting && was?.seq === sent?.seq) return;
+    if (sent !== undefined) {
+      const runtimeId = processRuntime(this.requireLifecycleUid("setSentPresence")).id;
+      const used = sentSeqs.get(runtimeId);
+      if (used !== undefined && sent.seq < used) throw new RangeError(`sent.seq ${sent.seq} is below ${used}, which this runtime already showed`);
+      this.noteSentSeq(sent.seq);
+    }
     this.sentPresence = sent && { waiting: sent.waiting, seq: sent.seq };
     await this.parts.presence.publishPresence();
   }
@@ -289,6 +300,26 @@ export class EndpointPrincipalServe {
     const next = used === undefined ? 0 : used + 1;
     promptsSeqs.set(runtimeId, next);
     return next;
+  }
+
+  /** The `seq` a new read-back store starts at for this process's runtime (SPEC 13.22): 0 the first
+   *  time, then one above the highest `sent` `seq` this process showed under its runtime id, whichever
+   *  endpoint object showed it. The value is reserved, so two stores opened in turn never share one.
+   *  Throws without a lifecycle UID. */
+  nextSentSeqStart(): number {
+    const runtimeId = processRuntime(this.requireLifecycleUid("nextSentSeqStart")).id;
+    const used = sentSeqs.get(runtimeId);
+    const next = used === undefined ? 0 : used + 1;
+    sentSeqs.set(runtimeId, next);
+    return next;
+  }
+
+  /** Record that a read-back store of this runtime reached `seq`, shown or not, so the next store
+   *  starts above it. A store calls it on every step, also while its endpoint closes and presence is no
+   *  longer written, because a `sent` reply can still carry that `seq`. Never lowers the record. */
+  noteSentSeq(seq: number): void {
+    const runtimeId = processRuntime(this.requireLifecycleUid("noteSentSeq")).id;
+    if (seq > (sentSeqs.get(runtimeId) ?? -1)) sentSeqs.set(runtimeId, seq);
   }
 
   /** The `prompts` field this process's presence carries now, or none. */

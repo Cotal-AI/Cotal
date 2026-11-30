@@ -117,6 +117,7 @@ const W = {
   foreignGrantee: who(B, "builder", "managed-agent"),
   self: who(A, "term", "interactive"),
   selfPlain: who(A, "term2", "interactive"),
+  reopened: who(A, "reopen", "managed-agent"),
 };
 const ledger = new Map(Object.values(W).map((w) => [w.uid, w]));
 const resolveAcl: AclResolver = (t) => {
@@ -260,7 +261,7 @@ try {
   provisioner.on("error", () => {});
   stops.push(() => provisioner.stop());
   await provisioner.start();
-  for (const w of [W.withDispatcher, W.noDispatcher, W.byHand, W.sibling, W.meshWithDispatcher, W.meshNoDispatcher, W.meshServed, W.meshEarly, W.meshStopping])
+  for (const w of [W.withDispatcher, W.noDispatcher, W.byHand, W.sibling, W.meshWithDispatcher, W.meshNoDispatcher, W.meshServed, W.meshEarly, W.meshStopping, W.reopened])
     await provisionAgentDurables(provisioner, { owner: w.owner, actor: w.actor, lifecycleUid: w.uid }, { durableMembership: false });
   calloutNc = await connect({ servers: SERVERS, authenticator: credsAuthenticator(enc(callout.calloutCreds)) });
   startAuthCallout(calloutNc as never, {
@@ -719,6 +720,32 @@ try {
     const after = await Promise.all(pending.map((p) => stateOf(W.byHand, p.id)));
     check("closing the endpoint with commands queued returns at once, and then no one answers for them: unavailable, not-executed",
       pending.every((p) => p.verdict === "ok") && took < 3000 && after.every((s) => s === "unavailable/not-executed"), { pending: pending.map((p) => p.verdict), took, after });
+  }
+
+  console.log("\nthe read-back store across a reopen");
+  {
+    // The same endpoint and runtime: close the agent endpoint, open it again, and read `sent`.
+    const reEp = await userEndpoint(W.reopened, { registerPresence: true });
+    const harness = fake({ turn: async () => {} });
+    const first = await openAgentEndpoint(reEp, { warn: () => {}, dispatcher: harness, authed: true });
+    for (const text of ["one", "two"]) await settled(call(webEp, W.reopened, "turn", { text }));
+    const before = await settled(call(webEp, W.reopened, "sent", {}));
+    const was = before.ok && before.value.ok ? (before.value.data as { seq: number; runtime: { id: string }; items: unknown[] }) : undefined;
+    await first.close();
+    const second = await openAgentEndpoint(reEp, { warn: () => {}, dispatcher: harness, authed: true });
+    stops.push(() => second.close());
+    const after = await settled(call(webEp, W.reopened, "sent", {}));
+    const now = after.ok && after.value.ok ? (after.value.data as { seq: number; runtime: { id: string }; items: unknown[] }) : undefined;
+    check("the reopened store is empty, under the same runtime, and its seq is above every seq the first store showed",
+      was !== undefined && now !== undefined && was.items.length === 2 && now.items.length === 0 && now.runtime.id === was.runtime.id && now.seq > was.seq,
+      { was: was && { seq: was.seq, items: was.items.length }, now: now && { seq: now.seq, items: now.items.length } });
+    await settled(call(webEp, W.reopened, "turn", { text: "three" }));
+    const later = await settled(call(webEp, W.reopened, "sent", {}));
+    const l = later.ok && later.value.ok ? (later.value.data as { seq: number; items: { n: number }[] }) : undefined;
+    check("its first item is n 1 and its seq still climbs", l !== undefined && l.items.length === 1 && l.items[0]!.n === 1 && now !== undefined && l.seq > now.seq, l);
+    await until(() => (rosterOf(W.reopened)?.sent?.seq ?? -1) === l?.seq, 5000);
+    check("presence shows the new store's seq", rosterOf(W.reopened)?.sent?.seq === l?.seq, rosterOf(W.reopened)?.sent);
+    await second.close();
   }
 
   console.log("\na MeshAgent on a per-user mesh");
