@@ -215,6 +215,57 @@ mock.timers.reset();
   check("a call after close answers empty at once, since nothing is queued", (await Promise.race([lane.dispatchNext(), new Promise((r) => setTimeout(() => r("waited"), 50))])) === "empty");
 }
 {
+  // A dispatcher that calls dispatchNext from inside its own dispatch, before its first await: the
+  // inner call is an overlapping call, so it takes nothing, and only one entry is ever taken.
+  const started: string[] = [];
+  const inner: Promise<string>[] = [];
+  const gates: (() => void)[] = [];
+  let lane!: CommandLane;
+  const dispatcher: CommandDispatcher = {
+    targets: new Set(["command"]),
+    async list() { return []; },
+    dispatch: (c) => {
+      started.push(c.name);
+      inner.push(lane.dispatchNext());
+      return new Promise<void>((resolve) => gates.push(resolve));
+    },
+  };
+  lane = createCommandLane(dispatcher, () => {});
+  const ids: string[] = [];
+  for (const name of ["r0", "r1"]) ids.push(((await call(lane, "command", { target: "command", name })) as { id: string }).id);
+  const outer = lane.dispatchNext();
+  await new Promise((r) => setImmediate(r));
+  check("a dispatcher that calls dispatchNext from inside its dispatch takes only one entry",
+    same(started, ["r0"]) && same((await Promise.all(ids.map((id) => stateOf(lane, id)))).map((st) => st.kind), ["taken", "queued"]), { started });
+  gates.shift()!();
+  check("the inner call answers busy once the outer take settles", same([await outer, await inner[0]], ["dispatched", "busy"]));
+  lane.close();
+}
+{
+  // A call made while a take is in flight and nothing else is queued still waits for that take, and
+  // decides when it settles: an entry queued during the hold makes it answer busy, not empty.
+  const gates: (() => void)[] = [];
+  const dispatcher: CommandDispatcher = {
+    targets: new Set(["command"]),
+    async list() { return []; },
+    dispatch: () => new Promise<void>((resolve) => gates.push(resolve)),
+  };
+  const lane = createCommandLane(dispatcher, () => {});
+  await call(lane, "command", { target: "command", name: "e0" });
+  const first = lane.dispatchNext();
+  let answered: unknown;
+  const overlap = lane.dispatchNext().then((v) => { answered = v; return v; });
+  await new Promise((r) => setTimeout(r, 30));
+  check("an overlapping call made with nothing queued does not answer before the take settles", answered === undefined);
+  await call(lane, "command", { target: "command", name: "e1" });
+  gates.shift()!();
+  check("it answers busy when an entry was queued during the hold", same([await first, await overlap], ["dispatched", "busy"]));
+  const third = lane.dispatchNext();
+  const last = lane.dispatchNext();
+  gates.shift()!();
+  check("and empty when nothing is queued at settlement", same([await third, await last], ["dispatched", "empty"]));
+}
+{
   // A take that fails does not stop the next one.
   let first = true;
   const ran: string[] = [];

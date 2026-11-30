@@ -151,6 +151,34 @@ async function runEntry(e: Entry | undefined, dispatcher: CommandDispatcher | un
   }
 }
 
+/**
+ * The lane's one-take rule. A call made while a take is in flight takes nothing, whatever is queued.
+ * It answers once that take settles, so a connector that calls again in a loop waits on the harness
+ * and does not spin: `empty` if nothing is queued then, else `busy`, so the connector checks again
+ * that the harness is free before the next take. `closed` answers it too, with `empty` once close
+ * has refused everything queued. The guard is set before `take` enters the dispatcher, so a
+ * dispatcher that calls back from inside its own dispatch is an overlapping call too.
+ */
+function takeGate(queuedCount: () => number, take: () => Promise<CommandDispatch>, closed: Promise<void>): () => Promise<CommandDispatch> {
+  let inFlight: Promise<void> | undefined;
+  return async () => {
+    if (inFlight) {
+      await Promise.race([inFlight, closed]);
+      return queuedCount() === 0 ? "empty" : "busy";
+    }
+    if (queuedCount() === 0) return "empty";
+    let settle!: () => void;
+    inFlight = new Promise<void>((resolve) => { settle = resolve; });
+    try {
+      // The entry is taken before this returns, as a connector closing the lane right after expects.
+      return await take();
+    } finally {
+      inFlight = undefined;
+      settle();
+    }
+  };
+}
+
 function within<T>(work: () => Promise<T>, ms: number): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`no answer within ${ms / 1000} s`)), ms); });
@@ -295,11 +323,10 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
 
   /** Take the oldest queued entry, hand it to the dispatcher, and end it with what the harness did. */
   const take = (): Promise<CommandDispatch> => runEntry(queued()[0], dispatcher, end);
-  // The take in flight, which settles once its entry ends, or undefined when none is.
-  let inFlight: Promise<void> | undefined;
   // Settles on close, so a call waiting on a take that never settles still answers.
   let closing!: () => void;
   const closed$ = new Promise<void>((resolve) => { closing = resolve; });
+  const gate = takeGate(() => queued().length, take, closed$);
 
   function cancel({ id }: CommandIdInput): CommandStateOutput {
     const e = known(id);
@@ -323,22 +350,7 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
     get queued() {
       return queued().length;
     },
-    async dispatchNext() {
-      if (queued().length === 0) return "empty";
-      // A call made while a take is in flight takes nothing. It answers once that take settles, so a
-      // connector that calls again in a loop waits on the harness and does not spin, and it answers
-      // `busy` so the connector checks again that the harness is free before the next take. Close
-      // answers it too, with `empty`, since close refuses everything queued.
-      if (inFlight) {
-        await Promise.race([inFlight, closed$]);
-        return queued().length === 0 ? "empty" : "busy";
-      }
-      // The entry is taken before this returns, as a connector closing the lane right after expects.
-      const run = take();
-      const settled: Promise<void> = run.then(() => undefined, () => undefined).then(() => { if (inFlight === settled) inFlight = undefined; });
-      inFlight = settled;
-      return run;
-    },
+    dispatchNext: gate,
     close() {
       closed = true;
       for (const e of entries.values())
