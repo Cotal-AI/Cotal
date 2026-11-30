@@ -33,6 +33,7 @@ const n = fs.existsSync(root + '/count') ? Number(fs.readFileSync(root + '/count
 fs.writeFileSync(root + '/count', String(n + 1));
 const reply = plan[Math.min(n, plan.length - 1)];
 if (reply.stderr) process.stderr.write(reply.stderr);
+if (reply.timeout) { setInterval(() => {}, 1_000); return; }
 if (reply.crash) { process.exitCode = 1; return; }
 console.log(JSON.stringify(reply));
 if (!reply.ok) process.exitCode = 1;
@@ -112,13 +113,19 @@ try {
 const startupDiagnostic = "the connector config folder is not protected against other local writers";
 const diagnostic = scenario([
   { crash: true, stderr: `earlier note\n\x1b[31m✗ ${startupDiagnostic}\x1b[0m\r\n` },
+  { crash: true, stderr: "✗ Unknown option '--require-approval'\nUsage: cotal app-identity provision\n  --session <id>\n" },
+  { crash: true, stderr: `✗ ${"x".repeat(500)}outside-bound\n` },
   { ok: false, error: "structured refusal", stderr: "unrelated stderr\n" },
   { crash: true },
+  { timeout: true, stderr: "partial diagnostic from a running CLI\n" },
 ]);
 try {
   await assert.rejects(diagnostic.open(), (e: unknown) => e instanceof Error && e.message === startupDiagnostic);
+  await assert.rejects(diagnostic.open(), { message: "The installed Cotal CLI is too old for this connection. Update Cotal with `cotal update --self`, then try again. No connection was started." });
+  await assert.rejects(diagnostic.open(), { message: "x".repeat(500) });
   await assert.rejects(diagnostic.open(), (e: unknown) => e instanceof Error && e.message === "structured refusal");
   await assert.rejects(diagnostic.open(), /did not return an identity result/);
+  await assert.rejects(diagnostic.open(), { message: "the Cotal CLI did not return an identity result; any saved request was retained for recovery" });
   checks++;
   console.log("  ✓ startup failure reports the final CLI diagnostic, while JSON and empty-stderr failures keep their own results");
 } finally { await diagnostic.close(); }

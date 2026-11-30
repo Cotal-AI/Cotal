@@ -144,10 +144,10 @@ export function createAppHost(o: AppHostOptions): AppHost {
     execFile(cotal[0]!, [...cotal.slice(1), "app-identity", ...args], { cwd: o.cwd, env: o.env, timeout: PLUMBING_MS, windowsHide: true }, (error, stdout, stderr) => {
       try { resolve(JSON.parse(stdout.trim().split("\n").at(-1) ?? "") as Reply); }
       catch {
-        reject(new Error(/Unknown option ['"]--require-approval['"]/.test(stderr)
-          ? "The recorded Cotal CLI cannot enforce permission approval. Update Cotal, run `cotal setup`, then reopen Claude. No connection was started."
-          : (args[0] === "provision" && typeof error?.code === "number" ? appIdentityDiagnostic(stderr) : undefined)
-            ?? "the Cotal CLI did not return an identity result; any saved request was retained for recovery"));
+        const diagnostic = args[0] === "provision" && typeof error?.code === "number"
+          ? appIdentityDiagnostic(stderr, "The recorded Cotal CLI cannot enforce permission approval. Update Cotal, run `cotal setup`, then reopen Claude. No connection was started.")
+          : undefined;
+        reject(new Error(diagnostic ?? "the Cotal CLI did not return an identity result; any saved request was retained for recovery"));
       }
     });
   });

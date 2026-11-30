@@ -346,8 +346,11 @@ function errorText(e: unknown): string {
 }
 
 /** The last diagnostic from an app-identity subprocess that exited without a JSON reply. */
-export function appIdentityDiagnostic(stderr: string): string | undefined {
-  return stripVTControlCharacters(stderr).trim().split(/\r?\n/).at(-1)
+export function appIdentityDiagnostic(stderr: string, upgrade?: string): string | undefined {
+  const plain = stripVTControlCharacters(stderr);
+  if (/Unknown option ['"]--(?:require-approval|name|space|session|events|selection)['"]|unknown command:\s*app-identity\b/i.test(plain))
+    return upgrade ?? "The installed Cotal CLI is too old for this connection. Update Cotal with `cotal update --self`, then try again. No connection was started.";
+  return plain.trim().split(/\r?\n/).at(-1)
     ?.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "").trim().replace(/^✗\s+/, "").slice(0, 500) || undefined;
 }
 
