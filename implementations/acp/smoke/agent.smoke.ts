@@ -1355,6 +1355,28 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
     { p5: callsOf("prompt").filter((x) => x.args.id === "p5").length, lists: callsOf("prompts").length - listsBefore });
   space.onAgentCall = listed;
   prompts.delete("p4"); prompts.delete("p5");
+  // Review-4 C2 (ACP_OFFER_AFTER_REPLACEMENT): a valid full read of rt's prompt is out when presence
+  // moves to rt2 with no prompts. The reply then lands, correctly addressed and digest-valid, and is
+  // not asked; nor is one held from rt once presence shows another runtime.
+  let releaseFull!: () => void;
+  const fullGate = new Promise<void>((r) => { releaseFull = r; });
+  prompts.set("p6", promptOf("p6"));
+  space.onAgentCall = (s2, command, args) => command === "prompt" && args.id === "p6" ? fullGate.then(() => ({ prompt: promptOf("p6") })) : listed!(s2, command, args);
+  const askedBefore = c.asked.length;
+  seq = 6;
+  space.counters.set(seat.actor, { runtime: "rt", open: 2, seq });
+  await tick(400);
+  check("ACP_OFFER_AFTER_REPLACEMENT: the full read of rt's prompt is out (control)", callsOf("prompt").some((x) => x.args.id === "p6") && c.asked.length === askedBefore, c.asked.length - askedBefore);
+  space.counters.set(seat.actor, { runtime: "rt2", open: 0, seq: 1 });
+  prompts.delete("p6");
+  releaseFull();
+  await tick(600);
+  check("ACP_OFFER_AFTER_REPLACEMENT: a valid prompt of rt whose read lands after presence moved to rt2 is not asked", c.asked.length === askedBefore, c.asked.slice(askedBefore).map((a) => a.toolCall.toolCallId));
+  space.counters.delete(seat.actor);
+  await tick(400);
+  check("...and presence with no prompt counter asks nothing held", c.asked.length === askedBefore, c.asked.length - askedBefore);
+  space.onAgentCall = listed;
+  space.counters.set(seat.actor, { runtime: "rt", open: 1, seq: 7 });
   space.present.set(seat.actor, "idle");
   space.emit(seat, [{ type: "RUN_FINISHED", runId: "r1" }]);
   check("the turn still ends on its run", (await first)?.stopReason === "end_turn");

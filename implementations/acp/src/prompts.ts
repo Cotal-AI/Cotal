@@ -62,7 +62,8 @@ export function permissionRequest(sessionId: string, seatName: string, harness: 
 export class PromptFollower {
   private read?: { runtime: string; seq: number };
   private readonly asked = new Set<string>();
-  private readonly held = new Map<string, AgentPrompt>();
+  /** Prompts read in full and waiting for a turn, each with the runtime it was read from. */
+  private readonly held = new Map<string, { prompt: AgentPrompt; runtime: string }>();
   private reading = false;
   private asking = 0;
   private readonly timer: NodeJS.Timeout;
@@ -93,6 +94,9 @@ export class PromptFollower {
    *  leaves the list unread, so the next check reads it again. */
   private check(): void {
     const now = this.m.promptCounter(this.seat);
+    // A process that exits takes its prompts with it (SPEC 13.22): with no counter, or another
+    // runtime, nothing held from the one before is asked.
+    this.dropOther(now?.runtime);
     if (!now || this.reading) return;
     if (this.read && this.read.runtime === now.runtime && this.read.seq >= now.seq) return this.release();
     this.reading = true;
@@ -107,19 +111,21 @@ export class PromptFollower {
       this.log(`${this.seat.name}: prompts not read: ${(e as Error).message}`);
       return;
     }
-    // A list older than one already taken for this runtime is stale.
+    // A list older than one already taken for this runtime is stale, and one from a runtime other than
+    // the one presence shows now is not this seat's.
     if (this.read && this.read.runtime === out.runtime.id && out.seq < this.read.seq) return;
+    if (!this.current(out.runtime.id)) return this.log(`${this.seat.name}: prompts not taken: they came from a process presence no longer shows`);
     const open = out.open.filter((summary) => summary.state.kind === "open");
     // A held prompt that closed, as one answered at the seat's terminal, is not asked.
     for (const id of this.held.keys()) if (!open.some((summary) => summary.id === id)) this.held.delete(id);
     const fresh = open.filter((summary) => !this.asked.has(summary.id) && !this.held.has(summary.id));
-    const read = await Promise.all(fresh.map((summary) => this.fetch(summary.id)));
+    const read = await Promise.all(fresh.map((summary) => this.fetch(summary.id, out.runtime.id)));
     if (read.every(Boolean)) this.read = { runtime: out.runtime.id, seq: out.seq };
     this.release();
   }
 
-  /** Read one prompt and hold it to ask. False when the read failed. */
-  private async fetch(id: string): Promise<boolean> {
+  /** Read one prompt of `runtime` and hold it to ask. False when the read failed. */
+  private async fetch(id: string, runtime: string): Promise<boolean> {
     let prompt: AgentPrompt;
     try {
       prompt = ((await this.m.agentCall(this.seat, AGENT_CMD_PROMPT, { id })) as { prompt: AgentPrompt }).prompt;
@@ -148,15 +154,35 @@ export class PromptFollower {
       this.log(`${this.seat.name}: prompt ${id} dropped: ${refused}`);
       return true;
     }
-    this.held.set(id, prompt);
+    // Presence may have moved to another process while the read was out: its reply is not asked.
+    if (!this.current(runtime)) {
+      this.log(`${this.seat.name}: prompt ${id} not asked: it came from a process presence no longer shows`);
+      return true;
+    }
+    this.held.set(id, { prompt, runtime });
     if (!this.inTurn()) this.log(`${this.seat.name}: prompt ${id} waits for the thread's next turn, since a client takes a permission request only within one`);
     return true;
   }
 
-  /** Ask each held prompt while a turn runs, without waiting for the answers. */
+  /** Whether presence shows `runtime` as the seat's process now. */
+  private current(runtime: string): boolean {
+    return this.m.promptCounter(this.seat)?.runtime === runtime;
+  }
+
+  /** Drop held prompts that are not of `runtime`, the process presence shows now. */
+  private dropOther(runtime: string | undefined): void {
+    for (const [id, h] of this.held) if (h.runtime !== runtime) {
+      this.held.delete(id);
+      this.log(`${this.seat.name}: prompt ${id} not asked: its process is no longer the seat's`);
+    }
+  }
+
+  /** Ask each held prompt while a turn runs, without waiting for the answers. Presence is read again
+   *  first: a prompt of a process other than the one it shows now is dropped, not asked. */
   private release(): void {
     if (!this.inTurn()) return;
-    for (const [id, prompt] of this.held) {
+    this.dropOther(this.m.promptCounter(this.seat)?.runtime);
+    for (const [id, { prompt }] of this.held) {
       this.held.delete(id);
       this.asked.add(id);
       this.asking++;

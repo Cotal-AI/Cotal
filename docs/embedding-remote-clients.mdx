@@ -304,11 +304,15 @@ takes a host's `SessionTransport` for one seat and gives one state a UI subscrib
 - Calls are pinned to the process presence shows, and a sent item is read back from the process
   that queued it. A host's refusal is a `CallRefused` with its outcome. A turn, command or steer
   whose effect is `executed` or `unknown`, or whose reply names no usable id, stays in `sent` as
-  `lost` and is never sent again. A steer keeps its key, so asking again with it learns what became
-  of it without handing the words over twice. The session keeps its steer keys apart from the rows it
-  shows, at most `STEER_KEYS_MAX`, and sends a key only as a lookup it can make safely: one it made,
-  with the same words and run, to the same process, within `STEER_KEY_HELD_MS`, and not while
-  another request under it is out.
+  `lost` and is never sent again. A steer keeps its key. Asking again with it is a lookup only once
+  the agent has answered for that key, with the steer's item or its own state: the agent binds a key
+  when it hands the words over, and then answers what it answered first without handing them over
+  twice. A steer whose first request got no such answer is not sent again under its key, since that
+  request may never have reached the agent and the same key would start a new steer. The read-back
+  list shows whether its words arrived, and sending them again is a new steer that may hand them
+  over twice. The session keeps its steer keys apart from the rows it shows, at most
+  `STEER_KEYS_MAX`, and sends a lookup only for a key it made, with the same words and run, to the
+  same process, within `STEER_KEY_HELD_MS`, and not while another request under it is out.
 - The session holds its transport's one seat. Frames of another seat are refused and counted, and
   with the delivery subject the decoder checks the sender the broker polices. Frames are ordered by
   epoch, as history lists them, and by sequence, kept once, and paired. A payload frame that names
