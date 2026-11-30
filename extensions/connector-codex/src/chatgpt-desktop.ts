@@ -1,32 +1,35 @@
 import { execFile } from "node:child_process";
 import { accessSync, constants, statSync } from "node:fs";
-import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute } from "node:path";
 import type { ConnectorSetupInput } from "@cotal-ai/core";
 import { resolveChatgptCodex, supportsChatgptDesktop } from "./setup-binary.js";
 import { COTAL_PLUGIN_LIST, installPersonalCodex, MARKETPLACE, PLUGIN } from "./setup.js";
 
 type Unconfirmed = {
   readonly state: "unknown";
-  readonly reason: "engine-unavailable" | "profile-unavailable" | "listing-timeout" | "listing-failed" | "listing-unrecognized" | "setup-unconfirmed";
+  readonly reason: "engine-unavailable" | "profile-unavailable" | "profile-missing" | "listing-timeout" | "listing-failed" | "listing-unrecognized" | "setup-unconfirmed";
 };
 type ChatgptStatus = Unconfirmed
   | { readonly state: "not-installed" | "not-connected" }
   | { readonly state: "connected"; readonly version: string };
 type Target = NonNullable<ReturnType<typeof resolveChatgptCodex>> & { readonly profile: string };
+type HostProfile = { readonly profile: string };
 
 const unknown = (reason: Unconfirmed["reason"]): Unconfirmed => ({ state: "unknown", reason });
 
-function resolveTarget(): Target | Unconfirmed | { readonly state: "not-installed" } {
+function resolveTarget(context?: HostProfile): Target | Unconfirmed | { readonly state: "not-installed" } {
+  const profile = context?.profile;
+  if (typeof profile !== "string" || !isAbsolute(profile)) return unknown("profile-unavailable");
+
   let engine: ReturnType<typeof resolveChatgptCodex>;
   try { engine = resolveChatgptCodex(); }
   catch { return unknown("engine-unavailable"); }
   if (!engine) return { state: "not-installed" };
 
   try {
-    const profile = process.env.CODEX_HOME ?? join(homedir(), ".codex");
-    // A relative value depends on the app's working directory, which this process cannot prove.
-    if (!isAbsolute(profile) || !statSync(profile, { throwIfNoEntry: false })?.isDirectory()) return unknown("profile-unavailable");
+    const entry = statSync(profile, { throwIfNoEntry: false });
+    if (!entry) return unknown("profile-missing");
+    if (!entry.isDirectory()) return unknown("profile-unavailable");
     accessSync(profile, constants.R_OK | constants.X_OK);
     return { ...engine, profile };
   } catch { return unknown("profile-unavailable"); }
@@ -72,13 +75,13 @@ function readStatus(target: Target): Promise<ChatgptStatus> {
   });
 }
 
-async function status(): Promise<ChatgptStatus> {
-  const target = resolveTarget();
+async function status(context?: HostProfile): Promise<ChatgptStatus> {
+  const target = resolveTarget(context);
   return "state" in target ? target : readStatus(target);
 }
 
-async function connect(input: ConnectorSetupInput): Promise<ChatgptStatus> {
-  const target = resolveTarget();
+async function connect(input: ConnectorSetupInput, context?: HostProfile): Promise<ChatgptStatus> {
+  const target = resolveTarget(context);
   if ("state" in target) return target;
   const before = await readStatus(target);
   if (before.state !== "not-connected") return before;
@@ -95,6 +98,8 @@ async function connect(input: ConnectorSetupInput): Promise<ChatgptStatus> {
   }
 }
 
-/** Local personal integration, separate from the managed Codex harness. Connect succeeds only
- * after the selected engine reports the plugin enabled. Map unknown reason codes to host copy. */
+/** Local personal integration, separate from managed Codex. Supply the GUI profile only from the
+ * trusted local host, never a renderer or broker payload. Map unknown reason codes to host copy.
+ * Run Connect as a background operation: up to two 5 s listings, a 5 min setup lock wait and
+ * three 60 s setup commands, plus local file work. Only a verified enabled plugin is connected. */
 export const chatgptDesktop = supportsChatgptDesktop ? { id: "chatgpt-desktop", status, connect } as const : undefined;

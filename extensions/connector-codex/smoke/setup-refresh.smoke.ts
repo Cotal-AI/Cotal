@@ -214,6 +214,7 @@ if (command === "plugin marketplace list") {
 function desktopFixture(root: string, runtime: string) {
   const home = join(root, "home");
   const profile = join(root, "a different profile");
+  const ambient = join(root, "ambient-profile");
   const pathBin = join(root, "empty-path");
   for (const dir of [home, profile, pathBin]) mkdirSync(dir, { recursive: true });
   for (const file of [".bash_profile", ".bashrc", ".zshrc"]) writeFileSync(join(home, file), `export PATH=${JSON.stringify(pathBin)}\n`);
@@ -230,7 +231,7 @@ function desktopFixture(root: string, runtime: string) {
   writeFileSync(config, unrelated);
   const env = {
     HOME: home, PATH: pathBin, COTAL_HOME: join(root, "cotal"), XDG_CONFIG_HOME: join(root, "xdg"),
-    XDG_RUNTIME_DIR: runtime, CODEX_HOME: profile, FIXTURE_CALLS: calls, DO_NOT_TRACK: "1",
+    XDG_RUNTIME_DIR: runtime, CODEX_HOME: ambient, FIXTURE_CALLS: calls, DO_NOT_TRACK: "1",
   };
   const run = (args: string[], mode = "", input?: string, patch: NodeJS.ProcessEnv = {}) => {
     const result = spawnSync(process.execPath, ["--import", preload, ...args], {
@@ -239,11 +240,13 @@ function desktopFixture(root: string, runtime: string) {
     assert.equal(result.status, 0, `${result.error ?? ""}\n${result.stderr}\n${result.stdout}`);
     return result.stdout;
   };
-  const inspect = (operation: "status" | "connect", mode = "", patch: NodeJS.ProcessEnv = {}) => {
+  const inspect = (operation: "status" | "connect", mode = "", context: { profile: string } | null = { profile }, patch: NodeJS.ProcessEnv = {}) => {
     const output = run(["--input-type=module", "-e", `const { chatgptDesktop: app } = await import(${JSON.stringify(provider)});
       if (app?.id !== "chatgpt-desktop") throw Error("missing ChatGPT desktop declaration");
-      console.log(JSON.stringify(await app[process.env.FIXTURE_ACTION]({ cotal: [process.execPath, process.env.FIXTURE_CLI] })));`], mode, undefined,
-    { FIXTURE_ACTION: operation, FIXTURE_CLI: cli, ...patch });
+      const context = JSON.parse(process.env.FIXTURE_CONTEXT) ?? undefined;
+      const input = { cotal: [process.execPath, process.env.FIXTURE_CLI] };
+      console.log(JSON.stringify(await (process.env.FIXTURE_ACTION === "status" ? app.status(context) : app.connect(input, context))));`], mode, undefined,
+    { FIXTURE_ACTION: operation, FIXTURE_CLI: cli, FIXTURE_CONTEXT: JSON.stringify(context), ...patch });
     return JSON.parse(output);
   };
   const managedRow = () => {
@@ -251,25 +254,36 @@ function desktopFixture(root: string, runtime: string) {
     assert.equal(frames.at(-1).ok, true, JSON.stringify(frames));
     return frames.at(-1).result.apps.find((row: { name: string }) => row.name === "codex");
   };
-  return { home, profile, engine, runner, config, calls, unrelated, cotalHome: env.COTAL_HOME, inspect, managedRow };
+  const installEngine = () => writeFileSync(engine, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(runner)} "$@"\n`, { mode: 0o700 });
+  return { home, profile, ambient, installEngine, config, calls, unrelated, cotalHome: env.COTAL_HOME, inspect, managedRow };
 }
 
 function checkDesktopIntegration(root: string, runtime: string): void {
-  const { home, profile, engine, runner, config, calls, unrelated, cotalHome, inspect, managedRow } = desktopFixture(root, runtime);
+  const { home, profile, ambient, installEngine, config, calls, unrelated, cotalHome, inspect, managedRow } = desktopFixture(root, runtime);
   // The app root exists without its engine, and then is temporarily moved out of the search path.
   assert.deepEqual(inspect("status"), { state: "unknown", reason: "engine-unavailable" });
   const app = join(root, process.platform === "darwin" ? "/Applications/ChatGPT.app" : "/usr/lib/chatgpt");
   renameSync(app, join(root, "moved-app"));
   assert.deepEqual(inspect("status"), { state: "not-installed" });
   renameSync(join(root, "moved-app"), app);
-  writeFileSync(engine, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(runner)} "$@"\n`, { mode: 0o700 });
+  installEngine();
   const codexBefore = managedRow();
   assert.deepEqual(codexBefore.missing, ["codex"]);
   assert.equal(codexBefore.state, "missing");
-  for (const invalid of ["", "relative", join(root, "missing")]) {
-    assert.deepEqual(inspect("status", "", { CODEX_HOME: invalid }), { state: "unknown", reason: "profile-unavailable" });
+  const unavailable = { state: "unknown", reason: "profile-unavailable" };
+  for (const invalid of ["", "relative", config]) {
+    assert.deepEqual(inspect("status", "", { profile: invalid }), unavailable);
   }
-  assert.equal(existsSync(calls), false, "unproved profiles must not invoke the engine");
+  for (const decoy of [ambient, join(home, ".codex")]) {
+    mkdirSync(decoy);
+    writeFileSync(join(decoy, "config.toml"), `${unrelated}\n[marketplaces.cotal-mesh]\nsource = "/fixture/decoy"\n`);
+    writeFileSync(join(decoy, "fixture-installed"), "9.9.9+decoy");
+  }
+  for (const operation of ["status", "connect"] as const) {
+    assert.deepEqual(inspect(operation, "", null), unavailable);
+    assert.deepEqual(inspect(operation, "", null, { CODEX_HOME: undefined }), unavailable);
+  }
+  assert.equal(existsSync(calls), false, "unproved profiles must not invoke the engine, even with connected ambient profiles");
   assert.deepEqual(inspect("status"), { state: "not-connected" });
   assert.deepEqual(inspect("status", "available"), { state: "not-connected" });
   assert.deepEqual(inspect("status", "malformed"), { state: "unknown", reason: "listing-unrecognized" });
@@ -287,7 +301,6 @@ function checkDesktopIntegration(root: string, runtime: string): void {
   assert.deepEqual(inspect("status"), { state: "not-connected" });
   assert.deepEqual(readFileSync(config).subarray(0, Buffer.byteLength(unrelated)), Buffer.from(unrelated));
   assert.deepEqual(managedRow(), codexBefore);
-  assert.equal(existsSync(join(home, ".codex")), false);
   const invocations = readFileSync(calls, "utf8").trim().split("\n").map(line => JSON.parse(line));
   assert.ok(invocations.every(entry => entry.profile === profile && entry.cwd === profile));
   const filtered = "plugin list --marketplace cotal-mesh";
@@ -296,21 +309,34 @@ function checkDesktopIntegration(root: string, runtime: string): void {
     "plugin add cotal@cotal-mesh", filtered, filtered, filtered, filtered,
   ]);
 
-  const defaultProfile = join(home, ".codex");
-  mkdirSync(defaultProfile);
-  writeFileSync(join(defaultProfile, "config.toml"), unrelated);
-  assert.deepEqual(inspect("status", "", { CODEX_HOME: undefined }), { state: "not-connected" });
-  const last = JSON.parse(readFileSync(calls, "utf8").trim().split("\n").at(-1)!);
-  assert.equal(last.profile, defaultProfile);
-
+  const otherProfile = join(root, "another GUI profile");
+  mkdirSync(otherProfile);
+  writeFileSync(join(otherProfile, "config.toml"), unrelated);
   const otherBin = join(root, "standalone-bin");
   const wrongEngine = join(root, "standalone-invoked");
   mkdirSync(otherBin);
   writeFileSync(join(otherBin, "codex"), `#!/bin/sh\nprintf '%s' invoked > ${JSON.stringify(wrongEngine)}\nexit 1\n`, { mode: 0o700 });
-  assert.deepEqual(inspect("connect", "unverified-install", { CODEX_HOME: undefined, PATH: otherBin }),
+  assert.deepEqual(inspect("connect", "unverified-install", { profile: otherProfile }, { CODEX_HOME: undefined, PATH: otherBin }),
     { state: "unknown", reason: "listing-unrecognized" });
   assert.equal(existsSync(wrongEngine), false);
-  assert.equal(existsSync(join(defaultProfile, "fixture-installed")), true, "the bundled engine ran setup before the unproved read-back");
+  assert.equal(existsSync(join(otherProfile, "fixture-installed")), true, "the bundled engine ran setup before the unproved read-back");
+}
+
+function checkDesktopFirstUse(root: string, runtime: string): void {
+  const { profile, installEngine, calls, cotalHome, inspect, managedRow } = desktopFixture(root, runtime);
+  installEngine();
+  const before = managedRow();
+  assert.deepEqual(before.missing, ["codex"]);
+  // A usable bundled engine is visible, but the GUI has not created the selected profile yet.
+  assert.deepEqual(inspect("status", "", { profile }), { state: "not-connected" });
+  const beforeCalls = readFileSync(calls);
+  const firstUse = join(root, "first-use-profile");
+  assert.deepEqual(inspect("status", "", { profile: firstUse }), { state: "unknown", reason: "profile-missing" });
+  assert.deepEqual(inspect("connect", "", { profile: firstUse }), { state: "unknown", reason: "profile-missing" });
+  assert.deepEqual(readFileSync(calls), beforeCalls);
+  assert.equal(existsSync(firstUse), false);
+  assert.equal(existsSync(join(cotalHome, "codex-plugin")), false);
+  assert.deepEqual(managedRow(), before);
 }
 
 async function checkWindowsDeclaration(): Promise<void> {
@@ -349,9 +375,12 @@ try {
       await check(`personal plugin setup route: ${platform}`, async () => runSetupCase(join(ROOT, `route-${platform}`), platform));
     }
     await check("plugin Node aliases must target the running runtime and survive their launcher", async () => checkNodeAliases(join(ROOT, "node-aliases")));
-    await check("ChatGPT desktop verifies its own plugin and leaves the managed Codex row unchanged", async () => {
+    for (const [name, run] of [
+      ["ChatGPT desktop uses the host profile and leaves the managed Codex row unchanged", checkDesktopIntegration],
+      ["ChatGPT desktop first use leaves a missing host profile untouched", checkDesktopFirstUse],
+    ] as const) await check(name, async () => {
       const runtime = mkdtempSync(process.platform === "linux" ? "/tmp/cotal-cx-" : join(tmpdir(), "cotal-cx-"));
-      try { checkDesktopIntegration(join(ROOT, "chatgpt-desktop"), runtime); }
+      try { run(mkdtempSync(join(ROOT, "chatgpt-desktop-")), runtime); }
       finally { rmSync(runtime, { recursive: true, force: true }); }
     });
   }
