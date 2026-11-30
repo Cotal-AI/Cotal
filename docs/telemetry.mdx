@@ -122,6 +122,7 @@ If `update --self` finds a malformed extensions inventory, the event reports `SC
 If npm returns a non-network error or an invalid version for the latest-release lookup, `update --self` records `OPERATION_FAILED` and distinguishes the two cases. The npm output and stack stay local.
 If `update` cannot read the mesh registry while checking Manager continuity, the event reports a registry refusal without the file name, local diagnostic or stack.
 If the continuity connection refuses, the event keeps its error code and reports fixed text about the failed check. The target, connection details and stack stay local.
+If the local daemon refuses access during the Manager continuity check, `update` reports the classified refusal, such as `PERMISSION_DENIED` for unsafe runtime permissions. The runtime path, mode and stack stay local.
 If built-in connector and extension reconciliation fails without a typed reason, the `update` event reports `OPERATION_FAILED` and names the failed step. Package manager details and the stack stay local.
 If refreshing connector integrations fails without a typed reason, `update` reports `OPERATION_FAILED` and names that step. Connector names, local paths and diagnostic details stay local.
 If `update` cannot reserve the extension update pass, the event reports `OPERATION_FAILED` with fixed text. Lock paths, owner details and the stack stay local.
