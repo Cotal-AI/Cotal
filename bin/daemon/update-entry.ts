@@ -19,7 +19,7 @@ import { cleanupExecutionStore } from "../execution-store.js";
 import { repairExecutionInstallModes } from "../execution-transaction.js";
 import { prepareExecutionUpdate, preflightExecutionUpdate, recoverExecutionUpdate, executionInstallRoot } from "./execution-update.js";
 import type { ExecutionPreinstallReceipt } from "./execution-preinstall-client.js";
-import { isLaunchDeferral } from "./pending-launch-deferral.js";
+import { isLaunchDeferral, pendingLaunchDeferral } from "./pending-launch-deferral.js";
 import { HostedLaunchSettlementTimeout, ORDINARY_LAUNCH_WAIT_MS, readSettledHostedStatus } from "./update-launch-settlement.js";
 import { findMesh, logicalExecutionEntry, pruneRetainedConnectorConfig, recordUpdateDeferral, retainConnectorConfig, shellPath } from "@cotal-ai/workspace";
 import { hasUnreadMappedUpdateManager, reportRunningManagers, UpdateReconciliationDeferred } from "@cotal-ai/cli/update";
@@ -223,6 +223,11 @@ function reportLaunchReconciliationDeferral(error: unknown): true {
   recordUpdateDeferral(updateRuntime.version(), error.message);
   console.log(`No new packages were installed and the background service was not restarted because ${error.message}.`);
   return true;
+}
+
+function hasPendingLaunchActivation(entry: string | undefined, version: string): boolean {
+  try { return entry !== undefined && deferredUpdateActivation(entry, version) === pendingLaunchDeferral; }
+  catch { return false; }
 }
 
 async function repairUpdateDaemonProgram(): Promise<void> {
@@ -737,9 +742,9 @@ const composed: Command = { ...command, async run(args) {
     return;
   }
   if (process.env.COTAL_AUTO_UPDATE === "1") return;
+  const entry = logicalExecutionEntry();
   // Only an explicitly deferred activation needs a Manager census. Keep the guarded service start.
   if (packageCheck === "current") {
-    const entry = logicalExecutionEntry();
     if (staged && entry && args.values.self === true && !process.env.COTAL_UPDATE_PARENT && await activateDeferredUpdate(entry, updateRuntime.version(), args.values, plan => { admission = plan; return consumeAdmission(args.values); })) return;
     const state = join(homeCotalDir(), "daemon");
     if (daemonObserved || !existsSync(unitReceiptFile({ state })) || await observeUpdateDaemon()) return;
@@ -749,7 +754,8 @@ const composed: Command = { ...command, async run(args) {
   // A version-changing update already waited for the installed generation before it returned.
   // Waiting again prints the same line a second time in this process.
   if (!daemonObserved) {
-    if ((args.values.self === true || process.env.COTAL_INSTALL_RECONCILE === "1") && runtime.generationWaited !== true) {
+    const retryDeferredLaunch = standaloneReconcile && staged && hasPendingLaunchActivation(entry, expectedVersion);
+    if ((args.values.self === true || retryDeferredLaunch || process.env.COTAL_INSTALL_RECONCILE === "1") && runtime.generationWaited !== true) {
       await waitForInstalledDaemonGeneration(expectedVersion, {
         lifecycle: (paths: DaemonPaths, deadline: number) => process.platform === "win32" ? windowsGenerationLifecycle(paths, deadline) : posixGenerationLifecycle(paths),
       });

@@ -191,6 +191,7 @@ function recordActivationNativeUnit(dir: string, config: string, entry: string, 
   const a=process.argv.slice(2).filter(s=>!['--no-ask-password','--no-pager'].includes(s));
   if(a.join(' ')==='--user show-environment'){console.log(${JSON.stringify(`XDG_CONFIG_HOME=${config}`)});return;}
   if(a[0]!=='--user'||a[2]!==${JSON.stringify(unit)})process.exit(99);
+  if(a.slice(1).join(' ')==='show cotal-daemon.service --property=UnitFileState --value'){console.log('enabled');return;}
   if(a[1]==='show'&&a[3]==='--all'){
     const pid=Number(await (await fetch(${JSON.stringify(url + "/pid")})).text());
     const fields={Id:${JSON.stringify(unit)},LoadState:'loaded',FragmentPath:${JSON.stringify(fragment)},DropInPaths:'',NeedDaemonReload:'no',Transient:'no',MainPID:pid,ControlPID:0,ActiveState:pid?'active':'inactive',SubState:pid?'running':'dead',UnitFileState:'enabled',InvocationID:'1'.repeat(32),WorkingDirectory:'',Job:0};
@@ -2592,7 +2593,7 @@ process.stdin.once('data', () => {
         upgradeControl = createHttpServer(async (request, response) => {
           if (ordinaryActivation && request.url === "/pid") { response.end(String(child.exitCode === null && child.signalCode === null ? child.pid : 0)); return; }
           if (ordinaryActivation && (request.url === "/stop" || request.url === "/start")) nativeActivation.push(request.url.slice(1));
-          if (ordinaryStartRefused && request.url === "/start") { response.writeHead(503).end("fixture refused native start"); return; }
+          if (ordinaryStartRefused && request.url === "/start" && nativeActivation.length === 2) { response.writeHead(503).end("fixture refused native start"); return; }
           if (request.url === "/stop") { recordingRestart = false; await killAndAwaitExit(child, "SIGTERM"); }
           else if (request.url === "/start") { child = await startDaemon(); recordingRestart = true; watchRecordedRestart(child); }
           else { response.writeHead(404).end(); return; }
@@ -3854,7 +3855,11 @@ process.stdin.once('data', () => {
                   assert.match(activation.stderr, /^Could not finish activating installed Cotal 0\.151\.3 .* Run `cotal update` to finish activation\.$/m);
                   assert.ok(existsSync(record));
                   assert.ok(!await cachedDaemonStatus({ paths }));
-                  check("An ordinary command reports an unconfirmed native start and retains the retry record", true);
+                  const retry = await installed("update");
+                  assert.equal(retry.code, 0, retry.text);
+                  assert.equal((await daemon()).version, "0.151.3");
+                  assert.deepEqual(nativeActivation, ["stop", "start", "start"]);
+                  check("An ordinary command reports a failed native start and plain update starts the enabled service", true);
                   return;
                 }
                 assert.doesNotMatch(activation.text, /Could not finish activating/);
