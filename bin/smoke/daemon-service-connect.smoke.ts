@@ -136,6 +136,7 @@ const manualAdmissionRace = manualAdmissionEmpty || process.argv.includes("--man
 const deferredActivationRepro = process.argv.includes("--deferred-activation-repro");
 const deferredActivationEmpty = process.argv.includes("--deferred-activation-empty");
 const ordinaryActivation = process.argv.includes("--ordinary-activation");
+const ordinaryStartRefused = ordinaryActivation && process.argv.includes("--ordinary-start-refused");
 const sharedRestoreSeat = process.argv.includes("--shared-restore-seat");
 const hostRuntime = process.env.XDG_RUNTIME_DIR ?? `/run/user/${process.getuid?.()}`;
 if (manualAdmissionRace && (!process.argv.includes("--hosting-only") || !process.argv.includes("--update-repro"))) throw new Error("manual admission repro requires --hosting-only --update-repro");
@@ -2591,6 +2592,7 @@ process.stdin.once('data', () => {
         upgradeControl = createHttpServer(async (request, response) => {
           if (ordinaryActivation && request.url === "/pid") { response.end(String(child.exitCode === null && child.signalCode === null ? child.pid : 0)); return; }
           if (ordinaryActivation && (request.url === "/stop" || request.url === "/start")) nativeActivation.push(request.url.slice(1));
+          if (ordinaryStartRefused && request.url === "/start") { response.writeHead(503).end("fixture refused native start"); return; }
           if (request.url === "/stop") { recordingRestart = false; await killAndAwaitExit(child, "SIGTERM"); }
           else if (request.url === "/start") { child = await startDaemon(); recordingRestart = true; watchRecordedRestart(child); }
           else { response.writeHead(404).end(); return; }
@@ -3847,11 +3849,18 @@ process.stdin.once('data', () => {
                 assert.equal(activation.code, 0, activation.text);
                 assert.equal(JSON.parse(activation.stdout).result.version, "0.151.3");
                 assert.equal(activation.stderr.split(/\r?\n/).filter(line => line === "Activating installed Cotal 0.151.3: this update was deferred for a hosted launch and the background service appears idle.").length, 1, activation.text);
+                assert.deepEqual(nativeActivation, ["stop", "start"]);
+                if (ordinaryStartRefused) {
+                  assert.match(activation.stderr, /^Could not finish activating installed Cotal 0\.151\.3 .* Run `cotal update` to finish activation\.$/m);
+                  assert.ok(existsSync(record));
+                  assert.ok(!await cachedDaemonStatus({ paths }));
+                  check("An ordinary command reports an unconfirmed native start and retains the retry record", true);
+                  return;
+                }
                 assert.doesNotMatch(activation.text, /Could not finish activating/);
                 const after = await daemon();
                 assert.equal(after.version, "0.151.3");
                 assert.notEqual(after.pid, before.pid);
-                assert.deepEqual(nativeActivation, ["stop", "start"]);
                 assert.ok(!existsSync(record));
                 check("An ordinary command announces and activates once, only after the launch and its seat finish", true);
               } finally {
