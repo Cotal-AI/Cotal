@@ -1,5 +1,33 @@
 # @cotal-ai/connector-codex
 
+## 0.188.0
+
+### Minor Changes
+
+- 8493b06: Check who is present and what is waiting without clearing your inbox using `cotal_overview`. Gateway hosts can also offer a presence-only overview without a conversation connection. `MeshAgent.overviewInbox()` returns the waiting messages and the held role request count without taking anything, and `InboxItem.previewText` holds only the text parts of a message that also carries structured parts or artifact handles.
+
+### Patch Changes
+
+- f4a516f: Set up the Cotal plugin for Codex in the ChatGPT desktop app on macOS and Linux without a separate Codex CLI install. The plugin uses a verified stable Node launcher when available so it can keep working across updates.
+- 97cccf1: Report a mesh readiness failure after an app-server restart during startup and stop the replacement before the host exits.
+- 5766508: Codex plugin checks during setup, status, and updates list only the Cotal marketplace, avoiding timeouts while Codex loads its remote catalog.
+- d4a7367: A Codex conversation on Windows, in the Codex CLI or the ChatGPT desktop app, can now connect to Cotal and be woken when a message arrives. Before, `cotal_connect` refused with "Cotal cannot wake a Codex conversation on win32". On Windows the plugin asks PowerShell once, at the first connect, which Codex program started it.
+- 51b005f: `cotal update` succeeds when a file blocks the Claude Code or Codex plugin marketplace and tells you how to finish the deferred plugin refresh.
+- 86e8412: Route shared connector diagnostics to the private Codex host log after terminal handoff so they do not interrupt the TUI. Startup and headless diagnostics still go to stderr.
+- 826c8e6: Cotal chats get connection and roster instructions up front, and Codex still asks before sending messages or starting agents.
+- 1548fb7: Repair missing or changed Codex plugin cache files even when Codex lists the current version, without changing plugin enablement.
+
+## 0.187.0
+
+### Patch Changes
+
+- 2960d2c: A Codex seat now publishes a view with the arguments of its shell, patch and image calls (`exec_command`, `shell_command`, `shell`, `write_stdin`, `apply_patch`, `view_image`), in direct calls and in calls a code mode script makes, so a client shows the command and each file's diff without knowing Codex's tools. `update_plan` and MCP tools carry no view.
+- 9fe289d: Explain how to recover when a file blocks the local Codex marketplace path. Keep the file and existing plugin unchanged.
+
+## 0.186.0
+
+No changes in this release.
+
 ## 0.185.4
 
 No changes in this release.

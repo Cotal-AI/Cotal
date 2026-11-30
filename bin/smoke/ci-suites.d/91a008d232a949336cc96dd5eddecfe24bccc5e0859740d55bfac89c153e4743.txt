@@ -1,0 +1,3 @@
+# The agent endpoint's node-free subpath bundled alone for a browser, the Web Crypto prompt digest
+# against the synchronous one, and the agent cluster's browser contract source. No broker.
+smoke:agent-contract-browser

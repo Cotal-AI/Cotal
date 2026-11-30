@@ -1,6 +1,8 @@
 import { existsSync, realpathSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
-import { codeSpan, CommandFailure, homeCotalDir, resolveOnPath, shellPath, windowsShellWord, type Presentation } from "@cotal-ai/workspace";
+import { debuglog } from "node:util";
+import { authDir, codeSpan, CommandFailure, findPreparedSpace, hasUserAuthState, homeCotalDir, isMeshRegistryError, meshFile, meshesDir, MeshRegistryError, oneLine, preparedSpacesDir, readMeshRegistry, resolveOnPath, shellPath, windowsShellWord, type MeshEntry, type PreparedSpace, type Presentation } from "@cotal-ai/workspace";
+import type { AccountComputerStatus } from "./account-state.js";
 import { system32 } from "./install-win32.js";
 import { nativeRun } from "./install-native-run.js";
 import type { NativeResult } from "./install.js";
@@ -51,12 +53,19 @@ export function serviceHomeMismatch(env: NodeJS.ProcessEnv = process.env, readAc
   });
 }
 
+/** `NODE_DEBUG=cotal` prints why the service home check made no decision. */
+const debug = debuglog("cotal");
+
 /** The environment a default service starts with, read once. Undefined means the read failed or a
  *  value could not be resolved with certainty, so this check adds no refusal. */
 function readServiceEnvironment(env: NodeJS.ProcessEnv, readAccount: WindowsAccountReader): Map<string, string> | undefined {
   try {
     if (process.platform === "linux") return linuxServiceEnvironment(env);
-    if (process.platform === "win32") return windowsServiceEnvironment(readAccount(env));
+    if (process.platform === "win32") {
+      const environment = windowsServiceEnvironment(readAccount(env));
+      if (environment === undefined) debug("service home check made no decision: the account read gave no usable profile");
+      return environment;
+    }
   } catch (error) {
     if (error instanceof CommandFailure) return undefined;
     throw error;
@@ -109,9 +118,11 @@ const READ_WINDOWS_HOME = [
   "ConvertTo-Json -Compress -InputObject @{ profile = (Read-Value $profile 'ProfileImagePath'); systemDrive = $drive; machine = (Read-Env $machineEnv); user = (Read-Env $userEnv) }",
 ].join("\n");
 
-function readWindowsAccount(env: NodeJS.ProcessEnv): WindowsAccountValues | undefined {
+/** The account values the Windows service starts with, read from the registry without expanding them. */
+export function readWindowsAccount(env: NodeJS.ProcessEnv): WindowsAccountValues | undefined {
   const out = serviceRead(system32("WindowsPowerShell", "v1.0", "powershell.exe"),
     ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(READ_WINDOWS_HOME, "utf16le").toString("base64")], env);
+  if (out !== undefined && out.status !== 0) debug("account read exited with status %s: %s", out.status, out.detail);
   return out?.status === 0 ? parseWindowsHome(out.stdout) : undefined;
 }
 
@@ -154,10 +165,15 @@ function windowsProfileLocal(environment: ReadonlyMap<string, string>): string |
   return profile ? join(profile, "AppData", "Local") : undefined;
 }
 
-/** One native read. A missing tool, a hang, or a failed start is unknown rather than a new refusal. */
+/** One native read. A missing tool, a hang, or a failed start is unknown rather than a new refusal.
+ *  Windows PowerShell can take several seconds to start on a busy computer, so the bound leaves room for it. */
 function serviceRead(file: string, args: readonly string[], env: NodeJS.ProcessEnv): NativeResult | undefined {
-  try { return nativeRun(file, args, env, 2_000); }
-  catch (error) { if (error instanceof CommandFailure) return undefined; throw error; }
+  try { return nativeRun(file, args, env, 15_000); }
+  catch (error) {
+    if (!(error instanceof CommandFailure)) throw error;
+    debug("service home read gave no answer: %s", error.message);
+    return undefined;
+  }
 }
 
 /** Decode systemctl's shell_maybe_quote(..., SHELL_ESCAPE_POSIX), never shell evaluation. A value
@@ -261,14 +277,185 @@ export function windowsDaemonFirstStart(home?: string): string {
   return `install a scheduled task with ${windowsDaemonRemedy("install", home)}, or run the daemon in the foreground with ${windowsDaemonRemedy("serve", home)}`;
 }
 
+function shellArg(value: string): string {
+  return process.platform === "win32"
+    ? windowsShellWord(value) ?? `'${value.replaceAll("'", "''")}'`
+    : shellPath(value);
+}
+
 /** A copyable command for this daemon. Tuples keep option values distinct from boolean flags;
  *  leading-hyphen values need `=` even when shell-quoted. */
 export function daemonCommandCopy(op: string, home?: string, args: readonly (string | readonly [string, string])[] = []): string {
-  const quote = process.platform === "win32"
-    ? (value: string) => windowsShellWord(value) ?? `'${value.replaceAll("'", "''")}'`
-    : shellPath;
   const words: (string | readonly [string, string])[] = ["cotal", "daemon", op, ...args];
   if (home !== undefined && home !== homeCotalDir()) words.push(["--daemon-home", home]);
-  return words.map(word => typeof word === "string" ? quote(word)
-    : `${word[0]}${word[1].startsWith("-") ? "=" : " "}${quote(word[1])}`).join(" ");
+  return words.map(word => typeof word === "string" ? shellArg(word)
+    : `${word[0]}${word[1].startsWith("-") ? "=" : " "}${shellArg(word[1])}`).join(" ");
+}
+
+function cotalCommandCopy(op: string, args: readonly (string | readonly [string, string])[] = []): string {
+  const words: (string | readonly [string, string])[] = ["cotal", op, ...args];
+  return words.map(word => typeof word === "string" ? shellArg(word)
+    : `${word[0]}${word[1].startsWith("-") ? "=" : " "}${shellArg(word[1])}`).join(" ");
+}
+
+type UnreadableRecordSource = "mesh-dir" | "mesh-record" | "prepared";
+
+function unreadableSpaceRecordRefusal(space: string, error: MeshRegistryError, source: UnreadableRecordSource): CommandFailure {
+  const file = oneLine(error.file);
+  const forgetCommand = codeSpan(cotalCommandCopy("space", ["forget", ...(space.startsWith("-") ? ["--", space] : [space])]));
+  const summary = error.summary
+    ? `${oneLine(error.summary).replace(/^mesh registry file /, "Space registration file ")}.`
+    : undefined;
+  const message = summary
+    ?? (source === "mesh-dir"
+      ? `The space registrations folder ${file} could not be read.`
+      : source === "prepared" && error.file === preparedSpacesDir()
+        ? `The prepared spaces folder ${file} could not be read.`
+        : source === "prepared"
+          ? `Prepared space record ${file} cannot be read as a valid record.`
+          : `Space registration file ${file} cannot be read as a valid record.`);
+  const remedy = error.remedy ?? (source === "mesh-dir" || (source === "prepared" && error.file === preparedSpacesDir())
+    ? `Restore read access to ${shellArg(error.file)}, then try again.`
+    : `Restore ${shellArg(error.file)} from backup, or remove it with ${forgetCommand}.`);
+  return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", message, {
+    target: { space, file: error.file },
+    remedy,
+    native: { code: "UNAVAILABLE" },
+    cause: error,
+  });
+}
+
+function accountDesiredRefusal(space: string, summary: string, account: AccountComputerStatus | undefined, idpUrl: string | undefined, home?: string): CommandFailure | undefined {
+  const accounts = account?.accounts?.length ? account.accounts : (account ? [account] : []);
+  const desired = account?.spaces.find(row => row.space === space && row.desired);
+  if (!desired) return undefined;
+  const holding = accounts.find(entry => entry.spaces.some(row => row.space === space && row.desired))
+    ?? (accounts.length === 1 ? accounts[0] : undefined);
+  const provider = holding?.idpUrl ?? idpUrl;
+  const statusCommand = codeSpan(daemonCommandCopy("status", home));
+  if (desired.observed === "removed on this computer") {
+    return new CommandFailure("refused", "LIFECYCLE_BLOCKED", `Space ${space} was disconnected on this computer, so the background service is not hosting its Manager. ${summary}`, {
+      target: { space },
+      remedy: `Run ${codeSpan(daemonCommandCopy("setup", home, [["--space", space], ...(accounts.length > 1 && provider ? [["--idp", provider] as const] : [])]))} to reconnect it here.`,
+      native: { code: "ACCOUNT_DESIRED" },
+    });
+  }
+  if (holding?.mode === "sign-in-required") {
+    return new CommandFailure("refused", "LIFECYCLE_BLOCKED", `Space ${space} is turned on for this computer, and its account requires sign-in before the background service can host its Manager. ${summary}`, {
+      target: { space },
+      remedy: provider ? `Run ${codeSpan(daemonCommandCopy("login", home, [["--idp", provider]]))} to restore sign-in.` : `Inspect ${statusCommand} for the account's sign-in state.`,
+      native: { code: "ACCOUNT_DESIRED" },
+    });
+  }
+  if (desired.lastRefusal) {
+    const setupArgs = accounts.length > 1 && provider ? [["--idp", provider] as const] : [];
+    const remedy = desired.lastRefusal === "no available application"
+      ? `Install an agent application, then run ${codeSpan(daemonCommandCopy("setup", home, setupArgs))} in a terminal that finds it.`
+      : (desired.lastRefusal === "not-signed-in" || desired.lastRefusal === "credential-expired") && provider
+        ? `Run ${codeSpan(daemonCommandCopy("login", home, [["--idp", provider]]))} to restore sign-in.`
+        : desired.custodyRecovery
+          ? "Open the Cotal app and choose Use signed-in account to confirm moving this connection."
+          : `Inspect ${statusCommand} for the account computer status. The background service retries automatically.`;
+    return new CommandFailure("refused", "LIFECYCLE_BLOCKED", `Space ${space} is turned on for this computer, but its Manager could not start. Reason: ${oneLine(desired.lastRefusal).replace(/\.$/, "")}. ${summary}`, {
+      target: { space },
+      remedy,
+      native: { code: "ACCOUNT_DESIRED" },
+    });
+  }
+  if (holding?.message) {
+    return new CommandFailure("refused", "LIFECYCLE_BLOCKED", `Space ${space} is turned on for this computer, but the background service could not update the account connection. Reason: ${oneLine(holding.message).replace(/\.$/, "")}. ${summary}`, {
+      target: { space },
+      remedy: `Inspect ${statusCommand} for the account computer status. The background service retries automatically.`,
+      native: { code: "ACCOUNT_DESIRED" },
+    });
+  }
+  return new CommandFailure("refused", "LIFECYCLE_BLOCKED", `Space ${space} is turned on for this computer, and the background service hasn't started its Manager yet. ${summary}`, {
+    target: { space },
+    remedy: `Nothing needs to be run. Check ${statusCommand} again shortly.`,
+    native: { code: "ACCOUNT_DESIRED" },
+  });
+}
+
+function unregisteredSpaceRemedy(space: string, account: AccountComputerStatus | undefined, home?: string): string {
+  const accounts = account?.accounts?.length ? account.accounts : (account ? [account] : []);
+  const signedIn = accounts.filter(entry => entry.idpUrl && (entry.mode === "account" || entry.mode === "per-space"));
+  if (signedIn.length > 0) {
+    return `Run ${codeSpan(daemonCommandCopy("setup", home, [["--space", space]]))} to discover this space from your signed-in account and host its Manager here.`;
+  }
+  if (account?.mode === "sign-in-required" && account.idpUrl) {
+    return `Run ${codeSpan(daemonCommandCopy("setup", home, [["--space", space], ["--idp", account.idpUrl]]))} to sign in and host its Manager here.`;
+  }
+  return "Run `cotal space` to list the spaces registered on this computer.";
+}
+
+/** Refuse `daemon status --space` when the daemon does not host a Manager for `space`. */
+export function unhostedManagerStatusRefusal(space: string, hostedSpaces: readonly string[], home?: string, account?: AccountComputerStatus): CommandFailure {
+  const hosted = [...new Set(hostedSpaces)].sort();
+  const hostedList = hosted.length ? `Spaces hosted by the background service: ${hosted.join(", ")}.` : undefined;
+  const noHostedSpaces = "The background service is not hosting any spaces.";
+  let entry: MeshEntry | undefined;
+  let prepared: PreparedSpace | undefined;
+  let readingPrepared = false;
+  try {
+    const { entries, unusable } = readMeshRegistry();
+    const ownUnusable = unusable.find(error => error.file === meshFile(space));
+    if (ownUnusable) return unreadableSpaceRecordRefusal(space, ownUnusable, "mesh-record");
+    entry = entries.find(item => item.space === space);
+    if (!entry) {
+      readingPrepared = true;
+      const found = findPreparedSpace(space);
+      if (found) {
+        try {
+          if (!hasUserAuthState(found.root, space, { readOnly: true })) prepared = found;
+        } catch (authError) {
+          const authFile = (authError as NodeJS.ErrnoException).path ?? authDir(found.root);
+          return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `User-auth state in ${oneLine(authFile)} could not be read.`, {
+            target: { space, file: authFile },
+            remedy: `Restore read access to ${shellArg(authFile)}, then try again.`,
+            native: { code: "UNAVAILABLE" },
+            cause: authError,
+          });
+        }
+      }
+    }
+  } catch (error) {
+    if (!isMeshRegistryError(error)) throw error;
+    const source: UnreadableRecordSource = readingPrepared ? "prepared" : error.file === meshesDir() ? "mesh-dir" : "mesh-record";
+    return unreadableSpaceRecordRefusal(space, error, source);
+  }
+  const desired = accountDesiredRefusal(space, hostedList ?? noHostedSpaces, account, entry?.userAuth?.idp.url, home);
+  if (desired) return desired;
+  if (!entry && !prepared) {
+    const summary = hostedList ?? noHostedSpaces;
+    return new CommandFailure("refused", "TARGET_NOT_FOUND", `Space ${space} is not registered on this computer. ${summary}`, {
+      target: { requested: space },
+      remedy: unregisteredSpaceRemedy(space, account, home),
+      native: { code: "NOT_REGISTERED" },
+    });
+  }
+  const summary = hostedList ?? "It is not hosting any spaces.";
+  if (entry?.origin !== "up" && entry?.mode === "user" && entry.userAuth?.remote === true) {
+    const setupCommand = codeSpan(daemonCommandCopy("setup", home, [["--space", space]]));
+    return new CommandFailure("refused", "TARGET_NOT_FOUND", `The background service does not host a Manager for ${space}. ${summary}`, {
+      target: { space },
+      remedy: `Run ${setupCommand} to host its Manager here.`,
+      native: { code: "NOT_REQUESTED" },
+    });
+  }
+  const statusCommand = codeSpan(cotalCommandCopy("status", [["--space", space]]));
+  if (entry?.origin === "manual" && (entry.mode === "open" || entry.mode === "auth")) {
+    return new CommandFailure("refused", "TARGET_NOT_FOUND", `The background service hosts Managers only for spaces that sign in through a provider. The Manager for ${space} runs where its broker runs. ${hostedList ?? noHostedSpaces}`, {
+      target: { space },
+      remedy: `Run ${statusCommand} to inspect the space.`,
+      native: { code: "NOT_REQUESTED" },
+    });
+  }
+  const localRoot = entry?.root ?? prepared!.root;
+  return new CommandFailure("refused", "TARGET_NOT_FOUND", `The background service does not run local spaces, so it does not host a Manager for ${space} (${oneLine(localRoot)}). ${summary}`, {
+    target: { space },
+    remedy: entry
+      ? `Run ${statusCommand} to inspect its local stack in ${oneLine(localRoot)}.`
+      : `Run \`cotal up\` in ${oneLine(localRoot)} to start its local stack.`,
+    native: { code: "NOT_REQUESTED" },
+  });
 }

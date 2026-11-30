@@ -35,7 +35,7 @@ import { INTERACTIVE_RETIRE_PATH } from "./service.js";
 import { runAuthService } from "./service-host.js";
 import { loadAuthServiceInfo, loadOwnerSecret, loadPinnedIdp } from "./store.js";
 
-import { isDiscoveryName, resolveDiscoveryLogin, resolveNativeMigration, COTAL_CLOUD_IDP, cloudAuthUrl, openLoginBrowser, readCurrent, setAdoptedCurrent } from "@cotal-ai/workspace";
+import { isDiscoveryName, resolveDiscoveryLogin, resolveNativeMigration, COTAL_CLOUD_IDP, cloudAuthUrl, openLoginBrowser, readCurrent, recordOperationWarning, setAdoptedCurrent } from "@cotal-ai/workspace";
 
 const DEFAULT_CLIENT_ID = "cotal-cli";
 
@@ -336,7 +336,12 @@ async function runLogout(args: ParsedArgs): Promise<void> {
     return;
   }
   const local = args.values.local === true;
-  const result = await signOutIdpSession({ dir: homeCotalDir(), idp, local });
+  const result = await signOutIdpSession({
+    dir: homeCotalDir(), idp, local,
+    onCredentialKept: ({ path, reason }) => recordOperationWarning({
+      code: "OPERATION_PARTIAL", target: { idp }, message: `Signed out, but could not delete the sentinel credential at ${oneLine(String(path))}: ${oneLine(reason)}.`,
+    }, { echo: presentation !== "json" }),
+  });
   if ("localLogin" in result) {
     writeResult(presentation, { command: "logout", target: { idp }, result: { kind: "logout", localLogin: "absent", serverRevoked: null, daemonNotice: DAEMON_SIGN_OUT_NOTICE }, noOp: true }, () => ({ sections: [{ title: "No cached sign-in", blocks: [{ kind: "fields", rows: [["Provider", idp]] }, { kind: "lines", lines: [{ text: "No local session was found. Other server sessions were not checked or revoked.", tone: "hint" }, { text: DAEMON_SIGN_OUT_NOTICE, tone: "hint" }] }] }] }));
     return;
@@ -890,7 +895,7 @@ function validateGrantUsage(command: "auth" | "actor", mode: string | undefined,
 
 /** The ledger capabilities a grant's `--scope` may name, besides `role:<role>`: what the auth
  *  service, the manager and the views check a row's scope for. */
-const GRANT_CAPABILITIES = ["admin", "run", "spawn", "supervise"] as const;
+const GRANT_CAPABILITIES = ["admin", "artifacts", "run", "spawn", "supervise"] as const;
 
 function isGrantCapability(scope: string): boolean {
   if ((GRANT_CAPABILITIES as readonly string[]).includes(scope)) return true;

@@ -1,5 +1,23 @@
 # @cotal-ai/connector-claude-code
 
+## 0.188.0
+
+### Patch Changes
+
+- 51b005f: `cotal update` succeeds when a file blocks the Claude Code or Codex plugin marketplace and tells you how to finish the deferred plugin refresh.
+- 826c8e6: Cotal chats get connection and roster instructions up front, and Codex still asks before sending messages or starting agents.
+
+## 0.187.0
+
+### Patch Changes
+
+- 552493e: A Claude Code seat now publishes a view with the arguments of its file, shell, search and web tool calls (`Bash`, `Read`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `Glob`, `Grep`, `LS`, `WebFetch`, `WebSearch`, `ExitPlanMode`), so a client shows the command, the file and the edit's diff without knowing Claude Code's tools. To-do and task tools and MCP tools carry no view.
+- 96cce48: Let `cotal update` finish when it cannot find `claude` and show how to refresh a stale Claude Code plugin in `cotal status`.
+
+## 0.186.0
+
+No changes in this release.
+
 ## 0.185.4
 
 No changes in this release.

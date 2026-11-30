@@ -32,14 +32,15 @@
 import { randomBytes } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { AGENT_ASLEEP_CODE, AGENT_CMD_COMMAND, AGENT_CMD_COMMANDS, AGENT_CMD_INTERRUPT, freshRelaySleepRefusal, type AgentPrompt, type CommandEntry, type CommandsOutput } from "@cotal-ai/core";
-import { agent, methods, PROTOCOL_VERSION, RequestError, type AgentApp, type AgentContext, type AvailableCommand, type ClientCapabilities, type DeleteSessionRequest, type ListSessionsRequest, type LoadSessionRequest, type McpServer, type NewSessionRequest, type PromptRequest, type SessionUpdate, type SetSessionConfigOptionRequest, type StopReason } from "@agentclientprotocol/sdk";
+import { agent, methods, PROTOCOL_VERSION, RequestError, type AgentApp, type AgentContext, type AvailableCommand, type ClientCapabilities, type DeleteSessionRequest, type ListSessionsRequest, type LoadSessionRequest, type McpServer, type NewSessionRequest, type PromptRequest, type SessionConfigOption, type SessionUpdate, type SetSessionConfigOptionRequest, type StopReason } from "@agentclientprotocol/sdk";
 import { TERMINAL_AUTH } from "./auth-method.js";
 import { FrameMapper, type RunSignal } from "./frames.js";
 import { switchSeat } from "./model-switch.js";
 import { answer, permissionRequest, plainOptions, PromptFollower } from "./prompts.js";
-import { deregisterRemedy, LaunchListsRefused, NoLaunchManager, NoManagerRegistered, SignInRequired, type ManagerChoice, type Mesh, type SeatFrame, type SeatList, type SeatRef, type SeatRow } from "./mesh.js";
+import { deregisterRemedy, LaunchListsRefused, NoLaunchManager, NoManagerRegistered, SignInRequired, type ManagerChoice, type Mesh, type SeatFrame, type SeatList, type SeatRef, type SeatRow } from "@cotal-ai/workspace/owner-session";
 import { launchManagers } from "./manager-start.js";
 import type { ClientTitle } from "./thread-title.js";
+import { OptionWatch, projectOptions, SEAT_OPTION_PREFIX, setSeatOption, takesBooleans, type SeatOption } from "./seat-options.js";
 import { Titles } from "./titles.js";
 import { awaitTaken, promptParts, takeTurn, turnFailure, usageUpdate } from "./turns.js";
 import { applyOption, configOptions, cutShort, modelState, DEFAULT_PERSONA, DEFAULT_VARIANT, defaultManager, initialSelection, NO_CHANNEL, noMachine, parseModel, reconcile, refusal, seatRefusal, seatSelection, spawnModel, type Offer, type Selection } from "./options.js";
@@ -187,6 +188,10 @@ export interface Session {
   prompts?: PromptFollower;
   /** The commands and skills the seat runs, as its last `commands` listed them. */
   agentCommands?: CommandEntry[];
+  /** The seat's own settings, as its last `options` read or `set-option` reply listed them. */
+  seatOptions?: readonly SeatOption[];
+  /** Follows the seat's settings counter while the thread drives the seat. */
+  optionWatch?: OptionWatch;
   /** The title last sent to the client: the name the thread's agent shows. */
   title?: string;
   /** The MCP servers the client listed for the session, where its own thread server may be. */
@@ -203,6 +208,21 @@ export interface Session {
 
 /** The application a session's seat runs, as its model choice names it. */
 const harnessOf = (session: Session): string => parseModel(session.selection.model).agent;
+
+/** Every option the session shows: its launch options, then the seat's own settings. */
+const shownOptions = (session: Session, client: { capabilities?: ClientCapabilities }): SessionConfigOption[] =>
+  [...configOptions(session.offer, session.selection), ...(session.seat ? projectOptions(session.seatOptions ?? [], takesBooleans(client.capabilities)) : [])];
+
+/** Follow `seat`'s own settings for the session that now drives it, and send them each time they change. */
+function watchSeatOptions(session: Session, m: Mesh, seat: SeatRef, send: Bridge["send"], client: Bridge["client"], log: (line: string) => void): void {
+  session.optionWatch?.stop();
+  session.seatOptions = undefined;
+  session.optionWatch = new OptionWatch(m, seat, (read) => {
+    if (session.seat !== seat) return;
+    session.seatOptions = read;
+    void send(session, { sessionUpdate: "config_option_update", configOptions: shownOptions(session, client) }).catch(() => {});
+  }, (line) => log(`session ${session.id}: ${line}`), WATCH_MS);
+}
 
 const principal = (p: { owner: string; actor: string }): string => `${p.owner}.${p.actor}`;
 
@@ -388,6 +408,7 @@ function bridge(options: CotalAgentOptions): Bridge {
     session.prompts?.stop();
     const ask = (p: AgentPrompt) => askPrompt({ options, send, client }, session, m, p);
     session.prompts = new PromptFollower(m, seat, ask, (line) => options.log(`session ${session.id}: ${line}`), () => session.turn !== undefined, WATCH_MS);
+    watchSeatOptions(session, m, seat, send, client, options.log);
     const key = principal(seat);
     byPrincipal.set(key, session);
     const held = unclaimed.get(key);
@@ -407,6 +428,8 @@ function bridge(options: CotalAgentOptions): Bridge {
     session.open = new Map();
     session.prompts?.stop();
     session.prompts = undefined;
+    session.optionWatch?.stop();
+    session.optionWatch = session.seatOptions = undefined;
     session.agentCommands = undefined;
   };
 
@@ -814,11 +837,16 @@ function chooseCommand(b: Bridge) {
       const why = (e as Error).message;
       return `${why[0]!.toUpperCase()}${why.slice(1)}.`;
     }
-    await b.send(session, { sessionUpdate: "config_option_update", configOptions: configOptions(session.offer, session.selection) });
+    await b.send(session, { sessionUpdate: "config_option_update", configOptions: shownOptions(session, b.client) });
     return configId === "persona"
       ? `This session's agent will start with ${persona(session.selection.persona)}.`
       : `This session's agent will join ${channel(session.selection.channel)} when it starts.`;
   };
+}
+
+/** What a thread shows when it replayed a seat's transcript but not its tool inputs and results. */
+function unreadNote(why: string): string {
+  return `Its earlier tool calls show by name and status only. ${why.charAt(0).toUpperCase()}${why.slice(1)}.`;
 }
 
 /** `/open <name>`: in a thread with no agent, drive the running seat with that name or display name.
@@ -841,15 +869,18 @@ function openCommand(b: Bridge, offers: Offers) {
     const other = holder(row);
     if (other && other !== session) unbind(other);
     Object.assign(session, opened, { mapper: new FrameMapper(row.agent, row.cwd), open: new Map() });
-    await send(session, { sessionUpdate: "config_option_update", configOptions: configOptions(session.offer, session.selection) });
-    const replay = [...(await m.frameHistory(row)).flatMap((frame) => session.mapper.map(frame).updates), ...session.mapper.closeOpen("completed")];
+    await send(session, { sessionUpdate: "config_option_update", configOptions: shownOptions(session, b.client) });
+    const history = await m.frameHistory(row);
+    if (history.payloadsUnread) options.log(`session ${session.id}: ${history.payloadsUnread}`);
+    const replay = [...history.frames.flatMap((frame) => session.mapper.map(frame).updates), ...session.mapper.closeOpen("completed")];
     for (const update of replay) await send(session, update);
     bind(session, row, m);
     options.links.add(m.space, { thread: session.id, lifecycleUid: row.lifecycleUid });
     void b.announce(session).catch(() => {});
     void b.reportUsage(session, m);
     // A client joins consecutive message chunks into one message, so the line keeps clear of the replay.
-    return `${replay.length > 0 ? "\n\n" : ""}This session now drives ${row.display ?? row.name} (${row.agent}${row.model ? ` ${row.model}` : ""}). A prompt here reaches it as your own words.`;
+    const unread = history.payloadsUnread ? ` ${unreadNote(history.payloadsUnread)}` : "";
+    return `${replay.length > 0 ? "\n\n" : ""}This session now drives ${row.display ?? row.name} (${row.agent}${row.model ? ` ${row.model}` : ""}). A prompt here reaches it as your own words.${unread}`;
   };
 }
 
@@ -879,17 +910,25 @@ function threadHandlers(b: Bridge, offers: Offers, runTurn: ReturnType<typeof tu
       const session: Session = { id, cwd: params.cwd, offer, selection: initialSelection(offer), mapper: new FrameMapper(), open: new Map(), client, mcpServers: params.mcpServers, ...(started ? { notice: started } : {}) };
       sessions.set(id, session);
       setImmediate(() => void announce(session).catch(() => {}));
-      return { sessionId: id, configOptions: configOptions(offer, session.selection), models: modelState(offer, session.selection) };
+      return { sessionId: id, configOptions: shownOptions(session, b.client), models: modelState(offer, session.selection) };
     },
     setConfigOption: async (params: SetSessionConfigOptionRequest) => {
       const session = sessionOf(params.sessionId);
+      if (params.configId.startsWith(SEAT_OPTION_PREFIX)) {
+        const seat = session.seat;
+        if (!seat) throw RequestError.invalidParams(undefined, `${session.id} drives no agent, so it has no option "${params.configId}"`);
+        const reply = await setSeatOption(await mesh(), seat, params.configId, params.value);
+        session.seatOptions = reply.options ?? [];
+        session.optionWatch?.saw(reply);
+        return { configOptions: shownOptions(session, b.client) };
+      }
       if (!("value" in params) || typeof params.value !== "string") throw RequestError.invalidParams(undefined, `option "${params.configId}" takes a select value`);
       // A thread that cannot start another agent has nothing a changed option would apply to.
       const fixed = `${session.id} opened without a grant that may spawn, so its options cannot change`;
       if (session.seat) {
         if (session.offer.seatOnly) throw RequestError.invalidParams(undefined, fixed);
         session.selection = await switchSeat(await mesh(), session.seat, session.offer, session.selection, params.configId, params.value);
-        return { configOptions: configOptions(session.offer, session.selection) };
+        return { configOptions: shownOptions(session, b.client) };
       }
       let next: Selection;
       try {
@@ -911,7 +950,7 @@ function threadHandlers(b: Bridge, offers: Offers, runTurn: ReturnType<typeof tu
         void announce(session).catch(() => {});
       }
       session.selection = next;
-      return { configOptions: configOptions(session.offer, session.selection) };
+      return { configOptions: shownOptions(session, b.client) };
     },
     prompt: async (params: PromptRequest) => {
       const session = sessionOf(params.sessionId);
@@ -1023,11 +1062,17 @@ function historyHandlers(b: Bridge, offers: Offers) {
       if (other && other !== previous) unbind(other);
       sessions.set(params.sessionId, session);
       // Replay what the space still holds, then follow live. The mapper drops a frame it already sent.
-      for (const frame of await m.frameHistory(row)) {
+      // A payload history that cannot be read leaves the transcript, and the thread says what is missing.
+      const history = await m.frameHistory(row);
+      for (const frame of history.frames) {
         const { updates } = session.mapper.map(frame);
         for (const update of updates) await send(session, update, true);
       }
       for (const update of session.mapper.closeOpen("completed")) await send(session, update, true);
+      if (history.payloadsUnread) {
+        options.log(`session ${session.id}: ${history.payloadsUnread}`);
+        await send(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `\n\n${unreadNote(history.payloadsUnread)}\n\n` } }, true);
+      }
       // The title the client's thread carried when a bridge last saw it, when the link names this run.
       const linked = linksIn(options.links, m.space);
       bind(session, row, m, linked.byThread.get(params.sessionId) === row.lifecycleUid ? linked.titles.get(params.sessionId) : undefined);
@@ -1035,7 +1080,7 @@ function historyHandlers(b: Bridge, offers: Offers) {
         void announce(session).catch(() => {});
         void reportUsage(session, m);
       });
-      return { configOptions: configOptions(session.offer, session.selection), models: modelState(session.offer, session.selection) };
+      return { configOptions: shownOptions(session, b.client), models: modelState(session.offer, session.selection) };
     },
     delete: async (params: DeleteSessionRequest) => {
       const session = sessions.get(params.sessionId);

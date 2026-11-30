@@ -1,5 +1,39 @@
 # @cotal-ai/connector-core
 
+## 0.188.0
+
+### Minor Changes
+
+- 0e30acb: Embedded chats can start and stop agents when their host supplies a separate manager-call bearer and enables the tools for that connection.
+- 8493b06: Check who is present and what is waiting without clearing your inbox using `cotal_overview`. Gateway hosts can also offer a presence-only overview without a conversation connection. `MeshAgent.overviewInbox()` returns the waiting messages and the held role request count without taking anything, and `InboxItem.previewText` holds only the text parts of a message that also carries structured parts or artifact handles.
+
+### Patch Changes
+
+- be11c00: A message that wakes `cotal_wait` from ChatGPT now ends with a line telling the model to tell the person now and not wait again in this turn. ChatGPT shows a reply, and in voice speaks it, only when the tool run ends, so a listening chat or voice session used to hold a message for a minute or more while it chained waits. It is now shown or spoken within seconds. Other clients get the same reply as before.
+- 86e8412: Route shared connector diagnostics to the private Codex host log after terminal handoff so they do not interrupt the TUI. Startup and headless diagnostics still go to stderr.
+- 826c8e6: Cotal chats get connection and roster instructions up front, and Codex still asks before sending messages or starting agents.
+- 724e103: Recover a pending workflow turn on reconnect when the previous pull reply was lost and its retry fell while the seat was offline. Idle seats with no pending pull still do not poll.
+
+## 0.187.0
+
+### Minor Changes
+
+- 0851133: Hosted MCP clients can choose a space when connecting if their gateway supports and approves connections to that space.
+
+### Patch Changes
+
+- e11880c: Agents can share bytes too large for a message. `cotal up --serve artifacts` has the delivery daemon serve a new endpoint, `artifacts` (a draft name), which stores the bytes an `artifact` part references and serves them to readers of the channel they were posted on. An agent uploads the bytes, posts a message referencing their digest, and confirms the attachment by that post's sequence, which the new `multicastWithAck` returns. Readers list a channel's artifacts and fetch them, and the client checks every fetched byte against the digest. Only agents minted with the new capability token `artifacts` can call it; no existing credential changes. An attachment lasts 14 days unless pinned, and the daemon removes bytes nothing attaches.
+  
+  The choice to serve is recorded, so a restart, repair or resume keeps serving. The store is left out of a backup and comes back empty after a restore, and a space delete removes it. `@cotal-ai/core` adds `putArtifact`, `fetchArtifact`, `listArtifacts`, `confirmAttach`, `pinArtifact` and `multicastWithAck`. See the [artifacts page](docs/artifacts.mdx) and SPEC §13.23.
+- fabffb4: A tool call can now carry a view on the payload rail: `cotal.view` on its `TOOL_CALL_ARGS` event gives its kind, title, file locations and edits, so a client can draw the call without knowing the harness. Core exports the closed `ToolView` type with `toolViewDefect` and `isToolView`, also from `@cotal-ai/core/agent-contract`, and `spec/cotal.schema.json` defines it. The emitter keeps a view only on the arguments it describes, drops one that fails the shape, drops every view before it cuts a payload that does not fit, and never publishes a view on the event channel, so an oversized view never stops a seat's events. `@cotal-ai/connector-core` also exports the builders a connector's mapper uses to make a view from one call's arguments.
+
+## 0.186.0
+
+### Patch Changes
+
+- 04c782f: Show asleep agents in rosters, explain why fresh prompts cannot reach them, and confirm that direct messages are stored without claiming delivery.
+- e03bb24: Keep new channel posts eligible to wake an agent after a wide join overflows its inbox.
+
 ## 0.185.4
 
 ### Patch Changes

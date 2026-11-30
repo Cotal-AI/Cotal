@@ -167,6 +167,7 @@ for (const state of ["prepared", "offline", "signed-in"] as const) {
   const run = sandbox();
   const store = join(run.home, ".cotal");
   const project = join(run.home, "project");
+  let expectedStderr = "";
   if (state === "prepared") {
     mkdirSync(project);
     const prepared = run(["space", "create", "prepared", "--root", project]);
@@ -185,18 +186,19 @@ for (const state of ["prepared", "offline", "signed-in"] as const) {
     writeFileSync(join(store, "idp-sessions.json"), JSON.stringify({
       ver: 1, sessions: { [idpUrl]: { sub, token: "smoke-session", expiresAt: Date.now() + 3_600_000 } },
     }), { mode: 0o600 });
-    // A fresh no-catalog result needs neither network access nor a real sign-in.
+    // An expired advertisement makes `ps` try discovery before resolving its target.
     writeFileSync(join(store, "space-catalogs.json"), JSON.stringify({
-      ver: 1, accounts: { [ownerKey]: { ownerKey, idpUrl, issuer, sub, advertised: true, advertisementCheckedAt: new Date().toISOString() } },
+      ver: 1, accounts: { [ownerKey]: { ownerKey, idpUrl, issuer, sub, advertised: true, advertisementCheckedAt: new Date(0).toISOString() } },
     }), { mode: 0o600 });
+    expectedStderr = `space catalog for ${idpUrl} failed: idp request to ${idpUrl}/token failed: fetch failed; its last snapshot stays in use, and this warning is not repeated while it keeps failing`;
   }
-  const selection = run(["use", "--json"]);
-  check(`${state}: there is no space selected`, selection.status === 0 && selection.envelope?.target === null, shown(selection));
   const refusal = run(["ps", "--json"]);
   const remedies = ["cotal", "cotal.cmd", "pnpm cotal"].map((cli) => generalTargetRemedy.replaceAll("`cotal ", `\`${cli} `));
   check(`${state}: ps keeps the general target refusal and startup advice`,
-    refusal.status === 2 && refusal.stderr === "" && refusal.envelope?.error?.code === "TARGET_NOT_FOUND" &&
+    refusal.status === 2 && refusal.stderr.trimEnd() === expectedStderr && refusal.envelope?.error?.code === "TARGET_NOT_FOUND" &&
       refusal.envelope.error.message === "no mesh running" && remedies.some((remedy) => remedy === refusal.envelope?.error?.remedy), shown(refusal));
+  const selection = run(["use", "--json"]);
+  check(`${state}: there is no space selected and no catalog warning`, selection.status === 0 && selection.envelope?.target === null && selection.stderr === "", shown(selection));
 }
 
 // ── ps and models: a home reached through a symlink is still no project ──────────────────────────

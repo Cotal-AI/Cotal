@@ -199,6 +199,19 @@ try {
     const { messages, last_seq } = (await jsm.streams.info(stream)).state;
     return { messages, last_seq };
   };
+  const chat = chatStream(space);
+  const withAcks = await state(chat);
+  try {
+    await jsm.streams.update(chat, { no_ack: true });
+    const refused = run(["send", "-c", "general", "do not store", "--space", space, "--json"]);
+    const after = await jsm.streams.info(chat);
+    check("send refuses before publication when the destination stream disables publish acknowledgements",
+      refused.status === 2 && refused.envelope?.error?.code === "UNSUPPORTED" &&
+      refused.envelope.error.message?.includes("no message was sent") === true && refused.envelope.error.remedy?.includes("no_ack: false") === true &&
+      after.config.no_ack === true && after.state.messages === withAcks.messages && after.state.last_seq === withAcks.last_seq, shown(refused));
+  } finally {
+    await jsm.streams.update(chat, { no_ack: false });
+  }
   for (const [label, flags] of [
     ["observer", ["--profile", "observer"]], ["admin", ["--profile", "admin"]],
     ["readonly", ["--allow-subscribe", "general", "--no-persona"]], ["poster", ["--allow-publish", "general", "--no-persona"]],

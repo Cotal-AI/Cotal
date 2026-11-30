@@ -175,6 +175,17 @@ syncBuiltinESMExports();\n`);
   check.equal(readFileSync(manifest, "utf8"), inventory);
 }
 try {
+  const help = run({}, ["update", "--help"]);
+  check.equal(help.status, 0, help.stderr);
+  check.match(help.stdout, /update \[--self \[--stop-agents\]\] \[--plain\]/);
+  check.match(help.stdout, /structured output for --check, --auto or --notify only/);
+  const json = run(offlineRegistry, ["update", "--self", "--json"]);
+  check.equal(json.status, 2, json.stderr);
+  check.equal(json.stderr, "");
+  const { outcome, error } = JSON.parse(json.stdout);
+  check.equal(outcome, "refused");
+  check.equal(error.code, "UNSUPPORTED");
+  check.match(error.message, /Use `--plain` for update progress/);
   const directories = [installed, join(installed, "dist"), join(prefix, "lib/node_modules"), join(prefix, "lib")];
   for (const paths of [directories, [join(prefix, "lib/node_modules")], [extensions], []]) {
     for (const path of paths) chmodSync(path, 0o500);
@@ -192,6 +203,10 @@ try {
     check.equal(readFileSync(join(installed, "package.json"), "utf8"), packageBefore);
     check.equal(existsSync(join(prefix, "lib/.cotal-generations")), false);
   }
+  const plain = run({ ...offlineRegistry, FORCE_COLOR: "1" }, ["update", "--self", "--plain"]);
+  check.equal(plain.status, 0, plain.stderr);
+  check.equal(plain.stdout.trim(), noChange);
+  check.equal(plain.stderr, "");
   checkManifestAccess();
   // The verified prefix is already live. Only a directory in the old rollback tree needs repair.
   const journal = join(connectorRoot, ".extensions-promotion.json");
