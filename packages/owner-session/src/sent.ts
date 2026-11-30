@@ -26,8 +26,9 @@ export interface SentItem {
   readonly state: SentState;
   /** When the reply named the id, epoch ms of this reader's clock. */
   readonly at: number;
-  /** A steer's key and the run it was for. */
-  readonly steer?: { readonly key: string; readonly run: SteerRun };
+  /** A steer's key, the run it was for, the process it went to (`pin`, the runtime whose steer lane
+   *  holds the key) and when it was first sent, epoch ms of this reader's clock. */
+  readonly steer?: { readonly key: string; readonly run: SteerRun; readonly pin?: { readonly uid: string; readonly runtimeId: string }; readonly sentAt?: number };
 }
 
 const FINAL = new Set(["started", "cancelled", "refused", "unknown", "lost"]);

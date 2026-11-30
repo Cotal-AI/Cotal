@@ -220,4 +220,44 @@ const list = (seq: number, options: unknown[], runtime = "rt1") => ({ supported:
   s.close();
 }
 
+// ── asking again with a key goes only where and while the agent holds it ──
+{
+  const seat = new FakeSeat({ steer: true });
+  let clock = 1_000;
+  const s = openSession(seat, { now: () => clock });
+  await settle();
+  seat.answers.set("steer", () => { throw new CallRefused("no reply in time", "unavailable", "unknown"); });
+  await outcomeOf(() => call(s, "steer", "steer me", RUN));
+  const key = ((s.state().sent as unknown as Any[]).find((i) => i.kind === "steer")?.steer as Any | undefined)?.key as string;
+  // The agent restarts: presence now shows another runtime.
+  seat.setPresence({ ...seat.presenceNow!, runtime: { id: "rt2" } } as SeatPresence);
+  await settle();
+  seat.answers.set("steer", () => ({ id: "n".repeat(26), delivered: "running-turn" }));
+  const before = seat.count("steer");
+  const elsewhere = await outcomeOf(() => call(s, "steer", "steer me", RUN, key));
+  const forKey = (s.state().sent as unknown as Any[]).filter((i) => (i.steer as Any | undefined)?.key === key);
+  check("asking again with a key after the agent restarted is refused, not sent to the new run", elsewhere instanceof Error && seat.count("steer") === before, { elsewhere: String(elsewhere), sent: seat.count("steer") - before });
+  check("...and the key keeps its one row", forKey.length === 1, forKey);
+  s.close();
+}
+{
+  const seat = new FakeSeat({ steer: true });
+  let clock = 1_000;
+  const s = openSession(seat, { now: () => clock });
+  await settle();
+  seat.answers.set("steer", () => { throw new CallRefused("no reply in time", "unavailable", "unknown"); });
+  await outcomeOf(() => call(s, "steer", "steer me", RUN));
+  const key = ((s.state().sent as unknown as Any[]).find((i) => i.kind === "steer")?.steer as Any | undefined)?.key as string;
+  seat.answers.set("steer", () => ({ id: "n".repeat(26), delivered: "running-turn" }));
+  clock += 61_000;
+  const before = seat.count("steer");
+  const late = await outcomeOf(() => call(s, "steer", "steer me", RUN, key));
+  check("asking again with a key more than 60 s after the steer was sent is refused, not sent", late instanceof Error && seat.count("steer") === before, { late: String(late), sent: seat.count("steer") - before });
+  clock -= 30_000;
+  const inTime = await outcomeOf(() => call(s, "steer", "steer me", RUN, key));
+  const retry = seat.calls.filter((c) => c.command === "steer").at(-1);
+  check("within 60 s on the same run it is sent, to the process the steer first went to (control)", inTime === "resolved" && retry?.pin?.runtimeId === "rt1" && retry.args.key === key, { inTime: String(inTime), retry });
+  s.close();
+}
+
 finish();

@@ -24,7 +24,7 @@ import { OptionList, type OptionsOutput, type SessionOption, type SetOptionOutpu
 import { PromptList, promptRefusal, promptStateDefect } from "./prompts.js";
 import { SentTracker, type SentItem, type SentKind } from "./sent.js";
 import { SentList, type SentDetail, type SentRow } from "./sent-list.js";
-import { STEER_STATE_DETAIL, steerKey, steerState, type SteerRun } from "./steer.js";
+import { STEER_KEY_HELD_MS, STEER_STATE_DETAIL, steerKey, steerState, type SteerRun } from "./steer.js";
 import { CallRefused, type ProcessPin, type SeatPresence, type SessionTransport } from "./transport.js";
 
 /** What the seat serves now, from its presence. All false while it serves no `agent` endpoint. */
@@ -310,10 +310,24 @@ export class OwnerSession {
    *  `key` is made here for a new steer. Pass an earlier steer item's `steer.key`, with its text and
    *  run, to ask what became of it: the agent hands nothing over again and answers what it answered
    *  first. A refusal that carries the steer's own state records that state on the item and rejects.
-   *  One the seat may have taken with no state given stays in `sent` as `lost`, under its key. */
+   *  One the seat may have taken with no state given stays in `sent` as `lost`, under its key.
+   *
+   *  Asking again goes to the process the steer first went to, and only within
+   *  {@link STEER_KEY_HELD_MS} of when it was first sent. The agent keeps a key per runtime and for a
+   *  bounded time, so the same key sent to a later run of the agent, or after the key is gone, is a
+   *  new steer: the session refuses it instead of handing the words over a second time. */
   async steer(text: string, run: SteerRun, key: string = steerKey()): Promise<SentItem> {
-    const pin = this.need("steer", "steering its turn");
-    const steer = { key, run: { threadId: run.threadId, runId: run.runId } };
+    const current = this.need("steer", "steering its turn");
+    const held = this.tracker.byKey(key)?.steer;
+    // Asking again with a key the session holds goes to the process that holds the key, and only
+    // while it holds it: the agent keeps a key per runtime and for a bounded time, and anywhere else
+    // the same key is a new steer that would hand the words over a second time.
+    if (held?.pin && (held.pin.runtimeId !== current.runtimeId || held.pin.uid !== current.uid))
+      throw new Error(`the steer under this key went to another run of the agent, which no longer answers for it; it is not sent again`);
+    if (held?.sentAt !== undefined && this.now() - held.sentAt > STEER_KEY_HELD_MS)
+      throw new Error(`the agent no longer holds this steer's key, so asking again could hand the words over twice; it is not sent again`);
+    const pin = held?.pin ?? current;
+    const steer = { key, run: { threadId: run.threadId, runId: run.runId }, pin: { uid: pin.uid, runtimeId: pin.runtimeId }, sentAt: held?.sentAt ?? this.now() };
     let data: unknown;
     try {
       data = await this.call<unknown>(AGENT_CMD_STEER, { text, run: steer.run, key }, pin);
