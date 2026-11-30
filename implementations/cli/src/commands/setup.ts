@@ -64,7 +64,7 @@ import { resolveNatsServer } from "../lib/nats-bin.js";
 import { isOnboarded, markOnboarded } from "../lib/onboard.js";
 import { seedDefaultPersona } from "../lib/default-persona.js";
 import { shellWord } from "../lib/endpoint-errors.js";
-import { connectorArgv, cotalOnPath, displayCmd, displayRemedy, isNpx, isPnpmDlx, selfArgv } from "../lib/self-exec.js";
+import { applyServiceHiddenApplication, connectorArgv, cotalOnPath, displayCmd, displayRemedy, isNpx, isPnpmDlx, selfArgv } from "../lib/self-exec.js";
 import { addExtension, ExtensionAddInterrupted, exitOnInterruptedAdd } from "./ext.js";
 import { canPrompt } from "./meshes-wizard.js";
 import { setupHarnessRemedy, setupProviderAvailable } from "./setup-harness-readiness.js";
@@ -997,7 +997,7 @@ function setupView(r: SetupResult, connectionRefused = false): Report {
     ["destination", r.destination],
     ["project", r.project],
     ["space", `${r.space} · ${SPACE_STATE[r.spaceState]}`],
-    ["application", application],
+    ["application", applyServiceHiddenApplication(r.destination !== "local" && r.harness.missing.length === 0 && !r.harness.unavailable && !r.harness.failed, r.harness.name, application)],
     ...r.runtimes.filter((x) => x.selected || x.state !== "left-out").map((x): [string, Cell] => ["runtime", runtimeCell(x)]),
     ...(leftOut.length === 0 ? [] : [["not set up", leftOut.join(", ")] as [string, Cell]]),
     ...r.actions.map((a): [string, Cell] => ["ran", `${a.title}${a.detail ? ` · ${a.detail}` : ""}`]),

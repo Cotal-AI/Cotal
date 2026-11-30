@@ -1406,17 +1406,12 @@ export function workflowArguments(args: ParsedArgs): { values: RunValues; verb: 
     try { assertLifecycleToken(values.on, "instanceId"); }
     catch { usage("--on requires a full Manager instance ID", managerPinRemedy(values)); }
   }
-  // A local drive, a revoke and a check print text only. Name the manager's form where one takes the
-  // flag, and the same command without it where none does.
+  // Local drives, revocation and checks print text only. A hosted drive could change the endpoint,
+  // the start's channel ceiling or the resume's source, so keep the retry on the original command.
   if ((values.json || values.plain) && values.local && !["ps", "journal", "answer", "amend"].includes(verb)) {
     const flag = values.json ? "--json" : "--plain";
-    if (verb === "start" || verb === "resume") {
-      const localRetry = `remove ${flag} from the original command to keep driving it locally`;
-      const pins = (["space", "server", "creds", "timeout"] as const).map((key) => retryFlag(key, values[key])).join("");
-      const hosted = `cotal run ${verb === "start" ? `start${retryFlag("file", values.file)}` : `resume ${a}`} ${flag}${pins}`;
-      usage(`run ${raw} --local prints no ${flag} output`, values.server !== undefined && brokerAddressForDisplay(values.server) !== values.server
-        ? localRetry : `${localRetry}, or ${raw} it on the manager with ${codeSpan(hosted)}`);
-    }
+    if (verb === "start" || verb === "resume")
+      usage(`run ${raw} --local prints no ${flag} output`, `remove ${flag} from the original command to keep driving it locally`);
     if (verb === "revoke" || (verb === "migrate" && values.server !== undefined && brokerAddressForDisplay(values.server) !== oneLine(values.server)))
       usage(`run ${raw} prints no ${flag} output`, `remove ${flag} from the original command and rerun it`);
     const flags = (["file", "space", "server", "creds", "endpoint"] as const).map((key) => retryFlag(key, values[key])).join("") + (args.values.local === true ? " --local" : "");

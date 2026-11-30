@@ -1059,6 +1059,23 @@ try {
       const operations = readFileSync(context.calls, "utf8").trim().split("\n").map((line) => (JSON.parse(line) as { operation: string }).operation);
       check(`N7 ${available ? "ready" : "missing loginctl"} performs only prerequisite reads`, JSON.stringify(operations) === JSON.stringify(available ? ["directory-read", "linger-read", "directory-read", "linger-read"] : ["directory-read", "directory-read"]), operations);
       if (available) {
+        const beforeFlags = readFileSync(context.calls, "utf8");
+        const preview = (nodeOptions: string[]) => {
+          const child = spawnSync(process.execPath, [...nodeOptions, cli, "daemon", "install", "--daemon-home", daemonHome, "--dry-run", "--json"],
+            { cwd: dir, env, encoding: "utf8", timeout: 30_000 });
+          const doc = JSON.parse(child.stdout) as { error?: { code?: string; message?: string; remedy?: string }; result?: { state?: string } };
+          return { status: child.status, doc, containsValue: child.stdout.includes("cotal-smoke-condition") };
+        };
+        const split = preview(["--conditions", "cotal-smoke-condition"]);
+        check("N7 split Node option refusal explains how to run the same daemon install", split.status === 2 && split.doc.error?.code === "UNSUPPORTED"
+          && split.doc.error.message?.includes("--name=value") === true && /original command.*installed.*--name=value/.test(split.doc.error.remedy ?? "")
+          && !split.containsValue, split);
+        const joined = preview(["--conditions=cotal-smoke-condition"]);
+        check("N7 supported Node option spelling reaches the same dry-run plan", joined.status === 0 && joined.doc.result?.state === "would-install", joined);
+        const readsAfterFlags = readFileSync(context.calls, "utf8").slice(beforeFlags.length).trim().split("\n");
+        check("N7 Node option previews only read native state and leave no unit or receipt", readsAfterFlags.length > 0
+          && readsAfterFlags.every(line => ["directory-read", "linger-read"].includes(JSON.parse(line).operation))
+          && !existsSync(join(context.config, "systemd")) && !existsSync(join(daemonHome, "service-unit.json")), readsAfterFlags);
         renameSync(daemonHome, join(dir, "saved-daemon-home"));
         const before = readFileSync(context.calls, "utf8");
         for (const [verb, flags, message] of [

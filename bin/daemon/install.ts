@@ -157,7 +157,11 @@ export function daemonServeArgv(daemonHome: string | undefined): string[] {
   const entry = cli.at(-1);
   if (cli.length < 2 || entry === undefined) throw new CommandFailure("refused", "UNSUPPORTED", "the daemon unit needs this CLI's durable Node and entry paths; a transient loader was not pinned");
   if (!isAbsolute(cli[0]!) || !isAbsolute(entry)) throw new CommandFailure("refused", "UNSUPPORTED", "the daemon unit needs absolute Node and entry paths");
-  if (!cli.slice(1, -1).every((flag) => /^--[A-Za-z][A-Za-z0-9-]*(?:=[^\s"]*)?$/.test(flag))) throw new CommandFailure("refused", "UNSUPPORTED", "the daemon unit pins only Node flags between its executable and its entry");
+  if (!cli.slice(1, -1).every((flag) => /^--[A-Za-z][A-Za-z0-9-]*(?:=[^\s"]*)?$/.test(flag))) {
+    throw new CommandFailure("refused", "UNSUPPORTED", "the daemon unit requires long Node options in --name or --name=value form, with no whitespace or double quotes in values", {
+      remedy: "rerun the original command and Cotal options using the installed `cotal` executable directly. If the service needs a Node option with a value, use its `--name=value` form if Node supports it",
+    });
+  }
   if (process.platform === "win32" && existsSync(join(dirname(dirname(entry)), "desktop-runtime.json"))) {
     const launcher = join(dirname(cli[0]!), "cotal-desktop.exe");
     if (!existsSync(launcher)) throw new CommandFailure("refused", "UNSUPPORTED", "the packaged desktop daemon launcher is missing; no console-program task was substituted");

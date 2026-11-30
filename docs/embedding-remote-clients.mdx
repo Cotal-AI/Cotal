@@ -82,6 +82,12 @@ messages, role requests and @mentions always, other channel traffic only in `ope
 messages, such as quiet channel posts, don't wake a wait. With no wake, the wait returns after
 `options.waitSeconds`, which defaults to `GATEWAY_WAIT_SECONDS` (50). If pull-only messages are
 buffered at timeout, the reply directs the client to `cotal_inbox` without returning those messages.
+A message that wakes a wait called from ChatGPT, which names every tool call's conversation in
+`_meta["openai/session"]`, ends with `WAIT_REPORT_NOW`: a line telling the model to tell the person
+now and not to wait again in this turn. ChatGPT shows a reply, and in voice speaks it, only when the
+model's tool run ends, and a model asked to keep listening chains waits for a minute or more first.
+With the line, the message is shown or spoken within seconds, and the person asks again to keep
+listening.
 When the connection cannot hear from the broker, the timeout opens with the warning `cotal_inbox`
 gives. Keep `waitSeconds` under
 every proxy and client timeout in front of the service. The reply is one JSON body, so nothing is

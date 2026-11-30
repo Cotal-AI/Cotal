@@ -349,7 +349,8 @@ if (process.argv.includes("--account-custody-repro")) {
 }
 let accountDesired = false;
 let accountRevision = 1;
-let accountRegistration: { managers?: { spaceId: string; instanceId: string }[]; managerStartFailures?: unknown } | undefined;
+let accountRepairPlan = false;
+let accountRegistration: { managers?: { spaceId: string; instanceId: string }[]; managerStartFailures?: unknown; repair?: import("../daemon/cloud-repair.js").RepairAck } | undefined;
 let probeHeartbeats: unknown[] = [];
 let accountPolls = 0;
 let accountBindingRevision = 1;
@@ -456,7 +457,7 @@ const idp = createHttpServer(async (req: IncomingMessage, res: ServerResponse) =
       return aliasRow;
     }) : [];
     res.setHeader("etag", JSON.stringify(accountRevision));
-    res.end(JSON.stringify({ v: 1, machineId, revision: accountRevision, account: process.argv.includes("--account-custody-repro") ? { ...(snapshot.account as object), idpUrl: `http://${req.headers.host}/api/auth`, ...custodySubject(req.headers.host) } : snapshot.account, spaces, bindingRevisions: Object.fromEntries(spaces.map(row => [row.id, accountBindingRevision])) })); return;
+    res.end(JSON.stringify({ v: 1, machineId, revision: accountRevision, account: process.argv.includes("--account-custody-repro") ? { ...(snapshot.account as object), idpUrl: `http://${req.headers.host}/api/auth`, ...custodySubject(req.headers.host) } : snapshot.account, spaces, bindingRevisions: Object.fromEntries(spaces.map(row => [row.id, accountBindingRevision])), ...(accountRepairPlan ? { repair: { request: "plan", revision: 1 } } : {}) })); return;
   }
   if (req.url === "/catalog" && catalogUnavailable) { res.writeHead(503); return void res.end("{}"); }
   if (req.url === "/catalog" && catalog) return void res.end(JSON.stringify(process.argv.includes("--account-custody-repro") ? { ...(catalog as object), account: { ...(catalog as { account: object }).account, idpUrl: `http://${req.headers.host}/api/auth`, ...custodySubject(req.headers.host) } } : catalog));
@@ -2811,7 +2812,6 @@ process.stdin.once('data', () => {
           if (startupFailureRepro) {
             const seed = join(root, "config", "cotal", "seed");
             const stamp = join(seed, "stamp.json"), cursor = join(seed, "reconcile.cursor.json");
-            const stampBytes = readFileSync(stamp);
             const privateDetail = "/Users/fixture-private-account/.config/cotal/seed/store/999.0.0/claude";
             const catalogFolder = join(home, "catalog");
             const spaceId = "assigned-space-id";
@@ -2870,8 +2870,23 @@ process.stdin.once('data', () => {
               assert.deepEqual(accountRegistration?.managers, [], "the heartbeat still has the existing Managers inventory");
               check(`account heartbeat reports ${startupCause} without local diagnostics`, true);
               if (startupCause === "connector-setup-failed") {
-                rmSync(cursor);
-                writeFileSync(stamp, stampBytes, { mode: 0o600 });
+                const repair = await cli("repair");
+                const plan = repair.doc.result as import("../daemon/repair.js").RepairPlan | undefined;
+                assert.ok(repair.code === 0 && plan, JSON.stringify(repair));
+                check("a refused first start offers connector repair and names the space to start",
+                  plan.steps.find(step => step.step === "connectors")?.outcome === "fix"
+                  && plan.steps.some(step => step.step === "spaces" && step.outcome === "fix" && step.spaces?.join() === ON), repair);
+                accountRepairPlan = true;
+                await poll(() => accountRegistration?.repair?.state === "planned", "the account receives a repair plan", 25_000);
+                const accountSteps = accountRegistration?.repair?.steps ?? [];
+                check("account Repair names the space and asks for connector repair on this computer",
+                  accountSteps.some(step => step.step === "connectors" && step.outcome === "needs-you")
+                  && accountSteps.some(step => step.step === "spaces" && step.outcome === "fix" && step.spaces?.join() === spaceId), accountSteps);
+                const applied = await cli("repair", "--apply", plan.digest);
+                const result = applied.doc.result as import("../daemon/repair.js").RepairResult | undefined;
+                check("applying Repair clears the failed connector seed", applied.code === 0 && !existsSync(cursor)
+                  && result?.steps.some(step => step.step === "connectors" && step.changed !== undefined) === true,
+                  { code: applied.code, steps: result?.steps.map(({ step, outcome, changed }) => ({ step, outcome, changed })), err: applied.err });
                 await poll(() => accountRegistration?.managers?.some(row => row.spaceId === spaceId) === true, "running daemon reports answering Manager after seed is repaired", 45_000);
                 assert.deepEqual(accountRegistration?.managerStartFailures, []);
                 check("the same daemon clears the failure when the Manager starts", true);
@@ -2881,6 +2896,7 @@ process.stdin.once('data', () => {
                 check("turning off the desired space clears its reported failure", true);
               }
             } finally {
+              accountRepairPlan = false;
               if (startupCause === "folder-protection") chmodSync(catalogFolder, 0o700);
               if (startupCause === "sign-in-required") idpRevoked = false;
               console.log("  account heartbeat", JSON.stringify({ managers: accountRegistration?.managers, managerStartFailures: accountRegistration?.managerStartFailures }));
@@ -4703,12 +4719,16 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
           check("HM002 default spawn joins after setup alone", code === 0 && JSON.parse(out).result?.readiness === "joined", { code, out, err });
           if (process.argv.includes("--hosted-stopped-repro")) {
             const observed = (await cli("status", "--space", ON)).doc.result?.managers?.[0];
-            await cli("service-disconnect", "--space", ON);
+            const disconnected = await cli("service-disconnect", "--space", ON);
+            check("HM006 explicit disconnect withdraws hosting", observed?.hostingIntent === true && disconnected.code === 0 && disconnected.doc.result?.state === "disconnected", disconnected);
             const stopped = (await cli("status", "--space", ON)).doc.result?.managers?.[0];
             const refused = await plainCommand("service-status", "--space", ON);
             console.log("  HM006 stopped observation", JSON.stringify({ observed, stopped, refused }));
             check("HM006 stopped status retains instance and last observation", stopped?.state === "stopped" && stopped?.instanceId === observed?.instanceId && stopped?.observedAt === observed?.observedAt, stopped);
-            check("HM006 stopped service-status names setup remedy", refused.code !== 0 && refused.err.includes(`cotal daemon setup --space ${ON}`), refused);
+            check("HM006 stopped Manager status names setup without retaining hosting intent", stopped?.hostingIntent === false && !stopped.pid && stopped.next?.includes(`cotal daemon setup --space ${ON}`), stopped);
+            check("HM006 service-status reports the withdrawn machine registration", refused.code === 2 && refused.out === ""
+              && refused.err.includes("TARGET_NOT_FOUND") && refused.err.includes("NOT_REQUESTED")
+              && ["cotal", "pnpm cotal"].some(launcher => refused.err.includes(`\`${launcher} daemon register --space ${ON}\``)), refused);
             return;
           }
           if (process.argv.includes("--hosted-health-repro")) {
