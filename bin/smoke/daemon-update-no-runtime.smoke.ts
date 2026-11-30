@@ -2,13 +2,14 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { skipSuite } from "@cotal-ai/smoke-kit";
+import { openTelemetryIntake } from "../../implementations/cli/smoke/_telemetry-intake.js";
 
 if (process.platform !== "linux") skipSuite("daemon receipt without runtime: Linux runtime discovery only");
 const repo = join(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -24,6 +25,7 @@ const registry = createServer((request, response) => {
   response.end(JSON.stringify({ name: "cotal-ai", "dist-tags": { latest: version }, versions: { [version]: { name: "cotal-ai", version } } }));
 });
 await new Promise<void>(resolve => registry.listen(0, "127.0.0.1", resolve));
+const intake = await openTelemetryIntake();
 try {
   for (const kind of ["present", "dangling", "absent", "runtime", "unsafe-runtime"] as const) {
     const directory = join(root, kind);
@@ -74,7 +76,11 @@ console.log(${JSON.stringify(`XDG_CONFIG_HOME=${join(directory, "config")}`)});\
     if (managesUnit) {
       env.PATH = `${native}:${env.PATH}`;
       env.NODE_OPTIONS = `--import=${pathToFileURL(preload).href}`;
+      env.COTAL_TELEMETRY = "regular";
+      env.COTAL_TELEMETRY_URL = intake.url;
+      delete env.DO_NOT_TRACK;
     }
+    const before = intake.received.length;
     const child = spawn(process.execPath, managesUnit ? [entry, "update"] : ["--import", join(repo, "node_modules/tsx/dist/loader.mjs"), join(repo, "bin/cotal.ts"), "update", "--self"], { cwd: directory, env, stdio: ["ignore", "pipe", "pipe"] });
     let output = "";
     child.stdout.on("data", chunk => output += String(chunk));
@@ -83,15 +89,29 @@ console.log(${JSON.stringify(`XDG_CONFIG_HOME=${join(directory, "config")}`)});\
     let code: number | null;
     try { code = await new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("exit", resolve); }); }
     finally { clearTimeout(timer); }
+    const events = intake.received.slice(before).filter(event => event.event === "command");
     if (kind === "runtime") {
       assert.equal(code, 0, output);
       assert.doesNotMatch(output, /installed daemon preflight/);
       assert.match(output, /connector integrations refreshed/);
       assert.equal(readFileSync(calls, "utf8"), `${runtime}\n`);
+      assert.equal(events.length, 1);
+      assert(events[0]?.command === "update" && events[0].outcome === "ok" && events[0].errorCode === null);
     } else if (kind === "unsafe-runtime") {
       assert.equal(code, 1, output);
-      assert.match(output, /has mode 0755, not 0700/);
+      assert.match(output, /running manager continuity check:.*has mode 0755, not 0700/);
       assert.equal(existsSync(calls), false);
+      assert.equal(statSync(privateRuntime).mode & 0o777, 0o755);
+      assert.doesNotMatch(output, reconciliationHeading);
+      assert.equal(events.length, 1);
+      const [event] = events;
+      assert(event?.command === "update" && event.exitCode === 1);
+      assert.equal(event.errorStack, null);
+      assert(!JSON.stringify(event).includes(directory) && !JSON.stringify(event).includes("has mode 0755"));
+      assert.equal(event.errorCode, "PERMISSION_DENIED", "unsafe daemon runtime continuity classification");
+      assert.equal(event.outcome, "refused");
+      assert.equal(event.errorMessage, "the Manager continuity check stopped the update");
+      console.log("DAEMON CONTINUITY TELEMETRY: classified the refusal without private details");
     } else if (kind !== "absent") {
       assert.equal(code, 2, output);
       assert.match(output, /the recorded daemon service receipt could not be verified/);
@@ -112,6 +132,7 @@ console.log(${JSON.stringify(`XDG_CONFIG_HOME=${join(directory, "config")}`)});\
   }
   await bootstrapGuards();
 } finally {
+  await new Promise<void>(resolve => intake.server.close(() => resolve()));
   await new Promise<void>((resolve, reject) => registry.close(error => error ? reject(error) : resolve()));
   rmSync(root, { recursive: true, force: true });
 }
