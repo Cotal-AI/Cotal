@@ -31,14 +31,9 @@ function withHostedStatus<T>(space: string, instanceId: string, run: (read: (tim
   });
 }
 
-export async function hostedLaunchesIdle(space: string, instanceId: string): Promise<boolean> {
-  const status = await withHostedStatus(space, instanceId, read => read(3_000));
-  return status.instanceId === instanceId && status.agentCount === 0 && status.stopImpact?.reservedLaunches === 0;
-}
-
-export function readSettledHostedStatus(paths: DaemonPaths, space: string, instanceId: string, retry: "update" | "update --self", report: (line: string) => void, deadline?: number): Promise<LaunchStatus> {
+export function readSettledHostedStatus(paths: DaemonPaths, space: string, instanceId: string, retry: "update" | "update --self", report: (line: string) => void, deadline?: number, deferOnReservation = false): Promise<LaunchStatus> {
   return withHostedStatus(space, instanceId, read => waitForHostedLaunches(space, instanceId, read,
-    timeoutMs => inspectHostedLaunches(paths, space, instanceId, timeoutMs), retry, report, undefined, deadline));
+    timeoutMs => inspectHostedLaunches(paths, space, instanceId, timeoutMs), retry, report, undefined, deadline, deferOnReservation));
 }
 
 /** Wait for reservations, never for steady-state seats. A later restart still needs its own fence. */
@@ -48,6 +43,7 @@ export async function waitForHostedLaunches(
   retry: "update" | "update --self", report: (line: string) => void,
   clock = { now: () => performance.now(), sleep: (ms: number) => delay(ms) },
   outerDeadline = Infinity,
+  deferOnReservation = false,
 ): Promise<LaunchStatus> {
   const deadline = Math.min(outerDeadline, clock.now() + ORDINARY_LAUNCH_WAIT_MS);
   let heldDeadline = deadline;
@@ -81,10 +77,10 @@ export async function waitForHostedLaunches(
       pendingObserved = true;
     }
     if (privateSupported && remaining() > 0) {
-      try { launches = await inspect(Math.min(3_000, remaining())); }
+      try { launches = await inspect(Math.min(deferOnReservation ? 500 : 3_000, remaining())); }
       catch (error) {
         // A reply that misses the deadline cannot invalidate the last pending observation.
-        if (remaining() <= 0) throw timedOut();
+        if (deferOnReservation || remaining() <= 0) throw timedOut();
         throw error;
       }
       privateSupported = launches !== undefined;
@@ -92,8 +88,9 @@ export async function waitForHostedLaunches(
         ? Math.min(heldDeadline, clock.now() + HELD_LAUNCH_WAIT_MS) : deadline;
       // The private observation is newer than the public status. Re-read the status for the
       // settled seat inventory rather than admitting from an older snapshot.
-      if (launches?.reserved === 0) { pendingObserved = false; continue; }
+      if (!deferOnReservation && launches?.reserved === 0) { pendingObserved = false; continue; }
     }
+    if (deferOnReservation) throw timedOut();
     if (!reported) {
       report(launches?.held ? `Waiting for a held hosted PTY launch to settle in space ${space}.` : `Waiting for a hosted spawn to settle in space ${space}.`);
       reported = true;

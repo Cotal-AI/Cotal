@@ -8,7 +8,7 @@ import { excludeLifetime } from "./lifetime.js";
 
 function retryable(error: unknown): boolean {
   if (isCommandFailure(error)) return error.native?.code === "SEATS_ACTIVE" ||
-    error.native?.code === "MANAGER_UNAVAILABLE" && /hosted Manager (?:did not confirm the generation request|still holds seats or cannot confirm an idle preservation fence)/.test(error.message);
+    error.native?.code === "MANAGER_UNAVAILABLE" && /hosted Manager (?:did not confirm the generation request|still holds seats or cannot confirm an idle preservation fence)|a previous Manager's shared PTY unit has not stopped/.test(error.message);
   return false;
 }
 

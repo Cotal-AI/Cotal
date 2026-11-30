@@ -14,4 +14,6 @@ Updates wait for hosted launches to settle and name any PTY launch still held at
 
 A released updater can finish installing while a hosted launch is pending, leaving daemon activation until the launch and its agents finish.
 
+An ordinary command may restart the idle background service to activate a deferred release and prints a notice before doing so.
+
 At the launch deadline, plain `cotal update` prints why it deferred and exits successfully without installing packages or restarting the background service.

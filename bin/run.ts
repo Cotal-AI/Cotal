@@ -92,7 +92,7 @@ async function resumeDeferredActivation(word: string): Promise<void> {
 await runCli(registry, argv, {
   extensions: !desktopBridge && commandWord(argv) !== "docs",
   async beforeCommand(word, args) {
-    // An ordinary command remains usable if activation cannot be confirmed.
+    // The activation attempt reports its own failures once it tells the user it is starting.
     if (args.values["dry-run"] !== true && args.values["daemon-home"] === undefined)
       await resumeDeferredActivation(word).catch(() => {});
   },

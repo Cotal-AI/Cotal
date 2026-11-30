@@ -20,7 +20,8 @@ import { installedDaemonIdentity, preflightInstalledDaemon, reconcileMissingShel
 import { currentParentWaits } from "../daemon/update-entry.js";
 import { daemonManagerRoot } from "../daemon/manager.js";
 import { executeUpdate, update, updateRuntime, type UpdateRuntime } from "@cotal-ai/cli/update";
-import { processStatFields, processStartToken } from "@cotal-ai/seat";
+import { bootToken, processStatFields, processStartToken, sharedPtyInstallation, sharedPtyLineage } from "@cotal-ai/seat";
+import { prepareRestoreFence } from "../daemon/update-restore-fence.js";
 
 const counted = countedAssert(strictAssert);
 const assert: typeof strictAssert = counted.assert as typeof strictAssert;
@@ -34,11 +35,11 @@ async function proveLaunchSettlementPolicy(): Promise<void> {
     assert.equal(validHostedLaunches(invalid), false);
   const observation = (reserved: number, instanceId = "original") => ({ instanceId, agentCount: 7, stopImpact: { reservedLaunches: reserved } });
   const ordinary = { reserved: 1, held: 0, names: [] };
-  const fixture = (read: (elapsed: number) => ReturnType<typeof observation>, inspect: (elapsed: number) => HostedLaunches | undefined, deadline?: number, start = 0) => {
+  const fixture = (read: (elapsed: number) => ReturnType<typeof observation>, inspect: (elapsed: number) => HostedLaunches | undefined, deadline?: number, start = 0, deferOnReservation = false) => {
     let elapsed = start, inspections = 0;
     const lines: string[] = [];
     const run = () => waitForHostedLaunches("example", "original", async () => read(elapsed), async () => { inspections++; return inspect(elapsed); },
-      "update --self", line => lines.push(line), { now: () => elapsed, sleep: async ms => { elapsed += ms; } }, deadline);
+      "update --self", line => lines.push(line), { now: () => elapsed, sleep: async ms => { elapsed += ms; } }, deadline, deferOnReservation);
     return { run, lines, elapsed: () => elapsed, inspections: () => inspections };
   };
   const idle = fixture(() => observation(0), () => { throw new Error("settled seats must not trigger launch inspection"); });
@@ -80,11 +81,11 @@ async function proveLaunchSettlementPolicy(): Promise<void> {
   await assert.rejects(replaced.run, /identity changed/);
   assert.equal(replaced.inspections(), 1, "do not consult holds after a Manager identity change");
 
-  const legacy = fixture(t => observation(t < 121_000 ? 1 : 0), () => undefined, stagedLaunchDeadline({}, 0), 15_000);
+  const legacy = fixture(t => observation(t < 121_000 ? 1 : 0), () => undefined, stagedLaunchDeadline({}, 0), 15_000, true);
   const deferred = await legacy.run().catch(stagedCustodyDeferral);
   assert.deepEqual(deferred, { disposition: "deferred", occupied: null, hostedSpaces: [], reason: "a hosted spawn is still in progress; run `cotal update` after it settles and its agents finish" });
-  assert.equal(legacy.elapsed(), 80_000, "legacy budget includes earlier custody checks and leaves 40 seconds of the released watchdog");
-  assert.equal(legacy.lines.length, 1);
+  assert.equal(legacy.elapsed(), 15_000, "a released caller does not wait once a reservation is observed");
+  assert.equal(legacy.lines.length, 0);
   const modern = fixture(t => observation(t < 175_000 ? 1 : 0), () => undefined, stagedLaunchDeadline({ supportsExtendedLaunchWait: true }, 0), 15_000);
   assert.equal((await modern.run()).agentCount, 7);
   assert.equal(modern.elapsed(), 175_000, "an opted-in caller waits beyond the released watchdog");
@@ -215,7 +216,7 @@ if (process.platform === "linux") {
         if (!['update_during_spawn', 'update_staged_spawn'].includes(name)) return;
         const path = ${JSON.stringify(directory)} + '/' + name;
         writeFileSync(path + '.entered', 'entered');
-        const deadline = Date.now() + 30_000;
+        const deadline = Date.now() + 50_000;
         while (!existsSync(path + '.release')) {
           if (Date.now() >= deadline) throw new Error('enrollment fixture was not released');
           await new Promise(resolve => setTimeout(resolve, 20));
@@ -271,6 +272,7 @@ if (process.platform === "linux") {
       const ctx = { start, daemon: () => daemon!, paths, space, entry, project, home, env };
       if (!("instanceId" in before) || !before.instanceId) throw new Error("the hosted fixture has no Manager instance");
       const instanceId = before.instanceId;
+      await proveRestoreWaitsForSharedPredecessor(ctx);
       await withPublicUpdateFixture(ctx, version, async run => {
         await proveUpdateDuringSpawn(ctx, instanceId, directory, run);
         await proveStagedPreinstallDuringSpawn(ctx, instanceId, directory, run);
@@ -476,7 +478,8 @@ function stagedLaunchCheck(ctx: HostedPtyProof, directory: string) {
   writeFileSync(receipt, JSON.stringify({ v: 1, unit, unitPath, unitSha256: createHash("sha256").update(source).digest("hex"), installedAt: new Date().toISOString() }), { mode: 0o600, flag: "wx" });
   const request = { v: 1, nonce: "e".repeat(32), installedEntry: ctx.entry, daemonArgv, flags: { space: ctx.space } };
   return {
-    start: () => spawnProof(ctx, join(dirname(ctx.entry), "execution-preinstall.js"), [JSON.stringify(request)], { ...ctx.env, PATH: `${native}:${ctx.env.PATH}` }),
+    start: (extended = false) => spawnProof(ctx, join(dirname(ctx.entry), "execution-preinstall.js"),
+      [JSON.stringify(extended ? { ...request, supportsExtendedLaunchWait: true } : request)], { ...ctx.env, PATH: `${native}:${ctx.env.PATH}` }, extended ? 60_000 : 10_000),
     close: () => rmSync(receipt),
   };
 }
@@ -485,11 +488,21 @@ async function proveStagedPreinstallDuringSpawn(ctx: HostedPtyProof, manager: st
   const name = "update_staged_spawn", entered = join(directory, `${name}.entered`), release = join(directory, `${name}.release`);
   const hook = stagedLaunchCheck(ctx, directory);
   const launch = run(["spawn", "--agent", "shared-pty-smoke", "--name", name, "--space", ctx.space, "--on", manager, "--detach", "--no-events"]);
-  let stage: PublicCommand | undefined;
+  let stage: PublicCommand | undefined, released: PublicCommand | undefined;
   try {
     for (let i = 0; i < 100 && !existsSync(entered) && launch.child.exitCode === null; i++) await briefly();
     assert.ok(existsSync(entered), launch.text());
-    stage = hook.start();
+    released = hook.start();
+    assert.equal(await released.exited, 0, released.text());
+    assert.doesNotMatch(released.text(), /COTAL_PREINSTALL_PROGRESS/);
+    const receipt = /^COTAL_PREINSTALL_RESULT (.+)$/m.exec(released.text());
+    assert.ok(receipt, released.text());
+    assert.deepEqual(JSON.parse(receipt[1]!).admission, {
+      disposition: "deferred", occupied: null, hostedSpaces: [],
+      reason: "a hosted spawn is still in progress; run `cotal update` after it settles and its agents finish",
+    });
+    assert.deepEqual(await inspectHostedLaunches(ctx.paths, ctx.space, manager, 3_000), { reserved: 1, held: 0, names: [] });
+    stage = hook.start(true);
     const progress = `COTAL_PREINSTALL_PROGRESS Waiting for a hosted spawn to settle in space ${ctx.space}.`;
     await waitForCommandText(stage, progress);
     await new Promise(resolve => setTimeout(resolve, 16_000));
@@ -503,7 +516,7 @@ async function proveStagedPreinstallDuringSpawn(ctx: HostedPtyProof, manager: st
     assert.deepEqual(JSON.parse(result[1]!).admission, { disposition: "restart-empty", occupied: 0, hostedSpaces: [ctx.space] });
   } finally {
     writeFileSync(release, "release");
-    for (const command of [launch, stage]) if (command && command.child.exitCode === null && command.child.signalCode === null) await killAndAwaitExit(command.child);
+    for (const command of [launch, stage, released]) if (command && command.child.exitCode === null && command.child.signalCode === null) await killAndAwaitExit(command.child);
     hook.close();
   }
 }
@@ -527,6 +540,31 @@ function userUnits(ctx: HostedPtyProof, args: string[]): string {
   const ran = spawnSync("/usr/bin/systemctl", ["--user", ...args], { env: ctx.env, encoding: "utf8", timeout: 5_000 });
   assert.equal(ran.status, 0, `${args.join(" ")}: ${ran.error ?? ""}\n${ran.stdout}${ran.stderr}`);
   return ran.stdout.trim();
+}
+
+async function proveRestoreWaitsForSharedPredecessor(ctx: HostedPtyProof): Promise<void> {
+  const tag = sharedPtyInstallation(ctx.entry, ctx.env.COTAL_HOME);
+  const lineage = sharedPtyLineage(ctx.entry, ctx.space).split("/").at(-1)!;
+  const unit = `cotal-pty-${tag.slice(0, 16)}${createHash("sha256").update(ctx.home).digest("hex").slice(0, 16)}.service`;
+  const start = processStartToken(process.pid), boot = bootToken();
+  assert.ok(start && boot);
+  // An owned transient fixture represents a predecessor that the daemon cannot yet drain.
+  const started = spawnSync("/usr/bin/systemd-run", ["--user", "--quiet", "--collect", "--service-type=exec", `--unit=${unit}`,
+    `--description=Cotal shared PTY ${tag} ${lineage} ${process.pid} ${start} ${boot}`, "--", "/usr/bin/sleep", "30"],
+  { env: ctx.env, encoding: "utf8", timeout: 5_000 });
+  assert.equal(started.status, 0, started.stderr);
+  let waiting: Promise<boolean> | undefined;
+  try {
+    await assert.rejects(managerViaDaemon({ paths: ctx.paths, timeoutMs: 5_000 }, { op: "managers-prepare-restart" }), /a previous Manager's shared PTY unit has not stopped/);
+    waiting = prepareRestoreFence(ctx.paths);
+    assert.equal(await Promise.race([waiting, new Promise(resolve => setTimeout(resolve, 750, "waiting"))]), "waiting");
+  } finally {
+    try {
+      userUnits(ctx, ["stop", "--", unit]);
+      assert.equal(await waiting, true, "restore acquires admission after the predecessor disappears");
+      assert.equal(userUnits(ctx, ["list-units", "--state=active,activating,deactivating", "--no-legend", "--plain", unit]), "");
+    } finally { await managerViaDaemon({ paths: ctx.paths, timeoutMs: 5_000 }, { op: "managers-abort-restart" }); }
+  }
 }
 
 function unitGone(ctx: HostedPtyProof, host: HostedUnit): boolean {

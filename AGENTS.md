@@ -112,7 +112,7 @@ compiled second copy that can disagree with the source.
 validator and the interpreter), the interpreter's sequential core and concurrency scopes, the step
 journal, the effect interface a host implements, and the simulator and dry run that exercise a
 program with no broker. Depends on nothing else in the repo; it knows about effects, not about NATS.
-- `**@cotal-ai/seat**` (`packages/seat`): local PTY seat custody. On Linux with a systemd user manager,
+- `**@cotal-ai/seat**` (`packages/seat`): local PTY seat custody. On Linux with linger, cgroup v2 and a systemd user manager,
 each eligible daemon-hosted Manager lineage and runtime generation has its own shared host in a
 transient user service. The host owns the PTYs, children, screen mirrors and exit observations.
 Verified death of the owning Manager ends its hosted seat cgroups. A socket disconnect alone

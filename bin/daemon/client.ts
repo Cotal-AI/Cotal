@@ -212,14 +212,14 @@ type QueryReply = Extract<DaemonResponse, { ok: false }> | { readonly v: DaemonR
  * that frame. A missing daemon, a peer that does not hold this installation's lifetime lock, or a
  * reply that is not that frame yields nothing. It never sends `status`, which does refresh.
  */
-export async function cachedDaemonStatus(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "uid">): Promise<DaemonStatus | undefined> {
+export async function cachedDaemonStatus(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "uid" | "timeoutMs">): Promise<DaemonStatus | undefined> {
   let sock: Socket;
   try { sock = await openVerified({ ...opts, timeoutMs: 1000 }); }
   catch { return undefined; }
   const id = randomUUID().replaceAll("-", "");
   try {
     sock.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, op: "status-watch" }));
-    const reply = JSON.parse(await readLine(sock, 1000)) as DaemonResponse;
+    const reply = JSON.parse(await readLine(sock, opts.timeoutMs ?? 1000)) as DaemonResponse;
     if (reply.v !== DAEMON_PROTOCOL_VERSION || reply.id !== id || !reply.ok || !("event" in reply) || reply.event !== "status") return undefined;
     if (reply.result.account !== undefined && !validAccountComputerStatus(reply.result.account)) return undefined;
     return reply.result;

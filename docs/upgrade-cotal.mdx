@@ -87,7 +87,7 @@ The updater pins recorded local Managers on Linux, macOS and Windows and continu
 From 0.167.0, an update names and leaves untouched a Manager from an unregistered home, or one this home has no credentials to read, keeping its loaded version until it is restarted from its own home; on 0.166.3 or earlier, wait for or stop the other home's Manager from its own home, then run the same update.
 A successful manual update waits for an authorized target daemon generation, not its updater's loaded version.
 Deferred activation explains why the updater did not restart the daemon. If the updater could not check custody, it does not report the daemon or its Managers as running.
-On Linux and macOS, an ordinary CLI command can activate a release deferred for a pending hosted launch once no hosted launch or seat remains. It stops and starts the recorded background service only after the daemon confirms that its hosted Managers are fenced and empty. The daemon also loads the installed release on its next service start. If needed, run `cotal update` after the launch and its agents finish.
+On Linux and macOS, an ordinary CLI command can activate a release deferred for a pending hosted launch once no hosted launch or seat remains. It announces activation on stderr before preparing the restart. It stops and starts the recorded background service only after the daemon confirms that its hosted Managers are fenced and empty. If activation fails, the command reports the failure and tells you to run `cotal update`. The daemon also loads the installed release on its next service start.
 
 There is no live handoff between generations. During a deferral, running agents stay with the original Manager and daemon. Verification checks that their processes stay in place. It does not measure uninterrupted broker connections.
 On Linux, an update without `XDG_RUNTIME_DIR` uses `/run/user/<effective uid>` for the systemd user manager only when it is a real directory owned by that user with mode `0700`.
@@ -508,15 +508,15 @@ A daemon carrying the dead-updater recovery releases only the preserving holds w
 
 Pre-install checks can observe a seatless preserving Manager for up to five seconds while its daemon releases a dead updater's hold. The check requires complete fenced-zero evidence and keeps the daemon and Manager process lifetimes and instance pinned. It reads the existing update-closure owner record and refuses a live foreign or unknown owner. It never releases a hold, restarts a service or changes the record. A refusal reports the recorded closure age, observed seat count or unknown, and `cotal update --self` as the retry command.
 
-An update waits up to three minutes for a pending daemon-hosted launch to settle. The staged
-pre-install check for a released updater uses an 80-second deadline to answer before that updater's
-120-second timeout. If a launch is still pending at the deadline, `cotal update --self` can finish
-installing without restarting the background service. Plain `cotal update` exits successfully without
+An updater that displays progress waits up to three minutes for a pending daemon-hosted launch to settle.
+A released updater that cannot display progress defers activation as soon as its pre-install check sees
+a reservation. In either case, `cotal update --self` can finish installing without restarting the
+background service. At its launch deadline, plain `cotal update` exits successfully without
 installing packages or restarting the service. Run `cotal update` again after the launch settles and
 the hosted agents finish. The updater does not stop them.
 
-If only unconfirmed shared PTY launches remain, the update waits at most 15 more seconds within the
-deadline. It reports the names it can show and leaves the service running. To clear a hold, save work
+If only unconfirmed shared PTY launches remain, an updater that displays progress waits at most 15 more
+seconds within the deadline. The updater reports the names it can show and leaves the service running. To clear a hold, save work
 in that space before running `cotal daemon service-disconnect --space <space>`. Disconnecting stops
 the space's hosted Manager and its seats. Then retry the update.
 

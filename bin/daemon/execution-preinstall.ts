@@ -21,8 +21,8 @@ export interface ExecutionPreinstallRequest {
   readonly supportsExtendedLaunchWait?: true;
 }
 
-// Released callers stop the entire child after 120 seconds. Both budgets span all Managers
-// and leave time for the closing daemon identity observation and receipt.
+// Released callers stop the entire child after 120 seconds. The overall custody budgets span
+// all Managers. Only callers that display progress wait for a known reservation to settle.
 export function stagedLaunchDeadline(request: Pick<ExecutionPreinstallRequest, "supportsExtendedLaunchWait">, started: number): number {
   return started + (request.supportsExtendedLaunchWait === true ? 200_000 : 80_000);
 }
@@ -76,7 +76,7 @@ export async function readExecutionPreinstall(request: ExecutionPreinstallReques
         // Allow the poller to classify a pending launch at its deadline. Bound any final
         // in-progress transport or credential read separately before closing the receipt.
         const { agentCount: count } = await withinLaunchDeadline(launchDeadline + 2_000,
-          () => readSettledHostedStatus(paths, manager.space, instanceId, "update --self", line => process.stdout.write(`${PREINSTALL_PROGRESS}${line}\n`), launchDeadline));
+          () => readSettledHostedStatus(paths, manager.space, instanceId, "update --self", line => process.stdout.write(`${PREINSTALL_PROGRESS}${line}\n`), launchDeadline, request.supportsExtendedLaunchWait !== true));
         if (processBirth(manager.pid!) !== birth) throw new Error(`Manager ${manager.space} identity changed`);
         if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) throw new Error(`Manager ${manager.space} work count is unknown`);
         occupied += count;
