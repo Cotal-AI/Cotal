@@ -16,8 +16,6 @@ import { open } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import type { PresenceCondition, PresenceConditionCode, PresenceStatus } from "@cotal-ai/core";
 import {
-  formatInjection,
-  READ_TAKE_ROUNDS,
   fmtFrom,
   fmtChannel,
   fmtKind,
@@ -28,6 +26,7 @@ import {
 } from "@cotal-ai/connector-core";
 import type { AguiEmitterHolder } from "@cotal-ai/connector-core";
 import type { ClaudeEntry } from "./agui-map.js";
+import { HOOK_CONTEXT_CHARS, isDirected, prepareAutomaticFrame } from "./automatic-frame.js";
 import { recordCarriedFork } from "./carried.js";
 import { stalledInboxContext } from "./inbound-health.js";
 import { watchForInterrupt } from "./interrupt-watch.js";
@@ -195,16 +194,9 @@ interface ClaudeHandleDeps {
   idle?: () => void;
 }
 
-/** Prefixed to a batch containing anything whose previous delivery went unconfirmed. */
-const REPEAT_NOTE = "(A previous delivery of one or more of these was not confirmed, so they may be a repeat.)";
 /** Bound on the advisory repeat labels. Only grows on undelivered replies, so it is normally empty. */
 const REPEAT_LABEL_CAP = 512;
-
-// Claude Code caps each additionalContext string at 10,000 characters. Keep headroom for
-// host framing and count the assembled context, including briefing, run turns and notices.
-export const HOOK_CONTEXT_CHARS = 9_000;
-const WAITING_NOTE_RESERVE = 160;
-const isDirected = (item: InboxItem): boolean => item.kind !== "channel" || item.mentionsMe;
+export { HOOK_CONTEXT_CHARS } from "./automatic-frame.js";
 
 /** The hook side of the connector: the handler plus the delivery callback that commits what it
  *  injected. Both must be wired into {@link startControlServer} — the handler surfaces, the
@@ -248,7 +240,7 @@ export interface ClaudeHooks {
  * perfectly two-sided, so pick which way it errs:
  *   • reply landed, confirmation lost  ⇒ the batch is surfaced again and the model reads it twice;
  *   • reply lost, treated as delivered ⇒ the message is buried and the peer never answers.
- * The first costs a duplicate injection (labelled — see {@link REPEAT_NOTE}); the second costs the
+ * The first costs a labelled duplicate injection; the second costs the
  * workflow. Do not "fix" the duplicate by committing optimistically: that is the burial this whole
  * file exists to prevent.
  *
@@ -437,58 +429,12 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
    *  role request is taken only when the batch carries it (SPEC §8.1). */
   const surfaceAutomatic = async (agent: MeshAgent, ev: HookEvent, reserved = 0): Promise<string | undefined> => {
     if (deps.delivery === false) return undefined;
-    // A tool batch can overlap the prompt that opened its turn. Leave bodies already in a handoff
-    // to their own receipt. A later boundary can retry them if that receipt fails.
-    const toolBatch = ev.hook_event_name === "PostToolBatch";
-    const available = (item: InboxItem): boolean => !toolBatch || (isDirected(item) && !agent.isInFlight(item.recvKey));
-    const budget = HOOK_CONTEXT_CHARS - reserved - WAITING_NOTE_RESERVE - REPEAT_NOTE.length - 1;
-    const fitting = (pending: readonly InboxItem[]): InboxItem[] => {
-      const items: InboxItem[] = [];
-      for (const item of pending) {
-        if (!available(item)) continue;
-        const candidate = formatInjection([...items, item]);
-        if (candidate && candidate.length <= budget) items.push(item);
-      }
-      return items;
-    };
-    // A refused take leaves room another message can use, so the frame is chosen again without it, as
-    // cotal_inbox chooses its reply. A take still undecided ends the choosing.
-    let items: InboxItem[] = [];
-    for (let round = 0; round < READ_TAKE_ROUNDS; round++) {
-      let chosen: InboxItem[] = [];
-      items = (await agent.takeChosen("automatic", (pending) => (chosen = fitting(pending)))).filter(available);
-      const shown = new Set(items.map((i) => i.recvKey));
-      const missed = chosen.filter((i) => !shown.has(i.recvKey));
-      if (!missed.length) break;
-      const open = new Set(agent.inboxPreview("automatic").map((i) => i.recvKey));
-      if (missed.some((i) => open.has(i.recvKey))) break;
+    const { text, items, ids } = await prepareAutomaticFrame(agent, reserved, ev.hook_event_name === "PostToolBatch", unconfirmed);
+    if (ids.length) {
+      inFlight.set(ev, { ids, agent });
+      deps.surfaced?.(items);
     }
-    const pending = agent.inboxCount("automatic");
-    const remaining = toolBatch
-      ? agent.inboxPending("automatic").filter(available).length - items.length
-      : pending - items.length;
-    const stalled = items.length < pending ? stalledInboxContext(agent, items.length) : undefined;
-    const note = stalled ?? (remaining > 0
-      ? `${remaining} Cotal message${remaining === 1 ? " is" : "s are"} still waiting. Read with cotal_inbox; messages too large for a hook remain there.`
-      : undefined);
-    const noticeFits = (text: string | undefined): string | undefined =>
-      text !== undefined && text.length <= HOOK_CONTEXT_CHARS - reserved ? text : undefined;
-    const body = formatInjection(items);
-    if (!body) return noticeFits(note);
-    const ids = items.map((i) => i.recvKey);
-    // These stay in the inbox until the verdict, so the overflow valve could otherwise ack one out
-    // from under us mid-delivery — unrecoverable, since an acked id is never redelivered. If the
-    // agent cannot protect the whole batch (too many frames already open), DO NOT SURFACE IT: an
-    // unprotected in-flight batch is the very loss this guards against. The messages stay buffered
-    // and go out on a later frame once a verdict frees capacity.
-    if (!agent.holdInFlight(ids)) return noticeFits(stalledInboxContext(agent));
-    inFlight.set(ev, { ids, agent });
-    deps.surfaced?.(items);
-    // At-least-once, deliberately: an unconfirmed batch is re-surfaced rather than dropped, so a
-    // reply that DID land but whose confirmation was lost shows the model the same message twice.
-    // Say so, so a repeat reads as a repeat instead of as a peer sending twice.
-    const delivered = ids.some((id) => unconfirmed.has(id)) ? `${REPEAT_NOTE}\n${body}` : body;
-    return note ? `${delivered}\n${note}` : delivered;
+    return text;
   };
 
   /** Peek this seat's pending run turns for injection, riding THIS frame's delivery verdict: the
@@ -637,10 +583,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
           return withContextFor(agent, ev, event,
             deps.delivery !== false && ev.agent_id === undefined ? stalledInboxContext(agent) : undefined);
         case "PostToolBatch": {
-          // Every tool in the batch resolved, so a prompt raised during it was answered and the turn
-          // went on. Left `waiting`, its Stop would be `waiting → idle`, which is no turn boundary:
-          // the run turn never yields and the condition outlives the turn. `working` also clears it.
-          // A subagent's batch carries `agent_id` and answers nothing the main agent is blocked on.
+          // A resolved main-agent batch clears a permission wait so Stop can yield the turn.
           if (!turnOpen || ev.agent_id !== undefined) return {};
           const begun = terminals;
           if (promptOpen) {
