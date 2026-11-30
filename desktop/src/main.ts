@@ -771,7 +771,12 @@ function spaceRow(space: string, state: string, testId: string): HTMLLIElement {
 function listedConnections(): { using: [string, string][]; removed: [string, string][] } {
   const using: [string, string][] = [];
   const removed: [string, string][] = [];
-  for (const [space, state] of connections) (computerRows.get(space)?.observed === "removed on this computer" ? removed : using).push([space, state]);
+  for (const [space, state] of connections) {
+    const row = computerRows.get(space);
+    // A failed removal still has its fix, so it stays in the main list until that is gone.
+    const quietRemoval = row?.observed === "removed on this computer" && !row.lastRefusal && !row.custodyRecovery;
+    (quietRemoval ? removed : using).push([space, state]);
+  }
   return { using, removed };
 }
 function renderConnections(): void {
