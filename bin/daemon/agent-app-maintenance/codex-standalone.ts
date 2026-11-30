@@ -9,7 +9,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { resolveOnPath } from "@cotal-ai/workspace";
 import { ownedDirectory, ownedFile } from "./artifact.js";
 import type { MaintenanceApp, MaintenanceContext, MaintenanceOutcome, MaintenanceProbe, MakerMaintenance } from "./index.js";
-import { SEMVER, updateState } from "./version.js";
+import { SEMVER, compareVersions, updateState } from "./version.js";
 
 const FEED = "https://releases.openai.com/codex/channels/latest";
 const TARGETS: Record<string, readonly string[]> = {
@@ -80,12 +80,14 @@ async function probe(app: MaintenanceApp, ctx: MaintenanceContext): Promise<Main
   return { update: seen.update, actions: seen.update.state === "available" && ctx.runMakerInstaller ? ["update"] : [] };
 }
 
-async function update(app: MaintenanceApp, ctx: MaintenanceContext): Promise<MaintenanceOutcome> {
+async function update(app: MaintenanceApp, ctx: MaintenanceContext, confirmed?: string): Promise<MaintenanceOutcome> {
   ctx.stage?.("checking");
   const seen = await inspect(app, ctx);
   if (!seen || !ctx.runMakerInstaller) return { state: "refused", code: "unsupported" };
   if (seen.update.state !== "available") return { state: "refused", code: "conflict" };
   const wanted = seen.update.version;
+  // The channel moved since the person confirmed: they confirm the version that will now install.
+  if (confirmed !== undefined && confirmed !== wanted) return { state: "refused", code: "conflict" };
   const now = locate(app, ctx);
   if (!now || now.release !== seen.found.release) return { state: "refused", code: "conflict" };
   ctx.stage?.("downloading");
@@ -95,8 +97,9 @@ async function update(app: MaintenanceApp, ctx: MaintenanceContext): Promise<Mai
   ctx.stage?.("verifying");
   const after = locate(app, ctx);
   const moved = !after || after.release !== seen.found.release;
-  if (ran.code !== 0 || !after || after.version !== wanted || !await answers(after, ctx)) return { state: moved ? "unknown" : "failed", code: "failed" };
-  return { state: "succeeded", version: wanted };
+  // The installer takes its channel's newest release, which may be newer than the one checked a moment ago.
+  if (ran.code !== 0 || !after || compareVersions(after.version, wanted) < 0 || !await answers(after, ctx)) return { state: moved ? "unknown" : "failed", code: "failed" };
+  return { state: "succeeded", version: after.version };
 }
 
 async function remove(): Promise<MaintenanceOutcome> {

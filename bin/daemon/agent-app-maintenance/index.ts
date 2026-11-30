@@ -57,7 +57,7 @@ export type MaintenanceOutcome =
 /** One maker's way of proving, updating and removing its own installation. */
 export interface MakerMaintenance {
   probe(app: MaintenanceApp, ctx: MaintenanceContext): Promise<MaintenanceProbe>;
-  update(app: MaintenanceApp, ctx: MaintenanceContext): Promise<MaintenanceOutcome>;
+  update(app: MaintenanceApp, ctx: MaintenanceContext, confirmed?: string): Promise<MaintenanceOutcome>;
   remove(app: MaintenanceApp, ctx: MaintenanceContext): Promise<MaintenanceOutcome>;
   record(app: MaintenanceApp, ctx: MaintenanceContext): Promise<void>;
 }
@@ -81,13 +81,16 @@ export async function probeMaintenance(app: MaintenanceApp, ctx: MaintenanceCont
 }
 
 /** Update or remove one app. The host calls it under the app mutation lock after it verified the
- *  daemon owner. The maker file proves the installation again before it changes anything. */
-export async function runMaintenance(app: MaintenanceApp, op: MaintenanceOp, ctx: MaintenanceContext): Promise<MaintenanceOutcome> {
+ *  daemon owner. The maker file proves the installation again before it changes anything.
+ *  `confirmedVersion` is the version the person saw offered. When the channel offers another one by
+ *  the time the update runs, the update is refused so the person can confirm again. The maker's
+ *  own update installs its channel's newest release, so the outcome names the version it verified. */
+export async function runMaintenance(app: MaintenanceApp, op: MaintenanceOp, ctx: MaintenanceContext, confirmedVersion?: string): Promise<MaintenanceOutcome> {
   const adapter = maker(app);
   if (!adapter) return { state: "refused", code: "unsupported" };
   if (ctx.signal.aborted) return { state: "refused", code: "conflict" };
   try {
-    return op === "update" ? await adapter.update(app, ctx) : await adapter.remove(app, ctx);
+    return op === "update" ? await adapter.update(app, ctx, confirmedVersion) : await adapter.remove(app, ctx);
   } catch {
     // A step may have written before it failed. Never claim nothing changed.
     return { state: "unknown", code: "failed" };
