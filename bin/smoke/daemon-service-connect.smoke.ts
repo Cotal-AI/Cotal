@@ -3654,11 +3654,14 @@ process.stdin.once('data', () => {
             check("status reports that Claude was found and wake setup is running", existsSync(entered) && sameManager(pending) && inventory(pending)?.state === "unavailable" && inventory(pending)?.reason?.includes("Claude Code was found. Wake setup is running") && !existsSync(userConfig), pending);
             rmSync(delayRegistration);
             const refused = await launch(view.instanceId);
+            writeFileSync(delayRegistration, "");
             const failed = await status();
             const row = inventory(failed);
             check("failed wake registration leaves Claude unavailable with the cause and remedy", sameManager(failed) && row?.state === "unavailable" && row.reason?.includes("fixture registration blocked") && row.reason?.includes(remedy) && !existsSync(userConfig), failed);
+            check("the wake retry remains a separate sentence after the actionable failure", row?.reason?.includes("on this computer. Wake setup is retrying.") === true, row);
             check("pinned Claude spawn refuses with the cause and never starts a seat", refused.code !== 0 && refused.out.includes("fixture registration blocked") && refused.out.includes(remedy) && !existsSync(join(home, "claude-launch-entered")), refused);
             rmSync(join(home, "reject-claude-registration"));
+            rmSync(delayRegistration);
             const repaired = await launch(view.instanceId);
             check("the same Manager joins Claude after successful wake setup", repaired.code === 0 && JSON.parse(repaired.out).result?.readiness === "joined", repaired);
             const ready = await status();

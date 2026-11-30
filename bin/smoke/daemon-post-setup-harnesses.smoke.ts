@@ -508,6 +508,19 @@ for (const item of items) {
   const finalStatus = await readStatus();
   check("daemon and Manager PIDs remain unchanged after spawning from all folders", finalStatus.pid === daemonPidBefore && finalStatus.managers[0]?.pid === managerPidBefore);
 
+  // Unlike the profile-only pin below, this executable was pinned from the original service PATH.
+  // Its shadow in ~/.local/bin still exists and must not run when the pinned file disappears.
+  const callerSource = readFileSync(callerTool);
+  rmSync(callerTool);
+  try {
+    const summary = await readStatus();
+    const row = summary.managers[0]?.connectors?.find(item => item.agent === "caller-existing");
+    const seat = "seat_deleted_service_pin";
+    const launch = await callCli(["spawn", "--on", managerInstance, "--space", fixture.space, "--harness", "caller-existing", "--name", seat, "--no-events", "--detach", "--json"], fixture.participant);
+    if (launch.code === 0) await callCli(["stop", seat, "--on", managerInstance, "--space", fixture.space, "--json"], fixture.participant);
+    check("a deleted original service PATH pin refuses its existing shadow without restarting", row?.state === "unavailable" && row.reason?.includes("pinned") && summary.pid === daemonPidBefore && summary.managers[0]?.pid === managerPidBefore && summary.managers[0]?.instanceId === managerInstance && launch.code !== 0 && /pinned/.test(launch.stdout + launch.stderr) && !existsSync(join(root, `ready-${seat}.json`)), { row, launch });
+  } finally { writeFileSync(callerTool, callerSource, { mode: 0o755 }); }
+
   // Leave the selected executable on disk. A different PATH copy must not replace its pin.
   const substitute = join(home, "substitute-apps");
   mkdirSync(substitute, { mode: 0o700 });
