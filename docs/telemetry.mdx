@@ -200,7 +200,9 @@ When `chat` exits 3 from its close report, regular telemetry says whether the re
 whether connection closure or retirement was not confirmed. It omits the local close text.
 
 When `watch` handles `SIGINT` or `SIGTERM` and closes its observer, regular telemetry names the
-signal without a stack. The exit stays 130 or 143, respectively.
+signal without a stack. The exit stays 130 or 143, respectively. If setup or observation fails in
+the plain or JSON stream, the `OPERATION_PARTIAL` event keeps the stream's fixed diagnostic.
+Broker details and the stack stay local.
 
 ## The `install` event
 
