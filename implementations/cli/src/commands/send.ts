@@ -482,7 +482,7 @@ export async function send(args: ParsedArgs): Promise<void> {
     if (body.file !== undefined) closeSync(body.fd);
     throw tooLarge(budget.limit, body.size, { space: budget.space, mode: input.mode, destination: input.target });
   }
-  const opened = await openTransient(values, senderName(), { throwOnRefusal: true, senderActor, report: (level) => {
+  const opened = await openTransient(values, senderName(), { throwOnRefusal: true, senderActor, presenceOnly: input.mode !== "msg", report: (level) => {
     warnings.push({ code: level === "error" ? "SENDER_CONNECTION_WARNING" : "SENDER_WARNING", target: { destination: input.target }, message: "The transient sender reported a connection or delivery warning; its receipt confirms only the stated storage outcome." });
   } });
   const { ep, space, connection } = opened;

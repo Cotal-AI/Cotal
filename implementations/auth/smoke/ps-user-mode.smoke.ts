@@ -23,6 +23,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { hostname, userInfo } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { betterAuth } from "better-auth";
@@ -495,6 +496,33 @@ try {
     check("the later checks receive the admin grant again after the spawn-only status cell", restore.status === 0, restore.out.slice(-500));
   }
 
+  console.log("3a send) non-channel destinations use presence even when the channel registry does not answer");
+  {
+    const fault = pathToFileURL(join(import.meta.dirname, "transient-channel-read-fault.mjs")).href;
+    const sender = `${userInfo().username.trim()}@${hostname().trim()}`;
+    const envelope = (r: Run) => JSON.parse(r.out.split("\n").find((line) => line.startsWith('{"schemaVersion"')) ?? "{}") as {
+      error?: { code?: string; message?: string }; result?: { stored?: boolean; sequence?: number; delivery?: null };
+    };
+    const missingPeer = ["send", "--to", "absent-send-fixture", "fixture message", "--space", SPACE, "--json"];
+    const healthy = await cotal(missingPeer, 20_000);
+    mustHaveRun(healthy, "the healthy missing-recipient control");
+    check("healthy direct send refuses an absent authorized recipient", healthy.status === 2 && envelope(healthy).error?.code === "TARGET_NOT_FOUND");
+    for (const [name, args] of [["direct", missingPeer], ["role", ["send", "--role", "default", "fixture role message", "--space", SPACE, "--json"]]] as const) {
+      const trace = join(scratch, `send-${name}-channel-read-trace`);
+      const sent = await cotal([...args], 30_000, {
+        NODE_OPTIONS: `--import=${fault}`, SMOKE_CHANNEL_READ_TRACE: trace, SMOKE_CHANNEL_READ_ENDPOINT: sender,
+      });
+      mustHaveRun(sent, `the ${name} send with a channel fault`);
+      const events = existsSync(trace) ? readFileSync(trace, "utf8").split("\n") : [];
+      const { error, result } = envelope(sent);
+      const observed = { exit: sent.status, code: error?.code, libraryTimeout: error?.message === "timeout",
+        presenceRead: events.includes("presence read"), channelAttempt: events.includes("channel batch dropped") };
+      const expected = name === "direct" ? sent.status === 2 && error?.code === "TARGET_NOT_FOUND"
+        : sent.status === 0 && result?.stored === true && typeof result.sequence === "number" && result.delivery === null;
+      check(`${name} send resolves from presence without reading the channel registry`, expected && observed.presenceRead && !observed.channelAttempt, observed);
+    }
+  }
+
   console.log("3a history) native user-auth reads through its channel grant");
   const historyText = `native history ${Date.now()}`;
   const sentHistory = await cotal(["send", "-c", "general", historyText, "--space", SPACE], 20_000);
@@ -846,9 +874,9 @@ try {
   check("dead manager: its Next is the stack's own bare cotal up", /^\s+cotal up\s/m.test(psDead.out), psDead.out.slice(-400));
 
   const trace = join(scratch, "ps-channel-read-trace");
-  const fault = pathToFileURL(join(import.meta.dirname, "ps-channel-read-fault.mjs")).href;
+  const fault = pathToFileURL(join(import.meta.dirname, "transient-channel-read-fault.mjs")).href;
   const psPresence = await cotal(["ps", "--space", SPACE, "--json"], 30_000, {
-    NODE_OPTIONS: `--import=${fault}`, SMOKE_PS_CHANNEL_READ_TRACE: trace,
+    NODE_OPTIONS: `--import=${fault}`, SMOKE_CHANNEL_READ_TRACE: trace, SMOKE_CHANNEL_READ_ENDPOINT: "ps",
   });
   mustHaveRun(psPresence, "the dead-manager presence read with a channel fault");
   const line = psPresence.out.split("\n").find((text) => text.startsWith('{"schemaVersion"'));
