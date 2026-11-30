@@ -89,4 +89,10 @@ try {
   const noFixtureEnv = { ...env };
   delete noFixtureEnv.COTAL_WINDOWS_AGENT_APP_SMOKE;
   await measure("node-child-fixture-preload-missing-env", process.execPath, [`--import=${preload}`, "-e", inline(args)], { ...childOptions, env: noFixtureEnv });
+  const commandProbe = [...flags, "-Command", "$ErrorActionPreference = 'Stop'; Get-Command Invoke-RestMethod | Out-Null"];
+  const cache = join(root, "ModuleAnalysisCache");
+  await measure("utility-command-private-env", powershell, commandProbe, options);
+  await measure("utility-command-normal-env", powershell, commandProbe, { ...options, env: process.env });
+  await measure("utility-command-private-cache-first", powershell, commandProbe, { ...options, env: { ...env, PSModuleAnalysisCachePath: cache } });
+  await measure("utility-command-private-cache-repeat", powershell, commandProbe, { ...options, env: { ...env, PSModuleAnalysisCachePath: cache } });
 } finally { rmSync(root, { recursive: true, force: true, maxRetries: 5 }); }
