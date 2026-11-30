@@ -49,7 +49,7 @@ const NATIVE = new Map<string, NativeCommand>(Object.entries({
  *  `startTurn` runs the owner's turn; the host binds it once its turn closures exist. `idle` is
  *  called when a model switch releases the session, so the host drives what waited for it. */
 export function jcodeCommands(
-  host: Pick<HostTurnState, "client" | "sessionId" | "turnActive" | "driving" | "reconnecting" | "tokenUsage" | "provider">,
+  host: Pick<HostTurnState, "client" | "sessionId" | "turnActive" | "driving" | "reconnecting" | "tokenUsage" | "provider" | "model" | "contextWindow">,
   startTurn: (turn: AgentTurn) => Promise<void>,
   idle: () => void = () => {},
 ): CommandDispatcher {
@@ -57,7 +57,7 @@ export function jcodeCommands(
     targets: new Set<CommandTarget>(["command"]),
     images: true,
     turn: (turn) => startTurn(turn),
-    usage: async () => jcodeUsage(host.provider, host.tokenUsage),
+    usage: async () => jcodeUsage(host.provider, host.tokenUsage, host.contextWindow, host.model),
     setModel: (model, variant) => switchJcodeModel(host, model, variant, idle),
     async list(): Promise<CommandEntry[]> {
       return [...NATIVE].map(([name, c]) => ({ name, target: "command", description: c.description, ...(c.inputHint ? { inputHint: c.inputHint } : {}) }));
