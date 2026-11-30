@@ -204,8 +204,16 @@ async function linuxReleaseCheck(): Promise<void> {
   linuxRelease = await request({ op: "update-latest" }).catch((error: unknown) => ({ failure: `Cotal could not check for updates. ${error instanceof Error ? error.message : String(error)}`, checkedAt: Date.now() })) as NonNullable<typeof linuxRelease>;
   if (!linuxPackageRead) await readLinuxPackage();
 }
-/** Linux without the built-in updater: the app's own feed read once it has one, the service's result until then. */
-function linuxOwnCheck(): boolean { return appPlatform === "linux" && !appUpdaterConfigured() && linuxRelease !== undefined; }
+/** The time of the service's own last check on this computer, or none. */
+function serviceCheckedAt(): number { const at = Date.parse(updateStatus?.lastCheck ?? ""); return Number.isFinite(at) ? at : -Infinity; }
+/** Linux without the built-in updater: the newer of the two checks wins. Check now's feed read counts while it is
+ *  at least as new as the service's own check, and a later check by the service replaces it. */
+function linuxFeedCurrent(): boolean { return appPlatform === "linux" && !appUpdaterConfigured() && linuxRelease !== undefined && linuxRelease.checkedAt >= serviceCheckedAt(); }
+/** A failed feed read does not hide a newer version the service has already found: that version stays offered,
+ *  and the failure is said on the last-check line beside Check now. */
+function linuxFailureBesideService(): boolean { return linuxFeedCurrent() && linuxRelease!.failure !== undefined && newerVersion(updateStatus?.latest, appVersion ?? ""); }
+/** Every update surface reads the app's own feed read while this holds, and the service's result otherwise. */
+function linuxOwnCheck(): boolean { return linuxFeedCurrent() && !linuxFailureBesideService(); }
 /** A Linux copy whose package format can't be told is never offered a guessed file. */
 const UNKNOWN_INSTALL = "Cotal couldn't tell how it was installed";
 function linuxFormatUnknown(): boolean { return appPlatform === "linux" && !appUpdaterConfigured() && linuxPackageRead && !linuxPackage; }
@@ -301,7 +309,7 @@ function renderSettings(): void {
     delete el("settings-update-summary").dataset.updateState;
   }
   const checkedAt = appUpdaterConfigured() ? appUpdate?.checkedAt === undefined ? undefined : new Date(appUpdate.checkedAt).toISOString() : updateStatus?.lastCheck;
-  text("settings-last-check", installerMessage ?? (linuxOwnCheck() ? linuxUpdateRow(linuxRelease, appVersion ?? "").lastCheck : lastChecked(checkedAt)));
+  text("settings-last-check", installerMessage ?? (linuxOwnCheck() ? linuxUpdateRow(linuxRelease, appVersion ?? "").lastCheck : linuxFailureBesideService() ? linuxRelease!.failure! : lastChecked(checkedAt)));
   const settingsMessage = el("settings-message").textContent;
   if ((!busy && !loginActive && !setupActive && settingsMessage === busyCheckMessage) ||
       (!appApplyRunning && !appMoveRunning && settingsMessage === updatingCheckMessage)) text("settings-message", "");

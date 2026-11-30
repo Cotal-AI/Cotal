@@ -39,8 +39,8 @@ export function releaseUrl(version: string): string {
 }
 
 /** Asset names match the desktop release workflow. Availability still requires release evidence.
- *  On Linux the package format is the one the package manager reports for this install; when it can't say,
- *  no file is guessed and the release page is offered instead. */
+ *  On Linux the package format comes from the marker its own package carries, read once at startup; when there
+ *  is no marker, no file is guessed and the release page is offered instead. */
 export function installerName(version: string, platform: string, arch: string, linuxPackage?: "deb" | "rpm"): string | undefined {
   releaseUrl(version);
   if (platform === "darwin" && (arch === "arm64" || arch === "x64")) return `Cotal_${version}_${arch === "arm64" ? "aarch64" : "x64"}.dmg`;

@@ -43,7 +43,7 @@ test("installer links require an observed matching release asset", () => {
     assert.equal(installerLink("0.161.0", platform, arch, [{ name, url }], linuxPackage).url, url);
     assert.equal(installerLink("0.161.0", platform, arch, [{ name, url: "https://evil.example/file" }], linuxPackage).available, false);
   }
-  // #11267: a Linux install whose package the package manager can't name is never offered a guessed file.
+  // A Linux install with no package marker is never offered a guessed file.
   assert.equal(installerName("0.161.0", "linux", "x64"), undefined);
   const both = ["Cotal_0.161.0_amd64.deb", "Cotal-0.161.0-1.x86_64.rpm"].map(name => ({ name, url: `https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/${name}` }));
   assert.deepEqual(installerLink("0.161.0", "linux", "x64", both), { url: releaseUrl("0.161.0"), label: "Open release page", available: false });

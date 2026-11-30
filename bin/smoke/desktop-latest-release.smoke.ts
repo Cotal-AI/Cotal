@@ -75,6 +75,29 @@ assert.deepEqual(await readLatestRelease(answer(wide), at), { failure: FEED_FAIL
 assert.deepEqual(await readLatestRelease(answer(JSON.stringify({ version: "0.186.0", notes: "x".repeat(250 * 1024) })), at), { version: "0.186.0", checkedAt: at() }, "a feed just under the cap is read");
 for (const sentence of Object.values(FEED_FAILURE)) assert.doesNotMatch(sentence, /daemon/i);
 
+// One time limit covers every hop and the body. A feed that never answers, and one that stops partway through
+// its body, both end at the limit as unreachable. The real limit is 15 s; the cells pass a short one. A real read
+// holds a socket open while it waits; these stand-ins hold none, so a plain timer keeps the process alive meanwhile.
+const awake = setInterval(() => {}, 1_000);
+const stalled: typeof fetch = async (_input, options) => new Promise((_resolve, reject) => {
+  const signal = (options as RequestInit).signal!;
+  signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+});
+let started = Date.now();
+assert.deepEqual(await readLatestRelease(stalled, at, 200), { failure: FEED_FAILURE.unreachable, checkedAt: at() }, "a feed that never answers");
+assert.ok(Date.now() - started < 5_000, "it ends at the time limit, not later");
+const trickle: typeof fetch = async (_input, options) => {
+  const signal = (options as RequestInit).signal!;
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(new TextEncoder().encode("{\"version\":")); signal.addEventListener("abort", () => controller.error(signal.reason), { once: true }); },
+  });
+  return new Response(body, { status: 200 });
+};
+started = Date.now();
+assert.deepEqual(await readLatestRelease(trickle, at, 200), { failure: FEED_FAILURE.unreachable, checkedAt: at() }, "a body that stops partway");
+assert.ok(Date.now() - started < 5_000, "the body is bounded by the same time limit");
+clearInterval(awake);
+
 // The real bridge answers before it looks for the service: resolveTarget is never called, so this works
 // with the service stopped or never set up. The global fetch stands in for the network.
 const realFetch = globalThis.fetch;
