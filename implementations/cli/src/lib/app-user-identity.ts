@@ -27,6 +27,7 @@ interface SavedIdentity {
   retirementTarget?: RetirementTarget;
   session: string;
   requestId: string;
+  replaces?: string;
   label: string;
   token: string;
   /** When present, token is the exchange secret's hash, not the secret itself. */
@@ -78,6 +79,7 @@ function read(dir: string): SavedIdentity {
   const record = JSON.parse(readFileSync(file, "utf8")) as SavedIdentity;
   if (record.v !== 1 || typeof record.space !== "string" || typeof record.root !== "string" ||
       typeof record.session !== "string" || !/^[A-Za-z0-9_-]{22,64}$/.test(record.requestId) ||
+      (record.replaces !== undefined && (typeof record.replaces !== "string" || record.replaces === record.requestId || !/^[A-Za-z0-9_-]{22,64}$/.test(record.replaces))) ||
       !(record.proof ? /^[a-f0-9]{64}$/ : /^[A-Za-z0-9_-]{43}$/).test(record.token) || !["creating", "ready", "retiring"].includes(record.state) ||
       !record.consumer || !Number.isInteger(record.consumer.pid) || record.consumer.pid <= 0 ||
       Boolean(record.remote) === Boolean(record.local))
@@ -246,14 +248,9 @@ async function provisionOnSpace(
 ): Promise<UserAppResult> {
   const store = workspaceSecretStore(target.root);
   const infra = target.userAuth?.remote === true ? undefined : await getSpaceAuth(store, target.space);
-  let dir = join(identityRoot(), hash(`${target.space}\0${session}`));
-  const original = existsSync(join(dir, RECORD)) ? read(dir) : undefined;
-  const replacementDir = join(identityRoot(), replacementKey({ space: target.space, session }));
-  const stagedRecord = existsSync(join(replacementDir, RECORD)) ? read(replacementDir) : undefined;
-  if (stagedRecord && (!original || (hasIssuedApproval(stagedRecord) &&
-      (supersedesSavedApproval(stagedRecord, original) || (stagedRecord.label === name &&
-        canonicalJson(stagedRecord.selection ?? null) === canonicalJson(selection ?? null)))))) dir = replacementDir;
-  const saved = dir === replacementDir ? stagedRecord : original;
+  const selected = selectSavedApproval(target.space, session, name, selection);
+  let { dir } = selected;
+  const saved = selected.record;
   if (saved?.remote && saved.session === session) {
     if ((saved.accountKey && saved.state !== "retiring") || (saved.proof && matchesResumeBinding(saved, saved.proof))) requireResumeLogin(saved);
     if (hasIssuedApproval(saved) && saved.trust !== trust(target)) throw new Error(RESUME_UNAVAILABLE);
@@ -277,14 +274,22 @@ async function provisionOnSpace(
   const prepared = await prepareSavedIdentity(dir, expected, authority);
   let { reason, resumed } = prepared;
   const heldName = prepared.replacement && saved?.label === name;
-  if (prepared.replacement && saved && dir !== replacementDir) {
-    dir = replacementDir;
+  let replaces: string | undefined;
+  const visited = new Set<string>();
+  for (let prior = prepared.replacement ? saved : undefined; prior;) {
+    replaces = prior.requestId;
+    if (visited.has(replaces)) throw new Error("saved conversation approval history is invalid; no new approval was requested");
+    visited.add(replaces);
+    dir = join(root, replacementKey(prior, replaces));
+    const stagedRecord = existsSync(join(dir, RECORD)) ? read(dir) : undefined;
+    if (stagedRecord && (stagedRecord.replaces !== replaces || stagedRecord.session !== session || stagedRecord.trust !== expected.trust))
+      throw new Error("the saved replacement does not match this conversation; it was retained");
     if (stagedRecord?.accountKey) requireResumeLogin(stagedRecord);
     const staged = await prepareSavedIdentity(dir, expected, authority);
-    if (staged.replacement) throw separateApprovalRefusal();
     resumed = staged.resumed;
     reason = staged.reason ?? reason;
-  } else if (prepared.replacement) throw separateApprovalRefusal();
+    prior = staged.replacement ? stagedRecord : undefined;
+  }
   // A reconnect first finishes the previous explicit departure.
   if (existsSync(join(dir, RECORD)) && read(dir).state === "retiring") {
     try { await retireUserApp(dir); }
@@ -319,7 +324,7 @@ async function provisionOnSpace(
       record = {
         v: 1, space: target.space, root: target.root, trust: trust(target), retirementTarget: { space: target.space, root: target.root, server: target.server,
           tlsRequired: target.tlsRequired, userAuth: target.userAuth }, session,
-        requestId: randomBytes(24).toString("base64url"), label: name, token, state: "creating",
+        requestId: randomBytes(24).toString("base64url"), ...(replaces ? { replaces } : {}), label: name, token, state: "creating",
         consumer: { pid: process.ppid, start: processStartToken(process.ppid) }, ...(selection ? { selection } : {}),
         remote: { url: authority.url, idpUrl: target.userAuth!.idp.url, approval: {} },
       };
@@ -432,11 +437,8 @@ function replacementApproval(reason: string): SavedPreparation {
   return { replacement: true, reason: `${reason} The saved approval and its grant were retained. This request needs its own approval.` };
 }
 
-function separateApprovalRefusal(): Error {
-  return new Error(`This conversation already has a separately approved request. Reconnect to that approval before requesting another.${FRESH_CONVERSATION}`);
-}
-
-const replacementKey = (r: Pick<SavedIdentity, "space" | "session">): string => hash(`${r.space}\0${r.session}\0replacement`);
+const primaryKey = (space: string, session: string): string => hash(`${space}\0${session}`);
+const replacementKey = (r: Pick<SavedIdentity, "space" | "session">, prior: string): string => hash(`${r.space}\0${r.session}\0replacement\0${prior}`);
 
 function supersedesSavedApproval(next: SavedIdentity, prior: SavedIdentity): boolean {
   const before = prior.remote?.material, after = next.remote?.material;
@@ -450,6 +452,26 @@ function matchesApprovedRequest(record: SavedIdentity, name: string, selection?:
   if (!selection && record.proof) return true;
   const wanted = canonicalJson(selection ?? null);
   return wanted === canonicalJson(record.selection ?? null) || wanted === canonicalJson(record.remote?.material?.approval?.approved ?? null);
+}
+
+/** Prefer a matching approved selection and follow same-actor successors, never another space. */
+function selectSavedApproval(space: string, session: string, name: string, selection?: ConversationSelection): { dir: string; record?: SavedIdentity } {
+  const dir = join(identityRoot(), primaryKey(space, session));
+  const original = existsSync(join(dir, RECORD)) ? read(dir) : undefined;
+  const records = [...savedSessionRecords(session)].filter((entry) => entry.record.space === space);
+  const matching = records.filter(({ record }) => hasIssuedApproval(record) && record.label === name &&
+    canonicalJson(record.selection ?? null) === canonicalJson(selection ?? null));
+  const exact = matching.find(({ record }) => !matching.some(({ record: other }) => other.replaces === record.requestId));
+  const initial = exact ?? (original ? { dir, record: original } : records.find(({ record }) => matchesApprovedRequest(record, name, selection)) ?? records[0]);
+  if (!initial) return { dir };
+  let chosen: { dir: string; record: SavedIdentity } = initial;
+  for (let left = records.length; left > 0; left--) {
+    const prior = chosen.record;
+    const next = records.find(({ record }) => record.replaces === prior.requestId && hasIssuedApproval(record) && supersedesSavedApproval(record, prior));
+    if (!next) break;
+    chosen = next;
+  }
+  return chosen;
 }
 
 async function prepareReadyApproval(dir: string, previous: SavedIdentity, authority: ConversationAuthority | undefined, mismatch: boolean): Promise<SavedPreparation> {
@@ -507,7 +529,7 @@ function* savedSessionRecords(session: string | undefined): Iterable<{ dir: stri
     if (!isUserAppDir(dir) || !existsSync(join(dir, RECORD))) continue;
     let record: SavedIdentity;
     try { record = read(dir); } catch { continue; }
-    if (record.session === session && (entry === hash(`${record.space}\0${session}`) || entry === replacementKey(record)) &&
+    if (record.session === session && entry === (record.replaces ? replacementKey(record, record.replaces) : primaryKey(record.space, session)) &&
         (!record.proof || matchesResumeBinding(record, record.proof))) yield { dir, record };
   }
 }
@@ -515,8 +537,8 @@ function* savedSessionRecords(session: string | undefined): Iterable<{ dir: stri
 /** Return guidance only for the bound native session on the approving account and device. */
 export async function savedUserAppApproval(session: string | undefined): Promise<string | undefined> {
   const records = [...savedSessionRecords(session)].filter(({ record }) => hasIssuedApproval(record) && record.proof);
-  const [record, other] = records.filter(({ record }) => !records.some(({ dir, record: next }) =>
-    basename(dir) === replacementKey(next) && supersedesSavedApproval(next, record))).map((entry) => entry.record);
+  const [record, other] = records.filter(({ record }) => !records.some(({ record: next }) =>
+    next.replaces === record.requestId && supersedesSavedApproval(next, record))).map((entry) => entry.record);
   if (!record?.proof || !record.accountKey || other) return undefined;
   requireResumeLogin(record);
   return await savedSpaceCanResume(record) ? savedApprovalDescription(record) : undefined;

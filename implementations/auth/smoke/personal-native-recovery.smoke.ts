@@ -206,7 +206,7 @@ if (process.argv[2] === "child-renewal") {
     return { child, call, connect };
   };
   const recordDir = (session: string, at = space) => join(home, "app-identities", createHash("sha256").update(`${at}\0${session}`).digest("hex"));
-  const replacementDir = (session: string) => join(home, "app-identities", createHash("sha256").update(`${space}\0${session}\0replacement`).digest("hex"));
+  const replacementDir = (session: string, prior: string) => join(home, "app-identities", createHash("sha256").update(`${space}\0${session}\0replacement\0${prior}`).digest("hex"));
   const record = (session: string, at = space) => existsSync(join(recordDir(session, at), "identity.json"))
     ? JSON.parse(readFileSync(join(recordDir(session, at), "identity.json"), "utf8")) as { state: string; requestId: string; accountKey?: string; proof?: unknown; consumer: { pid: number; start?: string }; remote: { material?: { actor: string; lifecycleUid: string } } }
     : undefined;
@@ -407,7 +407,7 @@ if (process.argv[2] === "child-renewal") {
       check("a copied proof without the original device key starts a new approval, not a session", !moved.error &&
         !!pendingOf(moved.text) && moved.text.includes("saved approval could not be used") && counts.issues === 1, moved.text);
       await stopped(copiedGateway.child);
-      rmSync(replacementDir(session), { recursive: true, force: true });
+      rmSync(replacementDir(session, before.requestId), { recursive: true, force: true });
       rmSync(recordDir(session), { recursive: true });
       restore();
       const g3 = await gateway([session]);
@@ -464,7 +464,7 @@ if (process.argv[2] === "child-renewal") {
       const cloudDefaultNotice = previousAccountConversationsNotice(join(noticeHome, createHash("sha256").update("https://cotal.cloud/api/auth").digest("hex")), "https://cotal.cloud/api/auth", "sub-a");
       const cloudAltNotice = previousAccountConversationsNotice(join(noticeHome, createHash("sha256").update("https://cloud.cotal.ai/api/auth").digest("hex")), "https://cloud.cotal.ai/api/auth", "sub-a");
       check("switching accounts counts the previous account's remaining resumable approvals and names matching provider commands",
-        switchNotice === `The previous account still has 2 resumable conversation approvals on this computer. Sign in to that account with \`cotal login --idp ${idpUrl}\` and run \`cotal logout --idp ${idpUrl}\`, or revoke them at the space authority, to end them.` &&
+        switchNotice === `The previous account still has 4 resumable conversation approvals on this computer. Sign in to that account with \`cotal login --idp ${idpUrl}\` and run \`cotal logout --idp ${idpUrl}\`, or revoke them at the space authority, to end them.` &&
         cloudDefaultNotice?.includes("with `cotal login` and run `cotal logout`,") === true &&
         cloudAltNotice?.includes("with `cotal login --idp https://cloud.cotal.ai/api/auth` and run `cotal logout --idp https://cloud.cotal.ai/api/auth`,") === true &&
         previousAccountConversationsNotice(home, idpUrl, "different-recovery-account") === undefined,
@@ -525,8 +525,10 @@ if (process.argv[2] === "child-renewal") {
       authority.availability.retirement = true;
       authority.availability.humanSession = true;
       saveIdpSession(home, idpUrl, login);
-      const setAside = join(home, "app-identities", `unconfirmed-${record(recoverySession)!.requestId}-0000000000000000`);
-      renameSync(recordDir(recoverySession), setAside);
+      const replacementPath = replacementDir(recoverySession, record(recoverySession)!.requestId);
+      const replacementRequest = JSON.parse(readFileSync(join(replacementPath, "identity.json"), "utf8")).requestId;
+      const setAside = join(home, "app-identities", `unconfirmed-${replacementRequest}-0000000000000000`);
+      renameSync(replacementPath, setAside);
       await checkUnboundApproval();
       const manualMesh = findMesh(space)!;
       const catalogOwner = deleteIdpSpaceCatalog(home, idpUrl, login.sub!);
