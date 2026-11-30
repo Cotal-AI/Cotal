@@ -774,19 +774,19 @@ if (process.platform === "linux") {
     const deadline = Date.now() + 15_000;
     while (!existsSync(join(runtime, "cotal", "daemon.sock")) && daemon.exitCode === null && Date.now() < deadline) await wait(25);
     const space = "private-telemetry-space";
-    for (const subcommand of ["status", "service-status"]) {
+    for (const subcommand of ["status", "service-status", "service-connect"]) {
       const r = await s.run(["daemon", subcommand, "--space", space, "--json"], env);
-      const error = r.envelope?.error as { code?: string; message?: string; cause?: { code?: string } } | undefined;
+      const error = r.envelope?.error as { code?: string; message?: string; remedy?: string; cause?: { code?: string } } | undefined;
       const events = r.sent.filter(body => body.event === "command");
-      const event = events[0];
-      const diagnostic = subcommand === "status"
-        ? error?.message?.includes(space) === true && event?.errorMessage === null && event.errorStack === null && !JSON.stringify(events).includes(space)
-        : error?.message === `Space ${space} is not registered on this machine.`
-          && event?.errorMessage === error.message && typeof event.errorStack === "string";
-      check(`daemon ${subcommand} sends only its intended NOT_REGISTERED diagnostics`, r.status === 2
+      const [event] = events;
+      const local = (subcommand === "status" ? error?.message?.includes(space) === true : error?.message === `Space ${space} is not registered on this machine.`)
+        && typeof error?.remedy === "string";
+      const sentSpace = JSON.stringify(r.sent).includes(space);
+      check(`daemon ${subcommand} keeps the unregistered space local`, r.status === 2 && r.stderr === "" && local
         && error?.code === "TARGET_NOT_FOUND" && error.cause?.code === "NOT_REGISTERED"
         && events.length === 1 && event?.command === "daemon" && event.subcommand === subcommand
-        && event.errorCode === "TARGET_NOT_FOUND" && diagnostic, { ...shown(r), event });
+        && event.outcome === "refused" && event.exitCode === 2 && event.errorCode === "TARGET_NOT_FOUND"
+        && event.errorMessage === null && event.errorStack === null && !sentSpace, { status: r.status, local, sentSpace, events: events.length });
     }
   } finally {
     await killAndAwaitExit(daemon);

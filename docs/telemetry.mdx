@@ -109,6 +109,7 @@ When the foreground broker exits unexpectedly and `up` ends as a failure, the ev
 If a foreground connector reports an overlong control socket path, the CLI shows the path and the shorter-directory remedy locally. The command event reports `USAGE_INVALID` without the message or stack.
 When no local daemon answers, the command event reports that fact with `TARGET_UNAVAILABLE`. The endpoint path and stack stay out of telemetry.
 When `daemon serve` refuses an occupied endpoint, the event reports `CONFLICT` and says the endpoint was occupied. The socket path, ownership details and stack stay local.
+When `daemon service-status` or `daemon service-connect` refuses an unregistered space, the event reports `TARGET_NOT_FOUND` without the space name, diagnostic text or stack.
 If `endpoint check` cannot open its local contract file because of permissions or a refused link, the local diagnostic names the path. The event carries `PERMISSION_DENIED` without the message or stack.
 If `setup` rejects a destination, an unknown runtime, or a scripted project path that is not a directory, its diagnostic stays local. The command event still reports `USAGE_INVALID`.
 If `update` refuses an unprotected parent of the config folder, the event records `refused` and `PERMISSION_DENIED`. The folder path and repair instructions stay local.
