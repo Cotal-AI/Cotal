@@ -51,6 +51,7 @@ const { createInterface } = require('node:readline');
 const first = !existsSync('started');
 writeFileSync('started', '');
 let initialized = false;
+let checkedRetryQueue = false;
 const queued = [];
 createInterface({ input: process.stdin }).on('line', (line) => {
   const { id, method, params } = JSON.parse(line);
@@ -60,7 +61,14 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   if (method === 'initialized') { initialized = true; return; }
   if (!initialized) return reply({ error: { code: -32603, message: 'not initialized' } });
   if (method === 'thread/read') return reply({ result: { thread: { id: params.threadId, cwd: process.cwd() } } });
-  if (method === 'thread/queue/list') return reply({ result: { data: queued } });
+  if (method === 'thread/queue/list') {
+    if (params.threadId === 'missing-queue') return reply({ error: { code: -32601, message: 'fixture private text' } });
+    if (params.threadId === 'retry-queue' && !checkedRetryQueue) {
+      checkedRetryQueue = true;
+      return reply({ error: { code: -32603, message: 'fixture private text' } });
+    }
+    return reply({ result: { data: queued } });
+  }
   if (method === 'thread/queue/add') {
     queued.push({ id: 'submission', clientUserMessageId: params.clientUserMessageId });
     return reply({ result: {} });
@@ -80,6 +88,15 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     assert.equal(await controller.offer("fixture-thread", "cotal-wake-fixture-", "fixture notice"), true);
     assert.equal(await controller.offer("fixture-thread", "cotal-wake-fixture-", "fixture notice"), false);
     console.log("  ✓ the replacement controller queues one notice and suppresses a duplicate");
+    await assert.rejects(controller.supported("missing-queue"), {
+      message: "this Codex cannot queue a turn for this conversation; update Codex to a release with thread/queue/add",
+    });
+    console.log("  ✓ a missing queue method still asks for an upgrade");
+    await assert.rejects(controller.supported("retry-queue"), {
+      message: "Codex could not read this conversation's queue; retry cotal_connect in the same conversation",
+    }, "a failed queue read must not ask for a Codex upgrade");
+    await controller.supported("retry-queue");
+    console.log("  ✓ a failed queue read gives retry guidance without copying Codex's error text");
   } finally {
     controller.close();
     process.chdir(cwd);
@@ -108,7 +125,7 @@ try {
     checks++;
   }
   await queueAfterRefusedInitialize();
-  checks += 2;
+  checks += 4;
 } finally {
   rmSync(root, { recursive: true, force: true });
 }
