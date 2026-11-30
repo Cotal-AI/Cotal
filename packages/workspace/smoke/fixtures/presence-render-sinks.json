@@ -7673,7 +7673,7 @@
     {
       "path": "implementations/cli/src/commands/update.ts",
       "kind": "derived-output",
-      "anchor": "f (!isAbsolute(root) || /[\\r\\n]/.test(root)) {\n    rt.err(c.red(`✗ ",
+      "anchor": "f (!isAbsolute(root) || /[\\r\\n]/.test(root)) {\n    recordTelemetryF",
       "class": "non-render/control",
       "rationale": "The regular expression rejects multi-line npm root output before mutation, not peer presence."
     },

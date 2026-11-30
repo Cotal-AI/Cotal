@@ -100,6 +100,7 @@ When the answering managers report that none hosts a requested agent, the local 
 If `stop` cannot resolve its target before submission, the event keeps the refusal code and a fixed diagnostic. The supplied name, native lookup details and stack stay local.
 When a send validation refusal names an invalid channel, role or recipient value, the event reports `USAGE_INVALID` with a fixed diagnostic. The supplied destination, validation details and stack stay local.
 When the shared parser refuses `send` or `run` arguments, the event reports `USAGE_INVALID` and a fixed diagnostic: `invalid send arguments` or `invalid run arguments`. The local diagnostic still explains the refusal. Unknown options on these commands stay local because they can contain unsubmitted message or workflow text.
+When `run answer` reports `TARGET_NOT_FOUND`, the event uses a fixed diagnostic. Run IDs, step keys, Manager details and the stack stay local.
 If the selected manager does not answer a `ps` roster read before the deadline, the event reports `TARGET_UNAVAILABLE`. The instance ID, native diagnostic and stack stay local.
 If a Manager registry read times out before `ps` or `--slots` submits a roster request, the event reports `TARGET_UNAVAILABLE` with a fixed diagnostic. The registry key and stack stay local.
 If `down` refuses because another project owns the stack, space names and paths stay in the local diagnostic. If `space add` refuses an explicit registration root, its path stays in the local remedy.
@@ -209,17 +210,20 @@ At `regular` the event also carries:
 | `terminal` | string or `null` | `TERM_PROGRAM` as set. |
 
 When `chat` exits 3 from its close report, regular telemetry says whether the report was missing or
-whether connection closure or retirement was not confirmed. It omits the local close text.
+whether connection closure or retirement was not confirmed. When a session cannot continue and
+confirms connection closure, it keeps exit 5 and reports `OPERATION_FAILED` with fixed text. The
+close report and stack stay local.
 
 When `watch` handles `SIGINT` or `SIGTERM` and closes its observer, regular telemetry names the
 signal without a stack. The exit stays 130 or 143, respectively. If setup or observation fails in
 the plain or JSON stream, the `OPERATION_PARTIAL` event keeps the stream's fixed diagnostic.
 Broker details and the stack stay local.
 
-When foreground `up` ends after handling `SIGINT`, `SIGTERM` or `SIGHUP` for a controller stack,
-regular telemetry names the signal. If the guarded stop refuses after startup, the event keeps the
-stop's code and reports the refusal with fixed text. Stack paths, recovery instructions and stack
-traces stay local. The signal exit status and stack lifecycle behavior stay unchanged.
+When foreground `up` ends after handling `SIGINT` or `SIGTERM`, regular telemetry names the signal.
+For a controller stack it also reports `SIGHUP` if the hangup releases the foreground hold. If a
+controller stack's guarded stop refuses after startup, the event keeps the stop's code and reports
+the refusal with fixed text. Stack paths, recovery instructions and stack traces stay local. The
+signal exit status and stack lifecycle behavior stay unchanged.
 
 ## The `install` event
 
