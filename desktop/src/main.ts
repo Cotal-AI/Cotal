@@ -2,7 +2,8 @@ import { renderAppUpdate, appUpdateNotice, appliedUpdateSummary, type AppUpdate,
 import { listen } from "@tauri-apps/api/event";
 import { agentInventory, renderAgents, shownAgentName, type AgentAction, type LocalAgent } from "./agents";
 import { AgentApps } from "./agent-apps";
-import { computerName } from "./computer-name";
+import { el } from "./element";
+import { nativeTextEditPending, renderHostEditor, wireHostEditor, wireNameEditor } from "./text-editors";
 import { updateNotice, updatePolicy, updateSummary, newerVersion, releaseUrl, installerLink, lastChecked, accountHost, type UpdateStatus } from "./updates";
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
@@ -15,11 +16,6 @@ import { servicePowerUnconfirmed, stopOutcomeView } from "./model";
 import "./style.css";
 import "./components.css";
 
-const el = <T extends HTMLElement>(id: string): T => {
-  const node = document.getElementById(id);
-  if (!node) throw new Error(`Missing element ${id}`);
-  return node as T;
-};
 const text = (id: string, value: string) => {
   const node = el(id);
   if (node.textContent === value) return;
@@ -39,28 +35,9 @@ function renderComputerName(value: string): void {
   text("settings-computer", value);
   el("connection-status").title = `${el("sidebar-status-word").textContent} · ${value}`;
 }
-function closeNameEditor(): void {
-  el("computer-name-form").hidden = true;
-  el("settings-computer").hidden = false; el("settings-name").hidden = false;
-  el("settings-name").focus();
-}
-el("settings-name").addEventListener("click", () => {
-  el("settings-computer").hidden = true; el("settings-name").hidden = true;
-  el("computer-name-form").hidden = false; text("computer-name-error", "");
-  el<HTMLInputElement>("computer-name-input").value = savedComputerName; el("computer-name-input").focus();
-});
-el("cancel-computer-name").addEventListener("click", closeNameEditor);
-el("computer-name-form").addEventListener("keydown", event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); closeNameEditor(); } });
-el("computer-name-form").addEventListener("submit", event => {
-  event.preventDefault();
-  let name: string;
-  try { name = computerName(el<HTMLInputElement>("computer-name-input").value); }
-  catch (error) { text("computer-name-error", (error as Error).message); return; }
-  void action(async () => {
-    try { const result = await request({ op: "name", name }); renderComputerName(String(result.computer)); closeNameEditor(); }
-    catch (error) { text("computer-name-error", (error as Error).message); }
-  });
-});
+wireNameEditor(() => savedComputerName, async name => {
+  const result = await request({ op: "name", name }); renderComputerName(String(result.computer));
+}, action);
 let initialized = false;
 let retrySignIn = false;
 let approvalExpires = 0;
@@ -586,7 +563,7 @@ function showStage(next: Stage, focus = false): void {
   el("link-context").hidden = !linked || next !== "welcome";
   el("refresh").hidden = needsSignIn || signIn || busy || (finished && !pending);
   text("refresh", pending ? "Check approval" : "Refresh status");
-  el("custom-host").hidden = !customHost || loginActive;
+  renderHostEditor(!customHost || loginActive, busy);
   el("login-actions").hidden = loginActive;
   el("service-explanation").hidden = loginActive;
   text("step-caption", finished ? "Ready for your next agent" : `Step ${["welcome", "sign-in", "connect", "finished"].indexOf(next) + 1} of 4`);
@@ -1251,9 +1228,7 @@ function nextAfterSignIn(): void {
     else if (!el<HTMLSelectElement>("space").options[1]) { problem = "NO_SPACES"; showStage("connect", true); }
   }
 }
-el<HTMLInputElement>("provider").value = COTAL_CLOUD_IDP;
-el("other-host").addEventListener("click", () => { customHost = true; el<HTMLInputElement>("provider").value = ""; showStage(stage); el("provider").focus(); });
-el("cloud-host").addEventListener("click", () => { customHost = false; el<HTMLInputElement>("provider").value = COTAL_CLOUD_IDP; showStage(stage); el("login").focus(); });
+wireHostEditor(custom => { customHost = custom; showStage(stage); });
 el("login-form").addEventListener("submit", (event) => {
   event.preventDefault();
   void action(async () => {
@@ -1637,7 +1612,7 @@ el("autostart").addEventListener("change", () => void action(async () => {
   await setLoginPreference(checkbox.checked);
 }));
 function receiveLinks(urls: string[]): void {
-  if (busy || loginActive) { refusal(new Error("Finish the current operation before opening another connection link.")); return; }
+  if (busy || loginActive || nativeTextEditPending()) { refusal(new Error("Finish the current operation before opening another connection link.")); return; }
   if (urls.length !== 1) { refusal(new Error("Open one computer-connection link at a time.")); return; }
   try {
     const link = onboardingLink(urls[0]); el<HTMLInputElement>("provider").value = link.idp;

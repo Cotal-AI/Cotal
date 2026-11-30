@@ -33,8 +33,9 @@
         <section aria-labelledby="computer-heading">
           <h2 id="computer-heading" class="group-heading">This computer</h2>
           <div class="row-group">
-            <div class="settings-row"><div><p id="settings-computer"></p><p class="muted">The dashboard uses this name.</p></div><button id="settings-name" class="button secondary" type="button">Rename</button></div>
-            <form id="computer-name-form" hidden><label class="sr-only" for="computer-name-input">Computer name</label><input id="computer-name-input" autocomplete="off" aria-describedby="computer-name-error"><button type="submit">Save</button><button id="cancel-computer-name" type="button">Cancel</button><span id="computer-name-error" role="alert"></span></form>
+            <div class="settings-row"><div><p id="settings-computer"></p><p class="muted">The dashboard uses this name.</p></div><button id="settings-name" class="button secondary" type="button" aria-describedby="computer-name-error">Rename</button></div>
+            <form id="computer-name-form" hidden><label class="sr-only" for="computer-name-input">Computer name</label><input id="computer-name-input" autocomplete="off" aria-describedby="computer-name-error"><button type="submit">Save</button><button id="cancel-computer-name" type="button">Cancel</button></form>
+            <p id="computer-name-error" role="alert"></p>
             <div id="settings-startup">
               <div id="preferences" class="preferences settings-row"><div><h3>Open at login</h3><p class="muted">Show Cotal in your menu bar or system tray after you sign in.</p></div><label class="switch"><input id="autostart" type="checkbox" aria-label="Open Cotal at login"><span></span></label></div>
             </div>
@@ -106,7 +107,8 @@
         <div id="notice-wrap" class="notice-wrap"><div><div id="notice" hidden></div></div></div>
         <div id="sign-in-panel">
           <form id="login-form">
-            <div id="custom-host" hidden><label for="provider">Cotal host sign-in URL</label><input id="provider" type="url" required autocomplete="url" aria-describedby="host-help"><p id="host-help" class="muted">Ask the person running your Cotal host for its sign-in URL.</p></div>
+            <div id="custom-host" hidden><label for="provider" id="provider-label">Cotal host sign-in URL</label><input id="provider" type="url" required autocomplete="url" aria-describedby="host-help"><div id="native-provider" hidden><p>Cotal host sign-in URL: <span id="provider-value"></span></p><button id="edit-provider" class="text-button" type="button" aria-describedby="host-help host-edit-error">Edit URL</button></div><p id="host-help" class="muted">Ask the person running your Cotal host for its sign-in URL.</p></div>
+            <p id="host-edit-error" role="alert"></p>
             <div id="login-actions" class="actions"><button id="login" class="button primary" type="submit">Continue with Cotal Cloud</button><button id="other-host" class="text-button" type="button">Use another Cotal host</button><button id="cloud-host" class="text-button" type="button" hidden>Use Cotal Cloud</button></div>
           </form>
           <div id="approval" class="approval" hidden><p class="waiting-line" data-testid="waiting-line"><span class="dot" aria-hidden="true"></span>Waiting for your browser</p><p>Enter this code if your browser asks.</p><div class="approval-terminal"><div class="terminal-bar"><span>Approval code</span><button id="copy-code" data-testid="copy-code" class="text-button" type="button">Copy</button></div><div class="code-row"><strong id="approval-code"></strong><span class="caret" aria-hidden="true"></span></div></div><p class="muted" id="approval-expiry" data-testid="approval-expiry"></p><button id="open-approval" class="button primary" type="button">Open approval page</button>

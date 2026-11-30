@@ -1158,6 +1158,8 @@ Recovery leaves Open at login unchanged until the person chooses that setting ex
 On Windows, Open at login applies only to the current user, even when the desktop app runs as an administrator.
 Its first run offers Continue with Cotal Cloud or a custom host, opens browser approval after a
 click, then offers Connect this computer. Its four steps are Welcome, Sign in, Connect and Ready.
+On Linux, the custom host URL and computer name use native GTK dialogs that support AT-SPI text
+editing. Applying a host URL does not start sign-in. Choose **Continue in browser** to sign in.
 A connection link prefills its host and space without starting setup. The app selects the linked
 space, then the personal space, then an account's only space. Several team spaces without a
 personal space show a choice on Connect. Nothing connects before the person's click.

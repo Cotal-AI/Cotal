@@ -17,7 +17,7 @@ const bundle = build({ root: fileURLToPath(new URL("..", import.meta.url)), logL
   const entry = output.output.find(file => file.type === "chunk" && file.isEntry);
   assert.ok(entry && "code" in entry); return entry.code;
 });
-async function app(options: { repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean; interrupted?: boolean; interruptedAbout?: boolean; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}) {
+async function app(options: { repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean; interrupted?: boolean; interruptedAbout?: boolean; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[]; editText?: (field: string, value: string) => string | null } = {}) {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8").replace(/<script\b[^>]*><\/script>/g, "");
   const dom = new JSDOM(html, { url: "http://localhost/", pretendToBeVisual: true, runScripts: "outside-only" });
   const win = dom.window, doc = win.document as Document;
@@ -44,15 +44,20 @@ async function app(options: { repairPlan?: Record<string, unknown>; repairApply?
   Object.defineProperty(win.navigator, "clipboard", { value: { writeText: async (value: string) => { if (options.copyFailure) throw new Error("Clipboard unavailable"); copied = value; } } });
   win.HTMLImageElement.prototype.decode = async () => {};
   win.isTauri = true;
+  if (options.editText) win.__COTAL_NATIVE_TEXT_EDITOR__ = true;
   win.__TAURI_INTERNALS__ = {
     transformCallback(fn: (frame: unknown) => void) { callbacks.set(++next, fn); return next; }, unregisterCallback() {},
-    async invoke(cmd: string, args: { explicit?: boolean; manual?: boolean; request?: Request; url?: string; onEvent?: { id: number }; event?: string; handler?: number } = {}) {
+    async invoke(cmd: string, args: { explicit?: boolean; manual?: boolean; request?: Request; url?: string; onEvent?: { id: number }; event?: string; handler?: number; field?: string; value?: string } = {}) {
       if (cmd === "plugin:deep-link|get_current") return options.link ? [options.link] : null;
       if (cmd === "plugin:event|listen") { listeners.set(args.event!, args.handler!); return ++next; }
       if (cmd === "desktop_presence") return { loginEnabled: false, relocationOffer: false, pinOffer: false, pinMessage: "" };
       if (cmd === "first_paint") return;
       if (cmd === "set_connection_state") return;
       nativeCalls.push(cmd);
+      if (cmd === "edit_text") {
+        assert.ok(options.editText && args.field && args.value !== undefined);
+        return options.editText(args.field, args.value);
+      }
       if (cmd === "app_update_check") {
         checkArgs.push({ manual: args.manual });
         if (options.nativeCheckError) throw new Error("Native check unavailable");
@@ -552,6 +557,27 @@ test("computer name edits save, cancel and reject invalid input before request",
   } finally { a.dom.window.close(); }
 });
 
+test("Linux Rename uses the native editor and only saves a valid accepted name", async () => {
+  const edits = [null, "", "  Named laptop  "];
+  const a = await app({ installed: true, platform: "linux", editText: (field, value) => {
+    assert.equal(field, "computer-name");
+    assert.equal(value, "My computer");
+    return edits.shift()!;
+  } });
+  try {
+    await a.click("view-settings"); await a.click("settings-name");
+    assert.equal(a.node("computer-name-form").hidden, true);
+    assert.equal(a.doc.activeElement, a.node("settings-name"));
+    assert.equal(a.calls.some(r => r.op === "name"), false);
+    await a.click("settings-name");
+    assert.match(a.node("computer-name-error").textContent ?? "", /1 to 128/);
+    assert.equal(a.calls.some(r => r.op === "name"), false);
+    await a.click("settings-name");
+    assert.deepEqual(a.calls.flatMap(r => r.op === "name" ? [r.name] : []), ["Named laptop"]);
+    assert.equal(a.node("settings-computer").textContent, "Named laptop");
+  } finally { a.dom.window.close(); }
+});
+
 test("a later status check clears a daemon-not-running error", async () => {
   const a = await app({ installed: true });
   try {
@@ -1046,6 +1072,32 @@ test("returning to Cotal Cloud sends Continue to the Cloud sign-in", async () =>
     await a.click("cloud-host");
     await a.click("login");
     assert.equal(a.calls.find(request => request.op === "login")?.idp, COTAL_CLOUD_IDP, "Continue sends the Cloud sign-in after returning from another host");
+  } finally { a.dom.window.close(); }
+});
+
+test("Linux custom host applies native edits without starting sign-in", async () => {
+  const url = "https://example.test/api/auth";
+  const edits = [null, "file:///etc/hosts", "https://example.test", null];
+  const values: string[] = [];
+  const a = await app({ installed: false, platform: "linux", editText: (field, value) => {
+    assert.equal(field, "host"); values.push(value); return edits.shift()!;
+  } });
+  try {
+    assert.equal(a.node<HTMLInputElement>("provider").type, "hidden");
+    await a.click("other-host");
+    assert.equal(a.node("custom-host").hidden, true);
+    assert.equal(a.doc.activeElement, a.node("other-host"));
+    await a.click("other-host");
+    assert.match(a.node("host-edit-error").textContent ?? "", /valid HTTPS/);
+    await a.click("other-host");
+    assert.equal(a.node("provider-value").textContent, url);
+    assert.equal(a.doc.activeElement, a.node("edit-provider"));
+    await a.click("edit-provider");
+    assert.deepEqual(values, ["", "", "", url]);
+    assert.equal(a.node("provider-value").textContent, url);
+    assert.ok(!a.calls.some(r => r.op === "install" || r.op === "login"));
+    await a.click("login");
+    assert.equal(a.calls.find(r => r.op === "login")?.idp, url);
   } finally { a.dom.window.close(); }
 });
 

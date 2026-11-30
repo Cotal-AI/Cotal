@@ -120,7 +120,10 @@ details pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
 #computer-name-form { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; padding: 6px 12px; }
 #computer-name-form button, #computer-name-input { min-height: 30px; padding: 4px 8px; border: 1px solid var(--ink); border-radius: 8px; background: var(--card); }
 #computer-name-input { width: 150px; min-width: 0; max-width: 100%; }
-#computer-name-error { flex-basis: 100%; color: var(--red); font-size: 12px; }
+#computer-name-error, #host-edit-error { color: var(--red); font-size: 12px; }
+#computer-name-error { padding: 6px 12px; }
+#computer-name-error:empty, #host-edit-error:empty { display: none; }
+#provider-value { overflow-wrap: anywhere; }
 
 /* Agent apps */
 .apps-message { color: var(--green); }

@@ -6,6 +6,8 @@ use url::{Host, Url};
 pub mod app;
 #[cfg(feature = "desktop")]
 mod native_presence;
+#[cfg(all(feature = "desktop", target_os = "linux"))]
+mod native_text;
 #[cfg(feature = "desktop")]
 pub mod updater;
 #[cfg(any(test, all(feature = "desktop", cotal_updater, not(target_os = "linux"))))]
