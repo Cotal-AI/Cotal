@@ -11,8 +11,9 @@ audience: integrators
 a service that serves Cotal to a hosted MCP client over HTTP. A hosted client can send many
 conversations through one bearer and one MCP session, so a request does not say which conversation
 sent it. Each conversation calls `cotal_connect` and passes the `connection_id` it returns on every
-other tool call. A missing, unknown or other-account handle returns `CONNECTION_REQUIRED` and runs
-nothing. No call falls back to another connection of the account.
+other tool call, except a presence-only `cotal_overview` on a host that supports it. A missing,
+unknown or other-account handle returns `CONNECTION_REQUIRED` and runs nothing. No call falls back
+to another connection of the account.
 
 
 ### Host contract
@@ -35,6 +36,16 @@ The host implements `GatewayHost`:
   the argument is omitted. Check membership and require permission approval for the resolved space
   before issuing a connection. If the requested space is not available to the account, refuse the call.
 - `find(account, id)` and `close(account, id)` act only on a connection that account owns.
+- Optional `overview(account, agent?)` reads presence visible to the authenticated account without
+  opening or selecting a connection. Return agent rows with `name`, `status` and optional `activity`
+  (`OverviewPresence`). Filter by the display name if supplied. The gateway limits and formats the
+  reply. Throw if live presence cannot be read. Omit the method if no viewer is available.
+
+`cotal_overview` with `connection_id` uses only the connection that the account owns. If the host
+implements `overview`, the caller may omit `connection_id`, and the call returns presence and activity
+only. On any other host the tool requires `connection_id`. The caller cannot select the account or space in the tool arguments. An invalid
+`connection_id` never falls back to the host viewer. Personal Codex and Claude Code require a
+connection.
 
 `cotal_connect` refuses a name `assertValidName` rejects before it calls `open`. Its reply names
 the channels the new connection reads, may join and may post to, from the configuration its grant
@@ -81,7 +92,8 @@ would clear messages clears nothing, so neither takes a message it cannot delive
 when its connection closes, also while the broker is unreachable; it listens for `MeshAgent`'s
 `stopping` event. In `focus` an @mention is not buffered, so the gateway counts the ones
 since the last read, and a wait that starts after one returns it at once. Every other routed tool
-except `cotal_inbox` adds a line to its result when wake-worthy messages are waiting.
+except `cotal_inbox` and `cotal_overview` adds a line to its result when wake-worthy messages are
+waiting.
 
 ### HTTP adapter
 
@@ -99,8 +111,8 @@ Pass the same `tools` set on each request to register tools for that endpoint, o
 `GATEWAY_INSTRUCTIONS` is the server instructions text sent when `instructions` is omitted.
 Its first 512 characters explain what Cotal does, direct the chat to the Cotal tools instead of the
 `cotal` command line, and explain how to connect. If `cotal_connect` returns a pending approval,
-the chat shows the link and waits for the person's decision. After connecting, `cotal_roster`
-answers who is present. The chat calls `cotal_wait` only when the person asks it to listen.
+the chat shows the link and waits for the person's decision. After connecting, `cotal_overview`
+answers who is here and what is new, and `cotal_roster` lists everyone. The chat calls `cotal_wait` only when the person asks it to listen.
 If you supply your own instructions for a chat that can join a signed-in space, keep that guidance
 in the first 512 characters and put host-specific details after it. A local-only adapter can describe
 its direct connection path instead. The `cotal mcp` adapter connects directly to local open and

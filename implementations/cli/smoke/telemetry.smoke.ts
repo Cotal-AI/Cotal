@@ -11,8 +11,9 @@
  */
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
+import { createServer as createSocketServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireLock } from "@cotal-ai/core";
@@ -119,6 +120,35 @@ if (process.platform === "linux") {
     event?.outcome === "refused" && event.errorCode === "TARGET_UNAVAILABLE" &&
     event.errorMessage === "no daemon answered at the selected local endpoint" && event.errorStack === null &&
     !JSON.stringify(r.sent).includes("private-suffix"), shown(r));
+}
+
+if (process.platform === "linux") {
+  const s = sandbox(), marker = "private-socket-suffix", runtime = mkdtempSync(join(tmpdir(), `d ${marker}-`));
+  homes.push(runtime);
+  const dir = join(runtime, "cotal"), path = join(dir, "daemon.sock");
+  mkdirSync(dir, { mode: 0o700 });
+  let connections = 0;
+  const listener = createSocketServer(socket => { connections++; socket.destroy(); });
+  await new Promise<void>((resolve, reject) => listener.once("error", reject).listen(path, resolve));
+  try {
+    chmodSync(path, 0o600);
+    const before = lstatSync(path);
+    const r = await s.run(["daemon", "serve", "--json"], { XDG_RUNTIME_DIR: runtime });
+    const after = lstatSync(path, { throwIfNoEntry: false });
+    const error = r.envelope?.error as Body | undefined;
+    const event = r.sent.find(row => row.event === "command");
+    check("daemon serve refuses an unmatched socket without touching its listener or hiding local recovery",
+      r.status === 2 && error?.code === "CONFLICT" && typeof error.message === "string" && error.message.includes(path) &&
+      error.message.includes("lock record names no socket to compare it with") && typeof error.remedy === "string" &&
+      error.remedy.includes("inspect the conflicting endpoint") && connections === 0 && after?.isSocket() === true &&
+      after.dev === before.dev && after.ino === before.ino && after.mode === before.mode && after.uid === before.uid, shown(r));
+    check("daemon serve reports an occupied endpoint without sending its socket path, UID or stack",
+      event?.command === "daemon" && event.subcommand === "serve" && event.outcome === "refused" && event.exitCode === 2 &&
+      event.errorCode === "CONFLICT" && event.errorMessage === "the selected daemon endpoint was already occupied" &&
+      event.errorStack === null && !JSON.stringify(r.sent).includes(marker), shown(r));
+  } finally {
+    await new Promise<void>(resolve => listener.close(() => resolve()));
+  }
 }
 
 if (process.platform !== "win32") {
@@ -616,6 +646,15 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
     const other = new CommandFailure("refused", code, "no available target", { target: { space } });
     check(`an unpinned ${code} diagnostic still reports its reason`, telemetryErrorText("ps", other).message === other.message);
   }
+  const managerInstanceId = "syntheticmanagerinstance123456";
+  const native = { code: "deadline-exceeded" };
+  const message = `manager instance ${managerInstanceId} did not answer`;
+  const deadline = new CommandFailure("refused", "TARGET_UNAVAILABLE", message, { target: { space, scope: "manager", managerInstanceId }, native });
+  const read = telemetryErrorText("ps", deadline, ["--on"]);
+  check("an unanswered Manager roster read keeps the selected instance and stack local",
+    deadline.message === message && read.message === "the selected manager did not answer the roster read" && read.stack === null);
+  const scatter = new CommandFailure("refused", "TARGET_UNAVAILABLE", "no managers answered the roster read", { target: { space, scope: "all-managers" }, native });
+  check("an unanswered mesh-wide roster read still reports its own diagnostic", telemetryErrorText("ps", scatter).message === scatter.message);
   const recorded = recordedProcessRefusal("manager", { pid: 3123, label: "Manager" }, space, "/fixture", "stop", "json");
   const refused = telemetryErrorText("down", recorded);
   check("a service control refusal names the process locally only", recorded.code === "UNSUPPORTED" && recorded.message.includes(space) && recorded.message.includes("3123") && refused.message === null && refused.stack === null);
