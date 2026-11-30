@@ -705,8 +705,9 @@ Three kinds of step ask first, and `--apply` refuses `LIFECYCLE_BLOCKED` with ca
 `CONSENT_REQUIRED` until they are approved: `takeover` (moving the service from another
 installation), `start-stopped` (starting a service that is not running, which the person may have
 stopped) and `remove-old-registration`. `--yes` approves all three. The spaces step starts only the
-spaces the plan named, and only those this computer still hosts: a space with a hosting intent and no
-registration removal pending or unconfirmed. A space the person disconnected is never started again.
+spaces the plan named, and only if no registration removal is pending or unconfirmed. It includes
+spaces with a saved hosting intent and spaces turned on for this computer in the account that failed
+their first start with a `repair` action. A space the person disconnected is never started again.
 Each space's `manager-status` reply carries `hostingIntent`, and a refused Manager's carries
 `startupFailure`, the stable code from the heartbeat's `managerStartFailures` (for example
 `connector-setup-failed` or `sign-in-required`). The spaces step reports each space's
@@ -718,8 +719,8 @@ removal) runs while Repair holds the agent-app admission lock (`agent-app.lock`)
 install, sign-in or pickup runs across it. A held lock fails the first such step with
 `LIFECYCLE_BLOCKED` and changes nothing.
 
-When a hosted Manager refused because its connector setup failed, the `connectors` step sets the
-connectors up again before the spaces step starts that space. The step reads the Manager's
+When a Manager refused because its connector setup failed, the `connectors` step sets the
+connectors up again before the spaces step, including for an eligible first start. The step reads the Manager's
 `startupFailure` code, `connector-setup-failed`, the same code the account report carries, and never
 the refusal's wording. The service runs its own installed CLI's `ext seed --repair`, so no terminal is
 needed, and a running connector setup finishes first. A refusal from a replaced installation is
