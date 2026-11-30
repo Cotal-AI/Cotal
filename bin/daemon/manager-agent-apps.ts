@@ -10,7 +10,10 @@
  * then every requester this child used is disconnected, which drops its operation handles.
  */
 import type { ChildProcess } from "node:child_process";
+import { CommandFailure } from "@cotal-ai/workspace";
 import { decodeAgentAppSessionRequest, type AgentAppSessionRequest } from "./agent-app-session-request.js";
+import { createAgentAppRequest } from "./agent-app-request.js";
+import type { AgentApp, AppManagement } from "./desktop-agent-apps.js";
 
 /** The trusted identity the host scopes operation handles to. */
 export interface ManagerAgentAppRequester {
@@ -23,6 +26,52 @@ export interface ManagerAgentAppRequester {
 export interface ManagerAgentAppHost {
   request(req: AgentAppSessionRequest, caller: ManagerAgentAppRequester, signal?: AbortSignal): Promise<unknown>;
   disconnect(caller: ManagerAgentAppRequester): void;
+}
+
+/** The daemon generation's own native ownership read, as `daemon serve` supplies it. */
+export type ServiceOwnership = () => Promise<boolean | { readonly state: "owned" | "not-owned" | "unknown" }>;
+
+export interface ServiceAgentAppOptions {
+  /** Absent means ownership can never be confirmed, so nothing is probed. */
+  readonly stopAllowed?: ServiceOwnership;
+  /** Read the account's apps. This runs maker probes, so it is called only after ownership holds. */
+  readonly read: () => Promise<{ readonly apps: readonly AgentApp[]; readonly management: AppManagement }>;
+}
+
+const unconfirmed = () => new CommandFailure("refused", "LIFECYCLE_BLOCKED", "The background service could not be confirmed. Nothing was checked.");
+
+/**
+ * The host one daemon generation attaches for its hosted Managers. Read-only: it lists, and its
+ * install path refuses without running any maker command. Ownership is read on every list before
+ * any probe. Missing, unknown, not-owned or failed reads reject, so the Manager answers
+ * `unavailable`/`not-executed` instead of an empty list that would read as "no apps".
+ */
+export function serviceAgentApps(opts: ServiceAgentAppOptions): ManagerAgentAppHost {
+  return createAgentAppRequest(serviceAgentAppHost(opts));
+}
+
+/** The guarded host under {@link serviceAgentApps}, exported for its own checks. */
+export function serviceAgentAppHost(opts: ServiceAgentAppOptions): Parameters<typeof createAgentAppRequest>[0] {
+  const owned = async (): Promise<boolean> => {
+    if (!opts.stopAllowed) return false;
+    try {
+      const observed = await opts.stopAllowed();
+      return observed === true || (typeof observed === "object" && observed !== null && observed.state === "owned");
+    } catch { return false; }
+  };
+  return {
+    async list(_refresh, signal) {
+      if (!await owned()) throw unconfirmed();
+      // The Manager child may have gone while ownership was read: nobody is left to show the probes.
+      if (signal?.aborted) throw unconfirmed();
+      const { apps, management } = await opts.read();
+      return { apps, management };
+    },
+    // No dormant install path: this attachment never runs a maker, whoever asks.
+    async install() {
+      throw new CommandFailure("refused", "UNSUPPORTED", "Agent apps can only be installed from the Cotal app on this computer.");
+    },
+  };
 }
 
 const TOKEN = /^[A-Za-z0-9_-]{1,128}$/;

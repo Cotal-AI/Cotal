@@ -39,6 +39,7 @@ import { serviceCloudRepair } from "./cloud-repair-service.js";
 import { runDaemonLogout } from "./logout-computer.js";
 import { agentAppRequest, type AgentAppRequest } from "./desktop-agent-apps.js";
 import { withAppMutation } from "./agent-app-admission.js";
+import { serviceAgentApps } from "./manager-agent-apps.js";
 
 type ManagerResult = DaemonStatus | HostedManager | ServiceConnectionResult | { argv: string[] };
 function managerResultError(op: string, error: unknown, log: (message: string) => void) {
@@ -243,7 +244,17 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   let watchNotifyQueued = false;
   let notifyStatusWatchers = (): void => {};
   const services = createServiceConnections(machineHome, observeDiskFull);
-  const managers = createHostedManagers(machineHome, opts.version, opts.sessionDir, () => notifyStatusWatchers(), { failed: observeDiskFull, wrote: diskFull.wrote });
+  // One read-only agent-app host per generation, shared by its hosted Managers. Ownership is read on
+  // every list before any maker probe; Desktop's own pipe and the legacy service route are separate.
+  const agentApps = serviceAgentApps({
+    ...(opts.stopAllowed ? { stopAllowed: () => opts.stopAllowed!() } : {}),
+    read: async () => {
+      const result = await agentAppRequest({ op: "agent-apps" }, "service", () => {});
+      if (!("apps" in result)) throw new Error("Cotal could not read agent apps.");
+      return { apps: result.apps, management: result.management };
+    },
+  });
+  const managers = createHostedManagers(machineHome, opts.version, opts.sessionDir, () => notifyStatusWatchers(), { failed: observeDiskFull, wrote: diskFull.wrote }, { agentApps });
   const observeAgentApps = async (installed: ReadonlySet<string>): Promise<boolean> =>
     await managers.refreshConnectors() && managers.all().every(manager => manager.state !== "answering" ||
       (manager.connectors !== undefined && !manager.connectors.some(row => row.state !== "available" && (row.agent === "(inventory)" || installed.has(row.agent)))));
