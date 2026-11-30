@@ -146,8 +146,9 @@ run in a worker, so a restarted retained daemon still matches its recorded nativ
 A standalone Manager can keep its
 loaded generation without stopping seats, including when the machine daemon is running.
 Plain `cotal update` retains that generation while reconciling the installed connectors.
-New launches still enforce extension generation
-compatibility. On Linux, an already-current installed package closure reports the same retained
+Core goal reconciliation and admission-store creation use code loaded with the process.
+New launches still load installed extensions on demand from the selected connector set and check
+generation compatibility. On Linux, an already-current installed package closure reports the same retained
 standalone Manager generation without asking you to stop it.
 Restarting the machine daemon still requires its existing hosted-seat admission
 and consent checks.
