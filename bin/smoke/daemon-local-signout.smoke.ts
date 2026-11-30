@@ -19,7 +19,11 @@ import { serveDaemon } from "../daemon/server.js";
 if (process.platform !== "linux") skipSuite("daemon-local-signout smoke: Linux only");
 
 const root = mkdtempSync(join(tmpdir(), "dls-"));
-const savedEnv = { ...process.env };
+const fixtureEnvKeys = ["HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "DO_NOT_TRACK"];
+const savedEnv = new Map(
+  [...fixtureEnvKeys, ...Object.keys(process.env).filter(key => key.startsWith("COTAL_"))]
+    .map(key => [key, process.env[key]] as const),
+);
 let revocations = 0;
 const provider = createServer((req, res) => {
   if (req.method === "POST" && req.url === "/api/auth/sign-out") revocations++;
@@ -37,7 +41,8 @@ function fixture() {
   const config = join(home, "config");
   for (const dir of [home, runtime, config]) mkdirSync(dir, { recursive: true, mode: 0o700 });
   for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
-  Object.assign(process.env, { HOME: home, COTAL_HOME: home, XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: runtime, DO_NOT_TRACK: "1" });
+  process.env.COTAL_HOME = home;
+  Object.assign(process.env, { HOME: home, XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: runtime, DO_NOT_TRACK: "1" });
   const address = provider.address();
   assert(address && typeof address !== "string");
   const idp = `http://127.0.0.1:${address.port}/api/auth`;
@@ -196,8 +201,11 @@ try {
   });
 } finally {
   await new Promise<void>(resolve => provider.close(() => resolve()));
-  for (const key of Object.keys(process.env)) if (!(key in savedEnv)) delete process.env[key];
-  Object.assign(process.env, savedEnv);
+  for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
+  for (const [key, value] of savedEnv) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
   rmSync(root, { recursive: true, force: true });
 }
 if (failed) process.exitCode = 1;
