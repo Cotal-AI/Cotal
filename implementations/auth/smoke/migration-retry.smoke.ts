@@ -1,14 +1,73 @@
 import assert from "node:assert/strict";
-import { spawn, execFileSync } from "node:child_process";
+import { spawn, execFileSync, spawnSync } from "node:child_process";
 import { createServer } from "node:https";
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
 import { registry, type Command } from "@cotal-ai/core";
-import { homeCotalDir, readMesh } from "@cotal-ai/workspace";
+import { homeCotalDir, readMesh, spaceSegment, userAuthStateDir } from "@cotal-ai/workspace";
 import { importAccountComputerSpace } from "../../cli/src/commands/sync.js";
 import { saveIdpSession } from "../src/login.js";
 import "../src/commands.js";
+
+function checkMovedCatalogCleanup(cleanEnv: NodeJS.ProcessEnv): void {
+  const home = mkdtempSync(join(realpathSync(tmpdir()), "moved-catalog-"));
+  const preload = join(home, "provider.mjs");
+  const subject = "catalog-person";
+  try {
+    // The child runs the built CLI and writes real custody files. Only provider transport is replaced.
+    writeFileSync(preload, `
+      const { FIXTURE_ISSUER: issuer, FIXTURE_DESTINATION: destination, FIXTURE_SUBJECT: sub } = process.env;
+      const part = v => Buffer.from(JSON.stringify(v)).toString("base64url");
+      globalThis.fetch = async input => {
+        const url = new URL(input), origin = url.origin, idpUrl = origin + "/api/auth";
+        if (origin !== issuer && origin !== destination) throw new Error("unexpected provider " + origin);
+        const registration = { space: "alpha", server: "nats://127.0.0.1:1", tlsRequired: false, sentinelCreds: "fixture-sentinel", userAuth: { provider: "cotal", idp: { url: idpUrl, issuer, audience: "mesh" }, endpoints: { url: origin + "/exchange" } } };
+        if (url.pathname === "/.well-known/cotal-mesh") return Response.json(origin === issuer ? { ...registration, nativeMigration: { version: 1, origin: destination } } : registration);
+        if (url.pathname === "/api/auth/device/code") return Response.json({ device_code: "fixture", user_code: "FIXTURE", verification_uri: origin + "/approve", verification_uri_complete: origin + "/approve", expires_in: 60, interval: 1 });
+        if (url.pathname === "/api/auth/device/token") return Response.json({ access_token: "fixture-session-" + sub, expires_in: 600 });
+        if (url.pathname === "/api/auth/token") return Response.json({ token: part({ alg: "none" }) + "." + part({ iss: issuer, aud: "mesh", sub }) + ".fixture" }, { headers: { link: '<' + origin + '/spaces>; rel="https://cotal.ai/relations/space-catalog"' } });
+        if (url.pathname === "/api/auth/sign-out") return Response.json({ ok: true });
+        if (url.pathname === "/spaces") return Response.json({ v: 1, account: { idpUrl, issuer, sub }, spaces: sub === ${JSON.stringify(subject)} ? [{ id: "stable-alpha", slug: "alpha", name: "Alpha", kind: "personal", role: "member", registration }] : [] });
+        throw new Error("unexpected fixture request " + url.pathname);
+      };
+    `);
+    for (const [move, issuer, destination] of [
+      ["migrate", "https://old.example", "https://new.example"],
+      ["fold", "https://cloud.cotal.ai", "https://cotal.cloud"],
+    ] as const) {
+      const key = (origin: string) => createHash("sha256").update(`${origin}\0${subject}`).digest("hex");
+      const oldUrl = `${issuer}/api/auth`, nextUrl = `${destination}/api/auth`;
+      for (const action of ["logout", "switch"] as const) {
+        const dir = mkdtempSync(join(home, `${move}-${action}-`));
+        const run = (sub: string, ...args: string[]) => {
+          const child = spawnSync(process.execPath, ["--import", pathToFileURL(preload).href, "bin/dist/cotal.js", ...args, "--plain"], {
+            env: { ...cleanEnv, HOME: dir, COTAL_HOME: dir, XDG_CONFIG_HOME: join(dir, "config"), COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_ALLOW_CHECKOUT_SEED: "1", FIXTURE_ISSUER: issuer, FIXTURE_DESTINATION: destination, FIXTURE_SUBJECT: sub },
+            encoding: "utf8", timeout: 30_000,
+          });
+          assert.ifError(child.error);
+          assert.equal(child.status, 0, `${move} ${action}: ${child.stderr}\n${child.stdout}`);
+        };
+        const record = join(dir, "meshes", `${spaceSegment("alpha")}.json`);
+        const sentinel = (origin: string) => join(userAuthStateDir(join(dir, "catalog", key(origin), "alpha"), "alpha", { readOnly: true }), "sentinel.creds");
+        run(subject, "login", "--idp", oldUrl, "--no-browser");
+        assert.ok(existsSync(sentinel(issuer)), "initial login saves the original sentinel");
+        run(subject, "login", ...(move === "migrate" ? ["--migrate-from", oldUrl] : ["--idp", nextUrl]), "--no-browser");
+        assert.equal(JSON.parse(readFileSync(record, "utf8")).catalogOwner, key(destination));
+        if (action === "logout") run(subject, "logout", "--idp", nextUrl);
+        else run("replacement-person", "login", "--idp", nextUrl, "--no-browser");
+        assert.equal(existsSync(record), false);
+        assert.equal(existsSync(sentinel(issuer)), false, `${move} ${action} removes the original sentinel`);
+        assert.equal(existsSync(sentinel(destination)), false, `${move} ${action} leaves no replacement sentinel`);
+        console.log(`Built CLI ${move} then ${action} removes its catalog sentinel`);
+      }
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+}
 
 if (process.argv[2] === "child") {
   const oldUrl = process.argv[3]!;
@@ -78,4 +137,5 @@ if (process.argv[2] === "child") {
     for (const instance of [oldServer, nextServer]) { instance.closeAllConnections(); await new Promise<void>(resolve => instance.close(() => resolve())); }
   }
   console.log("Live registered migration retry smoke passed");
+  checkMovedCatalogCleanup(cleanEnv);
 }

@@ -1,5 +1,5 @@
 import { registry } from "@cotal-ai/core";
-import { CommandFailure, COTAL_CLOUD_IDP, loginRecoveryCommand, removeCatalogMeshes, type ConversationSignOut, type UnconfirmedConversation } from "@cotal-ai/workspace";
+import { CommandFailure, COTAL_CLOUD_IDP, loginRecoveryCommand, oneLine, recordOperationWarning, removeCatalogAccount, type ConversationSignOut, type UnconfirmedConversation } from "@cotal-ai/workspace";
 import { clearSharedServiceSessions } from "./service-sessions.js";
 import { conversationAccountKey, deleteIdpSession, deleteIdpSpaceCatalog, loadIdpSession, normalizeIdpUrl, revokeIdpSession, withIdpSessionLock } from "./login.js";
 import { withConversationLogoutSession, withIdpSessionDir } from "./session-context.js";
@@ -82,7 +82,12 @@ export async function signOutIdpSession({ dir, idp, local }: {
       if (current && current.token !== session!.token) return;
       deleteIdpSession(dir, idp);
       localCleared = true;
-      if (session!.sub) removed = removeCatalogMeshes(deleteIdpSpaceCatalog(dir, idp, session!.sub));
+      if (session!.sub) {
+        const cleanup = removeCatalogAccount(deleteIdpSpaceCatalog(dir, idp, session!.sub));
+        removed = cleanup.removed;
+        for (const { path, reason } of cleanup.credentialsKept)
+          recordOperationWarning({ code: "OPERATION_PARTIAL", target: { idp }, message: `Signed out, but could not delete the sentinel credential at ${oneLine(String(path))}: ${oneLine(reason)}.` });
+      }
     });
     localCleared = true;
   } catch {
