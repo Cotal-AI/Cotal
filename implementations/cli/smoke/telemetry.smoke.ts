@@ -646,6 +646,15 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
     const other = new CommandFailure("refused", code, "no available target", { target: { space } });
     check(`an unpinned ${code} diagnostic still reports its reason`, telemetryErrorText("ps", other).message === other.message);
   }
+  const managerInstanceId = "syntheticmanagerinstance123456";
+  const native = { code: "deadline-exceeded" };
+  const message = `manager instance ${managerInstanceId} did not answer`;
+  const deadline = new CommandFailure("refused", "TARGET_UNAVAILABLE", message, { target: { space, scope: "manager", managerInstanceId }, native });
+  const read = telemetryErrorText("ps", deadline, ["--on"]);
+  check("an unanswered Manager roster read keeps the selected instance and stack local",
+    deadline.message === message && read.message === "the selected manager did not answer the roster read" && read.stack === null);
+  const scatter = new CommandFailure("refused", "TARGET_UNAVAILABLE", "no managers answered the roster read", { target: { space, scope: "all-managers" }, native });
+  check("an unanswered mesh-wide roster read still reports its own diagnostic", telemetryErrorText("ps", scatter).message === scatter.message);
   const recorded = recordedProcessRefusal("manager", { pid: 3123, label: "Manager" }, space, "/fixture", "stop", "json");
   const refused = telemetryErrorText("down", recorded);
   check("a service control refusal names the process locally only", recorded.code === "UNSUPPORTED" && recorded.message.includes(space) && recorded.message.includes("3123") && refused.message === null && refused.stack === null);

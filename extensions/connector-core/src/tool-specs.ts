@@ -18,6 +18,7 @@ import { buildOrientation, presenceLiveness, renderOrientation, type Orientation
 import { runDocs } from "./docs.js";
 import { ok, err, type CotalToolInput, type CotalToolSpec, type CotalToolSpecDecl, type ToolResult } from "./tool-specs-shared.js";
 import { inboxToolSpecs } from "./tool-specs-inbox.js";
+import { overviewToolSpec } from "./tool-overview.js";
 import { managerToolSpecs } from "./tool-specs-manager.js";
 export type { CotalToolInput, CotalToolSpec, ToolCall, ToolResult } from "./tool-specs-shared.js";
 
@@ -587,6 +588,7 @@ export function cotalToolSpecs(
         return ok(`${preface}Present in "${config.space}" (${roster.length}):\n${lines.join("\n")}`);
       },
     },
+    overviewToolSpec,
     ...inboxToolSpecs(emptyInboxNote),
     {
       name: "cotal_send",

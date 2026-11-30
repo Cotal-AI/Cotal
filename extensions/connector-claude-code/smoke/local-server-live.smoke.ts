@@ -147,7 +147,7 @@ const portOpen = (port: number) => new Promise<boolean>((resolve) => {
   socket.setTimeout(400, () => { socket.destroy(); resolve(false); });
 });
 const hasToolLead = (instructions: string) =>
-  /never the `cotal` command line\..*`cotal_connect` first.*show the approval link.*Never approve for them.*`cotal_roster`.*`cotal_wait` only when asked to listen\./.test(instructions.slice(0, 512));
+  /never the `cotal` command line\..*`cotal_connect` first.*show the approval link.*Never approve for them.*`cotal_overview`.*`cotal_roster`.*`cotal_wait` only when asked to listen\./.test(instructions.slice(0, 512));
 let forged: ReturnType<typeof createServer> | undefined;
 let complete = false;
 try {
