@@ -247,6 +247,130 @@ const reachable = async page => {
   assert.ok(await page.locator("#release-notes").evaluate(el => el.getBoundingClientRect().bottom <= innerHeight), "last Settings action stays reachable at zoom");
   await page.locator("#settings-title").scrollIntoViewIfNeeded();
 };
+// Geometry of any visible .row-group card: rows share one inset, an empty or hidden child draws no rule.
+export const rowGroupGeometry = () => {
+  const failures = [];
+  const shown = el => el.getClientRects().length > 0;
+  for (const card of document.querySelectorAll(".row-group")) {
+    if (!shown(card)) continue;
+    const box = card.getBoundingClientRect(), inset = parseFloat(getComputedStyle(card).borderLeftWidth);
+    for (const child of card.children) {
+      const style = getComputedStyle(child);
+      const ruled = parseFloat(style.borderTopWidth) > 0 || style.boxShadow !== "none";
+      if (!shown(child)) { if (ruled && child.getClientRects().length) failures.push(`rule on hidden child: ${child.id}`); continue; }
+      const empty = !child.textContent.trim() && !child.querySelector("button,input,select,img,svg");
+      if (empty && (ruled || child.getBoundingClientRect().height > 0)) failures.push(`empty child takes space or draws a rule: ${child.id || child.className}`);
+      if (empty) continue;
+      // Text inside the card starts where the row text starts: the 12px row padding from the card edge.
+      const walker = document.createTreeWalker(child, NodeFilter.SHOW_TEXT);
+      let left = Infinity;
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        if (!node.textContent.trim() || !node.parentElement.getClientRects().length) continue;
+        const range = document.createRange(); range.selectNodeContents(node);
+        for (const rect of range.getClientRects()) if (rect.width > 0) left = Math.min(left, rect.left);
+      }
+      if (left !== Infinity && left - box.left - inset < 11) failures.push(`text touches the card edge: ${child.id || child.className} at ${Math.round(left - box.left - inset)}px`);
+    }
+  }
+  return failures;
+};
+// A normal word stays on one line. A single token longer than the row may break. Scrolling
+// to a row must bring its state and button on screen. A clip that scrolling cannot clear fails.
+const spaceRowReadability = () => {
+  const failures = [];
+  const fullyShown = el => {
+    if (!el?.getClientRects().length) return false;
+    const box = el.getBoundingClientRect();
+    if (box.width < 1 || box.height < 1 || box.top < -1 || box.left < -1 || box.bottom > innerHeight + 1 || box.right > innerWidth + 1) return false;
+    for (let parent = el.parentElement; parent && parent !== document.documentElement; parent = parent.parentElement) {
+      const style = getComputedStyle(parent);
+      const clipY = ["auto", "scroll", "hidden", "clip"].includes(style.overflowY);
+      const clipX = ["auto", "scroll", "hidden", "clip"].includes(style.overflowX);
+      if (!clipY && !clipX) continue;
+      const clip = parent.getBoundingClientRect();
+      if (clipY && (box.top < clip.top - 1 || box.bottom > clip.bottom + 1)) return false;
+      if (clipX && (box.left < clip.left - 1 || box.right > clip.right + 1)) return false;
+    }
+    return true;
+  };
+  const widthOf = (sample, text) => {
+    const probe = document.createElement("span");
+    probe.textContent = text;
+    const style = getComputedStyle(sample);
+    probe.style.cssText = `position:absolute;white-space:nowrap;visibility:hidden;font:${style.font};letter-spacing:${style.letterSpacing}`;
+    document.body.append(probe);
+    const width = probe.getBoundingClientRect().width;
+    probe.remove();
+    return width;
+  };
+  for (const row of document.querySelectorAll('[data-testid="connected-space-row"]')) {
+    const rowBox = row.getBoundingClientRect();
+    const line = rowBox.width - parseFloat(getComputedStyle(row).paddingLeft) - parseFloat(getComputedStyle(row).paddingRight);
+    for (const el of [row.querySelector("strong"), row.querySelector(".space-kind")]) {
+      if (!el) continue;
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const re = /[^\s/]+/g;
+        let match;
+        while ((match = re.exec(node.textContent))) {
+          const range = document.createRange();
+          range.setStart(node, match.index);
+          range.setEnd(node, match.index + match[0].length);
+          const tops = new Set([...range.getClientRects()].filter(rect => rect.width > 0).map(rect => Math.round(rect.top)));
+          if (tops.size > 1 && widthOf(el, match[0]) <= line + 1) failures.push(`word broken mid-word: ${match[0]}`);
+        }
+      }
+    }
+  }
+  for (const row of document.querySelectorAll('[data-testid="connected-space-row"]')) {
+    const label = row.querySelector("strong")?.textContent?.slice(0, 24) ?? "row";
+    for (const [what, selector] of [["state", ".space-state"], ["button", "button"]]) {
+      const el = row.querySelector(selector);
+      el?.scrollIntoView({ block: "nearest", inline: "nearest" });
+      if (!fullyShown(el)) failures.push(`${what} is not visible: ${label}`);
+    }
+  }
+  document.querySelector("main")?.scrollTo(0, 0);
+  return failures;
+};
+const spacesCardGeometry = async page => {
+  const read = async () => {
+    const failures = await page.evaluate(rowGroupGeometry);
+    failures.push(...await page.evaluate(() => {
+      const found = [];
+      const rows = [...document.querySelectorAll('[data-testid="connected-space-row"]')];
+      if (rows.length !== 3) found.push(`expected three rows, got ${rows.length}`);
+      const left = selector => rows.map(row => Math.round(row.querySelector(selector).getBoundingClientRect().left));
+      for (const [what, selector] of [["state", ".space-state"], ["action", "button"]]) {
+        const xs = left(selector);
+        if (new Set(xs).size !== 1) found.push(`${what} x differs across rows: ${xs.join(", ")}`);
+      }
+      const note = document.querySelector("#dashboard-spaces-note");
+      if (!note || !note.getClientRects().length) found.push("dashboard note not shown");
+      else {
+        const textLeft = el => { const range = document.createRange(); range.selectNodeContents(el); return range.getClientRects()[0].left; };
+        const notePad = textLeft(note) - note.closest(".row-group").getBoundingClientRect().left;
+        const rowPad = textLeft(rows[0].querySelector("strong")) - rows[0].closest(".row-group").getBoundingClientRect().left;
+        if (Math.abs(notePad - rowPad) > 1) found.push(`note inset ${Math.round(notePad)}px, row inset ${Math.round(rowPad)}px`);
+      }
+      const actions = document.querySelector("#connected-actions").getBoundingClientRect();
+      const card = document.querySelector("#connected-spaces").closest(".row-group").getBoundingClientRect();
+      if (card.top - actions.bottom < 12) found.push(`gap under the actions is ${Math.round(card.top - actions.bottom)}px`);
+      return found;
+    }));
+    failures.push(...await page.evaluate(spaceRowReadability));
+    return failures;
+  };
+  const failures = await read();
+  const size = page.viewportSize();
+  if (size?.width === 560) {
+    await page.setViewportSize({ width: Math.round(560 / 1.5), height: Math.round(660 / 1.5) });
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    try { failures.push(...(await read()).map(failure => `1.5x: ${failure}`)); }
+    finally { await page.setViewportSize(size); }
+  }
+  assert.deepEqual(failures, [], "spaces card geometry");
+};
 const auditAgents = [{ space: "acme-team", state: "read", agents: Array.from({ length: 12 }, (_, i) => ({ name: `writer-${i + 1}`, application: "codex", model: "gpt-model", cwd: "/projects/cotal", startedAt: "2026-11-11T20:00:00.000Z", state: "running" })) }];
 const longAccountSpaces = Array.from({ length: 12 }, (_, index) => ({ space: `team-${index + 1}-${"nested-project-path-".repeat(5)}`, label: `Organization / engineering / projects / ${index + 1} / ${"long-unbroken-label".repeat(5)}`, idp: "https://cloud.cotal.ai/api/auth", mode: "user", kind: "team", role: "owner" }));
 const appState = (name, state, extra = {}) => ({ name, title: { claude: "Claude Code", codex: "Codex", opencode: "OpenCode", pi: "pi", jcode: "Jcode", hermes: "Hermes" }[name], maker: { claude: "Anthropic", codex: "OpenAI", opencode: "Anomaly", pi: "Earendil", jcode: "Jeremy Huang", hermes: "Nous Research" }[name], state, ...(state === "missing" ? { missing: [{ claude: "claude", codex: "codex", opencode: "opencode", pi: "pi", jcode: "jcode", hermes: "uv" }[name]] } : { version: "1.4.2" }), install: { source: { claude: "claude.ai", codex: "chatgpt.com", opencode: "opencode.ai", pi: "pi.dev", jcode: "jcode.sh", hermes: "astral.sh" }[name] }, ...(["claude", "codex"].includes(name) ? { signIn: true } : {}), ...extra });
@@ -1362,6 +1486,12 @@ export const scenarios = [
     assert.equal(await page.locator("#sidebar-status-word").textContent(), "Not set up");
     assert.equal(await page.locator("#connection-title").textContent(), "This computer is not set up");
   } },
+  // Every space refused. The names have different widths, and one label is a single token longer than the row.
+  { name: "spaces-card-geometry", state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, catalogSpaces: [
+    { space: "cotal-cloud", label: "Cotal Cloud", mode: "user", idp: "https://cloud.cotal.ai/api/auth", catalogId: "sp_cloud", kind: "team", role: "owner" },
+    { space: "personal-space", label: "Personal space", mode: "user", idp: "https://cloud.cotal.ai/api/auth", catalogId: "sp_personal", kind: "personal", role: "owner" },
+    { space: "long-space", label: `Organization / engineering / projects / 1 / ${"long-unbroken-label".repeat(5)}`, mode: "user", idp: "https://cloud.cotal.ai/api/auth", catalogId: "sp_long", kind: "team", role: "owner" },
+  ], account: { mode: "account", hostSupport: "supported", spaces: ["cotal-cloud", "personal-space", "long-space"].map(space => ({ space, desired: true, observed: "connected", lastRefusal: "The local space connection is held by https://cloud.cotal.ai/api/auth." })) } }, expect: spacesCardGeometry },
   { name: "surface-both-refused", state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, account: { mode: "account", hostSupport: "supported", spaces: ["acme-team", "research"].map(space => ({ space, desired: true, observed: "connected", lastRefusal: "This space is set up under another sign-in on this computer." })) } }, expect: async page => {
     assert.equal(await page.locator("#sidebar-status-word").textContent(), "Can't connect");
     assert.equal(await page.locator("#connection-title").textContent(), "Can't connect to your spaces");
