@@ -260,7 +260,7 @@ try {
   await until('manager confirms settled empty custody', async () => {
     const row = await call('managerStatus');
     const local = await status();
-    const agents = local.agents?.find((row: { space: string }) => row.space === space);
+    const agents = local.agents?.find((inventory: { space: string }) => inventory.space === space);
     return row.agentCount === 0 && row.stopImpact?.reservedLaunches === 0 && agents?.state === 'read' && agents.agents.length === 0 ? true : undefined;
   });
   const ordinary = start(['version', '--json']);

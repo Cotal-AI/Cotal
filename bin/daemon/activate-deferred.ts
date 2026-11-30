@@ -55,6 +55,7 @@ export async function activateDeferredLaunch(entry: string, version: string): Pr
     const identity = installedDaemonIdentity(paths);
     if (!identity.same) return;
     const clear = () => {
+      if (!pending() || installedGenerationVersion() !== version) throw new Error("the installed release or activation record changed");
       const done = claimUpdateClosureAccess();
       try {
         if (!pending() || installedGenerationVersion() !== version) throw new Error("the installed release or activation record changed");
