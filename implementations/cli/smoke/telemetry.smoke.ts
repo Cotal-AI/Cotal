@@ -363,6 +363,16 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   const r = await s.run(["history", "--json"], { XDG_CONFIG_HOME: config }), event = r.sent.find(row => row.event === "command");
   check("invalid preferences name the file and parse error only locally", r.status === 1 && r.stdout.includes(marker) && r.stdout.includes("not JSON") && readFileSync(file, "utf8") === "{" &&
     event?.errorCode === "SCHEMA_INVALID" && event.errorMessage === null && event.errorStack === null && !JSON.stringify(r.sent).includes(marker), shown(r));
+  const status = await s.run(["status", "--json"], { XDG_CONFIG_HOME: config });
+  const partial = status.sent.find(row => row.event === "command" && row.command === "status");
+  const result = status.envelope?.result as Body | undefined;
+  check("status reports partial saved defaults without sending the preferences file or parser details",
+    status.status === 4 && status.envelope?.outcome === "partial" && status.stdout.includes("PREFERENCES_UNREADABLE") &&
+    status.stdout.includes(marker) && status.stdout.includes("not JSON") && readFileSync(file, "utf8") === "{" &&
+    Array.isArray(result?.hints) && result.hints.includes(`fix or remove ${file}; nothing resets it`) &&
+    partial?.outcome === "error" && partial.exitCode === 4 && partial.errorCode === "OPERATION_PARTIAL" &&
+    partial.errorMessage === "the saved agent defaults could not be read" && partial.errorStack === null &&
+    !JSON.stringify(status.sent).includes(marker) && !JSON.stringify(status.sent).includes("not JSON"), shown(status));
   if (process.platform !== "win32" && process.getuid?.() !== 0) {
     const body = JSON.stringify({ schemaVersion: 1, revision: 3, defaults: { color: "never" }, spaces: {} });
     writeFileSync(file, body);
