@@ -1397,9 +1397,11 @@ old. That installation does not stop the refresh or later commands: Cotal prints
 folder and the `claude plugin uninstall` command to run there to remove it. If neither `claude` on
 `PATH` nor Desktop's bundled Code executable is available, an update leaves the installed plugins
 unchanged and reports that the refresh was deferred. Run `cotal update` from a shell that has
-`claude`, then reopen Claude Code. If Claude Code can run but a user-scope plugin fails to update,
-the command still reports an error. `cotal status` checks the resolved payload's manifest version and
-file contents. If Claude Code cannot run, status can report a plugin version mismatch from the
+`claude`, then reopen Claude Code. If a file occupies the marketplace path, the update defers the
+refresh and leaves the file untouched. `cotal status` marks the plugin stale and names the file to
+move before you retry. Explicit setup still fails at that path. Other failures to update a
+user-scope plugin remain errors unless the update defers them. `cotal status` checks the resolved
+payload's manifest version and file contents. If Claude Code cannot run, status can report a plugin version mismatch from the
 on-disk records without claiming to have checked the payload Claude loads. A folder-backed plugin
 can retain older version metadata in Claude's installation records; that metadata does not override
 the files Claude loads. Running sessions keep the code they loaded; reload plugins or reopen Claude

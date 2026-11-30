@@ -643,17 +643,19 @@ async function setupCommand(args: ParsedArgs): Promise<void> {
       ...(values["client-id"] !== undefined ? { clientId: values["client-id"] } : {}),
       onPrompt: p => { process.stderr.write(`Approve this machine\nOpen: ${p.verificationUriComplete}\nApproval code: ${p.userCode}\n`); openLoginBrowser(p.verificationUriComplete, args.values); },
     });
-    const guidance = r.spaces.length ? undefined : {
+    const { spacesPending, ...result } = r;
+    const guidance = result.spaces.length || spacesPending ? undefined : {
       message: "No space uses this computer yet, so no agents can be launched on it until you connect a space.",
       next: { command: daemonCommandCopy("setup", home, [["--space", "<space>"], ["--idp", idp!]]), description: "Replace <space> with your space's name to connect it to this computer." },
       dashboard: isCotalCloudIdp(idp!)
         ? "Or open the Machines page in the Cotal Cloud dashboard, find this computer under Account computers, and turn on a space."
         : "You can also choose spaces for this computer in your provider's dashboard.",
     };
+    const message = spacesPending ? "The account has not confirmed which spaces use this computer since the service restarted." : guidance?.message;
     const target = { idp: idp! };
-    writeResult(presentation, { command: "daemon setup", target, result: { ...r, ...guidance }, warnings: setupAutostartWarnings(paths, home, r.unit, target) }, () => ({ sections: [
-      { title: "Connected to your account", blocks: [{ kind: "fields", rows: [["Account", r.label || "Signed in"], ["Computer", r.computer]] },
-        { kind: "lines", lines: [guidance?.message ?? `Spaces using this computer: ${r.spaces.join(", ")}`] }] },
+    writeResult(presentation, { command: "daemon setup", target, result: { ...result, ...guidance, ...(message ? { message } : {}) }, warnings: setupAutostartWarnings(paths, home, result.unit, target) }, () => ({ sections: [
+      { title: "Connected to your account", blocks: [{ kind: "fields", rows: [["Account", result.label || "Signed in"], ["Computer", result.computer]] },
+        { kind: "lines", lines: [message ?? `Spaces using this computer: ${result.spaces.join(", ")}`] }] },
       ...(guidance ? [{ title: "Next", blocks: [{ kind: "commands" as const, items: [guidance.next] }, { kind: "lines" as const, lines: [guidance.dashboard] }] }] : []),
     ] }));
     return;

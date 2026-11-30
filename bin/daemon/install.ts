@@ -1290,11 +1290,16 @@ export async function applyUninstall(paths: DaemonPaths, daemonHome: string | un
   finally { lock?.release(); }
 }
 
+function uninstallUnconfirmedRemedy(daemonHome: string | undefined): string {
+  const status = codeSpan(daemonCommandCopy("status", daemonHome));
+  return `inspect ${status} and the native service for that daemon, then retry the original uninstall command only if removal is still needed`;
+}
+
 async function applyUninstallUnlocked(paths: DaemonPaths, daemonHome: string | undefined): Promise<UninstallResult> {
   return stopAndDeregister(paths, daemonHome, true, "uninstall", (plan, service) => {
     let removedServiceRecords: string[];
     try { removedServiceRecords = removeAllServiceRecords(daemonHome ?? dirname(paths.state)); }
-    catch { throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "removing local service credentials and identity records failed; some records may remain. Repair their permissions and retry uninstall; the remote records may remain until you remove the computer in the dashboard; the daemon source and receipt were retained", { remedy: "inspect \`cotal daemon status\` and the native service, then retry \`cotal daemon uninstall\`" }); }
+    catch { throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "removing local service credentials and identity records failed; some records may remain. Repair their permissions and retry uninstall; the remote records may remain until you remove the computer in the dashboard; the daemon source and receipt were retained", { remedy: uninstallUnconfirmedRemedy(daemonHome) }); }
     rmSync(plan.unitPath, { force: true });
     if (!service) submitSystemdUnitRegistration("reload", plan.unit);
     rmSync(unitReceiptFile(paths), { force: true });
@@ -1326,7 +1331,7 @@ async function stopAndDeregister<T>(paths: DaemonPaths, daemonHome: string | und
   const owner = readLifetimeRecord(paths.lock);
   let exclusion: ReturnType<typeof excludeLifetime> | undefined;
   const uncertain = (detail: string) => new CommandFailure("unknown", "OPERATION_UNKNOWN", `${detail}; the daemon source and receipt were retained`, verb === "uninstall"
-    ? { remedy: "inspect \`cotal daemon status\` and the native service, then retry \`cotal daemon uninstall\`" }
+    ? { remedy: uninstallUnconfirmedRemedy(daemonHome) }
     : { native: { code: "MOVE_UNCONFIRMED" } });
   try {
     if (socket && (!owner?.start || before?.pid !== owner.pid || before.start !== owner.start))

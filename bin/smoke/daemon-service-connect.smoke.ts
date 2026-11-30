@@ -2705,8 +2705,18 @@ process.stdin.once('data', () => {
             mkdirSync(newApplicationBin, { mode: 0o700 });
             writeFileSync(join(newApplicationBin, "cotal-owned-missing-harness"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
             env.PATH = `${newApplicationBin}:${env.PATH}`;
-            const refreshed = await cli("setup");
-            check("J7 account rerun refreshes without approval", refreshed.code === 0 && deviceCodeRequests === beforeFresh + 1, refreshed);
+            const callsBeforeRefresh = pathCalls.length;
+            let heldDesiredReply = false;
+            accountGetGate = async () => {
+              if (heldDesiredReply || !pathCalls.slice(callsBeforeRefresh).includes("/start")) return;
+              heldDesiredReply = true;
+              await sleep(4_000);
+            };
+            const refreshed = await cli("setup").finally(() => { accountGetGate = undefined; });
+            check("J7 account rerun refreshes without approval", refreshed.code === 0 && deviceCodeRequests === beforeFresh + 1 && refreshed.doc.result?.steps.some((step: { outcome: string }) => step.outcome === "path-refreshed"), refreshed);
+            const result = refreshed.doc.result;
+            check("J7a rerun waits for the restarted daemon's account space list", heldDesiredReply && result?.spaces?.join() === ON && result.message === undefined && result.next === undefined && result.dashboard === undefined, refreshed);
+            check("J7b rerun reports the account wait once on stderr", refreshed.err.split("\n").filter(line => line === "account: waiting for the account to confirm which spaces use this computer").length === 1, refreshed);
             let ready: Record<string, any> = {};
             for (let i = 0; i < 120; i++) {
               ready = (await cli("status")).doc.result ?? {};
