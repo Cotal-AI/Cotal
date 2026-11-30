@@ -150,16 +150,27 @@ export class PromptList {
   private readonly states = new Map<string, PromptState>();
   private list?: PromptsOutput;
   private failedRead?: string;
+  private generation = 0;
 
   /** Record what presence shows now; undefined while the seat serves no prompts. A process that
    *  exits takes its prompts with it (SPEC 13.22): presence that shows no prompts, or another
    *  runtime, drops the list on hand, so no prompt of a process that is gone stays shown as open. */
   presence(cursor: PromptCursor | undefined): void {
     this.shown = cursor;
-    if (this.list && (!cursor || this.list.runtime.id !== cursor.runtime)) {
-      this.list = undefined;
-      this.states.clear();
-    }
+    if (this.list && (!cursor || this.list.runtime.id !== cursor.runtime)) this.drop();
+  }
+
+  /** The process answered `unavailable`: it is gone and takes its prompts with it (SPEC 13.22). The
+   *  list on hand is dropped and must be read again. */
+  gone(why: string): void {
+    this.drop();
+    this.read = undefined;
+    this.failedRead = why;
+  }
+
+  private drop(): void {
+    this.list = undefined;
+    this.states.clear();
   }
 
   /** The list must be read again. */
@@ -172,15 +183,28 @@ export class PromptList {
     return this.dirty ? this.failedRead : undefined;
   }
 
-  /** The list must be read again whatever presence shows, as after a reconnect (SPEC 13.22). */
+  /** The list must be read again whatever presence shows, as after a reconnect (SPEC 13.22). A read
+   *  already out when this is called answers for before it, so its reply does not make the list clean. */
   invalidate(): void {
     this.read = undefined;
+    this.generation++;
   }
 
-  /** Take a `prompts` reply. False when it was dropped: older than one taken for its runtime, or
-   *  from a runtime presence does not show now. A dropped reply leaves the list dirty and says why. */
-  take(reply: PromptsOutput): boolean {
-    if (this.shown && reply.runtime.id !== this.shown.runtime) {
+  /** What a read must hand back to {@link take}: the generation it started in. */
+  get ticket(): number {
+    return this.generation;
+  }
+
+  /** Take a `prompts` reply. False when it was dropped: older than one taken for its runtime, from a
+   *  runtime presence does not show now, or while presence shows no prompts at all. A dropped reply
+   *  leaves the list dirty and says why. `ticket` is {@link ticket} when the read started: a reply to
+   *  a read that an invalidation overtook is taken but leaves the list dirty, so it is read again. */
+  take(reply: PromptsOutput, ticket = this.generation): boolean {
+    if (!this.shown) {
+      this.failedRead = "the agent answered while presence shows it serves no prompts";
+      return false;
+    }
+    if (reply.runtime.id !== this.shown.runtime) {
       this.failedRead = "the agent answered from a runtime presence does not show now";
       return false;
     }
@@ -191,7 +215,7 @@ export class PromptList {
     }
     this.highest.set(reply.runtime.id, reply.seq);
     boundRuntimes(this.highest);
-    this.read = { runtime: reply.runtime.id, seq: reply.seq };
+    if (ticket === this.generation) this.read = { runtime: reply.runtime.id, seq: reply.seq };
     this.failedRead = undefined;
     // States are kept for the prompts this list names. A prompt the list does not name has left the
     // seat's lists, and its state is not needed to rank a later snapshot of it.
