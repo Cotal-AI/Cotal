@@ -19,7 +19,7 @@ import { installedGenerationVersion, reconcileHostedConnectors, repairInstalledC
 import { daemonPaths, daemonPathsFor } from "./endpoint.js";
 import { daemonStartedByOwnedService, installedDaemonIdentity, unitReceiptFile } from "./install.js";
 import { CONNECTOR_SETUP_REFUSAL, type HostedManager, type HostedAgents, type ManagerConnection } from "./protocol.js";
-import { readHostedAgents, readServeBound } from "./agents.js";
+import { readHostedAgents, readHostedConnectors, readServeBound } from "./agents.js";
 import { lostConnection } from "./lost-connection.js";
 import { readManagerCleanup, writeManagerCleanup, validateManagerCleanupAuthority, managerCleanupFile, rebindRemovedManagerCleanup } from "./manager-cleanup.js";
 import { repairStaleCleanup, type StaleCleanup, type StaleCleanupDeps, type StaleCleanupOutcome } from "./manager-stale-cleanup.js";
@@ -65,6 +65,7 @@ export interface Live {
   exited?: Promise<void>;
   starting?: Promise<HostedManager>;
   refreshing?: Promise<HostedManager>;
+  refreshingConnectors?: Promise<boolean>;
   probeSession?: ProbeSession;
   probeOpening?: Promise<ProbeSession>;
   exchangeFailedUntil?: number;
@@ -1004,6 +1005,21 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   return {
     start, status, refresh, repairConnectors, startupFailure, hasLiveChild: (space: string) => { const child = live.get(space)?.child; return !!child?.pid && child.exitCode === null && child.signalCode === null; },
     serviceStatus: localServiceStatus({ live, status, refresh, describeLoss, generationPending: () => generationPending }), ...hostedAgentActions(home, live),
+    async refreshConnectors(): Promise<void> {
+      if (closed || generationPending) return;
+      const changed = await Promise.all([...live.values()].map(l => {
+        const child = l.child, instance = l.view.instanceId;
+        if (!child || l.stopping || l.starting || l.view.state !== "answering") return false;
+        return l.refreshingConnectors ??= readHostedConnectors(child).then(connectors => {
+          if (l.child !== child || l.view.instanceId !== instance || l.stopping || l.view.state !== "answering" || closed || generationPending) return false;
+          const old = l.view.connectors?.map(({ agent, state, reason }) => ({ agent, state, ...(reason === undefined ? {} : { reason }) }));
+          if (JSON.stringify(old) === JSON.stringify(connectors)) return false;
+          l.view = { ...l.view, connectors };
+          return true;
+        }, () => false).finally(() => { l.refreshingConnectors = undefined; });
+      }));
+      if (changed.some(Boolean)) notify();
+    },
     async agents(cachedOnly = false): Promise<HostedAgents[]> {
       const observations = await Promise.all([...live.values()].filter(l => l.view.state !== "stopped").map(async l => {
         if (cachedOnly && l.agents && l.child && !l.stopping) return l.agents;
