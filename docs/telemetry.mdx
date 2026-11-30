@@ -121,6 +121,7 @@ If `setup` saves preparation while the chosen application is unavailable, the `O
 If `update` refuses an unprotected parent of the config folder, the event records `refused` and `PERMISSION_DENIED`. The folder path and repair instructions stay local.
 If `update --self` finds a malformed extensions inventory, the event reports `SCHEMA_INVALID` with fixed text. If the account lacks read access, the event reports `PERMISSION_DENIED` without the diagnostic. The file path, contents and stack stay local.
 If npm returns a non-network error or an invalid version for the latest-release lookup, `update --self` records `OPERATION_FAILED` and distinguishes the two cases. The npm output and stack stay local.
+If npm cannot resolve its global installation directory or returns an invalid path, `update --self` reports `OPERATION_FAILED` with separate fixed diagnostics. The path, npm output and stack stay local.
 If `update` cannot read the mesh registry while checking Manager continuity, the event reports a registry refusal without the file name, local diagnostic or stack.
 If the continuity connection refuses, the event keeps its error code and reports fixed text about the failed check. The target, connection details and stack stay local.
 If the local daemon refuses access during the Manager continuity check, `update` reports the classified refusal, such as `PERMISSION_DENIED` for unsafe runtime permissions. The runtime path, mode and stack stay local.
