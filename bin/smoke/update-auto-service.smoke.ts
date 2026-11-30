@@ -22,9 +22,11 @@ const missing = join(root, "missing");
 for (const dir of [home, config, runtime, native, missing, join(root, "tmp")]) mkdirSync(dir, { mode: 0o700 });
 const nativeLog = join(root, "native.log");
 const platform = join(root, "platform.mjs");
+const ownershipDelayMs = 12_000;
 writeFileSync(platform, `
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
+import workers from 'node:worker_threads';
 const { existsSync, lstatSync } = fs;
 fs.existsSync = (file) => file === '/run/systemd/system' ? process.env.SMOKE_SYSTEMD !== 'absent' : existsSync(file);
 fs.lstatSync = (file, ...args) => {
@@ -32,6 +34,15 @@ fs.lstatSync = (file, ...args) => {
     throw Object.assign(new Error('missing default runtime directory'), { code: 'ENOENT' });
   return lstatSync(file, ...args);
 };
+if (process.env.SMOKE_DELAY_OWNERSHIP === '1') {
+  const Worker = workers.Worker;
+  workers.Worker = class extends Worker {
+    constructor(source, options) {
+      const ownership = options?.eval && options.workerData?.module?.endsWith('/daemon/install.js');
+      super(ownership ? 'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${ownershipDelayMs});\\n' + source : source, options);
+    }
+  };
+}
 syncBuiltinESMExports();
 process.execArgv = [];
 `);
@@ -188,17 +199,25 @@ let child: ChildProcess | undefined;
 async function stop() {
   if (child) { await killAndAwaitExit(child); child = undefined; }
 }
-async function start(owned: boolean) {
-  child = spawn(process.execPath, [cli, "daemon", "serve"], { cwd: root, env: { ...env, ...(owned ? { COTAL_DAEMON_NATIVE_SERVICE: "1" } : {}) }, stdio: ["ignore", "pipe", "pipe"] });
+async function start(owned: boolean, slowOwnership = false) {
+  const readyDeadline = performance.now() + 10_000;
+  const daemon = child = spawn(process.execPath, [...(slowOwnership ? ["--import", platform] : []), cli, "daemon", "serve"], {
+    cwd: root, env: { ...env, ...(owned ? { COTAL_DAEMON_NATIVE_SERVICE: "1" } : {}), ...(slowOwnership ? { SMOKE_DELAY_OWNERSHIP: "1" } : {}) }, stdio: ["ignore", "pipe", "pipe"],
+  });
   let output = "";
-  child.stdout!.on("data", chunk => { output += String(chunk); });
-  child.stderr!.on("data", chunk => { output += String(chunk); });
-  for (let i = 0; i < 100; i++) {
-    if (output.includes("daemon ready at") && output.includes(`native ownership ${owned ? "owned: verified" : "not-owned: marker-absent"}`)) return;
-    if (child.exitCode !== null) throw new Error(`daemon exited: ${output}`);
-    await new Promise(resolve => setTimeout(resolve, 100));
+  daemon.stdout!.on("data", chunk => { output += String(chunk); });
+  daemon.stderr!.on("data", chunk => { output += String(chunk); });
+  async function waitForLog(line: string, deadline: number) {
+    while (!output.includes(line)) {
+      if (daemon.exitCode !== null || daemon.signalCode !== null) throw new Error(`daemon exited: ${output}`);
+      if (performance.now() >= deadline) throw new Error(`daemon did not log ${line}: ${output}`);
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
   }
-  throw new Error(`daemon not ready: ${output}`);
+  await waitForLog("daemon ready at", readyDeadline);
+  // The native ownership worker has a 65-second timeout and starts after readiness.
+  await waitForLog(`native ownership ${owned ? "owned: verified" : "not-owned: marker-absent"}`,
+    owned ? performance.now() + 70_000 : readyDeadline);
 }
 try {
   await start(false);
@@ -248,7 +267,9 @@ try {
   assert.equal(preference(["--auto"], { PATH: missing, SMOKE_SYSTEMD: "absent" }), "Automatic updates: on");
   await stop();
   writeFileSync(join(home, "update-attempt.json"), "{unreadable", { mode: 0o600 });
-  await start(true);
+  const slowStart = performance.now();
+  await start(true, true);
+  assert.ok(performance.now() - slowStart >= ownershipDelayMs, "live ownership verification waited for the delayed worker");
   const paused = JSON.parse(run(["daemon", "status", "--json"]).text).result.update;
   assert.equal(paused.automatic, true, "eligibility alone does not prove an active schedule");
   assert.equal(paused.nextAttempt, undefined);
