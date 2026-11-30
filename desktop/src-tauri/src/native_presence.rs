@@ -7,11 +7,6 @@ use tauri_plugin_autostart::ManagerExt;
 
 pub struct Presence(pub Mutex<Preferences>, pub Option<String>);
 
-/// The one sentence family for a Mac copy that runs from a temporary place. The webview's
-/// TEMPORARY_COPY in desktop/src/model.ts says the same.
-#[cfg(all(cotal_updater, target_os = "macos"))]
-const TEMPORARY_COPY: &str = "This copy is running from a disk image or a temporary App Translocation folder.";
-
 fn preference_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(app.path().app_config_dir().map_err(|e| e.to_string())?.join("presence.json"))
 }
@@ -57,12 +52,23 @@ fn bundle() -> Result<PathBuf, String> {
 
 #[cfg(all(cotal_updater, target_os = "macos"))]
 pub(crate) fn updater_location(app: &AppHandle) -> Result<PathBuf, String> {
-    let _ = app;
     let source = bundle()?;
-    if crate::presence::temporary_bundle(&source) {
-        return Err(format!("{TEMPORARY_COPY} Move it to Applications to update it."));
+    if update_needs_move(app)? {
+        return Err("Move Cotal to Applications before updating it. Disk image and Downloads copies cannot update themselves.".into());
     }
     Ok(source)
+}
+
+/// The built-in updater's own location rule, kept as it was: only a copy on a mounted volume or in Downloads
+/// is asked to move before it updates, so no update is refused that was allowed before.
+pub(crate) fn update_needs_move(app: &AppHandle) -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    {
+        if cfg!(debug_assertions) { return Ok(false); }
+        return Ok(crate::presence::update_refused_location(&bundle()?, &app.path().download_dir().map_err(|e| e.to_string())?));
+    }
+    #[cfg(not(target_os = "macos"))]
+    { let _ = app; Ok(false) }
 }
 
 #[cfg(all(cotal_updater, target_os = "windows"))]
@@ -320,7 +326,9 @@ pub async fn move_to_applications(app: AppHandle, for_update: Option<bool>, for_
     let _activity = app.state::<crate::app_activity::Activity>().request()?;
     #[cfg(target_os = "macos")]
     {
-        if !transient(&app)? { return Err("MOVE_NOT_NEEDED: This copy isn't running from a disk image or a temporary App Translocation folder, so it doesn't need moving.".into()); }
+        // A temporary copy may move; so may a copy the updater asks to move before it updates (in Downloads),
+        // or that update's own Move to Applications button would answer that no move is needed.
+        if !transient(&app)? && !(for_update == Some(true) && update_needs_move(&app)?) { return Err("MOVE_NOT_NEEDED: This copy isn't running from a disk image or a temporary App Translocation folder, so it doesn't need moving.".into()); }
         let source = bundle()?;
         let destination = PathBuf::from("/Applications/Cotal.app");
         // Reserve the destination exclusively before copying. Never overwrite another installation.
@@ -328,9 +336,10 @@ pub async fn move_to_applications(app: AppHandle, for_update: Option<bool>, for_
         crate::presence::copy_into_new(&destination, || {
             std::process::Command::new("/usr/bin/ditto").arg(&source).arg(&destination).status().is_ok_and(|status| status.success())
         })?;
-        // Only the bundle this move just made, and only after the copy succeeded: ditto keeps the source's
-        // com.apple.quarantine, and with it macOS would reopen this copy translocated.
-        crate::presence::clear_moved_quarantine(&destination, crate::presence::remove_quarantine)?;
+        // Only the bundle this move just made, only after the copy succeeded, and only when it satisfies this
+        // running app's own signing requirement: ditto keeps the source's com.apple.quarantine, and with it
+        // macOS would reopen this copy translocated.
+        crate::presence::clear_moved_quarantine(&destination, crate::presence::same_signed_app, crate::presence::remove_quarantine)?;
         tauri_plugin_single_instance::destroy(&app);
         // Best effort: without the record the reopened copy just waits for Connect, and the copy
         // already in Applications is never left behind by a failed write here.

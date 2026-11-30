@@ -78,6 +78,15 @@ pub fn temporary_bundle(bundle: &Path) -> bool {
     temporary_copy(bundle, mount_of(bundle).as_ref())
 }
 
+/// Where the built-in updater refuses to update in place: a packaged bundle on a mounted volume or in this
+/// account's Downloads. This stays the updater's own rule, unchanged, so an update never gains a refusal
+/// from the wider temporary-copy rule above; a copy that rule adds, such as one under App Translocation,
+/// updates exactly as it did before.
+pub fn update_refused_location(bundle: &Path, downloads: &Path) -> bool {
+    bundle.extension().is_some_and(|ext| ext == "app")
+        && (bundle.starts_with("/Volumes") || bundle.starts_with(downloads))
+}
+
 /// The move from setup's refusal writes this one-shot record before it reopens the copy in Applications.
 /// `--relocated` alone never continues setup: the launch offer's move, or a hand-typed argument, has no
 /// record, so the reopened app waits for the person to choose Connect.
@@ -101,25 +110,54 @@ where
 }
 
 /// Why removing `com.apple.quarantine` from the moved copy didn't happen: the attribute wasn't there
-/// (nothing to do), or anything else.
+/// (nothing to do), the copy did not satisfy the running app's own signing requirement, or anything else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum QuarantineError { Absent, Other }
+pub enum QuarantineError { Absent, Unverified, Other }
 
 /// After a successful copy, removes `com.apple.quarantine` from the bundle the move just made, and only
 /// from it: `bundle` is that new copy in Applications, never the source and never another installation.
 /// Without this, macOS reopens the moved copy from a new App Translocation folder, so the person ends up
-/// in a temporary copy again. The attribute being absent already is not a failure. Any other failure
-/// removes the copy this move made, as a failed copy does, so the one step is to try the move again;
-/// a quarantined copy left in Applications would only reopen translocated. If that removal fails too,
-/// the copy that remains is named, as for a copy that could not be removed.
-pub fn clear_moved_quarantine(bundle: &Path, remove: impl FnOnce(&Path) -> Result<(), QuarantineError>) -> Result<(), String> {
-    match remove(bundle) {
+/// in a temporary copy again.
+///
+/// The mark comes off only a copy that satisfies the running app's own designated signing requirement
+/// (`verify`), so bytes that changed between this app's launch and the copy never reach Applications
+/// unmarked: Gatekeeper would otherwise have assessed them on the next open. An unverified copy, or one
+/// whose mark can't be removed, is removed again, as a failed copy is, and the one step is to try the move
+/// again. If that removal fails too, the copy that remains is named. The attribute being absent already
+/// is not a failure.
+pub fn clear_moved_quarantine(bundle: &Path, verify: impl FnOnce(&Path) -> Result<(), QuarantineError>, remove: impl FnOnce(&Path) -> Result<(), QuarantineError>) -> Result<(), String> {
+    match verify(bundle).and_then(|()| remove(bundle)) {
         Ok(()) | Err(QuarantineError::Absent) => Ok(()),
-        Err(QuarantineError::Other) => match std::fs::remove_dir_all(bundle) {
-            Ok(()) => Err("MOVE_QUARANTINE_KEPT: Cotal was copied, but macOS would still open the copy from a temporary place, so it was removed again. Try again.".into()),
+        Err(_) => match std::fs::remove_dir_all(bundle) {
+            Ok(()) => Err("MOVE_QUARANTINE_KEPT: Cotal was copied, but the copy could not be confirmed and opened as this app, so it was removed again. Try again.".into()),
             Err(_) => Err("MOVE_COPY_INCOMPLETE: Cotal could not be moved. A copy remains in Applications; remove it in Finder before trying again.".into()),
         },
     }
+}
+
+/// Checks that `bundle` satisfies the running app's own designated requirement (same signer and identity),
+/// validating every architecture strictly. Any failure, including no requirement for the running app,
+/// is `Unverified`.
+#[cfg(target_os = "macos")]
+pub fn same_signed_app(bundle: &Path) -> Result<(), QuarantineError> {
+    use core_foundation::{base::TCFType, url::CFURL};
+    use security_framework::os::macos::code_signing::{Flags, SecCode, SecRequirement, SecStaticCode};
+    use security_framework_sys::code_signing::{SecRequirementRef, SecStaticCodeRef};
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        // Security.framework, CSCommon.h; not exposed by security-framework-sys.
+        fn SecCodeCopyDesignatedRequirement(code: SecStaticCodeRef, flags: u32, requirement: *mut SecRequirementRef) -> i32;
+    }
+    let unverified = |_| QuarantineError::Unverified;
+    let running = SecCode::for_self(Flags::NONE).map_err(unverified)?;
+    let mut requirement: SecRequirementRef = std::ptr::null_mut();
+    // SecCodeCopyDesignatedRequirement takes a static code; a dynamic SecCode is accepted as one.
+    let status = unsafe { SecCodeCopyDesignatedRequirement(running.as_concrete_TypeRef() as SecStaticCodeRef, 0, &mut requirement) };
+    if status != 0 || requirement.is_null() { return Err(QuarantineError::Unverified); }
+    let requirement = unsafe { SecRequirement::wrap_under_create_rule(requirement) };
+    let url = CFURL::from_path(bundle, true).ok_or(QuarantineError::Unverified)?;
+    let copy = SecStaticCode::from_path(&url, Flags::NONE).map_err(unverified)?;
+    copy.check_validity(Flags::CHECK_ALL_ARCHITECTURES | Flags::STRICT_VALIDATE, &requirement).map_err(unverified)
 }
 
 /// Removes `com.apple.quarantine` from `bundle` itself, the folder the move just made. Its files are left
@@ -348,6 +386,18 @@ mod tests {
         }
     }
     #[test]
+    fn the_updater_keeps_its_own_location_rule() {
+        // An update is refused only where it was before: a mounted volume or this account's Downloads.
+        let downloads = Path::new("/Users/a/Downloads");
+        for source in ["/Volumes/Cotal/Cotal.app", "/Users/a/Downloads/Cotal.app"] {
+            assert!(update_refused_location(Path::new(source), downloads), "{source}");
+        }
+        // A translocated copy is a temporary copy for the move, but its update is not newly refused.
+        for source in ["/Applications/Cotal.app", "/private/var/folders/ab/xyz/T/AppTranslocation/C0FFEE/d/Cotal.app", "/Users/a/Downloads-foreign/Cotal.app", "/Volumes/Cotal/cotal", "/Users/a/Applications/Cotal.app"] {
+            assert!(!update_refused_location(Path::new(source), downloads), "{source}");
+        }
+    }
+    #[test]
     fn the_move_clears_only_the_quarantine_on_the_copy_it_made() {
         let root = std::env::temp_dir().join(format!("cotal-quarantine-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -359,13 +409,22 @@ mod tests {
         let mut cleared = Vec::new();
         let copied = copy_into_new(&destination, || { std::fs::write(destination.join("Info.plist"), b"x").is_ok() });
         assert_eq!(copied, Ok(()));
-        let result = clear_moved_quarantine(&destination, |path| { cleared.push(path.to_path_buf()); Ok(()) });
+        let ok = |_: &Path| Ok(());
+        let result = clear_moved_quarantine(&destination, ok, |path| { cleared.push(path.to_path_buf()); Ok(()) });
         assert_eq!(result, Ok(()));
         assert_eq!(cleared, vec![destination.clone()], "only the bundle the move just made, and only once");
         // The attribute is already absent: nothing to clear is not a failure.
-        assert_eq!(clear_moved_quarantine(&destination, |_| Err(QuarantineError::Absent)), Ok(()));
+        assert_eq!(clear_moved_quarantine(&destination, ok, |_| Err(QuarantineError::Absent)), Ok(()));
+        // A copy that does not satisfy this app's own signing requirement keeps its mark: it is never touched,
+        // and it is removed again with the same one step.
+        let mut touched = false;
+        let unverified = clear_moved_quarantine(&destination, |_| Err(QuarantineError::Unverified), |_| { touched = true; Ok(()) });
+        assert!(unverified.unwrap_err().starts_with("MOVE_QUARANTINE_KEPT: "));
+        assert!(!touched, "an unverified copy's mark is never removed");
+        assert!(!destination.exists(), "and the unverified copy is not left in Applications");
+        assert_eq!(copy_into_new(&destination, || true), Ok(()), "the next Move works");
         // Any other failure removes the copy this move made, so the next Move starts clean, and names its code.
-        let refused = clear_moved_quarantine(&destination, |_| Err(QuarantineError::Other));
+        let refused = clear_moved_quarantine(&destination, ok, |_| Err(QuarantineError::Other));
         assert!(refused.unwrap_err().starts_with("MOVE_QUARANTINE_KEPT: "));
         assert!(!destination.exists(), "the quarantined copy is not left to reopen translocated");
         assert!(source.is_dir(), "the source is never touched");
@@ -373,7 +432,7 @@ mod tests {
         // A copy that cannot be removed either (here the path is no longer a folder, so removing it as one
         // fails) is named as a copy left in Applications, never as moved.
         std::fs::write(destination.join("Info.plist"), b"x").unwrap();
-        let stuck = clear_moved_quarantine(&destination, |path| { std::fs::remove_dir_all(path).unwrap(); std::fs::write(path, b"not a folder").unwrap(); Err(QuarantineError::Other) });
+        let stuck = clear_moved_quarantine(&destination, ok, |path| { std::fs::remove_dir_all(path).unwrap(); std::fs::write(path, b"not a folder").unwrap(); Err(QuarantineError::Other) });
         assert!(stuck.unwrap_err().starts_with("MOVE_COPY_INCOMPLETE: "));
         assert!(destination.exists(), "what remains is reported, not hidden");
         let _ = std::fs::remove_dir_all(&root);
@@ -396,7 +455,9 @@ mod tests {
         assert!(has(&other), "another app is never touched");
         assert!(has(&inside), "only the bundle folder itself, as xattr -d on the bundle does");
         assert_eq!(remove_quarantine(&bundle), Err(QuarantineError::Absent), "nothing to remove is reported as absent");
-        assert_eq!(clear_moved_quarantine(&bundle, remove_quarantine), Ok(()), "and absent is not a failure of the move");
+        assert_eq!(clear_moved_quarantine(&bundle, |_| Ok(()), remove_quarantine), Ok(()), "and absent is not a failure of the move");
+        // An unsigned folder never satisfies a signing requirement, so the real check refuses it.
+        assert_eq!(same_signed_app(&bundle), Err(QuarantineError::Unverified));
         assert_eq!(remove_quarantine(&root.join("gone.app")), Err(QuarantineError::Other));
         let _ = std::fs::remove_dir_all(&root);
     }
