@@ -186,4 +186,38 @@ const list = (seq: number, options: unknown[], runtime = "rt1") => ({ supported:
   s.close();
 }
 
+// ── a write's reply must name the setting written; a list is the same whatever its key order ──
+{
+  const seat = new FakeSeat({ options: true, setOption: true }, 1);
+  const reply: unknown = list(1, [opt("plan"), { id: "fast", name: "Fast", type: "boolean", applies: "now", value: false }]);
+  seat.answers.set("options", () => reply);
+  const s = openSession(seat);
+  await settle();
+  seat.answers.set("set-option", () => ({ runtime: { id: "rt1", startedAt: 1 }, seq: 2, written: "fast", options: [opt("build"), { id: "fast", name: "Fast", type: "boolean", applies: "now", value: false }] }));
+  const reads = seat.count("options");
+  const wrong = await outcomeOf(() => call(s, "setOption", "mode", "build"));
+  await settle();
+  const shown = (s.state() as unknown as Any).options as Any[] | undefined;
+  check("a write whose reply names another setting rejects as not confirmed", wrong instanceof Error && /not confirmed/.test((wrong as Error).message), String(wrong));
+  check("...its settings are not taken: mode still shows plan", shown?.find((o) => o.id === "mode")?.value === "plan", shown);
+  check("...and the settings are read again", seat.count("options") > reads, { before: reads, after: seat.count("options") });
+  s.close();
+}
+{
+  const seat = new FakeSeat({ options: true, setOption: true }, 1);
+  const a = { id: "fast", name: "Fast", type: "boolean", applies: "now", value: true };
+  const b = { value: true, applies: "now", type: "boolean", name: "Fast", id: "fast" };
+  let reply: unknown = { supported: true, runtime: { id: "rt1", startedAt: 1 }, seq: 1, options: [a] };
+  seat.answers.set("options", () => reply);
+  const s = openSession(seat);
+  await settle();
+  reply = { options: [b], seq: 1, runtime: { startedAt: 1, id: "rt1" }, supported: true };
+  const again = await outcomeOf(() => call(s, "options"));
+  check("the same settings list at the same seq with its members in another order is taken, not refused", again === "resolved" && (s.state() as unknown as Any).optionsStale === undefined, { again: again instanceof Error ? again.message : again, stale: (s.state() as unknown as Any).optionsStale });
+  reply = { supported: true, runtime: { id: "rt1", startedAt: 1 }, seq: 1, options: [{ ...a, value: false }] };
+  const changed = await outcomeOf(() => call(s, "options"));
+  check("a list at the same seq with another value is still refused (control)", changed instanceof Error && /two different settings lists/.test((changed as Error).message), String(changed));
+  s.close();
+}
+
 finish();
