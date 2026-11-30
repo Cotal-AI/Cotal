@@ -165,7 +165,7 @@ async function retainedSessionCells() {
       return reply.state !== "running" ? reply : undefined;
     }, "retained installation");
     check(finished.state === "succeeded" && finished.app.state === "signed-out", "fixture installed without automatic sign-in");
-    check(finished.events.map(event => event.stage).join(",") === "started,downloading,verifying,finished", "retained replies carry ordered host progress");
+    check(finished.events.map(event => event.stage).join(",") === "started,checking,downloading,verifying,finished", "retained replies distinguish account PATH checks from maker execution");
     check(!stderr.includes(sentinel), "maker output does not enter CLI stderr");
   } finally {
     child.stdin.end();

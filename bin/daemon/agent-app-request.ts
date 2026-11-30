@@ -1,5 +1,5 @@
 import { isCommandFailure } from "@cotal-ai/workspace";
-import type { AgentApp, AgentAppResult, AppManagement } from "./desktop-agent-apps.js";
+import type { AgentApp, AgentAppResult, AppManagement, TypedAppInstall } from "./desktop-agent-apps.js";
 import { AgentAppOperations, type AgentAppRequester, type OperationSnapshot } from "./agent-app-operations.js";
 import type { AgentAppAction, AgentAppSessionRequest } from "./agent-app-session-request.js";
 
@@ -22,7 +22,7 @@ export type AgentAppReply =
 
 interface Host {
   list(refresh?: true): Promise<List>;
-  install(app: string, stage: (stage: "downloading" | "verifying") => void, signal: AbortSignal, confirmation?: string): Promise<Install>;
+  install(app: string, stage: TypedAppInstall["stage"], signal: AbortSignal, confirmation?: string): Promise<Install>;
 }
 
 function refusal(code: ReasonCode, app?: AgentAppRow): AgentAppReply {
@@ -48,6 +48,9 @@ function publicApp(app: AgentApp, writable: boolean, caller: AgentAppRequester):
 /** One instance per retained host. The transport supplies identity outside the request. */
 export function createAgentAppRequest(host: Host) {
   const operations = new AgentAppOperations<AgentAppRow, Progress, Reason, InstallDetails>();
+  // The list is a display/consent receipt only. Installation still checks ownership, declaration,
+  // PATH and prerequisites under the mutation lock. One native pipe owns one latest list.
+  let latest: { session: string; list: List } | undefined;
   const request = async (req: AgentAppSessionRequest, caller: AgentAppRequester, signal?: AbortSignal): Promise<AgentAppReply> => {
     if (signal?.aborted) return refusal("conflict");
     switch (req.op) {
@@ -57,7 +60,13 @@ export function createAgentAppRequest(host: Host) {
         return operations.answer(caller, req.operationId, req.code)
           ? reply(operations.read(caller, req.operationId)) : refusal("not-found");
     }
-    const { apps, management, serviceOwner, serviceRefresh } = await host.list(caller.kind === "native" && req.op === "list" ? req.refresh : undefined);
+    if (req.op !== "list" && caller.kind !== "native") return refusal("unsupported");
+    if (req.op === "list" && caller.kind === "native") latest = undefined;
+    const listing = req.op === "list" ? await host.list(caller.kind === "native" ? req.refresh : undefined)
+      : caller.kind === "native" && latest?.session === caller.session ? latest.list : undefined;
+    if (!listing || signal?.aborted) return refusal("conflict");
+    if (req.op === "list" && caller.kind === "native") latest = { session: caller.session, list: listing };
+    const { apps, management, serviceOwner, serviceRefresh } = listing;
     const writable = management === "local" || management === "service";
     if (req.op === "list") return { kind: "list", apps: apps.map(app => publicApp(app, writable, caller)),
       ...(caller.kind === "native" ? { management, ...(serviceOwner ? { serviceOwner } : {}), ...(serviceRefresh ? { serviceRefresh } : {}) } : {}) };
@@ -75,6 +84,10 @@ export function createAgentAppRequest(host: Host) {
       work.event({ stage: "started" });
       try {
         const { app: installed, pathAdded, serviceRefresh, serviceOwner } = await host.install(req.app, stage => work.event({ stage }), work.signal, req.confirmation);
+        if (latest?.session === caller.session) latest = { session: caller.session, list: { ...latest.list,
+          management: serviceOwner ? "other-copy" : latest.list.management,
+          apps: latest.list.apps.map(row => row.name === installed.name ? installed : row),
+        } };
         work.event({ stage: "finished" });
         const result = caller.kind === "native" && (pathAdded || serviceRefresh || serviceOwner) ? {
           ...(pathAdded ? { pathAdded } : {}), ...(serviceRefresh ? { serviceRefresh } : {}), ...(serviceOwner ? { serviceOwner } : {}),
@@ -93,5 +106,8 @@ export function createAgentAppRequest(host: Host) {
     });
     return started ? reply(started) : refusal("busy", app);
   };
-  return { request, disconnect: (caller: AgentAppRequester) => operations.disconnect(caller) };
+  return { request, disconnect: (caller: AgentAppRequester) => {
+    if (caller.kind === "native" && latest?.session === caller.session) latest = undefined;
+    operations.disconnect(caller);
+  } };
 }

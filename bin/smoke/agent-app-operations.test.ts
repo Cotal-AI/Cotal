@@ -23,6 +23,7 @@ test("the native host only installs a third-party app after confirmation for its
     list: async () => ({ management: "local", apps: [row] }),
     install: async () => { installs++; return { app: { ...row, state: "installed" } }; },
   });
+  assert.equal((await host.request({ op: "list" }, native)).kind, "list");
   for (const raw of [{ op: "install", app: row.name }, { op: "install", app: row.name, confirmation: "b".repeat(64) }]) {
     const request = decodeAgentAppSessionRequest(raw);
     assert.ok(request);
@@ -35,6 +36,25 @@ test("the native host only installs a third-party app after confirmation for its
   assert.equal((await host.request(confirmed, native)).kind, "operation");
   await tick();
   assert.equal(installs, 1);
+});
+
+test("install uses this pipe's last list for display and does not repeat inventory", async () => {
+  const native = { kind: "native", session: "path-inventory" } as const;
+  let lists = 0;
+  const host = createAgentAppRequest({
+    list: async () => {
+      lists++;
+      return { management: "local", apps: [{ name: "claude", title: "Claude Code", state: "missing", install: { source: "claude.ai" }, update: { state: "unknown" } }] };
+    },
+    install: async () => ({ app: { name: "claude", title: "Claude Code", state: "installed", update: { state: "unknown" } } }),
+  });
+  assert.equal((await host.request({ op: "list" }, native)).kind, "list");
+  assert.equal((await host.request({ op: "install", app: "claude" }, { ...native, session: "other" })).kind, "refusal");
+  assert.equal((await host.request({ op: "install", app: "claude" }, native)).kind, "operation");
+  await tick();
+  assert.equal(lists, 1, "no second inventory read before installing");
+  host.disconnect(native);
+  assert.equal((await host.request({ op: "install", app: "claude" }, native)).kind, "refusal");
 });
 
 test("Manager rows do not certify a legacy local sign-in or allow a third-party installer", async () => {

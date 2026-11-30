@@ -135,7 +135,8 @@ async function retainedInstall() {
     check(result.state === "succeeded", `Windows retained install expected succeeded: ${detail}`);
     check(result.app.state === "signed-out", `Windows retained install expected signed-out: ${detail}`);
     check(result.app.version === "9.8.7", `Windows retained install expected version 9.8.7: ${detail}`);
-    check(stages === "started,downloading,verifying,finished", `progress uses the host's stages: ${detail}`);
+    check(stages === "started,checking,downloading,verifying,finished", `progress uses the host's stages: ${detail}`);
+    check(calls.slice(0, calls.indexOf("install-claude")).join(",") === "read-path,read-path", `one initial list and one pre-mutation PATH read: ${detail}`);
     check(!existsSync(fx.loginMarker) && !fx.stderr().includes(privateOutput), "no sign-in and no vendor output on stderr");
   } finally {
     fx.report("before EOF");

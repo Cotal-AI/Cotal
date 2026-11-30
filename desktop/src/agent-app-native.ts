@@ -5,7 +5,7 @@ import { DaemonRefusal } from "./model";
 export interface AppResult { app?: AgentApp; apps?: AgentApp[]; management?: AppManagement; serviceOwner?: ServiceOwner; serviceRefresh?: ServiceRefresh; pathAdded?: string }
 
 const phases = {
-  started: "Preparing the installation.", checking: "Checking the installation.", downloading: "Downloading and running the maker’s installer.",
+  started: "Preparing the installation.", checking: "Checking where this computer looks for apps.", downloading: "Downloading and running the maker’s installer.",
   applying: "Installing the application.", verifying: "Checking the installed application.", finished: "Installation finished.",
 };
 

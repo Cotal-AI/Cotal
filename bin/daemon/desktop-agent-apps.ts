@@ -372,7 +372,7 @@ async function addToAccountPath(dir: string): Promise<string> {
 /** Install one application with its maker's installer, then make sure this account's PATH finds it. */
 export interface TypedAppInstall {
   readonly signal: AbortSignal;
-  readonly stage: (stage: "downloading" | "verifying") => void;
+  readonly stage: (stage: "checking" | "downloading" | "verifying") => void;
   readonly confirmation?: string;
 }
 
@@ -382,6 +382,7 @@ async function installAgentApp(app: Declared, progress: Emit, typed?: TypedAppIn
   if (!app.install || !installer) throw new CommandFailure("refused", "UNSUPPORTED", `${app.install?.title ?? name} has no installer for this operating system`);
   if ((!official(app) || typed?.confirmation !== undefined) && typed?.confirmation !== installerConfirmation(app, installer))
     throw new CommandFailure("refused", "CONFLICT", "Review this app’s installer before installing it.", { native: { code: "INSTALLER_CONFIRMATION" } });
+  typed?.stage("checking");
   const before = await accountPath();
   typed?.signal.throwIfAborted();
   if (typed && app.requires.every(command => resolveOnPath(command, { ...process.env, PATH: before })))
