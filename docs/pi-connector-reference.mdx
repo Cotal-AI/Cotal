@@ -250,6 +250,16 @@ serve it, it is full, or the prompt closes unanswered, the call is blocked with 
 names the cause, and Pi's log records it. Stopping the turn withdraws the prompt and blocks the
 call. Pi's own UI is never asked.
 
+The owner reads and changes the gate as the session setting `ask-before-tools` with the `agent`
+endpoint's `options` and `set-option`. It is a boolean that applies `now`: the next tool call reads
+it, and a call already waiting keeps its prompt. Turning it on is allowed whenever the seat serves its
+prompt desk. Turning it off lets Pi run tools without asking, so it is allowed only when the launch's
+`fixedOptions` lists `false` for `ask-before-tools`, or when the seat was launched without
+`askPermissions` and the owner turned asking on since. Otherwise the setting is `locked` and a write
+is refused as `failed-precondition`, as it is on a seat launched under a role's `modelPolicy`. No
+other path reaches the gate: it is this connector's code, and no Pi command or terminal changes it.
+A launch whose `fixedOptions` does not allow its own `askPermissions` value is refused.
+
 ## Launch restrictions
 
 - With no mesh identity the extension is inert, even if `COTAL_HOME` or `COTAL_DEFAULT_AGENT` exists.

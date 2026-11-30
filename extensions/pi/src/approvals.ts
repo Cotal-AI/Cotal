@@ -114,9 +114,10 @@ export function createPiApprovals(opts: { desk(): PromptDesk | undefined; warn(m
 }
 
 /** Put this load's tool calls behind the desk `desk()` reads, which is undefined while the agent
- *  endpoint does not serve it. */
-export function askBeforeTools(pi: ExtensionAPI, desk: () => PromptDesk | undefined): void {
+ *  endpoint does not serve it, while `gate.asking` holds (options.ts). The gate is read at each call,
+ *  so the owner's `set-option` applies from the next call. */
+export function askBeforeTools(pi: ExtensionAPI, desk: () => PromptDesk | undefined, gate: { asking: boolean } = { asking: true }): void {
   const approvals = createPiApprovals({ desk, warn: (msg) => console.error(`Pi ${msg}`) });
-  pi.on("tool_call", (event, context) => approvals.ask(event, context.signal, context.cwd));
+  pi.on("tool_call", (event, context) => (gate.asking ? approvals.ask(event, context.signal, context.cwd) : undefined));
   pi.on("tool_execution_end", (event) => approvals.ended(event.toolCallId));
 }
