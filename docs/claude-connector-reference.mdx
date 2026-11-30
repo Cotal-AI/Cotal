@@ -479,9 +479,11 @@ through an at-most-once core subscription. A durable message sent while the agen
 or offline waits on the stream. Two things move a message from inbox to model; one
 delivers, the other only wakes:
 
-- **Hook drain (delivery).** `SessionStart` / `UserPromptSubmit` hooks read automatic inbox items and
-  inject them as `additionalContext`. This is the single authoritative path: deterministic and works
-  on any Claude Code build. Quiet ambient is excluded and stays buffered for `cotal_inbox`.
+- **Hook drain (delivery).** In a managed session, `SessionStart` and `UserPromptSubmit` read automatic
+  inbox items and inject them as `additionalContext`. The main conversation's `PostToolBatch` uses
+  the same handoff for direct messages, role requests, and mentions before the next model request.
+  Tool hooks do not surface workflow turns or inject messages into subagents. Quiet ambient stays
+  buffered for `cotal_inbox`.
   Each hook context stays within 9,000 characters, below Claude Code's 10,000-character
   inline limit. Complete messages that fit are handed off. The reply counts the messages
   still waiting, which remain unacknowledged for another hook or `cotal_inbox`. A message
@@ -519,6 +521,12 @@ delivers, the other only wakes:
   This errs toward **at-least-once**: if a reply lands but its confirmation does not, the batch is
   surfaced again and flagged as a possible repeat. A duplicate injection is noise; a buried DM stops
   the peer answering at all.
+- **Stalled inbox.** After ten minutes without progress at the head of the automatic queue, the
+  conversation can see the waiting count, oldest receive time, and `cotal_inbox` remedy at hook
+  boundaries. Cotal MCP tool replies carry the same notice while the stall persists, even if hook
+  output is not reaching the model. The roster shows the count and oldest receive time beside the
+  managed seat's existing activity. The notice carries no message content and does not acknowledge
+  anything. It clears when the queue makes progress again.
 - **Channel nudge (wake).** An arriving message fires a `notifications/claude/channel`
   event that wakes an *idle* session into a turn, so the drain runs *now* instead of at
   the next prompt. The nudge never acks anything. A nudge that the host rejects is retried with a

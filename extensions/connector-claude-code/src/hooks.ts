@@ -29,6 +29,7 @@ import {
 import type { AguiEmitterHolder } from "@cotal-ai/connector-core";
 import type { ClaudeEntry } from "./agui-map.js";
 import { recordCarriedFork } from "./carried.js";
+import { stalledInboxContext } from "./inbound-health.js";
 import { watchForInterrupt } from "./interrupt-watch.js";
 
 const STOP_TRANSCRIPT_WAIT_MS = 750;
@@ -203,6 +204,7 @@ const REPEAT_LABEL_CAP = 512;
 // host framing and count the assembled context, including briefing, run turns and notices.
 export const HOOK_CONTEXT_CHARS = 9_000;
 const WAITING_NOTE_RESERVE = 160;
+const isDirected = (item: InboxItem): boolean => item.kind !== "channel" || item.mentionsMe;
 
 /** The hook side of the connector: the handler plus the delivery callback that commits what it
  *  injected. Both must be wired into {@link startControlServer} — the handler surfaces, the
@@ -435,10 +437,15 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
    *  role request is taken only when the batch carries it (SPEC §8.1). */
   const surfaceAutomatic = async (agent: MeshAgent, ev: HookEvent, reserved = 0): Promise<string | undefined> => {
     if (deps.delivery === false) return undefined;
+    // A tool batch can overlap the prompt that opened its turn. Leave bodies already in a handoff
+    // to their own receipt. A later boundary can retry them if that receipt fails.
+    const toolBatch = ev.hook_event_name === "PostToolBatch";
+    const available = (item: InboxItem): boolean => !toolBatch || (isDirected(item) && !agent.isInFlight(item.recvKey));
     const budget = HOOK_CONTEXT_CHARS - reserved - WAITING_NOTE_RESERVE - REPEAT_NOTE.length - 1;
     const fitting = (pending: readonly InboxItem[]): InboxItem[] => {
       const items: InboxItem[] = [];
       for (const item of pending) {
+        if (!available(item)) continue;
         const candidate = formatInjection([...items, item]);
         if (candidate && candidate.length <= budget) items.push(item);
       }
@@ -449,35 +456,39 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
     let items: InboxItem[] = [];
     for (let round = 0; round < READ_TAKE_ROUNDS; round++) {
       let chosen: InboxItem[] = [];
-      items = await agent.takeChosen("automatic", (pending) => (chosen = fitting(pending)));
+      items = (await agent.takeChosen("automatic", (pending) => (chosen = fitting(pending)))).filter(available);
       const shown = new Set(items.map((i) => i.recvKey));
       const missed = chosen.filter((i) => !shown.has(i.recvKey));
       if (!missed.length) break;
       const open = new Set(agent.inboxPreview("automatic").map((i) => i.recvKey));
       if (missed.some((i) => open.has(i.recvKey))) break;
     }
-    const remaining = agent.inboxCount("automatic") - items.length;
-    if (!items.length && !remaining) return undefined;
-    const waiting = remaining
+    const pending = agent.inboxCount("automatic");
+    const remaining = toolBatch
+      ? agent.inboxPending("automatic").filter(available).length - items.length
+      : pending - items.length;
+    const stalled = items.length < pending ? stalledInboxContext(agent, items.length) : undefined;
+    const note = stalled ?? (remaining > 0
       ? `${remaining} Cotal message${remaining === 1 ? " is" : "s are"} still waiting. Read with cotal_inbox; messages too large for a hook remain there.`
-      : undefined;
+      : undefined);
+    const noticeFits = (text: string | undefined): string | undefined =>
+      text !== undefined && text.length <= HOOK_CONTEXT_CHARS - reserved ? text : undefined;
     const body = formatInjection(items);
-    // A note with no room beside what the frame already carries stays out; a later frame says it.
-    if (!body) return waiting !== undefined && waiting.length <= HOOK_CONTEXT_CHARS - reserved ? waiting : undefined;
+    if (!body) return noticeFits(note);
     const ids = items.map((i) => i.recvKey);
     // These stay in the inbox until the verdict, so the overflow valve could otherwise ack one out
     // from under us mid-delivery — unrecoverable, since an acked id is never redelivered. If the
     // agent cannot protect the whole batch (too many frames already open), DO NOT SURFACE IT: an
     // unprotected in-flight batch is the very loss this guards against. The messages stay buffered
     // and go out on a later frame once a verdict frees capacity.
-    if (!agent.holdInFlight(ids)) return undefined;
+    if (!agent.holdInFlight(ids)) return noticeFits(stalledInboxContext(agent));
     inFlight.set(ev, { ids, agent });
     deps.surfaced?.(items);
     // At-least-once, deliberately: an unconfirmed batch is re-surfaced rather than dropped, so a
     // reply that DID land but whose confirmation was lost shows the model the same message twice.
     // Say so, so a repeat reads as a repeat instead of as a peer sending twice.
     const delivered = ids.some((id) => unconfirmed.has(id)) ? `${REPEAT_NOTE}\n${body}` : body;
-    return waiting ? `${delivered}\n${waiting}` : delivered;
+    return note ? `${delivered}\n${note}` : delivered;
   };
 
   /** Peek this seat's pending run turns for injection, riding THIS frame's delivery verdict: the
@@ -621,16 +632,27 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
           // below names it without publishing its input. Auto-approved tools overwrite it.
           pendingTool = typeof ev.tool_name === "string" && ev.tool_name ? ev.tool_name : undefined;
           flushEvents(ev.transcript_path); // near-live: each tool boundary ships the turn so far
-          return {};
-        case "PostToolBatch":
+          // PreToolUse can run in parallel and the tool may never execute. Only the completed
+          // batch carries bodies and can commit them; a pre-tool notice consumes nothing.
+          return withContextFor(agent, ev, event,
+            deps.delivery !== false && ev.agent_id === undefined ? stalledInboxContext(agent) : undefined);
+        case "PostToolBatch": {
           // Every tool in the batch resolved, so a prompt raised during it was answered and the turn
           // went on. Left `waiting`, its Stop would be `waiting → idle`, which is no turn boundary:
           // the run turn never yields and the condition outlives the turn. `working` also clears it.
           // A subagent's batch carries `agent_id` and answers nothing the main agent is blocked on.
-          if (!promptOpen || ev.agent_id !== undefined) return {};
-          promptOpen = false;
-          await safeStatus(agent, "working");
+          if (!turnOpen || ev.agent_id !== undefined) return {};
+          const begun = terminals;
+          if (promptOpen) {
+            promptOpen = false;
+            await safeStatus(agent, "working");
+          }
+          if (terminals !== begun) return {};
+          const messages = await surfaceAutomatic(agent, ev);
+          if (terminals === begun) return withContextFor(agent, ev, event, messages);
+          onReply(ev, false);
           return {};
+        }
         case "Notification": {
           // Claude Code's Notification carries the human-readable reason the session is
           // blocked in `message`. Name a pending tool without exposing any tool arguments.
@@ -728,7 +750,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
    */
   const onReply = (ev: HookEvent, delivered: boolean, handoff = false): void => {
     const batch = inFlight.get(ev);
-    if (!batch) return; // this frame carried no peer messages or turns (PreToolUse, Notification, Stop, …)
+    if (!batch) return; // this frame carried no peer messages or turns
     inFlight.delete(ev);
     const { ids, agent, turnIds, onceIds } = batch;
     // A once task confirms only on the relay's receipt that its write to Claude's pipe completed.
@@ -893,9 +915,8 @@ export function createWakePolicy(agent: MeshAgent, notify: ChannelNotify, log: (
   agent.on("incoming", (item: InboxItem) => {
     if (announced.has(item)) return;
     const automatic = agent.inboxScope(item.recvKey) === "automatic";
-    const directedOrMention = item.kind !== "channel" || item.mentionsMe;
     const ambientWakes = agent.attention === "open" && agent.status !== "working";
-    if (automatic && (directedOrMention || ambientWakes)) nudge(item);
+    if (automatic && (isDirected(item) || ambientWakes)) nudge(item);
   });
   // Focus-only: a channel @mention was acked-and-dropped (not buffered) but still wakes us to PULL it
   // — F4=B (wake-only). Its body isn't injected; cotal_inbox recalls it.

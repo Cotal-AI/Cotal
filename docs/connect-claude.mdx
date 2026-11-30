@@ -422,7 +422,10 @@ See [Personal sessions](claude-connector-reference.mdx#personal-sessions) for au
 ## Check message delivery [#how-messages-reach-the-session]
 
 When a managed agent misses a message, first inspect its connection and Claude's startup notice.
-For managed sessions, channel wake starts an idle turn and lifecycle hooks deliver queued messages into it.
+For managed sessions, channel wake starts an idle turn. Hooks deliver queued messages at the next
+prompt. Direct messages, role requests, and mentions can also arrive after the main conversation's
+next tool batch. If the queue stalls, Cotal tool replies point to `cotal_inbox`, and peers can see
+the backlog in the roster.
 For personally opened native Code sessions, complete short messages can arrive inline at idle or supported busy boundaries.
 A pending hosted connection approval is followed only in a supported native host. Hosted access itself never wakes an idle conversation.
 The wake notification itself does not acknowledge a message.

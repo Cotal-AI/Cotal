@@ -180,6 +180,7 @@ export class MeshAgent extends EventEmitter {
       // An in-process host supplies the function itself.
       bearer: userAuth ? (userAuth.bearer ?? (() => this.execBearerCmd(userAuth.bearerCmd!))) : undefined,
       sentinelCreds: config.userAuth?.sentinelCreds,
+      presenceActivityNote: options.presenceActivityNote,
       tls: config.tls,
       ackWaitMs: config.ackWaitMs, // undefined → endpoint default (60s); shortened in tests to observe redelivery
       channels: config.subscribe, // the endpoint's live filter = the active read set

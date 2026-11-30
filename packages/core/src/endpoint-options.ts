@@ -149,6 +149,8 @@ export interface EndpointOptions {
   allowSubscribe?: string[];
   /** Presence heartbeat interval (ms). */
   heartbeatMs?: number;
+  /** A synchronous advisory note to prefix to live presence activity when publishing it. */
+  presenceActivityNote?: () => string | undefined;
   /** Presence liveness window (ms); a peer is considered gone after this. */
   ttlMs?: number;
   /** Publish our own presence (default true). */

@@ -242,8 +242,7 @@ export class CotalEndpoint extends EventEmitter {
     super();
     this.on("transport", (state: TransportState) => { this.conn.nativeBound = state.connected; });
     resolveEndpointPrincipal(opts, this.identity, this.cred);
-    this.presence.configureEnvironment(
-      (opts.environment === undefined ? process.env.COTAL_ENVIRONMENT : opts.environment)?.trim() || undefined);
+    this.presence.configurePresentation((opts.environment === undefined ? process.env.COTAL_ENVIRONMENT : opts.environment)?.trim() || undefined, opts.presenceActivityNote);
     resolveEndpointSettings(opts, this.identity, this.cred);
     // Seed the presence mirror so file-default channel modes are visible from the first publish
     // (not only after the first runtime toggle). Mirror only — delivery reads the connector's state.

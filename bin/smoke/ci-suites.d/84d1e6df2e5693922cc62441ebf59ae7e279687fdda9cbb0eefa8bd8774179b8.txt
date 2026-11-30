@@ -1,0 +1,2 @@
+# A managed Claude seat drains directed mail at a tool batch and reports a stalled inbox to itself and peers.
+smoke:claude-busy-inbox

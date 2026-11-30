@@ -73,6 +73,8 @@ export interface MeshAgentOptions {
   naming?: AgentNaming;
   /** Write a formatted connector diagnostic, including its newline. Defaults to stderr. */
   writeDiagnostic?: (line: string) => void;
+  /** Connector-supplied advisory activity note, read on each presence publish. */
+  presenceActivityNote?: () => string | undefined;
 }
 
 /** Host-authorized participation for one native personal connection. The connector validates the

@@ -34,6 +34,7 @@ import {
 import { homedir } from "node:os";
 import { dirname, parse } from "node:path";
 import { createClaudeHandle, createWakePolicy, type ClaudeHooks, type WakePolicy } from "./hooks.js";
+import { stalledInboxActivity, stalledInboxContext } from "./inbound-health.js";
 import { createClaudePrompts, launchedSessionHooks } from "./prompts.js";
 import { CLAUDE_RESOLVED_BIN_ENV, claudeNaming } from "./naming.js";
 import { listClaudeModels } from "./models.js";
@@ -304,6 +305,7 @@ async function startSession(
     onceClaimBound: true,
     commands: commands.dispatcher,
     naming: claudeNaming(env, config.model),
+    presenceActivityNote: () => stalledInboxActivity(agent),
   });
   const turns = commandTurns(agent);
   const plane = eventPlaneArmed(config, env) ? createClaudeEventPlane(agent, config, env) : undefined;
@@ -382,7 +384,7 @@ async function startSession(
   );
 
   mcp = server;
-  registerCotalTools(server, agent, config, "claude-code", env, claude.inboxDeliveryNote);
+  registerCotalTools(server, agent, config, "claude-code", env, claude.inboxDeliveryNote, () => stalledInboxContext(agent));
 
   // The wake policy owns every `claude/channel` push (arriving messages + the Stop→idle flush).
   // It stays inert until the handshake below confirms the client speaks claude/channel.

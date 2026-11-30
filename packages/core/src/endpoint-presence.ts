@@ -121,6 +121,9 @@ export class EndpointPresence {
   private status: Exclude<PresenceStatus, "asleep"> = "idle";
 
   private activity?: string;
+  private activityNote?: () => string | undefined;
+  private lastActivityNote?: string;
+  private activityNoteSince?: number;
 
   /** When {@link status} or {@link activity} last changed. Heartbeats republish it unchanged. */
   private statusSince = Date.now();
@@ -166,7 +169,10 @@ export class EndpointPresence {
   private emit(event: string, value: unknown) { return this.deps.emit(event, value); }
   private emitRecoverable(error: Error) { this.deps.recoverable(error); }
 
-  configureEnvironment(environment: string | undefined): void { this.environment = environment; }
+  configurePresentation(environment: string | undefined, activityNote: (() => string | undefined) | undefined): void {
+    this.environment = environment;
+    this.activityNote = activityNote;
+  }
   seedChannelModes(modes: Record<string, ChannelMode> | undefined): void {
     this.channelModes = modes && Object.keys(modes).length ? modes : undefined;
   }
@@ -424,8 +430,26 @@ export class EndpointPresence {
     return Object.keys(next).length ? next : undefined;
   }
 
+  private publishedActivity(now: number): Pick<Presence, "activity" | "activitySince" | "statusSince"> {
+    if (this.status === "offline" || !this.activityNote)
+      return { activity: this.activity, activitySince: this.activitySince, statusSince: this.statusSince };
+    const note = this.activityNote() || undefined;
+    if (note !== this.lastActivityNote) {
+      this.lastActivityNote = note;
+      this.activityNoteSince = now;
+    }
+    const activity = note && this.activity ? `${note} · ${this.activity}` : note ?? this.activity;
+    const noteSince = this.activityNoteSince;
+    return {
+      activity,
+      activitySince: activity === undefined || noteSince === undefined ? this.activitySince : Math.max(this.activitySince ?? 0, noteSince),
+      statusSince: Math.max(this.statusSince, noteSince ?? 0),
+    };
+  }
+
   async publishPresence(): Promise<void> {
     if (!this.identity.doRegister || !this.conn.kv) return; // observers watch but never publish their own record
+    const now = Date.now();
     const p: Presence = {
       card: this.identity.card,
       // SPEC §6: presence carries the incarnation's lifecycle UID (MUST in auth mode from v0.4);
@@ -435,9 +459,7 @@ export class EndpointPresence {
       status: this.status,
       condition: this.bearerCondition ?? this.condition,
       environment: this.environment,
-      activity: this.activity,
-      statusSince: this.statusSince,
-      activitySince: this.activitySince,
+      ...this.publishedActivity(now),
       activeAt: this.activeAt,
       attention: this.attentionMode,
       channelModes: this.channelModes,
@@ -445,7 +467,7 @@ export class EndpointPresence {
       agentEndpoint: this.parts.principalServe.servedAgentEndpoint(),
       sent: this.parts.principalServe.servedSent(),
       options: this.parts.principalServe.servedOptions(),
-      ts: Date.now(),
+      ts: now,
     };
     // Wire contract (SPEC §6): an OFFLINE record must not carry the advisory attention fields or
     // `statusSince`. Scrub at the publisher - this covers stop(), setStatus("offline"), and any future
