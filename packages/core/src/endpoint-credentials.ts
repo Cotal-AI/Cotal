@@ -26,6 +26,13 @@ export interface EndpointCredentialsDeps {
   off: (event: "transport", listener: (state: TransportState) => void) => void;
 }
 
+/** Copy only the spawner's public principal, not the exchange output or the command argv. */
+function missingSpawnerRefusal(error: unknown): string | undefined {
+  if (!(error instanceof Error)) return undefined;
+  const missing = /^agent-bearer: exchange refused: agent "[A-Za-z0-9_]{1,128}": spawner "(u_[a-z2-7]{26}\.[A-Za-z0-9_]{1,128})"(?: \(an ancestor\))? is no longer granted(?:\.| - )/.exec(error.message);
+  return missing ? `Bearer renewal was refused because spawner ${JSON.stringify(missing[1])} is no longer granted. The space operator must restore that spawner's grant with its intended permissions, or start a new agent under a granted spawner.` : undefined;
+}
+
 /** One endpoint's bearer and credential renewal: the checked getters every connect attempt presents,
  *  the timed and explicit prove-then-adopt transactions, and the controlled reconnect onto adopted
  *  material. Internal: it owns its transaction chain and the standing-renewal timer, and `CotalEndpoint`
@@ -97,6 +104,7 @@ export class EndpointCredentials {
       if (bearer !== held) this.cred.bearerAdoptedAtMs = Date.now();
       this.cred.currentBearer = bearer;
       this.cred.bearerRenewalFailures = 0;
+      this.cred.bearerRenewalRefusal = undefined;
       // The renewal point is drawn from the middle of the token's lifetime, spaced from this
       // process's other renewals in the space: a fixed margin before `exp` kept every endpoint
       // issued in one second renewing, and rebinding through the callout, in one second for life.
@@ -104,8 +112,9 @@ export class EndpointCredentials {
       this.armBearerTimer(armRenewal(this.identity.space, issuedAtMs, expiresAtMs, () => void this.renewBearerOnTimer(), EndpointCredentials.BEARER_MIN_RENEWAL_MS));
     } catch (e) {
       if (initial) throw e;
+      this.cred.bearerRenewalRefusal = missingSpawnerRefusal(e) ?? this.cred.bearerRenewalRefusal;
       if (this.cred.bearerRenewalFailures === 0)
-        this.emitRecoverable(new Error(`bearer refresh failed (${e instanceof Error ? e.message : String(e)}) - retrying with backoff; this connection dies at its current token's expiry if the auth service stays down`));
+        this.emitRecoverable(new Error(this.cred.bearerRenewalRefusal ?? `bearer refresh failed (${e instanceof Error ? e.message : String(e)}) - retrying with backoff; this connection dies at its current token's expiry if the auth service stays down`));
       // A wait the source named is kept as named: never retried inside it, nor stretched by the backoff.
       const named = retryAfterMs(e);
       const delay = named > 0 ? named : jitteredBackoffMs(this.cred.bearerRenewalFailures, EndpointCredentials.BEARER_RETRY_MS, EndpointCredentials.BEARER_RETRY_CAP_MS);
@@ -142,7 +151,7 @@ export class EndpointCredentials {
     if (bearer !== undefined && bearerExpiryMs(bearer) > Date.now()) return bearer;
     throw new Error(
       this.identity.bearerSource
-        ? "this endpoint's user bearer has expired and renewal through the auth exchange is failing - not presenting the expired token to the broker; retrying with backoff"
+        ? this.cred.bearerRenewalRefusal ?? "this endpoint's user bearer has expired and renewal through the auth exchange is failing - not presenting the expired token to the broker; retrying with backoff"
         : "this endpoint's user bearer has expired and it holds no bearer source to renew it - re-authenticate and rebuild the endpoint (construct it with a bearer FUNCTION for standing renewal)",
     );
   }

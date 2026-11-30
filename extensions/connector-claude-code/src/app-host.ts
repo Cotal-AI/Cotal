@@ -199,7 +199,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
       if (w.stopped) return;
       if (reply?.ok) {
         w.stopped = true;
-        w.issued = reply.retire?.dir;
+        w.issued = reply.env.COTAL_BEARER_CMD ? undefined : reply.retire?.dir;
         tell(session, w, "approved");
         return;
       }
@@ -262,8 +262,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
       if (approvalId !== undefined)
         throw new Error("approval_id resumes only the unchanged request; omit it to replace the pending name or permissions");
       stopWatch(context!);
-      // An approved replay may have issued an identity without the conversation claiming it yet.
-      // Retire that identity before requesting anything else, never ask the person to connect it.
+      // Only a transient identity is tracked here. Signed-in approvals stay in the CLI's records.
       if (watched.issued) {
         try { await retire(watched.issued); }
         catch (error) { pending.set(context!, watched.issued); throw error; }
@@ -311,14 +310,14 @@ export function createAppHost(o: AppHostOptions): AppHost {
       for (let waited = 0; !agent.connected && waited < JOIN_MS; waited += 100) await new Promise((resolve) => setTimeout(resolve, 100));
       if (!agent.connected) throw new Error(`the personal conversation did not join within ${JOIN_MS / 1000} s; its identity was retained for exact cleanup`);
       const conn: GatewayConnection = { id: randomUUID(), agent, config, ...(reply.grant ? { tools: grantedTools(reply.grant) } : {}) };
-      held.set(conn.id, { conn, dir, resumable: !!reply.env.COTAL_CONVERSATION_APPROVAL, session: binding?.session, hooks, plane });
+      held.set(conn.id, { conn, dir, resumable: !!config.userAuth, session: binding?.session, hooks, plane });
       if (binding && hooks) await hooks.handle(agent, binding.event);
       if (config.userAuth) reap(config.space);
       return conn;
     } catch (error) {
       await closePlane(plane);
       await agent?.stop().catch(() => {});
-      try { if (reply.env.COTAL_CONVERSATION_APPROVAL !== "resumed") await retire(dir); }
+      try { if (!reply.env.COTAL_BEARER_CMD) await retire(dir); }
       catch { if (context && dir) pending.set(context, dir); }
       throw error;
     }
@@ -379,8 +378,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
       if (event.hook_event_name === "SessionEnd") {
         bindings.delete(session);
         refusals.delete(session);
-        // The conversation that could claim an issued identity is gone: retire it exactly. A request
-        // still pending stays saved; the CLI finishes it before this session's next request.
+        // Release any transient identity; pending requests and signed-in approvals stay saved.
         const w = stopWatch(session);
         if (w?.issued) {
           const dir = w.issued;

@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import type { ChildProcess } from "node:child_process";
-import { existsSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { cpSync, existsSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as wait } from "node:timers/promises";
 import { loadIdpSession, saveIdpSession } from "../src/login.js";
 import type { ApprovalAuthority } from "./_approval-authority.js";
 
 type Native = "claude" | "codex";
+type Shutdown = NodeJS.Signals | "stdin";
 type Reply = { text: string; error: boolean };
 type Gateway = { child: ChildProcess; call(name: string, args: Record<string, unknown>): Promise<Reply> };
 interface Observation {
@@ -21,12 +22,19 @@ interface Observation {
   withCorruptRecord(enabled: boolean): void;
   withChangedPins(enabled: boolean): void;
   revoke(actor: string): void;
-  stopped(child: ChildProcess, signal?: NodeJS.Signals): Promise<void>;
+  stopped(child: ChildProcess, signal?: Shutdown): Promise<void>;
   record(session: string): { state: string; requestId: string; proof?: unknown; remote: { material?: { actor: string; lifecycleUid: string } } } | undefined;
   granted(actor: string): Promise<boolean>;
   pendingOf(text: string): { requestId: string } | undefined;
   authority: ApprovalAuthority;
   idpUrl: string;
+  renewal?: {
+    owner: string;
+    mode: string;
+    spawn(owner: string, parent: string, uid: string): Promise<void>;
+    status(): { connected: boolean; connectionIssue?: string } | undefined;
+    until(test: () => boolean | Promise<boolean>, message: string, ms?: number): Promise<void>;
+  };
 }
 
 const channels = [{ channel: "team.>", access: "read-post" }];
@@ -38,7 +46,7 @@ const cases = [
   { label: "fewer permissions", next: { channels, role: permissions.role, capabilities: ["run"] } },
   { label: "more permissions", next: { ...permissions, channels: [...channels, { channel: "other", access: "read" }] } },
   { label: "changed name", next: permissions, rename: true },
-  { label: "changed space", next: {}, move: true },
+  { label: "changed space", next: {}, move: true, newRequest: true },
   { label: "no permissions passed", next: {}, resumes: true },
   { label: "person approved less than was proposed", next: {}, approvedLess: true, resumes: true },
   { label: "exact approved selection instead of original proposal", next: { capabilities: ["run"] }, approvedLess: true, resumes: true },
@@ -49,7 +57,7 @@ const cases = [
   { label: "local mesh with expired sign-in and corrupt unrelated record", unavailable: "discovery", open: true, expired: true, corrupt: true, next: {} },
   { label: "another signed-in space when saved space loses resume", unavailable: "resume", move: true, newRequest: true, next: {} },
   { label: "another signed-in space when saved authority is unreachable", unavailable: "discovery", move: true, newRequest: true, next: {} },
-  { label: "saved space changed its event policy", unavailable: "policy", next: {} },
+  { label: "saved space changed its event policy", unavailable: "policy", replace: true, next: { capabilities: ["run"] } },
   { label: "another signed-in space after saved policy changed", unavailable: "policy", move: true, newRequest: true, next: {} },
   { label: "another signed-in space after saved pins changed", unavailable: "pins", move: true, newRequest: true, next: {} },
   { label: "changed request on the saved space after policy changed", unavailable: "policy", replace: true, next: { capabilities: ["run"] } },
@@ -75,11 +83,119 @@ function bindFixtureSession(o: Observation, id: string): void {
   o.sessions.set(id, path);
 }
 
-function observeReleaseSweep(home: string, cli: string): { argv: string[]; finished(): Promise<void> } {
-  const marker = join(home, "reap-finished"), wrapper = join(home, "observe-reap.sh");
+async function observeRenewal(o: Observation, native: Native, signal: Shutdown, release?: string): Promise<number> {
+  const child = o.renewal!, name = "renewal_parent", session = `renewal-${native}`;
+  const { authority, space } = o;
+  const { childRenewals, counts } = authority;
+  const req = { name, space, ...permissions };
+  const cli = release ? [release] : build;
+  const sweep = release ? observeReleaseSweep(o.home, release) : undefined;
+  bindFixtureSession(o, session);
+  const first = await o.gateway([session], o.deviceHome, native, sweep?.argv ?? cli);
+  const asked = o.pendingOf((await first.call("cotal_connect", req)).text);
+  assert(asked);
+  authority.decide(asked.requestId, { approve: authority.requests.get(asked.requestId)!.proposed! });
+  const opened = await first.call("cotal_connect", req);
+  const granted = o.record(session)?.remote.material;
+  const oldId = connectionId(opened);
+  assert(granted && oldId, opened.text);
+  const proofBeforeExit = !!o.record(session)?.proof;
+  if (!process.env.NATIVE_RESTART_CLAUDE_PLUGIN) await sweep?.finished();
+  await child.spawn(child.owner, granted.actor, granted.lifecycleUid);
+  await child.until(() => !!child.status()?.connected && childRenewals.issued >= 1, "the Manager child did not connect");
+  const replacement = child.mode === "mismatch";
+  const revoked = child.mode === "revoke";
+  const fixed = !release || process.env.NATIVE_RESTART_EXPECT_FIXED === "1";
+  if (sweep && process.env.NATIVE_RESTART_UPGRADE_CLI) sweep.upgrade(process.env.NATIVE_RESTART_UPGRADE_CLI);
+  const installed = process.env.NATIVE_RESTART_CLAUDE_PLUGIN, newPlugin = process.env.NATIVE_RESTART_UPGRADE_PLUGIN;
+  if (installed && newPlugin) {
+    cpSync(dirname(newPlugin), dirname(installed), { recursive: true });
+    assert(!(await first.call("cotal_connection_status", { connection_id: oldId })).error, "replacing files must not disconnect the running plugin");
+    assert(await o.granted(granted.actor));
+  }
+  await o.stopped(first.child, signal);
+  const savedOnExit = o.record(session)?.requestId === asked.requestId;
+  const grantOnExit = await o.granted(granted.actor);
+  const deletesOnExit = counts.deletes;
+  const before = childRenewals.issued;
+  await child.until(() => childRenewals.issued > before || !!childRenewals.refused, "no child renewal while the conversation was away");
+  const whileAway = childRenewals.refused ?? "issued";
+  const second = await o.gateway([session], o.deviceHome, native,
+    process.env.NATIVE_RESTART_COMPARISON_CLI ? [process.env.NATIVE_RESTART_COMPARISON_CLI] : sweep?.argv ?? cli);
+  const probes = counts.resumeProbes;
+  const reply = await second.call("cotal_connect", replacement ? { name, space, channels, capabilities: permissions.capabilities } : req);
+  const id = connectionId(reply);
+  const result = id ? "connected" : o.pendingOf(reply.text) ? "pending" : "refused";
+  console.log(JSON.stringify({ native, signal, proofBeforeExit, savedOnExit, grantOnExit, deletesOnExit,
+    whileAway, reconnect: result, reply: modelReply(reply).slice(0, 3), probes: counts.resumeProbes - probes,
+    originalGrantAfterReconnect: await o.granted(granted.actor) }));
+  if (fixed && replacement) {
+    const pending = o.pendingOf(reply.text);
+    assert(pending && authority.requests.get(pending.requestId)?.actor === undefined, reply.text);
+    assert.equal(counts.deletes, deletesOnExit);
+    assert(await o.granted(granted.actor));
+    const changed = { name, space, channels, capabilities: permissions.capabilities };
+    let active = pending;
+    for (const decision of ["deny", "expire"] as const) {
+      authority.decide(active.requestId, decision);
+      const refused = await second.call("cotal_connect", changed);
+      assert(refused.error && !connectionId(refused), refused.text);
+      assert.equal(counts.deletes, deletesOnExit);
+      assert(await o.granted(granted.actor));
+      const requested = await second.call("cotal_connect", changed);
+      const next = o.pendingOf(requested.text);
+      assert(next && next.requestId !== active.requestId, requested.text);
+      active = next;
+    }
+    const before = childRenewals.issued;
+    await child.until(() => childRenewals.issued > before && !!child.status()?.connected, "the child did not renew during pending replacement approval");
+    const row = authority.requests.get(active.requestId)!;
+    authority.availability.supersedeHeldName = true;
+    authority.decide(row.requestId, { approve: row.proposed! });
+    const replacement = await second.call("cotal_connect", changed);
+    assert(connectionId(replacement) && row.actor === granted.actor && row.lifecycleUid !== granted.lifecycleUid, replacement.text);
+    assert(await o.granted(granted.actor));
+    const after = childRenewals.issued;
+    await child.until(() => childRenewals.issued > after && !!child.status()?.connected && !childRenewals.refused,
+      "the child did not renew after the authority published the approved successor");
+    await o.stopped(second.child, signal);
+    const third = await o.gateway([session], o.deviceHome, native, cli);
+    const resumed = await third.call("cotal_connect", { name, space });
+    assert(connectionId(resumed) && resumed.text.includes(row.lifecycleUid!), resumed.text);
+    return 1;
+  }
+  if (id) {
+    assert.notEqual(id, oldId);
+    assert.equal(o.record(session)?.remote.material?.lifecycleUid, granted.lifecycleUid);
+    const before = childRenewals.issued;
+    await child.until(() => childRenewals.issued > before && !!child.status()?.connected, "the same child did not renew after reconnect");
+    if (revoked) o.revoke(granted.actor);
+    else {
+      const departed = await second.call("cotal_disconnect", { connection_id: id });
+      assert(!departed.error, departed.text);
+    }
+  }
+  assert(!await o.granted(granted.actor), "retirement/revoke must remove the original grant");
+  await child.until(() => !!childRenewals.refused, "the exchange did not refuse the child's next renewal");
+  await child.until(() => fixed ? /spawner .*is no longer granted/.test(child.status()?.connectionIssue ?? "") : !!child.status()?.connectionIssue,
+    "the child did not report the outage in its own state", 45_000);
+  console.log(JSON.stringify({ childExchangeRefusal: childRenewals.refused, child: child.status() }));
+  if (fixed) {
+    assert(savedOnExit && grantOnExit && whileAway === "issued" && id, reply.text);
+    assert.match(child.status()?.connectionIssue ?? "", /spawner .*is no longer granted/);
+  }
+  return 1;
+}
+
+function observeReleaseSweep(home: string, cli: string) {
+  const marker = join(home, "reap-finished"), wrapper = join(home, "observe-reap.sh"), target = join(home, "active-cli");
   // Preserve the CLI's parent for provision. Only the background reap needs its completion marked.
-  writeFileSync(wrapper, `marker=$1\ncli=$2\nshift 2\nif [ "$1 $2" = "app-identity reap" ]; then\n  "$cli" "$@"\n  result=$?\n  touch "$marker"\n  exit "$result"\nfi\nexec "$cli" "$@"\n`);
-  return { argv: ["sh", wrapper, marker, cli], async finished() {
+  writeFileSync(target, `${cli}\n`);
+  writeFileSync(wrapper, `marker=$1\nread -r cli < "$2"\nshift 2\nif [ "$1 $2" = "app-identity reap" ]; then\n  "$cli" "$@"\n  result=$?\n  touch "$marker"\n  exit "$result"\nfi\nexec "$cli" "$@"\n`);
+  return { argv: ["sh", wrapper, marker, target], upgrade(next: string) {
+    writeFileSync(`${target}.next`, `${next}\n`);
+    renameSync(`${target}.next`, target);
+  }, async finished() {
     const deadline = Date.now() + 60_000;
     while (!existsSync(marker) && Date.now() < deadline) await wait(50);
     assert(existsSync(marker), "the released CLI's background orphan sweep finished before restart");
@@ -109,12 +225,10 @@ async function checkReplacement(o: Observation, g: Gateway, name: string, sessio
   before: NonNullable<ReturnType<Observation["record"]>>, savedAfterExit: boolean, retained: boolean, requests: number): Promise<void> {
   const replacement = o.pendingOf(reply.text);
   assert(!connectionId(reply) && !reply.error && replacement && replacement.requestId !== before.requestId, reply.text);
-  const reason = test.unavailable === "policy" ? "changed its event policy"
-    : test.unavailable === "exchange" ? "resume exchange could not confirm the saved approval" : "does not currently offer resume";
-  assert(reply.text.includes(reason) && /fresh approval is required/i.test(reply.text), reply.text);
-  assert(savedAfterExit && !retained && o.record(session)?.requestId === replacement.requestId, reply.text);
+  assert(reply.text.includes("The saved approval and its grant were retained. This request needs its own approval."), reply.text);
+  assert(savedAfterExit && retained && o.record(session)?.requestId === before.requestId, reply.text);
   assert.equal(o.authority.requests.size, requests + 1);
-  assert.equal(o.authority.requests.get(before.requestId)?.phase, "terminal");
+  assert.equal(o.authority.requests.get(before.requestId)?.phase, "live");
   const row = o.authority.requests.get(replacement.requestId)!;
   assert.equal(row.space, o.space);
   assert.equal(row.actor, undefined);
@@ -183,6 +297,7 @@ async function observe(o: Observation, native: Native, test: RestartCase, index:
   if (test.unavailable === "resume") authority.availability.resume = false;
   if (test.unavailable === "discovery") authority.availability.unavailableSpace = space;
   if (test.unavailable === "policy") authority.availability.withheldSpace = space;
+  if (test.label === "role omitted") authority.availability.refuseHeldName = true;
   if (test.unavailable === "exchange") authority.availability.resumeReply = { status: 503 };
   if (test.revoked) o.revoke(actor);
   if (test.unavailable === "pins") o.withChangedPins(true);
@@ -192,20 +307,11 @@ async function observe(o: Observation, native: Native, test: RestartCase, index:
     const second = await o.gateway([fork], o.deviceHome, native, comparison ? [comparison] : build);
     const requests = authority.requests.size, probes = authority.counts.resumeProbes;
     const previous = await second.call("cotal_connection_status", { connection_id: oldId });
-    if (test.replace) {
+    if (test.replace && test.unavailable === "exchange") {
       const exact = await second.call("cotal_connect", { name, space });
       assert(exact.error && !o.pendingOf(exact.text) && await o.granted(actor), exact.text);
-      if (test.unavailable === "exchange") {
-        assert(exact.text.includes("HTTP 503") && exact.text.includes("Wait before trying again"), exact.text);
-        assert.equal(o.record(session)?.requestId, before.requestId);
-      } else assert(exact.text.includes("with a different name or permission selection"), exact.text);
-      console.log(JSON.stringify({ native, case: "exact reconnect with incompatible saved approval", reply: modelReply(exact) }));
-      if (test.unavailable === "policy") {
-        authority.availability.retirement = false;
-        const blocked = await second.call("cotal_connect", { name, space, ...test.next });
-        assert(blocked.error && !o.pendingOf(blocked.text) && await o.granted(actor) && authority.requests.size === requests, blocked.text);
-        authority.availability.retirement = true;
-      }
+      assert(exact.text.includes("HTTP 503") && exact.text.includes("Wait before trying again"), exact.text);
+      assert.equal(o.record(session)?.requestId, before.requestId);
     }
     const reply = await second.call("cotal_connect", { name: test.rename ? `${name}_new` : name, space: test.open ? o.openSpace : test.move ? o.foreign : space, ...test.next });
     const id = connectionId(reply);
@@ -229,11 +335,10 @@ async function observe(o: Observation, native: Native, test: RestartCase, index:
         assert.equal(authority.requests.size, requests);
       }
     } else if (test.replace) {
-      if (test.unavailable === "exchange") assert.equal(authority.counts.resumeProbes, probes + 2, "both reconnect requests encountered the same outage");
+      if (test.unavailable === "exchange") assert.equal(authority.counts.resumeProbes, probes + 1, "only the exact reconnect probed the unavailable exchange");
       await checkReplacement(o, second, name, session, test, reply, before, savedAfterExit, retained, requests);
     } else if (test.revoked) {
-      assert(reply.error && !retained && saved?.requestId === before.requestId && authority.requests.size === requests, reply.text);
-      assert(reply.text.includes("differs from the saved approval"), reply.text);
+      assert(!id && o.pendingOf(reply.text) && !retained && saved?.requestId === before.requestId, reply.text);
       await checkRevokedMove(second, name, o);
     } else {
       const expectedChannels = test.approvedLess ? "none" : "#team.> (read-post)";
@@ -245,7 +350,10 @@ async function observe(o: Observation, native: Native, test: RestartCase, index:
       }
       assert(savedAfterExit && saved?.requestId === before.requestId && retained, reply.text);
       assert.deepEqual(saved.remote.material, before.remote.material);
-      if (test.fork || test.newRequest) {
+      if (test.label === "role omitted") {
+        assert(reply.error && !id && !o.pendingOf(reply.text) && authority.requests.size === requests, reply.text);
+        assert.match(reply.text, /The space would not issue another approval under this conversation's saved name/);
+      } else if (test.fork || test.newRequest || ["fewer permissions", "more permissions", "changed name"].includes(test.label)) {
         assert(!id && o.pendingOf(reply.text) && authority.requests.size === requests + 1, reply.text);
         if (test.newRequest) {
           assert(reply.text.includes(o.foreign), reply.text);
@@ -276,7 +384,7 @@ async function observe(o: Observation, native: Native, test: RestartCase, index:
       assert(recoveredId && await o.granted(actor) && o.record(session)?.requestId === before.requestId, recovered.text);
       assert(!(await second.call("cotal_disconnect", { connection_id: recoveredId })).error);
     }
-    if (test.rename || (test.move && !test.unavailable && !test.revoked)) await checkChangeAccess(second, name, space, o, test.move ? o.foreign : space);
+    if (test.rename) await checkChangeAccess(second, name, space, o);
     await o.stopped(second.child);
   } finally {
     if (test.expired) saveIdpSession(o.home, o.idpUrl, login);
@@ -285,6 +393,7 @@ async function observe(o: Observation, native: Native, test: RestartCase, index:
     delete authority.availability.resumeReply;
     delete authority.availability.withheldSpace;
     delete authority.availability.unavailableSpace;
+    delete authority.availability.refuseHeldName;
     if (test.corrupt) o.withCorruptRecord(false);
     if (test.unavailable === "pins") o.withChangedPins(false);
   }
@@ -292,6 +401,13 @@ async function observe(o: Observation, native: Native, test: RestartCase, index:
 
 export async function observeNativeRestarts(o: Observation, host?: string, group?: string): Promise<number> {
   const release = process.env.NATIVE_RESTART_LEGACY_CLI;
+  if (o.renewal) {
+    const native = process.env.NATIVE_RESTART_HOST ?? host;
+    const signal = process.env.NATIVE_RESTART_SIGNAL ?? "SIGTERM";
+    assert(native === "claude" || native === "codex");
+    assert(signal === "SIGTERM" || signal === "SIGKILL" || signal === "stdin");
+    return observeRenewal(o, native, signal, release);
+  }
   if (!release) {
     assert(host === "claude" || host === "codex");
     let passed = 0;
@@ -318,10 +434,10 @@ export async function observeNativeRestarts(o: Observation, host?: string, group
   const native = process.env.NATIVE_RESTART_HOST;
   const signal = process.env.NATIVE_RESTART_SIGNAL;
   assert(native === "claude" || native === "codex");
-  assert(signal === "SIGTERM" || signal === "SIGKILL");
+  assert(signal === "SIGTERM" || signal === "SIGKILL" || signal === "stdin");
   const version = process.env.NATIVE_RESTART_RELEASE ?? "0.180.0";
   const proofless = process.env.NATIVE_RESTART_PROOFLESS === "1";
   await observe(o, native, { label: `${version} ${proofless ? "proofless " : ""}approval then current CLI after ${signal}`,
-    signal, proofless, next: version === "0.180.0" || proofless ? permissions : {} }, cases.length, [release], version);
+    signal: signal === "stdin" ? undefined : signal, proofless, next: version === "0.180.0" || version === "0.190.0" || proofless ? permissions : {} }, cases.length, [release], version);
   return 1;
 }

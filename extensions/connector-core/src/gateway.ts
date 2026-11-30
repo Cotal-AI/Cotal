@@ -520,7 +520,7 @@ export function registerCotalGatewayTools(
         "On an open or static local mesh, the next free name is chosen (name_2, name_3, ...) and reported. " +
         "Never reuse another conversation's connection_id or approval_id." +
         (options.selection ? ` ${SELECTION_TEXT}` : "") +
-        (host.savedApproval && options.space ? " To reconnect a native conversation on a signed-in space, use its saved name and space, and omit channels, role and capabilities to take back the saved approval." : "") +
+        (host.savedApproval && options.space ? " To reconnect a native conversation on a signed-in space, use its saved name and space, and omit channels, role and capabilities to take back a proof-bearing approval. Repeat the original request for a legacy approval. A different request needs its own approval and does not revoke the existing grant." : "") +
         (options.space
           ? " Optional space names one mesh registered on this computer, and signed in when it is a signed-in space, overriding the default target without changing configuration. Omit it to use the CLI's default target. " +
             "An open or static mesh this computer runs needs no browser approval: the connection holds the channels, role and capabilities of that mesh's default persona, " +

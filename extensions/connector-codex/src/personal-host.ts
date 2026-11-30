@@ -159,7 +159,7 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
       if (w.stopped) return;
       if (reply?.ok) {
         w.stopped = true;
-        w.issued = reply.retire?.dir;
+        w.issued = reply.env.COTAL_BEARER_CMD ? undefined : reply.retire?.dir;
         tell(thread, w, "approved");
         return;
       }
@@ -249,13 +249,13 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
       if (!agent.connected) throw new Error(`the conversation did not join within ${JOIN_MS / 1000} s; its identity was retained for exact cleanup`);
       if (eventPlaneArmed(config, env)) events = startCodexPersonalEvents(agent, config, env, thread, facts.path!, start!);
       const conn: GatewayConnection = { id: randomUUID(), agent, config, ...(reply.grant ? { tools: grantedTools(reply.grant) } : {}) };
-      held.set(conn.id, { conn, thread, dir, resumable: !!reply.env.COTAL_CONVERSATION_APPROVAL, events });
+      held.set(conn.id, { conn, thread, dir, resumable: !!config.userAuth, events });
       if (config.userAuth) reap(config.space, facts.cwd);
       return conn;
     } catch (error) {
       await events?.stop().catch(() => {});
       await agent?.stop().catch(() => {});
-      try { if (reply.env.COTAL_CONVERSATION_APPROVAL !== "resumed") await retire(dir, facts.cwd); }
+      try { if (!reply.env.COTAL_BEARER_CMD) await retire(dir, facts.cwd); }
       catch { if (dir) pending.set(thread, dir); }
       throw error;
     }
@@ -309,7 +309,7 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
       const issued: string[] = [];
       for (const thread of [...watches.keys()]) { const w = stopWatch(thread); if (w?.issued) issued.push(w.issued); }
       const results = await Promise.allSettled([...held.keys()].map((id) => close(id, true)));
-      // The conversation that could claim an issued identity is gone: retire it exactly.
+      // Finish requested cleanup and release transient identities. Signed-in approvals stay saved.
       for (const dir of [...issued, ...pending.values()]) {
         try { await serial(() => retire(dir, lastCwd)); } catch { results.push({ status: "rejected", reason: dir }); }
       }

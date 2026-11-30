@@ -175,14 +175,10 @@ If Codex offers the plugin's tools in a reopened personal thread, call `cotal_co
 name and space. Omit `channels`, `role` and `capabilities` to take back the person's approved access.
 On a space that supports approval resume, the same thread gets its original identity and a new
 connection ID if the space still accepts the approval. A new thread needs its own approval.
-A mismatch is refused without ending a saved approval that can resume. To change access, reconnect
-and use `cotal_disconnect` before making the new request. If the original authority still offers new
-approvals but withdraws resume or changes the event policy, request a different name or selection on
-that space. Cotal confirms retirement of the old identity before asking for fresh approval. If the
-resume exchange is unavailable, an exact reconnect keeps the approval for retry. A different name
-or selection can instead request fresh approval after confirmed retirement. Another signed-in space
-needs its own approval if the saved space cannot confirm compatible resume. Local meshes do not use
-the saved signed-in approval.
+A different name, selection or signed-in space needs its own approval. The previous grant stays in
+force while the person decides. If the space refuses a name it already holds, reconnect with the
+saved approval or request another name. If the resume exchange is temporarily unavailable, retry the
+same call when it returns. Local meshes do not use the saved signed-in approval.
 
 Codex starts the plugin's server once for each conversation.
 The server binds to the conversation Codex names in each tool call's request metadata, not to a tool argument, and reads that conversation's record from Codex itself.
@@ -198,6 +194,7 @@ When a message arrives, Cotal queues one labelled notice in the conversation wit
 Codex starts it as a turn when the conversation is idle, about every 10 seconds.
 The notice says that messages are waiting for the connection and never contains them; the conversation reads them with `cotal_inbox`.
 At most one notice waits per connection. Disconnecting withdraws it and retires the identity.
+Ending or restarting the plugin process keeps an approved signed-in identity and its grant.
 When Codex exits, it ends the plugin's server without letting it retire, so the next connection on this computer retires what that server held on an open or static mesh.
 The conversation's own activity is published from the moment it connects; nothing recorded before then is published.
 

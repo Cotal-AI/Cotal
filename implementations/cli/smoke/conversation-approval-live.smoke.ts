@@ -716,7 +716,7 @@ try {
     writeFileSync(join(unreadable, "identity.json"), "not JSON", { mode: 0o600 });
     const refused = await cli({ name: "moved", space: SPACE, session, events: true });
     assert.equal(refused.code, 1);
-    assert.equal(refused.reply.refused, "refused");
+    assert.equal(refused.reply.refused, "refused", refused.out);
     assert.match(refused.reply.error, /name is already held/);
     assert.equal(deletes, before, "no retirement credential goes to the replacement");
     const preserved = join(home, "app-identities", `unconfirmed-${record.requestId}`, "identity.json");

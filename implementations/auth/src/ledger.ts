@@ -43,6 +43,7 @@ import {
   assertManagedGrantCustody,
   assertValidChannel,
   assertValidOwnerToken,
+  canonicalJson,
   capabilityWithin,
   eventChannel,
   isLinkOperationId,
@@ -537,6 +538,45 @@ function widenGrantCommand(
 
 /** The managed-row input: every grant field plus the REQUIRED secret hash and custody. */
 type ManagedGrantInput = Omit<ActorGrantInput, "custody"> & { tokenHash: string; custody: ManagedGrantCustody };
+
+/** Issuer input for publishing a separately approved successor under the same personal actor. */
+export interface ConversationGrantSupersession {
+  owner: string;
+  actor: string;
+  previousLifecycleUid: string;
+  next: Pick<ManagedGrantInput, "scope" | "role" | "allowSubscribe" | "allowPublish" | "eventPayloads" | "tokenHash"> & { lifecycleUid: string };
+}
+
+/** Publish a validated approval after the issuer has prepared the successor's broker resources.
+ *  An exact retry is idempotent. Cleanup of the predecessor is separate and lifecycle-bound. */
+export function supersedeConversationGrant(dir: string, input: ConversationGrantSupersession, pluginChannelsEnabled = false): ActorRow {
+  const { owner, actor, previousLifecycleUid, next } = input;
+  assertDerivedOwnerToken(owner);
+  if (!/^pa_[a-z2-7]{26}$/.test(actor)) throw new Error("conversation grant supersession requires a personal conversation actor");
+  assertLifecycleToken(previousLifecycleUid);
+  assertLifecycleToken(next.lifecycleUid);
+  if (next.lifecycleUid === previousLifecycleUid) throw new Error("conversation grant supersession requires a new lifecycle UID");
+  return withManagedGrantTransaction(dir, (tx) => {
+    const current = tx.read(owner, actor);
+    if (current?.kind !== "managed-agent" || current.custody?.kind !== "foreground" || current.agentUid !== undefined)
+      throw new Error("conversation grant supersession requires the existing foreground conversation grant");
+    const successor = {
+      owner, actor, parent: current.parent, label: current.label, custody: current.custody,
+      lifecycleUid: next.lifecycleUid, tokenHash: next.tokenHash, scope: next.scope, role: next.role,
+      allowSubscribe: next.allowSubscribe, allowPublish: next.allowPublish, eventPayloads: next.eventPayloads,
+    };
+    if (current.lifecycleUid === next.lifecycleUid) {
+      const { kind: _kind, grantedAt: _grantedAt, ...held } = current;
+      if (canonicalJson(held) !== canonicalJson(Object.fromEntries(Object.entries(successor).filter(([, value]) => value !== undefined))))
+        throw new Error("conversation grant supersession retry does not match the issued grant");
+      assertWithinSpawnerGrant(dir, held, "spawn", pluginChannelsEnabled);
+      return { ...held, grantedAt: current.grantedAt };
+    }
+    if (current.lifecycleUid !== previousLifecycleUid || current.tokenHash === next.tokenHash)
+      throw new Error("conversation grant supersession does not match the preceding lifecycle and a rotated secret");
+    return tx.grantManaged(successor, pluginChannelsEnabled);
+  });
+}
 
 /** Author a MANAGED-AGENT row (spawn path only): the same upsert semantics, in the managed space,
  *  with the secret hash and custody REQUIRED — and never shadowing an interactive row. Takes the

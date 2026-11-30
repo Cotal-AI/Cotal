@@ -17,7 +17,8 @@ import {
   type ConversationSelection, type CotalEndpoint,
 } from "@cotal-ai/core";
 import { recordMesh, type assertUserAuthInfo } from "@cotal-ai/workspace";
-import { grantManagedActor, revokeManagedActor } from "@cotal-ai/auth";
+import { grantManagedActor } from "@cotal-ai/auth";
+import { revokeManagedActorIf, supersedeConversationGrant } from "../src/ledger.js";
 
 type Approved = ConversationSelection;
 /** What a person who approves nothing optional approves: a concrete empty selection, never null. */
@@ -54,10 +55,11 @@ export interface ApprovalAuthority {
   readonly caFile: string;
   readonly requests: ReadonlyMap<string, FixtureRequest>;
   readonly counts: { posts: number; issues: number; deletes: number; foreignDeletes: number; resumeProbes: number; retirementAttempts: number };
+  readonly childRenewals: { issued: number; refused?: string };
   /** `slow` retirements each answer after 35 s, past the client's own request deadline. */
   readonly retirement: { driverRan: boolean; slow: number; served: number };
   /** Temporarily stop advertising resume or answering retirement for a live test. */
-  readonly availability: { resume: boolean; retirement: boolean; humanSession: boolean; withheldSpace?: string; unavailableSpace?: string; resumeReply?: { status: 429 | 503; retryAfter?: string } };
+  readonly availability: { resume: boolean; retirement: boolean; humanSession: boolean; refuseHeldName?: boolean; supersedeHeldName?: boolean; withheldSpace?: string; unavailableSpace?: string; resumeReply?: { status: 429 | 503; retryAfter?: string } };
   /** Serve a mesh's discovery and identities, and record it in the workspace as a signed-in mesh.
    *  `exchange` is the auth service's public exchange URL; `local` issues into a real ledger. */
   addMesh(mesh: {
@@ -92,20 +94,28 @@ export async function startApprovalAuthority(o: { home: string; human: string })
   const meshes = new Map<string, Mesh>();
   const requests = new Map<string, FixtureRequest>();
   const counts = { posts: 0, issues: 0, deletes: 0, foreignDeletes: 0, resumeProbes: 0, retirementAttempts: 0 };
+  const childRenewals: ApprovalAuthority["childRenewals"] = { issued: 0 };
   const retirement = { driverRan: true, slow: 0, served: 0 };
   const availability: ApprovalAuthority["availability"] = { resume: true, retirement: true, humanSession: true };
   let base = "";
   const eventPolicy = (space: string) => ({ events: "required", ...(availability.withheldSpace === space ? { eventPayloads: "withheld" } : {}) });
 
   const issue = async (row: FixtureRequest, mesh: Mesh) => {
-    const actor = `pa_${base32(26)}`, lifecycleUid = mintLifecycleUid(), owner = mesh.owner;
+    const predecessor = availability.supersedeHeldName && [...requests.values()]
+      .find((old) => old.space === row.space && old.label === row.label && old.phase === "live");
+    const actor = predecessor ? predecessor.actor! : `pa_${base32(26)}`;
+    const lifecycleUid = mintLifecycleUid(), owner = mesh.owner;
     const grant = contractGrant(owner, actor, row.approved!);
     if (mesh.local) {
-      grantManagedActor(mesh.local.stateDir, { owner, actor, scope: grant.scope, ...(grant.role ? { role: grant.role } : {}),
-        allowSubscribe: grant.allowSubscribe, allowPublish: grant.allowPublish, parent: `${owner}.cli`, label: row.label,
-        tokenHash: row.tokenHash, lifecycleUid, custody: { kind: "foreground" } });
+      const next = { scope: grant.scope, ...(grant.role ? { role: grant.role } : {}),
+        allowSubscribe: grant.allowSubscribe, allowPublish: grant.allowPublish, tokenHash: row.tokenHash, lifecycleUid };
+      if (!predecessor) grantManagedActor(mesh.local.stateDir, { ...next, owner, actor, parent: `${owner}.cli`, label: row.label, custody: { kind: "foreground" } });
       await provisionAgentDurables(mesh.local.provisioner, { owner, actor, lifecycleUid },
         { subscribe: [], allowSubscribe: grant.allowSubscribe, ...(grant.role ? { role: grant.role } : {}) });
+      if (predecessor) {
+        supersedeConversationGrant(mesh.local.stateDir, { owner, actor, previousLifecycleUid: predecessor.lifecycleUid!, next });
+        predecessor.phase = "retired";
+      }
     }
     Object.assign(row, { state: "issued", actor, lifecycleUid, phase: "live", material: {
       v: 1, requestId: row.requestId, space: row.space, owner, actor, lifecycleUid, grant, policy: eventPolicy(row.space),
@@ -117,7 +127,10 @@ export async function startApprovalAuthority(o: { home: string; human: string })
 
   const retire = async (row: FixtureRequest, mesh: Mesh) => {
     if (retirement.slow > 0) { retirement.slow--; await wait(35_000); retirement.served++; }
-    if (row.phase === "live") { if (mesh.local) revokeManagedActor(mesh.local.stateDir, mesh.owner, row.actor!); row.phase = "retired"; }
+    if (row.phase === "live") {
+      if (mesh.local) revokeManagedActorIf(mesh.local.stateDir, mesh.owner, row.actor!, { lifecycleUid: row.lifecycleUid!, custody: { kind: "foreground" } });
+      row.phase = "retired";
+    }
     if (row.phase === "retired" && retirement.driverRan) {
       if (mesh.local) {
         const target = principalKey(mesh.owner, row.actor!).key;
@@ -152,12 +165,21 @@ export async function startApprovalAuthority(o: { home: string; human: string })
             return send(reply.status, { error: "resume temporarily unavailable" });
           }
         }
+        const raw = await read(req);
+        const body = JSON.parse(raw);
+        const child = body.actor === "renewal_child";
         const answer = await fetch(forward, { method: "POST", headers: { "content-type": "application/json",
-          ...(req.headers["cotal-conversation-resume"] === "1" ? { "cotal-conversation-resume": "1" } : {}) }, body: await read(req) });
+          ...(req.headers["cotal-conversation-resume"] === "1" ? { "cotal-conversation-resume": "1" } : {}) },
+          body: child ? JSON.stringify({ ...body, ttlSec: 12 }) : raw });
+        const text = await answer.text();
+        if (child) {
+          if (answer.ok) childRenewals.issued++;
+          else childRenewals.refused = JSON.parse(text).error;
+        }
         const retryAfter = answer.headers.get("retry-after");
         if (retryAfter) res.setHeader("Retry-After", retryAfter);
         res.writeHead(answer.status, { "content-type": "application/json" });
-        return res.end(await answer.text());
+        return res.end(text);
       }
       if (req.headers.authorization !== `Bearer ${o.human}`) return send(401, { error: "unauthenticated" });
       const route = /^\/api\/spaces\/([^/]+)\/conversation-identities(?:\/([^/]+))?$/.exec(url.pathname);
@@ -169,6 +191,8 @@ export async function startApprovalAuthority(o: { home: string; human: string })
         counts.posts++;
         const digest = canonicalJson(body);
         let row = requests.get(body.requestId);
+        if (!row && availability.refuseHeldName && [...requests.values()].some((r) => r.space === at && r.label === body.label && r.phase === "live"))
+          return send(409, { v: 1, requestId: body.requestId, status: "refused", error: "name-taken" });
         if (row && (row.digest !== digest || row.space !== at)) return send(409, { error: "requestId reused with a different request" });
         if (!row) {
           const id = base32(26);
@@ -202,7 +226,7 @@ export async function startApprovalAuthority(o: { home: string; human: string })
   base = `https://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
   return {
-    base, caFile, requests, counts, retirement, availability,
+    base, caFile, requests, counts, childRenewals, retirement, availability,
     addMesh(m) {
       const userAuth = { ...m.userAuth, endpoints: { url: `${base}/s/${m.space}` } };
       meshes.set(m.space, { owner: m.owner, exchange: m.exchange, local: m.local, bundle: {

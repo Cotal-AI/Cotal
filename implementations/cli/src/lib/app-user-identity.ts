@@ -135,16 +135,19 @@ export class ConversationRefusal extends Error {
 
 export { ConversationRequestError } from "./conversation-resume.js";
 
+const HELD_APPROVAL_NAME = "The space would not issue another approval under this conversation's saved name. Its grant was kept. Reconnect with the saved approval, or request a new name to keep the original grant.";
+
 /** What one creation answer proves. A selection refusal, a recorded denial, expiry or cap refusal,
  *  and a pending approval each prove that nothing was issued. Any other answer than an exact issued identity
  *  leaves the outcome unknown, so it throws and the request stays saved. */
 function creationOutcome(
   record: SavedIdentity, authority: ConversationAuthority, response: { status: number; body: unknown }, what: "creation" | "recovery",
+  heldName = false,
 ): { refused: string; decision: ConversationRefusal["decision"] } | { pending: ConversationPending } | { material: ConversationMaterial } {
   const remote = record.remote!;
   if (!remote.material) {
     const nameTaken = nameTakenRefusal(response.status, response.body, record.requestId);
-    if (nameTaken) return { refused: nameTaken, decision: "refused" };
+    if (nameTaken) return { refused: heldName ? HELD_APPROVAL_NAME : nameTaken, decision: "refused" };
     const cap = agentCapRefusal(response.status, response.body, authority, record.requestId);
     if (cap) return { refused: cap, decision: "refused" };
     const refusal = selectionRefusal(response.status, response.body);
@@ -160,10 +163,13 @@ function creationOutcome(
       return { pending };
     }
   }
-  if (response.status !== 200 && response.status !== 201)
-    throw new ConversationRequestError(legacyNameTakenRefusal(response.status, response.body) ?? legacyAgentCapRefusal(response.status, response.body) ??
+  if (response.status !== 200 && response.status !== 201) {
+    const legacyName = legacyNameTakenRefusal(response.status, response.body);
+    if (legacyName && heldName) throw new ConversationRequestError(`${HELD_APPROVAL_NAME} The new request was retained for exact recovery.`, false);
+    throw new ConversationRequestError(legacyName ?? legacyAgentCapRefusal(response.status, response.body) ??
       `conversation identity ${what} answered HTTP ${response.status}; its original request was retained`,
       response.status >= 500 || [408, 425, 429].includes(response.status));
+  }
   return { material: checkConversationMaterial(response.body, authority, record.requestId, record.selection, approvalExpectation(remote)) };
 }
 
@@ -221,24 +227,16 @@ export async function provisionUserApp(
   } finally { sessionLock.release(); }
 }
 
-/** Check all conflicts before retiring pending or non-resumable records. Keep ready proofs when
- * their own space cannot confirm resume. A connection elsewhere still needs its own approval. */
+/** A native session has one live consumer. Ready approvals on other spaces stay intact. */
 async function prepareOtherSpaces(session: string, space: string): Promise<void> {
   const records = [...savedSessionRecords(session)];
-  const targetHasRequest = records.some(({ record }) => record.space === space && record.state !== "retiring");
   const retire: string[] = [];
   for (const { dir, record } of records) {
+    if (record.state !== "retiring" && record.consumer.pid !== process.ppid && !consumerGone(record.consumer))
+      throw new Error(record.space === space ? "this native conversation still has a live inbox consumer; no identity was reissued"
+        : "this native conversation still has a live consumer on another space; disconnect it before choosing another");
     if (record.space === space) continue;
-    if (record.consumer.pid !== process.ppid && !consumerGone(record.consumer))
-      throw new Error("this native conversation still has a live consumer on another space; disconnect it before choosing another");
-    if (record.state === "ready" && record.proof && record.remote?.material?.approval) {
-      if (!targetHasRequest && await savedSpaceCanResume(record)) {
-        requireResumeLogin(record);
-        throw savedApprovalMismatch(record);
-      }
-    } else {
-      retire.push(dir);
-    }
+    if (!hasIssuedApproval(record)) retire.push(dir);
   }
   for (const dir of retire) await retireUserApp(dir);
 }
@@ -248,11 +246,17 @@ async function provisionOnSpace(
 ): Promise<UserAppResult> {
   const store = workspaceSecretStore(target.root);
   const infra = target.userAuth?.remote === true ? undefined : await getSpaceAuth(store, target.space);
-  const dir = join(identityRoot(), hash(`${target.space}\0${session}`));
-  const saved = existsSync(join(dir, RECORD)) ? read(dir) : undefined;
-  if (saved?.proof && saved.session === session && matchesResumeBinding(saved, saved.proof)) {
-    requireResumeLogin(saved);
-    if (saved.state === "ready" && saved.trust !== trust(target)) throw new Error(RESUME_UNAVAILABLE);
+  let dir = join(identityRoot(), hash(`${target.space}\0${session}`));
+  const original = existsSync(join(dir, RECORD)) ? read(dir) : undefined;
+  const replacementDir = join(identityRoot(), replacementKey({ space: target.space, session }));
+  const stagedRecord = existsSync(join(replacementDir, RECORD)) ? read(replacementDir) : undefined;
+  if (stagedRecord && (!original || (hasIssuedApproval(stagedRecord) &&
+      (supersedesSavedApproval(stagedRecord, original) || (stagedRecord.label === name &&
+        canonicalJson(stagedRecord.selection ?? null) === canonicalJson(selection ?? null)))))) dir = replacementDir;
+  const saved = dir === replacementDir ? stagedRecord : original;
+  if (saved?.remote && saved.session === session) {
+    if ((saved.accountKey && saved.state !== "retiring") || (saved.proof && matchesResumeBinding(saved, saved.proof))) requireResumeLogin(saved);
+    if (hasIssuedApproval(saved) && saved.trust !== trust(target)) throw new Error(RESUME_UNAVAILABLE);
   }
   const authority = infra ? undefined : await discoverConversationAuthority(target).catch((error: unknown) => {
     if (saved?.proof && saved.state === "ready")
@@ -269,9 +273,19 @@ async function provisionOnSpace(
   const root = identityRoot();
   mkSecretDir(root);
   privateDir(root);
-  const { reason, resumed } = await prepareSavedIdentity(dir, { name, session, trust: trust(target), selection }, authority);
-  // A reconnect first finishes the previous explicit departure, or preserves an older record
-  // whose original registration is unavailable before releasing its session key.
+  const expected = { name, session, trust: trust(target), selection };
+  const prepared = await prepareSavedIdentity(dir, expected, authority);
+  let { reason, resumed } = prepared;
+  const heldName = prepared.replacement && saved?.label === name;
+  if (prepared.replacement && saved && dir !== replacementDir) {
+    dir = replacementDir;
+    if (stagedRecord?.accountKey) requireResumeLogin(stagedRecord);
+    const staged = await prepareSavedIdentity(dir, expected, authority);
+    if (staged.replacement) throw separateApprovalRefusal();
+    resumed = staged.resumed;
+    reason = staged.reason ?? reason;
+  } else if (prepared.replacement) throw separateApprovalRefusal();
+  // A reconnect first finishes the previous explicit departure.
   if (existsSync(join(dir, RECORD)) && read(dir).state === "retiring") {
     try { await retireUserApp(dir); }
     catch (error) {
@@ -321,7 +335,7 @@ async function provisionOnSpace(
         throw new Error("the selected mesh does not advertise connection approval v1; the saved request was retained and not sent");
       markUnderApproval(dir, record);
       const response = await requestForRecord(provider, record)({ url: authority.url, idpUrl: record.remote.idpUrl, method: "POST", body: creationBody(record) });
-      const outcome = creationOutcome(record, authority, response, "creation");
+      const outcome = creationOutcome(record, authority, response, "creation", heldName);
       if ("refused" in outcome) {
         discard(dir);
         throw new ConversationRefusal(outcome.decision, outcome.refused);
@@ -360,31 +374,33 @@ async function provisionOnSpace(
       COTAL_SUBSCRIBE: "", COTAL_ALLOW_SUBSCRIBE: grant.allowSubscribe.join(","), COTAL_ALLOW_PUBLISH: grant.allowPublish.join(","),
       ...(grant.role ? { COTAL_ROLE: grant.role } : {}), ...(grant.scope.length ? { COTAL_CAPABILITIES: grant.scope.join(",") } : {}),
       COTAL_WORKSPACE_ROOT: homeCotalDir(), ...(events ? { COTAL_EVENTS: "1" } : {}),
-      ...(record.proof ? { COTAL_CONVERSATION_APPROVAL: resumed === record.requestId ? "resumed" : "resumable" } : {}),
+      ...(hasIssuedApproval(record) ? { COTAL_CONVERSATION_APPROVAL: resumed === record.requestId ? "resumed" : "resumable" } : {}),
       ...(policy?.events === "required" ? { COTAL_EVENTS_REQUIRED: "1" } : {}),
     }, retire: { dir }, grant };
   } finally { lock.release(); }
 }
 
 function attachResumeProof(record: SavedIdentity, authority: ConversationAuthority, provider: AuthProvider): void {
-  if (!authority.resume) return;
   const binding = account(provider);
   let accountKey: string | undefined;
   try { accountKey = binding?.key(record.remote!.idpUrl); }
   catch { return; } // A legacy login without a subject still uses ordinary approval.
   if (!accountKey) return;
+  record.accountKey = accountKey;
+  if (!authority.resume) return;
   const resume = createResumeProof(record);
-  if (resume) Object.assign(record, { accountKey, proof: resume.proof, token: resume.tokenHash });
+  if (resume) Object.assign(record, { proof: resume.proof, token: resume.tokenHash });
 }
+
+type SavedPreparation = { reason?: string; resumed?: string; replacement?: boolean };
 
 async function prepareSavedIdentity(dir: string, expected: {
   name: string; session: string; trust: string; selection?: ConversationSelection;
-}, authority: ConversationAuthority | undefined): Promise<{ reason?: string; resumed?: string }> {
+}, authority: ConversationAuthority | undefined): Promise<SavedPreparation> {
   if (!existsSync(join(dir, RECORD))) return {};
   const previous = read(dir);
   if (previous.state === "retiring") {
-    const reason = savedApprovalIncompatibility(previous, authority);
-    return reason ? { reason: `${reason} Fresh approval is required.` } : {};
+    return {};
   }
   const selectionChanged = canonicalJson(previous.selection ?? null) !== canonicalJson(expected.selection ?? null);
   const changed = previous.label !== expected.name || selectionChanged;
@@ -392,80 +408,68 @@ async function prepareSavedIdentity(dir: string, expected: {
     if (matchesResumeBinding(previous, previous.proof) && previous.trust !== expected.trust) throw new Error(RESUME_UNAVAILABLE);
     if (previous.consumer.pid !== process.ppid && !consumerGone(previous.consumer))
       throw new Error("this native conversation still has a live inbox consumer; no identity was reissued");
-    if (previous.session !== expected.session || !matchesResumeBinding(previous, previous.proof)) {
-      const lock = acquireLock(`${dir}.lock`, { waitMs: 0 });
-      try {
-        const current = read(dir);
-        if (current.requestId !== previous.requestId || current.state === "retiring") return {};
-        setAside(dir, current, `-${randomBytes(8).toString("hex")}`);
-      } finally { lock.release(); }
-      return { reason: "The saved approval could not be used on this computer." };
+    if (previous.session !== expected.session) throw new Error("This native session does not match the saved approval. Nothing was connected.");
+    if (!matchesResumeBinding(previous, previous.proof) && hasIssuedApproval(previous)) {
+      if (previous.trust === expected.trust && authority?.approval && matchesSavedAuthority(previous, authority))
+        return replacementApproval("The saved approval could not be used on this computer.");
+      throw new Error(`The saved approval could not be used on this computer. The saved identity was retained.${FRESH_CONVERSATION}`);
     }
-    if (!previous.accountKey) {
-      await retireUserApp(dir);
-      return { reason: "The saved approval does not identify its approving account. Fresh approval is required." };
-    }
-    if (!resumeToken({ ...previous, proof: previous.proof })) {
-      if (previous.state === "ready") requireResumeAuthority(previous, authority);
-      try { await retireUserApp(dir); }
-      catch (error) { throw new Error(`The saved approval could not be used on this computer, and retirement is not confirmed. ${oneLine((error as Error).message)}`); }
-      return { reason: "The saved approval could not be used on this computer." };
-    }
-    if (previous.state === "ready") {
-      const approved = previous.remote?.material?.approval?.approved;
-      const mismatch = previous.label !== expected.name || !!(expected.selection && selectionChanged && canonicalJson(approved ?? null) !== canonicalJson(expected.selection));
-      return prepareReadyApproval(dir, previous, authority, mismatch);
-    }
+    if (previous.state === "ready") return prepareReadyApproval(dir, previous, authority, !matchesApprovedRequest(previous, expected.name, expected.selection));
   }
+  if (hasIssuedApproval(previous) && changed && previous.trust === expected.trust && authority?.approval && matchesSavedAuthority(previous, authority))
+    return replacementApproval("This request differs from the saved approval.");
   if (previous.session !== expected.session || previous.trust !== expected.trust) return {};
   // Resolve the old request before replacing it. If approval raced us, retire the exact identity.
   if (changed && previous.state === "creating" && previous.remote && !previous.remote.material) {
     if (previous.consumer.pid !== process.ppid && !consumerGone(previous.consumer))
       throw new Error("this native conversation still has a live inbox consumer; its pending request was not replaced");
-    await retireUserApp(dir);
+    await retire(dir, (record) => record.state === "creating" && !record.remote?.material);
   }
   return {};
 }
 
-async function prepareReadyApproval(dir: string, previous: SavedIdentity, authority: ConversationAuthority | undefined, mismatch: boolean): Promise<{ reason?: string; resumed?: string }> {
-  let reason = "The authority did not accept the saved approval.";
+function replacementApproval(reason: string): SavedPreparation {
+  return { replacement: true, reason: `${reason} The saved approval and its grant were retained. This request needs its own approval.` };
+}
+
+function separateApprovalRefusal(): Error {
+  return new Error(`This conversation already has a separately approved request. Reconnect to that approval before requesting another.${FRESH_CONVERSATION}`);
+}
+
+const replacementKey = (r: Pick<SavedIdentity, "space" | "session">): string => hash(`${r.space}\0${r.session}\0replacement`);
+
+function supersedesSavedApproval(next: SavedIdentity, prior: SavedIdentity): boolean {
+  const before = prior.remote?.material, after = next.remote?.material;
+  return next.space === prior.space && next.session === prior.session && next.trust === prior.trust &&
+    next.accountKey === prior.accountKey && next.remote?.url === prior.remote?.url && next.remote?.idpUrl === prior.remote?.idpUrl &&
+    !!before && !!after && before.owner === after.owner && before.actor === after.actor && before.lifecycleUid !== after.lifecycleUid;
+}
+
+function matchesApprovedRequest(record: SavedIdentity, name: string, selection?: ConversationSelection): boolean {
+  if (record.label !== name) return false;
+  if (!selection && record.proof) return true;
+  const wanted = canonicalJson(selection ?? null);
+  return wanted === canonicalJson(record.selection ?? null) || wanted === canonicalJson(record.remote?.material?.approval?.approved ?? null);
+}
+
+async function prepareReadyApproval(dir: string, previous: SavedIdentity, authority: ConversationAuthority | undefined, mismatch: boolean): Promise<SavedPreparation> {
   const lock = acquireLock(`${dir}.lock`, { waitMs: 0 });
   try {
     const current = read(dir);
     if (current.state !== "ready" || current.requestId !== previous.requestId) return {};
-    const why = savedApprovalIncompatibility(current, authority);
-    if (why && authority) {
+    if (authority?.approval && matchesSavedAuthority(current, authority)) {
       checkedSavedMaterial(current, authority, "retire");
-      if (!mismatch) throw new Error(`${why} The saved identity was retained. To request fresh approval, call \`cotal_connect\` with a different name or permission selection.`);
-      reason = `${why} Fresh approval is required.`;
-    } else {
-      const outcome = await resumeSavedIdentity(current, authority).catch((error: unknown) => {
-        if (!(error instanceof SavedApprovalExchangeError) || !mismatch || !authority?.approval) throw error;
-        return "exchange-failed" as const;
-      });
-      if (outcome === true) {
-        if (mismatch) throw savedApprovalMismatch(current);
-        return { resumed: current.requestId };
-      }
-      if (outcome === "exchange-failed") reason = "The resume exchange could not confirm the saved approval, so fresh approval is required.";
+      if (mismatch) return replacementApproval("This request differs from the saved approval.");
+      if (!current.accountKey || !current.proof || !resumeToken({ ...current, proof: current.proof }))
+        return replacementApproval("The saved approval could not be used on this computer.");
+      if (!authority.resume) return replacementApproval("The space does not currently offer approval resume.");
+      if (canonicalJson(current.remote?.material?.policy ?? null) !== canonicalJson(authority.bundle.policy ?? null))
+        return replacementApproval("The space changed its event policy.");
     }
-    current.state = "retiring";
-    save(dir, current);
+    if (await resumeSavedIdentity(current, authority)) return { resumed: current.requestId };
+    if (authority?.approval) return replacementApproval("The authority did not accept the saved approval for reconnecting.");
   } finally { lock.release(); }
-  try { await retireUserApp(dir); }
-  catch (error) {
-    const message = `The previous identity has not finished retiring. No fresh approval was requested. Connect again to retry retirement. ${oneLine((error as Error).message)}`;
-    throw error instanceof ConversationRequestError ? new ConversationRequestError(message, error.retryable) : new Error(message);
-  }
-  return { reason };
-}
-
-function savedApprovalIncompatibility(record: SavedIdentity, authority: ConversationAuthority | undefined): string | undefined {
-  const material = record.remote?.material;
-  if (!record.proof || !material || !authority?.approval || !matchesSavedAuthority(record, authority)) return undefined;
-  if (!authority.resume) return "The space does not currently offer resume at the saved authority and trust pins.";
-  if (canonicalJson(material.policy ?? null) !== canonicalJson(authority.bundle.policy ?? null)) return "The space changed its event policy.";
-  return undefined;
+  throw new Error(`The authority did not accept the saved approval. The saved identity was retained.${FRESH_CONVERSATION}`);
 }
 
 const FRESH_CONVERSATION = " If the problem persists, use a new conversation to request fresh approval without replacing this saved approval.";
@@ -480,11 +484,6 @@ function savedApprovalDescription(record: SavedIdentity): string | undefined {
   return `Saved approval: name ${JSON.stringify(record.label)}, space ${JSON.stringify(record.space)}. ` +
     `Channels: ${channels}. Role: ${approved.role ?? "none"}. Capabilities: ${capabilities}. ` +
     `To reconnect, call \`cotal_connect\` with name ${JSON.stringify(record.label)} and space ${JSON.stringify(record.space)}, omitting channels, role and capabilities.`;
-}
-
-function savedApprovalMismatch(record: SavedIdentity): Error {
-  return new Error(`This request differs from the saved approval. Nothing was connected. The saved approval was retained. ${savedApprovalDescription(record) ?? ""} ` +
-    "To change access or identity, reconnect with the saved approval, call `cotal_disconnect` with the returned connection ID, then connect with the new request.");
 }
 
 async function savedSpaceCanResume(record: SavedIdentity): Promise<boolean> {
@@ -508,14 +507,16 @@ function* savedSessionRecords(session: string | undefined): Iterable<{ dir: stri
     if (!isUserAppDir(dir) || !existsSync(join(dir, RECORD))) continue;
     let record: SavedIdentity;
     try { record = read(dir); } catch { continue; }
-    if (record.session === session && entry === hash(`${record.space}\0${session}`) && (!record.proof || matchesResumeBinding(record, record.proof))) yield { dir, record };
+    if (record.session === session && (entry === hash(`${record.space}\0${session}`) || entry === replacementKey(record)) &&
+        (!record.proof || matchesResumeBinding(record, record.proof))) yield { dir, record };
   }
 }
 
 /** Return guidance only for the bound native session on the approving account and device. */
 export async function savedUserAppApproval(session: string | undefined): Promise<string | undefined> {
-  const [record, other] = [...savedSessionRecords(session)].map(({ record }) => record)
-    .filter((record) => record.state === "ready" && record.proof && record.remote?.material?.approval);
+  const records = [...savedSessionRecords(session)].filter(({ record }) => hasIssuedApproval(record) && record.proof);
+  const [record, other] = records.filter(({ record }) => !records.some(({ dir, record: next }) =>
+    basename(dir) === replacementKey(next) && supersedesSavedApproval(next, record))).map((entry) => entry.record);
   if (!record?.proof || !record.accountKey || other) return undefined;
   requireResumeLogin(record);
   return await savedSpaceCanResume(record) ? savedApprovalDescription(record) : undefined;
@@ -553,9 +554,6 @@ function checkedSavedMaterial(record: SavedIdentity, authority: ConversationAuth
   }
 }
 
-/** An inconclusive exchange after the saved account, grant and authority have been validated. */
-class SavedApprovalExchangeError extends ConversationRequestError {}
-
 async function resumeSavedIdentity(record: SavedIdentity, discovered: ConversationAuthority | undefined): Promise<boolean> {
   if (!record.accountKey) throw new Error("The saved approval does not identify its approving account. Fresh approval is required.");
   requireResumeLogin(record);
@@ -564,8 +562,8 @@ async function resumeSavedIdentity(record: SavedIdentity, discovered: Conversati
   if (!token || !material.approval) return false;
   try { return await confirmConversationResume(material, token); }
   catch (error) {
-    if (error instanceof ConversationRequestError) throw new SavedApprovalExchangeError(`${error.message}${FRESH_CONVERSATION}`, error.retryable);
-    throw new SavedApprovalExchangeError(`The conversation resume exchange could not be reached. The saved identity was retained. Wait before trying again.${FRESH_CONVERSATION}`, true);
+    if (error instanceof ConversationRequestError) throw new ConversationRequestError(`${error.message}${FRESH_CONVERSATION}`, error.retryable);
+    throw new ConversationRequestError(`The conversation resume exchange could not be reached. The saved identity was retained. Wait before trying again.${FRESH_CONVERSATION}`, true);
   }
 }
 
@@ -606,7 +604,7 @@ export const conversationSignOut: ConversationSignOut = {
       let failure: UnconfirmedConversation = {};
       try {
         const matches = (r: SavedIdentity) => !!r.remote && idpKey(r.remote.idpUrl) === idp &&
-          (!r.accountKey || !accountKey || r.accountKey === accountKey) && (setAside ? matchesUnconfirmed(entry, r) : !!r.proof) &&
+          (!r.accountKey || !accountKey || r.accountKey === accountKey) && (setAside ? matchesUnconfirmed(entry, r) : !!r.proof || !!r.accountKey && hasIssuedApproval(r)) &&
           (!r.proof || matchesResumeBinding(r, r.proof));
         const record = read(dir);
         if (!matches(record)) continue;
@@ -648,13 +646,15 @@ function matchesUnconfirmed(entry: string, record: SavedIdentity): boolean {
   return record.state === "retiring" && (entry === prefix || (entry.startsWith(prefix) && /^-[a-f0-9]{16}$/.test(entry.slice(prefix.length))));
 }
 
-/** Clean up dead consumers in this mesh. Resumable approvals stay saved unless retirement is
+const hasIssuedApproval = (r: SavedIdentity): boolean => r.state === "ready" && !!r.remote?.material?.approval;
+
+/** Clean up dead consumers in this mesh. Issued approvals stay saved unless retirement is
  *  underway. A live or unknown consumer keeps its identity and is never locked. */
 export async function retireDeadUserApps(target: MeshTarget): Promise<void> {
   const root = identityRoot();
   if (!existsSync(root)) return;
   const dead = (record: SavedIdentity) => record.trust === trust(target) && consumerGone(record.consumer) &&
-    !(record.proof && record.state === "ready");
+    (record.state === "retiring" || !record.remote?.approval && !hasIssuedApproval(record));
   for (const name of readdirSync(root)) {
     const dir = join(root, name);
     try { if (isUserAppDir(dir) && existsSync(join(dir, RECORD)) && dead(read(dir))) await retire(dir, dead); }
