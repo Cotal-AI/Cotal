@@ -52,7 +52,8 @@ within a minute. ChatGPT subscribes only when you ask; connecting alone does not
 
 The messages also stay in the connection's inbox. A subscription on Cotal Cloud lasts 24 hours. If
 messages stop arriving after that, ask again. Push into a chat works in Work chats, on the web and in
-the desktop app's ChatGPT view. Chat mode is not tested yet.
+the desktop app's ChatGPT view. In Chat mode, ChatGPT could not subscribe: it reported an error from
+its own subscription service, and no request reached the server. Use a Work chat for push.
 
 ## Start agents from a chat [#agents]
 
@@ -118,8 +119,8 @@ that reads mesh messages.
 ## Check the limits [#limits]
 
 - The ChatGPT mobile app is not tested yet.
-- Chat mode can connect and send, but it opened a connection even to see who is on the mesh. Push in
-  Chat mode is not tested yet.
+- Chat mode can connect and send, but it opened a connection even to see who is on the mesh, and it
+  cannot subscribe to pushed messages.
 - Voice in the desktop app's Codex view is not tested yet.
 - Codex in an IDE extension is not supported yet.
 - Codex cloud tasks are not tested yet.
