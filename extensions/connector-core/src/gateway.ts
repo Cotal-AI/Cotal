@@ -60,7 +60,7 @@ export interface GatewayConnection {
   readonly id: string;
   readonly agent: MeshAgent;
   readonly config: AgentConfig;
-  /** The tools this connection may call, when its host grants it more than {@link GATEWAY_TOOLS}.
+  /** The tools this connection may call. Defaults to {@link GATEWAY_TOOLS}.
    *  Only tools the embedder registers count (see {@link GatewayOptions.tools}). */
   readonly tools?: ReadonlySet<string>;
 }
@@ -99,9 +99,8 @@ export interface GatewayHost {
   participate?(account: string, connection: GatewayConnection): Promise<NativeTurnParticipationLease>;
 }
 
-/** The mesh tools a remote conversation may call. Process and seat authority (spawn, despawn,
- *  persona, run, yield, reconnect) belongs to a supervised local seat and is not offered here; a
- *  native embedder may offer part of it per connection with {@link NATIVE_GATEWAY_TOOLS}. */
+/** The mesh tools a remote conversation may call by default. An embedder may explicitly offer
+ *  more per connection, within {@link NATIVE_GATEWAY_TOOLS}. */
 export const GATEWAY_TOOLS: ReadonlySet<string> = new Set([
   "cotal_orientation",
   "cotal_connection_status",
@@ -119,7 +118,7 @@ export const GATEWAY_TOOLS: ReadonlySet<string> = new Set([
   "cotal_leave",
 ]);
 
-/** What a native embedder may register beyond {@link GATEWAY_TOOLS}: process, workflow and
+/** What an embedder may register beyond {@link GATEWAY_TOOLS}: process, workflow and
  *  reconnect tools. A connection calls one only when its host lists it in
  *  {@link GatewayConnection.tools}, and the manager or endpoint that serves the call still decides
  *  it from the connection's own grant. `cotal_yield` is not here: a conversation is not a managed
@@ -829,6 +828,8 @@ export interface GatewayRequest {
   instructions?: string;
   /** See {@link GatewayOptions.connectContext}. */
   connectContext?: boolean;
+  /** See {@link GatewayOptions.tools}. */
+  tools?: ReadonlySet<string>;
   /** See {@link GatewayOptions.approvalResume}. */
   approvalResume?: boolean;
   /** See {@link GatewayOptions.selection}. */
@@ -867,7 +868,10 @@ export async function handleGatewayRequest(host: GatewayHost, r: GatewayRequest)
   const server = new McpServer({ name: "cotal", version: DOCS_VERSION }, { instructions: r.instructions ?? GATEWAY_INSTRUCTIONS });
   const approvalHoldSeconds = r.approvalHoldSeconds
     ?? (r.approvalResume ? Math.max(0, (r.waitSeconds ?? GATEWAY_WAIT_SECONDS) - APPROVAL_SETTLE_SECONDS) : 0);
-  registerCotalGatewayTools(server, host, r.source, { approvalResume: r.approvalResume, selection: r.selection, space: r.space, approvalHoldSeconds, ...(r.waitSeconds === undefined ? {} : { waitSeconds: r.waitSeconds }) });
+  registerCotalGatewayTools(server, host, r.source, {
+    approvalResume: r.approvalResume, selection: r.selection, space: r.space, approvalHoldSeconds, tools: r.tools,
+    ...(r.waitSeconds === undefined ? {} : { waitSeconds: r.waitSeconds }),
+  });
   if (r.events) {
     // MCP Events is a draft extension not yet named by the SDK's capability type.
     const capabilities: Parameters<typeof server.server.registerCapabilities>[0] & { events: Record<string, never> } = { events: {} };
