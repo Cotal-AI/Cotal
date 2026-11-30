@@ -686,7 +686,13 @@ search permission to group and other accounts, such as an owned `.config` direct
 Shell-quoted home and config paths, including spaces, are decoded without running a shell.
 Relative paths, control characters and malformed quoting are refused.
 
+The daemon installer accepts long Node options in `--name` or `--name=value` form. Values
+cannot contain whitespace or double quotes. If a wrapper supplies options the service does not
+need, run the original command and Cotal options using the installed `cotal` executable directly.
+
 On Linux, repeating `cotal daemon install` verifies an unchanged recorded service from this installation. It leaves the unit, receipt and running daemon unchanged. It reports `Already installed` when the unit is enabled and linger is on. Otherwise, it reports why autostart is unavailable or could not be verified. `cotal daemon status` reports confirmed autostart problems even when the daemon is running. A modified source or another installation still refuses installation.
+
+When the running service's own cached report says an application is missing, and this shell can run that application, `cotal status` and `cotal setup` say the background service cannot see it and name `cotal daemon setup` as the step to run when no agent is running on this computer. They name that command only while one sign-in is unexpired, the recorded unit pins this installation, this shell's PATH holds only absolute entries, and no unfinished service repair is recorded. The report is the service's first status-watch frame, which does not probe. They stay quiet with no report, no unexpired local sign-in, more than one sign-in, an expired sign-in, no recorded unit, a unit another installation recorded, a relative PATH entry, an unfinished service repair, or a local setup destination. The report itself changes nothing. macOS and Windows take the same path and are untested.
 
 On Linux, if a daemon already answers but there is no install receipt or service unit, desktop
 installation reports a conflict and leaves the running daemon alone.
@@ -855,11 +861,17 @@ several signed-in providers, pass an explicit provider; the several-provider ref
 the choices. An explicit provider keeps the installation and sign-in flow. The result lists
 spaces already turned on for this computer, or explains that no agents can be launched yet
 and prints the space setup command under Next. An enabled-space result omits that guidance.
+After setup restarts the service, it shows progress if it needs to wait for the account to confirm
+which spaces use this computer. If the account has not confirmed the list within 60 seconds, setup says so instead of
+suggesting you connect a space. JSON uses `result.message` and omits `result.next` and `result.dashboard`.
 Hosted Managers pick up newly installed applications after the guarded service restart.
 Active seats block that restart until they stop. When a desired space has no available
 application, `daemon status` shows this recovery under Next.
 
 To connect directly to a user-auth participant space, use `cotal daemon setup --space <s> [--idp <url>]`.
+If setup cannot find the space, use `cotal daemon spaces` on the same daemon to check the name
+and account access before retrying. If the catalog refresh failed, check it with
+`cotal daemon spaces --refresh` instead.
 For a local static-auth or open space, run `cotal up` in the folder that hosts it. The local stack
 runs its Manager. For these local spaces, `daemon setup` and `daemon connect-check` report
 `UNSUPPORTED` (`NOT_USER_AUTH`) and point to `cotal up`, even if the stack is not running.
@@ -1285,6 +1297,17 @@ registration request and identity. Removal failures exit non-zero and keep the i
 for retry. The lifetime lock file and unrelated records remain. Remote records may remain until you
 remove the computer in the dashboard. A later install has no Manager or machine-service connection
 to resume from those removed intents. Pause and rename are not implemented.
+
+Before restoring the previous CLI after an interrupted update, the default Linux service saves
+the two versions and the rollback reason in `<COTAL_HOME>/daemon/service-startup-rollback.json`.
+It holds `<COTAL_HOME>/daemon/service-startup-recovery.lock` while it parks the installation receipt
+at `<COTAL_HOME>/daemon/service-startup-recovery.json` and the restored CLI reconciles.
+The service puts the receipt back when the child exits. If the service is killed first, a later
+start or `cotal update` that understands the rollback record finishes the receipt recovery.
+This restores eligibility for automatic updates without changing the saved on or off preference.
+Older releases can start but cannot finish the receipt recovery. The receipt can remain parked
+and automatic updates unavailable until you run `cotal update` with a release that understands the record.
+
 On Windows, uninstall and installed restart keep waiting when the same pinned process lifetime
 still answers after clearing its lifetime record. Nothing is sent on that refused connection.
 A different process, birth or nonempty record still refuses. Completion requires endpoint absence
@@ -1440,6 +1463,9 @@ requires confirmation that the original process is gone and the endpoint no long
 When the daemon is not running, uninstall takes its lifetime exclusion before native removal and
 confirms endpoint absence under that exclusion before deleting the source and receipt. A live
 recorded process without a verified answering endpoint remains an uncertain outcome.
+If uninstall cannot confirm shutdown or finish removing local records, check the status and native
+service for the selected daemon home. Retry the original uninstall command only if removal is
+still needed. A local record cleanup failure can occur after the native service has stopped.
 The updated Windows native runtime checks its recorded source under the lifetime lock before
 publishing. Uninstall holds that same lock through its final endpoint check and removal of both
 the source and receipt, so a delayed updated native child cannot publish after removal.

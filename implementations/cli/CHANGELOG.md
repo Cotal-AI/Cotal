@@ -1,5 +1,39 @@
 # @cotal-ai/cli
 
+## 0.188.0
+
+### Patch Changes
+
+- f4a516f: Set up the Cotal plugin for Codex in the ChatGPT desktop app on macOS and Linux without a separate Codex CLI install. The plugin uses a verified stable Node launcher when available so it can keep working across updates.
+- 5766508: Codex plugin checks during setup, status, and updates list only the Cotal marketplace, avoiding timeouts while Codex loads its remote catalog.
+- 18010e4: When a Manager refuses a launch because its connector is missing, tell operators to check unrecognized harness names before installing a custom integration. Record the failure in regular telemetry without sending connector names, Manager details, or the stack.
+- b9e09c2: Show why status could not read the default launch persona. Keep persona files, names, and diagnostic details out of telemetry.
+- 80d7c4b: Give distinct recovery advice for missing and conflicting send destinations. Check that the recipient is valid before suggesting a body retry that would copy it.
+- ffb7207: When workflow start has its source file and refuses an unknown option with no spelling suggestion, show its help and the offline plan command instead of suggesting a retry that could start the workflow.
+- c56af08: Identify handled watch interruptions in regular telemetry without changing exit codes or sending a stack.
+- 60f20ea: Keep socket paths, ownership details, and stacks out of telemetry when daemon serve refuses an occupied endpoint. The local diagnosis and recovery are unchanged.
+- 07af595: Explain how to recover from invalid extension package metadata after npm runs. Keep the installed extension set unchanged and package details out of telemetry.
+- e624753: Keep the selected Manager instance ID and native diagnostics out of telemetry when a `ps` roster read times out. The local diagnostic and exit status are unchanged.
+- f1ff8fd: Keep agent names and native lookup details out of telemetry when a stop target cannot be resolved. The local refusal, recovery advice, and exit status are unchanged.
+- b8b0c2f: Preserve verified built-in connectors when repairing corrupt seed records or rebuilding the extension inventory.
+- 3a49e4a: Refuse a pasted roster label before suggesting a body for a direct send, and explain how to find the intended recipient.
+- b0ed244: Report built-in connector and extension reconciliation failures during update without sending package manager details.
+- 310cd90: Distinguish a confirmed managed launch failure in regular telemetry without sending terminal output, launch arguments, or identifiers. Unconfirmed outcomes stay unchanged.
+- f0ecaaa: Identify a Manager launch refusal in telemetry when the Manager confirms it occurred before execution. Keep the native diagnostic and stack local.
+- f8900c0: Identify connector integration refresh failures in update telemetry without sending local diagnostics.
+- 6e7735a: Report unexpected foreground broker exits in telemetry with a fixed diagnostic. Keep broker output, paths, and recovery details local.
+- b3a93ab: Identify partial model catalog reads in telemetry without sending connector details.
+- bc77380: Report partial status telemetry when saved agent defaults cannot be read. Keep the preferences path and validation details in the local report.
+- a0ad691: Classify unreadable or invalid extensions inventories in self-update telemetry. Preserve the original recovery advice and keep local inventory details private.
+- 3be79f6: Keep the selected space, broker and manager in the recovery advice when `stop` or `input` cannot read the manager before submitting the action. The advice keeps terminal text and broker credentials out of the suggested roster read.
+- f16ca03: `cotal status` and `cotal setup` now say when an application this shell can run is one the background service reports missing, and name `cotal daemon setup` as the step to run when no agent is running on this computer, while that command can refresh this installation. They read that from the service's own cached status, the first frame of the existing status watch, which does not probe or refresh. With no such report, no unexpired local sign-in, more than one sign-in, an expired sign-in, no recorded unit, a service this installation does not hold, a relative PATH entry, an unfinished service repair, or a local setup destination, the line stays as it was.
+- b09b637: Make the signed-in `ps` smoke test reliably check the catalog outage warning alongside the no-mesh refusal.
+- Updated dependencies [d03e33d]
+- Updated dependencies [3be79f6]
+  - @cotal-ai/core@0.188.0
+  - @cotal-ai/workspace@0.188.0
+  - @cotal-ai/seat@0.188.0
+
 ## 0.187.0
 
 ### Minor Changes

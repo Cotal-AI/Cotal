@@ -1,5 +1,13 @@
 # @cotal-ai/workspace
 
+## 0.188.0
+
+### Patch Changes
+
+- 3be79f6: Keep the selected space, broker and manager in the recovery advice when `stop` or `input` cannot read the manager before submitting the action. The advice keeps terminal text and broker credentials out of the suggested roster read.
+- Updated dependencies [d03e33d]
+  - @cotal-ai/core@0.188.0
+
 ## 0.187.0
 
 ### Minor Changes

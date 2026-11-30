@@ -2705,8 +2705,18 @@ process.stdin.once('data', () => {
             mkdirSync(newApplicationBin, { mode: 0o700 });
             writeFileSync(join(newApplicationBin, "cotal-owned-missing-harness"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
             env.PATH = `${newApplicationBin}:${env.PATH}`;
-            const refreshed = await cli("setup");
-            check("J7 account rerun refreshes without approval", refreshed.code === 0 && deviceCodeRequests === beforeFresh + 1, refreshed);
+            const callsBeforeRefresh = pathCalls.length;
+            let heldDesiredReply = false;
+            accountGetGate = async () => {
+              if (heldDesiredReply || !pathCalls.slice(callsBeforeRefresh).includes("/start")) return;
+              heldDesiredReply = true;
+              await sleep(4_000);
+            };
+            const refreshed = await cli("setup").finally(() => { accountGetGate = undefined; });
+            check("J7 account rerun refreshes without approval", refreshed.code === 0 && deviceCodeRequests === beforeFresh + 1 && refreshed.doc.result?.steps.some((step: { outcome: string }) => step.outcome === "path-refreshed"), refreshed);
+            const result = refreshed.doc.result;
+            check("J7a rerun waits for the restarted daemon's account space list", heldDesiredReply && result?.spaces?.join() === ON && result.message === undefined && result.next === undefined && result.dashboard === undefined, refreshed);
+            check("J7b rerun reports the account wait once on stderr", refreshed.err.split("\n").filter(line => line === "account: waiting for the account to confirm which spaces use this computer").length === 1, refreshed);
             let ready: Record<string, any> = {};
             for (let i = 0; i < 120; i++) {
               ready = (await cli("status")).doc.result ?? {};
@@ -4707,12 +4717,16 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
           check("HM002 default spawn joins after setup alone", code === 0 && JSON.parse(out).result?.readiness === "joined", { code, out, err });
           if (process.argv.includes("--hosted-stopped-repro")) {
             const observed = (await cli("status", "--space", ON)).doc.result?.managers?.[0];
-            await cli("service-disconnect", "--space", ON);
+            const disconnected = await cli("service-disconnect", "--space", ON);
+            check("HM006 explicit disconnect withdraws hosting", observed?.hostingIntent === true && disconnected.code === 0 && disconnected.doc.result?.state === "disconnected", disconnected);
             const stopped = (await cli("status", "--space", ON)).doc.result?.managers?.[0];
             const refused = await plainCommand("service-status", "--space", ON);
             console.log("  HM006 stopped observation", JSON.stringify({ observed, stopped, refused }));
             check("HM006 stopped status retains instance and last observation", stopped?.state === "stopped" && stopped?.instanceId === observed?.instanceId && stopped?.observedAt === observed?.observedAt, stopped);
-            check("HM006 stopped service-status names setup remedy", refused.code !== 0 && refused.err.includes(`cotal daemon setup --space ${ON}`), refused);
+            check("HM006 stopped Manager status names setup without retaining hosting intent", stopped?.hostingIntent === false && !stopped.pid && stopped.next?.includes(`cotal daemon setup --space ${ON}`), stopped);
+            check("HM006 service-status reports the withdrawn machine registration", refused.code === 2 && refused.out === ""
+              && refused.err.includes("TARGET_NOT_FOUND") && refused.err.includes("NOT_REQUESTED")
+              && ["cotal", "pnpm cotal"].some(launcher => refused.err.includes(`\`${launcher} daemon register --space ${ON}\``)), refused);
             return;
           }
           if (process.argv.includes("--hosted-health-repro")) {

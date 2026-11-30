@@ -49,7 +49,24 @@ class FakeClient extends EventEmitter {
     return new Promise((resolve) => this.switches.push({ model, release: resolve }));
   }
   async setReasoningEffort(): Promise<void> {}
-  async request(): Promise<Record<string, unknown>> {
+  /** The capabilities the bridge advertised. Jcode 0.99.0's lists `runtime_commands` (measured). */
+  capabilities = ["sessions", "streaming", "runtime_info", "runtime_commands"];
+  supports(capability: string): boolean {
+    return this.capabilities.includes(capability);
+  }
+  /** The context window `info` reports for the session's model, and whether Jcode refuses `info` as
+   *  busy, as it does while a turn holds the session (it takes the agent lock with try_lock). */
+  contextWindow = 1_000_000;
+  infoModel = "claude-haiku-5-5";
+  infoBusy = false;
+  readonly infoAsked: string[] = [];
+  async request(req: { req?: string; session_id?: string; command?: string }): Promise<Record<string, unknown>> {
+    if (req.req === "runtime_command") {
+      this.infoAsked.push(`${req.session_id}:${req.command}`);
+      if (this.infoBusy) return { v: 1, ev: "error", code: "internal", message: "Session is busy. Retry this runtime command after the current turn." };
+      // As Jcode 0.99.0 answered it (out/R2-jcode-native.jsonl), trimmed to the fields read.
+      return { v: 1, ev: "runtime_command_result", session_id: req.session_id, command: req.command, data: { context_window: this.contextWindow, model: this.infoModel, provider: "cliproxy" }, message: "{}" };
+    }
     return { v: 1, ev: "runtime_info", model: this.switches.at(-1)?.model ?? "gpt-6" };
   }
   /** Each `compact` is held until the smoke releases it, as a native command Jcode is still running. */
@@ -284,9 +301,37 @@ console.log("Jcode usage");
   const usage = () => s.dispatcher.usage!();
   check("the dispatcher answers usage", typeof s.dispatcher.usage === "function");
   check("before Jcode reported a call, usage has no context", JSON.stringify(await usage()) === "{}", await usage());
+  // Jcode 0.99.0 sends no effective_budget with a call (measured: 10 of 10 token_usage frames). It
+  // reports the window its own context meter uses through the `info` runtime command, which takes
+  // the session's lock, so it is read while the session is idle: at a model's arrival and a turn's end.
+  s.client.infoBusy = true;
   emit("runtime_info", { provider: "cliproxy", model: "gpt-6.2-sol", routes: [] });
+  emit("model_info", { provider: "cliproxy", model: "claude-haiku-5-5" });
   emit("token_usage", { input: 10250, output: 5, cache_read_input: 9728 });
-  check("a Jcode that reports no budget, as 0.99.0 does, gives no context", JSON.stringify(await usage()) === "{}", await usage());
+  await tick();
+  check("while Jcode refuses `info` as busy and sent no budget, usage has no context yet", JSON.stringify(await usage()) === "{}", await usage());
+  s.client.infoBusy = false;
+  emit("turn_done", {});
+  await tick();
+  check("at the turn's end the seat asks Jcode's `info` for this session", s.client.infoAsked.at(-1) === `${SESSION}:info`, s.client.infoAsked);
+  check("a Jcode that sends no budget, as 0.99.0 does, gives the call's context against the window `info` reports",
+    JSON.stringify(await usage()) === JSON.stringify({ context: { used: 10250, size: 1_000_000 } }), await usage());
+  s.client.contextWindow = 200_000;
+  emit("model_info", { provider: "cliproxy", model: "claude-haiku-5-5" });
+  await tick();
+  check("the same model reported again reads no new window", (await usage()).context?.size === 1_000_000, await usage());
+  s.client.infoBusy = true;
+  s.client.infoModel = "claude-sonnet-5-5";
+  emit("model_info", { provider: "cliproxy", model: "claude-sonnet-5-5" });
+  await tick();
+  check("another model drops the previous model's window, and a busy Jcode leaves it unknown", JSON.stringify(await usage()) === "{}", await usage());
+  s.client.infoBusy = false;
+  emit("turn_done", {});
+  await tick();
+  check("the next turn's end reads the new model's window", (await usage()).context?.size === 200_000, await usage());
+  emit("turn_done", {}, "session_other");
+  await tick();
+  check("another session's turn end asks Jcode nothing for this seat", s.client.infoAsked.every((x) => x.startsWith(`${SESSION}:`)), s.client.infoAsked);
   emit("token_usage", { input: 10250, output: 5, cache_read_input: 9728, effective_budget: 1_050_000 });
   check("an OpenAI-compatible call counts its input, which holds the cache reads, against Jcode's budget",
     JSON.stringify(await usage()) === JSON.stringify({ context: { used: 10250, size: 1_050_000 } }), await usage());
@@ -302,6 +347,18 @@ console.log("Jcode usage");
   check("on OpenAI, the input alone is the context", JSON.stringify(await usage()) === JSON.stringify({ context: { used: 400, size: 400_000 } }), await usage());
   emit("token_usage", { input: 1, output: 1, effective_budget: 9 }, "session_other");
   check("another session's call is not this seat's", (await usage()).context?.used === 400, await usage());
+  s.stop();
+}
+{
+  console.log("a Jcode bridge without runtime commands");
+  const s = seat();
+  s.client.capabilities = ["sessions", "streaming", "runtime_info"];
+  const emit = (ev: string, fields: Record<string, unknown>) => s.client.emit(ev, { v: 1, ev, session_id: SESSION, ...fields });
+  emit("model_info", { provider: "cliproxy", model: "claude-haiku-5-5" });
+  emit("token_usage", { input: 10250, output: 5, cache_read_input: 9728 });
+  emit("turn_done", {});
+  await tick();
+  check("is asked nothing, and with no budget usage has no context", s.client.infoAsked.length === 0 && JSON.stringify(await s.dispatcher.usage!()) === "{}", s.client.infoAsked);
   s.stop();
 }
 

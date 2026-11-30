@@ -119,6 +119,13 @@ function materializeCodexPlugin(cotal: readonly string[], version: string, wrote
   return paths;
 }
 
+/** Codex can still list an installed version with missing or damaged plugin files. */
+function cachedPluginMatches(dir: string, cotal: readonly string[], version: string): boolean {
+  return Object.entries(pluginFiles(cotal, version)).every(([path, text]) =>
+    snapshotFile(join(dir, path))?.equals(Buffer.from(text))) &&
+    ASSETS.every(path => snapshotFile(join(dir, path))?.equals(readFileSync(join(PACKAGE_ROOT, path))));
+}
+
 /** Allow Codex command output beyond spawnSync's default 1 MiB buffer. */
 const CODEX_OUTPUT_LIMIT = 64 * 1024 * 1024;
 
@@ -262,9 +269,17 @@ function repairMovedMarketplace(codex: Codex, previous: string): string | undefi
   }
 }
 
-function protectedMarketplaceCause(remedyCommand: string): { cause: string; remedy: string } | undefined {
+function protectedMarketplaceCause(remedyCommand: string): { cause: string; remedy: string; nonDirectory?: true } | undefined {
   const market = codexMarketplaceDir();
-  if (!isDirectoryProtected(market)) return undefined;
+  if (!isDirectoryProtected(market)) {
+    const entry = statSync(market, { throwIfNoEntry: false });
+    if (entry && !entry.isDirectory()) return {
+      cause: `${market} is not a directory`,
+      remedy: `Move that entry aside to an unused path, then run \`${remedyCommand}\` again.`,
+      nonDirectory: true,
+    };
+    return undefined;
+  }
   try {
     const link = lstatSync(market, { throwIfNoEntry: false });
     if (link?.isSymbolicLink() && !statSync(market, { throwIfNoEntry: false })) {
@@ -289,9 +304,6 @@ function withLock<T>(remedyCommand: "cotal setup" | "cotal update", run: () => T
   const blocked = protectedMarketplaceCause(remedyCommand);
   if (blocked) throw new Error(`${blocked.cause}. ${blocked.remedy}`);
   const market = codexMarketplaceDir();
-  const entry = statSync(market, { throwIfNoEntry: false });
-  if (entry && !entry.isDirectory())
-    throw new Error(`${market} is not a directory. Move that entry aside to an unused path, then run \`${remedyCommand}\` again.`);
   mkdirSync(market, { recursive: true });
   const lock = acquireLock(join(market, ".setup.lock"), { label: "Codex plugin setup" });
   try { return run(); } finally { lock.release(); }
@@ -301,6 +313,8 @@ function statusRow({ version }: ConnectorStatusInput): ConnectorStatusRow {
   const row = (state: ConnectorStatusRow["state"], text: string): ConnectorStatusRow => ({ label: "Codex plugin", state, text });
   let installed: ReturnType<typeof installedPlugin>;
   try {
+    const blocked = protectedMarketplaceCause("cotal update");
+    if (blocked?.nonDirectory && hasCachedPlugin()) return row("warn", `stale · ${blocked.cause}. ${blocked.remedy}`);
     const codex = runCodex.bind(undefined, resolveSetupCodex().path);
     installed = installedPlugin(codex(...COTAL_PLUGIN_LIST));
     if (installed && marketplaceRegistrationStale(configuredMarketplace(codex))) {
@@ -374,6 +388,7 @@ export const codexSetupProvider: ConnectorSetupProvider = {
       }
       const blocked = protectedMarketplaceCause("cotal update");
       if (blocked) {
+        if (blocked.nonDirectory) return `Codex plugin refresh deferred because ${blocked.cause}. ${blocked.remedy}`;
         const installed = readInstalledForRefresh(codex, false);
         if (typeof installed === "string") {
           if (installed === "not installed" || installed.startsWith("Codex not installed")) return installed;
@@ -388,7 +403,8 @@ export const codexSetupProvider: ConnectorSetupProvider = {
         if (typeof installed === "string") return installed;
         const version = pluginVersion(pluginFiles(cotal, ""));
         const cache = pluginCache();
-        if (installed.version !== version && isConfigProtected(cache)) {
+        const needsRefresh = installed.version !== version || !cachedPluginMatches(join(cache, version), cotal, version);
+        if (needsRefresh && isConfigProtected(cache)) {
           return `Codex plugin refresh deferred because ${cache} is read-only. ${PLUGIN}@${MARKETPLACE} remains at ${installed.version}. Make that directory writable, then run \`cotal update\`.`;
         }
         materializeCodexPlugin(cotal, version);
@@ -396,7 +412,7 @@ export const codexSetupProvider: ConnectorSetupProvider = {
         const desired = codexMarketplaceDir();
         const needsRegistration = marketplaceRegistrationStale(marketplace);
         let deferred: string | undefined;
-        if (installed.version !== version) refreshCache(cache, version);
+        if (needsRefresh) refreshCache(cache, version);
         if (needsRegistration) {
           const config = join(codexHome(), "config.toml");
           // The config path is only checked when the existing registration really needs an edit.
@@ -414,7 +430,7 @@ export const codexSetupProvider: ConnectorSetupProvider = {
               throw new Error(`Codex did not register marketplace ${MARKETPLACE} at ${desired}`);
           }
         }
-        if (installed.version !== version || needsRegistration) {
+        if (needsRefresh || needsRegistration) {
           const current = installedPlugin(codex(...COTAL_PLUGIN_LIST));
           if (current?.version !== version || current.disabled !== installed.disabled)
             throw new Error(`Codex did not retain ${PLUGIN}@${MARKETPLACE} ${version} with its previous enablement`);

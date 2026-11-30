@@ -473,7 +473,8 @@ Presence is a per-space directory keyed by instance id. NATS binding: JetStream 
 | `runtime` | `PresenceRuntime` | MAY | the OS process holding this record's mesh connection, as that process observed itself: `{ id, startedAt, source }`. `id` is an opaque CSPRNG token minted once per (OS process, `lifecycleUid`) scope and MUST NOT be reused or span two lifecycle UIDs. A new process or lifecycle scope MUST get a new id. `startedAt` is the epoch ms that OS process started, read in-process (`performance.timeOrigin`), shared by all endpoints in the process. A lifecycle registered later carries the process's age, not its lifecycle age. It MUST NOT date a launch request, registration, heartbeat, activity, separate parent or model harness process. `source` is the closed set `endpoint-process`; an observer treats any other value as unsupported. Status, activity, heartbeats and in-process reconnects within the scope leave it unchanged. An offline record keeps it, so `now - startedAt` dates a running process only while the record is live. It carries no pid, host, path, command line or environment. Missing means not reported, never zero |
 | `channelModes` | `Record<string, ChannelMode>` | MAY | per-channel attention overrides (`ChannelMode` = `quiet` \| `muted`), keyed by concrete channel name. Advisory, **not** access control (the broker still authorises and delivers); a receive-side preference, reset on restart |
 | `prompts` | `PresencePrompts` | MAY | `{ open, seq }`, the prompts this process serves on its `agent` endpoint (§13.22). `open` counts the prompts that are `open` or `sent`. `seq` is an integer that goes up by one each time a prompt opens or changes state; it restarts with the process, so it means something only together with `runtime.id`, and under one `runtime.id` it never goes back, also when the process stops serving the endpoint and serves it again. Present exactly while the process serves that endpoint and the broker accepted its subscription on the current connection (§13.21). Each serve takes a fresh `seq` when it starts, one above every `seq` the process used under its `runtime.id`, and shows `open` 0 with it until the server sets the field, so one `(runtime.id, seq)` never names two states. It carries no prompt content and no authority. An offline record omits it. A reader learns from it that it should read the prompts (§13.22, reader rules) |
-| `agentEndpoint` | `PresenceAgentEndpoint` | MAY | `{ interrupt, turn, images, usage, setModel? }`, four required booleans and one optional: which `agent` endpoint commands this process serves now (§13.22). `interrupt` and `turn` are true only while the connector would accept that call, `images` only with `turn` and when the harness takes images, `usage` only while the connector reports the harness's usage, and `setModel` only while the connector can switch the harness's model. A false flag means that call answers `unimplemented`, or `{ supported: false }` for `usage`. A process that predates `set-model` omits `setModel`, and a reader reads its absence as false. It follows what the connector runs at the moment, so it can change within a lifecycle, and the process writes presence when it does. Present under the same gate as `prompts`, with all four flags false when the process serves the endpoint and runs none of them. An offline record omits it. Absent means the process serves none of them. It carries no authority: a caller still gets the endpoint's own answer |
+| `agentEndpoint` | `PresenceAgentEndpoint` | MAY | `{ interrupt, turn, images, usage, setModel?, sent? }`, four required booleans and two optional: which `agent` endpoint commands this process serves now (§13.22). `interrupt` and `turn` are true only while the connector would accept that call, `images` only with `turn` and when the harness takes images, `usage` only while the connector reports the harness's usage, and `setModel` only while the connector can switch the harness's model, and `sent` only while the process keeps a read-back copy of what its owner sent it. A false flag means that call answers `unimplemented`, or `{ supported: false }` for `usage`. A process that predates `set-model` omits `setModel`, and one that predates `sent` omits `sent`; a reader reads an absent flag as false. It follows what the connector runs at the moment, so it can change within a lifecycle, and the process writes presence when it does. Present under the same gate as `prompts`, with all four flags false when the process serves the endpoint and runs none of them. An offline record omits it. Absent means the process serves none of them. It carries no authority: a caller still gets the endpoint's own answer |
+| `sent` | `PresenceSent` | MAY | `{ waiting, seq }`, what this process's read-back store holds (§13.22): `waiting` counts the items it holds `queued`, the launch's first command included, and `seq` is the store's, which moves on every change `sent` would show. Present under the same gate as `prompts`, and only while the process serves `sent`. It restarts with the store, so it means something only together with `runtime.id`. It carries no item and no authority. An offline record omits it. A reader learns from it that it should read `sent` |
 | `ts` | number | MUST | epoch ms of last heartbeat |
 
 `AgentCard`:
@@ -497,7 +498,7 @@ is considered `offline`.
 `asleep` means the agent is not running, keeps its lifecycle, and can be woken by the Manager
 that holds it. Its messages are stored for that lifecycle (§8). A reader MUST omit `runtime`,
 `statusSince`, `activity`, `activitySince`, `activeAt`, `condition`, `environment`, `attention`,
-`channelModes`, `prompts`, and `agentEndpoint` from an `asleep` record it accepts. A reader MUST
+`channelModes`, `prompts`, `agentEndpoint`, and `sent` from an `asleep` record it accepts. A reader MUST
 treat an `asleep` agent as addressable: a direct message, a mention and a name lookup resolve
 to it. Its name remains occupied. A reader MUST NOT treat it as running: it does not prove
 readiness, take a turn, or hold an anycast role. An `asleep` record past the liveness window
@@ -536,7 +537,9 @@ above, whose `ts` is not a finite number, whose
 `card.role`, `activity` or `attention` is present and not a string, whose `condition` is present
 and is not an object with a string `code`, whose `prompts` is present and is not an object with
 non-negative integer `open` and `seq`, or whose `agentEndpoint` is present and is not an object with
-boolean `interrupt`, `turn`, `images` and `usage` and, where present, a boolean `setModel`, and SHOULD report the rejection on their
+boolean `interrupt`, `turn`, `images` and `usage` and, where present, a boolean `setModel` and a
+boolean `sent`, or whose `sent` is present and is not an object with non-negative integer `waiting`
+and `seq`, and SHOULD report the rejection on their
 recoverable diagnostic path. A `condition` of `null`, a bare string or an object with no `code` is dropped.
 A reader that kept a record whose `ts` is missing or text such as `"nope"` could not age it past the liveness window, so it would
 show its peer live after the key expired. Readers print the string fields as text, and an object
@@ -5021,11 +5024,17 @@ command in both `self` and `owner` modes, plus journaled submissions and per-goa
 scopes for all of them. Minting MUST fail loud before emitting a credential that exceeds the
 policy gate (reference: 16 KiB); the transport bound is the CONNECT control line
 (`max_control_line`, §13.12) and the policy gate MUST be the tighter of the two. The mint
-MUST also refuse, before any issuance record is written, a user JWT whose byte size exceeds the
-control line minus the CONNECT envelope (`MAX_MINTED_JWT_BYTES`), so a composition of individually
-valid grants can never produce a credential the broker drops silently. The fixture agent is
-an interactive ledger row, so it also carries the principal-route rows of §13.21: two serve rows,
-four `owner` request rows and one reply read. The fixture
+MUST also refuse, before any issuance record is written, a user JWT that it releases for the
+CONNECT line whose byte size exceeds the control line minus the CONNECT envelope
+(`MAX_MINTED_JWT_BYTES`), so a composition of individually valid grants can never produce a
+credential the broker drops silently. A user JWT issued by auth callout rides the sealed
+authorization response instead: the callout MUST refuse, with a signed denial, a response larger
+than the smallest `max_payload` asserted for the cluster (§13.12), and the §13.12 operator
+assertion adds the maximum-capability fixture's sealed callout response to its `max_payload`
+check. The fixture agent is an interactive ledger row, so it also carries the principal-route rows
+of §13.21: two serve rows, one `owner` request row for each command the `agent` cluster admits
+with `owner`, and one reply read. Its CONNECT-line member is the static `agent-caller` with the
+same owner rows. The fixture
 set additionally includes a **maximum-command serve credential** (a 12-command endpoint's
 per-command rows, below); the §13.12 operator assertion uses the largest encoded CONNECT
 line in the set.
@@ -5632,7 +5641,9 @@ maximum-capability CONNECT line. The two floors are checked at the tier that can
   checks `max_payload ≥` the largest serialized **bounded decision fact** fixture (the
   maximum `RejectionFact`/`QuarantineFact` under the token and detail bounds, §13.4) AND
   `max_payload ≥` the 256 KiB contract-artifact document bound plus envelope margin
-  (§13.7; a contract artifact is one message on its digest subject), so
+  (§13.7; a contract artifact is one message on its digest subject) AND `max_payload ≥` the
+  sealed auth callout response of the §13.9 maximum-capability agent (the reference: 263,168
+  bytes, the least a manager-backed space starts on), so
   "the rejection fact always fits by construction" and "an artifact is a single message"
   are measured floors, not assumptions.
 
@@ -6787,7 +6798,7 @@ validators of §13.2, so `<pUid>` is a lifecycle UID and no row can name the sen
 | Mint | Serve rows | Caller rows |
 | --- | --- | --- |
 | User-auth, ledger row of kind `managed-agent` | yes | none |
-| User-auth, ledger row of kind `interactive` | yes | `owner` rows for `describe`, `prompts`, `prompt`, `prompt-answer`, `commands`, `command`, `command-cancel`, `command-state`, `interrupt`, `set-name`, `turn`, `usage`, `set-model` and `set-label`, and the reply read |
+| User-auth, ledger row of kind `interactive` | yes | `owner` rows for `describe`, `prompts`, `prompt`, `prompt-answer`, `commands`, `command`, `command-cancel`, `command-state`, `interrupt`, `set-name`, `turn`, `usage`, `set-model`, `set-label`, `sent` and `sent-item`, and the reply read |
 | Static `agent` mint | yes, unless the issuance it renews was made without them (§13.15) | none |
 | Static `agent-caller` mint | no | the same `owner` rows and the reply read |
 | Open mesh | no rows exist | |
@@ -6928,20 +6939,23 @@ invokes registered endpoints does not reach them.
 The endpoint `agent` on the principal route (§13.21) is the command set an agent serves about the
 questions its harness stops to ask (a tool permission, a question, a plan to approve, a form),
 about the harness commands and skills it runs, about its turns, about what its harness reports of
-its usage, about the model it runs, and about its display name and label. Its contract is a core
-constant: cluster URN `ai.cotal.agent`, revision 7, every schema closed and frozen, nothing published
+its usage, about the model it runs, about its display name and label, and about what its owner sent
+it. Its contract is a core constant: cluster URN `ai.cotal.agent`, revision 8, every schema closed
+and frozen, nothing published
 to the contract store. A caller embeds the artifacts and pins their digests. Every command is
 ephemeral and untargeted. The prompt commands declare `authorities: ["owner", "grant"]`; `commands`,
-`command`, `command-cancel`, `command-state`, `interrupt`, `set-name`, `turn`, `usage`, `set-model`
-and `set-label` declare `authorities: ["owner"]`, so only the owner runs an agent's commands, gives
-it a turn, stops its turn, reads its usage, switches its model, renames it or labels it. The owner
+`command`, `command-cancel`, `command-state`, `interrupt`, `set-name`, `turn`, `usage`, `set-model`,
+`set-label`, `sent` and `sent-item` declare `authorities: ["owner"]`, so only the owner runs an agent's
+commands, gives it a turn, stops its turn, reads its usage, switches its model, renames it, labels it
+or reads back what it sent. The owner
 calls from an interactive session on a user-auth space and from its `agent-caller` on a static space;
 on an open mesh any client calls (§13.21).
 
 Revision 2 adds `commands`, `command`, `command-cancel` and `command-state`, revision 3 adds
 `interrupt`, revision 4 adds `set-name`, revision 5 adds `turn` and `usage`, revision 6 adds
-`set-model`, and revision 7 adds `set-label`. The earlier commands and their digests are unchanged,
-so a caller pinned to an earlier revision still calls them. An agent that serves an earlier revision
+`set-model`, revision 7 adds `set-label`, and revision 8 adds `sent` and `sent-item`. The earlier
+commands and their digests are unchanged, so a caller pinned to an earlier revision still calls them.
+An agent that serves an earlier revision
 answers a command it lacks with `unimplemented`, `not-executed`.
 
 | Command | Capability | Args | Output |
@@ -6960,6 +6974,8 @@ answers a command it lacks with `unimplemented`, `not-executed`.
 | `usage` | `agent.usage.read` | `{}` | `{ supported: false }` or `{ supported: true, context?, cost? }` |
 | `set-model` | `agent.model.write` | `{ model?, variant? }` | `{ model, variant? }` |
 | `set-label` | `agent.profile.write` | `{ label }` | `{ label }` |
+| `sent` | `agent.sent.read` | `{}` | `{ runtime: { id, startedAt }, seq, accepted, dropped, items: SentItem[] }` |
+| `sent-item` | `agent.sent.read` | `{ id }` | `{ runtime: { id, startedAt }, seq, id, state: CommandState, text?, output?, cut? }` |
 
 `prompts` lists at most 32 prompts in `open`, those that are `open` or `sent`, and at most 32 in
 `closed`, the last prompts of this runtime to close. `runtime` is the `id` and `startedAt` of the
@@ -7314,6 +7330,56 @@ together, and `command-state` and `command-cancel` take its `id` with the same s
 `started` says the harness accepted the turn; it does not say the turn finished. The harness's
 refusal is `refused`, `failed-precondition`, and nothing started.
 
+**Sent.** `sent` and `sent-item` read back what the owner sent the agent, so a reload, a second
+device or a resumed session shows the owner's own words and commands. The agent keeps a read-back
+store per endpoint open, fed by the queue `turn` and `command` share: each accepted turn and command,
+the launch's first command included, is one item under the `id` its reply carried.
+
+- **What `sent` returns.** Every item the store keeps, at most 128, in ascending `n`, in one reply:
+  no cursor, no page. `n` is given when the agent accepts the item, 1 for the first and one higher
+  for each. `accepted` is the highest `n` given (0 before any) and `dropped` the items evicted. `seq`
+  moves on every change a list would show, and `runtime` is the presence `runtime`'s `id` and
+  `startedAt`. `n`, `seq`, `accepted` and `dropped` only grow within one endpoint open; a later open
+  starts an empty store whose `seq` starts above every `seq` the runtime used.
+- **An item.** `id`, `n`, `kind`, `status` and `at` are required. `kind` is `turn` or `command`;
+  `steer` is reserved for a later revision, and a revision 8 agent never lists one. `status` is the
+  `CommandState` kind; `code` is present only with `refused` (`not-found`, `failed-precondition`,
+  `unavailable`) or `unknown` (`internal`). `at` is the acceptance time. A turn carries `preview`, 1
+  to 200 code points of its text, absent when the text is empty, `images`, 1 to 16, absent for none,
+  and has at least one of the two; `published: true` marks a turn its connector also writes to its
+  transcript, fixed at acceptance. A command carries `target` and `name`, `args: true` when its args
+  were non-empty, and `output: { bytes }`, the UTF-8 size of the answer it took (0 for an empty
+  answer), absent before any. `run` is `{ threadId, runId, messageId? }`, each `[^\s\p{C}]{1,128}`,
+  where the item's turn shows in the agent's event transcript, absent while unplaced.
+- **What `sent-item` returns.** The item's `state` with its message, `text` (a turn's words or a
+  command's args, when there are any), and `output` (a command's answer, when it reported one). A
+  body is marked in `cut` as `{ of, kept }`, its UTF-8 bytes as accepted and as returned, exactly when
+  it is shorter than the one accepted; the store or the reply may have cut it, and the mark does not
+  say which. `cut` names only a body the reply carries. The reply is cut to fit 524,288 bytes, the
+  endpoint's floor, filling `output` then `text`, each cut only at a code point. An id the store does
+  not keep is `not-found`, `not-executed`. A detail carries no row: rows and their status come only
+  from `sent`.
+- **Retention.** At most 128 items and 4 MiB of bodies, the UTF-8 of stored text and answers. A step
+  that needs room evicts ended items oldest `n` first, never an unfinished one and never its own, then
+  stores its body cut at a code point to the room left. A late `run` or `output` for a kept item
+  replaces the stored one, and one for an item no longer kept is ignored. A body is normalised once,
+  each lone surrogate replaced with U+FFFD, and the preview, `of` and the stored bytes come from that
+  one string. An acceptance is refused `resource-exhausted`, before it takes an `n`, unless at least
+  284 `seq` values remain after it, so every step a kept item can still need fits.
+- **Checks the schema cannot make.** The agent MUST NOT reply, and a reader MUST NOT use a reply,
+  that fails one: in a list each `id` once, `n` strictly ascending, every `n ≤ accepted`, and
+  `items.length + dropped = accepted`, so a list is the whole retained set; in a detail `id` is the id
+  requested, a marked body's `kept` equals its UTF-8 size and is below `of`, and an unmarked text
+  begins with exactly the preview, a marked one agreeing with it on their common prefix.
+- **Owner authentication.** On a mesh that does not authenticate its owner, an open or shared-token
+  mesh, the `owner` word is self-asserted (§13.21): the agent keeps no copy and both commands answer
+  `unimplemented`, `not-executed`.
+
+The queue takes one command at a time: a take made while another take is in flight takes nothing,
+and once that take settles it answers that nothing is queued, or that the harness is busy, so a
+connector checks its harness is free before it takes again. Nothing in the store is ever sent to
+the harness again.
+
 **Usage.** `usage` reads what the agent's harness reports now: `context` is `{ used, size }`, the
 tokens in the model's context window and the window's size, and `cost` is `{ amount, currency }`, the
 session's cost so far, `amount` a non-negative number and `currency` an ISO 4217 code. A field the
@@ -7373,8 +7439,10 @@ a `taken` or `started` command whose turn it stops keeps its state, and a `queue
 queued. A command queued behind a turn that never ends waits until the owner interrupts that turn.
 
 **What the agent serves now.** The agent's presence `agentEndpoint` field (§6) says which of
-`interrupt`, `turn`, images with a turn, `usage` and `set-model` it serves at the moment. A caller that has
-another way to reach the agent, such as a launcher's own interrupt, picks one path from that field
+`interrupt`, `turn`, images with a turn, `usage`, `set-model` and `sent` it serves at the moment, and
+its presence `sent` field (§6) counts the items its store holds `queued` and carries the store's
+`seq`. A caller that has another way to reach the agent, such as a launcher's own interrupt, picks
+one path from that field
 before it sends anything, and reports that path's failure as it is.
 
 The bounds:
@@ -7459,6 +7527,14 @@ that never serves its endpoint never runs it, and `command-state` then gets no a
   a list only when its `seq` is not below the highest it already took for that `runtime.id`, and
   drops a reply from a runtime presence no longer shows for the agent. A process that exits takes
   its prompts with it; a reader derives that from presence or from `unavailable` on a call.
+- A reader of `sent` keeps, per runtime, the list with the highest `seq`, drops a lower one, and
+  starts over on a list with another `runtime.id`. A list at an equal `seq` with other content is the
+  agent's fault: the reader keeps the first and reads again. An item it showed and a later valid list
+  lacks is no longer kept. Only a list changes an item's status. A detail's state message is shown
+  only while its `state.kind` equals the item's status in the list the reader holds and, for a
+  command, its answer's size equals the item's `output.bytes`; otherwise the reader reads the list
+  again. An error never changes an item. A reader MUST NOT hide a sent item: a `published` turn shows
+  marked as also in the transcript.
 
 ### 13.23 The `artifacts` endpoint
 
@@ -8265,7 +8341,7 @@ Grouped placeholders such as `<CHAT|DM|TASK>` mean one concrete subject per list
 - with the serve row above: `P.ep.prin-reply.agent.<owner>.<actor>.<uid>.*.*.*.*.*`,
   replies under its own principal-route head; from an `interactive` row also
   `P.ep.prin.agent.<owner>.*.*.*.<command>.owner.<owner>.<actor>.<uid>.*` for each of `describe`,
-  `prompts`, `prompt`, `prompt-answer`, `commands`, `command`, `command-cancel`, `command-state`, `interrupt`, `set-name`, `turn`, `usage`, `set-model` and `set-label`. The kind is the ledger row's, never a scope token's. A
+  `prompts`, `prompt`, `prompt-answer`, `commands`, `command`, `command-cancel`, `command-state`, `interrupt`, `set-name`, `turn`, `usage`, `set-model`, `set-label`, `sent` and `sent-item`. The kind is the ledger row's, never a scope token's. A
   static mint holds no caller row. A principal outside the ledger's row spaces such as a chat
   session, every view, and every observer, admin, delivery, supervisor, serve and infrastructure
   profile hold no principal-route row; the static `agent-caller` profile (below) holds the caller rows
@@ -8669,6 +8745,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-11-30 | **The owner reads back what it sent an agent (§6, §13.9, §13.12, §13.21, §13.22, Appendix B), additive.** The `agent` cluster advances to revision 8 with `sent` and `sent-item`, capability `agent.sent.read`, `authorities: ["owner"]`. The agent keeps a read-back store per endpoint open of every turn and command it accepted, at most 128 items and 4 MiB of bodies, evicting ended items oldest first. `sent` returns every kept item in one reply with `accepted` and `dropped`, so `items.length + dropped = accepted` proves the list whole; `sent-item` returns one item's state, text and answer, cut to fit 524,288 bytes and marked `{ of, kept }` when cut. The item schema reserves a `steer` kind no revision 8 agent lists. On a mesh that does not authenticate its owner both answer `unimplemented`. Presence `agentEndpoint` gains an optional boolean `sent`, and presence gains `sent: { waiting, seq }`. The queue takes one command at a time and answers an overlapping take once the first settles. An `interactive` ledger row and a static `agent-caller` gain the `owner` rows for `sent` and `sent-item`; no `grant` row admits them. The mint's `MAX_MINTED_JWT_BYTES` refusal now covers a user JWT released for the CONNECT line; the auth callout refuses, with a signed denial, a sealed authorization response larger than the cluster's smallest `max_payload`, and §13.12's operator assertion adds that response to its `max_payload` check. Earlier commands and their digests are unchanged. No subject changes. |
 | 2026-11-29 | **A principal-route caller refuses a request too large for its connection (§13.21), additive.** Before it subscribes or publishes, a caller refuses a request body over the sending connection's `max_payload` as `resource-exhausted`, `not-executed`, with an `ai.cotal.ep.request-size` detail giving `{ endpoint, command, bytes, limit }`. No subject, schema or digest changes. |
 | 2026-11-29 | **Permanent agent identity readers (§13.1), additive.** Define the agent ID and link operation ID grammars and the closed v1 identity record. No writer, credential, command or wire field is enabled. |
 | 2026-11-28 | **The `artifacts` endpoint (§5, §13.23), additive, draft names.** A registered endpoint `artifacts` (cluster `ai.cotal.artifacts`, revision 2) serves the bytes an `artifact` part references: `put-begin`, `put-chunk`, `put-commit`, `fetch-begin`, `fetch-chunk`, `list`, `confirm-attach` and `pin`. An agent holds its request rows only when minted with the capability token `artifacts`; no baseline credential changes. Fetch and list check the channel read before anything that depends on the digest; every `confirm-attach` refusal for an unentitled caller is one tuple with no details; a lapsed reservation of a finished, unconfirmed commit emits `artifact.unconfirmed-commit`. The reference serves it from the delivery daemon only when asked (`cotal up --serve artifacts`). §5 names it as one transport for the referenced bytes. No existing subject, cluster or digest changes. |
