@@ -1,0 +1,2 @@
+# Agent app update and removal: provenance, release channel, confirmed version, owned removal and host failures, on fixture Claude Code and Codex installs.
+smoke:daemon-desktop-agent-app-maintenance
