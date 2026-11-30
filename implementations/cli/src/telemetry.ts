@@ -163,22 +163,27 @@ function silent(cmd: Command): boolean {
 
 const MAX_FLAGS = 32;
 const FLAG = /^--?[A-Za-z][\w-]*/;
+// These parsers can mistake unsent message or workflow text for an option.
+const PRIVATE_PARSER_DIAGNOSTICS = new Map([
+  ["send", "invalid send arguments"],
+  ["run", "invalid run arguments"],
+]);
 
 /** The names of the flags in `words`, values stripped: `--server=x` and `--server x` both read as
- *  `--server`, and a word after `--` is text. Unknown flags count by name except on `send`, where
- *  a dash-leading word can be unsent message text. */
+ *  `--server`, and a word after `--` is text. Unknown flags count by name except on commands whose
+ *  parser diagnostics stay local. */
 export function flagNames(cmd: Command, words: readonly string[]): string[] {
   const flags = cmd.flags ?? [];
   const spellings = ({ name, short }: FlagSpec) => [`--${name}`, ...(short ? [`-${short}`] : [])];
   const valued = new Set(flags.filter((flag) => flag.type === "string").flatMap(spellings));
-  const knownForSend = cmd.name === "send" ? new Set([...flags.flatMap(spellings), ...GLOBAL_FLAG_WORDS]) : undefined;
+  const known = PRIVATE_PARSER_DIAGNOSTICS.has(cmd.name) ? new Set([...flags.flatMap(spellings), ...GLOBAL_FLAG_WORDS]) : undefined;
   const names = new Set<string>();
   for (let i = 0; i < words.length; i++) {
     const word = words[i]!;
     if (word === "--") break;
     const name = FLAG.exec(word)?.[0];
     if (!name) continue;
-    if (!knownForSend || knownForSend.has(name) || asksForHelp([name])) names.add(name);
+    if (!known || known.has(name) || asksForHelp([name])) names.add(name);
     if (valued.has(name) && name === word) i++;
   }
   return [...names].slice(0, MAX_FLAGS);
@@ -229,6 +234,12 @@ export function recordTelemetryFailure(outcome: Outcome, code: ErrorCode | null,
   if (!pending) return;
   pending.failure = { outcome, code };
   if (error !== undefined) recordTelemetryError(error);
+}
+
+/** Retain a fixed classifier before a parser refusal can record the original words. */
+export function recordPrivateParserDiagnostic(command: string | undefined): void {
+  const diagnostic = command === undefined ? undefined : PRIVATE_PARSER_DIAGNOSTICS.get(command);
+  if (diagnostic !== undefined) recordTelemetryError(diagnostic);
 }
 
 /** Record the error a command threw, once: the first one recorded is the original, and a wrapper
