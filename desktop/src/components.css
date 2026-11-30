@@ -41,8 +41,9 @@
 #connected-spaces li, .agent-row, .settings-row, .row-group .preferences { min-height: 44px; padding: 6px 12px; }
 #connected-spaces li + li, .agent-row + .agent-row, .row-group > :not([hidden], :empty) ~ :not([hidden], :empty) { border-top: 1px solid var(--rule); }
 .settings-row, .preferences { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-/* Name and kind, state, then action: the same three columns in every space row. */
-#connected-spaces { display: grid; grid-template-columns: minmax(0, max-content) minmax(min(100%, 14em), 1fr) auto; column-gap: 12px; }
+/* Name and kind, state, then action: the same three columns in every space row.
+   The state keeps 14em when the row has room, and otherwise 40% of the row, so a long name cannot squeeze it and a zoomed narrow window still fits the button. */
+#connected-spaces { display: grid; grid-template-columns: minmax(0, max-content) minmax(min(14em, 40%), 1fr) auto; column-gap: 12px; }
 #connected-spaces li { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; }
 #connected-spaces li > span { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; min-width: 0; }
 #connected-spaces strong, .space-kind, .space-state { overflow-wrap: anywhere; }
