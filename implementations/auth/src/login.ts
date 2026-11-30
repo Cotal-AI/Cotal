@@ -372,7 +372,8 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
     const remaining = Math.max(0, deadline - Date.now());
     const interval = intervalSec * 1000;
     await sleepUnlessCancelled(Math.min(interval, remaining), opts.signal);
-    if (remaining <= interval || Date.now() >= deadline) throw unanswered ?? new IdpDeviceCodeExpiredError(expired);
+    const remainingForPoll = deadline - Date.now();
+    if (remaining <= interval || remainingForPoll <= 0) throw unanswered ?? new IdpDeviceCodeExpiredError(expired);
     let poll: Response;
     try {
       poll = await idpFetch(`${base}/device/token`, {
@@ -383,7 +384,7 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
           device_code: grant.device_code,
           client_id: opts.clientId,
         }),
-      }, opts.signal);
+      }, opts.signal, Math.min(idpTimeoutMs(), Math.ceil(remainingForPoll)));
     } catch (e) {
       if (!(e instanceof IdpUnreachableError)) throw e;
       unanswered = new IdpUnreachableError(`idp login: ${base} could not be reached while waiting for approval, and the device code expired - ${e.message}`);

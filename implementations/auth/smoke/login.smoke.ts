@@ -947,18 +947,22 @@ await rejects("a deny at the verification page is a legible throw, not a retry l
 console.log("D2) a poll the provider could not answer waits for the next one, until the code's own expiry");
 {
   // A scripted IdP whose second /device/token poll fails the way a restarting edge does, then approves.
-  // `down` fails every poll after the first, so the code expires while the provider is unreachable.
+  // `down` fails every poll after the first; the two stalls leave the first poll open.
   let polls = 0;
-  let failure: "html521" | "drop" | "down" | "plain" = "plain";
+  let failure: "html521" | "drop" | "down" | "headers" | "body" | "plain" = "plain";
   const jwtFor = (sub: string) =>
     `${Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url")}.${Buffer.from(JSON.stringify({ sub, iss: "x" })).toString("base64url")}.sig`;
   const idp = createServer((req, res) => {
     const route = new URL(req.url!, "http://x").pathname;
     const send = (status: number, body: unknown) => { res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body)); };
-    if (route === "/api/auth/device/code")
-      return send(200, { device_code: "d", user_code: "u", verification_uri: "v", verification_uri_complete: "vc", expires_in: failure === "down" ? 4 : 30, interval: 1 });
+    if (route === "/api/auth/device/code") {
+      const lifetime = failure === "down" ? 4 : failure === "headers" || failure === "body" ? 3.0005 : 30;
+      return send(200, { device_code: "d", user_code: "u", verification_uri: "v", verification_uri_complete: "vc", expires_in: lifetime, interval: 1 });
+    }
     if (route === "/api/auth/device/token") {
       polls++;
+      if (failure === "headers") return;
+      if (failure === "body") return void res.writeHead(200, { "content-type": "application/json" }).write("{");
       if (polls >= 2 && failure === "down") return void res.writeHead(502, { "content-type": "text/html" }).end("<html>Bad gateway</html>");
       if (polls === 2 && failure === "html521") return void res.writeHead(521, { "content-type": "text/html" }).end("<html>Web server is down</html>");
       if (polls === 2 && failure === "drop") return void req.socket.destroy();
@@ -979,7 +983,23 @@ console.log("D2) a poll the provider could not answer waits for the next one, un
   const down = await deviceLogin({ idpUrl: uBase, clientId: CLIENT_ID, onPrompt: () => {} }).then(() => undefined, (e) => e);
   check("a provider still unanswered when the code expires is refused as unreachable, not as an expiry the person caused",
     down instanceof IdpUnreachableError && /HTTP 502 while waiting for approval/.test(down.message) && polls >= 2, { err: String(down), polls });
-  idp.close();
+  const previousTimeout = process.env.COTAL_IDP_TIMEOUT_MS;
+  process.env.COTAL_IDP_TIMEOUT_MS = "12000";
+  try {
+    for (const kind of ["headers", "body"] as const) {
+      polls = 0; failure = kind;
+      let grantedAt = 0;
+      const error = await deviceLogin({ idpUrl: uBase, clientId: CLIENT_ID, onPrompt: () => { grantedAt = performance.now(); } }).then(() => undefined, (e) => e);
+      const elapsed = performance.now() - grantedAt;
+      check(`a device poll stalled at ${kind} is cut off by the grant lifetime`, grantedAt > 0 && elapsed < 8_000 && polls === 1 &&
+        error instanceof IdpUnreachableError && /timed out/.test(error.message), { elapsed, polls, err: String(error) });
+    }
+  } finally {
+    if (previousTimeout === undefined) delete process.env.COTAL_IDP_TIMEOUT_MS;
+    else process.env.COTAL_IDP_TIMEOUT_MS = previousTimeout;
+    idp.closeAllConnections();
+    idp.close();
+  }
 }
 
 // ---- a hostile / broken IdP: the client must refuse, never spin or cache ----
