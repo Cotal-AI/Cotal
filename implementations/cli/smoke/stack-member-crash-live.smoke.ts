@@ -16,8 +16,8 @@
  *     A broker-only repair serves the port the running manager advertises.
  *  4. A SIGINT with no stop request leaves that manager running. A plain SIGTERM, as `kill`, a
  *     systemd stop or a system shutdown sends, stops it and it exits. `chat` then refuses at once
- *     that no manager is running, rather than wait out a request no manager can answer; `up` starts
- *     the manager again.
+ *     that no live manager is registered. It reports the same while a Manager is alive but still
+ *     starting. The starting Manager registers once released; `up` starts the stack manager again.
  *  5. `status` reports the running manager as answering, and `status manager` names it as the
  *     manager with that Next instead of refusing it as an agent with none. Stopped with SIGSTOP, as a hang, it reads
  *     not answering by pid, `down --yes` and `ps` refuse it by pid, and `run ps` refuses
@@ -55,7 +55,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync
 import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
-import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
+import { pathToFileURL } from "node:url";
+import { assertSmokeSandboxDown, createSuite, freePort, killAndAwaitExit, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { canonicalLocalProcessPath, deliveryCredsKey, DELIVERY_PIDFILE, identityRecord, readProcessCommand } from "@cotal-ai/workspace";
 
 const PORT = await freePort();
@@ -82,6 +83,49 @@ const cliIn = (cwd: string, ...args: string[]) => {
 /** The words a shell reads from `text` pasted after a command: one per line. */
 const shellWords = (text: string | undefined) => text === undefined ? undefined : spawnSync("sh", ["-c", `printf '%s\\n' ${text}`], { encoding: "utf8" }).stdout;
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+async function checkChatWhileManagerStarts(): Promise<void> {
+  const marker = join(base, "manager-starting"), release = join(base, "manager-start-release");
+  const preload = join(base, "pause-manager-start.mjs");
+  const manager = pathToFileURL(join(WT, "implementations/manager/dist/manager.js")).href;
+  writeFileSync(preload, `import { existsSync, writeFileSync } from "node:fs";
+import { setTimeout as wait } from "node:timers/promises";
+import { Manager } from ${JSON.stringify(manager)};
+const start = Manager.prototype.start;
+Manager.prototype.start = async function (...args) {
+  writeFileSync(${JSON.stringify(marker)}, String(process.pid), { mode: 0o600 });
+  const deadline = Date.now() + 30_000;
+  while (!existsSync(${JSON.stringify(release)})) {
+    if (Date.now() >= deadline) throw new Error("fixture start was not released");
+    await wait(25);
+  }
+  return start.apply(this, args);
+};
+`, { mode: 0o600 });
+  // Supervise runs the real Manager in this child. The service command forks another process.
+  const child = spawn(process.execPath, ["--import", pathToFileURL(preload).href, join(WT, "bin/dist/cotal.js"), "supervise", "--space", "crash"], { cwd: root, env, stdio: "ignore" });
+  try {
+    for (let i = 0; i < 300 && child.exitCode === null && !existsSync(marker); i++) await sleep(100);
+    if (!existsSync(marker) || !child.pid || Number(readFileSync(marker, "utf8")) !== child.pid || !alive(child.pid))
+      throw new Error(`the private Manager did not reach startup (exit ${child.exitCode})`);
+    check("a real Manager process is alive before its registration", true);
+    const chat = cli("chat", "general", "--stdio", "--space", "crash");
+    check("chat reports an empty registry without claiming the starting Manager is stopped",
+      chat.status === 2 && chat.out.includes("no live manager is registered for this space to admit a chat session") &&
+      chat.out.includes("A manager may still be starting or unable to register") && alive(child.pid),
+    { exit: chat.status, claimsStopped: chat.out.includes("no manager is running for this space") });
+    writeFileSync(release, "", { mode: 0o600 });
+    let answered = false;
+    for (let i = 0; i < 10 && child.exitCode === null && !answered; i++) {
+      answered = cli("ps", "--space", "crash", "--json").status === 0;
+      if (!answered) await sleep(200);
+    }
+    check("the same Manager registers after startup resumes", answered && alive(child.pid));
+  } finally {
+    await killAndAwaitExit(child, "SIGTERM");
+  }
+}
+
 /** The running member's owned instance, as `service --json` reports it. */
 const runningMember = (definition: string): { pid: number; instanceId: string } | undefined => {
   const r = cli("service", "--json");
@@ -291,8 +335,9 @@ try {
   const chatFrom = Date.now();
   const chat = cli("chat", "general", "--plain");
   const chatMs = Date.now() - chatFrom;
-  check("chat refuses at once: no manager is running to admit a chat session", chat.status === 2 && chat.out.includes("no manager is running for this space to admit a chat session") && chatMs < 8_000, { ms: chatMs, out: chat.out });
+  check("chat refuses at once when no live manager is registered", chat.status === 2 && chat.out.includes("no live manager is registered for this space to admit a chat session") && chatMs < 8_000, { ms: chatMs, exit: chat.status });
   check("...and its Next names bare cotal up", chat.out.includes("start the stack's manager with bare `cotal up`"), chat.out);
+  await checkChatWhileManagerStarts();
   const afterTerm = cli("up");
   check("up starts the manager after its SIGTERM stop", afterTerm.status === 0, afterTerm.out);
   check("...and ps is answered", cli("ps").status === 0);
