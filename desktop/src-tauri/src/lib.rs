@@ -78,6 +78,10 @@ pub enum DesktopRequest {
         idp: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         stop_agents: Option<bool>,
+        #[serde(default, deserialize_with = "deserialize_present_bool", skip_serializing_if = "Option::is_none")]
+        fix_permissions: Option<bool>,
+        #[serde(default, deserialize_with = "deserialize_present_bool", skip_serializing_if = "Option::is_none")]
+        local_only: Option<bool>,
     },
     #[serde(rename = "setup")]
     Setup { space: String, idp: String },
@@ -112,6 +116,14 @@ pub enum DesktopRequest {
     RepairPlan {},
     #[serde(rename = "repair-apply")]
     RepairApply { digest: String, consent: Vec<String> },
+}
+
+// Omission means no option was sent. An explicit null is not a boolean.
+fn deserialize_present_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    bool::deserialize(deserializer).map(Some)
 }
 
 impl DesktopRequest {
