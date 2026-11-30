@@ -281,8 +281,10 @@ try {
     (liveRows.carol?.condition as { code?: string } | null)?.code === "auth" && liveRows.bob?.activity === "reviewing the change" && stamp(liveRows.bob?.activitySince) && liveRows.alice?.activitySince === null,
     { status: live.status, bob: liveRows.bob, carol: liveRows.carol });
   const livePlain = await run(["endpoints", "--plain"]);
+  // The live fixture may outlast the seconds display on a busy host.
   check("the endpoints report words the condition and the ages from those values",
-    livePlain.status === 0 && /carol\s.*idle \(auth for \d+s\) - unchanged for \d+s/.test(livePlain.stdout) && /reviewing the change \(set \d+s ago\)/.test(livePlain.stdout), shown(livePlain));
+    livePlain.status === 0 && /carol\s.*idle \(auth for \d+[smhd]\) - unchanged for \d+[smhd]\b/.test(livePlain.stdout) &&
+    /reviewing the change \(set \d+[smhd] ago\)/.test(livePlain.stdout), shown(livePlain));
   const targetedPresence = await run(["endpoints", "--space", space, "--server", servers, "--plain"]);
   const rosterCommand = /^  (cotal who[^\r\n]*?)(?: {2,}Read the agent roster|$)/m.exec(targetedPresence.stdout)?.[1];
   const rosterRetry = rosterCommand && await run(rosterCommand.split(" ").slice(1));
