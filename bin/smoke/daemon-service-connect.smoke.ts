@@ -3141,9 +3141,13 @@ process.stdin.once('data', () => {
             const before = (await observed()).managers.find((row: any) => row.space === ON && row.state === "answering");
             assert.equal(typeof before?.pid, "number", "the other account's Manager must be running");
             const seat = "foreign_logout_seat";
-            const launched = await askManager(client, ON, servers, "start", { name: seat, agent: "daemon-smoke", events: false,
-              persona: { prompt: "Keep running during local sign-out", subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: [] } }, ctx[0]!.auth, "owner", 40_000, { instanceId: before.instanceId });
-            assert.ok(launched.ok, JSON.stringify(launched.error));
+            const agent = spawn(process.execPath, [cliEntry, "spawn", "--on", before.instanceId, "--space", ON, "--harness", "daemon-smoke", "--name", seat, "--cwd", participant, "--no-events", "--detach", "--json"], { cwd: participant, env, stdio: ["ignore", "pipe", "pipe"], timeout: 60_000, killSignal: "SIGKILL" });
+            let agentOutput = "", agentError = "";
+            agent.stdout.on("data", chunk => { agentOutput += String(chunk); });
+            agent.stderr.on("data", chunk => { agentError += String(chunk); });
+            const agentExit = await new Promise<number | null>((resolve, reject) => { agent.once("error", reject); agent.once("close", resolve); });
+            assert.equal(agentExit, 0, agentError);
+            assert.equal(JSON.parse(agentOutput).result?.readiness, "joined");
             const readSeat = (s: Record<string, any>) => s.agents?.some((row: any) => row.space === ON && row.state === "read" && row.agents.some((agent: any) => agent.name === seat && agent.state === "running"));
             const withSeat = await waitAccount(readSeat, "foreign agent is running before local-only sign-out");
             assert.ok(readSeat(withSeat));
