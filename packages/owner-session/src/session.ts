@@ -247,6 +247,8 @@ export class OwnerSession {
     const asked = cursorOf(p, p?.sent);
     try {
       this.sentList.take(await this.read<SentOutput>(AGENT_CMD_SENT, pin));
+      // The seat's list is what changes an item's status: items it shows as ended end here too.
+      this.tracker.reconcile(this.sentList.rows().filter((r) => r.kept).map((r) => r.item));
     } catch (e) {
       this.sentList.failed(messageOf(e));
     } finally {

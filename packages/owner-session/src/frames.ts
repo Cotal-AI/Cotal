@@ -157,6 +157,7 @@ export class FrameLog {
   private cache?: { version: number; frames: SessionFrame[]; gaps: FrameGap[] };
   /** Set while a history read is added, so the bound waits until the epochs are in order. */
   private holdTrim = false;
+  private waitingCache?: { version: number; n: number };
 
   constructor(readonly seat: SeatId, private readonly max = FRAME_LOG_MAX) {}
 
@@ -272,6 +273,7 @@ export class FrameLog {
       for (const p of list) this.seen.delete(frameKey(p));
       this.payloads.delete(slot);
       this.trimmedCount += list.length;
+      this.version++;
       excess -= list.length;
     }
   }
@@ -279,8 +281,10 @@ export class FrameLog {
   /** How many payload frames wait for an event frame the log does not hold. Their tool calls show
    *  by name and status only until it arrives, and it never may: the space may have dropped it. */
   get waitingPayloads(): number {
+    if (this.waitingCache?.version === this.version) return this.waitingCache.n;
     let n = 0;
     for (const [slot, list] of this.payloads) if (!this.eventSlots.has(slot)) n += list.length;
+    this.waitingCache = { version: this.version, n };
     return n;
   }
 
