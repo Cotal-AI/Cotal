@@ -34,6 +34,7 @@ runInContext(iife.outputFiles[0]!.text, page);
 check("the bundle loads with no process, require or Buffer", runInContext("typeof process + typeof require + typeof Buffer", page) === "undefinedundefinedundefined");
 const opened = await (runInContext(`(async () => {
   const seat = {
+    seat: { owner: "o", actor: "a" },
     presence: () => ({ status: "idle", lifecycleUid: "${"u".repeat(26)}", runtime: { id: "rt1" }, agentEndpoint: { interrupt: true, turn: true, images: false, usage: false } }),
     watchPresence: () => () => {},
     frames: (on) => { on({ plane: "events", owner: "o", actor: "a", threadId: "t", runId: "r", epoch: "e", seq: 1, events: [], ts: 1 }); return () => {}; },

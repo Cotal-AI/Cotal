@@ -22,6 +22,7 @@ const ts = "2026-11-29T00:00:00.000Z";
 const f = (plane: SessionFrame["plane"], seq: number): SessionFrame => ({ plane, owner: "u_alice", actor: "coder", threadId: "t", runId: "r", epoch: "e1", seq, events: [{ type: "CUSTOM" }], ts: seq });
 
 class FakeSeat implements SessionTransport {
+  readonly seat = { owner: "u_alice", actor: "coder" };
   presenceNow: SeatPresence | undefined;
   calls: { command: string; args: Record<string, unknown>; pin?: ProcessPin }[] = [];
   answers = new Map<string, (args: Record<string, unknown>) => unknown>();
@@ -47,6 +48,20 @@ class FakeSeat implements SessionTransport {
 }
 
 // ── what the seat serves, and the pin ──
+{
+  // A host whose live feed is every seat's, as the workspace host's is, and whose history mixes seats.
+  const seat = new FakeSeat();
+  seat.historyRead = { events: { frames: [f("events", 1), { ...f("events", 2), actor: "other" }] }, payloads: { frames: [{ ...f("payloads", 1), owner: "u_bob" }] } };
+  const s = openSession(seat);
+  await tick(); await tick();
+  seat.emit({ ...f("events", 3), actor: "other", events: [{ type: "TEXT_MESSAGE_CONTENT", delta: "another seat's words" }] });
+  seat.emit({ ...f("events", 1), owner: "u_bob" });
+  seat.emit(f("events", 2));
+  const st = s.state();
+  check("a session over an all-seat feed shows its own seat's frames only", st.frames.map((x) => `${x.owner}.${x.actor}:${x.seq}`).join(",") === "u_alice.coder:1,u_alice.coder:2", st.frames);
+  check("...and says how many frames of other seats it refused, live and from history", st.framesRefused === 4, st.framesRefused);
+  s.close();
+}
 {
   const seat = new FakeSeat();
   seat.answers.set("prompts", () => ({ runtime: { id: "rt1", startedAt: 1 }, seq: 1, open: [], closed: [] }));

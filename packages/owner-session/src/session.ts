@@ -1,6 +1,7 @@
 /**
  * One owner session over one seat, at agent cluster revision 8: one observable state a UI subscribes
- * to, and typed methods for what the owner does. The session reads what the seat serves from its
+ * to, and typed methods for what the owner does. The session holds the frames of its transport's one
+ * seat and refuses, and counts, any other seat's. The session reads what the seat serves from its
  * presence and never asks which harness it is. A control the seat does not serve is refused with a
  * reason a UI shows on the disabled control, and nothing falls back to another path. A call whose
  * effect is `unknown` is never sent again: the session reads state instead. Where the seat serves
@@ -39,6 +40,9 @@ export interface SessionState {
   readonly process?: ProcessPin;
   readonly frames: readonly SessionFrame[];
   readonly gaps: readonly FrameGap[];
+  /** How many frames of another seat the transport handed over and the session refused. Absent at
+   *  zero. Any count means the host mixes seats, which a UI may report. */
+  readonly framesRefused?: number;
   /** Why the retained event history was not read. The live frames still show. */
   readonly historyUnread?: string;
   /** Why the payload rail's history was not read; those tool calls show by name and status only. */
@@ -75,7 +79,8 @@ export type AnswerExtra = { note?: string; values?: Record<string, string | numb
 
 /** One session. Build it with {@link openSession}. */
 export class OwnerSession {
-  private readonly log = new FrameLog();
+  private readonly log: FrameLog;
+  private historyRefused = 0;
   private readonly promptList = new PromptList();
   private readonly tracker = new SentTracker();
   private readonly sentList = new SentList();
@@ -89,8 +94,9 @@ export class OwnerSession {
   private readonly stops: (() => void)[];
 
   constructor(private readonly transport: SessionTransport, private readonly now: () => number) {
+    this.log = new FrameLog(transport.seat);
     this.current = this.build();
-    this.stops = [transport.watchPresence(() => { void this.refreshPrompts(); void this.refreshSent(); }), transport.frames((f) => { if (this.log.add(f)) this.changed(); })];
+    this.stops = [transport.watchPresence(() => { void this.refreshPrompts(); void this.refreshSent(); }), transport.frames((f) => { const before = this.log.refused; if (this.log.add(f) || this.log.refused !== before) this.changed(); })];
   }
 
   state(): SessionState {
@@ -107,8 +113,9 @@ export class OwnerSession {
   async loadHistory(): Promise<void> {
     try {
       const { events, payloads } = await this.transport.history();
-      const joined = joinHistory(events, payloads);
+      const joined = joinHistory(this.transport.seat, events, payloads);
       this.log.addAll(joined.frames);
+      this.historyRefused += joined.refused ?? 0;
       if (joined.payloadsUnread) this.extra = { ...this.extra, payloadsUnread: joined.payloadsUnread };
     } catch (e) {
       this.extra = { ...this.extra, historyUnread: (e as Error).message };
@@ -247,9 +254,10 @@ export class OwnerSession {
     const presence = this.transport.presence();
     const process = pinOf(presence);
     const stale = this.promptList.stale;
+    const refused = this.log.refused + this.historyRefused;
     return {
       ...(presence ? { presence } : {}), serves: servesOf(presence), ...(process ? { process } : {}),
-      frames: this.log.frames(), gaps: this.log.gaps(), prompts: this.promptList.open(), ...(stale ? { promptsStale: stale } : {}),
+      frames: this.log.frames(), gaps: this.log.gaps(), ...(refused ? { framesRefused: refused } : {}), prompts: this.promptList.open(), ...(stale ? { promptsStale: stale } : {}),
       sent: this.tracker.list(), readBack: this.sentList.rows(), ...(this.sentList.stale ? { readBackStale: this.sentList.stale } : {}), ...this.extra,
     };
   }
