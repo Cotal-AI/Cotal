@@ -5,6 +5,8 @@
  * Jcode never acknowledged leaves the outcome unknown. Its `usage` is the context Jcode's last call
  * used against the budget Jcode reported with it, read by Jcode's own rule. A turn's run closes with
  * the turn's outcome: one Jcode failed closes with its error, whether the host or the TUI drove it.
+ * A model switch holds the session until Jcode answers it, so no turn starts in between, and a
+ * switch Jcode refuses releases it.
  *
  * The shipped turn closures and dispatcher run over a fake client that answers `run()` as Jcode
  * 0.99.0 was measured to: `message_accepted` for the session, then the turn's end. The command queue
@@ -14,7 +16,7 @@
  */
 import { EventEmitter } from "node:events";
 import { HarnessError, type ApiEvent, type JcodeClient, type RunOptions } from "@1jehuang/jcode-sdk";
-import { CommandRefused, type AgentTurn, type InboxItem, type MeshAgent } from "@cotal-ai/connector-core";
+import { CommandRefused, type AgentCommand, type AgentTurn, type InboxItem, type MeshAgent } from "@cotal-ai/connector-core";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 import { jcodeCommands } from "../src/commands.js";
 import { createHostTurns, type HostTurnDeps, type HostTurnState } from "../src/host-turns.js";
@@ -41,6 +43,20 @@ interface Sent { content: string; options: RunOptions | undefined; end(): void; 
 class FakeClient extends EventEmitter {
   answer: Answer = "ack";
   readonly sent: Sent[] = [];
+  /** Each `set_model` is held until the smoke releases it, as Jcode holds one asked for mid-turn. */
+  readonly switches: Array<{ model: string; release(): void }> = [];
+  setModel(_sessionId: string, model: string): Promise<void> {
+    return new Promise((resolve) => this.switches.push({ model, release: resolve }));
+  }
+  async setReasoningEffort(): Promise<void> {}
+  async request(): Promise<Record<string, unknown>> {
+    return { v: 1, ev: "runtime_info", model: this.switches.at(-1)?.model ?? "gpt-6" };
+  }
+  /** Each `compact` is held until the smoke releases it, as a native command Jcode is still running. */
+  readonly compacts: Array<() => void> = [];
+  compact(): Promise<string> {
+    return new Promise((resolve) => this.compacts.push(() => resolve("compaction scheduled")));
+  }
   run(sessionId: string, content: string, options?: RunOptions): Promise<unknown> {
     const answer = this.answer;
     return new Promise((resolve, reject) => {
@@ -59,11 +75,13 @@ class FakeClient extends EventEmitter {
   }
 }
 
-function seat() {
+/** A seat over the shipped turn closures. `eventsOn` gives it an event holder that settles a moment
+ *  later, as the real host's does, so `drive()` awaits it before it claims the session. */
+function seat(eventsOn = false) {
   const client = new FakeClient();
   const outcomes: string[] = [];
   const closes: string[] = [];
-  const jobs: AgentTurn[] = [];
+  const jobs: (AgentTurn | AgentCommand)[] = [];
   let inbox: InboxItem[] = [];
   const hostState = {
     client: client as unknown as JcodeClient, sessionId: SESSION, initialized: true, stopping: false, reconnecting: false,
@@ -74,7 +92,8 @@ function seat() {
     fallbackDelayMs: 60_000, fallbackRunning: false,
   } as unknown as HostTurnState;
   let startTurn: (turn: AgentTurn) => Promise<void> = async () => { throw new Error("not bound"); };
-  const dispatcher = jcodeCommands(hostState, (turn) => startTurn(turn));
+  let released: () => void = () => {};
+  const dispatcher = jcodeCommands(hostState, (turn) => startTurn(turn), () => released());
   const agent = {
     get queuedCommands() { return jobs.length; },
     // connector-core's lane records a CommandRefused as refused and any other failure as unknown.
@@ -82,7 +101,8 @@ function seat() {
       const job = jobs.shift();
       if (!job) return "empty";
       try {
-        await dispatcher.turn!(job);
+        if ("name" in job) await dispatcher.dispatch(job);
+        else await dispatcher.turn!(job);
         outcomes.push("started");
       } catch (e) {
         outcomes.push(e instanceof CommandRefused ? `refused ${e.code}: ${e.message}` : `unknown: ${(e as Error).message}`);
@@ -113,7 +133,7 @@ function seat() {
   });
   const refuseCall = () => { throw new Error("not reached in this smoke"); };
   const deps = {
-    agent, events: undefined, deltaStream: new JcodeDeltaStream(),
+    agent, events: eventsOn ? { settled: () => tick(5) } : undefined, deltaStream: new JcodeDeltaStream(),
     closeEventRun: (error?: Error) => { closes.push(error ? `error: ${error.message}` : "finished"); }, ensureEventsBound: async () => {},
     unansweredSteers: new Set(), releaseUnansweredSteers: () => {}, oweAcceptanceDebt: () => {},
     withExclusiveDispatch: (operation: () => Promise<unknown>) => operation(), onceAccepted,
@@ -125,8 +145,10 @@ function seat() {
   } as unknown as HostTurnDeps;
   const turns = createHostTurns(hostState, deps);
   startTurn = turns.runOwnerTurn;
+  // As the host binds it: a switch that released the session drives what waited for it.
+  released = () => { if (!hostState.driving && !hostState.turnActive) void turns.drive(); };
   turns.watchClient(client as unknown as JcodeClient);
-  const queue = (turn: AgentTurn) => jobs.push(turn);
+  const queue = (job: AgentTurn | AgentCommand) => jobs.push(job);
   const dm = (text: string) => inbox.push({ id: text, recvKey: text, ts: Date.now(), fromId: "u_peer.peer", fromName: "peer", kind: "dm", mentionsMe: false, historical: false, text } as InboxItem);
   const stop = () => { hostState.stopping = true; };
   const frame = (ev: string, extra: Record<string, unknown> = {}) => client.emit(ev === "error" ? "harness_error" : ev, { ev, session_id: SESSION, ...extra });
@@ -280,6 +302,82 @@ console.log("Jcode usage");
   check("on OpenAI, the input alone is the context", JSON.stringify(await usage()) === JSON.stringify({ context: { used: 400, size: 400_000 } }), await usage());
   emit("token_usage", { input: 1, output: 1, effective_budget: 9 }, "session_other");
   check("another session's call is not this seat's", (await usage()).context?.used === 400, await usage());
+  s.stop();
+}
+
+for (const eventsOn of [false, true]) {
+  console.log(`a model switch holds turns out until Jcode answers it, events ${eventsOn ? "on" : "off"}`);
+  const s = seat(eventsOn);
+  const switching = s.dispatcher.setModel!("gpt-7", undefined);
+  await tick();
+  check("the switch is sent to Jcode", s.client.switches.length === 1);
+  s.dm("peer asks during the switch");
+  // A drive that started a turn would not settle until the turn ended.
+  void s.drive();
+  await tick();
+  check("inbox traffic that arrives while Jcode has not answered the switch starts no turn", s.client.sent.length === 0, s.client.sent.map((x) => x.content));
+  check("a second switch while the first is unanswered is refused",
+    await s.dispatcher.setModel!("gpt-8", undefined).then(() => "took", (e) => (e instanceof CommandRefused ? e.code : String(e))) === "failed-precondition");
+  s.client.switches[0]!.release();
+  const switched = await switching;
+  check("the switch answers with the model Jcode runs", switched.model === "gpt-7", switched);
+  await tick();
+  check("once Jcode answers, the inbox waiting behind it goes in a turn", s.client.sent.length === 1 && s.client.sent[0]!.content.includes("peer asks during the switch"),
+    s.client.sent.map((x) => x.content));
+  s.client.sent[0]?.finish();
+  await tick();
+  s.stop();
+}
+
+{
+  console.log("a drive already waiting on events when a switch starts does not start a turn");
+  const s = seat(true);
+  s.dm("peer asks before the switch");
+  void s.drive();
+  const switching = s.dispatcher.setModel!("gpt-7", undefined);
+  await tick();
+  check("the drive that passed its first check before the switch starts no turn", s.client.sent.length === 0 && s.client.switches.length === 1, s.client.sent.map((x) => x.content));
+  s.client.switches[0]!.release();
+  await switching;
+  await tick();
+  check("the waiting inbox goes in a turn once the switch is answered", s.client.sent.length === 1, s.client.sent.map((x) => x.content));
+  s.client.sent[0]?.finish();
+  await tick();
+  s.stop();
+}
+
+console.log("a model switch Jcode refuses releases the session");
+{
+  const s = seat();
+  s.client.setModel = async () => { throw new HarnessError("invalid_request", "unknown model gpt-0"); };
+  const refused = await s.dispatcher.setModel!("gpt-0", undefined).then(() => "took", (e) => (e instanceof CommandRefused ? e.code : String(e)));
+  check("Jcode's refusal is the switch's refusal, and the session is free again", refused === "failed-precondition" && !s.hostState.driving, { refused, driving: s.hostState.driving });
+  s.dm("peer asks after the refusal");
+  void s.drive();
+  await tick();
+  check("the next drive starts a turn", s.client.sent.length === 1, s.client.sent.map((x) => x.content));
+  s.client.sent[0]?.finish();
+  await tick();
+  s.stop();
+}
+
+for (const eventsOn of [false, true]) {
+  console.log(`a native command holds turns out until Jcode answers it, events ${eventsOn ? "on" : "off"}`);
+  const s = seat(eventsOn);
+  s.queue({ target: "command", name: "compact", args: "" });
+  s.dm("peer asks during the compact");
+  // Two drives at once, as the host's wake and command listeners both start one.
+  void s.drive();
+  void s.drive();
+  await tick();
+  check("the compact is sent to Jcode", s.client.compacts.length === 1);
+  check("while Jcode has not answered the compact, no drive starts a turn", s.client.sent.length === 0, s.client.sent.map((x) => x.content));
+  s.client.compacts[0]!();
+  await tick();
+  check("once Jcode answers it, the inbox waiting behind it goes in one turn", s.client.sent.length === 1 && s.client.sent[0]!.content.includes("peer asks during the compact"),
+    s.client.sent.map((x) => x.content));
+  s.client.sent[0]?.finish();
+  await tick();
   s.stop();
 }
 
