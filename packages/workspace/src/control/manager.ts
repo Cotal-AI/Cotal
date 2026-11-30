@@ -800,10 +800,7 @@ async function askManagerScatterEp(
     if (!Array.isArray(frozen)) return frozen;
     pinnedIds = frozen;
   } catch (e) {
-    const { error, code, unanswered } = epRailFailure(client, e);
-    if (roster && freezing && e instanceof EpEnvelopeError && e.code === "failed-precondition" && e.cause instanceof TimeoutError)
-      return { ok: false, error: error ?? e.message, code: e.code, preSubmitRefusal: true, targetRefusal: "TARGET_UNAVAILABLE" };
-    return { ok: false, error: error ?? "error", ...(code === undefined ? {} : { code }), ...(unanswered ? { unanswered } : {}), ...(freezing && noLiveInstances(e) ? { noLiveManager: true as const } : {}) };
+    return managerScatterFailure(client, e, roster, freezing);
   }
 
   // ---- the LOCAL pinned re-mint, decided by {@link scatterProbeMaterial} rather than inline.
@@ -835,9 +832,19 @@ async function askManagerScatterEp(
   try {
     return await connect(server, probeAuth, (nc) => gatherManagerRead(nc, space, mapped.command, caller, probed, timeoutMs, reportHosts));
   } catch (e) {
-    const { error, code, unanswered } = epRailFailure(client, e);
-    return { ok: false, error: error ?? "error", ...(code === undefined ? {} : { code }), ...(unanswered ? { unanswered } : {}) };
+    return managerScatterFailure(client, e, roster);
   }
+}
+
+function managerScatterFailure(client: ControlClient, e: unknown, roster: boolean, freezing = false): Extract<ScatterReply, { ok: false }> {
+  const { error, code, unanswered } = epRailFailure(client, e);
+  // Both pre-submit registry reads keep the transport timeout as their cause. The post-gather
+  // reconcile uses a separate marked error and does not carry this cause.
+  if (roster && e instanceof EpEnvelopeError && e.code === "failed-precondition" && e.cause instanceof TimeoutError)
+    return { ok: false, error: error ?? e.message, code: e.code, preSubmitRefusal: true, targetRefusal: "TARGET_UNAVAILABLE" };
+  // The roster's second freeze can also establish that the live registration set is empty.
+  const noLiveManager = (freezing || roster) && noLiveInstances(e);
+  return { ok: false, error: error ?? "error", ...(code === undefined ? {} : { code }), ...(unanswered ? { unanswered } : {}), ...(noLiveManager ? { noLiveManager: true as const } : {}) };
 }
 
 /** Resolve and read the class using the connection that holds this caller's permissions. */

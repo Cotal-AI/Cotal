@@ -38,18 +38,21 @@ export function releaseUrl(version: string): string {
   return `${repository}/releases/tag/v${version}`;
 }
 
-/** Asset names match the desktop release workflow. Availability still requires release evidence. */
-export function installerName(version: string, platform: string, arch: string): string | undefined {
+/** Asset names match the desktop release workflow. Availability still requires release evidence.
+ *  On Linux the package format comes from the marker its own package carries, read once at startup; when there
+ *  is no marker, no file is guessed and the release page is offered instead. */
+export function installerName(version: string, platform: string, arch: string, linuxPackage?: "deb" | "rpm"): string | undefined {
   releaseUrl(version);
   if (platform === "darwin" && (arch === "arm64" || arch === "x64")) return `Cotal_${version}_${arch === "arm64" ? "aarch64" : "x64"}.dmg`;
   if (platform === "win32" && arch === "x64") return `Cotal_${version}_x64-setup.exe`;
-  if (platform === "linux" && arch === "x64") return `Cotal_${version}_amd64.deb`;
+  if (platform === "linux" && arch === "x64" && linuxPackage === "deb") return `Cotal_${version}_amd64.deb`;
+  if (platform === "linux" && arch === "x64" && linuxPackage === "rpm") return `Cotal-${version}-1.x86_64.rpm`;
   return undefined;
 }
 
-export function installerLink(version: string, platform: string, arch: string, assets: readonly { name: string; url: string }[]): { url: string; label: string; available: boolean } {
+export function installerLink(version: string, platform: string, arch: string, assets: readonly { name: string; url: string }[], linuxPackage?: "deb" | "rpm"): { url: string; label: string; available: boolean } {
   const page = releaseUrl(version);
-  const name = installerName(version, platform, arch);
+  const name = installerName(version, platform, arch, linuxPackage);
   const asset = assets.find(item => item.name === name && item.url === `${repository}/releases/download/v${version}/${name}`);
   return asset ? { url: asset.url, label: "Download update", available: true } : { url: page, label: "Open release page", available: false };
 }
@@ -63,6 +66,16 @@ export function updatePolicy(channel: UpdateStatus["channel"], platform: string,
   if (channel === "desktop") return { label: "Notify me about updates", description: "Cotal tells you here when a new version is out. Installing it updates the app and its background service." };
   if (channel === "npm" && platform === "linux") return { label: "Install updates automatically", description: "The background service updates itself for Linux npm installs. This does not replace a desktop app bundle." };
   return { label: "Notify me about updates", description: "Automatic installation is unavailable for this installation. Install a new version yourself." };
+}
+
+/** The Linux Updates row, from the app's own feed read. The failure, when there is one, sits in the
+ *  row and replaces the last-check time, so it is next to Check now and never at the bottom of the page. */
+export function linuxUpdateRow(release: { version?: string; failure?: string; checkedAt: number } | undefined, current: string, now = new Date()): { summary: string; lastCheck: string; available?: string } {
+  if (!release) return { summary: `Version ${current}`, lastCheck: "Not checked yet" };
+  if (release.failure) return { summary: "The update check failed.", lastCheck: release.failure };
+  const lastCheck = lastChecked(new Date(release.checkedAt).toISOString(), now);
+  if (release.version && newerVersion(release.version, current)) return { summary: `Version ${release.version} is available.`, lastCheck, available: release.version };
+  return { summary: "You are up to date.", lastCheck };
 }
 
 export function updateSummary(status: UpdateStatus | undefined, current: string): string {

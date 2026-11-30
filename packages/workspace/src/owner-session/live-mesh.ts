@@ -11,6 +11,7 @@ import {
   AGENT_ENDPOINT,
   AGENT_LABEL_META_KEY,
   AGUI_FRAME_KIND,
+  AGUI_EVENT_TYPE,
   chatSubject,
   DEV_OWNER,
   EVENT_CHANNEL_PREFIX,
@@ -216,23 +217,43 @@ function listFailure(reply: ManagerReply, what: string): Error {
   return reply.code === "permission-denied" ? new LaunchListsRefused(`${what}: ${reply.error ?? "permission denied"}`) : failure(reply, what);
 }
 
+const filled = (v: unknown): v is string => typeof v === "string" && v.length > 0;
+
+/** The event types the payload rail carries, and the only ones the event channel withholds (SPEC
+ *  13.19). */
+const PAYLOAD_EVENT_TYPES: ReadonlySet<string> = new Set([AGUI_EVENT_TYPE.TOOL_CALL_ARGS, AGUI_EVENT_TYPE.TOOL_CALL_RESULT]);
+
+/** Whether an event belongs on `plane`: a payload event on the payload rail, any other on the event
+ *  channel. */
+const onRail = (type: string, plane: SeatFrame["plane"]): boolean => PAYLOAD_EVENT_TYPES.has(type) === (plane === "payloads");
+
 /** The frame a message carries, or undefined when it carries none. Only the agent publishes on
- *  its own event channel and payload rail, so a frame from any other sender is none. A payload
- *  frame's envelope names the event channel it belongs to. */
+ *  its own event channel and payload rail where the broker polices senders (an open broker does
+ *  not, SPEC 13.19), so a frame from any other sender is none. A payload frame's envelope names the
+ *  event channel it belongs to. A frame the agent's emitter could not have written is none too: its
+ *  thread, run and epoch are non-empty strings and its seq a non-negative integer. The payload
+ *  rail's parts reach here unread, so any shape is none, never a throw.
+ *
+ *  Each rail carries its own events: the payload rail only `TOOL_CALL_ARGS` and `TOOL_CALL_RESULT`,
+ *  and the event channel never those two. An event on the wrong rail is dropped; the frame keeps
+ *  its place in the sequence. */
 export function frameOf(msg: CotalMessage, plane: SeatFrame["plane"] = "events"): SeatFrame | undefined {
   const seat = msg.channel === undefined ? null : eventChannelPrincipal(msg.channel);
   if (!seat || msg.from?.id !== principalKey(seat.owner, seat.actor).key) return undefined;
-  const part = (msg.parts as readonly Record<string, unknown>[]).find((p) => p.kind === AGUI_FRAME_KIND);
-  if (!part || typeof part.runId !== "string" || typeof part.threadId !== "string" || typeof part.seq !== "number" || !Array.isArray(part.events)) return undefined;
+  const parts: unknown = msg.parts;
+  if (!Array.isArray(parts)) return undefined;
+  const part = parts.find((p): p is Record<string, unknown> => typeof p === "object" && p !== null && (p as { kind?: unknown }).kind === AGUI_FRAME_KIND);
+  if (!part || !filled(part.runId) || !filled(part.threadId) || !filled(part.epoch) || !Number.isSafeInteger(part.seq) || (part.seq as number) < 0 || !Array.isArray(part.events)) return undefined;
+  const events = (part.events as unknown[]).filter((e): e is AguiEventLike => typeof e === "object" && e !== null && typeof (e as { type?: unknown }).type === "string" && onRail((e as { type: string }).type, plane));
   return {
     plane,
     owner: seat.owner,
     actor: seat.actor,
     threadId: part.threadId,
     runId: part.runId,
-    epoch: typeof part.epoch === "string" ? part.epoch : "",
-    seq: part.seq,
-    events: (part.events as unknown[]).filter((e): e is AguiEventLike => typeof e === "object" && e !== null && typeof (e as { type?: unknown }).type === "string"),
+    epoch: part.epoch,
+    seq: part.seq as number,
+    events,
     ts: msg.ts,
   };
 }
@@ -693,12 +714,15 @@ function spaceReads(c: Connected): Pick<Mesh, "followFrames" | "frameHistory" | 
         ),
       ]);
       // A payload frame shares its event frame's epoch and seq, and goes right before it. One whose
-      // event frame the space has dropped belongs to no call the thread shows.
+      // event frame the space has dropped belongs to no call the thread shows, and one that names
+      // another thread or run than the event frame at its slot is not that frame's companion
+      // (SPEC 13.19): it is left out, not placed in the transcript.
       const key = (f: SeatFrame) => `${f.epoch}:${f.seq}`;
       const before = new Map<string, SeatFrame[]>();
       if ("payloadRows" in payloads)
         for (const f of payloads.payloadRows.map((m) => frameOf(m, "payloads"))) if (f) before.set(key(f), [...(before.get(key(f)) ?? []), f]);
-      const frames = rows.map((m) => frameOf(m)).filter((f): f is SeatFrame => f !== undefined).flatMap((f) => [...(before.get(key(f)) ?? []), f]);
+      const frames = rows.map((m) => frameOf(m)).filter((f): f is SeatFrame => f !== undefined)
+        .flatMap((f) => [...(before.get(key(f)) ?? []).filter((p) => p.threadId === f.threadId && p.runId === f.runId), f]);
       return "unread" in payloads ? { frames, payloadsUnread: payloads.unread } : { frames };
     },
 

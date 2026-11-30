@@ -59,6 +59,14 @@ registry.provide({ provides: [{ kind: "registry-service", name: "builtin" }], lo
 registry.provide({ provides: commands("__service-unit"), load: () => import("@cotal-ai/cli/service-unit") });
 registry.provide({ provides: commands("daemon"), load: importing("daemon", "auth") });
 registry.provide({ provides: commands("mcp"), load: importing("mcp") });
+// `cotal run` is a client of a manager. It needs the workflow surface and the auth provider a
+// user-auth mesh exchanges through. The auth package barrel also loads login, the callout host, and
+// the service adapter. A status read that walks those cannot answer inside the caller's deadline
+// while the authority is restarting. `r` is the same command.
+registry.provide({ provides: commands("run", "r"), load: async () => {
+  await surfaces.runtime();
+  await import("@cotal-ai/auth/provider");
+} });
 
 // The dispatch module reads the command word as `runCli` will, and loads no command. A word a
 // provider declares imports that provider's surfaces; any other word imports them all.
@@ -88,6 +96,7 @@ await runCli(registry, argv, {
     if (word !== undefined && registry.provides("command", word)) await registry.load("command", word);
     else await importing(...(Object.keys(surfaces) as Surface[]))();
     if (word === "update") await import("./daemon/update-entry.js");
+    if (word === "logout" && !help) await import("./daemon/logout-entry.js");
     // `cotal status` and `cotal setup` name an application the background service cannot see only
     // when its cached report says so and `cotal daemon setup` can refresh this installation.
     // The first status-watch frame is that cache. Anything else leaves the note empty.

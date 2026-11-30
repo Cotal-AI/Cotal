@@ -62,6 +62,7 @@
  * and --account-hosted (without service endpoints).
  * Account startup intent: --hosting-only --account-only --account-restart-repro, optionally
  * --account-hosted. Uses power cuts, a held initial account reply, and offline/legacy controls.
+ * Closed account proposal: --hosting-only --account-only --account-closed-proposal.
  * Direct per-space withdrawal: --hosting-only --account-only --account-unsupported
  * --direct-disconnect-repro. Checks live-seat retirement and cleanup refusals cannot retain the
  * machine connection. Add --direct-disconnect-intent-repro to check failed intent removal.
@@ -102,19 +103,20 @@ import { Transform } from "node:stream";
 import { peerCredentials } from "@cotal-ai/seat";
 import { connect as connectNats } from "@nats-io/transport-node";
 import {
-  CotalEndpoint, EpEnvelopeError, SERVICE_AUTHORITY_MAX_BYTES, VOID_SCHEMA, compileContract, epCall, unansweredRequest, composeSpaceAuth, createBrokerAuth, createSpaceAccountAuth, isReachable, mintCreds, mintLifecycleUid, mkSecretDir, newIdentity, serverConfig, setupSpaceStreams,
+  CotalEndpoint, EpEnvelopeError, SERVICE_AUTHORITY_MAX_BYTES, VOID_SCHEMA, compileContract, epAuthBucket, epCall, unansweredRequest, composeSpaceAuth, createBrokerAuth, createSpaceAccountAuth, isReachable, mintCreds, mintLifecycleUid, mkSecretDir, newIdentity, serverConfig, setupSpaceStreams,
   standaloneConnectOpts, issuedUserCaller, resolveService, invokeCommand,
   writeSecretFileAtomic, mintMembershipObserverCreds, mintConnectionEvictorCreds, type SecretStore,
 } from "@cotal-ai/core";
 import {
   deleteIdpSession, deriveOwnerForIdpSubject, ensureCalloutAuth, ensureIssuer, ensureOwnerSecret, ensurePinnedIdp, grantActor, loadIdpSession, loadOwnerSecret, saveIdpSession,
-  saveServiceKeys, startAuthService, cotalAuthProvider, mintServiceCallerPayloadObserverCreds, type AuthServiceHandle,
+  saveServiceKeys, startAuthService, cotalAuthProvider, mintServiceCallerPayloadObserverCreds, openSessionAuthStore, type AuthServiceHandle,
 } from "@cotal-ai/auth";
 import { claimGlobalNpmUpdateLock, connectionEvictorCredsKey, deliveryCredsKey, membershipObserverCredsKey, membershipRwCredsKey, findMesh, meshFile, readUpdateRecovery, removeMesh, recordMesh, resolveControlTarget, spaceSegment, userAuthStateDir, workspaceSecretStore, type MeshEntry } from "@cotal-ai/workspace";
 import { askManager } from "@cotal-ai/workspace/control";
 import { startDeliveryService } from "@cotal-ai/delivery";
 import { freePort, killAndAwaitExit, skipSuite, teardownOnSignal, SMOKE_BROKER_TOKEN } from "@cotal-ai/smoke-kit";
 import { openLifecycleRegistry, readLifecycleHeadForOperation } from "../../implementations/auth/src/lifecycle-registry.js";
+import { openAuthorityClient } from "../../implementations/auth/src/authority-client.js";
 import { daemonPaths, daemonPathsFor } from "../daemon/endpoint.js";
 import { exchangeDesktopRequest } from "../daemon/desktop.js";
 import { processBirth } from "../daemon/lifetime.js";
@@ -122,7 +124,7 @@ import { managerCleanupFile, writeManagerCleanup } from "../daemon/manager-clean
 import { daemonConnectIntentFile } from "../daemon/service.js";
 import { runSetup } from "../daemon/setup.js";
 import { serveDaemon } from "../daemon/server.js";
-import { unitReceiptFile } from "../daemon/install.js";
+import { personStopped, unitReceiptFile } from "../daemon/install.js";
 
 if (process.platform !== "linux") skipSuite(`daemon-service-connect smoke: Linux only; skipped on ${process.platform}`);
 const scratchParent = process.env.COTAL_DAEMON_SMOKE_TMP ?? tmpdir();
@@ -365,6 +367,8 @@ let accountHangs = 0;
 let accountGetGate: (() => Promise<void>) | undefined;
 let catalog: unknown;
 const accountTargets = new Map<string, string>();
+const closedProposal = process.argv.includes("--account-closed-proposal");
+const accountRegisters: { requestId: string; status: number; proposalId?: string; reason?: string }[] = [];
 let catalogSpace: string | undefined;
 let catalogTarget: string | undefined;
 let deregisterMode: "unsupported" | "unknown" | undefined;
@@ -374,6 +378,7 @@ const jwtsIssued: string[] = [];
 let idpRevoked = false;
 let signOutRequests = 0;
 let signOutSuccesses = 0;
+let signOutHttp = 200;
 let idpJwtTtl = deferredActivationRepro || manualAdmissionRace ? 900 : 120;
 let tokenFailure: "unreachable" | "unusable" | undefined;
 let recoverOnApproval = false;
@@ -400,6 +405,7 @@ const idp = createHttpServer(async (req: IncomingMessage, res: ServerResponse) =
     signOutRequests++;
     if (req.method !== "POST") { res.writeHead(405); res.end("{}"); return; }
     if (req.headers.authorization !== `Bearer ${SESSION}`) { res.writeHead(401); res.end("{}"); return; }
+    if (signOutHttp !== 200) { res.writeHead(signOutHttp); res.end("{}"); return; }
     idpRevoked = true;
     signOutSuccesses++;
     res.end("{}"); return;
@@ -502,6 +508,13 @@ const idp = createHttpServer(async (req: IncomingMessage, res: ServerResponse) =
     }
     if (Buffer.concat(chunks).toString().includes('"renewStandingBundle"')) standingRenewals++;
     const answer = await fetch(`${catalogTarget}${req.url.slice(`/space/${catalogSpace}`.length)}`, { method: req.method, headers: { "content-type": "application/json" }, ...(chunks.length ? { body: Buffer.concat(chunks) } : {}) });
+    if (closedProposal && req.method === "POST" && req.url.endsWith("/service-endpoint-authority")) {
+      const { request } = JSON.parse(Buffer.concat(chunks).toString());
+      if (request?.operation === "register") {
+        const { proposalId, reason } = await answer.clone().json() as { proposalId?: string; reason?: string };
+        accountRegisters.push({ requestId: request.requestId, status: answer.status, proposalId, reason });
+      }
+    }
     res.writeHead(answer.status);
     return void res.end(Buffer.from(await answer.arrayBuffer()));
   }
@@ -1047,6 +1060,7 @@ try {
         input: { proposalId: pid, expectedProposalRevision: p.record?.revision ?? 0, expectedNameRevision: 0, decision: "refuse", callerCeiling: [] } } as never);
       const r = await connectS(DENY);
       check("C4 refused", stateOf(r) === "refused", r);
+      check("C4 status keeps the owner's refusal reason", resultOf(await statusS(DENY)).reason === "proposal-refused");
       const off = await connectS(OFF);
       check("C4 a space without service endpoints is not connected", stateOf(off) !== "connected" && stateOf(off) !== undefined, off);
     });
@@ -1096,17 +1110,39 @@ try {
         assert.equal((await cli(["service-disconnect", "--space", ON])).status, 0, "repeat cleanup is idempotent");
         assert.equal((await cli(["service-connect", "--space", ON])).doc?.error?.cause?.code, "NOT_REQUESTED");
 
-        const logout = spawn(process.execPath, [join(repo, "bin/dist/cotal.js"), "logout", "--idp", idpUrl, "--local", "--plain"], {
-          cwd: root, env: { ...process.env, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1" }, stdio: ["ignore", "pipe", "pipe"],
-        });
-        let out = "", err = "";
-        logout.stdout.on("data", b => out += String(b)); logout.stderr.on("data", b => err += String(b));
-        assert.equal(await new Promise(resolve => logout.once("exit", resolve)), 0, err);
-        frames.push(out, err);
-        assert.match(out, /own service proof/); assert.match(out, /service-disconnect/); assert.match(out, /dashboard/);
-        assert.equal(stateOf(await statusS(DENY)), "connected", "logout does not end the existing service");
-        const signedOutDisconnect = await cli(["service-disconnect", "--space", ON]);
-        assert.equal(signedOutDisconnect.status, 0, "local credential retirement must work after logout");
+        try {
+          const logout = spawn(process.execPath, [join(repo, "bin/dist/cotal.js"), "logout", "--idp", idpUrl, "--local", "--plain"], {
+            cwd: root, env: { ...process.env, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1" }, stdio: ["ignore", "pipe", "pipe"],
+          });
+          let out = "", err = "", timedOut = false;
+          const timer = setTimeout(() => { timedOut = true; logout.kill("SIGKILL"); }, 30_000);
+          logout.stdout.on("data", b => out += String(b)); logout.stderr.on("data", b => err += String(b));
+          const exitCode = await new Promise<number | null>((resolve, reject) => {
+            logout.once("error", error => { clearTimeout(timer); reject(error); });
+            logout.once("exit", code => { clearTimeout(timer); if (timedOut) reject(new Error("C5r logout timed out")); else resolve(code); });
+          });
+          assert.equal(exitCode, 0, err);
+          frames.push(out, err);
+          assert.match(out, /Signed out on this computer/);
+          assert.match(out, new RegExp(`Spaces disconnected:\\s+${DENY}`));
+          assert.match(out, /Sign in again to use this computer from your spaces\./);
+          assert.equal(stateOf(await statusS(DENY)), "not-requested", "logout disconnects the account's connected service");
+          assert.equal(existsSync(peerStore), false, "logout retires the disconnected space's service credentials");
+          const signedOutDisconnect = await cli(["service-disconnect", "--space", ON]);
+          assert.equal(signedOutDisconnect.status, 0, "local credential retirement must work after logout");
+        } finally {
+          try { saveIdpSession(home, idpUrl, { token: SESSION, expiresAt: Math.floor(Date.now() / 1000) + 3600, sub: "machine-owner" }); } catch {}
+          try { rmSync(join(home, "daemon", "signed-out-account.json"), { force: true }); } catch {}
+          if (foreground?.exitCode === null) {
+            try {
+              if (stateOf(await statusS(DENY)) !== "connected") {
+                await approve(denyHost, DENY, otherOwner);
+                await connectS(DENY);
+              }
+            } catch {}
+          }
+        }
+        assert.equal(stateOf(await statusS(DENY)), "connected");
         await killAndAwaitExit(foreground, "SIGTERM"); foreground = undefined;
 
         // Every native operation is a recorder, never the host's service manager.
@@ -1598,17 +1634,19 @@ try {
       check("C12 the registered command still answers after credential renewals", reply.reply.ok && reply.reply.data === null && reply.responder.instanceId === identityOf(ON)!.instanceId);
     });
 
-    await cell("C12b real socket logout leaves the connected service answering", async () => {
+    await cell("C12b real socket logout disconnects the service and clears registration on the same instance", async () => {
       const session = loadIdpSession(home, idpUrl);
-      if (!session) throw new Error("logout continuity control requires a cached session");
+      if (!session) throw new Error("logout control requires a cached session");
       const wasRevoked = idpRevoked;
       const requests = signOutRequests, successes = signOutSuccesses;
       check("C12b service is connected before logout", stateOf(await connectS(ON)) === "connected");
       const instanceId = identityOf(ON)!.instanceId;
+      const before = resultOf(await askLogged({ op: "status" }));
       // Obtain the independent caller's proof before revoking the machine's login.
       const response = await fetch(`${idpUrl}/token`, { headers: { authorization: `Bearer ${SESSION}` } });
       if (!response.ok) throw new Error("fixture IdP refused the independent caller proof");
       const proof = (await response.json() as { token: string }).token;
+      let restoredOn = false;
       try {
         const logout = await askLogged({ op: "logout", idp: idpUrl });
         const result = resultOf(logout);
@@ -1616,13 +1654,31 @@ try {
         check("C12b explicit sign-out route receives and completes exactly one request", signOutRequests === requests + 1 && signOutSuccesses === successes + 1 && idpRevoked);
         check("C12b socket logout removes the cached session", loadIdpSession(home, idpUrl) === undefined);
         check("C12b socket logout result exposes no session or caller proof", !JSON.stringify(logout).includes(SESSION) && !JSON.stringify(logout).includes(proof));
-        check("C12b connected status survives logout on the same instance", stateOf(await statusS(ON)) === "connected" && identityOf(ON)?.instanceId === instanceId);
-        const reply = await probeMachine(undefined, proof);
-        check("C12b registered command answers after logout on the same instance", reply.reply.ok && reply.reply.data === null && reply.responder.instanceId === instanceId);
+        let unanswered = false;
+        try { await probeMachine({ instanceId, epoch: 1 }, proof); } catch (e) { unanswered = unansweredRequest(e); }
+        check("C12b socket logout disconnects the service and stops its responder", Array.isArray(result.disconnectedSpaces) && result.disconnectedSpaces.includes(ON) && unanswered && !existsSync(intentFile(ON)) && !existsSync(join(daemonDir, spaceSegment(ON), "service-store")), { disconnectedSpaces: result.disconnectedSpaces, unanswered });
+        check("C12b socket logout removes the registration", stateOf(await statusS(ON)) === "not-requested" && identityOf(ON) === undefined && regRecord(ON) === undefined);
+        const after = resultOf(await askLogged({ op: "status" }));
+        check("C12b the same instance answers status as signed-out", after.pid === before.pid && after.startedAt === before.startedAt && after.account?.mode === "signed-out" && after.account?.idpUrl === idpUrl && after.account?.sub === undefined && Array.isArray(after.account?.accounts) && after.account.accounts.length === 0, { before: before.account, after: after.account });
       } finally {
         idpRevoked = wasRevoked;
-        saveIdpSession(home, idpUrl, session);
+        try { saveIdpSession(home, idpUrl, session); } catch {}
+        try { rmSync(join(home, "daemon", "signed-out-account.json"), { force: true }); } catch {}
+        try { restoredOn = stateOf(await connectS(ON)) === "connected"; } catch {}
+        try {
+          if (regRecord(DENY) === undefined) {
+            const denyReg = await ask(paths.socket, { op: "register", space: DENY });
+            const denyPid = denyReg.ok ? resultOf(denyReg).proposalId as string | undefined : undefined;
+            if (typeof denyPid === "string") {
+              const denyOwner = deriveOwnerForIdpSubject((await loadOwnerSecret(ctx[2]!.store, DENY))!, idpOrigin, "machine-owner");
+              const denyProp = await denyHost({ v: 1, kind: "service-endpoint-host", requestId: rid(), operation: "proposal-read", input: { proposalId: denyPid }, granter: operator } as never) as { record?: { revision: number } };
+              await denyHost({ v: 1, kind: "service-endpoint-host", requestId: rid(), operation: "decide", granter: { kind: "owner", owner: denyOwner },
+                input: { proposalId: denyPid, expectedProposalRevision: denyProp.record?.revision ?? 0, expectedNameRevision: 0, decision: "refuse", callerCeiling: [] } } as never);
+            }
+          }
+        } catch {}
       }
+      assert.equal(restoredOn, true, "C12b restored ON connected for subsequent cells");
     });
 
     await cell("C7 outage: not connected while the door is gone, connected again after", async () => {
@@ -2526,6 +2582,10 @@ process.stdin.once('data', () => {
         writeFileSync(pathReceipt, JSON.stringify({ ...receipt, unitSha256: createHash("sha256").update(bytes).digest("hex") }));
       }
       if (pathRecovery) {
+        // The retained Manager's account read fails persistently. Setup still has the caller's PATH
+        // and must try the existing native PATH repair when a new executable appears there.
+        for (const profile of [".bash_profile", ".bashrc", ".zprofile", ".zshrc", ".profile"])
+          writeFileSync(join(home, profile), "exit 42\n", { mode: 0o600 });
         writeFileSync(join(oldBin, "old-application"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
         const source = readFileSync(join(pkg, "index.js"), "utf8");
         writeFileSync(join(pkg, "index.js"), source.replace('requires:["node"]', 'requires:["cotal-owned-first-app"]') + "\n" + source.slice(source.indexOf("registry.register")).replace('name:"daemon-smoke"', 'name:"daemon-second"').replace('requires:["node"]', 'requires:["cotal-owned-second-app"]'));
@@ -3089,11 +3149,342 @@ process.stdin.once('data', () => {
           const stopStatusPoll = retiredAppRuntime ? pollStartupStatus(paths.socket) : undefined;
           try {
             accountDesired = true;
-            await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.lastRefusal === undefined && r.machineService === (hostedShape ? undefined : "approval-pending")), "A0 desired space is launch-ready and reports an unapproved machine service apart");
+            const pending = await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.lastRefusal === undefined && r.machineService === (hostedShape ? undefined : "approval-pending")), "A0 desired space is launch-ready and reports an unapproved machine service apart");
+            if (closedProposal) {
+              const { requestId, proposalId } = accountRegisters.at(-1)!;
+              assert.ok(proposalId);
+              const bucket = epAuthBucket(ON), proposalKey = `svcprop.${proposalId}`;
+              const writer = await openAuthorityClient({ server: servers, space: ON, dataAccount: { pub: ctx[0]!.auth.account.pub, signingSeed: ctx[0]!.auth.account.signingSeed! },
+                label: "daemon smoke proposal expiry", grants: id => ({ publish: ["$JS.API.INFO", `$JS.API.STREAM.INFO.KV_${bucket}`, `$JS.API.STREAM.MSG.GET.KV_${bucket}`, `$KV.${bucket}.${proposalKey}`, `$KV.${bucket}.svccap.space`], subscribe: [`_INBOX_${id}.>`] }), log: () => {} });
+              try {
+                const { kv } = await openSessionAuthStore(writer.nc, ON);
+                const proposal = (await kv.get(proposalKey))!, capacity = (await kv.get("svccap.space"))!;
+                const expiresAtMs = Date.now() - 2_000;
+                const cap = JSON.parse(capacity.string()) as { pending: { proposalId: string }[] };
+                await kv.update(proposalKey, JSON.stringify({ ...JSON.parse(proposal.string()), expiresAtMs }), proposal.revision);
+                await kv.update("svccap.space", JSON.stringify({ ...cap, pending: cap.pending.map(row => row.proposalId === proposalId ? { ...row, expiresAtMs } : row) }), capacity.revision);
+              } finally { await writer.close(); }
+              await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.machineService === "refused"), "closed proposal becomes refused");
+              const firstDenial = accountRegisters.length, poll = accountPolls, started = Date.now();
+              assert.deepEqual(accountRegisters.at(-1), { requestId, status: 409, proposalId: undefined, reason: "proposal-expired" });
+              while (Date.now() - started < 50_000 && (Date.now() - started < 35_000 || accountPolls < poll + 7)) await sleep(250);
+              assert.ok(accountPolls >= poll + 7, "account polls continued past the registration backoff");
+              const json = await cli("status");
+              const service = await cli("service-status", "--space", ON);
+              const row = json.doc.result?.account?.spaces?.find((r: any) => r.space === ON);
+              console.log("  closed proposal observation", JSON.stringify({ firstDenial, accountPolls: accountPolls - poll, registers: accountRegisters, row, service: { state: service.doc.result?.state, reason: service.doc.result?.reason } }));
+              assert.equal(accountRegisters.length, firstDenial, "later account polls must not replay the closed proposal");
+              check("account row preserves the authority reason without losing launch readiness", json.code === 0 && row?.observed === "connected" && row.machineService === "refused" && row.lastRefusal === "proposal-expired", row);
+              check("service status preserves the authority reason and keeps the same answering Manager", service.code === 0 && service.doc.result?.state === "refused" && service.doc.result.reason === "proposal-expired" && service.doc.result.manager?.state === "answering" && service.doc.result.manager.pid === pending.managers?.find((r: any) => r.space === ON)?.pid, service);
+              return;
+            }
             if (!hostedShape) await approve(host, ON, fixture.owner);
             await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.machineService === undefined), "A1 desired 200 connects real broker service");
             await waitAccount(s => s.managers?.some((r: any) => r.space === ON && r.state === "answering"), "A2 account desired starts answering Manager");
           } finally { await stopStatusPoll?.(); }
+          if (process.argv.includes("--local-signout-isolation")) {
+            const before = (await observed()).managers.find((row: any) => row.space === ON && row.state === "answering");
+            assert.equal(typeof before?.pid, "number", "the other account's Manager must be running");
+            const seat = "foreign_logout_seat";
+            const agent = spawn(process.execPath, [cliEntry, "spawn", "--on", before.instanceId, "--space", ON, "--harness", "daemon-smoke", "--name", seat, "--cwd", participant, "--no-events", "--detach", "--json"], { cwd: participant, env, stdio: ["ignore", "pipe", "pipe"], timeout: 60_000, killSignal: "SIGKILL" });
+            let agentOutput = "", agentError = "";
+            agent.stdout.on("data", chunk => { agentOutput += String(chunk); });
+            agent.stderr.on("data", chunk => { agentError += String(chunk); });
+            const agentExit = await new Promise<number | null>((resolve, reject) => { agent.once("error", reject); agent.once("close", resolve); });
+            assert.equal(agentExit, 0, agentError);
+            assert.equal(JSON.parse(agentOutput).result?.readiness, "joined");
+            const readSeat = (s: Record<string, any>) => s.agents?.some((row: any) => row.space === ON && row.state === "read" && row.agents.some((agent: any) => agent.name === seat && agent.state === "running"));
+            const withSeat = await waitAccount(readSeat, "foreign agent is running before local-only sign-out");
+            assert.ok(readSeat(withSeat));
+            const intent = join(home, "daemon", spaceSegment(ON), "manager-host.json");
+            const intentBefore = readFileSync(intent);
+            const foreignLogin = loadIdpSession(home, idpUrl);
+            const selected = new URL("/second-auth", idpUrl).href;
+            saveIdpSession(home, selected, { token: "separate-local-signout-session", sub: "separate-local-signout-owner", expiresAt: Math.floor(Date.now() / 1000) + 3600 });
+            const damage = join(home, "meshes", "local-signout-damaged.json");
+            writeFileSync(damage, "{damaged", { mode: 0o600 });
+            const bridge = spawn(process.execPath, [cliEntry, "daemon", "desktop"], { cwd: root, env, stdio: ["pipe", "pipe", "pipe"], timeout: 60_000, killSignal: "SIGKILL" });
+            let text = "";
+            bridge.stdout.on("data", chunk => { text += String(chunk); });
+            bridge.stderr.resume();
+            bridge.stdin.end(`${JSON.stringify({ op: "logout", idp: selected, stopAgents: true, localOnly: true })}\n`);
+            const status = await new Promise<number | null>((resolve, reject) => { bridge.once("error", reject); bridge.once("close", resolve); });
+            rmSync(damage);
+            const reply = JSON.parse(text.trim().split("\n").at(-1) ?? "{}");
+            const after = await observed();
+            check("local-only signs out the selected account", status === 0 && reply.ok === true && reply.result?.serverRevoked === false && loadIdpSession(home, selected) === undefined, reply);
+            check("local-only leaves the foreign Manager PID, agent, hosting intent and sign-in intact",
+              after.managers.some((row: any) => row.space === ON && row.pid === before.pid && row.instanceId === before.instanceId)
+              && readSeat(after) && existsSync(intent) && readFileSync(intent).equals(intentBefore)
+              && loadIdpSession(home, idpUrl)?.token === foreignLogin?.token, after.managers);
+            return;
+          }
+          if (process.argv.includes("--logout-disconnect-repro")) {
+            const publicCli = async (...args: string[]) => {
+              const command = spawn(process.execPath, [cliEntry, ...args], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+              let out = "", err = "", timedOut = false;
+              const timer = setTimeout(() => {
+                timedOut = true;
+                command.kill("SIGKILL");
+              }, 60_000);
+              command.stdout.on("data", b => { out += String(b); });
+              command.stderr.on("data", b => { err += String(b); });
+              const code = await new Promise<number | null>((resolve, reject) => {
+                command.once("error", error => { clearTimeout(timer); reject(error); });
+                command.once("close", exitCode => {
+                  clearTimeout(timer);
+                  if (timedOut) reject(new Error(`publicCli ${args.join(" ")} timed out after 60s`));
+                  else resolve(exitCode);
+                });
+              });
+              return { code, out, err };
+            };
+            assert.equal((await cli("spaces", "--refresh")).code, 0, "catalog synced into local space list before logout");
+            check("L0 space is registered locally as a discovered catalog space before logout", findMesh(ON)?.origin === "catalog");
+            const beforeState = await observed();
+            const managerBefore = beforeState.managers.find((r: any) => r.space === ON);
+            const instanceIdBefore = managerBefore?.instanceId as string;
+            const managerPidBefore = managerBefore?.pid as number;
+            const managerHostPath = join(daemonDir, spaceSegment(ON), "manager-host.json");
+            const serviceStorePath = join(daemonDir, spaceSegment(ON), "service-store");
+            const signedOutAccountPath = join(daemonDir, "signed-out-account.json");
+            const accountSpacesPath = join(daemonDir, "account-spaces.json");
+            check("L0a hosted Manager is answering with a live PID and recorded intent before logout", managerBefore?.state === "answering" && typeof instanceIdBefore === "string" && typeof managerPidBefore === "number" && existsSync(managerHostPath) && (hostedShape || (existsSync(intentFile(ON)) && existsSync(serviceStorePath))), managerBefore);
+            const seatName = "logout_disconnect_seat";
+            const seatSpawn = await publicCli("spawn", "--on", instanceIdBefore, "--space", ON, "--harness", "daemon-smoke", "--name", seatName, "--no-events", "--detach", "--json");
+            check("L0b live seat is joined on the hosted Manager before logout", seatSpawn.code === 0 && JSON.parse(seatSpawn.out).result?.readiness === "joined", seatSpawn);
+            const beforeSignOuts = signOutSuccesses;
+            const beforeDeregisters = deregisterRequests;
+
+            // (1) Non-TTY logout with a running agent refuses LIFECYCLE_BLOCKED / AGENTS_RUNNING without changing anything.
+            const refusedAgents = await publicCli("logout", "--idp", idpUrl, "--json");
+            const refusedDoc = JSON.parse(refusedAgents.out);
+            check("L1 non-TTY logout with running agent refuses LIFECYCLE_BLOCKED / AGENTS_RUNNING naming the agent and --stop-agents", refusedAgents.code === 2 && refusedDoc.error?.code === "LIFECYCLE_BLOCKED" && refusedDoc.error?.cause?.code === "AGENTS_RUNNING" && JSON.stringify(refusedDoc).includes(seatName) && JSON.stringify(refusedDoc).includes("--stop-agents"), refusedDoc);
+            check("L1a refused logout leaves login, Manager, and space connection untouched", signOutSuccesses === beforeSignOuts && deregisterRequests === beforeDeregisters && loadIdpSession(home, idpUrl) !== undefined && (await observed()).managers.find((r: any) => r.space === ON)?.pid === managerPidBefore);
+
+            // (1b) Preflight refusal stops before changing anything and preserves the CLI recovery command.
+            const meshEntryBefore = findMesh(ON)!;
+            const storeIdentityBefore = workspaceSecretStore(meshEntryBefore.root).identity;
+            assert.equal(storeIdentityBefore.kind, "fs");
+            const cleanupPath = join(daemonDir, spaceSegment(ON), "manager-cleanup.json");
+            writeFileSync(cleanupPath, JSON.stringify({
+              version: 1,
+              space: ON,
+              root: meshEntryBefore.root,
+              provider: "cotal",
+              storeIdentity: storeIdentityBefore,
+              instanceId: instanceIdBefore,
+              phase: "unknown",
+            }), { mode: 0o600 });
+            let preflightRefused;
+            try {
+              preflightRefused = await publicCli("logout", "--idp", idpUrl, "--stop-agents", "--json");
+            } finally {
+              rmSync(cleanupPath, { force: true });
+            }
+            const preflightDoc = JSON.parse(preflightRefused.out);
+            check("L1p preflight refusal stops before stopping Manager or agents and preserves CLI remedy",
+              preflightRefused.code === 2 && preflightDoc.error?.code === "DEPENDENCY_UNAVAILABLE"
+              && String(preflightDoc.error?.remedy ?? "").includes("cotal endpoint deregister manager")
+              && signOutSuccesses === beforeSignOuts && loadIdpSession(home, idpUrl) !== undefined
+              && (await observed()).managers.find((r: any) => r.space === ON)?.pid === managerPidBefore,
+              preflightDoc);
+
+            // (1c) Expired or revoked session is caught in preflight before stopping anything, and --local clears locally.
+            const validSession = loadIdpSession(home, idpUrl)!;
+            saveIdpSession(home, idpUrl, { ...validSession, token: "a2b2-expired-session-handle" });
+            const expiredLogout = await publicCli("logout", "--idp", idpUrl, "--stop-agents", "--json");
+            const expiredDoc = JSON.parse(expiredLogout.out);
+            check("L1e expired or revoked session refuses in preflight before stopping Manager or agents and names --local",
+              expiredLogout.code === 2 && expiredDoc.error?.code === "DEPENDENCY_UNAVAILABLE"
+              && !String(expiredDoc.error?.message ?? "").includes("your sign-in was kept")
+              && String(expiredDoc.error?.remedy ?? "").includes("--local")
+              && signOutSuccesses === beforeSignOuts
+              && (await observed()).managers.find((r: any) => r.space === ON)?.pid === managerPidBefore,
+              expiredDoc);
+            const localEscape = await publicCli("logout", "--idp", idpUrl, "--local", "--stop-agents", "--plain");
+            check("L1f logout --local with expired session stops local hosting, clears login, and reports skipped remote Manager registration",
+              localEscape.code === 0 && loadIdpSession(home, idpUrl) === undefined
+              && localEscape.out.includes("Signed out on this computer")
+              && localEscape.out.includes("Manager services skipped")
+              && localEscape.out.includes(ON)
+              && (await observed()).account?.mode === "signed-out"
+              && (await observed()).managers.every((r: any) => r.space !== ON || r.state === "stopped"),
+              localEscape);
+
+            // Re-sign in so enabled spaces reconnect automatically, then exercise mid-disconnect, clean sign-out, unknown revocation, and direct disconnect.
+            recoverOnApproval = true;
+            try {
+              const relogin = await publicCli("daemon", "login", "--idp", idpUrl, "--plain");
+              check("L4 next sign-in succeeds and clears signed-out mode", relogin.code === 0 && loadIdpSession(home, idpUrl) !== undefined && !existsSync(signedOutAccountPath), relogin);
+              if (!hostedShape) {
+                await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.machineService === "approval-pending"), "L4a re-signed-in space requests machine approval");
+                await approve(host, ON, fixture.owner);
+                assert.equal((await cli("service-connect", "--space", ON)).code, 0, "approved machine service connects");
+              }
+              await waitAccount(s => s.account?.mode === "account" && s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected") && s.managers?.some((r: any) => r.space === ON && r.state === "answering"), "L4b enabled space returns automatically after next sign-in");
+            } finally { recoverOnApproval = false; }
+            assert.equal((await cli("spaces", "--refresh")).code, 0);
+
+            // (2) Mid-disconnect failure stops before revoking/clearing the session, preserves CLI remedy, and reports stopped agents.
+            // Temporarily withdraw DENY so ON is the first connected space in the loop and mid-disconnect failure hits ON directly.
+            const savedCatalogSpaces = [...(catalog as { spaces: Array<{ id?: string }> }).spaces];
+            (catalog as { spaces: Array<{ id?: string }> }).spaces = savedCatalogSpaces.filter(s => s.id !== DENY);
+            accountRevision++;
+            await waitAccount(s => s.managers?.every((r: any) => r.space !== DENY || (r.state === "stopped" && r.registrationCleanup === undefined)), "DENY withdrawn before L2");
+            const midInstanceId = (await observed()).managers.find((r: any) => r.space === ON)?.instanceId as string;
+            const seatNameMid = "logout_disconnect_seat_mid";
+            const seatSpawnMid = await publicCli("spawn", "--on", midInstanceId, "--space", ON, "--harness", "daemon-smoke", "--name", seatNameMid, "--no-events", "--detach", "--json");
+            assert.ok(seatSpawnMid.code === 0 && JSON.parse(seatSpawnMid.out).result?.readiness === "joined", "mid seat joined");
+            const signOutsBeforeL2 = signOutSuccesses;
+            deregisterMode = "unsupported";
+            let failedDisconnectLogout;
+            try {
+              failedDisconnectLogout = await publicCli("logout", "--idp", idpUrl, "--stop-agents", "--json");
+            } finally {
+              deregisterMode = undefined;
+            }
+            const failedDisconnectDoc = JSON.parse(failedDisconnectLogout.out);
+            check("L2 failed disconnect during logout refuses before revoking or clearing the session, keeps CLI remedy, and names stopped agents",
+              failedDisconnectLogout.code === 2 && signOutSuccesses === signOutsBeforeL2 && loadIdpSession(home, idpUrl) !== undefined
+              && failedDisconnectDoc.error?.code === "DEPENDENCY_UNAVAILABLE"
+              && String(failedDisconnectDoc.error?.remedy ?? "").includes("cotal endpoint deregister manager")
+              && String(failedDisconnectDoc.error?.message ?? "").includes(seatNameMid)
+              && !String(failedDisconnectDoc.error?.message ?? "").includes(`still connected: ${ON}`),
+              failedDisconnectDoc);
+            // Finish the pending disconnect for ON now that deregisterMode is restored, restore catalog, and reconnect ON + restart Manager + seat for clean computer logout.
+            assert.equal((await cli("service-disconnect", "--space", ON)).code, 0, "ON finishes pending disconnect cleanly");
+            (catalog as { spaces: Array<{ id?: string }> }).spaces = savedCatalogSpaces;
+            assert.equal((await ask(paths.socket, { op: "space-intent", space: ON, enabled: false }, 100_000)).ok, true);
+            assert.equal((await ask(paths.socket, { op: "space-intent", space: ON, enabled: true }, 100_000)).ok, true);
+            if (!hostedShape) {
+              await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.machineService === "approval-pending"), "ON re-requests machine approval after L2");
+              await approve(host, ON, fixture.owner);
+            }
+            await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.machineService === undefined) && s.managers?.some((r: any) => r.space === ON && r.state === "answering"), "ON reconnects and Manager answers after L2");
+            assert.equal((await cli("spaces", "--refresh")).code, 0);
+            const instanceIdRestored = (await observed()).managers.find((r: any) => r.space === ON)?.instanceId as string;
+            const seatName2 = "logout_disconnect_seat_2";
+            const seatSpawn2 = await publicCli("spawn", "--on", instanceIdRestored, "--space", ON, "--harness", "daemon-smoke", "--name", seatName2, "--no-events", "--detach", "--json");
+            assert.ok(seatSpawn2.code === 0 && JSON.parse(seatSpawn2.out).result?.readiness === "joined", "restored seat joined");
+
+            // (3) Logout with --stop-agents stops the agent, disconnects the space while signed in, revokes/clears login, and records signed-out computer state while preserving account-computer desired intent.
+            const preCleanDeregisters = deregisterRequests;
+            const logout = await publicCli("logout", "--idp", idpUrl, "--stop-agents", "--plain");
+            check("L3 logout --stop-agents disconnects spaces while signed in, revokes session, and removes catalog registration", logout.code === 0 && signOutSuccesses === signOutsBeforeL2 + 1 && deregisterRequests >= preCleanDeregisters + 1 && loadIdpSession(home, idpUrl) === undefined && findMesh(ON) === undefined && logout.out.includes(ON) && logout.out.includes("Sign in again to use this computer from your spaces."), logout);
+            const signedOutStatus = await observed();
+            const observerAfterLogout = await connectNats({ servers, ...standaloneConnectOpts({ creds: await mintCreds(ctx[0]!.auth, newIdentity(), "provisioner"), tls: false }) });
+            let seatHeadAfterLogout;
+            try {
+              const lifecycle = await openLifecycleRegistry(observerAfterLogout, ON);
+              seatHeadAfterLogout = await readLifecycleHeadForOperation(lifecycle, fixture.owner, seatName2);
+            } finally { await observerAfterLogout.close(); }
+            const onSvcAfterLogout = resultOf(await ask(paths.socket, { op: "service-status", space: ON }));
+            const l3aDetails = {
+              mode: signedOutStatus.account?.mode,
+              idpUrl: signedOutStatus.account?.idpUrl,
+              expectedIdpUrl: idpUrl,
+              svcState: onSvcAfterLogout.state,
+              onManagers: signedOutStatus.managers.filter((r: any) => r.space === ON),
+              seatState: seatHeadAfterLogout?.mapping.state,
+              accountDesired,
+              signedOutFile: existsSync(signedOutAccountPath),
+              savedOn: existsSync(accountSpacesPath) ? JSON.parse(readFileSync(accountSpacesPath, "utf8")).spaces?.[ON] : undefined,
+            };
+            check("L3a computer logout stops Manager, retires seat, disconnects service, keeps account desired binding enabled, and reports signed-out with idpUrl",
+              l3aDetails.mode === "signed-out" && l3aDetails.idpUrl === idpUrl
+              && l3aDetails.svcState === "not-registered" && !existsSync(intentFile(ON))
+              && l3aDetails.onManagers.every((r: any) => r.state === "stopped" && r.registrationCleanup === undefined)
+              && l3aDetails.seatState === "retired"
+              && l3aDetails.accountDesired === true && l3aDetails.signedOutFile
+              && l3aDetails.savedOn === undefined,
+              l3aDetails);
+
+            // (4) Re-sign in, check signed-out direct service-disconnect remedy, then check unconfirmed sign-out after disconnects + --local recovery.
+            recoverOnApproval = true;
+            try {
+              assert.equal((await publicCli("daemon", "login", "--idp", idpUrl, "--plain")).code, 0);
+              if (!hostedShape) {
+                await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.machineService === "approval-pending"), "L6a second re-sign-in requests machine approval");
+                await approve(host, ON, fixture.owner);
+                assert.equal((await cli("service-connect", "--space", ON)).code, 0);
+              }
+              await waitAccount(s => s.account?.mode === "account" && s.managers?.some((r: any) => r.space === ON && r.state === "answering"), "L6b second re-sign-in restores answering Manager");
+            } finally { recoverOnApproval = false; }
+            assert.equal((await cli("spaces", "--refresh")).code, 0);
+            const sessionBeforeL5 = loadIdpSession(home, idpUrl)!;
+            deleteIdpSession(home, idpUrl);
+            const disconnectSignedOut = await publicCli("daemon", "service-disconnect", "--space", ON, "--plain");
+            const combinedDisconnectOut = `${disconnectSignedOut.out}\n${disconnectSignedOut.err}`;
+            const authLineCount = combinedDisconnectOut.split("\n").filter(l => l.includes("not signed in to")).length;
+            check("L5 signed-out direct service-disconnect prints sign-in + service-disconnect remedy without duplicate reason or broken endpoint deregister",
+              disconnectSignedOut.code === 2 && authLineCount === 1 && combinedDisconnectOut.includes("login --idp") && combinedDisconnectOut.includes("service-disconnect") && !combinedDisconnectOut.includes("endpoint deregister"),
+              combinedDisconnectOut);
+            saveIdpSession(home, idpUrl, sessionBeforeL5);
+            const restartedForUnknown = await ask(paths.socket, { op: "manager-start", space: ON }, 100_000);
+            assert.ok(restartedForUnknown.ok && resultOf(restartedForUnknown).state === "answering", "Manager restarted before L6c");
+            const unknownInstanceId = resultOf(restartedForUnknown).instanceId as string;
+            const seatName3 = "logout_disconnect_seat_3";
+            const seatSpawn3 = await publicCli("spawn", "--on", unknownInstanceId, "--space", ON, "--harness", "daemon-smoke", "--name", seatName3, "--no-events", "--detach", "--json");
+            assert.ok(seatSpawn3.code === 0 && JSON.parse(seatSpawn3.out).result?.readiness === "joined", "third seat joined");
+            signOutHttp = 503;
+            let unknownLogout;
+            try {
+              unknownLogout = await publicCli("logout", "--idp", idpUrl, "--stop-agents", "--json");
+            } finally {
+              signOutHttp = 200;
+            }
+            const unknownDoc = JSON.parse(unknownLogout.out);
+            check("L6c sign-out unknown after disconnects exits 3, retains login, and reports disconnected space and stopped agent",
+              unknownLogout.code === 3 && unknownDoc.error?.code === "OPERATION_UNKNOWN"
+              && loadIdpSession(home, idpUrl) !== undefined
+              && String(unknownDoc.error?.message ?? "").includes(ON)
+              && String(unknownDoc.error?.message ?? "").includes(seatName3)
+              && String(unknownDoc.error?.remedy ?? "").includes("--local"),
+              unknownDoc);
+            const localFollowup = await publicCli("logout", "--idp", idpUrl, "--local", "--plain");
+            check("L6d retry with --local after unconfirmed revocation clears kept login cleanly",
+              localFollowup.code === 0 && loadIdpSession(home, idpUrl) === undefined,
+              localFollowup);
+
+            // (5) B3: when the person stopped the background service, sign-out disconnects spaces (including remote Manager deregistration)
+            // and clears sign-in in-process without starting the service or clearing the stopped-by-you marker.
+            recoverOnApproval = true;
+            try {
+              assert.equal((await publicCli("daemon", "login", "--idp", idpUrl, "--plain")).code, 0);
+              if (!hostedShape) {
+                await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.machineService === "approval-pending"), "L7a re-sign-in before stopped-service logout requests machine approval");
+                await approve(host, ON, fixture.owner);
+                assert.equal((await cli("service-connect", "--space", ON)).code, 0);
+              }
+              await waitAccount(s => s.account?.mode === "account" && s.managers?.some((r: any) => r.space === ON && r.state === "answering"), "L7b re-sign-in restores answering Manager before service stop");
+            } finally { recoverOnApproval = false; }
+            assert.equal((await cli("spaces", "--refresh")).code, 0);
+            await killAndAwaitExit(child, "SIGTERM");
+            mkdirSync(paths.state, { recursive: true, mode: 0o700 });
+            writeFileSync(join(paths.state, "service-stopped-by-you"), "stopped\n", { mode: 0o600 });
+            const signOutsBeforeL7 = signOutSuccesses;
+            const deregistersBeforeL7 = deregisterRequests;
+            const stoppedServiceLogout = await publicCli("logout", "--idp", idpUrl, "--plain");
+            let socketStillStopped = false;
+            try { await ask(paths.socket, { op: "status" }); } catch { socketStillStopped = true; }
+            check("L7 stopped-by-person service logout disconnects spaces, deregisters Manager, revokes sign-in, and keeps service stopped with marker intact",
+              stoppedServiceLogout.code === 0
+              && !stoppedServiceLogout.out.includes("daemon start") && !stoppedServiceLogout.err.includes("daemon start")
+              && signOutSuccesses === signOutsBeforeL7 + 1
+              && deregisterRequests >= deregistersBeforeL7 + 1
+              && loadIdpSession(home, idpUrl) === undefined
+              && findMesh(ON) === undefined
+              && !existsSync(managerHostPath)
+              && !existsSync(join(daemonDir, spaceSegment(ON), "manager-cleanup.json"))
+              && (hostedShape || (!existsSync(intentFile(ON)) && !existsSync(serviceStorePath)))
+              && existsSync(signedOutAccountPath)
+              && personStopped(paths) === true
+              && socketStillStopped,
+              { stoppedServiceLogout, signOutSuccesses, signOutsBeforeL7, deregisterRequests, deregistersBeforeL7, personStopped: personStopped(paths), socketStillStopped });
+            assert.equal(pass + fail, 25 + (hostedShape ? 0 : 4), `expected ${25 + (hostedShape ? 0 : 4)} assertions in --logout-disconnect-repro, saw ${pass + fail}`);
+            return;
+          }
           if (process.argv.includes("--account-custody-repro")) {
             const alias = idpUrl.replace("127.0.0.1", "[::ffff:127.0.0.1]");
             const session = loadIdpSession(home, idpUrl)!;
@@ -3470,7 +3861,7 @@ process.stdin.once('data', () => {
           env.PATH = env.PATH!.split(":").filter(entry => entry !== oldBin).join(":");
           const recovered = await cli("setup", "--space", ON);
           console.log("  P1 setup after PATH addition", JSON.stringify(recovered));
-          check("P1 same setup becomes launch-ready after terminal PATH addition", recovered.code === 0 && recovered.doc.result?.launchReady === true && child.pid !== daemonBefore, recovered);
+          check("P1 Setup repairs the service PATH after a late install even while the account PATH read fails", recovered.code === 0 && recovered.doc.result?.launchReady === true && child.pid !== daemonBefore, recovered);
           if (recovered.code !== 0) return;
           let manager = recovered.doc.result.manager;
           const target = await resolveControlTarget({ space: ON }, "control-caller-privileged", manager.instanceId, { onRefusal: "throw", readOnly: true });
@@ -3648,14 +4039,17 @@ process.stdin.once('data', () => {
             check("explicit daemon status returns the unavailable Claude row before wake registration completes", first.code === 0 && Date.now() - started < 10_000 && first.doc.result?.pid === daemonPid && sameManager(first.doc.result.managers[0]) && inventory(first.doc.result.managers[0])?.state === "unavailable" && !existsSync(userConfig), first);
             for (let i = 0; i < 100 && !existsSync(entered); i++) await sleep(50);
             const pending = await status();
-            check("status starts wake setup and keeps answering while registration is pending", existsSync(entered) && sameManager(pending) && inventory(pending)?.state === "unavailable" && inventory(pending)?.reason?.includes("needs claude on PATH") && !existsSync(userConfig), pending);
+            check("status reports that Claude was found and wake setup is running", existsSync(entered) && sameManager(pending) && inventory(pending)?.state === "unavailable" && inventory(pending)?.reason?.includes("Claude Code was found. Wake setup is running") && !existsSync(userConfig), pending);
             rmSync(delayRegistration);
             const refused = await launch(view.instanceId);
+            writeFileSync(delayRegistration, "");
             const failed = await status();
             const row = inventory(failed);
             check("failed wake registration leaves Claude unavailable with the cause and remedy", sameManager(failed) && row?.state === "unavailable" && row.reason?.includes("fixture registration blocked") && row.reason?.includes(remedy) && !existsSync(userConfig), failed);
+            check("the wake retry remains a separate sentence after the actionable failure", row?.reason?.includes("on this computer. Wake setup is retrying.") === true, row);
             check("pinned Claude spawn refuses with the cause and never starts a seat", refused.code !== 0 && refused.out.includes("fixture registration blocked") && refused.out.includes(remedy) && !existsSync(join(home, "claude-launch-entered")), refused);
             rmSync(join(home, "reject-claude-registration"));
+            rmSync(delayRegistration);
             const repaired = await launch(view.instanceId);
             check("the same Manager joins Claude after successful wake setup", repaired.code === 0 && JSON.parse(repaired.out).result?.readiness === "joined", repaired);
             const ready = await status();

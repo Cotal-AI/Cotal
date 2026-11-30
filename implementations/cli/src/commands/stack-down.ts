@@ -25,7 +25,7 @@ import { noticeOnInterrupt } from "../lib/interrupt-notice.js";
 import { cotalRoot } from "../lib/paths.js";
 import { releaseDeadForegroundHold } from "../lib/foreground-hold.js";
 import { shellWord } from "../lib/endpoint-errors.js";
-import { localDiagnostic } from "../telemetry.js";
+import { localDiagnostic, recordTelemetryFailure } from "../telemetry.js";
 import { stackStoreWarnings } from "../lib/store-identity.js";
 import { canPrompt } from "./meshes-wizard.js";
 import { nativeImpactView } from "./service-actions.js";
@@ -461,6 +461,9 @@ export async function stopForegroundStack(root: string, signal: "SIGINT" | "SIGT
   } catch (error) {
     const retry = gone ? `run \`cotal down --space ${shellWord(space)} --yes\` from another folder to finish the stop` : undefined;
     const failure = isCommandFailure(error) ? error : new CommandFailure("unknown", "OPERATION_UNKNOWN", "the foreground stack stop did not confirm its outcome", { target: { space, root }, cause: error, remedy: retry });
+    // A cleanup refusal during startup must not hide the startup error.
+    if (!duringStartup && failure.outcome === "refused")
+      recordTelemetryFailure("partial", failure.code, "the guarded foreground stack stop was refused");
     const report = commandFailureReport(failure);
     const sections = retry && !failure.remedy ? [...report.sections, { title: "Next", blocks: [{ kind: "lines" as const, lines: [retry] }] }] : report.sections;
     process.stderr.write(`${renderReport({ ...report, sections }, "rich", process.stderr)}\n`);

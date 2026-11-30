@@ -19,7 +19,7 @@ function lastErrorOutput(stderr: string): string {
 /** Say what the PATH reader did when it failed, so the person can fix that exact startup step. */
 interface ReadError { readonly code?: number | string; readonly signal?: NodeJS.Signals | null }
 export class ApplicationPathProbeError extends CommandFailure {
-  constructor(readonly kind: "timeout" | "empty", message: string, remedy?: string) {
+  constructor(readonly kind: "timeout" | "empty" | "failed", message: string, remedy?: string, readonly probeDetail?: string) {
     super("refused", "DEPENDENCY_UNAVAILABLE", message, { remedy });
   }
 }
@@ -29,13 +29,13 @@ function requireAbsoluteAccountEntries(raw: string, grammar: typeof posix | type
     throw new ApplicationPathProbeError("empty", "the account returned no absolute application PATH entries; no service was changed");
 }
 
-function readFailure(error: ReadError, stderr: string, reader: string): string {
-  const what = error.code === "MAXBUFFER" ? `${reader} printed more than 64 KiB while starting`
-    : typeof error.code === "number" ? `${reader} exited with status ${error.code}`
-    : error.signal ? `${reader} was stopped by ${error.signal}`
-    : `${reader} could not be started${error.code ? ` (${error.code})` : ""}`;
+function readFailure(error: ReadError, stderr: string, reader: string, remedy: string): ApplicationPathProbeError {
+  const detail = error.code === "MAXBUFFER" ? "printed more than 64 KiB while starting"
+    : typeof error.code === "number" ? `exited with status ${error.code}`
+    : error.signal ? `was stopped by ${error.signal}` : "could not be started";
+  const code = typeof error.code === "string" && error.code !== "MAXBUFFER" ? ` (${error.code})` : "";
   const output = lastErrorOutput(stderr);
-  return `the account's application PATH could not be read: ${what}${output ? `; its last error output was "${output}"` : ""}; no service was changed`;
+  return new ApplicationPathProbeError("failed", `the account's application PATH could not be read: ${reader} ${detail}${code}${output ? `; its last error output was "${output}"` : ""}; no service was changed`, remedy, detail);
 }
 
 /** Run a PATH reader with no terminal. Its input is empty (or `input`), so a startup file that waits for a key reads end of file.
@@ -54,7 +54,7 @@ const run = (command: string, args: string[], reader: string, remedy: string, ti
     clearTimeout(timer); clearTimeout(drain);
     child.stdout!.destroy(); child.stderr!.destroy();
     if (stopped === "timeout") reject(new ApplicationPathProbeError("timeout", `reading the account's application PATH timed out after ${timeoutMs / 1000} seconds; no service was changed`, timeoutRemedy));
-    else if (stopped || exit?.code !== 0) reject(new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", readFailure(stopped ? { code: stopped } : exit ?? {}, stderr, reader), { remedy }));
+    else if (stopped || exit?.code !== 0) reject(readFailure(stopped ? { code: stopped } : exit ?? {}, stderr, reader, remedy));
     else resolve(stdout);
   };
   const stop = (why: "timeout" | "MAXBUFFER") => { stopped ??= why; killGroup(); settle(); };

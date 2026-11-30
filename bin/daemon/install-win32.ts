@@ -168,27 +168,37 @@ function disableOwned(receipt: UnitReceipt, owned: (receipt: UnitReceipt, requir
   if (!task.present) throw new CommandFailure("refused", "TARGET_NOT_FOUND", "the recorded scheduled task is absent; nothing was stopped");
   if (task.enabled) {
     try { step(["/Change", "/TN", receipt.unit, "/DISABLE"]); }
-    catch (error) { throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "automatic start could not be turned off, so the service was not stopped", { remedy: "run `cotal daemon stop` again", cause: error }); }
+    catch (error) { throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "automatic start could not be turned off, so the service was not stopped", { remedy: "run `cotal daemon stop` again", native: { code: "STOP_DISABLE_FAILED", detail: { autostart: "unknown" } }, cause: error }); }
   }
   const disabled = owned(receipt, true);
-  if (!disabled.present || disabled.enabled !== false) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the owned task did not confirm disabled state; it was not ended");
+  if (!disabled.present || disabled.enabled !== false) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the owned task did not confirm disabled state; it was not ended", {
+    native: { code: "STOP_DISABLE_UNCONFIRMED", detail: { autostart: disabled.enabled === true ? "on" : "unknown" } },
+  });
 }
 
 /** End a task that is already disabled, and wait until no instance remains. */
 async function endOwned(receipt: UnitReceipt, owned: (receipt: UnitReceipt, requireInstances?: boolean) => RegisteredTask, step: (args: readonly string[]) => void, markPending: (pending: boolean) => void): Promise<void> {
   const disabled = owned(receipt, true);
-  if (!disabled.present || disabled.enabled !== false) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the owned task is not disabled, so it was not ended");
+  if (!disabled.present || disabled.enabled !== false) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the owned task is not disabled, so it was not ended", {
+    native: { code: "STOP_TASK_NOT_DISABLED", detail: { autostart: disabled.enabled === true ? "on" : "unknown" } },
+  });
   if (disabled.instances! > 0) {
     markPending(true);
     step(["/End", "/TN", receipt.unit]);
   }
+  let autostart: "on" | "off" | "unknown" = "off";
   for (let attempt = 0; attempt < 3; attempt++) {
     const ended = owned(receipt, true);
-    if (!ended.present || ended.enabled !== false) break;
+    if (!ended.present || ended.enabled !== false) {
+      autostart = ended.enabled === true ? "on" : "unknown";
+      break;
+    }
     if (ended.instances === 0) { markPending(false); return; }
     if (attempt < 2) await delay(250);
   }
-  throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "automatic start is already off, and the task still has a running instance. Run `cotal daemon stop` again.");
+  throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "automatic start is already off, and the task still has a running instance. Run `cotal daemon stop` again.", {
+    native: { code: "STOP_TASK_END_UNCONFIRMED", detail: { autostart } },
+  });
 }
 
 /** The person's start, stop, and restart of the owned scheduled task. */

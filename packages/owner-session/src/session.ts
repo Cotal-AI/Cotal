@@ -1,21 +1,31 @@
 /**
- * One owner session over one seat, at agent cluster revision 8: one observable state a UI subscribes
- * to, and typed methods for what the owner does. The session reads what the seat serves from its
+ * One owner session over one seat, at agent cluster revision 10: one observable state a UI subscribes
+ * to, and typed methods for what the owner does. The session holds the frames of its transport's one
+ * seat and refuses, and counts, any other seat's. The session reads what the seat serves from its
  * presence and never asks which harness it is. A control the seat does not serve is refused with a
- * reason a UI shows on the disabled control, and nothing falls back to another path. A call whose
- * effect is `unknown` is never sent again: the session reads state instead. Where the seat serves
- * `sent`, the session reads the seat's read-back list whenever presence shows it changed.
+ * reason a UI shows on the disabled control, and nothing falls back to another path. A `turn` or
+ * `command` whose effect is `executed` or `unknown`, or whose reply names no usable id, is kept in
+ * `sent` as `lost` and never sent again by the session. Every method reports a refusal by rejecting,
+ * never by throwing before its Promise exists. Where the seat serves
+ * `sent`, the session reads the seat's read-back list whenever presence shows it changed, and where
+ * it serves `options`, its settings the same way. `steer` hands the owner's words to the run the
+ * transcript shows as running, under a key the session keeps. Asking again with an item's key is a
+ * lookup only for a key the agent answered for; a steer whose first request has no answer at all is
+ * not sent again, since the agent may hold no key for it and would take it as a new steer.
  */
 import {
-  AGENT_CMD_COMMAND, AGENT_CMD_COMMAND_CANCEL, AGENT_CMD_COMMAND_STATE, AGENT_CMD_COMMANDS, AGENT_CMD_INTERRUPT, AGENT_CMD_PROMPT,
-  AGENT_CMD_PROMPT_ANSWER, AGENT_CMD_PROMPTS, AGENT_CMD_SENT, AGENT_CMD_SENT_ITEM, AGENT_CMD_SET_MODEL, AGENT_CMD_TURN, AGENT_CMD_USAGE, AGENT_PROMPT_STATE_DETAIL,
+  AGENT_CMD_COMMAND, AGENT_CMD_COMMAND_CANCEL, AGENT_CMD_COMMAND_STATE, AGENT_CMD_COMMANDS, AGENT_CMD_INTERRUPT, AGENT_CMD_OPTIONS, AGENT_CMD_PROMPT,
+  AGENT_CMD_PROMPT_ANSWER, AGENT_CMD_PROMPTS, AGENT_CMD_SENT, AGENT_CMD_SENT_ITEM, AGENT_CMD_SET_MODEL, AGENT_CMD_SET_OPTION, AGENT_CMD_STEER, AGENT_CMD_TURN, AGENT_CMD_USAGE,
+  AGENT_PROMPT_STATE_DETAIL,
   type AgentPrompt, type CommandInput, type CommandState, type CommandsOutput, type InterruptOutput, type PresenceAgentEndpoint,
   type PromptState, type PromptsOutput, type SentItemOutput, type SentOutput, type SetModelInput, type SetModelOutput, type TurnImage, type UsageOutput,
 } from "@cotal-ai/core/agent-contract";
 import { FrameLog, joinHistory, type FrameGap, type SessionFrame } from "./frames.js";
-import { PromptList, promptRefusal } from "./prompts.js";
-import { SentTracker, type SentItem } from "./sent.js";
+import { OptionList, type OptionsOutput, type SessionOption, type SetOptionOutput, type UnlistedWrite } from "./options.js";
+import { PromptList, promptRefusal, promptStateDefect } from "./prompts.js";
+import { SentTracker, type SentItem, type SentKind } from "./sent.js";
 import { SentList, type SentDetail, type SentRow } from "./sent-list.js";
+import { STEER_STATE_DETAIL, SteerKeys, steerKey, steerState, type SteerRun } from "./steer.js";
 import { CallRefused, type ProcessPin, type SeatPresence, type SessionTransport } from "./transport.js";
 
 /** What the seat serves now, from its presence. All false while it serves no `agent` endpoint. */
@@ -39,6 +49,15 @@ export interface SessionState {
   readonly process?: ProcessPin;
   readonly frames: readonly SessionFrame[];
   readonly gaps: readonly FrameGap[];
+  /** How many payload frames wait for an event frame the session does not hold. Their tool calls
+   *  show by name and status only. Absent at zero. */
+  readonly payloadsWaiting?: number;
+  /** How many frames of another seat the transport handed over and the session refused. Absent at
+   *  zero. Any count means the host mixes seats, which a UI may report. */
+  readonly framesRefused?: number;
+  /** How many payload frames shared an event frame's epoch and seq but named another thread or run,
+   *  and were left out of the transcript. Absent at zero. */
+  readonly payloadsContradicted?: number;
   /** Why the retained event history was not read. The live frames still show. */
   readonly historyUnread?: string;
   /** Why the payload rail's history was not read; those tool calls show by name and status only. */
@@ -52,6 +71,13 @@ export interface SessionState {
   readonly readBack: readonly SentRow[];
   /** Why the read-back list may be out of date. Never shown as an empty list. */
   readonly readBackStale?: string;
+  /** The seat's settings, read from `options` whenever presence shows they changed and taken from
+   *  each `set-option` reply. Empty while the seat serves no `options` or its harness reads none. */
+  readonly options: readonly SessionOption[];
+  /** Writes the agent handed over for settings the list does not carry, or carries with a type that does not fit the value. */
+  readonly optionsUnlisted: readonly UnlistedWrite[];
+  /** Why the settings may be out of date. Never shown as an empty list. */
+  readonly optionsStale?: string;
   readonly commands?: CommandsOutput;
   readonly usage?: UsageOutput;
 }
@@ -70,16 +96,77 @@ export function servesOf(p: SeatPresence | undefined): Serves {
 const pinOf = (p: SeatPresence | undefined): ProcessPin | undefined =>
   p?.runtime && p.lifecycleUid ? { uid: p.lifecycleUid, runtimeId: p.runtime.id } : undefined;
 
+/** A presence counter as one comparable value: the runtime with its `seq`, so a move to another
+ *  runtime at the same `seq` counts as a move. */
+const cursorOf = (p: SeatPresence | undefined, c: { readonly seq: number } | undefined): string | undefined =>
+  p?.runtime && c ? `${p.runtime.id}:${c.seq}` : undefined;
+
+/** A failure's text as a stale note shows it: never empty, whatever was thrown. */
+const messageOf = (e: unknown): string => {
+  const text = e instanceof Error ? e.message : typeof e === "string" ? e : "";
+  return text.trim() ? text : `the call failed with no message (${e instanceof Error ? e.name : typeof e})`;
+};
+
+/** How long the session waits for a read of its own (`prompts`, `sent`, `options`, history) before
+ *  it gives up on it, so a host call that never settles does not stop every later read. Above the
+ *  20 s a host waits for a reply (SPEC 13.22 asks at least 15 s), so a host that keeps its deadline
+ *  always answers first. A late answer after it is dropped. */
+export const SESSION_READ_DEADLINE_MS = 30_000;
+
+/** At most this many reads of one list for one refresh: a list read again because presence moved,
+ *  a reconnect overtook the read, or the agent answered a conflicting list, stops here and waits
+ *  for the next event. */
+export const LIST_READS_MAX = 4;
+
+/** `p`, or a rejection once `ms` pass. The timer does not keep a process alive. */
+function within<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${what} did not answer within ${Math.round(ms / 1000)} s`)), ms);
+    (timer as { unref?: () => void }).unref?.();
+  });
+  return Promise.race([p, late]).finally(() => clearTimeout(timer));
+}
+
+/** Two states show the same thing. The transcript's arrays are the log's own, the same until it
+ *  changes, so they compare by identity and a presence event costs no walk of the transcript; the
+ *  rest is small and compares by content. */
+function sameState(a: SessionState, b: SessionState): boolean {
+  if (a.frames !== b.frames || a.gaps !== b.gaps) return false;
+  const { frames: _af, gaps: _ag, ...ra } = a;
+  const { frames: _bf, gaps: _bg, ...rb } = b;
+  return JSON.stringify(ra) === JSON.stringify(rb);
+}
+
 /** The extra fields of an answer: a note, or form values. */
 export type AnswerExtra = { note?: string; values?: Record<string, string | number | boolean | string[]> };
 
+/** A detached copy of what `answer` checks and sends: the prompt's id, digest and content, the
+ *  option, and from `extra` only `note` and `values`. JSON values only, as the wire carries. */
+function answerSnapshot(prompt: AgentPrompt, option: string, extra: AnswerExtra): { prompt: AgentPrompt; option: string; extra: AnswerExtra } {
+  const copy = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
+  const picked: AnswerExtra = {};
+  if (extra.note !== undefined) picked.note = extra.note;
+  if (extra.values !== undefined) picked.values = copy(extra.values);
+  return { prompt: copy(prompt), option, extra: picked };
+}
+
 /** One session. Build it with {@link openSession}. */
 export class OwnerSession {
-  private readonly log = new FrameLog();
+  private readonly log: FrameLog;
+  private historyRefused = 0;
+  private historyContradicted = 0;
+  private readingHistory = false;
+  private historyAgain = false;
   private readonly promptList = new PromptList();
-  private readonly tracker = new SentTracker();
+  private readonly tracker = new SentTracker(undefined, (id) => this.pins.delete(id));
+  private readonly steerKeys: SteerKeys;
   private readonly sentList = new SentList();
+  private readonly optionList = new OptionList();
+  private readingOptions = false;
   private readingSent = false;
+  /** Lists asked for again while their read was out; the read in progress reads once more. */
+  private readonly again = new Set<string>();
   private readonly pins = new Map<string, ProcessPin>();
   private readonly listeners = new Set<(s: SessionState) => void>();
   private extra: Pick<SessionState, "historyUnread" | "payloadsUnread" | "commands" | "usage"> = {};
@@ -88,9 +175,12 @@ export class OwnerSession {
   private closed = false;
   private readonly stops: (() => void)[];
 
-  constructor(private readonly transport: SessionTransport, private readonly now: () => number) {
+  constructor(private readonly transport: SessionTransport, private readonly now: () => number, private readonly readDeadlineMs = SESSION_READ_DEADLINE_MS) {
+    this.steerKeys = new SteerKeys(now);
+    this.log = new FrameLog(transport.seat);
     this.current = this.build();
-    this.stops = [transport.watchPresence(() => { void this.refreshPrompts(); void this.refreshSent(); }), transport.frames((f) => { if (this.log.add(f)) this.changed(); })];
+    this.stops = [transport.watchPresence(() => { void this.refreshPrompts(); void this.refreshSent(); void this.refreshOptions(); }), transport.frames((f) => { const before = this.log.refused; if (this.log.add(f) || this.log.refused !== before) this.changed(); })];
+    if (transport.watchReconnect) this.stops.push(transport.watchReconnect(() => this.reconnected()));
   }
 
   state(): SessionState {
@@ -103,56 +193,143 @@ export class OwnerSession {
     return () => void this.listeners.delete(onChange);
   }
 
-  /** Read the retained history of both rails, each on its own. */
+  /** Read the retained history of both rails, each on its own. Its order of epochs is the writer's,
+   *  so an epoch seen live first still follows the older ones. A read that works clears an earlier
+   *  failure's note; one that fails leaves the live frames and says why, and is read again on the
+   *  next reconnect. */
   async loadHistory(): Promise<void> {
+    if (this.readingHistory) {
+      // A reconnect while a read is out: that read may predate what was missed, so read once more.
+      this.historyAgain = true;
+      return;
+    }
+    this.readingHistory = true;
+    // The epochs on hand when the read starts are older than anything live shows meanwhile.
+    const heldBefore = new Set(this.log.epochOrder());
     try {
-      const { events, payloads } = await this.transport.history();
-      const joined = joinHistory(events, payloads);
-      this.log.addAll(joined.frames);
-      if (joined.payloadsUnread) this.extra = { ...this.extra, payloadsUnread: joined.payloadsUnread };
+      const { events, payloads } = await within(this.transport.history(), this.readDeadlineMs, "the space's history read");
+      const joined = joinHistory(this.transport.seat, events, payloads);
+      this.log.addHistory(joined.frames, heldBefore);
+      this.log.addAll(joined.waiting);
+      this.historyRefused += joined.refused ?? 0;
+      this.historyContradicted += joined.contradicted ?? 0;
+      const { historyUnread: _h, payloadsUnread: _p, ...rest } = this.extra;
+      this.extra = { ...rest, ...(joined.payloadsUnread !== undefined ? { payloadsUnread: joined.payloadsUnread.trim() ? joined.payloadsUnread : "the payload history read failed with no reason given" } : {}) };
     } catch (e) {
-      this.extra = { ...this.extra, historyUnread: (e as Error).message };
+      this.extra = { ...this.extra, historyUnread: messageOf(e) };
+    } finally {
+      this.readingHistory = false;
     }
     this.changed();
+    if (this.historyAgain) {
+      this.historyAgain = false;
+      await this.loadHistory();
+    }
   }
 
-  /** Read the prompt list when presence shows it changed. A failed read leaves it stale. */
+  /** Read the prompt list when presence shows it changed. A failed read leaves it stale. A read is
+   *  taken again while the list is still dirty and something moved while it was out (presence, a
+   *  reconnect), at most {@link LIST_READS_MAX} reads for one call, so no change is left unread for
+   *  want of a later event. `unavailable` means the process is gone, and takes its prompts with it. */
   async refreshPrompts(): Promise<void> {
-    const p = this.transport.presence();
-    this.promptList.presence(p?.prompts && p.runtime ? { runtime: p.runtime.id, seq: p.prompts.seq } : undefined);
-    const pin = pinOf(p);
-    if (!this.promptList.dirty || this.reading || !pin) return this.changed();
-    this.reading = true;
+    const list = this.promptList;
+    await this.readList({
+      name: "prompts",
+      busy: () => this.reading, setBusy: (b) => (this.reading = b),
+      prepare: () => {
+        const p = this.transport.presence();
+        list.presence(p?.prompts && p.runtime ? { runtime: p.runtime.id, seq: p.prompts.seq } : undefined);
+        return { dirty: list.dirty, cursor: cursorOf(p, p?.prompts) };
+      },
+      ticket: () => list.ticket,
+      read: async (pin, ticket) => {
+        const out = await this.read<PromptsOutput>(AGENT_CMD_PROMPTS, pin);
+        // Presence as it is now decides: a reply that lands after the seat stopped showing prompts,
+        // or showed another runtime, is dropped by the list.
+        const p = this.transport.presence();
+        list.presence(p?.prompts && p.runtime ? { runtime: p.runtime.id, seq: p.prompts.seq } : undefined);
+        list.take(out, ticket);
+      },
+      failed: (e, pin) => (e instanceof CallRefused && e.code === "unavailable" ? list.gone(e.process?.runtimeId ?? pin.runtimeId, messageOf(e)) : list.failed(messageOf(e))),
+      conflict: () => false,
+    });
+  }
+
+  /** One list's bounded read loop: read while it is dirty and either the presence counter or the
+   *  list's generation moved during the last read, or the reply conflicted with the one held. */
+  private async readList(l: {
+    name: string;
+    busy(): boolean; setBusy(b: boolean): void;
+    prepare(): { dirty: boolean; cursor: string | undefined };
+    ticket(): number;
+    read(pin: ProcessPin, ticket: number): Promise<void>;
+    failed(e: unknown, pin: ProcessPin): void;
+    conflict(): boolean;
+  }): Promise<void> {
+    if (l.busy()) return void (this.again.add(l.name), this.changed());
+    l.setBusy(true);
     try {
-      this.promptList.take(await this.call<PromptsOutput>(AGENT_CMD_PROMPTS, {}, pin));
-    } catch (e) {
-      this.promptList.failed((e as Error).message);
+      for (let n = 0; n < LIST_READS_MAX; n++) {
+        this.again.delete(l.name);
+        const { dirty, cursor } = l.prepare();
+        const pin = pinOf(this.transport.presence());
+        if (!dirty || !pin) break;
+        const ticket = l.ticket();
+        try {
+          await l.read(pin, ticket);
+        } catch (e) {
+          l.failed(e, pin);
+        }
+        this.changed();
+        const moved = l.prepare().cursor !== cursor || l.ticket() !== ticket || this.again.has(l.name);
+        if (!l.prepare().dirty || !(moved || l.conflict())) break;
+      }
     } finally {
-      this.reading = false;
+      l.setBusy(false);
+      this.again.delete(l.name);
+      this.changed();
     }
-    this.changed();
+  }
+
+  /** The host's connection came back (SPEC 13.22 "after it reconnects"): what it may have missed is
+   *  read again, the retained frames, the prompt list, the read-back list and the settings whatever
+   *  presence shows. */
+  reconnected(): void {
+    this.promptList.invalidate();
+    this.sentList.invalidate();
+    this.optionList.invalidate();
+    void this.loadHistory();
+    void this.refreshPrompts();
+    void this.refreshSent();
+    void this.refreshOptions();
   }
 
   /** Read the read-back list when presence shows the seat's store changed (SPEC 13.22). A failed or
-   *  refused read changes no row and leaves the list stale. */
-  async refreshSent(again = true): Promise<void> {
-    const p = this.transport.presence();
-    const serves = servesOf(p).sent;
-    this.sentList.presence(serves && p?.sent && p.runtime ? { runtime: p.runtime.id, seq: p.sent.seq } : undefined);
-    const pin = pinOf(p);
-    if (!serves || !this.sentList.dirty || this.readingSent || !pin) return this.changed();
-    this.readingSent = true;
-    const asked = p?.sent?.seq;
-    try {
-      this.sentList.take(await this.call<SentOutput>(AGENT_CMD_SENT, {}, pin));
-    } catch (e) {
-      this.sentList.failed((e as Error).message);
-    } finally {
-      this.readingSent = false;
-    }
-    this.changed();
-    // Presence moved while the read was out: read once more, and leave the rest to the next event.
-    if (again && this.transport.presence()?.sent?.seq !== asked) void this.refreshSent(false);
+   *  refused read changes no row and leaves the list stale. A list at a `seq` already taken with other
+   *  content keeps the first and is read again, within the same bound as a moved presence. */
+  async refreshSent(): Promise<void> {
+    const list = this.sentList;
+    await this.readList({
+      name: "sent",
+      busy: () => this.readingSent, setBusy: (b) => (this.readingSent = b),
+      prepare: () => {
+        const p = this.transport.presence();
+        const serves = servesOf(p).sent;
+        list.presence(serves && p?.sent && p.runtime ? { runtime: p.runtime.id, seq: p.sent.seq } : undefined);
+        return { dirty: serves && list.dirty, cursor: cursorOf(p, p?.sent) };
+      },
+      ticket: () => list.ticket,
+      read: async (pin, ticket) => {
+        const out = await this.read<SentOutput>(AGENT_CMD_SENT, pin);
+        // A reply that lands once presence shows no read-back list answers for a process that is gone.
+        if (!servesOf(this.transport.presence()).sent) throw new Error("the agent answered once presence showed it serves no read-back list");
+        if (list.take(out, ticket) !== undefined) return;
+        // The seat's list is what changes an item's status: items it shows as ended end here too.
+        this.tracker.reconcile(list.rows().filter((r) => r.kept).map((r) => r.item));
+      },
+      failed: (e) => list.failed(messageOf(e)),
+      conflict: () => list.conflict,
+    });
   }
 
   /** Read one item's words, answer and state message (SPEC 13.22). A detail that disagrees with the
@@ -165,42 +342,197 @@ export class OwnerSession {
     return detail;
   }
 
-  /** Queue the owner's words and images as a turn. Resolves with the item the seat queued. */
+  /** Read the seat's settings when presence shows they changed (SPEC 13.22). A failed or refused
+   *  read keeps the settings on hand and leaves them stale. */
+  async refreshOptions(): Promise<void> {
+    const list = this.optionList;
+    await this.readList({
+      name: "options",
+      busy: () => this.readingOptions, setBusy: (b) => (this.readingOptions = b),
+      prepare: () => {
+        const p = this.transport.presence();
+        const serves = servesOf(p).options;
+        list.presence(serves && p?.options && p.runtime ? { runtime: p.runtime.id, seq: p.options.seq } : undefined);
+        return { dirty: serves && list.dirty, cursor: cursorOf(p, p?.options) };
+      },
+      ticket: () => list.ticket,
+      read: async (pin, ticket) => {
+        const out = await this.read<OptionsOutput>(AGENT_CMD_OPTIONS, pin);
+        if (!servesOf(this.transport.presence()).options) throw new Error("the agent answered once presence showed it serves no settings");
+        list.take(out, ticket);
+      },
+      failed: (e) => list.failed(messageOf(e)),
+      conflict: () => list.conflict,
+    });
+  }
+
+  /** Read the seat's settings now, whatever presence shows, and resolve with them. */
+  async options(): Promise<readonly SessionOption[]> {
+    const pin = this.need("options", "its settings");
+    const why = this.optionList.take(await this.call<OptionsOutput>(AGENT_CMD_OPTIONS, {}, pin));
+    this.changed();
+    if (why) throw new Error(why);
+    return this.optionList.options();
+  }
+
+  /** Change one setting, and resolve with the settings after the write. A refusal rejects as the
+   *  seat sent it: `not-executed` changed nothing, and `unknown` may change the setting later, which
+   *  the read after the next counter move shows as `unsettled`. A reply whose `written` names another
+   *  setting confirms nothing: it rejects, its settings are not taken, and the settings are read
+   *  again. */
+  async setOption(id: string, value: string | boolean): Promise<readonly SessionOption[]> {
+    const pin = this.need("setOption", "changes to its settings");
+    const out = await this.call<SetOptionOutput>(AGENT_CMD_SET_OPTION, { id, value }, pin);
+    const written = (out as { written?: unknown } | null)?.written;
+    if (written !== id) {
+      this.optionList.failed(`the agent's reply to a change of ${id} names ${JSON.stringify(written)}, so the change is not confirmed`);
+      this.optionList.invalidate();
+      this.changed();
+      void this.refreshOptions();
+      throw new Error(`the change to ${id} is not confirmed: the agent's reply names ${JSON.stringify(written)}`);
+    }
+    const why = this.optionList.take(out);
+    this.changed();
+    if (why) throw new Error(`the setting was written, but the settings in the reply were refused: ${why}`);
+    return this.optionList.options();
+  }
+
+  /** Hand the owner's words to the turn the seat is running, for `run` as the transcript shows it
+   *  (SPEC 13.22). It never starts or queues a turn. Resolves with the steer's item, `started` once
+   *  the harness enqueued the words into that turn.
+   *
+   *  `key` is made here for a new steer. Pass an earlier steer item's `steer.key`, with its text and
+   *  run, to ask what became of it: the agent hands nothing over again and answers what it answered
+   *  first. A refusal that carries the steer's own state records that state on the item and rejects.
+   *  One the seat may have taken with no state given stays in `sent` as `lost`, under its key.
+   *
+   *  Passing a key is a lookup, never a new steer. The agent binds a key only when it hands the words
+   *  over (SPEC 13.22), so a lookup is sent only for a key it answered for: a reply naming the
+   *  steer's item or a refusal carrying the steer's own state. A steer whose first request got
+   *  neither (no reply, or a refusal with no state) is `lost` and is not sent again under its key:
+   *  that first request may never have reached the agent, and then the same key would start a new
+   *  steer. The read-back list (`sent`) shows whether its words arrived. Sending the words again is a
+   *  new steer, which may hand them over twice. A lookup is also sent only for a key this session
+   *  made and still holds, with the same text and run, to the process the steer first went to,
+   *  within {@link STEER_KEY_HELD_MS} of when it was first sent, and while no other request under
+   *  that key is out. The session keeps its keys apart from the rows it shows ({@link STEER_KEYS_MAX} at
+   *  most), so a row dropped from the list does not drop the key. A key it does not hold, a later run
+   *  of the agent, or a key past its time is refused before anything is sent: there the agent may have
+   *  let the key go, and the same request would hand the words over a second time. A session
+   *  that restarted holds no keys, so it cannot ask about a steer an earlier one sent. */
+  async steer(text: string, run: SteerRun, key?: string): Promise<SentItem> {
+    const current = this.need("steer", "steering its turn");
+    // The key and where it went live in `steerKeys`, apart from the rows shown, so a row dropped from
+    // the display never turns a lookup into a new steer. A new steer reserves its key before it is
+    // sent; asking again needs a key the session still holds, idle, on the same process and in time.
+    const fresh = key === undefined;
+    const k = key ?? steerKey();
+    const record = fresh ? this.steerKeys.reserve(k, current, text, run) : this.steerKeys.again(k, current, text, run);
+    const pin: ProcessPin = { uid: record.pin.uid, runtimeId: record.pin.runtimeId };
+    const steer = { key: k, run: { threadId: run.threadId, runId: run.runId }, pin: { uid: pin.uid, runtimeId: pin.runtimeId }, sentAt: record.sentAt };
+    let data: unknown;
+    try {
+      data = await this.call<unknown>(AGENT_CMD_STEER, { text, run: steer.run, key: k }, pin);
+    } catch (e) {
+      const refused = e instanceof CallRefused ? e : undefined;
+      const own = steerState(refused?.details?.find((d) => d.kind === STEER_STATE_DETAIL));
+      // The agent answered for the key when the refusal carries the steer's own state. A refusal
+      // before the hand-over (not executed, no detail) binds none (SPEC 13.22). Anything else says
+      // nothing about the hand-over: the key is kept but is no lookup.
+      this.steerKeys.settle(k, own ? "bound" : refused?.outcome === "not-executed" && refused.details === undefined ? "free" : "unknown");
+      if (own) this.steered(own.id, text, own.state, steer, pin);
+      else if ((refused?.outcome ?? "unknown") !== "not-executed" && !this.tracker.byKey(k)) this.unconfirmedSteer(text, steer, e as Error);
+      throw e;
+    }
+    this.steerKeys.settle(k, "bound");
+    const id = typeof data === "object" && data !== null && typeof (data as { id?: unknown }).id === "string" && (data as { id: string }).id.length > 0 ? (data as { id: string }).id : undefined;
+    if (id === undefined) {
+      if (!this.tracker.byKey(k)) this.unconfirmedSteer(text, steer, new Error("its reply named no item id"));
+      throw new Error("the steer cannot be followed: the agent took it but its reply named no item id");
+    }
+    return this.steered(id, text, { kind: "started" }, steer, pin);
+  }
+
+  /** Queue the owner's words and images as a turn. Resolves with the item the seat queued. A turn
+   *  the seat may have taken without naming its id stays in `sent` as `lost`, and the call rejects. */
   async turn(text: string, images: readonly TurnImage[] = []): Promise<SentItem> {
     const pin = this.need("turn", "a turn");
     if (images.length) this.need("images", "images with a turn");
-    const { id } = await this.call<{ id: string }>(AGENT_CMD_TURN, { text, ...(images.length ? { images: [...images] } : {}) }, pin);
-    return this.track(id, "turn", text, pin);
+    return this.send("turn", text, AGENT_CMD_TURN, { text, ...(images.length ? { images: [...images] } : {}) }, pin);
   }
 
-  interrupt(): Promise<InterruptOutput> {
+  async interrupt(): Promise<InterruptOutput> {
     return this.call<InterruptOutput>(AGENT_CMD_INTERRUPT, {}, this.need("interrupt", "interrupt"));
   }
 
-  /** The full prompt, refused when its options repeat an id or its digest does not match. */
+  /** The full prompt, refused when the reply names another prompt, its options repeat an id, its
+   *  digest does not match, or its state is not a prompt state. A refused reply changes no state. A
+   *  refusal that carries the prompt's state (a `failed-precondition` for a closed prompt) moves the
+   *  state on, and `unavailable` retires the prompts of the process asked, since it is gone.
+   *
+   *  The prompt's `state` is the most advanced one the session holds for it, whichever reply carried
+   *  it (SPEC 13.22): a full read that answers an older snapshot than a list already showed comes
+   *  back with the newer state, as `state().prompts` shows it. */
   async prompt(id: string): Promise<AgentPrompt> {
-    const out = await this.call<{ prompt: AgentPrompt }>(AGENT_CMD_PROMPT, { id }, this.need("prompts", "prompts"));
-    const why = await promptRefusal(out.prompt);
+    const pin = this.need("prompts", "prompts");
+    const ticket = this.promptList.ticket;
+    let out: { prompt: AgentPrompt };
+    try {
+      out = await this.call<{ prompt: AgentPrompt }>(AGENT_CMD_PROMPT, { id }, pin);
+    } catch (e) {
+      this.promptRefused(id, e, pin, ticket);
+      this.changed();
+      throw e;
+    }
+    const got = (out as { prompt?: { id?: unknown } } | null)?.prompt;
+    if (got?.id !== id) throw new Error(`prompt ${id} is not shown: the agent answered with prompt ${String(got?.id)}`);
+    const why = (await promptRefusal(out.prompt)) ?? promptStateDefect(out.prompt.state);
     if (why) throw new Error(`prompt ${id} is not shown: ${why}`);
-    this.promptList.observe(id, out.prompt.state);
+    const ranked = this.promptList.observe(id, out.prompt.state, pin.runtimeId, ticket);
     this.changed();
-    return out.prompt;
+    // A full read from a process presence has replaced, or a call found gone, is not shown.
+    if (!this.promptList.holds(pin.runtimeId, ticket)) throw new Error(`prompt ${id} is not shown: it came from a process that is no longer the agent's`);
+    return { ...out.prompt, state: ranked ?? out.prompt.state };
   }
 
-  /** Answer a prompt with the digest of the content the caller rendered. A refusal that carries
-   *  the prompt's state still moves the state on. */
+  /** Answer a prompt with the digest of the content the caller rendered. The prompt is checked again
+   *  before anything is sent: its content must hash to its digest and its options must not repeat an
+   *  id, so the answer never names a digest the caller's content does not have (SPEC 13.22), and the
+   *  option must be one of its options. A refusal that carries the prompt's state still moves the
+   *  state on; a detail that is not a prompt state is dropped. */
   async answer(prompt: AgentPrompt, option: string, extra: AnswerExtra = {}): Promise<PromptState> {
     const pin = this.need("prompts", "prompts");
+    // What is checked is what is sent: a copy taken before the first await, so a caller that changes
+    // its prompt or its extra while the digest is computed cannot change the request. Only `note` and
+    // `values` are taken from `extra`, whatever else the object carries.
+    const held = answerSnapshot(prompt, option, extra);
+    const why = await promptRefusal(held.prompt);
+    if (why) throw new Error(`prompt ${held.prompt.id} is not answered: ${why}`);
+    if (!held.prompt.content.options.some((o) => o.id === held.option)) throw new Error(`prompt ${held.prompt.id} is not answered: it has no option ${held.option}`);
+    const id = held.prompt.id;
+    const ticket = this.promptList.ticket;
     try {
-      const out = await this.call<{ state: PromptState }>(AGENT_CMD_PROMPT_ANSWER, { id: prompt.id, digest: prompt.digest, option, ...extra }, pin);
-      return this.promptList.observe(prompt.id, out.state);
+      const out = await this.call<{ state: unknown }>(AGENT_CMD_PROMPT_ANSWER, { ...held.extra, id, digest: held.prompt.digest, option: held.option }, pin);
+      const bad = promptStateDefect((out as { state?: unknown } | null)?.state);
+      if (bad) throw new Error(`the answer to prompt ${id} was sent, but its reply is not used: ${bad}`);
+      return this.promptList.observe(id, out.state, pin.runtimeId, ticket) ?? (out.state as PromptState);
     } catch (e) {
-      const detail = e instanceof CallRefused ? e.details?.find((d) => d.kind === AGENT_PROMPT_STATE_DETAIL) : undefined;
-      if (detail && typeof detail.state === "object" && detail.state !== null) this.promptList.observe(prompt.id, detail.state as PromptState);
+      this.promptRefused(id, e, pin, ticket);
       throw e;
     } finally {
       this.changed();
     }
+  }
+
+  /** What a refused `prompt` or `prompt-answer` says about the prompt list: a `prompt-state` detail is
+   *  a snapshot to rank (SPEC 13.22), and `unavailable` means the process asked is gone with its
+   *  prompts. Both apply to the process the call went to, never to one that replaced it. */
+  private promptRefused(id: string, e: unknown, pin: ProcessPin, ticket: number): void {
+    if (!(e instanceof CallRefused)) return;
+    const runtime = e.process?.runtimeId ?? pin.runtimeId;
+    if (e.code === "unavailable") return this.promptList.gone(runtime, messageOf(e));
+    const detail = e.details?.find((d) => d.kind === AGENT_PROMPT_STATE_DETAIL);
+    if (detail) this.promptList.observe(id, detail.state, runtime, ticket);
   }
 
   async commands(): Promise<CommandsOutput> {
@@ -212,8 +544,7 @@ export class OwnerSession {
 
   async run(input: CommandInput): Promise<SentItem> {
     const pin = this.need("endpoint", "commands");
-    const { id } = await this.call<{ id: string }>(AGENT_CMD_COMMAND, { ...input }, pin);
-    return this.track(id, "command", input.name, pin);
+    return this.send("command", input.name, AGENT_CMD_COMMAND, { ...input }, pin);
   }
 
   /** Take a queued item out of the seat's queue, at the process that queued it. */
@@ -226,7 +557,7 @@ export class OwnerSession {
     return this.readItem(id, AGENT_CMD_COMMAND_STATE);
   }
 
-  setModel(input: SetModelInput): Promise<SetModelOutput> {
+  async setModel(input: SetModelInput): Promise<SetModelOutput> {
     return this.call<SetModelOutput>(AGENT_CMD_SET_MODEL, { ...input }, this.need("setModel", "a model switch"));
   }
 
@@ -247,17 +578,28 @@ export class OwnerSession {
     const presence = this.transport.presence();
     const process = pinOf(presence);
     const stale = this.promptList.stale;
+    const refused = this.log.refused + this.historyRefused;
+    const waiting = this.log.waitingPayloads;
+    const contradicted = this.log.contradicted + this.historyContradicted;
     return {
       ...(presence ? { presence } : {}), serves: servesOf(presence), ...(process ? { process } : {}),
-      frames: this.log.frames(), gaps: this.log.gaps(), prompts: this.promptList.open(), ...(stale ? { promptsStale: stale } : {}),
-      sent: this.tracker.list(), readBack: this.sentList.rows(), ...(this.sentList.stale ? { readBackStale: this.sentList.stale } : {}), ...this.extra,
+      frames: this.log.frames(), gaps: this.log.gaps(), ...(waiting ? { payloadsWaiting: waiting } : {}), ...(refused ? { framesRefused: refused } : {}), ...(contradicted ? { payloadsContradicted: contradicted } : {}), prompts: this.promptList.open(), ...(stale ? { promptsStale: stale } : {}),
+      sent: this.tracker.list(), readBack: this.sentList.rows(), ...(this.sentList.stale ? { readBackStale: this.sentList.stale } : {}),
+      options: this.optionList.options(), optionsUnlisted: this.optionList.unlisted(), ...(this.optionList.stale ? { optionsStale: this.optionList.stale } : {}), ...this.extra,
     };
   }
 
   private changed(): void {
     if (this.closed) return;
-    this.current = this.build();
+    const next = this.build();
+    if (sameState(this.current, next)) return;
+    this.current = next;
     for (const l of this.listeners) l(this.current);
+  }
+
+  /** A read of the session's own, bounded by its deadline. */
+  private read<T>(command: string, pin: ProcessPin): Promise<T> {
+    return within(this.call<T>(command, {}, pin), this.readDeadlineMs, `the agent's ${command} read`);
   }
 
   private need(flag: keyof Serves, what: string): ProcessPin {
@@ -271,9 +613,46 @@ export class OwnerSession {
     return (await this.transport.call(command, args, pin)).data as T;
   }
 
-  private track(id: string, kind: "turn" | "command", label: string, pin: ProcessPin): SentItem {
+  private track(id: string, kind: SentKind, label: string, pin: ProcessPin): SentItem {
     this.pins.set(id, pin);
     const item = this.tracker.sent(id, kind, label, this.now());
+    this.changed();
+    return item;
+  }
+
+  /** Send a `turn` or `command` and track the id its reply names. A refusal whose effect is
+   *  `executed` or `unknown`, a rejection that is not a {@link CallRefused} (whose effect is not
+   *  known), and a reply that names no id or an id already held each leave the item in `sent` as
+   *  `lost` and reject. Only a refusal that did not execute leaves no item. */
+  private async send(kind: SentKind, label: string, command: string, args: Record<string, unknown>, pin: ProcessPin): Promise<SentItem> {
+    let data: unknown;
+    try {
+      data = await this.call<unknown>(command, args, pin);
+    } catch (e) {
+      const outcome = e instanceof CallRefused ? e.outcome : "unknown";
+      if (outcome !== "not-executed") this.unconfirmed(kind, label, `${outcome === "executed" ? "the agent took it but its reply failed" : "it may have been queued"}: ${(e as Error).message}`);
+      throw e;
+    }
+    const id = typeof data === "object" && data !== null && typeof (data as { id?: unknown }).id === "string" && (data as { id: string }).id.length > 0 ? (data as { id: string }).id : undefined;
+    if (id !== undefined && !this.tracker.get(id)) return this.track(id, kind, label, pin);
+    const why = id === undefined ? "the agent took it but its reply named no item id" : `the agent took it but its reply named ${id}, which an earlier item already has`;
+    this.unconfirmed(kind, label, why);
+    throw new Error(`the ${kind} cannot be followed: ${why}`);
+  }
+
+  private unconfirmed(kind: SentKind, label: string, message: string): void {
+    this.tracker.unconfirmed(kind, label, this.now(), message);
+    this.changed();
+  }
+
+  private unconfirmedSteer(text: string, steer: NonNullable<SentItem["steer"]>, e: Error): void {
+    this.tracker.unconfirmed("steer", text, this.now(), `the words may have reached the turn, and the agent did not say whether it took them. Its read-back list shows whether they arrived. Sending them again is a new steer, which may hand them over twice: ${e.message}`, steer);
+    this.changed();
+  }
+
+  private steered(id: string, text: string, state: CommandState, steer: NonNullable<SentItem["steer"]>, pin: ProcessPin): SentItem {
+    this.pins.set(id, pin);
+    const item = this.tracker.steered(id, text, this.now(), state, steer);
     this.changed();
     return item;
   }
@@ -298,10 +677,11 @@ export class OwnerSession {
 
 /** Open a session over `transport`: it follows both rails live, reads the retained history once,
  *  and reads the prompt list whenever presence shows it changed. */
-export function openSession(transport: SessionTransport, opts: { now?: () => number } = {}): OwnerSession {
-  const session = new OwnerSession(transport, opts.now ?? Date.now);
+export function openSession(transport: SessionTransport, opts: { now?: () => number; readDeadlineMs?: number } = {}): OwnerSession {
+  const session = new OwnerSession(transport, opts.now ?? Date.now, opts.readDeadlineMs);
   void session.loadHistory();
   void session.refreshPrompts();
   void session.refreshSent();
+  void session.refreshOptions();
   return session;
 }

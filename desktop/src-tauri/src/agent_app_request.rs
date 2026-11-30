@@ -8,7 +8,11 @@ pub(crate) enum AgentAppRequest {
         #[serde(skip_serializing_if = "Option::is_none")]
         refresh: Option<bool>,
     },
-    Install { app: String },
+    Install {
+        app: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        confirmation: Option<String>,
+    },
     Update { app: String },
     Remove { app: String },
     SignIn { app: String },
@@ -29,7 +33,7 @@ impl AgentAppRequest {
             Self::List { refresh } => {
                 if *refresh == Some(false) { return Err("Invalid agent app refresh."); }
             },
-            Self::Install { app } | Self::Update { app } | Self::Remove { app } | Self::SignIn { app }
+            Self::Install { app, .. } | Self::Update { app } | Self::Remove { app } | Self::SignIn { app }
             | Self::SignOut { app } | Self::Switch { app } => {
                 let bytes = app.as_bytes();
                 let alphanumeric = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
@@ -55,6 +59,11 @@ impl AgentAppRequest {
                 }
             },
         }
+        if let Self::Install { confirmation: Some(value), .. } = self {
+            if value.len() != 64 || !value.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
+                return Err("Invalid installer confirmation.");
+            }
+        }
         Ok(())
     }
 }
@@ -74,6 +83,7 @@ mod tests {
     #[test]
     fn only_closed_native_requests_are_serialized() {
         for request in [json!({"op":"list"}), json!({"op":"list","refresh":true}), json!({"op":"install","app":"claude"}),
+                        json!({"op":"install","app":"third-party","confirmation":"a".repeat(64)}),
                         json!({"op":"operation","operationId":"fixture-1","after":0}),
                         json!({"op":"cancel","operationId":"fixture-1"}),
                         json!({"op":"answer","operationId":"fixture-1","code":"fixture-only"})] {
@@ -88,6 +98,12 @@ mod tests {
                         json!({"op":"answer","operationId":"a","code":"fixture-only","url":"https://example.invalid"})] {
             assert!(serde_json::from_value::<AgentAppRequest>(request).is_err());
         }
+    }
+
+    #[test]
+    fn refuses_invalid_installer_confirmations() {
+        let invalid = AgentAppRequest::Install { app: "third-party".into(), confirmation: Some("https://example.invalid".into()) };
+        assert_eq!(invalid.validate(), Err("Invalid installer confirmation."));
     }
 
     #[test]

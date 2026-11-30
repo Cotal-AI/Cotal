@@ -13,6 +13,7 @@ import type { CommandEntry } from "@cotal-ai/core";
 import { AppServerRpcError, type AppServerDriver, type CodexSkill } from "./app-server.js";
 import { switchModel } from "./model-switch.js";
 import { codexOptionDispatcher, type SettingsHost } from "./options.js";
+import type { FixedPolicy } from "./fixed-options.js";
 import { codexSkillEntries, enabledSkills } from "./skills.js";
 import { codexSteer, type CodexSteerHost } from "./steer.js";
 
@@ -31,8 +32,9 @@ async function started<T>(start: () => Promise<T>): Promise<T> {
 
 /** `host` is read at each call, because the driver is built after the agent that owns the dispatcher.
  *  `steer` is the event plane's view the steer lane reads (see steer.ts). `turnStarted` hears each
- *  owner turn's store id with the Codex turn it started (see sent-runs.ts). */
-export function codexCommands(host: () => ThreadHost, steer?: Omit<CodexSteerHost, "driver">, turnStarted?: (id: string, turnId: string) => void): CommandDispatcher {
+ *  owner turn's store id with the Codex turn it started (see sent-runs.ts). `policy` is what the
+ *  seat's launch allows for its approval policy and sandbox (see fixed-options.ts). */
+export function codexCommands(host: () => ThreadHost, steer?: Omit<CodexSteerHost, "driver">, turnStarted?: (id: string, turnId: string) => void, policy: FixedPolicy = { fixed: undefined }): CommandDispatcher {
   const skills = async (): Promise<Map<string, CodexSkill>> => enabledSkills(await host().listSkills());
   return {
     targets: new Set(["skill"]),
@@ -62,6 +64,6 @@ export function codexCommands(host: () => ThreadHost, steer?: Omit<CodexSteerHos
     },
     setModel: (model, variant) => switchModel(host(), model, variant),
     ...(steer ? { steer: codexSteer({ ...steer, driver: host }) } : {}),
-    options: codexOptionDispatcher(host),
+    options: codexOptionDispatcher(host, policy),
   };
 }

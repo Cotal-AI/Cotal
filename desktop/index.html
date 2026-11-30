@@ -45,13 +45,14 @@
           <div class="row-group">
             <div class="settings-row"><div><p id="settings-update-summary" role="status"></p><p id="settings-last-check" class="muted">Not checked yet</p><p id="settings-message" class="muted" role="status"></p></div><button id="check-updates" class="button secondary" type="button">Check now</button><button id="restart-update" class="text-button" type="button" hidden>Restart to update</button><button id="move-update" class="text-button" type="button" hidden>Move to Applications</button></div>
             <div id="settings-download-row" class="settings-row" hidden><p id="settings-download-copy"></p><button id="settings-download" class="text-button" type="button">Open release page</button></div>
+            <div id="settings-service-row" class="settings-row" hidden><p id="settings-service-copy" role="status"></p><button id="settings-service-fix" class="text-button" type="button"></button></div>
             <div id="update-preference-row" class="settings-row"><div><p id="update-preference-label">Notify me about updates</p><p id="update-policy" class="muted"></p></div><label id="update-preference-switch" class="switch"><input id="update-preference" type="checkbox" aria-labelledby="update-preference-label"><span></span></label></div>
           </div>
         </section>
         <section aria-labelledby="account-heading">
           <h2 id="account-heading" class="group-heading">Account</h2>
           <div class="row-group">
-            <div class="settings-row"><div><p id="settings-account">No account information available</p><p id="settings-spaces" class="muted" hidden></p><div id="account-confirmation" class="account-confirmation" role="region" aria-labelledby="account-confirm-title" hidden><h3 id="account-confirm-title" tabindex="-1"></h3><p id="account-confirm-copy"></p><ul id="account-confirm-spaces" tabindex="0" aria-label="Spaces to disconnect"></ul><div class="account-actions"><button id="account-confirm" class="text-button" type="button">Confirm</button><button id="account-cancel" class="text-button" type="button">Cancel</button></div></div><p id="account-outcome" class="muted" role="status" tabindex="-1"></p><button id="account-outcome-back" class="text-button" type="button" hidden>Back to Settings</button></div><div class="account-actions"><button id="settings-signout" class="button secondary" type="button">Sign out</button></div></div>
+            <div class="settings-row"><div><p id="settings-account">No account information available</p><p id="settings-spaces" class="muted" hidden></p><div id="account-confirmation" class="account-confirmation" role="region" aria-labelledby="account-confirm-title" hidden><h3 id="account-confirm-title" tabindex="-1"></h3><p id="account-confirm-copy"></p><ul id="account-confirm-spaces" tabindex="0" aria-label="Spaces to disconnect"></ul><div class="account-actions"><button id="account-confirm" class="text-button" type="button">Confirm</button><button id="account-cancel" class="text-button" type="button">Cancel</button></div></div><p id="account-outcome" class="muted" role="status" tabindex="-1"></p><details id="account-outcome-details" hidden><summary>Details</summary><pre id="account-outcome-detail"></pre></details><button id="account-outcome-retry" class="button primary" type="button" hidden>Try again</button><button id="account-outcome-back" class="text-button" type="button" hidden>Back to Settings</button></div><div class="account-actions"><button id="settings-signout" class="button secondary" type="button">Sign out</button></div></div>
           </div>
         </section>
         <section aria-labelledby="advanced-heading">
@@ -87,6 +88,16 @@
         <button id="apps-fix-connection" class="text-button" type="button" hidden>Fix in Connection</button>
         <p id="apps-message" class="apps-message" role="status"></p>
         <ul id="app-list" class="app-list row-group" data-testid="app-list" aria-labelledby="apps-group-heading"></ul>
+        <dialog id="app-install-confirmation" aria-labelledby="app-install-title" aria-describedby="app-install-source">
+          <form method="dialog">
+            <h2 id="app-install-title"></h2>
+            <p id="app-install-source"></p>
+            <div class="actions">
+              <button type="submit" class="button secondary" value="cancel" autofocus>Cancel</button>
+              <button type="submit" class="button secondary" value="install">Install</button>
+            </div>
+          </form>
+        </dialog>
         <p class="apps-footer footnote">Each app installs for your user only, from its maker’s own installer.</p>
       </section>
       <section id="connection-view" class="connection-card" role="tabpanel" aria-labelledby="view-connection">
@@ -99,7 +110,7 @@
           <li data-stage="connect"><span class="step-marker">3</span><span>Connect</span></li>
           <li data-stage="finished"><span class="step-marker">4</span><span>Ready</span></li>
         </ol>
-        <section id="update-banner" class="update-banner" aria-label="Desktop update" hidden><span id="update-banner-copy"></span><button id="update-download" class="text-button" type="button">Open release page</button><button id="update-later" class="text-button" type="button">Later</button></section>
+        <section id="update-banner" class="update-banner" aria-label="Desktop update" hidden><span id="update-banner-copy"></span><button id="update-restart" class="text-button" type="button" hidden>Restart to update</button><button id="update-move" class="text-button" type="button" hidden>Move to Applications</button><button id="update-download" class="text-button" type="button">Open release page</button><button id="update-later" class="text-button" type="button">Later</button></section>
         <p id="step-caption" class="eyebrow">Let's get started</p>
         <p id="applied-update" class="muted" role="status" hidden></p>
         <p id="link-context" class="context" hidden></p>

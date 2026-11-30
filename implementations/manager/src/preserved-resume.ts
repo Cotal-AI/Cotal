@@ -11,7 +11,7 @@ import { checkSeatRecordLaunch, HeldSeatRecordError, MAX_AGENTS, parseResumeComm
 import { requireRuntimeReap } from "./runtime/index.js";
 import type { CustodialRuntime } from "./runtime/index.js";
 import type { ManagerParts } from "./manager-parts.js";
-import { optInLaunchFields } from "./harness-resolution.js";
+import { launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
 import { foreignEventChannels } from "./seat-launch.js";
 import type { ManagedAgent } from "./seat-types.js";
 import { ownedBySibling } from "./static-lifecycle.js";
@@ -1064,6 +1064,7 @@ export class PreservedResume {
           events: entry.launch.events,
           eventPayloads: this.config.eventPayloadsWithheld ? false : entry.launch.eventPayloads,
           ...optInLaunchFields(entry.launch),
+          ...launchFixedOptions(entry.launch),
           cwd: entry.launch.cwd,
         };
         const spec = connector.buildLaunch(launchOpts);
