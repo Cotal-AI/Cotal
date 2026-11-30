@@ -14,6 +14,30 @@ const others: AgentAppRequester[] = [
   { ...remote, caller: "other" }, { ...remote, instance: "manager-b" }, { kind: "native", session: "owner" },
 ];
 
+test("the native host only installs a third-party app after confirmation for its current declaration", async () => {
+  const native = { kind: "native", session: "confirmation-test" } as const;
+  const confirmation = "a".repeat(64);
+  const row = { name: "third-party", title: "Third-party app", maker: "Fixture Maker", state: "missing",
+    package: "custom-extension", install: { source: "example.invalid", address: "https://example.invalid/install.sh", confirmation }, update: { state: "unknown" } } as const;
+  let installs = 0;
+  const host = createAgentAppRequest({
+    list: async () => ({ management: "local", apps: [row] }),
+    install: async () => { installs++; return { app: { ...row, state: "installed" } }; },
+  });
+  for (const raw of [{ op: "install", app: row.name }, { op: "install", app: row.name, confirmation: "b".repeat(64) }]) {
+    const request = decodeAgentAppSessionRequest(raw);
+    assert.ok(request);
+    const result = await host.request(request, native);
+    assert.equal(result.kind, "refusal", "unconfirmed or stale disclosure must not start a third-party install");
+    assert.equal(installs, 0);
+  }
+  const confirmed = decodeAgentAppSessionRequest({ op: "install", app: row.name, confirmation });
+  assert.ok(confirmed);
+  assert.equal((await host.request(confirmed, native)).kind, "operation");
+  await tick();
+  assert.equal(installs, 1);
+});
+
 test("Manager rows do not certify a legacy local sign-in or allow a third-party installer", async () => {
   const host = createAgentAppRequest({
     list: async () => ({ management: "service", apps: [
