@@ -168,6 +168,10 @@ export interface Presence {
    *  required flags, under the same gate as `prompts`. It follows what the connector runs at the
    *  moment, so it can change within a lifecycle. Advisory: it carries no authority. */
   agentEndpoint?: PresenceAgentEndpoint;
+  /** What this process's read-back store holds (SPEC §6, §13.22): the items still waiting and a
+   *  counter that moves on every change `sent` would show. Present under the same gate as `prompts`,
+   *  and only while the process serves `sent`. Advisory: it carries no item and no authority. */
+  sent?: PresenceSent;
   /** Epoch ms of the last heartbeat. */
   ts: number;
 }
@@ -182,15 +186,24 @@ export interface PresencePrompts {
 
 /** Which `agent` endpoint commands a process serves now. `interrupt` stops its turn, `turn` starts one
  *  on its owner's words, `images` takes images with such a turn, `usage` reports the harness's
- *  context and cost, and `setModel` switches the model the harness runs. False means that call
- *  answers `unimplemented`, or `supported: false` for `usage`. A process older than `set-model`
- *  omits `setModel`, which reads as false. */
+ *  context and cost, `setModel` switches the model the harness runs, and `sent` reads back what the
+ *  owner sent it. False means that call answers `unimplemented`, or `supported: false` for `usage`.
+ *  A process older than a flag omits it, which reads as false. */
 export interface PresenceAgentEndpoint {
   interrupt: boolean;
   turn: boolean;
   images: boolean;
   usage: boolean;
   setModel?: boolean;
+  sent?: boolean;
+}
+
+/** How many items a process's read-back store holds `queued`, the launch's first command included,
+ *  and the store's `seq`, which moves on every change `sent` would show. The counter restarts with the
+ *  store, so it means something only together with `runtime.id`. */
+export interface PresenceSent {
+  waiting: number;
+  seq: number;
 }
 
 /**

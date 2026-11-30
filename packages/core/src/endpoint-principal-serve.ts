@@ -16,7 +16,7 @@ import { assertRuntimeToken, endpointToken, type EpCaller, type EpPrincipal, typ
 import { processRuntime } from "./process-runtime.js";
 import type { CompiledContract } from "./schema-profile.js";
 import { spacePrefix } from "./subjects.js";
-import type { PresenceAgentEndpoint, PresencePrompts } from "./types.js";
+import type { PresenceAgentEndpoint, PresencePrompts, PresenceSent } from "./types.js";
 import type { NatsConnection, PermissionViolationError } from "@nats-io/transport-node";
 
 /** The highest `prompts` presence `seq` this process used under each runtime id (SPEC §6). A reader
@@ -47,6 +47,7 @@ export class EndpointPrincipalServe {
   /** The `agentEndpoint` presence field {@link setAgentEndpointPresence} last set, shown under the
    *  same gate as `prompts`. */
   private agentEndpointPresence?: PresenceAgentEndpoint;
+  private sentPresence?: PresenceSent;
 
   constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: Readonly<ConnectionState>, private readonly delivery: Readonly<DeliveryState>, private readonly deps: EndpointPrincipalServeDeps, private readonly parts: Pick<EndpointParts, "presence">) {}
 
@@ -176,7 +177,7 @@ export class EndpointPrincipalServe {
     intent.resolveFailed(err);
     for (const handle of intent.handles) void handle.stop();
     if (intent.serve.endpoint === AGENT_ENDPOINT) {
-      this.promptsPresence = this.agentEndpointPresence = undefined;
+      this.promptsPresence = this.agentEndpointPresence = this.sentPresence = undefined;
       this.parts.presence.publishPresence().catch((e) => this.emitRecoverable(e as Error));
     }
     // `ready` already carried a refusal that came before it settled; a later one is reported here.
@@ -203,7 +204,7 @@ export class EndpointPrincipalServe {
         intent.rejectReady(new Error(`stopped serving "${intent.serve.endpoint}" before the broker confirmed the subscription`));
       }
       if (intent.serve.endpoint === AGENT_ENDPOINT) {
-        this.promptsPresence = this.agentEndpointPresence = undefined;
+        this.promptsPresence = this.agentEndpointPresence = this.sentPresence = undefined;
         if (republish) this.parts.presence.publishPresence().catch((e) => this.emitRecoverable(e as Error));
       }
     }
@@ -235,17 +236,18 @@ export class EndpointPrincipalServe {
   /**
    * Set this process's `agentEndpoint` presence field (SPEC §6): the `agent` endpoint commands it
    * serves now. It shows under the same gate as `prompts`, and presence is written at once when the
-   * value changed. An absent `setModel` is written as false. Throws when the `agent` endpoint is not
-   * served, and a TypeError for a flag that is not a boolean.
+   * value changed. An absent `setModel` or `sent` is written as false. Throws when the `agent`
+   * endpoint is not served, and a TypeError for a flag that is not a boolean.
    */
   async setAgentEndpointPresence(served: PresenceAgentEndpoint): Promise<void> {
     for (const k of ["interrupt", "turn", "images", "usage"] as const)
       if (typeof served?.[k] !== "boolean") throw new TypeError(`agentEndpoint.${k} must be a boolean`);
-    if (served.setModel !== undefined && typeof served.setModel !== "boolean") throw new TypeError("agentEndpoint.setModel must be a boolean");
+    for (const k of ["setModel", "sent"] as const)
+      if (served[k] !== undefined && typeof served[k] !== "boolean") throw new TypeError(`agentEndpoint.${k} must be a boolean`);
     if (!this.delivery.principalServes.has(AGENT_ENDPOINT))
       throw new Error(`the agentEndpoint presence field belongs to a served "${AGENT_ENDPOINT}" endpoint: call servePrincipal first (SPEC §6)`);
     const was = this.agentEndpointPresence;
-    const next = { interrupt: served.interrupt, turn: served.turn, images: served.images, usage: served.usage, setModel: served.setModel ?? false };
+    const next = { interrupt: served.interrupt, turn: served.turn, images: served.images, usage: served.usage, setModel: served.setModel ?? false, sent: served.sent ?? false };
     if (was && (Object.keys(next) as (keyof PresenceAgentEndpoint)[]).every((k) => was[k] === next[k])) return;
     this.agentEndpointPresence = next;
     await this.parts.presence.publishPresence();
@@ -254,6 +256,25 @@ export class EndpointPrincipalServe {
   /** Show `open: 0` with a fresh `seq` for a new serve of the `agent` endpoint. */
   openPrompts(): void {
     this.promptsPresence = { open: 0, seq: this.nextPromptsSeq() };
+  }
+
+  /**
+   * Set this process's `sent` presence field (SPEC §6): how many items its read-back store holds
+   * `queued`, and the store's `seq`. It shows under the same gate as `prompts`, and presence is written
+   * at once when the value changed. `undefined` removes the field, for a process that serves no `sent`.
+   * Throws when the `agent` endpoint is not served, and a TypeError for a count that is not a
+   * non-negative safe integer.
+   */
+  async setSentPresence(sent: PresenceSent | undefined): Promise<void> {
+    if (sent !== undefined)
+      for (const k of ["waiting", "seq"] as const)
+        if (!Number.isSafeInteger(sent?.[k]) || sent[k] < 0) throw new TypeError(`sent.${k} must be a non-negative safe integer`);
+    if (!this.delivery.principalServes.has(AGENT_ENDPOINT))
+      throw new Error(`the sent presence field belongs to a served "${AGENT_ENDPOINT}" endpoint: call servePrincipal first (SPEC §6)`);
+    const was = this.sentPresence;
+    if (was?.waiting === sent?.waiting && was?.seq === sent?.seq) return;
+    this.sentPresence = sent && { waiting: sent.waiting, seq: sent.seq };
+    await this.parts.presence.publishPresence();
   }
 
   /**
@@ -277,6 +298,11 @@ export class EndpointPrincipalServe {
   /** The `agentEndpoint` field this process's presence carries now, or none. */
   servedAgentEndpoint(): PresenceAgentEndpoint | undefined {
     return this.agentEndpointShown() ? this.agentEndpointPresence : undefined;
+  }
+
+  /** The `sent` field this process's presence carries now, or none. */
+  servedSent(): PresenceSent | undefined {
+    return this.agentEndpointShown() ? this.sentPresence : undefined;
   }
 
   /** The `agent` endpoint is served and its subscription was accepted on the current connection. */

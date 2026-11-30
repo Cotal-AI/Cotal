@@ -8,12 +8,16 @@ import { createCommandLane, servedCommands, type CommandDispatcher, type Command
 import { createModelLane } from "./agent-model.js";
 import { createNameLane } from "./agent-name.js";
 import { PROMPT_DESK_MIN_MAX_PAYLOAD, createPromptDesk, type PromptDesk } from "./prompt-desk.js";
+import { createSentStore, type SentReports } from "./sent-store.js";
 
 export interface AgentEndpoint {
   /** The prompt desk, where an adapter opens its harness's dialogs. */
   readonly prompts: PromptDesk;
   /** The commands waiting for an idle turn, which the connector runs one per turn. */
   readonly commands: CommandQueue;
+  /** Where a connector reports, late, the run an owner's turn shows in and a command's answer, for
+   *  the read-back store `sent` lists. A report for an id the store has evicted is dropped. */
+  readonly sent: SentReports;
   /** Close every prompt and reply to every caller still waiting, refuse every queued command and
    *  every later `set-name`, `set-label` and `set-model`, then stop serving and wait for the handlers
    *  in flight.
@@ -31,7 +35,8 @@ export interface AgentEndpoint {
  * when an owner's `set-name` or `set-label` is about to change the name or the label. `showModel`
  * puts the model and variant an owner's `set-model` switched the harness to on the agent's card;
  * without it the card takes them as they are. `policed` names the role whose `modelPolicy` the agent launched under, and then every
- * `set-model` is refused.
+ * `set-model` is refused. `authed` says the seat's connection authenticates its owner; only then does
+ * the agent keep a read-back copy and serve `sent` and `sent-item` (SPEC 13.22).
  *
  * Rejects without a lifecycle UID, when the broker refuses the subscription (a credential minted
  * before the rows existed), and when the connection's
@@ -42,7 +47,7 @@ export interface AgentEndpoint {
  */
 export async function openAgentEndpoint(
   ep: CotalEndpoint,
-  opts: { warn(msg: string): void; dispatcher?: CommandDispatcher; onQueued?(): void; first?: FirstCommand; onNamed?(): void; showModel?(switched: SetModelOutput): Promise<void>; policed?: string },
+  opts: { warn(msg: string): void; dispatcher?: CommandDispatcher; onQueued?(): void; first?: FirstCommand; onNamed?(): void; showModel?(switched: SetModelOutput): Promise<void>; policed?: string; authed?: boolean },
 ): Promise<AgentEndpoint> {
   if (typeof opts?.warn !== "function") throw new TypeError("openAgentEndpoint needs opts.warn");
   const max = ep.maxPayload;
@@ -54,18 +59,28 @@ export async function openAgentEndpoint(
     } catch { /* a logger that throws stops nothing */ }
   };
   const desk = createPromptDesk(ep, warn);
-  const lane = createCommandLane(opts.dispatcher, opts.onQueued ?? (() => {}), opts.first);
+  let showSent = (): void => {};
+  const store = createSentStore({
+    authed: opts.authed === true,
+    changed: () => showSent(),
+  });
+  const lane = createCommandLane(opts.dispatcher, opts.onQueued ?? (() => {}), opts.first, store.serves ? store : undefined);
   const naming = createNameLane(ep, warn, opts.onNamed);
   const model = createModelLane(opts.dispatcher, { show: opts.showModel ?? ((s) => ep.setCardModel(s.model, s.variant)), warn, policed: opts.policed });
-  const serve = ep.servePrincipal({ handlers: [...desk.handlers(), ...lane.handlers, ...naming.handlers, model.handler] });
+  const serve = ep.servePrincipal({ handlers: [...desk.handlers(), ...lane.handlers, ...naming.handlers, model.handler, ...store.handlers] });
   desk.served(serve.ready);
 
   let closing: Promise<void> | undefined;
   const showServed = (): void => {
     if (closing) return;
-    ep.setAgentEndpointPresence(servedCommands(opts.dispatcher)).catch((e) => warn(`presence does not show what the agent endpoint serves: ${(e as Error).message}`));
+    ep.setAgentEndpointPresence({ ...servedCommands(opts.dispatcher), sent: store.serves }).catch((e) => warn(`presence does not show what the agent endpoint serves: ${(e as Error).message}`));
+  };
+  showSent = (): void => {
+    if (closing || !store.serves) return;
+    ep.setSentPresence(store.presence()).catch((e) => warn(`presence does not show the read-back store: ${(e as Error).message}`));
   };
   showServed();
+  showSent();
   opts.dispatcher?.watch?.(showServed);
   const close = (): Promise<void> => (closing ??= (() => {
     ep.off("transport", onTransport);
@@ -99,5 +114,5 @@ export async function openAgentEndpoint(
     void close();
     throw e;
   }
-  return { prompts: desk, commands: lane, close };
+  return { prompts: desk, commands: lane, sent: store, close };
 }
