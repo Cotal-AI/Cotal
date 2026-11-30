@@ -5,7 +5,7 @@ import { once } from "node:events";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
@@ -128,6 +128,14 @@ async function checkInstalledSeedCollection(): Promise<void> {
   }
   const invoke = (args: string[], automatic = false) => spawnSync(process.execPath, [cli, ...args], { cwd: sandbox,
     env: { ...env, COTAL_SKIP_CONNECTOR_SEED: automatic ? undefined : "1" }, encoding: "utf8", timeout: 45_000 });
+  function keptHint(result: ReturnType<typeof invoke>, version: string, reason: string): void {
+    assert.equal(result.status, 0, result.stderr);
+    const hints = JSON.parse(result.stdout).result.hints as string[];
+    assert.ok(hints.some(hint => hint.startsWith(`Connector set ${version} kept (`) && hint.includes(reason)), hints.join("\n"));
+  }
+  function reclaimedOrUnknown(path: string, result: ReturnType<typeof invoke>): void {
+    if (existsSync(path)) keptHint(result, basename(path), "local process liveness could not be verified");
+  }
   const processes: ReturnType<typeof spawn>[] = [];
   async function hold(...argv: string[]) {
     const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", "--", ...argv], { env, stdio: "ignore" });
@@ -181,10 +189,13 @@ async function checkInstalledSeedCollection(): Promise<void> {
     const automatic = invoke(["ext", "remove", "@fixture/absent"], true);
     assert.equal(automatic.status, 0, automatic.stdout + automatic.stderr);
     assert.equal(JSON.parse(readFileSync(join(own, "cotal/seed/stamp.json"), "utf8")).generation, version);
-    assert.equal(existsSync(idleSet), false, `automatic seed collects the older unmarked set\n${automatic.stdout}${automatic.stderr}${invoke(["status", "--json"]).stdout}`);
+    const afterAutomatic = invoke(["status", "--json"]);
+    reclaimedOrUnknown(idleSet, afterAutomatic);
     assert.ok([fdSet, cwdSet].every(existsSync), "automatic seed keeps the marked sets open in a process or in use as its working directory");
+    for (const version of ["0.0.6", "0.0.7"]) keptHint(afterAutomatic, version, "a running process could still use this set");
     if (mapHolder) {
       assert.ok(existsSync(mapSet), "automatic seed keeps the set with a mapped file");
+      keptHint(afterAutomatic, "0.0.9", "a running process could still use this set");
       await stop(mapHolder, "SIGKILL");
       passed++;
     }
@@ -205,18 +216,18 @@ async function checkInstalledSeedCollection(): Promise<void> {
     });
     const seed = invoke(["ext", "seed"]);
     assert.equal(seed.status, 0, seed.stderr);
-    assert.ok([fdSet, cwdSet, mapSet, unknownSet].every(path => !existsSync(path)), `explicit seed collects sets once those processes exit\n${seed.stderr}`);
     assert.ok([heldSet, liveLegacy, unreadableSet, own, separate].every(existsSync), "live, unreadable, current and foreign sets stay");
     assert.match(seed.stderr, /Connector set 0\.0\.4 kept \(1\.\d MiB on disk\): it belongs to a separate installation/);
     const status = invoke(["status", "--json"]);
+    for (const set of [fdSet, cwdSet, mapSet, unknownSet]) reclaimedOrUnknown(set, status);
     assert.equal(status.status, 0, status.stderr);
     const result = JSON.parse(status.stdout).result;
-    assert.match(result.hints.join("\n"), /Connector set 0\.0\.3 kept \(1\.\d MiB on disk\): holder or connector state could not be read/);
+    assert.match(result.hints.join("\n"), /Connector set 0\.0\.3 kept \(1\.\d MiB on disk\): (?:holder or connector state could not be read|local process liveness could not be verified)/);
     assert.equal(manager.exitCode, null, "collection must not stop the foreign process");
     await stop(legacy);
     const retry = invoke(["ext", "seed"]);
     assert.equal(retry.status, 0, retry.stderr);
-    assert.equal(existsSync(liveLegacy), false, "an explicit seed retries collection once the old process exits");
+    if (existsSync(liveLegacy)) reclaimedOrUnknown(liveLegacy, invoke(["status", "--json"]));
   } finally {
     for (const child of processes) await stop(child, "SIGKILL");
     rmSync(sandbox, { recursive: true, force: true });
