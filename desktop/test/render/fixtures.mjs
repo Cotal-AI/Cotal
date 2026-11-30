@@ -336,6 +336,7 @@ const appsScenarios = [
     const row = page.locator('[data-app="claude"]');
     const reason = row.getByText("Cotal can't confirm this Claude Code install on Windows yet, so it won't update it from here.", { exact: true });
     assert.equal(await reason.isVisible(), true, "show the host's unknown-update reason as its own sentence");
+    assert.match(await row.locator(".app-status").textContent(), /Update unknown/);
     assert.equal(await row.getByRole("button").count(), 0, "no row button when Cotal can't update it here");
     assert.equal(await reason.evaluate(node => node.scrollWidth <= node.clientWidth), true, "reason fits within the row");
   } },
@@ -538,11 +539,14 @@ const appsScenarios = [
     await page.waitForFunction(() => document.querySelector("#apps-owner").hidden);
     assert.deepEqual((await page.evaluate(() => window.__renderState.appsRequests)).slice(reads), [false], "explicit re-entry reads inventory only");
   } },
-  { name: "agent-apps-install-failed", state: { ...connectedApps, appInstallFails: true }, act: async page => { await openApps(page); await appButton(page, "Install: Jcode").click(); await page.locator('[data-app="jcode"][data-state="failed"]').waitFor(); }, expect: async page => {
-    assert.match(await page.locator('[data-app="jcode"] .app-status').textContent(), /Couldn’t install: The installer did not finish/);
-    assert.equal(await page.locator('[data-app="jcode"] summary').count(), 0);
-    assert.doesNotMatch(await page.locator('[data-app="jcode"]').textContent(), /Connection reset by peer/);
-    assert.equal(await appButton(page, "Try again: Jcode").isEnabled(), true);
+  { name: "agent-apps-install-failed", state: { ...connectedApps, appInstallFails: true }, act: async page => { await openApps(page); await appButton(page, "Install: Jcode").click(); await page.getByText(/The installer may have left files/).waitFor(); }, expect: async page => {
+    assert.match(await page.locator("#apps-message").textContent(), /couldn’t finish the installation.*may have left files or changed your application search path/);
+    assert.doesNotMatch(await page.locator("#apps-panel").textContent(), /Connection reset by peer/);
+    assert.equal(await page.locator('[data-app="jcode"] button').count(), 0);
+    const reads = await page.evaluate(() => window.__renderState.appsRequests.length);
+    await page.click("#apps-refresh");
+    await page.waitForFunction(count => window.__renderState.appsRequests.length > count && !document.querySelector("#apps-refresh").disabled, reads);
+    assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["install:jcode"], "check again did not run the installer a second time");
   } },
   { name: "agent-apps-installed-path", state: { ...connectedApps, pathAdded: "~/.zshrc" }, act: async page => { await openApps(page); await appButton(page, "Install: OpenCode").click(); await page.locator('[data-app="opencode"][data-state="ready"]').waitFor(); }, expect: async page => {
     assert.match(await page.locator("#apps-message").textContent(), /OpenCode is installed\. Cotal added its folder to PATH in ~\/\.zshrc\./);

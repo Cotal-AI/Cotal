@@ -1,6 +1,6 @@
 /** The desktop app's agent applications: the harness each installed connector runs, whether this
  *  account's PATH finds it, and its maker's installer and sign-in. The webview names a connector and
- *  nothing else; every command comes from that connector's cached install declaration. */
+ *  can confirm a disclosure. Every command comes from the checked local declaration. */
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, statSync } from "node:fs";
@@ -106,7 +106,7 @@ function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessE
     const child = spawn(file, args, { env: opts.env, stdio: [opts.input ? "pipe" : "ignore", "pipe", "pipe"], detached: posixGroup, windowsHide: true, windowsVerbatimArguments: opts.verbatim === true });
     const captured: Buffer[] = [];
     let outputBytes = 0, timedOut = false, finished = false, drain: ReturnType<typeof setTimeout> | undefined;
-    if (opts.capture) child.stdout!.on("data", (chunk: Buffer) => {
+    if (opts.capture && !opts.approval) child.stdout!.on("data", (chunk: Buffer) => {
       outputBytes += chunk.length;
       if (outputBytes <= 4096) captured.push(chunk);
     });
@@ -380,7 +380,7 @@ async function installAgentApp(app: Declared, progress: Emit, typed?: TypedAppIn
   const { name } = app;
   const installer = system ? app.install?.installers[system] : undefined;
   if (!app.install || !installer) throw new CommandFailure("refused", "UNSUPPORTED", `${app.install?.title ?? name} has no installer for this operating system`);
-  if (!official(app) && typed?.confirmation !== installerConfirmation(app, installer))
+  if ((!official(app) || typed?.confirmation !== undefined) && typed?.confirmation !== installerConfirmation(app, installer))
     throw new CommandFailure("refused", "CONFLICT", "Review this app’s installer before installing it.", { native: { code: "INSTALLER_CONFIRMATION" } });
   const before = await accountPath();
   typed?.signal.throwIfAborted();

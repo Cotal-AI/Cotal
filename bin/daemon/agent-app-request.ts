@@ -35,13 +35,14 @@ function reply(snapshot: Snapshot | undefined): AgentAppReply {
 }
 
 function publicApp(app: AgentApp, writable: boolean, caller: AgentAppRequester): AgentAppRow {
-  const { signIn: _, ...fields } = app;
+  const { signIn: _, install, ...fields } = app;
   // The legacy status command proves neither the launched profile nor stored-login origin.
   const state = caller.kind === "manager" && (app.state === "signed-in" || app.state === "signed-out") ? "installed" : app.state;
   // Desktop shows any third-party consent separately, and the host checks the same declaration again.
   const canInstall = writable && app.state === "missing" && !!app.install && !app.install.needs?.length &&
     caller.kind === "native" && (!app.package || !!app.install.confirmation);
-  return { ...fields, state, ...(caller.kind === "native" && app.signIn ? { signIn: true } : {}), actions: canInstall ? ["install"] : [], ...(canInstall ? { nextAction: "install" } : {}) };
+  const disclosed = caller.kind === "native" ? install : install && { source: install.source, ...(install.needs ? { needs: install.needs } : {}) };
+  return { ...fields, state, ...(disclosed ? { install: disclosed } : {}), ...(caller.kind === "native" && app.signIn ? { signIn: true } : {}), actions: canInstall ? ["install"] : [], ...(canInstall ? { nextAction: "install" } : {}) };
 }
 
 /** One instance per retained host. The transport supplies identity outside the request. */
@@ -66,7 +67,7 @@ export function createAgentAppRequest(host: Host) {
     if (!writable || signal?.aborted) return refusal("conflict", app);
     if (req.op === "sign-in" || req.op === "switch") return refusal("local-sign-in-required", app);
     if (req.op !== "install" || !observed.install || caller.kind !== "native") return refusal("unsupported", app);
-    if (observed.package && (!req.confirmation || req.confirmation !== observed.install.confirmation)) return refusal("confirmation-required", app);
+    if ((observed.package || req.confirmation) && (!req.confirmation || req.confirmation !== observed.install.confirmation)) return refusal("confirmation-required", app);
     if (observed.install.needs?.length) return refusal("prerequisite-missing", app);
     if (!app.actions.includes("install")) return refusal("conflict", app);
     const started = operations.start(caller, app, 16 * 60_000, async work => {
