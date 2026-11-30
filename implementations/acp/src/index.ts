@@ -1,3 +1,4 @@
+/** @module index */
 import "./register.js";
 
 export { cotalAgent, COMMANDS, type CotalAgentOptions, type HiddenSessions, type ThreadLink, type ThreadLinks } from "./agent.js";

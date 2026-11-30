@@ -1,3 +1,4 @@
+/** @module index */
 import "./register.js";
 
 export { linearUserAuthRegistration, linearUserAuthRequest, serveLinearUserAuth } from "./user-auth-serve.js";
