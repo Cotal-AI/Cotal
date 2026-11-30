@@ -6822,7 +6822,7 @@
     {
       "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
       "kind": "derived-output",
-      "anchor": "`add it where that manager runs, such as ${extAddFor(absent)}, then restart that manager; it reads its agent applications when it starts`",
+      "anchor": "`add it where that manager runs, such as ${extAddFor(name)}, ${restart}`",
       "class": "non-render/control",
       "rationale": "Spawn refusal remedy: how to add the missing connector; the spawn reply is tainted only through the local `mesh` registry target used to release a held name; no peer presence is rendered."
     },
