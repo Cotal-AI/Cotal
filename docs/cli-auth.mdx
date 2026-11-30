@@ -641,7 +641,10 @@ agents and infrastructure. This legacy live read is labeled as presence, not a s
 inventory or proof that a service registration is active. Native contract resolution remains a
 separate read. Each `--json` item carries the presence values: `reportedStatus`, `condition`,
 `activity`, and the ISO 8601 times `statusSince`, `activitySince` and `activeAt`, each null when the
-record has none. The report works out the ages it prints from those times.
+record has none. The report works out the ages it prints from those times. If the presence watch
+has not finished, is stale, or reports an error during the read, the command returns any rows it
+observed as a partial result and exits with status 4. A partial result with no rows does not mean
+there are no participants.
 
 
 ## Authority [#authority]
