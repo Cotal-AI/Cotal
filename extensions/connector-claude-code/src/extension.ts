@@ -125,6 +125,7 @@ export const claudeConnector: Connector = {
       win32: { script: "https://claude.ai/install.ps1", binDir: "%USERPROFILE%\\.local\\bin" },
     },
     signIn: { status: ["claude", "auth", "status"], login: ["claude", "auth", "login"] },
+    maintenance: { update: ["claude", "update"], signOut: ["claude", "auth", "logout"] },
   },
   listModels: listClaudeModels,
   supportsModelVariant: true, // variant = claude's `--effort` level

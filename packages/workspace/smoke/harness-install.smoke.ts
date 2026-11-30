@@ -14,9 +14,11 @@ const valid = {
     win32: { script: "https://example.com/install.ps1", binDir: "%LOCALAPPDATA%\\Example\\bin" },
   },
   signIn: { status: ["example", "auth", "status"], login: ["example", "auth", "login"] },
+  maintenance: { update: ["example", "update"], remove: ["example", "remove"], signOut: ["example", "auth", "logout"] },
 };
 assert.deepEqual(checkedHarnessInstall("example", ["example"], valid), valid); checks++;
 assert.ok(Object.isFrozen(checkedHarnessInstall("example", ["example"], valid).installers.linux!.env)); checks++;
+assert.ok(Object.isFrozen(checkedHarnessInstall("example", ["example"], valid).maintenance!.signOut)); checks++;
 
 const refused: Array<[string, unknown, RegExp, (readonly string[])?]> = [
   ["http address", { ...valid, installers: { linux: { ...valid.installers.linux, script: "http://example.com/install.sh" } } }, /plain https address/],
@@ -32,6 +34,10 @@ const refused: Array<[string, unknown, RegExp, (readonly string[])?]> = [
   ["an unknown system", { ...valid, installers: { freebsd: valid.installers.linux } }, /one or more of darwin, linux, win32/],
   ["no installer at all", { ...valid, installers: {} }, /one or more of/],
   ["a sign-in that runs another executable", { ...valid, signIn: { status: ["sh", "-c", "x"], login: ["example", "login"] } }, /starting with an executable the connector requires/],
+  ["an unknown kind of maintenance", { ...valid, maintenance: { switch: ["example", "auth", "select"] } }, /one or more of update, remove, and signOut/],
+  ["an empty maintenance declaration", { ...valid, maintenance: {} }, /one or more of update, remove, and signOut/],
+  ["maintenance that runs another command", { ...valid, maintenance: { remove: ["sh", "-c", "x"] } }, /maintenance remove needs a static command/],
+  ["maintenance with a sparse command", { ...valid, maintenance: { update: ["example", , "update"] } }, /maintenance update needs a static command/],
   ["an unknown field", { ...valid, postInstall: "rm -rf ~" }, /unknown fields: postInstall/],
   ["nothing to install", valid, /requires no executable/, []],
 ];

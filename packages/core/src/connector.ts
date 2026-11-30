@@ -369,6 +369,9 @@ export interface HarnessInstall {
   /** The harness's own sign-in, when it has a command that checks it and one that starts it in the
    *  browser. Each command starts with an executable from {@link Connector.requires}. */
   readonly signIn?: { readonly status: readonly string[]; readonly login: readonly string[] };
+  /** Static maker commands, not permission to run them. A host must verify the launch profile for
+   *  sign-out and the exact installed distribution for update or removal before using these. */
+  readonly maintenance?: Readonly<Partial<Record<"update" | "remove" | "signOut", readonly string[]>>>;
 }
 
 /** One installer script a harness's maker publishes. It runs for the person's own account, with no
