@@ -24,6 +24,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { betterAuth } from "better-auth";
 import { memoryAdapter } from "better-auth/adapters/memory";
 import { jwt } from "better-auth/plugins/jwt";
@@ -125,10 +126,10 @@ function managerIdentityPath(dir: string, instanceId: string): string | undefine
   return undefined;
 }
 
-function cotal(args: string[], timeoutMs = 120_000): Promise<Run> {
+function cotal(args: string[], timeoutMs = 120_000, extra: NodeJS.ProcessEnv = {}): Promise<Run> {
   return new Promise((res) => {
     const options = {
-      cwd: root, env: { ...process.env, COTAL_HOME: home, XDG_CONFIG_HOME: configDir, COTAL_SKIP_CONNECTOR_SEED: "1" }, stdio: [...(["ignore", "pipe", "pipe"] as const)],
+      cwd: root, env: { ...process.env, COTAL_HOME: home, XDG_CONFIG_HOME: configDir, COTAL_SKIP_CONNECTOR_SEED: "1", ...extra }, stdio: [...(["ignore", "pipe", "pipe"] as const)],
     };
     assertSmokeSandboxDown(sandbox, args, options);
     const child = spawn(TSX, [BIN, ...args], options);
@@ -826,6 +827,22 @@ try {
   check("dead manager: ps says no manager answered and lists presence, exit 0, never a bare empty list",
     psDead.status === 0 && /No manager answered/.test(psDead.out) && !/No managed agents/.test(psDead.out), { status: psDead.status, out: psDead.out.slice(-400) });
   check("dead manager: its Next is the stack's own bare cotal up", /^\s+cotal up\s/m.test(psDead.out), psDead.out.slice(-400));
+
+  const trace = join(scratch, "ps-channel-read-trace");
+  const fault = pathToFileURL(join(import.meta.dirname, "ps-channel-read-fault.mjs")).href;
+  const psPresence = await cotal(["ps", "--space", SPACE, "--json"], 30_000, {
+    NODE_OPTIONS: `--import=${fault}`, SMOKE_PS_CHANNEL_READ_TRACE: trace,
+  });
+  mustHaveRun(psPresence, "the dead-manager presence read with a channel fault");
+  const line = psPresence.out.split("\n").find((text) => text.startsWith('{"schemaVersion"'));
+  const presence = line === undefined ? undefined : JSON.parse(line) as {
+    completeness?: string; result?: { kind?: string }; error?: { code?: string; message?: string };
+  };
+  const events = existsSync(trace) ? readFileSync(trace, "utf8").split("\n") : [];
+  const observed = { exit: psPresence.status, presenceRead: events.includes("presence read"), channelAttempt: events.includes("channel batch dropped"),
+    code: presence?.error?.code, libraryTimeout: presence?.error?.message === "timeout" };
+  check("dead manager: ps completes from presence without reading the channel registry",
+    psPresence.status === 0 && presence?.result?.kind === "presence" && presence.completeness === "complete" && observed.presenceRead && !observed.channelAttempt, observed);
 
   console.log(`\nPS USER MODE ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);
 } catch (e) {

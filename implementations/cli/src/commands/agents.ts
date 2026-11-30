@@ -872,7 +872,7 @@ export async function ps(args: ParsedArgs): Promise<void> {
 /** `ps` on a user-auth mesh where no manager of yours answers: your agents as presence shows them,
  *  read-only. A manager stops, attaches and types into them, so the Next starts one. */
 async function psFromPresence(v: FlagValues<typeof psFlags>, presentation: ReturnType<typeof presentationOf>): Promise<void> {
-  const { ep, space, connection } = await openTransient(v, "ps", { throwOnRefusal: true, report: () => {} });
+  const { ep, space, connection } = await openTransient(v, "ps", { throwOnRefusal: true, presenceOnly: true, report: () => {} });
   let roster: Presence[];
   try { roster = ep.getRoster(); } finally { await ep.stop().catch(() => {}); }
   recordOperationSpace(space);
