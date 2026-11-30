@@ -42,13 +42,23 @@
 #connected-spaces li + li, .agent-row + .agent-row, .row-group > :not([hidden], :empty) ~ :not([hidden], :empty) { border-top: 1px solid var(--rule); }
 .settings-row, .preferences { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 /* Name and kind, state, then action: the same three columns in every space row.
-   The state keeps 14em when the row has room, and otherwise 40% of the row, so a long name cannot squeeze it and a zoomed narrow window still fits the button. */
+   The state keeps 14em when the row has room, and otherwise 40% of the row.
+   Below 340px three columns leave a normal word no room, so the name and kind
+   move above the state and the button. The state stays in one column. A normal
+   word stays whole. Only a single token longer than the row may break. */
+.connected-spaces-scroll { container-type: inline-size; }
 #connected-spaces { display: grid; grid-template-columns: minmax(0, max-content) minmax(min(14em, 40%), 1fr) auto; column-gap: 12px; }
 #connected-spaces li { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; }
 #connected-spaces li > span { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; min-width: 0; }
-#connected-spaces strong, .space-kind, .space-state { overflow-wrap: anywhere; }
+#connected-spaces strong, .space-state { overflow-wrap: break-word; }
 .application-chip { color: var(--dim); font-size: 11px; }
-.space-kind { font-size: 12px; color: var(--dim); }
+.space-kind { font-size: 12px; color: var(--dim); white-space: nowrap; }
+@container (max-width: 340px) {
+  #connected-spaces { grid-template-columns: minmax(0, 1fr) auto; row-gap: 2px; }
+  #connected-spaces li > span { grid-column: 1 / -1; grid-row: 1; }
+  #connected-spaces .space-state { grid-column: 1; grid-row: 2; }
+  #connected-spaces li > button { grid-column: 2; grid-row: 2; }
+}
 .space-state { display: inline-flex; align-items: baseline; gap: 5px; min-width: 0; font-size: 12px; color: var(--dim); }
 .space-state:has(.connected) { color: var(--green); }
 .space-state:has(.error) { color: var(--red); }
