@@ -866,6 +866,9 @@ Active seats block that restart until they stop. When a desired space has no ava
 application, `daemon status` shows this recovery under Next.
 
 To connect directly to a user-auth participant space, use `cotal daemon setup --space <s> [--idp <url>]`.
+If setup cannot find the space, use `cotal daemon spaces` on the same daemon to check the name
+and account access before retrying. If the catalog refresh failed, check it with
+`cotal daemon spaces --refresh` instead.
 For a local static-auth or open space, run `cotal up` in the folder that hosts it. The local stack
 runs its Manager. For these local spaces, `daemon setup` and `daemon connect-check` report
 `UNSUPPORTED` (`NOT_USER_AUTH`) and point to `cotal up`, even if the stack is not running.

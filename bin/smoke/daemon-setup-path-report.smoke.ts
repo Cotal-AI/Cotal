@@ -131,6 +131,7 @@ async function runCell(opts: CellOptions): Promise<void> {
   const nativeCalls: string[] = [];
   const ops: string[] = [];
   let restarted = false;
+  let catalogRefresh: "ok" | "failed" = "ok";
 
   const lifetime = holdLifetime(paths.lock);
   const daemon = createSocketServer(peer => {
@@ -147,7 +148,7 @@ async function runCell(opts: CellOptions): Promise<void> {
             v: DAEMON_PROTOCOL_VERSION,
             id: req.id,
             ok: true,
-            result: { spaces: [{ space: "alpha", label: "Alpha", mode: "user", idp }], signedInProviders: [idp], failedProviders: [], refresh: "ok" },
+            result: { spaces: [{ space: "alpha", label: "Alpha", mode: "user", idp }], signedInProviders: [idp], failedProviders: catalogRefresh === "ok" ? [] : [idp], refresh: catalogRefresh },
           })}\n`);
           continue;
         }
@@ -255,6 +256,22 @@ fetch(${JSON.stringify(`http://127.0.0.1:${controlPort}/enable-linger`)}).then(r
         [{ step: "install", outcome: "already-installed", detail: `${unit} is already installed` }],
       );
       await checkDisabledSetup(dir, env, unit);
+      const discoveryAt = ops.length;
+      const missingSetup = await setupCli(dir, env, "--space", "absent", "--json");
+      const missing = JSON.parse(missingSetup.stdout).error;
+      assert.equal(missingSetup.code, 2);
+      assert.equal(missing.code, "TARGET_NOT_FOUND");
+      catalogRefresh = "failed";
+      const failedSetup = await setupCli(dir, env, "--space", "absent", "--json");
+      const failed = JSON.parse(failedSetup.stdout).error;
+      assert.equal(failedSetup.code, 2);
+      assert.equal(failed.code, "DEPENDENCY_UNAVAILABLE");
+      assert.ok(ops.slice(discoveryAt).every(op => ["status", "spaces", "connect-check"].includes(op)), "catalog refusals request no registration, sign-in, or Manager start");
+      console.log("  ✓ catalog refusals preserve both exit codes and make no setup request after discovery");
+      assert.match(missing.remedy, /`cotal daemon spaces`/, "an absent space points to listing the current catalog");
+      assert.match(failed.remedy, /`cotal daemon spaces --refresh`/, "an incomplete catalog gives a refresh check");
+      assert.doesNotMatch(missing.remedy + failed.remedy, /`cotal daemon setup\b/, "neither refusal asks to rerun the same setup immediately");
+      console.log("  ✓ missing space and incomplete catalog suggest different read checks");
       assert.deepEqual(nativeCalls, [], `${opts.name}: observing disabled autostart does not change the service`);
       console.log(`  ✓ ${opts.name}: prints '${unit} is already installed' and leaves unit untouched`);
       return;
