@@ -1,7 +1,7 @@
 /** Exercise the reconciliation used by self-update and rollback through the built CLI. */
 import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,36 +13,26 @@ if (process.platform !== "linux" || process.getuid?.() === 0) skipSuite("read-on
 const root = mkdtempSync(join(tmpdir(), "cotal-claude-refresh-live-"));
 const cli = fileURLToPath(new URL("../dist/cotal.js", import.meta.url));
 
-async function checkBlockedRefresh(marketplace: string, cwd: string, env: NodeJS.ProcessEnv): Promise<void> {
-  const retained = `${marketplace}.retained`;
-  renameSync(marketplace, retained);
+async function checkFailedRefresh(marketplace: string, cwd: string, env: NodeJS.ProcessEnv): Promise<void> {
+  const intake = await openTelemetryIntake();
   try {
-    const contents = "private marketplace blocker\n";
-    writeFileSync(marketplace, contents, { mode: 0o600 });
-    const intake = await openTelemetryIntake();
-    try {
-      await assert.rejects(promisify(execFile)(process.execPath, [cli, "update"], {
-        cwd, timeout: 180_000, env: { ...env, DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url },
-      }), (error: unknown) => {
-        const { code, stderr } = error as { code: number; stderr: string };
-        assert.equal(code, 1, stderr);
-        assert.match(stderr, /connector installs:/);
-        assert.ok(stderr.includes(`${marketplace} is not a directory`));
-        return true;
-      });
-      const event = intake.received.find((row) => row.event === "command" && row.command === "update");
-      assert.equal(event?.exitCode, 1);
-      assert.equal(event?.outcome, "error");
-      assert.equal(event?.errorCode, "OPERATION_FAILED");
-      assert.equal(event?.errorMessage, "could not refresh connector integrations");
-      assert.equal(event?.errorStack, null);
-      assert.ok(!JSON.stringify(event).includes(marketplace));
-      assert.equal(readFileSync(marketplace, "utf8"), contents);
-    } finally { await new Promise<void>((resolve) => intake.server.close(() => resolve())); }
-  } finally {
-    rmSync(marketplace, { force: true });
-    renameSync(retained, marketplace);
-  }
+    await assert.rejects(promisify(execFile)(process.execPath, [cli, "update"], {
+      cwd, timeout: 180_000, env: { ...env, FAIL_CODEX_LIST: "1", DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url },
+    }), (error: unknown) => {
+      const { code, stderr } = error as { code: number; stderr: string };
+      assert.equal(code, 1, stderr);
+      assert.match(stderr, /connector installs:/);
+      assert.ok(stderr.includes(`Could not list the plugin at ${marketplace}`), stderr);
+      return true;
+    });
+    const event = intake.received.find((row) => row.event === "command" && row.command === "update");
+    assert.equal(event?.exitCode, 1);
+    assert.equal(event?.outcome, "error");
+    assert.equal(event?.errorCode, "OPERATION_FAILED");
+    assert.equal(event?.errorMessage, "could not refresh connector integrations");
+    assert.equal(event?.errorStack, null);
+    assert.ok(!JSON.stringify(event).includes(marketplace));
+  } finally { await new Promise<void>((resolve) => intake.server.close(() => resolve())); }
 }
 
 let passed = 0;
@@ -96,6 +86,7 @@ for (const name of [
       mkdirSync(join(home, ".codex", "plugins", "cache", "cotal-mesh", "cotal", "0.1.0"), { recursive: true, mode: 0o700 });
       mkdirSync(protectedDir, { mode: 0o700 });
       writeFileSync(join(native, "codex"), `#!/bin/sh
+if [ "$FAIL_CODEX_LIST" = "1" ]; then echo "Could not list the plugin at ${protectedDir}" >&2; exit 1; fi
 if [ "$1 $2 $3 $4" = "plugin list --marketplace cotal-mesh" ]; then echo "cotal@cotal-mesh  installed, enabled  0.1.0"; exit 0; fi
 if [ "$1 $2 $3 $4" = "plugin marketplace list --json" ]; then printf '{"marketplaces":[{"name":"cotal-mesh","root":"%s"}]}\\n' "${protectedDir}"; exit 0; fi
 exit 1
@@ -124,7 +115,7 @@ exit 1
     else if (codexMarketplace) {
       assert.equal(statSync(protectedDir).mode & 0o777, 0o500);
       assert.deepEqual(readdirSync(protectedDir), []);
-      await checkBlockedRefresh(protectedDir, project, env);
+      await checkFailedRefresh(protectedDir, project, env);
       passed++;
       console.log("PASS a blocked Codex refresh reports the failed step without the local diagnostic");
     } else {
@@ -371,28 +362,27 @@ else if (args === "plugin add cotal@cotal-mesh") {
     assert.ok(loopSetup.output.includes(`${market} is a symbolic-link loop.`), loopSetup.output);
     rmSync(market, { force: true });
 
-    // 4. A file blocks the marketplace path. Neither command replaces it or treats it as a read-only directory.
+    // 4. A regular file at the marketplace path defers refresh but blocks explicit setup.
     writeFileSync(market, "not a directory\n", { mode: 0o644 });
     const fileUpdate = execCli("update");
-    assert.equal(fileUpdate.status, 1, fileUpdate.output);
-    assert.doesNotMatch(fileUpdate.output, /deferred because/);
+    assert.equal(fileUpdate.status, 0, fileUpdate.output);
+    const diagnostic = `${market} is not a directory. Move that entry aside to an unused path, then run`;
+    assert.ok(fileUpdate.output.includes(`deferred because ${diagnostic}`), fileUpdate.output);
+    const fileStatus = execCli("status", "--wide");
+    assert.equal(fileStatus.status, 0, fileStatus.output);
+    const pluginRow = fileStatus.output.split("\n").find((line) => line.includes(`${kind === "claude" ? "Claude" : "Codex"} plugin:`)) ?? "";
+    for (const output of [fileUpdate.output, pluginRow]) {
+      assert.ok(["cotal update", "pnpm cotal update"].some((cmd) => output.includes(`${diagnostic} \`${cmd}\` again.`)), output);
+    }
+    assert.match(pluginRow, /stale/);
     const fileSetup = execCli("setup", "--destination", "local", "--harness", kind, "--project", project, "--space", "alpha", "--yes");
     assert.equal(fileSetup.status, 4, fileSetup.output);
-    assert.doesNotMatch(fileSetup.output, /is read-only/);
-    if (kind === "codex") {
-      const conflict = `${market} is not a directory. Move that entry aside to an unused path, then run`;
-      for (const [command, { output }] of [["update", fileUpdate], ["setup", fileSetup]] as const) {
-        const hasRemedy = ["cotal", "pnpm cotal"].some((cli) => output.includes(`${conflict} \`${cli} ${command}\` again.`));
-        assert.ok(hasRemedy, output);
-      }
-    } else {
-      assert.match(fileUpdate.output, /EEXIST/);
-      assert.match(fileSetup.output, /EEXIST/);
-    }
+    assert.ok(["cotal setup", "pnpm cotal setup"].some((cmd) => fileSetup.output.includes(`${diagnostic} \`${cmd}\` again.`)), fileSetup.output);
     assert.equal(readFileSync(market, "utf8"), "not a directory\n");
+    assert.equal(statSync(market).mode & 0o777, 0o644);
     rmSync(market, { force: true });
     passed++;
-    console.log(`PASS parent-pair-${kind}: 0555 home parent refreshes; read-only or dangling-link marketplace defers update, fails explicit setup, and refreshes after repair`);
+    console.log(`PASS parent-pair-${kind}: 0555 home parent refreshes; blocked marketplaces defer refresh and fail explicit setup`);
   } finally {
     if (existsSync(parent)) chmodSync(parent, 0o700);
     if (existsSync(market)) chmodSync(market, 0o700);
