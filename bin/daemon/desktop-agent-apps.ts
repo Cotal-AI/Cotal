@@ -2,6 +2,7 @@
  *  account's PATH finds it, and its maker's installer and sign-in. The webview names a connector and
  *  nothing else; every command comes from that connector's cached install declaration. */
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { basename, dirname, join, posix, win32 } from "node:path";
@@ -26,7 +27,7 @@ export interface AgentApp {
   readonly missing?: readonly string[];
   /** The maker's installer for this system: where it downloads from, and the executables it needs
    *  that PATH does not find yet. */
-  readonly install?: { readonly source: string; readonly needs?: readonly string[] };
+  readonly install?: { readonly source: string; readonly needs?: readonly string[]; readonly address?: string; readonly confirmation?: string };
   /** Whether the app can start the harness's own sign-in. */
   readonly signIn?: true;
   /** The npm package of a connector that is not Cotal's own, so the person sees who declared the
@@ -36,6 +37,13 @@ export interface AgentApp {
 
 interface Declared { readonly name: string; readonly pkg: string; readonly requires: readonly string[]; readonly install?: HarnessInstall }
 type Emit = (line: string) => void;
+
+const official = (app: Declared) => Object.hasOwn(OFFICIAL_CONNECTORS, app.name) && OFFICIAL_CONNECTORS[app.name] === app.pkg;
+
+/** A changed declaration requires a new confirmation. The digest never selects a URL or command. */
+function installerConfirmation(app: Declared, installer: HarnessInstaller): string {
+  return createHash("sha256").update(JSON.stringify([app.name, app.pkg, app.requires, app.install?.title, app.install?.maker, installer])).digest("hex");
+}
 
 /** The Windows system directory, from which PowerShell and taskkill run. Never a PATH lookup. */
 function systemRoot(): string | undefined {
@@ -71,21 +79,41 @@ async function accountPath(): Promise<string> {
 
 interface Ran { readonly code: number | null; readonly timedOut: boolean; readonly stdout: string }
 
-/** Run a child without forwarding its output. Capture bounded stdout only for a known probe.
+/** Read whole, bounded lines for the approval filter. An oversized line is discarded, not clipped. */
+function approvalLines(stream: NodeJS.ReadableStream, inspect: (line: string) => void): void {
+  let pending = "", oversized = false;
+  const flush = () => { if (!oversized && pending) inspect(pending); pending = ""; oversized = false; };
+  stream.setEncoding("utf8");
+  stream.on("data", (text: string) => {
+    let start = 0;
+    for (let end = text.indexOf("\n"); ; end = text.indexOf("\n", start)) {
+      const length = (end === -1 ? text.length : end) - start;
+      if (!oversized && pending.length + length <= 8192) pending += text.slice(start, start + length);
+      else { pending = ""; oversized = true; }
+      if (end === -1) return;
+      flush(); start = end + 1;
+    }
+  });
+  stream.once("end", flush);
+}
+
+/** Never forward raw output. Capture bounded stdout for probes, or inspect sign-in lines for an approved URL.
  * On POSIX it leads its own session, with no /dev/tty, so the time limit can stop its group. */
-function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessEnv; timeoutMs: number; capture?: boolean; input?: NodeJS.ReadableStream; verbatim?: boolean; signal?: AbortSignal }): Promise<Ran> {
+function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessEnv; timeoutMs: number; capture?: boolean; approval?: (line: string) => void; input?: NodeJS.ReadableStream; verbatim?: boolean; signal?: AbortSignal }): Promise<Ran> {
   opts.signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
     const posixGroup = process.platform !== "win32";
     const child = spawn(file, args, { env: opts.env, stdio: [opts.input ? "pipe" : "ignore", "pipe", "pipe"], detached: posixGroup, windowsHide: true, windowsVerbatimArguments: opts.verbatim === true });
     const captured: Buffer[] = [];
     let outputBytes = 0, timedOut = false, finished = false, drain: ReturnType<typeof setTimeout> | undefined;
-    child.stdout!.on("data", (chunk: Buffer) => {
-      if (!opts.capture) return;
+    if (opts.capture) child.stdout!.on("data", (chunk: Buffer) => {
       outputBytes += chunk.length;
       if (outputBytes <= 4096) captured.push(chunk);
     });
-    child.stderr!.resume();
+    if (opts.approval) {
+      approvalLines(child.stdout!, opts.approval);
+      approvalLines(child.stderr!, opts.approval);
+    } else { if (!opts.capture) child.stdout!.resume(); child.stderr!.resume(); }
     if (opts.input) opts.input.pipe(child.stdin!).on("error", () => undefined);
     const kill = () => {
       try {
@@ -122,15 +150,15 @@ function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessE
 }
 
 /** Run an executable found on `path`, through cmd.exe when Windows finds a batch shim. */
-function runFound(command: string, args: readonly string[], path: string, timeoutMs: number, capture = false): Promise<Ran> {
+function runFound(command: string, args: readonly string[], path: string, timeoutMs: number, probe: { capture?: boolean; approval?: (line: string) => void } = {}): Promise<Ran> {
   const env = { ...process.env, PATH: path };
   const spec = cmdSpawnSpec(process.platform === "win32" ? command : resolveOnPath(command, env) ?? command, args, env);
-  return run(spec.file, spec.args, { env, timeoutMs, verbatim: spec.windowsVerbatimArguments, capture });
+  return run(spec.file, spec.args, { env, timeoutMs, verbatim: spec.windowsVerbatimArguments, ...probe });
 }
 
 async function versionOf(command: string, path: string): Promise<string | undefined> {
   try {
-    const ran = await runFound(command, ["--version"], path, 10_000, true);
+    const ran = await runFound(command, ["--version"], path, 10_000, { capture: true });
     return !ran.timedOut && ran.code === 0 ? /(?:^|[ (])v?(\d{1,6}\.\d{1,6}(?:\.\d{1,6})?(?:-(?:alpha|beta|rc|preview)(?:[.-]?\d{1,6})?)?)(?=\s|\)|$)/m.exec(ran.stdout)?.[1] : undefined;
   } catch { return undefined; }
 }
@@ -151,12 +179,14 @@ async function row(app: Declared, path: string): Promise<AgentApp> {
   const missing = app.requires.filter(command => !resolveOnPath(command, env));
   const installer = system ? app.install?.installers[system] : undefined;
   const needs = installer?.needs?.filter(command => !resolveOnPath(command, env));
+  const thirdParty = !official(app);
   const base = {
     name: app.name, title: app.install?.title ?? app.name, ...(app.install ? { maker: app.install.maker } : {}),
     update: { state: "unknown" as const },
-    ...(installer ? { install: { source: new URL(installer.script).host, ...(needs?.length ? { needs } : {}) } } : {}),
+    ...(installer ? { install: { source: new URL(installer.script).host, ...(needs?.length ? { needs } : {}),
+      ...(thirdParty ? { address: installer.script, confirmation: installerConfirmation(app, installer) } : {}) } } : {}),
     ...(app.install?.signIn ? { signIn: true as const } : {}),
-    ...(Object.hasOwn(OFFICIAL_CONNECTORS, app.name) && OFFICIAL_CONNECTORS[app.name] === app.pkg ? {} : { package: app.pkg }),
+    ...(thirdParty ? { package: app.pkg } : {}),
   };
   if (missing.length) return { ...base, state: "missing", missing };
   const [version, signed] = await Promise.all([versionOf(app.requires[0]!, path), signedIn(app, path)]);
@@ -343,20 +373,19 @@ async function addToAccountPath(dir: string): Promise<string> {
 export interface TypedAppInstall {
   readonly signal: AbortSignal;
   readonly stage: (stage: "downloading" | "verifying") => void;
-  /** Remote callers may only use official connector declarations, rechecked at execution. */
-  readonly officialOnly?: true;
+  readonly confirmation?: string;
 }
 
 async function installAgentApp(app: Declared, progress: Emit, typed?: TypedAppInstall) {
   const { name } = app;
-  if (typed?.officialOnly && (!Object.hasOwn(OFFICIAL_CONNECTORS, name) || OFFICIAL_CONNECTORS[name] !== app.pkg))
-    throw new CommandFailure("refused", "UNSUPPORTED", "This agent app can only be installed on this computer.");
   const installer = system ? app.install?.installers[system] : undefined;
   if (!app.install || !installer) throw new CommandFailure("refused", "UNSUPPORTED", `${app.install?.title ?? name} has no installer for this operating system`);
+  if (!official(app) && typed?.confirmation !== installerConfirmation(app, installer))
+    throw new CommandFailure("refused", "CONFLICT", "Review this app’s installer before installing it.", { native: { code: "INSTALLER_CONFIRMATION" } });
   const before = await accountPath();
   typed?.signal.throwIfAborted();
   if (typed && app.requires.every(command => resolveOnPath(command, { ...process.env, PATH: before })))
-    throw new CommandFailure("refused", "CONFLICT", "The application is already installed. Choose Check again.");
+    throw new CommandFailure("refused", "CONFLICT", "The application is already installed. Choose Check again.", { native: { code: "INSTALLER_ALREADY_INSTALLED" } });
   const missingNeeds = installer.needs?.filter(command => !resolveOnPath(command, { ...process.env, PATH: before })) ?? [];
   if (missingNeeds.length) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the ${app.install.title} installer needs ${missingNeeds.join(" and ")} on PATH`, { native: { code: "INSTALLER_NEEDS", detail: missingNeeds.join(",") } });
   // Name what is downloaded: Hermes runs through uv, so its installer is uv's.
@@ -375,10 +404,10 @@ async function installAgentApp(app: Declared, progress: Emit, typed?: TypedAppIn
   if (unresolved().length) {
     const dir = folder(installer.binDir);
     const inFolder = unresolved().every(command => resolveOnPath(command, { ...process.env, PATH: dir }));
-    if (!inFolder) throw new CommandFailure("failed", "OPERATION_FAILED", `the ${app.install.title} installer finished, but ${unresolved().join(" and ")} is not on PATH or in ${dir}`, { native: { code: "INSTALLER_FAILED" } });
+    if (!inFolder) throw new CommandFailure("failed", "OPERATION_FAILED", `the ${app.install.title} installer finished, but ${unresolved().join(" and ")} is not on PATH or in ${dir}`, { native: { code: "INSTALLER_PICKUP" } });
     pathAdded = await addToAccountPath(dir);
     path = await accountPath();
-    if (unresolved().length) throw new CommandFailure("failed", "OPERATION_FAILED", `${app.install.title} is installed in ${dir} and Cotal added it to PATH in ${pathAdded}, but your login shell still does not find it`, { remedy: `add ${dir} to PATH in the startup file your login shell reads, then choose Check again` });
+    if (unresolved().length) throw new CommandFailure("failed", "OPERATION_FAILED", `${app.install.title} is installed in ${dir} and Cotal added it to PATH in ${pathAdded}, but your login shell still does not find it`, { remedy: `add ${dir} to PATH in the startup file your login shell reads, then choose Check again`, native: { code: "INSTALLER_PICKUP" } });
   }
   return { app: await row(app, path), ...(pathAdded ? { pathAdded } : {}) };
 }
@@ -390,7 +419,12 @@ async function signInAgentApp(name: string, progress: Emit): Promise<AgentApp> {
   if (!login) throw new CommandFailure("refused", "UNSUPPORTED", `${app.install?.title ?? name} has no sign-in the app can start`);
   const path = await accountPath();
   progress("Waiting for the application to finish sign-in.");
-  const ran = await runFound(login[0]!, login.slice(1), path, 10 * 60_000);
+  let sentApproval = false;
+  const ran = await runFound(login[0]!, login.slice(1), path, 10 * 60_000, { approval: line => {
+    if (sentApproval) return;
+    const url = daemonAppApproval(name, line);
+    if (url) { sentApproval = true; progress(url); }
+  } });
   if (ran.timedOut) throw new CommandFailure("failed", "OPERATION_FAILED", "sign-in did not finish within 10 minutes and was stopped", { native: { code: "SIGN_IN_FAILED" } });
   if (ran.code !== 0) throw new CommandFailure("failed", "OPERATION_FAILED", `${app.install!.title} sign-in stopped with exit code ${ran.code}`, { native: { code: "SIGN_IN_FAILED" } });
   return await row(app, path);
@@ -445,7 +479,7 @@ export async function agentAppRequest(req: AgentAppRequest, management: "service
   try {
     return await installAgentApp(declared(req.name), progress, typed);
   } catch (error) {
-    if (management === "local") throw error;
+    if (management === "local" || typed) throw error;
     throw new CommandFailure("failed", "OPERATION_FAILED", "The agent app operation could not finish.");
   }
 }

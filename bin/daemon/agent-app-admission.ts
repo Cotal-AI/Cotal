@@ -10,7 +10,7 @@ export async function withAppMutation<T>(paths: DaemonPaths, run: () => Promise<
   ensureStateDir(paths);
   const fd = openSync(join(paths.state, "agent-app.lock"), constants.O_RDWR | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0), 0o600);
   try {
-    if (!lockExclusiveNb(fd)) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "Wait for the current change to finish, then try again.");
+    if (!lockExclusiveNb(fd)) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "Wait for the current change to finish, then try again.", { native: { code: "APP_MUTATION_BUSY" } });
     return await run();
   } finally { closeSync(fd); }
 }

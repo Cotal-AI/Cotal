@@ -5,7 +5,7 @@ import { DaemonRefusal } from "./model";
 export interface AppResult { app?: AgentApp; apps?: AgentApp[]; management?: AppManagement; serviceOwner?: ServiceOwner; serviceRefresh?: ServiceRefresh; pathAdded?: string }
 
 const phases = {
-  started: "Preparing the installation.", checking: "Checking the installation.", downloading: "Downloading the installer from its maker.",
+  started: "Preparing the installation.", checking: "Checking the installation.", downloading: "Downloading and running the maker’s installer.",
   applying: "Installing the application.", verifying: "Checking the installed application.", finished: "Installation finished.",
 };
 
@@ -29,19 +29,24 @@ export async function retainedAppList(refresh: boolean): Promise<AppResult> {
   return { ...details(reply), management: management as AppManagement, apps: parseApps(reply) };
 }
 
-export async function retainedAppInstall(name: string, onProgress: (line: string) => void): Promise<AppResult> {
+export async function retainedAppInstall(name: string, onProgress: (line: string) => void, confirmation?: string): Promise<AppResult> {
   const unknown = () => new DaemonRefusal("OPERATION_UNKNOWN", unknownAppChange);
+  const refusal = (reason: unknown): DaemonRefusal => {
+    const code = (reason as { code?: unknown } | undefined)?.code;
+    if (code === "already-installed") return new DaemonRefusal("OPERATION_UNKNOWN", "The application is already installed. Choose Check again to see it.");
+    if (code === "confirmation-required") return new DaemonRefusal("OPERATION_UNKNOWN", "The installer information is missing or changed. Choose Check again before installing.");
+    if (code === "pickup-unconfirmed") return new DaemonRefusal("OPERATION_UNKNOWN", "The installer ran, but Cotal couldn’t find the app. It may have left files or changed your application search path. Choose Check again.");
+    if (code === "failed") return new DaemonRefusal("OPERATION_UNKNOWN", "Cotal couldn’t finish the installation. The installer may have left files or changed your application search path. Choose Check again.");
+    if (code === "conflict" || code === "not-found") return unknown();
+    const message = code === "busy" ? "Another change is still running. Wait for it to finish" : code === "prerequisite-missing" ? "A required application is missing" : "This application cannot be installed here";
+    return new DaemonRefusal("OPERATION_FAILED", message);
+  };
   const call = async (request: object) => {
     try { return await invoke<Record<string, unknown>>("agent_app_request", { request }); }
     catch { throw unknown(); }
   };
-  let reply = await call({ op: "install", app: name });
-  if (reply?.kind === "refusal") {
-    const reason = (reply.reason as { code?: unknown } | undefined)?.code;
-    if (reason === "conflict" || reason === "not-found") throw unknown();
-    const message = reason === "busy" ? "Another change is still running" : reason === "prerequisite-missing" ? "A required application is missing" : "This application cannot be installed here";
-    throw new DaemonRefusal("OPERATION_FAILED", message);
-  }
+  let reply = await call({ op: "install", app: name, ...(confirmation ? { confirmation } : {}) });
+  if (reply?.kind === "refusal") throw refusal(reply.reason);
   const operationId = reply?.operationId;
   if (typeof operationId !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(operationId)) throw unknown();
   let after = 0;
@@ -58,7 +63,7 @@ export async function retainedAppInstall(name: string, onProgress: (line: string
         return { ...details(reply.result as Record<string, unknown> ?? {}), app };
       } catch { throw unknown(); }
     }
-    if (reply.state === "failed" || reply.state === "refused") throw new DaemonRefusal("OPERATION_FAILED", "The installer did not finish");
+    if (reply.state === "failed" || reply.state === "refused") throw refusal(reply.reason);
     if (reply.state !== "running") break;
     await new Promise(resolve => window.setTimeout(resolve, 300));
     reply = await call({ op: "operation", operationId, after });

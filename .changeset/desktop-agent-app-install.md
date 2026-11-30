@@ -1,0 +1,5 @@
+---
+"cotal-ai": patch
+---
+
+Install agent apps from Desktop's Agent apps screen without restarting the background service or running agents. Desktop shows installation progress and asks before running a third-party installer. If it cannot confirm the result, Check again reads the current state without running the installer again. Sign-in remains a separate choice.

@@ -13,7 +13,8 @@ test("rows say where each application stands and offer the one next step", () =>
   // Before Install, a row says what it downloads and from where, and who declared the installer when it is not Cotal.
   assert.equal(rowView(app("hermes", "missing", { missing: ["uv"], install: { source: "astral.sh" } }), undefined, "linux").status, "Not installed · installs uv from astral.sh");
   assert.equal(rowView(app("claude", "missing", { missing: ["claude"], install: { source: "claude.ai" } }), undefined, "linux").status, "Not installed · installs from claude.ai");
-  assert.equal(rowView(app("thing", "missing", { package: "cotal-connector-thing" }), undefined, "linux").status, "Not installed · installs from thing.example · package cotal-connector-thing");
+  assert.equal(rowView(app("thing", "missing", { package: "cotal-connector-thing", install: { source: "thing.example", address: "https://thing.example/install", confirmation: "a".repeat(64) } }), undefined, "linux").status, "Not installed · installs from thing.example · package cotal-connector-thing");
+  assert.equal(rowView(app("thing", "missing", { package: "cotal-connector-thing" }), undefined, "linux").action, undefined);
   assert.deepEqual(rowView(app("pi", "missing", { install: { source: "pi.dev", needs: ["node", "npm"] } }), undefined, "linux"), { tone: "off", status: "Needs node and npm installed first" });
   // A declared harness with no installer for this system, and a connector that declares none.
   assert.deepEqual(rowView({ ...app("opencode", "missing"), install: undefined }, undefined, "win32"), { tone: "off", status: "No installer for Windows" });
@@ -64,7 +65,7 @@ test("an unknown update may explain why it is not offered, without changing sign
   const installed = app("claude", "installed");
   const read = (update: unknown) => parseApps({ apps: [{ ...installed, update }] })[0]!;
   assert.deepEqual(read(update).update, update);
-  assert.deepEqual(rowView(read(update), undefined, "win32"), { tone: "ready", status: "Installed", updateReason: reason });
+  assert.deepEqual(rowView(read(update), undefined, "win32"), { tone: "ready", status: "Installed · Update unknown", updateReason: reason });
   assert.equal(rowView({ ...installed, state: "signed-out", update }, undefined, "win32").action?.kind, "sign-in");
   assert.equal(rowView({ ...installed, state: "missing", update }, undefined, "win32").updateReason, undefined);
   for (const reason of [42, " ", "x".repeat(241), "new\nline", "bidi\u202e control"]) {

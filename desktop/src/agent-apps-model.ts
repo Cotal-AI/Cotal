@@ -6,7 +6,7 @@ type AgentAppUpdate = { state: "available"; version: string } | { state: "curren
 export interface AgentApp {
   name: string; title: string; maker?: string; state: AgentAppState; version?: string;
   update?: AgentAppUpdate;
-  missing?: string[]; install?: { source: string; needs?: string[] }; signIn?: true;
+  missing?: string[]; install?: { source: string; needs?: string[]; address?: string; confirmation?: string }; signIn?: true;
   /** Set only for a connector that is not Cotal's own: the npm package that declared the installer. */
   package?: string;
 }
@@ -40,6 +40,15 @@ export function parseApps(result: Record<string, unknown>): AgentApp[] {
 
 export const isReady = (app: AgentApp) => app.state === "signed-in" || app.state === "installed";
 
+export function installerDisclosure(app: AgentApp): { address: string; confirmation: string } | undefined {
+  const { address, confirmation } = app.install ?? {};
+  if (!app.package || typeof address !== "string" || typeof confirmation !== "string" || confirmation.length !== 64 || /[^a-f0-9]/.test(confirmation)) return;
+  try {
+    const url = new URL(address);
+    if (url.protocol === "https:" && !url.username && !url.password) return { address, confirmation };
+  } catch { /* No confirmation until the host supplies a valid declaration. */ }
+}
+
 export interface RowView {
   tone: "ready" | "warn" | "missing" | "busy" | "failed" | "off";
   status: string;
@@ -54,6 +63,7 @@ export function appUpdateLabel(app: AgentApp): string | undefined {
   if (app.state === "missing") return undefined;
   if (app.update?.state === "available") return `Version ${app.update.version} is available`;
   if (app.update?.state === "current") return "Up to date";
+  if (app.update?.state === "unknown") return "Update unknown";
   return undefined;
 }
 
@@ -71,6 +81,7 @@ export function rowView(app: AgentApp, activity: Activity | undefined, platform:
   if (app.state === "signed-out") return { tone: "warn", status: noted(`Installed${version}, not signed in`), ...reason, action: { kind: "sign-in", label: "Sign in", primary: true } };
   if (!app.install) return { tone: "off", status: SYSTEM_NAMES[platform] && app.maker ? `No installer for ${SYSTEM_NAMES[platform]}` : "Not installed" };
   if (app.install.needs?.length) return { tone: "off", status: `Needs ${new Intl.ListFormat("en", { type: "conjunction" }).format(app.install.needs)} installed first` };
+  if (app.package && !installerDisclosure(app)) return { tone: "off", status: "Cotal can’t confirm who provides this installer, so it won’t run it from here." };
   return { tone: "missing", status: `Not installed · ${installsFrom(app)}`, action: { kind: "install", label: "Install" } };
 }
 
