@@ -58,6 +58,15 @@ export interface FrameGap {
  *  publishes its successor). */
 export const FIRST_FRAME_SEQ = 1;
 
+/** At most this many event frames stay in one log, oldest dropped first. Twice the 1000 frames a host
+ *  reads from history, so a session keeps all of its history and a long live tail. */
+export const FRAME_LOG_MAX = 2000;
+/** At most this many payload frames wait for an event frame, oldest dropped first. */
+export const PAYLOADS_WAITING_MAX = 256;
+/** At most this many trimmed epochs are remembered, so a frame read again from history below what was
+ *  trimmed is not taken back. */
+const TRIMMED_EPOCHS_MAX = 64;
+
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
 const filled = (v: unknown): v is string => typeof v === "string" && v.length > 0;
 
@@ -120,32 +129,51 @@ const slotKey = (f: SessionFrame): string => `${f.epoch}:${f.seq}`;
  *
  * The keys are one writer's epoch and sequence, so the log holds one seat's frames: a frame of any
  * other seat is refused and counted, never merged into this transcript.
+ *
+ * The log is bounded: past `max` event frames the oldest are dropped with their payload frames and
+ * counted in `trimmed`, the epoch's head then shows as a gap, and a frame at or below what was
+ * dropped is not taken back. `frames()` and `gaps()` are computed once per change.
  */
 export class FrameLog {
   private readonly seen = new Set<string>();
   private readonly epochs: string[] = [];
   private readonly events = new Map<string, SessionFrame[]>();
   private readonly payloads = new Map<string, SessionFrame[]>();
+  /** The slots (`epoch:seq`) of the event frames held, so a payload frame's pairing is one lookup. */
+  private readonly eventSlots = new Set<string>();
+  /** Per epoch, the highest `seq` dropped from the front. */
+  private readonly floors = new Map<string, number>();
   private refusedCount = 0;
+  private trimmedCount = 0;
+  private size = 0;
+  private version = 0;
+  private cache?: { version: number; frames: SessionFrame[]; gaps: FrameGap[] };
 
-  constructor(readonly seat: SeatId) {}
+  constructor(readonly seat: SeatId, private readonly max = FRAME_LOG_MAX) {}
 
   /** How many frames of another seat were handed to this log and refused. */
   get refused(): number {
     return this.refusedCount;
   }
 
-  /** Add a frame. False when it was already in the log, or is another seat's. */
+  /** How many frames the bound dropped, event and payload frames alike. */
+  get trimmed(): number {
+    return this.trimmedCount;
+  }
+
+  /** Add a frame. False when it was already in the log, was dropped by the bound, or is another seat's. */
   add(frame: SessionFrame): boolean {
     if (frame.owner !== this.seat.owner || frame.actor !== this.seat.actor) {
       this.refusedCount++;
       return false;
     }
     const key = frameKey(frame);
-    if (this.seen.has(key)) return false;
+    if (this.seen.has(key) || frame.seq <= (this.floors.get(frame.epoch) ?? -1)) return false;
     this.seen.add(key);
+    this.version++;
     if (frame.plane === "payloads") {
       this.payloads.set(slotKey(frame), [...(this.payloads.get(slotKey(frame)) ?? []), frame]);
+      this.boundWaiting();
       return true;
     }
     if (!this.events.has(frame.epoch)) {
@@ -156,7 +184,10 @@ export class FrameLog {
     let at = list.length;
     while (at > 0 && list[at - 1]!.seq > frame.seq) at--;
     list.splice(at, 0, frame);
-    return true;
+    this.eventSlots.add(slotKey(frame));
+    this.size++;
+    this.trim();
+    return this.seen.has(key);
   }
 
   /** Add many frames, and say how many were new. */
@@ -175,48 +206,94 @@ export class FrameLog {
     for (const f of frames) if (f.plane === "events" && this.events.has(f.epoch) && !listed.includes(f.epoch)) listed.push(f.epoch);
     const rest = this.epochs.filter((e) => !listed.includes(e));
     this.epochs.splice(0, this.epochs.length, ...listed, ...rest);
+    this.version++;
+    this.trim();
     return added;
+  }
+
+  /** Drop the oldest event frames past the bound: the first epoch's lowest first, with the payload
+   *  frames of their slots. An epoch left empty goes, and its floor is kept. */
+  private trim(): void {
+    while (this.size > this.max && this.epochs.length) {
+      const epoch = this.epochs[0]!;
+      const list = this.events.get(epoch)!;
+      const f = list.shift()!;
+      this.size--;
+      this.trimmedCount++;
+      this.seen.delete(frameKey(f));
+      this.eventSlots.delete(slotKey(f));
+      this.floors.set(epoch, f.seq);
+      for (const p of this.payloads.get(slotKey(f)) ?? []) {
+        this.seen.delete(frameKey(p));
+        this.trimmedCount++;
+      }
+      this.payloads.delete(slotKey(f));
+      if (!list.length) {
+        this.epochs.shift();
+        this.events.delete(epoch);
+      }
+      this.version++;
+    }
+    while (this.floors.size > TRIMMED_EPOCHS_MAX) this.floors.delete(this.floors.keys().next().value!);
+  }
+
+  /** Drop the oldest waiting payload frames past their bound. */
+  private boundWaiting(): void {
+    let excess = this.waitingPayloads - PAYLOADS_WAITING_MAX;
+    for (const [slot, list] of this.payloads) {
+      if (excess <= 0) break;
+      if (this.eventSlots.has(slot)) continue;
+      for (const p of list) this.seen.delete(frameKey(p));
+      this.payloads.delete(slot);
+      this.trimmedCount += list.length;
+      excess -= list.length;
+    }
   }
 
   /** How many payload frames wait for an event frame the log does not hold. Their tool calls show
    *  by name and status only until it arrives, and it never may: the space may have dropped it. */
   get waitingPayloads(): number {
-    return this.waiting().length;
+    let n = 0;
+    for (const [slot, list] of this.payloads) if (!this.eventSlots.has(slot)) n += list.length;
+    return n;
   }
 
   /** The payload frames that wait for an event frame the log does not hold. */
   waiting(): SessionFrame[] {
     const out: SessionFrame[] = [];
-    for (const [slot, list] of this.payloads) {
-      const cut = slot.lastIndexOf(":");
-      const epoch = slot.slice(0, cut);
-      const seq = Number(slot.slice(cut + 1));
-      if (!this.events.get(epoch)?.some((f) => f.seq === seq)) out.push(...list);
-    }
+    for (const [slot, list] of this.payloads) if (!this.eventSlots.has(slot)) out.push(...list);
     return out;
   }
 
   /** The frames in transcript order, each payload frame right before its event frame. Payload
-   *  frames whose event frame has not arrived are left out until it does. */
+   *  frames whose event frame has not arrived are left out until it does. The same array until the
+   *  log changes. */
   frames(): SessionFrame[] {
-    const out: SessionFrame[] = [];
+    return this.computed().frames;
+  }
+
+  private computed(): { frames: SessionFrame[]; gaps: FrameGap[] } {
+    if (this.cache?.version === this.version) return this.cache;
+    const frames: SessionFrame[] = [];
     for (const epoch of this.epochs)
-      for (const f of this.events.get(epoch)!) out.push(...(this.payloads.get(slotKey(f)) ?? []), f);
-    return out;
+      for (const f of this.events.get(epoch)!) frames.push(...(this.payloads.get(slotKey(f)) ?? []), f);
+    const gaps: FrameGap[] = [];
+    for (const epoch of this.epochs) {
+      const list = this.events.get(epoch)!;
+      if (list.length && list[0]!.seq > FIRST_FRAME_SEQ) gaps.push({ epoch, from: FIRST_FRAME_SEQ, to: list[0]!.seq - 1 });
+      for (let i = 1; i < list.length; i++)
+        if (list[i]!.seq > list[i - 1]!.seq + 1) gaps.push({ epoch, from: list[i - 1]!.seq + 1, to: list[i]!.seq - 1 });
+    }
+    this.cache = { version: this.version, frames, gaps };
+    return this.cache;
   }
 
   /** The gaps in each epoch's event frames: a missing head, from the first sequence a writer
    *  publishes to the lowest seen, and every hole up to the highest seen. A missing tail cannot be
-   *  told from the log, since nothing says which sequence the writer reached. */
+   *  told from the log, since nothing says which sequence the writer reached. The same array until
+   *  the log changes. */
   gaps(): FrameGap[] {
-    const out: FrameGap[] = [];
-    for (const epoch of this.epochs) {
-      const list = this.events.get(epoch)!;
-      if (list.length && list[0]!.seq > FIRST_FRAME_SEQ) out.push({ epoch, from: FIRST_FRAME_SEQ, to: list[0]!.seq - 1 });
-      for (let i = 1; i < list.length; i++)
-        if (list[i]!.seq > list[i - 1]!.seq + 1) out.push({ epoch, from: list[i - 1]!.seq + 1, to: list[i]!.seq - 1 });
-    }
-    return out;
+    return this.computed().gaps;
   }
 }
 

@@ -8,7 +8,7 @@
  * row: it leaves the list stale. Nothing is ever sent again.
  */
 import { sentItemDefect, sentListDefect, type SentItem as WireSentItem, type SentItemOutput, type SentOutput } from "@cotal-ai/core/agent-contract";
-import type { PromptCursor } from "./prompts.js";
+import { boundRuntimes, type PromptCursor } from "./prompts.js";
 
 /** One row of the read-back list as a reader shows it: the agent's row, or the last row known for an
  *  item the agent has evicted. */
@@ -72,6 +72,7 @@ export class SentList {
     for (const old of this.list?.items ?? []) if (!now.has(old.id) && !this.gone.some((g) => g.id === old.id)) this.gone.push(old);
     this.gone = this.gone.filter((g) => !now.has(g.id)).slice(-SENT_GONE_ROWS_MAX);
     this.highest.set(reply.runtime.id, reply.seq);
+    boundRuntimes(this.highest);
     this.read = { runtime: reply.runtime.id, seq: reply.seq };
     this.failedRead = undefined;
     this.list = reply;

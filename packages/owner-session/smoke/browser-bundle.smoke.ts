@@ -29,7 +29,8 @@ check("of core it reaches the agent-contract entry and nothing that needs Node",
 check("it reaches no other repo package", !inputs.some((p) => /(^|\/)(workspace|lang|seat)\/(dist|src)\/|implementations\/|extensions\//.test(p)), inputs.filter((p) => !p.includes("node_modules")));
 
 const iife = await build({ entryPoints: [entry], bundle: true, platform: "browser", format: "iife", globalName: "ownerSession", target: "es2022", write: false, logLevel: "silent" });
-const page = createContext({ TextEncoder, crypto: { subtle: webcrypto.subtle }, setTimeout }, { codeGeneration: { strings: false, wasm: false } });
+// The page has the globals every browser has that the session uses: the timer pair bounds its reads.
+const page = createContext({ TextEncoder, crypto: { subtle: webcrypto.subtle, getRandomValues: webcrypto.getRandomValues.bind(webcrypto) }, setTimeout, clearTimeout }, { codeGeneration: { strings: false, wasm: false } });
 runInContext(iife.outputFiles[0]!.text, page);
 check("the bundle loads with no process, require or Buffer", runInContext("typeof process + typeof require + typeof Buffer", page) === "undefinedundefinedundefined");
 const opened = await (runInContext(`(async () => {

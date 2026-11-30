@@ -98,6 +98,32 @@ const messageOf = (e: unknown): string => {
   return text.trim() ? text : `the call failed with no message (${e instanceof Error ? e.name : typeof e})`;
 };
 
+/** How long the session waits for a read of its own (`prompts`, `sent`, `options`, history) before
+ *  it gives up on it, so a host call that never settles does not stop every later read. Above the
+ *  20 s a host waits for a reply (SPEC 13.22 asks at least 15 s), so a host that keeps its deadline
+ *  always answers first. A late answer after it is dropped. */
+export const SESSION_READ_DEADLINE_MS = 30_000;
+
+/** `p`, or a rejection once `ms` pass. The timer does not keep a process alive. */
+function within<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${what} did not answer within ${Math.round(ms / 1000)} s`)), ms);
+    (timer as { unref?: () => void }).unref?.();
+  });
+  return Promise.race([p, late]).finally(() => clearTimeout(timer));
+}
+
+/** Two states show the same thing. The transcript's arrays are the log's own, the same until it
+ *  changes, so they compare by identity and a presence event costs no walk of the transcript; the
+ *  rest is small and compares by content. */
+function sameState(a: SessionState, b: SessionState): boolean {
+  if (a.frames !== b.frames || a.gaps !== b.gaps) return false;
+  const { frames: _af, gaps: _ag, ...ra } = a;
+  const { frames: _bf, gaps: _bg, ...rb } = b;
+  return JSON.stringify(ra) === JSON.stringify(rb);
+}
+
 /** The extra fields of an answer: a note, or form values. */
 export type AnswerExtra = { note?: string; values?: Record<string, string | number | boolean | string[]> };
 
@@ -107,7 +133,7 @@ export class OwnerSession {
   private historyRefused = 0;
   private readingHistory = false;
   private readonly promptList = new PromptList();
-  private readonly tracker = new SentTracker();
+  private readonly tracker = new SentTracker(undefined, (id) => this.pins.delete(id));
   private readonly sentList = new SentList();
   private readonly optionList = new OptionList();
   private readingOptions = false;
@@ -120,7 +146,7 @@ export class OwnerSession {
   private closed = false;
   private readonly stops: (() => void)[];
 
-  constructor(private readonly transport: SessionTransport, private readonly now: () => number) {
+  constructor(private readonly transport: SessionTransport, private readonly now: () => number, private readonly readDeadlineMs = SESSION_READ_DEADLINE_MS) {
     this.log = new FrameLog(transport.seat);
     this.current = this.build();
     this.stops = [transport.watchPresence(() => { void this.refreshPrompts(); void this.refreshSent(); void this.refreshOptions(); }), transport.frames((f) => { const before = this.log.refused; if (this.log.add(f) || this.log.refused !== before) this.changed(); })];
@@ -145,7 +171,7 @@ export class OwnerSession {
     if (this.readingHistory) return;
     this.readingHistory = true;
     try {
-      const { events, payloads } = await this.transport.history();
+      const { events, payloads } = await within(this.transport.history(), this.readDeadlineMs, "the space's history read");
       const joined = joinHistory(this.transport.seat, events, payloads);
       this.log.addHistory(joined.frames);
       this.log.addAll(joined.waiting);
@@ -170,7 +196,7 @@ export class OwnerSession {
     this.reading = true;
     const asked = p?.prompts?.seq;
     try {
-      this.promptList.take(await this.call<PromptsOutput>(AGENT_CMD_PROMPTS, {}, pin));
+      this.promptList.take(await this.read<PromptsOutput>(AGENT_CMD_PROMPTS, pin));
     } catch (e) {
       this.promptList.failed(messageOf(e));
     } finally {
@@ -204,7 +230,7 @@ export class OwnerSession {
     this.readingSent = true;
     const asked = p?.sent?.seq;
     try {
-      this.sentList.take(await this.call<SentOutput>(AGENT_CMD_SENT, {}, pin));
+      this.sentList.take(await this.read<SentOutput>(AGENT_CMD_SENT, pin));
     } catch (e) {
       this.sentList.failed(messageOf(e));
     } finally {
@@ -236,7 +262,7 @@ export class OwnerSession {
     this.readingOptions = true;
     const asked = p?.options?.seq;
     try {
-      this.optionList.take(await this.call<OptionsOutput>(AGENT_CMD_OPTIONS, {}, pin));
+      this.optionList.take(await this.read<OptionsOutput>(AGENT_CMD_OPTIONS, pin));
     } catch (e) {
       this.optionList.failed(messageOf(e));
     } finally {
@@ -394,8 +420,15 @@ export class OwnerSession {
 
   private changed(): void {
     if (this.closed) return;
-    this.current = this.build();
+    const next = this.build();
+    if (sameState(this.current, next)) return;
+    this.current = next;
     for (const l of this.listeners) l(this.current);
+  }
+
+  /** A read of the session's own, bounded by its deadline. */
+  private read<T>(command: string, pin: ProcessPin): Promise<T> {
+    return within(this.call<T>(command, {}, pin), this.readDeadlineMs, `the agent's ${command} read`);
   }
 
   private need(flag: keyof Serves, what: string): ProcessPin {
@@ -473,8 +506,8 @@ export class OwnerSession {
 
 /** Open a session over `transport`: it follows both rails live, reads the retained history once,
  *  and reads the prompt list whenever presence shows it changed. */
-export function openSession(transport: SessionTransport, opts: { now?: () => number } = {}): OwnerSession {
-  const session = new OwnerSession(transport, opts.now ?? Date.now);
+export function openSession(transport: SessionTransport, opts: { now?: () => number; readDeadlineMs?: number } = {}): OwnerSession {
+  const session = new OwnerSession(transport, opts.now ?? Date.now, opts.readDeadlineMs);
   void session.loadHistory();
   void session.refreshPrompts();
   void session.refreshSent();
