@@ -711,9 +711,9 @@ export class AppServerDriver extends EventEmitter {
    *  would run as a later microtask — after a same-chunk `turn/started`+`turn/completed` already
    *  cleared the id — and would resurrect the dead turn (falsely busy forever). Each image goes
    *  as a data URL, and a turn of images alone sends no text. */
-  async startTurn(text: string, images: readonly TurnImage[] = []): Promise<void> {
+  async startTurn(text: string, images: readonly TurnImage[] = []): Promise<string | undefined> {
     if (!this.threadId) throw new Error("thread not started");
-    await this.request("turn/start", {
+    const answer = await this.request("turn/start", {
       ...this.opts.turnSettings,
       threadId: this.threadId,
       input: [
@@ -721,6 +721,9 @@ export class AppServerDriver extends EventEmitter {
         ...images.map((i) => ({ type: "image", url: `data:${i.mimeType};base64,${i.data}` })),
       ],
     });
+    // The turn Codex started, which its rollout's `task_started` names too.
+    const id = (answer as { turn?: { id?: unknown } } | undefined)?.turn?.id;
+    return typeof id === "string" ? id : undefined;
   }
 
   /** The tokens in the thread's context window after its last model call, and the window's size,

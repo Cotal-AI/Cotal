@@ -79,10 +79,25 @@ interface BindingOptions {
   /** Test-only waits, zero outside a test; see {@link codexEventBindings}. */
   startDelayMs: number;
   postStartHoldMs: number;
+  /** Told each displayed run the mapper opens, with the Codex turn it names and the thread it is on. */
+  onRunOpened?: (turnId: string, run: { threadId: string; runId: string }) => void;
 }
 
 /** The `item/started` items a code-mode script's calls arrive as. */
 const STARTED_ITEMS = new Set(["commandExecution", "fileChange", "mcpToolCall"]);
+
+/** `mapper.mapMerged`, telling `opened` each run a record starts, with the Codex turn the run's
+ *  `task_started` named, read from the mapper's own {@link CodexMapper.openRun}. */
+export function withRunOpened(mapper: CodexMapper, opened: (turnId: string, runId: string) => void): CodexMapper["mapMerged"] {
+  return (record) => {
+    const out = mapper.mapMerged(record);
+    if (out && out.events.some((e) => e.type === "RUN_STARTED")) {
+      const run = mapper.openRun();
+      if (run && run.runId === out.runId) opened(run.turnId, run.runId);
+    }
+    return out;
+  };
+}
 
 /** One bound rollout: the holder that publishes it, and the journal its agent messages stream into. */
 export class CodexEventBinding {
@@ -225,7 +240,7 @@ export class CodexEventBinding {
       wal,
       subjectFrontier,
       source,
-      map: mapper.mapMerged,
+      map: withRunOpened(mapper, (turnId, runId) => this.o.onRunOpened?.(turnId, { threadId, runId })),
       onUnreadable: (gap) =>
         log(`AG-UI source: skipped an unreadable ${gap.file ? "delta journal line" : "rollout record"} at offset ${gap.offset} (${gap.bytes} bytes): ${gap.reason}`),
     });
@@ -251,7 +266,7 @@ export class CodexEventBinding {
 export function codexEventBindings(
   agent: MeshAgent,
   config: ReturnType<typeof configFromEnv>,
-  o: { log: (msg: string) => void; meshReadyTimeoutMs: number },
+  o: { log: (msg: string) => void; meshReadyTimeoutMs: number; onRunOpened?: BindingOptions["onRunOpened"] },
 ): (rolloutPath: string, startCursor: string) => CodexEventBinding {
   /** TEST ONLY, and the reason it exists rather than a fixture doing this from outside.
    *
