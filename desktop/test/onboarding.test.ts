@@ -12,13 +12,18 @@ const { JSDOM } = createRequire(import.meta.url)("jsdom");
 // The Manager reason 0.184.1 records, word for word, on a computer with no npm.
 const SEED_REASON = "hosted connector reconciliation failed: replacement connector reconciliation failed (exit 1): × a previous connector seed failed (package \"claude\", phase add): failed to seed connector \"claude\" from /home/person/.config/cotal/seed/store/0.177.0/claude: @cotal-ai/connector-claude-code npm install failed: npm is not on PATH - fix that, then run `cotal ext seed --repair`; run `cotal ext seed --repair` with the installed CLI";
 const settle = async () => { for (let i = 0; i < 25; i++) await new Promise<void>(resolve => setImmediate(resolve)); };
+function pendingEdit() {
+  let resolve!: (value: string | null) => void;
+  const promise = new Promise<string | null>(done => { resolve = done; });
+  return { promise, resolve };
+}
 const bundle = build({ root: fileURLToPath(new URL("..", import.meta.url)), logLevel: "silent", build: { write: false } }).then(output => {
   assert.ok(!Array.isArray(output) && "output" in output);
   const entry = output.output.find(file => file.type === "chunk" && file.isEntry);
   assert.ok(entry && "code" in entry); return entry.code;
 });
 type TextEdit = { field: string; initial: string; invalid: boolean };
-async function app(options: { editText?: (request: TextEdit) => string | null; repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean; interrupted?: boolean; interruptedAbout?: boolean; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}) {
+async function app(options: { editText?: (request: TextEdit) => string | null | Promise<string | null>; repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean; interrupted?: boolean; interruptedAbout?: boolean; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}) {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8").replace(/<script\b[^>]*><\/script>/g, "");
   const dom = new JSDOM(html, { url: "http://localhost/", pretendToBeVisual: true, runScripts: "outside-only" });
   const win = dom.window, doc = win.document as Document;
@@ -44,6 +49,7 @@ async function app(options: { editText?: (request: TextEdit) => string | null; r
   let copied = "";
   Object.defineProperty(win.navigator, "clipboard", { value: { writeText: async (value: string) => { if (options.copyFailure) throw new Error("Clipboard unavailable"); copied = value; } } });
   win.HTMLImageElement.prototype.decode = async () => {};
+  win.HTMLElement.prototype.scrollIntoView = () => {};
   win.isTauri = true;
   if (options.editText) win.__COTAL_NATIVE_TEXT_ENTRY__ = true;
   win.__TAURI_INTERNALS__ = {
@@ -1055,8 +1061,9 @@ test("returning to Cotal Cloud sends Continue to the Cloud sign-in", async () =>
 test("Linux chooses and edits a host without starting sign-in", async () => {
   const opened: TextEdit[] = [];
   const responses = ["https://example.com/?query", "https://example.com", null];
-  const a = await app({ installed: true, platform: "linux", editText: request => { opened.push(request); return responses.shift()!; } });
+  const a = await app({ platform: "linux", editText: request => { opened.push(request); return responses.shift()!; } });
   try {
+    assert.equal(a.node("sign-in-panel").hidden, false);
     await a.click("other-host");
     const expected = "https://example.com/api/auth";
     assert.equal(a.node<HTMLInputElement>("provider").type, "hidden");
@@ -1095,6 +1102,49 @@ test("Linux Rename validates and sends only the confirmed computer name", async 
     ]);
     assert.deepEqual(a.calls.filter(r => r.op === "name").map(r => ({ ...r })), [{ op: "name", name: "Renamed computer" }]);
     assert.equal(a.node("settings-computer").textContent, "Renamed computer");
+  } finally { a.dom.window.close(); }
+});
+
+test("Linux reports a host edit interrupted by a new connection link or view", async () => {
+  for (const cause of ["link", "view"]) {
+    const edit = pendingEdit();
+    const a = await app({ platform: "linux", editText: () => edit.promise });
+    try {
+      await a.click("other-host");
+      const replacement = "https://linked.example/api/auth";
+      if (cause === "link") await a.emit("deep-link://new-url", [`cotal://connect?idp=${encodeURIComponent(replacement)}`]);
+      else await a.click("view-settings");
+      edit.resolve("https://ignored.example"); await settle();
+      const alert = a.node("text-editor-error").firstElementChild!;
+      assert.equal(alert.getAttribute("role"), "alert");
+      assert.equal(alert.closest("[hidden]"), null);
+      assert.match(alert.textContent ?? "", cause === "link" ? /edit was not applied/ : /not changed because you left Connection/);
+      assert.equal(a.node<HTMLInputElement>("provider").value, cause === "link" ? replacement : COTAL_CLOUD_IDP);
+      assert.equal(a.calls.some(r => r.op === "login" || r.op === "install"), false);
+      assert.equal(a.doc.activeElement, alert);
+    } finally { a.dom.window.close(); }
+  }
+});
+
+test("Linux reports a rename confirmed outside Settings but not a canceled edit", async () => {
+  let edit = pendingEdit();
+  const a = await app({ installed: true, platform: "linux", editText: () => edit.promise });
+  try {
+    await a.click("view-settings"); await a.click("settings-name"); await a.click("view-connection");
+    edit.resolve("Ignored computer name"); await settle();
+    const region = a.node("text-editor-error");
+    const alert = region.firstElementChild!;
+    assert.equal(alert.closest("[hidden]"), null);
+    assert.match(alert.textContent ?? "", /not saved because you left Settings/);
+    assert.equal(a.doc.activeElement, alert);
+    alert.dispatchEvent(new a.dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); await settle();
+    assert.equal(a.calls.some(r => r.op === "login" || r.op === "install"), false);
+    edit = pendingEdit();
+    await a.click("view-settings"); await a.click("settings-name"); await a.click("view-connection");
+    edit.resolve(null); await settle();
+    assert.equal(region.textContent, "");
+    assert.equal(a.calls.some(r => r.op === "name"), false);
+    assert.equal(a.node("machine-name").textContent, "My computer");
   } finally { a.dom.window.close(); }
 });
 

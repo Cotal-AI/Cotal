@@ -78,5 +78,6 @@ async fn edit(parent: &gtk::ApplicationWindow, field: Field, initial: &str, inva
     let response = dialog.run_future().await;
     let result = (response == ResponseType::Accept).then(|| entry.text().to_string());
     dialog.close();
+    if parent.is_visible() { parent.present(); }
     result
 }

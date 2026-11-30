@@ -14,6 +14,8 @@ On Connect and in Settings after connecting, choose **Edit** in the computer-nam
 
 On Linux, **Use another Cotal host**, **Edit host URL**, and **Rename** open native text fields that screen readers can edit through AT-SPI. **Use host** selects the address. **Continue in browser** still starts sign-in separately. Escape cancels either editor without changing the value.
 
+If another action changes the selected host or takes you out of the editor’s view, Cotal reports that your edit was not applied.
+
 With several saved logins, the app follows the provider just signed in to, then the selected space's provider, then the only supported account. A failed refresh at another provider shows a notice naming its host without blocking sign-in or Refresh spaces. Failure at the active provider remains an error. Older daemons without provider failure details retain their existing error behavior.
 
 While waiting for the browser, copy the approval code with **Copy** and watch its countdown. An expired code offers **Get a new code**. A replacement waits for the old native sign-in to settle, so two sign-ins never overlap. Approval advances the app automatically. Missing applications, declined sign-in, an unreachable host, empty accounts, pending owner approval, active sessions and version mismatch each show a recovery action. Details keeps the service's diagnosis without command lines.

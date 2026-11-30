@@ -2,7 +2,7 @@ import { renderAppUpdate, appUpdateNotice, appliedUpdateSummary, type AppUpdate,
 import { listen } from "@tauri-apps/api/event";
 import { agentInventory, renderAgents, shownAgentName, type AgentAction, type LocalAgent } from "./agents";
 import { AgentApps } from "./agent-apps";
-import { bindComputerNameEditor, bindHostEditor, nativeTextEntry } from "./text-entry";
+import { bindComputerNameEditor, bindHostEditor, nativeTextEntry, reportTextEditError } from "./text-entry";
 import { updateNotice, updatePolicy, updateSummary, newerVersion, releaseUrl, installerLink, lastChecked, accountHost, type UpdateStatus } from "./updates";
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
@@ -39,15 +39,17 @@ function renderComputerName(value: string): void {
   text("settings-computer", value);
   el("connection-status").title = `${el("sidebar-status-word").textContent} · ${value}`;
 }
-const nameError = (error: unknown) => text(nativeTextEntry ? "rename-error" : "computer-name-error", error instanceof Error ? error.message : String(error));
 bindComputerNameEditor(() => savedComputerName, async (name, onSaved) => {
-  if (nativeTextEntry && !settingsOpen) return;
-  if (nativeTextEntry && busy) { nameError("Wait for the current operation to finish before renaming this computer."); return; }
+  if (nativeTextEntry && !settingsOpen) throw new Error("The computer name was not saved because you left Settings. Reopen Rename to try again.");
+  if (nativeTextEntry && busy) throw new Error("The computer name was not saved. Wait for the current operation and try again.");
   await action(async () => {
     try { const result = await request({ op: "name", name }); renderComputerName(String(result.computer)); onSaved?.(); }
-    catch (error) { nameError(error); }
+    catch (error) {
+      if (nativeTextEntry) reportTextEditError(error);
+      else text("computer-name-error", error instanceof Error ? error.message : String(error));
+    }
   });
-}, nameError);
+});
 let initialized = false;
 let retrySignIn = false;
 let approvalExpires = 0;
@@ -1243,10 +1245,10 @@ function nextAfterSignIn(): void {
 }
 el<HTMLInputElement>("provider").value = COTAL_CLOUD_IDP;
 if (nativeTextEntry) bindHostEditor(el<HTMLInputElement>("provider"), host => {
-  if (busy || loginActive || settingsOpen || appsOpen) return false;
+  if (busy || loginActive) throw new Error("The Cotal host was not changed. Wait for the current operation and try again.");
+  if (settingsOpen || appsOpen) throw new Error("The Cotal host was not changed because you left Connection. Return there to try again.");
   customHost = true; el<HTMLInputElement>("provider").value = host; showStage(stage); el("login").focus();
-  return true;
-}, refusal);
+});
 else el("other-host").addEventListener("click", () => { customHost = true; el<HTMLInputElement>("provider").value = ""; showStage(stage); el("provider").focus(); });
 el("cloud-host").addEventListener("click", () => { customHost = false; el<HTMLInputElement>("provider").value = COTAL_CLOUD_IDP; showStage(stage); el("login").focus(); });
 el("login-form").addEventListener("submit", (event) => {
@@ -1728,7 +1730,7 @@ document.addEventListener("keydown", event => {
     event.preventDefault(); details.open = false;
     details.querySelector<HTMLElement>("summary")!.focus();
   }
-  if (event.key !== "Enter" || event.defaultPrevented || (event.target as Element).closest("button,input,select,summary")) return;
+  if (event.key !== "Enter" || event.defaultPrevented || (event.target as Element).closest("button,input,select,summary,#text-editor-error")) return;
   const primary = [...document.querySelectorAll<HTMLButtonElement>(".connection-card .primary:not(:disabled):not([hidden])")].find(button => !button.closest("[hidden]"));
   if (primary) { event.preventDefault(); primary.click(); }
 });
