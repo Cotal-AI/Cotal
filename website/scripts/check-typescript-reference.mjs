@@ -23,15 +23,23 @@ const visit = (nodes, scope) => {
 };
 visit(navigation, '');
 
-// Every import path of every documented package has a module page.
+// Every code import path of every documented package has a module page. The package manifest
+// self-export exposes npm metadata, not a TypeScript module. No other export is exempt.
 const { entryPoints } = JSON.parse(read(new URL('typedoc.json', repoRoot)));
 assert.equal(packages.size, entryPoints.length, 'one navigation entry per TypeDoc entry point');
 let importPaths = 0;
+let metadataExports = 0;
 for (const dir of entryPoints) {
   const manifest = JSON.parse(read(new URL(`${dir}/package.json`, repoRoot)));
   const pkg = packages.get(manifest.name);
   assert(pkg, `TypeScript reference lists ${manifest.name}`);
-  const keys = Object.keys(manifest.exports ?? { '.': manifest.main });
+  const keys = Object.entries(manifest.exports ?? { '.': manifest.main }).flatMap(([key, target]) => {
+    if (key !== './package.json') return [key];
+    assert.equal(target, './package.json', `${manifest.name} metadata export resolves to its manifest`);
+    metadataExports++;
+    return [];
+  });
+  assert(keys.length, `${manifest.name} has a code import path`);
   const modules = pkg.children?.filter(node => node.kind === 2) ?? [];
   if (keys.length === 1) assert.equal(modules.length, 0, `${manifest.name} is documented as one module`);
   else {
@@ -92,4 +100,4 @@ for (const [href, document] of pages) {
     links++;
   }
 }
-console.log(`check-typescript-reference: ${packages.size} packages, ${importPaths} import paths, ${listed} listed pages, ${pages.size} HTML files, ${links} links verified`);
+console.log(`check-typescript-reference: ${packages.size} packages, ${importPaths} code import paths, ${metadataExports} manifest exports, ${listed} listed pages, ${pages.size} HTML files, ${links} links verified`);
