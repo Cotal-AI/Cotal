@@ -7,7 +7,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, linkSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -46,12 +46,12 @@ function ask(parent: string): { bin?: string; error?: string } {
 /** The first controller rejects initialize and keeps its stdio open. The next supports the queue. */
 async function queueAfterRefusedInitialize(): Promise<void> {
   writeFileSync(join(root, "app-server"), `
-const { existsSync, writeFileSync } = require('node:fs');
+const { appendFileSync, existsSync, writeFileSync } = require('node:fs');
 const { createInterface } = require('node:readline');
 const first = !existsSync('started');
 writeFileSync('started', '');
 let initialized = false;
-let checkedRetryQueue = false;
+const failedReads = new Set();
 const queued = [];
 createInterface({ input: process.stdin }).on('line', (line) => {
   const { id, method, params } = JSON.parse(line);
@@ -63,14 +63,18 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   if (method === 'thread/read') return reply({ result: { thread: { id: params.threadId, cwd: process.cwd() } } });
   if (method === 'thread/queue/list') {
     if (params.threadId === 'missing-queue') return reply({ error: { code: -32601, message: 'fixture private text' } });
-    if (params.threadId === 'retry-queue' && !checkedRetryQueue) {
-      checkedRetryQueue = true;
+    if (['retry-queue', 'retry-wake'].includes(params.threadId) && !failedReads.has(params.threadId)) {
+      failedReads.add(params.threadId);
       return reply({ error: { code: -32603, message: 'fixture private text' } });
     }
     return reply({ result: { data: queued } });
   }
   if (method === 'thread/queue/add') {
     queued.push({ id: 'submission', clientUserMessageId: params.clientUserMessageId });
+    if (params.threadId === 'uncertain-wake') {
+      appendFileSync('uncertain-adds', 'add\\n');
+      return reply({ error: { code: -32603, message: 'fixture private text' } });
+    }
     return reply({ result: {} });
   }
   reply({ error: { code: -32601, message: 'unexpected request' } });
@@ -97,6 +101,16 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     }, "a failed queue read must not ask for a Codex upgrade");
     await controller.supported("retry-queue");
     console.log("  ✓ a failed queue read gives retry guidance without copying Codex's error text");
+    await assert.rejects(controller.offer("uncertain-wake", "uncertain-wake-", "fixture notice"), {
+      message: "Codex refused the request (thread/queue/add)",
+    });
+    assert.equal(await controller.offer("uncertain-wake", "uncertain-wake-", "fixture notice"), false);
+    assert.equal(readFileSync(join(root, "uncertain-adds"), "utf8"), "add\n");
+    console.log("  ✓ a queue add with an unconfirmed result is not replayed");
+    const queued = await controller.offer("retry-wake", "retry-wake-", "fixture notice").catch(() => false);
+    assert.equal(queued, true, "a single wake offer recovers after an internal error in its queue read");
+    assert.equal(await controller.offer("retry-wake", "retry-wake-", "fixture notice"), false);
+    console.log("  ✓ one failed read does not drop the wake notice or add a duplicate");
   } finally {
     controller.close();
     process.chdir(cwd);
@@ -125,7 +139,7 @@ try {
     checks++;
   }
   await queueAfterRefusedInitialize();
-  checks += 4;
+  checks += 6;
 } finally {
   rmSync(root, { recursive: true, force: true });
 }
