@@ -18,6 +18,7 @@ writes `provider-requests.jsonl`, one line per request the provider received.
 | `COTAL_LIVE_PROVIDER=real` | Use the operator's own logins and routes. The default, `mock`, is the suite's scripted provider and needs no credentials. |
 | `COTAL_LIVE_MODEL_<HARNESS>`, `..._2` | On the real route, the model each harness runs, and a second one for `set-model`. |
 | `COTAL_LIVE_CODEX_BASE_URL` | On the real route, the OpenAI-compatible base URL Codex's seat uses (`openai_base_url`). Needed when your Codex reaches a proxy through `~/.codex/config.toml`, which a seat's own `CODEX_HOME` does not read. The key stays in your `auth.json`. |
+| `PI_CODING_AGENT_DIR` | On the real route, pi's agent folder, forwarded to pi's seat. Use it to give pi a clean folder (links to your `auth.json`, `models.json` and the extension that registers your provider) when your own folder holds extensions that fail to load, which makes pi exit. |
 | `COTAL_LIVE_REASONING=1` | On the real route, the models return reasoning, so cell 11 is graded. |
 | `COTAL_LIVE_HARNESSES=codex,pi` | Pick harnesses: `codex`, `opencode`, `pi`, `hermes`, `claude`, `jcode`. |
 | `COTAL_LIVE_CELLS=1,3,15` | Pick cells. |

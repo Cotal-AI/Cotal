@@ -229,7 +229,12 @@ export function pi(provider: MockProvider | undefined): Harness {
     ...b,
     supports: { askPermissions: true, reasoningEvents: true },
     setup({ home }, p) {
-      if (!b.mock) return { env: {} };
+      if (!b.mock) {
+        // pi's own agent folder, when the operator names one (a clean folder of links to their auth and
+        // models files, say). A seat only sees the names `spawn.env` lists, so forward it.
+        const dir = process.env.PI_CODING_AGENT_DIR?.trim();
+        return { env: dir ? { PI_CODING_AGENT_DIR: dir } : {} };
+      }
       writeJson(join(home, ".pi", "agent", "models.json"), {
         providers: { mock: { baseUrl: p!.url, api: "openai-completions", apiKey: "mock", compat: { supportsDeveloperRole: false }, models: MOCK_MODELS.map((id) => ({ id, reasoning: true, input: ["text", "image"] })) } },
       });
