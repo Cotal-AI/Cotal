@@ -307,7 +307,8 @@ try {
   try { await readChannelRegistry({ servers, space, creds: readFileSync(watcher, "utf8"), directGet: true }); }
   catch (error) { channelDenied = isPublishPermissionDenied(error); }
   check("the broker denies the scoped observer's channel registry read", channelDenied);
-  const watchScope = ["--space", space, "--server", servers, "--creds", watcher];
+  const watchTarget = ["--space", space, "--server", servers];
+  const watchScope = [...watchTarget, "--creds", watcher];
   const endpointScope = ["endpoints", ...watchScope];
   const healthyWatch = await run([...endpointScope, "--json"]);
   check("endpoints reads a healthy watch as complete", healthyWatch.status === 0 && healthyWatch.envelope?.completeness === "complete" && !!rowsOf(healthyWatch).alice, {
@@ -317,6 +318,18 @@ try {
   check("who returns the authorized roster without channel registry access", whoWatch.status === 0 &&
     whoWatch.envelope?.outcome === "ok" && whoWatch.envelope.completeness === "complete" && whoWatch.envelope.result?.view === "current" && !!rowsOf(whoWatch).alice,
     { exit: whoWatch.status, code: whoWatch.envelope?.error?.code, hasAlice: !!rowsOf(whoWatch).alice });
+
+  const catalog = join(meshRoot, ".cotal", "agents");
+  mkdirSync(catalog, { mode: 0o700 });
+  writeFileSync(join(catalog, "alice.md"), "---\nname: alice\nsubscribe: []\n---\nFixture only.\n", { mode: 0o600 });
+  const personaOverlay = ["personas", "list", "--running", ...watchTarget];
+  const ordinaryOverlay = await run(personaOverlay);
+  check("the ordinary persona overlay marks the live catalog name as running",
+    ordinaryOverlay.status === 0 && /^alice\s+● running$/m.test(ordinaryOverlay.stdout), { exit: ordinaryOverlay.status });
+  const scopedOverlay = await run([...personaOverlay, "--creds", watcher]);
+  check("the persona overlay marks the authorized agent running without channel registry access",
+    scopedOverlay.status === 0 && /^alice\s+● running$/m.test(scopedOverlay.stdout), { exit: scopedOverlay.status });
+
   for (const [fault, code] of [["unpopulated", "ROSTER_INCOMPLETE"], ["stale", "ROSTER_STALE"], ["error", "ROSTER_ERROR"]] as const) {
     const trace = join(home, `endpoints-${fault}.json`);
     const read = await run([...endpointScope, "--json"], { SMOKE_WATCH_ENDPOINT: "endpoints", SMOKE_WHO_WATCH_FAULT: fault, SMOKE_WHO_WATCH_TRACE: trace }, faultPreload);
@@ -381,6 +394,10 @@ try {
   check("endpoints still refuses a denied presence read and asks only for presence access", endpointsDenied.status === 2 && endpointRefusal?.code === "PERMISSION_DENIED" &&
     endpointRefusal.remedy?.includes("read the presence bucket") === true && endpointsDenied.envelope?.result === null,
     { exit: endpointsDenied.status, code: endpointRefusal?.code });
+  const personaDenied = await run([...personaOverlay, "--creds", probe]);
+  check("the persona overlay still refuses a credential denied presence without marking the catalog",
+    personaDenied.status === 2 && personaDenied.stderr.includes("may not read") && !/^alice\s+[●○]/m.test(personaDenied.stdout),
+    { exit: personaDenied.status });
 
   // ── a --creds credential that may read the roster, with the manager still on it ──────────────────
   const reader = join(home, "reader.creds");

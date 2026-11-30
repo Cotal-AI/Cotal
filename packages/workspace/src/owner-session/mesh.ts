@@ -143,10 +143,11 @@ export interface FrameHistory {
 }
 
 /** A call to a seat's `agent` endpoint (SPEC 13.22) that did not succeed. `code` is the endpoint's
- *  refusal code, such as `unimplemented`, or `unavailable` when the seat serves no endpoint. */
+ *  refusal code, such as `unimplemented`, or `unavailable` when the seat serves no endpoint, and
+ *  `outcome` is the reply's `error.outcome` when it carried one: `not-executed` proves nothing ran. */
 export class AgentCallFailed extends Error {
   override readonly name = "AgentCallFailed";
-  constructor(message: string, readonly code: string, readonly details?: readonly unknown[]) {
+  constructor(message: string, readonly code: string, readonly details?: readonly unknown[], readonly outcome?: string) {
     super(message);
   }
 }
@@ -254,6 +255,9 @@ export interface Mesh {
   agentCall(seat: SeatRef, command: string, args: Record<string, unknown>): Promise<unknown>;
   /** The seat's prompt counter from its presence, or undefined when it serves no `agent` endpoint. */
   promptCounter(seat: SeatRef): PromptCounter | undefined;
+  /** The seat's settings counter from its presence (`options.seq` with its runtime), or undefined
+   *  when its presence shows none (SPEC §6). It moves on every change `options` would show. */
+  optionsCounter?(seat: SeatRef): { readonly runtime: string; readonly seq: number } | undefined;
   /** Which `agent` endpoint commands the seat's presence says it serves now (SPEC §6), or undefined
    *  when it shows none or the space has no agent endpoint. The bridge reads it once to pick a path
    *  before it sends anything. */
