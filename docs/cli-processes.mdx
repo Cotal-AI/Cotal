@@ -490,6 +490,8 @@ A foreground manager stops through the same request-bound native stop as
 `service stop`, keeping its agents: the SIGINT or SIGTERM the CLI receives is the confirmation.
 Ctrl-C also reaches the native child, which ignores a `SIGINT` that carries no stop request and
 prints one warning line for it. A plain `SIGTERM` stops it with the default agent policy.
+If the foreground CLI receives either signal, regular telemetry records the signal without service
+details. The event does not confirm that the service stopped.
 Native service child boot never repairs or seeds connector packages. Background stdout/stderr
 go to owner-private logs. A start or restart moves a log of 16 MiB or more to `<log>.1`, replacing
 an earlier one, and the run writes a fresh log, so the log grows until the next start.

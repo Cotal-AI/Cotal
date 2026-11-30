@@ -32,7 +32,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { SMOKE_BROKER_TOKEN, assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
+import { SMOKE_BROKER_TOKEN, assertSmokeSandboxDown, createSuite, freePort, killAndAwaitExit, openTelemetryIntake, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { clean, cotalPty } from "../../implementations/cli/smoke/_console-pty.js";
 
 const WT = join(import.meta.dirname, "..", "..");
@@ -191,6 +191,40 @@ function cotal(args: string[], timeout = 120_000) {
   return spawnSync(process.execPath, ["--import", TSX_LOADER, BIN, ...args], options);
 }
 const out = (r: ReturnType<typeof cotal>) => `${r.stdout ?? ""}${r.stderr ?? ""}`;
+
+async function checkForegroundManagerSignal(space: string): Promise<void> {
+  const { server: intake, url, received } = await openTelemetryIntake();
+  const child = spawnProc(process.execPath, ["--import", TSX_LOADER, BIN, "manager", "start", "--foreground", "--space", space], {
+    cwd: root, env: { ...env, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: url, DO_NOT_TRACK: undefined, CI: undefined }, stdio: ["ignore", "pipe", "pipe"],
+  });
+  const closed = new Promise<number | null>(resolve => child.once("close", resolve));
+  let output = "";
+  child.stdout.on("data", chunk => { output += chunk; });
+  child.stderr.on("data", chunk => { output += chunk; });
+  const current = () => serviceInstances(space, "manager")[0]?.record.value;
+  try {
+    const ready = () => current()?.state === "running" && /Owned (?:service )?process running/.test(output);
+    for (let i = 0; i < 300 && child.exitCode === null && child.signalCode === null && !ready(); i++) await sleep(200);
+    check("the foreground Manager reports readiness before its CLI receives SIGTERM", ready() && child.exitCode === null);
+    if (!ready() || !child.kill("SIGTERM")) return;
+    const code = await Promise.race([closed, sleep(90_000).then(() => "timeout" as const)]);
+    const row = current();
+    check("SIGTERM keeps the foreground Manager exit 143 and native stop receipt",
+      code === 143 && row?.state === "stopped" && row.nativeStop?.nativeStop === "returned",
+      { exit: code, stopped: row?.state === "stopped", native: row?.nativeStop?.nativeStop === "returned" });
+    const events = received.filter(event => event.event === "command" && event.command === "manager"), [event] = events;
+    check("foreground Manager SIGTERM records a fixed signal diagnostic without service details",
+      events.length === 1 && event?.subcommand === "start" && event.outcome === "error" && event.exitCode === 143 &&
+      event.errorMessage === "foreground service received SIGTERM" && event.errorStack === null &&
+      !JSON.stringify(events).includes(root) && !JSON.stringify(events).includes(space),
+      { events: events.length, outcome: event?.outcome, exit: event?.exitCode, blank: event?.errorMessage === null });
+  } finally {
+    if (current()?.state === "running") cotal(["manager", "stop", "--space", space, "--yes"]);
+    await killAndAwaitExit(child, "SIGTERM");
+    intake.close();
+  }
+}
+
 function launchPreview(space: string): void {
   for (const args of [["manager", "start", "--help"], ["help", "manager", "start"]]) {
     const help = cotal(args);
@@ -403,6 +437,7 @@ try {
     }
     await interruptedStopAfterReboot(SPACE);
     await interruptedStopAfterReboot(SPACE, true);
+    await checkForegroundManagerSignal(SPACE);
     const add = cotal(["service", "add", "mgr", "--preset", "manager", "--space", SPACE, "--root", root, "--runtime", "pty", "--roster", roster]);
     check("service add saves the manager preset with its roster", add.status === 0, out(add));
     const fg = spawnProc(process.execPath, ["--import", TSX_LOADER, BIN, "service", "start", "mgr", "--space", SPACE, "--foreground"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
