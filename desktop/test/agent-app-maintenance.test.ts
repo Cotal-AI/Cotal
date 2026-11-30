@@ -54,6 +54,16 @@ test("R4b a Remove with running agents names them and offers one button that sto
   });
   withDom(container => {
     const sent: unknown[][] = [];
+    renderMaintenanceActions(container, row({ actions: ["remove"] }), { disabled: false, agentsUsing: ["reviewer"], request: (...args: unknown[]) => sent.push(args) });
+    container.querySelector("button")!.click();
+    const stop = container.querySelector("button") as HTMLButtonElement;
+    assert.equal(stop.textContent, "Stop these agents and remove");
+    assert.ok(stop.disabled, "names listed without a live review token leave the stop button disabled");
+    stop.click();
+    assert.deepEqual(sent, [], "nothing is sent without the host's token");
+  });
+  withDom(container => {
+    const sent: unknown[][] = [];
     renderMaintenanceActions(container, row({ actions: ["remove"] }), { disabled: false, request: (...args: unknown[]) => sent.push(args) });
     container.querySelector("button")!.click();
     container.querySelector("button")!.click();

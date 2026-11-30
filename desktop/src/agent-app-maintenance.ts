@@ -84,10 +84,12 @@ export function renderMaintenanceActions(container: HTMLElement, row: Maintenanc
     parts.push(list);
   }
   const go = button(view.confirm, "button", `${view.confirm}: ${row.title}`);
-  go.disabled = opts.disabled;
+  // Stopping listed agents acts only on the host's live review; without its token nothing can go ahead.
+  go.disabled = opts.disabled || (view.agents.length > 0 && !opts.removeConsent);
   go.addEventListener("click", () => {
+    if (go.disabled) return;
     delete container.dataset.confirm;
-    if (view.agents.length && opts.removeConsent) opts.request(confirming, row.name, opts.removeConsent);
+    if (view.agents.length) opts.request(confirming, row.name, opts.removeConsent);
     else opts.request(confirming, row.name);
   });
   const cancel = button("Cancel", "text-button");
