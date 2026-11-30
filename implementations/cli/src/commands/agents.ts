@@ -1167,11 +1167,10 @@ export function throwScatterFailure(
       });
     }
   }
-  // Anywhere else, a registry that was read and lists no live manager is the same boundary: no
-  // manager was asked. It is not proof that no manager process runs, since one that is starting or
-  // cannot register is not listed, so the refusal says only what the registry showed.
+  // The registry was read and lists no live manager, so no roster request was sent.
+  // This says nothing about whether a manager process is running but still unregistered.
   if (scatter.noLiveManager)
-    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "no manager is registered for this space, so none was asked and nothing was listed. A manager that is still starting or cannot register has no registration either, so this does not show that no manager process runs", { target, native: { code: scatter.code, ...(scatter.error ? { detail: scatter.error } : {}) }, remedy: psManagerStartRemedy(t) });
+    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "no manager is registered for this space, so no roster request was sent. A manager that is still starting or cannot register has no registration either, so this does not show that no manager process runs", { target, native: { code: scatter.code, ...(scatter.error ? { detail: scatter.error } : {}) }, remedy: psManagerStartRemedy(t) });
   throw readFailure(scatter, target);
 }
 
