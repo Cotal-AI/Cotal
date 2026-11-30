@@ -610,6 +610,9 @@ export class AgentInbox {
       mentionsMe: m.mentions?.includes(this.ep.card.name.toLowerCase()) ?? false,
       historical,
       text,
+      ...(m.parts.some((p) => p.kind !== "text") ? {
+        previewText: m.parts.flatMap((p) => p.kind === "text" ? [p.text] : []).join(" "),
+      } : {}),
       replyTo: m.replyTo,
       contextId: m.contextId,
     };
@@ -632,6 +635,14 @@ export class AgentInbox {
     this.dropLapsedTakes();
     const askable = scope === "pull-only" ? [] : this.gated.filter((p) => this.mayOffer(p));
     return [...this.inbox.filter((p) => this.inScope(p, scope)), ...askable].sort((a, b) => a.arrival - b.arrival).map((p) => p.item);
+  }
+
+  /** The `all` views of peek and preview without pruning or returning the gated bodies. */
+  overviewInbox(): { items: InboxItem[]; heldRoles: number } {
+    const now = Date.now();
+    const items = this.inbox.filter((p) => this.currentInboxCopy(p, now)).map((p) => p.item);
+    const heldRoles = this.gated.filter((p) => this.currentGatedCopy(p, now) && this.mayOffer(p)).length;
+    return { items, heldRoles };
   }
 
   /** Choose what to show from {@link inboxPreview}, ask the delivery daemon to record the take of
@@ -772,8 +783,16 @@ export class AgentInbox {
    *  to another holder, whose take of the later copy wins. One the host holds is renewed and kept. */
   private dropLapsedTakes(): void {
     const now = Date.now();
-    this.inbox = this.inbox.filter((p) => !p.take || this.inFlightIds.has(p.item.recvKey) || (p.ownedUntil !== undefined && now < p.ownedUntil));
-    this.gated = this.gated.filter((p) => p.taking !== undefined || p.ownedUntil === undefined || now < p.ownedUntil);
+    this.inbox = this.inbox.filter((p) => this.currentInboxCopy(p, now));
+    this.gated = this.gated.filter((p) => this.currentGatedCopy(p, now));
+  }
+
+  private currentInboxCopy(p: Pending, now: number): boolean {
+    return !p.take || this.inFlightIds.has(p.item.recvKey) || (p.ownedUntil !== undefined && now < p.ownedUntil);
+  }
+
+  private currentGatedCopy(p: Pending, now: number): boolean {
+    return p.taking !== undefined || p.ownedUntil === undefined || now < p.ownedUntil;
   }
 
   /** Mark a surfaced batch as mid-delivery, so the overflow valve will not evict it out from under

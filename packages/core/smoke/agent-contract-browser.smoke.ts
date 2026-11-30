@@ -9,11 +9,12 @@
  *    inputs, and refuses what the synchronous one refuses.
  * 4. `agentBrowserContractSource()` generates the agent cluster's validators with
  *    `generateBrowserContracts`, the generated module bundles for a browser, and its validators run
- *    with string code generation disabled. The cluster's digests are the ones revision 7 shipped.
+ *    with string code generation disabled. The cluster's digests are the ones revision 10 shipped.
  *
  * Run: pnpm smoke:agent-contract-browser   (no broker)
  */
 import { build, type Metafile } from "esbuild";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createContext, runInContext } from "node:vm";
 import { webcrypto } from "node:crypto";
@@ -25,8 +26,8 @@ const { check, finish } = createSuite();
 const src = (file: string) => fileURLToPath(new URL(`../src/${file}`, import.meta.url));
 /** The packages a browser bundle of the subpath may hold. json-canonicalize is RFC 8785 in plain JS. */
 const ALLOWED_PACKAGES = new Set(["json-canonicalize"]);
-/** Revision 7's closure digest as main shipped it before the split; the split must not move it. */
-const REVISION_7_CLOSURE = "sha256:e2254f7d6b91ba7b3a742fcd2f47709e42c196481ee5845e5092583c8bf4cafc";
+/** Revision 10's closure digest: the node-free schema module and the compiled one must agree on it. */
+const REVISION_10_CLOSURE = "sha256:ef362e8db73092ac362731eed6ea9bfec3ab9eb907df3f84ae671955e1492fac";
 
 function packagesIn(meta: Metafile): string[] {
   const names = new Set<string>();
@@ -61,13 +62,51 @@ const digestInPage = runInContext("(json) => agentContract.agentPromptDigestAsyn
 check("the bundle loads with no process, require or Buffer", runInContext("typeof process + typeof require + typeof Buffer", page) === "undefinedundefinedundefined");
 check("loading the bundle computed no digest", digests === 0, digests);
 check("the bundle carries the command names, the cluster revision and the closed schemas as data",
-  browser.AGENT_CMD_TURN === "turn" && browser.AGENT_CLUSTER_REVISION === 7 && browser.AGENT_COMMANDS.length === AGENT_COMMANDS.length
+  browser.AGENT_CMD_TURN === "turn" && browser.AGENT_CLUSTER_REVISION === 10 && browser.AGENT_COMMANDS.length === AGENT_COMMANDS.length
   && JSON.stringify(browser.AGENT_COMMANDS) === JSON.stringify(AGENT_COMMANDS) && Object.isFrozen(browser.AGENT_TURN_INPUT_SCHEMA));
 check("the bundle carries the AG-UI frame kind", browser.AGUI_FRAME_KIND === "ag-ui.frame" && browser.isAguiFramePart({ kind: "ag-ui.frame", data: {} }) === true);
 check("the bundle forms and recognises an event channel from the principal grammar",
   browser.eventChannel({ owner: "u_alice", actor: "coder" }) === "events.u_alice.coder"
   && JSON.stringify(browser.eventChannelPrincipal("events.u_alice.coder")) === JSON.stringify({ owner: "u_alice", actor: "coder" })
   && browser.eventChannelPrincipal("events.my-team.standup") === null && browser.isEventChannel("general") === false);
+
+// ── 2b. the tool call view (SPEC 13.19), checked in the page with no Node ──
+const viewDefect = runInContext("(json) => agentContract.toolViewDefect(JSON.parse(json))", page) as (json: string) => string | undefined;
+const edit = { kind: "edit", title: "Edit src/a.ts", locations: [{ path: "src/a.ts", line: 3 }], diffs: [{ path: "src/a.ts", oldText: "a", newText: "b" }, { path: "new.ts", oldText: null, newText: "x" }] };
+const viewCases: [string, unknown, string | undefined][] = [
+  ["an edit with a location and two diffs", edit, undefined],
+  ["a bare execute", { kind: "execute", title: "npm test" }, undefined],
+  ["a title of 256 astral code points", { kind: "read", title: "\u{1F600}".repeat(256) }, undefined],
+  ["a title of 257 code points", { kind: "read", title: "x".repeat(257) }, "title"],
+  ["an empty title", { kind: "read", title: "" }, "title"],
+  ["an unknown kind", { kind: "browse", title: "t" }, "kind"],
+  ["an extra key on the view", { kind: "read", title: "t", rawInput: {} }, "rawInput"],
+  ["an extra key on a location", { kind: "read", title: "t", locations: [{ path: "a", column: 2 }] }, "locations[0].column"],
+  ["line 0", { kind: "read", title: "t", locations: [{ path: "a", line: 0 }] }, "locations[0].line"],
+  ["a fractional line", { kind: "read", title: "t", locations: [{ path: "a", line: 1.5 }] }, "locations[0].line"],
+  ["an empty path", { kind: "edit", title: "t", diffs: [{ path: "", oldText: "", newText: "" }] }, "diffs[0].path"],
+  ["a diff without newText", { kind: "edit", title: "t", diffs: [{ path: "a", oldText: "x" }] }, "diffs[0].newText"],
+  ["a lone surrogate in a diff", { kind: "edit", title: "t", diffs: [{ path: "a", oldText: null, newText: "\ud800" }] }, "diffs[0].newText"],
+  ["65 locations", { kind: "read", title: "t", locations: Array.from({ length: 65 }, () => ({ path: "a" })) }, "locations"],
+  ["a view over 1 MiB", { kind: "edit", title: "t", diffs: [{ path: "a", oldText: null, newText: "x".repeat(1048576) }] }, ""],
+  ["an array", [], ""],
+];
+const viewMisses = viewCases.flatMap(([label, value, want]) => {
+  // A lone surrogate does not survive JSON.stringify as one, so that case is checked in this realm.
+  const got = label.includes("lone surrogate") ? browser.toolViewDefect(value) : viewDefect(JSON.stringify(value));
+  return got === want ? [] : [{ label, want, got }];
+});
+check(`toolViewDefect names the right path on all ${viewCases.length} views, in the page`, viewMisses.length === 0, viewMisses);
+check("the bundle carries the tool view bounds and kinds", browser.TOOL_VIEW_TITLE_MAX === 256 && browser.TOOL_VIEW_LOCATIONS_MAX === 64 && browser.TOOL_VIEW_DIFFS_MAX === 64
+  && browser.TOOL_VIEW_MAX_BYTES === 1048576 && browser.TOOL_VIEW_KINDS.length === 10 && Object.isFrozen(browser.TOOL_VIEW_KINDS));
+const schemaDoc = JSON.parse(readFileSync(fileURLToPath(new URL("../../../spec/cotal.schema.json", import.meta.url)), "utf8")) as { definitions: Record<string, { additionalProperties?: boolean; properties: Record<string, { maxLength?: number; maxItems?: number; enum?: string[] }> }> };
+const schemaView = schemaDoc.definitions.ToolView;
+check("spec/cotal.schema.json gives ToolView closed, with the validator's kinds and bounds",
+  schemaView?.additionalProperties === false && schemaDoc.definitions.ToolViewLocation?.additionalProperties === false && schemaDoc.definitions.ToolViewDiff?.additionalProperties === false
+  && schemaView.properties.title?.maxLength === browser.TOOL_VIEW_TITLE_MAX && schemaView.properties.locations?.maxItems === browser.TOOL_VIEW_LOCATIONS_MAX
+  && schemaView.properties.diffs?.maxItems === browser.TOOL_VIEW_DIFFS_MAX && schemaDoc.definitions.ToolViewLocation?.properties.path?.maxLength === browser.TOOL_VIEW_PATH_MAX
+  && JSON.stringify([...(schemaDoc.definitions.ToolViewKind as unknown as { enum: string[] }).enum].sort()) === JSON.stringify([...browser.TOOL_VIEW_KINDS].sort()),
+  schemaView);
 
 // ── 3. the async digest equals the synchronous one ──
 const base: PromptContent = { kind: "permission", title: "Allow Bash: npm test?", options: [{ id: "allow", label: "Allow", effect: "proceed" }] };
@@ -96,9 +135,9 @@ check("both refuse a lone surrogate, with the same reason", syncRefuses && async
 
 // ── 4. the browser contract source for the agent cluster ──
 const source = agentBrowserContractSource();
-check("the source names the cluster's closure digest, the one revision 7 shipped",
-  source.clusterDigest === agentClusterArtifacts().closureDigest && source.clusterDigest === REVISION_7_CLOSURE, source.clusterDigest);
-check("the source's document is the cluster document", JSON.stringify(source.document) === JSON.stringify(AGENT_CLUSTER) && source.label === "ai.cotal.agent@7");
+check("the source names the cluster's closure digest, the one revision 10 shipped",
+  source.clusterDigest === agentClusterArtifacts().closureDigest && source.clusterDigest === REVISION_10_CLOSURE, source.clusterDigest);
+check("the source's document is the cluster document", JSON.stringify(source.document) === JSON.stringify(AGENT_CLUSTER) && source.label === "ai.cotal.agent@10");
 const generated = generateBrowserContracts([source]);
 const pinned = new Set(source.document.commands.flatMap((c) => [c.inputDigest, c.outputDigest]));
 check("the generator accepts the source: one cluster, one validator per distinct schema", generated.clusters === 1 && generated.closures === pinned.size, { clusters: generated.clusters, closures: generated.closures, distinct: pinned.size });

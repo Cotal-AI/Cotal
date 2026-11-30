@@ -751,6 +751,26 @@ console.log("C2) advertised space catalog cache");
     readFileSync(outside, "utf8") === "operator file" && existsSync(project), cleared.credentialsKept);
   check("another account's and a manual registration's credentials and records stay",
     existsSync(otherAccount) && findMesh("d_one") !== undefined && existsSync(manualSentinel) && findMesh("manual_creds")?.origin === "manual");
+  const firstOwner = "1".repeat(64);
+  const movedRoot = custodyRoot(firstOwner, "moved");
+  const movedSentinel = sentinelIn(movedRoot, "moved");
+  const moved = { space: "moved", server: "nats://127.0.0.1:55110", root: project, catalogRoot: movedRoot, mode: "user", origin: "catalog", catalogOwner: "next-owner", userAuth: userAuth(movedSentinel), ts: new Date().toISOString() } as const;
+  recordMesh(moved);
+  recordMesh({ ...moved, space: "shared", catalogRoot: undefined, origin: "manual" });
+  const shared = removeCatalogAccount("next-owner");
+  check("account cleanup leaves a sentinel referenced by a retained registration", shared.credentialsKept.length === 0 && existsSync(movedSentinel) && findMesh("shared") !== undefined && findMesh("moved") === undefined, shared);
+  if (process.platform !== "win32") {
+    const alias = join(project, "shared-sentinel");
+    symlinkSync(movedSentinel, alias);
+    recordMesh({ ...findMesh("shared")!, userAuth: userAuth(alias) });
+    recordMesh(moved);
+    const linkedShare = removeCatalogAccount("next-owner");
+    check("account cleanup leaves a sentinel reached through a retained registration's link", linkedShare.credentialsKept.length === 0 && existsSync(alias) && existsSync(movedSentinel) && findMesh("moved") === undefined, linkedShare);
+  }
+  recordMesh({ ...findMesh("shared")!, userAuth: userAuth(manualSentinel) });
+  recordMesh(moved);
+  const unshared = removeCatalogAccount("next-owner");
+  check("a project-bound registration may remove its unshared sentinel under the original owner", unshared.credentialsKept.length === 0 && !existsSync(movedSentinel) && existsSync(project), unshared);
   const told = keptCatalogCredentials(cleared.credentialsKept);
   check("the kept-file report names each path and why", told.message.includes(outside) && told.message.includes("outside the space's catalog credential folder") && told.remedy.length > 0, told);
   if (process.platform !== "win32") {
@@ -763,6 +783,13 @@ console.log("C2) advertised space catalog cache");
     const linked = removeCatalogAccount("account-e");
     check("a symbolic link in place of the credential is reported, and its target is not followed",
       linked.credentialsKept[0]?.reason === "it is a symbolic link" && readFileSync(target, "utf8") === "target bytes" && findMesh("e_link") === undefined, linked);
+    const otherRoot = join(project, "moved-custody");
+    rmSync(movedRoot, { recursive: true });
+    sentinelIn(otherRoot, "moved");
+    symlinkSync(otherRoot, movedRoot);
+    recordMesh(moved);
+    const movedLink = removeCatalogAccount("next-owner");
+    check("account cleanup refuses symlinked custody after an owner move", movedLink.credentialsKept[0]?.reason === "a folder above it is a symbolic link" && existsSync(movedSentinel) && findMesh("moved") === undefined, movedLink);
     // A symbolic link above the file passes a lexical containment check and a leaf lstat. The file it
     // reaches lies outside the catalog, so it stays, both for the credential's own folder and for a
     // folder higher up, and the registration still goes.

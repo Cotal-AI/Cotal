@@ -92,9 +92,10 @@ export async function who(args: ParsedArgs): Promise<void> {
   const errors: string[] = [];
   const { ep, space } = await openTransient(v, "who", {
     throwOnRefusal: true,
-    // Keep the watch states and permission diagnostics on credentialed meshes. On an open mesh,
-    // the transient endpoint reads once without creating the roster or channel registry.
+    // Keep the presence watch states and permission diagnostics on credentialed meshes. On an open
+    // mesh, the transient endpoint reads presence once without creating its bucket.
     watch: true,
+    presenceOnly: true,
     report: (level, e) => (level === "error" ? errors.push(e.message) : console.error(c.yellow(`! ${e.message}`))),
   }).catch((e: unknown) => {
     if (isMeshRegistryError(e)) throw registryFailure(e);

@@ -126,6 +126,16 @@ try {
   const negativeScope = fresh.custody(keyOf(CURRENT));
   check("none of them joins this account's repair scope", negatives.every(slug => !negativeScope.has(slug)), [...negativeScope]);
   check("a re-key stopped between its two writes is finished by the next run", negative["half-moved"]?.owner === keyOf(CURRENT) && readMesh("half-moved")?.catalogOwner === keyOf(CURRENT), { saved: negative["half-moved"], reg: readMesh("half-moved")?.catalogOwner });
+
+  // Custody already on the person's current key, but the registration is another provider's. The
+  // old address's snapshot must not count that space as moved: it is held elsewhere and reported.
+  importAccountComputerSpace(account(FOREIGN), row(FOREIGN, "foreign-moved"));
+  const held = JSON.parse(readFileSync(join(home, "daemon", "account-spaces.json"), "utf8"));
+  held.spaces["foreign-moved"] = { owner: keyOf(CURRENT), id: "stable-foreign-moved", revision: 1 };
+  writeFileSync(join(home, "daemon", "account-spaces.json"), JSON.stringify(held));
+  const later = createAccountReconciler(home, services as never, managers as never);
+  await later.apply(account(OLD) as never, { v: 1, account: account(OLD), spaces: [row(OLD, "foreign-moved")] } as never, 3, { "stable-foreign-moved": 1 }).catch(() => undefined);
+  check("custody on the current key with another provider's registration is not taken as moved", later.managerStartFailures(account(OLD) as never, [row(OLD, "foreign-moved")]).length === 1, later.managerStartFailures(account(OLD) as never, [row(OLD, "foreign-moved")]));
 } finally {
   if (previousHome === undefined) delete process.env.COTAL_HOME;
   else process.env.COTAL_HOME = previousHome;

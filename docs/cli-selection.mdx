@@ -1012,8 +1012,15 @@ An IdP may advertise a same-origin space catalog during login. Cotal reads the c
 adds every valid registration without a separate `meshes add`. A snapshot younger than five seconds
 is used without a request. After that, commands that resolve a mesh target conditionally refresh the
 saved catalogs. An operation targeting a discovered space refreshes only that space's account and
-refuses if that account fails. Operations targeting local or manually registered meshes refresh every
-account and continue. They warn once when an account's catalog starts failing and stay quiet while
+refuses if that account fails. With `--server` alone, preparation follows the broker's resolved
+registration rather than the saved default space. An explicitly rejected cached session reports `AUTH_REQUIRED` and
+asks you to sign in again. Other refresh failures report `DEPENDENCY_UNAVAILABLE` and point to
+`cotal sync --idp <url>` for the affected account. Retry the original operation after refresh succeeds.
+When a refresh removes the saved default space, Cotal clears the selection. An operation relying on
+that selection refuses with `TARGET_NOT_FOUND`. An operation that uses `--space` as its only target
+option can still use a different registered space that was not removed. It reports that the default
+was cleared.
+Operations targeting local or manually registered meshes refresh every account and continue. They warn once when an account's catalog starts failing and stay quiet while
 it keeps failing; the next failure after a successful refresh warns again. `cotal status` refreshes every account,
 never refuses on a refresh failure, and lists each account as `fresh`, `updated`, `not-modified`,
 `no-catalog`, or `failed` with its error. With no cached sign-in, catalog preparation reads without

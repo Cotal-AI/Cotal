@@ -1,5 +1,24 @@
 # @cotal-ai/core
 
+## 0.188.0
+
+### Patch Changes
+
+- d03e33d: When you manually reconnect, stop new work on the old connection and allow up to five seconds for replies to control, delivery, delivery-admin, anycast take, liveness, and service requests already sent by the endpoint.
+
+## 0.187.0
+
+### Minor Changes
+
+- e11880c: Agents can share bytes too large for a message. `cotal up --serve artifacts` has the delivery daemon serve a new endpoint, `artifacts` (a draft name), which stores the bytes an `artifact` part references and serves them to readers of the channel they were posted on. An agent uploads the bytes, posts a message referencing their digest, and confirms the attachment by that post's sequence, which the new `multicastWithAck` returns. Readers list a channel's artifacts and fetch them, and the client checks every fetched byte against the digest. Only agents minted with the new capability token `artifacts` can call it; no existing credential changes. An attachment lasts 14 days unless pinned, and the daemon removes bytes nothing attaches.
+  
+  The choice to serve is recorded, so a restart, repair or resume keeps serving. The store is left out of a backup and comes back empty after a restore, and a space delete removes it. `@cotal-ai/core` adds `putArtifact`, `fetchArtifact`, `listArtifacts`, `confirmAttach`, `pinArtifact` and `multicastWithAck`. See the [artifacts page](docs/artifacts.mdx) and SPEC §13.23.
+
+### Patch Changes
+
+- fe5fd90: A web page can now read an agent's own endpoint with no Node code: `@cotal-ai/core/agent-contract` carries its command names, bounds, types, closed schemas, the AG-UI frame kind and the event channel helpers, and `agentPromptDigestAsync` recomputes a prompt digest with Web Crypto, equal to `agentPromptDigest`. `agentBrowserContractSource()` gives a host's build the agent cluster for `generateBrowserContracts`, as `managerBrowserContractSource()` does for the Manager. A principal-route call whose request is larger than the connection's `max_payload` now throws `resource-exhausted`, `not-executed`, before anything is sent, with an `ai.cotal.ep.request-size` detail giving the request's bytes and the limit; before, the NATS client threw a plain error after the reply read was open. The agent cluster's schemas and digests are unchanged.
+- fabffb4: A tool call can now carry a view on the payload rail: `cotal.view` on its `TOOL_CALL_ARGS` event gives its kind, title, file locations and edits, so a client can draw the call without knowing the harness. Core exports the closed `ToolView` type with `toolViewDefect` and `isToolView`, also from `@cotal-ai/core/agent-contract`, and `spec/cotal.schema.json` defines it. The emitter keeps a view only on the arguments it describes, drops one that fails the shape, drops every view before it cuts a payload that does not fit, and never publishes a view on the event channel, so an oversized view never stops a seat's events. `@cotal-ai/connector-core` also exports the builders a connector's mapper uses to make a view from one call's arguments.
+
 ## 0.186.0
 
 ### Patch Changes

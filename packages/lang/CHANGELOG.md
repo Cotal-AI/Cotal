@@ -1,5 +1,13 @@
 # @cotal-ai/lang
 
+## 0.188.0
+
+No changes in this release.
+
+## 0.187.0
+
+No changes in this release.
+
 ## 0.186.0
 
 ### Patch Changes

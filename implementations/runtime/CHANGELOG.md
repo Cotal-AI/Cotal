@@ -1,5 +1,32 @@
 # @cotal-ai/runtime
 
+## 0.188.0
+
+### Patch Changes
+
+- 68ddaaf: When a local workflow start or resume rejects an output flag, tell the operator to remove it and keep the original command.
+- d957097: Validate the Manager pin before suggesting how to recover a missing or invalid workflow journal ID.
+- Updated dependencies [d03e33d]
+- Updated dependencies [3be79f6]
+  - @cotal-ai/core@0.188.0
+  - @cotal-ai/workspace@0.188.0
+  - @cotal-ai/lang@0.188.0
+
+## 0.187.0
+
+### Patch Changes
+
+- 9a2bc11: Explain how to correct an invalid JSON value when answering or amending a workflow checkpoint. Keep the original target and options, and leave validation unchanged.
+- Updated dependencies [fe5fd90]
+- Updated dependencies [e11880c]
+- Updated dependencies [052b2e6]
+- Updated dependencies [9f3b4a3]
+- Updated dependencies [cd4fb7e]
+- Updated dependencies [fabffb4]
+  - @cotal-ai/core@0.187.0
+  - @cotal-ai/workspace@0.187.0
+  - @cotal-ai/lang@0.187.0
+
 ## 0.186.0
 
 ### Patch Changes

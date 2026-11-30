@@ -697,7 +697,13 @@ search permission to group and other accounts, such as an owned `.config` direct
 Shell-quoted home and config paths, including spaces, are decoded without running a shell.
 Relative paths, control characters and malformed quoting are refused.
 
+The daemon installer accepts long Node options in `--name` or `--name=value` form. Values
+cannot contain whitespace or double quotes. If a wrapper supplies options the service does not
+need, run the original command and Cotal options using the installed `cotal` executable directly.
+
 On Linux, repeating `cotal daemon install` verifies an unchanged recorded service from this installation. It leaves the unit, receipt and running daemon unchanged. It reports `Already installed` when the unit is enabled and linger is on. Otherwise, it reports why autostart is unavailable or could not be verified. `cotal daemon status` reports confirmed autostart problems even when the daemon is running. A modified source or another installation still refuses installation.
+
+When the running service's own cached report says an application is missing, and this shell can run that application, `cotal status` and `cotal setup` say the background service cannot see it and name `cotal daemon setup` as the step to run when no agent is running on this computer. They name that command only while one sign-in is unexpired, the recorded unit pins this installation, this shell's PATH holds only absolute entries, and no unfinished service repair is recorded. The report is the service's first status-watch frame, which does not probe. They stay quiet with no report, no unexpired local sign-in, more than one sign-in, an expired sign-in, no recorded unit, a unit another installation recorded, a relative PATH entry, an unfinished service repair, or a local setup destination. The report itself changes nothing. macOS and Windows take the same path and are untested.
 
 On Linux, if a daemon already answers but there is no install receipt or service unit, desktop
 installation reports a conflict and leaves the running daemon alone.
@@ -716,8 +722,9 @@ Three kinds of step ask first, and `--apply` refuses `LIFECYCLE_BLOCKED` with ca
 `CONSENT_REQUIRED` until they are approved: `takeover` (moving the service from another
 installation), `start-stopped` (starting a service that is not running, which the person may have
 stopped) and `remove-old-registration`. `--yes` approves all three. The spaces step starts only the
-spaces the plan named, and only those this computer still hosts: a space with a hosting intent and no
-registration removal pending or unconfirmed. A space the person disconnected is never started again.
+spaces the plan named, and only if no registration removal is pending or unconfirmed. It includes
+spaces with a saved hosting intent and spaces turned on for this computer in the account that failed
+their first start with a `repair` action. A space the person disconnected is never started again.
 Each space's `manager-status` reply carries `hostingIntent`, and a refused Manager's carries
 `startupFailure`, the stable code from the heartbeat's `managerStartFailures` (for example
 `connector-setup-failed` or `sign-in-required`). The spaces step reports each space's
@@ -729,11 +736,12 @@ removal) runs while Repair holds the agent-app admission lock (`agent-app.lock`)
 install, sign-in or pickup runs across it. A held lock fails the first such step with
 `LIFECYCLE_BLOCKED` and changes nothing.
 
-When a hosted Manager refused because its connector setup failed, the `connectors` step sets the
-connectors up again before the spaces step starts that space. The step reads the Manager's
+When a Manager refused because its connector setup failed, the `connectors` step sets the
+connectors up again before the spaces step, including for an eligible first start. The step reads the Manager's
 `startupFailure` code, `connector-setup-failed`, the same code the account report carries, and never
 the refusal's wording. The service runs its own installed CLI's `ext seed --repair`, so no terminal is
-needed, and a running connector setup finishes first. A refusal from a replaced installation is
+needed, and a running connector setup finishes first. If seed records are corrupt, repair keeps
+built-in packages it can verify against the installed CLI's payload. A refusal from a replaced installation is
 `update-pending`, not this step's: the service-running step restarts the service with this version.
 The step stops nothing, so it asks nothing. The daemon request is `connectors-repair`, with no
 fields. A failed step's `detail` that names a command or a path stays out of the desktop app's
@@ -829,11 +837,15 @@ For a first install with `--daemon-home`, create the directory with mode 0700 fi
 Connect this computer to Cotal Cloud with `cotal daemon setup --cloud`, or use
 `cotal daemon setup --idp <url>` for another host. With no known provider, bare
 `cotal daemon setup` selects Cotal Cloud in a terminal or a pipe and prints how to choose another host. `--no-browser` keeps approval in the terminal.
-It installs or uses the
-recorded daemon service, asks for one device approval when needed, and registers the computer
-with your account without turning on a space. If sign-in fails, account setup reports the same cause as `daemon login`.
-An expired approval reports `EXPIRED`; a denied approval reports `DENIED`. Neither saves a session.
-A successful setup names your account and computer.
+When no daemon service is installed, account setup without `--space` waits for any required device
+approval before it installs or starts the service. Cancelled or expired approval leaves no new
+service, and you can run the same command again. Account setup keeps an existing service and
+registers the computer with your account without turning on a space. If sign-in fails, account
+setup reports the same cause as `daemon login`. An expired approval reports `EXPIRED`; a denied
+approval reports `DENIED`. Neither saves a session. A successful setup names your account and
+computer. On Linux, if installation recorded a service but could not enable linger,
+bare `cotal daemon setup` uses a sole saved, unexpired sign-in. It tells you how to enable linger
+and finishes installing the recorded service when you run the same command again.
 With no space turned on, it says: "No space uses this computer yet, so no agents can be launched
 on it until you connect a space." Under Next, it prints `cotal daemon setup --space '<space>'
 --idp <url>`. Replace `<space>` with your space's name. The command keeps the signed-in provider
@@ -860,11 +872,17 @@ several signed-in providers, pass an explicit provider; the several-provider ref
 the choices. An explicit provider keeps the installation and sign-in flow. The result lists
 spaces already turned on for this computer, or explains that no agents can be launched yet
 and prints the space setup command under Next. An enabled-space result omits that guidance.
+After setup restarts the service, it shows progress if it needs to wait for the account to confirm
+which spaces use this computer. If the account has not confirmed the list within 60 seconds, setup says so instead of
+suggesting you connect a space. JSON uses `result.message` and omits `result.next` and `result.dashboard`.
 Hosted Managers pick up newly installed applications after the guarded service restart.
 Active seats block that restart until they stop. When a desired space has no available
 application, `daemon status` shows this recovery under Next.
 
 To connect directly to a user-auth participant space, use `cotal daemon setup --space <s> [--idp <url>]`.
+If setup cannot find the space, use `cotal daemon spaces` on the same daemon to check the name
+and account access before retrying. If the catalog refresh failed, check it with
+`cotal daemon spaces --refresh` instead.
 For a local static-auth or open space, run `cotal up` in the folder that hosts it. The local stack
 runs its Manager. For these local spaces, `daemon setup` and `daemon connect-check` report
 `UNSUPPORTED` (`NOT_USER_AUTH`) and point to `cotal up`, even if the stack is not running.
@@ -1290,6 +1308,17 @@ registration request and identity. Removal failures exit non-zero and keep the i
 for retry. The lifetime lock file and unrelated records remain. Remote records may remain until you
 remove the computer in the dashboard. A later install has no Manager or machine-service connection
 to resume from those removed intents. Pause and rename are not implemented.
+
+Before restoring the previous CLI after an interrupted update, the default Linux service saves
+the two versions and the rollback reason in `<COTAL_HOME>/daemon/service-startup-rollback.json`.
+It holds `<COTAL_HOME>/daemon/service-startup-recovery.lock` while it parks the installation receipt
+at `<COTAL_HOME>/daemon/service-startup-recovery.json` and the restored CLI reconciles.
+The service puts the receipt back when the child exits. If the service is killed first, a later
+start or `cotal update` that understands the rollback record finishes the receipt recovery.
+This restores eligibility for automatic updates without changing the saved on or off preference.
+Older releases can start but cannot finish the receipt recovery. The receipt can remain parked
+and automatic updates unavailable until you run `cotal update` with a release that understands the record.
+
 On Windows, uninstall and installed restart keep waiting when the same pinned process lifetime
 still answers after clearing its lifetime record. Nothing is sent on that refused connection.
 A different process, birth or nonempty record still refuses. Completion requires endpoint absence
@@ -1445,6 +1474,9 @@ requires confirmation that the original process is gone and the endpoint no long
 When the daemon is not running, uninstall takes its lifetime exclusion before native removal and
 confirms endpoint absence under that exclusion before deleting the source and receipt. A live
 recorded process without a verified answering endpoint remains an uncertain outcome.
+If uninstall cannot confirm shutdown or finish removing local records, check the status and native
+service for the selected daemon home. Retry the original uninstall command only if removal is
+still needed. A local record cleanup failure can occur after the native service has stopped.
 The updated Windows native runtime checks its recorded source under the lifetime lock before
 publishing. Uninstall holds that same lock through its final endpoint check and removal of both
 the source and receipt, so a delayed updated native child cannot publish after removal.
@@ -1533,8 +1565,35 @@ success line is plain text; `--json` shapes its refusals. `status` prints the
 state, version, protocol, process ID, start time and uptime. It also lists each hosted Manager's last
 observed state, instance, PID, restart count, last refusal and Next. The status read does not wait for
 the space. The daemon reports a detected connection loss separately from the Manager's state.
-`--space <s>` selects one space from the same observation. JSON carries the same facts.
-`service-status` reports the machine connection and Manager separately.
+`--space <s>` selects one hosted space from the same observation, including a hosted Manager that is
+stopped or refused. When the background service does not host a Manager for `<s>`,
+`status` refuses with exit 2 instead of reporting a stopped Manager. The refusal lists the spaces
+the background service hosts, or says it hosts none, unless it could not read a local record.
+
+- For an unreadable named registration, prepared-space file or folder, or user-auth state,
+  `DEPENDENCY_UNAVAILABLE` (`UNAVAILABLE`) sets `target: { space, file }` and names the path and how to
+  restore access, recover from backup, or forget a damaged record with `cotal space forget <s>`.
+- If the background service cannot read its space registrations while assembling status,
+  both forms of `status` refuse with exit 2, `DEPENDENCY_UNAVAILABLE` (`UNAVAILABLE`) and
+  `target: { file }`. The path and recovery advice come from the service's reply, even with
+  `--daemon-home <dir>`. For other failed replies, both forms exit 5 with `OPERATION_FAILED`,
+  no space target, and the service's message if it supplied one. They do not infer a registration
+  problem from the CLI's own records.
+- For a space turned on for this computer, `LIFECYCLE_BLOCKED` (`ACCOUNT_DESIRED`) sets
+  `target: { space }`. If the Manager has not started yet, there is nothing to run. If starting it is
+  blocked, status gives the reason and the next step.
+- For a registered remote user-auth space not requested by the account, `TARGET_NOT_FOUND`
+  (`NOT_REQUESTED`) sets `target: { space }` and points to `cotal daemon setup --space <s>`.
+  For a local space the same code names the recorded folder and explains that the background service
+  does not run local spaces. Read the registered stack with `cotal status --space <s>`, or run
+  `cotal up` in the recorded folder if the space is prepared but not running.
+  For a manually registered open or static-auth space, the Manager runs where the broker runs.
+  Use `cotal status --space <s>` to inspect the space.
+- For an unregistered name, `TARGET_NOT_FOUND` (`NOT_REGISTERED`) sets `target: { requested }` and
+  gives one command: `cotal daemon setup --space <s>` when signed in, setup with the provider's URL
+  when sign-in is required and the provider is known, or `cotal space` when signed out.
+
+JSON carries the same facts. `service-status` reports the machine connection and Manager separately.
 `state: "ready"` means only that the
 local control listener is bound and verified, not that a mesh or Cloud connection exists.
 
@@ -1671,22 +1730,27 @@ there as partial. The desktop app keeps the new sign-in and shows the same files
 A separate `--daemon-home` never changes the shared registry or its credentials. Signing in as the
 same account or failing before a replacement session is saved does not remove registrations.
 
-One sign-in runs at a time: a second `login` refuses `CONFLICT` (`LOGIN_IN_PROGRESS`) without
-contacting the provider. During sign-in in `login` or either `setup` path, Ctrl-C or `SIGTERM`
-requests cancellation and waits for the daemon's answer. Closing the command's connection also
-requests cancellation on this machine. If cancellation takes effect before persistence, nothing
-is saved, even if device approval already happened. An already-completed attempt remains completed;
+One sign-in runs at a time on a running daemon: a second `login` refuses `CONFLICT`
+(`LOGIN_IN_PROGRESS`) without contacting the provider. During sign-in, Ctrl-C, `SIGTERM` or a
+terminal hangup requests cancellation. Press Ctrl-C again to end the command without waiting.
+For sign-in through a running daemon, the CLI waits for the daemon's answer. Closing the command's
+connection also requests cancellation on this machine.
+If cancellation takes effect before persistence, no sign-in is saved, even if device approval
+already happened. An already-completed attempt remains completed;
 cancellation revokes nothing at the provider. A cancelled attempt exits 1 with `USAGE_INVALID`
-(`CANCELLED`) without printing command help. If the command stops before receiving an attempt ID,
-it closes the connection and reports `USAGE_INVALID` (`ABANDONED`), also without help. A denied or expired
+(`CANCELLED`) without printing command help. If it stops before receiving an attempt ID from the
+daemon, or before showing its first approval prompt when no service is installed, it reports
+`USAGE_INVALID` (`ABANDONED`), also without help. A denied or expired
 approval refuses `PERMISSION_DENIED` (`DENIED` or `EXPIRED`), and an unreachable provider refuses
 `DEPENDENCY_UNAVAILABLE`
 (`UNREACHABLE`); none of these saves a session. An HTTP refusal of the initial device-code request
 refuses `DEPENDENCY_UNAVAILABLE` (`AUTHORIZATION_REFUSED`), exit 2, before approval or persistence.
 This classification does not depend on the provider's optional error-body shape.
 Check that `--idp` names the auth base URL (Better Auth: `<origin>/api/auth`) and that the provider
-accepts `--client-id`. This also applies to sign-in during `daemon setup`.
-Any other provider answer fails `OPERATION_FAILED`
+accepts `--client-id`. These provider refusal codes also apply to first-time account setup before
+service installation. When account setup signs in through an existing service, it reports provider
+failures as `AUTH_REQUIRED`.
+For `daemon login`, any other provider answer fails `OPERATION_FAILED`
 (`REFUSED`). Such a failure can come after the session was saved, so run `login` again. A failure
 is reported with a fixed sentence; the provider's own error text is never relayed. `status`
 keeps answering while a sign-in waits.

@@ -10,6 +10,7 @@ import { clearManagerArtifacts, stopManager } from "../lib/manager-proc.js";
 import type { NatsServer } from "../lib/nats-bin.js";
 import { cotalPath, cotalRoot } from "../lib/paths.js";
 import { restoreInterruptNotice, type PreparedRestore } from "../lib/restore.js";
+import { recordTelemetryFailure } from "../telemetry.js";
 import { c, stderrLine } from "../ui.js";
 import { failedListeners, listenerExitRemedy } from "./up-detach.js";
 import { machineHomeRoot } from "./up-args.js";
@@ -106,7 +107,10 @@ export function holdForegroundListener(launch: ForegroundLaunch) {
         if (listenerReady && activationFinished) process.exit(0);
       } else {
         reportListenerCrash(launch, code, signal);
-        if (activationFinished) process.exit(exitCode("failed", "OPERATION_FAILED"));
+        if (activationFinished) {
+          recordTelemetryFailure("failed", "OPERATION_FAILED", "the foreground broker exited unexpectedly");
+          process.exit(exitCode("failed", "OPERATION_FAILED"));
+        }
       }
     })();
   });

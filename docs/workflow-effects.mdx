@@ -203,8 +203,9 @@ submits the turn under the step's own identity, the manager holds it as a goal p
 seat's incarnation, and the seat pulls it under its own reach ahead of its next host turn, so
 nothing is pushed into a session mid-thought. The manager sends the seat a turn notice whenever
 its pending turns change, and repeats it every 5 seconds until the seat pulls a new turn. The seat
-pulls when a notice arrives, when it first connects, and after a reconnect while it holds a turn,
-so an idle seat sends no requests ([SPEC §14.3](../SPEC.md#143-the-run-record)). The payload the seat reads names the run and the
+pulls when a notice arrives, when it first connects, and after a reconnect if it holds a turn or
+still owes a pull. A seat with no turn or pending pull sends no requests after reconnecting
+([SPEC §14.3](../SPEC.md#143-the-run-record)). The payload the seat reads names the run and the
 step and carries the rendered run context, plus any pending notices addressed to it, which the
 turn consumes. The seat yields through `cotal_yield` (`done`, `blocked`, or `handoff` with an
 addressee), and ending its host turn yields `done` for every turn it was shown. A

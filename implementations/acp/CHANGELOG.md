@@ -1,5 +1,16 @@
 # @cotal-ai/acp
 
+## 0.188.0
+
+No changes in this release.
+
+## 0.187.0
+
+### Patch Changes
+
+- 5687346: An ACP client thread now draws a tool call from the view the agent publishes with its arguments: its kind, title, files and diffs, also for a tool the thread has no table for. A call with no view, from an agent on an older Cotal or replayed from before views, and the to-do and task tools are drawn as before.
+- 9f3b4a3: Opening an agent in an ACP client with `/open` or a session import now shows its earlier messages even when its tool inputs and results cannot be read; the thread shows those tool calls by name and status and says why. Before, the whole replay failed. The space reads `cotal acp` uses now live in `@cotal-ai/workspace/owner-session`, so other clients can open a space as the owner of its agents without importing the ACP package, and a launch through it can pass connector launch options.
+
 ## 0.186.0
 
 ### Patch Changes

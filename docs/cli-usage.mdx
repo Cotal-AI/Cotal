@@ -200,6 +200,8 @@ Service verbs with a definition name, such as `service add <name>`, give the sam
 When the refusal suggests an option spelling, replace the mistyped option and keep its value,
 as in `cotal docs --search <query>`. If the suggested switch is already set and cannot be repeated,
 the refusal tells you to drop the unknown option instead.
+Once `run start` has its source file, an unknown option with no spelling suggestion confirms no workflow was started and points to its help and the offline `run plan` command.
+For `run resume`, `run answer`, `run amend`, `run revoke` and `run yield`, the same refusal after all operands are supplied confirms that no change was submitted and points to the subcommand's help.
 An option value that starts with `-` is written `--limit=-1`,
 which the refusal gives. The refusal quotes values that a POSIX shell would split or expand, as in
 `--search='-help usage'`. An option given with no value at the end of the command or just before

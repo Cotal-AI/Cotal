@@ -10,7 +10,9 @@ export { parsePlatformSupervisorAuthorityRequest, type PlatformSupervisorAssignm
 export type { PlatformControlAssignment } from "@cotal-ai/core";
 export {
   AUTH_CALLOUT_SUBJECT,
+  CALLOUT_RESPONSE_MAX_BYTES,
   CALLOUT_TIMEOUT_REASON,
+  calloutLimits,
   createCalloutAuth,
   startAuthCallout,
   type AuthCalloutLimits,

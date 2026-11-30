@@ -2,7 +2,8 @@
  * The first command a launch hands its agent (SPEC 13.22), with no broker. The launch file is read
  * once and removed. The command lane queues the command before any other under the id its spawn
  * named, holds it while the harness runs no commands yet, and ends it refused with the harness's
- * cause when the harness cannot run it.
+ * cause when the harness cannot run it. The held command counts against the queue's cap, and the
+ * lane takes one command at a time however many calls the connector makes.
  *
  * Run: pnpm smoke:first-command
  */
@@ -10,7 +11,7 @@ import { existsSync, statSync, writeFileSync } from "node:fs";
 import { mock } from "node:test";
 import { discardLaunchArtifacts, firstCommandId, type CommandState, type FirstCommand } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { CommandRefused, FIRST_COMMAND_READY_MS, createCommandLane, type AgentCommand, type CommandDispatcher, type CommandLane } from "../src/agent-commands.js";
+import { CommandRefused, FIRST_COMMAND_READY_MS, MAX_QUEUED_COMMANDS, createCommandLane, type AgentCommand, type CommandDispatcher, type CommandLane } from "../src/agent-commands.js";
 import { firstCommandEnv, takeFirstCommand } from "../src/first-command.js";
 
 const { check, finish } = createSuite();
@@ -129,6 +130,178 @@ mock.timers.enable({ apis: ["setInterval", "Date"] });
   const s = await stateOf(lane);
   check("closing the lane refuses a held first command as unavailable", s.kind === "refused" && s.code === "unavailable", s);
 }
+{
+  // The held first command counts against the cap, also in the moment the harness becomes ready and
+  // before the lane's poll releases it, so the agent never holds more than the cap waiting.
+  let cause: string | undefined = "not yet";
+  const h = harness({ unsupported: () => cause });
+  const lane = createCommandLane(h.dispatcher, () => {}, FIRST);
+  cause = undefined;
+  const accepted: string[] = [];
+  let refusal: unknown;
+  for (let i = 0; i < MAX_QUEUED_COMMANDS + 2; i++) {
+    try { accepted.push(((await call(lane, "command", { target: "command", name: `c${i}` })) as { id: string }).id); }
+    catch (e) { refusal = e; break; }
+  }
+  const states = await Promise.all([FIRST.id, ...accepted].map((id) => stateOf(lane, id)));
+  check(`with the first command held, the cap admits ${MAX_QUEUED_COMMANDS - 1} more and refuses the next as resource-exhausted`,
+    accepted.length === MAX_QUEUED_COMMANDS - 1 && (refusal as { code?: string })?.code === "resource-exhausted"
+    && states.length === MAX_QUEUED_COMMANDS && states.every((st) => st.kind === "queued"), { accepted: accepted.length, refusal: String(refusal) });
+  lane.close();
+}
 mock.timers.reset();
+
+// ---- one take at a time -------------------------------------------------------------------------
+{
+  // A harness that answers only when told.
+  const gates: (() => void)[] = [];
+  const started: string[] = [];
+  const dispatcher: CommandDispatcher = {
+    targets: new Set(["command"]),
+    async list() { return []; },
+    dispatch: (c) => new Promise<void>((resolve) => { started.push(c.name); gates.push(resolve); }),
+  };
+  const lane = createCommandLane(dispatcher, () => {});
+  const ids: string[] = [];
+  for (let i = 0; i < 3; i++) ids.push(((await call(lane, "command", { target: "command", name: `n${i}` })) as { id: string }).id);
+  const first = lane.dispatchNext();
+  const overlapping = [lane.dispatchNext(), lane.dispatchNext(), lane.dispatchNext()];
+  await new Promise((r) => setImmediate(r));
+  const kinds = async () => (await Promise.all(ids.map((id) => stateOf(lane, id)))).map((st) => st.kind);
+  check("four calls at once take one command: one is taken, two still wait", started.length === 1 && same(await kinds(), ["taken", "queued", "queued"]), { started, kinds: await kinds() });
+  let early = false;
+  void Promise.race(overlapping).then(() => { early = true; });
+  await new Promise((r) => setTimeout(r, 30));
+  check("a call made while a take is in flight does not answer before that take settles", !early);
+  gates.shift()!();
+  const settled = [await first, ...(await Promise.all(overlapping))];
+  check("once it settles, the first call answers dispatched and each overlapping call answers busy, having taken nothing",
+    same(settled, ["dispatched", "busy", "busy", "busy"]) && started.length === 1 && same(await kinds(), ["started", "queued", "queued"]), { settled, started, kinds: await kinds() });
+  // The connector checks the harness is free, then calls again.
+  const second = lane.dispatchNext();
+  await new Promise((r) => setImmediate(r));
+  check("the next call takes the next command", started.length === 2 && same(await kinds(), ["started", "taken", "queued"]), { started, kinds: await kinds() });
+  gates.shift()!();
+  await second;
+  const third = lane.dispatchNext();
+  const leftOver = lane.dispatchNext();
+  gates.shift()!();
+  check("each command ran once, in order, and a call overlapping the last take answers empty",
+    same(started, ["n0", "n1", "n2"]) && same([await third, await leftOver], ["dispatched", "empty"]), { started });
+  check("with nothing queued, dispatchNext answers empty at once", (await Promise.race([lane.dispatchNext(), new Promise((r) => setTimeout(() => r("waited"), 50))])) === "empty");
+}
+{
+  // A harness that never answers: the taken entry stays taken, nothing else is taken, and close
+  // refuses what waits and answers the call that waited on the take.
+  const started: string[] = [];
+  const dispatcher: CommandDispatcher = {
+    targets: new Set(["command"]),
+    async list() { return []; },
+    dispatch: (c) => { started.push(c.name); return new Promise<void>(() => {}); },
+  };
+  const lane = createCommandLane(dispatcher, () => {});
+  const ids: string[] = [];
+  for (let i = 0; i < 2; i++) ids.push(((await call(lane, "command", { target: "command", name: `s${i}` })) as { id: string }).id);
+  void lane.dispatchNext();
+  const waiting = lane.dispatchNext();
+  await new Promise((r) => setTimeout(r, 30));
+  check("with a harness that never answers, one entry stays taken and the next is never taken",
+    same(started, ["s0"]) && same((await Promise.all(ids.map((id) => stateOf(lane, id)))).map((st) => st.kind), ["taken", "queued"]));
+  lane.close();
+  const after = await Promise.all(ids.map((id) => stateOf(lane, id)));
+  check("close refuses the waiting entry as unavailable and keeps the taken one taken",
+    after[0]!.kind === "taken" && after[1]!.kind === "refused" && (after[1] as { code?: string }).code === "unavailable", after);
+  check("close answers the call that waited on the silent take, with empty", (await Promise.race([waiting, new Promise((r) => setTimeout(() => r("waited"), 50))])) === "empty");
+  check("a call after close answers empty at once, since nothing is queued", (await Promise.race([lane.dispatchNext(), new Promise((r) => setTimeout(() => r("waited"), 50))])) === "empty");
+}
+{
+  // A dispatcher that calls dispatchNext from inside its own dispatch, before its first await: the
+  // inner call is an overlapping call, so it takes nothing, and only one entry is ever taken.
+  const started: string[] = [];
+  const inner: Promise<string>[] = [];
+  const gates: (() => void)[] = [];
+  let lane!: CommandLane;
+  const dispatcher: CommandDispatcher = {
+    targets: new Set(["command"]),
+    async list() { return []; },
+    dispatch: (c) => {
+      started.push(c.name);
+      inner.push(lane.dispatchNext());
+      return new Promise<void>((resolve) => gates.push(resolve));
+    },
+  };
+  lane = createCommandLane(dispatcher, () => {});
+  const ids: string[] = [];
+  for (const name of ["r0", "r1"]) ids.push(((await call(lane, "command", { target: "command", name })) as { id: string }).id);
+  const outer = lane.dispatchNext();
+  await new Promise((r) => setImmediate(r));
+  check("a dispatcher that calls dispatchNext from inside its dispatch takes only one entry",
+    same(started, ["r0"]) && same((await Promise.all(ids.map((id) => stateOf(lane, id)))).map((st) => st.kind), ["taken", "queued"]), { started });
+  gates.shift()!();
+  check("the inner call answers busy once the outer take settles", same([await outer, await inner[0]], ["dispatched", "busy"]));
+  lane.close();
+}
+{
+  // A call made while a take is in flight and nothing else is queued still waits for that take, and
+  // decides when it settles: an entry queued during the hold makes it answer busy, not empty.
+  const gates: (() => void)[] = [];
+  const dispatcher: CommandDispatcher = {
+    targets: new Set(["command"]),
+    async list() { return []; },
+    dispatch: () => new Promise<void>((resolve) => gates.push(resolve)),
+  };
+  const lane = createCommandLane(dispatcher, () => {});
+  await call(lane, "command", { target: "command", name: "e0" });
+  const first = lane.dispatchNext();
+  let answered: unknown;
+  const overlap = lane.dispatchNext().then((v) => { answered = v; return v; });
+  await new Promise((r) => setTimeout(r, 30));
+  check("an overlapping call made with nothing queued does not answer before the take settles", answered === undefined);
+  await call(lane, "command", { target: "command", name: "e1" });
+  gates.shift()!();
+  check("it answers busy when an entry was queued during the hold", same([await first, await overlap], ["dispatched", "busy"]));
+  const third = lane.dispatchNext();
+  const last = lane.dispatchNext();
+  gates.shift()!();
+  check("and empty when nothing is queued at settlement", same([await third, await last], ["dispatched", "empty"]));
+}
+{
+  // The overlap answers from the queue at settlement. Two queued, one take and one overlap; the first
+  // call's own continuation takes the second before the overlap resumes. The overlap still saw one
+  // entry queued when the take settled, so it answers busy, not empty.
+  const gates: (() => void)[] = [];
+  const dispatcher: CommandDispatcher = {
+    targets: new Set(["command"]),
+    async list() { return []; },
+    dispatch: () => new Promise<void>((resolve) => gates.push(resolve)),
+  };
+  const lane = createCommandLane(dispatcher, () => {});
+  for (const name of ["q0", "q1"]) await call(lane, "command", { target: "command", name });
+  let third: Promise<string> | undefined;
+  const first = lane.dispatchNext().then((v) => { third = lane.dispatchNext(); return v; });
+  const overlap = lane.dispatchNext();
+  await new Promise((r) => setImmediate(r));
+  gates.shift()!();
+  const answers: string[] = [await first, await overlap];
+  gates.shift()!();
+  answers.push(await third!);
+  check("an overlap answers from the queue at settlement, even when the first call's continuation takes next",
+    same(answers, ["dispatched", "busy", "dispatched"]), answers);
+}
+{
+  // A take that fails does not stop the next one.
+  let first = true;
+  const ran: string[] = [];
+  const dispatcher: CommandDispatcher = {
+    targets: new Set(["command"]),
+    async list() { return []; },
+    async dispatch(c) { ran.push(c.name); if (first) { first = false; throw new Error("the harness dropped the call"); } },
+  };
+  const lane = createCommandLane(dispatcher, () => {});
+  for (const name of ["a", "b"]) await call(lane, "command", { target: "command", name });
+  const both = await Promise.all([lane.dispatchNext(), lane.dispatchNext()]);
+  check("a take that fails ends its command unknown, and the call that overlapped it answers busy", same(both, ["failed", "busy"]) && same(ran, ["a"]), { both, ran });
+  check("the next call takes the next one", (await lane.dispatchNext()) === "dispatched" && same(ran, ["a", "b"]), ran);
+}
 
 finish();
