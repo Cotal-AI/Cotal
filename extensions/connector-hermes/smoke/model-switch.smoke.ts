@@ -59,7 +59,7 @@ for (const mode of ["full", "floor"] as const) {
   check(at("with no effort set the answer names no variant"), isDeepStrictEqual(out.no_effort.ok, { model: "m-two" }), out.no_effort);
 
   const [r1, r2, r3] = out.adapter_answers;
-  check(at("the adapter's model request answers the switch's result"), r1?.id === "r1" && isDeepStrictEqual(r1.data, { model: "m-one", variant: "low" }) && r1.error === null, r1);
+  check(at("the adapter's model request answers the switch's result"), r1?.id === "r1" && isDeepStrictEqual(r1.data, { model: "m-one" }) && r1.error === null, r1);
   check(at("a refusal reaches the sidecar with its code"), r2?.code === "failed-precondition" && /bogus/.test(r2.error ?? ""), r2);
   check(at("without the gateway's runner the request fails with no refusal code"), r3?.code === null && /no runner/.test(r3.error ?? ""), r3);
 }

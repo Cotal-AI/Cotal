@@ -76,7 +76,7 @@ class BridgeClient:
     ) -> None:
         """Begin the reader thread. ``on_incoming`` is called (off-loop) for each mesh message,
         ``on_turn`` for each turn in the user's own words (``{t:"turn", id, text, images?}``),
-        ``on_request`` for each ``interrupt``, ``usage`` or ``commands`` request (answered with
+        ``on_request`` for each ``interrupt``, ``usage``, ``commands`` or ``model`` request (answered with
         ``answer``), ``on_approval`` for each owner's answer to an approval (``approval_answer``),
         ``on_clarify`` for each owner's answer to a clarify question (``clarify_answer``), and
         ``on_refused`` (off-loop, once) if the reader stops because the socket's directory is not
