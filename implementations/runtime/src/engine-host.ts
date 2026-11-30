@@ -10,10 +10,10 @@
  *     second answer to "what does this source compile to" with no way to notice the disagreement.
  *
  *   - THE EVALUATOR CHOICE, made by naming the worker entry and refusing every alternative. The
- *     entry comes from the compiled `@cotal-ai/lang` package, whose `lockdown()` and
- *     zero-endowment Compartment the engine suite grades. The host retains the bundled entry
- *     at initialization so a fresh worker does not need the old files. Evaluating the module in
- *     this process would either lock down the daemon's own realm or skip confinement,
+ *     entry is the compiled `worker-entry.js` of the installed `@cotal-ai/lang` — the file whose
+ *     `lockdown()` and zero-endowment Compartment the engine suite grades — resolved through the
+ *     package's own exports map. There is no in-process route here on purpose: evaluating the
+ *     module in this process would either lock down the daemon's own realm or skip confinement,
  *     and both are decisions nobody made. A missing artifact is a loud refusal naming the build
  *     step, never a quiet fall back to the walker.
  *
@@ -31,7 +31,7 @@
  * into an error carrying the same name, code and message it failed with inside the thread.
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
   EffectError,
@@ -93,19 +93,14 @@ interface EngineHostRequest {
   readonly onLog?: (line: { readonly scope: string; readonly values: readonly unknown[] }) => void;
 }
 
-function captureWorkerEntry(): URL | undefined {
-  try {
-    const entry = import.meta.resolve("@cotal-ai/lang/engine/worker-entry");
-    const bytes = readFileSync(new URL("worker-entry.retained.js", entry));
-    return new URL(`data:text/javascript;base64,${bytes.toString("base64")}`);
-  } catch { return undefined; }
-}
-
-const capturedWorkerEntry = captureWorkerEntry();
-
-/** Use the retained stock entry, or the compiled file for builds without the bundled artifact. */
+/**
+ * The compiled worker entry of the installed `@cotal-ai/lang`, and the refusal when it is absent.
+ *
+ * `import.meta.resolve` answers from the exports map without touching the disk, so existence is
+ * checked here: in this repo the artifact exists only after `pnpm --filter @cotal-ai/lang
+ * build:emit`, and a driver that cannot name a confined evaluator does not get to invent one.
+ */
 export function resolveWorkerEntry(): URL {
-  if (capturedWorkerEntry !== undefined) return capturedWorkerEntry;
   const url = new URL(import.meta.resolve("@cotal-ai/lang/engine/worker-entry"));
   if (!existsSync(fileURLToPath(url))) {
     throw new Error(

@@ -20,8 +20,6 @@ function testPrunedRelease(repo: string, scratch: string): void {
     }
     return root;
   };
-  const lang = release("packages/lang");
-  const runtime = release("implementations/runtime", { "@cotal-ai/lang": lang });
   const seatBuilt = existsSync(join(repo, "packages/seat/build/Release", `${process.platform}-${process.arch}`, "peercred.node"));
   assert.ok(process.platform !== "linux" || seatBuilt, "build the Linux seat helper before running this suite");
   const seat = seatBuilt ? release("packages/seat", {}, ["build/Release"]) : undefined;
@@ -33,24 +31,15 @@ function testPrunedRelease(repo: string, scratch: string): void {
   writeFileSync(probe, `
     import assert from "node:assert/strict";
     import { closeSync, openSync, rmSync } from "node:fs";
-    import { SimHandler, resolvePins, ENGINE_LANGUAGE_VERSION } from ${entry(lang, "dist/index.js")};
-    import { runOnHostedEngine } from ${entry(runtime, "dist/engine-host.js")};
     ${seat ? `import { flockExclusiveNb, lockExclusiveNb } from ${entry(seat, "dist/index.js")};` : ""}
     import ${entry(bin, "manager-preload.mjs")};
     import { createHostedManagers } from ${entry(bin, "dist/daemon/manager.js")};
 
     const managers = createHostedManagers(${JSON.stringify(join(scratch, "pruned", "home"))}, "0.0.0");
-    for (const file of [${[entry(lang, "dist"), entry(manager, "dist"), ...(seat ? [entry(seat, "build/Release")] : [])].join(", ")}]) {
+    for (const file of [${[entry(manager, "dist"), ...(seat ? [entry(seat, "build/Release")] : [])].join(", ")}]) {
       rmSync(new URL(file), { recursive: true });
     }
     try {
-      const log = [];
-      const runId = "pruned-release";
-      await runOnHostedEngine({ source: 'log("worker-ok", 1)', runId, pins: resolvePins({ runId }, 0, ENGINE_LANGUAGE_VERSION),
-        handler: new SimHandler(), store: { append: async () => {} }, entries: [],
-        shouldStop: () => undefined, onLog: line => log.push(line.values) });
-      assert.deepEqual(log, [["worker-ok", 1]]);
-
       ${seat ? `const fd = openSync(${JSON.stringify(join(scratch, "pruned.lock"))}, "w");
       try { assert.equal((process.platform === "linux" ? flockExclusiveNb : lockExclusiveNb)(fd), true); }
       finally { closeSync(fd); }` : ""}
@@ -65,7 +54,7 @@ function testPrunedRelease(repo: string, scratch: string): void {
     cwd: scratch, encoding: "utf8", timeout: 15_000,
   });
   assert.equal(result.status, 0, result.error?.message ?? result.stderr.slice(-4000));
-  console.log(`execution generation CLI: workflow worker${seat ? ", seat lock," : ""} and Manager cleanup survive release pruning`);
+  console.log(`execution generation CLI: ${seat ? "seat lock and " : ""}Manager cleanup survive release pruning`);
 }
 
 if (!["linux", "darwin"].includes(process.platform)) {

@@ -22,10 +22,10 @@
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.check.json",
-    "build": "tsc -p tsconfig.json && node scripts/build-retained-worker.mjs",
+    "build": "tsc -p tsconfig.json",
     "test": "pnpm run build:emit && tsx smoke/_run.ts",
     "prepublishOnly": "pnpm run build",
-    "build:emit": "tsc -p tsconfig.json --noCheck && node scripts/build-retained-worker.mjs"
+    "build:emit": "tsc -p tsconfig.json --noCheck"
   },
   "dependencies": {
     "acorn": "^8.15.0",
@@ -37,8 +37,7 @@
     "dist"
   ],
   "devDependencies": {
-    "@cotal-ai/smoke-kit": "workspace:*",
-    "esbuild": "^0.28.1"
+    "@cotal-ai/smoke-kit": "workspace:*"
   },
   "publishConfig": {
     "access": "public"
