@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createRequire } from "node:module";
-import { appUpdateNotice, renderAppUpdate, appliedUpdateSummary, type AppUpdate, type AppUpdateReceipt } from "../src/app-update";
+import { forTerminal } from "../src/model";
+import { appUpdateNotice, renderAppUpdate, appliedUpdateSummary, updateStillClosing, type AppUpdate, type AppUpdateReceipt } from "../src/app-update";
 const { JSDOM } = createRequire(import.meta.url)("jsdom");
 
 for (const [state, automatic, expected] of [
@@ -47,4 +48,17 @@ test("Updated requires target service, readable agents and ready Manager invento
   assert.match(appliedUpdateSummary(receipt, "0.164.9", { ...ready, agents: [{ state: "unreadable", space: "team" }] })!, /readable agent inventory/);
   assert.match(appliedUpdateSummary(receipt, "0.164.9", { ...ready, managers: [{ state: "starting" }] })!, /agent applications to be ready/);
   assert.match(appliedUpdateSummary({ ...receipt, phase: "failed", reason: "Permission denied" }, "0.164.8", ready)!, /Permission denied/);
+});
+
+test("setup finding Cotal still closing says nothing changed and offers one Try again", () => {
+  const receipt: AppUpdateReceipt = { schema: 1, from: "0.164.8", target: "0.164.9", phase: "failed", reopen: false, reason: "Setup code 24: Programs from this installation were still running when setup was ready to replace its files: node.exe (5724). No files were replaced. The previous version is still installed and its background service is running." };
+  assert.equal(updateStillClosing(receipt), true);
+  const row = appliedUpdateSummary(receipt, "0.164.8", undefined)!;
+  assert.equal(row, "Cotal 0.164.9 wasn't installed because Cotal was still closing. Nothing changed. Choose Try again.");
+  // Rule 0: the row names no process, file, code or command.
+  assert.doesNotMatch(row, /\.exe|setup code|\b24\b|\(\d+\)/i);
+  assert.equal(forTerminal(row), false);
+  assert.equal(updateStillClosing({ ...receipt, reason: "Setup code 21: Close programs using this installation before retrying." }), false);
+  assert.equal(updateStillClosing({ ...receipt, phase: "installed" }), false);
+  assert.equal(updateStillClosing(undefined), false);
 });

@@ -17,6 +17,8 @@ const guard = '  ; A newer installer owns service preparation before replacing a
 const confirmAnchor = '!define MUI_PAGE_CUSTOMFUNCTION_SHOW un.ConfirmShow\nFunction un.ConfirmShow ; Add add a `Delete app data` check box';
 const copyAnchor = '  ; Copy main executable\n  File "${MAINBINARYSRCPATH}"';
 if (source.split(copyAnchor).length !== 2) throw new Error('The NSIS file-copy anchor is not singular.');
+const copiedAnchor = '  ; Create file associations\n';
+if (source.split(copiedAnchor).length !== 2) throw new Error('The NSIS after-copy anchor is not singular.');
 if (source.split(confirmAnchor).length !== 2) throw new Error('The NSIS uninstall confirm anchor is not singular.');
 const hooksAnchor = '{{#if installer_hooks}}\n!include "{{installer_hooks}}"\n{{/if}}';
 const pluginDefine = '!define ADDITIONALPLUGINSPATH "{{additional_plugins_path}}"\n';
@@ -31,6 +33,7 @@ const patched = source
   .replace(welcomeAnchor, welcomeShow)
   .replace(confirmAnchor, confirmAnchor + '\n  ${If} $PassiveMode <> 1\n  ${AndIfNot} ${Silent}\n    System::Call "user32::SetWindowPos(p $HWNDPARENT, p -1, i 0, i 0, i 0, i 0, i 0x13)"\n    System::Call "user32::SetWindowPos(p $HWNDPARENT, p -2, i 0, i 0, i 0, i 0, i 0x13)"\n  ${EndIf}')
   .replace(anchor, guard + anchor)
-  .replace(copyAnchor, '  StrCpy $CotalCopying 1\n\n' + copyAnchor);
+  .replace(copyAnchor, '  Call CotalDrain\n  StrCpy $CotalCopying 1\n\n' + copyAnchor)
+  .replace(copiedAnchor, '  Call CotalCopied\n\n' + copiedAnchor);
 writeFileSync(new URL('installer.nsi', base), patched);
 console.log(`Prepared guarded NSIS template: ${fileURLToPath(new URL('installer.nsi', base))}`);

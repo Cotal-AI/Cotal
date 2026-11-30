@@ -6,7 +6,7 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const [mode, rawRoot, targetVersion] = process.argv.slice(2);
-if (process.platform !== 'win32' || !['prepare', 'finish', 'abort'].includes(mode) || !rawRoot || !/^\d+\.\d+\.\d+$/.test(targetVersion ?? '')) throw new Error('Unsupported installer service invocation.');
+if (process.platform !== 'win32' || !['prepare', 'drain', 'finish', 'abort'].includes(mode) || !rawRoot || !/^\d+\.\d+\.\d+$/.test(targetVersion ?? '')) throw new Error('Unsupported installer service invocation.');
 const root = resolve(rawRoot);
 for (const key of Object.keys(process.env)) if (key.startsWith('COTAL_')) delete process.env[key];
 process.env.COTAL_SKIP_CONNECTOR_SEED = '1';
@@ -173,7 +173,47 @@ function census(servicePid) {
   } while (changed);
   const foreign = rows.filter(row => !allowed.has(row.pid));
   if (foreign.length) throw new Error(`Close programs using this installation before retrying: ${foreign.map(row => `${row.name} (${row.pid})`).join(', ')}. No files were replaced.`);
+  // The app and its bridges are allowed to run now, but they must be gone before any file is replaced.
+  // Each is recorded by its process lifetime, so drain never mistakes a reused process id for it.
+  if (state) state.appTree = rows.filter(row => allowed.has(row.pid) && row.pid !== servicePid && row.pid !== launcher?.pid).map(({ pid, birth }) => ({ pid, birth }));
 }
+/**
+ * Runs after setup has closed the app and before it replaces any file. A bridge the app started can
+ * outlive the app (an older app does not end its bridges with it), and a running one keeps the
+ * installation's Node and native modules open, so the copy would stop on a file it cannot write.
+ * Wait for the app tree to exit, end what is left of it after a while, and refuse, with the previous
+ * service restored, if anything still runs from the installation once the bound is reached.
+ */
+async function drain() {
+  lastStep = 'drain';
+  state = JSON.parse(readFileSync(stateFile, 'utf8'));
+  if (state.schema !== 1 || state.installPath !== root || state.targetVersion !== targetVersion || state.phase !== 'copying') throw new Error('The setup handover is missing, invalid or belongs to another installation. Run the installer again.');
+  const recorded = new Map((state.appTree ?? []).map(row => [row.pid, row.birth]));
+  const started = Date.now();
+  let ended = false;
+  for (;;) {
+    const scan = task('census');
+    if (!Array.isArray(scan?.processes)) throw new Error('The owned task returned an invalid census response.');
+    const running = scan.processes.filter(row => row.pid !== process.pid);
+    if (running.length === 0) return;
+    const elapsed = Date.now() - started;
+    if (!ended && elapsed >= DRAIN_GRACE_MS) {
+      ended = true;
+      // Only processes this setup saw in the app's own tree, still in the same lifetime. Anything else
+      // started after prepare and is not setup's to end.
+      for (const row of running) if (recorded.get(row.pid) === row.birth) { try { process.kill(row.pid); } catch { /* It exited, or the next pass reports it. */ } }
+    }
+    if (elapsed >= DRAIN_LIMIT_MS) {
+      const names = running.map(row => `${row.name} (${row.pid})`).join(', ');
+      const error = new Error(`Programs from this installation were still running when setup was ready to replace its files: ${names}.`);
+      error.code = 'STILL_RUNNING';
+      throw error;
+    }
+    await delay(500);
+  }
+}
+const DRAIN_GRACE_MS = 15_000;
+const DRAIN_LIMIT_MS = 45_000;
 async function finish(rollback = false) {
   lastStep = rollback ? 'rollback' : 'finish';
   state = JSON.parse(readFileSync(stateFile, 'utf8'));
@@ -221,7 +261,15 @@ async function finish(rollback = false) {
   outcome(0, state.recoveryMessage ?? (state.foreign ? `Cotal ${version} is installed. The service from another installation was left unchanged.` : state.installed ? `Cotal ${version} is installed. The background service remains stopped.` : `Cotal ${version} is installed. No background service was installed.`));
 }
 try {
-  if (mode === 'finish' || mode === 'abort') {
+  if (mode === 'drain') {
+    try { await drain(); process.stdout.write('Nothing runs from this installation. Setup can replace the files.\n'); }
+    catch (error) {
+      // No file has been replaced yet, so the previous service is restored exactly as abort restores it.
+      let recovery = ' The previous version is still installed and its background service is running.';
+      try { await finish(true); } catch (rollback) { recovery = ` Recovery was not confirmed: ${rollback.message}. Run the installer again.`; }
+      outcome(error.code === 'STILL_RUNNING' ? 24 : 21, `${error.message} No files were replaced.${recovery}`, 'refused');
+    }
+  } else if (mode === 'finish' || mode === 'abort') {
     if (mode === 'abort' && !existsSync(stateFile)) { outcome(0, 'Setup cancelled. No service state changed.', 'cancelled'); }
     else await finish(mode === 'abort');
   } else {

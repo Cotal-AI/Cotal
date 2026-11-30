@@ -268,3 +268,53 @@ test('setup inventory skips service bookkeeping and names any other file that di
   tree.set('install/shortcut', 'link');
   assert.throws(() => inventory(), { message: 'Unexpected non-file in owned installation' });
 });
+test('nothing from the installation runs when setup replaces files, and a copy error never waits on a dialog', () => {
+  execFileSync(process.execPath, [fileURLToPath(new URL('../scripts/prepare-installer.mjs', import.meta.url))]);
+  const source = readText('installer.nsi');
+  const hooks = readText('hooks.nsh');
+  const helper = readText('service-update.mjs');
+  // Drain runs after the running-app check has ended the app and before the first file is written.
+  const install = source.indexOf('Section Install');
+  const appCheck = source.indexOf('!insertmacro CheckIfAppIsRunning', install);
+  const drain = source.indexOf('Call CotalDrain', install);
+  const copying = source.indexOf('StrCpy $CotalCopying 1', install);
+  const firstFile = source.indexOf('File "${MAINBINARYSRCPATH}"', install);
+  const copied = source.indexOf('Call CotalCopied', install);
+  const associations = source.indexOf('; Create file associations', install);
+  assert.ok(appCheck > install && drain > appCheck && copying > drain && firstFile > copying && copied > firstFile && associations > copied);
+  assert.ok(source.lastIndexOf('File /a', associations) < copied, 'every runtime file is written before CotalCopied');
+  assert.equal(source.split('Call CotalDrain').length, 2);
+  assert.equal(source.split('Call CotalCopied').length, 2);
+  // In passive or update mode the copy runs silent, so its error box answers itself instead of waiting.
+  const body = hooks.slice(hooks.indexOf('Function CotalDrain'), hooks.indexOf('FunctionEnd', hooks.indexOf('Function CotalDrain')));
+  assert.match(body, /drain "\$INSTDIR" "\$CotalVersion"/);
+  assert.match(body, /\$\{If\} \$CotalPassiveMode = 1\n  \$\{OrIf\} \$CotalUpdateMode = 1\n    \$\{IfNot\} \$\{Silent\}\n      StrCpy \$CotalSilenced 1\n      SetSilent silent/);
+  assert.ok(body.indexOf('SetSilent silent') > body.indexOf('Call CotalSetupRefused'));
+  assert.ok(body.lastIndexOf('ClearErrors') > body.indexOf('SetSilent silent'));
+  // The hooks are included before the template declares $PassiveMode, so they keep their own copy.
+  assert.ok(source.indexOf('!include "{{installer_hooks}}"') < source.indexOf('Var PassiveMode'));
+  assert.match(hooks, /StrCpy \$CotalPassiveMode \$PassiveMode/);
+  // A skipped file is never reported as installed: setup stops with code 25 before the service starts,
+  // and the normal mode returns only when every file was written.
+  const done = hooks.slice(hooks.indexOf('Function CotalCopied'), hooks.indexOf('FunctionEnd', hooks.indexOf('Function CotalCopied')));
+  assert.match(done, /^  \$\{If\} \$\{Errors\}\n    StrCpy \$CotalPrepared 0[\s\S]*\$\\"code\$\\":25[\s\S]*StrCpy \$CotalCode "25"\n    Call CotalSetupRefused\n  \$\{EndIf\}/m);
+  assert.ok(done.indexOf('SetSilent normal') > done.indexOf('Call CotalSetupRefused'));
+  assert.doesNotMatch(hooks, /AllowSkipFiles/);
+  assert.match(hooks, /\$\{AndIf\} \$CotalCode != "24"/);
+  // Drain waits for the app tree prepare recorded, ends only those same lifetimes, and restores the service on refusal.
+  assert.match(helper, /\['prepare', 'drain', 'finish', 'abort'\]/);
+  assert.match(helper, /state\.appTree = rows\.filter/);
+  assert.match(helper, /recorded\.get\(row\.pid\) === row\.birth/);
+  assert.match(helper, /error\.code === 'STILL_RUNNING' \? 24 : 21/);
+  assert.match(helper, /await finish\(true\)/);
+  assert.ok(Number(/DRAIN_LIMIT_MS = (\d+)_000/.exec(helper)?.[1]) * 1000 + 30_000 < Number(/\/TIMEOUT=(\d+) '"\$PLUGINSDIR\\node\.exe" "\$PLUGINSDIR\\service-update\.mjs" drain/.exec(hooks)?.[1]));
+});
+test('the app ends its bridges with it on Windows', () => {
+  const app = readText('../src/app.rs');
+  const spawn = app.indexOf('.args([entry.to_string_lossy().as_ref(), "daemon", "desktop"])');
+  const adopt = app.indexOf('bridge_job::adopt(watch_pid);', spawn);
+  assert.ok(spawn > 0 && adopt > spawn && adopt < app.indexOf('child.write(&input)', spawn));
+  const job = app.slice(app.indexOf('mod bridge_job'), app.indexOf('pub(crate) fn stop_watch'));
+  assert.match(job, /JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE \| JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK/);
+  assert.match(job, /OnceLock/);
+});

@@ -23,6 +23,51 @@ struct TrayUpdate(MenuItem<tauri::Wry>);
 struct PaintState(std::sync::Mutex<FirstPaint>);
 struct ActiveWatch(std::sync::Mutex<Option<(u32, tauri_plugin_shell::process::CommandChild)>>);
 
+/// Ending the app must end its bridges. `kill_on_drop` runs only when the app exits on its own, and an
+/// update ends it from outside (the updater exits it; setup's running-app check terminates it), so a
+/// bridge would keep running the installation's own Node and hold its files while setup replaces them.
+/// Each bridge joins one job that ends when the app's last handle to it closes, however the app ends.
+/// Silent breakaway keeps anything a bridge starts out of the job, as the service launcher's job does.
+#[cfg(windows)]
+mod bridge_job {
+    use std::sync::OnceLock;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+
+    struct Job(HANDLE);
+    // The handle is only ever passed to AssignProcessToJobObject, and it is never closed: the app
+    // holds it until the app itself ends, which is what closes the job.
+    unsafe impl Send for Job {}
+    unsafe impl Sync for Job {}
+
+    fn job() -> Option<&'static Job> {
+        static JOB: OnceLock<Option<Job>> = OnceLock::new();
+        JOB.get_or_init(|| unsafe {
+            let job = CreateJobObjectW(None, PCWSTR::null()).ok()?;
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+            if SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits as *const _ as *const std::ffi::c_void, std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32).is_err() {
+                let _ = CloseHandle(job);
+                return None;
+            }
+            Some(Job(job))
+        }).as_ref()
+    }
+
+    /// A bridge that cannot join still answers its request. Setup then waits for it to exit before it
+    /// replaces any file, so a failure here costs time, never a half-replaced installation.
+    pub(super) fn adopt(pid: u32) {
+        let Some(job) = job() else { return };
+        unsafe {
+            let Ok(process) = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid) else { return };
+            let _ = AssignProcessToJobObject(job.0, process);
+            let _ = CloseHandle(process);
+        }
+    }
+}
+
 pub(crate) fn stop_watch(app: &AppHandle) {
     if let Ok(mut active) = app.state::<ActiveWatch>().0.lock() {
         if let Some((_, prev)) = active.take() {
@@ -101,6 +146,8 @@ pub(crate) async fn run_request(app: &AppHandle, slots: &RequestSlots, request: 
         .spawn()
         .map_err(|_| "The packaged daemon client could not start.")?;
     let watch_pid = child.pid();
+    #[cfg(windows)]
+    bridge_job::adopt(watch_pid);
     let mut input =
         serde_json::to_vec(&request).map_err(|_| "The request could not be encoded.")?;
     input.push(b'\n');

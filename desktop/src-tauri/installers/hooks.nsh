@@ -10,6 +10,8 @@ Var CotalSetupMutex
 Var CotalFresh
 Var CotalPhase
 Var CotalUpdateMode
+Var CotalPassiveMode
+Var CotalSilenced
 
 Function CotalSetupMessage
   ClearErrors
@@ -32,6 +34,8 @@ Function CotalHelperExit
   ${AndIf} $CotalCode != "21"
   ${AndIf} $CotalCode != "22"
   ${AndIf} $CotalCode != "23"
+  ${AndIf} $CotalCode != "24"
+  ${AndIf} $CotalCode != "25"
     CreateDirectory "$LOCALAPPDATA\CotalSetup"
     FileOpen $0 "$LOCALAPPDATA\CotalSetup\result.json" w
     FileWrite $0 '{$\"schema$\":1,$\"outcome$\":$\"refused$\",$\"code$\":21,$\"message$\":$\"Setup helper did not complete. No success was confirmed. Run the installer again.$\",$\"activeAgents$\":0,$\"fromVersion$\":null,$\"toVersion$\":$\"$CotalVersion$\",$\"helperExit$\":$\"$CotalCode$\",$\"phase$\":$\"$CotalPhase$\"}'
@@ -83,9 +87,62 @@ Function .onInstFailed
   Call CotalSetupAbort
 FunctionEnd
 
+; Runs after the running-app check ended the app and before any file is replaced: everything that
+; runs from this installation must be gone first, or the copy meets a file it cannot write.
+Function CotalDrain
+  ${If} $CotalPrepared = 1
+    Call CotalClearPhaseResult
+    StrCpy $CotalPhase "drain"
+    nsExec::ExecToLog /TIMEOUT=120000 '"$PLUGINSDIR\node.exe" "$PLUGINSDIR\service-update.mjs" drain "$INSTDIR" "$CotalVersion"'
+    Pop $CotalCode
+    Call CotalHelperExit
+    ${If} $CotalCode != "0"
+      ; drain restored the previous service itself, so nothing is left prepared.
+      StrCpy $CotalPrepared 0
+      Call CotalSetupRefused
+    ${EndIf}
+  ${EndIf}
+  ; A file the copy cannot write must never wait on a dialog in passive or update mode. Silent mode
+  ; answers the copy's error box itself: it skips the file and sets the error flag, which
+  ; CotalCopied turns into a refusal, so a skipped file never counts as installed.
+  StrCpy $CotalSilenced 0
+  ${If} $CotalPassiveMode = 1
+  ${OrIf} $CotalUpdateMode = 1
+    ${IfNot} ${Silent}
+      StrCpy $CotalSilenced 1
+      SetSilent silent
+    ${EndIf}
+  ${EndIf}
+  ClearErrors
+FunctionEnd
+
+; Every file was written, or one was skipped. A skipped file leaves the old one beside new ones, so
+; setup stops with code 25 and does not start the service on it: the handover stays open, the app
+; reports setup as interrupted, and the next run of the installer finishes it.
+Function CotalCopied
+  ${If} ${Errors}
+    StrCpy $CotalPrepared 0
+    CreateDirectory "$LOCALAPPDATA\CotalSetup"
+    FileOpen $0 "$LOCALAPPDATA\CotalSetup\result.json" w
+    FileWrite $0 '{$\"schema$\":1,$\"outcome$\":$\"refused$\",$\"code$\":25,$\"message$\":$\"Setup could not replace a file and stopped partway. Run the installer again to finish.$\",$\"activeAgents$\":0,$\"fromVersion$\":null,$\"toVersion$\":$\"$CotalVersion$\",$\"phase$\":$\"copy$\"}'
+    FileClose $0
+    FileOpen $0 "$LOCALAPPDATA\CotalSetup\message.txt" w
+    FileWrite $0 "Setup could not replace a file and stopped partway. Run the installer again to finish.$\r$\n"
+    FileClose $0
+    ; Relaunches the app in update mode, so it opens on the interrupted setup and its one button.
+    StrCpy $CotalCode "25"
+    Call CotalSetupRefused
+  ${EndIf}
+  ${If} $CotalSilenced = 1
+    SetSilent normal
+    StrCpy $CotalSilenced 0
+  ${EndIf}
+FunctionEnd
+
 !macro NSIS_HOOK_PREINSTALL
   InitPluginsDir
   StrCpy $CotalUpdateMode $UpdateMode
+  StrCpy $CotalPassiveMode $PassiveMode
   StrCpy $CotalVersion "${VERSION}"
   System::Call 'kernel32::CreateMutexW(p 0, i 0, w "Local\CotalDesktopSetup") p .r0 ?e'
   StrCpy $CotalSetupMutex $0

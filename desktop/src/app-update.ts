@@ -21,9 +21,17 @@ export interface AppUpdateReceipt {
   reason?: string;
 }
 
+/** Setup refused because programs from this installation were still running when it was ready to
+ *  replace files. Nothing changed and the previous version runs, so the update can simply run again. */
+export function updateStillClosing(receipt: AppUpdateReceipt | undefined): boolean {
+  return receipt?.phase === "failed" && /^Setup code 24:/.test(receipt.reason ?? "");
+}
+
 /** Installed app bytes alone do not prove that the service has activated the target. */
 export function appliedUpdateSummary(receipt: AppUpdateReceipt | undefined, appVersion: string | undefined, status: Record<string, unknown> | undefined): string | undefined {
   if (!receipt) return undefined;
+  // The helper's own message names processes, which belong in Details, not on this row (rule 0).
+  if (updateStillClosing(receipt)) return `Cotal ${receipt.target} wasn't installed because Cotal was still closing. Nothing changed. Choose Try again.`;
   if (receipt.phase === "failed") return `Desktop update failed: ${receipt.reason ?? "Installation did not complete"}. Run the installer or try again.`;
   if (appVersion !== receipt.target) return `Cotal ${receipt.target} has not been confirmed. Run the installer or check again.`;
   const generation = status?.generation as { waiting?: string; reason?: string } | undefined;

@@ -193,9 +193,20 @@ mod tests {
         let (mismatched, reason) = reconcile_setup(base.clone(), "0.164.9", Ok(Some(&wrong_target)));
         assert_eq!(mismatched.phase, "failed");
         assert_eq!(reason.as_deref(), Some("The installer did not report a result for 0.164.9"));
-        let (parse_err, reason) = reconcile_setup(base, "0.164.9", Err("Setup result is invalid JSON: expected value at line 1 column 1"));
+        let (parse_err, reason) = reconcile_setup(base.clone(), "0.164.9", Err("Setup result is invalid JSON: expected value at line 1 column 1"));
         assert_eq!(parse_err.phase, "failed");
         assert_eq!(reason.as_deref(), Some("Setup result is invalid JSON: expected value at line 1 column 1"));
+        // Cotal was still closing when setup was ready to replace files: nothing changed, and the
+        // previous version relaunched. The app turns this code into one Try again.
+        let closing = serde_json::json!({"schema":1,"outcome":"refused","code":24,"message":"Programs from this installation were still running when setup was ready to replace its files: node.exe (5724). No files were replaced. The previous version is still installed and its background service is running.","toVersion":"0.164.9"});
+        let (still_closing, reason) = reconcile_setup(base.clone(), "0.164.8", Ok(Some(&closing)));
+        assert_eq!(still_closing.phase, "failed");
+        assert!(reason.as_deref().is_some_and(|reason| reason.starts_with("Setup code 24: ")));
+        // A copy that stopped partway is never reported as installed.
+        let partway = serde_json::json!({"schema":1,"outcome":"refused","code":25,"message":"Setup could not replace a file and stopped partway. Run the installer again to finish.","toVersion":"0.164.9"});
+        let (stopped, reason) = reconcile_setup(base, "0.164.9", Ok(Some(&partway)));
+        assert_eq!(stopped.phase, "failed");
+        assert!(reason.as_deref().is_some_and(|reason| reason.starts_with("Setup code 25: ")));
     }
     #[test]
     fn active_agents_reason_blocks_automatic_handoff_when_agents_run_or_are_unreadable() {
