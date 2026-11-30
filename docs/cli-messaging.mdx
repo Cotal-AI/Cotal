@@ -355,8 +355,9 @@ and user-auth admissions take no role.
 
 A session that ends by leaving, by end of input or at its lifetime exits 0 when its connection
 close was confirmed and it was retired, or was an open-mesh session with nothing to retire. It exits
-4 when its connection close was confirmed and its retirement was requested but not confirmed. It
-exits 3 when the retirement outcome is unknown and the session did not end itself, when its
+4 when its connection close was confirmed and its retirement was requested but not confirmed.
+Regular telemetry records this outcome without sending the session or Manager details in the local
+report. The session exits 3 when the retirement outcome is unknown and the session did not end itself, when its
 connection close was not confirmed, or when no close was observed. A session that cannot reconnect because its inbox is gone from the broker, as when the
 space restarted and retired it while the connection was down, ends by itself with that reason and
 exits 5 when its close is confirmed. A manager restart does the same while the connection stays

@@ -231,6 +231,8 @@ export async function chat(args: ParsedArgs): Promise<void> {
     recordTelemetryError(!close ? "no chat session close report was observed"
       : close.connectionClosed !== "confirmed" ? "the chat session connection close was not confirmed"
       : "the chat session retirement was not confirmed");
+  } else if (exit === 4) {
+    recordTelemetryError("the chat session retirement was requested but not confirmed");
   } else if (exit === 5) {
     recordTelemetryFailure("failed", "OPERATION_FAILED", "the chat session could not continue");
   }
