@@ -56,7 +56,7 @@ import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { assertSmokeSandboxDown, createSuite, freePort, killAndAwaitExit, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
+import { assertSmokeSandboxDown, createSuite, freePort, killAndAwaitExit, openTelemetryIntake, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { canonicalLocalProcessPath, deliveryCredsKey, DELIVERY_PIDFILE, identityRecord, readProcessCommand } from "@cotal-ai/workspace";
 
 const PORT = await freePort();
@@ -83,6 +83,28 @@ const cliIn = (cwd: string, ...args: string[]) => {
 /** The words a shell reads from `text` pasted after a command: one per line. */
 const shellWords = (text: string | undefined) => text === undefined ? undefined : spawnSync("sh", ["-c", `printf '%s\\n' ${text}`], { encoding: "utf8" }).stdout;
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+async function checkSilentRoster(pid: number): Promise<void> {
+  const intake = await openTelemetryIntake();
+  try {
+    const child = spawn(process.execPath, [join(WT, "bin", "dist", "cotal.js"), "ps", "--space", "crash", "--json"], {
+      cwd: root, env: { ...env, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url, DO_NOT_TRACK: undefined }, stdio: ["ignore", "pipe", "ignore"], timeout: 65_000,
+    });
+    let out = "";
+    child.stdout.on("data", chunk => { out += chunk; });
+    const exit = await new Promise<number | null>(resolve => child.once("close", resolve));
+    const report = out ? JSON.parse(out) as { error?: { code: string; message: string; remedy: string }; result?: unknown } : {};
+    const error = report.error;
+    check("ps identifies the suspended manager and suggests resuming it", exit === 2 && error?.code === "TARGET_UNAVAILABLE" &&
+      error.message.includes(`(pid ${pid}) is suspended`) && error.remedy.includes(`kill -CONT ${pid}`) && !error.remedy.includes("kill -KILL") && report.result === null,
+      { exit, code: error?.code });
+    const events = intake.received.filter(row => row.event === "command" && row.command === "ps"), [event] = events;
+    check("the roster event records fixed text without the local Manager PID", events.length === 1 && event?.exitCode === 2 &&
+      event.outcome === "refused" && event.errorCode === "TARGET_UNAVAILABLE" && event.errorStack === null &&
+      event.errorMessage === "the stack Manager did not answer the roster read" && !JSON.stringify(events).includes(`pid ${pid}`),
+      { events: events.length, outcome: event?.outcome, code: event?.errorCode });
+  } finally { intake.server.close(); }
+}
 
 async function checkChatWhileManagerStarts(): Promise<void> {
   const marker = join(base, "manager-starting"), release = join(base, "manager-start-release");
@@ -359,8 +381,8 @@ try {
   const refused = cli("down", "--yes");
   check("down refuses a manager that does not answer, naming its pid", refused.status === 2 && refused.out.includes("LIFECYCLE_BLOCKED") && refused.out.includes(`the manager process ${hung} is running but did not answer its endpoint`) && refused.out.includes("no stop was submitted"), refused.out);
   check("...and its Next ends that process", refused.out.includes(`end that process with kill -KILL ${hung}; the same command then finds it gone and goes on`), refused.out);
-  const silentPs = cli("ps");
-  check("ps identifies the suspended manager and suggests resuming it", silentPs.status === 2 && silentPs.out.includes("TARGET_UNAVAILABLE") && silentPs.out.includes(`this space's stack manager (pid ${hung}) is suspended`) && silentPs.out.includes(`kill -CONT ${hung}`) && !silentPs.out.includes("kill -KILL"), silentPs.out);
+  if (hung === undefined) throw new Error("the fixture Manager did not have an owned process record");
+  await checkSilentRoster(hung);
   const silentRun = cli("run", "ps");
   check("run ps refuses TARGET_UNAVAILABLE, exit 2, and points to status for the same space", silentRun.status === 2 && silentRun.out.includes("TARGET_UNAVAILABLE") && silentRun.out.includes("`cotal status --space crash`"), silentRun.out);
   if (hung !== undefined) process.kill(hung, "SIGCONT");

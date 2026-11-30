@@ -1164,6 +1164,7 @@ export function throwScatterFailure(
       throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "no manager is running for this space, so it has no managed agents to list", { target, native, remedy: psManagerStartRemedy(t) });
     const silentPid = scatter.unanswered === true ? runningStackManagerPid(t.root, t.space) : undefined;
     if (silentPid !== undefined) {
+      recordTelemetryError("the stack Manager did not answer the roster read");
       const suspended = processStopped(silentPid);
       throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `this space's stack manager (pid ${silentPid}) is ${suspended ? "suspended" : "running"} but did not answer, so no agents were listed`, {
         target, native,
