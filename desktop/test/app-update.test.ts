@@ -61,4 +61,7 @@ test("setup finding Cotal still closing says nothing changed and offers one Try 
   assert.equal(updateStillClosing({ ...receipt, reason: "Setup code 21: Close programs using this installation before retrying." }), false);
   assert.equal(updateStillClosing({ ...receipt, phase: "installed" }), false);
   assert.equal(updateStillClosing(undefined), false);
+  const partway = appliedUpdateSummary({ ...receipt, reason: "Setup code 25: Setup could not replace a file and stopped partway. Run the installer again to finish." }, "0.164.8", undefined)!;
+  assert.equal(partway, "Cotal 0.164.9 stopped partway through installing. Download the installer and run it again.");
+  assert.equal(forTerminal(partway), false);
 });

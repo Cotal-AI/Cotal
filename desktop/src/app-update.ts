@@ -32,6 +32,8 @@ export function appliedUpdateSummary(receipt: AppUpdateReceipt | undefined, appV
   if (!receipt) return undefined;
   // The helper's own message names processes, which belong in Details, not on this row (rule 0).
   if (updateStillClosing(receipt)) return `Cotal ${receipt.target} wasn't installed because Cotal was still closing. Nothing changed. Choose Try again.`;
+  // Setup stopped partway through replacing files; the interrupted-setup screen offers the installer.
+  if (receipt.phase === "failed" && /^Setup code 25:/.test(receipt.reason ?? "")) return `Cotal ${receipt.target} stopped partway through installing. Download the installer and run it again.`;
   if (receipt.phase === "failed") return `Desktop update failed: ${receipt.reason ?? "Installation did not complete"}. Run the installer or try again.`;
   if (appVersion !== receipt.target) return `Cotal ${receipt.target} has not been confirmed. Run the installer or check again.`;
   const generation = status?.generation as { waiting?: string; reason?: string } | undefined;
