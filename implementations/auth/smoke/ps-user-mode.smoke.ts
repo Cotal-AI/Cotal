@@ -843,6 +843,39 @@ try {
   check("target catalog HTTP 503 gives scoped sync recovery", expiredJson.status === 2 && unavailable?.code === "DEPENDENCY_UNAVAILABLE" &&
     unavailable.message?.includes("HTTP 503") === true && scopedSync && !unavailable.remedy?.includes("sign in"),
     { code: unavailable?.code, http503: unavailable?.message?.includes("HTTP 503"), hasRemedy: unavailable?.remedy !== undefined, scopedSync });
+  {
+    const discovered = findMesh(SPACE), otherCatalog = findMesh("joining"), otherLocal = findMesh("manual-current");
+    if (discovered?.origin !== "catalog" || otherCatalog?.origin !== "catalog" || !otherLocal)
+      throw new Error("the broker-only catalog test needs the fixture's discovered and manual registrations");
+    // The catalog advertises several fixture slugs on one live broker. During these checks only
+    // one may name that address: the real resolver must refuse a bare address shared by several spaces.
+    const saved = loadMeshes().filter((entry) => entry.server === original.server);
+    removeMeshes(saved.map((entry) => entry.space));
+    try {
+      const otherAddress = "nats://127.0.0.1:1";
+      recordMesh({ ...otherCatalog, server: otherAddress });
+      recordMesh(original);
+      setCurrent(otherCatalog.space);
+      const direct = await cotal(["ps", "--json", "--server", original.server], 20_000);
+      mustHaveRun(direct, "the roster at the explicitly named non-catalog broker");
+      check("a catalog outage does not block a roster at a different explicit broker",
+        direct.status === 0 && direct.out.includes('"outcome":"ok"') && direct.out.includes(`"space":"${SPACE}"`),
+        { exit: direct.status, code: catalogError(direct)?.code, catalogRefusal: catalogError(direct)?.message?.includes("space catalog") });
+
+      recordMesh(discovered);
+      recordMesh({ ...otherLocal, server: otherAddress });
+      setCurrent(otherLocal.space);
+      const required = await cotal(["ps", "--json", "--server", original.server], 20_000);
+      mustHaveRun(required, "the roster at the explicitly named catalog broker");
+      const error = catalogError(required);
+      check("a catalog target still requires its catalog when selected by broker address",
+        required.status === 2 && error?.code === "DEPENDENCY_UNAVAILABLE" && error.message?.includes("HTTP 503") === true,
+        { exit: required.status, code: error?.code, catalogRefusal: error?.message?.includes("space catalog") });
+    } finally {
+      for (const entry of saved) recordMesh(entry);
+      setCurrent(otherLocal.space);
+    }
+  }
   catalogFailure = 401;
   const rejected = await cotal(["ps", "--json", "--space", SPACE], 20_000);
   mustHaveRun(rejected, "the rejected target catalog read");
