@@ -46,12 +46,17 @@ export interface FrameMessage {
   readonly ts: number;
 }
 
-/** A gap in one epoch's frames: the sequences from `from` to `to` were not seen. */
+/** A gap in one epoch's frames: the sequences from `from` to `to` were not seen. A gap from 1 is a
+ *  missing head: the epoch's first frames are not in the log, as when the space's history was cut. */
 export interface FrameGap {
   readonly epoch: string;
   readonly from: number;
   readonly to: number;
 }
+
+/** The first `seq` a writer publishes in an epoch (connector-core's WAL frontier starts at 0 and
+ *  publishes its successor). */
+export const FIRST_FRAME_SEQ = 1;
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
 const filled = (v: unknown): v is string => typeof v === "string" && v.length > 0;
@@ -106,9 +111,12 @@ const slotKey = (f: SessionFrame): string => `${f.epoch}:${f.seq}`;
 /**
  * One seat's frames in transcript order, from retained history and the live rails together. A frame
  * seen twice (same plane, epoch and sequence) is kept once, so a history read and a live tap can
- * overlap. Event frames are ordered by epoch, in the order epochs were first seen, then by sequence;
- * each payload frame sits right before the event frame with its epoch and sequence, and one whose
- * event frame has not arrived waits for it.
+ * overlap. Event frames are ordered by epoch, then by sequence. Epochs are ordered as retained history
+ * lists them, and an epoch history has not shown follows them in the order it was first seen: a
+ * writer that abandoned an epoch writes the next one after it, so history's order is the writer's,
+ * while live arrival can show a new epoch before the history read returns. Each payload frame sits
+ * right before the event frame with its epoch and sequence, and one whose event frame has not arrived
+ * waits for it and is counted.
  *
  * The keys are one writer's epoch and sequence, so the log holds one seat's frames: a frame of any
  * other seat is refused and counted, never merged into this transcript.
@@ -158,6 +166,36 @@ export class FrameLog {
     return added;
   }
 
+  /** Add the frames of a retained history read, oldest first, and take the order of epochs it
+   *  lists as the writer's: those epochs go first, in that order, and any epoch only seen live
+   *  keeps its place after them. Says how many frames were new. */
+  addHistory(frames: readonly SessionFrame[]): number {
+    const added = this.addAll(frames);
+    const listed: string[] = [];
+    for (const f of frames) if (f.plane === "events" && this.events.has(f.epoch) && !listed.includes(f.epoch)) listed.push(f.epoch);
+    const rest = this.epochs.filter((e) => !listed.includes(e));
+    this.epochs.splice(0, this.epochs.length, ...listed, ...rest);
+    return added;
+  }
+
+  /** How many payload frames wait for an event frame the log does not hold. Their tool calls show
+   *  by name and status only until it arrives, and it never may: the space may have dropped it. */
+  get waitingPayloads(): number {
+    return this.waiting().length;
+  }
+
+  /** The payload frames that wait for an event frame the log does not hold. */
+  waiting(): SessionFrame[] {
+    const out: SessionFrame[] = [];
+    for (const [slot, list] of this.payloads) {
+      const cut = slot.lastIndexOf(":");
+      const epoch = slot.slice(0, cut);
+      const seq = Number(slot.slice(cut + 1));
+      if (!this.events.get(epoch)?.some((f) => f.seq === seq)) out.push(...list);
+    }
+    return out;
+  }
+
   /** The frames in transcript order, each payload frame right before its event frame. Payload
    *  frames whose event frame has not arrived are left out until it does. */
   frames(): SessionFrame[] {
@@ -167,11 +205,14 @@ export class FrameLog {
     return out;
   }
 
-  /** The gaps in each epoch's event frames, from the lowest sequence seen to the highest. */
+  /** The gaps in each epoch's event frames: a missing head, from the first sequence a writer
+   *  publishes to the lowest seen, and every hole up to the highest seen. A missing tail cannot be
+   *  told from the log, since nothing says which sequence the writer reached. */
   gaps(): FrameGap[] {
     const out: FrameGap[] = [];
     for (const epoch of this.epochs) {
       const list = this.events.get(epoch)!;
+      if (list.length && list[0]!.seq > FIRST_FRAME_SEQ) out.push({ epoch, from: FIRST_FRAME_SEQ, to: list[0]!.seq - 1 });
       for (let i = 1; i < list.length; i++)
         if (list[i]!.seq > list[i - 1]!.seq + 1) out.push({ epoch, from: list[i - 1]!.seq + 1, to: list[i]!.seq - 1 });
     }
@@ -182,11 +223,12 @@ export class FrameLog {
 /** The retained frames of both rails of `seat` as one transcript, and why the payload rail was not
  *  read when it was not. A failed payload read never discards the event transcript: its tool calls
  *  then show by name and status only. A failed event read is the session's own failure. Another
- *  seat's frames are left out, and `refused` counts them when there are any. */
-export function joinHistory(seat: SeatId, events: { frames: readonly SessionFrame[] } | { error: string }, payloads: { frames: readonly SessionFrame[] } | { error: string }): { frames: SessionFrame[]; payloadsUnread?: string; refused?: number } {
+ *  seat's frames are left out, and `refused` counts them when there are any. `waiting` holds the
+ *  payload frames whose event frame history did not return, which a live tap may still bring. */
+export function joinHistory(seat: SeatId, events: { frames: readonly SessionFrame[] } | { error: string }, payloads: { frames: readonly SessionFrame[] } | { error: string }): { frames: SessionFrame[]; waiting: SessionFrame[]; payloadsUnread?: string; refused?: number } {
   if ("error" in events) throw new Error(events.error);
   const log = new FrameLog(seat);
-  log.addAll(events.frames);
+  log.addHistory(events.frames);
   if (!("error" in payloads)) log.addAll(payloads.frames);
-  return { frames: log.frames(), ...("error" in payloads ? { payloadsUnread: payloads.error } : {}), ...(log.refused ? { refused: log.refused } : {}) };
+  return { frames: log.frames(), waiting: log.waiting(), ...("error" in payloads ? { payloadsUnread: payloads.error } : {}), ...(log.refused ? { refused: log.refused } : {}) };
 }
