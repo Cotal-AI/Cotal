@@ -310,6 +310,30 @@ for (const denied of [false, true]) {
     event.errorStack === null && !JSON.stringify(r.sent).includes(marker) && !JSON.stringify(r.sent).includes(bytes), shown(r));
 }
 
+for (const [args, level] of [[[], "regular"], [["--json"], "regular"], [["--json"], "minimal"]] as const) {
+  const s = sandbox("fixture-private-version-root"), config = join(s.home, "fixture-private-version-config");
+  const manifest = join(config, "cotal", "extensions", "extensions.json");
+  const bytes = "{ fixture-private-version-inventory\n";
+  mkdirSync(dirname(manifest), { recursive: true, mode: 0o700 });
+  writeFileSync(manifest, bytes, { mode: 0o600 });
+  const r = await s.run(["version", ...args], { XDG_CONFIG_HOME: config, COTAL_TELEMETRY: level });
+  const events = r.sent.filter(row => row.event === "command"), [event] = events;
+  const report = r.envelope, warnings = report?.warnings as Body[] | undefined;
+  const local = args.length === 0
+    ? r.stdout.startsWith("cotal-ai ") && r.stderr.includes(manifest) && r.stderr.includes("corrupt extensions manifest")
+    : r.stderr === "" && report?.outcome === "partial" && report.completeness === "partial" &&
+      (report.error as Body | undefined)?.code === "OPERATION_PARTIAL" && warnings?.[0]?.code === "EXTENSIONS_UNREADABLE" &&
+      String(warnings[0].message).includes(manifest);
+  check(`version preserves its ${args.length ? "JSON" : "text"} partial report and inventory at ${level}`,
+    r.status === 4 && local && readFileSync(manifest, "utf8") === bytes,
+    { exit: r.status, local });
+  check(`version reports an incomplete extension inventory at ${level} without private details`,
+    events.length === 1 && event?.command === "version" && event.outcome === "error" && event.exitCode === 4 &&
+    !JSON.stringify(r.sent).includes("fixture-private-version-") && (level === "minimal" ? sameKeys(event, MINIMAL)
+      : event.errorCode === "OPERATION_PARTIAL" && event.errorMessage === "the installed extensions could not be listed" && event.errorStack === null),
+    { exit: r.status, events: events.length, outcome: event?.outcome, code: event?.errorCode, blank: event?.errorMessage === null });
+}
+
 // ---- regular: the first command of the day sends the install event, then its own ----
 {
   const s = sandbox();
