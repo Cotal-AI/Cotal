@@ -72,7 +72,7 @@ try {
     return reconciler;
   };
 
-  // 1. The owner's computer before the fold: the space registered through the OLD address, with the
+  // 1. A computer before the fold: the space registered through the OLD address, with the
   //    Manager's route retained on the old address (the daemon retains it before the first start).
   importAccountComputerSpace(account(OLD), row(OLD, "alpha"));
   saveCustody({ alpha: keyOf(OLD) });
@@ -100,7 +100,7 @@ try {
   importAccountComputerSpace(account(CURRENT), row(CURRENT, "stuck"));
   saveCustody({ stuck: keyOf(CURRENT) });
   check("the stuck state: folded registration, retained route on the old address", readMesh("stuck")?.catalogOwner === keyOf(CURRENT) && pinned("stuck")?.idpUrl === OLD, { owner: readMesh("stuck")?.catalogOwner, pin: pinned("stuck") });
-  check("the stuck state refuses renewal, as on the owner's computer", /changed remote manager-authority route/.test(await renews("stuck")), await renews("stuck"));
+  check("the stuck state refuses renewal, as a stuck computer does", /changed remote manager-authority route/.test(await renews("stuck")), await renews("stuck"));
   check("the hosted Manager's own renewal refuses too", /changed remote manager-authority route/.test(await managerRenews()), await managerRenews());
   await applyCurrent(["stuck"], undefined, 2);
   check("the next poll moves the retained route by itself", JSON.stringify(pinned("stuck")) === JSON.stringify(authority("https://cotal.cloud")), pinned("stuck"));
