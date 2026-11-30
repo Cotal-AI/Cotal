@@ -842,7 +842,9 @@ function managerScatterFailure(client: ControlClient, e: unknown, roster: boolea
   // reconcile uses a separate marked error and does not carry this cause.
   if (roster && e instanceof EpEnvelopeError && e.code === "failed-precondition" && e.cause instanceof TimeoutError)
     return { ok: false, error: error ?? e.message, code: e.code, preSubmitRefusal: true, targetRefusal: "TARGET_UNAVAILABLE" };
-  return { ok: false, error: error ?? "error", ...(code === undefined ? {} : { code }), ...(unanswered ? { unanswered } : {}), ...(freezing && noLiveInstances(e) ? { noLiveManager: true as const } : {}) };
+  // The roster's second freeze can also establish that the live registration set is empty.
+  const noLiveManager = (freezing || roster) && noLiveInstances(e);
+  return { ok: false, error: error ?? "error", ...(code === undefined ? {} : { code }), ...(unanswered ? { unanswered } : {}), ...(noLiveManager ? { noLiveManager: true as const } : {}) };
 }
 
 /** Resolve and read the class using the connection that holds this caller's permissions. */
