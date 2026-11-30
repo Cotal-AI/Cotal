@@ -35,6 +35,7 @@ export function nativeStub(scenario) {
         return state.appUpdate ?? { phase: "unconfigured" };
       }
       if (command === "app_update_receipt") return state.appReceipt;
+      if (command === "linux_package_format") return state.linuxPackage ?? null;
       if (command === "app_update_apply") {
         state.appApplies = [...(state.appApplies ?? []), { explicit: args.explicit }];
         return state.appUpdate ?? { phase: "unconfigured" };
@@ -49,6 +50,7 @@ export function nativeStub(scenario) {
       if (command === "set_connection_state") { state.nativeConnection = args; return null; }
       if (command === "open_browser") {
         state.browserOpens = (state.browserOpens ?? 0) + 1;
+        (state.openedUrls ??= []).push(args?.url);
         if (state.browserOpens === state.browserFailureAt) throw "The browser could not be opened.";
         return null;
       }
@@ -68,9 +70,16 @@ export function nativeStub(scenario) {
         return ok({ version: "0.156.0", machine: state.aboutMachine ?? "Davids-MacBook-Pro", platform: state.platform ?? "darwin", arch: state.arch ?? "arm64", memoryBytes: 36 * 1024 ** 3 });
       }
       if (request.op === "update-policy") { if (state.policyError) throw new Error("Preference unavailable"); if (request.auto !== undefined) state.autoUpdates = request.auto; return ok({ auto: state.autoUpdates !== false }); }
-      if (request.op === "update-release") return ok({ assets: state.missingAsset ? [] : [{ name: "Cotal_0.161.0_aarch64.dmg", url: "https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/Cotal_0.161.0_aarch64.dmg" }] });
+      // The bridge answers update-latest before it looks for the service, as bin/daemon/desktop.ts does.
+      if (request.op === "update-latest") {
+        state.linuxChecks = (state.linuxChecks ?? 0) + 1;
+        if (state.latestBridgeError) return fail("OPERATION_FAILED", state.latestBridgeError);
+        return ok(state.linuxFeedFailure ? { failure: state.linuxFeedFailure, checkedAt: Date.now() } : { version: state.linuxFeedVersion ?? "0.156.0", checkedAt: Date.now() });
+      }
+      if (request.op === "update-release") return ok({ assets: state.missingAsset ? [] : state.releaseAssets ?? [{ name: "Cotal_0.161.0_aarch64.dmg", url: "https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/Cotal_0.161.0_aarch64.dmg" }] });
       if (request.op === "update-settings") { state.update = { ...state.update, ...(request.auto !== undefined ? { automatic: request.auto } : {}), ...(request.notify !== undefined ? { notify: request.notify } : {}) }; return ok({ update: state.update }); }
-      if (request.op === "update-check") return ok({ update: state.update });
+      if (request.op === "update-check") state.serviceUpdateChecks = (state.serviceUpdateChecks ?? 0) + 1;
+      if (request.op === "update-check" && !(state.realUpdateCheckGate && (state.serviceStopped || !state.installed))) return ok({ update: state.update });
       if (request.op === "agent-apps") {
         state.appsRequests = [...(state.appsRequests ?? []), request.refresh === true];
         if (state.appsHold) await new Promise(() => {});
@@ -131,7 +140,7 @@ export function nativeStub(scenario) {
       }
       if (state.serviceStopped && request.op === "status") state.stoppedStatusChecks = (state.stoppedStatusChecks ?? 0) + 1;
       if (state.serviceStopped) return { v: 1, event: "result", ok: false, error: { code: "NOT_RUNNING", message: "The background service is installed but stopped. Choose Start service to start it.", detail: { installed: true, ...(state.stoppedByYou || state.explicitStop ? { stopped: "by-you" } : {}) } } };
-      if (!state.installed) return fail("NOT_RUNNING", "The daemon is not running. Install its background service first.");
+      if (!state.installed) return fail("NOT_RUNNING", "The background service is not running on this computer. Choose Start service to set it up and start it.");
       const statusPayload = () => ({ state: "ready", version: state.version ?? "0.156.0", managers: state.managers ?? (state.accountAction || state.readyAccountSpaces ? state.account.spaces.filter(row => row.desired).map(row => ({ ...manager(), space: row.space })) : state.connected ? [manager()] : []), ...(state.omitAgents ? {} : { agents: state.agents ?? [] }), ...(state.agentTerminal ? { agentTerminal: true } : {}), ...(state.update ? { update: state.update } : {}), ...(state.account && !state.signedOut ? { account: state.account } : {}), ...(state.signedOut ? { account: { mode: "signed-out", hostSupport: "unknown", spaces: [] } } : {}), ...(state.diskFull ? { diskFull: true } : {}), ...(state.generation ? { generation: state.generation } : {}), ...(state.recovery ? { recovery: state.recovery } : {}), ...state.statusFields, ...(!state.recovery && state.serviceOwner && state.appManagement === "other-copy" ? { recovery: { reason: "another-installation", owner: { kind: state.serviceOwner.kind } } } : {}) });
       if ((request.op === "status" || request.op === "status-watch") && state.offline) return fail(state.offlineCode ?? "UNREACHABLE", "The background service did not answer. Check the host connection before retrying.");
       if (request.op === "status") { state.statusRequests = (state.statusRequests ?? 0) + 1; if (state.missingAfterSignIn && state.signedIn && state.statusRequests > 1) state.installed = false; return ok(statusPayload()); }
@@ -769,6 +778,178 @@ export const scenarios = [
     expect: async page => { assert.deepEqual(await page.evaluate(() => window.__renderState.appChecks), [{ manual: false }, { manual: true }]); },
   })),
 
+  // #11267: on Linux the app has no built-in updater, so Check now reads the release feed itself.
+  // realUpdateCheckGate makes the service's update-check refuse while the service is stopped, as the real
+  // bridge does (bin/daemon/desktop.ts answers update-check only after queryDaemon succeeds), so these
+  // cells also prove the check never goes to the service.
+  ...[["deb", "Cotal_0.161.0_amd64.deb"], ["rpm", "Cotal-0.161.0-1.x86_64.rpm"]].map(([linuxPackage, file]) => ({
+    name: `linux-check-now-service-stopped-${linuxPackage}`,
+    state: { installed: true, signedIn: true, connected: true, serviceStopped: true, explicitStop: true, realUpdateCheckGate: true, platform: "linux", arch: "x64", update: undefined,
+      linuxFeedVersion: "0.161.0", linuxPackage, releaseAssets: ["Cotal_0.161.0_amd64.deb", "Cotal-0.161.0-1.x86_64.rpm"].map(name => ({ name, url: `https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/${name}` })) },
+    act: async page => { await page.click("#view-settings"); await page.click("#check-updates"); },
+    expect: async page => {
+      await page.waitForFunction(() => !document.querySelector("#check-updates").disabled);
+      const read = id => page.locator(id).textContent();
+      assert.equal(await read("#settings-update-summary"), "Version 0.161.0 is available.");
+      assert.match(await read("#settings-last-check"), /^Last checked /);
+      assert.equal(await read("#settings-message"), "");
+      await page.waitForFunction(() => document.querySelector("#settings-download").textContent === "Download update");
+      assert.equal(await page.locator("#settings-download-row").isVisible(), true);
+      assert.equal(await page.locator("#settings-download-copy").isVisible(), false, "a known format needs no reason beside the button");
+      const state = await page.evaluate(() => window.__renderState);
+      assert.equal(state.linuxChecks, 1);
+      assert.equal(state.serviceUpdateChecks ?? 0, 0, "Check now never asks the stopped service");
+      assert.equal((state.appChecks ?? []).some(check => check.manual), false, "Linux has no built-in updater to ask");
+      // The stopped service is said in plain words in Settings, with the one button that starts it.
+      assert.equal(await read("#settings-service-copy"), "The background service is stopped, so agents can't run on this computer.");
+      assert.equal(await read("#settings-service-fix"), "Start service");
+      assert.doesNotMatch(await page.locator("#settings-panel").innerText(), /daemon/i);
+      await page.click("#settings-download");
+      await page.waitForFunction(() => window.__renderState.browserOpens === 1);
+      assert.equal(await read("#settings-last-check"), "Install the downloaded version, then reopen Cotal.");
+      assert.equal(await page.evaluate(() => window.__renderState.openedUrls?.at(-1)), `https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/${file}`);
+      await page.click("#settings-service-fix");
+      await page.waitForFunction(() => window.__renderState.powerRequests?.some(body => body.op === "start"));
+      assert.equal(await page.locator("#connection-view").isVisible(), true, "the start runs where its progress is shown");
+    },
+  })),
+  { name: "linux-check-now-feed-unreachable", state: { installed: true, signedIn: true, connected: true, serviceStopped: true, realUpdateCheckGate: true, platform: "linux", arch: "x64", update: undefined,
+      linuxFeedFailure: "Cotal could not reach the release feed. Check this computer's internet connection, then check again." },
+    act: async page => { await page.click("#view-settings"); await page.click("#check-updates"); },
+    expect: async page => {
+      await page.waitForFunction(() => !document.querySelector("#check-updates").disabled);
+      const read = id => page.locator(id).textContent();
+      // The failure sits in the Updates row next to Check now, and the last-check line moves off "Not checked yet".
+      assert.equal(await read("#settings-update-summary"), "The update check failed.");
+      assert.equal(await read("#settings-last-check"), "Cotal could not reach the release feed. Check this computer's internet connection, then check again.");
+      assert.equal(await page.locator("#settings-download-row").isVisible(), false);
+      assert.equal(await page.evaluate(() => window.__renderState.serviceUpdateChecks ?? 0), 0);
+    } },
+  // The bridge itself can't answer: still a failed check in the Updates row, never only at the bottom of the page.
+  { name: "linux-check-now-bridge-fails", state: { installed: true, signedIn: true, connected: true, platform: "linux", arch: "x64", update: undefined,
+      latestBridgeError: "The operation could not be completed, and no success is assumed. Settings shows the background service log." },
+    act: async page => { await page.click("#view-settings"); await page.click("#check-updates"); },
+    expect: async page => {
+      await page.waitForFunction(() => !document.querySelector("#check-updates").disabled);
+      const read = id => page.locator(id).textContent();
+      assert.equal(await read("#settings-update-summary"), "The update check failed.");
+      assert.equal(await read("#settings-last-check"), "Cotal could not check for updates. The operation could not be completed, and no success is assumed. Settings shows the background service log.");
+      assert.equal(await page.locator("#settings-download-row").isVisible(), false);
+    } },
+  // A service the system stopped (not you) is NOT_RUNNING: Settings says so and its one button starts it.
+  { name: "linux-settings-service-not-running", state: { installed: true, signedIn: true, connected: true, serviceStopped: true, platform: "linux", arch: "x64", update: undefined },
+    act: async page => { await page.click("#view-settings"); },
+    expect: async page => {
+      await page.waitForFunction(() => !document.querySelector("#settings-service-row").hidden);
+      const read = id => page.locator(id).textContent();
+      const copy = await read("#settings-service-copy");
+      assert.equal(copy, "The background service is not running, so agents can't run on this computer.");
+      assert.equal(await read("#settings-service-fix"), await read("#recover"), "the same one button the main window offers");
+      assert.doesNotMatch(await page.locator("#settings-panel").innerText(), /daemon/i);
+      await page.click("#settings-service-fix");
+      await page.waitForFunction(() => (window.__renderState.powerRequests ?? []).length > 0 || (window.__renderState.installRequests ?? 0) > 0);
+      assert.equal(await page.locator("#connection-view").isVisible(), true);
+    } },
+  // Linux with the service running, before any Check now: the banner, its Download target and the Settings row
+  // all come from the service's result, and Download names this copy's own package from the first render.
+  ...[["deb", "Cotal_0.161.0_amd64.deb"], ["rpm", "Cotal-0.161.0-1.x86_64.rpm"]].map(([linuxPackage, file]) => ({
+    name: `linux-service-running-${linuxPackage}`,
+    state: { installed: true, signedIn: true, connected: true, platform: "linux", arch: "x64", update, linuxPackage,
+      releaseAssets: ["Cotal_0.161.0_amd64.deb", "Cotal-0.161.0-1.x86_64.rpm"].map(name => ({ name, url: `https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/${name}` })) },
+    expect: async page => {
+      const read = id => page.locator(id).textContent();
+      assert.equal(await read("#update-banner-copy"), "Cotal 0.161.0 is available.");
+      await page.waitForFunction(() => document.querySelector("#update-download").textContent === "Download update");
+      await page.click("#update-download");
+      await page.waitForFunction(() => window.__renderState.browserOpens === 1);
+      assert.equal(await page.evaluate(() => window.__renderState.openedUrls.at(-1)), `https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/${file}`);
+      await page.click("#view-settings");
+      assert.equal(await read("#settings-update-summary"), "Version 0.161.0 is available.");
+      assert.equal(await read("#settings-last-check"), "Install the downloaded version, then reopen Cotal.");
+      assert.equal(await page.evaluate(() => window.__renderState.linuxChecks ?? 0), 0, "nothing is read until Check now");
+    },
+  })),
+  // With the service running, the newer of the two checks wins: the app's own feed read from Check now, or the
+  // service's own check. A later service result replaces an earlier Check now, and a failed Check now does not
+  // hide a version the service has already found.
+  { name: "linux-service-newer-after-check-now", state: { installed: true, signedIn: true, connected: true, platform: "linux", arch: "x64", linuxPackage: "deb",
+      update: { ...update, lastCheck: new Date(Date.now() - 3_600_000).toISOString() }, linuxFeedVersion: "0.161.0",
+      releaseAssets: ["0.161.0", "0.162.0"].map(v => ({ name: `Cotal_${v}_amd64.deb`, url: `https://github.com/Cotal-AI/Cotal/releases/download/v${v}/Cotal_${v}_amd64.deb` })) },
+    act: async page => { await page.click("#view-settings"); await page.click("#check-updates"); },
+    expect: async page => {
+      const read = id => page.locator(id).textContent();
+      await page.waitForFunction(() => window.__renderState.linuxChecks === 1 && !document.querySelector("#check-updates").disabled);
+      assert.equal(await read("#settings-update-summary"), "Version 0.161.0 is available.");
+      // The service's next check, an hour after the feed read, finds 0.162.0.
+      await page.evaluate(() => {
+        const state = window.__renderState;
+        state.update = { ...state.update, latest: "0.162.0", lastCheck: new Date(Date.now() + 3_600_000).toISOString() };
+        state.releaseAssets = state.releaseAssets.filter(asset => asset.name.includes("0.162.0"));
+        window.__pushStatus();
+      });
+      await page.waitForFunction(() => document.querySelector("#settings-update-summary").textContent === "Version 0.162.0 is available.");
+      assert.match(await read("#settings-last-check"), /^Last checked /);
+      await page.waitForFunction(() => document.querySelector("#settings-download").textContent === "Download update");
+      await page.click("#settings-download");
+      await page.waitForFunction(() => window.__renderState.browserOpens === 1);
+      assert.equal(await page.evaluate(() => window.__renderState.openedUrls.at(-1)), "https://github.com/Cotal-AI/Cotal/releases/download/v0.162.0/Cotal_0.162.0_amd64.deb");
+      await page.click("#view-connection");
+      assert.equal(await read("#update-banner-copy"), "Cotal 0.162.0 is available.");
+      assert.equal(await page.evaluate(() => window.__renderState.trayUpdate), "0.162.0");
+    } },
+  { name: "linux-check-now-fails-keeps-service-version", state: { installed: true, signedIn: true, connected: true, platform: "linux", arch: "x64", linuxPackage: "deb", update,
+      linuxFeedFailure: "Cotal could not reach the release feed. Check this computer's internet connection, then check again.",
+      releaseAssets: [{ name: "Cotal_0.161.0_amd64.deb", url: "https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/Cotal_0.161.0_amd64.deb" }] },
+    act: async page => { await page.click("#view-settings"); await page.click("#check-updates"); },
+    expect: async page => {
+      const read = id => page.locator(id).textContent();
+      await page.waitForFunction(() => window.__renderState.linuxChecks === 1 && !document.querySelector("#check-updates").disabled);
+      // The failure is said beside Check now, and the version the service already found stays offered.
+      assert.equal(await read("#settings-update-summary"), "Version 0.161.0 is available.");
+      assert.equal(await read("#settings-last-check"), "Cotal could not reach the release feed. Check this computer's internet connection, then check again.");
+      await page.waitForFunction(() => document.querySelector("#settings-download").textContent === "Download update");
+      assert.equal(await page.locator("#settings-download-row").isVisible(), true);
+      await page.click("#view-connection");
+      assert.equal(await read("#update-banner-copy"), "Cotal 0.161.0 is available.");
+      assert.equal(await page.evaluate(() => window.__renderState.trayUpdate), "0.161.0");
+    } },
+  // A Check now newer than the service's last check still wins over it, including when the feed is behind.
+  { name: "linux-check-now-newer-than-service", state: { installed: true, signedIn: true, connected: true, platform: "linux", arch: "x64", linuxPackage: "deb",
+      update: { ...update, lastCheck: new Date(Date.now() - 3_600_000).toISOString() }, linuxFeedVersion: "0.156.0" },
+    act: async page => { await page.click("#view-settings"); await page.click("#check-updates"); },
+    expect: async page => {
+      await page.waitForFunction(() => window.__renderState.linuxChecks === 1 && !document.querySelector("#check-updates").disabled);
+      assert.equal(await page.locator("#settings-update-summary").textContent(), "You are up to date.");
+      await page.evaluate(() => window.__pushStatus());
+      await page.waitForTimeout(300);
+      assert.equal(await page.locator("#settings-update-summary").textContent(), "You are up to date.", "an older service check does not come back");
+      assert.equal(await page.locator("#settings-download-row").isVisible(), false);
+    } },
+  { name: "linux-service-running-settings", state: { installed: true, signedIn: true, connected: true, platform: "linux", arch: "x64", update, linuxPackage: "deb" },
+    act: page => page.click("#view-settings"),
+    expect: async page => {
+      const read = id => page.locator(id).textContent();
+      // The service's result and its last check, not "Not checked yet".
+      assert.equal(await read("#settings-update-summary"), "Version 0.161.0 is available.");
+      assert.match(await read("#settings-last-check"), /^Last checked /);
+      assert.notEqual(await read("#settings-last-check"), "Not checked yet");
+    } },
+  // A copy whose package carries no format marker (an AppImage, a build folder) is never offered a guessed file.
+  { name: "linux-check-now-format-unknown", state: { installed: true, signedIn: true, connected: true, serviceStopped: true, realUpdateCheckGate: true, platform: "linux", arch: "x64", update: undefined,
+      linuxFeedVersion: "0.161.0", releaseAssets: ["Cotal_0.161.0_amd64.deb", "Cotal-0.161.0-1.x86_64.rpm"].map(name => ({ name, url: `https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/${name}` })) },
+    act: async page => { await page.click("#view-settings"); await page.click("#check-updates"); },
+    expect: async page => {
+      await page.waitForFunction(() => !document.querySelector("#check-updates").disabled && document.querySelector("#settings-download").textContent !== "Checking release…");
+      const read = id => page.locator(id).textContent();
+      assert.equal(await read("#settings-update-summary"), "Version 0.161.0 is available.");
+      assert.equal(await read("#settings-download"), "Open release page");
+      assert.equal(await read("#settings-download-copy"), "Cotal couldn't tell how it was installed, so the release page lists every download.");
+      assert.equal(await page.locator("#settings-download-copy").isVisible(), true, "the reason is shown, not only in the DOM");
+      await page.click("#settings-download");
+      await page.waitForFunction(() => window.__renderState.browserOpens === 1);
+      assert.equal(await page.evaluate(() => window.__renderState.openedUrls.at(-1)), "https://github.com/Cotal-AI/Cotal/releases/tag/v0.161.0");
+      assert.equal(await read("#settings-last-check"), "Cotal couldn't tell how it was installed, so it opened the release page. Choose the .deb or .rpm there.");
+    } },
   { name: "app-updater-unreadable-preference", state: { installed: true, signedIn: true, connected: true, policyError: true,
       appUpdate: { phase: "available", version: "0.161.0" } },
     act: page => page.getByRole("tab", { name: "Settings" }).click(),

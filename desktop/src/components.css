@@ -111,7 +111,8 @@ details pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
 .settings-row > div, .settings-row > p { min-width: 0; }
 .settings-row p, .preferences p { margin: 0; overflow-wrap: anywhere; }
 .settings-row > button { flex-shrink: 0; max-width: 44%; }
-#settings-download-copy, #settings-message:empty, #account-confirm-spaces:empty, #account-outcome:empty { display: none; }
+#settings-download-copy:not([data-reason]), #settings-message:empty, #account-confirm-spaces:empty, #account-outcome:empty { display: none; }
+#settings-download-copy[data-reason] { flex: 1; color: var(--dim); font-size: 12px; }
 #settings-message { margin-top: 8px; }
 .account-actions { display: flex; flex-wrap: wrap; gap: 4px; }
 .account-confirmation, #account-outcome-back { margin-top: 8px; }
