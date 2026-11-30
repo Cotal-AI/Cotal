@@ -80,14 +80,15 @@ function names(mask: number): string {
 
 /** The rights untrusted accounts hold on one entry, from its explicit and inherited ACEs. A deny
  *  ACE is not credited: a broader allow for a group the account is also in, or a later ACE order,
- *  can still grant the right, and proving otherwise needs the account's tokens. */
-function untrustedRights(security: WindowsSecurity, self: string, rights: number): { sid: string; mask: number } | undefined {
+ *  can still grant the right, and proving otherwise needs the account's tokens. An ACE type this
+ *  check does not understand (object, callback, conditional) is reported as `unknown`. */
+function untrustedRights(security: WindowsSecurity, self: string, rights: number): { sid: string; mask: number; unknown?: true } | undefined {
   if (security.dacl === null) return { sid: "everyone (no access list)", mask: rights };
   for (const ace of security.dacl) {
     if (ace.flags & INHERIT_ONLY) continue;
     if (ace.sid === CREATOR_OWNER) continue;
     if (ace.type === DENIED) continue;
-    if (ace.type !== ALLOWED) return { sid: ace.sid, mask: rights };
+    if (ace.type !== ALLOWED) return { sid: ace.sid, mask: rights, unknown: true };
     if (trusted(ace.sid, self)) continue;
     const granted = mapGeneric(ace.mask) & rights;
     if (granted) return { sid: ace.sid, mask: granted };
@@ -97,19 +98,39 @@ function untrustedRights(security: WindowsSecurity, self: string, rights: number
 
 /** Why another account could write or replace `path`, or undefined when it could not. `chain` is
  *  the entry first and then every folder above it up to the root, each read with
- *  {@link WindowsSecurity}. `self` is this account's SID. */
+ *  {@link WindowsSecurity}. `self` is this account's SID.
+ *
+ *  What it covers: another local account, or a group such as Users or Everyone, holding a right that
+ *  writes the entry (write, append, attributes, EA, DELETE, WRITE_DAC, WRITE_OWNER), or one that
+ *  replaces it from above (DELETE, WRITE_DAC or WRITE_OWNER on any ancestor, DELETE_CHILD on any
+ *  element's parent). A foreign owner, a missing access list, an access entry it does not understand
+ *  and any reparse point are gaps too.
+ *
+ *  What it does not cover:
+ *  - Administrators, SYSTEM and TrustedInstaller, which are trusted.
+ *  - A process of this same account at lower integrity. The mandatory label is not read, so an
+ *    entry under `AppData\LocalLow`, or one labelled Low, reads clean.
+ *  - The children of a directory entry, which are not read. A caller that trusts files inside a
+ *    folder checks each of them.
+ *  - A network share or mapped drive. The server's descriptor is judged as if local, so the server's
+ *    own administrators and SYSTEM are trusted, and share permissions are not seen.
+ *  - Every reparse tag is refused, not only links. That includes WOF/CompactOS-compressed files,
+ *    OneDrive placeholders, dedup files, and app-execution aliases such as WinGet `Links` and Store
+ *    `WindowsApps` entries, so those always report a gap. */
 export function windowsWriterGap(chain: readonly { path: string; security: WindowsSecurity }[], self: string): { path: string; reason: string } | undefined {
   if (!chain.length) return { path: "", reason: "could not be read" };
   for (const [index, { path, security }] of chain.entries()) {
     const entry = index === 0;
-    if (security.reparse) return { path, reason: "is a link or junction" };
+    if (security.reparse) return { path, reason: "is a link, junction or other reparse point" };
     if (!trusted(security.owner, self)) return { path, reason: "is owned by another account" };
     const own = untrustedRights(security, self, entry ? ENTRY_RIGHTS : ANCESTOR_RIGHTS);
+    if (own?.unknown) return { path, reason: "has an access entry this check does not understand" };
     if (own) return { path, reason: `lets another account ${names(own.mask)}` };
     // The folder above can let an account delete this entry and put another in its place.
     const above = chain[index + 1];
     if (above) {
       const child = untrustedRights(above.security, self, FILE_DELETE_CHILD);
+      if (child?.unknown) return { path: above.path, reason: "has an access entry this check does not understand" };
       if (child) return { path: above.path, reason: "lets another account delete its contents" };
     }
   }

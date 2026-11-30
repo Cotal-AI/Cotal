@@ -1,14 +1,16 @@
-/** The Windows writer rule on its own, with recorded access lists, so it runs on every platform. The
- *  native reader that supplies these lists runs only on Windows and has its own cells there. */
+/** The Windows writer rule on its own, with made-up access lists, so it runs on every platform. The
+ *  fixtures follow Windows' documented defaults but were written by hand, not recorded from a
+ *  machine; the real-ACL cells are win32-writer-native.smoke.ts, which runs only on Windows. */
 import { strict as assert } from "node:assert";
 import { mapGeneric, windowsWriterGap, type WindowsAce, type WindowsSecurity } from "../src/windows-writer-gap.js";
-import { localWriterGapWin32 } from "../src/windows-writer-check.js";
+import { writerGapThrough } from "../src/windows-writer-check.js";
 
 const SELF = "S-1-5-21-1-2-3-1001";
 const OTHER = "S-1-5-21-1-2-3-1002";
 const SYSTEM = "S-1-5-18";
 const ADMINS = "S-1-5-32-544";
 const USERS = "S-1-5-32-545";
+const EVERYONE = "S-1-1-0";
 const AUTH_USERS = "S-1-5-11";
 const CREATOR_OWNER = "S-1-3-0";
 const TRUSTED_INSTALLER = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
@@ -42,7 +44,7 @@ const root = dir(TRUSTED_INSTALLER, [
   allow(ADMINS, FULL), allow(SYSTEM, FULL), allow(USERS, READ_EXECUTE),
   allow(AUTH_USERS, ADD_SUBDIR), allow(AUTH_USERS, MODIFY, CI_OI | INHERIT_ONLY), allow(CREATOR_OWNER, FULL, CI_OI | INHERIT_ONLY),
 ]);
-const users = dir(SYSTEM, [allow(SYSTEM, FULL, CI_OI), allow(ADMINS, FULL, CI_OI), allow(USERS, READ_EXECUTE, CI_OI)]);
+const users = dir(SYSTEM, [allow(SYSTEM, FULL, CI_OI), allow(ADMINS, FULL, CI_OI), allow(USERS, READ_EXECUTE, CI_OI), allow(EVERYONE, READ_EXECUTE)]);
 const profile = dir(SELF, [allow(SYSTEM, FULL, CI_OI), allow(ADMINS, FULL, CI_OI), allow(SELF, FULL, CI_OI)]);
 const inherited = (owner = SELF) => dir(owner, [allow(SYSTEM, FULL, CI_OI | INHERITED), allow(ADMINS, FULL, CI_OI | INHERITED), allow(SELF, FULL, CI_OI | INHERITED)]);
 const chain = (entry: WindowsSecurity, ...above: WindowsSecurity[]) => [
@@ -105,7 +107,7 @@ check(windowsWriterGap(chain(file(SELF, null), ...defaults()), SELF), "W9 an ent
 {
   const above = defaults();
   above[1] = dir(SELF, [allow(SELF, FULL)], true);
-  check(windowsWriterGap(chain(inherited(), ...above), SELF)?.reason === "is a link or junction", "W9 a junction above the entry is a gap");
+  check(windowsWriterGap(chain(inherited(), ...above), SELF)?.reason === "is a link, junction or other reparse point", "W9 a junction above the entry is a gap");
 }
 
 // W10: a deny ACE does not cancel an allow: group membership can still grant the right.
@@ -114,16 +116,36 @@ check(windowsWriterGap(chain(file(SELF, [deny(OTHER, MODIFY), allow(USERS, MODIF
 // W11: an empty chain fails closed.
 check(windowsWriterGap([], SELF), "W11 nothing read is a gap");
 
-// W12: the wrapper reads the entry and then every folder above it, in order, up to the root.
+// W12: the walk reads the entry and then every folder above it, in order, up to the root.
 {
   const read: string[] = [];
-  const gap = localWriterGapWin32("/a/b/c", (path) => { read.push(path); return path === "/a/b/c" ? file(SELF, [allow(SELF, FULL)]) : inherited(); }, SELF);
-  check(gap === undefined && read.join(",") === "/a/b/c,/a/b,/a,/", "W12 the wrapper reads the entry, then each ancestor up to the root");
+  const gap = writerGapThrough("/a/b/c", (path) => { read.push(path); return path === "/a/b/c" ? file(SELF, [allow(SELF, FULL)]) : inherited(); }, () => SELF);
+  check(gap === undefined && read.join(",") === "/a/b/c,/a/b,/a,/", "W12 the walk reads the entry, then each ancestor up to the root");
 }
-// W13: an entry or ancestor that cannot be read is a gap at that path, not a pass.
+// W13: an entry or ancestor that cannot be read is a gap at that path, not a pass, and so is an
+// account that cannot be read.
 {
-  const gap = localWriterGapWin32("/a/b/c", (path) => { if (path === "/a") throw new Error("denied"); return inherited(); }, SELF);
+  const gap = writerGapThrough("/a/b/c", (path) => { if (path === "/a") throw new Error("denied"); return inherited(); }, () => SELF);
   check(gap?.path === "/a" && gap.reason === "could not be read", "W13 an unreadable ancestor is a gap at that ancestor");
+  const noSelf = writerGapThrough("/a", () => inherited(), () => { throw new Error("no token"); });
+  check(noSelf?.reason === "could not read this account", "W13 an unreadable account is a gap");
 }
+
+// W14: an empty access list grants no one anything, and only the owner keeps its implicit rights,
+// so an owned entry with an empty list is not a gap. A missing list (W9) is the opposite.
+check(windowsWriterGap(chain(file(SELF, []), ...defaults()), SELF) === undefined, "W14 an owned entry with an empty access list has no gap");
+check(windowsWriterGap(chain(file(OTHER, []), ...defaults()), SELF)?.reason === "is owned by another account", "W14 an empty access list does not excuse a foreign owner");
+
+// W15: an access entry of a type this check does not understand (here 9, a callback allow) is a gap
+// with its own reason, on the entry and on the parent; an inherit-only one does not apply.
+const unknown = (flags = 0): WindowsAce => ({ sid: "", type: 9, mask: 0, flags });
+check(windowsWriterGap(chain(file(SELF, [allow(SELF, FULL), unknown()]), ...defaults()), SELF)?.reason === "has an access entry this check does not understand", "W15 an unknown access entry on the entry is a gap with its own reason");
+{
+  const above = defaults();
+  above[0] = dir(SELF, [allow(SELF, FULL), unknown()]);
+  const gap = windowsWriterGap(chain(inherited(), ...above), SELF);
+  check(gap?.path === "ancestor-0" && gap.reason === "has an access entry this check does not understand", "W15 an unknown access entry on the parent is a gap there with its own reason");
+}
+check(windowsWriterGap(chain(file(SELF, [allow(SELF, FULL), unknown(CI_OI | INHERIT_ONLY)]), ...defaults()), SELF) === undefined, "W15 an inherit-only unknown access entry does not apply to the entry");
 
 console.log(`windows-writer-gap: ${checks} checks passed`);

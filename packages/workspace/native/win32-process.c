@@ -667,6 +667,9 @@ static napi_value security_info(napi_env env, napi_callback_info info) {
   CloseHandle(handle);
   if (status != ERROR_SUCCESS) { SetLastError(status); return fail(env, "GetSecurityInfo"); }
   napi_value result = NULL, list = NULL, value = NULL;
+  // Every failure below throws: either a Windows error, or a Node-API error if one is pending, never
+  // a silent undefined that a caller could mistake for an answer.
+  const char *failed = NULL;
   int ok = napi_create_object(env, &result) == napi_ok;
   napi_value owner_text = ok ? sid_string(env, owner) : NULL;
   ok = ok && owner_text != NULL && napi_set_named_property(env, result, "owner", owner_text) == napi_ok;
@@ -677,13 +680,17 @@ static napi_value security_info(napi_env env, napi_callback_info info) {
     ok = napi_create_array_with_length(env, dacl->AceCount, &list) == napi_ok;
     for (DWORD i = 0; ok && i < dacl->AceCount; i++) {
       ACE_HEADER *header = NULL;
-      if (!GetAce(dacl, i, (LPVOID *)&header)) { ok = 0; break; }
+      if (!GetAce(dacl, i, (LPVOID *)&header)) { ok = 0; failed = "GetAce"; break; }
       napi_value ace = NULL;
       ok = napi_create_object(env, &ace) == napi_ok && set_number(env, ace, "type", header->AceType) && set_number(env, ace, "flags", header->AceFlags);
       // Allowed and denied ACEs share one layout; any other type reports no SID and the rule refuses it.
       if (ok && (header->AceType == ACCESS_ALLOWED_ACE_TYPE || header->AceType == ACCESS_DENIED_ACE_TYPE)) {
         ACCESS_ALLOWED_ACE *simple = (ACCESS_ALLOWED_ACE *)header;
-        napi_value sid = sid_string(env, (PSID)&simple->SidStart);
+        PSID ace_sid = (PSID)&simple->SidStart;
+        // The SID must fit inside the ACE it claims to be part of.
+        DWORD fixed = (DWORD)(sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD));
+        if (header->AceSize < fixed + 8 || !IsValidSid(ace_sid) || fixed + GetLengthSid(ace_sid) > header->AceSize) { ok = 0; failed = "a malformed access entry"; SetLastError(ERROR_INVALID_ACL); break; }
+        napi_value sid = sid_string(env, ace_sid);
         ok = sid != NULL && napi_set_named_property(env, ace, "sid", sid) == napi_ok && set_number(env, ace, "mask", (double)simple->Mask);
       } else if (ok) {
         napi_value empty = NULL;
@@ -693,8 +700,14 @@ static napi_value security_info(napi_env env, napi_callback_info info) {
     }
     ok = ok && napi_set_named_property(env, result, "dacl", list) == napi_ok;
   }
+  DWORD code = GetLastError();
   LocalFree(descriptor);
-  return ok ? result : NULL;
+  if (ok) return result;
+  SetLastError(code);
+  if (failed != NULL) return fail(env, failed);
+  bool pending = false;
+  if (napi_is_exception_pending(env, &pending) == napi_ok && pending) return NULL;
+  return refuse(env, "securityInfo could not build its answer");
 }
 
 NAPI_MODULE_INIT() {

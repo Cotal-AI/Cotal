@@ -71,7 +71,7 @@ try {
   const junction = join(root, "junction");
   symlinkSync(target.folder, junction, "junction");
   const n7 = localWriterGapWin32(join(junction, "bin", "agent.exe"));
-  check("N7 a junction above the entry is a gap at the junction", n7?.path === junction && n7.reason === "is a link or junction", n7);
+  check("N7 a junction above the entry is a gap at the junction", n7?.path === junction && n7.reason === "is a link, junction or other reparse point", n7);
 
   // N8: a missing entry cannot be read, so it is a gap, not a pass.
   const missing = join(root, "missing", "agent.exe");
