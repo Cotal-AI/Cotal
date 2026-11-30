@@ -174,13 +174,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
 
   const controller = new AbortController(); // aborted when teardown begins
   // The session's mode, served when the launch installed the cotal agents (options2.ts).
-  const modes = process.env.COTAL_OPENCODE_MODES === "1"
-    ? opencodeOptions({
-        api: <T>(path: string, init?: RequestInit, timeoutMs?: number) => opencodeApi<T>(path, init, timeoutMs),
-        ensureSession: () => ensureSession(),
-        session: () => sessionID,
-      })
-    : undefined;
+  const modes = process.env.COTAL_OPENCODE_MODES === "1" ? opencodeOptions({ api: opencodeApi, ensureSession, session: () => sessionID }) : undefined;
   const commands = opencode2Commands({
     api: <T>(path: string, init?: RequestInit, timeoutMs?: number) => opencodeApi<T>(path, init, timeoutMs),
     ensureSession: () => ensureSession(),
