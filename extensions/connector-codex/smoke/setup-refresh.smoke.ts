@@ -160,7 +160,7 @@ function checkNodeAliases(root: string): void {
   process.stdout.write(connectorArgv()[0]);`;
   const run = (executable: string, path: string, installer = false) => {
     const result = spawnSync(executable, ["--input-type=module", "-e", source], {
-      env: { ...process.env, PATH: path, COTAL_LAUNCHER: installer ? "1" : "0", npm_config_prefix: join(root, "installer") },
+      env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), PATH: path, COTAL_LAUNCHER: installer ? "1" : "0", npm_config_prefix: join(root, "installer") },
       encoding: "utf8", timeout: 10_000,
     });
     assert.equal(result.status, 0, result.stderr);
