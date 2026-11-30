@@ -14,7 +14,15 @@ if (process.platform !== "linux") skipSuite("daemon receipt without runtime: Lin
 const repo = join(dirname(fileURLToPath(import.meta.url)), "../..");
 const root = realpathSync(mkdtempSync(join(tmpdir(), "dnr-")));
 const version = JSON.parse(readFileSync(join(repo, "bin/package.json"), "utf8")).version as string;
-const registry = createServer((_request, response) => response.end(JSON.stringify({ name: "cotal-ai", "dist-tags": { latest: version }, versions: { [version]: { name: "cotal-ai", version } } })));
+const reconciliationHeading = /^Built-in connectors and extensions$/m;
+// Serve version discovery only. npm must not receive Cotal metadata for a connector dependency.
+const registry = createServer((request, response) => {
+  if (request.url !== "/cotal-ai") {
+    response.writeHead(404).end();
+    return;
+  }
+  response.end(JSON.stringify({ name: "cotal-ai", "dist-tags": { latest: version }, versions: { [version]: { name: "cotal-ai", version } } }));
+});
 await new Promise<void>(resolve => registry.listen(0, "127.0.0.1", resolve));
 try {
   for (const kind of ["present", "dangling", "absent", "runtime", "unsafe-runtime"] as const) {
@@ -95,7 +103,8 @@ console.log(${JSON.stringify(`XDG_CONFIG_HOME=${join(directory, "config")}`)});\
     } else {
       assert.equal(code, 0, output);
       assert.match(output, /Update:\s+no newer latest tag/);
-      assert.doesNotMatch(output, /installed daemon preflight|^Built-in connectors$|wrote operator-global seed store payload/m);
+      assert.doesNotMatch(output, reconciliationHeading);
+      assert.doesNotMatch(output, /installed daemon preflight|wrote operator-global seed store payload/);
       assert.equal(existsSync(join(directory, "config/cotal/seed")), false, output);
       assert.equal(existsSync(join(directory, "config/cotal/extensions")), false, output);
     }
@@ -180,10 +189,15 @@ syncBuiltinESMExports();\n`);
     assert.notEqual(code, null, `${kind} ${relative}: ${output}`);
     assert.doesNotMatch(output, /Built-in connectors are set up by the first command/);
     if (kind === "read-error") assert.match(output, /fixture: deciding path is unreadable/);
-    if (["automatic-seeding-disabled", "claude-plugin-record", "claude-user-mcp", "claude-desktop-mcp", "codex-plugin-cache"].includes(kind))
-      assert.match(output, /^Built-in connectors$/m, `${kind}: ${output}`);
+    if (["daemon-lock", "automatic-seeding-disabled", "claude-plugin-record", "claude-user-mcp", "claude-desktop-mcp", "codex-plugin-cache"].includes(kind)) {
+      assert.match(output, reconciliationHeading, `${kind}: ${output}`);
+    }
+    if (kind === "daemon-lock") {
+      assert.equal(code, 1, output);
+      assert.match(output, /extension set npm install failed:.*\bE404\b.*@1jehuang\/jcode-sdk@/s);
+    }
     assert.match(output, target.length ? /running manager continuity check|installed connector reconciliation admission/i
-      : /^Built-in connectors$|extensions manifest|extension mutation lock|daemon lifetime/im, `${kind} ${relative}: ${output}`);
+      : /^Built-in connectors and extensions$|extensions manifest|extension mutation lock|daemon lifetime/im, `${kind} ${relative}: ${output}`);
     console.log(`PASS real update bootstrap guard: ${kind} ${relative}`);
   }
 }

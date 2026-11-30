@@ -137,7 +137,7 @@ async function app(options: { logoutError?: Frame["error"] | ((r: Request & Reco
           wasStopped ? { step: "service-running", outcome: "fix", found: "The background service is not running.", changed: "The background service was started." } : { step: "service-running", outcome: "ok", found: "The background service is running." },
         ] });
       }
-      if (!installed) return { v: 1, event: "result", ok: false, error: { code: "NOT_RUNNING", message: "The daemon is not running. Install its background service first." } } satisfies Frame;
+      if (!installed) return { v: 1, event: "result", ok: false, error: { code: "NOT_RUNNING", message: "The background service is not running on this computer. Choose Start service to set it up and start it." } } satisfies Frame;
       if (r.op === "logout") {
         if (options.logoutError) {
           const out = typeof options.logoutError === "function" ? options.logoutError(r) : options.logoutError;

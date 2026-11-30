@@ -10,6 +10,7 @@ import { foldManagerAuthorityRoute, knownMachineAccounts } from "@cotal-ai/auth"
 import { checkHostingPrerequisite, ensureHostedManager } from "./hosting.js";
 import { managerStartFailure, ManagerStartupError, managerStartupCode, type ManagerStartFailureCode } from "./manager-start-failure.js";
 import { daemonManagerRoot } from "./manager-root.js";
+import { closedProposalReason } from "./register.js";
 
 interface ManagedSpace { owner: string; id: string; revision: number; removedAt?: number }
 interface Saved { v: 1; spaces: Record<string, ManagedSpace> }
@@ -307,6 +308,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
         managerOnly.delete(row.slug);
         if (check.outcome !== "ready-to-register") throw new Error(check.outcome);
         const observed = services.status(row.slug);
+        if (observed.state === "refused" && closedProposalReason(observed.reason)) throw new Error(observed.reason);
         if (observed.state !== "connected") {
           const registered = await services.register(row.slug);
           if (registered.outcome === "approval-required" || registered.outcome === "pending") {
@@ -314,7 +316,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
             refusals.delete(row.slug); retryAt.set(row.slug, Date.now() + 30_000);
             continue;
           }
-          if (registered.outcome !== "registered") throw new Error(registered.outcome);
+          if (registered.outcome !== "registered") throw new Error("reason" in registered && closedProposalReason(registered.reason) ? registered.reason : registered.outcome);
           const connected = await services.connect(row.slug);
           if (connected.state !== "connected") throw new Error(connected.state);
         }
@@ -336,9 +338,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
       ? { holder: conflict.holder, candidate: conflict.candidate } : undefined;
   };
   return { apply, localRemoval, localAddition, serial,
-    accountHealth(owner: string, answering: boolean) {
-      health.set(owner, answering ? 0 : (health.get(owner) ?? 0) + 1);
-    },
+    accountHealth(owner: string, answering: boolean) { health.set(owner, answering ? 0 : (health.get(owner) ?? 0) + 1); },
     transfer: (space: string, account: AuthSpaceCatalogAccount, expectedHolder: string, signal: AbortSignal) => serial(async () => {
       transferSpaceCustody(space, account, expectedHolder, signal, saved, conflicts, recoverable, signedIn, desiredByOwner, refusals, retryAt, persist, observe);
     }),

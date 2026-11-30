@@ -1,5 +1,13 @@
 # @cotal-ai/workspace
 
+## 0.190.0
+
+### Patch Changes
+
+- cbe2ead: Classify expired device sign-ins in command telemetry without sending approval details or changing the local exit code.
+- 8cd3e14: Report a timed-out initial Manager registry read in `ps` or `ps --slots` as `TARGET_UNAVAILABLE`. Keep the broker registry error and return no roster.
+- @cotal-ai/core@0.190.0
+
 ## 0.189.0
 
 ### Patch Changes

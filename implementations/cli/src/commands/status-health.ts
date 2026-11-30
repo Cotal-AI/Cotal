@@ -720,9 +720,12 @@ export async function printComponentHealth(selected: Selected, store: StoreWrite
       const verdict = e.code === "not-started" ? "absent" : "refused";
       const { message, remedy } = workspaceErrorParts({ kind: "target", error: e });
       const step = verdict === "absent" ? selectedHint : remedy === undefined ? undefined : displayRemedy(remedy);
-      const code = e.code === "unknown-space" ? targetErrorCode(e.code) : undefined;
-      if (code !== undefined) recordTelemetryError("the component status target is not registered");
-      return printComponents([{ name: "target", verdict, facts: [e.code, starting ?? (report.channelSeedBlocksRestart || step === undefined || step === message ? message : `${message} - ${step}`)] }], code);
+      const diagnostic = e.code === "unknown-space" ? "the component status target is not registered"
+        : e.code === "no-meshes" ? "no mesh was selected for component status"
+        : e.code === "not-started" ? "the component status target is not available"
+        : undefined;
+      if (diagnostic !== undefined) recordTelemetryError(diagnostic);
+      return printComponents([{ name: "target", verdict, facts: [e.code, starting ?? (report.channelSeedBlocksRestart || step === undefined || step === message ? message : `${message} - ${step}`)] }], diagnostic === undefined ? undefined : targetErrorCode(e.code));
     }
     if (e instanceof UnregisteredRoot)
       return printComponents([{ name: "target", verdict: "refused", facts: ["unregistered-root", `no space is registered or prepared here for ${e.root}`] }]);

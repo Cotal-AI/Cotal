@@ -8,6 +8,7 @@ import { existsSync } from "node:fs";
 import { hostname } from "node:os";
 import { resolve } from "node:path";
 import { credRenewIntervalMs } from "./credential-renewal.js";
+import { interruptedRunRecoveryDir } from "./interrupted-run-recovery.js";
 import { DELIVERY_ADMIN_BOOT_WAIT_MS, makeManagerEndpointHolderEvictor } from "./endpoint-evict.js";
 import { makeManagerHolderLivenessProbe } from "./holder-liveness.js";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
@@ -517,6 +518,7 @@ export class ManagerBoot {
         holder: { id: this.remoteAuthority.identities.supervisor.id, lifecycleUid: this.config.managerLifecycleUid },
         auth: undefined,
         log: (line) => console.error(line),
+        stateDir: interruptedRunRecoveryDir(this.config.workspaceRoot, this.config.space),
         admitRun: remoteRuns.admitRun,
         submitRun: remoteRuns.submitRun,
         revokeRun: remoteRuns.revokeRun,
@@ -535,6 +537,7 @@ export class ManagerBoot {
         holder: { id: this.ep.ref().id, lifecycleUid: this.config.managerLifecycleUid },
         auth: this.auth,
         log: (line) => console.error(line),
+        stateDir: interruptedRunRecoveryDir(this.config.workspaceRoot, this.config.space),
       });
       await this.runHosting.reconcile();
     }
