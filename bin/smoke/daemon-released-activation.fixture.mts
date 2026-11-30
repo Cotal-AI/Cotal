@@ -186,7 +186,7 @@ try {
   const instanceId = before.instanceId;
   const control = { versionSkew: (text: string) => text, roster: async () => [] };
   const target = () => resolveControlTarget({ space }, 'control-caller-privileged', instanceId, { onRefusal: 'throw', readOnly: true });
-  const call = async <T = unknown>(op: string, args?: Record<string, unknown>, timeout = 5_000): Promise<T> => {
+  const call = async <T = unknown,>(op: string, args?: Record<string, unknown>, timeout = 5_000): Promise<T> => {
     const resolved = await target();
     const answer = await askManager(control, space, resolved.server, op, args, resolved.auth, 'owner', timeout, { instanceId, signal: launchControl.signal });
     assert(answer.ok, JSON.stringify(answer));
