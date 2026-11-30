@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
-import { registry, type ClientSetupProvider, type Command } from "@cotal-ai/core";
+import { Registry, registry, type ClientSetupProvider, type Command } from "@cotal-ai/core";
 import { CommandFailure } from "@cotal-ai/workspace";
-import "../src/index.js";
-import { executeUpdate, updateRuntime } from "../src/commands/update.js";
-import { armTelemetry } from "../src/telemetry.js";
+import { runCli } from "../src/command.js";
+import { update, updateFlags, updateRuntime, validateUpdateArguments } from "../src/commands/update.js";
 
 const typed = process.env.SMOKE_TYPED_CLIENT_FAILURE === "1";
 for (const name of ["fixture-a", "fixture-b"]) {
@@ -16,16 +15,22 @@ for (const name of ["fixture-a", "fixture-b"]) {
     },
   } } satisfies ClientSetupProvider);
 }
-armTelemetry(registry, registry.resolve<Command>("command", "update"), [], Date.now());
-process.exitCode = await executeUpdate(false, {
-  ...updateRuntime,
-  reportRunningManager: async () => "none",
-  preflightReplacement: async () => {},
-  reconcile: async () => {},
-  refreshConnectors: async () => {},
-  extensions: () => [],
-  npm: args => {
-    assert.equal(args[0], "view");
-    return { status: 0, stdout: JSON.stringify(updateRuntime.version()), stderr: "" };
-  },
-});
+const commands = new Registry();
+const command: Command = {
+  kind: "command", name: "update", summary: "update client refresh fixture", flags: updateFlags,
+  outputs: ["json", "plain"], prepareMeshTarget: false, validate: validateUpdateArguments,
+  run: args => update(args, {
+    ...updateRuntime,
+    reportRunningManager: async () => "none",
+    preflightReplacement: async () => {},
+    reconcile: async () => {},
+    refreshConnectors: async () => {},
+    extensions: () => [],
+    npm: args => {
+      assert.equal(args[0], "view");
+      return { status: 0, stdout: JSON.stringify(updateRuntime.version()), stderr: "" };
+    },
+  }),
+};
+commands.register(command);
+await runCli(commands, ["update"]);
