@@ -3635,10 +3635,13 @@ process.stdin.once('data', () => {
             const sameManager = (manager: typeof view) => manager.state === "answering" && manager.pid === view.pid && manager.instanceId === view.instanceId;
             const delayRegistration = join(home, "delay-claude-registration");
             check("hosted Manager booted without claude or a user MCP entry", view.state === "answering" && inventory(view)?.state === "unavailable" && inventory(view)?.reason?.includes("claude harness needs claude on PATH") && !existsSync(userConfig), view);
+            const daemonPid = resultOf(await ask(paths.socket, { op: "status" })).pid;
             writeFileSync(delayRegistration, "");
             renameSync(join(root, "claude-bin", "claude.pending"), join(root, "claude-bin", "claude"));
-            await status();
+            const started = Date.now();
+            const first = await cli("status", "--space", ON);
             const entered = join(home, "claude-registration-entered");
+            check("explicit daemon status returns the unavailable Claude row before wake registration completes", first.code === 0 && Date.now() - started < 10_000 && first.doc.result?.pid === daemonPid && sameManager(first.doc.result.managers[0]) && inventory(first.doc.result.managers[0])?.state === "unavailable" && !existsSync(userConfig), first);
             for (let i = 0; i < 100 && !existsSync(entered); i++) await sleep(50);
             const pending = await status();
             check("status starts wake setup and keeps answering while registration is pending", existsSync(entered) && sameManager(pending) && inventory(pending)?.state === "unavailable" && inventory(pending)?.reason?.includes("needs claude on PATH") && !existsSync(userConfig), pending);
