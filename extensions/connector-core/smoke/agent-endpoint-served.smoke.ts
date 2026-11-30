@@ -93,8 +93,9 @@ console.log("\nopenAgentEndpoint shows it and follows the dispatcher");
   cause = "the command mod is not running";
   const d = dispatcher({ ...PI_LIKE, cause: () => cause });
   const endpoint = await openAgentEndpoint(fakeEp as never, { warn: () => {}, dispatcher: d });
-  // Unauthenticated, so the seat keeps no read-back copy and shows sent false.
-  const shownAs = (p: PresenceAgentEndpoint) => ({ ...p, sent: false });
+  // Unauthenticated, so the seat keeps no read-back copy and shows sent false; it has no steer
+  // dispatcher, so steer is false too.
+  const shownAs = (p: PresenceAgentEndpoint) => ({ ...p, sent: false, steer: false });
   check("it shows the derived value when it serves, and calls watch once", same(shown, [shownAs(served(false, false, false, false))]) && d.watched.length === 1, { shown, watched: d.watched.length });
   cause = undefined;
   d.watched[0]!();
@@ -106,7 +107,7 @@ console.log("\nopenAgentEndpoint shows it and follows the dispatcher");
 
   const plain: PresenceAgentEndpoint[] = [];
   const plainEnd = await openAgentEndpoint({ ...fakeEp, setAgentEndpointPresence: async (v: PresenceAgentEndpoint) => void plain.push(v) } as never, { warn: () => {} });
-  check("with no dispatcher it shows all five false, and sent false", same(plain, [shownAs(served(false, false, false, false))]), plain);
+  check("with no dispatcher it shows all five false, and sent and steer false", same(plain, [shownAs(served(false, false, false, false))]), plain);
   await plainEnd.close();
   const authed: PresenceAgentEndpoint[] = [];
   const authedEnd = await openAgentEndpoint({ ...fakeEp, setAgentEndpointPresence: async (v: PresenceAgentEndpoint) => void authed.push(v) } as never, { warn: () => {}, authed: true });
