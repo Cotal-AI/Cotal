@@ -1,0 +1,3 @@
+# Codex steer on the real host over an open mesh: presence says steer only with an event plane, the owner
+# steers the run the plane shows open, a repeat sends nothing more, and an ended run is refused before Codex.
+smoke:codex-steer-host

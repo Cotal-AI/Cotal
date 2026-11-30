@@ -669,18 +669,32 @@ export class AppServerDriver extends EventEmitter {
    *  already completed, the server rejects instead of silently binding to a newer turn. */
   async steer(text: string): Promise<boolean> {
     const turnId = this.currentTurnId;
-    if (!this.threadId || !turnId) return false;
+    if (!turnId) return false;
     try {
-      await this.request("turn/steer", {
-        threadId: this.threadId,
-        input: [{ type: "text", text, text_elements: [] }],
-        expectedTurnId: turnId,
-      });
+      await this.steerTurn(turnId, text);
       return true;
     } catch (e) {
       this.log(`steer declined: ${(e as Error).message}`);
       return false;
     }
+  }
+
+  /** Hand `text` to the turn `turnId` on `threadId`, the running thread when omitted, with Codex's
+   *  own guard, `expectedTurnId`: Codex refuses it with an error answer when that turn is not the one
+   *  running, and enqueues nothing (codex-cli 0.170.0 answers "no active turn to steer" after the turn
+   *  ended, and "expected active turn id ..." while another runs). An error answer throws
+   *  {@link AppServerRpcError}; a request Codex never answered, or a child that went away, throws a
+   *  plain error, and the words may have arrived. Resolves with the turn Codex names in its answer. */
+  async steerTurn(turnId: string, text: string, threadId?: string): Promise<string | undefined> {
+    const thread = threadId ?? this.threadId;
+    if (!thread) throw new Error("thread not started");
+    const answer = await this.request("turn/steer", {
+      threadId: thread,
+      input: [{ type: "text", text, text_elements: [] }],
+      expectedTurnId: turnId,
+    });
+    const named = (answer as { turnId?: unknown } | undefined)?.turnId;
+    return typeof named === "string" ? named : undefined;
   }
 
   /**
