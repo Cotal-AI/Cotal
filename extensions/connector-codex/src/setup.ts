@@ -164,9 +164,15 @@ function install(codex: Codex, version: string, paths: readonly string[], wrote?
       before[i] = now;
     }
   };
-  const markets = codex("plugin", "marketplace", "list");
-  if (markets.status !== 0) throw new Error(`codex plugin marketplace list failed:\n${markets.output}`);
-  if (!markets.output.includes(MARKETPLACE)) {
+  const marketplace = configuredMarketplace(codex);
+  if (marketplaceRegistrationStale(marketplace)) {
+    // Codex refuses to add a source over a `cotal-mesh` from another one, such as this
+    // repository's Claude Code marketplace added by `codex plugin marketplace add`.
+    if (marketplace) {
+      const removed = codex("plugin", "marketplace", "remove", MARKETPLACE);
+      reportWrites();
+      if (removed.status !== 0) throw new Error(`codex plugin marketplace remove failed:\n${removed.output}`);
+    }
     const added = codex("plugin", "marketplace", "add", codexMarketplaceDir());
     reportWrites();
     if (added.status !== 0) throw new Error(`codex plugin marketplace add failed:\n${added.output}`);
