@@ -1,7 +1,9 @@
 /** Exact file identity for an agent app's installed artifacts. Update and removal compare what is on
  *  disk now with what was checked a moment ago or recorded at install, and refuse on any difference. */
 import { createHash } from "node:crypto";
-import { createReadStream, lstatSync, readFileSync, type Stats } from "node:fs";
+import { createReadStream, lstatSync, type Stats } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { localWriterGap } from "@cotal-ai/workspace";
 
 /** What names one file on disk. `sha256` is read only where a destructive step needs it. */
 export interface FileIdentity {
@@ -12,17 +14,19 @@ export interface FileIdentity {
   readonly sha256?: string;
 }
 
-/** A regular file, not a link, owned by this account and writable by nobody else. */
+/** A regular file, not a link, owned by this account, that no other local account can write or
+ *  replace. The rule is the workspace's {@link localWriterGap}: group write only for this account's
+ *  proven private group with no extended ACL, and the same for every folder above it. */
 export function ownedFile(path: string): Stats | undefined {
   const stat = lstatSync(path, { throwIfNoEntry: false });
-  if (!stat?.isFile() || !ownedBy(stat) || !privateWrites(stat)) return undefined;
+  if (!stat?.isFile() || !ownedBy(stat) || !protectedChain(path, stat)) return undefined;
   return stat;
 }
 
-/** A real directory, not a link, owned by this account and writable by nobody else. */
+/** A real directory, not a link, owned by this account, protected as {@link ownedFile} says. */
 export function ownedDirectory(path: string): boolean {
   const stat = lstatSync(path, { throwIfNoEntry: false });
-  return !!stat?.isDirectory() && ownedBy(stat) && privateWrites(stat);
+  return !!stat?.isDirectory() && ownedBy(stat) && protectedChain(path, stat);
 }
 
 function ownedBy(stat: Stats): boolean {
@@ -30,24 +34,17 @@ function ownedBy(stat: Stats): boolean {
   return uid === undefined || stat.uid === uid;
 }
 
-/** No one but this account can write it. Group write is allowed only for this account's own private
- *  group, the default on Ubuntu and Fedora, where umask 002 leaves the makers' folders mode 775. */
-function privateWrites(stat: Stats): boolean {
-  if ((stat.mode & 0o002) !== 0) return false;
-  if ((stat.mode & 0o020) === 0) return true;
-  const uid = process.getuid?.(), gid = process.getgid?.();
-  return uid !== undefined && stat.gid === gid && groupIsPrivate(stat.gid, uid);
-}
-
-/** The group has no listed members and is the primary group of this account only. Undefined data
- *  (a group from a directory service, unreadable files) counts as not private. */
-export function groupIsPrivate(gid: number, uid: number, files = { group: "/etc/group", passwd: "/etc/passwd" }): boolean {
-  let group: string, passwd: string;
-  try { group = readFileSync(files.group, "utf8"); passwd = readFileSync(files.passwd, "utf8"); } catch { return false; }
-  const entry = group.split("\n").map(line => line.split(":")).find(fields => fields.length >= 4 && Number(fields[2]) === gid);
-  if (!entry || entry[3]!.trim() !== "") return false;
-  const primary = passwd.split("\n").map(line => line.split(":")).filter(fields => fields.length >= 4 && Number(fields[3]) === gid);
-  return primary.length === 1 && Number(primary[0]![2]) === uid;
+/** The entry and every folder above it, up to the root, leave no other local account a way to write
+ *  or replace it. Any doubt, such as an unreadable folder or an unprovable group, is a refusal. */
+function protectedChain(path: string, stat: Stats): boolean {
+  try {
+    if (localWriterGap(path, stat)) return false;
+    for (let folder = dirname(resolve(path)); ; folder = dirname(folder)) {
+      const above = lstatSync(folder);
+      if (localWriterGap(folder, above, true)) return false;
+      if (dirname(folder) === folder) return true;
+    }
+  } catch { return false; }
 }
 
 /** The cheap identity of an owned file: device, inode, size and modification time. */

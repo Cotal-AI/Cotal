@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { probeMaintenance, recordInstalled, runMaintenance, type MaintenanceApp, type MaintenanceContext } from "../daemon/agent-app-maintenance/index.js";
-import { groupIsPrivate } from "../daemon/agent-app-maintenance/artifact.js";
+import { localWriterGap } from "@cotal-ai/workspace";
 import { codexCells } from "./agent-app-maintenance-codex.js";
 
 if (process.platform !== "linux" && process.platform !== "darwin") skipSuite("daemon-desktop-agent-app-maintenance: the native Claude Code layout is macOS and Linux only");
@@ -430,31 +430,21 @@ async function confirmedVersionCells() {
 }
 
 async function groupCells() {
-  // G1: the maker's folders on a umask 002 system (Ubuntu's default) are group-writable by this
-  // account's own private group. That is still this account's install, so Update is offered.
+  // G1: a group-writable install is accepted exactly when the workspace's own guard accepts it: the
+  // account's proven private group and no extended ACL, on the entry and every folder above it.
   const g1 = account("g1", "2.1.300");
   g1.feed.set(feedUrl("latest"), "2.1.332");
-  for (const dir of [join(g1.home, ".local"), join(g1.home, ".local", "share"), join(g1.home, ".local", "share", "claude"), join(g1.home, ".local", "share", "claude", "versions")]) chmodSync(dir, 0o775);
-  const uid = process.getuid!(), gid = process.getgid!();
-  const privateGroup = groupIsPrivate(gid, uid);
+  const chain = [join(g1.home, ".local"), join(g1.home, ".local", "share"), join(g1.home, ".local", "share", "claude"), join(g1.home, ".local", "share", "claude", "versions")];
+  for (const dir of chain) chmodSync(dir, 0o775);
+  const guardAccepts = chain.every(dir => !localWriterGap(dir, lstatSync(dir)));
   const offered = await probeMaintenance(claude, context(g1));
-  if (privateGroup) check(offered.update.state === "available", "G1 folders writable only by this account's private group are this account's install");
-  else check(offered.update.state === "unknown", "G1 on a host whose primary group is shared, group-writable folders give unknown");
+  check(offered.update.state === (guardAccepts ? "available" : "unknown"), `G1 group-writable folders follow the workspace guard (${guardAccepts ? "proven private group" : "not proven on this host"})`);
 
-  // G2: a group with other members, or one that is another account's primary group, is not private.
-  const files = join(root, "g2");
-  mkdirSync(files, { recursive: true });
-  const write = (group: string, passwd: string) => { writeFileSync(join(files, "group"), group); writeFileSync(join(files, "passwd"), passwd); return { group: join(files, "group"), passwd: join(files, "passwd") }; };
-  check(groupIsPrivate(1000, 1000, write("ubuntu:x:1000:\n", "ubuntu:x:1000:1000::/home/ubuntu:/bin/bash\n")), "G2 an empty group that is only this account's primary group is private");
-  check(!groupIsPrivate(1000, 1000, write("ubuntu:x:1000:alice\n", "ubuntu:x:1000:1000::/home/ubuntu:/bin/bash\n")), "G2 a group with listed members is not private");
-  check(!groupIsPrivate(100, 1000, write("users:x:100:\n", "ubuntu:x:1000:100::/home/ubuntu:/bin/bash\nalice:x:1001:100::/home/alice:/bin/bash\n")), "G2 a primary group shared by two accounts is not private");
-  check(!groupIsPrivate(1000, 1000, write("other:x:999:\n", "ubuntu:x:1000:1000::/home/ubuntu:/bin/bash\n")), "G2 a group missing from the group file is not private");
-
-  // G3: world-writable stays refused whatever the group.
-  const g3 = account("g3", "2.1.300");
-  g3.feed.set(feedUrl("latest"), "2.1.332");
-  chmodSync(join(g3.home, ".local", "share", "claude", "versions"), 0o777);
-  check((await probeMaintenance(claude, context(g3))).update.state === "unknown", "G3 a world-writable versions folder gives unknown");
+  // G2: world-writable stays refused whatever the group.
+  const g2 = account("g2", "2.1.300");
+  g2.feed.set(feedUrl("latest"), "2.1.332");
+  chmodSync(join(g2.home, ".local", "share", "claude", "versions"), 0o777);
+  check((await probeMaintenance(claude, context(g2))).update.state === "unknown", "G2 a world-writable versions folder gives unknown");
 }
 
 async function abortCell() {
