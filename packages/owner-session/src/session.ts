@@ -24,7 +24,7 @@ import { OptionList, type OptionsOutput, type SessionOption, type SetOptionOutpu
 import { PromptList, promptRefusal, promptStateDefect } from "./prompts.js";
 import { SentTracker, type SentItem, type SentKind } from "./sent.js";
 import { SentList, type SentDetail, type SentRow } from "./sent-list.js";
-import { STEER_KEY_HELD_MS, STEER_STATE_DETAIL, steerKey, steerState, type SteerRun } from "./steer.js";
+import { STEER_STATE_DETAIL, SteerKeys, steerKey, steerState, type SteerRun } from "./steer.js";
 import { CallRefused, type ProcessPin, type SeatPresence, type SessionTransport } from "./transport.js";
 
 /** What the seat serves now, from its presence. All false while it serves no `agent` endpoint. */
@@ -150,6 +150,7 @@ export class OwnerSession {
   private historyAgain = false;
   private readonly promptList = new PromptList();
   private readonly tracker = new SentTracker(undefined, (id) => this.pins.delete(id));
+  private readonly steerKeys: SteerKeys;
   private readonly sentList = new SentList();
   private readonly optionList = new OptionList();
   private readingOptions = false;
@@ -163,6 +164,7 @@ export class OwnerSession {
   private readonly stops: (() => void)[];
 
   constructor(private readonly transport: SessionTransport, private readonly now: () => number, private readonly readDeadlineMs = SESSION_READ_DEADLINE_MS) {
+    this.steerKeys = new SteerKeys(now);
     this.log = new FrameLog(transport.seat);
     this.current = this.build();
     this.stops = [transport.watchPresence(() => { void this.refreshPrompts(); void this.refreshSent(); void this.refreshOptions(); }), transport.frames((f) => { const before = this.log.refused; if (this.log.add(f) || this.log.refused !== before) this.changed(); })];
@@ -340,35 +342,41 @@ export class OwnerSession {
    *  first. A refusal that carries the steer's own state records that state on the item and rejects.
    *  One the seat may have taken with no state given stays in `sent` as `lost`, under its key.
    *
-   *  Asking again goes to the process the steer first went to, and only within
-   *  {@link STEER_KEY_HELD_MS} of when it was first sent. The agent keeps a key per runtime and for a
-   *  bounded time, so the same key sent to a later run of the agent, or after the key is gone, is a
-   *  new steer: the session refuses it instead of handing the words over a second time. */
-  async steer(text: string, run: SteerRun, key: string = steerKey()): Promise<SentItem> {
+   *  Passing a key is a lookup, never a new steer. It is sent only for a key this session made and
+   *  still holds, with the same text and run, to the process the steer first went to, within
+   *  {@link STEER_KEY_HELD_MS} of when it was first sent, and while no other request under that key
+   *  is out. The session keeps its keys apart from the rows it shows ({@link STEER_KEYS_MAX} at
+   *  most), so a row dropped from the list does not drop the key. A key it does not hold, a later run
+   *  of the agent, or a key past its time is refused before anything is sent: there the agent may have
+   *  let the key go, and the same request would hand the words over a second time. A session
+   *  that restarted holds no keys, so it cannot ask about a steer an earlier one sent. */
+  async steer(text: string, run: SteerRun, key?: string): Promise<SentItem> {
     const current = this.need("steer", "steering its turn");
-    const held = this.tracker.byKey(key)?.steer;
-    // Asking again with a key the session holds goes to the process that holds the key, and only
-    // while it holds it: the agent keeps a key per runtime and for a bounded time, and anywhere else
-    // the same key is a new steer that would hand the words over a second time.
-    if (held?.pin && (held.pin.runtimeId !== current.runtimeId || held.pin.uid !== current.uid))
-      throw new Error(`the steer under this key went to another run of the agent, which no longer answers for it; it is not sent again`);
-    if (held?.sentAt !== undefined && this.now() - held.sentAt > STEER_KEY_HELD_MS)
-      throw new Error(`the agent no longer holds this steer's key, so asking again could hand the words over twice; it is not sent again`);
-    const pin = held?.pin ?? current;
-    const steer = { key, run: { threadId: run.threadId, runId: run.runId }, pin: { uid: pin.uid, runtimeId: pin.runtimeId }, sentAt: held?.sentAt ?? this.now() };
+    // The key and where it went live in `steerKeys`, apart from the rows shown, so a row dropped from
+    // the display never turns a lookup into a new steer. A new steer reserves its key before it is
+    // sent; asking again needs a key the session still holds, idle, on the same process and in time.
+    const fresh = key === undefined;
+    const k = key ?? steerKey();
+    const record = fresh ? this.steerKeys.reserve(k, current, text, run) : this.steerKeys.again(k, current, text, run);
+    const pin: ProcessPin = { uid: record.pin.uid, runtimeId: record.pin.runtimeId };
+    const steer = { key: k, run: { threadId: run.threadId, runId: run.runId }, pin: { uid: pin.uid, runtimeId: pin.runtimeId }, sentAt: record.sentAt };
     let data: unknown;
     try {
-      data = await this.call<unknown>(AGENT_CMD_STEER, { text, run: steer.run, key }, pin);
+      data = await this.call<unknown>(AGENT_CMD_STEER, { text, run: steer.run, key: k }, pin);
     } catch (e) {
       const refused = e instanceof CallRefused ? e : undefined;
       const own = steerState(refused?.details?.find((d) => d.kind === STEER_STATE_DETAIL));
+      // A refusal before the hand-over binds no key (SPEC 13.22): a new steer's reservation goes, and
+      // a key already bound by an earlier request stays held.
+      this.steerKeys.settle(k, !(fresh && !own && refused?.outcome === "not-executed" && refused.details === undefined));
       if (own) this.steered(own.id, text, own.state, steer, pin);
-      else if ((refused?.outcome ?? "unknown") !== "not-executed" && !this.tracker.byKey(key)) this.unconfirmedSteer(text, steer, e as Error);
+      else if ((refused?.outcome ?? "unknown") !== "not-executed" && !this.tracker.byKey(k)) this.unconfirmedSteer(text, steer, e as Error);
       throw e;
     }
+    this.steerKeys.settle(k, true);
     const id = typeof data === "object" && data !== null && typeof (data as { id?: unknown }).id === "string" && (data as { id: string }).id.length > 0 ? (data as { id: string }).id : undefined;
     if (id === undefined) {
-      if (!this.tracker.byKey(key)) this.unconfirmedSteer(text, steer, new Error("its reply named no item id"));
+      if (!this.tracker.byKey(k)) this.unconfirmedSteer(text, steer, new Error("its reply named no item id"));
       throw new Error("the steer cannot be followed: the agent took it but its reply named no item id");
     }
     return this.steered(id, text, { kind: "started" }, steer, pin);
