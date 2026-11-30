@@ -3,7 +3,7 @@
   "bin/smoke/backup-conservation-live.smoke.ts": 1,
   "bin/smoke/backup-restore-live.smoke.ts": 1,
   "bin/smoke/connection-cleanup.smoke.ts": 4,
-  "bin/smoke/daemon-service-connect.smoke.ts": 4,
+  "bin/smoke/daemon-service-connect.smoke.ts": 5,
   "bin/smoke/jcode-once.smoke.ts": 2,
   "bin/smoke/lang-spawn-live-conclave.ts": 4,
   "bin/smoke/run-cancel-live.smoke.ts": 2,

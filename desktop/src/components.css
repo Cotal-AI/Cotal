@@ -33,6 +33,7 @@
 #space-panel .actions { margin-top: 0; }
 #add-space-panel:not(:empty) { padding: 6px 12px 12px; }
 #add-space-panel:empty { display: none; }
+#spaces-heading + .row-group:not(:has(> :not([hidden]):not(:empty))) { display: none; }
 #connected-space { display: none; }
 #dashboard-spaces-note { margin: 0; padding: 8px 12px; }
 /* The space card keeps its distance from the action row, also when its heading is hidden. */
@@ -118,9 +119,11 @@ details pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
 #settings-download-copy[data-reason] { flex: 1; color: var(--dim); font-size: 12px; }
 #settings-message { margin-top: 8px; }
 .account-actions { display: flex; flex-wrap: wrap; gap: 4px; }
-.account-confirmation, #account-outcome-back { margin-top: 8px; }
+.account-confirmation, #account-outcome-retry, #account-outcome-back { margin-top: 8px; }
 .account-confirmation ul { margin: 6px 0; padding-left: 20px; overflow-wrap: anywhere; }
 #account-outcome { white-space: pre-line; }
+.account-outcome-view #account-outcome { color: var(--ink); }
+#account-outcome-detail { margin: 4px 0 0; color: var(--dim); font-size: 11px; }
 #settings-panel:is(.confirming-account, .account-outcome-view) > section:not(:has(#account-confirmation)) { display: none; }
 #settings-panel:has(#service-log[open]) > section:not(:has(#service-log)),
 #settings-panel:has(#service-log[open]) .row-group:has(#service-log) > :not(#settings-service-tools),

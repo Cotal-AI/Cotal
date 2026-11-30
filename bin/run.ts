@@ -96,6 +96,7 @@ await runCli(registry, argv, {
     if (word !== undefined && registry.provides("command", word)) await registry.load("command", word);
     else await importing(...(Object.keys(surfaces) as Surface[]))();
     if (word === "update") await import("./daemon/update-entry.js");
+    if (word === "logout" && !help) await import("./daemon/logout-entry.js");
     // `cotal status` and `cotal setup` name an application the background service cannot see only
     // when its cached report says so and `cotal daemon setup` can refresh this installation.
     // The first status-watch frame is that cache. Anything else leaves the note empty.

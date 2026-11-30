@@ -3,10 +3,11 @@ import { isAbsolute, join, resolve } from "node:path";
 import { debuglog } from "node:util";
 import { authDir, codeSpan, CommandFailure, findPreparedSpace, hasUserAuthState, homeCotalDir, isMeshRegistryError, meshFile, meshesDir, MeshRegistryError, oneLine, preparedSpacesDir, readMeshRegistry, resolveOnPath, shellPath, windowsShellWord, type MeshEntry, type PreparedSpace, type Presentation } from "@cotal-ai/workspace";
 import type { AccountComputerStatus } from "./account-state.js";
+import { EndpointRefusal, type DaemonPaths, type EndpointProblemCode } from "./endpoint.js";
+import { processBirth, readLifetimeRecord } from "./lifetime.js";
 import { system32 } from "./install-win32.js";
 import { nativeRun } from "./install-native-run.js";
 import type { NativeResult } from "./install.js";
-import type { EndpointProblemCode, EndpointRefusal } from "./endpoint.js";
 
 const REFUSAL: Record<EndpointProblemCode, { code: "UNSUPPORTED" | "TARGET_UNAVAILABLE" | "CONFLICT" | "PERMISSION_DENIED"; remedy?: string | ((home?: string) => string) }> = {
   UNSUPPORTED_PLATFORM: { code: "UNSUPPORTED" },
@@ -483,4 +484,12 @@ export function unhostedManagerStatusRefusal(space: string, hostedSpaces: readon
       : `Run \`cotal up\` in ${oneLine(localRoot)} to start its local stack.`,
     native: { code: "NOT_REQUESTED" },
   });
+}
+
+export function otherRuntimeRefusal(error: unknown, paths: DaemonPaths, home?: string): unknown {
+  if (process.platform !== "linux" || !(error instanceof EndpointRefusal) || (error.code !== "NOT_RUNNING" && error.code !== "LOCK_HELD")) return error;
+  const holder = readLifetimeRecord(paths.lock);
+  if (!holder?.socket || holder.socket.path === paths.socket || !holder.start || processBirth(holder.pid) !== holder.start) return error;
+  return new EndpointRefusal(error.code, `${error.message}. The live daemon recorded a socket in a different runtime directory.`,
+    `use the same XDG_RUNTIME_DIR as the running daemon, then run ${codeSpan(daemonCommandCopy("status", home))}`);
 }
