@@ -867,6 +867,7 @@ export async function ps(args: ParsedArgs): Promise<void> {
     },
     view,
   );
+  if (census.partial) recordTelemetryError("the Manager roster read was incomplete");
 }
 
 /** `ps` on a user-auth mesh where no manager of yours answers: your agents as presence shows them,
