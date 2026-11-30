@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { resultScreen, type RepairStepView } from "../src/repair.ts";
+import { approvedAlready, resultScreen, type RepairPlanView, type RepairStepView } from "../src/repair.ts";
 
 /** The screen after Repair: one line for what was fixed, then one row per step and space that still
  *  needs the person, each with its one button. Done steps and steps that needed no change aren't listed. */
@@ -48,4 +48,28 @@ test("a failed step is the one row; what it fixed first leads the line", () => {
 
 test("a run that couldn't check again says so", () => {
   assert.equal(resultScreen({ repaired: false, steps: [{ step: "connectors", outcome: "fix", found: "x", changed: "The agent app connectors were set up again." }] }).line, "The agent app connectors were set up again. Repair couldn't check this computer again.");
+});
+
+test("with no new check, a step the run left alone is never in the fixed line and stays a row", () => {
+  const screen = resultScreen({ repaired: false, steps: [
+    { step: "connectors", outcome: "fix", found: "x", changed: "The agent app connectors were set up again." },
+    { ...stale("demo"), changed: "An older copy of this computer's agent host still answers in demo, so Repair left it alone." },
+    { ...stale("team"), changed: "The space did not confirm removing the old registration in team, so Repair left it as it was." },
+  ] });
+  assert.equal(screen.line, "The agent app connectors were set up again. Repair couldn't check this computer again.");
+  assert.deepEqual(screen.rows.map(row => [row.text, row.action]), [["An old copy of this computer's agent host is still registered in demo.", "repair"], ["An old copy of this computer's agent host is still registered in team.", "repair"]]);
+});
+
+test("Repair again runs at once only on a plan approved exactly as it stands", () => {
+  const plan = (digest: string, ...steps: RepairStepView[]): RepairPlanView => ({ digest, steps: [ok("service-owner"), ...steps] });
+  const approved = plan("a", stale("demo"));
+  assert.equal(approvedAlready(plan("b", stale("demo")), approved), true, "the same change in the same space");
+  assert.equal(approvedAlready(plan("b", stale("demo"), stale("research")), approved), false, "a space that wasn't approved");
+  assert.equal(approvedAlready(plan("b", stale("research")), approved), false, "the same kind of change in another space");
+  assert.equal(approvedAlready(plan("b", { ...stale("demo"), disconnected: true }), approved), false, "a different outcome for the space");
+  const move = (agents: RepairStepView["agents"]): RepairStepView => ({ step: "service-owner", outcome: "fix", consent: "takeover", owner: { kind: "cli" }, agents, found: "x" });
+  const reviewer = { space: "team", name: "reviewer", application: "Claude Code" };
+  assert.equal(approvedAlready({ digest: "b", steps: [move([reviewer])] }, { digest: "a", steps: [move([reviewer])] }), true, "the same agents stop");
+  assert.equal(approvedAlready({ digest: "b", steps: [move([reviewer, { ...reviewer, name: "writer" }])] }, { digest: "a", steps: [move([reviewer])] }), false, "an agent the person never saw");
+  assert.equal(approvedAlready(plan("b"), approved), false, "a plan with nothing to fix isn't applied");
 });
