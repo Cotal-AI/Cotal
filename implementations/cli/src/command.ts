@@ -773,8 +773,11 @@ function parseRefusal(error: Error & { code?: string }, cmd: Command, rest: read
     const spellings = nearest.join(" or ");
     // Dropping an unrecognized condition (such as --dry-run) could turn the retry into a real stop.
     if (cmd.name === "stop" && !spellings) return { message: reason, remedy: `${option === "--dry-run" ? "stop has no dry run; " : ""}no agent was stopped. Run stop with only --help to see its options` };
-    if (cmd.name === "run" && !spellings && operandsFull() && findSubcommand(cmd, metadataPositionals(cmd, rest).positionals[0]?.value)?.name === "start")
-      return { message: reason, remedy: "no workflow was started; use `cotal run start --help` to see its options or `cotal run plan <file>` to inspect the program offline" };
+    if (cmd.name === "run" && !spellings && operandsFull()) {
+      const verb = findSubcommand(cmd, metadataPositionals(cmd, rest).positionals[0]?.value);
+      if (verb?.name === "start") return { message: reason, remedy: "no workflow was started; use `cotal run start --help` to see its options or `cotal run plan <file>` to inspect the program offline" };
+      if (verb && !verb.reads) return { message: reason, remedy: `no workflow change was submitted; use \`cotal run ${verb.name} --help\` to see its options` };
+    }
     const flag = cmd.flags?.find((item) => `--${item.name}` === spellings);
     if (flag && !flag.multiple && typeof parseArgs({ args: [...rest], options: parserOptions(cmd), strict: false, allowPositionals: true }).values[flag.name] === flag.type) {
       const value = flag.type === "string" ? " and its value, if any" : "";
@@ -957,6 +960,7 @@ function canonicalSubcommand(cmd: Command, parsed: ParsedArgs, json: boolean, pl
     if (!sub) {
       // History also accepts a channel as its first positional.
       if (index === 0 && cmd.name === "history") break;
+      recordTelemetryError("unknown subcommand");
       const message = unknownSubcommandMessage([cmd.name, ...positionals.slice(0, index)].join(" "), surface, word);
       if (index === 0) usageExit(message, cmd, json, plain);
       failureExit(cmd, new CommandFailure("refused", "USAGE_INVALID", message), json, plain, undefined, parsed.raw);
@@ -1417,7 +1421,7 @@ async function executeDispatchedCommand(
       // A registry record or directory it could not read is refused by its file, as `space` reports
       // it, and as a target it could not resolve is refused above.
       if (isMeshRegistryError(e)) failureExit(cmd, inOperationSpace(registryFailure(e), scope.space), json, parsed.values.plain === true, scope, rest);
-      if (e instanceof CatalogPreparationError) failureExit(cmd, new CommandFailure("refused", e.code, e.message), json, parsed.values.plain === true, scope, rest);
+      if (e instanceof CatalogPreparationError) failureExit(cmd, new CommandFailure("refused", e.code, e.message, { remedy: e.remedy }), json, parsed.values.plain === true, scope, rest);
       failureExit(cmd, inOperationSpace(new CommandFailure("unknown", "OPERATION_UNKNOWN", e instanceof Error ? e.message : String(e), { cause: e }), scope.space), json, parsed.values.plain === true, scope, rest);
     }
     // A workspace TARGET error carries structured recovery — which entry, whether it was removed,

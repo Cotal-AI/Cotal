@@ -46,6 +46,7 @@ import type {
   Presence,
   PresencePrompts,
   PresenceAgentEndpoint,
+  PresenceSent,
   PresenceStatus,
   PresenceCondition,
   AttentionMode,
@@ -1776,6 +1777,14 @@ export class CotalEndpoint extends EventEmitter {
    *  Throws when the `agent` endpoint is not served, and a TypeError for a flag that is not boolean. */
   async setAgentEndpointPresence(served: PresenceAgentEndpoint): Promise<void> {
     return this.principalServe.setAgentEndpointPresence(served);
+  }
+
+  /** Set this process's `sent` presence field (SPEC §6): how many items its read-back store holds
+   *  `queued` and the store's `seq`, shown under the same gate as `prompts`, or remove it with
+   *  `undefined`. Presence is written when the value changed. Throws when the `agent` endpoint is not
+   *  served, and a TypeError for a count that is not a non-negative safe integer. */
+  async setSentPresence(sent: PresenceSent | undefined): Promise<void> {
+    return this.principalServe.setSentPresence(sent);
   }
 
   /**

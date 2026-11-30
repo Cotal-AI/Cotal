@@ -316,8 +316,8 @@ try {
   check("the plugin came online and serves its agent endpoint", served);
   await sleep(300);
   const row = webEp.getRoster().find((p: Presence) => p.card.id === `${A}.cody`);
-  check("presence says it serves interrupt, the owner's turns with images, usage and the model switch",
-    same(row?.agentEndpoint, { interrupt: true, turn: true, images: true, usage: true, setModel: true }), row?.agentEndpoint);
+  check("presence says it serves interrupt, the owner's turns with images, usage, the model switch and the read-back",
+    same(row?.agentEndpoint, { interrupt: true, turn: true, images: true, usage: true, setModel: true, sent: true }), row?.agentEndpoint);
 
   const listStart = Date.now();
   const listed = await call(webEp, "commands");

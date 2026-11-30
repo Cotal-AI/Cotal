@@ -49,6 +49,7 @@ import { excludeLifetime, processBirth, readLifetimeRecord, type DaemonPeerLifet
 import { darwinLaunchdJob, drainLinuxSharedPty, lockExclusiveNb, windowsUserSid } from "@cotal-ai/seat";
 import { encode, type DaemonResponse } from "./protocol.js";
 import { launchAgentService, missingLaunchAgentProgram, renderLaunchAgent, xmlText } from "./install-darwin.js";
+import { assertDeferredRestartIdentity, type DeferredRestartIdentity } from "./install-deferred-restart.js";
 import { finishRecordedOomPolicyIntent, missingSystemdProgram, observeSystemdRepairUnit, reconcileInstalledSystemdOomPolicy as reconcileSystemdOomPolicy } from "./install-linux-repair.js";
 import { scheduledTaskName, scheduledTaskService } from "./install-win32.js";
 import { daemonCommandCopy, windowsDaemonFirstStart } from "./guidance.js";
@@ -1238,23 +1239,14 @@ export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: s
 }
 
 /** Restart only the source and native job recorded for this daemon. */
-export async function restartInstalled(paths: DaemonPaths, daemonHome?: string, reload = false, expectedVersion?: string, report?: (detail: string) => void, automatic?: WindowsAutomaticRestart, deferred?: { pid: number; start: string; receiptKey: string }): Promise<DaemonStartPlan> {
+export async function restartInstalled(paths: DaemonPaths, daemonHome?: string, reload = false, expectedVersion?: string, report?: (detail: string) => void, automatic?: WindowsAutomaticRestart, deferred?: DeferredRestartIdentity): Promise<DaemonStartPlan> {
   const lock = await claimSuspendableServiceRepairLock(join(paths.state, "service-repair.lock"), undefined,
     deferred ? { acquire: (path, opts) => acquireLockAsync(path, opts ?? { waitMs: 0 }) } : undefined);
   try {
   if (process.platform === "win32") return restartWindowsInstalled(paths, daemonHome, expectedVersion, report, false, automatic);
   const recorded = recordedUnit(paths, daemonHome);
   const { receipt, plan, service } = recorded;
-  if (deferred) {
-    if (`${receipt.installedAt}:${receipt.unitSha256}` !== deferred.receiptKey || !recordedDaemonIdentity(recorded).same) throw new Error("the recorded service changed before activation");
-    const source = readLocalRecordSource(receipt.unitPath, 64 * 1024, true)?.toString("utf8");
-    if (!source || sourceDigest(source) !== receipt.unitSha256) throw new Error("the recorded service source changed before activation");
-    const job = service ? darwinLaunchdJob(receipt.unit) : undefined;
-    const pid = service ? (job?.state === "loaded" ? job.job.pid : undefined)
-      : observeSystemdRepairUnit((file, args, env, timeout) => nativeRun(file, args, env ?? daemonUserServiceEnv(), timeout), receipt, source).pid;
-    const owner = readLifetimeRecord(paths.lock);
-    if (pid !== deferred.pid || !owner || owner.pid !== pid || owner.start !== deferred.start || processBirth(pid) !== deferred.start) throw new Error("the recorded native daemon changed before activation");
-  }
+  if (deferred) assertDeferredRestartIdentity(paths.lock, receipt, service !== undefined, deferred, () => recordedDaemonIdentity(recorded).same);
   if (service) {
     service.restart(receipt, reload);
     return plan;

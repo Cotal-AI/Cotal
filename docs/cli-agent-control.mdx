@@ -172,6 +172,8 @@ one envelope whose `result` is:
 | `items` | Each seat (or slot) row as its manager returned it, unchanged |
 | `managers` | Each manager instance asked: `{instanceId, state}`, where `state` is `answered`, `silent` (registered, no answer within the deadline, with the `liveness` this command established), `refused` (with its `error` and `code`) or `contract-mismatch`. An `answered` manager that gave a host name in time also has `reportedHost` |
 
+The `presence` view does not require a read of the channel registry.
+
 `target` is `{space, scope: "all-managers"}` for the class scatter,
 `{space, scope: "your-managers"}` for a user-auth mesh with several of your managers live,
 `{space, scope: "presence"}` when none of them answered, and

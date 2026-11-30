@@ -30,6 +30,7 @@ import { reclaimInterruptedUpdateSnapshots } from "./update-snapshot-cleanup.js"
 import { daemonServiceRequirement, foreignDaemonUpdateReport } from "./guidance.js";
 import { finishNativeStartupRollback, hasParkedNativeStartupRollback, withStartupReceiptForUpdate } from "./startup-recovery.js";
 import { observeExecutionVersion, selectExecutionProgram } from "../cotal.js";
+import { activateDeferredUpdate, declinedAgentStop } from "./update-deferred-activation.js";
 import { prepareRestoreFence } from "./update-restore-fence.js";
 
 /** A reconcile child of a parent that said it waits after the child and prints the line. A parent
@@ -274,8 +275,8 @@ const composed: Command = { ...command, async run(args) {
   const deferActivation = (reason: string, occupied: number | null = null) => {
     admission = { disposition: "deferred", occupied, hostedSpaces: admission?.hostedSpaces ?? [], reason: reason.slice(0, 2000) };
   };
-  const consumeAdmission = async (flags: Record<string, unknown>): Promise<void> => {
-    if (admission?.disposition !== "consent-stop") return;
+  const consumeAdmission = async (flags: Record<string, unknown>): Promise<boolean> => {
+    if (admission?.disposition !== "consent-stop") return false;
     const plan = admission;
     let consent = flags["stop-agents"] === true && process.env.COTAL_AUTO_UPDATE !== "1";
     if (!consent && !askedToStop && !process.env.COTAL_UPDATE_PARENT && process.env.COTAL_AUTO_UPDATE !== "1" && process.stdin.isTTY && process.stdout.isTTY) {
@@ -285,7 +286,7 @@ const composed: Command = { ...command, async run(args) {
       try { consent = /^(y|yes)$/i.test((await input.question("Stop these agents and continue the update? [y/N] ")).trim()); }
       finally { input.close(); }
     }
-    if (!consent) { deferActivation("running agents were not stopped; save their work and run `cotal update --self --stop-agents` to activate", plan.occupied); return; }
+    if (!consent) { deferActivation(declinedAgentStop, plan.occupied); return false; }
     for (const manager of plan.inventory) await withIdpSessionDir(homeCotalDir(), async () => {
       const target = await resolveControlTarget({ space: manager.space }, "control-caller-privileged", manager.instanceId, { onRefusal: "throw", readOnly: true });
       const client = { versionSkew: (text: string) => text, roster: async () => [] };
@@ -298,6 +299,7 @@ const composed: Command = { ...command, async run(args) {
       }
     });
     admission = { disposition: "restart-empty", occupied: 0, hostedSpaces: plan.hostedSpaces };
+    return true;
   };
   const retainsExecution = () => targetReceipt !== undefined || readUpdateRecovery()?.execution !== undefined;
   const reportsRetainedExecution = () => retainedReconciliation || retainsExecution();
@@ -735,8 +737,10 @@ const composed: Command = { ...command, async run(args) {
     return;
   }
   if (process.env.COTAL_AUTO_UPDATE === "1") return;
-  // Current packages need no Manager census or restart. Keep the guarded start of a stopped native service.
+  // Only an explicitly deferred activation needs a Manager census. Keep the guarded service start.
   if (packageCheck === "current") {
+    const entry = logicalExecutionEntry();
+    if (staged && entry && args.values.self === true && !process.env.COTAL_UPDATE_PARENT && await activateDeferredUpdate(entry, updateRuntime.version(), args.values, plan => { admission = plan; return consumeAdmission(args.values); })) return;
     const state = join(homeCotalDir(), "daemon");
     if (daemonObserved || !existsSync(unitReceiptFile({ state })) || await observeUpdateDaemon()) return;
   }

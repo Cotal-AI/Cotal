@@ -86,16 +86,19 @@ console.log("\nopenAgentEndpoint shows it and follows the dispatcher");
     on() {}, off() {},
     nextPromptsSeq: () => 0,
     setPromptsPresence: async () => {},
+    setSentPresence: async () => {},
     setAgentEndpointPresence: async (v: PresenceAgentEndpoint) => void shown.push(v),
     servePrincipal: () => ({ ready: Promise.resolve(), failed: new Promise<Error>(() => {}), stop: async () => {} }),
   };
   cause = "the command mod is not running";
   const d = dispatcher({ ...PI_LIKE, cause: () => cause });
   const endpoint = await openAgentEndpoint(fakeEp as never, { warn: () => {}, dispatcher: d });
-  check("it shows the derived value when it serves, and calls watch once", same(shown, [served(false, false, false, false)]) && d.watched.length === 1, { shown, watched: d.watched.length });
+  // Unauthenticated, so the seat keeps no read-back copy and shows sent false.
+  const shownAs = (p: PresenceAgentEndpoint) => ({ ...p, sent: false });
+  check("it shows the derived value when it serves, and calls watch once", same(shown, [shownAs(served(false, false, false, false))]) && d.watched.length === 1, { shown, watched: d.watched.length });
   cause = undefined;
   d.watched[0]!();
-  check("a change the dispatcher reports shows the new value", same(shown.at(-1), served(true, true, true, true, true)) && shown.length === 2, shown);
+  check("a change the dispatcher reports shows the new value", same(shown.at(-1), shownAs(served(true, true, true, true, true))) && shown.length === 2, shown);
   await endpoint.close();
   cause = "gone";
   d.watched[0]!();
@@ -103,8 +106,12 @@ console.log("\nopenAgentEndpoint shows it and follows the dispatcher");
 
   const plain: PresenceAgentEndpoint[] = [];
   const plainEnd = await openAgentEndpoint({ ...fakeEp, setAgentEndpointPresence: async (v: PresenceAgentEndpoint) => void plain.push(v) } as never, { warn: () => {} });
-  check("with no dispatcher it shows all five false", same(plain, [served(false, false, false, false)]), plain);
+  check("with no dispatcher it shows all five false, and sent false", same(plain, [shownAs(served(false, false, false, false))]), plain);
   await plainEnd.close();
+  const authed: PresenceAgentEndpoint[] = [];
+  const authedEnd = await openAgentEndpoint({ ...fakeEp, setAgentEndpointPresence: async (v: PresenceAgentEndpoint) => void authed.push(v) } as never, { warn: () => {}, authed: true });
+  check("an authenticated seat shows sent true", same(authed, [{ ...served(false, false, false, false), sent: true }]), authed);
+  await authedEnd.close();
 }
 
 finish();
