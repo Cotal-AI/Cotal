@@ -46,6 +46,7 @@ import {
 import { createSuite, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal, teardownPathOnSignal } from "@cotal-ai/smoke-kit";
 import { agentGrants, authDir, recordMesh, recordPreparedSpace, saveSpaceAuth, setCurrent, userAuthStateDir } from "@cotal-ai/workspace";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
+import { openTelemetryIntake } from "./_telemetry-intake.js";
 
 const BIN = join(import.meta.dirname, "..", "..", "..", "bin", "dist", "cotal.js");
 if (!existsSync(BIN)) {
@@ -364,8 +365,15 @@ try {
   // ── a manager on the roster that does not answer: the managed column is unknown, the read partial ─
   await join_("manager", { role: "manager", kind: "endpoint" });
   await wait(800);
-  const unread = await run(["who", "--json"]);
+  const censusIntake = await openTelemetryIntake();
+  const unread = await run(["who", "--json"], { DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: censusIntake.url })
+    .finally(() => new Promise<void>((resolve) => censusIntake.server.close(() => resolve())));
   check("a manager that does not answer makes who partial with exit 4", unread.status === 4 && unread.envelope?.outcome === "partial" && unread.envelope.completeness === "partial" && unread.envelope.error?.code === "OPERATION_PARTIAL", shown(unread));
+  const censusEvents = censusIntake.received.filter(row => row.event === "command");
+  const censusEvent = censusEvents[0];
+  check("who records the unread Manager census without space or stack details", censusEvents.length === 1 && censusEvent?.errorCode === "OPERATION_PARTIAL" &&
+    censusEvent?.errorMessage === "the Manager census could not be read during the roster check" && censusEvent?.errorStack === null && !JSON.stringify(censusIntake.received).includes(space),
+    { exit: unread.status, code: censusEvent?.errorCode, diagnosticPresent: Boolean(censusEvent?.errorMessage) });
   check("the warning names the unread census and every agent's managed is unknown", unread.envelope?.warnings.some((w) => w.code === "MANAGERS_UNREAD") === true && unread.envelope.result?.managers === "unread" && Object.values(rowsOf(unread)).every((r) => r.managed === null), { warnings: unread.envelope?.warnings, managers: unread.envelope?.result?.managers });
   const unreadPlain = await run(["who", "--plain"]);
   check("the report still prints, with managed shown as unknown", unreadPlain.status === 4 && /alice\/builder\s+working.*unknown/.test(unreadPlain.stdout) && /MANAGERS_UNREAD|could not ask the managers/.test(unreadPlain.stderr), shown(unreadPlain));
