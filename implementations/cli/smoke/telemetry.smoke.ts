@@ -88,6 +88,20 @@ const MINIMAL = [...COMMON, "command", "outcome", "exitCode", "durationMs"];
 const REGULAR = [...MINIMAL, "account", "subcommand", "flags", "errorCode", "errorMessage", "errorStack", "interactive", "shell", "terminal"];
 const INSTALL = [...COMMON, "account", "osRelease", "packageManager", "installMethod", "connectors", "extensions", "runtimes", "meshes", "hostedMesh", "uptimeDays"];
 
+for (const level of ["regular", "minimal"]) {
+  const s = sandbox(), runtime = join(s.home, "runtime"), space = "fixture-private-update-space";
+  mkdirSync(runtime, { mode: 0o700 });
+  const r = await s.run(["update", "--space", space], { COTAL_TELEMETRY: level, COTAL_NO_UPDATE_CHECK: "1", XDG_RUNTIME_DIR: runtime });
+  const commands = r.sent.filter(row => row.event === "command"), [event] = commands;
+  check(`update keeps the continuity target refusal classified at ${level}`,
+    r.status === 1 && r.stderr.includes("running manager continuity check:") && r.stderr.includes(space) &&
+    !r.stdout.includes("Built-in connectors and extensions") && commands.length === 1 && event?.command === "update" &&
+    event.exitCode === 1 && event.outcome === "refused" && !JSON.stringify(r.sent).includes(space) && (level === "minimal"
+      ? sameKeys(event, MINIMAL)
+      : event.errorCode === "TARGET_NOT_FOUND" && event.errorMessage === "the Manager continuity check could not access its target" && event.errorStack === null),
+    { exit: r.status, outcome: event?.outcome, code: event?.errorCode, diagnostic: event?.errorMessage });
+}
+
 {
   const s = sandbox(), marker = "fixture-private-subcommand", word = `unlisted-wrong"${marker}`;
   for (const [label, command, parent, json] of [
