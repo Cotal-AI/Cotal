@@ -122,13 +122,14 @@ async function retainedInstall() {
     check(claude?.state === "missing" && claude.actions.includes("install"), "Windows list offers the missing maker's declared installer");
     const started = await request({ op: "install", app: "claude" });
     assert.equal(started.kind, "operation");
+    const operationId = started.operationId;
     check(started.state === "running", "the Windows retained operation starts asynchronously");
     const pollStarted = Date.now();
     const deadline = pollStarted + operationWaitMs;
     let result = started;
     async function poll() {
       await delay(300);
-      const polled = await request({ op: "operation", operationId: started.operationId });
+      const polled = await request({ op: "operation", operationId });
       assert.equal(polled.kind, "operation");
       return polled;
     }
