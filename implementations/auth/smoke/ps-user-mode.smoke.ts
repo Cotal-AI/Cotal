@@ -496,12 +496,14 @@ try {
     check("the later checks receive the admin grant again after the spawn-only status cell", restore.status === 0, restore.out.slice(-500));
   }
 
-  console.log("3a send) non-channel destinations use presence even when the channel registry does not answer");
+  console.log("3a send) channel registry timeout during sender setup");
+  const channelTimeoutText = `channel registry timeout fixture ${Date.now()}`;
   {
     const fault = pathToFileURL(join(import.meta.dirname, "transient-channel-read-fault.mjs")).href;
     const sender = `${userInfo().username.trim()}@${hostname().trim()}`;
     const envelope = (r: Run) => JSON.parse(r.out.split("\n").find((line) => line.startsWith('{"schemaVersion"')) ?? "{}") as {
-      error?: { code?: string; message?: string }; result?: { stored?: boolean; sequence?: number; delivery?: null };
+      outcome?: string; target?: { space?: string }; error?: { code?: string; message?: string };
+      result?: { stored?: boolean; sequence?: number; delivery?: null } | null;
     };
     const missingPeer = ["send", "--to", "absent-send-fixture", "fixture message", "--space", SPACE, "--json"];
     const healthy = await cotal(missingPeer, 20_000);
@@ -521,6 +523,19 @@ try {
         : sent.status === 0 && result?.stored === true && typeof result.sequence === "number" && result.delivery === null;
       check(`${name} send resolves from presence without reading the channel registry`, expected && observed.presenceRead && !observed.channelAttempt, observed);
     }
+    const trace = join(scratch, "send-channel-timeout-trace");
+    const failed = await cotal(["send", "-c", "general", channelTimeoutText, "--space", SPACE, "--json"], 30_000, {
+      NODE_OPTIONS: `--import=${fault}`, SMOKE_CHANNEL_READ_TRACE: trace, SMOKE_CHANNEL_READ_ENDPOINT: sender,
+    });
+    mustHaveRun(failed, "channel send with a lost registry batch");
+    const refusal = envelope(failed);
+    const readOnce = existsSync(trace) && readFileSync(trace, "utf8").trim() === "presence read\nchannel batch dropped";
+    check("channel send refuses a startup read timeout without a storage receipt",
+      readOnce && failed.status === 2 && refusal.outcome === "refused" && refusal.target?.space === SPACE && refusal.result === null &&
+      refusal.error?.code === "TARGET_UNAVAILABLE" &&
+      refusal.error.message === "the broker connection opened, but the presence or channel registry read timed out",
+      { exit: failed.status, code: refusal.error?.code, outcome: refusal.outcome, readOnce, noReceipt: refusal.result === null,
+        libraryTimeout: refusal.error?.message === "timeout" });
   }
 
   console.log("3a history) native user-auth reads through its channel grant");
@@ -531,6 +546,8 @@ try {
   const historyEnvelope = (() => { try { return JSON.parse(nativeHistory.out.split("\n").find((line) => line.startsWith('{"schemaVersion"')) ?? "") as { result: { kind: string; items: { channel: string | null; text: string; seq: number | null }[] } | null }; } catch { return undefined; } })();
   check("native user-auth history reads the sent channel message with no stream sequence",
     nativeHistory.status === 0 && historyEnvelope?.result?.kind === "history" && historyEnvelope.result.items.some((row) => row.channel === "general" && row.text === historyText && row.seq === null), nativeHistory.out.slice(-1200));
+  check("channel history contains no message from the timed-out sender",
+    nativeHistory.status === 0 && historyEnvelope?.result?.kind === "history" && !historyEnvelope.result.items.some((row) => row.text === channelTimeoutText));
   const readHistoryError = (r: Run): string | undefined => { try { return (JSON.parse(r.out.split("\n").find((line) => line.startsWith('{"schemaVersion"')) ?? "") as { error?: { code: string } }).error?.code; } catch { return undefined; } };
   const nativeDms = await cotal(["history", "--dms", "--json", "--space", SPACE], 20_000);
   check("native user-auth history refuses DMs without an audit credential",
