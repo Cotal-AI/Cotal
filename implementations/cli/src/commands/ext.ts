@@ -14,7 +14,7 @@ import { npmInvocation, npmLifecycleEnvironment } from "../lib/npm-invocation.js
 import { assertExtensionCorePeer } from "../lib/extension-core-peer.js";
 import { runSeed } from "../seed/reconcile.js";
 import { assertStageVerifier, stageExtensions } from "../lib/extension-stage.js";
-import { connectorConfigDir, extensionReinstallAdvice, isExtensionPathSpec as isPathSpec, resolveExtensionEntry } from "@cotal-ai/workspace";
+import { connectorConfigDir, extensionReinstallAdvice, isExtensionPathSpec as isPathSpec, resolveExtensionEntry, withConnectorWrite } from "@cotal-ai/workspace";
 import { codeSpan, CorruptExtensionPackageError, CorruptExtensionsManifestError, ExtensionLoadError, inspectLock, extensionNpmMutationPath, oneLine, windowsShellWord, type OutputWarning } from "@cotal-ai/workspace";
 import { displayCmd, selfArgv } from "../lib/self-exec.js";
 import { spawnSync } from "node:child_process";
@@ -236,6 +236,11 @@ function linkExtensionPeers(recorded: readonly InstalledExtension[], operationPk
  *  `announce` takes the closing `✓ added` line; `cotal setup` sends it to stderr when stdout carries
  *  a result. A signal during the add rolls it back and throws {@link ExtensionAddInterrupted}. */
 export async function addExtension(spec: string, expectedPkg?: string, borrowMutation = false, announce: (line: string) => void = console.log): Promise<void> {
+  // A seed child writes its parent's working copy; any other add writes its own, published at the end.
+  return withConnectorWrite(() => addExtensionOnCopy(spec, expectedPkg, borrowMutation, announce));
+}
+
+async function addExtensionOnCopy(spec: string, expectedPkg: string | undefined, borrowMutation: boolean, announce: (line: string) => void): Promise<void> {
   const dir = extensionsDir();
   // A file:/path spec is resolved to an absolute path so the prefix install works from any cwd.
   const isPath = isPathSpec(spec);
@@ -302,6 +307,15 @@ export async function installExtensionSet(
   opts?: { isolate?: boolean; localOperand?: string; offline?: true; checkCorePeer?: boolean },
 ): Promise<void> {
   if (!requests.length) return;
+  // Inside an add, remove or seed this joins that write's copy; called alone (offline update) it writes its own.
+  return withConnectorWrite(() => installExtensionSetOnCopy(requests, announce, opts));
+}
+
+async function installExtensionSetOnCopy(
+  requests: readonly ExtensionInstallRequest[],
+  announce: (line: string) => void,
+  opts?: { isolate?: boolean; localOperand?: string; offline?: true; checkCorePeer?: boolean },
+): Promise<void> {
   const ownerConfig = connectorConfigDir();
   const owner = inspectLock(join(ownerConfig, ".extensions.lock"));
   if (owner.state !== "active" || owner.owner.pid !== process.pid) throw new Error("extension set requires its caller's prefix writer lock");
@@ -751,12 +765,14 @@ function packageNameFromSpec(resolved: string, isPath: boolean): string {
 }
 
 async function remove(pkg: string): Promise<void> {
-  const releaseMutation = claimExtensionMutation();
-  try {
-    await removeUnlocked(pkg);
-  } finally {
-    releaseMutation();
-  }
+  await withConnectorWrite(async () => {
+    const releaseMutation = claimExtensionMutation();
+    try {
+      await removeUnlocked(pkg);
+    } finally {
+      releaseMutation();
+    }
+  });
 }
 
 async function removeUnlocked(pkg: string): Promise<void> {
