@@ -130,7 +130,8 @@ must answer as the issuer it pins. An open broker answers for any name, so an op
 be one the broker serves, as its streams show. A name it does not serve is refused with
 `TARGET_NOT_FOUND`, exit 2, naming the spaces it does serve. When run in a terminal, it shows what
 it will trust and asks before writing a registration. `--yes` skips that question, but not the
-confirmation of fetched pins. It never changes the selection.
+confirmation of fetched pins. It never changes the selection. Registration does not install or
+repair connectors.
 
 A refusal writes nothing and carries its code: `USAGE_INVALID` or `SCHEMA_INVALID` (exit 1) for
 input, and `CONFLICT`, `TARGET_UNAVAILABLE`, `TARGET_NOT_FOUND`, `DEPENDENCY_UNAVAILABLE`,
