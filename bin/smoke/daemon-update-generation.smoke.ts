@@ -233,6 +233,7 @@ if (process.platform === "linux") {
   process.env.COTAL_HOME = cotalHome;
   const paths = daemonPaths(env);
   let daemon: ChildProcess | undefined, release: (() => void) | undefined;
+  let scenarioFailed = false;
   let log = "";
   async function start() {
     daemon = spawn(process.execPath, [entry, "daemon", "serve"], { env, cwd: project, stdio: ["ignore", "pipe", "pipe"] });
@@ -297,6 +298,9 @@ if (process.platform === "linux") {
     assert.notEqual(manager?.pid, before.pid);
     assert.equal(manager?.connectors?.find(row => row.agent === "claude")?.state, "available", JSON.stringify(manager?.connectors));
     assert.equal(readUpdateRecovery()?.owner?.pid, process.pid, "the updater still holds its transaction when the Manager answers");
+  } catch (error) {
+    scenarioFailed = true;
+    throw error;
   } finally {
     if (release) { clearUpdateRecovery(); release(); }
     try { if (daemon && daemon.exitCode === null && daemon.signalCode === null) await killAndAwaitExit(daemon, "SIGTERM"); }
@@ -304,7 +308,11 @@ if (process.platform === "linux") {
       process.env.COTAL_HOME = priorHome;
       participant.stdin!.end();
       const timer = setTimeout(() => void killAndAwaitExit(participant), 10_000);
-      try { assert.equal(await participantStopped, 0, "participant fixture shut down cleanly"); }
+      try {
+        const code = await participantStopped;
+        if (!scenarioFailed) assert.equal(code, 0, "participant fixture shut down cleanly");
+        else if (code !== 0) console.error(`participant cleanup exited ${code}, signal ${participant.signalCode ?? "none"}`);
+      }
       finally { clearTimeout(timer); }
     }
   }
