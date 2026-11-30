@@ -1099,9 +1099,14 @@ the seed keeps stdout to itself:
 
 After a successful seed, Cotal can remove older connector sets from this installation when it
 can verify that nothing running or recovering needs them. This also applies after an upgrade
-that uses the package manager instead of `cotal update`. An older set without holder records
-requires a readable local process inventory before Cotal removes it. Cotal does not stop any
-process or remove connector sets from separate installation paths. `cotal ext seed` and
+that uses the package manager instead of `cotal update`. A Manager from the same installation
+can hold a set even if it runs from another Cotal home. If its version is unknown, Cotal keeps
+every set it could use. On Linux, Cotal checks local same-account processes' arguments,
+environment, working directories, open files and file mappings. If it cannot inspect a process
+that could use the private connector store, it keeps the affected sets. On macOS, Cotal keeps
+older sets because it cannot make those checks. This cleanup does not run on Windows or in the
+desktop app. Cotal does not stop any process or remove sets from separate installations.
+`cotal ext seed` and
 `cotal status` report sets kept for another installation or because their use cannot be ruled out,
 with the disk size when it can be measured.
 

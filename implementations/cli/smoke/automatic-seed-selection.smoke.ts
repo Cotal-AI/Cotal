@@ -1,12 +1,13 @@
 import "./update-isolation.js";
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 import { SEEDED_EXTENSIONS, processStartToken } from "@cotal-ai/workspace";
 
@@ -54,6 +55,43 @@ assert.equal(existsSync(join(selected,'seed/stamp.json')),true,'newer state rema
   passed++;
 }
 
+async function waitForProcessEvidence(child: ChildProcess, ready: () => boolean): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  while (!ready()) {
+    assert.equal(child.exitCode, null, "evidence process exited before it was ready");
+    assert.ok(Date.now() < deadline, "process evidence did not appear");
+    await delay(25);
+  }
+}
+
+function buildEvidenceProcess(sandbox: string): string | undefined {
+  const binary = join(sandbox, "liveness");
+  const compiled = spawnSync("cc", [join(import.meta.dirname, "fixtures/supervisor-dumpability.c"), "-o", binary], { encoding: "utf8" });
+  if ((compiled.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
+    console.log("File mapping and unreadable process cells need a C compiler");
+    return;
+  }
+  assert.equal(compiled.status, 0, compiled.stderr);
+  return binary;
+}
+
+async function checkUnreadableProcess(binary: string, env: NodeJS.ProcessEnv, run: () => void): Promise<void> {
+  const child = spawn(binary, ["unreadable"], { env, stdio: "ignore" });
+  await once(child, "spawn");
+  try {
+    await waitForProcessEvidence(child, () => {
+      try { readFileSync(`/proc/${child.pid}/maps`); return false; }
+      catch (error) { assert.equal((error as NodeJS.ErrnoException).code, "EACCES"); return true; }
+    });
+    run();
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGKILL");
+      await once(child, "exit");
+    }
+  }
+}
+
 async function checkInstalledSeedCollection(): Promise<void> {
   const repo = join(import.meta.dirname, "../../..");
   const sandbox = realpathSync.native(mkdtempSync(join(tmpdir(), "seed-collection-")));
@@ -88,7 +126,8 @@ async function checkInstalledSeedCollection(): Promise<void> {
     if (selected) json(join(sets, "current.json"), { v: 1, entry, version, root });
     return path;
   }
-  const invoke = (args: string[]) => spawnSync(process.execPath, [cli, ...args], { cwd: sandbox, env, encoding: "utf8", timeout: 45_000 });
+  const invoke = (args: string[], automatic = false) => spawnSync(process.execPath, [cli, ...args], { cwd: sandbox,
+    env: { ...env, COTAL_SKIP_CONNECTOR_SEED: automatic ? undefined : "1" }, encoding: "utf8", timeout: 45_000 });
   const processes: ReturnType<typeof spawn>[] = [];
   async function hold(...argv: string[]) {
     const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", "--", ...argv], { env, stdio: "ignore" });
@@ -96,9 +135,9 @@ async function checkInstalledSeedCollection(): Promise<void> {
     await once(child, "spawn");
     return child;
   }
-  async function stop(child: ReturnType<typeof spawn>): Promise<void> {
+  async function stop(child: ReturnType<typeof spawn>, signal: NodeJS.Signals = "SIGTERM"): Promise<void> {
     if (child.exitCode !== null || child.signalCode !== null) return;
-    child.kill();
+    child.kill(signal);
     await once(child, "exit");
   }
   try {
@@ -117,9 +156,56 @@ async function checkInstalledSeedCollection(): Promise<void> {
     // A live process with a canonical foreign entry does not answer this installation.
     const manager = await hold(foreign, "supervise");
     const legacy = await hold(join(liveLegacy, "cotal/seed/payload"));
+    const fdSet = retained(cli, "0.0.6"), cwdSet = retained(cli, "0.0.7"), mapSet = retained(cli, "0.0.9");
+    for (const set of [fdSet, cwdSet, mapSet]) {
+      mkdirSync(join(set, "holders"), { mode: 0o700 });
+      json(join(set, "holders-v1.json"), { v: 1 });
+    }
+    const file = join(fdSet, "cotal/seed/payload");
+    const fdHolder = spawn(process.execPath, ["-e", 'process.stdin.once("data", path => { require("node:fs").openSync(path.toString(), "r"); console.log("ready"); }); setInterval(() => {}, 1000);'], { env, stdio: ["pipe", "pipe", "inherit"] });
+    processes.push(fdHolder);
+    fdHolder.stdin!.end(file);
+    await once(fdHolder.stdout!, "data");
+    const cwdHolder = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { env, cwd: join(cwdSet, "cotal"), stdio: "ignore" });
+    processes.push(cwdHolder);
+    await once(cwdHolder, "spawn");
+    const binary = buildEvidenceProcess(sandbox);
+    let mapHolder: ChildProcess | undefined;
+    if (binary) {
+      mapHolder = spawn(binary, ["map"], { env, stdio: ["pipe", "pipe", "inherit"] });
+      processes.push(mapHolder);
+      const path = join(mapSet, "cotal/seed/payload");
+      mapHolder.stdin!.end(`${path}\n`);
+      await waitForProcessEvidence(mapHolder, () => !!mapHolder?.pid && readFileSync(`/proc/${mapHolder.pid}/maps`, "utf8").includes(path));
+    }
+    const automatic = invoke(["ext", "remove", "@fixture/absent"], true);
+    assert.equal(automatic.status, 0, automatic.stdout + automatic.stderr);
+    assert.equal(JSON.parse(readFileSync(join(own, "cotal/seed/stamp.json"), "utf8")).generation, version);
+    assert.equal(existsSync(idleSet), false, `automatic seed collects the older unmarked set\n${automatic.stdout}${automatic.stderr}${invoke(["status", "--json"]).stdout}`);
+    assert.ok([fdSet, cwdSet].every(existsSync), "automatic seed keeps the marked sets open in a process or in use as its working directory");
+    if (mapHolder) {
+      assert.ok(existsSync(mapSet), "automatic seed keeps the set with a mapped file");
+      await stop(mapHolder, "SIGKILL");
+      passed++;
+    }
+    await stop(fdHolder);
+    await stop(cwdHolder);
+    const unknownSet = retained(cli, "0.0.8");
+    mkdirSync(join(unknownSet, "holders"), { mode: 0o700 });
+    json(join(unknownSet, "holders-v1.json"), { v: 1 });
+    if (binary) await checkUnreadableProcess(binary, env, () => {
+      const seed = invoke(["ext", "seed"]);
+      assert.equal(seed.status, 0, seed.stderr);
+      assert.equal(existsSync(unknownSet), true, "an unreadable live process protects a marked set");
+      assert.match(seed.stderr, /Connector set 0\.0\.8 kept .* local process liveness could not be verified/);
+      const status = invoke(["status", "--json"]);
+      assert.equal(status.status, 0, status.stderr);
+      assert.match(JSON.parse(status.stdout).result.hints.join("\n"), /Connector set 0\.0\.8 kept .* local process liveness could not be verified/);
+      passed++;
+    });
     const seed = invoke(["ext", "seed"]);
     assert.equal(seed.status, 0, seed.stderr);
-    assert.equal(existsSync(idleSet), false, `explicit seed collects the older unmarked set when no local process can use it\n${seed.stdout}${seed.stderr}`);
+    assert.ok([fdSet, cwdSet, mapSet, unknownSet].every(path => !existsSync(path)), `explicit seed collects sets once those processes exit\n${seed.stderr}`);
     assert.ok([heldSet, liveLegacy, unreadableSet, own, separate].every(existsSync), "live, unreadable, current and foreign sets stay");
     assert.match(seed.stderr, /Connector set 0\.0\.4 kept \(1\.\d MiB on disk\): it belongs to a separate installation/);
     const status = invoke(["status", "--json"]);
@@ -132,7 +218,7 @@ async function checkInstalledSeedCollection(): Promise<void> {
     assert.equal(retry.status, 0, retry.stderr);
     assert.equal(existsSync(liveLegacy), false, "an explicit seed retries collection once the old process exits");
   } finally {
-    for (const child of processes) await stop(child);
+    for (const child of processes) await stop(child, "SIGKILL");
     rmSync(sandbox, { recursive: true, force: true });
   }
 }

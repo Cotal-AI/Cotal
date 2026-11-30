@@ -119,7 +119,7 @@ async function collectConnectorSets(): Promise<void> {
       const holders: (string | undefined)[] = [];
       const managers = localUpdateManagers({}, entry);
       for (const manager of managers) {
-        if (manager.ownership === "foreign") continue;
+        if (manager.ownership === "foreign") { holders.push(undefined); continue; }
         if (!manager.instanceId) return;
         if (!manager.process || assertRecordIdentity(manager.process).kind !== "match") return;
         const target = await resolveControlTarget({ space: manager.space, server: manager.server }, "control-caller-admin", manager.instanceId, { onRefusal: "throw", readOnly: true });
