@@ -555,7 +555,7 @@ export function presenceKeySubject(space: string, owner: string, actor: string):
 const PRESENCE_STATUSES: Record<PresenceStatus, true> = { idle: true, waiting: true, working: true, asleep: true, offline: true };
 const AGENT_ENDPOINT_FLAGS: readonly (keyof PresenceAgentEndpoint)[] = ["interrupt", "turn", "images", "usage"];
 /** A flag a newer process adds: absent from an older one's record, and a boolean where present. */
-const AGENT_ENDPOINT_LATER_FLAGS: readonly (keyof PresenceAgentEndpoint)[] = ["setModel"];
+const AGENT_ENDPOINT_LATER_FLAGS: readonly (keyof PresenceAgentEndpoint)[] = ["setModel", "sent", "steer", "options", "setOption"];
 
 function presenceRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -569,9 +569,10 @@ function presenceOptionalString(value: unknown): boolean {
  *  its KV key, whose `card.name` is blank or has the wrong type, whose `status` has the wrong type,
  *  whose `ts` is not finite, whose printed display fields are present and not strings, whose
  *  `condition` is present and is not an object with a string `code`, whose `prompts` is present
- *  and is not an object with non-negative integer `open` and `seq`, or whose `agentEndpoint` is
+ *  and is not an object with non-negative integer `open` and `seq`, whose `sent` is present and is not
+ *  an object with non-negative integer `waiting` and `seq`, or whose `agentEndpoint` is
  *  present and is not an object with boolean `interrupt`, `turn`, `images` and `usage` and, where
- *  present, a boolean `setModel`, is not a row. `card.id` must be
+ *  present, a boolean `setModel` and `sent`, is not a row. `card.id` must be
  *  a non-empty string and equal the key it was read under: the key is the identity the write grant
  *  proves, and an empty id matches no key. `card.name` must be a non-blank string: a blank name
  *  cannot identify the participant a refusal prints. */
@@ -604,6 +605,15 @@ function presenceRowProblem(value: unknown, key: string): string | undefined {
     if (!presenceRecord(value.prompts)) return "prompts";
     for (const k of ["open", "seq"] as const)
       if (!Number.isSafeInteger(value.prompts[k]) || (value.prompts[k] as number) < 0) return `prompts.${k}`;
+  }
+  if (value.options !== undefined) {
+    if (!presenceRecord(value.options)) return "options";
+    if (!Number.isSafeInteger(value.options.seq) || (value.options.seq as number) < 0) return "options.seq";
+  }
+  if (value.sent !== undefined) {
+    if (!presenceRecord(value.sent)) return "sent";
+    for (const k of ["waiting", "seq"] as const)
+      if (!Number.isSafeInteger(value.sent[k]) || (value.sent[k] as number) < 0) return `sent.${k}`;
   }
   if (value.agentEndpoint !== undefined) {
     if (!presenceRecord(value.agentEndpoint)) return "agentEndpoint";

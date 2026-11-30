@@ -1,0 +1,129 @@
+/**
+ * The revision 8 reader of what the owner sent a seat (SPEC 13.22): the `sent` list kept by its
+ * freshness rules, and `sent-item` details checked against it. Rows come only from a list. A list
+ * is taken only when it passes the checks the schema cannot make, and when its `seq` is not below the
+ * highest already taken for its runtime; a lower one is dropped, an equal one with other content is
+ * the agent's fault and the first is kept, and one from another runtime starts the reader over. A row
+ * shown before and missing from a later valid list is marked evicted. A read that fails changes no
+ * row: it leaves the list stale. Nothing is ever sent again.
+ */
+import { sentItemDefect, sentListDefect, type SentItem as WireSentItem, type SentItemOutput, type SentOutput } from "@cotal-ai/core/agent-contract";
+import { boundRuntimes, type PromptCursor } from "./prompts.js";
+
+/** One row of the read-back list as a reader shows it: the agent's row, or the last row known for an
+ *  item the agent has evicted. */
+export type SentRow = { readonly item: WireSentItem; readonly kept: true } | { readonly item: WireSentItem; readonly kept: false };
+
+/** A detail as a reader may show it: the bodies, and the state message only when the detail agrees
+ *  with the list the reader holds. */
+export interface SentDetail {
+  readonly id: string;
+  readonly text?: string;
+  readonly output?: string;
+  readonly cut?: SentItemOutput["cut"];
+  /** The state message, when the detail's state agrees with the row. Otherwise the list is read
+   *  again and the view says it changed. */
+  readonly message?: string;
+  readonly agrees: boolean;
+}
+
+/** At most this many evicted rows stay shown, oldest dropped first. */
+export const SENT_GONE_ROWS_MAX = 128;
+
+const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
+
+/** The read-back list of one seat. */
+export class SentList {
+  private shown?: PromptCursor;
+  private read?: PromptCursor;
+  private list?: SentOutput;
+  private readonly highest = new Map<string, number>();
+  private gone: WireSentItem[] = [];
+  private failedRead?: string;
+
+  /** Record what presence shows now: the seat's runtime and its store's `seq`, or undefined while it
+   *  serves no `sent`. */
+  presence(cursor: PromptCursor | undefined): void {
+    this.shown = cursor;
+    if (cursor && this.list && this.list.runtime.id !== cursor.runtime) this.reset();
+  }
+
+  /** The list must be read again. */
+  get dirty(): boolean {
+    return this.shown !== undefined && (this.read?.runtime !== this.shown.runtime || this.read.seq !== this.shown.seq);
+  }
+
+  /** Why the list on hand may be out of date, after a read failed or a reply was refused. */
+  get stale(): string | undefined {
+    return this.dirty ? this.failedRead : undefined;
+  }
+
+  /** Take a `sent` reply. Returns why it was not taken, or undefined when it was. */
+  take(reply: SentOutput): string | undefined {
+    const refuse = (why: string): string => (this.failedRead = why);
+    if (this.shown && reply.runtime.id !== this.shown.runtime) return refuse("the agent answered from a runtime presence does not show now");
+    const defect = sentListDefect(reply);
+    if (defect) return refuse(`the agent's list was refused: ${defect}`);
+    if (this.list && this.list.runtime.id !== reply.runtime.id) this.reset();
+    const top = this.highest.get(reply.runtime.id);
+    if (top !== undefined && reply.seq < top) return refuse(`the agent answered seq ${reply.seq}, below ${top} already taken`);
+    if (top !== undefined && reply.seq === top && this.list && !same(this.list, reply)) return refuse(`the agent answered two different lists at seq ${top}`);
+    const now = new Set(reply.items.map((i) => i.id));
+    for (const old of this.list?.items ?? []) if (!now.has(old.id) && !this.gone.some((g) => g.id === old.id)) this.gone.push(old);
+    this.gone = this.gone.filter((g) => !now.has(g.id)).slice(-SENT_GONE_ROWS_MAX);
+    this.highest.set(reply.runtime.id, reply.seq);
+    boundRuntimes(this.highest);
+    this.read = { runtime: reply.runtime.id, seq: reply.seq };
+    this.failedRead = undefined;
+    this.list = reply;
+    return undefined;
+  }
+
+  /** A read that failed: every row stays as it was, and the list stays dirty. */
+  failed(why: string): void {
+    this.failedRead = why;
+  }
+
+  /** The list must be read again whatever presence shows, as after a reconnect (SPEC 13.22). */
+  invalidate(): void {
+    this.read = undefined;
+  }
+
+  /** The rows to show, oldest first: the evicted ones, then the kept list. */
+  rows(): SentRow[] {
+    return [...this.gone.map((item) => ({ item, kept: false as const })), ...(this.list?.items ?? []).map((item) => ({ item, kept: true as const }))];
+  }
+
+  /** The kept row for `id`, if the list on hand has one. */
+  row(id: string): WireSentItem | undefined {
+    return this.list?.items.find((i) => i.id === id);
+  }
+
+  /** Check a `sent-item` reply for `id` against its own rules and the list on hand. Throws when the
+   *  reply must not be used. A detail that disagrees with the row is returned with `agrees: false`,
+   *  no message, and the list marked dirty so it is read again. */
+  detail(id: string, reply: SentItemOutput): SentDetail {
+    const row = this.row(id);
+    const preview = row && row.kind !== "command" ? row.preview : undefined;
+    const defect = sentItemDefect(reply, id, preview);
+    if (defect) throw new Error(`the agent's detail for ${id} was refused: ${defect}`);
+    const answerBytes = reply.output === undefined ? undefined : reply.cut?.output?.of ?? new TextEncoder().encode(reply.output).length;
+    const agrees = row !== undefined && row.status === reply.state.kind
+      && (row.kind !== "command" || (row.output?.bytes ?? undefined) === answerBytes);
+    if (!agrees) this.read = undefined;
+    const message = agrees && "message" in reply.state ? (reply.state as { message?: string }).message : undefined;
+    return {
+      id, agrees,
+      ...(reply.text !== undefined ? { text: reply.text } : {}),
+      ...(reply.output !== undefined ? { output: reply.output } : {}),
+      ...(reply.cut ? { cut: reply.cut } : {}),
+      ...(message !== undefined ? { message } : {}),
+    };
+  }
+
+  private reset(): void {
+    this.list = undefined;
+    this.read = undefined;
+    this.gone = [];
+  }
+}

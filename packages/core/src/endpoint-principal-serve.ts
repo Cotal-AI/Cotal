@@ -16,13 +16,18 @@ import { assertRuntimeToken, endpointToken, type EpCaller, type EpPrincipal, typ
 import { processRuntime } from "./process-runtime.js";
 import type { CompiledContract } from "./schema-profile.js";
 import { spacePrefix } from "./subjects.js";
-import type { PresenceAgentEndpoint, PresencePrompts } from "./types.js";
+import type { PresenceAgentEndpoint, PresenceOptions, PresencePrompts, PresenceSent } from "./types.js";
 import type { NatsConnection, PermissionViolationError } from "@nats-io/transport-node";
 
 /** The highest `prompts` presence `seq` this process used under each runtime id (SPEC §6). A reader
  *  orders lists by `seq` within one `runtime.id`, and a runtime id lives as long as the process, so
  *  this does too: across a stopped serve, a stopped endpoint and a new endpoint for the lifecycle. */
 const promptsSeqs = new Map<string, number>();
+
+/** The highest `sent` presence `seq` this process showed under each runtime id (SPEC §6, §13.22), so a
+ *  read-back store opened again under the same runtime starts above it and a reader never sees a lower
+ *  counter for one `runtime.id`. Lives as long as the process, as {@link promptsSeqs} does. */
+const sentSeqs = new Map<string, number>();
 
 /** The principal endpoint each `{space, runtime id, endpoint}` is served by in this process. Two
  *  would subscribe the same subject and both answer one request (SPEC 13.21). */
@@ -47,6 +52,8 @@ export class EndpointPrincipalServe {
   /** The `agentEndpoint` presence field {@link setAgentEndpointPresence} last set, shown under the
    *  same gate as `prompts`. */
   private agentEndpointPresence?: PresenceAgentEndpoint;
+  private sentPresence?: PresenceSent;
+  private optionsPresence?: PresenceOptions;
 
   constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: Readonly<ConnectionState>, private readonly delivery: Readonly<DeliveryState>, private readonly deps: EndpointPrincipalServeDeps, private readonly parts: Pick<EndpointParts, "presence">) {}
 
@@ -176,7 +183,7 @@ export class EndpointPrincipalServe {
     intent.resolveFailed(err);
     for (const handle of intent.handles) void handle.stop();
     if (intent.serve.endpoint === AGENT_ENDPOINT) {
-      this.promptsPresence = this.agentEndpointPresence = undefined;
+      this.promptsPresence = this.agentEndpointPresence = this.sentPresence = this.optionsPresence = undefined;
       this.parts.presence.publishPresence().catch((e) => this.emitRecoverable(e as Error));
     }
     // `ready` already carried a refusal that came before it settled; a later one is reported here.
@@ -203,7 +210,7 @@ export class EndpointPrincipalServe {
         intent.rejectReady(new Error(`stopped serving "${intent.serve.endpoint}" before the broker confirmed the subscription`));
       }
       if (intent.serve.endpoint === AGENT_ENDPOINT) {
-        this.promptsPresence = this.agentEndpointPresence = undefined;
+        this.promptsPresence = this.agentEndpointPresence = this.sentPresence = this.optionsPresence = undefined;
         if (republish) this.parts.presence.publishPresence().catch((e) => this.emitRecoverable(e as Error));
       }
     }
@@ -235,17 +242,18 @@ export class EndpointPrincipalServe {
   /**
    * Set this process's `agentEndpoint` presence field (SPEC §6): the `agent` endpoint commands it
    * serves now. It shows under the same gate as `prompts`, and presence is written at once when the
-   * value changed. An absent `setModel` is written as false. Throws when the `agent` endpoint is not
-   * served, and a TypeError for a flag that is not a boolean.
+   * value changed. An absent `setModel`, `sent` or `steer` is written as false. Throws when the
+   * `agent` endpoint is not served, and a TypeError for a flag that is not a boolean.
    */
   async setAgentEndpointPresence(served: PresenceAgentEndpoint): Promise<void> {
     for (const k of ["interrupt", "turn", "images", "usage"] as const)
       if (typeof served?.[k] !== "boolean") throw new TypeError(`agentEndpoint.${k} must be a boolean`);
-    if (served.setModel !== undefined && typeof served.setModel !== "boolean") throw new TypeError("agentEndpoint.setModel must be a boolean");
+    for (const k of ["setModel", "sent", "steer", "options", "setOption"] as const)
+      if (served[k] !== undefined && typeof served[k] !== "boolean") throw new TypeError(`agentEndpoint.${k} must be a boolean`);
     if (!this.delivery.principalServes.has(AGENT_ENDPOINT))
       throw new Error(`the agentEndpoint presence field belongs to a served "${AGENT_ENDPOINT}" endpoint: call servePrincipal first (SPEC §6)`);
     const was = this.agentEndpointPresence;
-    const next = { interrupt: served.interrupt, turn: served.turn, images: served.images, usage: served.usage, setModel: served.setModel ?? false };
+    const next = { interrupt: served.interrupt, turn: served.turn, images: served.images, usage: served.usage, setModel: served.setModel ?? false, sent: served.sent ?? false, steer: served.steer ?? false, options: served.options ?? false, setOption: served.setOption ?? false };
     if (was && (Object.keys(next) as (keyof PresenceAgentEndpoint)[]).every((k) => was[k] === next[k])) return;
     this.agentEndpointPresence = next;
     await this.parts.presence.publishPresence();
@@ -254,6 +262,31 @@ export class EndpointPrincipalServe {
   /** Show `open: 0` with a fresh `seq` for a new serve of the `agent` endpoint. */
   openPrompts(): void {
     this.promptsPresence = { open: 0, seq: this.nextPromptsSeq() };
+  }
+
+  /**
+   * Set this process's `sent` presence field (SPEC §6): how many items its read-back store holds
+   * `queued`, and the store's `seq`. It shows under the same gate as `prompts`, and presence is written
+   * at once when the value changed. `undefined` removes the field, for a process that serves no `sent`.
+   * Throws when the `agent` endpoint is not served, and a TypeError for a count that is not a
+   * non-negative safe integer.
+   */
+  async setSentPresence(sent: PresenceSent | undefined): Promise<void> {
+    if (sent !== undefined)
+      for (const k of ["waiting", "seq"] as const)
+        if (!Number.isSafeInteger(sent?.[k]) || sent[k] < 0) throw new TypeError(`sent.${k} must be a non-negative safe integer`);
+    if (!this.delivery.principalServes.has(AGENT_ENDPOINT))
+      throw new Error(`the sent presence field belongs to a served "${AGENT_ENDPOINT}" endpoint: call servePrincipal first (SPEC §6)`);
+    const was = this.sentPresence;
+    if (was?.waiting === sent?.waiting && was?.seq === sent?.seq) return;
+    if (sent !== undefined) {
+      const runtimeId = processRuntime(this.requireLifecycleUid("setSentPresence")).id;
+      const used = sentSeqs.get(runtimeId);
+      if (used !== undefined && sent.seq < used) throw new RangeError(`sent.seq ${sent.seq} is below ${used}, which this runtime already showed`);
+      this.noteSentSeq(sent.seq);
+    }
+    this.sentPresence = sent && { waiting: sent.waiting, seq: sent.seq };
+    await this.parts.presence.publishPresence();
   }
 
   /**
@@ -269,6 +302,26 @@ export class EndpointPrincipalServe {
     return next;
   }
 
+  /** The `seq` a new read-back store starts at for this process's runtime (SPEC 13.22): 0 the first
+   *  time, then one above the highest `sent` `seq` this process showed under its runtime id, whichever
+   *  endpoint object showed it. The value is reserved, so two stores opened in turn never share one.
+   *  Throws without a lifecycle UID. */
+  nextSentSeqStart(): number {
+    const runtimeId = processRuntime(this.requireLifecycleUid("nextSentSeqStart")).id;
+    const used = sentSeqs.get(runtimeId);
+    const next = used === undefined ? 0 : used + 1;
+    sentSeqs.set(runtimeId, next);
+    return next;
+  }
+
+  /** Record that a read-back store of this runtime reached `seq`, shown or not, so the next store
+   *  starts above it. A store calls it on every step, also while its endpoint closes and presence is
+   *  not written, because a `sent` reply can still carry that `seq`. Never lowers the record. */
+  noteSentSeq(seq: number): void {
+    const runtimeId = processRuntime(this.requireLifecycleUid("noteSentSeq")).id;
+    if (seq > (sentSeqs.get(runtimeId) ?? -1)) sentSeqs.set(runtimeId, seq);
+  }
+
   /** The `prompts` field this process's presence carries now, or none. */
   servedPrompts(): PresencePrompts | undefined {
     return this.agentEndpointShown() ? this.promptsPresence : undefined;
@@ -277,6 +330,31 @@ export class EndpointPrincipalServe {
   /** The `agentEndpoint` field this process's presence carries now, or none. */
   servedAgentEndpoint(): PresenceAgentEndpoint | undefined {
     return this.agentEndpointShown() ? this.agentEndpointPresence : undefined;
+  }
+
+  /**
+   * Set this process's `options` presence field (SPEC §6): the settings counter. It shows under the
+   * same gate as `prompts`, and presence is written at once when it changed. `undefined` removes the
+   * field, for a process that serves no `options`. Throws when the `agent` endpoint is not served, and a
+   * TypeError for a counter that is not a non-negative safe integer.
+   */
+  async setOptionsPresence(options: PresenceOptions | undefined): Promise<void> {
+    if (options !== undefined && (!Number.isSafeInteger(options?.seq) || options.seq < 0)) throw new TypeError("options.seq must be a non-negative safe integer");
+    if (!this.delivery.principalServes.has(AGENT_ENDPOINT))
+      throw new Error(`the options presence field belongs to a served "${AGENT_ENDPOINT}" endpoint: call servePrincipal first (SPEC §6)`);
+    if (this.optionsPresence?.seq === options?.seq) return;
+    this.optionsPresence = options && { seq: options.seq };
+    await this.parts.presence.publishPresence();
+  }
+
+  /** The `options` field this process's presence carries now, or none. */
+  servedOptions(): PresenceOptions | undefined {
+    return this.agentEndpointShown() ? this.optionsPresence : undefined;
+  }
+
+  /** The `sent` field this process's presence carries now, or none. */
+  servedSent(): PresenceSent | undefined {
+    return this.agentEndpointShown() ? this.sentPresence : undefined;
   }
 
   /** The `agent` endpoint is served and its subscription was accepted on the current connection. */

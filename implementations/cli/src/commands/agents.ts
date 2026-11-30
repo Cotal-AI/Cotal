@@ -222,7 +222,7 @@ export async function stop(args: ParsedArgs): Promise<void> {
     // The lookup diagnostic can repeat the supplied name and native store details.
     if (reply.preSubmitRefusal) recordTelemetryError("the stop target could not be resolved before submission");
     throw unansweredDescribeRefusal(reply, "agent stop", target, unansweredActionRemedy(v, target))
-      ?? managerFailure(reply, "agent stop", target, rosterCommand(v, v.on !== undefined && on ? ["--on", on] : []));
+      ?? managerFailure(reply, "agent stop", target, rosterCommand({ ...v, space: t.space }, v.on !== undefined && on ? ["--on", on] : []));
   }
   const data = reply.data as { name?: unknown; stopped?: unknown; graceful?: unknown } | undefined;
   if (!data || typeof data.name !== "string" || typeof data.stopped !== "boolean" || typeof data.graceful !== "boolean")
@@ -872,7 +872,7 @@ export async function ps(args: ParsedArgs): Promise<void> {
 /** `ps` on a user-auth mesh where no manager of yours answers: your agents as presence shows them,
  *  read-only. A manager stops, attaches and types into them, so the Next starts one. */
 async function psFromPresence(v: FlagValues<typeof psFlags>, presentation: ReturnType<typeof presentationOf>): Promise<void> {
-  const { ep, space, connection } = await openTransient(v, "ps", { throwOnRefusal: true, report: () => {} });
+  const { ep, space, connection } = await openTransient(v, "ps", { throwOnRefusal: true, presenceOnly: true, report: () => {} });
   let roster: Presence[];
   try { roster = ep.getRoster(); } finally { await ep.stop().catch(() => {}); }
   recordOperationSpace(space);
@@ -1147,6 +1147,7 @@ export function throwScatterFailure(
   command: "ps" | "slots",
   v: FlagValues<typeof psFlags>,
 ): never {
+  if (scatter.preSubmitRefusal) throw readFailure(scatter, target);
   // An empty manager registry on this root's own controller stack, whose manager does not run, is
   // a known boundary with a remedy; the registry's own failure stays the cause. So is a registry
   // that still lists that manager after its process died: no manager answered the read. While an

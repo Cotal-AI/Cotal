@@ -202,6 +202,51 @@ turn, and a new thread that refuses it stops the agent. The host does not see a 
 with or last switched to. `thread/settings/update` belongs to Codex's experimental app-server API,
 which the host already turns on.
 
+### Session settings
+
+On a per-user mesh the owner reads the agent's session settings with the `agent` endpoint's
+`options` command and changes one with `set-option`. The host lists three:
+
+| Setting | Values | Changeable |
+| --- | --- | --- |
+| `collaboration-mode` | `default` or `plan`, Codex's two collaboration modes | Yes, from the next turn |
+| `approval-policy` | Codex's approval policy: `untrusted`, `on-request`, `never` or `granular` | Only to a value its launch allows, from the next turn; otherwise `locked` |
+| `sandbox` | Codex's sandbox: `read-only`, `workspace-write`, `danger-full-access` or `external-sandbox` | Only to a value its launch allows, from the next turn; otherwise `locked` |
+
+`set-option collaboration-mode plan` sends `thread/settings/update` with the mode. A mode write
+also carries a model and an effort, and Codex runs the thread on them, so the host sends the ones
+the thread runs now and the mode changes nothing else. Codex answers the write and then reports the
+thread's settings to every attached client. The thread takes the mode from its next turn, so the
+answer shows `plan` as `pending` with `default` still in force, and `plan` is in force once a turn
+starts with it. Plan mode adds instructions that keep Codex planning with you before it changes
+anything, and `default` removes them. A mode Codex does not list is refused as `bad-request`. A
+`set-model` keeps the mode, and an app-server restart sends the owner's mode to the new thread
+before it runs a turn.
+
+The host reads every settings report Codex sends, so a mode picked in the attached TUI shows at the
+next read, and each report moves presence `options.seq`.
+
+Approvals and sandbox can let Codex do more without asking, so each is writable only to the values
+its launch names in `fixedOptions`, which a launcher hands the seat in its launch material and the
+Manager keeps with the launch for every resume and restart. A setting the launch did not name, and
+every setting on a seat launched without the map or under a role's `modelPolicy`, is `locked` and
+keeps the value it launched with. A write outside the allowed values is refused as
+`failed-precondition` before Codex is asked; an allowed one is sent with `thread/settings/update`
+and applies from the next turn, and an app-server restart sends it to the new thread before it runs
+a turn. A launch whose own approval policy or sandbox (its `--opt`, `askPermissions`, or the
+`never` and `workspace-write` defaults) is outside the values it names is refused, and a thread that
+starts outside them fails its start. No launch command names `fixedOptions` yet. Set the launch's
+own values with `--opt` (see [Sandbox options](#sandbox-options)).
+
+Codex lets any client of the seat's app-server change its approval policy or sandbox, the attached
+TUI included, and this Codex offers no per-session limit a launcher can set: `-c
+allowed_approval_policies` and a `requirements.toml` in the seat's own Codex home are ignored. So a
+wider value written there is caught only after Codex took it: the host writes the last allowed value
+back at once and interrupts a turn that starts outside the allowed values, and a command that turn
+ran before the interrupt has run. The boundary a client cannot cross is Codex's own managed
+requirements, `/etc/codex/requirements.toml` with `allowed_approval_policies` and
+`allowed_sandbox_modes`, set by the machine's administrator.
+
 ## Sandbox options
 
 A spawned Codex agent is woken by peer messages, which arrive when nobody is watching the

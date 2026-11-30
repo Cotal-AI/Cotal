@@ -1,5 +1,22 @@
 # @cotal-ai/connector-jcode
 
+## 0.190.0
+
+No changes in this release.
+
+## 0.189.0
+
+### Patch Changes
+
+- 49ee070: A connector's `dispatch` may now resolve with `{ output }`, the text a command answered for its owner. The agent keeps it on `sent-item` before the command reads `started`, so an owner's client, such as the ACP bridge, can show it. It never goes on the event channel. Jcode's `compact` answers with the line Jcode gives when it schedules the compaction.
+
+## 0.188.0
+
+### Patch Changes
+
+- eb86458: A Jcode seat starts no turn while Jcode has not answered a `set-model` switch, so a message that arrives during the switch goes in the turn after it instead of running on the model being replaced.
+- 8c7b8a4: A Jcode seat answers `usage` with its context on Jcode 0.99.0. That Jcode sends no context budget with a call, so the seat answered with no numbers after every turn; it now reads the model's context window from Jcode's `info` runtime command while the session is idle, at a model change and at each turn's end, and counts the last call against it.
+
 ## 0.187.0
 
 ### Patch Changes

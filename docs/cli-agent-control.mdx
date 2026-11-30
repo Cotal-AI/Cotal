@@ -172,6 +172,8 @@ one envelope whose `result` is:
 | `items` | Each seat (or slot) row as its manager returned it, unchanged |
 | `managers` | Each manager instance asked: `{instanceId, state}`, where `state` is `answered`, `silent` (registered, no answer within the deadline, with the `liveness` this command established), `refused` (with its `error` and `code`) or `contract-mismatch`. An `answered` manager that gave a host name in time also has `reportedHost` |
 
+The `presence` view does not require a read of the channel registry.
+
 `target` is `{space, scope: "all-managers"}` for the class scatter,
 `{space, scope: "your-managers"}` for a user-auth mesh with several of your managers live,
 `{space, scope: "presence"}` when none of them answered, and
@@ -262,9 +264,10 @@ On a user-auth mesh `ps` also renders each managed agent's last credential-refre
   instance's rail is reported as refused by the broker, not as an unresponsive manager. A manager
   that answers with a refusal is shown with its own cause; "no manager reachable" is said only when
   nothing answered at all. If the scatter's own registry read fails (the freeze or the reconcile),
-  `ps` reports the registry error. If the registry stream is missing, the read refuses with
-  `LIFECYCLE_BLOCKED` (exit 2) and keeps `failed-precondition` as the cause. It returns no roster;
-  the managers may still be running. When nothing answered and this root's stack manager process still runs, as a hung
+  `ps` reports the registry error. If a broker registry request times out before sending the roster
+  request, `ps` and `ps --slots` refuse with `TARGET_UNAVAILABLE` (exit 2) and keep
+  `failed-precondition` as the cause. If the registry stream is missing, the read still refuses with
+  `LIFECYCLE_BLOCKED` (exit 2). Neither case returns a roster. When nothing answered and this root's stack manager process still runs, as a hung
   one does, `ps` refuses `TARGET_UNAVAILABLE` naming its pid, and its Next ends that process so bare
   `cotal up` starts the manager again.
 
@@ -678,7 +681,8 @@ In a stopped local space's project folder, `cotal stop <agent> --json` writes on
 Failed name resolution refuses before a stop, terminal input or first attach is submitted. The
 receipt retains the inspect error and responding manager. It records local pre-submission proof
 without inventing a native effect outcome. When a manager cannot resolve the agent named by `stop`,
-its suggested `ps` command keeps the original space and broker options and any explicit manager selection.
+the suggested `ps` names the space that `stop` resolved, even if you did not pass `--space`. It also
+keeps the broker option, any explicit manager selection, and the output format.
 
 When the manager refuses a stop, terminal input or first attach before anything ran, for example
 because the agent is not running or the caller may not control it, its reply carries

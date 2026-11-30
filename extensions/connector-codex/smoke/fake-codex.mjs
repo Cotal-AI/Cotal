@@ -8,6 +8,7 @@
 // SLOW → hold the turn open ~1.2s (a steer window); HANG → hold until an interrupt
 // arrives, else self-interrupt after ~1s; FAIL → fail in the same frame the turn started in;
 // THINK → stream a reasoning summary as summary deltas before saving it;
+// STEERME → hold the turn open until a turn/steer lands in it (~10s at most);
 // PLAN → set a plan from a code-mode exec script, which clients see only as turn/plan/updated;
 // NESTED → run a command from a code-mode exec script for ~1s, which the rollout records once it ends;
 // STREAM → stream the reply as agent-message deltas before saving it;
@@ -305,6 +306,7 @@ async function waitForGo() {
 let turnSeq = 0;
 let activeTurn;
 let interruptWaiter;
+let steerWaiter; // STEERME: released by the steer that lands in the turn
 let hangUsed = false; // HANG is one-shot: its REDELIVERED batch must complete normally
 let unknownStatusUsed = false; // UNKNOWNSTATUS is one-shot: its REDELIVERED batch must complete normally
 let failUsed = false; // FAIL is one-shot: its RETRIED batch must complete normally
@@ -550,6 +552,14 @@ async function runTurn(text) {
     journal({ ev: "ownEnd", turnId });
   }
   if (text.includes("SLOW")) await new Promise((r) => setTimeout(r, 1200));
+  if (text.includes("STEERME")) {
+    // Hold the turn open until a steer lands in it, else ~10s, so a smoke steers a turn that runs.
+    await new Promise((r) => {
+      steerWaiter = r;
+      setTimeout(r, 10_000);
+    });
+    steerWaiter = undefined;
+  }
   if (text.includes("HANG") && !hangUsed) {
     hangUsed = true;
     await new Promise((r) => {
@@ -806,7 +816,15 @@ function onChunk(d) {
       }
       case "turn/steer": {
         if (params?.expectedTurnId !== activeTurn) {
-          write({ jsonrpc: "2.0", id, error: { code: -32600, message: "turn already completed" } });
+          // As codex-cli 0.170.0 answers: -32600, worded by whether a turn is running at all.
+          const message = activeTurn === undefined ? "no active turn to steer" : `expected active turn id \`${params?.expectedTurnId}\` but found \`${activeTurn}\``;
+          journal({ ev: "steerRefused", expected: params?.expectedTurnId, active: activeTurn });
+          write({ jsonrpc: "2.0", id, error: { code: -32600, message } });
+          break;
+        }
+        if (process.env.FAKE_CODEX_STEER_SILENT === "1") {
+          // A steer Codex never answers: the words may or may not be in the turn.
+          journal({ ev: "steerUnanswered", turnId: activeTurn });
           break;
         }
         if (activeTurnIsRace) {
@@ -817,7 +835,7 @@ function onChunk(d) {
           activeTurn = undefined;
           activeTurnIsRace = false;
           raw(
-            JSON.stringify({ jsonrpc: "2.0", id, result: {} }) +
+            JSON.stringify({ jsonrpc: "2.0", id, result: { turnId } }) +
               "\n" +
               JSON.stringify({
                 jsonrpc: "2.0",
@@ -828,7 +846,10 @@ function onChunk(d) {
           );
           break;
         }
-        reply(id, {});
+        // Codex answers with the turn the words went into (TurnSteerResponse).
+        journal({ ev: "steered", turnId: activeTurn, input: params?.input });
+        reply(id, { turnId: activeTurn });
+        if (steerWaiter) setTimeout(steerWaiter, 50);
         break;
       }
       case "turn/interrupt":

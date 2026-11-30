@@ -190,6 +190,28 @@ try {
         && diagnostic?.errorMessage === "the stop target could not be resolved before submission"
         && diagnostic?.errorStack === null && !privateTextSeen, { privateTextSeen });
     }
+
+    const implicit = await measured(["stop", absent, "--on", answered, "--json"]);
+    const implicitError = (JSON.parse(implicit.stdout) as Envelope).error;
+    const other = join(home, "other-project"), otherSpace = `${space}-other`;
+    if (cotal("space", "create", otherSpace, "--root", other, "--json").status !== 0 || from(other, "use", otherSpace, "--json").status !== 0)
+      throw new Error("could not prepare and select a second project for the stop recovery check");
+    try {
+      const unscoped = from(other, "ps", "--on", answered, "--json");
+      const scoped = from(other, "ps", "--on", answered, "--json", "--space", space);
+      check("the second project needs the original space to read this Manager",
+        unscoped.status === 2 && unscoped.env?.error?.code === "TARGET_UNAVAILABLE" && scoped.status === 0,
+        { unscoped: unscoped.status, unscopedCode: unscoped.env?.error?.code, scoped: scoped.status });
+      const recovery = /`cotal ps ([^`]+)`/.exec(implicitError?.remedy ?? "")?.[1];
+      const roster = recovery === undefined ? undefined : from(other, "ps", ...recovery.split(" "));
+      check("a pinned stop lookup from an implicit space gives a roster read usable in another project",
+        implicit.status === 2 && implicitError?.code === "TARGET_NOT_FOUND" && implicitError.cause?.detail?.actionSubmitted === false
+        && recovery === `--on ${answered} --json --space ${space}` && roster?.status === 0,
+        { stopExit: implicit.status, stopCode: implicitError?.code, actionSubmitted: implicitError?.cause?.detail?.actionSubmitted,
+          retainedSpace: recovery?.includes(`--space ${space}`), rosterExit: roster?.status });
+    } finally {
+      if (cotal("use", "--clear", "--json").status !== 0) throw new Error("could not restore fixture space selection");
+    }
   } finally { intake.server.close(); }
   const brokerOnly = cotal("up", "--no-manager", "--json");
   const retry = /then run `([^`]+)` again$/.exec(brokerOnly.env?.error?.remedy ?? "")?.[1];

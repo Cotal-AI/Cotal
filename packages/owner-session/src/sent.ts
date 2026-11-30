@@ -1,46 +1,84 @@
 /**
- * What the owner sent: each `turn` and `command` followed by the id its reply named to a final
+ * What the owner sent: each `turn`, `command` and `steer` followed by the id its reply named to a final
  * state (SPEC 13.22). A command only moves forward, so a state that ranks below the one held is a
  * stale read and is dropped. When `command-state` or `command-cancel` finds no process to answer,
  * for a command never seen to end, its outcome is unknown: the reader says so and never sends it
- * again.
+ * again. A steer keeps its key and run, so the owner can ask the agent again with the same key, which
+ * hands nothing new over and answers what the first request did.
  */
 import type { CommandState } from "@cotal-ai/core/agent-contract";
+import type { SteerRun } from "./steer.js";
 
 /** What the owner sent. */
-export type SentKind = "turn" | "command";
+export type SentKind = "turn" | "command" | "steer";
 
 /** Where one sent item stands. `lost` is the reader's own state: no process answered for it and it
  *  was never seen to end, so it may or may not have run. */
 export type SentState = CommandState | { readonly kind: "lost"; readonly message: string };
 
 export interface SentItem {
+  /** The id the seat's reply named, or `local-<n>` for an item the seat may have taken but whose
+   *  reply named no usable id. The seat never knows a local id, so nothing is read for it. */
   readonly id: string;
   readonly kind: SentKind;
-  /** The turn's text or the command's name, as the owner sent it. */
+  /** The turn's or steer's text or the command's name, as the owner sent it. */
   readonly label: string;
   readonly state: SentState;
   /** When the reply named the id, epoch ms of this reader's clock. */
   readonly at: number;
+  /** A steer's key and the run it was for. */
+  readonly steer?: { readonly key: string; readonly run: SteerRun };
 }
 
 const FINAL = new Set(["started", "cancelled", "refused", "unknown", "lost"]);
 const rank = (s: SentState): number => (s.kind === "queued" ? 0 : s.kind === "taken" ? 1 : 2);
+
+/** At most this many items are kept: the oldest final ones go first, and one still waiting is never
+ *  dropped. */
+export const SENT_ITEMS_MAX = 256;
+/** A label keeps at most this many code points, the rest cut and marked. The words themselves stay
+ *  with the seat, which `sent-item` reads back. */
+export const SENT_LABEL_MAX = 2000;
+
+const shortLabel = (label: string): string => {
+  const points = Array.from(label);
+  return points.length <= SENT_LABEL_MAX ? label : `${points.slice(0, SENT_LABEL_MAX).join("")}…`;
+};
 
 /** True when nothing more will happen to the item. */
 export function isFinal(state: SentState): boolean {
   return FINAL.has(state.kind);
 }
 
-/** The items the owner sent this session, by id, in the order they were sent. */
+/** The items the owner sent this session, by id, in the order they were sent. Past
+ *  {@link SENT_ITEMS_MAX} items the oldest final ones are dropped, never one still waiting, and each
+ *  label keeps at most {@link SENT_LABEL_MAX} code points. */
 export class SentTracker {
   private readonly items = new Map<string, SentItem>();
+  private locals = 0;
 
-  /** Record an id a `turn` or `command` reply named. */
+  constructor(private readonly max = SENT_ITEMS_MAX, private readonly onDrop: (id: string) => void = () => {}) {}
+
+  /** Drop the oldest final items past the bound. */
+  private bound(): void {
+    if (this.items.size <= this.max) return;
+    for (const [id, item] of this.items) {
+      if (this.items.size <= this.max) break;
+      if (!isFinal(item.state)) continue;
+      this.items.delete(id);
+      this.onDrop(id);
+    }
+  }
+
+  /** Record an id a `turn` or `command` reply named. An id already held keeps its item: a seat never
+   *  names one id twice, so a caller checks {@link get} first and records a repeat with
+   *  {@link unconfirmed}. */
   sent(id: string, kind: SentKind, label: string, at: number): SentItem {
-    const item: SentItem = { id, kind, label, state: { kind: "queued" }, at };
+    const item: SentItem = { id, kind, label: shortLabel(label), state: { kind: "queued" }, at };
     if (!this.items.has(id)) this.items.set(id, item);
-    return this.items.get(id)!;
+    const kept = this.items.get(id)!;
+    this.bound();
+    return kept;
   }
 
   /** Take a state from `command-state` or `command-cancel`. A state at or below the one held is
@@ -61,6 +99,42 @@ export class SentTracker {
     const next: SentItem = { ...item, state: { kind: "lost", message } };
     this.items.set(id, next);
     return next;
+  }
+
+  /** Record something the owner sent that the seat may have taken with no usable id to follow it
+   *  by: a refusal whose effect is `executed` or `unknown`, or a reply naming no id or one already
+   *  held. It is `lost` from the start, under a local id, so it shows and is never sent again. A
+   *  steer keeps its key, so a later answer for that key replaces it. */
+  unconfirmed(kind: SentKind, label: string, at: number, message: string, steer?: SentItem["steer"]): SentItem {
+    const item: SentItem = { id: `local-${++this.locals}`, kind, label: shortLabel(label), state: { kind: "lost", message }, at, ...(steer ? { steer } : {}) };
+    this.items.set(item.id, item);
+    this.bound();
+    return item;
+  }
+
+  /** Record a steer the agent named, with the state its answer or its `steer-state` detail gave. A
+   *  local item for the same key is replaced in place, since the agent has now said what became of
+   *  it; an item already held under `id` only moves forward. Returns the item as kept. */
+  steered(id: string, label: string, at: number, state: CommandState, steer: NonNullable<SentItem["steer"]>): SentItem {
+    const held = this.items.get(id);
+    if (held) return this.update(id, state) ?? held;
+    const local = [...this.items.values()].find((i) => i.id.startsWith("local-") && i.steer?.key === steer.key);
+    const item: SentItem = { id, kind: "steer", label: shortLabel(label), state, at: local?.at ?? at, steer };
+    if (!local) {
+      this.items.set(id, item);
+      this.bound();
+      return item;
+    }
+    // Keep the owner's order: the item takes the local one's place.
+    const entries = [...this.items.entries()].map(([k, v]): [string, SentItem] => (k === local.id ? [id, item] : [k, v]));
+    this.items.clear();
+    for (const [k, v] of entries) this.items.set(k, v);
+    return item;
+  }
+
+  /** The steer item held for `key`, if any. */
+  byKey(key: string): SentItem | undefined {
+    return [...this.items.values()].find((i) => i.steer?.key === key);
   }
 
   get(id: string): SentItem | undefined {

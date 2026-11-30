@@ -1,6 +1,6 @@
 /** @module index */
 export { observeSpaceQuiescence, type SpaceQuiescenceOptions, type SpaceQuiescenceObservation } from "./space-quiescence.js";
-export { retainManagerAuthorityRoute } from "./provider.js";
+export { foldManagerAuthorityRoute, retainManagerAuthorityRoute } from "./provider.js";
 export { signOutIdpSession, type SignOutIdpSessionResult } from "./logout.js";
 export { mintServiceCallerPayloadObserverCreds, type ServiceCallerPayloadBootstrap } from "./service-caller-payload-bootstrap.js";
 export { deriveOwnerToken, deriveOwnerForIdpSubject, platformControlOwner } from "./derive.js";
@@ -9,7 +9,9 @@ export { parsePlatformSupervisorAuthorityRequest, type PlatformSupervisorAssignm
 export type { PlatformControlAssignment } from "@cotal-ai/core";
 export {
   AUTH_CALLOUT_SUBJECT,
+  CALLOUT_RESPONSE_MAX_BYTES,
   CALLOUT_TIMEOUT_REASON,
+  calloutLimits,
   createCalloutAuth,
   startAuthCallout,
   type AuthCalloutLimits,

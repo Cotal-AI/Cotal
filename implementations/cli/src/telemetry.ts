@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { homedir, release } from "node:os";
 import { basename, join } from "node:path";
 import { Worker } from "node:worker_threads";
-import { findSubcommand, type Command, type Registry } from "@cotal-ai/core";
+import { findSubcommand, type Command, type FlagSpec, type Registry } from "@cotal-ai/core";
 import {
   CommandFailure,
   claimTelemetryInstallEvent,
@@ -23,6 +23,7 @@ import {
 } from "@cotal-ai/workspace";
 import { SERVICE_LOG_QUOTE } from "./lib/private-log.js";
 import { metadataPositionals } from "./lib/command-path.js";
+import { asksForHelp, GLOBAL_FLAG_WORDS } from "./lib/leading-flags.js";
 import { cliVersion, SeedWriterRefusal } from "./seed/paths.js";
 
 /**
@@ -120,7 +121,12 @@ export function telemetryErrorText(command: string, error: unknown, flags: reado
       return { message: null, stack: null };
   }
   // Unhosted or unreadable space status diagnostics name local spaces, hosted sets, and record paths.
-  if (command === "daemon" && subcommand === "status" && isCommandFailure(error) && ["NOT_REGISTERED", "NOT_REQUESTED", "ACCOUNT_DESIRED", "UNAVAILABLE"].includes(String(error.native?.code))) return { message: null, stack: null };
+  if (command === "daemon" && isCommandFailure(error)) {
+    const native = error.native?.code;
+    if ((subcommand === "status" && ["NOT_REGISTERED", "NOT_REQUESTED", "ACCOUNT_DESIRED", "UNAVAILABLE"].includes(String(native))) ||
+        ((subcommand === "service-status" || subcommand === "service-connect") && error.code === "TARGET_NOT_FOUND" && native === "NOT_REGISTERED"))
+      return { message: null, stack: null };
+  }
   // A roster deadline can echo the selected Manager's full instance ID.
   if (command === "ps" && isCommandFailure(error) && error.code === "TARGET_UNAVAILABLE" && error.native?.code === "deadline-exceeded" &&
       error.target !== null && typeof error.target === "object" && "managerInstanceId" in error.target &&
@@ -157,18 +163,27 @@ function silent(cmd: Command): boolean {
 
 const MAX_FLAGS = 32;
 const FLAG = /^--?[A-Za-z][\w-]*/;
+// These parsers can mistake unsent message or workflow text for an option.
+const PRIVATE_PARSER_DIAGNOSTICS = new Map([
+  ["send", "invalid send arguments"],
+  ["run", "invalid run arguments"],
+]);
 
 /** The names of the flags in `words`, values stripped: `--server=x` and `--server x` both read as
- *  `--server`, and a word after `--` is text. An unknown flag counts by name too. */
+ *  `--server`, and a word after `--` is text. Unknown flags count by name except on commands whose
+ *  parser diagnostics stay local. */
 export function flagNames(cmd: Command, words: readonly string[]): string[] {
-  const valued = new Set((cmd.flags ?? []).flatMap((flag) => (flag.type === "string" ? [`--${flag.name}`, ...(flag.short ? [`-${flag.short}`] : [])] : [])));
+  const flags = cmd.flags ?? [];
+  const spellings = ({ name, short }: FlagSpec) => [`--${name}`, ...(short ? [`-${short}`] : [])];
+  const valued = new Set(flags.filter((flag) => flag.type === "string").flatMap(spellings));
+  const known = PRIVATE_PARSER_DIAGNOSTICS.has(cmd.name) ? new Set([...flags.flatMap(spellings), ...GLOBAL_FLAG_WORDS]) : undefined;
   const names = new Set<string>();
   for (let i = 0; i < words.length; i++) {
     const word = words[i]!;
     if (word === "--") break;
     const name = FLAG.exec(word)?.[0];
     if (!name) continue;
-    names.add(name);
+    if (!known || known.has(name) || asksForHelp([name])) names.add(name);
     if (valued.has(name) && name === word) i++;
   }
   return [...names].slice(0, MAX_FLAGS);
@@ -219,6 +234,12 @@ export function recordTelemetryFailure(outcome: Outcome, code: ErrorCode | null,
   if (!pending) return;
   pending.failure = { outcome, code };
   if (error !== undefined) recordTelemetryError(error);
+}
+
+/** Retain a fixed classifier before a parser refusal can record the original words. */
+export function recordPrivateParserDiagnostic(command: string | undefined): void {
+  const diagnostic = command === undefined ? undefined : PRIVATE_PARSER_DIAGNOSTICS.get(command);
+  if (diagnostic !== undefined) recordTelemetryError(diagnostic);
 }
 
 /** Record the error a command threw, once: the first one recorded is the original, and a wrapper

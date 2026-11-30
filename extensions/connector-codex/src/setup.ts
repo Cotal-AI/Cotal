@@ -181,9 +181,15 @@ async function install(codex: (...args: string[]) => Promise<ReturnType<Codex>>,
       before[i] = now;
     }
   };
-  const markets = await codex("plugin", "marketplace", "list");
-  if (markets.status !== 0) throw new Error(`codex plugin marketplace list failed:\n${markets.output}`);
-  if (!markets.output.includes(MARKETPLACE)) {
+  const marketplace = registeredMarketplace(await codex("plugin", "marketplace", "list", "--json"));
+  if (marketplaceRegistrationStale(marketplace)) {
+    // Codex refuses to add a source over a `cotal-mesh` from another one, such as this
+    // repository's Claude Code marketplace added by `codex plugin marketplace add`.
+    if (marketplace) {
+      const removed = await codex("plugin", "marketplace", "remove", MARKETPLACE);
+      reportWrites();
+      if (removed.status !== 0) throw new Error(`codex plugin marketplace remove failed:\n${removed.output}`);
+    }
     const added = await codex("plugin", "marketplace", "add", codexMarketplaceDir());
     reportWrites();
     if (added.status !== 0) throw new Error(`codex plugin marketplace add failed:\n${added.output}`);
@@ -228,7 +234,11 @@ function refreshCache(cache: string, version: string): void {
 
 /** Ask Codex which local marketplace its existing config loads, without rewriting the TOML. */
 function configuredMarketplace(codex: Codex): string | undefined {
-  const listed = codex("plugin", "marketplace", "list", "--json");
+  return registeredMarketplace(codex("plugin", "marketplace", "list", "--json"));
+}
+
+/** The root Codex lists for the Cotal marketplace in `codex plugin marketplace list --json`. */
+function registeredMarketplace(listed: ReturnType<Codex>): string | undefined {
   if (listed.status !== 0) throw new Error(`codex plugin marketplace list failed:\n${listed.output}`);
   const { marketplaces } = JSON.parse(listed.output) as { marketplaces: { name: string; root: string }[] };
   return marketplaces.find((entry) => entry.name === MARKETPLACE)?.root;
