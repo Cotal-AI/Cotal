@@ -406,7 +406,10 @@ async function runAccountAction(): Promise<void> {
           ...(target.localOnly ? { localOnly: true } : {}),
         });
         if (result.localLoginCleared !== true && result.localLogin !== "absent") throw new Error("Sign-out was not confirmed. Refresh and check before retrying.");
-        if (target.localOnly) notice("Signed out on this computer. Your provider session was not revoked.");
+        if (target.localOnly) {
+          const uncertain = result.conversationCheck === "unavailable" || (typeof result.unconfirmedConversationCount === "number" && result.unconfirmedConversationCount > 0);
+          notice(`Signed out on this computer. Your provider session was not revoked.${uncertain ? " Cotal couldn't confirm that all saved conversations ended." : ""}`);
+        }
         signedOutProviders.add(canonicalProvider(target.provider));
         if (sameProvider(signedInProvider, target.provider)) signedInProvider = undefined;
         const signedOutSpaces = target.localOnly && Array.isArray(result.disconnectedSpaces) ? result.disconnectedSpaces : target.spaces;

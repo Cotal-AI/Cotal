@@ -1159,7 +1159,7 @@ async function executeLocalOnlyDaemonLogout(opts: {
     }
     try {
       if (step.cleared && step.owner) reconciler.logoutOwner(step.owner);
-      account.signedIn(step.cleared ? normalized : undefined);
+      if (step.cleared) account.signedIn(normalized);
     } catch {
       notifyStatusWatchers();
       return localOnlyFailure("Cotal cleared your saved sign-in but couldn't finish updating the computer's saved state.", step.disconnectedSpaces, step.cleared);

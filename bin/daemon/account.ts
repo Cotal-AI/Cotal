@@ -272,9 +272,17 @@ export function createAccountComputer(home: string, version: string, reconciler:
     },
     beginLogout: (idpUrl: string) => pauseAccountLogout(idpUrl, pausedLogoutIdps, contexts, async () => { await work; await Promise.all([...tasks]); await reconciler.settled(); }, run),
     signedIn(idpUrl?: string) {
-      if (idpUrl) signedOutIdp = saveSignedOutIdp(home, idpUrl);
-      for (const context of contexts.values()) context.abort.abort();
-      contexts.clear(); if (timer) clearTimeout(timer); state = signedOutState(); notify(); run();
+      if (idpUrl) {
+        signedOutIdp = saveSignedOutIdp(home, idpUrl);
+        for (const [key, context] of contexts) {
+          if (context.state.idpUrl !== signedOutIdp) continue;
+          context.abort.abort(); contexts.delete(key);
+        }
+      } else {
+        for (const context of contexts.values()) context.abort.abort();
+        contexts.clear();
+      }
+      if (timer) clearTimeout(timer); state = signedOutState(); notify(); run();
     },
     status: (): AccountComputerStatus => {
       const ordered = [...contexts.values()].sort((a, b) => Number(b.state.hostSupport === "supported") - Number(a.state.hostSupport === "supported") || (a.state.idpUrl ?? "").localeCompare(b.state.idpUrl ?? "") || (a.state.sub ?? "").localeCompare(b.state.sub ?? ""));
