@@ -412,7 +412,9 @@ async function operationBoundaryCells(outputOnly = false) {
 
     for (const op of ["agent-app-update", "agent-app-remove", "agent-app-sign-out", "agent-app-switch"]) {
       const frame = resultOf(await request(target, { op, name: "claude" }));
-      expect(frame.error?.code !== "BAD_REQUEST", `${op} reaches the host and can give a typed absent-or-unsupported result`);
+      // Deferred operations have typed refusals on the retained pipe (retainedSessionCells),
+      // not on the legacy bridge, which never admits those requests.
+      expect(!frame.ok && frame.error?.code === "BAD_REQUEST", `legacy bridge refuses ${op} before dispatch`);
     }
   }
 

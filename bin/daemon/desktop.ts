@@ -9,7 +9,8 @@ import { CommandFailure, homeCotalDir, readLocalRecordSource, readUpdateSettings
 import { loadIdpSession, normalizeIdpUrl, signedInMachineAccounts } from "@cotal-ai/auth";
 import { daemonConnectionLost, loginViaDaemon, updateViaDaemon, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal } from "./endpoint.js";
-import { applyInstall, applyUninstall, installationOwner, installedDaemonIdentity, personStopped, planUninstall, preflightInstalledDaemon, startInstalled, stopInstalled } from "./install.js";
+import { applyInstall, installationOwner, installedDaemonIdentity, personStopped, planUninstall, preflightInstalledDaemon, startInstalled, stopInstalled } from "./install.js";
+import { manageDesktopService, runningAgentNames, type ServiceLine } from "./service-manage.js";
 import { otherRuntimeRefusal } from "./guidance.js";
 import { canFixOwnedEntryModeOnPlatform, runStoppedDaemonLogout, type LogoutErrorEnvelope, type LogoutLocalStateDetail, type LogoutLocalStateFile } from "./logout-computer.js";
 import { nativeDaemonLog, previousNativeDaemonLog } from "./native-log.js";
@@ -31,8 +32,10 @@ export type DesktopRequest =
   | { readonly op: "update-check" }
   | { readonly op: "update-latest" }
   | { readonly op: "update-release"; readonly version: string }
-  | { [K in "about" | "status" | "status-watch" | "install" | "log" | "remove-service" | "start"]: { readonly op: K } }["about" | "status" | "status-watch" | "install" | "log" | "remove-service" | "start"]
+  | { [K in "about" | "status" | "status-watch" | "install" | "log" | "service" | "start"]: { readonly op: K } }["about" | "status" | "status-watch" | "install" | "log" | "service" | "start"]
   | { readonly op: "stop"; readonly confirm?: boolean; readonly agents?: readonly string[] }
+  | { readonly op: "restart"; readonly confirm?: boolean; readonly agents?: readonly string[] }
+  | { readonly op: "remove-service"; readonly confirm?: boolean; readonly agents?: readonly string[] }
   | { readonly op: "space-recover"; readonly space: string; readonly candidate: string; readonly holder: string }
   | { readonly op: "space-intent"; readonly space: string; readonly enabled: boolean }
   | { readonly op: "name"; readonly name?: string }
@@ -62,9 +65,10 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
       || !Array.isArray(o.consent) || o.consent.length > REPAIR_CONSENTS.length || !o.consent.every(item => (REPAIR_CONSENTS as readonly unknown[]).includes(item))) throw new Error("invalid repair approval");
     return { op: "repair-apply", digest: o.digest, consent: [...new Set(o.consent as RepairConsent[])] };
   }
-  const simple = ["about", "status", "status-watch", "install", "log", "remove-service", "update-check", "update-latest", "start"].includes(String(o.op));
+  const simple = ["about", "status", "status-watch", "install", "log", "service", "update-check", "update-latest", "start"].includes(String(o.op));
   const scoped = ["connect-check", "register", "service-connect", "service-disconnect", "service-status"].includes(String(o.op));
-  const fields = o.op === "stop" ? ["op", "confirm", "agents"] : o.op === "update-policy" ? ["op", "auto"] : o.op === "update-release" ? ["op", "version"] : o.op === "update-settings" ? ["op", "auto", "notify"] : o.op === "name" ? ["op", "name"] : o.op === "space-recover" ? ["op", "space", "candidate", "holder"] : o.op === "space-intent" ? ["op", "space", "enabled"] : simple ? ["op"] : scoped ? ["op", "space"] : o.op === "setup" ? ["op", "space", "idp"] : o.op === "login" ? ["op", "idp"] : o.op === "logout" ? ["op", "idp", "stopAgents", "fixPermissions", "localOnly"] : o.op === "spaces" || o.op === "agent-apps" ? ["op", "refresh"] : o.op === "agent-app-install" || o.op === "agent-app-sign-in" ? ["op", "name"] : [];
+  const confirmed = o.op === "stop" || o.op === "restart" || o.op === "remove-service";
+  const fields = confirmed ? ["op", "confirm", "agents"] : o.op === "update-policy" ? ["op", "auto"] : o.op === "update-release" ? ["op", "version"] : o.op === "update-settings" ? ["op", "auto", "notify"] : o.op === "name" ? ["op", "name"] : o.op === "space-recover" ? ["op", "space", "candidate", "holder"] : o.op === "space-intent" ? ["op", "space", "enabled"] : simple ? ["op"] : scoped ? ["op", "space"] : o.op === "setup" ? ["op", "space", "idp"] : o.op === "login" ? ["op", "idp"] : o.op === "logout" ? ["op", "idp", "stopAgents", "fixPermissions", "localOnly"] : o.op === "spaces" || o.op === "agent-apps" ? ["op", "refresh"] : o.op === "agent-app-install" || o.op === "agent-app-sign-in" ? ["op", "name"] : [];
   if (!fields.length || Object.keys(o).some((key) => !fields.includes(key))) throw new Error("unknown operation or field");
   if (o.op === "update-policy") {
     if (o.auto !== undefined && typeof o.auto !== "boolean") throw new Error("invalid update preference");
@@ -97,10 +101,23 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
   }
   if (o.op === "stop") {
     if (o.confirm !== undefined && o.confirm !== true) throw new Error("invalid stop confirmation");
-    if (o.agents !== undefined && (!Array.isArray(o.agents) || o.agents.some((name) => typeof name !== "string" || name.length === 0 || name.length > 256))) throw new Error("invalid stop agent list");
+    if (o.agents !== undefined && (!Array.isArray(o.agents) || o.agents.some((name) => typeof name !== "string" || name.length === 0 || name.length > 512))) throw new Error("invalid stop agent list");
     return { op: "stop", ...(o.confirm === true ? { confirm: true } : {}), ...(o.agents !== undefined ? { agents: o.agents as string[] } : {}) };
   }
-  if (simple) return { op: o.op as "about" | "status" | "status-watch" | "install" | "log" | "remove-service" | "update-check" | "update-latest" | "start" };
+  if (o.op === "restart") {
+    if (o.confirm !== undefined && o.confirm !== true) throw new Error("invalid restart confirmation");
+    if (o.agents !== undefined && (!Array.isArray(o.agents) || o.agents.some((name) => typeof name !== "string" || name.length === 0 || name.length > 512))) throw new Error("invalid restart agent list");
+    // A restart with no agents is the bare request. An empty confirmed list is not a restart.
+    if ((o.confirm === true) !== (o.agents !== undefined) || (o.confirm === true && !(o.agents as unknown[]).length)) throw new Error("invalid restart confirmation");
+    return o.confirm === true ? { op: "restart", confirm: true, agents: o.agents as string[] } : { op: "restart" };
+  }
+  if (o.op === "remove-service") {
+    if (o.confirm !== undefined && o.confirm !== true) throw new Error("invalid removal confirmation");
+    if (o.agents !== undefined && (!Array.isArray(o.agents) || o.agents.some((name) => typeof name !== "string" || name.length === 0 || name.length > 512))) throw new Error("invalid removal agent list");
+    if ((o.confirm === true) !== (o.agents !== undefined)) throw new Error("invalid removal confirmation");
+    return o.confirm === true ? { op: "remove-service", confirm: true, agents: o.agents as string[] } : { op: "remove-service" };
+  }
+  if (simple) return { op: o.op as "about" | "status" | "status-watch" | "install" | "log" | "service" | "update-check" | "update-latest" | "start" };
   if (scoped) {
     if (!isDaemonSpaceName(o.space)) throw new Error("invalid space");
     return { op: o.op as "connect-check" | "register" | "service-connect" | "service-disconnect" | "service-status", space: o.space };
@@ -237,36 +254,6 @@ function ownershipRecovery(paths: QueryOptions["paths"], home: string | undefine
 }
 
 /**
- * Only the app's uninstaller sends remove-service; the window's requests never include it. It removes
- * the service this installation registered and keeps one another installation registered here.
- */
-async function removeDesktopService(paths: QueryOptions["paths"], home: string | undefined) {
-  if (!preflightInstalledDaemon(paths, home)) return { state: "absent" };
-  const identity = installedDaemonIdentity(paths, home);
-  if (!identity.same) return { state: "kept", installed: identity.installed };
-  const removed = await applyUninstall(paths, home);
-  return { state: removed.state, unit: removed.unit };
-}
-
-/** Names of agents the daemon reports as running, plus a space whose Manager is still launching. Undefined when that list cannot be read. */
-async function runningAgentNames(paths: QueryOptions["paths"], opts: Pick<DesktopBridgeOptions, "peerUid" | "peerPid">): Promise<string[] | undefined> {
-  let reply;
-  try { reply = await queryDaemon({ paths, peerUid: opts.peerUid, peerPid: opts.peerPid }); }
-  catch (error) {
-    if (error instanceof EndpointRefusal && error.code === "NOT_RUNNING") return [];
-    return undefined;
-  }
-  if (!reply.ok) return undefined;
-  const names: string[] = [];
-  for (const manager of reply.result.managers ?? []) if (manager.state === "starting") names.push(`Manager for ${manager.space}`);
-  for (const inventory of reply.result.agents ?? []) {
-    if (inventory.state !== "read") return undefined;
-    for (const agent of inventory.agents) if (agent.state === "running") names.push(agent.name);
-  }
-  return names;
-}
-
-/**
  * One request each way for the app. `stop` turns automatic start off and then stops the recorded
  * service. While agents are running, or a Manager is still launching, it names them and changes
  * nothing unless `confirm` is true and names that same list. A name that joined after the preview
@@ -278,27 +265,35 @@ async function servicePower(req: Extract<DesktopRequest, { op: "stop" | "start" 
     const started = await startInstalled(paths, home, undefined, undefined, true);
     return { state: "start-requested", unit: started.unit };
   }
-  const agents = await runningAgentNames(paths, opts);
-  if (agents === undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the running agents could not be read, so the background service was not stopped");
-  if (agents.length || req.confirm === true) {
+  const asked = await runningAgentNames(paths, opts);
+  if (asked === undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the running agents could not be read, so the background service was not stopped");
+  const ids = asked.map(line => line.id);
+  if (ids.length || req.confirm === true) {
     const named = req.agents;
-    const same = named !== undefined && named.length === agents.length && named.every((name, index) => name === agents[index]);
-    if (req.confirm !== true || !same) return { state: "needs-confirm", agents };
+    const same = named !== undefined && named.length === ids.length && named.every((id, index) => id === ids[index]);
+    if (req.confirm !== true || !same) return confirmLines(asked);
   }
   const fresh = await runningAgentNames(paths, opts);
   if (fresh === undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the running agents could not be read again, so the background service was not stopped");
-  const unchanged = fresh.length === agents.length && fresh.every((name, index) => name === agents[index]);
-  if (!unchanged) return { state: "needs-confirm", agents: fresh };
+  const freshIds = fresh.map(line => line.id);
+  const unchanged = freshIds.length === ids.length && freshIds.every((id, index) => id === ids[index]);
+  if (!unchanged) return confirmLines(fresh);
+  let locked: ServiceLine[] | undefined;
   try {
-    const stopped = await stopInstalled(paths, home, fresh, () => runningAgentNames(paths, opts));
+    const stopped = await stopInstalled(paths, home, freshIds, async () => {
+      const next = await runningAgentNames(paths, opts);
+      locked = next;
+      return next?.map(line => line.id);
+    });
     return { state: "stopped", unit: stopped.unit, agents: stopped.agents };
   } catch (error) {
-    if (error instanceof CommandFailure && error.code === "CONFLICT" && error.native?.code === "AGENTS_CHANGED") {
-      const listed = error.native.detail && typeof error.native.detail === "object" ? (error.native.detail as { agents?: unknown }).agents : undefined;
-      if (Array.isArray(listed)) return { state: "needs-confirm", agents: listed.map(String) };
-    }
+    if (error instanceof CommandFailure && error.code === "CONFLICT" && error.native?.code === "AGENTS_CHANGED" && locked) return confirmLines(locked);
     throw error;
   }
+}
+
+function confirmLines(lines: readonly ServiceLine[]): { state: "needs-confirm"; agents: string[]; lines: ServiceLine[] } {
+  return { state: "needs-confirm", agents: lines.map(line => line.label), lines: [...lines] };
 }
 
 function stoppedServiceAccountDetail(home: string | undefined): { readonly idpUrl: string; readonly label?: string } | undefined {
@@ -618,11 +613,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       emit({ v: 1, event: "result", ok: true, result });
       return;
     }
-    if (req.op === "remove-service") {
-      const result = await withAppMutation(paths, () => removeDesktopService(paths, home));
-      emit({ v: 1, event: "result", ok: true, result });
-      return;
-    }
+    if (req.op === "service" || req.op === "restart" || req.op === "remove-service") { emit({ v: 1, event: "result", ok: true, result: await manageDesktopService(req, paths, home, opts) }); return; }
     if (req.op === "stop" || req.op === "start") { emit({ v: 1, event: "result", ok: true, result: await servicePower(req, paths, home, opts) }); return; }
     if (req.op === "repair-plan" || req.op === "repair-apply") {
       const repair = { paths, daemonHome: home, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid, report: (line: string) => emit({ v: 1, event: "repair-progress", line }) };
@@ -846,7 +837,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     const rawWait = notAnswering && e.native?.detail && typeof e.native.detail === "object" ? (e.native.detail as { waitSeconds?: unknown }).waitSeconds : undefined;
     const waitSeconds = typeof rawWait === "number" && Number.isInteger(rawWait) && rawWait > 0 ? rawWait : undefined;
     const baseMessage = notAnswering ? `Cotal asked the background service on this computer to start, and it ${waitSeconds !== undefined ? `did not answer within ${waitSeconds} seconds.` : "has not answered."}${refusal ? ` It refused to start: ${refusal}` : ""}`
-      : e instanceof CommandFailure && (e.code === "CONFLICT" || req.op === "setup" || req.op === "install" || req.op === "remove-service" || req.op.startsWith("agent-app") || req.op.startsWith("repair-")) ? e.message
+      : e instanceof CommandFailure && (e.code === "CONFLICT" || req.op === "setup" || req.op === "install" || req.op === "remove-service" || req.op === "restart" || req.op === "service" || req.op.startsWith("agent-app") || req.op.startsWith("repair-")) ? e.message
       : code === "NOT_RUNNING" ? (stoppedByYou
         ? "You stopped the background service. Start it to run agents on this computer again."
         : stoppedService
@@ -861,7 +852,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       ? `${baseMessage}${baseMessage.endsWith(".") ? "" : "."} Left out relative PATH entries: ${omittedRelativePathEntries.join(", ")}.`
       : baseMessage;
     emit({ v: 1, event: "result", ok: false, error: { code, message, ...(stoppedService ? { detail: { installed: true, ...(stoppedByYou ? { stopped: "by-you" } : {}), ...(stoppedAccount ? { account: stoppedAccount } : {}) } } : {}),
-      ...(e instanceof CommandFailure && (req.op === "setup" || req.op === "install" || req.op.startsWith("agent-app") || req.op.startsWith("repair-")) ? { remedy: notAnswering ? "choose Repair." : e.remedy, native: e.native } : {}),
+      ...(e instanceof CommandFailure && (req.op === "setup" || req.op === "install" || req.op === "restart" || req.op === "remove-service" || req.op === "service" || req.op.startsWith("agent-app") || req.op.startsWith("repair-")) ? { remedy: notAnswering ? "choose Repair." : e.remedy, native: e.native } : {}),
     } });
   }
 }
