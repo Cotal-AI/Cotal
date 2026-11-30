@@ -106,6 +106,38 @@ try {
   check("and the hosted Manager's own retained route", JSON.stringify(loadManagerAuthorityRoute(managerStore, managerDir, "stuck")) === JSON.stringify(authority("https://cotal.cloud")), loadManagerAuthorityRoute(managerStore, managerDir, "stuck"));
   check("and the Manager renews again, with nobody pressing Remove or Add", await renews("stuck") === "ok" && await managerRenews() === "ok", { daemon: await renews("stuck"), manager: await managerRenews() });
 
+  // 3b. Setup moved the registration's root to a project folder: a kept copy also sits under the
+  //     catalog custody root (catalog/<old key>/<space>), as on a real computer. It moves too.
+  importAccountComputerSpace(account(OLD), row(OLD, "moved-root"));
+  const custodyRoot = readMesh("moved-root")!.catalogRoot!;
+  const custodyStore = workspaceSecretStore(custodyRoot), custodyDir = userAuthStateDir(custodyRoot, "moved-root");
+  mkdirSync(custodyDir, { recursive: true, mode: 0o700 });
+  pinManagerAuthorityRoute(custodyStore, custodyDir, "moved-root", authority("https://cloud.cotal.ai"));
+  importAccountComputerSpace(account(CURRENT), row(CURRENT, "moved-root"));
+  const project = join(home, "project-moved-root");
+  mkdirSync(join(project, ".cotal"), { recursive: true, mode: 0o700 });
+  recordMesh({ ...readMesh("moved-root")!, root: project });
+  pin("moved-root", authority("https://cloud.cotal.ai"));
+  saveCustody({ "moved-root": keyOf(CURRENT) });
+  await applyCurrent(["moved-root"], undefined, 4);
+  check("a project-folder registration: its own kept route moves", JSON.stringify(pinned("moved-root")) === JSON.stringify(authority("https://cotal.cloud")), pinned("moved-root"));
+  check("and the copy under the catalog custody root moves too", JSON.stringify(loadManagerAuthorityRoute(custodyStore, custodyDir, "moved-root")) === JSON.stringify(authority("https://cotal.cloud")), loadManagerAuthorityRoute(custodyStore, custodyDir, "moved-root"));
+
+  // 3c. A kept route file that is absent (moved aside by hand, or never written): nothing to move,
+  //     and the next read pins exactly the registration's current route, as a first start does.
+  importAccountComputerSpace(account(OLD), row(OLD, "absent"));
+  importAccountComputerSpace(account(CURRENT), row(CURRENT, "absent"));
+  saveCustody({ absent: keyOf(CURRENT) });
+  const absentManagerRoot = daemonManagerRoot("absent", home);
+  mkdirSync(join(absentManagerRoot, ".cotal"), { recursive: true, mode: 0o700 });
+  const absentStore = workspaceSecretStore(absentManagerRoot), absentDir = userAuthStateDir(absentManagerRoot, "absent");
+  mkdirSync(absentDir, { recursive: true, mode: 0o700 });
+  await applyCurrent(["absent"], undefined, 5);
+  check("an absent kept route is not invented by the fold", pinned("absent") === undefined && loadManagerAuthorityRoute(absentStore, absentDir, "absent") === undefined, { daemon: pinned("absent"), manager: loadManagerAuthorityRoute(absentStore, absentDir, "absent") });
+  const absentRenews = async () => { try { await retainManagerAuthorityRoute(absentStore, absentDir, "absent"); return "ok"; } catch (error) { return error instanceof Error ? error.message : String(error); } };
+  check("the next read pins the current route and renews", await renews("absent") === "ok" && await absentRenews() === "ok", { daemon: await renews("absent"), manager: await absentRenews() });
+  check("both copies now name the current address", JSON.stringify(pinned("absent")) === JSON.stringify(authority("https://cotal.cloud")) && JSON.stringify(loadManagerAuthorityRoute(absentStore, absentDir, "absent")) === JSON.stringify(authority("https://cotal.cloud")), { daemon: pinned("absent"), manager: loadManagerAuthorityRoute(absentStore, absentDir, "absent") });
+
   // 4. Negative cells. Every one is a folded registration whose retained route differs in a way the
   //    fold does not cover, or a registration that never folded. Each must still refuse.
   const stuckWith = async (slug: string, opts: { pinned: { endpoint: string; idpUrl: string }; reg?: Parameters<typeof row>[2]; regIdp?: string; custodyOwner?: string }) => {

@@ -94,10 +94,12 @@ function foldCloudAuthorityRoute(home: string, row: { slug: string; id: string }
   if (!entry || cloudAliasOwnerKeys(account).size === 0 || !custodyFromOldCloud(row.slug, account)) return false;
   if (!cloudAliasRegistration(entry, account, row, new Set([account.ownerKey]))) return false;
   if (entry.userAuth?.provider !== "cotal") return false;
-  // Two retained routes exist: the daemon's, under the registration's root (retained before every
-  // start), and the hosted Manager's own, under its daemon root, which every renewal reads.
+  // Kept routes live under the registration's root (retained before every start), under the catalog
+  // custody root when setup moved the registration to a project folder, and under the hosted
+  // Manager's own daemon root, which every renewal reads. Each one present moves; an absent one is
+  // pinned fresh from the registration on its next read, as on any first start.
   let moved = false;
-  for (const root of [entry.root, daemonManagerRoot(row.slug, home)])
+  for (const root of new Set([entry.root, entry.catalogRoot ?? entry.root, daemonManagerRoot(row.slug, home)]))
     if (existsSync(join(root, ".cotal"))) moved = foldManagerAuthorityRoute(workspaceSecretStore(root), userAuthStateDir(root, row.slug, { readOnly: true }), row.slug) || moved;
   return moved;
 }
