@@ -52,6 +52,22 @@ export function nativeStub(scenario) {
         if (state.browserOpens === state.browserFailureAt) throw "The browser could not be opened.";
         return null;
       }
+      if (command === "agent_app_request" && state.retainedInstall) {
+        const { request } = args;
+        (state.retainedRequests ??= []).push(request);
+        const apps = state.agentApps ?? defaultApps;
+        if (request.op === "list") return { kind: "list", management: state.appManagement ?? "local", apps: apps.map(app => ({ ...app, actions: app.state === "missing" ? ["install"] : [] })) };
+        if (request.op === "install") {
+          assert.equal(request.app, "claude");
+          return { kind: "operation", state: "running", operationId: "claude-install", app: apps.find(app => app.name === "claude"), events: [{ seq: 1, stage: "downloading", line: "private fixture output" }] };
+        }
+        assert.equal(request.operationId, "claude-install");
+        if (state.retainedInstall === "lost") throw "fixture reply lost with private output";
+        const app = { ...apps.find(app => app.name === "claude"), state: "signed-out", version: "2.1.332" };
+        delete app.missing;
+        state.agentApps = apps.map(item => item.name === app.name ? app : item);
+        return { kind: "operation", state: "succeeded", operationId: "claude-install", app, events: [{ seq: 2, stage: "finished" }] };
+      }
       if (command.startsWith("plugin:")) return null;
       if (command !== "daemon_request") throw new Error(`Unexpected native command: ${command}`);
       const request = args.request; let index = 0;
@@ -285,6 +301,26 @@ const appOwnerRefusals = [
   ["no-user-services", "Cotal can't reach this Linux session's user services. Open Cotal from a desktop session, then choose Check again.", "Check again"],
 ];
 const appsScenarios = [
+  ...["success", "lost"].map(outcome => ({
+    name: `agent-apps-retained-install-${outcome}`,
+    state: { ...accountOnly, agentApps: noApps, retainedInstall: outcome },
+    act: installClaude,
+    expect: async page => {
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appActions ?? []), [], "the Desktop install must never use or replay the legacy command");
+      await page.waitForFunction(() => window.__renderState.retainedRequests?.some(request => request.op === "operation"));
+      const requests = () => page.evaluate(() => window.__renderState.retainedRequests);
+      assert.deepEqual((await requests()).filter(request => request.op !== "list"), [{ op: "install", app: "claude" }, { op: "operation", operationId: "claude-install", after: 1 }]);
+      assert.doesNotMatch(await page.locator("#apps-panel").textContent(), /private (?:fixture )?output/);
+      if (outcome === "success") await appButton(page, "Sign in: Claude Code").waitFor();
+      else {
+        await page.waitForFunction(() => /Choose Check again/.test(document.querySelector("#apps-message").textContent));
+        const reads = (await requests()).length;
+        await page.click("#apps-refresh");
+        await page.waitForFunction(count => window.__renderState.retainedRequests.length > count && !document.querySelector("#apps-refresh").disabled, reads);
+        assert.deepEqual((await requests()).slice(reads), [{ op: "list" }], "recovery observes without replaying the mutation");
+      }
+    },
+  })),
   { name: "agent-apps-before-setup", state: { trackAppNavigation: true, agentApps: noApps, appManagement: "local" }, act: async page => {
     await page.locator("#sign-in-panel:not([hidden])").waitFor();
     const title = await page.locator("#connection-title").textContent();
