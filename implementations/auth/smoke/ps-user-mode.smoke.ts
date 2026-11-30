@@ -633,7 +633,7 @@ try {
   }
 
   console.log("3b) empty registry discovers the user-mode space, then ps/status resolve it");
-  const { findMesh, loadMeshes, removeMesh, removeMeshes, recordMesh, setCurrent, canonicalRoot, targetFromEntry, workspaceSecretStore } = await import("@cotal-ai/workspace");
+  const { findMesh, getCurrent, loadMeshes, removeMesh, removeMeshes, recordMesh, setCurrent, canonicalRoot, targetFromEntry, workspaceSecretStore } = await import("@cotal-ai/workspace");
   const { loadCalloutAuth } = await import("../src/index.js");
   const original = findMesh(SPACE);
   if (!original?.userAuth) throw new Error("fixture has no user-auth registry entry to advertise");
@@ -821,6 +821,27 @@ try {
   check("meshes refreshes discovery despite a manual current and local root",
     discoveredMeshes.status === 0 && catalogRequests === beforeMeshesRefresh + 1 && discoveredMeshes.out.includes("listed") && findMesh("listed")?.origin === "catalog",
     { out: discoveredMeshes.out.slice(-600), catalogRequests, beforeMeshesRefresh });
+  setCurrent("workflow_new");
+  includeWorkflow = false;
+  await wait(5_100);
+  const namedAfterWithdrawal = await cotal(["ps", "--space", SPACE, "--json"], 20_000);
+  mustHaveRun(namedAfterWithdrawal, "the explicitly named roster after the old default leaves the catalog");
+  const removedOther = findMesh("workflow_new") === undefined && getCurrent() === undefined;
+  const reportedClearing = namedAfterWithdrawal.out.includes("no default mesh is selected");
+  check("an unrelated catalog withdrawal does not refuse an explicitly named roster",
+    namedAfterWithdrawal.status === 0 && namedAfterWithdrawal.out.includes('"outcome":"ok"') &&
+    namedAfterWithdrawal.out.includes(`"space":"${SPACE}"`) && removedOther && reportedClearing,
+    { exit: namedAfterWithdrawal.status, targetNotFound: namedAfterWithdrawal.out.includes('"code":"TARGET_NOT_FOUND"'), removedOther, reportedClearing });
+
+  setCurrent("supervise_new");
+  includeSupervise = false;
+  await wait(5_100);
+  const bareAfterWithdrawal = await cotal(["ps", "--json"], 20_000);
+  mustHaveRun(bareAfterWithdrawal, "the unqualified roster after its default leaves the catalog");
+  check("an unqualified roster refuses when its catalog default disappears",
+    bareAfterWithdrawal.status === 2 && bareAfterWithdrawal.out.includes('"code":"TARGET_NOT_FOUND"') &&
+    bareAfterWithdrawal.out.includes("no default mesh is selected") && findMesh("supervise_new") === undefined && getCurrent() === undefined);
+  setCurrent("manual-current");
   catalogFailure = 503;
   await wait(5_100);
   const beforeLocalRm = catalogRequests;
