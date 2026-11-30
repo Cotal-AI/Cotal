@@ -47,6 +47,7 @@ export async function endpoints(args: ParsedArgs): Promise<void> {
   const reported: Omit<OutputWarning, "target">[] = [];
   const { ep, space, connection } = await openTransient(values, "endpoints", {
     throwOnRefusal: true,
+    presenceOnly: true,
     report: (level, error) => reported.push({ code: level === "error" ? "ROSTER_ERROR" : "ROSTER_WARNING", message: error.message }),
   });
   recordOperationSpace(space);

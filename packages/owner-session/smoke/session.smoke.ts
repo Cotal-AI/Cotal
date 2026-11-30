@@ -136,4 +136,63 @@ class FakeSeat implements SessionTransport {
   s.close();
 }
 
+// ── the read-back list (SPEC 13.22) ──
+{
+  const A = "a".repeat(26), B = "b".repeat(26), C = "c".repeat(26);
+  const runtime = { id: "rt1", startedAt: 1 };
+  const turnRow = (id: string, n: number, extra: Record<string, unknown> = {}) => ({ id, n, kind: "turn", status: "started", at: ts, preview: `words ${n}`, ...extra });
+  const seat = new FakeSeat({ sent: true });
+  seat.presenceNow = { ...seat.presenceNow!, sent: { waiting: 0, seq: 5 } };
+  let list: unknown = { runtime, seq: 5, accepted: 2, dropped: 0, items: [turnRow(A, 1, { published: true }), turnRow(B, 2)] };
+  seat.answers.set("prompts", () => ({ runtime, seq: 1, open: [], closed: [] }));
+  seat.answers.set("sent", () => list);
+  const s = openSession(seat);
+  await tick(); await tick();
+  check("a seat that serves sent is read on open: its kept items show, the published one marked", s.state().serves.sent && s.state().readBack.length === 2
+    && seat.calls.some((c) => c.command === "sent" && c.pin?.runtimeId === "rt1") && (s.state().readBack[0]!.item as { published?: true }).published === true, s.state().readBack);
+  list = { runtime, seq: 6, accepted: 3, dropped: 1, items: [turnRow(B, 2), turnRow(C, 3)] };
+  seat.setPresence({ ...seat.presenceNow!, sent: { waiting: 0, seq: 6 } });
+  await tick(); await tick();
+  const rows = s.state().readBack.map((r) => `${r.item.id[0]}:${r.kept}`);
+  check("a newer list is taken, and a row it no longer keeps shows as no longer kept", rows.join(",") === "a:false,b:true,c:true", rows);
+  list = { runtime, seq: 7, accepted: 66, dropped: 0, items: [turnRow(C, 3)] };
+  seat.setPresence({ ...seat.presenceNow!, sent: { waiting: 0, seq: 7 } });
+  await tick(); await tick();
+  check("a list whose items and dropped do not add up to accepted is refused: the rows stay and the list reads stale",
+    s.state().readBack.length === 3 && /do not add up/.test(s.state().readBackStale ?? ""), { rows: s.state().readBack.length, stale: s.state().readBackStale });
+  list = { runtime, seq: 7, accepted: 3, dropped: 1, items: [turnRow(C, 3), turnRow(C, 3)] };
+  seat.setPresence({ ...seat.presenceNow!, sent: { waiting: 0, seq: 7, } });
+  await tick(); await tick();
+  check("a list naming one id twice is refused", /listed twice|do not add up/.test(s.state().readBackStale ?? ""), s.state().readBackStale);
+  list = { runtime, seq: 5, accepted: 1, dropped: 0, items: [turnRow(A, 1)] };
+  seat.setPresence({ ...seat.presenceNow!, sent: { waiting: 0, seq: 8 } });
+  await tick(); await tick();
+  check("a list below the seq already taken is dropped", s.state().readBack.map((r) => r.item.id[0]).join("") === "abc", s.state().readBack.map((r) => r.item.id[0]));
+  list = { runtime, seq: 8, accepted: 3, dropped: 1, items: [turnRow(B, 2), { id: C, n: 3, kind: "command", status: "started", at: ts, target: "command", name: "compact", output: { bytes: 600000 } }] };
+  seat.setPresence({ ...seat.presenceNow!, sent: { waiting: 0, seq: 9 } });
+  await tick(); await tick();
+  list = { runtime, seq: 9, accepted: 3, dropped: 1, items: (list as { items: unknown[] }).items };
+  await s.refreshSent();
+  seat.answers.set("sent-item", (args) => (args.id === C
+    ? { runtime, seq: 9, id: C, state: { kind: "started" }, output: "x".repeat(524000), cut: { output: { of: 600000, kept: 524000 } } }
+    : { runtime, seq: 9, id: B, state: { kind: "started" }, text: "\u{1F680}", cut: { text: { of: 8, kept: 3 } } }));
+  const clipped = await s.sentDetail(C);
+  check("a clipped answer agrees with the row by its accepted size, cut.output.of, not by its returned length", clipped.agrees && clipped.output?.length === 524000, { agrees: clipped.agrees });
+  let refusedDetail: unknown;
+  try { await s.sentDetail(B); } catch (e) { refusedDetail = e; }
+  check("a detail marking a four-byte character as three bytes kept is refused", refusedDetail instanceof Error && /marked 3 of 8 bytes but carries 4/.test((refusedDetail as Error).message), String(refusedDetail));
+  seat.answers.set("sent-item", () => ({ runtime, seq: 9, id: B, state: { kind: "refused", code: "unavailable", message: "stopped" }, text: "words 2" }));
+  const disagree = await s.sentDetail(B);
+  check("a detail whose state disagrees with the row shows no message, and the list is read again", !disagree.agrees && disagree.message === undefined, disagree);
+  s.close();
+}
+{
+  const seat = new FakeSeat({ sent: false });
+  seat.answers.set("prompts", () => ({ runtime: { id: "rt1", startedAt: 1 }, seq: 1, open: [], closed: [] }));
+  const s = openSession(seat);
+  await tick(); await tick();
+  check("a seat that does not serve sent is not read and shows no read-back rows", !seat.calls.some((c) => c.command === "sent") && s.state().readBack.length === 0);
+  s.close();
+}
+
 finish();

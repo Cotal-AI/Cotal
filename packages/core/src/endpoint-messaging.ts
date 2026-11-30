@@ -4,6 +4,7 @@ import type { ConnectionState } from "./endpoint-connection-state.js";
 import type { EndpointIdentity } from "./endpoint-identity.js";
 import type { EndpointParts } from "./endpoint-parts.js";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { headers, PermissionViolationError, TimeoutError } from "@nats-io/transport-node";
 import { JetStreamApiCodes } from "@nats-io/jetstream";
 import { eventPayloadSubject, eventPayloadStream } from "./event-payloads.js";
@@ -296,7 +297,7 @@ export class EndpointMessaging {
   }
 
   /** Publish a payload frame on this principal's forge-locked sibling event rail. */
-  async publishEventPayload(opts: { parts: Part[]; id: string; expectedLastSubjectSeq: number }): Promise<{ ack: { seq: number; duplicate: boolean } }> {
+  async publishEventPayload(opts: { parts: Part[]; id: string; expectedLastSubjectSeq: number }, retry = false): Promise<{ ack: { seq: number; duplicate: boolean } }> {
     if (!this.conn.js) throw new Error(this.notLiveMsg());
     assertIdToken(opts.id, "publish id");
     if (!Number.isSafeInteger(opts.expectedLastSubjectSeq) || opts.expectedLastSubjectSeq < 0)
@@ -304,9 +305,22 @@ export class EndpointMessaging {
     if (!opts.parts.length) throw new Error("payload frame requires parts");
     const message = this.casEnvelope({ ...opts, channel: `events.${this.identity.owner}.${this.identity.actor}` });
     assertPartsSerializable(message.parts);
-    const ack = await this.conn.js.publish(eventPayloadSubject(this.identity.space, this.identity.owner, this.identity.actor), JSON.stringify(message),
-      { msgID: opts.id, expect: { lastSubjectSequence: opts.expectedLastSubjectSeq } });
-    return { ack: { seq: ack.seq, duplicate: ack.duplicate === true } };
+    const subject = eventPayloadSubject(this.identity.space, this.identity.owner, this.identity.actor);
+    try {
+      const ack = await this.conn.js.publish(subject, JSON.stringify(message),
+        { msgID: opts.id, expect: { lastSubjectSequence: opts.expectedLastSubjectSeq } });
+      return { ack: { seq: ack.seq, duplicate: ack.duplicate === true } };
+    } catch (error) {
+      if (!retry || !isCasLoss(error) || !(error instanceof Error)) throw error;
+      const tip = Number(/^wrong last sequence: (\d+)$/.exec(error.message)?.[1]);
+      if (!Number.isSafeInteger(tip) || tip <= opts.expectedLastSubjectSeq) throw error;
+      const rows = await this.parts.history.streamHistory(eventPayloadStream(this.identity.space), [subject], 1,
+        undefined, AbortSignal.timeout(5000)).catch(() => []);
+      const row = rows.at(-1);
+      if (row?.seq !== tip || row.msg.id !== opts.id || !isDeepStrictEqual(row.msg.parts, opts.parts)) throw error;
+      // Recover the original successful acknowledgement, not an acknowledgement of a duplicate write.
+      return { ack: { seq: tip, duplicate: false } };
+    }
   }
 
   /** Read payload history through a single native-filtered consumer, never through CHAT. */

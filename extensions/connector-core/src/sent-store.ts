@@ -14,7 +14,7 @@
  * `unimplemented`: the `owner` word is self-asserted there (SPEC 13.21).
  */
 import {
-  AGENT_CONTRACTS, AGENT_SENT_BODY_BYTES_MAX, AGENT_SENT_ITEMS_MAX, AGENT_SENT_PREVIEW_MAX, AGENT_SENT_RUN_ID_MAX, EpEnvelopeError, processRuntime,
+  AGENT_CONTRACTS, AGENT_SENT_BODY_BYTES_MAX, AGENT_SENT_ITEMS_MAX, AGENT_SENT_PREVIEW_MAX, AGENT_SENT_RUN_ID_MAX, EpEnvelopeError, processRuntime, sentItemDefect, sentListDefect,
   type CommandIdInput, type CommandState, type CommandTarget, type EpPrincipalCommandDef, type EpPrincipalServeContext,
   type SentCut, type SentItem, type SentItemOutput, type SentOutput, type SentRun,
 } from "@cotal-ai/core";
@@ -108,6 +108,9 @@ export interface SentStoreOptions {
   changed?(sent: { waiting: number; seq: number }): void;
   /** The highest value `seq` may reach. Tests lower it to exercise the reserve. */
   seqMax?: number;
+  /** The `seq` the store starts at: above every `seq` an earlier store of this runtime used (SPEC
+   *  13.22). Defaults to 0. */
+  seqStart?: number;
   /** The clock, for `at`. */
   now?(): Date;
 }
@@ -132,11 +135,14 @@ export function createSentStore(o: SentStoreOptions): SentStore {
   const rows = new Map<string, Row>();
   const seqMax = o.seqMax ?? Number.MAX_SAFE_INTEGER;
   const now = o.now ?? (() => new Date());
-  let seq = 0;
+  let seq = o.seqStart ?? 0;
   let accepted = 0;
   let dropped = 0;
   let bodyBytes = 0;
-  let stopped = false;
+  /** Whether fewer than the reserve's steps remain: admission has stopped, and each kept row may take
+   *  at most two more reports. `seq` only grows, so once true it stays true, whatever step got it
+   *  there: an admission, a state change or a late report (SPEC 13.22). */
+  const inReserve = (): boolean => seqMax - seq <= SENT_SEQ_RESERVE;
 
   const waiting = (): number => [...rows.values()].filter((r) => r.state.kind === "queued").length;
   const presence = (): { waiting: number; seq: number } => ({ waiting: waiting(), seq });
@@ -163,33 +169,32 @@ export function createSentStore(o: SentStoreOptions): SentStore {
     }
   }
 
-  /** Store `raw` in the room left after making room, cut at a code point. */
-  function store(raw: string, keep?: string): Body {
+  /** Store `raw` in the room left after making room, cut at a code point. The string is normalised
+   *  once, here, and the caller takes a preview from the same normalised string. */
+  function store(raw: string, keep?: string): Body & { normalised: string } {
     const text = normalise(raw);
     const of = utf8(text);
     makeRoom(0, of, keep);
     const kept = cutToBytes(text, AGENT_SENT_BODY_BYTES_MAX - bodyBytes);
     const bytes = utf8(kept);
     bodyBytes += bytes;
-    return { text: kept, bytes, of };
+    return { text: kept, bytes, of, normalised: text };
   }
 
   function admit(item: SentAdmission): boolean {
     if (!o.authed) return true;
-    if (stopped || seq + 1 + SENT_SEQ_RESERVE > seqMax) {
-      stopped = true;
-      return false;
-    }
+    if (inReserve() || seq + 1 + SENT_SEQ_RESERVE > seqMax) return false;
     return step(() => {
       makeRoom(1, 0);
       const raw = item.kind === "turn" ? item.text : item.args;
+      const stored = raw !== "" ? store(raw) : undefined;
       const row: Row = {
         id: item.id, n: ++accepted, at: now().toISOString(), kind: item.kind, state: { kind: "queued" }, lateAfterStop: 0,
-        ...(raw !== "" ? { text: store(raw) } : {}),
+        ...(stored ? { text: { text: stored.text, bytes: stored.bytes, of: stored.of } } : {}),
       };
       // The preview is taken from the same normalised original the body is stored from.
       if (item.kind === "turn")
-        row.turn = { ...(raw !== "" ? { preview: previewOf(normalise(raw)) } : {}), images: item.images, published: item.published };
+        row.turn = { ...(stored ? { preview: previewOf(stored.normalised) } : {}), images: item.images, published: item.published };
       else row.command = { target: item.target, name: item.name, args: raw !== "" };
       rows.set(row.id, row);
     });
@@ -201,12 +206,14 @@ export function createSentStore(o: SentStoreOptions): SentStore {
     step(() => { r.state = next; });
   }
 
-  /** A late report, at most two per row once admission stopped, so the reserve covers them. */
+  /** A late report. Within the reserve, at most two per row, so the reserve covers them and every
+   *  take and end a kept row still needs. */
   function late(id: string, apply: (r: Row) => void): void {
     const r = rows.get(id);
     if (!r) return;
-    if (stopped && r.lateAfterStop >= 2) return;
-    if (step(() => apply(r)) && stopped) r.lateAfterStop++;
+    const reserved = inReserve();
+    if (reserved && r.lateAfterStop >= 2) return;
+    if (step(() => apply(r)) && reserved) r.lateAfterStop++;
   }
 
   const reports: SentReports = {
@@ -221,7 +228,8 @@ export function createSentStore(o: SentStoreOptions): SentStore {
         // The replaced answer's bytes are credited before room is made for the new one.
         if (row.output) bodyBytes -= row.output.bytes;
         row.output = undefined;
-        row.output = store(output, row.id);
+        const { text, bytes, of } = store(output, row.id);
+        row.output = { text, bytes, of };
       });
     },
   };
@@ -242,14 +250,20 @@ export function createSentStore(o: SentStoreOptions): SentStore {
     ({ id: ctx.principal.runtimeId, startedAt: processRuntime(ctx.principal.uid).startedAt });
 
   function sent(ctx: EpPrincipalServeContext): SentOutput {
-    return { runtime: runtimeOf(ctx), seq, accepted, dropped, items: [...rows.values()].sort((a, b) => a.n - b.n).map(itemOf) };
+    const out: SentOutput = { runtime: runtimeOf(ctx), seq, accepted, dropped, items: [...rows.values()].sort((a, b) => a.n - b.n).map(itemOf) };
+    const defect = sentListDefect(out);
+    if (defect) throw new EpEnvelopeError("internal", `this agent's read-back list failed its own check: ${defect}`, undefined, "not-executed");
+    return out;
   }
 
   function sentItem(ctx: EpPrincipalServeContext): SentItemOutput {
     const { id } = ctx.request.args as unknown as CommandIdInput;
     const r = rows.get(id);
     if (!r) throw new EpEnvelopeError("not-found", `this agent keeps no sent item ${id}`, undefined, "not-executed");
-    return fitDetail({ runtime: runtimeOf(ctx), seq, id, state: r.state }, { output: r.output, text: r.text }, (data) => ctx.replyFits(data, SENT_ITEM_REPLY_CEILING));
+    const out = fitDetail({ runtime: runtimeOf(ctx), seq, id, state: r.state }, { output: r.output, text: r.text }, (data) => ctx.replyFits(data, SENT_ITEM_REPLY_CEILING));
+    const defect = sentItemDefect(out, id, r.turn?.preview);
+    if (defect) throw new EpEnvelopeError("internal", `this agent's read-back item failed its own check: ${defect}`, undefined, "not-executed");
+    return out;
   }
 
   const unimplemented = (): never => {

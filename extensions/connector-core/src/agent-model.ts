@@ -24,6 +24,9 @@ export interface ModelLaneOptions {
   warn(msg: string): void;
   /** The role whose `modelPolicy` the agent launched under. Such an agent refuses every switch. */
   policed?: string;
+  /** Run each switch as one operation of the settings lane, in FIFO order with `options` and
+   *  `set-option` (SPEC 13.22). Without it, switches run one at a time on their own. */
+  exclusive?<T>(fn: () => Promise<T>): Promise<T>;
 }
 
 /** Serve `set-model` through `dispatcher`. Calls run one at a time, so the harness and the card take
@@ -63,7 +66,9 @@ export function createModelLane(dispatcher: CommandDispatcher | undefined, o: Mo
       contract: AGENT_CONTRACTS["set-model"],
       handler: (ctx: EpPrincipalServeContext) => {
         notSelf(ctx, "switches its own model");
-        const run = tail.then(() => switchTo(ctx.request.args as unknown as SetModelInput));
+        const args = ctx.request.args as unknown as SetModelInput;
+        if (o.exclusive) return o.exclusive(() => switchTo(args));
+        const run = tail.then(() => switchTo(args));
         tail = run.catch(() => {});
         return run;
       },

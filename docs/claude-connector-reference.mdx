@@ -1033,7 +1033,10 @@ later chat retention changes. Binary handling depends on the connector mapping; 
 promise that every native content type has a qualified mapping.
 
 WAL v4 freezes both publications, writes the payload first, and advances the source cursor only
-after both are settled. Old pending metadata frames migrate without reconstructed payloads. An old
+after both are settled. If the broker stored the payload but its acknowledgement was lost, the seat
+can recover the acknowledgement by matching the frozen payload to the newest frame on its own payload
+subject. This uses the seat's existing payload history access, even after the duplicate window closes.
+Old pending metadata frames migrate without reconstructed payloads. An old
 emitter refuses v4. A frozen public frame containing payload events still halts recovery rather
 than exposing them on the public channel. Enabling withholding with a frozen sibling pending is
 refused until it is settled under its prior policy. Old ordinary-channel readers still see only

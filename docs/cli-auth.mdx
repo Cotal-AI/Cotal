@@ -575,6 +575,9 @@ file needs attention, or a credential is unbounded by request, the heading start
 names each, such as `2 exported credential files need attention`. The exit code stays 0.
 If doctor cannot list the selected space's agent credential directory, it names the directory and reports how to check access. It does not report an empty inventory.
 If a regular file occupies that directory, doctor reports `CONFLICT`. Move the file aside and restore the original directory if there was one before rerunning the check.
+If permissions prevent doctor from checking a provider pin in the selected space's user-auth
+state directory, it reports `PERMISSION_DENIED` and shows how to check or restore directory access.
+It does not infer static mode or attempt repair, even with `--fix`.
 Missing local signing trust is not inferred to mean an open or healthy mesh. An unreadable renewal
 record prevents a complete healthy verdict. Locally ordered older incarnation files are labeled as
 file observations, never proof of a live successor or permission to delete or respawn an agent.

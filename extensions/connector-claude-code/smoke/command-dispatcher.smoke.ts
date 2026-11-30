@@ -33,12 +33,13 @@ import { EpEnvelopeError, type CommandState, type PresenceStatus } from "@cotal-
 import { createSuite } from "@cotal-ai/smoke-kit";
 // The built lane, so its `CommandRefused` is the class the dispatcher throws.
 import { createCommandLane, servedCommands } from "../../connector-core/dist/agent-commands.js";
+import { createSentStore } from "../../connector-core/dist/sent-store.js";
 import { createModelLane } from "../../connector-core/dist/agent-model.js";
 import { commandSocketPath, openCommandFeed, type CommandFeed } from "../src/command-feed.js";
 import { claudeCommands, commandTurns } from "../src/commands.js";
 import { createClaudeHandle } from "../src/hooks.js";
 
-const EXPECTED_CELLS = 61;
+const EXPECTED_CELLS = 63;
 const READER = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "command-reader.cjs");
 const scratch = mkdtempSync(join(tmpdir(), "cmd-disp-"));
 process.env.TMPDIR = scratch;
@@ -278,6 +279,27 @@ async function usageReading(): Promise<void> {
   check("with no command mod, turn is unimplemented naming the cause", /^unimplemented\/not-executed: .*named no Claude Code process/.test(refusal(offTurn)), refusal(offTurn));
 }
 
+/** An owner's turn the seat's event plane also publishes is marked `published` in the read-back
+ *  store, read at admission (SPEC 13.22). Claude Code records the prompt as a human turn and the
+ *  plane publishes it as a user message, so the mark follows whether the plane is armed. */
+async function published(): Promise<void> {
+  let armed = true;
+  const d = claudeCommands({ feed: () => feed, interrupting: () => undefined, warn: () => {}, publishes: () => armed });
+  const store = createSentStore({ authed: true });
+  const lane = createCommandLane(d, () => {}, undefined, store);
+  const ctx = (args: Record<string, unknown>) => ({ request: { args }, principal: { owner: "u_a", actor: "coder", uid: "u".repeat(26), runtimeId: "r" }, caller: { owner: "u_a", actor: "web", uid: "w".repeat(26) } }) as never;
+  const call = (command: string, args: Record<string, unknown>) => lane.handlers.find((h) => h.command === command)!.handler(ctx(args)) as Promise<unknown>;
+  const turnOf = async (text: string): Promise<{ published?: true } | undefined> => {
+    const { id } = (await call("turn", { text })) as { id: string };
+    const list = (await store.handlers.find((h) => h.command === "sent")!.handler(ctx({}))) as { items: { id: string; published?: true }[] };
+    return list.items.find((x) => x.id === id);
+  };
+  check("with the event plane armed, an owner's turn is kept published", (await turnOf("with the plane"))?.published === true);
+  armed = false;
+  check("with no plane, it is kept without the mark", (await turnOf("without"))?.published === undefined);
+  lane.close();
+}
+
 const CATALOG = { models: [{ id: "opus", name: "Opus", variants: [{ name: "low" }, { name: "high" }] }, { id: "haiku", name: "Haiku" }] };
 
 /** The model switch through the shipped model lane, as alice's interactive session calls her seat. */
@@ -447,6 +469,7 @@ try {
   await listing();
   await running();
   await turning();
+  await published();
   await usageReading();
   await switching();
   await interrupting();

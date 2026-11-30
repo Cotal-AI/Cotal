@@ -4,7 +4,7 @@
  * I/O of its own, so the same session runs in a browser over a backend route and in a terminal
  * over a NATS connection.
  */
-import type { PresenceAgentEndpoint, PresencePrompts } from "@cotal-ai/core/agent-contract";
+import type { PresenceAgentEndpoint, PresencePrompts, PresenceSent } from "@cotal-ai/core/agent-contract";
 import type { SessionFrame } from "./frames.js";
 
 /** The process a call reaches: the seat's lifecycle and the `runtime.id` its presence publishes. */
@@ -21,6 +21,8 @@ export interface SeatPresence {
   readonly runtime?: { readonly id: string };
   readonly prompts?: PresencePrompts;
   readonly agentEndpoint?: PresenceAgentEndpoint;
+  /** The seat's read-back store: how many items wait, and its `seq`. */
+  readonly sent?: PresenceSent;
 }
 
 /** One call's answer: the command's output and the process that took the call. The host validates

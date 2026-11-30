@@ -43,7 +43,7 @@ import { brokerStoreWrite, recordedStoreAtBroker, storeRefusedWrite, storeWriteR
 import { shellWord } from "../lib/endpoint-errors.js";
 import { UnusableFile } from "../lib/unusable-file.js";
 import { displayCmd } from "../lib/self-exec.js";
-import { localDiagnostic } from "../telemetry.js";
+import { localDiagnostic, recordTelemetryError } from "../telemetry.js";
 
 /**
  * One explicit --to, --channel or --role chooses the native delivery mode. The command
@@ -124,6 +124,7 @@ export function sendArguments(args: ParsedArgs): SendInput {
     // The lookup trims the name, and an instance id is not held to the name rule.
     else if (!parsePrincipalKey(destination.target)) assertValidName(destination.target.trim());
   } catch (error) {
+    recordTelemetryError("invalid send destination");
     throw new CommandFailure("refused", "USAGE_INVALID", (error as Error).message);
   }
   const bodies = Number(args.positionals.length === 1) + Number(values.file !== undefined) + Number(values.stdin === true);

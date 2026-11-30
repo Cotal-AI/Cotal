@@ -508,7 +508,7 @@ function launchCalls(options: LiveMeshOptions, c: Connected, p: Controls, defaul
 
 /** The seat's `agent` endpoint (SPEC 13.22), called as its owner. Agents serve it on every space
  *  (SPEC 13.21). */
-function agentCalls(c: Connected): Pick<Mesh, "agentCall" | "promptCounter" | "served"> {
+function agentCalls(c: Connected): Pick<Mesh, "agentCall" | "promptCounter" | "optionsCounter" | "served"> {
   const { observer, caller } = c;
   /** The seat's current presence row, when it is live and is the incarnation the bridge holds. */
   const row = (seat: SeatRef) => {
@@ -534,15 +534,21 @@ function agentCalls(c: Connected): Pick<Mesh, "agentCall" | "promptCounter" | "s
         });
       } catch (e) {
         const code = (e as { code?: unknown }).code;
-        throw new AgentCallFailed(plain(e).message, typeof code === "string" ? code : "internal");
+        const outcome = (e as { outcome?: unknown }).outcome;
+        throw new AgentCallFailed(plain(e).message, typeof code === "string" ? code : "internal", undefined, typeof outcome === "string" ? outcome : undefined);
       }
-      if (!reply.ok) throw new AgentCallFailed(reply.error.message, reply.error.code, reply.error.details);
+      if (!reply.ok) throw new AgentCallFailed(reply.error.message, reply.error.code, reply.error.details, reply.error.outcome);
       return reply.data;
     },
 
     promptCounter(seat) {
       const r = row(seat);
       return r?.prompts && r.runtime ? { runtime: r.runtime.id, open: r.prompts.open, seq: r.prompts.seq } : undefined;
+    },
+
+    optionsCounter(seat) {
+      const r = row(seat);
+      return r?.options && r.runtime ? { runtime: r.runtime.id, seq: r.options.seq } : undefined;
     },
 
     served(seat) {

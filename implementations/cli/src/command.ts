@@ -86,7 +86,7 @@ import { asksForHelp, GLOBAL_FLAG_WORDS, leadingInvocation, OUTPUT_FLAG_WORDS, T
 import { takeManagedHandoffCustody } from "./managed-handoff.js";
 import { nearestWords, LEADING_FLAGS, unknownCommandMessage, unknownSubcommandMessage } from "./lib/nearest-word.js";
 import { UnusableFile } from "./lib/unusable-file.js";
-import { armTelemetry, localDiagnostic, recordTelemetryError, recordTelemetryFailure } from "./telemetry.js";
+import { armTelemetry, localDiagnostic, recordPrivateParserDiagnostic, recordTelemetryError, recordTelemetryFailure } from "./telemetry.js";
 
 // The service surfaces, the manager choice and the gone-stack refusal are imported where a command
 // or a failure needs them, so a process that runs one daemon command never loads them.
@@ -521,6 +521,7 @@ function overlayFailureExit(error: unknown, builtin: Command | undefined, words:
 /** A usage error, written by {@link usageRefusal} with the help of the command or subcommand `words`
  *  name when there is one, and with `remedy` under the message when the parser can name one. Exit 1. */
 function usageExit(message: string, cmd?: Command, json = false, plain = false, remedy?: string, words: readonly string[] = []): never {
+  recordPrivateParserDiagnostic(cmd?.name);
   // A JSON caller gets only its receipt or stream records, without help text on stdout.
   if (cmd && json) failureExit(cmd, new CommandFailure("refused", "USAGE_INVALID", message, { remedy: remedy ?? `run \`cotal help ${cmd.name}\`` }), true, false, undefined, words, streamRefusalArgs(cmd, words));
   recordTelemetryFailure("refused", "USAGE_INVALID", message);

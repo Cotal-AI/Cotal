@@ -141,6 +141,8 @@ export async function admitReconciliation(current: string, rt: UpdateRuntime, ta
     if (isMeshRegistryError(e)) {
       const { outcome, code } = registryFailure(e);
       recordTelemetryFailure(outcome, code, "the mesh registry could not be read during the Manager continuity check");
+    } else if (isConnectRefusal(e)) {
+      recordTelemetryFailure("refused", e.code, "the Manager continuity check could not access its target");
     }
     return false;
   }

@@ -755,7 +755,8 @@ when its output is piped or redirected, so
 `personas show <name> > <file>` copies it. It refuses a missing persona, an invalid definition and a
 name no persona can have with the codes `persona show` uses. Only its explicit `--running` overlay
 connects to the mesh.
-That overlay checks the mesh even if the local catalog is empty and refuses if the mesh cannot be reached.
+That overlay reads authorized presence without opening the channel registry, even if the local
+catalog is empty. It refuses if the mesh cannot be reached or the credential cannot read presence.
 It heads the list with the mesh it read and marks each persona `running` when a live presence entry
 matches the file's `name:` field, or `not running` when none matches. The list shows the catalog
 filename as the selector. The match does not verify which persona a session loaded or track a session
