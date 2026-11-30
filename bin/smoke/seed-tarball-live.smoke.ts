@@ -225,11 +225,12 @@ function checkFreshPackedRemoval(entry: string, cwd: string, env: NodeJS.Process
     !npmManifest.dependencies?.[pkg] && !lock.packages[`node_modules/${pkg}`], remove.stdout + remove.stderr);
 }
 
-function checkUnavailableOperator(entry: string, cwd: string, env: NodeJS.ProcessEnv, extensions: string, builtIns: readonly string[]): void {
+function checkUnavailableOperator(entry: string, cwd: string, env: NodeJS.ProcessEnv, extensions: string, builtIns: readonly string[], version: string): void {
   const pkg = optionalOperator;
+  const staleVersion = "0.183.0";
   const run = (args: string[], extra: NodeJS.ProcessEnv = {}) =>
     spawnSync(process.execPath, [entry, ...args], { cwd, env: { ...env, ...extra }, encoding: "utf8" });
-  const add = run(["ext", "add", `${pkg}@0.183.0`]);
+  const add = run(["ext", "add", `${pkg}@${staleVersion}`]);
   check("the operator package installs from the public registry", add.status === 0, add.stderr);
   if (add.status !== 0) return;
   const seed = join(dirname(extensions), "seed");
@@ -267,9 +268,16 @@ process.exit(require('node:child_process').spawnSync(${JSON.stringify(npm)}, pro
   const retry = join(seed, "operator-fetch.retry");
 
   const root = mkdtempSync(join(env.HOME!, "operator-space-"));
-  const ordinary = run(["space", "create", "operator-offline", "--root", root], offline);
+  const ordinary = run(["space", "create", "operator-offline", "--root", root], {
+    ...offline, PATH: [dirname(entry), env.PATH].join(delimiter), NO_COLOR: "1",
+  });
+  const warning = `! Could not reconcile ${pkg}@${staleVersion} to ${version} after npm's registry attempts. Run \`cotal update\` when the registry is reachable.`;
+  const warnings = ordinary.stderr.split(/\r?\n/).filter(line => line.startsWith("! ") && line.includes(pkg));
+  const deferred = existsSync(retry);
   check("the packed CLI warns once and runs the ordinary command while the operator is unavailable",
-    ordinary.status === 0 && ordinary.stderr.split(`! Could not fetch ${pkg}`).length === 2 && existsSync(retry), ordinary.stdout + ordinary.stderr);
+    ordinary.status === 0 && ordinary.stdout.includes("prepared operator-offline") && !ordinary.stdout.includes(warning) &&
+    warnings.length === 1 && warnings[0] === warning && !deferred,
+    `exit=${ordinary.status}, deferred=${deferred}\nstdout:\n${ordinary.stdout}\nstderr:\n${ordinary.stderr}`);
   const update = run(["update"], offline);
   check("offline update names the absent operator and fails without a seed cursor or success report",
     update.status === 1 && update.stderr.includes(`: ${pkg}:`) && update.stderr.includes("ENOTCACHED") &&
@@ -1076,7 +1084,7 @@ try {
     checkLaterAutomaticWrites(invokedBin, prefix, seedEnv, connectorRoot, umbrellaVersion);
     await checkPackageLockCellsAndUpgrade(invokedBin, umbrellaVersion, seatClone, tgz);
   }
-  if (process.platform !== "win32") checkUnavailableOperator(invokedBin, prefix, seedEnv, extensionPrefix, firstParty);
+  if (process.platform !== "win32") checkUnavailableOperator(invokedBin, prefix, seedEnv, extensionPrefix, firstParty, umbrellaVersion);
 } finally {
   rmSync(base, { recursive: true, force: true });
 }
