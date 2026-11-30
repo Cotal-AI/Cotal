@@ -23,6 +23,7 @@ import {
   readMeshRegistry,
   recordMeshes,
   removeMeshes,
+  resolveMeshTarget,
   userAuthStateDir,
   withProjectTrustMigration,
   type MeshEntry,
@@ -436,6 +437,17 @@ function targetCatalogRefreshFailure(failures: readonly AuthSpaceCatalogResult[]
     `refresh the affected account with ${codeSpan(refresh)}, then retry the original command once the catalog refresh succeeds`);
 }
 
+/** A broker-only target follows the same registration and ambiguity rules as the command itself. */
+function catalogEntryAtBroker(server: string, meshes: readonly MeshEntry[]): MeshEntry | undefined {
+  try {
+    const target = resolveMeshTarget(process.cwd(), { server, readOnly: true });
+    return target.origin === "catalog" ? meshes.find((entry) => entry.space === target.space) : undefined;
+  } catch {
+    // The command reports why this target cannot be resolved; do not substitute the saved default.
+    return undefined;
+  }
+}
+
 /** Shared once-per-command preparation. Every target-resolving call gives each signed-in account a
  * chance to refresh inside the provider's freshness window. An operational catalog target scopes
  * that work to its own account and treats its failure as fatal. Other targets warn once per account
@@ -443,9 +455,10 @@ function targetCatalogRefreshFailure(failures: readonly AuthSpaceCatalogResult[]
  * force a refresh even inside the freshness window. */
 export async function prepareCatalogCommand(args: ParsedArgs, diagnostics = false, command?: "meshes" | "use"): Promise<void> {
   catalogDiagnostics = [];
-  const values = args.values as { space?: string };
+  const values = args.values as { space?: string; server?: string; creds?: string };
   const requested = values.space ?? (command === "use" ? args.positionals[0] : undefined);
-  const current = !requested && command !== "meshes" ? getCurrent() : undefined;
+  const brokerOnly = !requested && values.creds === undefined ? values.server : undefined;
+  const current = !requested && brokerOnly === undefined && command !== "meshes" ? getCurrent() : undefined;
   let meshes: MeshEntry[];
   try {
     meshes = loadMeshes();
@@ -456,7 +469,8 @@ export async function prepareCatalogCommand(args: ParsedArgs, diagnostics = fals
   }
   const named = requested ? meshes.find((m) => m.space === requested) : undefined;
   const selected = current ? meshes.find((m) => m.space === current) : undefined;
-  const target = named ?? selected;
+  const brokerTarget = !diagnostics && brokerOnly !== undefined ? catalogEntryAtBroker(brokerOnly, meshes) : undefined;
+  const target = named ?? brokerTarget ?? selected;
   const targetCatalog = !diagnostics && target?.origin === "catalog" ? target : undefined;
   const force = Boolean(requested && !named);
   if (registry.all<AuthProvider>("auth-provider").length === 0) return;
