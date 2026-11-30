@@ -1030,7 +1030,10 @@ A desired space reads `connected` once its hosted Manager answers, because that 
 account launch agent applications on this computer. On a space that also hosts service endpoints,
 the daemon's machine status service needs the space owner's approval. Until then the row carries
 `machineService: approval-pending` and status adds that it waits for the owner. The wait refuses
-nothing and the daemon asks again every 30 seconds.
+nothing and the daemon asks again every 30 seconds. If the space reports that the proposal expired
+or the owner refused it, the daemon stops replaying it on account polls during that run. The row
+keeps `machineService: refused` and reports `proposal-expired` or `proposal-refused` in `lastRefusal`.
+The Manager can still accept agent launches.
 A host without the route reports account computers unsupported and keeps per-space behavior.
 A short refusal keeps the last good mode and asks again after a random wait up to 5 seconds, then after 5, 10 and 20 seconds, each plus or minus half. For the first ten minutes each later wait is a random 15 to 45 seconds. After ten minutes each wait is a random 150 to 450 seconds. For HTTP 429, the wait uses the `Retry-After` header plus a random share of that step, capped at 45 seconds during the first ten minutes and 450 seconds after that. Once the host answers, the computer waits out the current step, so the return can take up to 45 seconds during the first ten minutes and up to 450 seconds after that. Status carries `cloud` with `state: "retrying"`, `since`, `reason` (`refused`, `unreachable` or `rate-limited`) and, after the first quiet minute, `notice`. A status read reports the held state and does not ask the host. A dropped connection or a timeout uses `unreachable` and says "Can't reach Cotal Cloud." A refusal says "Cotal Cloud refused this computer." A rate limit says "Cotal Cloud asked this computer to wait." Each adds " Running agents keep running." while a space on this computer is connected, then " Cotal asks again by itself." While the token route confirms the session, a bare 401 or 403 keeps retrying. A 429, a 5xx, a timeout or a dropped connection from the token route is unknown, so the session stays and the read is asked again. Only a token answer that rejects the session, or a reply whose code is `computer-removed`, asks for a sign-in and stops. A removed computer says "This computer was removed from your account. Sign in to add it back." and sets `reason` to `computer-removed`. A rejected session says "sign in again." Network failures retain existing connections.
 When another account holds a local space connection, the daemon does not transfer it automatically.
@@ -1904,7 +1907,9 @@ retries. Disconnect and shutdown cancel them. An ended connection is remembered 
 daemon stops.
 `service-status` reads the daemon's current answer without contacting the space. For a space
 whose hosted Manager is running, it reports that Manager and succeeds only while the Manager
-answers with no lost connection. Otherwise it refuses with the code `OFFLINE` (this computer cannot
+answers with no lost connection. In that successful JSON result, a closed machine service proposal
+reports `state: refused` and `reason: proposal-expired` or `reason: proposal-refused`. Otherwise it
+refuses with the code `OFFLINE` (this computer cannot
 look up the space's host) or `SPACE_UNREACHABLE` (it can, and the space does not answer), or with
 `MANAGER_<STATE>`, such as `MANAGER_STARTING`, for the Manager's own state. With no current
 answer or saved register request, a space that is not registered locally reports `NOT_REGISTERED`
