@@ -155,9 +155,10 @@ function windowsProfileLocal(environment: ReadonlyMap<string, string>): string |
   return profile ? join(profile, "AppData", "Local") : undefined;
 }
 
-/** One native read. A missing tool, a hang, or a failed start is unknown rather than a new refusal. */
+/** One native read. A missing tool, a hang, or a failed start is unknown rather than a new refusal.
+ *  Windows PowerShell can take several seconds to start on a busy computer, so the bound leaves room for it. */
 function serviceRead(file: string, args: readonly string[], env: NodeJS.ProcessEnv): NativeResult | undefined {
-  try { return nativeRun(file, args, env, 2_000); }
+  try { return nativeRun(file, args, env, 15_000); }
   catch (error) { if (error instanceof CommandFailure) return undefined; throw error; }
 }
 

@@ -49,7 +49,7 @@
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { availableParallelism, homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CommandFailure, spaceSegment } from "@cotal-ai/workspace";
@@ -1568,6 +1568,7 @@ try {
     for (const name of ["systemctl", "loginctl"]) writeFileSync(join(fixtureNative, name), `#!${process.execPath}\n${tool}`, { mode: 0o700 });
     if (process.platform === "win32") {
       windowsHomeDecisions(base, shellHome);
+      windowsBusyAccountRead(shellHome);
       windowsRedirectedCli(cli, base, shellHome);
       windowsPrintedRemedyCli(cli, base, shellHome);
     } else {
@@ -1789,6 +1790,30 @@ function windowsLocalAppDataAlias(base: string, shellHome: string): void {
   check("N10 equivalent local app data only needs the explicit shell override removed", refusal?.code === "CONFLICT"
     && refusal.remedy === "Run `Remove-Item Env:COTAL_HOME` in PowerShell, then run the same command again."
     && remedyAccepted(redirected, { profile }, refusal));
+}
+
+/** The real account read while every processor runs two busy loops. Windows PowerShell then takes about five
+ *  seconds to start, and the redirected home must still be refused. An unavailable read adds no refusal. */
+function windowsBusyAccountRead(shellHome: string): void {
+  const saved = process.env.COTAL_HOME;
+  process.env.COTAL_HOME = shellHome;
+  const spinners = Array.from({ length: availableParallelism() * 2 }, () =>
+    spawn(process.execPath, ["-e", "for (;;) {}"], { stdio: "ignore", windowsHide: true }));
+  let decision: CommandFailure | undefined;
+  let elapsed = 0;
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+    const started = Date.now();
+    decision = serviceHomeMismatch();
+    elapsed = Date.now() - started;
+  } finally {
+    for (const spinner of spinners) spinner.kill();
+    if (saved === undefined) delete process.env.COTAL_HOME;
+    else process.env.COTAL_HOME = saved;
+  }
+  check("N10 a busy computer still reads the account and refuses the redirected home", decision?.code === "CONFLICT"
+    && decision.message.includes(shellHome) && decision.message.endsWith("Nothing was registered."), { elapsed, spinners: spinners.length, decision: decision?.message });
+  check("N10 an unavailable account read adds no refusal", serviceHomeMismatch({ ...process.env, COTAL_HOME: shellHome }, () => undefined) === undefined);
 }
 
 /** Ask the built CLI about a redirected home without registering a task even if the read fails. */
