@@ -133,17 +133,21 @@ for (const [renewalUnreadable, level] of [[false, "regular"], [true, "regular"],
     ["local deadline", 400, "authorization_pending", "regular"],
     ["provider expiry", 400, "expired_token", "regular"],
     ["provider expiry", 400, "expired_token", "minimal"],
+    ["provider denial", 400, "access_denied", "regular"],
+    ["provider denial", 400, "access_denied", "minimal"],
     ["unanswered provider", 503, "fixture_unavailable", "regular"],
   ] as const) {
     status = pollStatus; reply = pollReply; polls = 0;
     const r = await sandbox().run(["login", "--idp", `http://127.0.0.1:${port}/api/${marker}`, "--no-browser", "--plain"], { COTAL_TELEMETRY: level });
     const events = r.sent.filter(row => row.event === "command"), [event] = events;
-    const expiry = pollStatus === 400;
+    const denied = pollReply === "access_denied";
+    const diagnostic = denied ? "the device approval was denied" : "the device code expired before approval";
+    const local = denied ? "the sign-in was denied at the verification page" : "the device code expired";
     check(`login keeps ${label} classified at ${level}`, polls > 0 && events.length === 1 && event?.command === "login" &&
-      event.outcome === "refused" && event.exitCode === r.status && (expiry
-        ? r.status === 1 && r.stderr.includes("the device code expired") && r.stderr.includes(marker) &&
+      event.outcome === "refused" && event.exitCode === r.status && (pollStatus === 400
+        ? r.status === 1 && r.stderr.includes(local) && r.stderr.includes(marker) &&
           !JSON.stringify(r.sent).includes(marker) && (level === "minimal" ? sameKeys(event, MINIMAL)
-            : event.errorCode === "AUTH_REQUIRED" && event.errorMessage === "the device code expired before approval" && event.errorStack === null)
+            : event.errorCode === (denied ? "PERMISSION_DENIED" : "AUTH_REQUIRED") && event.errorMessage === diagnostic && event.errorStack === null)
         : r.status === 2 && r.stderr.includes("answered HTTP 503 while waiting for approval") && event.errorCode === "DEPENDENCY_UNAVAILABLE"),
     { exit: r.status, polls, outcome: event?.outcome, code: event?.errorCode });
   }
