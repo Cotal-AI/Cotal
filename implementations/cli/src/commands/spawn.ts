@@ -1015,6 +1015,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
         // The exec never started, so the just-provisioned static-auth identity is orphaned; roll it
         // back. (User-mode revoke runs unconditionally once this promise settles, below.)
         stderrLine("✗ ", `failed to launch ${spec.command}: ${e.message}`, (line) => line);
+        recordTelemetryFailure("failed", "OPERATION_FAILED", "the foreground agent could not be started");
         void retireProvision("exec failed").finally(() => {
           process.exitCode = 1;
           resolve();

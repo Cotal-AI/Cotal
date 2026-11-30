@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { COTAL_CLOUD_IDP, isCotalCloudIdp, initialSpace, approvalUrl, connectionView, refusalView, requireResult, onboardingLink, launchReady, machinesUrl, keptCredentialsNotice, shownSpaceLabel, shownSpaceKind, shownAccountLabel, surfaceState, DaemonRefusal, stopOutcomeView } from "../src/model.ts";
+import { COTAL_CLOUD_IDP, isCotalCloudIdp, initialSpace, approvalUrl, connectionView, refusalView, requireResult, onboardingLink, launchReady, machinesUrl, keptCredentialsNotice, shownSpaceLabel, shownSpaceKind, shownAccountLabel, surfaceState, DaemonRefusal, stopOutcomeView, sameProvider, disconnectSpacesForProvider, isSignedOutComputerAccount, activeComputerAccount, localOnlyLogoutConfirmationCopy, logoutConfirmationCopy, logoutFailureOutcome } from "../src/model.ts";
 
 test("a blank space label is the space id and a label with a character stays", () => {
   assert.equal(shownSpaceLabel(" ", "team"), "team");
@@ -237,4 +237,154 @@ test("another user's background service says why it can't be stopped and offers 
     action: "none",
     label: "",
   });
+});
+
+test("computer sign-out confirmation, signed-out account detection, and failed-disconnect outcome copy", () => {
+  assert.equal(sameProvider("https://cotal.cloud", "https://cotal.cloud/api/auth/"), true);
+  assert.equal(sameProvider("https://cotal.cloud/api/auth", "https://example.com/api/auth"), false);
+  const spaces = disconnectSpacesForProvider(
+    "https://cotal.cloud/api/auth",
+    {
+      idpUrl: "https://cotal.cloud",
+      mode: "account",
+      hostSupport: "supported",
+      spaces: [
+        { space: "acme-team", desired: true, observed: "connected" },
+        { space: "off", desired: false, observed: "disconnected" },
+        { space: "drifted", desired: false, observed: "connected" },
+      ],
+    },
+    new Map([["direct-space", "launch-ready"], ["other-idp-space", "launch-ready"]]),
+    new Map([["direct-space", "https://cotal.cloud/api/auth"], ["other-idp-space", "https://example.com/api/auth"]]),
+  );
+  assert.equal(spaces.length, 3);
+  assert.deepEqual(spaces, ["acme-team", "drifted", "direct-space"]);
+  assert.equal(isSignedOutComputerAccount(undefined), false);
+  assert.equal(isSignedOutComputerAccount({ mode: "signed-out", hostSupport: "unknown", spaces: [] }), false);
+  const signedOut = { idpUrl: "https://cotal.cloud/api/auth", mode: "signed-out", hostSupport: "unknown", spaces: [], accounts: [] };
+  assert.equal(isSignedOutComputerAccount(signedOut), true);
+  assert.equal(activeComputerAccount(signedOut), signedOut);
+  assert.equal(activeComputerAccount(signedOut, "https://cotal.cloud/api/auth"), signedOut);
+  assert.equal(logoutConfirmationCopy([]), "Signing out disconnects this computer from your spaces and ends your sign-in here. Your spaces come back automatically when you sign in again.");
+  assert.equal(logoutConfirmationCopy(["writer-1 (Codex)"]), "Signing out stops 1 running agent (writer-1 (Codex)) and disconnects this computer from your spaces. Your spaces come back automatically when you sign in again.");
+  assert.equal(logoutConfirmationCopy(["writer-1 (Codex)", "reviewer (Claude Code)"]), "Signing out stops 2 running agents (writer-1 (Codex) and reviewer (Claude Code)) and disconnects this computer from your spaces. Your spaces come back automatically when you sign in again.");
+  const refusal = new DaemonRefusal(
+    "MANAGER_UNAVAILABLE",
+    "disconnecting research did not finish. Next: run `cotal daemon service-disconnect --space research`",
+    undefined,
+    "run `cotal daemon service-disconnect --space research`",
+    {
+      failedSpace: "research",
+      stillConnectedSpaces: ["research", "ops"],
+      stoppedAgents: [{ space: "acme-team", name: "writer-1", application: "codex" }],
+      rawReason: "the governing auth service refused endpoint deregistration; run `cotal endpoint deregister`",
+    },
+  );
+  const out = logoutFailureOutcome(
+    refusal,
+    s => ({ research: "Research", ops: "Ops" }[s] ?? s),
+    a => `${a.name} (${a.application})`,
+  );
+  assert.equal(out.summary, "You're still signed in. Cotal couldn't disconnect Research, so it stopped signing out.\nStill connected: Research, Ops.\nThese agents were stopped: writer-1 (codex).");
+  assert.ok(!out.detail.includes("cotal "), "Details omits command lines");
+  assert.deepEqual(out.action, { kind: "retry", label: "Try again" });
+  for (const posixPlatform of ["linux", "darwin"] as const) {
+    const permOut = logoutFailureOutcome(
+      new DaemonRefusal("DEPENDENCY_UNAVAILABLE", "Cotal can't read Cotal's list of your spaces on this computer, so it couldn't sign out.", undefined, undefined, { file: "account-spaces", fix: "permissions" }),
+      s => s,
+      a => a.name,
+      posixPlatform,
+    );
+    assert.deepEqual(permOut.action, { kind: "fix-permissions", label: "Fix and sign out" });
+    assert.equal(permOut.detail, "");
+  }
+  for (const [file, expectedSummary] of [
+    ["account-spaces", "Cotal can't read Cotal's list of your spaces on this computer, so it couldn't sign out."],
+    ["meshes", "Cotal can't read Cotal's saved space records on this computer, so it couldn't sign out."],
+    ["daemon", "Cotal can't read Cotal's background service folder on this computer, so it couldn't sign out."],
+    ["session", "Cotal can't read Cotal's saved sign-in on this computer, so it couldn't sign out."],
+  ] as const) {
+    for (const nonPosixPlatform of ["win32", "freebsd", ""] as const) {
+      const winPermOut = logoutFailureOutcome(
+        new DaemonRefusal("DEPENDENCY_UNAVAILABLE", "", undefined, undefined, { file, fix: "permissions" }),
+        s => s,
+        a => a.name,
+        nonPosixPlatform,
+      );
+      assert.equal(winPermOut.summary, expectedSummary);
+      assert.deepEqual(winPermOut.action, { kind: "local-only", label: "Sign out on this computer only", file });
+    }
+    const bridgeDisabledPermOut = logoutFailureOutcome(
+      new DaemonRefusal("DEPENDENCY_UNAVAILABLE", expectedSummary, undefined, undefined, { file, fix: "permissions", canFixPermissions: false }),
+      s => s,
+      a => a.name,
+      "linux",
+    );
+    assert.equal(bridgeDisabledPermOut.summary, expectedSummary);
+    assert.deepEqual(bridgeDisabledPermOut.action, { kind: "local-only", label: "Sign out on this computer only", file });
+    if (process.platform === "win32") {
+      const defaultWinOut = logoutFailureOutcome(
+        new DaemonRefusal("DEPENDENCY_UNAVAILABLE", expectedSummary, undefined, undefined, { file, fix: "permissions" }),
+        s => s,
+        a => a.name,
+      );
+      assert.deepEqual(defaultWinOut.action, { kind: "local-only", label: "Sign out on this computer only", file });
+    }
+  }
+  const damagedOut = logoutFailureOutcome(
+    new DaemonRefusal("DEPENDENCY_UNAVAILABLE", "Cotal's list of your spaces on this computer is damaged, so it can't disconnect them.", undefined, undefined, { file: "meshes", fix: "damaged" }),
+    s => s,
+    a => a.name,
+  );
+  assert.deepEqual(damagedOut.action, { kind: "local-only", label: "Sign out on this computer only", file: "meshes" });
+  const daemonDamagedOut = logoutFailureOutcome(
+    new DaemonRefusal("DEPENDENCY_UNAVAILABLE", "", undefined, undefined, { file: "daemon", fix: "damaged" }),
+    s => s,
+    a => a.name,
+  );
+  assert.equal(daemonDamagedOut.summary, "The background service's records on this computer are damaged, so Cotal can't disconnect your spaces.");
+  assert.deepEqual(daemonDamagedOut.action, { kind: "local-only", label: "Sign out on this computer only", file: "daemon" });
+  const stateChangedOut = logoutFailureOutcome(
+    new DaemonRefusal("DEPENDENCY_UNAVAILABLE", "The local files can now be read, so nothing was changed. Sign out again if you still want to sign out.", undefined, undefined, { stateChanged: true }),
+    s => s,
+    a => a.name,
+  );
+  assert.deepEqual(stateChangedOut.action, { kind: "sign-out", label: "Sign out" });
+  const localOnlyFailedNoneOut = logoutFailureOutcome(
+    new DaemonRefusal("DEPENDENCY_UNAVAILABLE", "Cotal couldn't clear its saved sign-in on this computer, so you're still signed in.", undefined, undefined, { file: "session", localOnlyFailed: true }),
+    s => s,
+    a => a.name,
+  );
+  assert.equal(localOnlyFailedNoneOut.summary, "Cotal couldn't clear its saved sign-in on this computer, so you're still signed in.");
+  assert.deepEqual(localOnlyFailedNoneOut.action, { kind: "none" });
+  const localOnlyFailedPartialOut = logoutFailureOutcome(
+    new DaemonRefusal("OPERATION_PARTIAL", "Cotal disconnected team, though it couldn't clear your saved sign-in on this computer, so you're still signed in.", undefined, undefined, { file: "session", localOnlyFailed: true, disconnectedSpaces: ["team"] }),
+    s => ({ team: "My team" }[s] ?? s),
+    a => a.name,
+  );
+  assert.equal(localOnlyFailedPartialOut.summary, "Cotal disconnected team, though it couldn't clear your saved sign-in on this computer, so you're still signed in.");
+  assert.deepEqual(localOnlyFailedPartialOut.action, { kind: "none" });
+  const unknownPairOut = logoutFailureOutcome(
+    new DaemonRefusal("DEPENDENCY_UNAVAILABLE", "generic text at /home/alice/.cotal/daemon", undefined, undefined, { file: "daemon", fix: "unknown-fix" }),
+    s => s,
+    a => a.name,
+  );
+  assert.equal(unknownPairOut.summary, "Cotal received an unsupported local-state recovery response, so you're still signed in.");
+  assert.deepEqual(unknownPairOut.action, { kind: "none" });
+  const unknownFileOut = logoutFailureOutcome(
+    new DaemonRefusal("UNSUPPORTED", "Cotal received an unsupported local-state recovery response, so you're still signed in.", undefined, undefined, { file: "other-file", fix: "permissions" }),
+    s => s,
+    a => a.name,
+  );
+  assert.equal(unknownFileOut.summary, "Cotal received an unsupported local-state recovery response, so you're still signed in.");
+  assert.deepEqual(unknownFileOut.action, { kind: "none" });
+  const pathStripped = logoutFailureOutcome(
+    new DaemonRefusal("DEPENDENCY_UNAVAILABLE", "failed reading /Users/Alice Smith/Library/Application Support/Cotal/daemon/account-spaces.json and C:\\Users\\Alice Smith\\AppData\\Local\\Cotal\\daemon for 123e4567-e89b-12d3-a456-426614174000"),
+    s => s,
+    a => a.name,
+  );
+  assert.ok(!pathStripped.detail.includes("Alice Smith") && !pathStripped.detail.includes("Application Support") && !pathStripped.detail.includes("123e4567"), "Details strips spaced paths and UUIDs");
+  assert.equal(localOnlyLogoutConfirmationCopy("https://cotal.cloud/api/auth", "meshes"), "This disconnects your spaces on this computer and stops any agents running in them. Those spaces stay listed at Cotal Cloud until you remove this computer there. It does not revoke your sign-in at Cotal Cloud.");
+  assert.equal(localOnlyLogoutConfirmationCopy("https://cotal.cloud/api/auth", "daemon"), "This disconnects your spaces on this computer and stops any agents running in them. Those spaces stay listed at Cotal Cloud until you remove this computer there. It does not revoke your sign-in at Cotal Cloud.");
+  assert.equal(localOnlyLogoutConfirmationCopy("https://example.com/api/auth", "session"), "This disconnects your spaces on this computer and stops any agents running in them. It does not revoke your sign-in at example.com.");
 });

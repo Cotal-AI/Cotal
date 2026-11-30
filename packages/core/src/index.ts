@@ -2,6 +2,7 @@
 export { ReconnectBusyError, requestSafeReconnect } from "./request-safe-reconnect.js";
 export * from "./types.js";
 export { decodeNatsJwt, nativeNkeySigner } from "./nkey-signer.js";
+export { nativeCredsAuthenticator } from "./creds-authenticator.js";
 export { retryAfterSeconds } from "./deadline.js";
 export * from "./advisory-lock.js";
 export * from "./local-consumer-custody.js";

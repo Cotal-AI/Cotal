@@ -767,6 +767,7 @@ async function refreshClients(rt: UpdateRuntime): Promise<boolean> {
   const first = failures[0];
   if (isCommandFailure(first) && failures.every(e => isCommandFailure(e) && e.code === first.code && e.outcome === first.outcome))
     recordOperationContext({ reportedFailure: { outcome: first.outcome, code: first.code } });
+  else if (failures.length > 0) recordTelemetryFailure("failed", "OPERATION_FAILED", "could not refresh client integrations");
   return failures.length === 0;
 }
 

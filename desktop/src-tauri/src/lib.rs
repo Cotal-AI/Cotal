@@ -93,8 +93,16 @@ pub enum DesktopRequest {
     },
     #[serde(rename = "login")]
     Login { idp: String },
-    #[serde(rename = "logout")]
-    Logout { idp: String },
+    #[serde(rename = "logout", rename_all = "camelCase")]
+    Logout {
+        idp: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stop_agents: Option<bool>,
+        #[serde(default, deserialize_with = "deserialize_present_bool", skip_serializing_if = "Option::is_none")]
+        fix_permissions: Option<bool>,
+        #[serde(default, deserialize_with = "deserialize_present_bool", skip_serializing_if = "Option::is_none")]
+        local_only: Option<bool>,
+    },
     #[serde(rename = "setup")]
     Setup { space: String, idp: String },
     #[serde(rename = "space-recover")]
@@ -130,6 +138,14 @@ pub enum DesktopRequest {
     RepairApply { digest: String, consent: Vec<String> },
 }
 
+// Omission means no option was sent. An explicit null is not a boolean.
+fn deserialize_present_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    bool::deserialize(deserializer).map(Some)
+}
+
 impl DesktopRequest {
     pub fn validate(&self) -> Result<(), String> {
         match self {
@@ -156,7 +172,7 @@ impl DesktopRequest {
                     return Err("Invalid release version.".into());
                 }
             }
-            Self::Login { idp } | Self::Logout { idp } | Self::Setup { idp, .. } => {
+            Self::Login { idp } | Self::Logout { idp, .. } | Self::Setup { idp, .. } => {
                 let u = browser_url(idp)?;
                 if u.query().is_some() || u.fragment().is_some() {
                     return Err("A provider URL cannot contain a query or fragment.".into());
@@ -351,6 +367,10 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<DesktopRequest>(input).is_err());
         }
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"logout","idp":"https://example.com/api/auth"}"#).unwrap().validate().is_ok());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"logout","idp":"https://example.com/api/auth","stopAgents":true}"#).unwrap().validate().is_ok());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"logout","idp":"https://example.com/api/auth","stopAgents":"yes"}"#).is_err());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"logout","idp":"https://example.com/api/auth","local":true}"#).is_err());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"agent-apps"}"#).unwrap().validate().is_ok());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"repair-plan"}"#).unwrap().validate().is_ok());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"repair-plan","path":"/foreign"}"#).is_err());
@@ -398,6 +418,51 @@ mod tests {
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"update-latest","url":"https://evil.example"}"#).is_err(), "the feed address is never supplied by the window");
         // Names are stdin JSON values, never concatenated into argv or interpreted by a shell.
     }
+    fn assert_native_logout_forwards(option: &str, value: bool) {
+        let input = format!(
+            r#"{{"op":"logout","idp":"https://example.com/api/auth","{option}":{value}}}"#
+        );
+        let request = serde_json::from_str::<DesktopRequest>(&input)
+            .unwrap_or_else(|error| panic!("native logout rejected {option}: {error}"));
+        request.validate().unwrap();
+        let forwarded = serde_json::to_vec(&request).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&forwarded).unwrap(),
+            serde_json::from_str::<serde_json::Value>(&input).unwrap(),
+            "native logout must forward {option} without adding fields"
+        );
+    }
+
+    #[test]
+    fn logout_fix_permissions_crosses_native_request_boundary() {
+        assert_native_logout_forwards("fixPermissions", true);
+        assert_native_logout_forwards("fixPermissions", false);
+    }
+
+    #[test]
+    fn logout_local_only_crosses_native_request_boundary() {
+        assert_native_logout_forwards("localOnly", true);
+        assert_native_logout_forwards("localOnly", false);
+    }
+
+    #[test]
+    fn logout_recovery_rejects_non_boolean_and_unknown_fields() {
+        for (field, value, reason) in [
+            ("fixPermissions", r#""yes""#, "invalid type"),
+            ("localOnly", "1", "invalid type"),
+            ("fixPermissions", "null", "invalid type"),
+            ("localOnly", "null", "invalid type"),
+            ("setAsideSession", "true", "unknown field"),
+            ("path", r#""other""#, "unknown field"),
+        ] {
+            let input = format!(
+                r#"{{"op":"logout","idp":"https://example.com/api/auth","{field}":{value}}}"#
+            );
+            let error = serde_json::from_str::<DesktopRequest>(&input).unwrap_err();
+            assert!(error.to_string().contains(reason), "{field}: {error}");
+        }
+    }
+
     #[test]
     fn browser_refuses_non_web_and_credential_urls() {
         for input in [

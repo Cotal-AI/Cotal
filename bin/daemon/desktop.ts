@@ -5,12 +5,14 @@ import { defaultComputerName } from "./computer-name.js";
 import { computerName } from "./name-validation.js";
 import { arch, platform, release, totalmem } from "node:os";
 import type { Readable, Writable } from "node:stream";
-import { CommandFailure, readLocalRecordSource, readUpdateSettings, setUpdateSetting } from "@cotal-ai/workspace";
-import { normalizeIdpUrl } from "@cotal-ai/auth";
+import { CommandFailure, homeCotalDir, readLocalRecordSource, readUpdateSettings, setUpdateSetting } from "@cotal-ai/workspace";
+import { loadIdpSession, normalizeIdpUrl, signedInMachineAccounts } from "@cotal-ai/auth";
 import { daemonConnectionLost, loginViaDaemon, updateViaDaemon, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal } from "./endpoint.js";
 import { applyInstall, installationOwner, installedDaemonIdentity, personStopped, planUninstall, preflightInstalledDaemon, startInstalled, stopInstalled } from "./install.js";
 import { manageDesktopService, runningAgentNames, type ServiceLine } from "./service-manage.js";
+import { otherRuntimeRefusal } from "./guidance.js";
+import { canFixOwnedEntryModeOnPlatform, runStoppedDaemonLogout, type LogoutErrorEnvelope, type LogoutLocalStateDetail, type LogoutLocalStateFile } from "./logout-computer.js";
 import { nativeDaemonLog, previousNativeDaemonLog } from "./native-log.js";
 import { encode, isAgentLifecycleUid, isDaemonSpaceName, type AgentRowRequest, type DaemonResponse } from "./protocol.js";
 import { runSetup } from "./setup.js";
@@ -39,7 +41,7 @@ export type DesktopRequest =
   | { readonly op: "name"; readonly name?: string }
   | { readonly op: "spaces"; readonly refresh?: boolean }
   | { readonly op: "login"; readonly idp: string }
-  | { readonly op: "logout"; readonly idp: string }
+  | { readonly op: "logout"; readonly idp: string; readonly stopAgents?: boolean; readonly fixPermissions?: boolean; readonly localOnly?: boolean }
   | { readonly op: "setup"; readonly space: string; readonly idp: string }
   | { readonly op: "connect-check" | "register" | "service-connect" | "service-disconnect" | "service-status"; readonly space: string }
   | { readonly op: "repair-plan" }
@@ -66,7 +68,7 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
   const simple = ["about", "status", "status-watch", "install", "log", "service", "update-check", "update-latest", "start"].includes(String(o.op));
   const scoped = ["connect-check", "register", "service-connect", "service-disconnect", "service-status"].includes(String(o.op));
   const confirmed = o.op === "stop" || o.op === "restart" || o.op === "remove-service";
-  const fields = confirmed ? ["op", "confirm", "agents"] : o.op === "update-policy" ? ["op", "auto"] : o.op === "update-release" ? ["op", "version"] : o.op === "update-settings" ? ["op", "auto", "notify"] : o.op === "name" ? ["op", "name"] : o.op === "space-recover" ? ["op", "space", "candidate", "holder"] : o.op === "space-intent" ? ["op", "space", "enabled"] : simple ? ["op"] : scoped ? ["op", "space"] : o.op === "setup" ? ["op", "space", "idp"] : (o.op === "login" || o.op === "logout") ? ["op", "idp"] : o.op === "spaces" || o.op === "agent-apps" ? ["op", "refresh"] : o.op === "agent-app-install" || o.op === "agent-app-sign-in" ? ["op", "name"] : [];
+  const fields = confirmed ? ["op", "confirm", "agents"] : o.op === "update-policy" ? ["op", "auto"] : o.op === "update-release" ? ["op", "version"] : o.op === "update-settings" ? ["op", "auto", "notify"] : o.op === "name" ? ["op", "name"] : o.op === "space-recover" ? ["op", "space", "candidate", "holder"] : o.op === "space-intent" ? ["op", "space", "enabled"] : simple ? ["op"] : scoped ? ["op", "space"] : o.op === "setup" ? ["op", "space", "idp"] : o.op === "login" ? ["op", "idp"] : o.op === "logout" ? ["op", "idp", "stopAgents", "fixPermissions", "localOnly"] : o.op === "spaces" || o.op === "agent-apps" ? ["op", "refresh"] : o.op === "agent-app-install" || o.op === "agent-app-sign-in" ? ["op", "name"] : [];
   if (!fields.length || Object.keys(o).some((key) => !fields.includes(key))) throw new Error("unknown operation or field");
   if (o.op === "update-policy") {
     if (o.auto !== undefined && typeof o.auto !== "boolean") throw new Error("invalid update preference");
@@ -129,7 +131,18 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
     if (!isDaemonSpaceName(o.space)) throw new Error("invalid space");
     return { op: "setup", space: o.space, idp: normalizeIdpUrl(o.idp) };
   }
-  return { op: o.op as "login" | "logout", idp: normalizeIdpUrl(o.idp) };
+  if (o.op === "logout") {
+    if ([o.stopAgents, o.fixPermissions, o.localOnly].some(value => value !== undefined && typeof value !== "boolean")) throw new Error("invalid logout option");
+    if (o.fixPermissions === true && o.localOnly === true) throw new Error("conflicting logout options");
+    return {
+      op: "logout",
+      idp: normalizeIdpUrl(o.idp),
+      ...(o.stopAgents !== undefined ? { stopAgents: o.stopAgents as boolean } : {}),
+      ...(o.fixPermissions !== undefined ? { fixPermissions: o.fixPermissions as boolean } : {}),
+      ...(o.localOnly !== undefined ? { localOnly: o.localOnly as boolean } : {}),
+    };
+  }
+  return { op: "login", idp: normalizeIdpUrl(o.idp) };
 }
 
 export async function readDesktopRequest(input: Readable): Promise<DesktopRequest> {
@@ -283,6 +296,235 @@ function confirmLines(lines: readonly ServiceLine[]): { state: "needs-confirm"; 
   return { state: "needs-confirm", agents: lines.map(line => line.label), lines: [...lines] };
 }
 
+function stoppedServiceAccountDetail(home: string | undefined): { readonly idpUrl: string; readonly label?: string } | undefined {
+  try {
+    const resolved = home ?? homeCotalDir();
+    const accounts = signedInMachineAccounts(resolved);
+    if (accounts.length !== 1) return undefined;
+    const idpUrl = accounts[0]!.idpUrl;
+    const label = loadIdpSession(resolved, idpUrl)?.label;
+    return { idpUrl, ...(label && label.trim() ? { label: label.trim() } : {}) };
+  } catch { return undefined; }
+}
+
+function desktopLocalStateNoun(file: LogoutLocalStateFile): string {
+  switch (file) {
+    case "account-spaces": return "Cotal's list of your spaces on this computer";
+    case "meshes": return "Cotal's saved space records on this computer";
+    case "daemon": return "Cotal's background service folder on this computer";
+    case "session": return "Cotal's saved sign-in on this computer";
+  }
+}
+
+function stripDesktopSensitiveText(text: string): string {
+  return text
+    .replace(/\n*Next:\s*[\s\S]*$/i, "")
+    .replace(/`[^`]*`/g, "")
+    .replace(/\b(?:cotal|chmod|mv|pnpm|npm|journalctl|systemctl|launchctl|schtasks)\s+[^\n.]*/g, "")
+    .replace(/https?:\/\/\S+/gi, "the account provider")
+    .replace(/(^|[\s(])(?:"(?:\/|~\/|[A-Za-z]:\\)[^"\n]*"|'(?:\/|~\/|[A-Za-z]:\\)[^'\n]*'|(?:\/|~\/|[A-Za-z]:\\)[^\n]*)/g, "$1")
+    .replace(/\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/gi, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+export function sanitizeDesktopLogoutResult(raw: unknown): Record<string, unknown> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { kind: "logout" };
+  const r = raw as Record<string, unknown>;
+  const disconnectedSpaces = Array.isArray(r.disconnectedSpaces)
+    ? r.disconnectedSpaces.filter((s): s is string => typeof s === "string")
+    : undefined;
+  const removedRegistrations = Array.isArray(r.removedRegistrations)
+    ? r.removedRegistrations.filter((s): s is string => typeof s === "string")
+    : undefined;
+  if (r.localLogin === "absent") {
+    return {
+      kind: "logout",
+      localLogin: "absent",
+      serverRevoked: null,
+      ...(disconnectedSpaces?.length ? { disconnectedSpaces } : {}),
+    };
+  }
+  const unconfirmedCount = Array.isArray(r.unconfirmedConversations) ? r.unconfirmedConversations.length : 0;
+  return {
+    kind: "logout",
+    ...(typeof r.serverRevoked === "boolean" || r.serverRevoked === null ? { serverRevoked: r.serverRevoked } : {}),
+    ...(r.localLoginCleared === true ? { localLoginCleared: true } : {}),
+    removedRegistrations: removedRegistrations ?? [],
+    ...(disconnectedSpaces?.length ? { disconnectedSpaces } : {}),
+    ...(r.conversationCheck === "unavailable" ? { conversationCheck: "unavailable" } : {}),
+    ...(unconfirmedCount > 0 ? { unconfirmedConversationCount: unconfirmedCount } : {}),
+  };
+}
+
+export function sanitizeDesktopLogoutError(
+  err: LogoutErrorEnvelope | Extract<DaemonResponse, { readonly ok: false }>["error"],
+  targetPlatform: NodeJS.Platform = process.platform,
+): Record<string, unknown> {
+  const detailRaw = "detail" in err && err.detail && typeof err.detail === "object" ? err.detail as Record<string, unknown> : undefined;
+  if (detailRaw?.stateChanged === true && !("fix" in detailRaw) && !("fixFailed" in detailRaw) && !("localOnlyFailed" in detailRaw)) {
+    const optFile = detailRaw.file;
+    if (optFile !== undefined && optFile !== "account-spaces" && optFile !== "meshes" && optFile !== "daemon" && optFile !== "session") {
+      return {
+        code: "UNSUPPORTED",
+        outcome: "refused",
+        message: "Cotal received an unsupported local-state recovery response, so you're still signed in.",
+      };
+    }
+    return {
+      code: err.code,
+      ...("outcome" in err && err.outcome ? { outcome: err.outcome } : {}),
+      message: "The local files can now be read, so nothing was changed. Sign out again if you still want to sign out.",
+      detail: { ...(optFile ? { file: optFile } : {}), stateChanged: true },
+    };
+  }
+  const file = detailRaw?.file;
+  if (file === "account-spaces" || file === "meshes" || file === "daemon" || file === "session") {
+    const noun = desktopLocalStateNoun(file);
+    if (detailRaw?.localOnlyFailed === true) {
+      const disconnectedSpaces = Array.isArray(detailRaw.disconnectedSpaces)
+        ? detailRaw.disconnectedSpaces.filter((s): s is string => typeof s === "string")
+        : [];
+      const message = stripDesktopSensitiveText(err.message) || "Cotal couldn't finish signing out on this computer.";
+      return {
+        code: err.code,
+        ...("outcome" in err && err.outcome ? { outcome: err.outcome } : {}),
+        message,
+        detail: {
+          file,
+          localOnlyFailed: true,
+          ...(disconnectedSpaces.length ? { disconnectedSpaces } : {}),
+        } satisfies LogoutLocalStateDetail,
+      };
+    }
+    if (detailRaw?.fixFailed === true) {
+      return {
+        code: err.code,
+        ...("outcome" in err && err.outcome ? { outcome: err.outcome } : {}),
+        message: detailRaw.permissionsChanged === true
+          ? `Cotal changed permissions for ${noun}, but still couldn't confirm access. You're still signed in.`
+          : `Cotal couldn't restore access to ${noun}, so you're still signed in.`,
+        detail: { file, fixFailed: true } satisfies LogoutLocalStateDetail,
+      };
+    }
+    const fix = detailRaw?.fix;
+    if (fix !== "permissions" && fix !== "damaged") {
+      return {
+        code: "UNSUPPORTED",
+        outcome: "refused",
+        message: "Cotal received an unsupported local-state recovery response, so you're still signed in.",
+      };
+    }
+    const message = fix === "permissions"
+      ? `Cotal can't read ${noun}, so it couldn't sign out.`
+      : file === "session"
+      ? "Cotal's saved sign-in on this computer is damaged, so it can't sign you out of your account."
+      : file === "daemon"
+      ? "The background service's records on this computer are damaged, so Cotal can't disconnect your spaces."
+      : "Cotal's list of your spaces on this computer is damaged, so it can't disconnect them.";
+    const canFix = fix === "permissions" ? canFixOwnedEntryModeOnPlatform(targetPlatform) : undefined;
+    return {
+      code: err.code,
+      ...("outcome" in err && err.outcome ? { outcome: err.outcome } : {}),
+      message,
+      detail: {
+        file,
+        fix,
+        ...(canFix === false ? { canFixPermissions: false } : {}),
+      } satisfies LogoutLocalStateDetail,
+    };
+  }
+  if (detailRaw && ("file" in detailRaw || "fix" in detailRaw)) {
+    return {
+      code: "UNSUPPORTED",
+      outcome: "refused",
+      message: "Cotal received an unsupported local-state recovery response, so you're still signed in.",
+    };
+  }
+  if (typeof detailRaw?.failedSpace === "string") {
+    const stillConnectedSpaces = Array.isArray(detailRaw.stillConnectedSpaces)
+      ? detailRaw.stillConnectedSpaces.filter((s): s is string => typeof s === "string")
+      : [];
+    const stoppedAgents = Array.isArray(detailRaw.stoppedAgents)
+      ? detailRaw.stoppedAgents.filter((a): a is { space: string; name: string; application: string } => Boolean(a && typeof a === "object" && typeof (a as { name?: unknown }).name === "string" && typeof (a as { application?: unknown }).application === "string"))
+      : [];
+    const rawReason = typeof detailRaw.rawReason === "string" ? stripDesktopSensitiveText(detailRaw.rawReason) : "";
+    return {
+      code: err.code,
+      ...("outcome" in err && err.outcome ? { outcome: err.outcome } : {}),
+      message: `Cotal couldn't disconnect ${detailRaw.failedSpace}, so it stopped signing out.`,
+      detail: {
+        failedSpace: detailRaw.failedSpace,
+        stillConnectedSpaces,
+        stoppedAgents,
+        ...(rawReason ? { rawReason } : {}),
+      },
+    };
+  }
+  if (err.code === "AGENTS_RUNNING" && "agents" in err && Array.isArray(err.agents)) {
+    return {
+      code: err.code,
+      ...("outcome" in err && err.outcome ? { outcome: err.outcome } : {}),
+      message: "Agents are running on this computer, so sign-out stopped before changing anything.",
+      agents: err.agents,
+    };
+  }
+  const plainMessage = err.code === "LOGIN_IN_PROGRESS"
+    ? "Another sign-in or sign-out is already in progress. Wait for it to finish, then try again."
+    : err.code === "OPERATION_UNKNOWN"
+    ? "Cotal couldn't confirm whether sign-out finished, so your sign-in was kept."
+    : err.code === "OPERATION_PARTIAL"
+    ? "Cotal signed out on this computer, though part of the cleanup could not be confirmed."
+    : stripDesktopSensitiveText(err.message) || "Cotal couldn't finish signing out.";
+  return {
+    code: err.code,
+    ...("outcome" in err && err.outcome ? { outcome: err.outcome } : {}),
+    message: plainMessage,
+    ...("changed" in err && err.changed ? { changed: err.changed } : {}),
+  };
+}
+
+async function desktopLogout(
+  req: Extract<DesktopRequest, { op: "logout" }>,
+  client: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">,
+  home: string | undefined,
+  version: string,
+): Promise<unknown> {
+  let status: Awaited<ReturnType<typeof queryDaemon>>;
+  try {
+    status = await queryDaemon(client);
+  } catch (rawError) {
+    const mapped = otherRuntimeRefusal(rawError, client.paths, home);
+    if (mapped === rawError && rawError instanceof EndpointRefusal && rawError.code === "NOT_RUNNING") {
+      const outcome = await runStoppedDaemonLogout({
+        paths: client.paths,
+        home: home ?? homeCotalDir(),
+        daemonHome: home,
+        version,
+        idp: req.idp,
+        stopAgents: req.stopAgents,
+        fixPermissions: req.fixPermissions,
+        localOnly: req.localOnly,
+      });
+      return outcome.ok
+        ? { v: 1, event: "result", ok: true, result: sanitizeDesktopLogoutResult(outcome.result) }
+        : { v: 1, event: "result", ok: false, error: sanitizeDesktopLogoutError(outcome.error) };
+    }
+    throw mapped;
+  }
+  if (!status.ok) return { ...status, event: "result" };
+  if (status.result.version !== version) {
+    return { v: 1, event: "result", ok: false, error: { code: "VERSION_MISMATCH", message: "The running daemon and this app have different versions. Update them together before making changes." } };
+  }
+  const reply = await exchangeDesktopRequest(client, req);
+  if (!reply.ok) {
+    return { v: 1, event: "result", ok: false, error: sanitizeDesktopLogoutError(reply.error) };
+  }
+  return "result" in reply
+    ? { v: 1, event: "result", ok: true, result: sanitizeDesktopLogoutResult(reply.result) }
+    : { ...reply, event: "result" };
+}
+
 /** Only fixed text belongs in a window. Native diagnostics can contain commands, paths and task IDs. */
 function servicePowerRefusal(op: "stop" | "start", code: string, error: unknown) {
   if (!(error instanceof CommandFailure)) return { code };
@@ -310,6 +552,24 @@ function stopNotSentText(message: string): string | undefined {
       return "automatic start was turned off, and it could not be turned back on. The background service is still running.";
     default: return undefined;
   }
+}
+
+/** The named release's downloadable files, read from the public release record with a bounded time and size. */
+async function readReleaseAssets(version: string): Promise<{ name: string; url: string }[]> {
+  const response = await fetch(`https://api.github.com/repos/Cotal-AI/Cotal/releases/tags/v${version}`, { headers: { Accept: "application/vnd.github+json", "User-Agent": "Cotal-desktop" }, signal: AbortSignal.timeout(5000), redirect: "error" });
+  if (!response.ok) throw new Error("The release could not be read.");
+  const length = Number(response.headers.get("content-length"));
+  if (length > 256 * 1024) throw new Error("The release response is too large.");
+  let body = "";
+  if (!response.body) throw new Error("The release response is empty.");
+  const decoder = new TextDecoder();
+  const reader = response.body.getReader();
+  try { for (;;) { const { done, value } = await reader.read(); if (done) break; body += decoder.decode(value, { stream: true }); if (body.length > 256 * 1024) throw new Error("The release response is too large."); } }
+  finally { await reader.cancel(); }
+  const release = JSON.parse(body);
+  if (release.tag_name !== `v${version}` || !Array.isArray(release.assets)) throw new Error("The release response is unsupported.");
+  const assets = release.assets.filter((asset: { name?: unknown; browser_download_url?: unknown }) => typeof asset.name === "string" && typeof asset.browser_download_url === "string").map((asset: { name: string; browser_download_url: string }) => ({ name: asset.name, url: asset.browser_download_url }));
+  return assets;
 }
 
 /** Run one app operation through the stock local client. Closing the UI never stops the service. */
@@ -341,20 +601,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       return;
     }
     if (req.op === "update-release") {
-      const response = await fetch(`https://api.github.com/repos/Cotal-AI/Cotal/releases/tags/v${req.version}`, { headers: { Accept: "application/vnd.github+json", "User-Agent": "Cotal-desktop" }, signal: AbortSignal.timeout(5000), redirect: "error" });
-      if (!response.ok) throw new Error("The release could not be read.");
-      const length = Number(response.headers.get("content-length"));
-      if (length > 256 * 1024) throw new Error("The release response is too large.");
-      let body = "";
-      if (!response.body) throw new Error("The release response is empty.");
-      const decoder = new TextDecoder();
-      const reader = response.body.getReader();
-      try { for (;;) { const { done, value } = await reader.read(); if (done) break; body += decoder.decode(value, { stream: true }); if (body.length > 256 * 1024) throw new Error("The release response is too large."); } }
-      finally { await reader.cancel(); }
-      const release = JSON.parse(body);
-      if (release.tag_name !== `v${req.version}` || !Array.isArray(release.assets)) throw new Error("The release response is unsupported.");
-      const assets = release.assets.filter((asset: { name?: unknown; browser_download_url?: unknown }) => typeof asset.name === "string" && typeof asset.browser_download_url === "string").map((asset: { name: string; browser_download_url: string }) => ({ name: asset.name, url: asset.browser_download_url }));
-      emit({ v: 1, event: "result", ok: true, result: { assets } }); return;
+      emit({ v: 1, event: "result", ok: true, result: { assets: await readReleaseAssets(req.version) } }); return;
     }
     if (req.op === "status" || req.op === "status-watch" || req.op === "install" || req.op === "setup") assertDesktopSetupComplete();
     target = opts.resolveTarget();
@@ -554,6 +801,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       emit({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } });
       return;
     }
+    if (req.op === "logout") { emit(await desktopLogout(req, client, home, opts.version)); return; }
     const status = await queryDaemon(client);
     if (!status.ok) { emit({ ...status, event: "result" }); return; }
     if (req.op === "status") { emit({ ...status, event: "result", result: { ...status.result, ...ownershipRecovery(paths, home) } }); return; }
@@ -583,6 +831,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     // The app tells a stopped service (offer Start service) from one not set up yet (sign-in sets it up).
     const stoppedService = code === "NOT_RUNNING" && target !== undefined && serviceInstalled(target);
     const stoppedByYou = stoppedService && (req.op === "status" || req.op === "status-watch") && target !== undefined && intentionalStop(target);
+    const stoppedAccount = stoppedService && (req.op === "status" || req.op === "status-watch") ? stoppedServiceAccountDetail(target?.home) : undefined;
     const notAnswering = e instanceof CommandFailure && (req.op === "setup" || req.op === "install") && e.code === "DEPENDENCY_UNAVAILABLE" && e.native?.code === "NOT_ANSWERING";
     const refusal = notAnswering && target && startedAt !== undefined ? attemptStartupRefusal(target.paths.state, startedAt) : undefined;
     const rawWait = notAnswering && e.native?.detail && typeof e.native.detail === "object" ? (e.native.detail as { waitSeconds?: unknown }).waitSeconds : undefined;
@@ -602,7 +851,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     const message = (req.op === "setup" || req.op === "install") && omittedRelativePathEntries.length
       ? `${baseMessage}${baseMessage.endsWith(".") ? "" : "."} Left out relative PATH entries: ${omittedRelativePathEntries.join(", ")}.`
       : baseMessage;
-    emit({ v: 1, event: "result", ok: false, error: { code, message, ...(stoppedService ? { detail: { installed: true, ...(stoppedByYou ? { stopped: "by-you" } : {}) } } : {}),
+    emit({ v: 1, event: "result", ok: false, error: { code, message, ...(stoppedService ? { detail: { installed: true, ...(stoppedByYou ? { stopped: "by-you" } : {}), ...(stoppedAccount ? { account: stoppedAccount } : {}) } } : {}),
       ...(e instanceof CommandFailure && (req.op === "setup" || req.op === "install" || req.op === "restart" || req.op === "remove-service" || req.op === "service" || req.op.startsWith("agent-app") || req.op.startsWith("repair-")) ? { remedy: notAnswering ? "choose Repair." : e.remedy, native: e.native } : {}),
     } });
   }

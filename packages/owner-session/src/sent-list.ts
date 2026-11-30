@@ -39,6 +39,8 @@ export class SentList {
   private readonly highest = new Map<string, number>();
   private gone: WireSentItem[] = [];
   private failedRead?: string;
+  private generation = 0;
+  private conflicted = false;
 
   /** Record what presence shows now: the seat's runtime and its store's `seq`, or undefined while it
    *  serves no `sent`. */
@@ -57,25 +59,43 @@ export class SentList {
     return this.dirty ? this.failedRead : undefined;
   }
 
-  /** Take a `sent` reply. Returns why it was not taken, or undefined when it was. */
-  take(reply: SentOutput): string | undefined {
+  /** Take a `sent` reply. Returns why it was not taken, or undefined when it was. `ticket` is
+   *  {@link ticket} when the read started: a reply to a read an invalidation overtook is taken but
+   *  leaves the list dirty. */
+  take(reply: SentOutput, ticket = this.generation): string | undefined {
     const refuse = (why: string): string => (this.failedRead = why);
+    this.conflicted = false;
     if (this.shown && reply.runtime.id !== this.shown.runtime) return refuse("the agent answered from a runtime presence does not show now");
     const defect = sentListDefect(reply);
     if (defect) return refuse(`the agent's list was refused: ${defect}`);
     if (this.list && this.list.runtime.id !== reply.runtime.id) this.reset();
     const top = this.highest.get(reply.runtime.id);
     if (top !== undefined && reply.seq < top) return refuse(`the agent answered seq ${reply.seq}, below ${top} already taken`);
-    if (top !== undefined && reply.seq === top && this.list && !same(this.list, reply)) return refuse(`the agent answered two different lists at seq ${top}`);
+    if (top !== undefined && reply.seq === top && this.list && !same(this.list, reply)) {
+      // SPEC 13.22: the agent's fault. The first list stays and the list is read again.
+      this.conflicted = true;
+      return refuse(`the agent answered two different lists at seq ${top}`);
+    }
     const now = new Set(reply.items.map((i) => i.id));
     for (const old of this.list?.items ?? []) if (!now.has(old.id) && !this.gone.some((g) => g.id === old.id)) this.gone.push(old);
     this.gone = this.gone.filter((g) => !now.has(g.id)).slice(-SENT_GONE_ROWS_MAX);
     this.highest.set(reply.runtime.id, reply.seq);
     boundRuntimes(this.highest);
-    this.read = { runtime: reply.runtime.id, seq: reply.seq };
+    if (ticket === this.generation) this.read = { runtime: reply.runtime.id, seq: reply.seq };
     this.failedRead = undefined;
     this.list = reply;
     return undefined;
+  }
+
+  /** The last reply was refused as a second, different list at a `seq` already taken: the reader
+   *  keeps the first and must read again (SPEC 13.22). */
+  get conflict(): boolean {
+    return this.conflicted;
+  }
+
+  /** What a read must hand back to {@link take}: the generation it started in. */
+  get ticket(): number {
+    return this.generation;
   }
 
   /** A read that failed: every row stays as it was, and the list stays dirty. */
@@ -86,6 +106,7 @@ export class SentList {
   /** The list must be read again whatever presence shows, as after a reconnect (SPEC 13.22). */
   invalidate(): void {
     this.read = undefined;
+    this.generation++;
   }
 
   /** The rows to show, oldest first: the evicted ones, then the kept list. */

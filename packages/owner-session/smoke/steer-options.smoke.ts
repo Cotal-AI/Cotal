@@ -260,4 +260,63 @@ const list = (seq: number, options: unknown[], runtime = "rt1") => ({ supported:
   s.close();
 }
 
+// ── review-3 N1: the key outlives its row, and is reserved before its first request ──
+{
+  const seat = new FakeSeat({ steer: true, turn: true });
+  let clock = 1_000;
+  const s = openSession(seat, { now: () => clock });
+  await settle();
+  seat.answers.set("steer", () => { throw new CallRefused("no reply in time", "unavailable", "unknown"); });
+  await outcomeOf(() => call(s, "steer", "steer me", RUN));
+  const key = ((s.state().sent as unknown as Any[]).find((i) => i.kind === "steer")?.steer as Any | undefined)?.key as string;
+  // 300 turns push the steer's row out of the shown list (256 rows at most).
+  let n = 0;
+  seat.answers.set("turn", () => ({ id: `t${String(n++).padStart(25, "0")}` }));
+  for (let i = 0; i < 300; i++) await call(s, "turn", `turn ${i}`);
+  const rowGone = !(s.state().sent as unknown as Any[]).some((i) => (i.steer as Any | undefined)?.key === key);
+  // The agent restarts. Asking again under the key must not reach the new run, row or no row.
+  seat.setPresence({ ...seat.presenceNow!, runtime: { id: "rt2" } } as SeatPresence);
+  await settle();
+  seat.answers.set("steer", () => ({ id: "n".repeat(26), delivered: "running-turn" }));
+  const before = seat.count("steer");
+  const moved = await outcomeOf(() => call(s, "steer", "steer me", RUN, key));
+  check("a steer key whose row the list dropped still refuses asking again at another run", rowGone && moved instanceof Error && seat.count("steer") === before, { rowGone, moved: String(moved), sent: seat.count("steer") - before });
+  seat.setPresence({ ...seat.presenceNow!, runtime: { id: "rt1" } } as SeatPresence);
+  await settle();
+  clock += 61_000;
+  const late = await outcomeOf(() => call(s, "steer", "steer me", RUN, key));
+  check("...and asking again past its 60 s with no row left is refused, not sent as a new steer", late instanceof Error && seat.count("steer") === before, { late: String(late), sent: seat.count("steer") - before });
+  const foreign = await outcomeOf(() => call(s, "steer", "steer me", RUN, "F".repeat(22)));
+  check("a key this session never made is refused, not sent: it cannot tell a forgotten key from a new one", foreign instanceof Error && seat.count("steer") === before, { foreign: String(foreign), sent: seat.count("steer") - before });
+  s.close();
+}
+{
+  const seat = new FakeSeat({ steer: true });
+  const s = openSession(seat, { now: () => 5_000 });
+  await settle();
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  // The first request stays out; its key is reserved before it is sent. Only that one waits, so a
+  // session that sends a second request beside it gets an answer and the cell reports, not hangs.
+  let firstOut = true;
+  seat.answers.set("steer", () => {
+    if (!firstOut) return { id: "m".repeat(26), delivered: "running-turn" };
+    firstOut = false;
+    return gate.then(() => ({ id: "m".repeat(26), delivered: "running-turn" }));
+  });
+  const first = outcomeOf(() => call(s, "steer", "steer me", RUN));
+  await tick();
+  const key = seat.calls.find((c) => c.command === "steer")?.args.key as string;
+  const overlap = await outcomeOf(() => call(s, "steer", "steer me", RUN, key));
+  check("asking again under a key while its first request is out is refused, not sent beside it", overlap instanceof Error && seat.count("steer") === 1, { overlap: String(overlap), sent: seat.count("steer") });
+  release();
+  await first;
+  check("...the first request answers as usual (control)", (s.state().sent as unknown as Any[]).some((i) => i.id === "m".repeat(26)), s.state().sent);
+  const after = await outcomeOf(() => call(s, "steer", "steer me", RUN, key));
+  check("...and once it answered, asking again under the key is sent (control)", after === "resolved" && seat.count("steer") === 2, { after: String(after), sent: seat.count("steer") });
+  const otherText = await outcomeOf(() => call(s, "steer", "other words", RUN, key));
+  check("asking again under a key with other words is refused before it is sent", otherText instanceof Error && seat.count("steer") === 2, String(otherText));
+  s.close();
+}
+
 finish();
