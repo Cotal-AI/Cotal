@@ -714,12 +714,15 @@ function spaceReads(c: Connected): Pick<Mesh, "followFrames" | "frameHistory" | 
         ),
       ]);
       // A payload frame shares its event frame's epoch and seq, and goes right before it. One whose
-      // event frame the space has dropped belongs to no call the thread shows.
+      // event frame the space has dropped belongs to no call the thread shows, and one that names
+      // another thread or run than the event frame at its slot is not that frame's companion
+      // (SPEC 13.19): it is left out, not placed in the transcript.
       const key = (f: SeatFrame) => `${f.epoch}:${f.seq}`;
       const before = new Map<string, SeatFrame[]>();
       if ("payloadRows" in payloads)
         for (const f of payloads.payloadRows.map((m) => frameOf(m, "payloads"))) if (f) before.set(key(f), [...(before.get(key(f)) ?? []), f]);
-      const frames = rows.map((m) => frameOf(m)).filter((f): f is SeatFrame => f !== undefined).flatMap((f) => [...(before.get(key(f)) ?? []), f]);
+      const frames = rows.map((m) => frameOf(m)).filter((f): f is SeatFrame => f !== undefined)
+        .flatMap((f) => [...(before.get(key(f)) ?? []).filter((p) => p.threadId === f.threadId && p.runId === f.runId), f]);
       return "unread" in payloads ? { frames, payloadsUnread: payloads.unread } : { frames };
     },
 

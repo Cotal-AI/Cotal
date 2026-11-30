@@ -71,11 +71,11 @@ async function dial(s: Space, as: "seat" | "teardown" | "provisioner"): Promise<
   return connect({ servers: s.server, authenticator: credsAuthenticator(new TextEncoder().encode(creds)), inboxPrefix: `_INBOX_${identity.id}`, reconnect: false });
 }
 
-function frame(s: Space, seq: number, events: unknown[]): Uint8Array {
+function frame(s: Space, seq: number, events: unknown[], runId = "r1"): Uint8Array {
   return new TextEncoder().encode(JSON.stringify({
-    id: `frame-${seq}-${s.name}`, space: s.name, ts: Date.now(), channel: eventChannel(seat),
+    id: `frame-${seq}-${runId}-${s.name}`, space: s.name, ts: Date.now(), channel: eventChannel(seat),
     from: { id: principalKey(seat.owner, seat.actor).key, name: seat.name },
-    parts: [{ kind: AGUI_FRAME_KIND, threadId: "t", runId: "r1", epoch: "e", seq, events }],
+    parts: [{ kind: AGUI_FRAME_KIND, threadId: "t", runId, epoch: "e", seq, events }],
   }));
 }
 
@@ -125,18 +125,26 @@ async function checkSpace(label: string, s: Space): Promise<void> {
     check(`${label}: the live tap gets the seat's event frame`, frames.some((f) => f.plane === "events" && f.seq === 1), frames.map((f) => [f.plane, f.seq]));
     const history = await mesh.frameHistory(seat).catch((e: Error) => e);
     check(`${label}: history returns the payload frame before its event frame`, !(history instanceof Error) && JSON.stringify(history.frames.map((f) => f.plane)) === '["payloads","events"]' && history.payloadsUnread === undefined, history);
+    // Review-3 D1: a payload frame at the event frame's epoch and seq that names another run is not
+    // its companion, and history leaves it out instead of placing it before that event frame.
+    const js = jetstream(nc);
+    await js.publish(eventPayloadSubject(s.name, seat.owner, seat.actor), frame(s, 2, [{ type: "TOOL_CALL_ARGS", toolCallId: "c2", delta: "{}" }], "r9"));
+    await js.publish(chatSubject(s.name, seat.owner, seat.actor, eventChannel(seat)), frame(s, 2, [{ type: "TOOL_CALL_START", toolCallId: "c2", toolCallName: "Bash" }]));
+    const crossed = await mesh.frameHistory(seat).catch((e: Error) => e);
+    check(`${label}: history leaves out a payload frame whose run contradicts the event frame at its slot`,
+      !(crossed instanceof Error) && JSON.stringify(crossed.frames.map((f) => [f.plane, f.seq, f.runId])) === '[["payloads",1,"r1"],["events",1,"r1"],["events",2,"r1"]]', crossed instanceof Error ? crossed.message : crossed.frames.map((f) => [f.plane, f.seq, f.runId]));
     if (s.auth) {
       const refused = await refusedRead(s);
       check(`${label}: a credential without the payload history row is refused the read`, /permissions? violation/i.test(refused?.message ?? ""), refused?.message);
     }
     await withStreams(s, "teardown", (jsm) => jsm.streams.delete(eventPayloadStream(s.name)));
     const bare = await mesh.frameHistory(seat).catch((e: Error) => e);
-    check(`${label} with no payload stream: history still returns the event frame`, !(bare instanceof Error) && JSON.stringify(bare.frames.map((f) => f.plane)) === '["events"]', bare instanceof Error ? bare.message : bare);
+    check(`${label} with no payload stream: history still returns the event frames`, !(bare instanceof Error) && JSON.stringify(bare.frames.map((f) => f.plane)) === '["events","events"]', bare instanceof Error ? bare.message : bare);
     // A work-queue payload stream takes no reader that does not acknowledge, so it refuses the bridge's read.
     await withStreams(s, "provisioner", (jsm) => jsm.streams.add({ name: eventPayloadStream(s.name), subjects: [`${spacePrefix(s.name)}.evp.>`], retention: "workqueue" }));
     const unread = await mesh.frameHistory(seat).catch((e: Error) => e);
     check(`${label} when the payload history cannot be read: the event frames are all still returned`,
-      !(unread instanceof Error) && JSON.stringify(unread.frames.map((f) => [f.plane, f.seq])) === '[["events",1]]', unread instanceof Error ? unread.message : unread.frames);
+      !(unread instanceof Error) && JSON.stringify(unread.frames.map((f) => [f.plane, f.seq])) === '[["events",1],["events",2]]', unread instanceof Error ? unread.message : unread.frames);
     check(`${label} ...and it says the earlier tool inputs and results cannot be read, and why`,
       !(unread instanceof Error) && unread.payloadsUnread?.startsWith("seat's earlier tool inputs and results cannot be read from its payload history: ") === true && unread.payloadsUnread.length > 80, unread instanceof Error ? unread.message : unread.payloadsUnread);
     const none = await mesh.seats().then(() => undefined, (e: Error) => e);

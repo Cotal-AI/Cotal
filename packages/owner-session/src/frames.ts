@@ -124,6 +124,11 @@ export function decodeFrame(msg: FrameMessage, plane: FramePlane = "events", sub
 const frameKey = (f: SessionFrame): string => `${f.plane}:${f.epoch}:${f.seq}`;
 const slotKey = (f: SessionFrame): string => `${f.epoch}:${f.seq}`;
 
+/** Whether payload frame `p` agrees with the event frame `e` at its slot: the same thread and run. */
+export function companionOf(p: { readonly threadId: string; readonly runId: string }, e: { readonly threadId: string; readonly runId: string }): boolean {
+  return p.threadId === e.threadId && p.runId === e.runId;
+}
+
 /**
  * One seat's frames in transcript order, from retained history and the live rails together. A frame
  * seen twice (same plane, epoch and sequence) is kept once, so a history read and a live tap can
@@ -154,7 +159,7 @@ export class FrameLog {
   private trimmedCount = 0;
   private size = 0;
   private version = 0;
-  private cache?: { version: number; frames: SessionFrame[]; gaps: FrameGap[] };
+  private cache?: { version: number; frames: SessionFrame[]; gaps: FrameGap[]; contradicted: number };
   /** Set while a history read is added, so the bound waits until the epochs are in order. */
   private holdTrim = false;
   private waitingCache?: { version: number; n: number };
@@ -302,11 +307,20 @@ export class FrameLog {
     return this.computed().frames;
   }
 
-  private computed(): { frames: SessionFrame[]; gaps: FrameGap[] } {
+  private computed(): { frames: SessionFrame[]; gaps: FrameGap[]; contradicted: number } {
     if (this.cache?.version === this.version) return this.cache;
     const frames: SessionFrame[] = [];
+    let contradicted = 0;
     for (const epoch of this.epochs)
-      for (const f of this.events.get(epoch)!) frames.push(...(this.payloads.get(slotKey(f)) ?? []), f);
+      for (const f of this.events.get(epoch)!) {
+        // A companion keeps its event frame's thread as well as its epoch and seq (SPEC 13.19): one
+        // that names another thread or run is not this frame's, and is not placed in the transcript.
+        for (const p of this.payloads.get(slotKey(f)) ?? []) {
+          if (companionOf(p, f)) frames.push(p);
+          else contradicted++;
+        }
+        frames.push(f);
+      }
     const gaps: FrameGap[] = [];
     for (const epoch of this.epochs) {
       const list = this.events.get(epoch)!;
@@ -314,8 +328,14 @@ export class FrameLog {
       for (let i = 1; i < list.length; i++)
         if (list[i]!.seq > list[i - 1]!.seq + 1) gaps.push({ epoch, from: list[i - 1]!.seq + 1, to: list[i]!.seq - 1 });
     }
-    this.cache = { version: this.version, frames, gaps };
+    this.cache = { version: this.version, frames, gaps, contradicted };
     return this.cache;
+  }
+
+  /** How many payload frames share an event frame's epoch and seq but name another thread or run,
+   *  and so are left out of the transcript. */
+  get contradicted(): number {
+    return this.computed().contradicted;
   }
 
   /** The gaps in each epoch's event frames: a missing head, from the first sequence a writer
@@ -332,10 +352,10 @@ export class FrameLog {
  *  then show by name and status only. A failed event read is the session's own failure. Another
  *  seat's frames are left out, and `refused` counts them when there are any. `waiting` holds the
  *  payload frames whose event frame history did not return, which a live tap may still bring. */
-export function joinHistory(seat: SeatId, events: { frames: readonly SessionFrame[] } | { error: string }, payloads: { frames: readonly SessionFrame[] } | { error: string }): { frames: SessionFrame[]; waiting: SessionFrame[]; payloadsUnread?: string; refused?: number } {
+export function joinHistory(seat: SeatId, events: { frames: readonly SessionFrame[] } | { error: string }, payloads: { frames: readonly SessionFrame[] } | { error: string }): { frames: SessionFrame[]; waiting: SessionFrame[]; payloadsUnread?: string; refused?: number; contradicted?: number } {
   if ("error" in events) throw new Error(events.error);
   const log = new FrameLog(seat);
   log.addHistory(events.frames);
   if (!("error" in payloads)) log.addAll(payloads.frames);
-  return { frames: log.frames(), waiting: log.waiting(), ...("error" in payloads ? { payloadsUnread: payloads.error } : {}), ...(log.refused ? { refused: log.refused } : {}) };
+  return { frames: log.frames(), waiting: log.waiting(), ...("error" in payloads ? { payloadsUnread: payloads.error } : {}), ...(log.refused ? { refused: log.refused } : {}), ...(log.contradicted ? { contradicted: log.contradicted } : {}) };
 }
