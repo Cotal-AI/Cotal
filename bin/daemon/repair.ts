@@ -245,19 +245,22 @@ export const connectorSetupFailed = (manager: HostedManager): boolean =>
  *  stopped on them. The spaces step after it starts those spaces again. It stops nothing, so it asks nothing. */
 function connectorsStep(status: DaemonStatus | undefined): RepairStep {
   if (!status) return unchecked("connectors", "Not checked yet: the background service must be running first.");
-  if ((status.managers ?? []).some(manager => restartable(manager) && connectorSetupFailed(manager)))
+  if ((status.managers ?? []).some(manager => restartable(manager, status.account) && connectorSetupFailed(manager)))
     return { step: "connectors", outcome: "fix", found: "Cotal couldn't set up the agent app connectors on this computer.", change: "Set up the agent app connectors again." };
   return { step: "connectors", outcome: "ok", found: "The agent app connectors are set up." };
 }
 
-/** A refused space this computer still means to host, with no registration removal waiting. A space the
- *  person disconnected keeps a refusal from disconnect; starting it would host it again. */
-const restartable = (manager: HostedManager): boolean =>
-  manager.state === "refused" && manager.hostingIntent === true && manager.registrationCleanup === undefined && !staleCleanup(manager);
+/** Account intent can name a space whose Manager has never answered and saved a hosting record. */
+function restartable(manager: HostedManager, account: DaemonStatus["account"]): boolean {
+  if (manager.state !== "refused" || manager.registrationCleanup !== undefined || staleCleanup(manager)) return false;
+  if (manager.hostingIntent === true) return true;
+  if (manager.startupFailure !== "connector-setup-failed" && manager.startupFailure !== "start-failed") return false;
+  return account?.spaces.some(row => row.space === manager.space && row.desired && row.observed !== "removed on this computer") === true;
+}
 
 function spacesStep(status: DaemonStatus | undefined): RepairStep {
-  const refused = (status?.managers ?? []).filter(restartable);
   if (!status) return unchecked("spaces", "Not checked yet: the background service must be running first.");
+  const refused = (status.managers ?? []).filter(manager => restartable(manager, status.account));
   if (refused.length) return { step: "spaces", outcome: "fix", spaces: refused.map(manager => manager.space), found: `${refused.length === 1 ? "1 space has" : `${refused.length} spaces have`} stopped on this computer.`, change: "Start those spaces again." };
   return { step: "spaces", outcome: "ok", found: "Every space on this computer is running." };
 }
@@ -387,7 +390,7 @@ export async function startSpaces(step: RepairStep, read: () => Promise<DaemonSt
   const status = await read();
   const named = new Set(step.spaces ?? []);
   const started: string[] = [], stopped: { space: string; reason: string }[] = [];
-  for (const manager of (status?.managers ?? []).filter(item => named.has(item.space) && restartable(item))) {
+  for (const manager of (status?.managers ?? []).filter(item => named.has(item.space) && restartable(item, status?.account))) {
     const view = await start(manager.space) as HostedManager;
     if (view.state === "answering" || view.state === "starting") started.push(manager.space);
     else stopped.push({ space: manager.space, reason: view.reason ?? view.lastRefusal ?? "it did not answer" });

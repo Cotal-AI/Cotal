@@ -1,5 +1,57 @@
 # @cotal-ai/core
 
+## 0.189.0
+
+### Minor Changes
+
+- 3f89b81: An agent's owner can read and change its harness's session settings with `options` and `set-option`. Settings are read fresh from the harness every time; a write the harness has not answered shows as unsettled until it does, and model switches and setting writes take turns. No connector serves them yet; presence shows `options` and `setOption` flags when one does.
+- 511b903: An agent's owner can steer the turn it is running: `steer` hands the owner's words to that turn for the run they are looking at, with a key that never hands the same words over twice. One steer is with the harness at a time, until the harness answers it; another meanwhile is refused at once. Steer keys belong to the agent's runtime and survive a re-serve, and nothing is handed over once the agent starts to stop. No connector serves `steer` yet; presence shows a `steer` flag when one does. `CotalEndpoint.runtimeId` gives the runtime id the endpoint's presence carries.
+
+### Patch Changes
+
+- 7eefa52: Fixes to the revision 8 read-back (`sent`, `sent-item`) found by its review:
+  
+  - An agent endpoint opened again in the same process now starts its read-back counter above the old one, so a client that already read the old list takes the new one instead of dropping it as stale.
+  - A sleeping agent's presence no longer shows a read-back counter, and `spec/cotal.schema.json` gives that counter as a non-negative integer.
+  - The owner session now reads the seat's read-back list whenever presence shows it changed, and checks every list and detail it receives. The same checks run on the agent before it replies.
+  - A Claude Code turn that also appears in the transcript is now marked as such in the read-back list.
+  - The auth callout now caps a sign-in response at the broker's own message size limit as well. If the broker refuses to send a response, the client gets a prompt signed denial instead of waiting out its connect timeout.
+  - Late reports can no longer use up the counter space a kept item still needs to finish.
+- 1c4ef90: An owner can read back what it sent an agent. The `agent` endpoint advances to revision 8 with `sent`, which lists every turn and command the agent accepted and still keeps (at most 128, in one reply), and `sent-item`, which returns one item's state, words and answer, cut to fit when needed. A reload, a second device or a resumed session now shows the owner's own words even when the harness never wrote them to its transcript. Presence shows `agentEndpoint.sent` and a `sent: { waiting, seq }` counter. On a mesh that does not authenticate its owner the agent keeps no copy and both commands answer `unimplemented`.
+  
+  The command queue now takes one command at a time, so a connector can no longer send a second command to its harness while the first one's take is still running.
+  
+  The auth callout now refuses with a signed denial a sign-in response larger than the cluster's message size limit. Before, the broker dropped it and the client waited out its connect timeout.
+- a6d8358: Resume publishing conversation events after a lost tool-payload acknowledgement when the broker still holds the matching frame.
+
+## 0.188.0
+
+### Patch Changes
+
+- d03e33d: When you manually reconnect, stop new work on the old connection and allow up to five seconds for replies to control, delivery, delivery-admin, anycast take, liveness, and service requests already sent by the endpoint.
+
+## 0.187.0
+
+### Minor Changes
+
+- e11880c: Agents can share bytes too large for a message. `cotal up --serve artifacts` has the delivery daemon serve a new endpoint, `artifacts` (a draft name), which stores the bytes an `artifact` part references and serves them to readers of the channel they were posted on. An agent uploads the bytes, posts a message referencing their digest, and confirms the attachment by that post's sequence, which the new `multicastWithAck` returns. Readers list a channel's artifacts and fetch them, and the client checks every fetched byte against the digest. Only agents minted with the new capability token `artifacts` can call it; no existing credential changes. An attachment lasts 14 days unless pinned, and the daemon removes bytes nothing attaches.
+  
+  The choice to serve is recorded, so a restart, repair or resume keeps serving. The store is left out of a backup and comes back empty after a restore, and a space delete removes it. `@cotal-ai/core` adds `putArtifact`, `fetchArtifact`, `listArtifacts`, `confirmAttach`, `pinArtifact` and `multicastWithAck`. See the [artifacts page](docs/artifacts.mdx) and SPEC §13.23.
+
+### Patch Changes
+
+- fe5fd90: A web page can now read an agent's own endpoint with no Node code: `@cotal-ai/core/agent-contract` carries its command names, bounds, types, closed schemas, the AG-UI frame kind and the event channel helpers, and `agentPromptDigestAsync` recomputes a prompt digest with Web Crypto, equal to `agentPromptDigest`. `agentBrowserContractSource()` gives a host's build the agent cluster for `generateBrowserContracts`, as `managerBrowserContractSource()` does for the Manager. A principal-route call whose request is larger than the connection's `max_payload` now throws `resource-exhausted`, `not-executed`, before anything is sent, with an `ai.cotal.ep.request-size` detail giving the request's bytes and the limit; before, the NATS client threw a plain error after the reply read was open. The agent cluster's schemas and digests are unchanged.
+- fabffb4: A tool call can now carry a view on the payload rail: `cotal.view` on its `TOOL_CALL_ARGS` event gives its kind, title, file locations and edits, so a client can draw the call without knowing the harness. Core exports the closed `ToolView` type with `toolViewDefect` and `isToolView`, also from `@cotal-ai/core/agent-contract`, and `spec/cotal.schema.json` defines it. The emitter keeps a view only on the arguments it describes, drops one that fails the shape, drops every view before it cuts a payload that does not fit, and never publishes a view on the event channel, so an oversized view never stops a seat's events. `@cotal-ai/connector-core` also exports the builders a connector's mapper uses to make a view from one call's arguments.
+
+## 0.186.0
+
+### Patch Changes
+
+- 04c782f: Show asleep agents in rosters, explain why fresh prompts cannot reach them, and confirm that direct messages are stored without claiming delivery.
+- 89b5e7b: Seats running this release retry less often when their spawner loses its grant, and `cotal ps` and `cotal status <seat>` show the reason and recovery steps.
+- 2e32f1c: Keep auth callout lanes open during routine store credential renewal and have both store connections pass their checks before sign-ons resume, using the new reconnect hooks and `ReconnectBusyError` in `@cotal-ai/core`.
+- 28c648d: Report rejected catalog sessions as `AUTH_REQUIRED` when every selected account needs to sign in again. Keep separate guidance for other catalog failures and keep the last snapshot when a refresh fails.
+
 ## 0.185.4
 
 ### Patch Changes

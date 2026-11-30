@@ -33,12 +33,12 @@ import { chooseAccountChoice, IdpConfigurationError, normalizeIdpUrl } from "@co
 import { EndpointRefusal, defaultPeerUid, defaultPeerPid, checkDir, daemonPaths, daemonPathsFor, daemonUserServiceEnv, ensureStateDir, type DaemonPaths, type EndpointProblemCode } from "./endpoint.js";
 import { serveDaemon } from "./server.js";
 import { loginFailure, loginFromCli } from "./cli-login.js";
-import { connectCheckViaDaemon, managerViaDaemon, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
+import { connectCheckViaDaemon, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
 import { admitWindowsNativeDaemon, applyInstall, applyUninstall, linuxAutostartUnverified, linuxAutostartWarning, observeDaemonOwnedService, personStopped, type DaemonOwnershipObservation, planInstall, planUninstall, repairMissingInstalledProgram, startInstalled, stopInstalled } from "./install.js";
 import { exchangeDesktopRequest, runDesktopBridge } from "./desktop.js";
-import { installedUnitForSetup, runAccountSetup, runSetup } from "./setup.js";
+import { installedUnitForSetup, listSavedSetupAccounts, runAccountSetup, runSetup } from "./setup.js";
 import { applyRepair, planRepair, REPAIR_CONSENTS } from "./repair.js";
-import { daemonCommandCopy, daemonServiceRequirement, missingSpaceRemedy, windowsDaemonFirstStart, windowsDaemonHomeAccess, windowsDaemonRemedy } from "./guidance.js";
+import { daemonCommandCopy, daemonServiceRequirement, missingSpaceRemedy, serviceHomeMismatch, unhostedManagerStatusRefusal, windowsDaemonFirstStart, windowsDaemonHomeAccess, windowsDaemonRemedy } from "./guidance.js";
 import { forgetHostedManagerIntents } from "./manager.js";
 import { automaticUpdates } from "./auto-update.js";
 import { watchDaemonGeneration } from "./generation.js";
@@ -46,7 +46,7 @@ import { isDaemonSpaceName, SPACE_PATTERN } from "./protocol.js";
 import { nativeDaemonLog } from "./native-log.js";
 import { readReceipt, unitReceiptFile } from "./install-receipt.js";
 import { processBirth, readLifetimeRecord, type DaemonPeerLifetime } from "./lifetime.js";
-import { liveUpdateClosureOwner, readUpdateRecovery } from "@cotal-ai/workspace";
+import { isWaitingRestore, liveUpdateClosureOwner, readUpdateRecovery } from "@cotal-ai/workspace";
 import type { ConnectCheckResult, DaemonStatus, RegisterResult, ServiceConnectionResult } from "./protocol.js";
 
 const daemonFlags = [
@@ -166,7 +166,7 @@ function uptimeText(seconds: number): string {
   return `${Math.floor(seconds / 86400)} days ${Math.floor(seconds % 86400 / 3600)} hours`;
 }
 function statusView(s: DaemonStatus): Report {
-  return { sections: [{ title: "Daemon", blocks: [{ kind: "fields", rows: [["State", s.state], ["Version", s.version], ["Protocol", String(s.protocol)], ["PID", String(s.pid)], ["Started", s.startedAt], ["Uptime", `${Math.round(s.uptimeMs / 1000)}s`]] }, ...(s.computerNameWarning ? [{ kind: "lines" as const, lines: [s.computerNameWarning] }] : []), ...(s.generation ? [{ kind: "lines" as const, lines: [`Installed ${s.generation.installed}, running ${s.generation.running}, ${s.generation.waiting}`] }] : [])] },
+  return { sections: [{ title: "Daemon", blocks: [{ kind: "fields", rows: [["State", s.state], ["Version", s.version], ["Protocol", String(s.protocol)], ["PID", String(s.pid)], ["Started", s.startedAt], ["Uptime", `${Math.round(s.uptimeMs / 1000)}s`], ...(s.diskFull ? [["Disk", "full. Free up space on this computer. Cotal continues by itself once there is room."]] as [string, string][] : [])] }, ...(s.computerNameWarning ? [{ kind: "lines" as const, lines: [s.computerNameWarning] }] : []), ...(s.generation ? [{ kind: "lines" as const, lines: [`Installed ${s.generation.installed}, running ${s.generation.running}, ${s.generation.waiting}`] }] : [])] },
     ...(s.vitals ? [{ title: "Computer vitals", blocks: [{ kind: "fields" as const, rows: [["Sampled", s.vitals.sampledAt], ["CPU", `${s.vitals.cpu.logicalCount} logical, ${s.vitals.cpu.utilisationPercent.toFixed(1)}% over ${s.vitals.cpu.intervalMs}ms`], ...(s.vitals.cpu.load1 !== undefined ? [["Load (1/5/15m)", `${s.vitals.cpu.load1} / ${s.vitals.cpu.load5} / ${s.vitals.cpu.load15}`]] : []), ["Memory", capacityText(s.vitals.memory.totalBytes, s.vitals.memory.availableBytes)], ["System uptime", uptimeText(s.vitals.uptimeSeconds)], ...s.vitals.filesystems.map(fs => [fs.mount, capacityText(fs.totalBytes, fs.freeBytes)])] as [string, string][] }] }] : []),
     ...(s.vitalsError ? [{ title: "Computer vitals error", blocks: [{ kind: "lines" as const, lines: [s.vitalsError] }] }] : []),
     ...(s.update ? [{ title: "Updates", blocks: [{ kind: "fields" as const, rows: [["Current", s.update.current], ["Latest seen", s.update.latest ?? "unknown"], ["Last check", s.update.lastCheck ?? "not checked"], ["Automatic updates", s.update.automatic ? "on" : "off"], ["Last result", s.update.lastResult], ["Failures", String(s.update.failures)], ["Next attempt", s.update.nextAttempt ?? "none"]] as [string, string][] }] }] : []),
@@ -305,8 +305,23 @@ async function status(args: ParsedArgs): Promise<void> {
     }
     throw asFailure(e, home);
   }
-  if (!reply.ok) throw new CommandFailure("failed", "OPERATION_FAILED", `the daemon refused the status request: ${reply.error.code} ${reply.error.message}`);
-  const result = space ? { ...reply.result, agents: reply.result.agents?.filter(row => row.space === space), managers: [await managerViaDaemon({ paths, peerUid, peerPid }, { op: "manager-status", space }) as import("./protocol.js").HostedManager] } : reply.result;
+  if (!reply.ok) {
+    recordOperationContext({ target: null });
+    const { code, file, message, remedy } = reply.error;
+    if (code === "DEPENDENCY_UNAVAILABLE" && typeof file === "string" && file.length > 0) {
+      throw new CommandFailure("refused", code, message, { target: { file }, remedy, native: { code: "UNAVAILABLE" } });
+    }
+    throw new CommandFailure("failed", "OPERATION_FAILED", typeof message === "string" && message.trim()
+      ? `The background service could not complete the status request: ${message}`
+      : "The background service did not answer the status request.");
+  }
+  let result = reply.result;
+  if (space !== undefined) {
+    const managers = result.managers ?? [];
+    const manager = managers.find(row => row.space === space);
+    if (!manager) throw unhostedManagerStatusRefusal(space, managers.map(row => row.space), home, result.account);
+    result = { ...result, agents: result.agents?.filter(row => row.space === space), managers: [manager] };
+  }
   const warning = linuxAutostartWarning(paths, home);
   writeResult(presentation, { command: "daemon status", target: space ? { space } : null, result, ...(warning ? { warnings: [{ code: "TARGET_UNAVAILABLE", target: null, message: warning }] } : {}) }, statusView);
 }
@@ -481,6 +496,10 @@ async function unitCommand(args: ParsedArgs, op: "install" | "uninstall"): Promi
   if (op === "install" && (values["daemon-home"] === undefined || isAbsolute(values["daemon-home"]))) {
     const requirement = daemonServiceRequirement(values["daemon-home"]);
     if (requirement) throw requirement;
+    if (values["daemon-home"] === undefined) {
+      const mismatch = serviceHomeMismatch(process.env);
+      if (mismatch) throw mismatch;
+    }
   }
   const { paths, home } = resolveTarget(args, op);
   if (op === "install") {
@@ -512,7 +531,15 @@ async function unitCommand(args: ParsedArgs, op: "install" | "uninstall"): Promi
   if (!dry) {
     planUninstall(paths, home);
   }
-  const r = dry ? { ...planUninstall(paths, home), state: "would-remove" as const } : await applyUninstall(paths, home);
+  const r = dry ? { ...planUninstall(paths, home), state: "would-remove" as const } : await applyUninstall(paths, home).catch((error: unknown) => {
+    const native = error as (NodeJS.ErrnoException & { address?: string }) | null | undefined;
+    if (native?.code !== "EAGAIN" || native.syscall !== "connect" || native.address !== paths.socket) throw error;
+    const status = codeSpan(daemonCommandCopy("status", home));
+    const retry = codeSpan(daemonCommandCopy("uninstall", home, values.yes ? ["--yes"] : []));
+    throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the local daemon endpoint is busy; uninstall was not confirmed", {
+      remedy: `check ${status} and the native service, then retry ${retry} if the service is still installed`,
+    });
+  });
   if (!dry) forgetHostedManagerIntents(home ?? homeCotalDir());
   writeResult(presentation, { command: "daemon uninstall", target: { unit: r.unit }, result: r }, () => ({ sections: [
     { title: dry ? "Would remove" : "Removed", blocks: [
@@ -568,11 +595,16 @@ async function setupCommand(args: ParsedArgs): Promise<void> {
   if (values["daemon-home"] === undefined || isAbsolute(values["daemon-home"])) {
     const requirement = daemonServiceRequirement(values["daemon-home"]);
     if (requirement) throw requirement;
+    if (values["daemon-home"] === undefined) {
+      const mismatch = serviceHomeMismatch(process.env);
+      if (mismatch) throw mismatch;
+    }
   }
   let choice = values.idp !== undefined || args.values.cloud === true ? await daemonAccountChoice(args) : undefined;
   let idp = choice?.url;
   const { paths, home } = resolveTarget(args);
   let newSignIn = values.idp !== undefined || args.values.cloud === true;
+  let resumeAccountInstall = false;
   if (!space && !idp && installedUnitForSetup(paths, home) === undefined) {
     choice = await daemonAccountChoice(args);
     idp = choice?.url;
@@ -586,31 +618,44 @@ async function setupCommand(args: ParsedArgs): Promise<void> {
     if (!idp) {
       let discovery;
       try { discovery = await exchangeDesktopRequest({ paths, peerUid, peerPid }, { op: "spaces", refresh: true }); }
-      catch {
-        const remedy = linuxAutostartWarning(paths, home);
-        throw new CommandFailure("refused", "AUTH_REQUIRED", "The daemon cannot report its sign-in; pass --idp <url> to connect an account", remedy ? { remedy } : undefined);
+      catch (error) {
+        if (process.platform === "linux" && error instanceof EndpointRefusal && error.code === "NOT_RUNNING" && readReceipt(paths)) {
+          const providers = listSavedSetupAccounts(home ?? homeCotalDir());
+          if (providers.length === 1) {
+            idp = providers[0]!.idp;
+            resumeAccountInstall = true;
+          }
+        }
+        if (!idp) {
+          const remedy = linuxAutostartWarning(paths, home);
+          throw new CommandFailure("refused", "AUTH_REQUIRED", "The daemon cannot report its sign-in; pass --idp <url> to connect an account", remedy ? { remedy } : undefined);
+        }
       }
-      if (!discovery.ok || "event" in discovery || !("signedInProviders" in discovery.result)) throw new CommandFailure("refused", "AUTH_REQUIRED", "The daemon cannot report its sign-in; pass --idp <url> to connect an account");
-      const providers = discovery.result.signedInProviders ?? [];
-      if (!providers.length) throw new CommandFailure("refused", "AUTH_REQUIRED", "The daemon is not signed in; pass --idp <url> to connect an account");
-      if (providers.length !== 1) throw new CommandFailure("refused", "USAGE_INVALID", `The daemon is signed in to several providers (${providers.join(", ")}); pass --idp <url> to choose one`);
-      idp = providers[0]!;
+      if (discovery) {
+        if (!discovery.ok || "event" in discovery || !("signedInProviders" in discovery.result)) throw new CommandFailure("refused", "AUTH_REQUIRED", "The daemon cannot report its sign-in; pass --idp <url> to connect an account");
+        const providers = discovery.result.signedInProviders ?? [];
+        if (!providers.length) throw new CommandFailure("refused", "AUTH_REQUIRED", "The daemon is not signed in; pass --idp <url> to connect an account");
+        if (providers.length !== 1) throw new CommandFailure("refused", "USAGE_INVALID", `The daemon is signed in to several providers (${providers.join(", ")}); pass --idp <url> to choose one`);
+        idp = providers[0]!;
+      }
     }
-    const r = await runAccountSetup({ paths, daemonHome: home, peerUid, peerPid, report, version: binVersion(), idp: idp!, discoveryPins: choice?.discoveryPins, existingSignInOnly: !newSignIn,
+    const r = await runAccountSetup({ paths, daemonHome: home, peerUid, peerPid, report, version: binVersion(), idp: idp!, discoveryPins: choice?.discoveryPins, existingSignInOnly: !newSignIn, resumeAccountInstall,
       ...(values["client-id"] !== undefined ? { clientId: values["client-id"] } : {}),
       onPrompt: p => { process.stderr.write(`Approve this machine\nOpen: ${p.verificationUriComplete}\nApproval code: ${p.userCode}\n`); openLoginBrowser(p.verificationUriComplete, args.values); },
     });
-    const guidance = r.spaces.length ? undefined : {
+    const { spacesPending, ...result } = r;
+    const guidance = result.spaces.length || spacesPending ? undefined : {
       message: "No space uses this computer yet, so no agents can be launched on it until you connect a space.",
       next: { command: daemonCommandCopy("setup", home, [["--space", "<space>"], ["--idp", idp!]]), description: "Replace <space> with your space's name to connect it to this computer." },
       dashboard: isCotalCloudIdp(idp!)
         ? "Or open the Machines page in the Cotal Cloud dashboard, find this computer under Account computers, and turn on a space."
         : "You can also choose spaces for this computer in your provider's dashboard.",
     };
+    const message = spacesPending ? "The account has not confirmed which spaces use this computer since the service restarted." : guidance?.message;
     const target = { idp: idp! };
-    writeResult(presentation, { command: "daemon setup", target, result: { ...r, ...guidance }, warnings: setupAutostartWarnings(paths, home, r.unit, target) }, () => ({ sections: [
-      { title: "Connected to your account", blocks: [{ kind: "fields", rows: [["Account", r.label || "Signed in"], ["Computer", r.computer]] },
-        { kind: "lines", lines: [guidance?.message ?? `Spaces using this computer: ${r.spaces.join(", ")}`] }] },
+    writeResult(presentation, { command: "daemon setup", target, result: { ...result, ...guidance, ...(message ? { message } : {}) }, warnings: setupAutostartWarnings(paths, home, result.unit, target) }, () => ({ sections: [
+      { title: "Connected to your account", blocks: [{ kind: "fields", rows: [["Account", result.label || "Signed in"], ["Computer", result.computer]] },
+        { kind: "lines", lines: [message ?? `Spaces using this computer: ${result.spaces.join(", ")}`] }] },
       ...(guidance ? [{ title: "Next", blocks: [{ kind: "commands" as const, items: [guidance.next] }, { kind: "lines" as const, lines: [guidance.dashboard] }] }] : []),
     ] }));
     return;
@@ -672,10 +717,27 @@ async function serve(args: ParsedArgs): Promise<void> {
     const disposition = cleanWindowsUpdate();
     automaticCustodyPaused = disposition === "paused" || disposition === "pending";
   }
+  const { finishNativeStartupRollback, recordNativeStartupRollback, withNativeStartupRecoveryReconcile } = await import("./startup-recovery.js");
   const deferredRecovery = readUpdateRecovery();
   const observedLiveUpdater = !automaticCustodyPaused && deferredRecovery !== undefined && liveUpdateClosureOwner(deferredRecovery);
   const recoveryRuntime = { ...updateRuntime, recoverExecution: recoverExecutionUpdate };
-  if (!automaticCustodyPaused && await recoverInterruptedUpdate(recoveryRuntime, true)) throw new Error("interrupted update restored the previous installation; restart the daemon with the restored CLI");
+  const daemonHomeRaw = (args.values as { "daemon-home"?: string })["daemon-home"];
+  let rollbackRecorded = false;
+  const startupRecoveryRuntime: typeof updateRuntime = {
+    ...recoveryRuntime,
+    recoverExecution: (journal) => {
+      rollbackRecorded = recordNativeStartupRollback(daemonHomeRaw);
+      return recoverExecutionUpdate(journal);
+    },
+    spawnGlobal: (root, operation, file, spawnArgs, env, inherit, windowsVerbatimArguments, staging) => {
+      const invoke = () => recoveryRuntime.spawnGlobal(root, operation, file, spawnArgs, env, inherit, windowsVerbatimArguments, staging);
+      if (operation === "install") rollbackRecorded = recordNativeStartupRollback(daemonHomeRaw);
+      return operation === "reconcile" && rollbackRecorded ? withNativeStartupRecoveryReconcile(invoke) : invoke();
+    },
+  };
+  const restoredAtStartup = !automaticCustodyPaused && await recoverInterruptedUpdate(startupRecoveryRuntime, true);
+  if (daemonHomeRaw === undefined) finishNativeStartupRollback();
+  if (restoredAtStartup && !(isWaitingRestore(deferredRecovery) && restoredAtStartup.version === binVersion())) throw new Error("interrupted update restored the previous installation; restart the daemon with the restored CLI");
   if (!updateRuntime.checkout() && logicalExecutionEntry()) cleanupExecutionStore(executionInstallRoot());
   const { paths, home } = resolveTarget(args);
   let running;
@@ -715,7 +777,7 @@ async function serve(args: ParsedArgs): Promise<void> {
     if (process.env.COTAL_DAEMON_NATIVE_SERVICE === "1") process.stderr.write(`daemon startup refused: ${e instanceof Error ? e.message : String(e)}\n`);
     throw asFailure(otherRuntimeRefusal(e, paths, home), home);
   }
-  updates = automaticUpdates({ version: binVersion(), eligible: () => home === undefined && (owned || (ownershipPending ? "pending" : false)), prepare: async () => { const seats = await running.generationSeats(); if (seats.some(row => row.seats > 0)) throw new Error("running agents remain"); }, abort: async () => {}, report: line => process.stderr.write(`${line}\n`) });
+  updates = automaticUpdates({ version: binVersion(), eligible: () => home === undefined && (owned || (ownershipPending ? "pending" : false)), prepare: async () => { const seats = await running.generationSeats(); if (seats.some(row => row.seats > 0)) throw new Error("running agents remain"); }, abort: async () => {}, report: line => process.stderr.write(`${line}\n`) }, running.observeDiskFull);
   if (process.platform === "linux" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" && process.env.NOTIFY_SOCKET) {
     // The helper stays in this unit's cgroup. NotifyAccess=all permits its readiness
     // message, and the default notification barrier waits for systemd to consume it.
@@ -739,6 +801,7 @@ async function serve(args: ParsedArgs): Promise<void> {
         const record = readUpdateRecovery();
         if (!record) { clearInterval(recoveryTimer); return; }
         if (liveUpdateClosureOwner(record)) return;
+        if (isWaitingRestore(record)) { clearInterval(recoveryTimer); return; }
         recoveryBusy = true;
         clearInterval(recoveryTimer);
         process.stderr.write("daemon: observed updater ended; checking guarded interrupted-update recovery\n");
@@ -808,7 +871,10 @@ async function run(args: ParsedArgs): Promise<void> {
     let reply;
     try { reply = await exchangeDesktopRequest({ paths, peerUid, peerPid }, { op: "name", ...(rest[0] !== undefined ? { name: rest[0] } : {}) }); }
     catch (error) { throw asFailure(otherRuntimeRefusal(error, paths, home), home); }
-    if (!reply.ok) throw new CommandFailure("refused", "USAGE_INVALID", reply.error.message);
+    if (!reply.ok) {
+      if (reply.error.code === "OPERATION_FAILED") throw new CommandFailure("failed", "OPERATION_FAILED", reply.error.message);
+      throw new CommandFailure("refused", "USAGE_INVALID", reply.error.message);
+    }
     if ("event" in reply || !("computer" in reply.result) || typeof reply.result.computer !== "string") throw new CommandFailure("failed", "OPERATION_FAILED", "the daemon returned no computer name");
     const result = { computer: reply.result.computer };
     writeResult(presentationOf(args.values), { command: "daemon name", target: null, result }, () => ({ sections: [{ title: "Computer", blocks: [{ kind: "lines", lines: [result.computer] }] }] }));

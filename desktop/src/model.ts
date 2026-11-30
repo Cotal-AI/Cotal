@@ -177,18 +177,37 @@ export function activeComputerAccount(account: ComputerAccount & { accounts?: Co
   return supported.length === 1 ? supported[0] : undefined;
 }
 
+/** The notice for listed spaces this computer already holds under another registration. The refresh
+ *  worked and nothing was replaced, so this never blocks the window. It names each space and says it
+ *  was kept as it is. The window has no step that frees the name yet (known gap: the other
+ *  registration can only be removed outside this app), so it offers no button that can't do that. */
+export function collisionNotice(result: Record<string, unknown>): string {
+  const count = Number(result.collisions);
+  if (!(count > 0)) return "";
+  const names = Array.isArray(result.collisionSpaces) && result.collisionSpaces.every(item => typeof item === "string") ? result.collisionSpaces as string[] : [];
+  if (!names.length) return "Some of your spaces use a name another registration on this computer already has, so they were not added. Your other spaces are up to date.";
+  const list = names.length === 1 ? names[0] : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+  return `${list} ${names.length === 1 ? "uses a name" : "use names"} another registration on this computer already has, so ${names.length === 1 ? "it was" : "they were"} not added. Your other spaces are up to date.`;
+}
+
 /** Return a non-blocking notice only when the active provider refreshed successfully. */
 export function catalogRefreshNotice(result: Record<string, unknown>, provider?: string): string {
   const failed = Array.isArray(result.failedProviders) && result.failedProviders.every(item => typeof item === "string") ? result.failedProviders as string[] : undefined;
-  const partial = result.refresh === "failed" || result.refresh === "partial";
+  // A refresh is partial when an account failed or when a listed name is already taken here. Only
+  // the first stops the window; a taken name is reported as a notice below.
+  const collided = Number(result.collisions) > 0;
+  const partial = result.refresh === "failed" || (result.refresh === "partial" && !collided);
   if (partial && !failed) throw new Error("Some space catalogs could not be refreshed. Saved entries may be out of date.");
   if (failed?.length && (!provider || failed.some(item => canonicalProvider(item) === canonicalProvider(provider)))) {
     const host = provider ? new URL(provider).host : failed.map(url => new URL(url).host).join(", ");
     throw new Error(`Spaces from ${host} could not be refreshed. Saved entries from that host may be out of date.`);
   }
-  if (Number(result.collisions) > 0) throw new Error("Some space names conflict with existing registrations. No conflicting registration was replaced.");
   if (Number(result.unreadable) > 0) throw new Error("Some local space registrations could not be read. They were not changed.");
-  return failed?.length ? `Spaces from ${[...new Set(failed.map(url => new URL(url).host))].join(", ")} could not be refreshed. Saved entries from that host may be out of date.` : "";
+  const notices = [
+    failed?.length ? `Spaces from ${[...new Set(failed.map(url => new URL(url).host))].join(", ")} could not be refreshed. Saved entries from that host may be out of date.` : "",
+    collisionNotice(result),
+  ].filter(Boolean);
+  return notices.join(" ");
 }
 
 /** The notice for a sign-in that replaced an account but could not delete some of that account's

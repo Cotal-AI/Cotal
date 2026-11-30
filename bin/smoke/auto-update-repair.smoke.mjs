@@ -385,12 +385,15 @@ for (const data of [[[argv[0], argv, [], 0, 0, 0, 0, pid, 0, 0]], [], []]) conso
    daemon.stdout.on('data', b => daemonOut += b);
    daemon.stderr.on('data', b => daemonOut += b);
    try {
-    for (let i = 0; i < 100; i++) {
-     if (daemonOut.includes('daemon ready at') && daemonOut.includes('native ownership owned: verified')) break;
-     if (daemon.exitCode !== null) throw new Error(`daemon exited early: ${daemonOut}`);
-     await new Promise(r => setTimeout(r, 100));
+    // The native ownership worker has a 65-second timeout and starts after readiness.
+    for (const [line, timeout] of [['daemon ready at', 10_000], ['native ownership owned: verified', 70_000]]) {
+     const deadline = performance.now() + timeout;
+     while (!daemonOut.includes(line) && performance.now() < deadline) {
+      if (daemon.exitCode !== null || daemon.signalCode !== null) throw new Error(`daemon exited early: ${daemonOut}`);
+      await new Promise(r => setTimeout(r, 100));
+     }
+     assert.ok(daemonOut.includes(line), `daemon did not log ${line}: ${daemonOut}`);
     }
-    assert.match(daemonOut, /native ownership owned: verified/);
     // Drive the automatic update child the way auto-update.ts spawns it (COTAL_AUTO_UPDATE=1, COTAL_NO_UPDATE_CHECK=1).
     const autoEnv = { ...env, COTAL_NO_UPDATE_CHECK: '1', COTAL_AUTO_UPDATE: '1', NODE_OPTIONS: `--import=${pathToFileURL(cgroupPreload).href}` };
     const autoRun = await new Promise((resolve, reject) => {

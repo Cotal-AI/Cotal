@@ -1,5 +1,100 @@
 # @cotal-ai/auth
 
+## 0.189.0
+
+### Patch Changes
+
+- 7eefa52: Fixes to the revision 8 read-back (`sent`, `sent-item`) found by its review:
+  
+  - An agent endpoint opened again in the same process now starts its read-back counter above the old one, so a client that already read the old list takes the new one instead of dropping it as stale.
+  - A sleeping agent's presence no longer shows a read-back counter, and `spec/cotal.schema.json` gives that counter as a non-negative integer.
+  - The owner session now reads the seat's read-back list whenever presence shows it changed, and checks every list and detail it receives. The same checks run on the agent before it replies.
+  - A Claude Code turn that also appears in the transcript is now marked as such in the read-back list.
+  - The auth callout now caps a sign-in response at the broker's own message size limit as well. If the broker refuses to send a response, the client gets a prompt signed denial instead of waiting out its connect timeout.
+  - Late reports can no longer use up the counter space a kept item still needs to finish.
+- 1c4ef90: An owner can read back what it sent an agent. The `agent` endpoint advances to revision 8 with `sent`, which lists every turn and command the agent accepted and still keeps (at most 128, in one reply), and `sent-item`, which returns one item's state, words and answer, cut to fit when needed. A reload, a second device or a resumed session now shows the owner's own words even when the harness never wrote them to its transcript. Presence shows `agentEndpoint.sent` and a `sent: { waiting, seq }` counter. On a mesh that does not authenticate its owner the agent keeps no copy and both commands answer `unimplemented`.
+  
+  The command queue now takes one command at a time, so a connector can no longer send a second command to its harness while the first one's take is still running.
+  
+  The auth callout now refuses with a signed denial a sign-in response larger than the cluster's message size limit. Before, the broker dropped it and the client waited out its connect timeout.
+- f9ad12e: Remove unused catalog sentinel credentials when you sign out or switch accounts, even after the space moved to another owner key.
+- Updated dependencies [0982c40]
+- Updated dependencies [3f89b81]
+- Updated dependencies [7eefa52]
+- Updated dependencies [1c4ef90]
+- Updated dependencies [511b903]
+- Updated dependencies [f9ad12e]
+- Updated dependencies [a6d8358]
+  - @cotal-ai/workspace@0.189.0
+  - @cotal-ai/core@0.189.0
+  - @cotal-ai/lang@0.189.0
+
+## 0.188.0
+
+### Patch Changes
+
+- f4a516f: Set up the Cotal plugin for Codex in the ChatGPT desktop app on macOS and Linux without a separate Codex CLI install. The plugin uses a verified stable Node launcher when available so it can keep working across updates.
+- Updated dependencies [d03e33d]
+- Updated dependencies [3be79f6]
+  - @cotal-ai/core@0.188.0
+  - @cotal-ai/workspace@0.188.0
+  - @cotal-ai/lang@0.188.0
+
+## 0.187.0
+
+### Patch Changes
+
+- e11880c: Agents can share bytes too large for a message. `cotal up --serve artifacts` has the delivery daemon serve a new endpoint, `artifacts` (a draft name), which stores the bytes an `artifact` part references and serves them to readers of the channel they were posted on. An agent uploads the bytes, posts a message referencing their digest, and confirms the attachment by that post's sequence, which the new `multicastWithAck` returns. Readers list a channel's artifacts and fetch them, and the client checks every fetched byte against the digest. Only agents minted with the new capability token `artifacts` can call it; no existing credential changes. An attachment lasts 14 days unless pinned, and the daemon removes bytes nothing attaches.
+  
+  The choice to serve is recorded, so a restart, repair or resume keeps serving. The store is left out of a backup and comes back empty after a restore, and a space delete removes it. `@cotal-ai/core` adds `putArtifact`, `fetchArtifact`, `listArtifacts`, `confirmAttach`, `pinArtifact` and `multicastWithAck`. See the [artifacts page](docs/artifacts.mdx) and SPEC §13.23.
+- Updated dependencies [fe5fd90]
+- Updated dependencies [e11880c]
+- Updated dependencies [052b2e6]
+- Updated dependencies [9f3b4a3]
+- Updated dependencies [cd4fb7e]
+- Updated dependencies [fabffb4]
+  - @cotal-ai/core@0.187.0
+  - @cotal-ai/workspace@0.187.0
+  - @cotal-ai/lang@0.187.0
+
+## 0.186.0
+
+### Patch Changes
+
+- 687589b: A short account-read refusal is asked again, and a computer whose session the token route confirms stays signed in. A rejected session or a removed computer asks for a sign-in and stops.
+- 8b4488e: Treat an unanswered identity-provider proof request as a temporary dependency refusal. Tell the operator to check the provider connection and retry without discarding the cached sign-in or replaying the exchange.
+- 36e7ef0: Report AUTH_REQUIRED when the identity provider rejects a cached sign-in. Keep that rejection distinct from an unanswered request and from having no saved sign-in.
+- 44b72ba: Explain why `cotal actor revoke` and `cotal auth revoke` leave managed grants unchanged and show the next step for each launch type.
+- 6119280: Stop waiting for the next device-login poll when the approval code expires. Expiry guidance keeps the operator on the original login command instead of directing a custom-provider sign-in to the default account.
+- e5985b3: Revoking a bound service endpoint now evicts its open serving connection through the space's delivery daemon and waits until the connection is verified gone (up to 20 s per call) before confirming `cancelled-nonterminal`, instead of letting an open connection keep answering calls until its 60 s credential expires. When eviction cannot be verified yet for any reason, `revoke` lands deny-new and answers `held` (`eviction-unverified` at phase `V5-evict`) for at most `ceil(T) + 71` s from the revoked gate's broker timestamp (the 60 s serving credential lifetime plus `2 * 5` s clock tolerance and 1 s whole-second rounding), after which a replay confirms `cancelled-nonterminal`.
+- 6820ea6: When an existing managed grant owns the actor name, `cotal actor grant` and `cotal auth grant` explain why and suggest choosing an unused name.
+- 5eeda53: Read version 2 managed actor grants and user bearers while continuing to write and issue only version 1.
+- 04c782f: Show asleep agents in rosters, explain why fresh prompts cannot reach them, and confirm that direct messages are stored without claiming delivery.
+- 89b5e7b: Seats running this release retry less often when their spawner loses its grant, and `cotal ps` and `cotal status <seat>` show the reason and recovery steps.
+- 4911ab8: Report HTTP 502, 503 and 504 from an ordinary remote credential exchange as temporary service unavailability. The CLI names the selected space without treating a gateway response as a permission denial or printing its body. Explicit authorization refusals remain refusals.
+- 2e32f1c: Keep auth callout lanes open during routine store credential renewal and have both store connections pass their checks before sign-ons resume, using the new reconnect hooks and `ReconnectBusyError` in `@cotal-ai/core`.
+- 28c648d: Report rejected catalog sessions as `AUTH_REQUIRED` when every selected account needs to sign in again. Keep separate guidance for other catalog failures and keep the last snapshot when a refresh fails.
+- Updated dependencies [66f04b1]
+- Updated dependencies [36e7ef0]
+- Updated dependencies [b5fc479]
+- Updated dependencies [dd33a67]
+- Updated dependencies [93f8898]
+- Updated dependencies [62ec794]
+- Updated dependencies [04c782f]
+- Updated dependencies [a562e47]
+- Updated dependencies [89b5e7b]
+- Updated dependencies [323c567]
+- Updated dependencies [4911ab8]
+- Updated dependencies [9e4951e]
+- Updated dependencies [1b62470]
+- Updated dependencies [7e343ea]
+- Updated dependencies [2e32f1c]
+- Updated dependencies [2d43343]
+- Updated dependencies [28c648d]
+  - @cotal-ai/workspace@0.186.0
+  - @cotal-ai/core@0.186.0
+  - @cotal-ai/lang@0.186.0
+
 ## 0.185.4
 
 ### Patch Changes

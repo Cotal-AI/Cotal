@@ -29,16 +29,21 @@ that is empty or contains only whitespace.
 The refusal names the mesh the send was aimed at when this machine's records name one. The retry
 uses a quoted body and keeps the destination and any `--space`, `--server` and `--creds` options.
 It also keeps `--json` or `--plain` and any `--verbose` flag.
-No destination, several destinations, several body sources or an empty message is refused. A lone
-`-` is refused too, because stdin is read only through `--stdin` or `--file -`. The suggested
-stdin command keeps the same receipt options. An empty
-`--to`, `--channel` or `--role` value is refused before reading the body. Set that destination in the original command to keep the body source, space and output format.
-The recipient grammar is checked before connector installation or target preparation. Channel
+If the destination is missing, add one destination option and value before any `--` separator.
+If several are present, keep only the intended one. Leave the body and other options unchanged.
+Several body sources or an empty message are refused. A lone `-` is refused too, because stdin is
+read only through `--stdin` or `--file -`. The suggested stdin command keeps the same receipt
+options. Set an empty `--to`, `--channel` or `--role` value in the original command to keep the
+body source, space and output format.
+The CLI checks the recipient before suggesting a body retry, installing a connector, or preparing
+a target. Channel
 and role names use the native subject grammar. A channel name holding `*` or `>` is refused with
 `name one concrete channel, without wildcards`, and a channel or role name outside the grammar is
 refused with the rule it breaks.
-A direct target resolves by its full identity or an unambiguous name. Names match without regard
-to case, so `bob`, `Bob` and `BOB` are one name, and a participant whose name another shares in any
+A direct target resolves by its full identity or an unambiguous name. If you paste a `name/role`
+roster label, check `cotal who --all` with the original target options and replace only the
+recipient. The CLI checks the label before suggesting how to fix a missing body.
+Names match without regard to case, so `bob`, `Bob` and `BOB` are one name, and a participant whose name another shares in any
 case is reached by its full identity. A name that no participant
 can carry, such as one holding `\` or longer than 128 characters, is refused with the name rule
 before any presence lookup. A name collision refuses
@@ -47,8 +52,9 @@ name, its kind (`agent`, `endpoint` or `chat session`) and the local time its pr
 present refuses with `TARGET_NOT_FOUND`. When `send` reads the roster once, a missing recipient or
 mention is reported from that snapshot. With a live roster watch it still waits briefly for a participant to appear.
 The suggested `cotal who --all` command uses the resolved
-space and keeps any explicit broker and credential file so it lists the same roster. It also keeps
-`--json` or `--plain` when you requested that format. No fuzzy match
+space and keeps any explicit broker and credential file so it lists the same roster. When `cotal`
+is not on your PATH, the command uses the current CLI launcher. It keeps `--json` or `--plain`
+when you requested that format. No fuzzy match
 selects an agent for you.
 
 ### Send piped text from Windows PowerShell 5.1
@@ -99,7 +105,9 @@ or completion. A direct send to an agent the roster shows offline also warns on 
 A name that is only whitespace is not used. The warning then starts `This participant is offline.` and does not name a new session.
 An offline presence card can outlive a retired session's inbox. Opening another chat under the same
 name creates a new lifecycle and does not recover that message.
-`--json` lists it as the `RECIPIENT_OFFLINE` warning. Use `--json/-j` for the same receipt as one versioned envelope, `--plain` for a text report, or
+`--json` lists it as the `RECIPIENT_OFFLINE` warning. A direct send to an asleep agent warns that
+delivery is not confirmed. `--json` lists this as `RECIPIENT_ASLEEP`.
+Use `--json/-j` for the same receipt as one versioned envelope, `--plain` for a text report, or
 `--verbose/-v` to show the actual sending principal. A post to an unregistered channel warns
 `CHANNEL_UNREGISTERED`: it says whether the channel already has messages or this message starts it,
 and lists the space's registered channels, so a mistyped name stands out. It reads that count as
@@ -122,9 +130,7 @@ authorized for the destination. For a missing channel grant, the remedy shows ho
 credential with `--allow-publish <channel>` on the machine that signs the space's credentials.
 A broker whose JetStream store holds more
 than its cap refuses every write with JetStream error 10023 and stores nothing, so `send` refuses
-`DEPENDENCY_UNAVAILABLE` (exit 2), naming the store and the `--max-file-store` cap this machine
-recorded for it. Its Next is `cotal history clear --yes`, which purges the space's channel history;
-a larger cap applies after that through `cotal down` and `cotal up --max-file-store <bytes>`. Any other unconfirmed publish outcome is
+`DEPENDENCY_UNAVAILABLE` (exit 2). It names the local store and `--max-file-store` cap only if the local start record matches the broker that refused the send. That path stays in the local diagnostic and is omitted from regular telemetry. Increase JetStream storage capacity on the selected broker, or ask its operator to do so, then retry the original send. Any other unconfirmed publish outcome is
 unknown and never retried automatically. A lost acknowledgement stays `OPERATION_UNKNOWN` (exit 3)
 even if the stream is later found missing: the message may have been stored before deletion.
 A missing space confirmed while opening the sender still refuses before publishing.
@@ -132,7 +138,10 @@ On an authenticated space, and on a space this machine started, `send` reads the
 that destination before it publishes. A channel post is stored on the chat stream, a direct message
 on the DM stream, and a role send on the task stream. When that stream is confirmed absent, `send`
 refuses `TARGET_UNAVAILABLE` (exit 2) and publishes nothing. A direct message is still stored when
-only the chat stream is absent. A read that fails does not count as absence.
+only the chat stream is absent. If the read confirms that the destination stream has publish
+acknowledgements disabled (`no_ack: true`), `send` refuses `UNSUPPORTED` (exit 2) before publishing.
+Ask the broker operator to enable acknowledgements on that stream before retrying. A failed stream
+read does not establish either condition.
 On an open space that runs elsewhere, the first participant creates the space's streams, and `send`
 creates them before it publishes, as a chat session does when it starts.
 A broker that cannot write its store sends no
@@ -140,7 +149,8 @@ acknowledgement at all, so when such a publish times out and the space's broker 
 records a store write failure, the `OPERATION_UNKNOWN` message names its time, cause and file and
 says the message was probably not stored. Its Next names the fix for that cause, write access to
 the store for a permission error or free space for a full disk, and restarts the broker before the
-message is sent again. When the broker disabled JetStream, it adds that `cotal down` names the
+message is sent again. If the stack was started without a Manager, the suggested restart keeps
+`--no-manager`. When the broker disabled JetStream, it adds that `cotal down` names the
 manager's process to end first if the manager's stop cannot be recorded.
 The command sends once and exits. It does not wait for an answer, retain an inbox
 or transfer replies to a later chat session.
@@ -152,19 +162,19 @@ The sending principal comes from the selected space's credentials or user login.
 is the OS login and host, not `COTAL_NAME`. A one-shot sender never registers as a participant.
 The broker and native channel policy still decide which publications are authorized.
 
-The transient endpoint never joins the roster and binds no inbox. With the static credential this
-machine records for the space, on an open mesh, or on a user-auth mesh on your user bearer, it reads
-the roster and the channel registry once when it connects and binds no watch consumer, so it leaves
-nothing on the broker when it exits. A `--creds` credential reads once when its own grant allows the
-batched read, as an agent credential from `cotal auth mint` does, and watches otherwise; each watch's
-consumer stays on the broker for five minutes after the send exits, and a sustained send rate on a
+The transient endpoint never joins the roster and binds no inbox. Direct and role sends read the
+roster without opening the channel registry. Channel sends read both. With the space's recorded
+static credential, on an open mesh, or with a user bearer, those startup reads run once and bind no
+watch consumer. A `--creds` credential reads once when its own grant allows the required batched
+reads, as an agent credential from `cotal auth mint` does, and watches otherwise. Each watch's
+consumer stays on the broker for five minutes after the send exits. A sustained send rate on a
 watch can reach the broker's limit of 1000 consumers per stream, after which the broker refuses
 further sends until the old consumers expire. A channel send also reads that channel's policy, with
-one Direct Get where the credential allows it and with one more scan consumer otherwise. On a
-user-auth mesh whose auth service predates the batched registry read, the send refuses with
-`PERMISSION_DENIED` and names the release to update to. A `--creds` credential that may not
-read the roster and the channel registry at all refuses with `PERMISSION_DENIED` (exit 2) before
-anything is sent, and the remedy says to run without `--creds`.
+one Direct Get where the credential allows it and with one more scan consumer otherwise. If the
+auth service does not grant a required batched read on a user-auth mesh, the send refuses with
+`PERMISSION_DENIED` and points to an auth service update. If a `--creds` credential cannot perform a
+required read at all, the send refuses with `PERMISSION_DENIED` (exit 2) before anything is sent, and
+the remedy says to run without `--creds`.
 
 A recipient can still answer a `send --to` or `send --role` with `cotal_dm` or from a `chat`
 session. On a static or open mesh every send has its own principal under the same display name, so
@@ -302,8 +312,9 @@ holds for `Done.@rover` too, so put a space before the `@`. A `--stdio` `send` c
 `mentions` its request lists.
 
 A direct message to an agent the roster shows offline is stored, and the view adds the same
-lifecycle and inbox limits as [`send`](#send). `--stdio` carries that roster
-status as `recipientStatusAtSend` in the stored result.
+lifecycle and inbox limits as [`send`](#send). The view warns that delivery to an asleep agent is
+not confirmed. `--stdio` carries the roster status as `recipientStatusAtSend` in the stored result
+and adds a `warning` string for an asleep recipient.
 
 Message times show in local time, with the date when it is not today, the same way `history`
 shows them.
@@ -460,7 +471,9 @@ The session also writes these records on its own:
 | `end` | `reason`, `close` | The session ended. Nothing follows it |
 
 A `presence` record's `joined` is a member coming online and `left` one going offline. `updated`
-means a field the row shows changed, such as `status` or `activity`. A presence change the row does
+means a field the row shows changed, such as `status` or `activity`. A member first seen asleep
+also arrives as `updated` with its full row. A known member waking from sleep arrives as `updated`,
+not `joined`. A presence change the row does
 not show, such as a member's attention or channel modes, writes no record. `cotal who --all --json`
 shows attention.
 

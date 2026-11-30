@@ -1,5 +1,5 @@
 /** @module index */
-export { requestSafeReconnect } from "./request-safe-reconnect.js";
+export { ReconnectBusyError, requestSafeReconnect } from "./request-safe-reconnect.js";
 export * from "./types.js";
 export { decodeNatsJwt, nativeNkeySigner } from "./nkey-signer.js";
 export * from "./advisory-lock.js";
@@ -73,7 +73,7 @@ export * from "./safe-pattern.js";
 export * from "./resolve.js";
 export * from "./presence-ages.js";
 export * from "./process-runtime.js";
-export * from "./presence-text.js";
+export { AGENT_ASLEEP_CODE, AGENT_ASLEEP_DETAIL, freshRelaySleepRefusal, presenceText, sleepingDmNotice } from "./presence-text.js";
 export * from "./one-line.js";
 export * from "./cleanup.js";
 export * from "./connection-cleanup.js";
@@ -143,8 +143,12 @@ export * from "./endpoint-capability-policy.js";
 export * from "./delegated-recovery.js";
 export * from "./canonical.js";
 export * from "./artifact.js";
+export * from "./artifact-index-stores.js";
+export * from "./artifacts-contract.js";
+export * from "./artifacts-client.js";
 export * from "./parts.js";
 export * from "./agui-kind.js";
+export * from "./tool-view.js";
 export * from "./event-channel.js";
 export * from "./event-state.js";
 export * from "./schema-profile.js";

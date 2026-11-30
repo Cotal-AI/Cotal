@@ -1,5 +1,23 @@
 # @cotal-ai/connector-hermes
 
+## 0.189.0
+
+No changes in this release.
+
+## 0.188.0
+
+No changes in this release.
+
+## 0.187.0
+
+### Patch Changes
+
+- c118b78: A Hermes seat now publishes a view with the arguments of its terminal, file, patch, search and web tool calls, so a client shows the command, the file and each edit's diff without knowing Hermes's tools. `todo` and MCP tools carry no view.
+
+## 0.186.0
+
+No changes in this release.
+
 ## 0.185.4
 
 No changes in this release.

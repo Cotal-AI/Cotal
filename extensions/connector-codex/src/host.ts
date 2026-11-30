@@ -104,10 +104,13 @@ const ROLLOUT_ATTEMPTS = 40;
  *  launch that fails before the UI is up still says why, on the terminal. */
 let logSink: WriteStream | undefined;
 
-function log(msg: string): void {
-  const line = `[cotal-codex] ${msg}\n`;
+function writeLogLine(line: string): void {
   if (logSink) logSink.write(line);
   else process.stderr.write(line);
+}
+
+function log(msg: string): void {
+  writeLogLine(`[cotal-codex] ${msg}\n`);
 }
 
 /** Say something on the TERMINAL even after the log has moved into the agent's home — for the
@@ -286,7 +289,8 @@ export async function runCodexHost(): Promise<void> {
   // with nothing left behind to reap.
   const baseOverrides = configOverrides(model, variant, config.askPermissions === true, process.env.COTAL_CODEX_SERVICE_TIER?.trim() || undefined);
   const agent = new MeshAgent(config, undefined, {
-    commands: codexCommands(() => driver),
+    writeDiagnostic: writeLogLine,
+    commands: codexCommands(() => driver, { armed: eventPlaneArmed(config), openRun: () => events?.openRun() }),
     naming: codexNaming({ bin: codexBin ?? "codex", codexHome, overrides: baseOverrides, model: () => driver.model, launchPrompt: process.env.COTAL_CODEX_PROMPT }),
   });
   // The cotal_* tools must be LISTENING before the child spawns: the child's config names this
@@ -857,9 +861,15 @@ export async function runCodexHost(): Promise<void> {
         await die(`app-server restarted without the cotal tools: ${(e as Error).message}`);
         return;
       }
-      // A crash DURING the initial launch lands here with the mesh side never brought up at all
-      // (the launch tail died before `agent.start()`), so this is also the completion path for it.
-      await comeOnline(tid);
+      // A replacement may own the initial mesh join. If it fails, reap the replacement instead of
+      // letting a rejected readiness wait terminate the host without teardown.
+      try {
+        await comeOnline(tid);
+      } catch (e) {
+        if (superseded(gen)) return;
+        await die(`app-server restarted but ${(e as Error).message}`);
+        return;
+      }
       if (superseded(gen)) return;
       // A restarted thread is a NEW Codex context: it never saw the channel briefing.
       briefed = false;

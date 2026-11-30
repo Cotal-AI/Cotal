@@ -30,7 +30,7 @@ cotal use [<space> | --clear] [--json|--plain]
 
 ### Space inventory
 
-If `space show` or `who --space` cannot find the named space, the suggested inventory command keeps the requested `--json` or `--plain` output.
+If `space show` or `who --space` cannot find the named space, the suggested inventory command keeps the requested `--json` or `--plain` output. It uses the current CLI launcher when `cotal` is not on your PATH.
 
 `space` lists the spaces this machine can reach: each one's broker state, server, mode, origin
 (`started here`, `registered` or `discovered`) and root, with the selected one marked. Inside a
@@ -510,8 +510,9 @@ deleted under its running stack and name `cotal down --yes`, then `cotal up`. Th
 the broker answers that the chat stream is not found. A broker that answers no JetStream request
 has not lost its streams: nats-server stops JetStream after a store write it could not make and
 keeps the streams in its store. `send` and the other commands that read the space first then refuse
-`DEPENDENCY_UNAVAILABLE`, naming the write failure the broker's log records and its repair, and a
-broker restart brings the history back. To drop
+`DEPENDENCY_UNAVAILABLE`, naming the write failure the broker's log records and its repair. After
+repair, restarting the broker brings the history back. If the stack was started without a Manager,
+the suggested restart keeps `--no-manager`. To drop
 the space instead, run `cotal down --yes` in its root, then `space forget`. On a legacy root, run
 `cotal down`, then `cotal up` to start it again with empty streams.
 
@@ -1011,8 +1012,15 @@ An IdP may advertise a same-origin space catalog during login. Cotal reads the c
 adds every valid registration without a separate `meshes add`. A snapshot younger than five seconds
 is used without a request. After that, commands that resolve a mesh target conditionally refresh the
 saved catalogs. An operation targeting a discovered space refreshes only that space's account and
-refuses if that account fails. Operations targeting local or manually registered meshes refresh every
-account and continue. They warn once when an account's catalog starts failing and stay quiet while
+refuses if that account fails. With `--server` alone, preparation follows the broker's resolved
+registration rather than the saved default space. An explicitly rejected cached session reports `AUTH_REQUIRED` and
+asks you to sign in again. Other refresh failures report `DEPENDENCY_UNAVAILABLE` and point to
+`cotal sync --idp <url>` for the affected account. Retry the original operation after refresh succeeds.
+When a refresh removes the saved default space, Cotal clears the selection. An operation relying on
+that selection refuses with `TARGET_NOT_FOUND`. An operation that uses `--space` as its only target
+option can still use a different registered space that was not removed. It reports that the default
+was cleared.
+Operations targeting local or manually registered meshes refresh every account and continue. They warn once when an account's catalog starts failing and stay quiet while
 it keeps failing; the next failure after a successful refresh warns again. `cotal status` refreshes every account,
 never refuses on a refresh failure, and lists each account as `fresh`, `updated`, `not-modified`,
 `no-catalog`, or `failed` with its error. With no cached sign-in, catalog preparation reads without
@@ -1028,7 +1036,9 @@ six name lists, `selectionCleared` and `error`. An unavailable space keeps the r
 machine holds, which is also listed as unchanged; a command that targets it refuses with
 `DEPENDENCY_UNAVAILABLE` and the catalog's reason while its siblings keep working. An account whose catalog could not be refreshed keeps
 its last snapshot and is named in a `CATALOG_UNAVAILABLE` warning, so the result is partial, exit 4;
-when no account could be refreshed, `sync` refuses with `DEPENDENCY_UNAVAILABLE`, exit 2.
+when no account could be refreshed, `sync` exits 2. If every provider explicitly rejected its cached session,
+it reports `AUTH_REQUIRED` and asks you to sign in again. Other failures, including a mix of session
+rejections and outages, report `DEPENDENCY_UNAVAILABLE`.
 If you selected an account with `--idp`, the suggested retry refreshes only that account.
 
 The registry is updated under the same lock that guards the catalog cache, so a command never lists
@@ -1420,6 +1430,7 @@ sibling as proof that the component serves. It prints one of `serving`, `absent`
 `refused` for each component and exits `0`, `1`, `2`, or `3` respectively (the highest observed
 state wins). The optional dashboard prints `not-installed` when its extension is not installed,
 or `not-started` when it is installed but has no process record or unsettled owned instance. Both exit `0`.
+The dashboard check identifies service instances by their recorded dashboard adapter. An unrelated program named `web` has its own service status and does not affect dashboard health.
 If this account lacks read access to a registration file, the target row reports `PERMISSION_DENIED` and names the file. Malformed registration data reports `SCHEMA_INVALID`. Both refuse the component check with exit 3.
 The component pass uses the same selected space as the report above it. A trailing slash in the
 broker URL does not change which startup records the pass reads.
@@ -1445,7 +1456,9 @@ That exit replaces the report's own, so a partial report followed by a clean pas
   `refused`, with its native permission repair. The ordinary report names that credential as an
   unreadable part and exits `4` instead of silently skipping lease-holder verification.
   An unreadable renewal record or a recorded adoption refusal makes delivery `refused`, even when
-  its responder is bound. Bare status reports the same finding and exits partial rather than healthy.
+  its responder is bound. If file permissions prevent the read, the delivery row reports the access
+  problem and any available repair. Malformed renewal data calls for restoring a backup.
+  Bare status reports the same finding and exits partial rather than healthy.
 - **web**: `not-installed` when the dashboard extension is not installed and no PID record exists.
   An installed dashboard with no PID record or unsettled owned instance is `not-started`, which does not fail the check.
   If the dashboard package record cannot be read in that state, the web check reports `refused` and the command exits `3`.

@@ -12,7 +12,9 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { isReachable, setupSpaceStreams } from "@cotal-ai/core";
+import { jetstream } from "@nats-io/jetstream";
+import { connect } from "@nats-io/transport-node";
+import { isReachable, presenceBucket, setupSpaceStreams, type PresenceStatus } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, freePort, killAndAwaitExit, teardownOnSignal, createSuite } from "@cotal-ai/smoke-kit";
 import { MeshView, type MeshSnapshot } from "../src/view/mesh-view.js";
 import { openObserver } from "../src/view/observer.js";
@@ -38,6 +40,35 @@ async function checkStoppedDuringStart(space: string, server: string): Promise<v
   }
 }
 
+async function checkStatusCounts(view: MeshView, space: string, servers: string): Promise<void> {
+  const wire = await connect({ servers });
+  try {
+    const ts = Date.now();
+    const put = (status: PresenceStatus, stamp: number) => {
+      const id = `local.${status}`;
+      return jetstream(wire).publish(`$KV.${presenceBucket(space)}.${id}`, JSON.stringify({
+        card: { id, name: status, kind: "agent" }, status, ts: stamp,
+      }));
+    };
+    await put("working", ts);
+    await put("waiting", ts + 1);
+    await put("idle", ts + 2);
+    await put("offline", ts - 2000);
+    check("MeshView counts a roster containing only the four original statuses",
+      await until(() => view.snapshot().agents.length === 4, 2000) &&
+      JSON.stringify(view.snapshot().signals.counts) === JSON.stringify({ working: 1, waiting: 1, idle: 1, asleep: 0, offline: 1 }),
+      view.snapshot().signals.counts);
+    await put("asleep", ts - 1000);
+    const sawSleeper = await until(() => view.snapshot().agents.some((p) => p.status === "asleep"), 2000);
+    const { counts, stalestLiveTs } = view.snapshot().signals;
+    check("MeshView counts the sleeper separately and accounts for every agent",
+      sawSleeper && counts.asleep === 1 && Object.values(counts).reduce((a, b) => a + b, 0) === 5, counts);
+    check("MeshView excludes the older asleep and offline records from live heartbeat age", stalestLiveTs === ts, stalestLiveTs);
+  } finally {
+    await wire.close();
+  }
+}
+
 const dir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
 const port = await freePort();
 const servers = `nats://127.0.0.1:${port}`;
@@ -59,6 +90,7 @@ try {
   await view.start();
 
   check("the view reports connected once started", await until(() => rendered?.status.connected === true, 3000), rendered?.status);
+  await checkStatusCounts(view, space, servers);
 
   await killAndAwaitExit(srv, "SIGTERM");
   release();

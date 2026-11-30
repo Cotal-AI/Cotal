@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, watch, writeFileSync, type FSWatcher } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
@@ -134,6 +134,24 @@ function shellPreservesNonIdentifiers(shell: string): boolean {
   const preserves = !probe.error && probe.signal === null && probe.stdout === "1";
   shellPreservesCache.set(key, preserves);
   return preserves;
+}
+
+/** Keep native progress line-oriented in both the updater and its child processes. */
+export async function withPlainUpdateOutput<T>(plain: boolean, env: NodeJS.ProcessEnv, run: () => Promise<T>): Promise<T> {
+  if (!plain) return run();
+  const output = { FORCE_COLOR: "0", npm_config_color: "false", npm_config_progress: "false" };
+  const previous = [...new Set([process.env, env])].map(env => [env, Object.entries(output).map(([key, value]) => {
+    const saved = env[key];
+    env[key] = value;
+    return [key, saved] as const;
+  })] as const);
+  try { return await run(); }
+  finally {
+    for (const [env, entries] of previous) for (const [key, value] of entries) {
+      if (value === undefined) delete env[key];
+      else env[key] = value;
+    }
+  }
 }
 
 export async function withPosixGateScratch<T>(scratchDir: string | undefined, run: () => Promise<T>): Promise<T> {
@@ -276,28 +294,64 @@ export function releaseChildGate(
   permit.end(permitted ? "run\n" : undefined);
 }
 
-async function stopStagingGroup(pgid: number, grace: number, reap: number): Promise<void> {
-  const signal = (value: NodeJS.Signals) => {
-    try { process.kill(-pgid, value); }
+const STOP_GRACE_MS = 2000;
+const STOP_REAP_MS = 1000;
+const FORWARDED_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+const SIGNAL_EXIT_CODE: Record<(typeof FORWARDED_SIGNALS)[number], number> = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 };
+
+function stopDetachedGroup(
+  child: ChildProcess,
+  pgid: number,
+  label: string,
+  initial: NodeJS.Signals,
+  rejectClose: (error: unknown) => void,
+): Promise<void> {
+  const signalGroup = (signal: NodeJS.Signals) => {
+    try { process.kill(-pgid, signal); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
   };
-  signal("SIGTERM");
-  await new Promise(resolve => setTimeout(resolve, grace));
-  if (processGroupMembers(pgid).length) signal("SIGKILL");
-  const deadline = performance.now() + reap;
-  while (processGroupMembers(pgid).length) {
-    if (performance.now() >= deadline) throw new Error(`could not stop staging npm process group ${pgid}`);
-    await new Promise(resolve => setTimeout(resolve, 25));
-  }
+  const stopping = (async () => {
+    signalGroup(initial);
+    const graceDeadline = performance.now() + STOP_GRACE_MS;
+    while (processGroupMembers(pgid).length && performance.now() < graceDeadline) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    if (processGroupMembers(pgid).length) signalGroup("SIGKILL");
+    const deadline = performance.now() + STOP_REAP_MS;
+    while (processGroupMembers(pgid).length) {
+      if (performance.now() >= deadline) throw new Error(`could not stop ${label} npm process group ${pgid}`);
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+  })();
+  void stopping.catch(error => {
+    child.stdin?.destroy();
+    child.stdout?.destroy();
+    child.stderr?.destroy();
+    child.unref();
+    rejectClose(error);
+  });
+  return stopping;
 }
 
-export async function runNpmAsync(args: string[], archiveCache?: string): Promise<CommandResult> {
+function finishInterrupt(interrupted: (typeof FORWARDED_SIGNALS)[number], removeSignals?: () => void): Promise<void> | void {
+  removeSignals?.();
+  if (process.listenerCount(interrupted) === 0) {
+    process.kill(process.pid, interrupted);
+    setTimeout(() => process.exit(SIGNAL_EXIT_CODE[interrupted]), 100).unref();
+    return new Promise(() => {});
+  }
+  process.kill(process.pid, interrupted);
+}
+
+export async function runNpmAsync(args: string[], cache?: string, stopOnSignal = false): Promise<CommandResult> {
+  let interrupted: (typeof FORWARDED_SIGNALS)[number] | undefined;
+  let removeSignals: (() => void) | undefined;
   let npm: ReturnType<typeof npmInvocation> | undefined;
   try {
     const prefix = args.indexOf("--prefix");
     npm = npmInvocation(process.env, args, args[0] === "install" && prefix >= 0 ? args[prefix + 1] : undefined);
     const { file, args: spawnArgs, windowsVerbatimArguments } = cmdSpawnSpec(npm.file, npm.args, npm.env);
-    const gated = archiveCache !== undefined && (process.platform === "linux" || process.platform === "darwin");
+    const gated = cache !== undefined && (process.platform === "linux" || process.platform === "darwin");
     const launch = gated ? npmChildGate("cotal-release-check", file, spawnArgs, npm.env) : undefined;
     const child = spawn(launch ? launch.file : file, launch ? launch.args : spawnArgs, {
       cwd: npm.cwd, env: launch ? launch.env : npm.env, windowsVerbatimArguments, windowsHide: true,
@@ -305,6 +359,12 @@ export async function runNpmAsync(args: string[], archiveCache?: string): Promis
         : args[0] === "install" ? { stdio: ["ignore", "pipe", "pipe"] } : {}),
     });
     let stdout = "", stderr = "", error: string | undefined;
+    let stopping: Promise<void> | undefined;
+    let rejectClose!: (cause: unknown) => void;
+    const close = new Promise<{ status: number | null; signal: NodeJS.Signals | null }>((resolveClose, reject) => {
+      rejectClose = reject;
+      child.once("close", (status, signal) => resolveClose({ status, signal }));
+    });
     child.stdout?.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
     child.stderr?.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
     child.once("error", cause => { error = cause.message; });
@@ -312,19 +372,46 @@ export async function runNpmAsync(args: string[], archiveCache?: string): Promis
       let permitted = false;
       if (child.pid !== undefined) {
         try {
-          writeFileSync(join(archiveCache!, `.worker-${child.pid}`), "", { mode: 0o600 });
+          writeFileSync(join(cache!, `.worker-${child.pid}`), "", { mode: 0o600, flag: "wx" });
           permitted = true;
+          if (stopOnSignal) {
+            const pgid = child.pid;
+            const handlers = FORWARDED_SIGNALS.map(signal => {
+              const handler = () => {
+                interrupted ??= signal;
+                stopping ??= stopDetachedGroup(child, pgid, "dependency-check", signal, rejectClose);
+              };
+              process.on(signal, handler);
+              return [signal, handler] as const;
+            });
+            removeSignals = () => { for (const [signal, handler] of handlers) process.off(signal, handler); };
+          }
         } catch (cause) { error = message(cause); }
       }
       releaseChildGate(child, permitted, launch.envPayload, cause => { error = message(cause); }, launch.groupCleanup);
     }
-    const [status, signal] = await new Promise<[number | null, NodeJS.Signals | null]>(resolveClose =>
-      child.once("close", (code, sig) => resolveClose([code, sig])),
-    );
-    return { status, signal, stdout, stderr, ...(error ? { error } : {}), ...(npm.config && { scrub: npm.config.scrub }) };
+    const result = await close;
+    if (stopping) await stopping;
+    if (interrupted) {
+      npm.config?.dispose();
+      await finishInterrupt(interrupted, removeSignals);
+      removeSignals = undefined;
+    }
+    return {
+      ...result, signal: result.signal ?? interrupted ?? null, stdout, stderr,
+      ...(error ? { error } : {}), ...(npm.config && { scrub: npm.config.scrub }),
+    };
   } catch (error) {
+    if (interrupted) {
+      npm?.config?.dispose();
+      await finishInterrupt(interrupted, removeSignals);
+      removeSignals = undefined;
+    }
     return { status: null, stdout: "", stderr: "", error: message(error), scrub: npm?.config?.scrub };
-  } finally { npm?.config?.dispose(); }
+  } finally {
+    removeSignals?.();
+    npm?.config?.dispose();
+  }
 }
 
 export function runNpm(args: string[], inherit = false): CommandResult {
@@ -468,24 +555,15 @@ async function runGlobalChild(
     });
     if (staging !== undefined && child.pid !== undefined) {
       const pgid = child.pid;
-      const grace = 2000;
-      const reap = 1000;
       const stop = () => {
         if (stopping) return;
         clearTimeout(elapsed);
         clearTimeout(idle);
-        stopping = stopStagingGroup(pgid, grace, reap);
-        void stopping.catch(error => {
-          child.stdin?.destroy();
-          child.stdout?.destroy();
-          child.stderr?.destroy();
-          child.unref();
-          rejectClose(error);
-        });
+        stopping = stopDetachedGroup(child, pgid, "staging", "SIGTERM", rejectClose);
       };
       // Leave room for TERM and KILL within the five-minute staging budget. Idle time
       // covers three 15-second fetch attempts plus their one- and two-second backoffs.
-      elapsed = setTimeout(stop, 300_000 - grace - reap);
+      elapsed = setTimeout(stop, 300_000 - STOP_GRACE_MS - STOP_REAP_MS);
       idle = setTimeout(stop, 50_000);
     }
     const closed = await close;

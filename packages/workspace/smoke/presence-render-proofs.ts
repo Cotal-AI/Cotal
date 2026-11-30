@@ -8,6 +8,27 @@ type Binding = { proof: SmokeProof; sites: { path: string; anchors: string[] }[]
 // unrelated outputs, so neither an import nor another assertion about that module is coverage.
 const smokeProofs: Binding[] = [
   {
+    proof: { path: "extensions/connector-core/smoke/gateway.smoke.ts", anchor: 'check("overview names a working agent with unknown progress and its reported activity"' },
+    sites: [{ path: "extensions/connector-core/src/tool-overview.ts", anchors: ['`${name}: ${status}${activity ? `. ${activity}` : ""}`'] }],
+  },
+  {
+    proof: { path: "extensions/connector-core/smoke/gateway.smoke.ts", anchor: 'check("the agent filter reports only the matching agent\'s presence and activity"' },
+    sites: [{ path: "extensions/connector-core/src/tool-overview.ts", anchors: ['`${lastKnown}${peerLine(candidates[0], true)}`'] }],
+  },
+  {
+    proof: { path: "implementations/cli/smoke/send-refusal-mesh.smoke.ts", anchor: 'check(`${args[0]} prints a first-seen sleeper without claiming it joined`,' },
+    sites: [
+      { path: "implementations/cli/src/commands/join.ts", anchors: [
+        '`${c.dim("•")} ${who(ev.presence.card)} is asleep (${statusBadge(ev.presence.status)})`',
+        'nce.card)} is asleep (${statusBadge(ev.presence.status)})`);\n    else\n      pri',
+      ] },
+      { path: "implementations/cli/src/render.ts", anchors: [
+        '`${ts(Date.now())} ${c.dim("status ")} ${who(ev.presence.card)} is asleep (${statusBadge(ev.presence.status, !ascii)})`',
+        'nce.card)} is asleep (${statusBadge(ev.presence.status, !ascii)})`;\n  const label =\n   ',
+      ] },
+    ],
+  },
+  {
     proof: { path: "extensions/connector-core/smoke/orientation.smoke.ts", anchor: "assert.match(o.peers.summary, /bob\\/worker \\(working · progress unknown\\)/," },
     sites: [{ path: "extensions/connector-core/src/orientation.ts", anchors: ['`${peerLabel({ name, ...(p.card.role ? { role: p.card.role } : {}) })} (${honestStatus(p.status)})`', "honestStatus(p.status)"] }],
   },

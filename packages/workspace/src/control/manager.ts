@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { drainAndClose } from "@cotal-ai/core";
 import {
+  AGENT_ASLEEP_CODE,
+  AGENT_ASLEEP_DETAIL,
   BASELINE_LIFECYCLE_ENDPOINT,
   DEV_OWNER,
   EP_UNANSWERED,
@@ -333,6 +335,9 @@ export type ManagerReply = ControlReply & {
  *  Every message names the agent when the target carries one and ends with the manager's own
  *  reason, kept to one line. */
 export function managerFailure(reply: ManagerReply, operation: string, target: unknown, rosterCommand = "cotal ps"): CommandFailure {
+  const sleep = reply.details?.some((detail) => detail.kind === AGENT_ASLEEP_DETAIL && detail.code === AGENT_ASLEEP_CODE);
+  if (reply.nativeOutcome === "not-executed" && sleep && reply.error)
+    return new CommandFailure("refused", "LIFECYCLE_BLOCKED", reply.error, { target, native: { code: AGENT_ASLEEP_CODE, outcome: reply.nativeOutcome } });
   const native = { code: reply.code, outcome: reply.nativeOutcome, ...(reply.preSubmitRefusal ? { detail: { phase: "target-resolution", actionSubmitted: false } } : reply.request || reply.intent ? { detail: { request: reply.request ?? null, intent: reply.intent ?? null, observation: reply.observationCause ?? null } } : {}) };
   const code = reply.preSubmitRefusal ? reply.targetRefusal ?? nativeEndpointRefusal(reply.code) : nativeEndpointRefusal(reply.code);
   const agent = (target as { agent?: unknown } | null)?.agent;
@@ -346,11 +351,11 @@ export function managerFailure(reply: ManagerReply, operation: string, target: u
 
 /** A describe that drew no answer means the command after it was never sent, so it is refused, as
  *  `chat` and the run verbs refuse it, and not an unknown outcome. Undefined for any other failure. */
-export function unansweredDescribeRefusal(reply: ManagerReply, operation: string, target: unknown): CommandFailure | undefined {
+export function unansweredDescribeRefusal(reply: ManagerReply, operation: string, target: unknown, remedy = "check whether the selected manager answers before retrying the original command"): CommandFailure | undefined {
   if (!describeUnanswered(reply)) return undefined;
   const agent = (target as { agent?: unknown } | null)?.agent;
   const what = typeof agent === "string" ? `${operation} for agent "${oneLine(agent)}"` : operation;
-  return new CommandFailure("refused", "TARGET_UNAVAILABLE", `the manager registered for this space did not answer, so ${what} was not sent: ${oneLine(reply.error ?? "no reply")}`, { target, native: { code: reply.code }, remedy: "cotal status shows whether this space's manager answers; a stack manager that runs but does not answer is named there with its pid and the way to end it" });
+  return new CommandFailure("refused", "TARGET_UNAVAILABLE", `the manager registered for this space did not answer, so ${what} was not sent: ${oneLine(reply.error ?? "no reply")}`, { target, native: { code: reply.code }, remedy });
 }
 
 /** Whether the describe before a command drew no answer, so the command itself was never sent. */

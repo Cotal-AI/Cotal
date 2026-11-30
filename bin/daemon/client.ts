@@ -69,13 +69,13 @@ export interface ClientCounters {
 }
 
 /** Send a bounded machine-control request after authenticating the daemon's live process. */
-export async function managerViaDaemon(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">, request: { op: "manager-start" | "manager-status" | "manager-repair-cleanup"; space: string } | { op: "managers-stop" | "managers-prepare-restart" | "managers-abort-restart" | "connectors-repair" }): Promise<HostedManager | DaemonStatus> {
+export async function managerViaDaemon(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "timeoutMs">, request: { op: "manager-start" | "manager-status" | "manager-repair-cleanup"; space: string } | { op: "managers-stop" | "managers-prepare-restart" | "managers-abort-restart" | "connectors-repair" }): Promise<HostedManager | DaemonStatus> {
   const sock = await openVerified(opts);
   try {
     const id = randomUUID().replaceAll("-", "");
     sock.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, ...request } as DaemonRequest));
     // A start or a connector repair may reconcile connectors for up to ten minutes.
-    const reply = JSON.parse(await readLine(sock, request.op === "manager-start" || request.op === "manager-repair-cleanup" || request.op === "connectors-repair" ? 730_000 : 130_000)) as DaemonResponse;
+    const reply = JSON.parse(await readLine(sock, opts.timeoutMs ?? (request.op === "manager-start" || request.op === "manager-repair-cleanup" || request.op === "connectors-repair" ? 730_000 : 130_000))) as DaemonResponse;
     if (!reply.ok) {
       const cleanup = request.op === "manager-repair-cleanup";
       throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", cleanup ? `the old registration was not removed: ${reply.error.code} ${reply.error.message}` : `the daemon refused ${request.op}: ${reply.error.code} ${reply.error.message}`, { native: { code: reply.error.code }, remedy: reply.error.remedy ?? (reply.error.code === "UNKNOWN_OP" ? "restart the recorded Cotal daemon user service with this platform's service manager, then retry" : cleanup ? "run `cotal daemon repair` to check this computer again" : "inspect the daemon's hosting records and retry the operation") });
@@ -174,6 +174,27 @@ export function daemonConnectionLost(error: unknown): boolean {
  *  so no sign-in event can arrive on its connection. */
 type QueryReply = Extract<DaemonResponse, { ok: false }> | { readonly v: DaemonResponse["v"]; readonly id: string | null; readonly ok: true; readonly result: DaemonStatus };
 
+/**
+ * The first `status-watch` frame. The server builds it from the hosted Managers it already holds
+ * (`snapshotStatus(true)`), so this read does not ask a Manager to refresh. The socket closes after
+ * that frame. A missing daemon, a peer that does not hold this installation's lifetime lock, or a
+ * reply that is not that frame yields nothing. It never sends `status`, which does refresh.
+ */
+export async function cachedDaemonStatus(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "uid">): Promise<DaemonStatus | undefined> {
+  let sock: Socket;
+  try { sock = await openVerified({ ...opts, timeoutMs: 1000 }); }
+  catch { return undefined; }
+  const id = randomUUID().replaceAll("-", "");
+  try {
+    sock.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, op: "status-watch" }));
+    const reply = JSON.parse(await readLine(sock, 1000)) as DaemonResponse;
+    if (reply.v !== DAEMON_PROTOCOL_VERSION || reply.id !== id || !reply.ok || !("event" in reply) || reply.event !== "status") return undefined;
+    if (reply.result.account !== undefined && !validAccountComputerStatus(reply.result.account)) return undefined;
+    return reply.result;
+  } catch { return undefined; }
+  finally { sock.destroy(); }
+}
+
 /** Send one request and return the daemon's parsed reply. */
 export async function queryDaemon(opts: QueryOptions): Promise<QueryReply> {
   const sock = await openVerified(opts);
@@ -181,7 +202,7 @@ export async function queryDaemon(opts: QueryOptions): Promise<QueryReply> {
     const line = opts.rawLine !== undefined ? `${opts.rawLine}\n` : encode({ v: DAEMON_PROTOCOL_VERSION, id: randomUUID().replaceAll("-", ""), op: "status" });
     (opts.counters ?? { bytesWritten: 0 }).bytesWritten += Buffer.byteLength(line, "utf8");
     sock.write(line);
-    // Status includes parallel hosted-Manager observations, each bounded to fifteen seconds.
+    // Keep the read budget compatible with daemons that probe the space before replying.
     const reply = await readLine(sock, opts.timeoutMs ?? 20_000);
     const parsed = JSON.parse(reply) as QueryReply;
     if (parsed.ok && parsed.result.account !== undefined && !validAccountComputerStatus(parsed.result.account))

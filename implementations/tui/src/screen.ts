@@ -31,7 +31,7 @@ export function treeItems(entries: Entry[], conn: Conn, seen: Record<string, num
   if (!mesh) return items
   items.push({ kind: "header", title: "CHANNELS", right: String(mesh.channels.length) }, { key: "channel:*", kind: "channel", unread: 0 })
   for (const c of mesh.channels) items.push({ key: `channel:${c.channel}`, kind: "channel", channel: c.channel, unread: Math.max(0, c.arrivals - (seen[c.channel] ?? 0)) })
-  const live = mesh.agents.filter((a) => a.status !== "offline").length
+  const live = mesh.agents.filter((a) => a.status !== "offline" && a.status !== "asleep").length
   items.push({ kind: "header", title: "AGENTS", right: `${live}/${mesh.agents.length}` })
   for (const p of mesh.agents) items.push({ key: peerKey(p.card.id), kind: "peer", presence: p })
   // Each chat session has its own principal, so one that ended is never reached again, and the
@@ -152,6 +152,7 @@ export const STATUS = {
   working: { mark: "●", word: "working" },
   waiting: { mark: "◐", word: "waiting" },
   idle: { mark: "○", word: "idle" },
+  asleep: { mark: "☾", word: "asleep" },
   offline: { mark: "⨯", word: "offline" },
 } as const
 
@@ -176,7 +177,7 @@ export function overview(p: Presence, now: number, managed: Managed): { label: s
   const row = p.card.kind === "agent" && managed.phase === "rows" ? managed.byId.get(p.card.id) : undefined
   const uptime = row
     ? duration(row.uptimeMs + (row.status === "running" && managed.phase === "rows" ? now - managed.readAt : 0))
-    : p.status !== "offline" && p.runtime
+    : p.status !== "offline" && p.status !== "asleep" && p.runtime
       ? duration(now - p.runtime.startedAt)
       : "not reported"
   return [

@@ -238,7 +238,8 @@ export function readRenewalRecord(root: string, space: string): RenewalRecord | 
     if (!value || typeof value !== "object" || typeof value.ts !== "string" || !Number.isFinite(Date.parse(value.ts)) || typeof value.owner !== "string" || !Array.isArray(value.results)) throw new Error();
     if (value.adoption !== undefined && (!value.adoption || typeof value.adoption !== "object" || typeof value.adoption.ok !== "boolean")) throw new Error();
     return value;
-  } catch {
+  } catch (error) {
+    if (error instanceof CommandFailure && error.code === "PERMISSION_DENIED") throw error;
     throw new CommandFailure("refused", "SCHEMA_INVALID", `renewal record ${p} is unreadable; no renewal acceptance was inferred`, { target: { path: p, space }, remedy: `restore ${p} from backup, then start or repair this space's manager to record its next renewal; do not replace it with an inferred acceptance` });
   }
 }
