@@ -118,6 +118,38 @@ const f = (seq: number, plane: SessionFrame["plane"] = "events", epoch = "e1"): 
   s.close();
 }
 
+// ── turns the seat never answers for, one at a time ──
+{
+  const seat = new FakeSeat();
+  let n = 0;
+  seat.answers.set("turn", () => ({ id: `t${String(++n).padStart(25, "0")}` }));
+  const s = openSession(seat);
+  await settle();
+  for (let i = 0; i < 280; i++) await s.turn(`turn ${i}`);
+  const sent = s.state().sent;
+  check("280 acknowledged turns no one follows keep at most 256 items", sent.length === 256, sent.length);
+  check("...the newest kept", sent.at(-1)?.label === "turn 279", sent.at(-1)?.label);
+  s.close();
+}
+{
+  // The seat's own read-back list says those turns ended: the tracker takes that, so the bound drops ended ones first.
+  const seat = new FakeSeat({ agentEndpoint: { interrupt: true, turn: true, images: false, usage: false, sent: true }, sent: { waiting: 0, seq: 1 } } as Partial<SeatPresence>);
+  let n = 0;
+  const ids: string[] = [];
+  seat.answers.set("turn", () => { const id = `t${String(++n).padStart(25, "0")}`; ids.push(id); return { id }; });
+  let listSeq = 1;
+  seat.answers.set("sent", () => ({ runtime: { id: "rt1", startedAt: 1 }, seq: listSeq, accepted: ids.length, dropped: 0,
+    items: ids.map((id, i) => ({ id, n: i + 1, kind: "turn", status: "started", at: "2026-11-30T00:00:00.000Z", preview: "x" })) }));
+  const s = openSession(seat);
+  await settle();
+  await s.turn("a turn the seat then reports started");
+  listSeq = 2;
+  seat.setPresence({ ...seat.presenceNow, sent: { waiting: 0, seq: 2 } } as SeatPresence);
+  await settle();
+  check("a turn the seat's read-back list shows started is started in sent too", s.state().sent[0]?.state.kind === "started", s.state().sent[0]);
+  s.close();
+}
+
 // ── a presence event that changes nothing ──
 {
   const seat = new FakeSeat();
