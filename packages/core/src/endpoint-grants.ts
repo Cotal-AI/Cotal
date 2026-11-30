@@ -251,6 +251,11 @@ export const CHAT_SESSION_COMMANDS = Object.freeze(["chat-session-open", "chat-s
 /** The actor capability that grants one pinned Manager's machine-vitals read. */
 export const MANAGER_VITALS_SCOPE = "machine-vitals" as const;
 export const MANAGER_VITALS_COMMAND = "vitals" as const;
+/** The actor capability that lets its holder manage the agent apps on one pinned Manager's computer.
+ *  It is its own grant: `spawn`, `run` and `admin` never imply it, and it is minted for an exact
+ *  instance only, so a holder reaches the computers it was issued for and no other. */
+export const MANAGER_AGENT_APPS_SCOPE = "agent-apps" as const;
+export const MANAGER_AGENT_APPS_COMMAND = "agent-apps" as const;
 
 /** The manager endpoint's read commands (`manager.read` class). */
 export const MANAGER_READ_COMMANDS = Object.freeze(["status", "ps", "slots", "inspect", "models", "list-personas", "show-persona", "goal-result"] as const);

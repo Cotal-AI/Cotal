@@ -229,7 +229,9 @@ try {
   grantActor(hostDir, {
     owner: otherOwner,
     actor: "cli",
-    scope: ["spawn", "run", "supervise", "admin"],
+    // Owner B holds agent-apps too: the grant reaches only B's own computers, so it still cannot
+    // select owner A's instance (S4.1).
+    scope: ["spawn", "run", "supervise", "admin", "agent-apps"],
     allowSubscribe: [">"],
     allowPublish: [">"],
     label: "owner B cli",

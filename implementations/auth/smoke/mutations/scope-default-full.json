@@ -2,14 +2,14 @@
   "suite": [
     "implementations/auth/smoke/user-spawn.smoke.ts"
   ],
-  "guard": "the user-mesh remedy states the omitted-scope default in full, `spawn,run,role:default`, rather than the narrower `spawn`",
+  "guard": "the user-mesh remedy states the omitted-scope default in full, `spawn,run,agent-apps,role:default`, rather than the narrower `spawn`",
   "command": "pnpm --filter @cotal-ai/manager build && pnpm --filter @cotal-ai/auth build && pnpm smoke:user-spawn:live",
   "completionMarker": "USER-SPAWN",
   "proveWith": "node scripts/mutation-proof.mjs --config implementations/auth/smoke/mutations/scope-default-full.json",
   "why": [
-    "`runActor` fills an omitted `--scope` from `csv(values.scope, [\"spawn\", \"run\", \"role:default\"])`, and",
+    "`runActor` fills an omitted `--scope` from `csv(values.scope, [\"spawn\", \"run\", \"agent-apps\", \"role:default\"])`, and",
     "`csv` returns the default array verbatim when the flag is undefined. So omitting the flag hands",
-    "out THREE capabilities, and the last one is a DELEGATION capability.",
+    "out FOUR capabilities, and the last one is a DELEGATION capability.",
     "",
     "The refusal's rationale sentence said `spawn` scope. That is a true-sounding claim that is",
     "narrower than the thing it warns about, in the one sentence whose entire job is to make an",
@@ -34,7 +34,7 @@
     {
       "name": "S6 the rationale understates the omitted-scope default as `spawn`, dropping the delegation capability",
       "file": "implementations/manager/src/manager.ts",
-      "find": "spawn,run,role:default\\` ` +",
+      "find": "spawn,run,agent-apps,role:default\\` ` +",
       "replace": "spawn\\` ` +",
       "expectRed": "the user-mesh remedy states the omitted-scope default in FULL, including workflow and role delegation",
       "cell": "the user-mesh remedy states the omitted-scope default in FULL, including workflow and role delegation",

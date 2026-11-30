@@ -38,6 +38,7 @@ import {
 } from "@cotal-ai/workspace";
 import { Manager } from "./manager.js";
 import { answerConnectorQuestion } from "./hosted-connector-observation.js";
+import type { MachineParentChannel } from "./machine-agent-apps.js";
 import { acceptManagerServiceStop, armManagerServiceObserver, bindManagerServiceIdentity, managerServiceChild, managerServiceStopRequested, type ManagerServiceChild } from "./service-child.js";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
 import { makeManagerEndpointHolderEvictor } from "./endpoint-evict.js";
@@ -734,7 +735,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
       ...(service?.idleExitSeconds !== undefined ? { idleExit: { afterMs: service.idleExitSeconds * 1000, onStop: () => shutdown("idle") } } : {}),
       installedExtensions: true,
       ...(readApplicationPath ? { readApplicationPath } : {}),
-      ...(args.values["machine-parent"] === true && process.connected === true ? { machineSetupCommand: v["machine-setup-command"] } : {}),
+      ...(args.values["machine-parent"] === true && process.connected === true ? { machineSetupCommand: v["machine-setup-command"], machineParent: process as MachineParentChannel } : {}),
       ...(typeof v["expected-connector-generation"] === "string" ? { expectedConnectorGeneration: v["expected-connector-generation"] } : {}),
       resumeAttemptId: v["resume-attempt"],
       resumeDurableCommitToken,

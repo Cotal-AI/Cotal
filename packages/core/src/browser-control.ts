@@ -121,6 +121,24 @@ export function browserServiceSurface(descriptor: { clusters: ReadonlyArray<{ di
   return surface;
 }
 
+/**
+ * The newest bundled revision that declares `command` for a cluster this endpoint serves at an older
+ * revision whose document does not declare it, or undefined. A host bundles several revisions of
+ * one cluster so it keeps working with computers that run an older release; a command only a newer
+ * revision has is then a named version gap, never an unknown command.
+ */
+export function newerRevisionDeclaring(descriptor: { clusters: ReadonlyArray<{ digest: string }> }, set: BrowserContractSet, command: string): { urn: string; served: number; declared: number } | undefined {
+  for (const cl of descriptor.clusters) {
+    const served = Object.hasOwn(set.clusters, cl.digest) ? set.clusters[cl.digest] : undefined;
+    if (!served || served.commands.some((c) => c.name === command)) continue;
+    const newer = Object.values(set.clusters)
+      .filter((doc) => doc.urn === served.urn && doc.revision > served.revision && doc.commands.some((c) => c.name === command))
+      .sort((a, b) => a.revision - b.revision)[0];
+    if (newer) return { urn: served.urn, served: served.revision, declared: newer.revision };
+  }
+  return undefined;
+}
+
 /** Describe the endpoint on the selected instance and return a caller bound to that answer. */
 export async function openBrowserEndpointCaller(opts: BrowserEndpointCallerOptions): Promise<BrowserEndpointCaller> {
   opts.signal?.throwIfAborted();
@@ -139,6 +157,10 @@ export async function openBrowserEndpointCaller(opts: BrowserEndpointCallerOptio
     caller: opts.caller,
     service,
     async invoke(command, args, o = {}) {
+      if (!service.commands.has(command)) {
+        const gap = newerRevisionDeclaring(answer.descriptor, opts.contracts, command);
+        if (gap) throw new EpEnvelopeError("unsupported-version", `${command} needs ${gap.urn}@${gap.declared}; instance ${opts.instanceId} serves ${gap.urn}@${gap.served}. Update Cotal on that computer to use it`, [{ kind: "ai.cotal.ep.cluster-revision", urn: gap.urn, served: gap.served, required: gap.declared }], "not-executed");
+      }
       const result = await invokeCommand(opts.nc, opts.space, service, command, args, {
         ...(o.target ? { target: o.target } : {}), deadlineMs: o.deadlineMs ?? deadlineMs,
         ...(o.signal ? { signal: o.signal } : {}), ...(o.id !== undefined ? { id: o.id } : {}),

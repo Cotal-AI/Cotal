@@ -280,6 +280,15 @@ try {
       assert.equal(refused.failure?.code, "USAGE_INVALID", `actor label with ${why} is a usage refusal: ${refused.failure?.message}`);
     }
     assert.equal(findInteractiveActor(dir, owner, "rev")?.label, "Lead reviewer", "a refused label writes nothing");
+
+    // `--full` with no `--scope` grants the default actor scope, which holds `agent-apps`, so a person
+    // granted the usual way can manage the agent apps on their own computers from Cloud.
+    const fullGrant = await run(actorCommand, root, { space, owner, full: true }, ["grant", "web"]);
+    assert.equal(fullGrant.failure, undefined, `actor grant --full succeeds: ${fullGrant.failure?.message}`);
+    assert.deepEqual(findInteractiveActor(dir, owner, "web")?.scope, ["spawn", "run", "agent-apps", "role:default"], "the omitted-scope default is spawn,run,agent-apps,role:default");
+    const named = await run(actorCommand, root, { space, owner, scope: "agent-apps", "allow-subscribe": "", "allow-publish": "" }, ["grant", "appsonly"]);
+    assert.equal(named.failure, undefined, `--scope agent-apps is a known capability: ${named.failure?.message}`);
+    assert.deepEqual(findInteractiveActor(dir, owner, "appsonly")?.scope, ["agent-apps"], "agent-apps can be granted alone");
   }
 
   // 4. A registered static space has no user-auth ledger anywhere: list, grant and revoke refuse

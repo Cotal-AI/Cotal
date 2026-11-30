@@ -1,6 +1,7 @@
 import type { SecretStore } from "@cotal-ai/core";
 import type { SeatCap } from "@cotal-ai/workspace";
 import type { ManagerOptions } from "./manager.js";
+import type { MachineParentChannel } from "./machine-agent-apps.js";
 
 /** What the Manager knows about itself from construction: its identity, its operator settings and its
  *  timing. The Manager builds one and hands every part the same object, read-only. No shipped code
@@ -27,6 +28,8 @@ export interface ManagerConfig {
   readonly secrets: SecretStore;
   readonly expectedConnectorGeneration: string;
   readonly machineSetupCommand?: string;
+  /** The machine daemon's private channel, present only for a Manager it started. */
+  readonly machineParent?: MachineParentChannel;
   readonly execution: "runtime" | "none";
   /** Hosted pooled control, recorded so a later seat cannot add a custodial runtime the constructor
    *  already refused for the manager's own. */

@@ -863,6 +863,8 @@
     "smoke:manager-service-ops": "tsx implementations/manager/smoke/manager-service-ops.smoke.ts",
     "smoke:manager-persona-show-auth": "tsx implementations/manager/smoke/persona-show-auth.smoke.ts",
     "smoke:manager-service-invoke": "tsx implementations/manager/smoke/manager-service-invoke.smoke.ts",
+    "smoke:manager-agent-apps": "tsx implementations/manager/smoke/manager-agent-apps.smoke.ts",
+    "smoke:manager-agent-apps-grant": "tsx packages/core/smoke/manager-agent-apps-grant.smoke.ts",
     "smoke:journal-model-b": "tsx implementations/manager/smoke/journal-model-b.smoke.ts",
     "smoke:journal-declaration": "tsx implementations/manager/smoke/journal-declaration.smoke.ts",
     "smoke:max-agents-single-source": "tsx implementations/manager/smoke/max-agents-single-source.smoke.ts",

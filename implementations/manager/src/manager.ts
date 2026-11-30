@@ -70,6 +70,7 @@ import { MANAGER_ENDPOINT, type ManagerStaticReconciliationStatus, type ManagerS
 import type { NatsConnection } from "@nats-io/transport-node";
 import type { KV } from "@nats-io/kv";
 import type { ManagerConfig } from "./manager-config.js";
+import type { MachineParentChannel } from "./machine-agent-apps.js";
 
 /** The bound on one {@link Connector.retireAfterExit} call. An expired bound is not proof: the debt
  *  stays and the turn sweep asks again. */
@@ -150,6 +151,9 @@ export interface ManagerOptions {
   installedExtensions?: boolean;
   /** The machine daemon's command for repairing host setup. Absent outside daemon hosting. */
   machineSetupCommand?: string;
+  /** The private channel to the machine daemon that started this Manager, which answers
+   *  `agent-apps`. Absent outside daemon hosting, where that command refuses. */
+  machineParent?: MachineParentChannel;
   /** Optional, same-user application PATH reader supplied by the hosted composition root. */
   readApplicationPath?: () => Promise<string>;
   /** The {@link SecretStore} for EVERY secret this manager touches — the daemon-cred renewal write side
@@ -832,6 +836,7 @@ export class Manager {
     this.installedExtensions = opts.installedExtensions ?? false;
     config.expectedConnectorGeneration = MANAGER_VERSION;
     config.machineSetupCommand = opts.machineSetupCommand;
+    config.machineParent = opts.machineParent;
     config.pooled = opts.pooled === true;
     config.execution = opts.execution === "none" ? "none" : "runtime";
     if (!this.config.remoteAuthority) {
@@ -1018,7 +1023,7 @@ export class Manager {
    * reads `--allow-subscribe` only for the agent profile while the observer arm of `permissionsFor`
    * hardcodes `chat.>`: an operator narrowing a reader to one event plane was handed a reader of every
    * channel in the space. The user half named a bare `cotal actor grant`, and an omitted flag there is
-   * not "leave it alone" but the WIDE default (`>` read, `>` post, `spawn,run,role:default` scope), so the same
+   * not "leave it alone" but the WIDE default (`>` read, `>` post, `spawn,run,agent-apps,role:default` scope), so the same
    * sentence handed out a full-mesh reader-writer with spawn and workflow scope. The static half was found by RUNNING
    * the printed command and decoding what it produced; the user half was found by READING it against
    * `runActor`'s defaults. Neither is the only way in, and a remedy string is not proved by either
@@ -1059,7 +1064,7 @@ export class Manager {
         return (
           `\`cotal actor grant <reader> --owner ${owner} --scope '' --allow-subscribe '${channel}' ` +
           `--allow-publish ''\`, with every field spelled out: \`actor grant\` is an upsert of the ` +
-          `WHOLE row, and an omitted flag is refused, or with \`--full\` is the WIDE default (\`>\` read, \`>\` post, \`spawn,run,role:default\` ` +
+          `WHOLE row, and an omitted flag is refused, or with \`--full\` is the WIDE default (\`>\` read, \`>\` post, \`spawn,run,agent-apps,role:default\` ` +
           `scope).`
         );
       case "static":

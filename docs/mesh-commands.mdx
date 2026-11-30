@@ -26,56 +26,57 @@ The output schemas below describe successful command results, not the protocol e
 
 ## manager
 
-Cluster `ai.cotal.manager`, revision 58. 46 commands.
+Cluster `ai.cotal.manager`, revision 59. 47 commands.
 
-| Command                                                   | Capability          | Class     | Target modes |
-| --------------------------------------------------------- | ------------------- | --------- | ------------ |
-| [`vitals`](#manager-vitals)                               | `manager.vitals`    | ephemeral | untargeted   |
-| [`status`](#manager-status)                               | `manager.read`      | ephemeral | untargeted   |
-| [`ps`](#manager-ps)                                       | `manager.read`      | ephemeral | untargeted   |
-| [`inspect`](#manager-inspect)                             | `manager.read`      | ephemeral | untargeted   |
-| [`slots`](#manager-slots)                                 | `manager.read`      | ephemeral | untargeted   |
-| [`models`](#manager-models)                               | `manager.read`      | ephemeral | untargeted   |
-| [`list-dir`](#manager-list-dir)                           | `manager.spawn`     | ephemeral | untargeted   |
-| [`resolve-cwd`](#manager-resolve-cwd)                     | `manager.spawn`     | ephemeral | untargeted   |
-| [`resolve-agent`](#manager-resolve-agent)                 | `manager.spawn`     | ephemeral | untargeted   |
-| [`harness-commands`](#manager-harness-commands)           | `manager.spawn`     | ephemeral | untargeted   |
-| [`spawn`](#manager-spawn)                                 | `manager.spawn`     | ephemeral | untargeted   |
-| [`despawn`](#manager-despawn)                             | `manager.lifecycle` | ephemeral | owner, any   |
-| [`attach`](#manager-attach)                               | `manager.lifecycle` | ephemeral | owner, any   |
-| [`input`](#manager-input)                                 | `manager.lifecycle` | ephemeral | owner, any   |
-| [`interrupt`](#manager-interrupt)                         | `manager.lifecycle` | ephemeral | owner, any   |
-| [`turn`](#manager-turn)                                   | `manager.lifecycle` | ephemeral | owner, any   |
-| [`turn-participate`](#manager-turn-participate)           | `manager.self`      | ephemeral | self         |
-| [`turn-pending`](#manager-turn-pending)                   | `manager.self`      | ephemeral | self         |
-| [`turn-yield`](#manager-turn-yield)                       | `manager.self`      | ephemeral | self         |
-| [`turn-unconfirmed`](#manager-turn-unconfirmed)           | `manager.self`      | ephemeral | self         |
-| [`cancel`](#manager-cancel)                               | `manager.lifecycle` | ephemeral | untargeted   |
-| [`stop`](#manager-stop)                                   | `manager.self`      | ephemeral | self         |
-| [`run-start`](#manager-run-start)                         | `manager.run`       | ephemeral | untargeted   |
-| [`run-start-keyed`](#manager-run-start-keyed)             | `manager.run`       | ephemeral | untargeted   |
-| [`run-submission-status`](#manager-run-submission-status) | `manager.run`       | ephemeral | untargeted   |
-| [`run-resume`](#manager-run-resume)                       | `manager.run`       | ephemeral | untargeted   |
-| [`run-cancel`](#manager-run-cancel)                       | `manager.run`       | ephemeral | untargeted   |
-| [`run-answer`](#manager-run-answer)                       | `manager.run`       | ephemeral | self         |
-| [`run-status`](#manager-run-status)                       | `manager.read`      | ephemeral | untargeted   |
-| [`run-ps`](#manager-run-ps)                               | `manager.read`      | ephemeral | untargeted   |
-| [`goal-result`](#manager-goal-result)                     | `manager.read`      | ephemeral | untargeted   |
-| [`define-persona`](#manager-define-persona)               | `manager.persona`   | ephemeral | untargeted   |
-| [`remove-persona`](#manager-remove-persona)               | `manager.persona`   | ephemeral | untargeted   |
-| [`chat-session-open`](#manager-chat-session-open)         | `manager.chat`      | ephemeral | untargeted   |
-| [`chat-session-retire`](#manager-chat-session-retire)     | `manager.chat`      | ephemeral | untargeted   |
-| [`list-personas`](#manager-list-personas)                 | `manager.read`      | ephemeral | untargeted   |
-| [`show-persona`](#manager-show-persona)                   | `manager.read`      | ephemeral | untargeted   |
-| [`purge`](#manager-purge)                                 | `manager.admin`     | ephemeral | untargeted   |
-| [`launch`](#manager-launch)                               | `manager.admin`     | ephemeral | untargeted   |
-| [`resume-preserved`](#manager-resume-preserved)           | `manager.admin`     | ephemeral | untargeted   |
-| [`commit-resume`](#manager-commit-resume)                 | `manager.admin`     | ephemeral | untargeted   |
-| [`finalize-resume`](#manager-finalize-resume)             | `manager.admin`     | ephemeral | untargeted   |
-| [`prepare-preservation`](#manager-prepare-preservation)   | `manager.admin`     | ephemeral | untargeted   |
-| [`commit-preservation`](#manager-commit-preservation)     | `manager.admin`     | ephemeral | untargeted   |
-| [`abort-preservation`](#manager-abort-preservation)       | `manager.admin`     | ephemeral | untargeted   |
-| [`transcript-receive`](#manager-transcript-receive)       | `manager.admin`     | ephemeral | untargeted   |
+| Command                                                   | Capability           | Class     | Target modes |
+| --------------------------------------------------------- | -------------------- | --------- | ------------ |
+| [`vitals`](#manager-vitals)                               | `manager.vitals`     | ephemeral | untargeted   |
+| [`agent-apps`](#manager-agent-apps)                       | `manager.agent-apps` | ephemeral | untargeted   |
+| [`status`](#manager-status)                               | `manager.read`       | ephemeral | untargeted   |
+| [`ps`](#manager-ps)                                       | `manager.read`       | ephemeral | untargeted   |
+| [`inspect`](#manager-inspect)                             | `manager.read`       | ephemeral | untargeted   |
+| [`slots`](#manager-slots)                                 | `manager.read`       | ephemeral | untargeted   |
+| [`models`](#manager-models)                               | `manager.read`       | ephemeral | untargeted   |
+| [`list-dir`](#manager-list-dir)                           | `manager.spawn`      | ephemeral | untargeted   |
+| [`resolve-cwd`](#manager-resolve-cwd)                     | `manager.spawn`      | ephemeral | untargeted   |
+| [`resolve-agent`](#manager-resolve-agent)                 | `manager.spawn`      | ephemeral | untargeted   |
+| [`harness-commands`](#manager-harness-commands)           | `manager.spawn`      | ephemeral | untargeted   |
+| [`spawn`](#manager-spawn)                                 | `manager.spawn`      | ephemeral | untargeted   |
+| [`despawn`](#manager-despawn)                             | `manager.lifecycle`  | ephemeral | owner, any   |
+| [`attach`](#manager-attach)                               | `manager.lifecycle`  | ephemeral | owner, any   |
+| [`input`](#manager-input)                                 | `manager.lifecycle`  | ephemeral | owner, any   |
+| [`interrupt`](#manager-interrupt)                         | `manager.lifecycle`  | ephemeral | owner, any   |
+| [`turn`](#manager-turn)                                   | `manager.lifecycle`  | ephemeral | owner, any   |
+| [`turn-participate`](#manager-turn-participate)           | `manager.self`       | ephemeral | self         |
+| [`turn-pending`](#manager-turn-pending)                   | `manager.self`       | ephemeral | self         |
+| [`turn-yield`](#manager-turn-yield)                       | `manager.self`       | ephemeral | self         |
+| [`turn-unconfirmed`](#manager-turn-unconfirmed)           | `manager.self`       | ephemeral | self         |
+| [`cancel`](#manager-cancel)                               | `manager.lifecycle`  | ephemeral | untargeted   |
+| [`stop`](#manager-stop)                                   | `manager.self`       | ephemeral | self         |
+| [`run-start`](#manager-run-start)                         | `manager.run`        | ephemeral | untargeted   |
+| [`run-start-keyed`](#manager-run-start-keyed)             | `manager.run`        | ephemeral | untargeted   |
+| [`run-submission-status`](#manager-run-submission-status) | `manager.run`        | ephemeral | untargeted   |
+| [`run-resume`](#manager-run-resume)                       | `manager.run`        | ephemeral | untargeted   |
+| [`run-cancel`](#manager-run-cancel)                       | `manager.run`        | ephemeral | untargeted   |
+| [`run-answer`](#manager-run-answer)                       | `manager.run`        | ephemeral | self         |
+| [`run-status`](#manager-run-status)                       | `manager.read`       | ephemeral | untargeted   |
+| [`run-ps`](#manager-run-ps)                               | `manager.read`       | ephemeral | untargeted   |
+| [`goal-result`](#manager-goal-result)                     | `manager.read`       | ephemeral | untargeted   |
+| [`define-persona`](#manager-define-persona)               | `manager.persona`    | ephemeral | untargeted   |
+| [`remove-persona`](#manager-remove-persona)               | `manager.persona`    | ephemeral | untargeted   |
+| [`chat-session-open`](#manager-chat-session-open)         | `manager.chat`       | ephemeral | untargeted   |
+| [`chat-session-retire`](#manager-chat-session-retire)     | `manager.chat`       | ephemeral | untargeted   |
+| [`list-personas`](#manager-list-personas)                 | `manager.read`       | ephemeral | untargeted   |
+| [`show-persona`](#manager-show-persona)                   | `manager.read`       | ephemeral | untargeted   |
+| [`purge`](#manager-purge)                                 | `manager.admin`      | ephemeral | untargeted   |
+| [`launch`](#manager-launch)                               | `manager.admin`      | ephemeral | untargeted   |
+| [`resume-preserved`](#manager-resume-preserved)           | `manager.admin`      | ephemeral | untargeted   |
+| [`commit-resume`](#manager-commit-resume)                 | `manager.admin`      | ephemeral | untargeted   |
+| [`finalize-resume`](#manager-finalize-resume)             | `manager.admin`      | ephemeral | untargeted   |
+| [`prepare-preservation`](#manager-prepare-preservation)   | `manager.admin`      | ephemeral | untargeted   |
+| [`commit-preservation`](#manager-commit-preservation)     | `manager.admin`      | ephemeral | untargeted   |
+| [`abort-preservation`](#manager-abort-preservation)       | `manager.admin`      | ephemeral | untargeted   |
+| [`transcript-receive`](#manager-transcript-receive)       | `manager.admin`      | ephemeral | untargeted   |
 
 ### manager vitals
 
@@ -197,6 +198,898 @@ Output schema:
       }
     }
   }
+}
+```
+
+### manager agent-apps
+
+Registered declaration:
+
+```json
+{
+  "name": "agent-apps",
+  "class": "ephemeral",
+  "targeted": false,
+  "capability": "manager.agent-apps",
+  "inputDigest": "sha256:a098696c5c4bd2a4c499b823dfa35d302188934b7e024a0667505f7e217588d2",
+  "outputDigest": "sha256:71f7ff9168fd76b90ffc6a03f6e30666dda470101ee929e4ac08a432731e8a85"
+}
+```
+
+Input schema:
+
+```json
+{
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op"
+      ],
+      "properties": {
+        "op": {
+          "const": "list"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "app"
+      ],
+      "properties": {
+        "op": {
+          "enum": [
+            "install",
+            "update",
+            "remove",
+            "sign-in",
+            "sign-out",
+            "switch"
+          ]
+        },
+        "app": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "operationId"
+      ],
+      "properties": {
+        "op": {
+          "const": "operation"
+        },
+        "operationId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        },
+        "after": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "operationId"
+      ],
+      "properties": {
+        "op": {
+          "const": "cancel"
+        },
+        "operationId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "operationId",
+        "code"
+      ],
+      "properties": {
+        "op": {
+          "const": "answer"
+        },
+        "operationId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        },
+        "code": {
+          "type": "string",
+          "pattern": "^[!-~]{1,512}$"
+        }
+      }
+    }
+  ]
+}
+```
+
+Output schema:
+
+```json
+{
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "apps"
+      ],
+      "properties": {
+        "kind": {
+          "const": "list"
+        },
+        "apps": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "title",
+              "state",
+              "update",
+              "actions"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+              },
+              "title": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              },
+              "maker": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              },
+              "package": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              },
+              "state": {
+                "enum": [
+                  "signed-in",
+                  "installed",
+                  "signed-out",
+                  "missing"
+                ]
+              },
+              "version": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              },
+              "missing": {
+                "type": "array",
+                "maxItems": 16,
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 200
+                }
+              },
+              "install": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "source"
+                ],
+                "properties": {
+                  "source": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 2048
+                  },
+                  "needs": {
+                    "type": "array",
+                    "maxItems": 16,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 200
+                    }
+                  }
+                }
+              },
+              "update": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "state",
+                      "version"
+                    ],
+                    "properties": {
+                      "state": {
+                        "const": "available"
+                      },
+                      "version": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "state"
+                    ],
+                    "properties": {
+                      "state": {
+                        "const": "current"
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "state"
+                    ],
+                    "properties": {
+                      "state": {
+                        "const": "unknown"
+                      }
+                    }
+                  }
+                ]
+              },
+              "auth": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "state"
+                ],
+                "properties": {
+                  "state": {
+                    "enum": [
+                      "signed-in",
+                      "signed-out",
+                      "unknown"
+                    ]
+                  },
+                  "source": {
+                    "enum": [
+                      "stored",
+                      "environment",
+                      "none"
+                    ]
+                  },
+                  "account": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "label"
+                    ],
+                    "properties": {
+                      "label": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      },
+                      "organization": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      },
+                      "plan": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      }
+                    }
+                  }
+                }
+              },
+              "actions": {
+                "type": "array",
+                "maxItems": 6,
+                "uniqueItems": true,
+                "items": {
+                  "enum": [
+                    "install",
+                    "update",
+                    "remove",
+                    "sign-in",
+                    "sign-out",
+                    "switch"
+                  ]
+                }
+              },
+              "nextAction": {
+                "enum": [
+                  "install",
+                  "update",
+                  "sign-in"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "operationId",
+        "app",
+        "state",
+        "events"
+      ],
+      "properties": {
+        "kind": {
+          "const": "operation"
+        },
+        "operationId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        },
+        "app": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "title",
+            "state",
+            "update",
+            "actions"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+            },
+            "title": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            },
+            "maker": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            },
+            "package": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            },
+            "state": {
+              "enum": [
+                "signed-in",
+                "installed",
+                "signed-out",
+                "missing"
+              ]
+            },
+            "version": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            },
+            "missing": {
+              "type": "array",
+              "maxItems": 16,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              }
+            },
+            "install": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "source"
+              ],
+              "properties": {
+                "source": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 2048
+                },
+                "needs": {
+                  "type": "array",
+                  "maxItems": 16,
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200
+                  }
+                }
+              }
+            },
+            "update": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "state",
+                    "version"
+                  ],
+                  "properties": {
+                    "state": {
+                      "const": "available"
+                    },
+                    "version": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 200
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "state"
+                  ],
+                  "properties": {
+                    "state": {
+                      "const": "current"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "state"
+                  ],
+                  "properties": {
+                    "state": {
+                      "const": "unknown"
+                    }
+                  }
+                }
+              ]
+            },
+            "auth": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "state"
+              ],
+              "properties": {
+                "state": {
+                  "enum": [
+                    "signed-in",
+                    "signed-out",
+                    "unknown"
+                  ]
+                },
+                "source": {
+                  "enum": [
+                    "stored",
+                    "environment",
+                    "none"
+                  ]
+                },
+                "account": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "label"
+                  ],
+                  "properties": {
+                    "label": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 200
+                    },
+                    "organization": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 200
+                    },
+                    "plan": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 200
+                    }
+                  }
+                }
+              }
+            },
+            "actions": {
+              "type": "array",
+              "maxItems": 6,
+              "uniqueItems": true,
+              "items": {
+                "enum": [
+                  "install",
+                  "update",
+                  "remove",
+                  "sign-in",
+                  "sign-out",
+                  "switch"
+                ]
+              }
+            },
+            "nextAction": {
+              "enum": [
+                "install",
+                "update",
+                "sign-in"
+              ]
+            }
+          }
+        },
+        "state": {
+          "enum": [
+            "running",
+            "succeeded",
+            "refused",
+            "failed",
+            "cancelled",
+            "expired",
+            "unknown"
+          ]
+        },
+        "events": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "seq",
+              "stage"
+            ],
+            "properties": {
+              "seq": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "stage": {
+                "enum": [
+                  "started",
+                  "checking",
+                  "downloading",
+                  "applying",
+                  "approval-needed",
+                  "waiting-for-approval",
+                  "verifying",
+                  "finished"
+                ]
+              },
+              "message": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 500
+              },
+              "approval": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "kind",
+                  "url",
+                  "expiresAt"
+                ],
+                "properties": {
+                  "kind": {
+                    "enum": [
+                      "browser",
+                      "browser-code"
+                    ]
+                  },
+                  "url": {
+                    "type": "string",
+                    "pattern": "^https://",
+                    "maxLength": 2048
+                  },
+                  "userCode": {
+                    "type": "string",
+                    "pattern": "^[!-~]{1,64}$"
+                  },
+                  "expiresAt": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          }
+        },
+        "lostBefore": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reason": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "code"
+          ],
+          "properties": {
+            "code": {
+              "enum": [
+                "not-found",
+                "unsupported",
+                "local-sign-in-required",
+                "prerequisite-missing",
+                "busy",
+                "conflict",
+                "failed",
+                "cancelled",
+                "expired",
+                "unknown"
+              ]
+            },
+            "message": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 500
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "reason"
+      ],
+      "properties": {
+        "kind": {
+          "const": "refusal"
+        },
+        "reason": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "code"
+          ],
+          "properties": {
+            "code": {
+              "enum": [
+                "not-found",
+                "unsupported",
+                "local-sign-in-required",
+                "prerequisite-missing",
+                "busy",
+                "conflict",
+                "failed",
+                "cancelled",
+                "expired",
+                "unknown"
+              ]
+            },
+            "message": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 500
+            }
+          }
+        },
+        "app": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "title",
+            "state",
+            "update",
+            "actions"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+            },
+            "title": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            },
+            "maker": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            },
+            "package": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            },
+            "state": {
+              "enum": [
+                "signed-in",
+                "installed",
+                "signed-out",
+                "missing"
+              ]
+            },
+            "version": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            },
+            "missing": {
+              "type": "array",
+              "maxItems": 16,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              }
+            },
+            "install": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "source"
+              ],
+              "properties": {
+                "source": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 2048
+                },
+                "needs": {
+                  "type": "array",
+                  "maxItems": 16,
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200
+                  }
+                }
+              }
+            },
+            "update": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "state",
+                    "version"
+                  ],
+                  "properties": {
+                    "state": {
+                      "const": "available"
+                    },
+                    "version": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 200
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "state"
+                  ],
+                  "properties": {
+                    "state": {
+                      "const": "current"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "state"
+                  ],
+                  "properties": {
+                    "state": {
+                      "const": "unknown"
+                    }
+                  }
+                }
+              ]
+            },
+            "auth": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "state"
+              ],
+              "properties": {
+                "state": {
+                  "enum": [
+                    "signed-in",
+                    "signed-out",
+                    "unknown"
+                  ]
+                },
+                "source": {
+                  "enum": [
+                    "stored",
+                    "environment",
+                    "none"
+                  ]
+                },
+                "account": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "label"
+                  ],
+                  "properties": {
+                    "label": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 200
+                    },
+                    "organization": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 200
+                    },
+                    "plan": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 200
+                    }
+                  }
+                }
+              }
+            },
+            "actions": {
+              "type": "array",
+              "maxItems": 6,
+              "uniqueItems": true,
+              "items": {
+                "enum": [
+                  "install",
+                  "update",
+                  "remove",
+                  "sign-in",
+                  "sign-out",
+                  "switch"
+                ]
+              }
+            },
+            "nextAction": {
+              "enum": [
+                "install",
+                "update",
+                "sign-in"
+              ]
+            }
+          }
+        }
+      }
+    }
+  ]
 }
 ```
 
