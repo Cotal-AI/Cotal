@@ -1,7 +1,8 @@
 /** One definition of a temporary copy of Cotal, shared by setup's refusal and Repair, so they can't disagree. */
 import { execFileSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
+import { daemonArgv } from "@cotal-ai/cli";
 import { CommandFailure } from "@cotal-ai/workspace";
 
 /** A mounted file system: where it is mounted and whether it is mounted read-only. */
@@ -65,4 +66,23 @@ export function refuseTemporaryRegistration(entry: string, mounts?: readonly Mou
     remedy: "Move Cotal to Applications, then set it up from there.",
     native: { code: "TRANSIENT_LOCATION" },
   });
+}
+
+/** This installation's own entry, the program a new registration would name. */
+function ownEntry(): string | undefined {
+  const entry = daemonArgv().at(-1);
+  return entry && isAbsolute(entry) ? entry : undefined;
+}
+
+/** This copy of the app can't keep running from where it is (`temporaryAppCopy`). */
+export function thisCopyTemporary(): boolean {
+  const entry = ownEntry();
+  return entry !== undefined && temporaryAppCopy(entry);
+}
+
+/** A new registration names this CLI's entry; refuse it from a temporary copy before anything is
+ *  written or stopped. Updating or repairing a recorded service never comes here. */
+export function refuseTemporaryEntry(): void {
+  const entry = ownEntry();
+  if (entry) refuseTemporaryRegistration(entry);
 }

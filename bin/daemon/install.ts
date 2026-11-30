@@ -49,7 +49,7 @@ import { excludeLifetime, processBirth, readLifetimeRecord, type DaemonPeerLifet
 import { darwinLaunchdJob, lockExclusiveNb, windowsUserSid } from "@cotal-ai/seat";
 import { encode, type DaemonResponse } from "./protocol.js";
 import { launchAgentService, missingLaunchAgentProgram, renderLaunchAgent, xmlText } from "./install-darwin.js";
-import { refuseTemporaryRegistration, temporaryAppCopy } from "./temporary-copy.js";
+import { refuseTemporaryEntry } from "./temporary-copy.js";
 import { finishRecordedOomPolicyIntent, missingSystemdProgram, observeSystemdRepairUnit, reconcileInstalledSystemdOomPolicy as reconcileSystemdOomPolicy } from "./install-linux-repair.js";
 import { scheduledTaskName, scheduledTaskService } from "./install-win32.js";
 import { daemonCommandCopy, windowsDaemonFirstStart } from "./guidance.js";
@@ -150,25 +150,6 @@ export function renderDaemonUnit(unitDirectory: string, daemonHome: string | und
   ].join("\n");
   if (Buffer.byteLength(bytes) > 64 * 1024) throw new CommandFailure("refused", "USAGE_INVALID", "the daemon unit exceeds its bounded source size");
   return { unit, unitPath: join(unitDirectory, unit), bytes, sha256: createHash("sha256").update(bytes).digest("hex") };
-}
-
-/** This installation's own entry, the program a new registration would name. */
-function ownEntry(): string | undefined {
-  const entry = daemonArgv().at(-1);
-  return entry && isAbsolute(entry) ? entry : undefined;
-}
-
-/** This copy of the app can't keep running from where it is (`temporaryAppCopy`). */
-export function thisCopyTemporary(): boolean {
-  const entry = ownEntry();
-  return entry !== undefined && temporaryAppCopy(entry);
-}
-
-/** A new registration names this CLI's entry; refuse it from a temporary copy before anything is
- *  written or stopped. Updating or repairing a recorded service never comes here. */
-export function refuseTemporaryEntry(): void {
-  const entry = ownEntry();
-  if (entry) refuseTemporaryRegistration(entry);
 }
 
 /** The command every mechanism runs: `daemonArgv()` (the durable Node binary, the daemon heap flags
