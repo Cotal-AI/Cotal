@@ -1460,6 +1460,9 @@ requires confirmation that the original process is gone and the endpoint no long
 When the daemon is not running, uninstall takes its lifetime exclusion before native removal and
 confirms endpoint absence under that exclusion before deleting the source and receipt. A live
 recorded process without a verified answering endpoint remains an uncertain outcome.
+If uninstall cannot confirm shutdown or finish removing local records, check the status and native
+service for the selected daemon home. Retry the original uninstall command only if removal is
+still needed. A local record cleanup failure can occur after the native service has stopped.
 The updated Windows native runtime checks its recorded source under the lifetime lock before
 publishing. Uninstall holds that same lock through its final endpoint check and removal of both
 the source and receipt, so a delayed updated native child cannot publish after removal.

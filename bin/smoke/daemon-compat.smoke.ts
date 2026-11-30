@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as httpServer } from "node:http";
 import { createServer, type Socket } from "node:net";
 import type { AddressInfo } from "node:net";
@@ -56,14 +56,15 @@ if (process.argv[2] === "--old-endpoint") {
   });
 } else {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "dc-")));
-  const home = join(root, "home"), cotal = join(root, "cotal"), recorder = join(root, "native");
-  for (const dir of [home, cotal, recorder]) mkdirSync(dir, { mode: 0o700 });
+  const home = join(root, "selected home"), cotal = join(root, "cotal"), recorder = join(root, "native");
+  const runtime = join(root, "runtime");
+  for (const dir of [home, cotal, recorder, runtime]) mkdirSync(dir, { mode: 0o700 });
   const defaultHome = process.argv.includes("--default-home");
   const stateHome = defaultHome ? cotal : home;
-  const paths = defaultHome ? daemonPaths(process.env, cotal) : daemonPathsFor(home);
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: root, COTAL_HOME: cotal, XDG_CONFIG_HOME: join(root, "config"), XDG_RUNTIME_DIR: runtime, PATH: recorder, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_TELEMETRY: "off", DO_NOT_TRACK: "1" };
+  const paths = defaultHome ? daemonPaths(env, cotal) : daemonPathsFor(home, env);
   const wireLog = join(root, "wire.log"), nativeLog = join(root, "native.log");
   const shutdownSupport = join(root, "shutdown-supported");
-  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: root, COTAL_HOME: cotal, XDG_CONFIG_HOME: join(root, "config"), PATH: recorder, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_TELEMETRY: "off", DO_NOT_TRACK: "1" };
   let child: ChildProcess | undefined;
   const control = httpServer(async (_request, response) => {
     try {
@@ -123,8 +124,9 @@ if (process.argv[2] === "--old-endpoint") {
     });
     const refused = await uninstall();
     assert.equal(refused.code, 3, refused.output);
-    assert.equal(JSON.parse(refused.output).error?.code, "OPERATION_UNKNOWN");
-    assert.match(JSON.parse(refused.output).error?.message, /did not acknowledge shutdown/);
+    const refusedError = JSON.parse(refused.output).error;
+    assert.equal(refusedError?.code, "OPERATION_UNKNOWN");
+    assert.match(refusedError?.message, /did not acknowledge shutdown/);
     for (const file of [intent, receipt, unitPath]) assert.ok(existsSync(file), `${file} retained`);
     assert.equal(existsSync(nativeLog), false, "unacknowledged shutdown cannot remove native supervision");
     assert.equal(child.exitCode, null, "unacknowledged endpoint remains alive");
@@ -133,9 +135,22 @@ if (process.argv[2] === "--old-endpoint") {
     // This endpoint still refuses manager operations, but now implements the shutdown
     // acknowledgement needed before the native service can be safely removed.
     writeFileSync(shutdownSupport, "supported", { mode: 0o600 });
+    const nativeStop = `--user --no-ask-password --no-pager stop ${unit}\n--user --no-ask-password --no-pager disable ${unit}\n`;
+    const record = join(dirname(intent), "service-connect.json");
+    mkdirSync(record, { mode: 0o700 });
+    const incomplete = await uninstall();
+    assert.equal(incomplete.code, 3, incomplete.output);
+    const incompleteError = JSON.parse(incomplete.output).error;
+    assert.equal(incompleteError?.code, "OPERATION_UNKNOWN");
+    assert.match(incompleteError?.message, /removing local service credentials and identity records failed/);
+    for (const file of [record, intent, receipt, unitPath]) assert.ok(existsSync(file), `${file} retained`);
+    assert.ok(child.exitCode !== null || child.signalCode !== null, "acknowledged shutdown reaped owned endpoint before record cleanup failed");
+    assert.ok(readFileSync(nativeLog, "utf8") === nativeStop, "only the owned native service was stopped and disabled before record cleanup failed");
+    console.log("  ✓ failed record cleanup retains source, receipt and intent after acknowledged shutdown");
+    rmdirSync(record);
     const result = await uninstall();
     assert.equal(result.code, 0, result.output);
-    assert.deepEqual(readFileSync(nativeLog, "utf8").trim().split("\n"), [`--user --no-ask-password --no-pager stop ${unit}`, `--user --no-ask-password --no-pager disable ${unit}`, "--user --no-ask-password --no-pager daemon-reload"]);
+    assert.ok(readFileSync(nativeLog, "utf8") === `${nativeStop}${nativeStop}--user --no-ask-password --no-pager daemon-reload\n`, "the retry removed only the owned native service");
     assert.equal(readFileSync(wireLog, "utf8"), `${before}daemon-stop\ndaemon-stop\n`, "uninstall requests only pinned shutdown, never managers-stop");
     assert.ok(child.exitCode !== null || child.signalCode !== null, "native stop reaped owned endpoint");
     for (const file of [intent, receipt, unitPath]) assert.equal(existsSync(file), false, `${file} removed`);
@@ -146,6 +161,15 @@ if (process.argv[2] === "--old-endpoint") {
     assert.equal(managers.status("compat").state, "stopped", "a later daemon starts with no hosting intent for the removed space");
     await managers.close();
     console.log(`  ✓ real ${defaultHome ? "default" : "explicit"}-home uninstall stops owned old endpoint natively, removes unit and forgets intent without managers-stop`);
+    const status = defaultHome ? "`cotal daemon status`" : `\`cotal daemon status --daemon-home '${home}'\``;
+    const scoped = (remedy: string | undefined) => remedy?.includes(status) === true;
+    const safeRetry = (remedy: string | undefined) => remedy?.includes("the native service for that daemon") === true &&
+      remedy.includes("retry the original uninstall command only if removal is still needed") && !remedy.includes("`cotal daemon uninstall");
+    assert.deepEqual({
+      shutdownScope: scoped(refusedError.remedy), recordScope: scoped(incompleteError.remedy),
+      shutdownRetry: safeRetry(refusedError.remedy), recordRetry: safeRetry(incompleteError.remedy),
+    }, { shutdownScope: true, recordScope: true, shutdownRetry: true, recordRetry: true }, "both uninstall refusals inspect the selected daemon before retrying the original command");
+    console.log("  ✓ uninstall uncertainty advice preserves the selected daemon and original invocation");
     console.log("daemon-compat: passed (protocol fixture, not historical baseline proof)");
   } finally {
     if (child) await killAndAwaitExit(child, "SIGTERM");
