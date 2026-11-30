@@ -1549,10 +1549,10 @@ test("sign-out permissions refusal offers Fix and sign out, succeeds on one pres
 
 test("sign-out damaged local files offer Sign out on this computer only with explicit confirmation and never move files", async () => {
   for (const [file, expectedSummary, expectedConfirm] of [
-    ["account-spaces", "Cotal's list of your spaces on this computer is damaged, so it can't disconnect them.", "Those spaces stay listed in Cotal Cloud until you remove this computer there, and your sign-in stays active in Cotal Cloud until you sign out there."],
-    ["meshes", "Cotal's list of your spaces on this computer is damaged, so it can't disconnect them.", "Those spaces stay listed in Cotal Cloud until you remove this computer there, and your sign-in stays active in Cotal Cloud until you sign out there."],
-    ["daemon", "The background service's records on this computer are damaged, so Cotal can't disconnect your spaces.", "Those spaces stay listed in Cotal Cloud until you remove this computer there, and your sign-in stays active in Cotal Cloud until you sign out there."],
-    ["session", "Cotal's saved sign-in on this computer is damaged, so it can't sign you out of your account.", "Your sign-in stays active in Cotal Cloud until you sign out there."],
+    ["account-spaces", "Cotal's list of your spaces on this computer is damaged, so it can't disconnect them.", "This disconnects your spaces on this computer and stops any agents running in them. Those spaces stay listed at Cotal Cloud until you remove this computer there. It does not revoke your sign-in at Cotal Cloud."],
+    ["meshes", "Cotal's list of your spaces on this computer is damaged, so it can't disconnect them.", "This disconnects your spaces on this computer and stops any agents running in them. Those spaces stay listed at Cotal Cloud until you remove this computer there. It does not revoke your sign-in at Cotal Cloud."],
+    ["daemon", "The background service's records on this computer are damaged, so Cotal can't disconnect your spaces.", "This disconnects your spaces on this computer and stops any agents running in them. Those spaces stay listed at Cotal Cloud until you remove this computer there. It does not revoke your sign-in at Cotal Cloud."],
+    ["session", "Cotal's saved sign-in on this computer is damaged, so it can't sign you out of your account.", "This disconnects your spaces on this computer and stops any agents running in them. It does not revoke your sign-in at Cotal Cloud."],
   ] as const) {
     const a = await app({
       installed: true,
@@ -1597,10 +1597,10 @@ test("sign-out damaged local files offer Sign out on this computer only with exp
 
 test("on Windows, unreadable local files never offer Fix and sign out and offer Sign out on this computer only", async () => {
   for (const [file, expectedSummary, expectedConfirm] of [
-    ["account-spaces", "Cotal can't read Cotal's list of your spaces on this computer, so it couldn't sign out.", "Those spaces stay listed in Cotal Cloud until you remove this computer there, and your sign-in stays active in Cotal Cloud until you sign out there."],
-    ["meshes", "Cotal can't read Cotal's saved space records on this computer, so it couldn't sign out.", "Those spaces stay listed in Cotal Cloud until you remove this computer there, and your sign-in stays active in Cotal Cloud until you sign out there."],
-    ["daemon", "Cotal can't read Cotal's background service folder on this computer, so it couldn't sign out.", "Those spaces stay listed in Cotal Cloud until you remove this computer there, and your sign-in stays active in Cotal Cloud until you sign out there."],
-    ["session", "Cotal can't read Cotal's saved sign-in on this computer, so it couldn't sign out.", "Your sign-in stays active in Cotal Cloud until you sign out there."],
+    ["account-spaces", "Cotal can't read Cotal's list of your spaces on this computer, so it couldn't sign out.", "This disconnects your spaces on this computer and stops any agents running in them. Those spaces stay listed at Cotal Cloud until you remove this computer there. It does not revoke your sign-in at Cotal Cloud."],
+    ["meshes", "Cotal can't read Cotal's saved space records on this computer, so it couldn't sign out.", "This disconnects your spaces on this computer and stops any agents running in them. Those spaces stay listed at Cotal Cloud until you remove this computer there. It does not revoke your sign-in at Cotal Cloud."],
+    ["daemon", "Cotal can't read Cotal's background service folder on this computer, so it couldn't sign out.", "This disconnects your spaces on this computer and stops any agents running in them. Those spaces stay listed at Cotal Cloud until you remove this computer there. It does not revoke your sign-in at Cotal Cloud."],
+    ["session", "Cotal can't read Cotal's saved sign-in on this computer, so it couldn't sign out.", "This disconnects your spaces on this computer and stops any agents running in them. It does not revoke your sign-in at Cotal Cloud."],
   ] as const) {
     const a = await app({
       platform: "win32",

@@ -406,9 +406,11 @@ async function runAccountAction(): Promise<void> {
           ...(target.localOnly ? { localOnly: true } : {}),
         });
         if (result.localLoginCleared !== true && result.localLogin !== "absent") throw new Error("Sign-out was not confirmed. Refresh and check before retrying.");
+        if (target.localOnly) notice("Signed out on this computer. Your provider session was not revoked.");
         signedOutProviders.add(canonicalProvider(target.provider));
         if (sameProvider(signedInProvider, target.provider)) signedInProvider = undefined;
-        for (const space of target.spaces) { connections.delete(space); instances.delete(space); applicationRefusals.delete(space); }
+        const signedOutSpaces = target.localOnly && Array.isArray(result.disconnectedSpaces) ? result.disconnectedSpaces : target.spaces;
+        for (const space of signedOutSpaces) { if (typeof space === "string") { connections.delete(space); instances.delete(space); applicationRefusals.delete(space); } }
         signedOutSuccess = true;
       } catch (error) {
         const out = logoutFailureOutcome(error, s => shownSpaceLabel(accountSpaces.get(s)?.label, s), a => `${shownAgentName(a.name)} (${applicationName(a.application)})`, appPlatform);

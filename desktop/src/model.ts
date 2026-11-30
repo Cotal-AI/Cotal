@@ -219,10 +219,9 @@ export type LogoutRecoveryAction =
 
 export function localOnlyLogoutConfirmationCopy(provider: string | undefined, file: "account-spaces" | "meshes" | "daemon" | "session"): string {
   const hostName = isCotalCloudIdp(provider) ? "Cotal Cloud" : provider ? new URL(provider).host : "your account";
-  if (file === "session") {
-    return `Your sign-in stays active in ${hostName} until you sign out there.`;
-  }
-  return `Those spaces stay listed in ${hostName} until you remove this computer there, and your sign-in stays active in ${hostName} until you sign out there.`;
+  const local = "This disconnects your spaces on this computer and stops any agents running in them.";
+  const remote = `It does not revoke your sign-in at ${hostName}.`;
+  return file === "session" ? `${local} ${remote}` : `${local} Those spaces stay listed at ${hostName} until you remove this computer there. ${remote}`;
 }
 
 function cleanDetailText(text: string): string {
@@ -269,7 +268,7 @@ export function logoutFailureOutcome(
         ? `Cotal disconnected ${disconnected.join(", ")}, though it couldn't clear your saved sign-in on this computer, so you're still signed in.`
         : "Cotal couldn't clear its saved sign-in on this computer, so you're still signed in.";
       return {
-        summary: disconnected.length > 0 ? fallback : (cleanMsg || fallback),
+        summary: cleanMsg || fallback,
         detail: "",
         action: { kind: "none" },
       };

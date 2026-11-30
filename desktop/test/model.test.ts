@@ -364,7 +364,7 @@ test("computer sign-out confirmation, signed-out account detection, and failed-d
     a => a.name,
   );
   assert.ok(!pathStripped.detail.includes("Alice Smith") && !pathStripped.detail.includes("Application Support") && !pathStripped.detail.includes("123e4567"), "Details strips spaced paths and UUIDs");
-  assert.equal(localOnlyLogoutConfirmationCopy("https://cotal.cloud/api/auth", "meshes"), "Those spaces stay listed in Cotal Cloud until you remove this computer there, and your sign-in stays active in Cotal Cloud until you sign out there.");
-  assert.equal(localOnlyLogoutConfirmationCopy("https://cotal.cloud/api/auth", "daemon"), "Those spaces stay listed in Cotal Cloud until you remove this computer there, and your sign-in stays active in Cotal Cloud until you sign out there.");
-  assert.equal(localOnlyLogoutConfirmationCopy("https://example.com/api/auth", "session"), "Your sign-in stays active in example.com until you sign out there.");
+  assert.equal(localOnlyLogoutConfirmationCopy("https://cotal.cloud/api/auth", "meshes"), "This disconnects your spaces on this computer and stops any agents running in them. Those spaces stay listed at Cotal Cloud until you remove this computer there. It does not revoke your sign-in at Cotal Cloud.");
+  assert.equal(localOnlyLogoutConfirmationCopy("https://cotal.cloud/api/auth", "daemon"), "This disconnects your spaces on this computer and stops any agents running in them. Those spaces stay listed at Cotal Cloud until you remove this computer there. It does not revoke your sign-in at Cotal Cloud.");
+  assert.equal(localOnlyLogoutConfirmationCopy("https://example.com/api/auth", "session"), "This disconnects your spaces on this computer and stops any agents running in them. It does not revoke your sign-in at example.com.");
 });

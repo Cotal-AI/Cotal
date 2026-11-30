@@ -388,9 +388,7 @@ export function sanitizeDesktopLogoutError(
       const disconnectedSpaces = Array.isArray(detailRaw.disconnectedSpaces)
         ? detailRaw.disconnectedSpaces.filter((s): s is string => typeof s === "string")
         : [];
-      const message = disconnectedSpaces.length > 0
-        ? `Cotal disconnected ${disconnectedSpaces.join(", ")}, though it couldn't clear your saved sign-in on this computer, so you're still signed in.`
-        : "Cotal couldn't clear its saved sign-in on this computer, so you're still signed in.";
+      const message = stripDesktopSensitiveText(err.message) || "Cotal couldn't finish signing out on this computer.";
       return {
         code: err.code,
         ...("outcome" in err && err.outcome ? { outcome: err.outcome } : {}),
