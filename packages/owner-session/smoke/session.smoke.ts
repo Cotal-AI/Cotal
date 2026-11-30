@@ -139,6 +139,61 @@ class FakeSeat implements SessionTransport {
   s.close();
 }
 
+// ── a control the seat does not serve rejects ──
+{
+  // Every method rejects, never throws before its Promise exists: `s.interrupt().catch(show)` must reach `show`.
+  const seat = new FakeSeat({ interrupt: false, setModel: false });
+  const s = openSession(seat);
+  for (const [name, start] of [["interrupt", () => s.interrupt()], ["setModel", () => s.setModel({ model: "m" })]] as const) {
+    let threw: unknown, rejected: unknown;
+    try { await start().catch((e: unknown) => { rejected = e; }); } catch (e) { threw = e; }
+    check(`${name}() on a seat that does not serve it rejects with NotServed rather than throwing`, threw === undefined && rejected instanceof NotServed, { threw, rejected });
+  }
+  s.close();
+}
+
+// ── what a turn or command whose effect is not known leaves behind ──
+{
+  const seat = new FakeSeat();
+  seat.answers.set("prompts", () => ({ runtime: { id: "rt1", startedAt: 1 }, seq: 1, open: [], closed: [] }));
+  const s = openSession(seat, { now: () => 7 });
+  await tick(); await tick();
+  const outcomeOf = async (send: () => Promise<unknown>): Promise<unknown> => send().then(() => "resolved", (e: unknown) => e);
+  seat.answers.set("turn", () => { throw new CallRefused("the agent did not answer in time", "unavailable", "unknown"); });
+  const unknown = await outcomeOf(() => s.turn("maybe queued"));
+  seat.answers.set("turn", () => { throw new CallRefused("the reply could not be sent", "internal", "executed"); });
+  const executed = await outcomeOf(() => s.turn("queued, reply failed"));
+  seat.answers.set("turn", () => { throw new CallRefused("the seat is busy", "unavailable", "not-executed"); });
+  const notRun = await outcomeOf(() => s.turn("never queued"));
+  seat.answers.set("command", () => { throw new Error("the socket closed"); });
+  const plain = await outcomeOf(() => s.run({ target: "command", name: "review" }));
+  const byLabel = (label: string) => s.state().sent.find((i) => i.label === label);
+  check("a turn refused with outcome unknown rejects and stays in sent as lost", unknown instanceof CallRefused && byLabel("maybe queued")?.state.kind === "lost", { unknown, sent: s.state().sent });
+  check("a turn refused with outcome executed rejects and stays in sent as lost", executed instanceof CallRefused && byLabel("queued, reply failed")?.state.kind === "lost", s.state().sent);
+  check("a turn refused with outcome not-executed leaves nothing in sent", notRun instanceof CallRefused && byLabel("never queued") === undefined, s.state().sent);
+  check("a command whose call failed with no outcome is taken as unknown: lost, kept", plain instanceof Error && byLabel("review")?.kind === "command" && byLabel("review")?.state.kind === "lost", s.state().sent);
+  check("an item of unknown effect is never sent again by the session", seat.calls.filter((c) => c.command === "turn").length === 3, seat.calls.map((c) => c.command));
+
+  seat.answers.set("turn", () => ({}));
+  const noId = await outcomeOf(() => s.turn("no id came back"));
+  check("a reply that names no id rejects with an Error that says so, not a TypeError, and the turn shows as lost",
+    noId instanceof Error && !(noId instanceof TypeError) && /named no item id/.test(noId.message) && byLabel("no id came back")?.state.kind === "lost", { noId: String(noId), sent: s.state().sent });
+  seat.answers.set("turn", () => null);
+  const nullData = await outcomeOf(() => s.turn("null came back"));
+  check("a reply with no data at all does the same", nullData instanceof Error && !(nullData instanceof TypeError) && byLabel("null came back")?.state.kind === "lost", String(nullData));
+
+  const ID = "r".repeat(26);
+  seat.answers.set("turn", () => ({ id: ID }));
+  const first = await s.turn("first");
+  seat.answers.set("command-state", () => ({ state: { kind: "started", at: ts } }));
+  await s.follow(ID);
+  const repeat = await outcomeOf(() => s.turn("second, same id"));
+  check("a reply naming an id an earlier item has does not resolve with the earlier item", repeat instanceof Error && /already has/.test((repeat as Error).message), repeat);
+  check("...the earlier item keeps its label and state, and the new turn shows as lost",
+    first.id === ID && s.state().sent.find((i) => i.id === ID)?.label === "first" && s.state().sent.find((i) => i.id === ID)?.state.kind === "started" && byLabel("second, same id")?.state.kind === "lost", s.state().sent);
+  s.close();
+}
+
 // ── a seat that serves no endpoint ──
 {
   const seat = new FakeSeat();
