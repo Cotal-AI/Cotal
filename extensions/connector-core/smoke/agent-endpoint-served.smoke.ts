@@ -111,7 +111,7 @@ console.log("\nopenAgentEndpoint shows it and follows the dispatcher");
   await plainEnd.close();
   const authed: PresenceAgentEndpoint[] = [];
   const authedEnd = await openAgentEndpoint({ ...fakeEp, setAgentEndpointPresence: async (v: PresenceAgentEndpoint) => void authed.push(v) } as never, { warn: () => {}, authed: true });
-  check("an authenticated seat shows sent true", same(authed, [{ ...served(false, false, false, false), sent: true }]), authed);
+  check("an authenticated seat shows sent true, and steer false with no steer dispatcher", same(authed, [{ ...served(false, false, false, false), sent: true, steer: false }]), authed);
   await authedEnd.close();
 }
 
