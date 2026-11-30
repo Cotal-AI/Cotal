@@ -10,12 +10,16 @@ import { clearManagerArtifacts, stopManager } from "../lib/manager-proc.js";
 import type { NatsServer } from "../lib/nats-bin.js";
 import { cotalPath, cotalRoot } from "../lib/paths.js";
 import { restoreInterruptNotice, type PreparedRestore } from "../lib/restore.js";
-import { recordTelemetryFailure } from "../telemetry.js";
+import { recordTelemetryError, recordTelemetryFailure } from "../telemetry.js";
 import { c, stderrLine } from "../ui.js";
 import { failedListeners, listenerExitRemedy } from "./up-detach.js";
 import { machineHomeRoot } from "./up-args.js";
 
 type StopSignal = "SIGINT" | "SIGTERM";
+
+export function recordForegroundUpStop(signal: StopSignal): void {
+  recordTelemetryError(`foreground up ended after ${signal}`);
+}
 
 type ForegroundLaunch = {
   child: ChildProcess;
@@ -101,7 +105,10 @@ export function holdForegroundListener(launch: ForegroundLaunch) {
       }
       if (launchStoppedListener) return;
       if (stopSignal) {
-        if (activationFinished) process.exit(stopSignal === "SIGTERM" ? 143 : 130);
+        if (activationFinished) {
+          recordForegroundUpStop(stopSignal);
+          process.exit(stopSignal === "SIGTERM" ? 143 : 130);
+        }
       } else if (code === 0 || stoppedByDown) {
         // External `down` owns its own registry cleanup. Startup reports an early exit itself.
         if (listenerReady && activationFinished) process.exit(0);
