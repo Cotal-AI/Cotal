@@ -52,7 +52,8 @@ const unconfirmed = () => new CommandFailure("refused", "LIFECYCLE_BLOCKED", "Th
  * generation, so this is not a fresh native read each time. Only a completed callback that reports
  * owned lets the probes run. Missing, unknown, not-owned or a failed callback reject, so the
  * Manager answers `unavailable`/`not-executed` instead of an empty list that would read as "no
- * apps". That answer means the callback completed with a negative result. A callback still running
+ * apps". An owned computer with no agent apps does answer an empty list. The refusal means the
+ * callback completed with a negative result. A callback still running
  * when the Manager's own 60 s parent bound expires (the native check may take up to 65 s) reaches
  * the caller as an `unknown` outcome instead. If that late callback then reports owned while the
  * Manager child is still alive, the read-only probes still run and their answer is dropped; if the
