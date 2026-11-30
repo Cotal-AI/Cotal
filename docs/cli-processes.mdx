@@ -623,13 +623,24 @@ If the updater cannot reconcile or restore a complete generation, automatic upda
 and status names the installed version and `cotal update --self` as the repair command.
 Use `cotal update --auto off` to disable automatic installation while keeping CLI notices.
 
-The closed local `logout` request takes the selected provider's `idp` URL. It uses the same
-session revocation and cached sign-in cleanup as `cotal logout`, in the daemon's login directory.
-An active browser sign-in refuses the request. An unconfirmed provider response keeps the local
-login and reports an unknown outcome. Local cleanup failures report partial progress.
-Signing out does not stop existing hosted Managers or machine-service connections.
-The desktop's confirmed disconnect action uses `service-disconnect` for each named space.
-It reports incomplete outcomes per space and does not claim credential erasure or remote revocation.
+The closed local `logout` request takes the selected provider's `idp` URL and optional `local`,
+`stopAgents`, `fixPermissions`, and `localOnly` booleans. It checks running agents for that
+account's spaces (refusing with `AGENTS_RUNNING` unless `stopAgents` is true), disconnects each of
+the account's spaces on this computer while still signed in (stopping before session revocation if
+a disconnect cannot finish), and then runs the same session revocation and cached sign-in cleanup as
+`cotal logout` in the daemon's login directory (`local: true` skips provider revocation and remote
+Manager deregistration). Over the desktop bridge, `logout` also disconnects this computer's spaces
+and clears login in-process when the background service is stopped, without starting the service or
+clearing its stopped marker. On Linux and macOS, when local permissions prevent reading sign-in or
+space state, `fixPermissions: true` restores only the current user's own access bits on that single
+unreadable entry inside `COTAL_HOME` without following symlinks before signing out once (or leaves
+everything unchanged if the state changed in between). On Windows, where POSIX owner mode bits do
+not control access, `fixPermissions` makes no changes and the desktop app offers `localOnly: true`
+instead; when local records are damaged (or unreadable on Windows), `localOnly: true` clears this
+computer's saved sign-in after confirmation without moving files or contacting the provider. An active browser sign-in refuses the request. An unconfirmed provider
+response keeps the local login and reports an unknown outcome. Local cleanup failures report
+partial progress. The desktop's separate disconnect action uses `service-disconnect` for each
+named space and reports incomplete outcomes per space without signing out.
 
 ```bash
 cotal daemon setup [--cloud | --idp <auth URL or name>] [--no-browser] [--client-id <id>] [--daemon-home <dir>] [--json|--plain]
@@ -668,7 +679,9 @@ On Windows, `cotal daemon stop --json` reports four scheduled-task failures unde
 
 `error.cause.detail.autostart` is `on` or `off` when the scheduler reports that state. It is `unknown` if the disable command failed or the task was absent at the relevant read.
 
-The app uses the same two actions through `cotal daemon desktop`, one request each way. `{"op":"stop"}` stops when no agent is running. While agents are running, or a Manager is still starting, it changes nothing and answers `{"state":"needs-confirm","agents":[...]}`. Stopping them takes `{"op":"stop","confirm":true,"agents":[...]}` with that same list. A list that changes under the stop answers `needs-confirm` again. `{"op":"start"}` turns automatic start back on and starts the service. Neither request removes the installation. After a person's stop, the window shows **Start**. There is no Stop button in the window.
+The app uses the same two actions through `cotal daemon desktop`, one request each way. `{"op":"stop"}` stops when no agent is running. While agents are running, or a Manager is still starting, it changes nothing and answers `{"state":"needs-confirm","agents":[...],"lines":[...]}`. `agents` are the names the window shows. Each line has a stable `id`, that name, and `agent` or `host`. A starting agent host is `<name>'s agent host` when that space's name is recorded, or `<space>'s agent host` when it is not. Stopping them takes `{"op":"stop","confirm":true,"agents":[...]}` with those same ids, in that order. A list that changes under the stop answers `needs-confirm` again. `{"op":"start"}` turns automatic start back on, starts the service, and clears a stop you made. Neither request removes the installation. Choose **Stop** on the background service row in Settings, next to Restart and Remove, or **Stop background service** from the tray. **Start** is on that same row after you stop it. The window shows **Start service** outside that row.
+
+On Linux, the same desktop request also reads, restarts and removes the recorded service. `{"op":"service"}` for this command-line install, while the service is stopped and no agent is running, reports that stopped service, its version, kind `cli`, `identityKnown` true, and an empty agent list. When the installation cannot be read, `identityKnown` is false. `{"op":"restart"}` with no agents listed is one native restart. Automatic start stays on, a stop you made is cleared once that restart is confirmed, and the unit and the receipt stay. A restart that does not finish leaves that stop in place and does not write one. While an agent is running, or a Manager is still starting, restart changes nothing and answers `needs-confirm` with the names and the ids. A starting agent host is `<name>'s agent host` for the space's recorded name, or `<space>'s agent host` when that name is not recorded. Confirming those same ids, in that order, restarts. Two lines can share a name. The ids do not. If that list is empty by the time you confirm, the answer is `needs-confirm` with an empty list, and a following `{"op":"restart"}` with no agent list restarts. If the restart does not finish and automatic start is still on, the reply says so and the native code is `RESTART_FAILED`. If automatic start is off, the reply says so and the native code is `RESTART_STOPPED`. On Linux, a restart still inside that unit's stop and start says "The background service is still restarting." The native code is `LIFECYCLE_BLOCKED`. A detached `node -e` helper keeps the repair lock, replacing its record by rename, until systemd leaves activating or deactivating, for at most 160 seconds. The restart command waits for the unit's stop timeout plus its start timeout plus 5 seconds. macOS has no still-restarting path. While another process holds the repair lock, the read says "The background service is busy." and Check again stays Check again. Restart does nothing while an agent app change is in progress, and the reply code is `LIFECYCLE_BLOCKED`. An installation that cannot be read answers "We couldn't tell what set it up." with `IDENTITY_UNREADABLE`. `{"op":"remove-service","confirm":true,"agents":[]}` removes the unit, the receipt, and the local service records when no agent is running. It does not deregister this computer in Cotal Cloud. A different agent list answers `needs-confirm` and leaves the unit, the receipt and those records in place. A remove that does not finish keeps them, and the native code is `REMOVE_FAILED`.
 
 On Linux, daemon installation and setup require a systemd host and `systemctl` on PATH.
 A default install, with no `--daemon-home`, refuses before it writes a unit, task or receipt when
@@ -1474,6 +1487,8 @@ unknown outcome and retains the source and receipt for inspection and retry. A c
 during shutdown is rechecked within that bound, never counted as endpoint absence.
 Native stop can also close the pinned connection before its reply. That transport loss still
 requires confirmation that the original process is gone and the endpoint no longer answers.
+On Linux, uninstall retries once if the recorded daemon's socket is busy before shutdown starts.
+It checks the new connection against the same daemon lifetime and never retries a shutdown request.
 When the daemon is not running, uninstall takes its lifetime exclusion before native removal and
 confirms endpoint absence under that exclusion before deleting the source and receipt. A live
 recorded process without a verified answering endpoint remains an uncertain outcome.

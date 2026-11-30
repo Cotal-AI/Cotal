@@ -69,11 +69,15 @@ async function watchSession(args: ParsedArgs, resolved: { space?: string }): Pro
   recordOperationSpace(connection.space);
   if (filter === "dms" && (connection.bearer || connection.creds)) throw new CommandFailure("refused", "UNSUPPORTED", "this observer is narrowed to channel traffic in authenticated spaces; no broader credential or private conversation was substituted");
   const user = connection.bearer ? values.json ? await userViewAuth(connection, "admin") : await userViewAuthOrExit(connection, "admin") : undefined;
-  const ep = openObserver({ space: connection.space, server: connection.server, name: "watch", auth: user ? { user } : { creds: connection.creds } });
+  let opened = false;
+  const ep = openObserver({
+    space: connection.space, server: connection.server, name: "watch", auth: user ? { user } : { creds: connection.creds },
+    onConnection: () => { opened = true; },
+  });
   const tapSubject = connection.creds || user ? chatWildcard(connection.space) : undefined;
   if (values.json || !interactive) {
     const { runWatchStream } = await import("../watch-json.js");
-    return runWatchStream(ep, connection.space, tapSubject, filter, values.json ? "json" : "plain");
+    return runWatchStream(ep, connection.space, tapSubject, filter, values.json ? "json" : "plain", () => opened);
   }
   const forced = process.env.FORCE_COLOR;
   if (!colorEnabled()) process.env.FORCE_COLOR = "0";

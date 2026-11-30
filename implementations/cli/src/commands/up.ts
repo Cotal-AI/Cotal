@@ -203,8 +203,7 @@ import {
   seedPersonaAfterUp,
   belowPresenceSafeBroker,
 } from "./up-detach.js";
-import { recordTelemetryError } from "../telemetry.js";
-import { holdForegroundListener } from "./up-foreground-listener.js";
+import { holdForegroundListener, recordForegroundUpStop } from "./up-foreground-listener.js";
 import { createUpControlDirectory, removeEmptyRecords, withUpProjectTrust } from "./up-project-trust.js";
 import { controllerStackNative, manifestFileRefusal, upManifest } from "./up-manifest.js";
 import {
@@ -343,8 +342,8 @@ export async function holdForegroundStack(root: string, space: string, start?: (
   claimForegroundHold(root);
   try {
     await holdStack(root, space, start, releaseRestoreNotice);
-    if (process.exitCode === 130) recordTelemetryError("foreground up ended after SIGINT");
-    if (process.exitCode === 143) recordTelemetryError("foreground up ended after SIGTERM");
+    if (process.exitCode === 130) recordForegroundUpStop("SIGINT");
+    if (process.exitCode === 143) recordForegroundUpStop("SIGTERM");
   } finally { releaseForegroundHold(root); }
 }
 

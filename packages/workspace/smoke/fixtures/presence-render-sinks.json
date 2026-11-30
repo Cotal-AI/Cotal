@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1212,
+    "total": 1213,
     "honest-text": 77,
     "presence-only-glyph/count": 143,
     "command-ack": 24,
-    "non-render/control": 968
+    "non-render/control": 969
   },
   "classRationales": {
     "non-render/control": "This candidate handles presence state without making a human work-progress claim. Status tokens, routing, component inputs and presentation metadata are control data; exceptions that report a different kind of status carry an entry-specific reason."
@@ -7580,6 +7580,13 @@
       "rationale": "The resumed update inherits its child process exit status, not an agent presence or activity state."
     },
     {
+      "path": "implementations/cli/src/lib/stream-setup-failure.ts",
+      "kind": "derived-output",
+      "anchor": "process.exit(status)",
+      "class": "non-render/control",
+      "rationale": "A JSON follow that failed during setup exits with its command status after writing its records, not an agent presence or activity state."
+    },
+    {
       "path": "implementations/cli/src/commands/update.ts",
       "kind": "derived-output",
       "anchor": "          const entry = rt.verifyGlobalEntry(root, version);\n          if (realpath",
@@ -7666,7 +7673,7 @@
     {
       "path": "implementations/cli/src/commands/update.ts",
       "kind": "derived-output",
-      "anchor": "f (!isAbsolute(root) || /[\\r\\n]/.test(root)) {\n    rt.err(c.red(`✗ ",
+      "anchor": "f (!isAbsolute(root) || /[\\r\\n]/.test(root)) {\n    recordTelemetryF",
       "class": "non-render/control",
       "rationale": "The regular expression rejects multi-line npm root output before mutation, not peer presence."
     },

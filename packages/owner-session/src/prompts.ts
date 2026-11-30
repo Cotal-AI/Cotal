@@ -150,16 +150,54 @@ export class PromptList {
   private readonly states = new Map<string, PromptState>();
   private list?: PromptsOutput;
   private failedRead?: string;
+  private generation = 0;
+  /** Per runtime a call found gone (`unavailable`), the generation that finding started: a list read
+   *  of that runtime sent before it is not taken, so a read already out when its process went cannot
+   *  bring its prompts back. A read sent after it is taken as usual, since presence may still show
+   *  the process and `unavailable` can be passing. */
+  private readonly retired = new Map<string, number>();
+
+  /** The runtime the prompts on hand belong to: the list's, else the one presence shows. */
+  private get current(): string | undefined {
+    return this.list?.runtime.id ?? this.shown?.runtime;
+  }
+
+  private holdsRead(runtime: string, ticket: number): boolean {
+    const gone = this.retired.get(runtime);
+    return gone === undefined || ticket >= gone;
+  }
+
+  /** Whether a reply from `runtime`, to a call sent at generation `ticket`, speaks for the prompts on
+   *  hand: it is the runtime they belong to, and no call found it gone after that call was sent. */
+  holds(runtime: string, ticket = this.generation): boolean {
+    return runtime === this.current && this.holdsRead(runtime, ticket);
+  }
 
   /** Record what presence shows now; undefined while the seat serves no prompts. A process that
    *  exits takes its prompts with it (SPEC 13.22): presence that shows no prompts, or another
    *  runtime, drops the list on hand, so no prompt of a process that is gone stays shown as open. */
   presence(cursor: PromptCursor | undefined): void {
     this.shown = cursor;
-    if (this.list && (!cursor || this.list.runtime.id !== cursor.runtime)) {
-      this.list = undefined;
-      this.states.clear();
-    }
+    if (this.list && (!cursor || this.list.runtime.id !== cursor.runtime)) this.drop();
+  }
+
+  /** A call to `runtime` answered `unavailable`: that process is gone and takes its prompts with it
+   *  (SPEC 13.22). Only that runtime's prompts go: a refusal from a process presence has already
+   *  replaced changes nothing the current one shows. A list read of that runtime already out when it
+   *  went is not taken when it lands. */
+  gone(runtime: string, why: string): void {
+    if (this.current !== runtime) return;
+    this.drop();
+    this.invalidate();
+    this.retired.delete(runtime);
+    this.retired.set(runtime, this.generation);
+    while (this.retired.size > RUNTIMES_KEPT_MAX) this.retired.delete(this.retired.keys().next().value!);
+    this.failedRead = why;
+  }
+
+  private drop(): void {
+    this.list = undefined;
+    this.states.clear();
   }
 
   /** The list must be read again. */
@@ -172,16 +210,33 @@ export class PromptList {
     return this.dirty ? this.failedRead : undefined;
   }
 
-  /** The list must be read again whatever presence shows, as after a reconnect (SPEC 13.22). */
+  /** The list must be read again whatever presence shows, as after a reconnect (SPEC 13.22). A read
+   *  already out when this is called answers for before it, so its reply does not make the list clean. */
   invalidate(): void {
     this.read = undefined;
+    this.generation++;
   }
 
-  /** Take a `prompts` reply. False when it was dropped: older than one taken for its runtime, or
-   *  from a runtime presence does not show now. A dropped reply leaves the list dirty and says why. */
-  take(reply: PromptsOutput): boolean {
-    if (this.shown && reply.runtime.id !== this.shown.runtime) {
+  /** What a read must hand back to {@link take}: the generation it started in. */
+  get ticket(): number {
+    return this.generation;
+  }
+
+  /** Take a `prompts` reply. False when it was dropped: older than one taken for its runtime, from a
+   *  runtime presence does not show now, or while presence shows no prompts at all. A dropped reply
+   *  leaves the list dirty and says why. `ticket` is {@link ticket} when the read started: a reply to
+   *  a read that an invalidation overtook is taken but leaves the list dirty, so it is read again. */
+  take(reply: PromptsOutput, ticket = this.generation): boolean {
+    if (!this.shown) {
+      this.failedRead = "the agent answered while presence shows it serves no prompts";
+      return false;
+    }
+    if (reply.runtime.id !== this.shown.runtime) {
       this.failedRead = "the agent answered from a runtime presence does not show now";
+      return false;
+    }
+    if (!this.holdsRead(reply.runtime.id, ticket)) {
+      this.failedRead = "the agent answered for a process that a call found gone after this read was sent";
       return false;
     }
     const top = this.highest.get(reply.runtime.id);
@@ -191,7 +246,7 @@ export class PromptList {
     }
     this.highest.set(reply.runtime.id, reply.seq);
     boundRuntimes(this.highest);
-    this.read = { runtime: reply.runtime.id, seq: reply.seq };
+    if (ticket === this.generation) this.read = { runtime: reply.runtime.id, seq: reply.seq };
     this.failedRead = undefined;
     // States are kept for the prompts this list names. A prompt the list does not name has left the
     // seat's lists, and its state is not needed to rank a later snapshot of it.
@@ -208,10 +263,11 @@ export class PromptList {
   }
 
   /** Take a state from any other reply about one prompt: `prompt`, `prompt-answer`, or the details
-   *  of a `conflict` or `failed-precondition`. A value that is not a prompt state is dropped. Returns
-   *  the state kept. */
-  observe(id: string, state: unknown): PromptState | undefined {
-    if (promptStateDefect(state) !== undefined) return this.states.get(id);
+   *  of a `conflict` or `failed-precondition`, from the process at `runtime`. A value that is not a
+   *  prompt state, or a state from a runtime other than the one whose prompts are on hand, is dropped.
+   *  Returns the state kept for the prompt, the most advanced one seen (SPEC 13.22). */
+  observe(id: string, state: unknown, runtime?: string, ticket?: number): PromptState | undefined {
+    if (promptStateDefect(state) !== undefined || (runtime !== undefined && !this.holds(runtime, ticket))) return this.states.get(id);
     const kept = laterState(this.states.get(id), state as PromptState);
     this.states.set(id, kept);
     return kept;

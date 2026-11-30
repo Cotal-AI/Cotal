@@ -36,6 +36,7 @@ import { join } from "node:path";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import type { EpCaller } from "@cotal-ai/core";
+import { openTelemetryIntake } from "./_telemetry-intake.js";
 // The manager is the FIXTURE, reached by source path rather than as a dependency: `implementations/*`
 // never depend on each other, and a smoke must not be the thing that creates one. It is here because
 // only a real registration can produce the state under test, and `packages/workspace/smoke/pid.smoke.ts`
@@ -53,7 +54,7 @@ const { Manager } = await import("../../manager/src/manager.js");
 const { managerRailGone, pinnedLivenessProbe, scatterResolveCommands } = await import("../../../packages/workspace/dist/control/index.js");
 const { pickFreePort } = await import("../../../packages/core/smoke/_free-port.js");
 
-const EXPECTED_CELLS = 36; // Includes three second-freeze checks and three stopped-broker deregistration checks.
+const EXPECTED_CELLS = 38;
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let pass = 0, fail = 0;
@@ -331,6 +332,26 @@ try {
       report.error?.code === "TARGET_UNAVAILABLE" && report.error.cause?.code === "failed-precondition" &&
       /registry.*unreadable.*timeout/.test(report.error.message ?? ""), { exit: timeout.status, code: report?.error?.code });
   }
+  const intake = await openTelemetryIntake();
+  try {
+    const trace = join(dir, "ps-frozen-instance"), key = `svc.manager.${IID_LIVE}.spec`;
+    const timedOut = await cli(["ps", "--space", SPACE, "--server", SERVERS, "--json"], {
+      SMOKE_FREEZE_TRACE: trace, SMOKE_FREEZE_SUBJECT: `$JS.API.STREAM.MSG.GET.KV_${bucket}`,
+      SMOKE_FREEZE_FIELD: "last_by_subj", SMOKE_FREEZE_FILTER: `$KV.${bucket}.${key}`,
+      DO_NOT_TRACK: "0", COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url,
+    }, fault);
+    const report = JSON.parse(timedOut.stdout);
+    check("a timed-out second freeze leader read names the affected registry key locally",
+      timedOut.status === 2 && report.outcome === "refused" && report.target?.space === SPACE && report.result === null &&
+      report.error?.code === "TARGET_UNAVAILABLE" && report.error?.cause?.code === "failed-precondition" &&
+      report.error?.message?.includes(key) && readFileSync(trace, "utf8") === "forwarded\nunanswered\n", { status: timedOut.status, code: report.error?.code });
+    const events = intake.received.filter(event => event.event === "command"), [event] = events;
+    const privateFree = !JSON.stringify(event ?? {}).includes(IID_LIVE);
+    check("a roster registry timeout sends a fixed diagnostic without the Manager instance id",
+      events.length === 1 && event?.command === "ps" && event.exitCode === 2 && event.outcome === "refused" &&
+      event.errorCode === "TARGET_UNAVAILABLE" && event.errorMessage === "the Manager registry read timed out" &&
+      event.errorStack === null && privateFree, { count: events.length, code: event?.errorCode, privateFree });
+  } finally { await new Promise<void>(resolve => intake.server.close(() => resolve())); }
   const slotRead = await cli(["ps", "--slots", "--space", SPACE, "--server", SERVERS, "--json"]);
   const slotReport = JSON.parse(slotRead.stdout);
   // All fixture arguments are single shell words after substituting the answering instance ID.

@@ -489,9 +489,9 @@ function catalogCredentialPath(path: string): string {
  *  sentinel files before removing the registrations, so a crash between the two steps does not
  *  leave a credential without a registration that names it. A file that cannot be deleted is
  *  returned for the caller to report, and its registration is still removed. Manual and local entries stay. */
-export function removeCatalogAccount(ownerKey: string): { removed: string[]; credentialsKept: KeptCatalogCredential[] } {
-  const entries = loadMeshes();
-  const owned = entries.filter((m) => m.origin === "catalog" && m.catalogOwner === ownerKey);
+export function removeCatalogAccount(ownerKey: string, options?: { readonly readableOnly?: boolean; readonly spaces?: ReadonlySet<string> }): { removed: string[]; credentialsKept: KeptCatalogCredential[] } {
+  const entries = options?.readableOnly ? readMeshRegistry().entries : loadMeshes();
+  const owned = entries.filter((m) => m.origin === "catalog" && m.catalogOwner === ownerKey && (!options?.spaces || options.spaces.has(m.space)));
   const removing = new Set(owned);
   const retainedPaths = new Set(entries.flatMap((m) => {
     const path = m.userAuth?.sentinelCredsPath;

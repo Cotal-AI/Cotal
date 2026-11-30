@@ -8,6 +8,7 @@ import { isCredentialTransportUrl } from "@cotal-ai/core/loopback";
 import { writePrivateRecord } from "@cotal-ai/core/secret-fs";
 import { assertLifecycleToken } from "@cotal-ai/core/subjects";
 import type { AgentAuthHealth } from "@cotal-ai/workspace";
+import { CONVERSATION_RESUME_PREFIX, conversationDeviceKeyPath, conversationResumeToken } from "@cotal-ai/workspace/conversation-resume";
 import { probeLiveness } from "@cotal-ai/workspace/liveness";
 import { exchangeRateLimit, readAuthResponseJson } from "./response-json.js";
 import { loadAuthServiceInfo } from "./store-file.js";
@@ -66,8 +67,7 @@ async function runAgentBearer(args: ParsedArgs): Promise<void> {
     } catch (e) {
       throw new Error(`agent-bearer: can't read the actor token file at ${tokenFile} (${e instanceof Error ? e.message : String(e)}) - respawn this agent to re-provision it`);
     }
-    if (actorToken.startsWith("cotal-conversation-resume-v1:")) {
-      const { CONVERSATION_RESUME_PREFIX, conversationDeviceKeyPath, conversationResumeToken } = await import("@cotal-ai/workspace/conversation-resume");
+    if (actorToken.startsWith(CONVERSATION_RESUME_PREFIX)) {
       try { actorToken = conversationResumeToken(JSON.parse(actorToken.slice(CONVERSATION_RESUME_PREFIX.length))); }
       catch { throw new Error(`The conversation proof could not be used with the device key at ${JSON.stringify(conversationDeviceKeyPath())}. Reconnect with \`cotal_connect\`.`); }
     }
