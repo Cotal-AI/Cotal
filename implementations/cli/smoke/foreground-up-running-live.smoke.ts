@@ -6,7 +6,9 @@
  * starts no agents, and retains the sandbox and logs.
  * Run: pnpm smoke:foreground-up-running:live */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -14,7 +16,8 @@ import { dialerFor, drainAndClose, membershipStoreDefinition } from "@cotal-ai/c
 import { StorageType } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import { foregroundCliProbe } from "./_foreground-cli-probe.js";
-import { assertSmokeSandboxDown, emitSentinel, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
+import { openTelemetryIntake } from "./_telemetry-intake.js";
+import { assertSmokeSandboxDown, emitSentinel, freePort, killAndAwaitExit, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 
 const wt = resolve(import.meta.dirname, "../../..");
 const cliEntry = join(wt, "bin/cotal.ts");
@@ -130,5 +133,51 @@ try {
   }
 }
 assert.equal(await portOpen(port), false, "cleanup stopped the broker"); passed++;
+
+if (process.platform !== "win32") {
+  const intake = await openTelemetryIntake();
+  try {
+    for (const [signal, exit] of [["SIGTERM", 143], ["SIGINT", 130], ["SIGHUP", 129]] as const) {
+      const project = mkdtempSync(join(base, "signal-root-"));
+      const scope = recordSmokeSandbox({ root: project, cotalHome: env.COTAL_HOME, xdgConfigHome: env.XDG_CONFIG_HOME });
+      const selected = `foreground-private-${signal.toLowerCase()}`, listener = await freePort();
+      const broker = `nats://127.0.0.1:${listener}`;
+      const privateEnv = { ...env, DO_NOT_TRACK: "1" };
+      const prepared = await foregroundCliProbe(cliEntry, tsx, project, privateEnv, ["space", "create", selected, "--root", project]);
+      assert.equal(prepared.code, 0, "the signal fixture prepared its own project");
+      const offset = intake.received.length;
+      const child = spawn(process.execPath, ["--import", tsx, cliEntry, "up", "--foreground", "--open", "--no-manager", "--server", broker], {
+        cwd: project, env: { ...privateEnv, DO_NOT_TRACK: "0", COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url },
+        stdio: ["ignore", "pipe", "ignore"], timeout: 45_000,
+      });
+      let stdout = "", signalled = false;
+      child.stdout.setEncoding("utf8").on("data", chunk => {
+        stdout += chunk;
+        if (!signalled && stdout.includes("Controller stack started") && stdout.includes("cotal down") && existsSync(join(project, ".cotal", "stack-foreground.hold"))) {
+          signalled = child.kill(signal);
+        }
+      });
+      try {
+        const result = await once(child, "close");
+        assert(signalled, `${signal} was sent after foreground startup completed`);
+        assert.deepEqual(result, [exit, null], `${signal} preserves the handled exit status`);
+        assert.equal(await portOpen(listener), signal === "SIGHUP", "only hangup leaves the stack listening");
+        const events = intake.received.slice(offset).filter(event => event.event === "command");
+        assert.equal(events.length, 1, "there is one foreground up event");
+        const [event] = events;
+        assert(event?.command === "up" && event.outcome === "error" && event.exitCode === exit && event.errorCode === null &&
+          event.errorMessage === `foreground up ended after ${signal}` && event.errorStack === null, `${signal} records only its fixed diagnostic`);
+        assert(!JSON.stringify(event).includes(selected) && !JSON.stringify(event).includes(project) && !JSON.stringify(event).includes(broker), "target and recovery details stay local");
+        console.log(`PASS foreground up telemetry after ${signal}`); passed++;
+      } finally {
+        await killAndAwaitExit(child);
+        if (await portOpen(listener)) {
+          assertSmokeSandboxDown(scope, ["down", "--yes"], { cwd: project, env: privateEnv });
+          await foregroundCliProbe(cliEntry, tsx, project, privateEnv, ["down", "--yes"]);
+        }
+      }
+    }
+  } finally { await new Promise<void>(resolve => intake.server.close(() => resolve())); }
+}
 console.log(`foreground-up-running: ${passed} passed, 0 failed`);
 emitSentinel({ cells: passed, passed, failed: 0 });
