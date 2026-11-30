@@ -30,6 +30,7 @@ on:
       - 'bin/daemon/**'
       - 'bin/smoke/daemon-install-*.smoke.*'
       - 'bin/smoke/daemon-desktop-agent-apps*.smoke.*'
+      - 'bin/smoke/agent-app-operations.test.ts'
       - 'bin/smoke/fixtures/daemon-agent-apps-windows.preload.mjs'
       - 'packages/seat/**'
       - 'packages/workspace/native/**'
