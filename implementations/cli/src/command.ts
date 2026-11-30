@@ -958,6 +958,7 @@ function canonicalSubcommand(cmd: Command, parsed: ParsedArgs, json: boolean, pl
     if (!sub) {
       // History also accepts a channel as its first positional.
       if (index === 0 && cmd.name === "history") break;
+      recordTelemetryError("unknown subcommand");
       const message = unknownSubcommandMessage([cmd.name, ...positionals.slice(0, index)].join(" "), surface, word);
       if (index === 0) usageExit(message, cmd, json, plain);
       failureExit(cmd, new CommandFailure("refused", "USAGE_INVALID", message), json, plain, undefined, parsed.raw);
