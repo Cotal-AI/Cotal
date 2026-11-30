@@ -442,6 +442,67 @@ for (const [code, button] of [["MOVE_DESTINATION_EXISTS", "Open Cotal from Appli
     }
   } finally { a.dom.window.close(); }
 });
+// A move that fails with no step this window can take never leaves the banner on a bare version line: the
+// refusal's sentence stays there while the move is still required, and the next completed check offers the
+// move again.
+for (const code of ["MOVE_NOT_PERMITTED", "MOVE_OPEN_FAILED"] as const) test(`after a banner move fails with ${code}, the banner keeps the reason until the next check offers Move again`, async () => {
+  const a = await app({ installed: true, connected: true, platform: "darwin", autoUpdates: false, appUpdate: { phase: "available", version: "0.165.0", moveRequired: true }, moveFails: `${code}: native sentence` });
+  try {
+    await a.click("update-move");
+    assert.equal(a.node("update-move").hidden, true, "no button that cannot work");
+    assert.equal(a.node("update-banner").hidden, false);
+    assert.equal(a.node("update-banner-copy").textContent, `Cotal 0.165.0 is available. ${refusalView(code).description}`, "the reason stays on the banner");
+    a.options.moveFails = undefined;
+    await a.emit("desktop-open-settings");
+    await a.click("check-updates");
+    assert.equal(a.node("move-update").hidden, false, "a completed check offers the move again");
+    assert.equal(a.node("move-update").textContent, "Move to Applications");
+  } finally { a.dom.window.close(); }
+});
+test("a move that answers MOVE_NOT_NEEDED keeps one Check again button, which checks for the update again", async () => {
+  const a = await app({ installed: true, connected: true, platform: "darwin", autoUpdates: false, appUpdate: { phase: "available", version: "0.165.0", moveRequired: true }, moveFails: "MOVE_NOT_NEEDED: native sentence" });
+  try {
+    await a.click("update-move");
+    assert.equal(a.node("update-move").hidden, false, "one step that can work");
+    assert.equal(a.node("update-move").textContent, "Check again");
+    assert.equal(a.node("update-banner-copy").textContent, `Cotal 0.165.0 is available. ${refusalView("MOVE_NOT_NEEDED").description}`);
+    const checks = a.checkArgs.length;
+    a.options.appUpdate = { phase: "available", version: "0.165.0" } as AppUpdate;
+    await a.click("update-move");
+    assert.equal(a.checkArgs.length, checks + 1, "Check again runs one update check");
+    assert.equal(a.nativeCalls.filter(call => call === "move_to_applications").length, 1, "and no second move");
+    assert.equal(a.node("update-move").hidden, true, "the copy no longer needs moving");
+  } finally { a.dom.window.close(); }
+});
+// A copy that twice could not be confirmed won't be fixed by moving it a third time: the second refusal names
+// a fresh download, and its one button opens the installer.
+test("a second MOVE_QUARANTINE_KEPT offers Download installer instead of another move", async () => {
+  const a = await app({ installed: true, connected: true, platform: "darwin", autoUpdates: false, appUpdate: { phase: "available", version: "0.165.0", moveRequired: true }, moveFails: "MOVE_QUARANTINE_KEPT: native sentence" });
+  try {
+    await a.click("update-move");
+    assert.equal(a.node("notice").textContent, refusalView("MOVE_QUARANTINE_KEPT").description);
+    assert.equal(a.node("update-move").textContent, "Move to Applications", "the first failure may be passing");
+    await a.click("update-move");
+    assert.equal(a.node("notice").textContent, refusalView("MOVE_QUARANTINE_REPEATED").description, "the second says what to do instead");
+    assert.equal(a.node("update-move").textContent, "Download installer");
+    const moves = a.nativeCalls.filter(call => call === "move_to_applications").length;
+    await a.click("update-move");
+    assert.equal(a.nativeCalls.filter(call => call === "move_to_applications").length, moves, "no third move");
+    assert.equal(a.urls.length, 1, "the installer opens");
+  } finally { a.dom.window.close(); }
+});
+test("in setup, a second MOVE_QUARANTINE_KEPT offers Download installer instead of another Try again", async () => {
+  const a = await app({ installed: false, installCode: "TRANSIENT_LOCATION", moveFails: "MOVE_QUARANTINE_KEPT: native sentence" });
+  try {
+    await a.click("login");
+    assert.equal(a.node("recover").dataset.action, "move");
+    await a.click("recover");
+    assert.equal(a.node("recover").dataset.action, "move", "the first failure may be passing");
+    await a.click("recover");
+    assert.equal(a.node("recover").dataset.action, "installer", "the second names a fresh download");
+    assert.equal(a.node("recover").textContent, "Download installer");
+  } finally { a.dom.window.close(); }
+});
 
 test("desktop updates wait while visible and use the manifest answer", async () => {
   const a = await app({ installed: true, connected: true, registryLatest: "0.166.0", appUpdate: { phase: "available", version: "0.165.0" } });

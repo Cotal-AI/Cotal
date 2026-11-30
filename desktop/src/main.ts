@@ -90,8 +90,22 @@ let acknowledgedCheck = false;
 let appApplyRunning = false;
 let appMoveRunning = false;
 /** After a move for an update fails, the one step Settings and the banner offer: Move again, Open the
- *  copy in Applications, or nothing when only the person or an administrator can fix it. */
-let moveNext: "move" | "open" | "none" = "move";
+ *  copy in Applications, Check again, Download installer, or nothing when only the person or an
+ *  administrator can fix it. Its reason stays on the banner while the move is still required, and the
+ *  next completed update check starts over at Move. */
+let moveNext: "move" | "open" | "refresh" | "installer" | "none" = "move";
+let moveReason = "";
+/** The last move refusal's code, so a second confirmation failure in a row gets its own step. */
+let lastMoveFailure: string | undefined;
+const MOVE_LABELS = { move: "Move to Applications", open: "Open Cotal from Applications", refresh: "Check again", installer: "Download installer", none: "" } as const;
+/** The code a failed move or open answered with, read before it becomes a view. */
+const movedCode = (error: unknown): string | undefined => /^([A-Z_]+):/.exec(error instanceof Error ? error.message : String(error))?.[1];
+/** A move or open from setup or Repair failed: its own screen, with a repeated confirmation failure named. */
+function setupMoveFailed(error: unknown): void {
+  const failure = moveFailure(error, lastMoveFailure);
+  lastMoveFailure = movedCode(error);
+  refusal(failure);
+}
 /** A Move to Applications started from the main-screen banner is still copying. */
 let bannerMoving = false;
 const busyCheckMessage = "Finish the current operation, then check for updates again.";
@@ -174,6 +188,8 @@ async function checkAppUpdates(manual = false): Promise<void> {
   let interval = APP_CHECK_RETRY;
   try {
     appUpdate = await invoke<AppUpdate>("app_update_check", { manual });
+    // A completed check starts the move over: whatever stopped the last one may be fixed now.
+    moveNext = "move"; moveReason = "";
     if (appUpdate.phase === "unconfigured") interval = 86_400_000;
     else if (["current", "available", "ready"].includes(appUpdate.phase)) interval = APP_CHECK_INTERVAL;
     if (appUpdate.phase === "current" && (appliedUpdate?.phase === "failed" || appliedUpdate?.target !== appVersion)) appliedUpdate = undefined;
@@ -303,9 +319,10 @@ function renderSettings(): void {
   const canRestart = !moveRequired && ["darwin", "win32"].includes(appPlatform) && appUpdate?.version && ["available", "ready", "failed"].includes(appUpdate.phase);
   el("restart-update").hidden = !canRestart;
   // Settings and the banner offer the same move step: Move to Applications, then Open Cotal from Applications once
-  // a copy is already there, and nothing when the refusal has no step this window can take.
+  // a copy is already there, Check again or Download installer when that is the step, and nothing when the refusal
+  // has no step this window can take. Its reason stays on the banner in every case.
   const moveShown = moveRequired && moveNext !== "none";
-  const moveLabel = moveNext === "open" ? "Open Cotal from Applications" : "Move to Applications";
+  const moveLabel = MOVE_LABELS[moveNext];
   el("move-update").hidden = !moveShown;
   text("move-update", moveLabel);
   // The banner offers the same action as Settings. Where the built-in updater runs (macOS and Windows) the
@@ -317,7 +334,7 @@ function renderSettings(): void {
   // says what Settings says and offers the installer Settings offers.
   const preparing = selfUpdating && appUpdate?.phase === "preparing";
   const bannerAction = moveRequired ? moveShown ? "move" : undefined : canRestart ? "restart" : selfUpdating && !preparing ? undefined : "download";
-  text("update-banner-copy", !latest ? "" : bannerMoving ? "Moving Cotal to Applications…" : preparing ? "The newest release is still being prepared." : selfUpdating && appUpdate?.phase === "downloading" ? `Cotal ${latest} is downloading.` : moveShown ? `Cotal ${latest} is available. ${moveNext === "open" ? "Open Cotal from Applications" : "Move Cotal to Applications"} to update it.` : `Cotal ${latest} is available.`);
+  text("update-banner-copy", !latest ? "" : bannerMoving ? "Moving Cotal to Applications…" : preparing ? "The newest release is still being prepared." : selfUpdating && appUpdate?.phase === "downloading" ? `Cotal ${latest} is downloading.` : moveRequired && moveReason ? `Cotal ${latest} is available. ${moveReason}` : moveShown ? `Cotal ${latest} is available. ${moveNext === "open" ? "Open Cotal from Applications" : "Move Cotal to Applications"} to update it.` : `Cotal ${latest} is available.`);
   el("update-restart").hidden = bannerAction !== "restart";
   el("update-move").hidden = bannerAction !== "move";
   text("update-move", moveLabel);
@@ -1010,7 +1027,7 @@ function repairFollowUp(next: RepairRowAction | "refresh"): void {
   if (next === "sign-in") { beginSignIn(); el<HTMLFormElement>("login-form").requestSubmit(); }
   else if (next === "update") { openSettings(); void settingsAction({ op: "update-check" }); }
   else if (next === "reinstall") void invoke("open_browser", { url: el<HTMLAnchorElement>("setup-installer").href }).catch(refusal);
-  else if (next === "move") void invoke("move_to_applications").catch(error => refusal(moveFailure(error)));
+  else if (next === "move") void invoke("move_to_applications").then(() => { lastMoveFailure = undefined; }, error => setupMoveFailed(error));
   else {
     // A problem the last status read raised is read again from scratch, as the Try again button does.
     if (statusProblem) clearDetails();
@@ -1477,9 +1494,9 @@ el("recover").addEventListener("click", () => {
     notice("");
   });
   // The space rides along so the copy reopened from Applications continues the setup the person chose.
-  else if (recovery === "move") void invoke("move_to_applications", { forSetup: selectedSpace() || undefined }).catch(error => refusal(moveFailure(error)));
+  else if (recovery === "move") void invoke("move_to_applications", { forSetup: selectedSpace() || undefined }).then(() => { lastMoveFailure = undefined; }, error => setupMoveFailed(error));
   // Opens the copy already in Applications and quits this one; that copy is never replaced.
-  else if (recovery === "open") void invoke("open_installed_app").catch(error => refusal(moveFailure(error)));
+  else if (recovery === "open") void invoke("open_installed_app").then(() => { lastMoveFailure = undefined; }, error => setupMoveFailed(error));
   else void action(async () => { if (!keepNotAnswering) clearDetails(); await refresh(); });
 });
 async function recheckServicePower(operation: "stop" | "start", review = stopReviewGeneration): Promise<void> {
@@ -1762,20 +1779,23 @@ async function settingsAction(body: Request): Promise<void> {
 }
 async function moveForUpdate(button: string): Promise<void> {
   if (el<HTMLButtonElement>(button).disabled || !appUpdate?.moveRequired) return;
+  if (moveNext === "refresh") { await manualUpdateCheck(); return; }
+  if (moveNext === "installer") { await openInstaller(); return; }
   const fromBanner = !settingsOpen;
   appMoveRunning = true;
   // Copying the whole app takes a while: the person sees it where they pressed the button.
   bannerMoving = fromBanner;
   text("settings-message", "Moving Cotal to Applications…");
   renderSettings();
-  try { await invoke(moveNext === "open" ? "open_installed_app" : "move_to_applications", moveNext === "open" ? {} : { forUpdate: true }); text("settings-message", ""); }
+  try { await invoke(moveNext === "open" ? "open_installed_app" : "move_to_applications", moveNext === "open" ? {} : { forUpdate: true }); text("settings-message", ""); lastMoveFailure = undefined; }
   catch (error) {
-    const failure = moveFailure(error);
+    const failure = moveFailure(error, lastMoveFailure);
     let message: string;
     if (failure instanceof DaemonRefusal) {
       const view = refusalView(failure.code);
-      moveNext = view.action === "open" ? "open" : view.action === "move" ? "move" : "none";
-      message = view.description;
+      lastMoveFailure = movedCode(error);
+      moveNext = view.action === "open" || view.action === "move" || view.action === "refresh" || view.action === "installer" ? view.action : "none";
+      message = moveReason = view.description;
     }
     else message = error instanceof Error ? error.message : String(error);
     text("settings-message", message);

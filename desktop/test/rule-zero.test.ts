@@ -82,4 +82,8 @@ test("rule 0: each move failure from the native command gets its own screen, nev
   }
   assert.equal(moveFailure("Cotal could not be copied."), "Cotal could not be copied.", "an uncoded error is left as it is");
   assert.equal(moveFailure("SOMETHING_ELSE: text"), "SOMETHING_ELSE: text", "only the move's own codes are read");
+  const repeated = moveFailure("MOVE_QUARANTINE_KEPT: again", "MOVE_QUARANTINE_KEPT");
+  assert.ok(repeated instanceof DaemonRefusal);
+  assert.equal(repeated.code, "MOVE_QUARANTINE_REPEATED", "a second confirmation failure in a row gets its own step");
+  assert.equal((moveFailure("MOVE_QUARANTINE_KEPT: once", "MOVE_COPY_FAILED") as DaemonRefusal).code, "MOVE_QUARANTINE_KEPT", "only a repeat of the same failure");
 });

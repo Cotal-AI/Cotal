@@ -30,6 +30,8 @@ export const REFUSAL_CODES: Readonly<Record<string, RuleZeroAction>> = {
   // opening it from here fails.
   TRANSIENT_LOCATION: "move", MOVE_COPY_FAILED: "move", MOVE_COPY_INCOMPLETE: "move", MOVE_INSTALLED_MISSING: "move", MOVE_QUARANTINE_KEPT: "move",
   MOVE_DESTINATION_EXISTS: "open", MOVE_REOPEN_FAILED: "open",
+  // A second confirmation failure in a row: moving this copy again won't help, a fresh download will.
+  MOVE_QUARANTINE_REPEATED: "installer",
   MOVE_NOT_PERMITTED: "none", MOVE_OPEN_FAILED: "none", MOVE_NOT_NEEDED: "refresh",
 };
 

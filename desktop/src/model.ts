@@ -427,10 +427,13 @@ export function connectionView(state: string): { title: string; description: str
 /** The codes `move_to_applications` refuses with, as `CODE: sentence`. */
 export const MOVE_FAILURES = ["MOVE_DESTINATION_EXISTS", "MOVE_NOT_PERMITTED", "MOVE_COPY_FAILED", "MOVE_COPY_INCOMPLETE", "MOVE_REOPEN_FAILED", "MOVE_NOT_NEEDED", "MOVE_INSTALLED_MISSING", "MOVE_OPEN_FAILED", "MOVE_QUARANTINE_KEPT"] as const;
 /** A move refusal becomes a coded DaemonRefusal, so it gets its own RefusalView rather than the generic retry. */
-export function moveFailure(error: unknown): unknown {
+export function moveFailure(error: unknown, previous?: string): unknown {
   const message = error instanceof Error ? error.message : String(error);
   const match = /^([A-Z_]+): (.*)$/s.exec(message);
-  return match && (MOVE_FAILURES as readonly string[]).includes(match[1]!) ? new DaemonRefusal(match[1]!, match[2]!, match[1]!) : error;
+  if (!match || !(MOVE_FAILURES as readonly string[]).includes(match[1]!)) return error;
+  // A second confirmation failure in a row is not passing: it gets its own step instead of the same move.
+  const code = match[1] === "MOVE_QUARANTINE_KEPT" && previous === "MOVE_QUARANTINE_KEPT" ? "MOVE_QUARANTINE_REPEATED" : match[1]!;
+  return new DaemonRefusal(code, match[2]!, code);
 }
 
 export interface RefusalView { title: string; description: string; action: "login" | "connect" | "apps" | "refresh" | "spaces" | "install" | "start" | "disk" | "repair" | "installer" | "move" | "open" | "none"; label: string }
@@ -458,6 +461,9 @@ export function refusalView(code: string, applications: readonly string[] = []):
     case "MOVE_COPY_INCOMPLETE": return { title: "Cotal couldn't finish moving", description: "A copy remains in Applications that may be incomplete. Remove it in Finder, then move Cotal again.", action: "move", label: "Move to Applications" };
     // The move removed the copy it had just made, so moving again starts clean.
     case "MOVE_QUARANTINE_KEPT": return { title: "Cotal could not finish moving", description: "The copy in Applications could not be confirmed as this app and opened from there, so Cotal removed it again. Nothing else was changed. Try the move again.", action: "move", label: "Try again" };
+    // The window's own name for a second MOVE_QUARANTINE_KEPT in a row: moving this copy again won't help,
+    // so the one step is a fresh copy from the installer.
+    case "MOVE_QUARANTINE_REPEATED": return { title: "Cotal could not finish moving", description: "This copy could not be confirmed as Cotal in Applications twice, so moving it again won't help. Download the installer and open Cotal from the new copy.", action: "installer", label: "Download installer" };
     case "MOVE_REOPEN_FAILED": return { title: "Open Cotal from Applications", description: "Cotal was copied to Applications but could not reopen by itself. Open it from Applications to continue.", action: "open", label: "Open Cotal from Applications" };
     case "MOVE_OPEN_FAILED": return { title: "Open Cotal from Applications", description: "Cotal is in Applications but could not be opened from here. Open it from Applications in Finder.", action: "none", label: "" };
     case "MOVE_INSTALLED_MISSING": return { title: "Cotal isn't in Applications", description: "There is no copy of Cotal in Applications to open. Move this copy there first.", action: "move", label: "Move to Applications" };

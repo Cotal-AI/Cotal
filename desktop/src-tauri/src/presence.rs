@@ -122,14 +122,15 @@ pub enum QuarantineError { Absent, Unverified, Other }
 /// The mark comes off only a copy that satisfies the running app's own designated signing requirement
 /// (`verify`), so bytes that changed between this app's launch and the copy never reach Applications
 /// unmarked: Gatekeeper would otherwise have assessed them on the next open. An unverified copy, or one
-/// whose mark can't be removed, is removed again, as a failed copy is, and the one step is to try the move
-/// again. If that removal fails too, the copy that remains is named. The attribute being absent already
-/// is not a failure.
+/// whose mark can't be removed, is removed again, as a failed copy is, and answers `MOVE_QUARANTINE_KEPT`.
+/// The window offers the move once more, and after a second such answer in a row it offers the installer
+/// instead, since a lasting cause won't pass by moving the same copy again. If that removal fails too, the
+/// copy that remains is named. The attribute being absent already is not a failure.
 pub fn clear_moved_quarantine(bundle: &Path, verify: impl FnOnce(&Path) -> Result<(), QuarantineError>, remove: impl FnOnce(&Path) -> Result<(), QuarantineError>) -> Result<(), String> {
     match verify(bundle).and_then(|()| remove(bundle)) {
         Ok(()) | Err(QuarantineError::Absent) => Ok(()),
         Err(_) => match std::fs::remove_dir_all(bundle) {
-            Ok(()) => Err("MOVE_QUARANTINE_KEPT: Cotal was copied, but the copy could not be confirmed and opened as this app, so it was removed again. Try again.".into()),
+            Ok(()) => Err("MOVE_QUARANTINE_KEPT: Cotal was copied, but the copy could not be confirmed and opened as this app, so it was removed again.".into()),
             Err(_) => Err("MOVE_COPY_INCOMPLETE: Cotal could not be moved. A copy remains in Applications; remove it in Finder before trying again.".into()),
         },
     }
@@ -162,7 +163,9 @@ pub fn same_signed_app(bundle: &Path) -> Result<(), QuarantineError> {
 
 /// Removes `com.apple.quarantine` from `bundle` itself, the folder the move just made. Its files are left
 /// as they are: macOS judges an app by the attribute on its bundle, which is what `xattr -d` on the
-/// bundle removes. `XATTR_NOFOLLOW` keeps it from following a symlink anywhere else.
+/// bundle removes. `XATTR_NOFOLLOW` keeps it from following a symlink anywhere else. Apple documents
+/// neither this attribute nor App Translocation, and `NSURL`'s quarantine key documents no removal either,
+/// so this rests on observed behaviour; the macOS reproduction step re-measures it on every run.
 #[cfg(target_os = "macos")]
 pub fn remove_quarantine(bundle: &Path) -> Result<(), QuarantineError> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};

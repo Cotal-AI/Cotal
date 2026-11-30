@@ -188,5 +188,40 @@ reopen approved 00c3
 # move's own reopen and Open Cotal from Applications must run from /Applications.
 reopen moved 0083 strip
 
+# A downloaded disk image: the .dmg file itself carries the download mark (written here by hand with the flag
+# a browser sets), the image is attached, and the app is copied with ditto straight from the mount, as Move
+# copies from a copy run off the image. Then the mark is removed from the bundle folder only, with xattr -d,
+# which is the same removal Move makes (this phase runs the notarized release, not this build's Move), and
+# the copy is reopened both ways. Every entry inside the copy keeps its mark.
+downloaded() {
+  echo "== variant downloaded (the .dmg itself marked 0083, copied from the mount, only the bundle folder's mark removed)"
+  local image="$work/downloaded/Cotal.dmg"
+  mkdir -p "$(dirname "$image")"
+  cp "$source_dmg" "$image"
+  xattr -w com.apple.quarantine "0083;$(printf '%x' "$(date +%s)");Safari;" "$image"
+  echo "quarantine on the image: $(xattr -p com.apple.quarantine "$image" 2>&1 || echo '(none)')"
+  attach "$image"
+  echo "mount: $(/sbin/mount | grep -F " on $mount " || echo '(not listed)')"
+  bounded 300 "ditto from the marked image" /usr/bin/ditto "$mount/Cotal.app" "$app"
+  created=1
+  detach
+  local entry
+  for entry in "$app" "$app/Contents" "$app/Contents/Info.plist" "$app/Contents/MacOS/cotal-desktop" "$app/Contents/Resources"; do
+    echo "after the copy, ${entry#$app}: $(xattr -p com.apple.quarantine "$entry" 2>&1 || echo '(none)')"
+  done
+  echo "entries in the copy carrying the mark: $(find "$app" -exec sh -c 'xattr -p com.apple.quarantine "$1" >/dev/null 2>&1 && echo x' _ {} \; | wc -l | tr -d ' ') of $(find "$app" | wc -l | tr -d ' ')"
+  xattr -d com.apple.quarantine "$app" 2>/dev/null || true
+  echo "quarantine on the moved bundle folder: $(xattr -p com.apple.quarantine "$app" 2>&1 || echo '(none)')"
+  observe downloaded "--relocated" product
+  [ -z "$opened" ] || kill $opened 2>/dev/null || true
+  opened=
+  sleep 2
+  observe downloaded-open-installed "" product
+  [ -z "$opened" ] || kill $opened 2>/dev/null || true
+  opened=
+  rm -rf "$app"; created=
+}
+downloaded
+
 echo "$checks checks, $failures failed"
 [ "$failures" -eq 0 ]
