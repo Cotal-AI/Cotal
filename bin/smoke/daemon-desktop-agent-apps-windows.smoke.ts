@@ -19,7 +19,10 @@ const root = mkdtempSync(join(realpathSync(tmpdir()), "cotal-agent-apps-"));
 const cli = fileURLToPath(new URL("../dist/cotal.js", import.meta.url));
 const preload = new URL("fixtures/daemon-agent-apps-windows.preload.mjs", import.meta.url).href;
 const privateOutput = "private_fixture_maker_output_493";
-const observeLate = process.argv.includes("--observe-late");
+// Some Windows hosts spend 17–18 seconds on each cold PowerShell invocation. The fixture
+// runs several sequentially, then probes the installed shim. Bound the fixture, not the maker.
+const operationWaitMs = 180_000;
+const fixtureWatchdogMs = 300_000;
 let checks = 0;
 const check = (condition: unknown, message: string) => { assert.ok(condition, message); checks++; };
 
@@ -55,7 +58,7 @@ function childFixture(mode: "desktop" | "desktop-agent-app-session") {
     },
   });
   const closed = once(child, "close");
-  const timer = setTimeout(() => child.kill(), observeLate ? 180_000 : 100_000);
+  const timer = setTimeout(() => child.kill(), fixtureWatchdogMs);
   let stderr = "";
   child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
   const calls = () => readFileSync(join(dir, "calls"), "utf8").trim().split("\n");
@@ -115,7 +118,7 @@ async function retainedInstall() {
     assert.equal(started.kind, "operation");
     check(started.state === "running", "the Windows retained operation starts asynchronously");
     const pollStarted = Date.now();
-    const deadline = pollStarted + 30_000;
+    const deadline = pollStarted + operationWaitMs;
     let result = started;
     async function poll() {
       await delay(300);
@@ -129,12 +132,6 @@ async function retainedInstall() {
     const calls = fx.calls().filter(step => ["read-path", "install-claude", "append-path"].includes(step));
     const detail = `${observed}; stages=${stages}; fixture calls=${calls.join(",")}`;
     console.log(`retained poll after ${Date.now() - pollStarted}ms: ${detail}`);
-    if (observeLate && result.state === "running") {
-      fx.report("at original deadline");
-      let late = result;
-      while (late.state === "running" && Date.now() < pollStarted + 75_000) late = await poll();
-      console.log(`retained late poll after ${Date.now() - pollStarted}ms: operation=${late.state}, app=${late.app.state}, version=${late.app.version ?? "missing"}; stages=${late.events.map(event => event.stage).join(",")}`);
-    }
     check(result.state === "succeeded", `Windows retained install expected succeeded: ${detail}`);
     check(result.app.state === "signed-out", `Windows retained install expected signed-out: ${detail}`);
     check(result.app.version === "9.8.7", `Windows retained install expected version 9.8.7: ${detail}`);
