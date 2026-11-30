@@ -21,12 +21,15 @@
  * holding the selected model's variants.
  */
 import type { SessionConfigOption } from "@agentclientprotocol/sdk";
-import type { AgentCatalog, ChannelRow, ManagerChoice, PersonaRow } from "./mesh.js";
+import { defaultManager, type AgentCatalog, type ChannelRow, type ManagerChoice, type PersonaRow } from "@cotal-ai/workspace/owner-session";
 
 /** The value of a model choice that leaves the model to the application. */
 export const DEFAULT_MODEL = "default";
 /** The value of a variant choice that leaves the variant to the model. */
 export const DEFAULT_VARIANT = "default";
+/** The reasoning option's id. Not `variant`: T3 Code reads an option of that id as OpenCode's own
+ *  and shows its value as "Unknown" until one is chosen. */
+export const REASONING = "reasoning";
 /** The value of a persona choice that uses the manager's default persona. */
 export const DEFAULT_PERSONA = "default";
 /** The value of a channel choice that subscribes the new seat to no extra channel. */
@@ -105,12 +108,9 @@ export function refusal(catalogs: readonly AgentCatalog[], agent: string): strin
   return seatRefusal(catalogs, agent) ?? (unread === undefined ? undefined : `the manager could not read ${agent}'s models: ${unread}`);
 }
 
-/** The manager a new session starts on: this machine's live one. Another computer's is never the
- *  default, since it cannot use this machine's folder; with none here, a thread starts only on a
- *  manager its Machine option names. */
-export function defaultManager(managers: readonly ManagerChoice[]): ManagerChoice | undefined {
-  return managers.find((m) => m.local && m.live);
-}
+/** The manager a new session starts on: this machine's live one. It lives with the transport, which
+ *  needs it to decide whether a listed manager runs here; the bridge's options use it too. */
+export { defaultManager };
 
 /** Why a thread with no manager chosen starts no agent. It never leaves the spawn unpinned, which
  *  would let the space's exchange pick any manager. `unreadable` is why this machine's identity could
@@ -200,7 +200,7 @@ export function applyOption(offer: Offer, selection: Selection, configId: string
       if (why) throw new Error(why);
       return parseModel(selection.model).agent === value ? selection : { ...selection, model: `${value}/${DEFAULT_MODEL}`, variant: DEFAULT_VARIANT };
     }
-    case "variant":
+    case REASONING:
       if (value !== DEFAULT_VARIANT && !variantsOf(offer, selection).includes(value))
         throw new Error(`the selected model has no variant "${value}"`);
       return { ...selection, variant: value };
@@ -322,7 +322,7 @@ export function configOptions(offer: Offer, selection: Selection): SessionConfig
   const someVariants = usable(offer.catalogs).some((c) => c.models.some((m) => offerable(m.variants)));
   if (someVariants && variants.length < MAX_CHOICES)
     options.push({
-      id: "variant",
+      id: REASONING,
       name: "Reasoning",
       category: "thought_level",
       type: "select",
@@ -356,7 +356,7 @@ export function configOptions(offer: Offer, selection: Selection): SessionConfig
       currentValue: selection.machine ?? NO_MACHINE,
       options: [
         ...(selection.machine === undefined ? [{ value: NO_MACHINE, name: "No machine chosen" }] : []),
-        ...offer.managers.map((m) => ({ value: m.instanceId, name: `${m.host ?? m.instanceId}${m.local ? " (this machine)" : ""}` })),
+        ...offer.managers.map((m) => ({ value: m.instanceId, name: m.local ? "This machine" : m.host ?? m.instanceId })),
       ],
     });
   return options;

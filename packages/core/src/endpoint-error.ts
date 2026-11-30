@@ -364,6 +364,28 @@ export function seatCapFrom(source: unknown): EpSeatCapDetail | undefined {
   return detailsOf(source)?.find((d): d is EpSeatCapDetail => d.kind === EP_SEAT_CAP);
 }
 
+/**
+ * `details[].kind` for a principal-route call refused before the publish because its request body
+ * is larger than the `max_payload` of the connection that would send it (SPEC 13.21). The refusal
+ * is `resource-exhausted`, `not-executed`: nothing was published and no reply read was opened.
+ */
+export const EP_REQUEST_SIZE = "ai.cotal.ep.request-size";
+
+/** The {@link EP_REQUEST_SIZE} payload: the call, the encoded request's bytes, and the sending
+ *  connection's `max_payload`. */
+export interface EpRequestSizeDetail extends EpErrorDetail {
+  kind: typeof EP_REQUEST_SIZE;
+  endpoint: string;
+  command: string;
+  bytes: number;
+  limit: number;
+}
+
+/** The request-size marker on a thrown envelope, an `EpError`, or a ControlReply-shaped object. */
+export function requestSizeFrom(source: unknown): EpRequestSizeDetail | undefined {
+  return detailsOf(source)?.find((d): d is EpRequestSizeDetail => d.kind === EP_REQUEST_SIZE);
+}
+
 /** Append a stable `[lifecycle …]` suffix so a string-only caller still carries the facts. */
 export function renderLifecycleBlocked(message: string, source: unknown): string {
   const d = lifecycleBlockedFrom(source);

@@ -8,6 +8,7 @@ import {
   realDirNoSymlink,
   newIdentity,
   personaDir,
+  oneLine,
   type FlagValues,
   type ParsedArgs,
 } from "@cotal-ai/core";
@@ -45,6 +46,7 @@ import {
   PREFERENCE_KEYS,
   preparedNeverStarted,
   presentationOf,
+  processStopped,
   stackJournalPath,
   readRenewalRecord,
   recordOperationSpace,
@@ -60,6 +62,7 @@ import {
   type Preferences,
 } from "@cotal-ai/workspace";
 import { localProcessSurface } from "../ext-loader.js";
+import { recordTelemetryFailure } from "../telemetry.js";
 import { cliVersion, cliProvenance, readExtensionVersions } from "../lib/version.js";
 import { agentSkillsSkew } from "../lib/agent-skills.js";
 import { managerHasDeliveryMarker } from "../lib/manager-proc.js";
@@ -70,7 +73,7 @@ import { deliveryResponderState, deliveryRowSuffix, type DeliveryResponderState 
 import { brokerStoreWrite, storeFull } from "../lib/broker-store-health.js";
 import { pidfileState, type PidfileState } from "./down.js";
 import { selectResetTarget } from "./reset-store-apply.js";
-import { displayCmd } from "../lib/self-exec.js";
+import { displayCmd, serviceHiddenApplicationNames } from "../lib/self-exec.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { readPersonas } from "../lib/personas.js";
 import { defaultPersonaPin, directPersonaPath } from "../lib/spawn-defaults.js";
@@ -208,7 +211,9 @@ export async function status(args: ParsedArgs): Promise<void> {
   // Every command warns about a preferences folder another account could write; status also lists its fix.
   const preferencesFolder = preferencesFolderWarning();
   if (preferencesFolder) hints.push(`protect the preferences folder: ${preferencesFolder.remedy}`);
-  const machine = await readMachine(selected, gaps, hints);
+  const machineHints: string[] = [];
+  const machine = await readMachine(selected, gaps, machineHints);
+  hints.push(...machineHints);
   const installationChanging = gaps.warnings.some((warning) => warning.code === "INSTALLATION_CHANGING");
   const extensions = readExtensions(gaps);
   let seed: ReturnType<typeof readCursor>;
@@ -298,7 +303,7 @@ export async function status(args: ParsedArgs): Promise<void> {
     : undefined;
   // Two readers can name the same unreadable record, so each hint is listed once.
   const result: StatusResult = { kind: "infrastructure", machine, extensions, folder, meshes, selected: target, services, bootAttempts, maintenance, ...(store ? { store } : {}), ...(stackManager ? { stackManager } : {}), ...(outsideStackManager ? { outsideStackManager } : {}), hints: seed?.failed !== undefined
-    ? [`Fix the recorded cause first:\n${seed.failed}`, `Then run \`${displayCmd()} ext seed --repair\` before starting a space`, ...(recovery ? [recovery] : [])]
+    ? [`Fix the recorded cause first:\n${seed.failed}`, ...machineHints, `Then run \`${displayCmd()} ext seed --repair\` before starting a space`, ...(recovery ? [recovery] : [])]
     : [...new Set(hints)] };
   const parts = gaps.warnings.length;
   // A preference variable `config set` would refuse is named, but it was read, so the run stays complete.
@@ -328,9 +333,19 @@ export async function status(args: ParsedArgs): Promise<void> {
         ? preferences.spaces[selected.error.details.space]?.harness : undefined,
       seed, currentJournalUnreadable,
       recovery, stoppedForeignListener, stackStarting, selectedStarting,
+      beyondService: serviceHiddenApplicationNames(),
     }),
   );
   if (values.components) await printComponentHealth(selected, store, target, meshes, recovery && !recoveringOtherSpace ? recovery : selectedHints[0], !target.resolved && selectedStarting ? target.message : undefined, recoveryBroker, recoveryMembers);
+  recordUnreadableDefaults(gaps.warnings);
+}
+
+/** Records in telemetry that the report printed without a saved default it could not read. */
+function recordUnreadableDefaults(warnings: readonly { code: string }[]): void {
+  if (warnings.some((warning) => warning.code === "DEFAULT_PERSONA_UNREADABLE"))
+    recordTelemetryFailure("partial", "OPERATION_PARTIAL", "the default launch persona could not be read");
+  else if (warnings.some((warning) => warning.code === "PREFERENCES_UNREADABLE"))
+    recordTelemetryFailure("partial", "OPERATION_PARTIAL", "the saved agent defaults could not be read");
 }
 
 /** Why this account cannot list or search `root`, or undefined when it can. */
@@ -445,7 +460,9 @@ async function readMachine(selected: Selected, gaps: Gaps, hints: string[]): Pro
         defaults.harness = resolvePreference("harness", { ...context, pin: defaultPersonaPin(path, persona.winner?.source === "default") }).value;
       } catch (error) {
         defaults.harness = null;
-        gaps.add("DEFAULT_PERSONA_UNREADABLE", "the default launch persona could not be read and validated; its effective harness is unknown", { path: path ?? (error as NodeJS.ErrnoException).path });
+        const reason = oneLine(error instanceof Error ? error.message : String(error));
+        gaps.add("DEFAULT_PERSONA_UNREADABLE", `the default launch persona could not be read and validated (${reason}); its effective harness is unknown`, { path: path ?? (error as NodeJS.ErrnoException).path });
+        hints.push("repair the selected default persona file or change the default setting that selected it");
       }
     }
   } catch (e) {
@@ -514,8 +531,9 @@ function readSkills(gaps: Gaps): StatusResult["machine"]["skills"] {
   try {
     skew = agentSkillsSkew();
   } catch (e) {
-    gaps.add("SKILLS_UNREADABLE", `the skills bundle could not be read: ${(e as Error).message}`);
-    return { state: "unreadable", total: 0, behind: 0, retired: 0, error: (e as Error).message };
+    const message = isCommandFailure(e) && e.remedy ? `${e.message}. ${e.remedy}` : (e as Error).message;
+    gaps.add("SKILLS_UNREADABLE", `the skills bundle could not be read: ${message}`);
+    return { state: "unreadable", total: 0, behind: 0, retired: 0, error: message };
   }
   const behind = skew.filter((s) => s.state !== "current");
   const retired = behind.filter((s) => s.state === "retired").length;
@@ -699,7 +717,7 @@ async function readFolder(root: string, selected: Selected, values: FlagValues<t
     elsewhere = isCommandFailure(error) && error.code === "CONFLICT";
   }
   const activeStartup = journal !== undefined && stackUpInProgress(journal);
-  const recovered = journal ? lostRecordsRecovery(journal, selected.ok ? undefined : selected.error, root) : undefined;
+  const recovered = journal ? lostRecordsRecovery(journal, selected.ok ? undefined : selected.error, root, values.server === undefined ? values.space : undefined) : undefined;
   const verifiedMembers = recovered && recovered.length > 0 ? recovered : undefined;
   const recoveryBroker = verifiedMembers?.find((row) => row.role === "broker")?.pid;
   // A root whose records show two spaces running has no single answer, the
@@ -951,8 +969,9 @@ async function readStackManager(target: MeshTarget, services: OwnedServiceStatus
   if (!row?.pid) return undefined;
   const pin = target.mode === "user" ? localManagerInstanceId(target.root, target.space) : row.nativeEndpoint?.instanceId;
   if (target.mode === "user" && pin === undefined) return { instanceId: row.instanceId, pid: row.pid, endpoint: "unchecked" };
+  const suspended = processStopped(row.pid);
   const { endpoint } = await managerEndpoint(target, pin);
-  return { instanceId: row.instanceId, pid: row.pid, endpoint };
+  return { instanceId: row.instanceId, pid: row.pid, endpoint, ...(suspended && endpoint === "not-answering" && processStopped(row.pid) ? { suspended: true } : {}) };
 }
 
 /** The delivery row's responder detail (#1576). An unbound responder is not a footnote about a

@@ -1,5 +1,53 @@
 # @cotal-ai/connector-claude-code
 
+## 0.187.0
+
+### Patch Changes
+
+- 552493e: A Claude Code seat now publishes a view with the arguments of its file, shell, search and web tool calls (`Bash`, `Read`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `Glob`, `Grep`, `LS`, `WebFetch`, `WebSearch`, `ExitPlanMode`), so a client shows the command, the file and the edit's diff without knowing Claude Code's tools. To-do and task tools and MCP tools carry no view.
+- 96cce48: Let `cotal update` finish when it cannot find `claude` and show how to refresh a stale Claude Code plugin in `cotal status`.
+
+## 0.186.0
+
+No changes in this release.
+
+## 0.185.4
+
+No changes in this release.
+
+## 0.185.3
+
+No changes in this release.
+
+## 0.185.2
+
+No changes in this release.
+
+## 0.185.1
+
+### Patch Changes
+
+- 7f88b3b: On Linux, `cotal update` refreshes integrations without asking to stop agents when the installation and its background service are current, even when Claude Code has generated TypeScript files for the installed connector.
+
+## 0.185.0
+
+No changes in this release.
+
+## 0.184.1
+
+No changes in this release.
+
+## 0.184.0
+
+### Minor Changes
+
+- d4caddc: Claude Code agents can now be launched with fast mode or ultracode, and the Claude model list names each model's default effort and the model Claude runs by default. `cotal models --harness claude` reads them from one headless `claude` session: each model's `get_settings` answer gives its default effort and whether it can run ultracode, and `fast` is listed on models that support it. When Claude reports fast mode off, such as when the login's organization turns it off, `fast` is listed as unavailable with Claude's reason and a launch that turns it on is refused, while `--mode fast=false` still launches. The catalog reads that state 2 seconds after Claude's first answer, because Claude gives no signal that its organization check finished. `--mode fast=true` and `--mode ultracode=true` render one `--settings` flag beside `--effort`, shared with the thinking summaries `reasoningEvents` turns on, a mode set to false is written as off, and a launch with a mode or `reasoningEvents` refuses `--opt settings=`, because Claude keeps only the last `--settings` flag. A launch with a variant and no `--model` is now checked against the default model and starts.
+
+### Patch Changes
+
+- ecc1de0: Interrupting a Claude Code seat now also stops a foreground command when a prompt sent during the turn was still waiting. Before, that command kept running in the background.
+- fcf78b1: Cotal updates finish when the local Claude or Codex plugin marketplace directory is read-only or a broken symbolic link, deferring that plugin refresh and naming the repair command.
+
 ## 0.183.1
 
 ### Patch Changes

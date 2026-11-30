@@ -21,6 +21,8 @@ import { acquireMaintenanceLock, authDir, loadSoleSpaceAuth, releaseMaintenanceL
 import { assertSmokeSandboxDown, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { BACKUP_MANIFEST_FORMAT, type BackupManifest } from "../../implementations/cli/src/lib/backup-artifact.js";
 
+// Standalone runs start real CLI children and deliberately trigger backup failures.
+process.env.DO_NOT_TRACK = "1";
 const worktree = resolve(import.meta.dirname, "..", "..");
 const cliPath = join(worktree, "bin", "cotal.ts");
 const taskSeedPath = join(worktree, "implementations", "cli", "smoke", "seed-task-durable.ts");
@@ -118,6 +120,14 @@ function assertAttemptsDestinationRefusal(root: string, run: (...args: string[])
   assert.equal(envelope.error.message, message);
   assert.equal(envelope.error.remedy, remedy);
   assert.deepEqual(envelope.target, { directory: destination, attemptId: null, priorClaimAttemptId: null });
+  const nested = join(attempts, "missing-parent", "backup");
+  const missing = run("backup", "create", nested, "--json");
+  const refusal = JSON.parse(missing.stdout);
+  assert.equal(missing.status, 1);
+  assert.equal(refusal.error.code, "USAGE_INVALID");
+  assert.equal(refusal.error.remedy, remedy);
+  assert.deepEqual(refusal.target, { directory: nested, attemptId: null, priorClaimAttemptId: null });
+  assert.equal(existsSync(join(attempts, "missing-parent")), false);
   assert.deepEqual(readFileSync(journal), journalBefore);
   assert.deepEqual(attemptResidue(root).sort(), attemptsBefore);
   assert.equal(existsSync(destination), false);
@@ -329,6 +339,17 @@ async function backupStageFaultScenario(): Promise<void> {
       symlinkSync("loop-a", join(root, "loop-b"));
       const journal = join(root, ".cotal", "maintenance", "v1", "journal.json");
       const prior = createHash("sha256").update(readFileSync(journal)).digest("hex");
+      const dangling = join(root, "dangling-parent");
+      symlinkSync("missing-storage", dangling);
+      for (const destination of [join(dangling, "backup"), join(dangling, "nested", "backup")]) {
+        const refused = run("backup", "create", destination, "--json");
+        const reply = JSON.parse(refused.stdout);
+        assert.equal(refused.status, 2);
+        assert.equal(reply.error.code, "TARGET_NOT_FOUND");
+        assert.equal(reply.target.link, dangling);
+        assert.match(reply.error.remedy, /repair the linked folder/);
+        assert.equal(createHash("sha256").update(readFileSync(journal)).digest("hex"), prior);
+      }
       for (const [destination, code] of [[join(notFolder, "backup"), "ENOTDIR"], [join(loop, "backup"), "ELOOP"]] as const) {
         const refused = run("backup", "create", destination, "--json");
         const reply = JSON.parse(refused.stdout) as { error?: { code?: string; message?: string; cause?: { code?: string } }; target?: { directory?: string; folder?: string } };
@@ -465,7 +486,7 @@ async function backupStageFaultScenario(): Promise<void> {
         assert.equal(faulted.status, 5, `disk-full failure exits 5\n${faulted.stderr}`);
         const next = faulted.stderr.split("\nNext\n")[1] ?? "";
         const retry = /then run (`{2,})((?:pnpm )?cotal backup create .+?)\1 again/.exec(next)?.[2];
-        assert.ok(retry, `Next gives a copyable retry after freeing space\n${faulted.stderr}`);
+        assert.ok(retry?.endsWith(" --plain"), `Next keeps plain output on the retry after freeing space\n${faulted.stderr}`);
         must("paste the disk-full retry", spawnSync("sh", ["-c", `cotal() { "$COTAL_TEST_TSX" "$COTAL_TEST_CLI" "$@"; }; pnpm() { "$@"; }\n${retry}`], {
           cwd: root, env: { ...env, COTAL_TEST_TSX: tsx, COTAL_TEST_CLI: cliPath }, encoding: "utf8", timeout: 240_000,
         }));
@@ -649,7 +670,7 @@ async function interruptedRestoreScenario(): Promise<void> {
       const envelope = JSON.parse(lost.stdout) as { target?: { attemptId?: unknown; holderPid?: unknown; holderOperation?: unknown }; error?: { code?: string; message?: string; remedy?: string } };
       assert.equal(lost.status, 2, `a create that meets the lock refuses\n${lost.stdout}${lost.stderr}`);
       assert.ok(envelope.error?.code === "LIFECYCLE_BLOCKED" && envelope.error.message === `backup create is refused: a backup create, process ${process.pid}, has held this root's maintenance lock since ${contender.owner.startedAt}; nothing was changed`
-        && envelope.error.remedy?.startsWith(`wait for process ${process.pid} to finish, then run \`cotal backup create ${join(root, "contended")}\` again`)
+        && envelope.error.remedy?.startsWith(`wait for process ${process.pid} to finish, then run \`cotal backup create ${join(root, "contended")} --json\` again`)
         && envelope.target?.holderPid === process.pid && envelope.target.holderOperation === "backup create" && !("attemptId" in envelope.target), `the losing create names the lock holder\n${lost.stdout}`);
     } finally { releaseMaintenanceLock(contender); }
 

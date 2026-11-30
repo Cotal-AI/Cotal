@@ -71,6 +71,8 @@ export interface MeshAgentOptions {
   /** How the connector labels a seat launched with `COTAL_AUTO_NAME` from its first message (SPEC
    *  13.22). Without it such a seat shows no label and never shows `ai.cotal.naming`. */
   naming?: AgentNaming;
+  /** Write a formatted connector diagnostic, including its newline. Defaults to stderr. */
+  writeDiagnostic?: (line: string) => void;
 }
 
 /** Host-authorized participation for one native personal connection. The connector validates the

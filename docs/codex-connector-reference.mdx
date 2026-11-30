@@ -8,6 +8,12 @@ audience: "integrators"
 The `codex` connector runs a host process that owns one mesh endpoint and drives a Codex app-server thread over JSON-RPC.
 [Connect Codex](connect-codex.mdx) covers installation and launch procedures.
 
+## Personal plugin setup
+
+`cotal setup` uses `codex` on PATH first. If it is absent, setup looks for the ChatGPT desktop app's Codex at `/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex` on macOS or `/usr/lib/chatgpt/resources/codex` on Linux. Setup reports which executable it used. Install the Codex CLI or, on macOS and Linux, the ChatGPT desktop app if setup cannot find either.
+
+This search applies to the personal plugin. Managed Codex agents still require `codex` on PATH, and the Codex harness row in `cotal status` reports that requirement separately from the plugin's status.
+
 ## Tool connection
 
 Codex's MCP client cannot wake an idle session, so the managed
@@ -37,7 +43,8 @@ pipe, which is what lets Codex's own TUI attach to the very thread the mesh is d
 - **Ready means on the mesh.** The host announces `ready` and hands the terminal to Codex only
   after the app-server, MCP surface, and mesh endpoint are all live (including the initial
   presence publish). If the broker cannot be reached, startup fails within 15 seconds with the
-  broker address and latest connection error; it never opens an offline-looking TUI.
+  broker address and latest connection error. If the app-server restarted during startup, the
+  host stops the replacement on the same failure. It does not open the TUI.
 - **At-least-once delivery.** A turn's surfaced messages are acked (by exact id) when the turn
   completes, and also when the operator interrupts it (Escape in the attached TUI): that dismisses
   the batch rather than redelivering it. A failed turn retries with backoff for three turns total,
@@ -93,11 +100,11 @@ pipe, which is what lets Codex's own TUI attach to the very thread the mesh is d
 
   A detached agent gets the manager's pty, which *is* a terminal, so the default there is the TUI,
   which is what `cotal attach` streams.
-  Once the TUI paints, the terminal belongs to Codex, so the host's own diagnostics move to
-  `host.log` inside the agent's private home
-  (`<workspace>/.cotal/codex/<space>-<name>-<hash>/host.log`; the handoff line prints the exact
-  path, and `ls -t .cotal/codex/*/host.log` finds it after the fact). Attached, a failure is also
-  reported on the terminal; detached, that report goes to the pty, so the file is the durable copy.
+  Once the host hands the terminal to Codex, host and shared connector diagnostics go to `host.log`
+  inside the agent's private home (`<workspace>/.cotal/codex/<space>-<name>-<hash>/host.log`).
+  The handoff prints the path. Startup and headless diagnostics still go to stderr. If the TUI
+  fails to start or exits unexpectedly, the host reports that failure on the terminal and names
+  the log.
 - **Presence from events.** working/idle/waiting are derived from the app-server event stream;
   a user-input request's temporary waiting presence does not end the host turn. A completed
   native turn still yields `done` for its surfaced workflow turn after the host answers a
@@ -391,6 +398,12 @@ Twelve things are specific to Codex and worth knowing before you read a stream:
   an MCP tool's error. When the seat has seen no end record for the call, as for `write_stdin`,
   `update_plan` or a command still running when its output is written, the marker leaves `isError`
   out.
+- **Shell and patch calls carry a view.** The arguments of `exec_command`, `shell_command`,
+  `shell`, `write_stdin`, `apply_patch` and `view_image` carry a `cotal.view` on the payload rail:
+  the call's kind, a one-line title, the files it touches and, for `apply_patch`, one diff per file
+  from its patch envelope or Codex's change list
+  ([SPEC 13.19](../SPEC.md#1319-private-tool-results)). `update_plan`, MCP tools and every other
+  tool carry none.
 - **In code mode, the calls a script makes are the tool calls.** With code mode, which Codex 0.162
   runs for its catalog models, the model makes every tool call from one `exec` script. app-server
   reports no item for the script, so T3 Code's own Codex provider shows only the calls it makes.

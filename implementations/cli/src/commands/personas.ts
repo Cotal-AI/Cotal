@@ -195,11 +195,11 @@ async function list(verbose: boolean, running: boolean, values: ConnectValues): 
 
 /** Snapshot the names currently present on the mesh — the live overlay behind `personas list
  *  --running` — with the space they were read from. The transient endpoint reads the roster once at
- *  start. A name is "running" when an agent of exactly that name is present and not offline. */
+ *  start. A name is "running" when an agent of exactly that name is neither offline nor asleep. */
 async function presentNames(values: ConnectValues): Promise<{ space: string; names: Set<string> }> {
   const { ep, space } = await openTransient(values, "personas");
   try {
-    return { space, names: new Set(ep.getRoster().filter((p) => p.status !== "offline").map((p) => p.card.name)) };
+    return { space, names: new Set(ep.getRoster().filter((p) => p.status !== "offline" && p.status !== "asleep").map((p) => p.card.name)) };
   } finally {
     await ep.stop();
   }

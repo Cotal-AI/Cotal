@@ -14,10 +14,12 @@ export * from "./default-agent.js";
 export * from "./official-connectors.js";
 export * from "./official-runtimes.js";
 export * from "./extensions.js";
+export * from "./extension-core-peer.js";
 export * from "./harness-install.js";
 export * from "./connector-retention.js";
 export * from "./materialize.js";
 export * from "./local-process.js";
+export * from "./seat-record-path.js";
 export * from "./local-stop.js";
 export * from "./web-session.js";
 export * from "./maintenance.js";
@@ -92,11 +94,24 @@ export * from "./endpoint-contract.js";
 export * from "./mesh-manifest-schema.js";
 export * from "./launch-persona.js";
 
-export * from "./protected-records.js";
+export {
+  LOCAL_INPUT_LIMIT, localRecordAccess, readLocalRecordSource, unsearchableFolder, shellPath,
+  localRecordName, protectedFileAccessAvailable, assertProtectedFileAccess, prepareCotalHomeForWrite,
+  assertCotalHomeWriteProtection, localRecordObject, localRecordText, privateGroupGap, protectedPathPolicy,
+  localWriterGap, assertProtectedEntry, protectedLocalDirectory, protectedResolvedDirectory,
+  protectedLocalEntry, protectedLocalEntries, protectedCredentialReference, credentialFileExposure,
+  assertExternalCredentialExport, decodeLocalJson, ProtectedRecordStore,
+  type LocalRecordAccess, type SavedLocalRecord, type LocalRecordSnapshot, type AccountDatabase, type ProtectedPathPolicy,
+} from "./protected-records.js";
 export * from "./agent-grants.js";
 export * from "./signer-export.js";
 export * from "./credential-actions.js";
 export * from "./endpoint-actions.js";
 export * from "./endpoint-caller.js";
+export * from "./endpoint-evict.js";
+export * from "./holder-liveness.js";
+export * from "./daemon-endpoint-registration.js";
+export * from "./daemon-endpoint-material.js";
+export * from "./daemon-endpoint-bootstrap.js";
 export * from "./system-signing-seed.js";
 export * from "./terminal-seat.js";

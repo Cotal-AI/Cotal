@@ -5,6 +5,7 @@ import { MeshView, openObserver } from "@cotal-ai/workspace/view";
 import { completingFlagValue } from "../lib/completion.js";
 import { connectOrThrow, userViewAuthOrExit } from "../lib/connect.js";
 import { watchSetupFailureRecords } from "../lib/stream-setup-failure.js";
+import { recordTelemetryError, recordTelemetryFailure } from "../telemetry.js";
 import { watchViews, type WatchFilter } from "../watch-data.js";
 export type { WatchFilter } from "../watch-data.js";
 
@@ -33,8 +34,12 @@ export function validateWatchArguments(args: ParsedArgs): void {
 export async function watch(args: ParsedArgs): Promise<void> {
   validateWatchArguments(args);
   const resolved: { space?: string } = {};
-  try { await watchSession(args, resolved); }
-  catch (error) {
+  try {
+    await watchSession(args, resolved);
+    // Only label a handled signal after observation and cleanup return with its shell status.
+    if (process.exitCode === 130) recordTelemetryError("watch ended after SIGINT");
+    if (process.exitCode === 143) recordTelemetryError("watch ended after SIGTERM");
+  } catch (error) {
     if (!args.values.json) throw error;
     // A refusal says why in its own words, as the plain form does. A target that is not running or
     // will not admit this caller is refused as a ConnectRefusal, which carries the same classified
@@ -43,6 +48,7 @@ export async function watch(args: ParsedArgs): Promise<void> {
     // its message is not written for an operator.
     const refusal = isConnectRefusal(error) ? error : undefined;
     const failure = isCommandFailure(error) ? error : refusal?.failure();
+    if (failure) recordTelemetryFailure(failure.outcome, failure.code);
     const refusedSpace = refusal?.target?.space;
     const space = resolved.space ?? (typeof refusedSpace === "string" ? refusedSpace : undefined);
     for (const record of watchSetupFailureRecords(args, failure, space)) writeStreamRecord(record);

@@ -297,11 +297,17 @@ try {
   const stopRemedy: string = missingStopEnvelope.error?.remedy ?? "";
   check("nameless stop refuses before target resolution and keeps the explicit route and JSON in its retry",
     missingStop.status === 1 && missingStopEnvelope.error?.code === "USAGE_INVALID" && missingStopEnvelope.target === null
-    && stopRemedy === `run \`${roster}\`, then \`cotal stop <name> --json ${route.join(" ")}\``, missingStop);
-  const stopRoster = stopRemedy.split("`")[1];
-  const stopRosterResult = stopRoster === roster ? await cotal(stopRoster.split(" ").slice(1), other) : undefined;
-  check("the nameless stop roster finds the explicit space rather than the selected space",
-    stopRosterResult?.status === 0 && stopRosterResult.out.includes(IID1) && stopRosterResult.out.includes(IID2), stopRosterResult ?? missingStop);
+    && stopRemedy === `run \`cotal ps --json ${route.join(" ")}\`, then \`cotal stop <name> --json ${route.join(" ")}\``, missingStop);
+  for (const pin of [[], ["--on", IID2]]) {
+    const refused = pin.length ? await cotal(["stop", ...pin, ...route, "--json"], other) : missingStop;
+    const lookup = JSON.parse(refused.out).error?.remedy?.split("`")[1];
+    const expected = ["ps", ...pin, "--json", ...route];
+    const listed = lookup === `cotal ${expected.join(" ")}` ? await cotal(lookup.split(" ").slice(1), other) : undefined;
+    const inventory = listed?.status === 0 ? JSON.parse(listed.out) : undefined;
+    const ids = inventory?.result?.managers?.map((m: { instanceId: string }) => m.instanceId).sort();
+    check(`the nameless stop roster lists ${pin.length ? "only the pinned manager" : "both managers"} as JSON`,
+      inventory?.target?.space === space && JSON.stringify(ids) === JSON.stringify((pin.length ? [IID2] : [IID1, IID2]).sort()), listed ?? refused);
+  }
   const privateServer = await cotal(["attach", "--space", space, "--server", SERVERS.replace("://", "://user:sensitive-value@")], other);
   check("a broker URL with userinfo is refused without echoing it", privateServer.status === 1
     && privateServer.out.includes("--server must not embed credentials") && !privateServer.out.includes("sensitive-value"), privateServer);
@@ -319,6 +325,14 @@ try {
   ]);
   check("stop --json and input --json print the refusal envelope, and attach refuses the same way, each exit 2",
     misses.every((r) => r.status === 2 && /TARGET_NOT_FOUND/.test(r.out)) && misses.slice(0, 2).every((r) => r.out.includes('"outcome":"refused"')), misses.map((r) => ({ status: r.status, out: r.out.slice(-400) })));
+  check("both JSON misses suggest the JSON roster on the selected route", misses.slice(0, 2).every((r) =>
+    JSON.parse(r.out).error?.remedy?.includes(`\`cotal ps --json ${route.join(" ")}\``)), misses.slice(0, 2));
+  const pinnedInput = await cotal(["input", "no-such-seat", "hello", "--on", IID1, ...route, "--json"], other);
+  const lookup = JSON.parse(pinnedInput.out).error?.remedy?.split("`")[1];
+  const copied = lookup === `cotal ps --on ${IID1} --json ${route.join(" ")}` ? await cotal(lookup.split(" ").slice(1), other) : undefined;
+  const answering = copied?.status === 0 ? JSON.parse(copied.out).result?.managers : undefined;
+  check("the pinned input miss lists only the requested manager in JSON from another project", pinnedInput.status === 2 &&
+    answering?.length === 1 && answering[0].instanceId === IID1 && answering[0].state === "answered", pinnedInput);
   check("attach names the same roster read as stop", misses[2]!.out.includes(`run \`${roster}\` to see the agents each manager runs`), misses[2]);
   const follow = suggestedRoster === roster ? await cotal(suggestedRoster.split(" ").slice(1), other) : undefined;
   check("the suggested roster lists both managers instead of the selected space", follow?.status === 0 && follow.out.includes(IID1) && follow.out.includes(IID2), follow ?? noName);

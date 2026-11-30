@@ -54,6 +54,15 @@ when retirement is complete, including an exact retry. HTTP 202 with the same co
 the current `phase` and `"complete": false` means cleanup is still pending. Retirement MUST
 prevent later resume. Sign-out reports unconfirmed retirements rather than claiming they succeeded.
 
+## Local daemon status refusals
+
+If a local daemon cannot read the space registrations while assembling a `status` reply, it returns
+`ok: false` with `error.code: "DEPENDENCY_UNAVAILABLE"`, the absolute `error.file`, a human-readable
+`error.message` and recovery advice in `error.remedy`. This is a daemon-wide failure, not a refusal
+for a particular space. Other status failures use `MANAGER_UNAVAILABLE` with a diagnostic message
+and remedy, without `error.file`. These fields use the existing local envelope version and do not
+change the mesh wire protocol.
+
 ## Local daemon custody recovery
 
 The local daemon protocol additionally accepts `space-recover` with `space`, `candidate`
@@ -66,6 +75,13 @@ a space row when its holding account is signed out or has failed three consecuti
 polls. A successful poll clears the failure count. The daemon rechecks the current holder,
 candidate sign-in and fresh available catalog registration before moving local custody.
 An answering holder refuses replacement. Matching issuer and subject alone never transfer custody.
+
+## Local daemon disk status
+
+Local daemon status responses and watch events may include `diskFull: true` when a write failed
+for lack of space or quota and its destination has not accepted another write. The field is
+absent when there is no outstanding observed failure. Clients should accept responses without
+it, including from older daemons. The local daemon protocol version is unchanged.
 
 > **Status:** Draft, v0.5 (pre-1.0). This document is the normative wire contract. Libraries
 > (including the reference TypeScript implementation) are thin clients over it; where a
@@ -410,7 +426,8 @@ Receivers MUST ignore unknown object fields. Unknown conformant extension `Part.
 MUST be ignored unless the receiver explicitly supports that extension. Bare unrecognized
 core-kind values are not conformant. Messages MUST fit the broker's configured maximum payload;
 bytes that do not fit move out of the message and are referenced by an `artifact` part (above).
-The transport that serves those bytes is not defined by this document.
+The `artifacts` endpoint (§13.23) is one transport that serves those bytes; a receiver MAY resolve a
+digest by any other means, and MUST verify the bytes against it in either case.
 
 **Schema.** The JSON Schema (draft-07) at
 [`spec/cotal.schema.json`](spec/cotal.schema.json) is **authoritative for message shapes**:
@@ -443,8 +460,9 @@ Presence is a per-space directory keyed by instance id. NATS binding: JetStream 
 | Field | Type | Req | Notes |
 | --- | --- | --- | --- |
 | `card` | `AgentCard` | MUST | identity record |
-| `status` | `PresenceStatus` | MUST | `idle`, `waiting`, `working`, or `offline` |
-| `condition` | `PresenceCondition` | MAY | harness-reported structured condition. Missing means nothing was reported. A connector relays the harness signal and MUST NOT infer a condition itself |
+| `status` | `PresenceStatus` | MUST | `idle`, `waiting`, `working`, `asleep`, or `offline` |
+| `sleep` | object | MAY | `{ at }`. `at` is the time the agent went to sleep, in epoch milliseconds. It is a non-negative integer that can be formatted as a UTC timestamp. `sleep` is present only when `status` is `asleep`. A reader MUST omit a malformed `sleep` field without dropping the record |
+| `condition` | `PresenceCondition` | MAY | Structured condition. Missing means nothing was reported. A connector relays what its harness reports and MUST NOT infer a harness condition. A user-auth endpoint may report `auth` in place of a harness condition when its own bearer exchange refuses renewal because a spawner's grant is missing. The endpoint clears that report on any other renewal outcome |
 | `environment` | string | MAY | opaque reference whose meaning belongs to the provider that issued it. Core MUST NOT parse it |
 | `activity` | string | MAY | freeform current activity |
 | `statusSince` | number | MAY | epoch ms when the instance entered its current `status` and `activity`. A change to either moves it; a heartbeat or a repeated report does not, so `ts` dates liveness and `statusSince` dates the report. An offline record MUST NOT carry it: an observer that derives `offline` from a stale `ts` does not know when the peer left |
@@ -475,6 +493,38 @@ Presence is a per-space directory keyed by instance id. NATS binding: JetStream 
 An instance MUST refresh its own presence entry on the heartbeat interval, default 2000 ms.
 The liveness window defaults to 6000 ms. A peer whose `ts` is older than the liveness window
 is considered `offline`.
+
+`asleep` means the agent is not running, keeps its lifecycle, and can be woken by the Manager
+that holds it. Its messages are stored for that lifecycle (§8). A reader MUST omit `runtime`,
+`statusSince`, `activity`, `activitySince`, `activeAt`, `condition`, `environment`, `attention`,
+`channelModes`, `prompts`, and `agentEndpoint` from an `asleep` record it accepts. A reader MUST
+treat an `asleep` agent as addressable: a direct message, a mention and a name lookup resolve
+to it. Its name remains occupied. A reader MUST NOT treat it as running: it does not prove
+readiness, take a turn, or hold an anycast role. An `asleep` record past the liveness window
+reads `offline`, which says nobody is keeping it.
+
+If a fresh workflow turn, ask, checkpoint relay, or direct prompt targets an `asleep` agent and
+no wake trigger applies, the caller MUST refuse without waiting for a turn deadline. The refusal
+MUST say that the agent is asleep and how to wake it, and include the UTC start time when
+`sleep.at` is present. The heartbeat `ts` is not the start time. An already-held workflow turn
+retains its deadline if the runtime pauses the agent; a fresh `asleep` record is not evidence
+that the lifecycle ended.
+
+A watcher MUST report a newly seen sleeper as a status update carrying the whole row, not a
+join. A wake from a known sleeper is also a status update.
+
+A reader MUST NOT infer sleep from an absent, offline, or expired record. If an agent crashes
+and stops heartbeating, a reader that saw it observes `offline` after the liveness window.
+Presence does not distinguish a crash from an update or any other reason for going offline.
+An update alone does not change how a reader interprets a fresh `asleep` record.
+
+A presence key denotes one roster entry. If two writes target the same key, a snapshot reads
+the latest KV revision and a watch applies revisions in broker order, subject to the validation
+and liveness rules in this section. A reader MUST NOT combine fields across those writes or
+infer which writer holds custody from the presence record.
+
+A reader MUST drop a record whose status it does not know and SHOULD report that once per key
+and status rather than on every heartbeat. A reader without `asleep` support drops the record.
 
 Live clients MUST NOT heartbeat as `offline`. A graceful disconnect MAY publish one final
 `offline` presence record. Observers MUST also derive `offline` from stale timestamps and
@@ -508,7 +558,7 @@ read MUST NOT be reported as "no such peer". Observers that act on liveness tran
 | --- | --- | --- | --- |
 | `code` | `PresenceConditionCode` | MUST | `rate_limit` \| `overloaded` \| `auth` \| `billing` \| `budget` \| `context` \| `model` \| `request` \| `server` \| `retrying` \| `approval` \| `input` \| `failed` |
 | `source` | string | MAY | harness-native value, relayed verbatim |
-| `message` | string | MAY | free text from the harness |
+| `message` | string | MAY | free text describing the reported condition |
 | `since` | number | MAY | epoch ms when the condition began |
 
 ### 6.1 Plane liveness
@@ -1421,6 +1471,13 @@ unstamped row, which the head-equality check denies. Rotating an incarnation's r
 exclusively a lifecycle barrier's job, never a bare re-mint. A bearer MAY carry a server-authored
 **view** claim, selected only by the exchange and re-authorized against the live grant ledger at
 every connect. The callout then mints the connection as that closed profile instead of `agent`.
+
+User bearer readers accept `ver: 1` and `ver: 2`. A version 2 bearer carries `act.agentUid`
+alongside `act.lifecycleUid` and MUST NOT carry `act.view`. The agent UID is `ag_` followed by 26
+lowercase base32 characters (`a-z2-7`). The agent UID is an identity reference, not proof of
+authority. The existing signature, lifetime and connect-time authority checks still apply.
+Malformed or unsupported bearer versions are refused. Issuers mint only `ver: 1` in this revision.
+
 Elevated views such as `admin`, `purger`, `channel-writer`, and `deployer` remain human-only. The
 narrowing `manager-caller` view MAY be minted by either the human or managed-agent exchange and is
 served on both exchange faces. It adds no capability beyond what §9 lists for it: the reads of a `spawn` actor's view, the
@@ -2137,7 +2194,20 @@ Deny-new has landed exactly when the endpoint gate reads `revoked` for this assi
 `approving` proposal of the assignment closes as `approved` when the gate carries an approval digest
 and as refused otherwise. A gate row at the key that belongs to another assignment is no evidence
 either way: every revoke path that reads the gate reports deny-new `unknown` for it, as for a failed
-read; an already fenced assignment is its own evidence and reports `landed`. Revocation stays
+read; an already fenced assignment is its own evidence and reports `landed`. Once deny-new has
+landed on a bound assignment and native cancellation returns pending, the host evicts the
+assignment's serving principal over the delivery-admin rail (`evictPrincipal`) before recording
+`cancelled-nonterminal`. Immediate close requires the space's delivery daemon to answer with observer
+and evictor credentials, and an already-open serving connection can still answer in the short window
+between deny-new landing and the broker KICK. When eviction fails, times out or cannot be verified
+gone before the cutoff bound, the revoke answers `held` at `phase: "V5-evict"` with
+`reason: "eviction-unverified"` (or `"reconcile-pending"` at the invocation deadline, or `"readiness"` / `"post-write-readiness"` if the plane claim fails around the step) and
+`denyNew: "landed"`, leaving the stored operation progress unchanged. Until eviction is verified, an
+open serving connection can keep answering for at most its 60 s credential lifetime. Once
+`ceil(T) + 71` s (`60 + 2*5 + 1` s from the revoked endpoint gate's stored broker timestamp `T`,
+covering the 60 s credential lifetime, two-sided 5 s clock tolerance and 1 s whole-second rounding)
+has elapsed since deny-new landed, no serving connection of the assignment can outlive its
+credential, and a replay records and answers `cancelled-nonterminal` without an eviction answer. Revocation stays
 nonterminal. Owner-scoped reads authorize against the subject owner fixed at binding, and terminal views carry no commands or cluster digests. None of these
 records proves a human decision, broker writer exclusion, restore readiness or terminal retirement.
 
@@ -2386,9 +2456,14 @@ witness names, which the service host reads, on its own writer connection
 to the base writer grant; a broker grant cannot confine those families to service assignments, and
 the native mint writes only the bearer's own rows. A fenced plane or a latched host refuses the
 mint. Registered closures are read back from the contract store on the issuer connection's
-exact-subject Direct Get. Revocation, the Describe view, caller policy, terminal retirement and
-restore remain unsupported: a revoked assignment's bearer is refused at its next connect, but a
-connection already open keeps its original expiry of at most 60 s.
+exact-subject Direct Get. The Describe view, caller policy, terminal retirement and restore remain
+unsupported: a host revoke refuses new activation, renewal, readiness and connections and, when the
+delivery daemon answers, evicts the assignment's open serving connection until it is verified gone
+before confirming `cancelled-nonterminal`. Between deny-new landing and that close, or while a
+revoke is held without verified eviction, an open serving connection can still answer for at most
+its 60 s credential lifetime (`ceil(T) + 71` s with two-sided 5 s clock tolerance and 1 s
+whole-second rounding from the revoked gate's stored broker timestamp `T`, after which a replay
+completes without an eviction answer), while root and assignment records remain nonterminal.
 
 A local scoped Describe callback may receive immutable request context alongside the caller.
 Its subject comes from actual dispatch, and its fingerprint is the canonical digest of
@@ -2904,6 +2979,25 @@ or cannot verify eviction, alias reuse is **forbidden**: a same-name respawn fai
 Supervised restart of the same UID retains all of it.
 Intentional role-mailbox continuity across lifecycles is only available as an explicit,
 separately authorized transfer operation, never an accidental consequence of string reuse.
+
+#### Permanent agent identity record
+
+A permanent agent ID (`agentUid`) is `ag_` followed by exactly 26 lowercase base32 characters
+(`a-z2-7`). The space authority draws those characters from a cryptographic random source,
+not from an alias, session identifier or folder. The ID is a reference, not a routing address,
+credential or proof of authority. A link operation ID is exactly 32 lowercase hexadecimal characters.
+
+The space-private identity record at `agentid.<agentUid>` has this closed shape:
+`{ v: 1, agentUid, owner, state, linkSeq, current: { lifecycleUid, actor, linkedAt, via },
+createdAt, revokedAt?, firstLaunchRegistrationId? }`. The ID MUST match its key. `owner` is
+a derived owner token (§2); `current` names the last committed link using a lifecycle UID and
+an actor token. `via` is `mint`, `owner` or `launcher`. The link sequence and timestamps are
+positive safe integers. `state` is `active` or `revoked`; `revokedAt` is required only when
+revoked and forbidden when active. If present, `firstLaunchRegistrationId` is a string of 1 to
+64 ASCII letters, digits, underscores or hyphens. It names the registration that authenticated
+the first committed launch, not the registration for the current lifecycle. A reader MUST reject
+unknown versions, unknown fields at either level, and malformed records. This record definition
+does not enable any writer, linked launch, credential change or wire field.
 
 ### 13.2 Grammar
 
@@ -6422,6 +6516,24 @@ The reference emitter bounds the encoded frame by the live broker maximum and th
 does not fit, it replaces each whole payload value with a JSON cut marker containing
 `cotalPayloadCut: true`, `originalBytes` and a lowercase hexadecimal `sha256` digest of that value.
 It MUST NOT publish an opaque partial value. Metadata that still exceeds the limit fails loudly.
+
+**Tool call view.** A connector MAY add `cotal.view` to a `TOOL_CALL_ARGS` event on the payload
+rail: how that call reads to a person, so a client draws it without knowing the harness. It is the
+`ToolView` definition of `spec/cotal.schema.json` and is closed at every level: `kind` is one of
+`read`, `edit`, `delete`, `move`, `search`, `execute`, `think`, `fetch`, `switch_mode` and
+`other`; `title` is one line of 1 to 256 code points; `locations` holds at most 64 entries of
+`{ path, line? }`; `diffs` holds at most 64 entries of `{ path, oldText, newText }`, where
+`oldText` is null for a file the call writes whole. A path is 1 to 4096 code points, a `line` is a
+positive integer, no string holds a lone surrogate, and the whole view is at most 1 MiB as JSON. A
+connector builds the view from that call's own arguments only. A tool whose reading depends on its
+result gets no view, and Cotal's registered tools get none, as they get no payload. The view never
+appears on the ordinary event channel or on any other event. The emitter MUST drop a view that
+fails this shape and keep the event. The arguments and the view share the frame's limit: a frame
+that does not fit first loses every view, and if it still does not fit its values are cut as
+above, so a view never appears beside a cut or withheld value. A reader MUST treat a view as
+display data, never as the arguments, and MUST show a call that has no view, or a view that fails
+this shape, from its name, arguments and result.
+
 The payload stream starts with the chat stream's canonical retention configuration, independently
 of any operator changes to chat retention. A full space backup includes the payload stream and
 restores its retained frames without changing their owner and actor subjects or read grants.
@@ -6816,7 +6928,10 @@ never to a transport reply field. A reply over the connection's `max_payload` is
 `resource-exhausted`. The route itself does not refuse a caller equal to the server; a command
 does when it must (§13.22).
 
-**Calling.** A caller subscribes `P.ep.prin-reply.*.*.*.*.*.<cOwner>.<cActor>.<cUid>.<nonce>` before
+**Calling.** A caller refuses a request whose encoded body is larger than the `max_payload` of the
+connection that would send it, before it subscribes or publishes anything: `resource-exhausted`,
+`not-executed`, with a `details[]` entry of kind `ai.cotal.ep.request-size` carrying `{ endpoint,
+command, bytes, limit }`. A caller subscribes `P.ep.prin-reply.*.*.*.*.*.<cOwner>.<cActor>.<cUid>.<nonce>` before
 it publishes, so the one subscription receives the reply and the sentinel, and publishes with the
 sentinel as the transport reply. It drops a stored message that reaches this subscription, one with
 a `Nats-Stream`, `Nats-Sequence` or `Nats-Time-Stamp` header, before it reads it as the sentinel or
@@ -7406,6 +7521,101 @@ that never serves its endpoint never runs it, and `command-state` then gets no a
   a list only when its `seq` is not below the highest it already took for that `runtime.id`, and
   drops a reply from a runtime presence no longer shows for the agent. A process that exits takes
   its prompts with it; a reader derives that from presence or from `unavailable` on a call.
+
+### 13.23 The `artifacts` endpoint
+
+**Contract note.** The names in this section are drafts: the endpoint `artifacts`, its eight
+commands, the capability token `artifacts`, the credential profiles `artifact-data` and
+`artifact-sweeper`, the three index buckets, and the audit event `artifact.unconfirmed-commit`. They
+may change before they are declared stable.
+
+The endpoint `artifacts` serves the bytes an `artifact` part (§5) references. Its contract is a core
+constant: cluster URN `ai.cotal.artifacts`, revision 2, every input schema closed. Every command is
+ephemeral and untargeted. The reference serves it from the delivery daemon, only when asked
+(`cotal up --serve artifacts`); a daemon not asked serves nothing new.
+
+| command | input | output | repeat-safe |
+|---|---|---|---|
+| `put-begin` | `{name, mediaType, size, digest}` | `{uploadId}` | no |
+| `put-chunk` | `{uploadId, seq, data}` (`data` base64, at most one raw chunk) | `{received}` | no |
+| `put-commit` | `{uploadId}` | `{digest, size}` | no |
+| `fetch-begin` | `{digest, channel}` | `{name, mediaType, size}` | yes |
+| `fetch-chunk` | `{digest, channel, offset}` | `{data, complete}` | yes |
+| `list` | `{channel, limit?, after?}` | `{rows, next?}` | yes |
+| `confirm-attach` | `{digest, channel, seq}` | `{}` | no |
+| `pin` | `{digest, channel}` | `{}` | no |
+
+**Callers.** An agent holds the request rows for these commands only when minted with the capability
+token `artifacts`; no agent's baseline credential carries them, and no grant is made implicitly. A
+caller without the token is refused by the broker (`permission-denied`, `not-executed`).
+
+**Caller fence.** Every command first requires that the live read-ACL row for the caller's alias is
+the caller's own lifecycle. Possession and staging are keyed on the caller's lifecycle UID.
+
+**Put.** `put-begin` stages an upload in the server's memory and refuses before any byte past the
+per-artifact limit or the per-lifecycle staging bounds (`resource-exhausted`, `not-executed`), and when
+the broker's payload limit cannot carry the artifact's largest stored chunk (the smaller of its size
+and 64 KiB, plus 1 KiB of headers in the reference); `put-commit` checks that limit again before its
+first write. An artifact holds at least one byte. An upload stays charged against those bounds until
+its commit finishes or fails, so overlapping commits cannot exceed them. Chunks arrive in order; a
+chunk out of order, empty, or past the declared size ends the upload. `put-commit` hashes the staged
+bytes and refuses unless they hash to the declared digest.
+A commit writes, in this order, a reservation row, the chunks, the meta record and the caller's
+possession row. The server stores the bytes in fixed-size chunks whatever chunks they arrived in, and
+every object chunk and meta write is create-only, so a re-put of the same digest in another chunking,
+or the retry of a commit that stopped part way, never changes bytes already stored. The bytes are not
+visible to anyone until attached. A client MUST size each `put-chunk` inside the attempt that sends
+it, from that attempt's own serialized request and the connection's current limit, and MUST refuse
+before publishing when one raw byte cannot fit.
+
+**Attach.** A publisher posts an `artifact` part on a channel, learns the chat sequence the broker
+acknowledged for that post, and calls `confirm-attach` with it. The server reads that one chat entry
+and attaches the digest to the channel only when the entry is a post by the caller, on that channel,
+referencing that digest, and the caller possesses the digest with live bytes. Every refusal for which
+the caller is not entitled is the same reply:
+`{code: "permission-denied", message: "confirm-attach: not authorized for that artifact", outcome: "not-executed"}`
+with no details. A repeated confirm of an attachment still in state `attached` changes nothing, even
+past its expiry before the server has tombstoned it: its expiry and row stay as they were. Once the
+server has turned it into an expired tombstone, a confirm while the bytes still exist (a reservation
+from a re-put holds them) is a new attachment with a new 14-day expiry; after the bytes are removed it
+is refused. An attachment lapses 14 days after it is made unless pinned.
+
+**Serving across a lease change.** The server checks that it still serves the endpoint immediately
+before every store write and before every reply, a refusal included, and a request that would take a
+staged upload checks before taking it. A refusal raised before the request's first write carries
+`outcome: not-executed`, and an upload such a refusal interrupted stays staged; one raised after a
+write landed carries `outcome: unknown`.
+
+**Fetch.** `fetch-begin` and `fetch-chunk` check the caller's read access to the channel BEFORE
+anything that depends on the digest, so a caller who may not read the channel receives the same
+refusal whether or not the digest exists anywhere. A caller who may read the channel receives
+`unknown digest` when no attachment of the digest exists in that channel, and `artifact expired`
+when the attachment lapsed or its bytes are gone. Each chunk repeats both checks. A client MUST
+verify the fetched bytes against the digest before use.
+
+**List.** `list` applies the same read check, then returns the channel's live attachments in digest
+order, paged so that each reply fits the broker's limit. A lapsed, unpinned attachment is not listed
+even before the server removes it.
+
+**Pin.** `pin` clears an attachment's expiry. It requires that the caller possess the digest or be the
+lifecycle that confirmed the attachment.
+
+**Lifetime.** A commit's reservation protects its bytes for 24 hours. A digest with no live
+attachment and no live reservation is removed, with its possession rows; a re-put after that is a new
+commit, and an old possession row never authorizes it. When a reservation lapses for a commit that
+finished and was never confirmed by its committer, the server emits the audit event
+`artifact.unconfirmed-commit {digest, principal, lifecycleUid}`. The reference emits it as a named
+line in the daemon's log; no audit stream carries it.
+
+**Residuals (named).**
+- The attachment records the lifecycle that confirmed it, not the one that published the post: a
+  successor that put the same bytes may confirm a predecessor's post.
+- A reference published on a second channel for a digest already attached elsewhere, whose confirm
+  never arrives, emits nothing: no reservation lapses, and readers of that channel are refused with
+  nothing on the audit surface.
+- `pin` has no quota in this revision; a mesh's admission hook decides any limit.
+- The daemon's data credential reads the index buckets by a body-selected leader read and the chat
+  stream by sequence for `confirm-attach`; both reads are sealed in one module each.
 
 ---
 
@@ -8409,7 +8619,20 @@ single-function profiles, each granting only the verbs its function needs and no
   its sender cancelled; creates, reads and writes `KV_cotal_anycast_<space>`; and publishes a
   sender's notice on `P.inst.*.*.<owner>.<actor>` as itself. The `TASK` read reaches every request
   body in the space and the delete reaches any request, so both are bounded only by the profile's
-  trust.
+  trust. For `confirm-attach` (§13.23) it also holds `STREAM.MSG.GET` on `CHAT`, a strict subset of
+  its whole-stream consume, read in one sealed place that returns the subject and the referenced
+  artifact digests only.
+- `artifact-data` (draft): the `artifacts` endpoint's request path, held by the delivery daemon only
+  when it serves that endpoint. On the three artifact index buckets: `STREAM.INFO`, leader-served
+  `STREAM.MSG.GET`, and value publishes; on the artifact object store: `STREAM.INFO`, chunk and meta
+  publishes under `$O.<obj>.C.>` and `$O.<obj>.M.>`, and the subject-scoped
+  `DIRECT.GET.OBJ_<obj>.$O.<obj>.>` only. No consumer create, purge or message delete anywhere, no
+  body-addressed direct get, no `CHAT`, records or auth row. Never issuable to a peer.
+- `artifact-sweeper` (draft): the `artifacts` endpoint's garbage collection, used only by the lease
+  holder. On the three index buckets: `STREAM.INFO`, consumer create, info and delete for
+  completeness-proven scans, flow control, and value publishes for deletes and tombstones; on the
+  object store: `STREAM.INFO` and `STREAM.PURGE`. No message get or direct get anywhere and no `$O`
+  publish, so it reads no object bytes. Never issuable to a peer.
 - `membership-rw`: the derived channel-membership graph feed reader/writer.
 - `operator`, `purger`, `teardown`, `channel-writer`, `control-caller-*`, `deployer`, `probe`: the
   human-CLI and maintenance surfaces, each scoped to its verbs. `teardown` also lists stream names,
@@ -8508,6 +8731,9 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-11-29 | **A principal-route caller refuses a request too large for its connection (§13.21), additive.** Before it subscribes or publishes, a caller refuses a request body over the sending connection's `max_payload` as `resource-exhausted`, `not-executed`, with an `ai.cotal.ep.request-size` detail giving `{ endpoint, command, bytes, limit }`. No subject, schema or digest changes. |
+| 2026-11-29 | **Permanent agent identity readers (§13.1), additive.** Define the agent ID and link operation ID grammars and the closed v1 identity record. No writer, credential, command or wire field is enabled. |
+| 2026-11-28 | **The `artifacts` endpoint (§5, §13.23), additive, draft names.** A registered endpoint `artifacts` (cluster `ai.cotal.artifacts`, revision 2) serves the bytes an `artifact` part references: `put-begin`, `put-chunk`, `put-commit`, `fetch-begin`, `fetch-chunk`, `list`, `confirm-attach` and `pin`. An agent holds its request rows only when minted with the capability token `artifacts`; no baseline credential changes. Fetch and list check the channel read before anything that depends on the digest; every `confirm-attach` refusal for an unentitled caller is one tuple with no details; a lapsed reservation of a finished, unconfirmed commit emits `artifact.unconfirmed-commit`. The reference serves it from the delivery daemon only when asked (`cotal up --serve artifacts`). §5 names it as one transport for the referenced bytes. No existing subject, cluster or digest changes. |
 | 2026-11-27 | **A launcher gives each agent its own git worktree (§9), additive.** The Manager cluster advances to revision 60 with `worktree`, an untargeted `manager.spawn` command granted where `make-dir` and `clone` are. It makes a folder under a parent directory a new git worktree of a checkout on the Manager's host, on a new branch that defaults to the folder's name, at a base that defaults to the checkout's `HEAD`, and answers `{ path, branch, base, head }`. An existing folder or branch is refused with `already-exists` and left as it is, option-shaped input is refused before git runs, and a worktree that fails or runs past the caller's deadline is removed with its branch. Earlier commands, schemas and digests are unchanged. No subject changes. |
 | 2026-11-27 | **A launcher makes the folder a project starts in (§9), additive.** The Manager cluster advances to revision 59 with `make-dir` and `clone`, untargeted `manager.spawn` commands granted where `list-dir` is. `make-dir` creates an empty folder under a parent directory on the Manager's host and refuses a name that exists. `clone` clones an `https://`, `ssh://` or `user@host:path` URL there with the host user's own git credentials, at an optional branch or tag, and answers `{ path, head, ref, existing }`. A request carries no credential, git never prompts and is limited to https and ssh, a failed or late clone leaves nothing, and an existing clone of the same URL answers with `existing: true`. Earlier commands, schemas and digests are unchanged. No subject changes. |
 | 2026-11-26 | **Targeted session evictions run outside the in-order admin chain (Appendix B).** A slow eviction can hold one slot without holding the other targeted requests. A delivery daemon runs at most four `evictSessionConnections` requests at once, alongside other admin commands. The verb's request and reply are unchanged. |
