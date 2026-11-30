@@ -15,10 +15,10 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
 import { createServer, type Server } from "node:http";
 import { createServer as createSocketServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { acquireLock } from "@cotal-ai/core";
+import { dirname, join } from "node:path";
+import { acquireLock, createSpaceAuth } from "@cotal-ai/core";
 import { assertSmokeSandboxDown, createSuite, freePort, killAndAwaitExit, listenOn, onFreePort } from "@cotal-ai/smoke-kit";
-import { acquireMaintenanceLock, CommandFailure, maintenancePaths, releaseMaintenanceLock, spaceSegment, userAuthStateDir } from "@cotal-ai/workspace";
+import { acquireMaintenanceLock, authDir, CommandFailure, maintenancePaths, releaseMaintenanceLock, renewalRecordPath, saveSpaceAuth, spaceSegment, userAuthStateDir } from "@cotal-ai/workspace";
 import { telemetryErrorText } from "../src/telemetry.js";
 import { liveServicesRefusal } from "../src/commands/down-services.js";
 import { recordedProcessRefusal } from "../src/commands/service-registry.js";
@@ -87,6 +87,31 @@ const COMMON = ["v", "installId", "level", "event", "version", "os", "arch", "no
 const MINIMAL = [...COMMON, "command", "outcome", "exitCode", "durationMs"];
 const REGULAR = [...MINIMAL, "account", "subcommand", "flags", "errorCode", "errorMessage", "errorStack", "interactive", "shell", "terminal"];
 const INSTALL = [...COMMON, "account", "osRelease", "packageManager", "installMethod", "connectors", "extensions", "runtimes", "meshes", "hostedMesh", "uptimeDays"];
+
+for (const [renewalUnreadable, level] of [[false, "regular"], [true, "regular"], [true, "minimal"]] as const) {
+  const s = sandbox("fixture-private-doctor-root"), space = "fixture-private-doctor-space";
+  const record = renewalRecordPath(s.project, space), marker = "fixture private invalid renewal contents";
+  mkdirSync(join(s.project, ".cotal"), { recursive: true });
+  if (renewalUnreadable) {
+    mkdirSync(authDir(s.project), { recursive: true, mode: 0o700 });
+    saveSpaceAuth(authDir(s.project), await createSpaceAuth(space));
+    mkdirSync(dirname(record), { recursive: true });
+    writeFileSync(record, marker, { mode: 0o600 });
+  }
+  const r = await s.run(["doctor", "auth", "--json"], { COTAL_TELEMETRY: level });
+  const events = r.sent.filter(row => row.event === "command"), [event] = events;
+  const result = r.envelope?.result as Body | undefined, repair = result?.repair as Body | undefined;
+  const diagnosis = renewalUnreadable ? "the credential renewal record could not be read" : "no local credential scope was established";
+  const payload = JSON.stringify(r.sent);
+  check(`partial doctor auth distinguishes ${renewalUnreadable ? "unreadable renewal" : "missing scope"} at ${level}`,
+    r.status === 4 && r.envelope?.outcome === "partial" && (r.envelope.error as Body | undefined)?.code === "OPERATION_PARTIAL" &&
+    r.envelope.completeness === (renewalUnreadable ? "partial" : "not-checked") && repair?.requested === false &&
+    (renewalUnreadable ? (result?.renewal as Body | undefined)?.state === "unreadable" && readFileSync(record, "utf8") === marker : result?.credentialScope === "not-established") &&
+    events.length === 1 && event?.command === "doctor" && event.outcome === "error" && event.exitCode === 4 &&
+    !payload.includes(s.project) && !payload.includes(space) && !payload.includes(marker) && (level === "minimal" ? sameKeys(event, MINIMAL)
+      : event.subcommand === "auth" && event.errorCode === "OPERATION_PARTIAL" && event.errorMessage === diagnosis && event.errorStack === null),
+    { exit: r.status, outcome: event?.outcome, code: event?.errorCode });
+}
 
 {
   const marker = "fixture-private-login-approval";
