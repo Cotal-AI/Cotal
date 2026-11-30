@@ -14,6 +14,7 @@ import { armRenewal, jitteredBackoffMs } from "./renewal.js";
 import { credsClaims, credsFingerprint, credsRenewalDelayMs, idFromCreds } from "./identity.js";
 import { withDeadline } from "./deadline.js";
 import { requestSafeReconnect } from "./request-safe-reconnect.js";
+import { userInboxConnId } from "./subject-grammar.js";
 
 // Keep recognizing the managed exchange refusal from authorities already deployed. The suffix
 // is operator guidance and can change independently of the missing-parent diagnosis.
@@ -347,11 +348,13 @@ export class EndpointCredentials {
    *  reconnect. Its inbox is not the resident connection's inbox. A flush that does not finish
    *  closes it and leaves the caller to reconnect in place. */
   private async openRenewalOverlap(): Promise<NatsConnection> {
+    const principal = this.identity.userMode ? decodeBearerPrincipal(this.presentBearer()) : undefined;
+    const connId = principal ? userInboxConnId(principal.owner, principal.actor) : undefined;
     const overlap = await dialerFor(this.identity.servers)({
       servers: this.identity.servers,
       noAsyncTraces: true,
-      name: `cotal:${this.identity.card.name}:renewal`,
-      inboxPrefix: `_INBOX_renew_${randomUUID()}`,
+      name: connId ?? `cotal:${this.identity.card.name}:renewal`,
+      inboxPrefix: connId ? `_INBOX_${connId}` : `_INBOX_renew_${randomUUID()}`,
       maxReconnectAttempts: 0,
       ...authOpts({
         token: this.identity.token, user: this.identity.user, pass: this.identity.pass,

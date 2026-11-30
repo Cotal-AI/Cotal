@@ -5,7 +5,7 @@ import {
   type ServiceRegistrationWitness,
 } from "@cotal-ai/core";
 import type { ConnectReader } from "./connect-reader.js";
-import { readNativeServiceName } from "./native-service-name.js";
+import { readServiceSelectorName } from "./native-service-name.js";
 import type { ValidatedUserToken } from "./token.js";
 import { registryStores, type LifecycleRegistry } from "./lifecycle-registry.js";
 import { readConnectServiceRoot, readRegistryServiceRoot } from "./service-root-reader.js";
@@ -184,7 +184,7 @@ export async function readNativeServiceAccess(reg: LifecycleRegistry, reader: Co
   if (expiresAt > connectRoot.expiresAt || expiresAt > rootExpiresAt || expiresAt > authority.rootExpiresAt!
     || (authority.approvalExpiresAt !== null && expiresAt > authority.approvalExpiresAt))
     throw new EpEnvelopeError("expired", "service access outlives its native root or approval");
-  const name = await readNativeServiceName(reg, binding, binding.endpoint);
+  const name = await readServiceSelectorName(reg, binding, binding.endpoint, binding.instanceId);
   if (!name || name.owner !== binding.owner || name.revision !== witness.nameAuthorityRevision)
     throw new EpEnvelopeError("permission-denied", "service access does not match the native name binding");
   const finalGate = await readNativeServiceGate(reg, binding);

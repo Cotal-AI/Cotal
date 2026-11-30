@@ -63,6 +63,7 @@
  * Account startup intent: --hosting-only --account-only --account-restart-repro, optionally
  * --account-hosted. Uses power cuts, a held initial account reply, and offline/legacy controls.
  * Closed account proposal: --hosting-only --account-only --account-closed-proposal.
+ * Account assertions: --hosting-only --account-only --account-asserted-proposal.
  * Direct per-space withdrawal: --hosting-only --account-only --account-unsupported
  * --direct-disconnect-repro. Checks live-seat retirement and cleanup refusals cannot retain the
  * machine connection. Add --direct-disconnect-intent-repro to check failed intent removal.
@@ -96,9 +97,9 @@ import { cpSync, mkdtempSync, chmodSync, mkdirSync, rmSync, existsSync, readFile
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { SignJWT, exportJWK, generateKeyPair, decodeProtectedHeader, calculateJwkThumbprint, importJWK, jwtVerify } from "jose";
 import { Transform } from "node:stream";
 import { peerCredentials } from "@cotal-ai/seat";
 import { connect as connectNats } from "@nats-io/transport-node";
@@ -155,18 +156,6 @@ for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = join(here, "..", "..");
 const fixtureVersion = (JSON.parse(readFileSync(join(repo, "bin/package.json"), "utf8")) as { version: string }).version;
-const authRequire = createRequire(join(repo, "implementations", "auth", "package.json"));
-// jose is a dependency of implementations/auth, not of this package; resolve it from its owner, as the
-// daemon-login smoke resolves better-auth. Typed structurally for what this file uses.
-type Jose = {
-  generateKeyPair(alg: string): Promise<{ publicKey: CryptoKey; privateKey: CryptoKey }>;
-  exportJWK(key: CryptoKey): Promise<Record<string, unknown>>;
-  SignJWT: new (payload: Record<string, unknown>) => {
-    setProtectedHeader(h: Record<string, unknown>): any; setIssuer(v: string): any; setAudience(v: string): any; setSubject(v: string): any;
-    setIssuedAt(v: number): any; setExpirationTime(v: number): any; sign(k: CryptoKey): Promise<string>;
-  };
-};
-const { SignJWT, exportJWK, generateKeyPair } = await import(pathToFileURL(authRequire.resolve("jose")).href) as Jose;
 const peerUid = (s: Socket) => peerCredentials(s).uid;
 const peerPid = (s: Socket) => peerCredentials(s).pid;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -368,6 +357,32 @@ let accountGetGate: (() => Promise<void>) | undefined;
 let catalog: unknown;
 const accountTargets = new Map<string, string>();
 const closedProposal = process.argv.includes("--account-closed-proposal");
+const assertedProposal = process.argv.includes("--account-asserted-proposal");
+const computerSigner = assertedProposal ? await generateKeyPair("EdDSA") : undefined;
+const computerSigningJwk = computerSigner && { ...await exportJWK(computerSigner.publicKey), kid: "fixture-computer" };
+let computerEnabled = false, computerOffline = false, computerAccountKey = "", assertedHeartbeats = 0;
+let assertedHeartbeatExp = 0;
+let assertedCredentialExp = 0;
+let assertedProbeWithoutProof = 0;
+async function fixtureComputerAssertions(raw: unknown, proof: string | undefined, machineId: string | undefined, path: string) {
+  const request = raw as { computerAssertion?: { spaces?: Array<{ space: string; instanceId: string }> } };
+  if (!proof || !machineId || !computerSigner || !request.computerAssertion?.spaces) return [];
+  const { jwk } = decodeProtectedHeader(proof);
+  if (!jwk) return [];
+  const { payload } = await jwtVerify(proof, await importJWK(jwk, "EdDSA"));
+  assert.equal(payload.htm, "PUT"); assert.equal(payload.htu, `${idpOrigin}${path}`);
+  const jkt = await calculateJwkThumbprint(jwk), now = Math.floor(Date.now() / 1000);
+  const rows = [];
+  for (const { space, instanceId } of request.computerAssertion.spaces) {
+    if (space !== catalogSpace) continue;
+    const exp = now + 24;
+    const token = await new SignJWT({ idp_iss: idpOrigin, computer_id: machineId, registration_id: 1, space, account_public_key: computerAccountKey,
+      endpoint: "ai.cotal.machine", instance_id: instanceId, cnf: { jkt } }).setProtectedHeader({ alg: "EdDSA", typ: "cotal-computer-assertion+jwt", kid: "fixture-computer" })
+      .setIssuer(`${idpOrigin}/computer-assertion`).setAudience("ai.cotal.machine").setSubject("machine-owner").setIssuedAt(now).setExpirationTime(exp).setJti(randomUUID()).sign(computerSigner.privateKey);
+    rows.push({ space, token }); assertedHeartbeats++; assertedHeartbeatExp = exp;
+  }
+  return rows;
+}
 const accountRegisters: { requestId: string; status: number; proposalId?: string; reason?: string }[] = [];
 let catalogSpace: string | undefined;
 let catalogTarget: string | undefined;
@@ -437,6 +452,7 @@ const idp = createHttpServer(async (req: IncomingMessage, res: ServerResponse) =
     res.end(JSON.stringify({ v: 1, machineId: req.url.split("/")[3], revision: accountRevision })); return;
   }
   if (accountOnly && req.url?.startsWith("/api/cli/machines/")) {
+    if (computerOffline) { req.socket.destroy(); return; }
     if (process.argv.includes("--account-custody-repro") && req.headers.host === new URL(idpOrigin).host && custodyOldFails) {
       if (custodyStatus === 429) res.setHeader("retry-after", "1");
       res.writeHead(custodyStatus); res.end("{}"); return;
@@ -448,7 +464,12 @@ const idp = createHttpServer(async (req: IncomingMessage, res: ServerResponse) =
       for await (const chunk of req) chunks.push(Buffer.from(chunk));
       accountRegistration = JSON.parse(Buffer.concat(chunks).toString()) as typeof accountRegistration;
       if (liveProbeRepro) probeHeartbeats.push(accountRegistration?.managerStartFailures);
-      res.writeHead(200); res.end(JSON.stringify({ v: 1, machine: { id: machineId, lastSeenAt: new Date().toISOString() } })); return;
+      const asserted = computerEnabled && req.headers["cotal-computer-assertion"] === "v1";
+      if (assertedProposal && !computerEnabled) assert.equal((accountRegistration as { computerAssertion?: unknown }).computerAssertion, undefined);
+      if (asserted && !req.headers.dpop) assertedProbeWithoutProof++;
+      if (asserted) res.setHeader("cotal-computer-assertion", "v1");
+      const computerAssertions = asserted ? await fixtureComputerAssertions(accountRegistration, typeof req.headers.dpop === "string" ? req.headers.dpop : undefined, machineId, req.url) : undefined;
+      res.writeHead(200); res.end(JSON.stringify({ v: 1, machine: { id: machineId, lastSeenAt: new Date().toISOString() }, computerAssertions })); return;
     }
     accountPolls++;
     await accountGetGate?.();
@@ -507,18 +528,30 @@ const idp = createHttpServer(async (req: IncomingMessage, res: ServerResponse) =
       if (await exchangeGate?.(request.view, res)) return;
     }
     if (Buffer.concat(chunks).toString().includes('"renewStandingBundle"')) standingRenewals++;
-    const answer = await fetch(`${catalogTarget}${req.url.slice(`/space/${catalogSpace}`.length)}`, { method: req.method, headers: { "content-type": "application/json" }, ...(chunks.length ? { body: Buffer.concat(chunks) } : {}) });
-    if (closedProposal && req.method === "POST" && req.url.endsWith("/service-endpoint-authority")) {
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (assertedProposal) for (const header of ["authorization", "dpop", "cotal-computer-assertion"]) {
+      const value = req.headers[header]; if (typeof value === "string") headers[header] = value;
+    }
+    const answer = await fetch(`${catalogTarget}${req.url.slice(`/space/${catalogSpace}`.length)}`, { method: req.method, headers, ...(chunks.length ? { body: Buffer.concat(chunks) } : {}) });
+    if ((closedProposal || assertedProposal) && req.method === "POST" && req.url.endsWith("/service-endpoint-authority")) {
       const { request } = JSON.parse(Buffer.concat(chunks).toString());
       if (request?.operation === "register") {
         const { proposalId, reason } = await answer.clone().json() as { proposalId?: string; reason?: string };
         accountRegisters.push({ requestId: request.requestId, status: answer.status, proposalId, reason });
       }
+      if (assertedProposal && request?.operation === "activate" && answer.ok) {
+        const { accessExpiresAt } = await answer.clone().json() as { accessExpiresAt?: number };
+        assertedCredentialExp = Math.max(assertedCredentialExp, accessExpiresAt ?? 0);
+      }
+    }
+    if (assertedProposal) for (const header of ["www-authenticate", "dpop-nonce", "cotal-computer-assertion"]) {
+      const value = answer.headers.get(header); if (value) res.setHeader(header, value);
     }
     res.writeHead(answer.status);
     return void res.end(Buffer.from(await answer.arrayBuffer()));
   }
   if (req.url === "/api/auth/jwks") return void res.end(JSON.stringify({ keys: [jwk] }));
+  if (req.url === "/computer-jwks" && computerSigningJwk) return void res.end(JSON.stringify({ keys: [computerSigningJwk] }));
   if (req.url === "/api/auth/token" && tokenFailure === "unreachable") { req.socket.destroy(); return; }
   if (req.url === "/api/auth/token" && tokenFailure === "unusable") { res.writeHead(503); return void res.end("{}"); }
   if (req.url === "/api/auth/token" && idpRevoked) { res.writeHead(401); return void res.end("{}"); }
@@ -632,8 +665,9 @@ try {
       fixture.callerUid = grantActor(c.stateDir, { owner, actor: "probe", scope: [], allowSubscribe: [], allowPublish: [] }).lifecycleUid!;
     }
   }
+  const assertedPublicPort = assertedProposal ? await freePort() : undefined;
   const svc = await Promise.all(ctx.map((c, i) => startAuthService({ context: { accountPublicKey: c.auth.account.pub, lifecycleUid: mintLifecycleUid() }, space: c.space, servers,
-    store: c.store, storeIdentity: c.store.identity, stateDir: c.stateDir, publicFace: { port: 0, trustedProxy: false },
+    store: c.store, storeIdentity: c.store.identity, stateDir: c.stateDir, publicFace: i === 0 && assertedPublicPort ? { port: assertedPublicPort, url: `${idpOrigin}/space/${c.space}`, trustedProxy: false } : { port: 0, trustedProxy: false },
     ...(process.argv.includes("--renewal-abort-repro") || process.argv.includes("--sleep-wake-repro") ? { standingRenewableTtlSeconds: 40 } : {}),
     ...(i === 1 || (process.argv.includes("--account-hosted") && (i === 0 || i === 2)) ? {} : { serviceEndpoints: { startup: { kind: "normal" as const },
       callerPayload: { observerCreds: () => mintServiceCallerPayloadObserverCreds({ pub: c.auth.sys.pub, signingSeed: c.auth.sys.signingSeed! }) } } }) })));
@@ -684,8 +718,9 @@ try {
   const brokerPathUrl = `nats://127.0.0.1:${(brokerPath.address() as AddressInfo).port}`;
   const cutBrokerPath = () => { brokerPathUp = false; for (const s of pathSockets) s.destroy(); pathSockets.clear(); };
   for (const [i, c] of ctx.entries()) {
-    const face = await relay(c.space, svc[i]!.publicUrl!.replace(/\/$/, ""));
-    const bundle = await (await fetch(`${svc[i]!.publicUrl!.replace(/\/$/, "")}/.well-known/cotal-mesh`)).json() as { server: string; userAuth: MeshEntry["userAuth"]; sentinelCreds: string };
+    const target = i === 0 && assertedPublicPort ? `http://127.0.0.1:${assertedPublicPort}` : svc[i]!.publicUrl!.replace(/\/$/, "");
+    const face = await relay(c.space, target);
+    const bundle = await (await fetch(`${target}/.well-known/cotal-mesh`)).json() as { server: string; userAuth: MeshEntry["userAuth"]; sentinelCreds: string };
     if (i === 0) fixture.sentinelCreds = bundle.sentinelCreds;
     const dir = userAuthStateDir(participant, c.space); mkSecretDir(dir);
     const sentinelCredsPath = join(dir, "sentinel.creds"); writeSecretFileAtomic(sentinelCredsPath, bundle.sentinelCreds);
@@ -2152,7 +2187,8 @@ try {
       // D0 already activated this interactive actor. Extend its grant without replacing its lifecycle.
       const cliLifecycle = grantActor(ctx[0]!.stateDir, { owner: fixture.owner, actor: "cli", lifecycleUid: fixture.cliUid, scope: ["supervise", "spawn", "run", "role:default"], allowSubscribe: [">"], allowPublish: [">"] }).lifecycleUid!;
       const original = findMesh(ON)!;
-      const published = await (await fetch(`${svc[0]!.publicUrl!.replace(/\/$/, "")}/.well-known/cotal-mesh`)).json() as { server: string; tlsRequired?: boolean; userAuth: NonNullable<MeshEntry["userAuth"]> };
+      const authorityTarget = assertedPublicPort ? `http://127.0.0.1:${assertedPublicPort}` : svc[0]!.publicUrl!.replace(/\/$/, "");
+      const published = await (await fetch(`${authorityTarget}/.well-known/cotal-mesh`)).json() as { server: string; tlsRequired?: boolean; userAuth: NonNullable<MeshEntry["userAuth"]> };
       if (liveProbeRepro || process.argv.includes("--cold-restart-repro") || process.argv.includes("--slow-status-repro") || process.argv.includes("--hosted-latency")) published.server = brokerPathUrl;
       const deliveryStore = new MemoryStore({ kind: "injected", coordinate: `memory:delivery:${ON}` });
       const composition = { injected: true } as const;
@@ -2166,7 +2202,7 @@ try {
       // face advertises production TLS. Pin the fixture transport explicitly, with a warm policy.
       recordMesh({ ...original, server: published.server, tlsRequired: false, policyCheckedAt: new Date(Date.now() + 3600_000).toISOString(), userAuth: { ...published.userAuth, remote: true, sentinelCredsPath: original.userAuth!.sentinelCredsPath } });
       const discovery = { ...published, space: ON, tlsRequired: false, userAuth: { ...published.userAuth, endpoints: { url: `${idpOrigin}/space/${ON}` } } };
-      catalogSpace = ON; catalogTarget = svc[0]!.publicUrl!.replace(/\/$/, "");
+      catalogSpace = ON; catalogTarget = authorityTarget;
       catalog = { v: 1, account: { idpUrl, issuer: idpOrigin, sub: "machine-owner" }, spaces: [{ id: ON, slug: ON, name: "Daemon smoke", kind: "team", role: "owner", registration: discovery }] };
       removeMesh(ON);
       check("H0 requested space is absent from local registry before setup", findMesh(ON) === undefined);
@@ -2835,7 +2871,12 @@ process.stdin.once('data', () => {
             check("G3 account refresh is unavailable and the existing unit is verified", repeated.code !== 0 && repeated.doc.error?.message?.includes("needs --space") && (process.platform === "linux" ? installed.code === 0 && installed.doc.result?.alreadyInstalled === true : installed.code !== 0 && JSON.stringify(installed).includes("already has an installed unit")), { repeated, installed });
             return;
           }
-          saveIdpSession(home, idpUrl, { token: SESSION, expiresAt: Math.floor(Date.now() / 1000) + 3600, sub: "machine-owner" });
+          if (assertedProposal) {
+            const before = deviceCodeRequests;
+            const login = await cli("login", "--idp", idpUrl);
+            assert.equal(login.code, 0, "fresh fixture device sign-in succeeds");
+            check("fresh computer signs in through the shipped daemon", deviceCodeRequests === before + 1);
+          } else saveIdpSession(home, idpUrl, { token: SESSION, expiresAt: Math.floor(Date.now() / 1000) + 3600, sub: "machine-owner" });
           if (liveProbeRepro) {
             const until = async (test: () => boolean | Promise<boolean>, label: string) => {
               const deadline = Date.now() + 50_000;
@@ -3146,12 +3187,17 @@ process.stdin.once('data', () => {
             check(label, predicate(value), detail(value)); return value;
           };
           const hostedShape = process.argv.includes("--account-hosted");
+          const accountRow = (s: Record<string, any>) => s.account?.spaces?.find((r: any) => r.space === ON);
+          const managerRow = (s: Record<string, any>) => s.managers?.find((r: any) => r.space === ON);
+          const liveComputer = (s: Record<string, any>) => accountRow(s)?.observed === "connected" && accountRow(s)?.machineService === undefined;
+          const detail = (s: Record<string, any>) => ({ row: accountRow(s), manager: managerRow(s)?.state, cloud: s.account?.cloud?.state,
+            heartbeats: assertedHeartbeats, lease: assertedHeartbeatExp, access: assertedCredentialExp });
           const stopStatusPoll = retiredAppRuntime ? pollStartupStatus(paths.socket) : undefined;
           try {
             accountDesired = true;
-            const pending = await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.lastRefusal === undefined && r.machineService === (hostedShape ? undefined : "approval-pending")), "A0 desired space is launch-ready and reports an unapproved machine service apart");
-            if (closedProposal) {
-              const { requestId, proposalId } = accountRegisters.at(-1)!;
+            const pending = await waitAccount(s => accountRow(s)?.observed === "connected" && accountRow(s)?.lastRefusal === undefined && accountRow(s)?.machineService === (hostedShape ? undefined : "approval-pending"), "A0 desired space is launch-ready and reports an unapproved machine service apart", detail);
+            if (closedProposal || assertedProposal) {
+              const { requestId, proposalId } = accountRegisters.find(r => r.status === 202) ?? {};
               assert.ok(proposalId);
               const bucket = epAuthBucket(ON), proposalKey = `svcprop.${proposalId}`;
               const writer = await openAuthorityClient({ server: servers, space: ON, dataAccount: { pub: ctx[0]!.auth.account.pub, signingSeed: ctx[0]!.auth.account.signingSeed! },
@@ -3165,6 +3211,33 @@ process.stdin.once('data', () => {
                 await kv.update("svccap.space", JSON.stringify({ ...cap, pending: cap.pending.map(row => row.proposalId === proposalId ? { ...row, expiresAtMs } : row) }), capacity.revision);
               } finally { await writer.close(); }
               await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.machineService === "refused"), "closed proposal becomes refused");
+              if (assertedProposal) {
+                computerAccountKey = ctx[0]!.auth.account.pub;
+                writeFileSync(join(ctx[0]!.stateDir, "computer-assertion.json"), JSON.stringify({ issuer: `${idpOrigin}/computer-assertion`, jwksUri: `${idpOrigin}/computer-jwks` }), { mode: 0o600 });
+                computerEnabled = true;
+                const managerPid = managerRow(pending)?.pid;
+                const instance = identityOf(ON)?.instanceId;
+                const approvals = deviceCodeRequests;
+                await waitAccount(s => assertedCredentialExp > 0 && liveComputer(s), "valid proof recovers the closed proposal without approval", detail);
+                check("host capability probe precedes proof and the closed request keeps its identity", assertedProbeWithoutProof > 0 && !!instance
+                  && accountRegisters.some(r => r.status === 200 && r.requestId === requestId) && identityOf(ON)?.instanceId === instance);
+                const firstExpiry = assertedCredentialExp;
+                const refreshed = await waitAccount(s => assertedCredentialExp > firstExpiry && liveComputer(s), "fresh assertion renews the serving credential", detail);
+                check("the same hosted Manager answers through activation and renewal", !!managerPid && managerRow(refreshed)?.pid === managerPid && managerRow(refreshed)?.state === "answering");
+                const beforeRestart = assertedHeartbeats;
+                await killAndAwaitExit(child, "SIGTERM");
+                child = await startDaemon();
+                const restarted = await waitAccount(s => assertedHeartbeats > beforeRestart && liveComputer(s), "restart reacquires proof and reconnects silently", detail);
+                check("restart preserves the selector and needs no new sign-in", identityOf(ON)?.instanceId === instance && deviceCodeRequests === approvals);
+                computerOffline = true;
+                const paused = await waitAccount(s => accountRow(s)?.machineService === "paused-offline", "machine status pauses when its assertion expires offline", detail);
+                check("an account-host outage does not restart the hosted Manager", !!managerRow(restarted)?.pid && managerRow(paused)?.pid === managerRow(restarted)?.pid);
+                const offlineExpiry = assertedCredentialExp;
+                computerOffline = false;
+                const resumed = await waitAccount(s => assertedCredentialExp > offlineExpiry && liveComputer(s), "machine status resumes by itself after the account host recovers", detail);
+                check("the same Manager answers after recovery", !!managerRow(restarted)?.pid && managerRow(resumed)?.pid === managerRow(restarted)?.pid);
+                return;
+              }
               const firstDenial = accountRegisters.length, poll = accountPolls, started = Date.now();
               assert.deepEqual(accountRegisters.at(-1), { requestId, status: 409, proposalId: undefined, reason: "proposal-expired" });
               while (Date.now() - started < 50_000 && (Date.now() - started < 35_000 || accountPolls < poll + 7)) await sleep(250);

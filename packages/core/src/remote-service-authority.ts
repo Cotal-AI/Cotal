@@ -33,6 +33,8 @@ export interface ServiceAuthorityInfo {
   issuer?: string;
   /** The authority's published verification keys, the set its `GET /jwks` serves. */
   keys?: readonly ServiceIssuerKey[];
+  /** Client projection of the opt-in HTTP response header, not part of the JSON body. */
+  computerAssertion?: "v1";
 }
 
 /** A transport failure never permits a new mutation identity or an unqualified replay. */
@@ -113,6 +115,12 @@ export type ServiceAuthorityProof =
   | { kind: "service-renewal"; token: string }
   | { kind: "service-access"; token: string };
 
+/** Local credential input. The device signer stays with the daemon. */
+export interface ServiceComputerProof {
+  token: string;
+  sign: (url: string, nonce?: string) => Promise<string>;
+}
+
 export interface ServiceAuthorityEnvelope {
   request: ServiceAuthorityRequest;
   proof: ServiceAuthorityProof;
@@ -140,7 +148,7 @@ export type ServiceAuthorityResult = ServiceAuthorityCoordinates & { operation: 
       basis: "principal-policy-v1"; commands: string[]; validForMs: number }
   | { state: "status"; status: ServiceAuthorityStatus }
   | { state: "retired"; operationId: string; witness: ServiceRegistrationWitness }
-  | { state: "denied"; reason: string }
+  | { state: "denied"; reason: string; message?: string }
 );
 
 const COMMON = ["v", "kind", "operation", "requestId", "space", "accountPublicKey", "endpoint", "instanceId"] as const;
@@ -516,7 +524,8 @@ export function parseServiceAuthorityResult(raw: unknown, expected: ServiceAutho
       break;
     }
     case "denied":
-      closed(o, [...common, "reason"]); text(o.reason, "reason"); break;
+      closed(o, [...common, "reason"], ["message"]); text(o.reason, "reason");
+      if (o.message !== undefined) text(o.message, "message", 256); break;
   }
   return JSON.parse(boundedJson(o)) as ServiceAuthorityResult;
 }

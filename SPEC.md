@@ -2238,6 +2238,52 @@ moved registration, 422 on refused input, 429 on a bound and 403 otherwise. An a
 completed after the proof, an unread, unknown or inconsistent record, or a `held` engine answer is a
 503 with no protocol echo, because the request may already be bound.
 
+**Asserted machine status.** An opted-in authority GET carries `Cotal-Computer-Assertion: v1`.
+An authority with a usable `computer-assertion.json` echoes the header without changing the JSON
+answer. The pin contains only `issuer` and `jwksUri`, separate from the sign-in IdP pin. A changed
+pin takes effect in place and discards cached keys from the earlier pin. The verifier obtains keys
+only from that pinned URL, for up to 300 seconds, and refreshes on an unknown `kid`.
+
+The account computer probes its existing authenticated heartbeat PUT with
+`Cotal-Computer-Assertion: v1`. Only after the account host echoes that header does the daemon
+add `computerAssertion: {spaces: [{space, instanceId}]}` and a device-key `DPoP` proof for the PUT.
+`space` is the mesh slug. The host can challenge with HTTP 400, `error: use_dpop_nonce` and
+`DPoP-Nonce`. The client retries once, with the same body and a fresh proof. A successful response
+may add `computerAssertions: [{space, token}]`, omitting refused spaces. The issuer pins one
+instance for each account, computer and space across authorized key changes and disable or
+re-enable. Without an echo, the request body retains its legacy shape.
+
+For `ai.cotal.machine` only, a register or activate with an IdP envelope can present
+`Authorization: DPoP <assertion>` and the `DPoP` proof header. The compact Ed25519 JWT uses
+`alg: EdDSA`, `typ: cotal-computer-assertion+jwt` and `kid`. Signed claims bind `iss`, `idp_iss`,
+`sub`, `aud: ai.cotal.machine`, `computer_id`, positive integer `registration_id`, `space`,
+`account_public_key`, `endpoint: ai.cotal.machine`, `instance_id`, `cnf.jkt`, `jti`, and integer
+seconds `iat` and `exp`. Expiry is strict and at most 300 seconds after issue. The IdP proof and
+current space membership still must pass. The authority matches the computer generation and
+canonical machine-status contract before releasing a registration. RFC 9449 possession uses
+`typ: dpop+jwt`, `alg: EdDSA`, a public Ed25519 `jwk`, and `htm`, `htu`, `iat`, `jti`, `ath`,
+and `nonce`. The authority checks the exact target and the hash of the supplied assertion, and
+consumes the challenge once against that assertion and request. A missing or stale challenge can
+answer 401 with `WWW-Authenticate: DPoP error="use_dpop_nonce"` and `DPoP-Nonce`. The client retries
+with the same operation identity and a freshly signed proof. Assertion material never contributes
+to the stable registration request digest.
+
+A valid proof creates a native binding for the verified owner and exact instance without opening
+a proposal. It cannot replace another computer's selector or a legacy binding. Existing legacy
+bindings retain their approval and routing. A request without an assertion still takes the legacy
+path unless it claims an asserted selector. Denials for an assertion carry a fixed `message` and a
+`reason`: `computer-assertion-required`, `computer-assertion-mismatch`, `computer-assertion-expired`,
+`computer-assertion-invalid`, `computer-assertion-unknown-key`, `computer-assertion-bad-signature`,
+`computer-assertion-unsupported`, or `computer-possession-invalid`.
+
+The registered spec of an asserted instance uses `endpointType: asserted-machine-status`.
+Its service and Describe subscribe only on the exact instance rails. Owner discovery and caller
+rights are scoped to that instance and account. A fresh asserted activate replays the established
+witness to mint new material. Its access bearer, broker credential, and renewal proof cannot
+outlive the assertion, and the renewal proof alone cannot extend asserted authority. If issuance
+stops, the lease lapses by its last assertion's expiry. The selector remains reserved to its
+computer and owner.
+
 Register compiles the submitted closures in memory. Each cluster digest names a submitted manifest
 whose root names a submitted cluster document, each verified against its content digest. The schema
 closures the commands reference (each `inputDigest` and `outputDigest`) MAY be submitted with them;

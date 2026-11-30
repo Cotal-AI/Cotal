@@ -6,17 +6,18 @@
  * moves one engine-written proposal past its expiry ("sim expiry": a controlled fixture timestamp,
  * not 24 h elapsed). Nothing here is native, Cloud or production acceptance, and nothing proves a
  * human decision. */
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { SignJWT, exportJWK, generateKeyPair } from "jose";
+import { SignJWT, calculateJwkThumbprint, exportJWK, generateKeyPair } from "jose";
 import { createAccount } from "@nats-io/nkeys";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
+import { connect } from "@nats-io/transport-node";
 import {
   SERVICE_ACCESS_TTL_SECONDS, SERVICE_AUTHORITY_MAX_BYTES, VOID_SCHEMA, VOID_SCHEMA_DIGEST, contractDigest, epAuthBucket, epgateKey, mintCreds, newIdentity, parseServiceAuthorityResult, setupSpaceStreams,
-  serveAuthenticityOf, singleDocumentClosure, type ParsedArgs, type SecretStore, type ServiceAuthorityRequest, type ServiceAuthorityResult,
+  endpointToken, epClassQueueGroup, serveAuthenticityOf, singleDocumentClosure, spacePrefix, standaloneConnectOpts, type ParsedArgs, type SecretStore, type ServiceAuthorityRequest, type ServiceAuthorityResult,
 } from "@cotal-ai/core";
 import { bootDeliveryDaemon } from "../../manager/smoke/_boot-delivery.js";
 import { openAuthorityClient } from "../src/authority-client.js";
@@ -49,6 +50,7 @@ const endpoint = "org.example.orders", reserved = "auth";
 const key = await generateKeyPair("EdDSA");
 const jwk = { ...await exportJWK(key.publicKey), kid: "svauth-idp" };
 const sessions = new Map<string, string>();
+let computerJwks: { keys: object[] } | undefined;
 let origin = "";
 const mint = (sub: string, aud = origin) => {
   const now = Math.floor(Date.now() / 1000);
@@ -57,6 +59,7 @@ const mint = (sub: string, aud = origin) => {
 const idp = createServer(async (req, res) => {
   res.setHeader("content-type", "application/json");
   if (req.url === "/api/auth/jwks") return void res.end(JSON.stringify({ keys: [jwk] }));
+  if (req.url === "/computer-jwks" && computerJwks) return void res.end(JSON.stringify(computerJwks));
   const sub = req.url === "/api/auth/token" ? sessions.get((req.headers.authorization ?? "").replace(/^Bearer /, "")) : undefined;
   if (sub === undefined) { res.writeHead(401); return void res.end("{}"); }
   res.end(JSON.stringify({ token: await mint(sub) }));
@@ -95,7 +98,7 @@ try {
   // Fixture rows: A signs in from the CLI, B from the web; C has no interactive row.
   grantActor(stateDir, { owner: ownerA, actor: "cli", scope: [], allowSubscribe: [], allowPublish: [] });
   const webApp = grantActor(stateDir, { owner: ownerA, actor: "web_app", scope: [], allowSubscribe: [], allowPublish: [] });
-  grantActor(stateDir, { owner: ownerB, actor: "web", scope: [], allowSubscribe: [], allowPublish: [] });
+  const webB = grantActor(stateDir, { owner: ownerB, actor: "web", scope: [], allowSubscribe: [], allowPublish: [] });
   process.env.COTAL_HOME = home;
   const signIn = (s: "a" | "b" | "c") => saveIdpSession(home, idpUrl, { token: `session-${s}`, expiresAt: Math.floor(Date.now() / 1000) + 600, sub: `user-${s}` });
   const inputs = { context: { accountPublicKey, lifecycleUid: "life-0" }, space, servers: fx.servers, store: a.store, storeIdentity: a.store.identity,
@@ -183,6 +186,16 @@ try {
   const otherProposal = other.state === "approval-required" ? other.proposalId : "";
   const sameSelector = await viaProvider("b", register(i1, registration(orders), r1.requestId));
   c.check("C6 another owner on a live selector is refused selector-pending, not given that proposal", denied(sameSelector, "selector-pending"), sameSelector);
+  const machine = cluster("ai.cotal.machine", [cmd("machine-status")]);
+  const legacyMachine = () => ({ ...register(rid(), registration(machine)), endpoint: "ai.cotal.machine" });
+  const machineA = legacyMachine(), machineB = legacyMachine();
+  const legacyA = await raw(pub, { request: machineA, proof: await idpProof("a") });
+  const legacyB = await raw(pub, { request: machineB, proof: await idpProof("b") });
+  const legacyReplay = await raw(pub, { request: machineA, proof: await idpProof("a") });
+  c.check("C6b without a computer assertion pin, legacy machine registers create separate proposals and replay the same proposal",
+    [legacyA, legacyB, legacyReplay].every((r) => r.status === 202 && r.body.state === "approval-required" && typeof r.body.proposalId === "string")
+    && legacyA.body.proposalId !== legacyB.body.proposalId && legacyA.body.proposalId === legacyReplay.body.proposalId,
+    { legacyA, legacyB, legacyReplay });
   const rC = register(i3);
   const noRow = await viaProvider("c", rC), cOp = await opRead(engineOp(ownerC, rC));
   c.check("C7 an owner without a current interactive row is refused and binds nothing", denied(noRow, "permission-denied") && cOp.state === "absent", { noRow, cOp });
@@ -560,6 +573,79 @@ try {
   c.check("L11 --auth-timeout <seconds> becomes the callout deadline in milliseconds; its absence keeps the callout's default, and a value that is not whole seconds refuses",
     parsed({ "auth-timeout": "10" }).calloutLimits?.authTimeoutMs === 10000 && parsed({}).calloutLimits === undefined
     && ["0", "1.5", "-2", "10s", ""].every(refusedTimeout));
+
+  const assertionRequest = (instanceId = rid()) => ({ ...register(instanceId, registration(machine)), endpoint: "ai.cotal.machine" });
+  const assertionKey = await generateKeyPair("EdDSA"), device = await generateKeyPair("EdDSA");
+  const deviceJwk = await exportJWK(device.publicKey), jkt = await calculateJwkThumbprint(deviceJwk);
+  const machineAId = randomUUID(), machineBId = randomUUID();
+  const assertionIssuer = `${origin}/computer-assertion`;
+  const assertionJwk = { ...await exportJWK(assertionKey.publicKey), kid: "computer-v1" };
+  const jwksPath = "/computer-jwks";
+  computerJwks = { keys: [assertionJwk] };
+  const issue = (subject: string, computerId: string, i: string, opts: { expiry?: number; kid?: string; badSignature?: boolean } = {}) => {
+    const now = Math.floor(Date.now() / 1000), exp = opts.expiry ?? now + 240;
+    return new SignJWT({ idp_iss: origin, computer_id: computerId, registration_id: 1, space, account_public_key: accountPublicKey,
+      endpoint: "ai.cotal.machine", instance_id: i, cnf: { jkt } }).setProtectedHeader({ alg: "EdDSA", typ: "cotal-computer-assertion+jwt", kid: opts.kid ?? assertionJwk.kid })
+      .setIssuer(assertionIssuer).setAudience("ai.cotal.machine").setSubject(subject).setIssuedAt(exp < now ? exp - 10 : now).setExpirationTime(exp)
+      .setJti(randomUUID()).sign(opts.badSignature ? device.privateKey : assertionKey.privateKey);
+  };
+  const asserted = async (request: ServiceAuthorityRequest, who: "a" | "b", token: string) => postRemoteServiceAuthority(pub, { request, proof: await idpProof(who) }, {
+    computerAssertion: { token, sign: (htu, nonce) => new SignJWT({ htu, htm: "POST", ath: createHash("sha256").update(token).digest("base64url"), ...(nonce ? { nonce } : {}) })
+      .setProtectedHeader({ alg: "EdDSA", typ: "dpop+jwt", jwk: deviceJwk }).setIssuedAt().setJti(randomUUID()).sign(device.privateKey) },
+  });
+  const reqA = machineA, reqB = assertionRequest(), now = Math.floor(Date.now() / 1000);
+  const token = await issue("user-a", machineAId, reqA.instanceId, { expiry: now + 18 });
+  c.check("N1 the unconfigured authority does not advertise assertions and explicitly refuses an assertion", (await readRemoteServiceAuthorityInfo(pub, space)).computerAssertion === undefined
+    && denied(await asserted(reqA, "a", token), "computer-assertion-unsupported"));
+  writeFileSync(join(stateDir, "computer-assertion.json"), JSON.stringify({ issuer: assertionIssuer, jwksUri: `${origin}${jwksPath}` }), { mode: 0o600 });
+  c.check("N2 the running authority picks up a new assertion pin", (await readRemoteServiceAuthorityInfo(pub, space)).computerAssertion === "v1");
+  c.check("N2a an IdP-only legacy client still opens an approval proposal against a pinned peer",
+    (await viaProvider("a", assertionRequest())).state === "approval-required");
+  const boundA = await asserted(reqA, "a", token), boundB = await asserted(reqB, "b", await issue("user-b", machineBId, reqB.instanceId));
+  c.check("N3 two asserted accounts register the exact daemon service without proposals in the same space",
+    boundA.state === "registered" && boundB.state === "registered" && boundA.witness.principal.owner === ownerA && boundB.witness.principal.owner === ownerB
+    && boundA.snapshot.spec.value.endpointType === "asserted-machine-status", { boundA, boundB });
+  const wrong = await asserted(reqA, "a", await issue("user-a", machineBId, reqA.instanceId));
+  const noProof = await viaProvider("a", reqA), foreign = await viaProvider("b", { ...request("status", { target: { kind: "instance" } }, reqA.instanceId), endpoint: reqA.endpoint });
+  c.check("N4 another computer, a same-account session without proof, and a cross-account status read are refused",
+    denied(wrong, "computer-assertion-mismatch") && denied(noProof, "computer-assertion-required") && denied(foreign, "not-found"), { wrong, noProof, foreign });
+  const dead = await asserted(reqA, "a", await issue("user-a", machineAId, reqA.instanceId, { expiry: now - 1 }));
+  const bad = await asserted(reqA, "a", await issue("user-a", machineAId, reqA.instanceId, { badSignature: true }));
+  const unknownKey = await asserted(reqA, "a", await issue("user-a", machineAId, reqA.instanceId, { kid: "unknown" }));
+  c.check("N5 expired, bad-signature, and unknown-key assertions have distinct refusal codes",
+    denied(dead, "computer-assertion-expired") && denied(bad, "computer-assertion-bad-signature") && denied(unknownKey, "computer-assertion-unknown-key"), { dead, bad, unknownKey });
+  if (boundA.state === "registered") {
+    const activation = { v: 1 as const, kind: "service-endpoint-authority" as const, operation: "activate" as const, space, accountPublicKey,
+      endpoint: reqA.endpoint, instanceId: reqA.instanceId, requestId: rid(), witness: boundA.witness };
+    const credentials = await asserted(activation, "a", token);
+    c.check("N6 neither serving bearer nor renewal proof outlives the computer assertion", credentials.state === "credential"
+      && credentials.accessExpiresAt === now + 18 && credentials.renewalExpiresAt === now + 18, credentials.state);
+    const grant = await call(host, { v: 1, kind: "service-endpoint-host", operation: "caller-grant", requestId: rid(), granter: { kind: "owner", owner: ownerA },
+      input: { grantee: { owner: ownerB, actor: "web", lifecycleUid: webB.lifecycleUid! }, service: { endpoint: reqA.endpoint, instanceId: reqA.instanceId, approvalDigest: boundA.witness.approvalDigest },
+        capabilities: [{ endpoint: reqA.endpoint, command: "machine-status", instanceId: reqA.instanceId, instanceOnly: true }], expectedPolicyRevision: 0 } });
+    c.check("N6c an asserted service owner cannot grant its instance to another account", grant.state === "denied" && grant.reason === "permission-denied", grant);
+    if (credentials.state === "credential") {
+      const nc = await connect({ servers: fx.servers, reconnect: false, ...standaloneConnectOpts({ bearer: credentials.accessBearer, sentinelCreds: a.sentinelCreds, tls: false }) });
+      try {
+        const prefix = `${spacePrefix(space)}.ep.v1`, endpoint = endpointToken(reqA.endpoint);
+        const exact = nc.subscribe(`${prefix}.inst.${endpoint}.${reqA.instanceId}.machine-status.>`);
+        const broad = nc.subscribe(`${prefix}.one.${endpoint}.machine-status.>`, { queue: epClassQueueGroup(reqA.endpoint) });
+        await nc.flush();
+        c.check("N6a the live broker allows the exact service subscription but refuses its class rail", !exact.isClosed() && broad.isClosed());
+        const remaining = Math.max(0, (now + 18) * 1000 - Date.now());
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const lost = await Promise.race([nc.closed().then(() => true), new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), remaining + 2000); })]);
+          c.check("N6b the broker closes a live assertion-bound credential at its expiry", lost && Math.floor(Date.now() / 1000) >= now + 18);
+        } finally { clearTimeout(timer); }
+      } finally { await nc.close(); }
+    }
+    const untilExpiry = (now + 18) * 1000 - Date.now() + 100;
+    if (untilExpiry > 0) await new Promise(resolve => setTimeout(resolve, untilExpiry));
+    const read = await viaProvider("a", { v: 1, kind: "service-endpoint-authority", operation: "status", space, accountPublicKey, endpoint: reqA.endpoint,
+      instanceId: reqA.instanceId, requestId: rid(), target: { kind: "instance" } });
+    c.check("N7 asserted authority disappears from owner status when the account host stops issuing", denied(read, "not-found"), read);
+  }
 } finally {
   await harness?.close().catch(() => {});
   if (prevHome === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = prevHome;

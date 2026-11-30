@@ -3,7 +3,7 @@
 import { createHash } from "node:crypto";
 import { EpEnvelopeError, assertLifecycleToken, canonicalJson, contractDigest, endpointToken, type ContractStoreContext, type EpCapability } from "@cotal-ai/core";
 import { SERVICE_HOST_INVOCATION_MS } from "./authority-client.js";
-import { readNativeServiceName } from "./native-service-name.js";
+import { readNativeServiceName, readServiceSelectorName } from "./native-service-name.js";
 import { encodeRoundTrip } from "./service-custody-shapes.js";
 import { type ServiceDenyNew, type ServiceHostDebt, type ServiceHostReason, type ServiceNameView, type ServiceOperationRefusal } from "./service-host-contract.js";
 import { Held, bounded, held, leader, message, write, type Ctx, type HostInternals, type ServiceCustodyHost, type ServiceWriteScope } from "./service-write.js";
@@ -82,8 +82,10 @@ export const isEntry = (proposalId: string, registerRequestId: string) => (e: Ca
 /** Canonical expiry only: an entry past `expiresAtMs` is ineligible. No grace is temporal proof. */
 export const eligible = (cap: Read<Capacity>, now: number) => (cap.state === "value" ? cap.row.pending.filter((e) => e.expiresAtMs > now) : []);
 
-export async function nameOf(ctx: Ctx, endpointName: string): Promise<ServiceNameView | undefined> {
-  const r = await bounded(ctx, () => readNativeServiceName(ctx.h.registry, { accountPublicKey: ctx.h.accountPublicKey, space: ctx.h.space }, endpointName));
+export async function nameOf(ctx: Ctx, endpointName: string, instanceId?: string): Promise<ServiceNameView | undefined> {
+  const account = { accountPublicKey: ctx.h.accountPublicKey, space: ctx.h.space };
+  const r = await bounded(ctx, () => instanceId === undefined ? readNativeServiceName(ctx.h.registry, account, endpointName)
+    : readServiceSelectorName(ctx.h.registry, account, endpointName, instanceId));
   if (!r.ok) return held("unavailable", ctx.step, "timedOut" in r ? "the service name read timed out" : message(r.error));
   return r.value;
 }

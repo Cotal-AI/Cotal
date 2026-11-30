@@ -25,6 +25,7 @@ import type { ConnectCheckResult } from "./protocol.js";
 import { daemonCommandCopy, NON_USER_AUTH_MESSAGE, NON_USER_AUTH_REMEDY } from "./guidance.js";
 import { diskFullRefusal } from "./disk-state.js";
 import type { ObserveWrite } from "./write-observation.js";
+import { noteMachineAssertionSupport } from "./machine-assertion.js";
 
 /** The service name the daemon proposes for itself. Single-label names are reserved for reference
  *  endpoints and a third-party name must be reverse-DNS, so this is the reverse-DNS of cotal.ai.
@@ -128,6 +129,7 @@ export async function connectCheck(space: string, home: string = homeCotalDir(),
     if (!provider.serviceEndpointInfo) return { outcome: "unsupported-by-space", space, message: SENTENCE["unsupported-by-space"] };
     const info = await provider.serviceEndpointInfo({ store: workspaceSecretStore(entry.root), dir: userAuthStateDir(entry.root, space, { readOnly: true }), space, signal });
     accountPublicKey = info.accountPublicKey;
+    noteMachineAssertionSupport(home, space, info.computerAssertion === "v1");
   } catch (e) {
     const status = (e as { httpStatus?: number }).httpStatus;
     if (status === 404) return { outcome: "unsupported-by-space", space, message: SENTENCE["unsupported-by-space"] };
