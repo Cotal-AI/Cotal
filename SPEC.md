@@ -7500,6 +7500,31 @@ every write admitted and not ended: one waiting for its turn, one with the harne
 or write its settings by then refuses it `unimplemented`, and once the agent starts to stop, a write
 that has not reached the harness is refused `unavailable` and is never sent.
 
+**Settings that widen.** A setting that widens what the harness may do without asking, such as its
+approval policy or sandbox, is writable only to a value its launch names. A launcher names them in
+`fixedOptions`, a map of setting ids to the 1 to 16 values the owner may choose (at most 16 settings,
+with the id and value patterns of `options`). A setting the map does not name is locked, and an
+absent map and an empty one mean the same: nothing may widen. The connector lists such a setting
+`locked` when its launch allows no value besides the one in force, and refuses any other write
+`failed-precondition` before the harness is asked; a seat launched under a governed role's model
+policy refuses every such write. A launch whose own starting value lies outside the set it names is
+refused before the seat starts, rather than narrowed to a value the launcher did not choose. The map
+reaches the seat only in its launch material file, which the launcher writes owner-only, and never in
+the environment or on the `agent` endpoint, so no caller of the agent's commands and no process the
+agent starts can set it. The seat reads it once at start, before the harness starts, and the file is
+removed then, so it is outside every path the harness's sandbox may write. On Windows, owner-only is
+the file's ACL, which grants the launching account alone. A Manager keeps the map in its launch record
+and writes it into a fresh material file on every resume and restart; it never reads it back from a
+file the seat could change. A delegated runtime, whose child launch has no material file, refuses a
+spawn that names fixed options. A Manager refuses a spawn that names a setting its connector does not
+enforce (`Connector.fixedOptions`). How a caller names the map on a public launch surface is not
+specified by this revision. Where a harness lets another of its clients, an attached terminal
+included, write a wider value, the seat can only detect it after the harness took it: it writes the
+allowed value back and interrupts a turn that starts outside the set, and a command that turn ran
+before the interrupt has run. The harness's own managed requirements, such as Codex's
+`/etc/codex/requirements.toml`, are the boundary such a client cannot cross; a seat's fixed options
+are not.
+
 **Labels from the first message.** A launcher MAY ask a new agent to label itself from the first
 message it receives (the Manager `spawn` field `autoName`, §9). The agent's own connector then
 makes one request to the agent's own model, outside the agent's conversation and with no tools: a
@@ -8841,6 +8866,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-11-30 | **A setting that widens is writable only to what its launch names (§13.22), additive.** `set-option` on an approval policy, a sandbox or another setting that widens what the harness may do without asking takes only the values the launch's `fixedOptions` names; any other setting and any other value stays `locked` and is refused `failed-precondition`. The map rides the launch material file only, the Manager writes it fresh from its launch record on every relaunch, a delegated runtime refuses it, and a launch whose own start value lies outside its set is refused. No public launch field names the map yet. A harness client the seat does not control can still widen: the seat detects it afterwards, writes the allowed value back and interrupts a turn outside the set, and the harness's managed requirements remain the boundary. No cluster revision or digest changes. |
 | 2026-11-30 | **`options` and `set-option` on the `agent` endpoint (§6, §13.21, §13.22), additive.** The `agent` cluster advances to revision 10 with the owner-only `options` (`agent.options.read`) and `set-option` (`agent.options.write`): the harness's session settings, read fresh from the connector, and one write at a time in turn with `set-model`. A write the harness has not answered shows as `unsettled` until its own late answer. Presence `agentEndpoint` gains optional `options` and `setOption` flags, and a new `options: { seq }` field moves on every change a read would show. The earlier commands and their digests are unchanged. |
 | 2026-11-30 | **`steer` on the `agent` endpoint (§6, §13.9, §13.21, §13.22), additive.** The `agent` cluster advances to revision 9 with the owner-only `steer`, capability `agent.turn.steer`: the owner's words for the turn the agent is running, for a named run, with a key that binds when the words are handed over and then keeps its first answer. One steer is with the harness until the harness answers it; a second delivery of one envelope answers what the first answered; the agent holds at most 256 steer records; nothing is handed over once the agent starts to stop; `text` is 1 to 16,384 code points. Presence `agentEndpoint` gains an optional `steer` flag, read as false when absent. §13.9 counts one `owner` row for `describe` and each owner command, and binds `MAX_MINTED_JWT_BYTES` to CONNECT credentials only. The earlier commands and their digests are unchanged. |
 | 2026-11-30 | **The owner reads back what it sent an agent (§6, §13.9, §13.12, §13.21, §13.22, Appendix B), additive.** The `agent` cluster advances to revision 8 with `sent` and `sent-item`, capability `agent.sent.read`, `authorities: ["owner"]`. The agent keeps a read-back store per endpoint open of every turn and command it accepted, at most 128 items and 4 MiB of bodies, evicting ended items oldest first. `sent` returns every kept item in one reply with `accepted` and `dropped`, so `items.length + dropped = accepted` proves the list whole; `sent-item` returns one item's state, text and answer, cut to fit 524,288 bytes and marked `{ of, kept }` when cut. The item schema reserves a `steer` kind no revision 8 agent lists. On a mesh that does not authenticate its owner both answer `unimplemented`. Presence `agentEndpoint` gains an optional boolean `sent`, and presence gains `sent: { waiting, seq }`. The queue takes one command at a time and answers an overlapping take once the first settles. An `interactive` ledger row and a static `agent-caller` gain the `owner` rows for `sent` and `sent-item`; no `grant` row admits them. The mint's `MAX_MINTED_JWT_BYTES` refusal now covers a user JWT released for the CONNECT line; the auth callout refuses, with a signed denial, a sealed authorization response larger than the cluster's smallest `max_payload`, and §13.12's operator assertion adds that response to its `max_payload` check. Earlier commands and their digests are unchanged. No subject changes. |

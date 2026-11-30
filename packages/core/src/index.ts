@@ -115,6 +115,7 @@ export {
   writeSecretFileCreateOnly,
 } from "./secret-fs.js";
 export * from "./launch-material.js";
+export * from "./fixed-options.js";
 export * from "./control-exchange.js";
 export * from "./launch-artifacts.js";
 export * from "./connector-config.js";

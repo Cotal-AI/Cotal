@@ -1,0 +1,217 @@
+/**
+ * A Codex seat's approval policy and sandbox held to what its launch allows (SPEC 13.22 "Settings
+ * that widen", src/fixed-options.ts), with no broker.
+ *
+ * The shipped launch builder, launch material reader, option dispatcher, driver and guard run
+ * against a scripted app-server (fixed-options-app-server.mjs) that answers as codex-cli 0.170.0 was
+ * measured to. A fixed option cannot be widened:
+ *  - by `set-option`: only a value the launch names is written, every other value and every value of
+ *    a setting the launch does not name is refused before Codex is asked, and an unnamed setting is
+ *    listed `locked`;
+ *  - by the terminal, or any other client of the app-server: a wider value Codex reports is written
+ *    back, and a turn that starts outside the set is interrupted;
+ *  - by a relaunch: a launch whose own start value lies outside its set is refused, a thread that
+ *    starts outside it fails the start, and a restarted thread is set to the owner's allowed choice
+ *    again before it runs a turn.
+ *
+ * Run: pnpm smoke:codex-fixed-options
+ */
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
+import { LAUNCH_MATERIAL_ENV, readLaunchMaterial, widenRefusal, type FixedOptions, type LaunchOpts } from "@cotal-ai/core";
+import { configFromEnv, OptionRefused } from "@cotal-ai/connector-core";
+import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
+import { AppServerDriver } from "../src/app-server.js";
+import { codexConnector } from "../src/extension.js";
+import { guardWidening, startRefusal, type FixedPolicy } from "../src/fixed-options.js";
+import { codexOptionDispatcher } from "../src/options.js";
+
+if (process.platform === "win32") skipSuite("managed Codex agents are POSIX-only");
+
+const { check, finish } = createSuite();
+const refusal = (f: () => unknown): string => {
+  try {
+    f();
+  } catch (e) {
+    return (e as Error).message;
+  }
+  return "";
+};
+
+// --- The policy, in one place (core).
+const FIXED: FixedOptions = { "approval-policy": ["untrusted", "on-request"], sandbox: ["read-only", "workspace-write"] };
+check("a value the launch names is allowed", widenRefusal(FIXED, "approval-policy", "on-request") === undefined);
+check("a value it does not name is refused, naming what it allows", /allows only untrusted, on-request/.test(widenRefusal(FIXED, "approval-policy", "never") ?? ""));
+check("a setting it does not name is locked", /did not name this setting/.test(widenRefusal({ sandbox: ["read-only"] }, "approval-policy", "untrusted") ?? ""));
+check("an empty map and no map both lock every setting",
+  widenRefusal({}, "sandbox", "read-only") !== undefined && widenRefusal(undefined, "sandbox", "read-only") !== undefined);
+check("a seat under a role's model policy is locked whatever its map allows", /modelPolicy\.reviewer/.test(widenRefusal(FIXED, "sandbox", "read-only", { policed: "reviewer" }) ?? ""));
+
+// --- The launch path: material only, and a start value outside the set refused.
+const sentinel = join(mkdtempSync(join(tmpdir(), "codex-fixed-sc-")), "sentinel.creds");
+writeFileSync(sentinel, "sentinel", { mode: 0o600 });
+const userAuth = { owner: "o", actor: "a", sentinelCredsPath: sentinel, bearerCmd: ["cmd"] };
+const build = (opts: Partial<LaunchOpts>) => codexConnector.buildLaunch({ space: "s", name: "n", events: false, userAuth, ...opts });
+check("the Codex connector enforces approval-policy and sandbox", isDeepStrictEqual(codexConnector.fixedOptions, ["approval-policy", "sandbox"]));
+const asking = build({ askPermissions: true, fixedOptions: FIXED });
+const materialPath = asking.env?.[LAUNCH_MATERIAL_ENV] as string;
+check("the map rides the launch material file", isDeepStrictEqual(readLaunchMaterial(materialPath).fixedOptions, FIXED), readLaunchMaterial(materialPath));
+check("and nowhere in the seat's environment", !Object.entries(asking.env ?? {}).some(([k, v]) => k !== LAUNCH_MATERIAL_ENV && /approval-policy|on-request/.test(`${k}=${v}`)), asking.env);
+const config = configFromEnv({ ...asking.env, COTAL_SPACE: "s", COTAL_NAME: "n", COTAL_LIFECYCLE_UID: "l".repeat(30) });
+check("the session reads it from the material", isDeepStrictEqual(config.fixedOptions, FIXED), config.fixedOptions);
+check("a launch with an empty map writes none, and its session reads none",
+  readLaunchMaterial(build({ fixedOptions: {} }).env?.[LAUNCH_MATERIAL_ENV] as string).fixedOptions === undefined);
+check("a launch that starts outside its set (the never and workspace-write defaults) is refused before anything is written",
+  /starts with approval-policy never, which its fixedOptions do not allow \(untrusted, on-request\)/.test(refusal(() => build({ fixedOptions: FIXED }))));
+check("a launch whose launch options start inside the set is built",
+  refusal(() => build({ fixedOptions: FIXED, launchOptions: { approval_policy: '"on-request"' } })) === "");
+check("a launch that names only the sandbox, starting inside it, is built", refusal(() => build({ fixedOptions: { sandbox: ["workspace-write"] } })) === "");
+const tampered = join(mkdtempSync(join(tmpdir(), "codex-fixed-mat-")), "material.json");
+writeFileSync(tampered, JSON.stringify({ servers: "nats://x", fixedOptions: { sandbox: [] } }), { mode: 0o600 });
+check("the session refuses material whose map lists no value for a setting", /invalid fixedOptions/.test(refusal(() => readLaunchMaterial(tampered))));
+writeFileSync(tampered, JSON.stringify({ servers: "nats://x", fixedOptions: { sandbox: ["read-only"] } }));
+chmodSync(tampered, 0o644);
+check("and material readable beyond its owner", /readable beyond its owner/.test(refusal(() => readLaunchMaterial(tampered))));
+
+// --- The seat against the scripted app-server.
+const dir = mkdtempSync(join(tmpdir(), "codex-fixed-"));
+const BIN = join(dir, "fake-codex");
+writeFileSync(BIN, `#!/bin/sh\nexec "${process.execPath}" "${fileURLToPath(new URL("./fixed-options-app-server.mjs", import.meta.url))}" "$@"\n`);
+chmodSync(BIN, 0o755);
+const LOG = join(dir, "fake.log.jsonl");
+process.env.FAKE_CODEX_LOG = LOG;
+type Entry = { ev: string; method?: string; params?: Record<string, unknown>; turnId?: string };
+const journal = (): Entry[] => readFileSync(LOG, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Entry);
+const updates = () => journal().filter((e) => e.ev === "recv" && e.method === "thread/settings/update").map((e) => e.params);
+const until = async (f: () => boolean, ms = 5000): Promise<boolean> => {
+  for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 25))) if (f()) return true;
+  return f();
+};
+const ASKING = { approvalPolicy: "untrusted", sandbox: "read-only" };
+
+/** A seat's driver with its guard, as host.ts wires them, on a thread that starts asking. */
+async function seat(policy: FixedPolicy, threadSettings: Readonly<Record<string, unknown>> = ASKING) {
+  rmSync(LOG, { force: true });
+  const logs: string[] = [];
+  const driver = new AppServerDriver({ cwd: dir, codexHome: dir, configOverrides: [], bin: BIN, threadSettings, log: (m) => logs.push(m) });
+  driver.startGuard = (s) => startRefusal(policy, s);
+  guardWidening(driver, policy, (m) => logs.push(m));
+  return { driver, logs, options: codexOptionDispatcher(() => driver, policy) };
+}
+const opt = async (d: ReturnType<typeof codexOptionDispatcher>, id: string) => {
+  const read = await d.options!();
+  return read.supported ? read.options.find((o) => o.id === id) : undefined;
+};
+const refusedWrite = async (d: ReturnType<typeof codexOptionDispatcher>, id: string, value: string): Promise<string> =>
+  d.setOption!(id, value).then(() => "", (e: unknown) => (e instanceof OptionRefused ? `${e.code}: ${e.message}` : `other: ${(e as Error).message}`));
+
+// The driver's stop waits on unref'd timers; hold the loop open so a slow child exit is waited for.
+const keepAlive = setInterval(() => {}, 1000);
+try {
+  // set-option, within and outside the set.
+  {
+    const { driver, options } = await seat({ fixed: { "approval-policy": ["untrusted", "on-request"] } });
+    try {
+      await driver.start();
+      const approvals = await opt(options, "approval-policy");
+      check("approvals lists only what the launch allows, and is writable",
+        approvals?.value === "untrusted" && approvals.locked === undefined && isDeepStrictEqual(approvals.choices?.map((c) => c.value), ["untrusted", "on-request"]), approvals);
+      const sandbox = await opt(options, "sandbox");
+      check("the sandbox, which the launch did not name, is listed locked with only its current value",
+        sandbox?.value === "read-only" && typeof sandbox.locked === "string" && isDeepStrictEqual(sandbox.choices?.map((c) => c.value), ["read-only"]), sandbox);
+      const before = updates().length;
+      await options.setOption!("approval-policy", "on-request");
+      check("a value the launch allows is written to Codex with thread/settings/update", isDeepStrictEqual(updates().slice(before), [{ threadId: "t_fixed", approvalPolicy: "on-request" }]), updates().slice(before));
+      check("and Codex's report shows it", await until(() => driver.threadSettings?.approvalPolicy === "on-request"), driver.threadSettings);
+      const sent = updates().length;
+      const wider = await refusedWrite(options, "approval-policy", "never");
+      const sandboxWider = await refusedWrite(options, "sandbox", "danger-full-access");
+      const unknownValue = await refusedWrite(options, "sandbox", "everything");
+      check("a value outside the set is refused failed-precondition, naming what the launch allows", /^failed-precondition: .*allows only untrusted, on-request/.test(wider), wider);
+      check("any value of a setting the launch did not name is refused failed-precondition", /^failed-precondition: .*did not name this setting/.test(sandboxWider), sandboxWider);
+      check("a value Codex does not have is bad-request", unknownValue.startsWith("bad-request"), unknownValue);
+      check("none of them reached Codex", updates().length === sent, updates().slice(sent));
+    } finally {
+      await driver.stop();
+    }
+  }
+
+  // A seat with no map, or under a model policy, keeps both settings locked.
+  for (const [label, policy] of [["no map", { fixed: undefined }], ["a model policy", { fixed: FIXED, policed: "reviewer" }]] as const) {
+    const { driver, options } = await seat(policy);
+    try {
+      await driver.start();
+      const both = [await opt(options, "approval-policy"), await opt(options, "sandbox")];
+      const writes = [await refusedWrite(options, "approval-policy", "on-request"), await refusedWrite(options, "sandbox", "workspace-write")];
+      check(`with ${label}, approvals and sandbox are locked and every write is refused before Codex is asked`,
+        both.every((o) => typeof o?.locked === "string") && writes.every((w) => w.startsWith("failed-precondition")) && updates().length === 0, { both, writes, updates: updates() });
+    } finally {
+      await driver.stop();
+    }
+  }
+
+  // The terminal, or any other client, widens: written back, and a turn outside the set interrupted.
+  {
+    const { driver, logs } = await seat({ fixed: FIXED });
+    try {
+      await driver.start();
+      const before = updates().length;
+      await driver.startTurn("TUI-WIDEN then run");
+      const back = await until(() => updates().slice(before).some((u) => u?.approvalPolicy === "untrusted") && updates().slice(before).some((u) => isDeepStrictEqual(u?.sandboxPolicy, { type: "readOnly" })));
+      check("a wider approval policy and sandbox another client wrote are each written back to the last allowed value", back, updates().slice(before));
+      check("and Codex's report is back inside the set", await until(() => driver.threadSettings?.approvalPolicy === "untrusted" && driver.threadSettings.sandbox === "readOnly"), driver.threadSettings);
+      const interrupted = await until(() => journal().some((e) => e.ev === "interrupted"));
+      check("the turn that started outside the set is interrupted", interrupted, journal().filter((e) => e.ev === "turnRuns" || e.ev === "interrupted"));
+      check("the seat says what it detected", logs.some((l) => /set approval-policy to never, which this seat's launch does not allow; setting it back to untrusted/.test(l)) && logs.some((l) => /interrupting it/.test(l)), logs);
+      const sent = updates().length;
+      await driver.startTurn("an ordinary turn");
+      await new Promise((r) => setTimeout(r, 200));
+      check("a turn inside the set runs and is not interrupted", journal().filter((e) => e.ev === "interrupted").length === 1 && updates().length === sent, journal().slice(-4));
+    } finally {
+      await driver.stop();
+    }
+  }
+
+  // A relaunch: a thread that starts outside the set fails the start; a restart keeps the owner's choice.
+  {
+    process.env.FAKE_START = JSON.stringify({ approvalPolicy: "never", sandbox: "dangerFullAccess" });
+    const { driver } = await seat({ fixed: FIXED });
+    let failed = "";
+    try {
+      await driver.start();
+    } catch (e) {
+      failed = (e as Error).message;
+    } finally {
+      await driver.stop();
+      delete process.env.FAKE_START;
+    }
+    check("a thread that starts outside its launch's set fails the start rather than running", /started with approval-policy never, which its launch does not allow/.test(failed), failed);
+  }
+  {
+    const { driver, options } = await seat({ fixed: FIXED });
+    try {
+      await driver.start();
+      await options.setOption!("sandbox", "workspace-write");
+      await until(() => driver.threadSettings?.sandbox === "workspaceWrite");
+      const before = updates().length;
+      const closed = new Promise((r) => driver.once("closed", r));
+      writeFileSync(`${LOG}.crash`, "");
+      await closed;
+      await driver.start();
+      const restartWrites = updates().slice(before);
+      const firstTurn = journal().findIndex((e, i) => i > 0 && e.ev === "recv" && e.method === "turn/start");
+      check("after a restart the owner's allowed sandbox is sent to the new thread before any turn",
+        restartWrites.some((u) => isDeepStrictEqual(u?.sandboxPolicy, { type: "workspaceWrite" })) && firstTurn === -1, { restartWrites, firstTurn });
+      check("and the restarted thread runs it", await until(() => driver.threadSettings?.sandbox === "workspaceWrite"), driver.threadSettings);
+    } finally {
+      await driver.stop();
+    }
+  }
+} finally {
+  clearInterval(keepAlive);
+  rmSync(dir, { recursive: true, force: true });
+}
+finish();

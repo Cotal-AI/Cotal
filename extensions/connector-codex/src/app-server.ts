@@ -319,6 +319,11 @@ export class AppServerDriver extends EventEmitter {
   private settings?: CodexThreadSettings;
   /** The collaboration mode the owner chose, sent again to a restarted thread. */
   private chosenMode?: CodexCollaborationMode;
+  /** The approval policy and sandbox the owner chose, by option id, sent again to a restarted thread. */
+  private readonly chosenWidening = new Map<string, Record<string, unknown>>();
+  /** Why a thread that started on these settings may not run, set by the host from the seat's
+   *  launch (fixed-options.ts). Checked on every start, so a restart is held to it too. */
+  startGuard?: (settings: CodexThreadSettings) => string | undefined;
   /** Set by {@link stop}: this driver has been torn down ON PURPOSE, so the child's death is
    *  expected and must not be recovered from. */
   private terminal = false;
@@ -406,9 +411,35 @@ export class AppServerDriver extends EventEmitter {
     };
     await this.reapplyModel(id);
     await this.reapplyMode(id);
+    await this.reapplyWidening(id);
+    // A thread outside what its launch allows never runs a turn: the start fails, as a model the
+    // thread cannot take again fails it.
+    const refused = this.settings && this.startGuard?.(this.settings);
+    if (refused) throw new Error(refused);
     // A restarted thread has run no turn, so the mode it was given is the one in force.
     if (this.settings) this.settings = { ...this.settings, turnMode: this.settings.mode };
     this.emit("settingsChanged");
+  }
+
+  /** Write the thread's approval policy or sandbox, `fields` as `thread/settings/update` takes them
+   *  (fixed-options.ts). Resolves when Codex answers the write; `thread/settings/updated` then
+   *  reports it. `remember` keeps it to send again to a restarted thread, as the owner's choice. */
+  async writeSettings(fields: Record<string, unknown>, remember?: { id: string; fields: Record<string, unknown> }): Promise<void> {
+    if (!this.threadId) throw new Error("thread not started");
+    await this.request("thread/settings/update", { threadId: this.threadId, ...fields });
+    if (remember) this.chosenWidening.set(remember.id, remember.fields);
+  }
+
+  /** A restarted app-server starts its thread on the launch's approval policy and sandbox, so the
+   *  owner's allowed choices are sent again before the thread runs a turn. */
+  private async reapplyWidening(threadId: string): Promise<void> {
+    for (const [id, fields] of this.chosenWidening) {
+      try {
+        await this.request("thread/settings/update", { threadId, ...fields });
+      } catch (e) {
+        throw new Error(`could not set the new thread's ${id} again: ${(e as Error).message}`);
+      }
+    }
   }
 
   /** Spawn `codex app-server`, initialize, and start the thread. Resolves with the thread id.
