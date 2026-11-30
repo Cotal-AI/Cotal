@@ -4657,7 +4657,13 @@ process.exit(result.status ?? 93);
           const intent = join(home, "daemon", spaceSegment(ON), "manager-host.json");
           const recorder = join(root, "corrupt-native");
           mkdirSync(recorder, { mode: 0o700 });
-          writeFileSync(join(recorder, "systemctl"), `#!${process.execPath}\nif(process.argv.slice(2).join(' ')==='--user show-environment'){console.log(${JSON.stringify(`XDG_CONFIG_HOME=${join(root, "config")}`)});process.exit(0)}\nif(process.argv.slice(2).join(' ')!=='--user --no-ask-password --no-pager start cotal-daemon.service')process.exit(99);\n`, { mode: 0o700 });
+          // Stopping the fixture process leaves its unit enabled. Accept start without launching a daemon.
+          writeFileSync(join(recorder, "systemctl"), `#!${process.execPath}
+const args = process.argv.slice(2).join(' ');
+if (args === '--user show-environment') console.log(${JSON.stringify(`XDG_CONFIG_HOME=${join(root, "config")}`)});
+else if (args === '--user --no-ask-password --no-pager show cotal-daemon.service --property=UnitFileState --value') console.log('enabled');
+else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.service') process.exit(99);
+`, { mode: 0o700 });
           env.PATH = `${recorder}:${env.PATH}`;
           writeFileSync(intent, "not-json", { mode: 0o600 });
           const repaired = await cli("setup", "--space", ON);
@@ -4673,7 +4679,9 @@ process.exit(result.status ?? 93);
           check("HM008 setup repairs restarted refusal and restores readiness", repairedRefusal.code === 0 && repairedRefusal.doc.result?.launchReady === true && !existsSync(refusal), repairedRefusal);
           await killAndAwaitExit(child, "SIGTERM");
           const timeout = await cli("setup", "--space", ON);
-          check("HM008 actual daemon start timeout emits supported dependency refusal", timeout.code === 2 && timeout.doc.outcome === "refused" && timeout.doc.error?.code === "DEPENDENCY_UNAVAILABLE" && !JSON.stringify(timeout).includes("internal error"), timeout);
+          check("HM008 actual daemon start timeout emits supported dependency refusal",
+            timeout.code === 2 && timeout.doc.outcome === "refused" && timeout.doc.error?.code === "DEPENDENCY_UNAVAILABLE"
+            && timeout.doc.error.cause?.code === "NOT_ANSWERING" && !JSON.stringify(timeout).includes("internal error"), timeout);
           return;
         }
         if (hostedSeedRepro) {

@@ -32,7 +32,7 @@ export function registerCotalTools(server: McpServer, agent: MeshAgent, config: 
   for (const spec of cotalToolSpecs(config, source, env, undefined, emptyInboxNote)) {
     server.registerTool(
       spec.name,
-      { title: spec.title, description: spec.description, inputSchema: spec.schema },
+      { title: spec.title, description: spec.description, inputSchema: spec.schema, annotations: spec.annotations },
       async (args: Record<string, unknown>) => toContent(await spec.run(agent, config, args)),
     );
   }

@@ -104,7 +104,7 @@ else if (area === "plugin" && noun === "marketplace" && verb === "list") {
 } else if (area === "plugin" && noun === "add") {
   fs.mkdirSync(cache, { recursive: true });
   fs.cpSync(plugin, path.join(cache, version()), { recursive: true });
-} else if (area === "plugin" && noun === "list") {
+} else if (area === "plugin" && noun === "list" && verb === "--marketplace" && flag === "cotal-mesh") {
   for (const name of fs.readdirSync(cache)) console.log("cotal@cotal-mesh  installed, enabled  " + name);
 } else process.exit(2);
 `, { mode: 0o700 });

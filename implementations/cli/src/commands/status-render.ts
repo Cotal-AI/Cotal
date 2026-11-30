@@ -255,8 +255,8 @@ function extensionsCell(e: StatusResult["extensions"]): Cell | undefined {
  *
  * A row in its good state says nothing a reader acts on, and a piece of an application this machine
  * does not have is what `cotal setup` adds, which the applications line already counts. So an
- * application's own rows (the Claude plugin, Desktop and skills) appear only for an application that
- * IS set up, and only when they are not current. Cross-vendor skills that need repair or cannot be
+ * application's off rows appear only when its executable is available. An integration warning
+ * appears even when its executable is missing. Cross-vendor skills that need repair or cannot be
  * read appear regardless of application setup. An ACP client's entry appears when it is stale or
  * cannot be read; the broker executable appears when it is missing or
  * refused and local broker records make it relevant; the dashboard, which is optional, appears
@@ -275,7 +275,7 @@ function machineOverview(r: StatusResult, wide: boolean, interactive: boolean, s
   const ownedBySetUp = (label: string) => setUp.some((name) => label.toLowerCase().includes(name.toLowerCase()));
   const rows: [string, Cell][] = wide
     ? m.integrations.map((item) => [item.name, stateCell(item.text, tones[item.state])])
-    : m.integrations.filter((item) => item.client ? item.state === "warn" || item.state === "error" : item.state !== "ok" && ownedBySetUp(item.name)).map((item) => [item.name, stateCell(item.text, tones[item.state])]);
+    : m.integrations.filter((item) => item.state === "warn" || (item.client ? item.state === "error" : item.state !== "ok" && ownedBySetUp(item.name))).map((item) => [item.name, stateCell(item.text, tones[item.state])]);
   rows.unshift(["Agent applications", applicationsCell(m, interactive)]);
   if (wide)
     for (const connector of m.connectors ?? []) {

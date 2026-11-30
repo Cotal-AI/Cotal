@@ -10,6 +10,7 @@
  * Run: pnpm smoke:manager-on-route   (needs nats-server + node on PATH; boots its own broker)
  */
 import { spawn as spawnProc, type ChildProcess } from "node:child_process";
+import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,7 +20,7 @@ import { SMOKE_BROKER_TOKEN, freePort, teardownOnSignal } from "@cotal-ai/smoke-
 
 const home = mkdtempSync(join(tmpdir(), "cotal-onroute-home-"));
 process.env.COTAL_HOME = home;
-const { probeConnect, resolveService, invokeCommand, newIdentity, mintLifecycleUid, DEV_OWNER } = await import("@cotal-ai/core");
+const { CotalEndpoint, probeConnect, resolveService, invokeCommand, newIdentity, mintLifecycleUid, DEV_OWNER } = await import("@cotal-ai/core");
 const { recordMesh } = await import("@cotal-ai/workspace");
 const { Manager } = await import("../src/manager.js");
 const { MANAGER_ENDPOINT } = await import("../src/manager-service-contract.js");
@@ -37,6 +38,13 @@ const SPACE = "mgr-on-route";
 const mkRoot = (): string => { const r = mkdtempSync(join(tmpdir(), "cotal-onroute-ws-")); mkdirSync(join(r, ".cotal", "agents"), { recursive: true }); return r; };
 
 type MgrPriv = { managerInstanceId: string };
+let holdPs: (() => Promise<void>) | undefined;
+class HoldingManager extends Manager {
+  protected override async psOwnerFilter(caller: EpCaller, admin: boolean) {
+    await holdPs?.();
+    return super.psOwnerFilter(caller, admin);
+  }
+}
 const kids: ChildProcess[] = [];
 let m1: InstanceType<typeof Manager> | undefined;
 let m2: InstanceType<typeof Manager> | undefined;
@@ -49,7 +57,7 @@ try {
   const root1 = mkRoot(), root2 = mkRoot();
   for (const r of [root1, root2]) recordMesh({ space: SPACE, server: SERVER, root: r, mode: "open", ts: new Date().toISOString() });
 
-  m1 = new Manager({ space: SPACE, servers: SERVER, runtime: "pty", workspaceRoot: root1 });
+  m1 = new HoldingManager({ space: SPACE, servers: SERVER, runtime: "pty", workspaceRoot: root1 });
   m2 = new Manager({ space: SPACE, servers: SERVER, runtime: "pty", workspaceRoot: root2 });
   await m1.start();
   await m2.start();
@@ -66,6 +74,50 @@ try {
   check("--on <inst1> resolves PINNED to instance 1 (the describe reached exactly it)", s1.responder.instanceId === IID1 && s1.pinnedInstanceId === IID1, { responder: s1.responder.instanceId, pinned: s1.pinnedInstanceId });
   const ps1 = await invokeCommand(nc, SPACE, s1, "ps", undefined, { deadlineMs: 8_000 });
   check("ps --on <inst1> is answered by instance 1", ps1.reply.ok === true, ps1.reply);
+
+  let interceptReply: ((deliver: () => void) => void) | undefined;
+  const endpoint = new CotalEndpoint({ space: SPACE, servers: SERVER,
+    card: { name: "held-ps-caller", kind: "endpoint" }, consume: false, registerPresence: false, watchPresence: false,
+    onConnection(native) {
+      const subscribe = native.subscribe.bind(native);
+      native.subscribe = (subject, opts) => {
+        const intercept = interceptReply;
+        const callback = opts?.callback;
+        if (!intercept || !callback) return subscribe(subject, opts);
+        interceptReply = undefined;
+        return subscribe(subject, { ...opts, callback: (err, message) => intercept(() => callback(err, message)) });
+      };
+    } });
+  endpoint.on("error", () => {});
+  let arrived!: () => void;
+  let answer!: () => void;
+  const requestArrived = new Promise<void>((resolve) => { arrived = resolve; });
+  const releaseReply = new Promise<void>((resolve) => { answer = resolve; });
+  let psCalls = 0;
+  try {
+    await endpoint.start();
+    holdPs = async () => { psCalls++; arrived(); await releaseReply; };
+    const first = endpoint.invokeService(MANAGER_ENDPOINT, "ps", undefined, { instanceId: IID1, deadlineMs: 5_000 });
+    const sawRequest = await Promise.race([requestArrived.then(() => true), first.then(() => false)]);
+    assert.equal(sawRequest, true, "Manager received the request before reconnect started");
+    const describeReply = new Promise<() => void>((resolve) => { interceptReply = resolve; });
+    const unsent = endpoint.invokeService(MANAGER_ENDPOINT, "ps", undefined, { instanceId: IID1, deadlineMs: 5_000 });
+    const unsentOutcome = unsent.then(() => "replied", (e: unknown) => (e as { code?: string }).code);
+    const deliverDescribe = await Promise.race([describeReply, unsentOutcome.then(() => { throw new Error("expected held describe reply"); })]);
+    const reconnecting = endpoint.reconnect();
+    deliverDescribe();
+    await wait(250);
+    answer();
+    const [result] = await Promise.all([first, reconnecting]);
+    const verdict = await unsentOutcome;
+    check("a command still resolving at reconnect never reaches the Manager", verdict === "unavailable" && psCalls === 1, { verdict, psCalls });
+    check("a pending pinned ps gets its original reply exactly once during caller reconnect",
+      result.reply.ok && result.responder.instanceId === IID1 && psCalls === 1, { reply: result.reply, psCalls });
+  } finally {
+    answer();
+    holdPs = undefined;
+    await endpoint.stop();
+  }
 
   // `--on IID2`: resolves to the OTHER instance.
   const s2 = await resolveService(nc, SPACE, MANAGER_ENDPOINT, caller, { deadlineMs: 8_000, instanceId: IID2 });

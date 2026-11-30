@@ -61,6 +61,7 @@ import { operatorInstallDiffers, operatorUpdateSpec, reconcilesOperatorExtension
 import { cliPackageRoot, entryScript, seedWriterKind } from "../seed/paths.js";
 import { refreshClientInstalls, refreshConnectorInstalls } from "./setup.js";
 import { reportWithoutConnectorReconciliation } from "./setup-current-connectors.js";
+import { recordTelemetryFailure } from "../telemetry.js";
 import { c } from "../ui.js";
 import { refreshOwnedCompletions } from "../lib/completion-install.js";
 import { onFlag } from "../lib/control.js";
@@ -713,6 +714,7 @@ async function reconcileCurrent(
   } catch (e) {
     rt.err(c.red(`✗ connector and extension reconciliation: ${refusal(e)}`));
     if (isCommandFailure(e)) recordOperationContext({ reportedFailure: { outcome: e.outcome, code: e.code } });
+    else recordTelemetryFailure("failed", "OPERATION_FAILED", "could not reconcile built-in connectors and extensions");
     return finish(false);
   }
   try {
@@ -722,6 +724,8 @@ async function reconcileCurrent(
     rt.out(`✓ connector integrations refreshed (${((Date.now() - refreshStarted) / 1000).toFixed(1)} s)`);
   } catch (e) {
     rt.err(c.red(`✗ connector installs: ${message(e)}`));
+    if (isCommandFailure(e)) recordOperationContext({ reportedFailure: { outcome: e.outcome, code: e.code } });
+    else recordTelemetryFailure("failed", "OPERATION_FAILED", "could not refresh connector integrations");
     return finish(false);
   }
 

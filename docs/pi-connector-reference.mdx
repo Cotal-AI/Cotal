@@ -198,7 +198,10 @@ A managed Pi seat publishes AG-UI runs, assistant text as Pi streams it, and too
 boundaries to `events.<owner>.<actor>`. Each tool call's arguments and its result text publish by
 default on the separate `cotal.<space>.evp.<owner>.<actor>` payload rail, and the channel carries a
 `cotal.toolResult` marker for each finished call with its error flag. A result whose content holds
-anything other than text, such as an image, publishes the whole content array as JSON. Pass
+anything other than text, such as an image, publishes the whole content array as JSON. The
+arguments of `bash`, `read`, `write`, `edit`, `grep`, `find` and `ls` also carry a `cotal.view`:
+the call's kind, a one-line title, the file it touches and, for an edit or a write, its diff
+([SPEC 13.19](../SPEC.md#1319-private-tool-results)). Tools an extension adds carry none. Pass
 `--no-event-payloads` to withhold payloads while keeping tool activity. See the
 [payload rules](claude-connector-reference.mdx#event-plane) for admission, cut markers and limits.
 The thread id is Pi's native session id. Pi's native session JSONL is the durable source, read

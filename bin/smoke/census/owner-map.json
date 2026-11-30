@@ -1895,6 +1895,11 @@
    "current:whoami",
    "current:who"
   ],
+  "tool:cotal_overview": [
+   "current:who",
+   "current:chat"
+  ],
+  "tool:cotal_overview.agent": "current:who",
   "tool:cotal_persona": "current:persona create --on",
   "tool:cotal_persona.agent": "current:persona create --on --harness",
   "tool:cotal_persona.allowPublish": "current:persona create --on --allow-publish",

@@ -258,11 +258,26 @@ async function stop(target: ChildProcess | undefined): Promise<void> {
 async function writeDeliveryHolder(): Promise<ChildProcess> {
   const script = join(WT, "implementations", "cli", "smoke", "component-health-delivery-holder.mjs");
   const child = spawn(process.execPath, [script, server, SPACE], { cwd: root, stdio: ["ignore", "pipe", "pipe"] });
+  teardownOnSignal(child);
   child.stderr?.on("data", (chunk) => process.stderr.write(`delivery fixture: ${chunk}`));
-  assert.ok(child.pid, "delivery holder received a pid");
-  writeFileSync(join(root, ".cotal", "delivery.pid"), String(child.pid));
-  await sleep(300);
-  return child;
+  try {
+    // The holder prints its PID after the broker acknowledges the not-ready lease.
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("delivery holder did not report its lease")), 60_000);
+      child.once("error", (error) => { clearTimeout(timer); reject(error); });
+      child.once("close", (code, signal) => {
+        clearTimeout(timer);
+        reject(new Error(`delivery holder exited before reporting its lease (${signal ?? code})`));
+      });
+      child.stdout.once("data", () => { clearTimeout(timer); resolve(); });
+    });
+    assert.ok(child.pid, "delivery holder received a pid");
+    writeFileSync(join(root, ".cotal", "delivery.pid"), String(child.pid));
+    return child;
+  } catch (error) {
+    await stop(child);
+    throw error;
+  }
 }
 
 const SERVED_INSTANCE = "s".repeat(26);

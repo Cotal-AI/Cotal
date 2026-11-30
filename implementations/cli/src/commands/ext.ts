@@ -408,7 +408,16 @@ export async function installExtensionSet(
     }
     process.env.XDG_CONFIG_HOME = stage.config;
     for (const request of requests) {
-      const meta = installedExtensionPackage(request.pkg);
+      let meta: InstalledExtensionPackage | undefined;
+      try { meta = installedExtensionPackage(request.pkg); }
+      catch (error) {
+        if (!(error instanceof CorruptExtensionPackageError)) throw error;
+        throw localDiagnostic(new CommandFailure("refused", "SCHEMA_INVALID",
+          `npm installed an invalid package.json for ${oneLine(request.pkg)}. No change to installed extensions was applied.`, {
+            target: { package: request.pkg }, cause: error,
+            remedy: "check the source package's package.json and install scripts, then retry with a corrected package or an intact release",
+          }));
+      }
       if (!meta) throw localDiagnostic(new CommandFailure("failed", "OPERATION_FAILED",
         `npm completed without installing ${oneLine(request.pkg)} in the managed extensions folder. No change to installed extensions was applied.`, {
           target: { package: request.pkg },

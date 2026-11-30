@@ -33,8 +33,8 @@ cotal ext add @cotal-ai/connector-codex
 
 Managed Codex agents need no Codex-side plugin.
 For conversations you start yourself, install the [Codex plugin](#personal) through `cotal setup`.
-`cotal status` reads `codex plugin list` past the default one-mebibyte child buffer, so a long listing still reports whether the plugin is installed.
-It reports a disabled plugin as disabled, even at the current version, and leaves the setting unchanged.
+Setup, status and updates check the plugin with `codex plugin list --marketplace cotal-mesh` so they do not load Codex's remote curated catalog.
+`cotal status` reports a disabled plugin as disabled, even at the current version, and leaves the setting unchanged.
 If the plugin is missing or stale, the status row recommends `cotal setup` in a terminal and points to `cotal setup --help` for scripts.
 Do not copy the Claude Code plugin into Codex.
 
@@ -195,9 +195,16 @@ When Codex exits, it ends the plugin's server without letting it retire, so the 
 The conversation's own activity is published from the moment it connects; nothing recorded before then is published.
 
 The plugin needs a Codex release that serves `thread/queue/add`; tested on 0.156.1, 0.163.0 and 0.166.0-alpha.6.
+The marketplace filter works on those releases and on 0.171.0.
 On an older release `cotal_connect` refuses before it requests anything.
-Codex asks you to approve the plugin's tool calls unless you allow them in its settings.
-Waking a conversation is supported on Linux and macOS.
+Waking a conversation is supported on Linux, macOS and Windows.
+On Windows the plugin asks PowerShell once, when the conversation first connects, which Codex program started it.
+A Cotal installed inside WSL does not reach the ChatGPT app or Codex running on Windows: install Cotal on Windows for those.
+
+In Codex's default `auto` mode, Codex asks before calls that send or consume messages, leave a channel, change attention, disconnect, or start agents, unless you have already allowed the tool.
+Read-only tools and `cotal_connect`, `cotal_join`, and `cotal_reconnect` run without a Codex prompt in this mode.
+Connecting to a signed-in space still requires your approval in Cotal.
+See the [MCP tool catalog](mcp-tools.mdx) for the full list of tool annotations.
 
 ## Check the limits [#limits]
 

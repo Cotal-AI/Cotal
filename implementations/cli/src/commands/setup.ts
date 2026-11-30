@@ -1296,7 +1296,7 @@ export async function refreshConnectorInstalls(report?: (line: string) => void, 
     if (!refresh) continue;
     const input = { cotal: selfArgv(), skills: connectorSkillsInput() };
     const started = Date.now();
-    console.error(`Refreshing ${refresh.title}`);
+    console.error(refresh.title);
     let detail: string;
     try {
       detail = await refresh.run(input);
@@ -1310,7 +1310,7 @@ export async function refreshConnectorInstalls(report?: (line: string) => void, 
       failures.push(`${connector.name}: ${error instanceof Error ? error.message : String(error)}`);
       continue;
     }
-    console.error(`✓ integration ${connector.name} refreshed (${((Date.now() - started) / 1000).toFixed(1)} s)`);
+    console.error(`✓ integration ${connector.name} checked (${((Date.now() - started) / 1000).toFixed(1)} s)`);
     const line = `${refresh.title}: ${detail}`;
     if (report) report(line);
     else lines.push(line);
