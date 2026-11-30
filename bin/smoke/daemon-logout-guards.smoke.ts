@@ -816,7 +816,7 @@ try {
     rmSync(daemonRoot, { recursive: true, force: true });
   }
 
-  // G12: Desktop bridge damaged session cache -> structured {file:"session", fix:"damaged"} and localOnly clears damaged session on this computer without moving files.
+  // G12: Desktop reports damage and preserves the entire session store when ownership is unprovable.
   seedMeshAndSession(true);
   writeFileSync(join(home, "idp-sessions.json"), "{broken-session-cache", { mode: 0o600 });
   const refusedSess = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true });
@@ -827,12 +827,13 @@ try {
     && bridgeReplyClean(refusedSess),
     refusedSess);
   const localSessOut = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true, localOnly: true });
-  check("G12b Desktop bridge localOnly clears damaged session cache on this computer so loadIdpSession succeeds as undefined",
-    localSessOut.ok === true
-    && localSessOut.result?.localLoginCleared === true
+  check("G12b Desktop bridge refuses to rewrite an irrecoverable multi-provider session store",
+    localSessOut.ok === false
+    && localSessOut.error?.detail?.localOnlyFailed === true
     && !existsSync(join(home, "idp-sessions.json.bak"))
-    && loadIdpSession(home, idpUrl) === undefined,
+    && readFileSync(join(home, "idp-sessions.json"), "utf8") === "{broken-session-cache",
     localSessOut);
+  rmSync(join(home, "idp-sessions.json"));
 
   // G13 (9th pair): unknown {file, fix} pair refuses as UNSUPPORTED rather than falling back to the generic sentence.
   const unknownFixSanitized = sanitizeDesktopLogoutError({
@@ -1033,7 +1034,7 @@ try {
     rmSync(independentSvcUnit, { force: true });
   }
 
-  // G16 (N1 failure truth): if spaces are disconnected before local sign-in clearing fails, localOnly reports the disconnected spaces and never claims nothing was changed.
+  // G16: prove the cache can be cleared before disconnecting anything. Partial effects have their own integration cell.
   seedMeshAndSession(true);
   writeFileSync(brokenMesh, "{broken-for-g16", { mode: 0o600 });
   const sessionsDirBlocker = join(home, "idp-sessions.json");
@@ -1041,14 +1042,11 @@ try {
   mkdirSync(sessionsDirBlocker, { recursive: true, mode: 0o700 });
   try {
     const g16Fail = await callBridge({ op: "logout", idp: idpUrl, stopAgents: true, localOnly: true });
-    check("G16 localOnly login-clear failure after disconnecting spaces reports the disconnected spaces and never claims nothing was changed",
+    check("G16 localOnly refuses an invalid session-store path without disconnecting the selected space",
       g16Fail.ok === false
-      && g16Fail.error?.code === "OPERATION_PARTIAL"
+      && g16Fail.error?.code === "DEPENDENCY_UNAVAILABLE"
       && g16Fail.error?.detail?.localOnlyFailed === true
-      && Array.isArray(g16Fail.error?.detail?.disconnectedSpaces)
-      && g16Fail.error.detail.disconnectedSpaces.includes(space)
-      && String(g16Fail.error?.message ?? "").includes(space)
-      && !String(g16Fail.error?.message ?? "").includes("nothing was changed")
+      && existsSync(join(daemonSpaceDir, "service-connect.json"))
       && !String(g16Fail.error?.message ?? "").includes("restore access")
       && bridgeReplyClean(g16Fail),
       g16Fail);

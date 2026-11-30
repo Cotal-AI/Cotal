@@ -120,7 +120,8 @@ try {
     writeFileSync(foreignMarker, foreignData, { mode: 0o600 });
     const daemon = await f.start();
     try {
-      writeFileSync(join(f.home, "daemon", "account-spaces.json"), "{damaged", { mode: 0o600 });
+      const sessions = join(f.home, "idp-sessions.json");
+      writeFileSync(sessions, readFileSync(sessions, "utf8").trimEnd().slice(0, -1));
       const reply = await f.request(localOnly);
       expectLocalSignout(reply);
       assert(reply.result?.disconnectedSpaces?.includes("service-only"));

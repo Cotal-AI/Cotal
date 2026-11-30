@@ -213,6 +213,7 @@ export function logoutConfirmationCopy(agents: readonly string[]): string {
 
 export type LogoutRecoveryAction =
   | { readonly kind: "retry"; readonly label: "Try again" }
+  | { readonly kind: "sign-out"; readonly label: "Sign out" }
   | { readonly kind: "fix-permissions"; readonly label: "Fix and sign out" }
   | { readonly kind: "local-only"; readonly label: "Sign out on this computer only"; readonly file: "account-spaces" | "meshes" | "daemon" | "session" }
   | { readonly kind: "none" };
@@ -230,7 +231,7 @@ function cleanDetailText(text: string): string {
     .replace(/`[^`]*`/g, "")
     .replace(/\b(?:cotal|chmod|mv|pnpm|npm|journalctl|systemctl|launchctl|schtasks)\s+[^\n.]*/g, "")
     .replace(/https?:\/\/\S+/gi, "the account provider")
-    .replace(/(^|[\s(])(?:"(?:\/|~\/|[A-Za-z]:\\)[^"\n]*"|'(?:\/|~\/|[A-Za-z]:\\)[^'\n]*'|(?:\/|~\/|[A-Za-z]:\\)(?:[^\s"'\n);,]| (?=[A-Za-z0-9._~-]*[\\/]))+)/g, "$1")
+    .replace(/(^|[\s(])(?:"(?:\/|~\/|[A-Za-z]:\\)[^"\n]*"|'(?:\/|~\/|[A-Za-z]:\\)[^'\n]*'|(?:\/|~\/|[A-Za-z]:\\)[^\n]*)/g, "$1")
     .replace(/\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/gi, "")
     .replace(/\s{2,}/g, " ")
     .trim();
@@ -255,7 +256,7 @@ export function logoutFailureOutcome(
     return {
       summary: cleanMsg || "The local files can now be read, so nothing was changed. Sign out again if you still want to sign out.",
       detail: "",
-      action: { kind: "none" },
+      action: { kind: "sign-out", label: "Sign out" },
     };
   }
   if (file === "account-spaces" || file === "meshes" || file === "daemon" || file === "session") {

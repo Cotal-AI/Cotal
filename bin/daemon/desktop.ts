@@ -325,7 +325,7 @@ function stripDesktopSensitiveText(text: string): string {
     .replace(/`[^`]*`/g, "")
     .replace(/\b(?:cotal|chmod|mv|pnpm|npm|journalctl|systemctl|launchctl|schtasks)\s+[^\n.]*/g, "")
     .replace(/https?:\/\/\S+/gi, "the account provider")
-    .replace(/(^|[\s(])(?:"(?:\/|~\/|[A-Za-z]:\\)[^"\n]*"|'(?:\/|~\/|[A-Za-z]:\\)[^'\n]*'|(?:\/|~\/|[A-Za-z]:\\)(?:[^\s"'\n);,]| (?=[A-Za-z0-9._~-]*[\\/]))+)/g, "$1")
+    .replace(/(^|[\s(])(?:"(?:\/|~\/|[A-Za-z]:\\)[^"\n]*"|'(?:\/|~\/|[A-Za-z]:\\)[^'\n]*'|(?:\/|~\/|[A-Za-z]:\\)[^\n]*)/g, "$1")
     .replace(/\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/gi, "")
     .replace(/\s{2,}/g, " ")
     .trim();
@@ -404,7 +404,9 @@ export function sanitizeDesktopLogoutError(
       return {
         code: err.code,
         ...("outcome" in err && err.outcome ? { outcome: err.outcome } : {}),
-        message: `Cotal couldn't restore access to ${noun}, so you're still signed in.`,
+        message: detailRaw.permissionsChanged === true
+          ? `Cotal changed permissions for ${noun}, but still couldn't confirm access. You're still signed in.`
+          : `Cotal couldn't restore access to ${noun}, so you're still signed in.`,
         detail: { file, fixFailed: true } satisfies LogoutLocalStateDetail,
       };
     }

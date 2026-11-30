@@ -357,9 +357,9 @@ function clearAccountOutcomeState(): void {
   accountOutcomeDoneLabel = false;
   el<HTMLDetailsElement>("account-outcome-details").open = false;
 }
-function confirmAccountAction(kind: AccountAction["kind"]): void {
+function confirmAccountAction(kind: AccountAction["kind"], selectedProvider?: string): void {
   if (busy || loginActive) return;
-  const provider = kind === "logout" ? signedInAccountProvider() : accountProvider();
+  const provider = selectedProvider ?? (kind === "logout" ? signedInAccountProvider() : accountProvider());
   if (!provider) return;
   const spaces = disconnectSpaces(provider);
   if (kind === "disconnect" && !spaces.length) return;
@@ -1684,6 +1684,10 @@ el("account-outcome-retry").addEventListener("click", () => {
   if (!provider || act.kind === "none" || busy || loginActive) return;
   if (act.kind === "local-only") {
     confirmLocalOnlyLogout(provider, act.file);
+    return;
+  }
+  if (act.kind === "sign-out") {
+    confirmAccountAction("logout", provider);
     return;
   }
   clearAccountOutcomeState();

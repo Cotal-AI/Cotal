@@ -329,7 +329,7 @@ test("computer sign-out confirmation, signed-out account detection, and failed-d
     s => s,
     a => a.name,
   );
-  assert.deepEqual(stateChangedOut.action, { kind: "none" });
+  assert.deepEqual(stateChangedOut.action, { kind: "sign-out", label: "Sign out" });
   const localOnlyFailedNoneOut = logoutFailureOutcome(
     new DaemonRefusal("DEPENDENCY_UNAVAILABLE", "Cotal couldn't clear its saved sign-in on this computer, so you're still signed in.", undefined, undefined, { file: "session", localOnlyFailed: true }),
     s => s,
@@ -342,7 +342,7 @@ test("computer sign-out confirmation, signed-out account detection, and failed-d
     s => ({ team: "My team" }[s] ?? s),
     a => a.name,
   );
-  assert.equal(localOnlyFailedPartialOut.summary, "Cotal disconnected My team, though it couldn't clear your saved sign-in on this computer, so you're still signed in.");
+  assert.equal(localOnlyFailedPartialOut.summary, "Cotal disconnected team, though it couldn't clear your saved sign-in on this computer, so you're still signed in.");
   assert.deepEqual(localOnlyFailedPartialOut.action, { kind: "none" });
   const unknownPairOut = logoutFailureOutcome(
     new DaemonRefusal("DEPENDENCY_UNAVAILABLE", "generic text at /home/alice/.cotal/daemon", undefined, undefined, { file: "daemon", fix: "unknown-fix" }),

@@ -64,6 +64,7 @@ export type LogoutLocalStateDetail = {
   readonly fix?: LogoutLocalStateFix;
   readonly canFixPermissions?: boolean;
   readonly fixFailed?: true;
+  readonly permissionsChanged?: true;
   readonly localOnlyFailed?: true;
   readonly disconnectedSpaces?: readonly string[];
   readonly stateChanged?: true;
@@ -360,7 +361,7 @@ export function repairLogoutLocalPermissions(
         code: "DEPENDENCY_UNAVAILABLE",
         outcome: "refused",
         message: "the local files can now be read; nothing was changed",
-        detail: { stateChanged: true } as unknown as LogoutLocalStateDetail,
+        detail: { stateChanged: true },
       },
     };
   }
@@ -395,8 +396,8 @@ export function repairLogoutLocalPermissions(
       error: {
         code: "DEPENDENCY_UNAVAILABLE",
         outcome: "refused",
-        message: "local permissions could not be restored before sign-out; nothing was changed",
-        detail: { file: current.detail.file, fixFailed: true },
+        message: "local permissions were changed, but access could not be confirmed; sign-out was not attempted",
+        detail: { file: current.detail.file, fixFailed: true, permissionsChanged: true },
       },
     };
   }
@@ -1053,6 +1054,7 @@ function localOnlyFailure(message: string, disconnectedSpaces: readonly string[]
 async function performLocalOnlyLogoutSteps(opts: {
   home: string;
   normalized: string;
+  stopAgents: boolean;
   managers: ReturnType<typeof createHostedManagers>;
   services: ReturnType<typeof createServiceConnections>;
   reconciler?: ReturnType<typeof createAccountReconciler>;
@@ -1068,7 +1070,7 @@ async function performLocalOnlyLogoutSteps(opts: {
     }
   | { ok: false; error: LogoutErrorEnvelope }
 > {
-  const { home, normalized, managers, services, reconciler } = opts;
+  const { home, normalized, stopAgents, managers, services, reconciler } = opts;
   const currentFailure = probeCurrentLogoutLocalStateFailure(home, normalized);
   if (!currentFailure) {
     return {
@@ -1077,7 +1079,7 @@ async function performLocalOnlyLogoutSteps(opts: {
         code: "DEPENDENCY_UNAVAILABLE",
         outcome: "refused",
         message: "the local files can now be read; nothing was changed",
-        detail: { stateChanged: true } as unknown as LogoutLocalStateDetail,
+        detail: { stateChanged: true },
       },
     };
   }
@@ -1089,12 +1091,13 @@ async function performLocalOnlyLogoutSteps(opts: {
   const disconnectedSpaces: string[] = [];
   const skippedServices: string[] = [];
   let targetSpaces: string[] = [];
-  const disconnectRun = () => {
-    targetSpaces = collectLocalOnlyAccountSpaces({ home, normalized, sub, reconciler });
-    return disconnectLocalLogoutSpaces({ home, spaces: targetSpaces, managers, services, disconnected: disconnectedSpaces, skipped: skippedServices });
-  };
   try {
-    await disconnectRun();
+    targetSpaces = collectLocalOnlyAccountSpaces({ home, normalized, sub, reconciler });
+    if (!stopAgents) {
+      const refusal = await checkRunningAgentsForLogout(normalized, targetSpaces, managers);
+      if (refusal) return { ok: false, error: refusal };
+    }
+    await disconnectLocalLogoutSpaces({ home, spaces: targetSpaces, managers, services, disconnected: disconnectedSpaces, skipped: skippedServices });
   } catch {
     return localOnlyFailure("Cotal couldn't finish disconnecting your spaces, so it kept your saved sign-in.", disconnectedSpaces);
   }
@@ -1104,7 +1107,14 @@ async function performLocalOnlyLogoutSteps(opts: {
   const owner = sub ? ownerKeyFor(normalized, sub) : undefined;
   let removedRegistrations: string[] = [];
   try {
-    if (session) serviceStores = clearSharedServiceSessions(home, normalized, session, skippedServices);
+    if (session) {
+      const warnings: string[] = [];
+      serviceStores = clearSharedServiceSessions(home, normalized, session, warnings);
+      if (warnings.length) return localOnlyFailure(
+        `${serviceStores.length ? "Cotal cleared some shared Manager service sign-ins. " : ""}Cotal couldn't confirm cleanup of all shared sign-ins, so it kept your saved sign-in.`,
+        disconnectedSpaces, serviceStores.length > 0,
+      );
+    }
     if (owner && sub) {
       removedRegistrations = removeLocalLogoutCatalog(home, owner, new Set(targetSpaces));
       deleteIdpSpaceCatalog(home, normalized, sub);
@@ -1132,16 +1142,17 @@ async function performLocalOnlyLogoutSteps(opts: {
 async function executeLocalOnlyDaemonLogout(opts: {
   home: string;
   normalized: string;
+  stopAgents: boolean;
   managers: ReturnType<typeof createHostedManagers>;
   services: ReturnType<typeof createServiceConnections>;
   reconciler: ReturnType<typeof createAccountReconciler>;
   account: Pick<ReturnType<typeof createAccountComputer>, "beginLogout" | "signedIn">;
   notifyStatusWatchers: () => void;
 }): Promise<DaemonLogoutOutcome> {
-  const { home, normalized, managers, services, reconciler, account, notifyStatusWatchers } = opts;
+  const { home, normalized, stopAgents, managers, services, reconciler, account, notifyStatusWatchers } = opts;
   const releaseAccountLogout = await account.beginLogout(normalized);
   try {
-    const step = await reconciler.serial(() => performLocalOnlyLogoutSteps({ home, normalized, managers, services, reconciler }));
+    const step = await reconciler.serial(() => performLocalOnlyLogoutSteps({ home, normalized, stopAgents, managers, services, reconciler }));
     if (!step.ok) {
       if (step.error.detail?.disconnectedSpaces) notifyStatusWatchers();
       return step;
@@ -1249,7 +1260,7 @@ export async function runDaemonLogout(opts: {
   const { home, idp, local = false, stopAgents = false, fixPermissions = false, localOnly = false, serviceStopped = false, managers, services, reconciler, account, notifyStatusWatchers } = opts;
   const normalized = normalizeIdpUrl(idp);
   if (localOnly) {
-    return executeLocalOnlyDaemonLogout({ home, normalized, managers, services, reconciler, account, notifyStatusWatchers });
+    return executeLocalOnlyDaemonLogout({ home, normalized, stopAgents, managers, services, reconciler, account, notifyStatusWatchers });
   }
 
   const releaseAccountLogout = await account.beginLogout(normalized);
@@ -1351,7 +1362,7 @@ async function executeStoppedLocalOnlyLogout(home: string, normalized: string, v
   try {
     try { reconciler = withScopedCotalHome(home, () => createAccountReconciler(home, services, managers)); }
     catch (error) { if (!(error instanceof SyntaxError)) return localOnlyFailure("Cotal couldn't inspect its saved space ownership.", []); }
-    const step = await performLocalOnlyLogoutSteps({ home, normalized, managers, services, reconciler });
+    const step = await performLocalOnlyLogoutSteps({ home, normalized, stopAgents: true, managers, services, reconciler });
     if (!step.ok) return step;
     if (step.cleared && step.owner && reconciler) { try { reconciler.logoutOwner(step.owner); } catch {} }
     if (step.cleared) { try { saveSignedOutIdp(home, normalized); } catch {} }
