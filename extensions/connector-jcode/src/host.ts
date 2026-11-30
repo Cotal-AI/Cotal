@@ -162,7 +162,9 @@ export async function runJcodeHost(): Promise<void> {
 
   // The card reports the captured event-plane decision because COTAL_EVENTS is stripped above.
   let runOwnerTurn: ((turn: AgentTurn) => Promise<void>) | undefined;
-  const agent = new MeshAgent(config, undefined, { eventsArmed, eventsWorkspaceRoot, commands: jcodeCommands(hostState, (turn) => runOwnerTurn!(turn)) });
+  // Bound once drive exists: a model switch that released the session drives what waited for it.
+  let switchReleased: (() => void) | undefined;
+  const agent = new MeshAgent(config, undefined, { eventsArmed, eventsWorkspaceRoot, commands: jcodeCommands(hostState, (turn) => runOwnerTurn!(turn), () => switchReleased?.()) });
   const relayServer = await startRelay(agent, config, relay);
   writeMcpConfig(home, relay, config);
 
@@ -702,6 +704,9 @@ export async function runJcodeHost(): Promise<void> {
     finishHostIdleTurn,
   });
   runOwnerTurn = ownerTurn;
+  switchReleased = () => {
+    if (!sessionBusy() && !hostState.reconnecting && !hostState.stopping && hasDriveWork()) void drive();
+  };
 
   // A run turn arriving on a quiet seat has no "incoming" item to ride — the intake poll asks
   // for a wake instead. drive()'s own head guards re-entry and a busy session.
