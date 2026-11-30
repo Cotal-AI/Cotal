@@ -777,7 +777,7 @@ export class EndpointPresence {
     if (p.status !== "asleep" && p.sleep === undefined) return p;
     const { sleep, ...row } = p;
     if (row.status !== "asleep") return row;
-    const { runtime, statusSince, activity, activitySince, activeAt, condition, environment, attention, channelModes, prompts, agentEndpoint, sent, ...asleep } = row;
+    const { runtime, statusSince, activity, activitySince, activeAt, condition, environment, attention, channelModes, prompts, agentEndpoint, sent, options, ...asleep } = row;
     const at = sleep?.at;
     return validSleepAt(at) ? { ...asleep, sleep: { at } } : asleep;
   }

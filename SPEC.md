@@ -499,7 +499,7 @@ is considered `offline`.
 `asleep` means the agent is not running, keeps its lifecycle, and can be woken by the Manager
 that holds it. Its messages are stored for that lifecycle (§8). A reader MUST omit `runtime`,
 `statusSince`, `activity`, `activitySince`, `activeAt`, `condition`, `environment`, `attention`,
-`channelModes`, `prompts`, `agentEndpoint`, and `sent` from an `asleep` record it accepts. A reader MUST
+`channelModes`, `prompts`, `agentEndpoint`, `sent`, and `options` from an `asleep` record it accepts. A reader MUST
 treat an `asleep` agent as addressable: a direct message, a mention and a name lookup resolve
 to it. Its name remains occupied. A reader MUST NOT treat it as running: it does not prove
 readiness, take a turn, or hold an anycast role. An `asleep` record past the liveness window
