@@ -124,7 +124,8 @@ try {
 
   const fault = new URL("./fixtures/second-manager-freeze-fault.mjs", import.meta.url).href;
   const trace = join(dir, "last-manager-freeze"), release = join(dir, "release-last-manager-freeze"), bucket = recordsBucket(SPACE);
-  live = new Manager({ space: SPACE, servers: SERVERS, runtime: "pty", workspaceRoot: rootLive });
+  // The withdrawal case owns a different identity from the managers in the remaining cells.
+  live = new Manager({ space: SPACE, servers: SERVERS, runtime: "pty", workspaceRoot: mkRoot("withdrawing") });
   await live.start();
   const withdrawal = cli(["ps", "--space", SPACE, "--server", SERVERS, "--json"], {
     SMOKE_FREEZE_TRACE: trace, SMOKE_FREEZE_SUBJECT: `$JS.API.STREAM.INFO.KV_${bucket}`,
