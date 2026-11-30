@@ -27,6 +27,7 @@ import {
 } from "@cotal-ai/connector-core";
 import { piCommandCatalog } from "./command-catalog.js";
 import { PI_THINKING_LEVELS } from "./model-switch.js";
+import { askLaunchRefusal, PI_FIXED_OPTIONS } from "./options.js";
 import { askPi, type PiAsk, type PiRpcResponse } from "./rpc-once.js";
 
 const DIST = new URL(import.meta.url.includes("/dist/") ? "./" : "../dist/", import.meta.url);
@@ -131,6 +132,8 @@ export const piConnector: Connector = {
   supportsModelVariant: true, // variant = pi's `--thinking` level
   listModels: listPiModels,
   supportsAskPermissions: true,
+  // A launch may allow the owner to turn asking off (options.ts).
+  fixedOptions: PI_FIXED_OPTIONS,
   supportsReasoningEvents: true,
   prompts: true,
   // pi's extension commands and prompt templates are commands, and its skills are skills (commands.ts).
@@ -148,6 +151,8 @@ export const piConnector: Connector = {
       throw new Error("pi connector: MCP tool-sharing is not implemented");
     if (connectorLaunchOptions("pi", opts.launchOptions).length > 0)
       throw new Error("pi connector: launch options (--opt / launchOptions) are not implemented");
+    const askRefused = askLaunchRefusal(opts.fixedOptions, opts.askPermissions === true);
+    if (askRefused) throw new Error(askRefused);
 
     const persona = opts.configPath ? loadAgentFile(opts.configPath).persona : undefined;
 
@@ -219,7 +224,7 @@ export const piConnector: Connector = {
     if (sessionStatePath) rmSync(sessionStatePath, { force: true });
     const control = controlEndpoint(opts.space, opts.name, artifacts);
     env.COTAL_CONTROL_SOCKET = control.path;
-    Object.assign(env, materialEnv({ creds: opts.creds, servers: opts.servers, control, eventsRequired: opts.eventsRequired, eventPayloads: opts.eventPayloads, askPermissions: opts.askPermissions, reasoningEvents: opts.reasoningEvents, userAuth: opts.userAuth }, artifacts));
+    Object.assign(env, materialEnv({ creds: opts.creds, servers: opts.servers, control, eventsRequired: opts.eventsRequired, eventPayloads: opts.eventPayloads, askPermissions: opts.askPermissions, reasoningEvents: opts.reasoningEvents, fixedOptions: opts.fixedOptions, userAuth: opts.userAuth }, artifacts));
     Object.assign(env, firstCommandEnv(opts.firstCommand, artifacts));
     if (persona) {
       const file = writeLaunchArtifact(artifacts, "cotal-persona-", "persona.md", persona);
