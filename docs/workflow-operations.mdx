@@ -142,6 +142,9 @@ drive settles, `--by <who>` names the answerer, and `cotal run resume <runId> --
 <program>` is how a run with no recorded program is continued. A local resume refuses completed or
 failed runs without running their programs again or changing their journals. When a local drive
 records a failure, its suggested journal read keeps the run's space and any explicit endpoint and broker.
+Local `start` and `resume` print text only. If either refuses `--json` or `--plain`, remove the
+output flag and keep the rest of the original command.
+
 On a static mesh the
 local drive mints the run's own credential from the folder's trust material, so it runs from the
 mesh's project folder. A local start also names the run's channel ceiling itself:
