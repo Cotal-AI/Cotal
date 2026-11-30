@@ -246,6 +246,7 @@ try {
   lost = open(name, "stdio", { ...env, DO_NOT_TRACK: undefined, CI: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url });
   check("the loss fixture starts with a connected chat", (await lost.request("connection")).result?.state === "connected");
   await srv.stop();
+  await until(() => lost !== undefined && gaps(lost).length > 0);
   srv = broker("without-old-inbox", port, freshStore);
   await until(() => lost?.child.exitCode != null, 45_000);
   const end = lost.records.find(({ record }) => record.type === "end")?.record;
