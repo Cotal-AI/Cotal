@@ -104,8 +104,8 @@ reopen() {
   xattr -w com.apple.quarantine "$flag;$(printf '%x' "$(date +%s)");Safari;" "$staged"
   bounded 300 "ditto to /Applications ($variant)" /usr/bin/ditto "$staged" "$app"
   created=1
-  # Test-only: the change cotal_app2 proposes to the owner, applied by hand to see what it does. The app
-  # itself is not changed.
+  # Test-only: removes com.apple.quarantine from the moved copy by hand, to see what a reopen does without it.
+  # The app itself is not changed.
   [ -z "$strip" ] || xattr -d com.apple.quarantine "$app"
   echo "quarantine on the moved copy: $(xattr -p com.apple.quarantine "$app" 2>&1 || echo '(none)')"
   observe "$variant" "--relocated"
@@ -170,7 +170,7 @@ observe() {
 }
 reopen plain 0083
 reopen approved 00c3
-# The fix cotal_app2 proposes to the owner, tried by hand: Move's ditto, then only com.apple.quarantine
+# An open question, tried by hand: Move's ditto, then only com.apple.quarantine
 # removed. Both the relocated reopen and Open Cotal from Applications are judged.
 reopen stripped 0083 strip
 
