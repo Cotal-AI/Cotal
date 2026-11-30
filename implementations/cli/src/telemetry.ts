@@ -108,9 +108,11 @@ export function telemetryErrorText(command: string, error: unknown, flags: reado
   // A negative daemon lookup shows the whole local endpoint path to the operator.
   if (command === "daemon" && isCommandFailure(error) && error.code === "TARGET_UNAVAILABLE" && error.native?.code === "NOT_RUNNING")
     return { message: "no daemon answered at the selected local endpoint", stack: null };
-  // An occupied endpoint can disclose the full socket path and its owner's UID.
-  if (command === "daemon" && subcommand === "serve" && isCommandFailure(error) && error.code === "CONFLICT" && error.native?.code === "ALREADY_RUNNING")
-    return { message: "the selected daemon endpoint was already occupied", stack: null };
+  // The endpoint and lifetime lock diagnostics identify the local holder.
+  if (command === "daemon" && subcommand === "serve" && isCommandFailure(error) && error.code === "CONFLICT") {
+    if (error.native?.code === "ALREADY_RUNNING") return { message: "the selected daemon endpoint was already occupied", stack: null };
+    if (error.native?.code === "LOCK_HELD") return { message: "the selected daemon lifetime lock was held", stack: null };
+  }
   // A manager's negative attach lookup names the agent and the answering instance.
   if (command === "attach" && isCommandFailure(error) && error.code === "TARGET_NOT_FOUND" && error.native?.code === "not-found") return { message: null, stack: null };
   // A spawn diagnostic can include native terminal output or the original launch arguments.
