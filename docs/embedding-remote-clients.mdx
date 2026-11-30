@@ -305,16 +305,22 @@ takes a host's `SessionTransport` for one seat and gives one state a UI subscrib
   that queued it. A host's refusal is a `CallRefused` with its outcome. A turn, command or steer
   whose effect is `executed` or `unknown`, or whose reply names no usable id, stays in `sent` as
   `lost` and is never sent again. A steer keeps its key, so asking again with it learns what became
-  of it without handing the words over twice.
+  of it without handing the words over twice. The session keeps its steer keys apart from the rows it
+  shows, at most `STEER_KEYS_MAX`, and sends a key only as a lookup it can make safely: one it made,
+  with the same words and run, to the same process, within `STEER_KEY_HELD_MS`, and not while
+  another request under it is out.
 - The session holds its transport's one seat. Frames of another seat are refused and counted, and
   with the delivery subject the decoder checks the sender the broker polices. Frames are ordered by
-  epoch, as history lists them, and by sequence, kept once, and paired. A missing head shows as a
-  gap, a payload frame with no event frame is counted, and a failed payload read keeps the
+  epoch, as history lists them, and by sequence, kept once, and paired. A payload frame that names
+  another thread or run than the event frame at its slot is left out and counted. A missing head
+  shows as a gap, a payload frame with no event frame is counted, and a failed payload read keeps the
   transcript and says why.
 - Prompts follow the reader rules of SPEC 13.22: the digest is recomputed with Web Crypto, a reply
   for another prompt or with a malformed state is refused, states never go back from `closed`, the
   list is read again when presence moves and after a reconnect, and a failed read leaves it stale
-  rather than empty. The settings and the read-back list follow the same rule.
+  rather than empty. `unavailable` retires the prompts shown. The settings and the read-back list
+  follow the same rule, and a read-back list that contradicts the one held is read again. A read a
+  reconnect or a second presence move overtook is read again, up to four reads.
 - It is bounded: 2000 event frames, 256 waiting payload frames, 256 sent items, and a 30 s
   deadline on its own reads. It notifies a subscriber only when the state it shows changed.
 

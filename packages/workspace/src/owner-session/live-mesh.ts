@@ -33,7 +33,7 @@ import {
   type SetLabelIO,
   type SetNameIO,
 } from "@cotal-ai/core";
-import { decodeFrame } from "@cotal-ai/owner-session";
+import { companionOf, decodeFrame } from "@cotal-ai/owner-session";
 import { connectTargetOrThrow, isConnectRefusal, ownManagerInstances, resolveTargetOrThrow, SignInChangedError, signInChange, userSignInAuth } from "../connect.js";
 import { managerMachineId } from "../machine-identity.js";
 import { resolveControlTarget } from "../control-target.js";
@@ -688,7 +688,7 @@ function spaceReads(c: Connected): Pick<Mesh, "followFrames" | "frameHistory" | 
       if ("payloadRows" in payloads)
         for (const f of payloads.payloadRows.map((m) => frameOf(m, "payloads"))) if (f) before.set(key(f), [...(before.get(key(f)) ?? []), f]);
       const frames = rows.map((m) => frameOf(m)).filter((f): f is SeatFrame => f !== undefined)
-        .flatMap((f) => [...(before.get(key(f)) ?? []).filter((p) => p.threadId === f.threadId && p.runId === f.runId), f]);
+        .flatMap((f) => [...(before.get(key(f)) ?? []).filter((p) => companionOf(p, f)), f]);
       return "unread" in payloads ? { frames, payloadsUnread: payloads.unread } : { frames };
     },
 

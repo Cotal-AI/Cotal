@@ -100,7 +100,8 @@ and browser-safe: it decodes and pairs the frames of a seat's event channel and 
 applies the prompt reader rules of SPEC 13.22, follows what the owner sent, and composes them into
 one session over a transport the host implements. Depends on `@cotal-ai/core/agent-contract` only.
 The ACP bridge, the CLI console and `@cotal-ai/workspace/owner-session` use only some of its helpers:
-the frame decoder `decodeFrame` (workspace history and live frames, the console's tool-call view) and
+the frame decoder `decodeFrame` (workspace history and live frames, the console's tool-call view),
+the history pairing rule `companionOf` (workspace history) and
 the prompt checks `promptRefusal`, `plainOptions` and `neutralise` (the ACP bridge). None of them runs
 `openSession`: each keeps its own follower and state, so the session's state rules do not apply there.
 - `**@cotal-ai/smoke-kit**` (`packages/smoke-kit`): private test-only helpers shared by the smoke
