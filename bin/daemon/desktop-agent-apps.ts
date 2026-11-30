@@ -342,10 +342,14 @@ async function addToAccountPath(dir: string): Promise<string> {
 export interface TypedAppInstall {
   readonly signal: AbortSignal;
   readonly stage: (stage: "downloading" | "verifying") => void;
+  /** Remote callers may only use official connector declarations, rechecked at execution. */
+  readonly officialOnly?: true;
 }
 
 async function installAgentApp(app: Declared, progress: Emit, typed?: TypedAppInstall) {
   const { name } = app;
+  if (typed?.officialOnly && (!Object.hasOwn(OFFICIAL_CONNECTORS, name) || OFFICIAL_CONNECTORS[name] !== app.pkg))
+    throw new CommandFailure("refused", "UNSUPPORTED", "This agent app can only be installed on this computer.");
   const installer = system ? app.install?.installers[system] : undefined;
   if (!app.install || !installer) throw new CommandFailure("refused", "UNSUPPORTED", `${app.install?.title ?? name} has no installer for this operating system`);
   const before = await accountPath();
