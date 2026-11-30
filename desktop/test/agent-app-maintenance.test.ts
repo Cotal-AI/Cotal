@@ -70,9 +70,11 @@ test("D4 only {op, app} is sent, and only after the confirmation; Cancel sends n
     renderMaintenanceActions(container, offered, opts);
     (container.querySelector("button") as HTMLButtonElement).click();
     assert.equal(sent.length, 0, "the first press only opens the confirmation");
+    assert.equal(container.style.gridColumn, "2 / -1", "the confirmation spans the row under the app's name");
     assert.deepEqual(labels(container), ["Update", "Cancel"]);
     (container.querySelectorAll("button")[1] as HTMLButtonElement).click();
     assert.equal(sent.length, 0, "Cancel sends nothing");
+    assert.equal(container.style.gridColumn, "", "the buttons return to the action column");
     assert.deepEqual(labels(container), ["Update to 2.1.332", "Remove"]);
     (container.querySelectorAll("button")[1] as HTMLButtonElement).click();
     (container.querySelector("button") as HTMLButtonElement).click();

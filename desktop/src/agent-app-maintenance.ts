@@ -59,6 +59,8 @@ export function renderMaintenanceActions(container: HTMLElement, row: Maintenanc
   const confirming = open && buttons.some(item => item.op === open) ? open : undefined;
   if (!confirming) delete container.dataset.confirm;
   container.classList.add("app-maintenance");
+  // A confirmation takes the full width under the app's name, so the name and status stay readable.
+  container.style.gridColumn = confirming ? "2 / -1" : "";
   if (!buttons.length) { container.replaceChildren(); return; }
   if (!confirming) {
     container.replaceChildren(...buttons.map(item => {
