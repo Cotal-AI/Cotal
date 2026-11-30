@@ -539,7 +539,7 @@ const appsScenarios = [
     await page.waitForFunction(() => document.querySelector("#apps-owner").hidden);
     assert.deepEqual((await page.evaluate(() => window.__renderState.appsRequests)).slice(reads), [false], "explicit re-entry reads inventory only");
   } },
-  { name: "agent-apps-install-failed", state: { ...connectedApps, appInstallFails: true }, act: async page => { await openApps(page); await appButton(page, "Install: Jcode").click(); await page.getByText(/The installer may have left files/).waitFor(); }, expect: async page => {
+  { name: "agent-apps-install-failed", state: { ...connectedApps, appInstallFails: true }, act: async page => { await openApps(page); await appButton(page, "Install: Jcode").click(); await page.locator("#apps-message").filter({ hasText: /The installer may have left files/ }).waitFor(); }, expect: async page => {
     assert.match(await page.locator("#apps-message").textContent(), /couldn’t finish the installation.*may have left files or changed your application search path/);
     assert.doesNotMatch(await page.locator("#apps-panel").textContent(), /Connection reset by peer/);
     assert.equal(await page.locator('[data-app="jcode"] button').count(), 0);
