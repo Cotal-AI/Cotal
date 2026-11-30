@@ -64,7 +64,7 @@ import {
   type Stamp,
 } from "./authority.js";
 import { gcSeedStore, stageSeedPayload } from "./store.js";
-import { builtInLockDiffers, prefixLockDiffers, seededInstallDiffers, operatorInstallDiffers, operatorUpdateSpec, reconcilesOperatorExtension, seededPeerLinksCurrent } from "./verify.js";
+import { builtInLockDiffers, prefixLockDiffers, recoverableSeedCopy, seededInstallDiffers, operatorInstallDiffers, operatorUpdateSpec, reconcilesOperatorExtension, seededPeerLinksCurrent } from "./verify.js";
 import { assertAutomaticSeedManagers } from "./manager-guard.js";
 
 /**
@@ -495,7 +495,7 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
   // Maintenance modes must survive a corrupt manifest / corrupt seed state: quarantine the unreadable
   // file(s) aside so the reads below (and the commit) can't wedge on them. `manifestRebuilt` ⇒ reconcile
   // against ON-DISK truth (a quarantined manifest has no reliable "removed" record); `repairAllSeeded`
-  // ⇒ an unidentifiable interrupted install → reinstall every seeded built-in. Both obligations are
+  // ⇒ an unidentifiable interrupted install → check every seeded built-in. Both obligations are
   // journaled durably by prepareMaintenanceState (recovery marker) so a repair SIGKILL after the
   // quarantine still honors them on the next run.
   let manifestRebuilt = false;
@@ -586,9 +586,16 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
     return voided;
   };
 
+  const canKeep = mode === "repair" && stampGen === generation && (repairAllSeeded || manifestRebuilt) ? recoverableSeedCopy() : undefined;
   for (const name of SEED_BUILTINS) {
     const entry = installedEntry(name);
     const wasSeeded = everSeeded.has(name) && mode !== "reset";
+    if (canKeep && wasSeeded && name !== repairTarget && (entry ? repairAllSeeded && !connectorMetadataStale(entry) : manifestRebuilt) && canKeep(name, generation, entry)) {
+      if (entry || await (await import("../commands/ext.js")).recordSeededCopy(SEEDED_EXTENSIONS[name].pkg, seedStorePath(generation, name), generation)) {
+        verified.push(name);
+        continue;
+      }
+    }
     if (name === repairTarget) {
       // The interrupted package (the cursor only ever names an ADD in progress — removals never write
       // it): re-install it regardless of current manifest state, whether the crash tore the files or
@@ -603,7 +610,7 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
     } else if (entry) {
       // Refresh policy: any --force; a strictly-newer generation; an entry whose version or seeded
       // provenance differs from the running generation; on an unknown-cursor --repair (repairAllSeeded)
-      // every seeded built-in; and on an ordinary --repair a seeded entry that is not fully intact on
+      // every unverified seeded built-in; and on an ordinary --repair a seeded entry that is not fully intact on
       // disk (a partial tear can leave package.json while a required file is gone).
       const isSeeded = entry.source === "seeded";
       const torn = mode === "repair" && isSeeded && (repairAllSeeded || typeof entry.spec !== "string" || installState(name) !== "intact");
@@ -820,8 +827,8 @@ function announceSeedMigration(from: string, stamp: Stamp): void {
 /** Quarantine any corrupt manifest / seed-state so a maintenance run rebuilds clean instead of wedging
  *  on the same unreadable read, and DURABLY journal the resulting obligation BEFORE the destructive
  *  quarantine — so a repair SIGKILL'd after the quarantine but before the reinstalls doesn't forget it.
- *  `manifestRebuilt` ⇒ reconcile the built-ins against ON-DISK truth; `repairAllSeeded` ⇒ reinstall +
- *  verify every seeded built-in (an unidentifiable interrupted install). Both are UNIONED with any
+ *  `manifestRebuilt` ⇒ reconcile the built-ins against ON-DISK truth; `repairAllSeeded` ⇒ check
+ *  every seeded built-in (an unidentifiable interrupted install). Both are UNIONED with any
  *  obligation a prior crashed maintenance already recorded. Third-party entries in an unrecoverable
  *  manifest are lost — reported, not silently dropped. */
 function prepareMaintenanceState(mode: Mode): { manifestRebuilt: boolean; repairAllSeeded: boolean } {

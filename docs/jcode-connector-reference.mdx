@@ -431,6 +431,11 @@ remains metadata-only for tools. Pass `--no-event-payloads`, or set `eventPayloa
 persona, to withhold payloads while retaining tool activity. Space policy can require withholding.
 Registered Cotal tool inputs and results are excluded by identity, without scanning other tools
 for secrets. Payload readers can see local content that their chat grants do not otherwise expose.
+The arguments of `bash`, `read`, `ls`, `agentgrep`, `write`, `edit`, `apply_patch`, `webfetch` and
+`websearch` carry a `cotal.view` on the payload rail: the call's kind, a one-line title, the file it
+touches and, for an edit, a write or a patch, its diff
+([SPEC 13.19](../SPEC.md#1319-private-tool-results)). `todo`, MCP tools and every other tool carry
+none.
 See the [payload rules](claude-connector-reference.mdx#event-plane) for admission, cut markers,
 limits, recovery and the connector coverage still deferred.
 The channel and grant rules are the same as the other connectors; see

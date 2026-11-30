@@ -794,6 +794,8 @@ function parseRefusal(error: Error & { code?: string }, cmd: Command, rest: read
     const spellings = nearest.join(" or ");
     // Dropping an unrecognized condition (such as --dry-run) could turn the retry into a real stop.
     if (cmd.name === "stop" && !spellings) return { message: reason, remedy: `${option === "--dry-run" ? "stop has no dry run; " : ""}no agent was stopped. Run stop with only --help to see its options` };
+    if (cmd.name === "run" && !spellings && operandsFull() && findSubcommand(cmd, metadataPositionals(cmd, rest).positionals[0]?.value)?.name === "start")
+      return { message: reason, remedy: "no workflow was started; use `cotal run start --help` to see its options or `cotal run plan <file>` to inspect the program offline" };
     const flag = cmd.flags?.find((item) => `--${item.name}` === spellings);
     if (flag && !flag.multiple && typeof parseArgs({ args: [...rest], options: parserOptions(cmd), strict: false, allowPositionals: true }).values[flag.name] === flag.type) {
       const value = flag.type === "string" ? " and its value, if any" : "";

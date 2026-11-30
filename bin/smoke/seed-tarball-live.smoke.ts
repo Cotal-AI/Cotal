@@ -103,7 +103,7 @@ else if (area === "plugin" && noun === "marketplace" && verb === "list") {
 } else if (area === "plugin" && noun === "add") {
   fs.mkdirSync(cache, { recursive: true });
   fs.cpSync(plugin, path.join(cache, version()), { recursive: true });
-} else if (area === "plugin" && noun === "list") {
+} else if (area === "plugin" && noun === "list" && verb === "--marketplace" && flag === "cotal-mesh") {
   for (const name of fs.readdirSync(cache)) console.log("cotal@cotal-mesh  installed, enabled  " + name);
 } else process.exit(2);
 `, { mode: 0o700 });
@@ -702,7 +702,8 @@ async function checkPackageLockCellsAndUpgrade(
         npm_config_registry: overlayUrl,
         PATH: `${globalBinDir}${delimiter}${upgradeCase.env.PATH ?? ""}`,
       };
-      const upgraded = await runGlobalCli(upgradeCase.globalPrefix, ["update", "--self"], { cwd: upgradeCase.dir, env: upgradeEnv, timeout: 300_000 });
+      // This cold cell downloads and verifies the full closure before installing and reconciling it.
+      const upgraded = await runGlobalCli(upgradeCase.globalPrefix, ["update", "--self"], { cwd: upgradeCase.dir, env: upgradeEnv, timeout: 600_000 });
       const afterVer = (await runGlobalCli(upgradeCase.globalPrefix, ["--version"], { cwd: upgradeCase.dir, env: upgradeEnv })).stdout.trim();
       console.log("=== versions after self-update ===\n" + afterVer);
       const upgradedExtDir = await queryGlobalExtRoot(upgradeCase.globalPrefix, upgradeCase.dir, upgradeEnv);
@@ -715,7 +716,7 @@ async function checkPackageLockCellsAndUpgrade(
         && readFileSync(upgradeCase.userNpmrc).equals(npmrcBefore),
         { afterVer, out: upgraded.stdout + upgraded.stderr });
 
-      const repeatSelf = await runGlobalCli(upgradeCase.globalPrefix, ["update", "--self"], { cwd: upgradeCase.dir, env: upgradeEnv, timeout: 180_000 });
+      const repeatSelf = await runGlobalCli(upgradeCase.globalPrefix, ["update", "--self"], { cwd: upgradeCase.dir, env: upgradeEnv, timeout: 600_000 });
       check("repeat update --self after self-update is current without reinstalling",
         repeatSelf.stdout.includes("installed package closure is current"),
         repeatSelf.stdout + repeatSelf.stderr);

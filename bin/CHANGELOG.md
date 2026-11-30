@@ -1,5 +1,48 @@
 # cotal-ai
 
+## 0.187.0
+
+### Patch Changes
+
+- f48a5f9: When you are signed in to Cotal Cloud through both the old and the current address, a space that belongs to another provider is no longer mistaken for one of your own moved spaces. Before, if this computer's saved record for such a space already named your current Cloud account, the old address's account stopped reporting that the space couldn't be used from here. Now that report is skipped only when the space's own registration is yours too.
+- b5e15f1: `cotal daemon status --space <name>` now exits 2 when the background service does not host that Manager and explains where to look next. Both forms of status report `DEPENDENCY_UNAVAILABLE` with the path and recovery advice when the service cannot read its registrations. Status-only diagnostics that name private spaces or paths stay out of telemetry.
+- 96cce48: Let `cotal update` finish when it cannot find `claude` and show how to refresh a stale Claude Code plugin in `cotal status`.
+- 3c91319: Keep the fresh spawn preview smoke test isolated from Cotal projects above its temporary directory.
+- 5c1ce3e: Run `cotal update --self --plain` for line-oriented update progress, and see in help which update modes support JSON.
+- 01365b2: Run the daemon and hosted connector seeding smoke tests without requiring an installed agent application.
+- cd4fb7e: A failed self-update restores the previous release without stopping running agents, and retries automatically when a launch delays restoration.
+- e8d21a8: Document and verify that `cotal manager install --dry-run` points to the read-only service inventory after `cotal down`.
+- 66edf01: Wait for approval before installing a service during `cotal daemon setup` without `--space`, so cancelled or expired sign-in leaves no new service and account setup can be retried.
+- 0ce9d98: GitHub keeps the previous release marked Latest until all six desktop installers and the app update feed are available on the new release.
+- Updated dependencies [fe5fd90]
+- Updated dependencies [e11880c]
+- Updated dependencies [052b2e6]
+- Updated dependencies [b5e15f1]
+- Updated dependencies [96cce48]
+- Updated dependencies [43cc658]
+- Updated dependencies [9a2bc11]
+- Updated dependencies [0851133]
+- Updated dependencies [ac11de6]
+- Updated dependencies [df0770a]
+- Updated dependencies [9f3b4a3]
+- Updated dependencies [5c1ce3e]
+- Updated dependencies [3aecf47]
+- Updated dependencies [3da4b96]
+- Updated dependencies [cd4fb7e]
+- Updated dependencies [fabffb4]
+- Updated dependencies [4e1568e]
+- Updated dependencies [db07977]
+  - @cotal-ai/core@0.187.0
+  - @cotal-ai/workspace@0.187.0
+  - @cotal-ai/delivery@0.187.0
+  - @cotal-ai/cli@0.187.0
+  - @cotal-ai/manager@0.187.0
+  - @cotal-ai/auth@0.187.0
+  - @cotal-ai/registry@0.187.0
+  - @cotal-ai/connector-core@0.187.0
+  - @cotal-ai/runtime@0.187.0
+  - @cotal-ai/seat@0.187.0
+
 ## 0.186.0
 
 ### Minor Changes

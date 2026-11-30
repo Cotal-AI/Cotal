@@ -525,9 +525,11 @@ Before an upgraded generation commits, the reconcile also refreshes the harness 
 installed, through each connector's setup provider. The first ordinary command after an npm upgrade
 therefore takes the same harness-refresh path as `cotal update`.
 
-The provider runs even when its native executable is unavailable. An installed integration that
-cannot be updated then fails, and it stays in the upgrade checks. A refresh failure leaves the older
-stamp and the recovery cursor intact.
+The provider runs even when its native executable is unavailable. If neither `claude` on `PATH`
+nor Desktop's bundled Code executable is available, the Claude provider reports the deferral and
+leaves the installed plugins unchanged. The next `cotal update` checks them again. An executable
+that fails to run still produces an error. A refresh failure leaves the older stamp and the
+recovery cursor intact.
 
 When Claude's update does not reach a plugin installation at local or project scope, the refresh
 warns and lets the generation commit. That way, one project's record cannot block every command. A

@@ -15,6 +15,7 @@ import {
   updateClosureOwner, withWindowsUpdateIdentity,
   homeCotalDir,
   readUpdateRecovery,
+  isWaitingRestore, waitingRestore,
   clearUpdateRecovery,
   writeUpdateRecovery,
   readUpdateSettings,
@@ -40,6 +41,8 @@ import {
   UnreadableConnectorSelection,
 } from "@cotal-ai/workspace";
 import { resumePublishedUpdate, retainUnusableRecovery } from "../lib/update-recovery-state.js";
+import { keepRestorePending } from "../lib/update-restore-pending.js";
+export { RestoreAdmissionPending } from "../lib/update-restore-pending.js";
 import { readUpdatePending } from "../lib/update-pending.js";
 import { snapshotUpdateClosure, type UpdateSnapshot } from "../lib/update-snapshot.js";
 import { assertConfigAncestorProtected, connectorBootstrapPending, connectorConfigPreflightFailure, manifestAccessReporter, prepareUpdateConnectorConfig, repairCurrentUpdateConnectorSelection, repairUpdateConnectorSelection, restoreUpdateManifestAccess } from "../lib/update-connector-config.js";
@@ -57,6 +60,7 @@ import { operatorInstallDiffers, operatorUpdateSpec, reconcilesOperatorExtension
 import { cliPackageRoot, entryScript, seedWriterKind } from "../seed/paths.js";
 import { refreshClientInstalls, refreshConnectorInstalls } from "./setup.js";
 import { reportWithoutConnectorReconciliation } from "./setup-current-connectors.js";
+import { recordTelemetryFailure } from "../telemetry.js";
 import { c } from "../ui.js";
 import { refreshOwnedCompletions } from "../lib/completion-install.js";
 import { onFlag } from "../lib/control.js";
@@ -73,8 +77,7 @@ import {
   pinPosixGateIfNeeded,
   withPosixGateScratch,
   latestNotAvailable,
-  failure,
-  message,
+  failure, message, withPlainUpdateOutput,
 } from "./update-process.js";
 import {
   latestVersion,
@@ -112,7 +115,7 @@ export const updateFlags: readonly FlagSpec[] = [
   { name: "self", type: "boolean", description: "install the validated latest cotal-ai globally, then reconcile through it" },
   { name: "stop-agents", type: "boolean", description: "stop agents this computer cannot preserve, then continue the update" },
   { name: "check", type: "boolean", description: "read version availability and the recorded extension inventory; install and restart nothing" },
-  jsonFlag, plainFlag,
+  { ...jsonFlag, description: "structured output for --check, --auto or --notify only" }, plainFlag,
   ...targetFlags,
   onFlag,
 ];
@@ -166,7 +169,7 @@ export interface UpdateRuntime {
   /** Authenticate and retain an installed same-version repair before its connector writes. */
   prepareReconciliation?(target: Record<string, unknown>): Promise<void>;
   /** Wait for the replacement, or return why native daemon activation remains incomplete. */
-  waitForInstalledGeneration?(version: string): Promise<string | void>;
+  waitForInstalledGeneration?(version: string, verifyOnly?: boolean): Promise<string | void>;
   /** Explain whether the machine daemon can act on the saved automatic-update preference. */
   automaticUpdateAdvice(): Promise<string | undefined>;
   extensions(): readonly InstalledExtension[];
@@ -309,8 +312,9 @@ export async function update(args: ParsedArgs, rt: UpdateRuntime = updateRuntime
     }, () => ({ sections: [{ blocks: [{ kind: "lines", lines: advice ? [line, advice] : [line] }] }] }));
     return;
   }
-  // npm and reconciliation children need the same writable private scratch as the updater.
-  // Select it before recovery or installation work so failure is a definite refusal.
+  return withPlainUpdateOutput(args.values.plain === true && args.values.check !== true, rt.env, () => updateWithScratch(args, rt));
+}
+async function updateWithScratch(args: ParsedArgs, rt: UpdateRuntime): Promise<void> {
   let scratch: string | undefined;
   const failures: string[] = [];
   for (const parent of new Set([tmpdir(), ...(process.platform === "win32" ? [] : ["/tmp"]), homedir()])) {
@@ -336,10 +340,10 @@ export async function update(args: ParsedArgs, rt: UpdateRuntime = updateRuntime
     releaseOutput?.();
   }
   if (continuation) {
-    const result = rt.spawn(rt.nodePath, [continuation, "update", ...args.raw], rt.env, true);
+    // The restored release inherits the plain environment and may not accept the flag.
+    const result = rt.spawn(rt.nodePath, [continuation, "update", ...(args.values.plain ? args.raw.filter(word => word !== "--plain") : args.raw)], rt.env, true);
     if (result.error) throw new Error(`cannot continue the update through the restored installation: ${result.error}`);
     if (result.status !== 0) process.exitCode = result.status ?? 1;
-    // The installed command owns any remaining activation and its exit result.
     rt.generationWaited = true;
   }
   if (args.values.self === true && !process.exitCode && childBinding(rt).kind === "none") collectUpdateCaches(dirname(scratch));
@@ -463,6 +467,7 @@ export async function recoverInterruptedUpdate(rt: UpdateRuntime = updateRuntime
       const root = selected.stdout.trim();
       if (selected.status !== 0 || !isAbsolute(root) || /[\r\n]/.test(root)) throw new Error("cannot identify interrupted update installation");
       const releaseGlobal = rt.claimGlobalUpdate(root);
+      let releaseAdmission: (() => Promise<void>) | undefined;
       try {
         if (completedRollback) {
           const version = rt.version();
@@ -498,22 +503,33 @@ export async function recoverInterruptedUpdate(rt: UpdateRuntime = updateRuntime
           entry = rt.verifyGlobalEntry(root, record.previous);
         }
         snapshot.restore();
+        if (!startup && isWaitingRestore(record) && rt.prepareReplacement) {
+          releaseAdmission = await rt.prepareReplacement();
+          const recovery = readUpdateRecovery();
+          if (!recovery) throw new Error("update recovery journal is missing");
+          writeUpdateRecovery({ ...recovery, preparedRestart: rt.preparedRestart?.() ?? false });
+        }
         const env = { ...rt.env, [UPDATE_TARGET_ENV]: record.previous, [UPDATE_PARENT_ENV]: String(rt.pid), ...(!startup && rt.env.COTAL_AUTO_UPDATE !== "1" ? { [UPDATE_PARENT_WAITS_ENV]: "1" } : {}) };
-        const reconciled = await rt.spawnGlobal(root, "reconcile", rt.nodePath, [entry, "update"], env, true);
+        const reconciled = await rt.spawnGlobal(root, "reconcile", rt.nodePath, [entry, "update"], env, !isWaitingRestore(record));
+        if (reconciled.stderr) rt.stderr(reconciled.stderr);
+        if (reconciled.stdout) rt.stdout(reconciled.stdout);
         if (reconciled.status !== 0) throw new Error(failure(reconciled));
-        if (!startup && rt.env.COTAL_AUTO_UPDATE !== "1") {
+        if (!startup && (rt.env.COTAL_AUTO_UPDATE !== "1" || isWaitingRestore(record))) {
           const currentRecovery = readUpdateRecovery();
           if (currentRecovery && currentRecovery.phase !== "verified-ready") writeUpdateRecovery({ ...currentRecovery, installed: record.previous, phase: "verified-ready" });
-          await rt.waitForInstalledGeneration?.(record.previous);
+          await rt.waitForInstalledGeneration?.(record.previous, isWaitingRestore(record) && rt.env.COTAL_AUTO_UPDATE === "1");
         }
         snapshot.discard();
         clearUpdateRecovery();
         recoveredExecution?.complete?.();
+        if (isWaitingRestore(record)) recordUpdateCompletion(record.target, `update failed; restored and reconciled ${record.previous}`, false);
         rt.out(`Restored cotal-ai@${record.previous} after an interrupted update.`);
-        return { entry, version: record.previous };
-      } finally { releaseGlobal(); }
+        return { entry, version: record.previous, ...(isWaitingRestore(record) ? { resumed: true } as const : {}) };
+      } finally { try { await releaseAdmission?.(); } finally { releaseGlobal(); } }
       } catch (error) {
-        writeUpdateRecovery({ ...readUpdateRecovery()!, phase: "paused", reason: `interrupted update restore failed: ${message(error)}` });
+        if (keepRestorePending(error, record.previous)) throw new CommandFailure("failed", "OPERATION_FAILED", waitingRestore);
+        const recovery = readUpdateRecovery();
+        if (recovery) writeUpdateRecovery({ ...recovery, phase: "paused", reason: `interrupted update restore failed: ${message(error)}` });
         throw error;
       }
     });
@@ -533,7 +549,7 @@ export function validateUpdateArguments(args: ParsedArgs): void {
   if (args.values.check === true) {
     if (args.values.self || args.values.space !== undefined || args.values.server !== undefined || args.values.creds !== undefined || args.values.on !== undefined)
       throw new CommandFailure("refused", "USAGE_INVALID", "update --check reads this installation and takes no --self, mesh selection or --on");
-  } else if (args.values.json || args.values.plain) throw new CommandFailure("refused", "UNSUPPORTED", "structured and plain update reports require --check; the installer keeps its native progress output");
+  } else if (args.values.json) throw new CommandFailure("refused", "UNSUPPORTED", "`--json` is only available with `--check`, `--auto` or `--notify`. Use `--plain` for update progress.");
 }
 
 function checkUpdate(args: ParsedArgs, rt: UpdateRuntime): void {
@@ -678,8 +694,8 @@ export async function executeUpdate(self: boolean, rt: UpdateRuntime = updateRun
     }, true);
   }
 
-  return reconcileCurrent(current, rt, target, (reconciled) => {
-    const latest = latestVersion(rt);
+  return reconcileCurrent(current, rt, target, (reconciled, _deferred, passLatest) => {
+    const latest = passLatest ?? latestVersion(rt);
     reportVersion(current, latest.ok ? latest.version : undefined, rt, reconciled);
     return reconciled ? 0 : 1;
   });
@@ -687,7 +703,7 @@ export async function executeUpdate(self: boolean, rt: UpdateRuntime = updateRun
 
 async function reconcileCurrent(
   current: string, rt: UpdateRuntime, target: Record<string, unknown>,
-  finish: (reconciled: boolean, deferred?: boolean) => number, selfUpdate = false,
+  finish: (reconciled: boolean, deferred?: boolean, latest?: ReturnType<typeof latestVersion>) => number, selfUpdate = false,
 ): Promise<number> {
   if (!await admitReconciliation(current, rt, target)) return finish(false, true);
 
@@ -697,6 +713,7 @@ async function reconcileCurrent(
   } catch (e) {
     rt.err(c.red(`✗ connector and extension reconciliation: ${refusal(e)}`));
     if (isCommandFailure(e)) recordOperationContext({ reportedFailure: { outcome: e.outcome, code: e.code } });
+    else recordTelemetryFailure("failed", "OPERATION_FAILED", "could not reconcile built-in connectors and extensions");
     return finish(false);
   }
   try {
@@ -706,6 +723,8 @@ async function reconcileCurrent(
     rt.out(`✓ connector integrations refreshed (${((Date.now() - refreshStarted) / 1000).toFixed(1)} s)`);
   } catch (e) {
     rt.err(c.red(`✗ connector installs: ${message(e)}`));
+    if (isCommandFailure(e)) recordOperationContext({ reportedFailure: { outcome: e.outcome, code: e.code } });
+    else recordTelemetryFailure("failed", "OPERATION_FAILED", "could not refresh connector integrations");
     return finish(false);
   }
 
@@ -716,17 +735,17 @@ async function reconcileCurrent(
     rt.err(c.red(`✗ could not reserve the extension update pass: ${message(e)}`));
     return finish(false);
   }
-
-  let extensionsCurrent: boolean;
+  let extensionsCurrent: boolean, latest: ReturnType<typeof latestVersion> | undefined;
   try {
     extensionsCurrent = await updateOperatorExtensions(rt, current);
     if (extensionsCurrent && rt.env.COTAL_AUTO_UPDATE !== "1") {
       rt.out("Cotal updates the managed pi connector, not your standalone pi extension. If you copied it, wait for the update to succeed, then reinstall `@cotal-ai/pi` at the version shown by `cotal --version` and repeat the copy. See https://docs.cotal.ai/docs/connect-pi/#load-the-extension-into-your-own-host");
     }
+    if (!selfUpdate) latest = latestVersion(rt);
   } finally {
     releaseMutation();
   }
-  return finish(extensionsCurrent && await refreshClients(rt));
+  return finish(extensionsCurrent && await refreshClients(rt), false, latest);
 }
 
 /** Point the ACP clients' Cotal entries at this Cotal. A client provider
@@ -1171,6 +1190,9 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
       if (execution) execution.verify(current);
       await releaseAdmission?.();
       releaseAdmission = await rt.prepareReplacement?.();
+      const restoredRecovery = readUpdateRecovery();
+      if (!restoredRecovery) throw new Error("update recovery journal is missing");
+      writeUpdateRecovery({ ...restoredRecovery, preparedRestart: rt.preparedRestart?.() ?? false });
       if (hangup) return 129;
       if (!await reconcileVersion(current)) throw new Error("previous generation reconciliation failed");
       snapshot.discard();
@@ -1180,11 +1202,14 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
       rt.err(`Update failed; cotal-ai@${current} was restored and reconciled. Run \`cotal update --self\` to try again.`);
       return interrupted || failureStatus;
     } catch (error) {
+      if (keepRestorePending(error, current)) { rt.err(waitingRestore); return interrupted || failureStatus; }
       let installedVersion = "unknown";
       try { installedVersion = JSON.parse(readFileSync(join(root, "cotal-ai", "package.json"), "utf8")).version ?? "unknown"; } catch { /* Report an unknown install instead of claiming the previous tree survived. */ }
       const detail = `${reason}; repair failed: ${message(error)}`;
-      writeUpdateRecovery({ ...readUpdateRecovery(), previous: current, target: targetVersion, installed: installedVersion, phase: "paused", reason: detail });
-      rt.err(c.red(`✗ Update stopped: installed cotal-ai ${installedVersion}; ${detail}. Automatic updates are paused. Run \`cotal update --self\` to repair this installation.`));
+      const recovery = readUpdateRecovery();
+      if (recovery) writeUpdateRecovery({ ...recovery, previous: current, target: targetVersion, installed: installedVersion, phase: "paused", reason: detail });
+      const pause = recovery ? " Automatic updates are paused." : " No recovery record was written.";
+      rt.err(c.red(`✗ Update stopped: installed cotal-ai ${installedVersion}; ${detail}.${pause} Run \`cotal update --self\` to repair this installation.`));
       return interrupted || failureStatus;
     }
   }

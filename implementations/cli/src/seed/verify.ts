@@ -1,9 +1,9 @@
 import { spawnSync } from "node:child_process";
-import { lstatSync, readdirSync, readFileSync, realpathSync, statSync, type Dirent } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, type Dirent } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { SEEDED_EXTENSIONS, extensionPackageDir, extensionsDir, hostPackageDir, installedExtensionPackage, isExtensionPathSpec, isReleaseExtension, loadExtensionsManifest, resolveExtensionEntry, type InstalledExtension } from "@cotal-ai/workspace";
-import { seedStorePath, shippedSourceDir } from "./paths.js";
+import { cliPackageRoot, seedStorePath, shippedSourceDir } from "./paths.js";
 import { sharedPlacements, type SharedPlacement } from "./shared.js";
 
 /** Check the links installed by the peer binder without changing the extension tree. */
@@ -12,6 +12,31 @@ export function seededPeerLinksCurrent(pkg: string): boolean {
   return installed !== undefined && Object.keys(installed.peerDependencies ?? {}).every(peer =>
     !peer.startsWith("@cotal-ai/") ||
     realpathSync(join(extensionPackageDir(pkg), "node_modules", peer)) === realpathSync(hostPackageDir(peer)));
+}
+
+/** Check recovery candidates independently: one torn built-in is not evidence against its siblings. */
+export function recoverableSeedCopy(): (name: string, generation: string, entry?: InstalledExtension) => boolean {
+  const prefix = extensionsDir();
+  const builtIns = new Set(Object.values(SEEDED_EXTENSIONS).map(({ pkg }) => pkg));
+  let deps: Record<string, string> | undefined;
+  try {
+    if (builtInLockDiffers(builtIns, true) !== undefined) return () => false;
+    deps = JSON.parse(readFileSync(join(prefix, "package.json"), "utf8")).dependencies;
+  } catch {
+    return () => false;
+  }
+  return (name, generation, entry) => {
+    const pkg = SEEDED_EXTENSIONS[name].pkg;
+    const spec = seedStorePath(generation, name);
+    const npmSpec = deps?.[pkg];
+    try {
+      return typeof npmSpec === "string" && npmSpec.startsWith("file:") && resolve(prefix, npmSpec.slice(5)) === spec &&
+        seededInstallDiffers(name, generation, entry ?? { pkg, version: generation, spec, source: "seeded", commands: [] }, true) === undefined &&
+        seededPeerLinksCurrent(pkg);
+    } catch {
+      return false;
+    }
+  };
 }
 
 const claudeTypesDir = join(".claude-plugin", "types");
@@ -33,7 +58,7 @@ function isGeneratedClaudeMetadata(file: string): boolean {
  * and the entry is the seeded one at this generation. Any doubt is a reason, and a reason runs the
  * ordinary reinstall; nothing here repairs, and nothing is skipped on a guess.
  */
-export function seededInstallDiffers(name: string, generation: string, entry: InstalledExtension): string | undefined {
+export function seededInstallDiffers(name: string, generation: string, entry: InstalledExtension, comparePacked = false): string | undefined {
   const pkg = SEEDED_EXTENSIONS[name].pkg;
   const store = seedStorePath(generation, name);
   if (entry.source !== "seeded") return "the installed entry is operator-managed";
@@ -50,7 +75,9 @@ export function seededInstallDiffers(name: string, generation: string, entry: In
   if (kind.isSymbolicLink()) return "installed as a link, not a copy";
   if (!kind.isDirectory()) return "the installed path is not a directory";
   if (!realpathSync(installed).startsWith(realpathSync(extensionsDir()) + sep)) return "the installed copy resolves outside the extensions prefix";
-  const shipped = shippedSourceDir(name);
+  const sourceDir = shippedSourceDir(name);
+  const packedDir = comparePacked ? join(cliPackageRoot(), "seeded-connectors", name) : sourceDir;
+  const shipped = existsSync(join(packedDir, "package.json")) ? packedDir : sourceDir;
   const own = payloadFiles(shipped);
   if (typeof own === "string") return `the shipped payload ${own}`;
   // A published payload's docs data ships once in the shared directory; each copy is compared with that.
@@ -70,7 +97,8 @@ export function seededInstallDiffers(name: string, generation: string, entry: In
   for (const [copy, label] of [[store, "the seed store copy"], [installed, "the installed copy"]] as const) {
     const listed = payloadFiles(copy);
     if (typeof listed === "string") return `${label} ${listed}`;
-    const have = (name === "claude" && copy === installed
+    // The checkout store is staged before npm selects the package's published files.
+    const have = (copy === store && shipped !== sourceDir ? listed.filter(file => sources.has(file)) : name === "claude" && copy === installed
       ? listed.filter(file => sources.has(file) || !isGeneratedClaudeMetadata(file))
       : listed).sort();
     if (have.length !== files.length) return `${label} holds ${have.length} files, the shipped payload ${files.length}`;
@@ -141,8 +169,8 @@ export function prefixLockDiffers(): string | undefined {
 
 /** Check the complete prefix except for recorded first-party operator packages that need their own
  *  reinstall. Keep checking hoisted dependencies and stale stage entries: neither belongs to an
- *  operator's private subtree. */
-export function builtInLockDiffers(builtInPackages: ReadonlySet<string>): string | undefined {
+ *  operator's private subtree. Recovery checks the built-in package roots individually. */
+export function builtInLockDiffers(builtInPackages: ReadonlySet<string>, checkBuiltInsSeparately = false): string | undefined {
   const operators = loadExtensionsManifest().extensions.flatMap(({ pkg, version }) => {
     if (!pkg.startsWith("@cotal-ai/") || builtInPackages.has(pkg)) return [];
     try {
@@ -150,7 +178,8 @@ export function builtInLockDiffers(builtInPackages: ReadonlySet<string>): string
     } catch { /* Unreadable operator metadata also needs its own reinstall. */ }
     return [`node_modules/${pkg}`];
   });
-  return lockDiffers((key) => !operators.some((root) => key === root || key.startsWith(`${root}/node_modules/`)));
+  const separateRoots = checkBuiltInsSeparately ? new Set([...builtInPackages].map((pkg) => `node_modules/${pkg}`)) : undefined;
+  return lockDiffers((key) => !separateRoots?.has(key) && !operators.some((root) => key === root || key.startsWith(`${root}/node_modules/`)));
 }
 
 function lockDiffers(include: (key: string) => boolean = () => true): string | undefined {

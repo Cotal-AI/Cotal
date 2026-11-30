@@ -18,6 +18,7 @@ export * from "./subject-frontier.js";
 export * from "./agui-holder.js";
 export * from "./agui-render.js";
 export * from "./agui-wal-path.js";
+export * from "./tool-view-build.js";
 export * from "./framing.js";
 export * from "./inline-delivery.js";
 export * from "./feedback.js";

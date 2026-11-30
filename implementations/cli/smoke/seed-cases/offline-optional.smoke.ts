@@ -207,8 +207,22 @@ try {
   rmSync(retryPath(cfg), { force: true });
   await checkRegistryResponses(cfg, prefix, stampBefore);
 
+  const beforeRepair = inodes(prefix);
+  const repairStamp = readFileSync(stampPath, "utf8");
+  rmSync(join(prefix, "node_modules", PKG), { recursive: true, force: true });
+  const recovery = join(seedDir(cfg), "reconcile.recovery.json");
+  writeJson(recovery, {});
+  const repair = cotal(cfg, ["ext", "seed", "--repair"], offline);
+  const intact = sameBuiltIns(beforeRepair, prefix);
+  const recoveryPending = existsSync(recovery);
+  const hasCursor = existsSync(cursor);
+  const stampUnchanged = readFileSync(stampPath, "utf8") === repairStamp;
+  check("missing optional: explicit recovery reports the unavailable operator without replacing verified built-ins",
+    repair.status === 1 && repair.stderr.includes(`failed to reconcile ${PKG}`) && intact &&
+    recoveryPending && !hasCursor && stampUnchanged, { ...repair, intact, recoveryPending, hasCursor, stampUnchanged });
+
   writeJson(cursor, { nonce: "missing-optional", package: "web", phase: "copy", failed: "npm install failed: ENOTCACHED" });
-  writeJson(join(seedDir(cfg), "reconcile.recovery.json"), { repairAllSeeded: true });
+  writeJson(recovery, { repairAllSeeded: true });
   const journalled = cotal(cfg, ["ext", "remove", PKG]);
   check("missing optional: ext remove is refused while a recovery journal is pending",
     journalled.status !== 0 && /cotal ext seed --repair/.test(journalled.stderr) && listed(prefix).includes(PKG), journalled.stderr.slice(-400));

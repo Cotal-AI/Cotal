@@ -146,6 +146,25 @@ for (const words of [["sample", "--dry-run"], ["--self", "--force", "--dry-run"]
     refusal.status === 1 && error?.code === "USAGE_INVALID" && error.remedy ===
       `${words.includes("--dry-run") ? "stop has no dry run; " : ""}no agent was stopped. Run stop with only --help to see its options`, shown(refusal));
 }
+{
+  const file = "preview.cotal.js";
+  writeFileSync(join(neutral, file), 'log("fixture");');
+  for (const source of [[file], ["--file", file]]) {
+    const refusal = run(["run", "start", ...source, "--dry-run", "--json"]);
+    const error = parsed(refusal)?.error;
+    check(`unknown workflow start option with ${source.length === 1 ? "a positional file" : "--file"} points to an offline plan`,
+      refusal.status === 1 && refusal.stderr === "" && error?.code === "USAGE_INVALID" && error.message === "Unknown option '--dry-run'" &&
+      error.remedy === "no workflow was started; use `cotal run start --help` to see its options or `cotal run plan <file>` to inspect the program offline", shown(refusal));
+  }
+  const dashed = run(["run", "start", "--dash-prefixed-file.cotal.js", "--json"]);
+  check("workflow start can still suggest the separator for a dash-prefixed source file",
+    dashed.status === 1 && parsed(dashed)?.error?.remedy === 'to pass a word that starts with "-", put -- before it', shown(dashed));
+  const preview = run(["run", "plan", file, "--json"]);
+  check("the offline workflow plan succeeds for the same source", preview.status === 0 && parsed(preview)?.outcome === "ok", shown(preview));
+  const read = run(["run", "plan", file, "--no-such-option", "--json"]);
+  check("an unknown option on the offline plan still has the read-only remedy", read.status === 1 &&
+    parsed(read)?.error?.remedy === "drop the unknown option", shown(read));
+}
 const dashValue = run(["history", "--from", "-bob"]);
 check("an option value that starts with - is given its --name=value form", usageShape(dashValue, /the value of --from starts with "-"/) && /write it as --from=-bob/.test(dashValue.stderr), shown(dashValue));
 if (process.platform !== "win32") {

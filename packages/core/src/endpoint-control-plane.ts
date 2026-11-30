@@ -23,6 +23,7 @@ import { listRegistryEndpoints, registryListingCaller } from "./registry-client.
 import type { EpVerbTarget, EpAttributedReply } from "./endpoint-verbs.js";
 import { CONTROL_DELIVERY, CONTROL_DELIVERY_ADMIN, controlServiceSubject, parseSubject } from "./subjects.js";
 import type { ControlReply, ControlRequest, ControlRequestInit, EndpointRef } from "./types.js";
+import { withServiceReplyTracking } from "./endpoint-service-replies.js";
 
 /** What the control plane reads from its endpoint. State is read when it is used, never copied, and
  *  every method is looked up on the endpoint at call time. */
@@ -89,8 +90,9 @@ export class EndpointControlPlane {
     handler: (req: ControlRequest) => Promise<ControlReply> | ControlReply,
     opts: { boundReply?: boolean; concurrent?: (req: ControlRequest) => boolean } = {},
   ): import("@nats-io/transport-node").Subscription {
-    if (!this.conn.nc) throw new Error(this.notLiveMsg());
-    const sub = this.conn.nc.subscribe(controlServiceSubject(this.identity.space, service, "*", "*"), {
+    const nc = this.conn.nc;
+    if (!nc) throw new Error(this.notLiveMsg());
+    const sub = nc.subscribe(controlServiceSubject(this.identity.space, service, "*", "*"), {
       queue: service,
     });
     this.delivery.subs.push(sub);
@@ -101,6 +103,7 @@ export class EndpointControlPlane {
     let inOrder: Promise<void> = Promise.resolve();
     void (async () => {
       for await (const m of sub) {
+        if (this.conn.nc !== nc) break;
         if (hasStoredOrigin(m.headers)) {
           this.emit("error", new Error("dropped control request carrying stored-message headers. Send a fresh request without those headers."));
           continue;
@@ -111,7 +114,7 @@ export class EndpointControlPlane {
           this.emit("error", new Error(`rejected ${service} request on ${m.subject}: reply target "${m.reply ?? "(none)"}" is not under the sender's own reply subtree`));
           continue;
         }
-        const answer = () => this.answerControl(service, handler, m);
+        const answer = async () => { if (this.conn.nc === nc) await this.answerControl(service, handler, m); };
         if (inOwnTime === undefined) {
           await answer();
           continue;
@@ -179,21 +182,21 @@ export class EndpointControlPlane {
   async requestBoundReply(nc: NatsConnection, subject: string, body: string, reply: string, timeoutMs: number): Promise<Msg> {
     let pending = this.conn.requestsAwaitingReply.get(nc);
     if (!pending) {
-      const waiting = new Set<(error: Error) => void>();
+      const waiting = new Map<(error: Error) => void, { reply: string; settled: Promise<void> }>();
       this.conn.requestsAwaitingReply.set(nc, waiting);
       void nc.closed().then((error) => {
         this.conn.requestsAwaitingReply.delete(nc);
         const failure = error ?? new ClosedConnectionError();
-        for (const reject of waiting) reject(failure);
+        for (const reject of waiting.keys()) reject(failure);
         waiting.clear();
       });
       pending = waiting;
     }
     let rejectClosed!: (error: Error) => void;
-    const closed = new Promise<never>((_resolve, reject) => {
-      rejectClosed = reject;
-      pending.add(reject);
-    });
+    let settle!: () => void;
+    const closed = new Promise<never>((_resolve, reject) => { rejectClosed = reject; });
+    const settled = new Promise<void>((resolve) => { settle = resolve; });
+    pending.set(rejectClosed, { reply, settled });
     try {
       return await Promise.race([
         nc.request(subject, body, { timeout: timeoutMs, noMux: true, reply }),
@@ -201,6 +204,7 @@ export class EndpointControlPlane {
       ]);
     } finally {
       pending.delete(rejectClosed);
+      settle();
     }
   }
 
@@ -493,7 +497,12 @@ export class EndpointControlPlane {
     if (!this.conn.nc) throw new Error(this.notLiveMsg());
     const nc = this.conn.nc;
     const caller = this.serviceCaller();
+    const assertCurrent = () => {
+      if (nc !== this.conn.nc || this.conn.retiringConnection?.nc === nc)
+        throw new EpEnvelopeError("unavailable", this.notLiveMsg());
+    };
     const resolve = async (signal = opts.signal, deadlineMs = opts.deadlineMs ?? 10_000): Promise<ResolvedService> => {
+      assertCurrent();
       signal?.throwIfAborted();
       if (retryDeadline !== undefined) deadlineMs = Math.min(deadlineMs, retryDeadline - Date.now());
       if (deadlineMs <= 0) throw new EpEnvelopeError("deadline-exceeded", "the invocation deadline elapsed before resolve", undefined, "not-executed");
@@ -512,7 +521,8 @@ export class EndpointControlPlane {
         ...(opts.follow && command !== "goal-result" ? { optionalCommands: ["goal-result"] } : {}),
         ...(opts.instanceId !== undefined ? { instanceId: opts.instanceId } : {}),
         ...(opts.classInstanceId !== undefined ? { classInstanceId: opts.classInstanceId } : {}),
-      });
+      }).catch((error: unknown) => { assertCurrent(); throw error; });
+      assertCurrent();
       // Pinned resolves never enter either class cache. Narrow unpinned handles stay in their own
       // command-set cache, so they cannot truncate discovery or evict another command's handle.
       if (classSelected) {
@@ -525,15 +535,16 @@ export class EndpointControlPlane {
       }
       return svc;
     };
-    const invokeOpts = { ...(opts.target ? { target: opts.target } : {}), ...(opts.deadlineMs !== undefined ? { deadlineMs: opts.deadlineMs } : {}) };
+    const invokeOpts = { ...(opts.target ? { target: opts.target } : {}), ...(opts.deadlineMs !== undefined ? { deadlineMs: opts.deadlineMs } : {}), ...(opts.fitArgs ? { fitArgs: opts.fitArgs } : {}) };
     const invokeResolved = (service: ResolvedService, signal?: AbortSignal): Promise<EpAttributedReply> => {
+      assertCurrent();
       signal?.throwIfAborted();
       const unfollowable = opts.follow ? goalFollowRefusal(service) : undefined;
       if (unfollowable) return Promise.resolve(unfollowable);
       const deadlineMs = retryDeadline === undefined ? invokeOpts.deadlineMs : retryDeadline - Date.now();
       if (deadlineMs !== undefined && deadlineMs <= 0)
         throw new EpEnvelopeError("deadline-exceeded", "the invocation deadline elapsed before publish", undefined, "not-executed");
-      return invokeCommand(nc, this.identity.space, service, command, args, { ...invokeOpts, deadlineMs, signal });
+      return withServiceReplyTracking(nc, () => invokeCommand(nc, this.identity.space, service, command, args, { ...invokeOpts, deadlineMs, signal }));
     };
     // A `failed-precondition` from the resolve is its own refusal, raised before any command was
     // published, so resolving once more is a repair. The repair spends what is left of the same
