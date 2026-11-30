@@ -92,8 +92,8 @@ async function checkRepairLock(paths: DaemonPaths, pid: number, env: NodeJS.Proc
   }
 }
 
-type Mode = "owned" | "native-stop" | "stopped" | "foreground" | "changed-source" | "foreign-receipt" | "native-refusal" | "busy-endpoint";
-for (const mode of ["owned", "native-stop", "stopped", "foreground", "changed-source", "foreign-receipt", "native-refusal", "busy-endpoint"] as const satisfies readonly Mode[]) {
+type Mode = "owned" | "native-stop" | "stopped" | "foreground" | "changed-source" | "foreign-receipt" | "native-refusal" | "busy-endpoint" | "busy-once";
+for (const mode of ["owned", "native-stop", "stopped", "foreground", "changed-source", "foreign-receipt", "native-refusal", "busy-endpoint", "busy-once"] as const satisfies readonly Mode[]) {
   const root = mkdtempSync(join(tmpdir(), "dou-"));
   const home = join(root, "home"), config = join(root, "config"), rt = join(root, "rt"), native = join(root, "native");
   for (const path of [home, config, rt, native]) mkdirSync(path, { mode: 0o700 });
@@ -141,14 +141,19 @@ for (const mode of ["owned", "native-stop", "stopped", "foreground", "changed-so
     if (mode === "changed-source") writeFileSync(unitPath, `${source}# changed\n`);
     if (mode === "foreign-receipt") writeFileSync(receiptFile, JSON.stringify({ ...receipt, unit: "foreign.service" }));
     const nodeArgs: string[] = [];
-    if (mode === "busy-endpoint") {
+    const busyTrace = join(root, "busy-connects");
+    if (mode === "busy-endpoint" || mode === "busy-once") {
       const preload = join(root, "busy-endpoint.mjs");
       writeFileSync(preload, `import net from 'node:net';
+import { appendFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 const path = ${JSON.stringify(paths.socket)};
 const connect = net.connect;
+let failed = false;
 net.connect = (address, ...args) => {
-  if (address !== path) return connect(address, ...args);
+  if (address !== path || (${mode === "busy-once"} && failed)) return connect(address, ...args);
+  failed = true;
+  appendFileSync(${JSON.stringify(busyTrace)}, 'busy\\n');
   const socket = new net.Socket();
   queueMicrotask(() => socket.destroy(Object.assign(new Error('connect EAGAIN ' + path), { code: 'EAGAIN', syscall: 'connect', address: path })));
   return socket;
@@ -161,7 +166,13 @@ syncBuiltinESMExports();\n`);
     command.stdout.on("data", b => output += b);
     command.stderr.on("data", b => output += b);
     const code = await new Promise<number | null>(resolve => command.once("exit", resolve));
-    if (mode === "owned" || mode === "native-stop" || mode === "stopped") {
+    if (mode === "busy-once") {
+      assert.equal(readFileSync(busyTrace, "utf8"), "busy\n");
+      console.log(`BUSY ONCE: exit=${code}, nativeSubmitted=${existsSync(effects)}`);
+      assert.equal(code, 0, "uninstall retries a single busy connection before sending shutdown");
+      assert.equal(readFileSync(effects, "utf8").split("\n").filter(line => /\bstop\b/.test(line)).length, 1, "uninstall does not replay the native stop");
+    }
+    if (mode === "owned" || mode === "native-stop" || mode === "stopped" || mode === "busy-once") {
       assert.equal(code, 0, output);
       if (mode === "owned") assert.match(readFileSync(daemonLog, "utf8"), /native ownership owned: verified/, "uninstall verifies ownership while holding the repair lock");
       let answering = false;
@@ -175,6 +186,7 @@ syncBuiltinESMExports();\n`);
       assert.notEqual(code, 0, output);
       assert.ok(existsSync(unitPath) && existsSync(receiptFile), `${mode}: uncertain or unowned removal retains source and receipt`);
       if (mode === "busy-endpoint") {
+        assert.equal(readFileSync(busyTrace, "utf8"), "busy\nbusy\n", "uninstall makes only one retry on a busy endpoint");
         const { outcome, error } = JSON.parse(output);
         assert.equal(code, 3);
         assert.equal(outcome, "unknown");

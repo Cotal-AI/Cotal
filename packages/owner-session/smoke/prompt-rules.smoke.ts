@@ -21,7 +21,7 @@
 import { agentPromptDigestAsync, type AgentPrompt, type PromptContent } from "@cotal-ai/core/agent-contract";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import type { SessionFrame } from "../src/frames.js";
-import { openSession } from "../src/session.js";
+import { openSession, type AnswerExtra } from "../src/session.js";
 import { CallRefused, type CallAnswer, type ProcessPin, type RailRead, type SeatPresence, type SessionTransport } from "../src/transport.js";
 
 const { check, finish } = createSuite();
@@ -99,9 +99,58 @@ const outcomeOf = (p: Promise<unknown>): Promise<unknown> => p.then(() => "resol
   const malformed = await outcomeOf(s.answer(prompt, "allow"));
   check("an answer whose reply state is malformed rejects, and the prompt stays open", malformed instanceof Error && stateOf(s, P1)?.kind === "open", { malformed: String(malformed), state: stateOf(s, P1) });
   const answered = { kind: "closed", at: ts, outcome: { kind: "answered", answer: { by: { id: "u_alice.cli", uid: UID, authority: "owner" }, option: "allow", effect: "proceed", at: ts } } };
+  // States that fail the closed schema only past the tag: a bad time, an extra member, a bad answerer.
+  for (const [what, state] of [
+    ["a closed state whose time is not a timestamp", { ...answered, at: "not-a-time" }],
+    ["an expired outcome with a member the schema does not allow", { kind: "closed", at: ts, outcome: { kind: "expired", note: "x" } }],
+    ["a closed state with a member the schema does not allow", { ...answered, extra: 1 }],
+    ["an answer whose answerer authority is not owner or grant", { ...answered, outcome: { kind: "answered", answer: { ...answered.outcome.answer, by: { id: "u_alice.cli", uid: UID, authority: "root" } } } }],
+  ] as const) {
+    seat.answers.set("prompt-answer", () => { throw new CallRefused("the prompt is not open", "conflict", "not-executed", undefined, [{ kind: "ai.cotal.agent.prompt-state", state }]); });
+    await outcomeOf(s.answer(prompt, "allow"));
+    check(`a refusal whose prompt-state detail is ${what} is dropped: the prompt stays open`, stateOf(s, P1)?.kind === "open", stateOf(s, P1));
+  }
+  // The answer is checked against the content the caller holds before anything is sent.
+  const sentBefore = seat.count("prompt-answer");
+  const edited = { ...prompt, content: { ...prompt.content, title: "Allow something else?" } } as AgentPrompt;
+  const changed = await outcomeOf(s.answer(edited, "allow"));
+  check("an answer for content that does not match its digest is refused before it is sent", changed instanceof Error && /digest/.test((changed as Error).message) && seat.count("prompt-answer") === sentBefore, { changed: String(changed), sent: seat.count("prompt-answer") - sentBefore });
+  const noOption = await outcomeOf(s.answer(prompt, "always"));
+  check("an answer naming an option the prompt does not offer is refused before it is sent", noOption instanceof Error && seat.count("prompt-answer") === sentBefore, { noOption: String(noOption), sent: seat.count("prompt-answer") - sentBefore });
   seat.answers.set("prompt-answer", () => { throw new CallRefused("already answered", "conflict", "not-executed", undefined, [{ kind: "ai.cotal.agent.prompt-state", state: answered }]); });
   await outcomeOf(s.answer(prompt, "allow"));
   check("a well-formed closed detail still closes the prompt (control)", s.state().prompts.length === 0, s.state().prompts);
+  s.close();
+}
+
+// ── answer(): what was checked is what is sent (review N2) ──
+{
+  const seat = new FakeSeat();
+  seat.answers.set("prompts", () => listOf(1, summary(P1)));
+  const s = openSession(seat);
+  await settle();
+  const sent: Record<string, unknown>[] = [];
+  seat.answers.set("prompt-answer", (args) => { sent.push(args); return { state: { kind: "open" } }; });
+  const mine = await full(P1);
+  const digest = mine.digest;
+  // The caller changes its own prompt while the digest is computed: the request keeps what was checked.
+  const pending = outcomeOf(s.answer(mine, "allow", { values: { a: "1" } }));
+  (mine as { id: string }).id = P2;
+  (mine as { digest: string }).digest = `sha256:${"0".repeat(64)}`;
+  await pending;
+  check("a prompt changed by its caller during the answer is sent as checked: its id", sent[0]?.id === P1, sent[0]);
+  check("...and its digest", sent[0]?.digest === digest, sent[0]);
+  const values: Record<string, string> = { a: "1" };
+  const mutating = outcomeOf(s.answer(await full(P1), "allow", { values }));
+  values.a = "2";
+  await mutating;
+  check("form values changed by the caller during the answer are sent as they were checked", (sent[1]?.values as Any | undefined)?.a === "1", sent[1]);
+  // An extra that carries more than note and values cannot replace the checked id, digest or option.
+  const smuggled = { note: "why", id: P2, digest: `sha256:${"0".repeat(64)}`, option: "deny", other: 1 } as unknown as AnswerExtra;
+  await outcomeOf(s.answer(await full(P1), "allow", smuggled));
+  const last = sent[2];
+  check("an extra with its own id, digest and option does not replace the checked ones", last?.id === P1 && last.digest === digest && last.option === "allow", last);
+  check("only note and values are taken from an extra", last !== undefined && Object.keys(last).sort().join(",") === "digest,id,note,option" && last.note === "why", last);
   s.close();
 }
 

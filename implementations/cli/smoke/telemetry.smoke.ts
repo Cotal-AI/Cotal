@@ -133,17 +133,21 @@ for (const [renewalUnreadable, level] of [[false, "regular"], [true, "regular"],
     ["local deadline", 400, "authorization_pending", "regular"],
     ["provider expiry", 400, "expired_token", "regular"],
     ["provider expiry", 400, "expired_token", "minimal"],
+    ["provider denial", 400, "access_denied", "regular"],
+    ["provider denial", 400, "access_denied", "minimal"],
     ["unanswered provider", 503, "fixture_unavailable", "regular"],
   ] as const) {
     status = pollStatus; reply = pollReply; polls = 0;
     const r = await sandbox().run(["login", "--idp", `http://127.0.0.1:${port}/api/${marker}`, "--no-browser", "--plain"], { COTAL_TELEMETRY: level });
     const events = r.sent.filter(row => row.event === "command"), [event] = events;
-    const expiry = pollStatus === 400;
+    const denied = pollReply === "access_denied";
+    const diagnostic = denied ? "the device approval was denied" : "the device code expired before approval";
+    const local = denied ? "the sign-in was denied at the verification page" : "the device code expired";
     check(`login keeps ${label} classified at ${level}`, polls > 0 && events.length === 1 && event?.command === "login" &&
-      event.outcome === "refused" && event.exitCode === r.status && (expiry
-        ? r.status === 1 && r.stderr.includes("the device code expired") && r.stderr.includes(marker) &&
+      event.outcome === "refused" && event.exitCode === r.status && (pollStatus === 400
+        ? r.status === 1 && r.stderr.includes(local) && r.stderr.includes(marker) &&
           !JSON.stringify(r.sent).includes(marker) && (level === "minimal" ? sameKeys(event, MINIMAL)
-            : event.errorCode === "AUTH_REQUIRED" && event.errorMessage === "the device code expired before approval" && event.errorStack === null)
+            : event.errorCode === (denied ? "PERMISSION_DENIED" : "AUTH_REQUIRED") && event.errorMessage === diagnostic && event.errorStack === null)
         : r.status === 2 && r.stderr.includes("answered HTTP 503 while waiting for approval") && event.errorCode === "DEPENDENCY_UNAVAILABLE"),
     { exit: r.status, polls, outcome: event?.outcome, code: event?.errorCode });
   }
@@ -439,6 +443,19 @@ for (const level of ["regular", "minimal"] as const) {
       event.errorMessage === "the extension update pass could not be reserved" && event.errorStack === null), shown(r));
 }
 
+for (const [typed, level] of [[false, "regular"], [false, "minimal"], [true, "regular"]] as const) {
+  const s = sandbox(), marker = "private fixture client diagnostic";
+  const fixture = ["--import", import.meta.resolve("tsx"), join(import.meta.dirname, "update-client-telemetry.fixture.ts")];
+  const r = await s.run([], { COTAL_TELEMETRY: level, SMOKE_TYPED_CLIENT_FAILURE: typed ? "1" : "0", APPDATA: s.home, LOCALAPPDATA: s.home }, fixture);
+  const events = r.sent.filter(body => body.event === "command"), [event] = events;
+  check(`update reports a ${typed ? "typed" : "generic"} client refresh failure at ${level} and still refreshes the other client`,
+    r.status === 1 && r.stderr.includes(`client integrations: fixture-a: ${marker}`) && r.stdout.includes("fixture-b: fixture client refreshed") &&
+    events.length === 1 && event?.command === "update" && event.exitCode === 1 && event.outcome === (typed ? "refused" : "error") &&
+    !JSON.stringify(event).includes(marker) && !JSON.stringify(event).includes("fixture-a") &&
+    (level === "minimal" ? sameKeys(event, MINIMAL) : event.errorCode === (typed ? "SCHEMA_INVALID" : "OPERATION_FAILED") &&
+      event.errorMessage === (typed ? null : "could not refresh client integrations") && event.errorStack === null), shown(r));
+}
+
 for (const [invalidVersion, level] of [[true, "regular"], [false, "regular"], [false, "minimal"]] as const) {
   const s = sandbox(), marker = "fixture-private-latest-release", trace = join(s.home, "npm-operation");
   const windows = process.platform === "win32";
@@ -459,6 +476,20 @@ for (const [invalidVersion, level] of [[true, "regular"], [false, "regular"], [f
     (level === "minimal" ? sameKeys(event, MINIMAL) : event.errorCode === "OPERATION_FAILED" && event.errorStack === null &&
       event.errorMessage === (invalidVersion ? "npm returned an invalid latest release version" : "npm could not read the latest release version")),
     { exit: r.status, code: event?.errorCode, lookupReached: existsSync(trace) });
+}
+
+for (const [invalid, level] of [[false, "regular"], [true, "regular"], [false, "minimal"]] as const) {
+  const s = sandbox(), marker = "private fixture npm root";
+  const fixture = ["--import", import.meta.resolve("tsx"), join(import.meta.dirname, "update-npm-root-telemetry.fixture.ts")];
+  mkdirSync(s.env.XDG_CONFIG_HOME, { mode: 0o700 });
+  const r = await s.run([], { COTAL_TELEMETRY: level, SMOKE_INVALID_NPM_ROOT: invalid ? "1" : "0", APPDATA: s.home, LOCALAPPDATA: s.home }, fixture);
+  const events = r.sent.filter(body => body.event === "command"), [event] = events;
+  const local = invalid ? "npm returned an invalid global root" : "could not resolve npm's global root before install";
+  const diagnostic = invalid ? "npm returned an invalid global installation directory" : "npm could not resolve the global installation directory";
+  check(`self-update reports ${invalid ? "an invalid global root" : "a failed npm root lookup"} at ${level}`,
+    r.status === 1 && r.stderr.includes(local) && r.stderr.includes(marker) && !r.stdout.includes("Saving update recovery snapshot") &&
+    events.length === 1 && event?.command === "update" && event.outcome === "error" && event.exitCode === 1 && !JSON.stringify(event).includes(marker) &&
+    (level === "minimal" ? sameKeys(event, MINIMAL) : event.errorCode === "OPERATION_FAILED" && event.errorMessage === diagnostic && event.errorStack === null), shown(r));
 }
 
 {

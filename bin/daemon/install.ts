@@ -44,7 +44,7 @@ import { acquireLock, acquireLockAsync, inspectLock, mkSecretDir, processStartTo
 import { codeSpan, CommandFailure, executionIdentity, readLocalRecordSource, readUpdateRecovery } from "@cotal-ai/workspace";
 import { assertSystemdSource, assertSystemdSourceDirectory, createSystemdSource, daemonArgv, submitSystemdUnitControl, submitSystemdUnitRegistration, systemdUserUnitDirectory } from "@cotal-ai/cli";
 import { checkDir, daemonUserServiceEnv, EndpointRefusal, DAEMON_PROTOCOL_VERSION, type DaemonPaths } from "./endpoint.js";
-import { ClosedPeerRefusal, isStoppingLifetime, openVerified, queryDaemon, readLine } from "./client.js";
+import { ClosedPeerRefusal, isDaemonConnectBusy, isStoppingLifetime, openVerified, queryDaemon, readLine } from "./client.js";
 import { excludeLifetime, processBirth, readLifetimeRecord, type DaemonPeerLifetime } from "./lifetime.js";
 import { darwinLaunchdJob, lockExclusiveNb, windowsUserSid } from "@cotal-ai/seat";
 import { encode, type DaemonResponse } from "./protocol.js";
@@ -1298,6 +1298,16 @@ async function applyUninstallUnlocked(paths: DaemonPaths, daemonHome: string | u
   });
 }
 
+/** Retry one Linux busy connect before sending anything. Each attempt verifies a fresh socket. */
+async function openDaemonForRemoval(paths: DaemonPaths, retryBusy: boolean) {
+  try { return await openVerified({ paths }); }
+  catch (error) {
+    if (!retryBusy || !isDaemonConnectBusy(error, paths.socket)) throw error;
+    await delay(100);
+    return openVerified({ paths });
+  }
+}
+
 /**
  * Stop the recorded service through its pinned connection, remove its native registration and wait
  * for the exact process to exit, then run `finish` under lifetime exclusion. Uninstall erases records
@@ -1316,7 +1326,7 @@ async function stopAndDeregister<T>(paths: DaemonPaths, daemonHome: string | und
   const before = readLifetimeRecord(paths.lock);
   let socket;
   let stopCommitted = false;
-  try { socket = await openVerified({ paths }); }
+  try { socket = await openDaemonForRemoval(paths, verb === "uninstall" && process.platform === "linux" && !recovered); }
   catch (error) { if (!(error instanceof EndpointRefusal && error.code === "NOT_RUNNING")) throw error; }
   const owner = readLifetimeRecord(paths.lock);
   let exclusion: ReturnType<typeof excludeLifetime> | undefined;

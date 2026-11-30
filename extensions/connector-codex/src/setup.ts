@@ -3,13 +3,13 @@
  * home and install it with Codex's own plugin commands. The plugin carries one stdio server, the
  * personal conversation server in `dist/personal.js`, which Codex starts once per conversation.
  */
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { acquireLock, registry, type ConnectorSetupInput, type ConnectorSetupProvider, type ConnectorStatusInput, type ConnectorStatusRow } from "@cotal-ai/core";
+import { acquireLockAsync, registry, type ConnectorSetupInput, type ConnectorSetupProvider, type ConnectorStatusInput, type ConnectorStatusRow } from "@cotal-ai/core";
 import { isConfigProtected, isDirectoryProtected } from "@cotal-ai/connector-core";
 import { CLI_RECORD } from "./cli-record.js";
 import { resolveSetupCodex, setupCodexAvailable, SetupCodexMissing } from "./setup-binary.js";
@@ -136,20 +136,37 @@ function runCodex(path: string, ...args: string[]): { status: number | null; out
     if (code === "ENOBUFS") throw new Error(`codex ${args.join(" ")} printed more than ${CODEX_OUTPUT_LIMIT} bytes`);
     throw new Error(`codex ${args.join(" ")} could not run: ${r.error.message}`, { cause: r.error });
   }
-  return { status: r.status, output: `${r.stdout ?? ""}${r.stderr ?? ""}`.split("\n").filter((l) => l && !/^WARNING: proceeding/.test(l)).join("\n") };
+  return { status: r.status, output: codexOutput(r.stdout, r.stderr) };
 }
 
 type Codex = (...args: string[]) => ReturnType<typeof runCodex>;
 
-function assertWritableConfig(): void {
-  const config = join(codexHome(), "config.toml");
+function codexOutput(stdout: string | null, stderr: string | null): string {
+  return `${stdout ?? ""}${stderr ?? ""}`.split("\n").filter((l) => l && !/^WARNING: proceeding/.test(l)).join("\n");
+}
+
+function runSetupCommand(path: string, profile: string | undefined, ...args: string[]): Promise<ReturnType<Codex>> {
+  return new Promise((resolve, reject) => {
+    execFile(path, args, {
+      maxBuffer: CODEX_OUTPUT_LIMIT, timeout: 60_000, killSignal: "SIGKILL", windowsHide: true,
+      ...(profile === undefined ? {} : { cwd: profile, env: { ...process.env, CODEX_HOME: profile } }),
+    }, (error, stdout, stderr) => {
+      if (error && typeof error.code !== "number") {
+        reject(new Error(`codex ${args.join(" ")} could not run: ${error.message}`, { cause: error }));
+      } else resolve({ status: error ? Number(error.code) : 0, output: codexOutput(stdout, stderr) });
+    });
+  });
+}
+
+function assertWritableConfig(home: string): void {
+  const config = join(home, "config.toml");
   if (isConfigProtected(config)) throw new Error(`Codex configuration is read-only: ${config}. Make it writable before changing the Codex plugin.`);
 }
 
-/** Record the marketplace and install the plugin through Codex, then read the install back. */
-function install(codex: Codex, version: string, paths: readonly string[], wrote?: ConnectorSetupInput["wrote"]): void {
-  const config = join(codexHome(), "config.toml");
-  const cache = join(pluginCache(), version);
+/** Record the marketplace and install the plugin through Codex. */
+async function install(codex: (...args: string[]) => Promise<ReturnType<Codex>>, home: string, version: string, paths: readonly string[], wrote?: ConnectorSetupInput["wrote"]): Promise<void> {
+  const config = join(home, "config.toml");
+  const cache = join(home, "plugins", "cache", MARKETPLACE, PLUGIN, version);
   // Codex owns these writes and does not return a list of paths. Compare only known outputs.
   const outputs = wrote ? [config, ...paths.map((path) => join(cache, path))] : [];
   const before = outputs.map(snapshotFile);
@@ -164,23 +181,22 @@ function install(codex: Codex, version: string, paths: readonly string[], wrote?
       before[i] = now;
     }
   };
-  const marketplace = configuredMarketplace(codex);
+  const marketplace = registeredMarketplace(await codex("plugin", "marketplace", "list", "--json"));
   if (marketplaceRegistrationStale(marketplace)) {
     // Codex refuses to add a source over a `cotal-mesh` from another one, such as this
     // repository's Claude Code marketplace added by `codex plugin marketplace add`.
     if (marketplace) {
-      const removed = codex("plugin", "marketplace", "remove", MARKETPLACE);
+      const removed = await codex("plugin", "marketplace", "remove", MARKETPLACE);
       reportWrites();
       if (removed.status !== 0) throw new Error(`codex plugin marketplace remove failed:\n${removed.output}`);
     }
-    const added = codex("plugin", "marketplace", "add", codexMarketplaceDir());
+    const added = await codex("plugin", "marketplace", "add", codexMarketplaceDir());
     reportWrites();
     if (added.status !== 0) throw new Error(`codex plugin marketplace add failed:\n${added.output}`);
   }
-  const added = codex("plugin", "add", `${PLUGIN}@${MARKETPLACE}`);
+  const added = await codex("plugin", "add", `${PLUGIN}@${MARKETPLACE}`);
   reportWrites();
   if (added.status !== 0) throw new Error(`codex plugin add failed:\n${added.output}`);
-  if (installedPlugin(codex(...COTAL_PLUGIN_LIST))?.version !== version) throw new Error(`Codex did not install ${PLUGIN}@${MARKETPLACE} ${version}`);
 }
 
 /** Codex installs plugin versions in its native cache. An absent cache needs no executable; an
@@ -218,7 +234,11 @@ function refreshCache(cache: string, version: string): void {
 
 /** Ask Codex which local marketplace its existing config loads, without rewriting the TOML. */
 function configuredMarketplace(codex: Codex): string | undefined {
-  const listed = codex("plugin", "marketplace", "list", "--json");
+  return registeredMarketplace(codex("plugin", "marketplace", "list", "--json"));
+}
+
+/** The root Codex lists for the Cotal marketplace in `codex plugin marketplace list --json`. */
+function registeredMarketplace(listed: ReturnType<Codex>): string | undefined {
   if (listed.status !== 0) throw new Error(`codex plugin marketplace list failed:\n${listed.output}`);
   const { marketplaces } = JSON.parse(listed.output) as { marketplaces: { name: string; root: string }[] };
   return marketplaces.find((entry) => entry.name === MARKETPLACE)?.root;
@@ -234,7 +254,7 @@ function protectedRegistration(config: string): string {
 }
 
 // Scope checks to the local marketplace so Codex does not fetch the remote curated catalog.
-const COTAL_PLUGIN_LIST = ["plugin", "list", "--marketplace", MARKETPLACE] as const;
+export const COTAL_PLUGIN_LIST = ["plugin", "list", "--marketplace", MARKETPLACE] as const;
 
 /** The version and state Codex lists for the installed plugin. */
 function installedPlugin(listed: ReturnType<Codex>): { version: string; disabled: boolean } | undefined {
@@ -306,13 +326,34 @@ function protectedMarketplaceCause(remedyCommand: string): { cause: string; reme
   return { cause: `${market} is read-only`, remedy: `Make that directory writable and searchable, then run \`${remedyCommand}\`.` };
 }
 
-function withLock<T>(remedyCommand: "cotal setup" | "cotal update", run: () => T): T {
+async function withLock<T>(remedyCommand: "cotal setup" | "cotal update", run: () => T | Promise<T>): Promise<T> {
   const blocked = protectedMarketplaceCause(remedyCommand);
   if (blocked) throw new Error(`${blocked.cause}. ${blocked.remedy}`);
   const market = codexMarketplaceDir();
   mkdirSync(market, { recursive: true });
-  const lock = acquireLock(join(market, ".setup.lock"), { label: "Codex plugin setup" });
-  try { return run(); } finally { lock.release(); }
+  const lock = await acquireLockAsync(join(market, ".setup.lock"), { label: "Codex plugin setup" });
+  try { return await run(); } finally { lock.release(); }
+}
+
+type SetupTarget = ReturnType<typeof resolveSetupCodex> & { readonly profile?: string };
+
+/** Install into the selected profile and verify it with the caller's filtered listing. */
+export function installPersonalCodex(
+  { cotal, wrote }: ConnectorSetupInput,
+  target: SetupTarget,
+  readVersion?: () => Promise<string | undefined>,
+): Promise<string> {
+  return withLock("cotal setup", async () => {
+    const home = target.profile ?? codexHome();
+    assertWritableConfig(home);
+    const version = pluginVersion(pluginFiles(cotal, ""));
+    const paths = materializeCodexPlugin(cotal, version, wrote);
+    const codex = runSetupCommand.bind(undefined, target.path, target.profile);
+    await install(codex, home, version, paths, wrote);
+    const observed = readVersion ? await readVersion() : installedPlugin(await codex(...COTAL_PLUGIN_LIST))?.version;
+    if (observed !== version) throw new Error(`Codex did not install ${PLUGIN}@${MARKETPLACE} ${version}`);
+    return observed;
+  });
 }
 
 function statusRow({ version }: ConnectorStatusInput): ConnectorStatusRow {
@@ -368,15 +409,11 @@ export const codexSetupProvider: ConnectorSetupProvider = {
     title: "Install the Codex plugin",
     explain: "Installs Cotal for your own Codex conversations: one asks to connect with cotal_connect, and you approve its permissions in Cotal. Start a new Codex conversation after setup.",
     context: [DOCS_URL],
-    run({ cotal, wrote }: ConnectorSetupInput) {
-      const { path, source } = resolveSetupCodex();
-      return withLock("cotal setup", () => {
-        assertWritableConfig();
-        const version = pluginVersion(pluginFiles(cotal, ""));
-        const paths = materializeCodexPlugin(cotal, version, wrote);
-        install(runCodex.bind(undefined, path), version, paths, wrote);
-        return `${PLUGIN}@${MARKETPLACE} ${version} using Codex from ${source}${path === "codex" ? "" : ` (${path})`}`;
-      });
+    async run(input: ConnectorSetupInput) {
+      const target = resolveSetupCodex();
+      const version = await installPersonalCodex(input, target);
+      const { path, source } = target;
+      return `${PLUGIN}@${MARKETPLACE} ${version} using Codex from ${source}${path === "codex" ? "" : ` (${path})`}`;
     },
   },
   refresh: {

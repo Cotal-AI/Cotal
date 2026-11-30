@@ -645,6 +645,7 @@ try {
     let nativeFailure = false;
     let keepRunning = false;
     let ignoreDisable = false;
+    let reenableOnEnd = false;
     const refreshRunner = recorder(c => {
       if (c.file.endsWith("whoami.exe")) return { stdout: `"host\\user","${sid}"\r\n` };
       if (c.file.endsWith("powershell.exe")) return { stdout: JSON.stringify(task) };
@@ -652,11 +653,19 @@ try {
       if (c.args.includes("/DISABLE") && !ignoreDisable) task.enabled = false;
       if (c.args.includes("/ENABLE")) task.enabled = true;
       if (c.args[0] === "/End" && !keepRunning) task.instances = 0;
+      if (c.args[0] === "/End" && reenableOnEnd) task.enabled = true;
       if (c.args[0] === "/Run") task.instances = 1;
       return {};
     });
     const asyncCode = async (fn: () => Promise<void>) => {
       try { await fn(); return "none"; } catch (error) { return error instanceof CommandFailure ? error.code : "unexpected"; }
+    };
+    const stopCause = async (action: () => void | Promise<void>, code: string, autostart: string, message: string) => {
+      try { await action(); } catch (error) {
+        return error instanceof CommandFailure && error.outcome === "unknown" && error.code === "OPERATION_UNKNOWN"
+          && error.native?.code === code && JSON.stringify(error.native.detail) === JSON.stringify({ autostart }) && error.message === message;
+      }
+      return false;
     };
     const refreshService = scheduledTaskService(refreshRunner.run);
     const runningTask = { present: true, ...security, state: "Running", actions: 1, ...recorded, enabled: true, instances: 1 };
@@ -684,15 +693,25 @@ try {
     check("the person's stop ends the task only after it is disabled", endAt > 0 && disabledBeforeEnd && !finished.some((call) => call.args.includes("/DISABLE")) && task.enabled === false && task.instances === 0, finished);
     refreshRunner.calls.length = 0;
     task = { ...runningTask, enabled: true, instances: 1 };
-    ignoreDisable = true;
-    let unconfirmed = "";
-    try { refreshService.prepareStop(receipt); } catch (error) { unconfirmed = error instanceof CommandFailure ? error.message : String(error); }
-    ignoreDisable = false;
-    check("a disable that does not confirm is not ended", unconfirmed.includes("did not confirm disabled") && !refreshRunner.calls.some((call) => call.args[0] === "/End") && task.enabled === true, unconfirmed);
+    nativeFailure = true;
+    check("a failed Disable records unknown automatic start without ending the task",
+      await stopCause(() => refreshService.prepareStop(receipt), "STOP_DISABLE_FAILED", "unknown", "automatic start could not be turned off, so the service was not stopped")
+      && schtasks(refreshRunner.calls) === `/Change /TN ${name} /DISABLE`);
+    nativeFailure = false;
     refreshRunner.calls.length = 0;
-    let endedEnabled = "";
-    try { await refreshService.finishStop(receipt); } catch (error) { endedEnabled = error instanceof CommandFailure ? error.message : String(error); }
-    check("an enabled task is not ended", endedEnabled.includes("not disabled, so it was not ended") && !refreshRunner.calls.some((call) => call.args[0] === "/End"), endedEnabled);
+    ignoreDisable = true;
+    check("a disable that does not confirm records that the task is still enabled",
+      await stopCause(() => refreshService.prepareStop(receipt), "STOP_DISABLE_UNCONFIRMED", "on", "the owned task did not confirm disabled state; it was not ended")
+      && schtasks(refreshRunner.calls) === `/Change /TN ${name} /DISABLE` && task.enabled === true);
+    ignoreDisable = false;
+    refreshRunner.calls.length = 0;
+    check("an enabled task is not ended and records that automatic start is on",
+      await stopCause(() => refreshService.finishStop(receipt), "STOP_TASK_NOT_DISABLED", "on", "the owned task is not disabled, so it was not ended")
+      && schtasks(refreshRunner.calls) === "");
+    task = { present: false };
+    check("a task absent at End leaves automatic start unknown",
+      await stopCause(() => refreshService.finishStop(receipt), "STOP_TASK_NOT_DISABLED", "unknown", "the owned task is not disabled, so it was not ended")
+      && schtasks(refreshRunner.calls) === "");
     refreshRunner.calls.length = 0;
     task = { ...runningTask, enabled: true, instances: 1 };
     await refreshService.stop(receipt);
@@ -716,9 +735,13 @@ try {
     keepRunning = true;
     task = { ...runningTask, enabled: false, instances: 1 };
     refreshRunner.calls.length = 0;
-    let endMessage = "";
-    try { await refreshService.finishStop(receipt); } catch (error) { endMessage = error instanceof CommandFailure ? error.message : String(error); }
-    check("an end that leaves an instance says automatic start is already off", endMessage.includes("automatic start is already off") && endMessage.includes("cotal daemon stop") && !endMessage.includes("cotal daemon start") && task.enabled === false, endMessage);
+    check("an end that leaves an instance records that automatic start is already off",
+      await stopCause(() => refreshService.finishStop(receipt), "STOP_TASK_END_UNCONFIRMED", "off", "automatic start is already off, and the task still has a running instance. Run `cotal daemon stop` again.")
+      && schtasks(refreshRunner.calls) === `/End /TN ${name}` && task.enabled === false);
+    reenableOnEnd = true;
+    check("the final task read records automatic start coming back on during End",
+      await stopCause(() => refreshService.finishStop(receipt), "STOP_TASK_END_UNCONFIRMED", "on", "automatic start is already off, and the task still has a running instance. Run `cotal daemon stop` again."));
+    reenableOnEnd = false;
     task = { ...runningTask };
     check("Disabled state alone cannot prove End completed", await asyncCode(() => refreshService.pause(receipt)) === "OPERATION_UNKNOWN");
     refreshRunner.calls.length = 0;

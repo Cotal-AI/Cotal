@@ -186,4 +186,137 @@ const list = (seq: number, options: unknown[], runtime = "rt1") => ({ supported:
   s.close();
 }
 
+// ── a write's reply must name the setting written; a list is the same whatever its key order ──
+{
+  const seat = new FakeSeat({ options: true, setOption: true }, 1);
+  const reply: unknown = list(1, [opt("plan"), { id: "fast", name: "Fast", type: "boolean", applies: "now", value: false }]);
+  seat.answers.set("options", () => reply);
+  const s = openSession(seat);
+  await settle();
+  seat.answers.set("set-option", () => ({ runtime: { id: "rt1", startedAt: 1 }, seq: 2, written: "fast", options: [opt("build"), { id: "fast", name: "Fast", type: "boolean", applies: "now", value: false }] }));
+  const reads = seat.count("options");
+  const wrong = await outcomeOf(() => call(s, "setOption", "mode", "build"));
+  await settle();
+  const shown = (s.state() as unknown as Any).options as Any[] | undefined;
+  check("a write whose reply names another setting rejects as not confirmed", wrong instanceof Error && /not confirmed/.test((wrong as Error).message), String(wrong));
+  check("...its settings are not taken: mode still shows plan", shown?.find((o) => o.id === "mode")?.value === "plan", shown);
+  check("...and the settings are read again", seat.count("options") > reads, { before: reads, after: seat.count("options") });
+  s.close();
+}
+{
+  const seat = new FakeSeat({ options: true, setOption: true }, 1);
+  const a = { id: "fast", name: "Fast", type: "boolean", applies: "now", value: true };
+  const b = { value: true, applies: "now", type: "boolean", name: "Fast", id: "fast" };
+  let reply: unknown = { supported: true, runtime: { id: "rt1", startedAt: 1 }, seq: 1, options: [a] };
+  seat.answers.set("options", () => reply);
+  const s = openSession(seat);
+  await settle();
+  reply = { options: [b], seq: 1, runtime: { startedAt: 1, id: "rt1" }, supported: true };
+  const again = await outcomeOf(() => call(s, "options"));
+  check("the same settings list at the same seq with its members in another order is taken, not refused", again === "resolved" && (s.state() as unknown as Any).optionsStale === undefined, { again: again instanceof Error ? again.message : again, stale: (s.state() as unknown as Any).optionsStale });
+  reply = { supported: true, runtime: { id: "rt1", startedAt: 1 }, seq: 1, options: [{ ...a, value: false }] };
+  const changed = await outcomeOf(() => call(s, "options"));
+  check("a list at the same seq with another value is still refused (control)", changed instanceof Error && /two different settings lists/.test((changed as Error).message), String(changed));
+  s.close();
+}
+
+// ── asking again with a key goes only where and while the agent holds it ──
+{
+  const seat = new FakeSeat({ steer: true });
+  let clock = 1_000;
+  const s = openSession(seat, { now: () => clock });
+  await settle();
+  seat.answers.set("steer", () => { throw new CallRefused("no reply in time", "unavailable", "unknown"); });
+  await outcomeOf(() => call(s, "steer", "steer me", RUN));
+  const key = ((s.state().sent as unknown as Any[]).find((i) => i.kind === "steer")?.steer as Any | undefined)?.key as string;
+  // The agent restarts: presence now shows another runtime.
+  seat.setPresence({ ...seat.presenceNow!, runtime: { id: "rt2" } } as SeatPresence);
+  await settle();
+  seat.answers.set("steer", () => ({ id: "n".repeat(26), delivered: "running-turn" }));
+  const before = seat.count("steer");
+  const elsewhere = await outcomeOf(() => call(s, "steer", "steer me", RUN, key));
+  const forKey = (s.state().sent as unknown as Any[]).filter((i) => (i.steer as Any | undefined)?.key === key);
+  check("asking again with a key after the agent restarted is refused, not sent to the new run", elsewhere instanceof Error && seat.count("steer") === before, { elsewhere: String(elsewhere), sent: seat.count("steer") - before });
+  check("...and the key keeps its one row", forKey.length === 1, forKey);
+  s.close();
+}
+{
+  const seat = new FakeSeat({ steer: true });
+  let clock = 1_000;
+  const s = openSession(seat, { now: () => clock });
+  await settle();
+  seat.answers.set("steer", () => { throw new CallRefused("no reply in time", "unavailable", "unknown"); });
+  await outcomeOf(() => call(s, "steer", "steer me", RUN));
+  const key = ((s.state().sent as unknown as Any[]).find((i) => i.kind === "steer")?.steer as Any | undefined)?.key as string;
+  seat.answers.set("steer", () => ({ id: "n".repeat(26), delivered: "running-turn" }));
+  clock += 61_000;
+  const before = seat.count("steer");
+  const late = await outcomeOf(() => call(s, "steer", "steer me", RUN, key));
+  check("asking again with a key more than 60 s after the steer was sent is refused, not sent", late instanceof Error && seat.count("steer") === before, { late: String(late), sent: seat.count("steer") - before });
+  clock -= 30_000;
+  const inTime = await outcomeOf(() => call(s, "steer", "steer me", RUN, key));
+  const retry = seat.calls.filter((c) => c.command === "steer").at(-1);
+  check("within 60 s on the same run it is sent, to the process the steer first went to (control)", inTime === "resolved" && retry?.pin?.runtimeId === "rt1" && retry.args.key === key, { inTime: String(inTime), retry });
+  s.close();
+}
+
+// ── review-3 N1: the key outlives its row, and is reserved before its first request ──
+{
+  const seat = new FakeSeat({ steer: true, turn: true });
+  let clock = 1_000;
+  const s = openSession(seat, { now: () => clock });
+  await settle();
+  seat.answers.set("steer", () => { throw new CallRefused("no reply in time", "unavailable", "unknown"); });
+  await outcomeOf(() => call(s, "steer", "steer me", RUN));
+  const key = ((s.state().sent as unknown as Any[]).find((i) => i.kind === "steer")?.steer as Any | undefined)?.key as string;
+  // 300 turns push the steer's row out of the shown list (256 rows at most).
+  let n = 0;
+  seat.answers.set("turn", () => ({ id: `t${String(n++).padStart(25, "0")}` }));
+  for (let i = 0; i < 300; i++) await call(s, "turn", `turn ${i}`);
+  const rowGone = !(s.state().sent as unknown as Any[]).some((i) => (i.steer as Any | undefined)?.key === key);
+  // The agent restarts. Asking again under the key must not reach the new run, row or no row.
+  seat.setPresence({ ...seat.presenceNow!, runtime: { id: "rt2" } } as SeatPresence);
+  await settle();
+  seat.answers.set("steer", () => ({ id: "n".repeat(26), delivered: "running-turn" }));
+  const before = seat.count("steer");
+  const moved = await outcomeOf(() => call(s, "steer", "steer me", RUN, key));
+  check("a steer key whose row the list dropped still refuses asking again at another run", rowGone && moved instanceof Error && seat.count("steer") === before, { rowGone, moved: String(moved), sent: seat.count("steer") - before });
+  seat.setPresence({ ...seat.presenceNow!, runtime: { id: "rt1" } } as SeatPresence);
+  await settle();
+  clock += 61_000;
+  const late = await outcomeOf(() => call(s, "steer", "steer me", RUN, key));
+  check("...and asking again past its 60 s with no row left is refused, not sent as a new steer", late instanceof Error && seat.count("steer") === before, { late: String(late), sent: seat.count("steer") - before });
+  const foreign = await outcomeOf(() => call(s, "steer", "steer me", RUN, "F".repeat(22)));
+  check("a key this session never made is refused, not sent: it cannot tell a forgotten key from a new one", foreign instanceof Error && seat.count("steer") === before, { foreign: String(foreign), sent: seat.count("steer") - before });
+  s.close();
+}
+{
+  const seat = new FakeSeat({ steer: true });
+  const s = openSession(seat, { now: () => 5_000 });
+  await settle();
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  // The first request stays out; its key is reserved before it is sent. Only that one waits, so a
+  // session that sends a second request beside it gets an answer and the cell reports, not hangs.
+  let firstOut = true;
+  seat.answers.set("steer", () => {
+    if (!firstOut) return { id: "m".repeat(26), delivered: "running-turn" };
+    firstOut = false;
+    return gate.then(() => ({ id: "m".repeat(26), delivered: "running-turn" }));
+  });
+  const first = outcomeOf(() => call(s, "steer", "steer me", RUN));
+  await tick();
+  const key = seat.calls.find((c) => c.command === "steer")?.args.key as string;
+  const overlap = await outcomeOf(() => call(s, "steer", "steer me", RUN, key));
+  check("asking again under a key while its first request is out is refused, not sent beside it", overlap instanceof Error && seat.count("steer") === 1, { overlap: String(overlap), sent: seat.count("steer") });
+  release();
+  await first;
+  check("...the first request answers as usual (control)", (s.state().sent as unknown as Any[]).some((i) => i.id === "m".repeat(26)), s.state().sent);
+  const after = await outcomeOf(() => call(s, "steer", "steer me", RUN, key));
+  check("...and once it answered, asking again under the key is sent (control)", after === "resolved" && seat.count("steer") === 2, { after: String(after), sent: seat.count("steer") });
+  const otherText = await outcomeOf(() => call(s, "steer", "other words", RUN, key));
+  check("asking again under a key with other words is refused before it is sent", otherText instanceof Error && seat.count("steer") === 2, String(otherText));
+  s.close();
+}
+
 finish();

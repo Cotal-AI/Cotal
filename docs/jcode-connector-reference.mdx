@@ -470,8 +470,9 @@ until the connection is live again and then publishes the queued records in orde
 through the outage. If the seat is stopped before the connection returns, the wait ends and the
 connector log records `AG-UI emitter stopped`. The unpublished records stay in the journal
 behind the stored cursor, and the next start publishes them. Any other emitter failure is logged
-the same way with the delay before the connector re-establishes the plane; the seat keeps running
-on every space.
+with the delay before the connector re-establishes the plane. The seat keeps running on every
+space. For an unchanged halt, the connector logs the full cause once and summarizes how many full
+retry diagnostics it suppressed at most once a minute. A changed cause is logged in full again.
 
 Jcode saves a reply once its provider call is complete, so the seat also journals the text and
 reasoning deltas the Harness API reports, through the

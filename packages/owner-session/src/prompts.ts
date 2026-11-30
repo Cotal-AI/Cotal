@@ -47,44 +47,70 @@ export function plainOptions(prompt: AgentPrompt): PromptOption[] {
 const rank = (s: PromptState): number => (s.kind === "open" ? 0 : s.kind === "sent" ? (s.delivery === "unconfirmed" ? 1 : 2) : 3);
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
-const isText = (v: unknown): v is string => typeof v === "string" && v.length > 0;
 const EFFECTS = new Set(["proceed", "refuse", "cancel"]);
 
+// The patterns of the closed prompt-state schema (core `agent-endpoint-schema.ts`): a state that
+// reached the reader outside a reply the host checked is read against the same contract.
+const TIMESTAMP = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$/;
+const ANSWERER_ID = /^[A-Za-z0-9_]{1,64}\.[A-Za-z0-9_]{1,64}$/;
+const ANSWERER_UID = /^[a-z0-9]{26,32}$/;
+const OPTION_ID = /^[a-z0-9-]{1,32}$/;
+
+/** Why `v` is not an object with exactly the `required` members and at most the `optional` ones. */
+function shapeDefect(v: unknown, what: string, required: readonly string[], optional: readonly string[] = []): string | undefined {
+  if (!isRecord(v)) return `${what} is not an object`;
+  for (const k of required) if (!(k in v)) return `${what} has no ${k}`;
+  for (const k of Object.keys(v)) if (!required.includes(k) && !optional.includes(k)) return `${what} carries ${k}, which the closed schema does not allow`;
+  return undefined;
+}
+
+const matches = (v: unknown, re: RegExp): boolean => typeof v === "string" && re.test(v);
+
 function answerDefect(v: unknown): string | undefined {
-  if (!isRecord(v)) return "its answer is not an object";
-  const by = v.by;
-  if (!isRecord(by) || !isText(by.id) || !isText(by.uid) || !isText(by.authority)) return "its answer does not name who answered";
-  if (!isText(v.option) || !EFFECTS.has(v.effect as string) || !isText(v.at)) return "its answer lacks an option, effect or time";
+  const shape = shapeDefect(v, "its answer", ["by", "option", "effect", "at"]);
+  if (shape) return shape;
+  const a = v as Record<string, unknown>;
+  const by = shapeDefect(a.by, "who answered", ["id", "uid", "authority"]);
+  if (by) return by;
+  const b = a.by as Record<string, unknown>;
+  if (!matches(b.id, ANSWERER_ID) || !matches(b.uid, ANSWERER_UID) || (b.authority !== "owner" && b.authority !== "grant")) return "its answer does not name who answered";
+  if (!matches(a.option, OPTION_ID) || !EFFECTS.has(a.effect as string) || !matches(a.at, TIMESTAMP)) return "its answer lacks a valid option, effect or time";
   return undefined;
 }
 
 function seenDefect(v: unknown): string | undefined {
-  if (!isRecord(v)) return "what was seen is not an object";
-  if (v.tie === "none") return undefined;
-  return (v.tie === "prompt" || v.tie === "subject") && EFFECTS.has(v.effect as string) ? undefined : "what was seen has no known tie and effect";
+  if (isRecord(v) && v.tie === "none") return shapeDefect(v, "what was seen", ["tie"]);
+  const shape = shapeDefect(v, "what was seen", ["tie", "effect"]);
+  if (shape) return shape;
+  const s = v as Record<string, unknown>;
+  return (s.tie === "prompt" || s.tie === "subject") && EFFECTS.has(s.effect as string) ? undefined : "what was seen has no known tie and effect";
 }
 
 function outcomeDefect(v: unknown): string | undefined {
   if (!isRecord(v)) return "its outcome is not an object";
   switch (v.kind) {
-    case "answered": case "undelivered": return answerDefect(v.answer);
-    case "unconfirmed": return answerDefect(v.answer) ?? seenDefect(v.seen);
-    case "local": return seenDefect(v.seen) ?? (v.late === undefined ? undefined : answerDefect(v.late));
-    case "withdrawn": return seenDefect(v.seen);
-    case "expired": return undefined;
+    case "answered": case "undelivered": return shapeDefect(v, "its outcome", ["kind", "answer"]) ?? answerDefect(v.answer);
+    case "unconfirmed": return shapeDefect(v, "its outcome", ["kind", "answer", "seen"]) ?? answerDefect(v.answer) ?? seenDefect(v.seen);
+    case "local": return shapeDefect(v, "its outcome", ["kind", "seen"], ["late"]) ?? seenDefect(v.seen) ?? (v.late === undefined ? undefined : answerDefect(v.late));
+    case "withdrawn": return shapeDefect(v, "its outcome", ["kind", "seen"]) ?? seenDefect(v.seen);
+    case "expired": return shapeDefect(v, "its outcome", ["kind"]);
     default: return `its outcome kind ${JSON.stringify(v.kind)} is not one a prompt closes with`;
   }
 }
 
-/** Why a value is not a prompt state (SPEC 13.22), or undefined when it is one. A reader applies it
- *  to a state that reached it outside a reply the host checked against its schema, as the `details`
- *  of a refusal do: a value that is not a state must never rank as one. */
+/** Why a value is not a prompt state (SPEC 13.22), or undefined when it is one: the closed schema of
+ *  core's prompt state, members, patterns and all. A reader applies it to a state that reached it
+ *  outside a reply the host checked against its schema, as the `details` of a refusal do: a value
+ *  that is not a state must never rank as one. */
 export function promptStateDefect(v: unknown): string | undefined {
   if (!isRecord(v)) return "the state is not an object";
   switch (v.kind) {
-    case "open": return undefined;
-    case "sent": return v.delivery === "unconfirmed" || v.delivery === "delivered" ? answerDefect(v.answer) : "a sent state has no known delivery";
-    case "closed": return isText(v.at) ? outcomeDefect(v.outcome) : "a closed state has no time";
+    case "open": return shapeDefect(v, "an open state", ["kind"]);
+    case "sent":
+      return shapeDefect(v, "a sent state", ["kind", "answer", "delivery"])
+        ?? (v.delivery === "unconfirmed" || v.delivery === "delivered" ? answerDefect(v.answer) : "a sent state has no known delivery");
+    case "closed":
+      return shapeDefect(v, "a closed state", ["kind", "at", "outcome"]) ?? (matches(v.at, TIMESTAMP) ? outcomeDefect(v.outcome) : "a closed state has no valid time");
     default: return `the state kind ${JSON.stringify(v.kind)} is not a prompt state`;
   }
 }
@@ -124,14 +150,27 @@ export class PromptList {
   private readonly states = new Map<string, PromptState>();
   private list?: PromptsOutput;
   private failedRead?: string;
+  private generation = 0;
 
-  /** Record what presence shows now; undefined while the seat serves no prompts. */
+  /** Record what presence shows now; undefined while the seat serves no prompts. A process that
+   *  exits takes its prompts with it (SPEC 13.22): presence that shows no prompts, or another
+   *  runtime, drops the list on hand, so no prompt of a process that is gone stays shown as open. */
   presence(cursor: PromptCursor | undefined): void {
     this.shown = cursor;
-    if (cursor && this.list && this.list.runtime.id !== cursor.runtime) {
-      this.list = undefined;
-      this.states.clear();
-    }
+    if (this.list && (!cursor || this.list.runtime.id !== cursor.runtime)) this.drop();
+  }
+
+  /** The process answered `unavailable`: it is gone and takes its prompts with it (SPEC 13.22). The
+   *  list on hand is dropped and must be read again. */
+  gone(why: string): void {
+    this.drop();
+    this.read = undefined;
+    this.failedRead = why;
+  }
+
+  private drop(): void {
+    this.list = undefined;
+    this.states.clear();
   }
 
   /** The list must be read again. */
@@ -144,15 +183,28 @@ export class PromptList {
     return this.dirty ? this.failedRead : undefined;
   }
 
-  /** The list must be read again whatever presence shows, as after a reconnect (SPEC 13.22). */
+  /** The list must be read again whatever presence shows, as after a reconnect (SPEC 13.22). A read
+   *  already out when this is called answers for before it, so its reply does not make the list clean. */
   invalidate(): void {
     this.read = undefined;
+    this.generation++;
   }
 
-  /** Take a `prompts` reply. False when it was dropped: older than one taken for its runtime, or
-   *  from a runtime presence does not show now. A dropped reply leaves the list dirty and says why. */
-  take(reply: PromptsOutput): boolean {
-    if (this.shown && reply.runtime.id !== this.shown.runtime) {
+  /** What a read must hand back to {@link take}: the generation it started in. */
+  get ticket(): number {
+    return this.generation;
+  }
+
+  /** Take a `prompts` reply. False when it was dropped: older than one taken for its runtime, from a
+   *  runtime presence does not show now, or while presence shows no prompts at all. A dropped reply
+   *  leaves the list dirty and says why. `ticket` is {@link ticket} when the read started: a reply to
+   *  a read that an invalidation overtook is taken but leaves the list dirty, so it is read again. */
+  take(reply: PromptsOutput, ticket = this.generation): boolean {
+    if (!this.shown) {
+      this.failedRead = "the agent answered while presence shows it serves no prompts";
+      return false;
+    }
+    if (reply.runtime.id !== this.shown.runtime) {
       this.failedRead = "the agent answered from a runtime presence does not show now";
       return false;
     }
@@ -163,7 +215,7 @@ export class PromptList {
     }
     this.highest.set(reply.runtime.id, reply.seq);
     boundRuntimes(this.highest);
-    this.read = { runtime: reply.runtime.id, seq: reply.seq };
+    if (ticket === this.generation) this.read = { runtime: reply.runtime.id, seq: reply.seq };
     this.failedRead = undefined;
     // States are kept for the prompts this list names. A prompt the list does not name has left the
     // seat's lists, and its state is not needed to rank a later snapshot of it.

@@ -947,19 +947,33 @@ await rejects("a deny at the verification page is a legible throw, not a retry l
 console.log("D2) a poll the provider could not answer waits for the next one, until the code's own expiry");
 {
   // A scripted IdP whose second /device/token poll fails the way a restarting edge does, then approves.
-  // `down` fails every poll after the first, so the code expires while the provider is unreachable.
+  // `http502` fails every poll after the first; the two stalls leave the first poll open.
   let polls = 0;
-  let failure: "html521" | "drop" | "down" | "plain" = "plain";
+  let failure: "html521" | "drop" | "http502" | "headers" | "body" | "timeout" | "plain" = "plain";
+  const pollStartedAt: number[] = [], pollClosedAt: number[] = [];
   const jwtFor = (sub: string) =>
     `${Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url")}.${Buffer.from(JSON.stringify({ sub, iss: "x" })).toString("base64url")}.sig`;
   const idp = createServer((req, res) => {
     const route = new URL(req.url!, "http://x").pathname;
     const send = (status: number, body: unknown) => { res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body)); };
-    if (route === "/api/auth/device/code")
-      return send(200, { device_code: "d", user_code: "u", verification_uri: "v", verification_uri_complete: "vc", expires_in: failure === "down" ? 4 : 30, interval: 1 });
+    if (route === "/api/auth/device/code") {
+      const lifetime = failure === "http502" ? 4 : failure === "headers" || failure === "body" ? 3.0005 : 30;
+      return send(200, { device_code: "d", user_code: "u", verification_uri: "v", verification_uri_complete: "vc", expires_in: lifetime, interval: 1 });
+    }
     if (route === "/api/auth/device/token") {
       polls++;
-      if (polls >= 2 && failure === "down") return void res.writeHead(502, { "content-type": "text/html" }).end("<html>Bad gateway</html>");
+      if (failure === "timeout") {
+        const index = polls - 1;
+        pollStartedAt[index] = performance.now();
+        if (polls <= 2) {
+          res.once("close", () => { pollClosedAt[index] = performance.now(); });
+          req.resume();
+          return;
+        }
+      }
+      if (failure === "headers") return;
+      if (failure === "body") return void res.writeHead(200, { "content-type": "application/json" }).write("{");
+      if (polls >= 2 && failure === "http502") return void res.writeHead(502, { "content-type": "text/html" }).end("<html>Bad gateway</html>");
       if (polls === 2 && failure === "html521") return void res.writeHead(521, { "content-type": "text/html" }).end("<html>Web server is down</html>");
       if (polls === 2 && failure === "drop") return void req.socket.destroy();
       return polls >= 3 ? send(200, { access_token: "opaque-unanswered-session", expires_in: 3600 }) : send(400, { error: "authorization_pending" });
@@ -975,11 +989,34 @@ console.log("D2) a poll the provider could not answer waits for the next one, un
     check(`a ${kind === "html521" ? "proxy's HTTP 521 page" : "dropped connection"} on one poll does not end the sign-in, the next poll completes it`,
       !(session instanceof Error) && session.token === "opaque-unanswered-session" && polls === 3, { session: String(session?.message ?? session?.token), polls });
   }
-  polls = 0; failure = "down";
-  const down = await deviceLogin({ idpUrl: uBase, clientId: CLIENT_ID, onPrompt: () => {} }).then(() => undefined, (e) => e);
+  polls = 0; failure = "http502";
+  const unavailable = await deviceLogin({ idpUrl: uBase, clientId: CLIENT_ID, onPrompt: () => {} }).then(() => undefined, (e) => e);
   check("a provider still unanswered when the code expires is refused as unreachable, not as an expiry the person caused",
-    down instanceof IdpUnreachableError && /HTTP 502 while waiting for approval/.test(down.message) && polls >= 2, { err: String(down), polls });
-  idp.close();
+    unavailable instanceof IdpUnreachableError && /HTTP 502 while waiting for approval/.test(unavailable.message) && polls >= 2, { err: String(unavailable), polls });
+  const previousTimeout = process.env.COTAL_IDP_TIMEOUT_MS;
+  process.env.COTAL_IDP_TIMEOUT_MS = "12000";
+  try {
+    for (const kind of ["headers", "body"] as const) {
+      polls = 0; failure = kind;
+      let grantedAt = 0;
+      const error = await deviceLogin({ idpUrl: uBase, clientId: CLIENT_ID, onPrompt: () => { grantedAt = performance.now(); } }).then(() => undefined, (e) => e);
+      const elapsed = performance.now() - grantedAt;
+      check(`a device poll stalled at ${kind} is cut off by the grant lifetime`, grantedAt > 0 && elapsed < 8_000 && polls === 1 &&
+        error instanceof IdpUnreachableError && /timed out/.test(error.message), { elapsed, polls, err: String(error) });
+    }
+    process.env.COTAL_IDP_TIMEOUT_MS = "1200";
+    polls = 0; failure = "timeout";
+    const session = await deviceLogin({ idpUrl: uBase, clientId: CLIENT_ID, onPrompt: () => {} }).then((r) => r, (e) => e);
+    const firstWait = (pollStartedAt[1] ?? 0) - (pollClosedAt[0] ?? Infinity);
+    const secondWait = (pollStartedAt[2] ?? 0) - (pollClosedAt[1] ?? Infinity);
+    check("two device poll timeouts double the waits before retry and approval still works", polls === 3 && firstWait >= 1_800 && secondWait >= 3_800 &&
+      !(session instanceof Error) && session.token === "opaque-unanswered-session", { polls, firstWait, secondWait });
+  } finally {
+    if (previousTimeout === undefined) delete process.env.COTAL_IDP_TIMEOUT_MS;
+    else process.env.COTAL_IDP_TIMEOUT_MS = previousTimeout;
+    idp.closeAllConnections();
+    idp.close();
+  }
 }
 
 // ---- a hostile / broken IdP: the client must refuse, never spin or cache ----
@@ -1117,13 +1154,13 @@ console.log("E) hostile-IdP responses");
   const logoutHome = mkdtempSync(join(tmpdir(), "cotal-logout-"));
   saveIdpSession(logoutHome, soBase, { token: "cached-login", expiresAt: Date.now() / 1000 + 600 });
   // Asynchronous, so this process's sign-out server can answer the child.
-  const cli = (...args: string[]) => new Promise<{ status: number | null; envelope?: { outcome?: string; result?: { serverRevoked?: boolean; localLoginCleared?: boolean; daemonNotice?: string } | null; error?: { code?: string; remedy?: string } }; stderr: string }>((done) => {
-    execFile(process.execPath, ["--import", import.meta.resolve("tsx"), join(import.meta.dirname, "..", "..", "..", "bin", "cotal.ts"), "logout", "--idp", soBase, "--json", ...args],
+  const cli = (...args: string[]) => new Promise<{ status: number | null; stdout: string; envelope?: { outcome?: string; noOp?: boolean; result?: { serverRevoked?: boolean; localLoginCleared?: boolean; localLogin?: string; daemonNotice?: string } | null; error?: { code?: string; remedy?: string } }; stderr: string }>((done) => {
+    execFile(process.execPath, ["--import", import.meta.resolve("tsx"), join(import.meta.dirname, "..", "..", "..", "bin", "cotal.ts"), "logout", "--idp", soBase, ...(args.includes("--plain") ? [] : ["--json"]), ...args],
       { env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: logoutHome, COTAL_HOME: logoutHome, XDG_CONFIG_HOME: join(logoutHome, "xdg"), COTAL_SKIP_CONNECTOR_SEED: "1" }, encoding: "utf8", timeout: 60_000 },
       (error, stdout, stderr) => {
         let envelope;
         try { envelope = JSON.parse(stdout); } catch { envelope = undefined; }
-        done({ status: error ? (typeof error.code === "number" ? error.code : null) : 0, envelope, stderr: stderr.slice(0, 400) });
+        done({ status: error ? (typeof error.code === "number" ? error.code : null) : 0, stdout, envelope, stderr: stderr.slice(0, 400) });
       });
   });
   const before = signOuts;
@@ -1134,11 +1171,11 @@ console.log("E) hostile-IdP responses");
   check("logout --local clears the login without contacting the provider",
     local.status === 0 && local.envelope?.result?.serverRevoked === false && local.envelope.result.localLoginCleared === true && loadIdpSession(logoutHome, soBase) === undefined && signOuts === before + 1, { local, signOuts, before });
   const absent = await cli("--local");
-  for (const [label, reply] of [["cleared", local], ["already absent", absent]] as const) {
-    const notice = reply.envelope?.result?.daemonNotice ?? "";
-    check(`logout ${label} explains the service proof and both retirement choices`, reply.status === 0
-      && notice.includes("own service proof") && notice.includes("service-disconnect") && notice.includes("dashboard"));
-  }
+  check("logout cleared omits stale daemonNotice", local.status === 0 && local.envelope?.result?.daemonNotice === undefined, local);
+  check("logout already absent reports no-op without stale daemonNotice", absent.status === 0 && absent.envelope?.outcome === "no-op" && absent.envelope.result?.localLogin === "absent" && absent.envelope.result.daemonNotice === undefined, absent);
+  saveIdpSession(logoutHome, soBase, { token: "cached-login-2", expiresAt: Date.now() / 1000 + 600 });
+  const plainLocal = await cli("--local", "--plain");
+  check("logout --local --plain prints computer sign-out guidance without service-disconnect step", plainLocal.status === 0 && plainLocal.stdout.includes("Signed out on this computer") && plainLocal.stdout.includes("Sign in again to use this computer from your spaces.") && !plainLocal.stdout.includes("service-disconnect"), plainLocal);
   so.close();
 }
 

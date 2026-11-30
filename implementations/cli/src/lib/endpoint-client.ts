@@ -1,9 +1,10 @@
 import { dialerFor, issuedUserCaller, standaloneConnectOpts, type ResolvedCommand } from "@cotal-ai/core";
-import type { NatsConnection } from "@nats-io/transport-node";
+import { TimeoutError, type NatsConnection } from "@nats-io/transport-node";
 import {
   CommandFailure, isWorkspaceTargetError, readStandaloneEndpointCaller, resolveControlTarget,
   resolveMeshTarget, resolveNativeServiceTarget, targetErrorCode, type ControlAuth,
 } from "@cotal-ai/workspace";
+import { recordTelemetryError } from "../telemetry.js";
 
 type StandaloneCaller = Awaited<ReturnType<typeof readStandaloneEndpointCaller>>;
 export interface EndpointConnection {
@@ -22,6 +23,19 @@ export function pairedCallerCommand(command: Pick<ResolvedCommand, "class" | "ta
   return command.class === "ephemeral" && !command.targeted && command.action !== true;
 }
 
+/** A timed-out dial cannot have sent a native endpoint request. Errors after admission stay separate. */
+async function dialEndpointCaller(server: string, opts: ReturnType<typeof standaloneConnectOpts>, inboxPrefix?: string): Promise<NatsConnection> {
+  try { return await dialerFor(server)({ servers: server, ...opts, ...(inboxPrefix === undefined ? {} : { inboxPrefix }), maxReconnectAttempts: 0 }); }
+  catch (error) {
+    if (!(error instanceof TimeoutError)) throw error;
+    const message = "the endpoint caller's broker connection timed out";
+    recordTelemetryError(message);
+    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", message, {
+      cause: error, native: { code: "connect-timeout", outcome: "not-executed" }, remedy: "Check the broker connection, then retry.",
+    });
+  }
+}
+
 /** One native caller connection. Explicit paired files never enter the operator-mint resolver. */
 export async function openEndpointConnection(values: Record<string, unknown>, profile: "control-caller-privileged" | "control-caller-admin", endpoint: string, instanceId?: string): Promise<EndpointConnection> {
   if (values.creds !== undefined) {
@@ -38,14 +52,14 @@ export async function openEndpointConnection(values: Record<string, unknown>, pr
     const credential = await readStandaloneEndpointCaller(nativeTarget, values.creds, endpoint);
     const auth: ControlAuth = { creds: credential.creds, epCaller: credential.caller, tls: nativeTarget.tlsRequired };
     const connectOpts = standaloneConnectOpts({ creds: credential.creds, tls: nativeTarget.tlsRequired });
-    const nc = await dialerFor(nativeTarget.server)({ servers: nativeTarget.server, ...connectOpts, inboxPrefix: `_INBOX_${credential.identity}`, maxReconnectAttempts: 0 });
+    const nc = await dialEndpointCaller(nativeTarget.server, connectOpts, `_INBOX_${credential.identity}`);
     return { nc, space: nativeTarget.space, server: nativeTarget.server, root: nativeTarget.root, account: credential.accountPub, mode: nativeTarget.mode, auth,
       callerCredential: { ...credential.reference, brokerAdmitted: true, commands: credential.commands } };
   }
   const target = await resolveControlTarget(values as { space?: string; server?: string; creds?: string }, profile, instanceId, { endpoint, onRefusal: "throw" });
   if (!target.auth.epCaller || (!target.auth.creds && !(target.auth.bearer && target.auth.sentinelCreds))) throw new CommandFailure("refused", "UNSUPPORTED", "native endpoint discovery requires an authenticated caller with endpoint rows; an open space has no service registry", { target: { space: target.space, endpoint } });
   const connectOpts = standaloneConnectOpts(target.auth.creds ? { creds: target.auth.creds, tls: target.auth.tls === true } : { bearer: target.auth.bearer!, sentinelCreds: target.auth.sentinelCreds!, tls: target.auth.tls === true });
-  const nc = await dialerFor(target.server)({ servers: target.server, ...connectOpts, maxReconnectAttempts: 0 });
+  const nc = await dialEndpointCaller(target.server, connectOpts);
   try {
     if (target.auth.bearer !== undefined && target.auth.managerInstanceId !== undefined) return { nc, space: target.space, server: target.server, root: target.root, account: target.spaceAuth?.account.pub, mode: target.mode, auth: { ...target.auth, epCaller: await issuedUserCaller(nc, target.space, String(connectOpts.name), target.auth.epCaller!) } };
     return { nc, space: target.space, server: target.server, root: target.root, account: target.spaceAuth?.account.pub, mode: target.mode, auth: target.auth };

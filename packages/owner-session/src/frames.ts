@@ -7,7 +7,7 @@
  * it, so either may arrive first: a payload frame is placed right before the event frame it belongs
  * to. `seq` is the writer's frame counter within one epoch, which is what lets a reader see a gap.
  */
-import { AGUI_FRAME_KIND, eventChannelPrincipal } from "@cotal-ai/core/agent-contract";
+import { AGUI_EVENT_TYPE, AGUI_FRAME_KIND, eventChannelPrincipal } from "@cotal-ai/core/agent-contract";
 
 /** One AG-UI event as the reader passes it on. Only `type` is read here. */
 export interface AguiEventLike {
@@ -70,6 +70,9 @@ const TRIMMED_EPOCHS_MAX = 64;
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
 const filled = (v: unknown): v is string => typeof v === "string" && v.length > 0;
 
+/** The event types the payload rail carries, and the only ones the event channel withholds. */
+const PAYLOAD_EVENT_TYPES: ReadonlySet<string> = new Set([AGUI_EVENT_TYPE.TOOL_CALL_ARGS, AGUI_EVENT_TYPE.TOOL_CALL_RESULT]);
+
 /** The sender a delivery subject names, when it is the subject a frame of `plane` rides: the
  *  sender's chat subject for an event frame (`cotal.<space>.chat.<owner>.<actor>.<channel...>`, with
  *  the channel it names) and its payload rail for a payload frame (`cotal.<space>.evp.<owner>.<actor>`).
@@ -91,7 +94,11 @@ function subjectSender(subject: string, plane: FramePlane): { sender: string; ch
  *
  *  A frame the agent's emitter could not have written is none too: thread, run and epoch are
  *  non-empty strings and `seq` is a non-negative integer. Without an epoch, frames of different
- *  threads would share one and collide on `seq`. */
+ *  threads would share one and collide on `seq`.
+ *
+ *  Each rail carries its own events (SPEC 13.19): the payload rail only `TOOL_CALL_ARGS` and
+ *  `TOOL_CALL_RESULT`, and the event channel never those two. An event on the wrong rail is dropped;
+ *  the frame keeps its place in the sequence. */
 export function decodeFrame(msg: FrameMessage, plane: FramePlane = "events", subject?: string): SessionFrame | undefined {
   const seat = msg.channel === undefined ? null : eventChannelPrincipal(msg.channel);
   if (!seat || msg.from?.id !== `${seat.owner}.${seat.actor}`) return undefined;
@@ -109,13 +116,18 @@ export function decodeFrame(msg: FrameMessage, plane: FramePlane = "events", sub
     runId: part.runId,
     epoch: part.epoch,
     seq: part.seq as number,
-    events: (part.events as unknown[]).filter((e): e is AguiEventLike => isRecord(e) && typeof e.type === "string"),
+    events: (part.events as unknown[]).filter((e): e is AguiEventLike => isRecord(e) && typeof e.type === "string" && PAYLOAD_EVENT_TYPES.has(e.type) === (plane === "payloads")),
     ts: msg.ts,
   };
 }
 
 const frameKey = (f: SessionFrame): string => `${f.plane}:${f.epoch}:${f.seq}`;
 const slotKey = (f: SessionFrame): string => `${f.epoch}:${f.seq}`;
+
+/** Whether payload frame `p` agrees with the event frame `e` at its slot: the same thread and run. */
+export function companionOf(p: { readonly threadId: string; readonly runId: string }, e: { readonly threadId: string; readonly runId: string }): boolean {
+  return p.threadId === e.threadId && p.runId === e.runId;
+}
 
 /**
  * One seat's frames in transcript order, from retained history and the live rails together. A frame
@@ -147,7 +159,10 @@ export class FrameLog {
   private trimmedCount = 0;
   private size = 0;
   private version = 0;
-  private cache?: { version: number; frames: SessionFrame[]; gaps: FrameGap[] };
+  private cache?: { version: number; frames: SessionFrame[]; gaps: FrameGap[]; contradicted: number };
+  /** Set while a history read is added, so the bound waits until the epochs are in order. */
+  private holdTrim = false;
+  private waitingCache?: { version: number; n: number };
 
   constructor(readonly seat: SeatId, private readonly max = FRAME_LOG_MAX) {}
 
@@ -197,23 +212,40 @@ export class FrameLog {
     return added;
   }
 
-  /** Add the frames of a retained history read, oldest first, and take the order of epochs it
-   *  lists as the writer's: those epochs go first, in that order, and any epoch only seen live
-   *  keeps its place after them. Says how many frames were new. */
-  addHistory(frames: readonly SessionFrame[]): number {
-    const added = this.addAll(frames);
+  /** Add the frames of a retained history read, oldest first, and take the order of the epochs it
+   *  lists as the writer's. An epoch it does not list keeps its side: one the log held before the
+   *  read began (`heldBefore`) is older, since a history cut at its front is the only way a held
+   *  epoch goes unlisted, and one first seen during the read is newer. So a history that returns only
+   *  a suffix of what the log holds never moves an older epoch after a newer one. The bound is applied
+   *  once the order is settled, so it drops the oldest frames, not whichever epoch arrived first.
+   *  Says how many frames were new. */
+  addHistory(frames: readonly SessionFrame[], heldBefore: ReadonlySet<string> = new Set(this.epochs)): number {
+    this.holdTrim = true;
+    let added: number;
+    try {
+      added = this.addAll(frames);
+    } finally {
+      this.holdTrim = false;
+    }
     const listed: string[] = [];
     for (const f of frames) if (f.plane === "events" && this.events.has(f.epoch) && !listed.includes(f.epoch)) listed.push(f.epoch);
-    const rest = this.epochs.filter((e) => !listed.includes(e));
-    this.epochs.splice(0, this.epochs.length, ...listed, ...rest);
+    const older = this.epochs.filter((e) => !listed.includes(e) && heldBefore.has(e));
+    const newer = this.epochs.filter((e) => !listed.includes(e) && !heldBefore.has(e));
+    this.epochs.splice(0, this.epochs.length, ...older, ...listed, ...newer);
     this.version++;
     this.trim();
     return added;
   }
 
+  /** The epochs the log holds, in transcript order. */
+  epochOrder(): readonly string[] {
+    return [...this.epochs];
+  }
+
   /** Drop the oldest event frames past the bound: the first epoch's lowest first, with the payload
    *  frames of their slots. An epoch left empty goes, and its floor is kept. */
   private trim(): void {
+    if (this.holdTrim) return;
     while (this.size > this.max && this.epochs.length) {
       const epoch = this.epochs[0]!;
       const list = this.events.get(epoch)!;
@@ -246,6 +278,7 @@ export class FrameLog {
       for (const p of list) this.seen.delete(frameKey(p));
       this.payloads.delete(slot);
       this.trimmedCount += list.length;
+      this.version++;
       excess -= list.length;
     }
   }
@@ -253,8 +286,10 @@ export class FrameLog {
   /** How many payload frames wait for an event frame the log does not hold. Their tool calls show
    *  by name and status only until it arrives, and it never may: the space may have dropped it. */
   get waitingPayloads(): number {
+    if (this.waitingCache?.version === this.version) return this.waitingCache.n;
     let n = 0;
     for (const [slot, list] of this.payloads) if (!this.eventSlots.has(slot)) n += list.length;
+    this.waitingCache = { version: this.version, n };
     return n;
   }
 
@@ -272,11 +307,20 @@ export class FrameLog {
     return this.computed().frames;
   }
 
-  private computed(): { frames: SessionFrame[]; gaps: FrameGap[] } {
+  private computed(): { frames: SessionFrame[]; gaps: FrameGap[]; contradicted: number } {
     if (this.cache?.version === this.version) return this.cache;
     const frames: SessionFrame[] = [];
+    let contradicted = 0;
     for (const epoch of this.epochs)
-      for (const f of this.events.get(epoch)!) frames.push(...(this.payloads.get(slotKey(f)) ?? []), f);
+      for (const f of this.events.get(epoch)!) {
+        // A companion keeps its event frame's thread as well as its epoch and seq (SPEC 13.19): one
+        // that names another thread or run is not this frame's, and is not placed in the transcript.
+        for (const p of this.payloads.get(slotKey(f)) ?? []) {
+          if (companionOf(p, f)) frames.push(p);
+          else contradicted++;
+        }
+        frames.push(f);
+      }
     const gaps: FrameGap[] = [];
     for (const epoch of this.epochs) {
       const list = this.events.get(epoch)!;
@@ -284,8 +328,14 @@ export class FrameLog {
       for (let i = 1; i < list.length; i++)
         if (list[i]!.seq > list[i - 1]!.seq + 1) gaps.push({ epoch, from: list[i - 1]!.seq + 1, to: list[i]!.seq - 1 });
     }
-    this.cache = { version: this.version, frames, gaps };
+    this.cache = { version: this.version, frames, gaps, contradicted };
     return this.cache;
+  }
+
+  /** How many payload frames share an event frame's epoch and seq but name another thread or run,
+   *  and so are left out of the transcript. */
+  get contradicted(): number {
+    return this.computed().contradicted;
   }
 
   /** The gaps in each epoch's event frames: a missing head, from the first sequence a writer
@@ -302,10 +352,10 @@ export class FrameLog {
  *  then show by name and status only. A failed event read is the session's own failure. Another
  *  seat's frames are left out, and `refused` counts them when there are any. `waiting` holds the
  *  payload frames whose event frame history did not return, which a live tap may still bring. */
-export function joinHistory(seat: SeatId, events: { frames: readonly SessionFrame[] } | { error: string }, payloads: { frames: readonly SessionFrame[] } | { error: string }): { frames: SessionFrame[]; waiting: SessionFrame[]; payloadsUnread?: string; refused?: number } {
+export function joinHistory(seat: SeatId, events: { frames: readonly SessionFrame[] } | { error: string }, payloads: { frames: readonly SessionFrame[] } | { error: string }): { frames: SessionFrame[]; waiting: SessionFrame[]; payloadsUnread?: string; refused?: number; contradicted?: number } {
   if ("error" in events) throw new Error(events.error);
   const log = new FrameLog(seat);
   log.addHistory(events.frames);
   if (!("error" in payloads)) log.addAll(payloads.frames);
-  return { frames: log.frames(), waiting: log.waiting(), ...("error" in payloads ? { payloadsUnread: payloads.error } : {}), ...(log.refused ? { refused: log.refused } : {}) };
+  return { frames: log.frames(), waiting: log.waiting(), ...("error" in payloads ? { payloadsUnread: payloads.error } : {}), ...(log.refused ? { refused: log.refused } : {}), ...(log.contradicted ? { contradicted: log.contradicted } : {}) };
 }
