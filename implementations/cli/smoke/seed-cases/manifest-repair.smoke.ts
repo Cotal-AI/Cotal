@@ -1,3 +1,4 @@
+import { closeSync, fstatSync, openSync } from "node:fs";
 import { chmodSync, dirname, join, readFileSync, readdirSync, statSync, writeFileSync, check, cotal, freshCfg, manifestPath, listNames, track, finishScenario } from "./harness.js";
 
 try {
@@ -35,9 +36,14 @@ try {
         result.stderr.includes(manifestPath(cfg)) && /run `cotal ext seed --repair` to preserve the damaged file/.test(result.stderr) &&
         readFileSync(manifestPath(cfg)).equals(bytes), result.stderr);
     }
-    const rep = cotal(cfg, args);
     const label = Buffer.isBuffer(damaged) ? "repair of invalid UTF-8" : args.join(" ");
-    check(`on-disk rebuild: ${label} exits 0 over a corrupt manifest`, rep.status === 0, rep.stderr);
+    const claude = join(dirname(manifestPath(cfg)), "node_modules", "@cotal-ai", "connector-claude-code", "dist", "index.js");
+    const held = openSync(claude, "r");
+    try {
+      const rep = cotal(cfg, args);
+      check(`on-disk rebuild: ${label} exits 0 over a corrupt manifest`, rep.status === 0, rep.stderr);
+      check(`on-disk rebuild: ${label} leaves the open connector entry in place`, fstatSync(held).ino === statSync(claude).ino, rep);
+    } finally { closeSync(held); }
     check(`on-disk rebuild: ${label} rebuilds connectors still on disk, not reported removed`, listNames(cfg).length === 6);
     const dir = dirname(manifestPath(cfg));
     const quarantined = readdirSync(dir).filter((name) => name.startsWith("extensions.json.corrupt."));
