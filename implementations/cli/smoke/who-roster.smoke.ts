@@ -379,7 +379,7 @@ try {
   const endpointsDenied = await run(["endpoints", "--json", "--creds", probe, "--space", space, "--server", servers]);
   const endpointRefusal = endpointsDenied.envelope?.error;
   check("endpoints still refuses a denied presence read and asks only for presence access", endpointsDenied.status === 2 && endpointRefusal?.code === "PERMISSION_DENIED" &&
-    endpointRefusal.remedy?.includes("read the presence bucket") && endpointsDenied.envelope?.result === null,
+    endpointRefusal.remedy?.includes("read the presence bucket") === true && endpointsDenied.envelope?.result === null,
     { exit: endpointsDenied.status, code: endpointRefusal?.code });
 
   // ── a --creds credential that may read the roster, with the manager still on it ──────────────────
