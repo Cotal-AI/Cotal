@@ -366,6 +366,45 @@ async function edgeCells() {
   check(outcome.state === "unknown", "E5 an update cancelled during the maker's run ends unknown");
 }
 
+async function hostFailureCells() {
+  // H1: the host's runner rejecting, or its fetch throwing, never makes the probe throw: unknown, no action.
+  const h1 = account("h1", "2.1.300");
+  h1.agents = 0;
+  await recordInstalled(claude, context(h1));
+  const failingRun: MaintenanceContext = { ...context(h1), run: async () => { throw new Error(`${sentinel}_runner`); } };
+  const probeRun = await probeMaintenance(claude, failingRun);
+  check(probeRun.update.state === "unknown" && probeRun.actions.length === 0, "H1 a runner that throws gives unknown and no action");
+  const failingFetch: MaintenanceContext = { ...context(h1), fetchText: async () => { throw new Error(`${sentinel}_fetch`); } };
+  const probeFetch = await probeMaintenance(claude, failingFetch);
+  check(probeFetch.update.state === "unknown" && !probeFetch.actions.includes("update"), "H1 a fetch that throws gives unknown and no Update");
+  const updateRun = await runMaintenance(claude, "update", failingRun);
+  check(updateRun.state !== "succeeded" && !JSON.stringify(updateRun).includes(sentinel), "H1 an update whose runner throws is not success and carries no host text");
+  check(existsSync(join(h1.home, ".local", "share", "claude", "versions", "2.1.300")), "H1 nothing was removed");
+
+  // H2: a probe on a system with no native adapter answers unknown without touching the runner.
+  let ran = 0;
+  const windows: MaintenanceContext = { ...context(h1), platform: "win32", run: async () => { ran++; return { code: 0, timedOut: false, stdout: "" }; } };
+  const onWindows = await probeMaintenance(claude, windows);
+  check(onWindows.update.state === "unknown" && onWindows.actions.length === 0 && ran === 0, "H2 Windows gives unknown and runs nothing");
+  check((await runMaintenance(claude, "update", windows)).state === "refused" && ran === 0, "H2 an update on Windows is refused and runs nothing");
+
+  // H3: a runner that times out during --version gives unknown; during update it is unknown, never success.
+  const timedOut: MaintenanceContext = { ...context(h1), run: async () => ({ code: null, timedOut: true, stdout: "" }) };
+  check((await probeMaintenance(claude, timedOut)).update.state === "unknown", "H3 a timed-out version check gives unknown");
+  const h3 = account("h3", "2.1.300");
+  h3.feed.set(feedUrl("latest"), "2.1.332");
+  const base3 = context(h3);
+  const slowUpdate: MaintenanceContext = { ...base3, run: (file, args, opts) => args[0] === "update" ? Promise.resolve({ code: null, timedOut: true, stdout: "" }) : base3.run(file, args, opts) };
+  check((await runMaintenance(claude, "update", slowUpdate)).state === "unknown", "H3 an update that times out ends unknown");
+
+  // H4: probing an unchanged install twice gives the same answer and writes nothing.
+  const h4 = account("h4", "2.1.300");
+  h4.feed.set(feedUrl("latest"), "2.1.332");
+  const first = JSON.stringify(await probeMaintenance(claude, context(h4)));
+  const second = JSON.stringify(await probeMaintenance(claude, context(h4)));
+  check(first === second && !existsSync(join(h4.state, "agent-apps")), "H4 probing is repeatable and writes no record");
+}
+
 async function abortCell() {
   const aborted = account("abort", "2.1.300");
   aborted.feed.set(feedUrl("latest"), "2.1.332");
@@ -380,6 +419,7 @@ try {
   await runUpdateCells();
   await removeCells();
   await edgeCells();
+  await hostFailureCells();
   await codexCells({ root, check, account: name => account(name), context: (target, signal, hook) => context(target as Account, signal, hook) });
   await abortCell();
   console.log(`daemon-desktop-agent-app-maintenance: ${checks} checks passed`);
