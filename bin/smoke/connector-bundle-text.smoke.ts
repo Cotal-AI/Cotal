@@ -9,9 +9,9 @@
  * esbuild escapes non-ASCII in strings and identifiers by default, so comments are the only way one
  * reaches a bundle, and `--minify-whitespace` drops comments while keeping every identifier. This
  * reads the BUILT bundles, produced here by each package's own `bundle` script, and fails on any
- * character above U+00FF. The counts are literals: a new esbuild call in one of these packages
- * fails the count until it is listed here, which is also when someone checks that it carries the
- * flag.
+ * character above U+00FF. If a bundle shortens internal identifiers to fit the desktop size budget,
+ * the build must also keep function and class names for runtime diagnostics. The literal counts
+ * make a new esbuild call fail until it is accounted for and its flags checked.
  *
  * Run: pnpm smoke:connector-bundle-text
  */
@@ -60,6 +60,10 @@ function bundleCalls(pkgDir: string): { outs: string[]; problems: string[] } {
     if (pkgDir === "extensions/pi" && call === PI_HELPERS) continue;
     if (!call.trimStart().startsWith("esbuild")) problems.push(`${pkgDir}: bundle runs something other than esbuild: ${call}`);
     if (!call.includes(" --minify-whitespace ")) problems.push(`${pkgDir}: esbuild call without --minify-whitespace: ${call}`);
+    const flags = new Set(call.split(/\s+/));
+    if ((flags.has("--minify") || flags.has("--minify-identifiers")) && !flags.has("--keep-names")) {
+      problems.push(`${pkgDir}: esbuild shortens identifiers without preserving function and class names: ${call}`);
+    }
     const out = /--outfile=(\S+)/.exec(call);
     if (out === null) problems.push(`${pkgDir}: esbuild call with no --outfile: ${call}`);
     else outs.push(out[1]!);
@@ -129,7 +133,7 @@ let checked = 0;
 let scanned = 0;
 for (const [pkgDir, count] of PACKAGES) {
   const { outs: declared, problems } = bundleCalls(pkgDir);
-  check(`${pkgDir} builds every bundle with --minify-whitespace`, problems.length === 0, problems);
+  check(`${pkgDir} keeps bundle text one-byte and preserves function and class names`, problems.length === 0, problems);
   check(`${pkgDir} declares ${count} bundles`, declared.length === count, declared);
   // Built by the shipped script, so the bytes asserted on are the bytes a release produces.
   execFileSync("pnpm", ["run", "bundle"], { cwd: join(repoRoot, pkgDir), stdio: "pipe" });
