@@ -259,10 +259,10 @@ switch (args.slice(0, 3).join(" ")) {
     }
     writeFileSync(market, "not a directory\n", { mode: 0o644 });
     try {
-      await assert.rejects(async () => refresh(), { code: "EEXIST" });
+      assert.equal(await refresh(), `Claude integration refresh deferred because ${market} is not a directory. Move that entry aside to an unused path, then run \`cotal update\` again.`);
       await assert.rejects(
         async () => claudeSetupProvider.connector!.run({ cotal: [process.execPath, join(root, "cotal.js")] }),
-        { code: "EEXIST" },
+        new Error(`${market} is not a directory. Move that entry aside to an unused path, then run \`cotal setup\` again.`),
       );
     } finally {
       rmSync(market, { force: true });

@@ -141,7 +141,10 @@ Setup, skill installation, and refresh share a machine-local lock through their 
 A shadowing local or project install produces a warning with the uninstall command.
 If `claude` is not on `PATH` and Desktop's bundled Code executable is unavailable, the update leaves the installed plugins unchanged.
 `cotal status` reports a stale installed plugin and how to refresh it. Run `cotal update` from a shell that has `claude`, then reopen Claude Code.
-If Claude Code can run but a user-scope plugin fails to update, the command still reports an error.
+If a file occupies the marketplace path, the update leaves it untouched and defers the plugin refresh.
+`cotal status` marks the plugin stale and names the file to move before you retry.
+Explicit `cotal setup` for Claude Code still fails at that path.
+Other failures to refresh a user-scope plugin still report an error unless the update explicitly defers the refresh.
 `cotal status` checks loaded payload contents and manifest versions, rather than trusting older installation metadata alone.
 See [Plugin refresh](claude-connector-reference.mdx#plugin-refresh) for installation details.
 
