@@ -178,7 +178,8 @@ async function checkHistoryReaderDial(): Promise<void> {
     for (const fixture of [
       { label: "history follow", words: ["history", "general", "--follow"], stream: "history", status: 2,
         code: "TARGET_UNAVAILABLE", reason: "setup-failed", message: stalled.envelope?.error?.message },
-      { label: "watch", words: ["watch"], stream: "watch", status: 4, code: "OPERATION_PARTIAL", reason: "observer-failed" },
+      { label: "watch", words: ["watch"], stream: "watch", status: 2, code: "TARGET_UNAVAILABLE", reason: "observer-failed",
+        message: "the observer's broker connection timed out" },
       { label: "membership follow", words: ["channel", "members", "general", "--follow"], stream: "membership", status: 2,
         code: "TARGET_UNAVAILABLE", reason: "setup-failed", message: members.envelope?.error?.message },
     ]) {
@@ -198,8 +199,8 @@ async function checkHistoryReaderDial(): Promise<void> {
     forwarded = 2;
     const plain = await run(["watch", "--plain", ...target], shell, {}, 45_000);
     check("plain watch prints its setup failure and exits while the reader socket is still held",
-      connections === 3 && plain.status === 4 && plain.stdout.includes(openSpace) &&
-      plain.stderr.includes("Observer error: Observer setup or observation failed.") &&
+      connections === 3 && plain.status === 2 && plain.stdout.includes(openSpace) &&
+      plain.stderr.includes("Observer error: the observer's broker connection timed out") &&
       plain.stderr.includes("Observer ended. No agent stop request was sent."), { connections, ...shown(plain) });
   } finally {
     for (const socket of peers) socket.destroy();
