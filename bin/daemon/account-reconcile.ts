@@ -1,14 +1,15 @@
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { mkSecretDir, writeSecretFileAtomic, type AuthSpaceCatalogAccount } from "@cotal-ai/core";
 import { importAccountComputerSpace, type SpaceCatalogSnapshot } from "@cotal-ai/cli";
 import type { ServiceConnections } from "./service.js";
 import type { HostedManager } from "./protocol.js";
-import { cloudAliasOwnerKeys, cloudAliasRegistration, cloudSuccessorOwnerKey, findMesh, meshesDir, readMeshRegistry, recordMeshes } from "@cotal-ai/workspace";
+import { cloudAliasOwnerKeys, cloudAliasRegistration, cloudSuccessorOwnerKey, findMesh, homeCotalDir, meshesDir, readMeshRegistry, recordMeshes, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { observeWrite, writeDirectory, type ObserveWrite } from "./write-observation.js";
-import { knownMachineAccounts } from "@cotal-ai/auth";
+import { foldManagerAuthorityRoute, knownMachineAccounts } from "@cotal-ai/auth";
 import { checkHostingPrerequisite, ensureHostedManager } from "./hosting.js";
 import { managerStartFailure, ManagerStartupError, managerStartupCode, type ManagerStartFailureCode } from "./manager-start-failure.js";
+import { daemonManagerRoot } from "./manager-root.js";
 
 interface ManagedSpace { owner: string; id: string; revision: number; removedAt?: number }
 interface Saved { v: 1; spaces: Record<string, ManagedSpace> }
@@ -68,6 +69,45 @@ function rekeyCloudAlias(prior: ManagedSpace, account: AuthSpaceCatalogAccount, 
   moveCatalogOwner(row.slug, prior.owner, account.ownerKey, observe, row.id);
   prior.owner = account.ownerKey;
   return true;
+}
+
+/** The space's custody root was created under the person's OLD Cloud address's owner key: the fold
+ *  re-keys `catalogOwner` but keeps the custody root, so its path is the lasting record that this
+ *  registration came from the old address. */
+function custodyFromOldCloud(slug: string, account: AuthSpaceCatalogAccount): boolean {
+  const custody = findMesh(slug)?.catalogRoot;
+  if (!custody) return false;
+  const catalog = join(homeCotalDir(), "catalog");
+  return [...cloudAliasOwnerKeys(account)].some(old => resolve(custody) === join(catalog, old, encodeURIComponent(slug)));
+}
+
+/** Move a folded space's retained Manager authority route to the current Cloud address, in the same
+ *  run as the registration and on every later one, before anything hosted is asked to answer, so a
+ *  computer that folded before this existed recovers by itself. All four fold conditions must hold on
+ *  the registration: the account is on the
+ *  current Cloud address with an old-address alias, the registration has this account's issuer and
+ *  the row's stable id, it is catalog-owned by this account, and its custody root still sits under the
+ *  old address's owner key. The auth package then moves only an old-to-current Cloud route with the
+ *  same path; anything else keeps refusing at the authority endpoint. */
+function foldCloudAuthorityRoute(home: string, row: { slug: string; id: string }, account: AuthSpaceCatalogAccount): boolean {
+  const entry = findMesh(row.slug);
+  if (!entry || cloudAliasOwnerKeys(account).size === 0 || !custodyFromOldCloud(row.slug, account)) return false;
+  if (!cloudAliasRegistration(entry, account, row, new Set([account.ownerKey]))) return false;
+  if (entry.userAuth?.provider !== "cotal") return false;
+  // Kept routes live under the registration's root (retained before every start), under the catalog
+  // custody root when setup moved the registration to a project folder, and under the hosted
+  // Manager's own daemon root, which every renewal reads. Each one present moves; an absent one is
+  // pinned fresh from the registration on its next read, as on any first start.
+  // A kept route file that can't be read (damaged, wrong store, not a regular file) is left exactly
+  // as it is: the fold never fails the registration import or the custody save. The Manager's own
+  // read of it keeps refusing as before, so nothing is hidden.
+  let moved = false;
+  for (const root of new Set([entry.root, entry.catalogRoot ?? entry.root, daemonManagerRoot(row.slug, home)])) {
+    if (!existsSync(join(root, ".cotal"))) continue;
+    try { moved = foldManagerAuthorityRoute(workspaceSecretStore(root), userAuthStateDir(root, row.slug, { readOnly: true }), row.slug) || moved; }
+    catch { /* left as is; renewal reports it */ }
+  }
+  return moved;
 }
 
 /** The old Cloud address's own snapshot, while the same person is also signed in through the current
@@ -204,7 +244,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
       try {
         if ("unavailable" in row) throw new ManagerStartupError("space-unavailable", "account space is currently unavailable");
         const legacy = !prior && connectedHere(row.slug);
-        catalogWrite(observe, () => importAccountComputerSpace(account, row));
+        catalogWrite(observe, () => { importAccountComputerSpace(account, row); foldCloudAuthorityRoute(home, row, account); });
         if (legacy) { failures.delete(row.id); continue; }
         // Persist custody before the first operation, so restart knows which spaces it may remove.
         saved.spaces[row.slug] = { owner: account.ownerKey, id: row.id, revision: bindingRevisions[row.id]! }; persist();
