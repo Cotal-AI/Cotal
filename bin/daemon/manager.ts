@@ -13,6 +13,7 @@ import {
 import { daemonArgv } from "@cotal-ai/cli/self-exec";
 import { writeDefaultPersonaForLaunch } from "@cotal-ai/cli/default-persona";
 import { fetchIdpJwt, IdpSessionRejectedError, loadIdpSession, preflightManagerAuthorityRoute, retainManagerAuthorityRoute, withIdpSessionDir } from "@cotal-ai/auth";
+import { remoteManagerClient } from "@cotal-ai/manager";
 import { CommandFailure, controlCaller, COTAL_CLOUD_IDP, findMesh, homeCotalDir, isCommandFailure, isDiskFull, liveUpdateClosureOwner, loginRecoveryCommand, readUpdateRecovery, resolveControlTarget, spaceFromSegment, spaceSegment, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { DIAL_TIMEOUT_MS, DialNotAdmitted, askManager, dialWithRetry, epRailFailure, managerFailure, notAdmittedRefusal } from "@cotal-ai/workspace/control";
 import { installedGenerationVersion, reconcileHostedConnectors, repairInstalledConnectors, ReplacedDaemonGeneration } from "./generation.js";
@@ -208,7 +209,6 @@ async function preflightHostedDisconnect(input: {
   let cleanup = readManagerCleanup(home, space);
   let instanceId = view.instanceId ?? cleanup?.instanceId;
   try {
-    const { remoteManagerClient } = await import("@cotal-ai/manager");
     instanceId = remoteManagerClient.loadRemoteManagerInstanceId(daemonManagerRoot(space, home), space) ?? instanceId;
   } catch {
     throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", "the recorded Manager identity could not be read; its registration may be left behind", command(cleanupRemedyForSpace(home, space, instanceId)));
@@ -323,7 +323,6 @@ async function staleCleanupDeps(home: string, space: string, live: {
   readonly start: () => Promise<void>;
   readonly finishDisconnect: () => Promise<void>;
 }): Promise<StaleCleanupDeps> {
-  const { remoteManagerClient } = await import("@cotal-ai/manager");
   const read = (): StaleCleanup | undefined => {
     const cleanup = readManagerCleanup(home, space);
     const recorded = cleanup?.instanceId;
@@ -1189,7 +1188,6 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       };
       if (!options?.local && held.view.registrationCleanup === "unknown") incomplete("Manager registration removal is unconfirmed; no automatic request was repeated");
       try {
-        const { remoteManagerClient } = await import("@cotal-ai/manager");
         instanceId = remoteManagerClient.loadRemoteManagerInstanceId(daemonManagerRoot(space, home), space) ?? instanceId;
       }
       catch { incomplete("the recorded Manager identity could not be read; its registration may be left behind"); }
