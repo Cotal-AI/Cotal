@@ -336,8 +336,8 @@ export function failedCopy(error: unknown, step?: RepairStepName): string {
   if (code === "MOVE_UNCONFIRMED") return "Repair could not confirm the other copy's service stopped. Choose Repair again to check this computer.";
   if (code === "SPACE_NOT_STARTED") return "A space's agent host didn't start. Details shows what it said. If it names a permission, ask the space owner.";
   if (code === "CLEANUP_UNFINISHED") return (error as Error).message;
-  // The daemon's own refusal of a connector repair carries its code; only a bare lifecycle block is another change.
-  if (step === "connectors" && code !== undefined) return "Cotal couldn't set up the agent app connectors. Details shows what the background service said.";
+  // The daemon's connector refusal carries its own code. Local admission can also report a typed busy lock.
+  if (step === "connectors" && code !== undefined && code !== "APP_MUTATION_BUSY") return "Cotal couldn't set up the agent app connectors. Details shows what the background service said.";
   if ((error as { code?: unknown } | undefined)?.code === "LIFECYCLE_BLOCKED") return "Another change is running on this computer. Wait for it to finish, then choose Repair again.";
   return "Repair could not finish this step. Details shows what the background service said.";
 }

@@ -15,7 +15,9 @@ const refused = (space: string, reason = "the manager did not start", hosted = t
 const STALE = "Manager cleanup identity differs from its recorded instance";
 
 const failed: string[] = [];
+let cells = 0;
 async function cell(name: string, run: () => Promise<void> | void): Promise<void> {
+  cells++;
   try { await run(); console.log(`PASS ${name}`); }
   catch (error) { failed.push(name); console.log(`FAIL ${name}: ${(error as Error).message.split("\n")[0]}`); }
 }
@@ -226,5 +228,4 @@ await cell("a recorded service that can't run (gone, or in a disk image, App Tra
   assert.equal(owner(at(native("/Users/ada/Downloads-old/Cotal.app/Contents/Resources/runtime/dist/cotal.js"))).outcome, "cannot", "a folder that only starts with Downloads is not Downloads");
 });
 
-const CELLS = 16;
-if (failed.length) { console.log(`${failed.length} of ${CELLS} cells failed`); process.exit(1); }
+if (failed.length) { console.log(`${failed.length} of ${cells} cells failed`); process.exit(1); }
