@@ -440,6 +440,25 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
 }
 
 {
+  const s = sandbox(), marker = "fixture-send-private", name = `bad"${marker}"suffix`;
+  for (const [flag, destination, format] of [["--channel", name, "--plain"], ["--role", name, "--json"],
+    ["--to", name + "x".repeat(300), "--json"]] as const) {
+    const r = await s.run(["send", flag, destination, "fixture body", format]);
+    const events = r.sent.filter((row) => row.event === "command" && row.command === "send");
+    const event = events[0];
+    const shownLocally = (format === "--json" ? r.stdout : r.stderr).includes(marker);
+    const destinationSent = JSON.stringify(r.sent).includes(marker);
+    check(`an invalid send ${flag} destination stays local`, r.status === 1 && shownLocally && events.length === 1 &&
+      event?.outcome === "refused" && event.errorCode === "USAGE_INVALID" &&
+      event.errorMessage === "invalid send destination" && event.errorStack === null && !destinationSent,
+      { exit: r.status, shownLocally, destinationSent, code: event?.errorCode, hasStack: typeof event?.errorStack === "string" });
+  }
+  const wildcard = await s.run(["send", "--channel", "general.*", "fixture body", "--json"]);
+  check("send still refuses a wildcard channel locally", wildcard.status === 1 && wildcard.stdout.includes("without wildcards") &&
+    wildcard.sent.some((row) => row.event === "command" && row.errorCode === "USAGE_INVALID"));
+}
+
+{
   const s = sandbox(), marker = "fixture-service-reference", ref = join(s.home, `sample ${marker}`);
   const executable = join(s.home, "unused.exe"), spec = join(s.project, "service.json");
   writeFileSync(executable, "fixture", { mode: 0o700 });
