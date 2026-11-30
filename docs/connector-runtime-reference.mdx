@@ -70,6 +70,14 @@ A failed post-connect bind closes its partial transport before another attempt b
 Unacknowledged durable messages remain eligible for redelivery after the endpoint rebinds.
 `cotal_reconnect` requests this recovery manually.
 
+`CotalEndpoint.reconnect()` stops admitting work on the old connection immediately. It disables
+redial and allows up to five seconds for replies to control, delivery, delivery-admin, anycast take,
+liveness, and service requests already sent by the endpoint. It does not resend requests or extend
+their deadlines. Stop or socket loss ends the reply wait.
+
+Discovery and listing, low-level endpoint calls, casts and gathers, JetStream publishes and pulls,
+and the session rail do not get a reply grace period. Credential renewal uses its own reconnect path.
+
 A websocket connection can die without a reset, for example while a laptop sleeps. When the
 native ping check then finds the connection stale, the client closes the socket and waits at most
 5 seconds for the server to answer the closing handshake. After that it treats the socket as closed
