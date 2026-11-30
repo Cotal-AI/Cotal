@@ -112,7 +112,7 @@ When the foreground broker exits unexpectedly and `up` ends as a failure, the ev
 If a foreground connector reports an overlong control socket path, the CLI shows the path and the shorter-directory remedy locally. The command event reports `USAGE_INVALID` without the message or stack.
 If the operating system cannot start a foreground agent, the event reports `OPERATION_FAILED` with fixed text. The executable path, system error and stack stay local.
 When no local daemon answers, the command event reports that fact with `TARGET_UNAVAILABLE`. The endpoint path and stack stay out of telemetry.
-When `daemon serve` refuses an occupied endpoint, the event reports `CONFLICT` and says the endpoint was occupied. The socket path, ownership details and stack stay local.
+When `daemon serve` refuses an occupied endpoint or a held lifetime lock, the event reports `CONFLICT` with a fixed message for that reason. The socket or lock path, holder details and stack stay local.
 When `daemon service-status` or `daemon service-connect` refuses an unregistered space, the event reports `TARGET_NOT_FOUND` without the space name, diagnostic text or stack.
 If a `login` device code expires before approval, the event reports `AUTH_REQUIRED`. An explicit device approval denial reports `PERMISSION_DENIED`. Both use fixed diagnostics; the provider URL, approval details and stack stay local.
 If the provider refuses to start device authorization, the `login` event reports `OPERATION_FAILED` with fixed text. The provider URL, response details and stack stay local.
