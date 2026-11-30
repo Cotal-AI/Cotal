@@ -9,7 +9,7 @@ import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
 import { refreshPresence, setLoginPreference, startPresence } from "./presence";
 import { forTerminal, canonicalProvider, activeComputerAccount, catalogRefreshNotice, keptCredentialsNotice, type ComputerAccount, approvalUrl, connectionView, refusalView, requireResult, onboardingLink, launchReady, machinesUrl, COTAL_CLOUD_IDP, isCotalCloudIdp, DaemonRefusal, initialSpace, computerSpaces, computerSpaceState, computerSummary, spaceRowRefusal, CONNECTION_COPY, networkState, surfaceState, surfaceInputs, SERVICE_START, type SurfaceFrame, shownSpaceLabel, shownSpaceKind, shownAccountLabel, type ComputerSpace, type AccountSpace, type Frame, type Request, type SurfaceState } from "./model";
 import { icon, type Icon } from "./icons";
-import { consents, failedDetail, readPlan, reinstallNeeded, renderRepair, resultNotice, resultSteps, signInNeeded, updateNeeded, type RepairPlanView, type RepairResultView } from "./repair";
+import { approvedAlready, consents, failedDetail, readPlan, reinstallNeeded, renderRepair, renderRepairResult, resultScreen, signInNeeded, updateNeeded, type RepairPlanView, type RepairResultView, type RepairRowAction } from "./repair";
 import { reportFirstPaint } from "./first-paint";
 import { servicePowerUnconfirmed, stopOutcomeView } from "./model";
 import "./style.css";
@@ -897,6 +897,8 @@ async function request(body: Request): Promise<Record<string, unknown>> {
 }
 let repairPlan: RepairPlanView | undefined;
 let repairDone = false;
+/** The plan the person last approved, so Repair again runs at once only on exactly that approval. */
+let repairApproved: RepairPlanView | undefined;
 /** The plan whose apply stopped at a failed step, so opening the same plan again says so. */
 let repairFailedDigest: string | undefined;
 /** Open the Repair panel with a fresh plan. Nothing changes until the person chooses its button. */
@@ -905,54 +907,67 @@ async function openRepair(): Promise<void> {
   repairPlan = readPlan(await request({ op: "repair-plan" }));
   // The same plan already stopped at a step: say so, and don't offer its apply button again unchanged.
   const retried = repairFailedDigest === repairPlan.digest;
-  renderRepair(el("repair-panel"), repairPlan, undefined, retried);
-  el("repair-panel").hidden = false; el("recovery-panel").hidden = true;
+  renderRepair(el("repair-panel"), repairPlan, retried);
+  el("repair-panel").hidden = false; el("recovery-panel").hidden = true; el("connection-description").hidden = false;
   el("repair-title").focus();
   if (retried) notice("Repair tried this and could not finish. Details shows what the background service said.");
 }
 function closeRepair(): void {
-  repairPlan = undefined; el("repair-panel").hidden = true;
+  repairPlan = undefined; el("repair-panel").hidden = true; el("connection-description").hidden = false;
   showStage(stage);
+}
+/** A button that sends the person where only they can act: sign in, update, the installer, or a fresh status read. */
+function repairFollowUp(next: RepairRowAction | "refresh"): void {
+  closeRepair();
+  if (next === "sign-in") { beginSignIn(); el<HTMLFormElement>("login-form").requestSubmit(); }
+  else if (next === "update") { openSettings(); void settingsAction({ op: "update-check" }); }
+  else if (next === "reinstall") void invoke("open_browser", { url: el<HTMLAnchorElement>("setup-installer").href }).catch(refusal);
+  else {
+    // A problem the last status read raised is read again from scratch, as the Try again button does.
+    if (statusProblem) clearDetails();
+    void action(refresh);
+  }
+}
+/** Repair again: a fresh plan runs at once only when every change in it was approved exactly as it
+ *  stands (the same steps, spaces and agents). Anything new or different is shown with its approval. */
+async function repairAgain(): Promise<void> {
+  await openRepair();
+  const plan = repairPlan!;
+  if (repairFailedDigest !== plan.digest && repairApproved && approvedAlready(plan, repairApproved)) await applyRepair(plan);
+}
+async function applyRepair(plan: RepairPlanView): Promise<void> {
+  try {
+    const consent = consents(plan);
+    const raw = await request({ op: "repair-apply", digest: plan.digest, consent });
+    const result: RepairResultView = { steps: Array.isArray(raw.steps) ? raw.steps : [], repaired: raw.repaired === true, ...(Array.isArray(raw.remaining) ? { remaining: raw.remaining } : {}) };
+    repairDone = true; repairApproved = plan;
+    const failed = result.steps.find(step => step.failed);
+    repairFailedDigest = failed ? plan.digest : undefined;
+    problem = undefined; clearDetails();
+    await refresh();
+    // What the service said about a failed step goes to Details only, and never a command line (rule 0).
+    if (failed?.detail) showRefusalDetail(new DaemonRefusal("OPERATION_FAILED", failedDetail(failed)));
+    // One line in the heading's place says what was fixed; no subtitle or boxed sentence repeats it.
+    notice("");
+    renderRepairResult(el("repair-panel"), resultScreen(result), next => { if (busy) return; if (next === "repair") void action(repairAgain); else repairFollowUp(next); });
+    el("repair-panel").hidden = false; el("recovery-panel").hidden = true; el("connection-description").hidden = true;
+    announce(el("repair-title").textContent ?? "");
+    el("repair-title").focus();
+  } catch (error) {
+    // A plan that went stale is read again, so the person approves what is true now.
+    if (error instanceof DaemonRefusal && error.native === "PLAN_CHANGED") { await openRepair(); notice("This computer changed since Repair checked it. Check the list again."); return; }
+    closeRepair(); throw error;
+  }
 }
 el("repair-cancel").addEventListener("click", () => { if (!busy) closeRepair(); });
 el("repair-apply").addEventListener("click", () => {
   const plan = repairPlan;
   if (!plan || busy) return;
   if (repairDone || repairFailedDigest === plan.digest || !plan.steps.some(step => step.outcome === "fix")) {
-    const signIn = !repairDone && signInNeeded(plan);
-    const update = !repairDone && updateNeeded(plan);
-    const reinstall = !repairDone && reinstallNeeded(plan);
-    closeRepair();
-    if (signIn) { beginSignIn(); el<HTMLFormElement>("login-form").requestSubmit(); }
-    else if (update) { openSettings(); void settingsAction({ op: "update-check" }); }
-    else if (reinstall) void invoke("open_browser", { url: el<HTMLAnchorElement>("setup-installer").href }).catch(refusal);
-    else {
-      // A problem the last status read raised is read again from scratch, as the Try again button does.
-      if (statusProblem) clearDetails();
-      void action(refresh);
-    }
+    repairFollowUp(repairDone ? "refresh" : signInNeeded(plan) ? "sign-in" : updateNeeded(plan) ? "update" : reinstallNeeded(plan) ? "reinstall" : "refresh");
     return;
   }
-  void action(async () => {
-    try {
-      const raw = await request({ op: "repair-apply", digest: plan.digest, consent: consents(plan) });
-      const result: RepairResultView = { steps: Array.isArray(raw.steps) ? raw.steps : [], repaired: raw.repaired === true, ...(Array.isArray(raw.remaining) ? { remaining: raw.remaining } : {}) };
-      repairDone = true;
-      const failed = result.steps.find(step => step.failed);
-      repairFailedDigest = failed ? plan.digest : undefined;
-      renderRepair(el("repair-panel"), plan, resultSteps(result));
-      problem = undefined; clearDetails();
-      await refresh();
-      // What the service said about a failed step goes to Details only, and never a command line (rule 0).
-      if (failed?.detail) showRefusalDetail(new DaemonRefusal("OPERATION_FAILED", failedDetail(failed)));
-      notice(resultNotice(result));
-      el("repair-panel").hidden = false; el("recovery-panel").hidden = true;
-    } catch (error) {
-      // A plan that went stale is read again, so the person approves what is true now.
-      if (error instanceof DaemonRefusal && error.native === "PLAN_CHANGED") { await openRepair(); notice("This computer changed since Repair checked it. Check the list again."); return; }
-      closeRepair(); throw error;
-    }
-  });
+  void action(() => applyRepair(plan));
 });
 function state(value: string, space = selectedSpace()): void {
   if (space !== selectedSpace()) return;

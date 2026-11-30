@@ -741,8 +741,8 @@ test("a space stopped on its connector setup offers one Repair, which sets the c
     const applied = a.calls.filter(call => call.op === "repair-apply");
     assert.equal(applied.length, 1, "1 apply");
     assert.deepEqual(JSON.parse(JSON.stringify(applied[0])), { op: "repair-apply", digest: "c".repeat(64), consent: [] });
-    assert.equal(a.node("notice").textContent, "This computer is repaired.");
-    assert.deepEqual([...a.node("repair-steps").children].map(li => li.textContent), ["Cotal couldn't set up the agent app connectors on this computer.The agent app connectors were set up again.", "1 space has stopped on this computer.Those spaces were started again."]);
+    assert.equal(a.node("repair-title").textContent, "The agent app connectors were set up again. Those spaces were started again.", "one line says what was fixed");
+    assert.deepEqual([...a.node("repair-steps").children].map(li => li.textContent), [], "done steps aren't listed");
     await a.click("repair-apply");
     await a.tick();
     assert.equal(a.node("repair-panel").hidden, true);
@@ -804,16 +804,19 @@ test("finding 6: a move whose agents cannot be read says any agents it runs stop
   } finally { a.dom.window.close(); }
 });
 
-test("finding 8: after applying, the list shows what changed and what a new check still finds", async () => {
+test("finding 8: after applying, one line says what was fixed and only what still needs the person is listed, each with its button", async () => {
   const left = { step: "spaces", outcome: "fix", spaces: ["team"], found: "1 space has stopped on this computer.", change: "Start those spaces again." };
   const a = await app({ installed: true, connected: true, repairPlan: { digest: DIGEST, steps: [stoppedService] }, repairApply: { repaired: false, remaining: [left], steps: [{ step: "service-owner", outcome: "ok", found: "This copy of Cotal runs the background service." }, { ...stoppedService, changed: "The background service was started." }] } });
   try {
     await a.click("login"); await a.login();
     await a.emit("desktop-open-repair");
     await a.click("repair-apply");
+    assert.equal(a.node("repair-title").textContent, "The background service was started.");
     const rows = [...a.node("repair-steps").children].map(li => li.textContent);
-    assert.deepEqual(rows, ["The background service is not running.The background service was started.", "1 space has stopped on this computer.Start those spaces again."], "what changed, then what is left; no step that was already fine");
-    assert.equal(a.node("notice").textContent, "Repair fixed what it could. The list shows what is left.");
+    assert.deepEqual(rows, ["1 space has stopped on this computer.Repair again"], "no done step, no step that was already fine, no grey sentence");
+    assert.equal(a.node("notice").hidden, true, "no boxed sentence repeats the line");
+    assert.equal(a.node("repair-cancel").hidden, true, "no Cancel once finished");
+    assert.equal(a.node("repair-apply").textContent, "Done");
   } finally { a.dom.window.close(); }
 });
 
@@ -828,7 +831,8 @@ test("finding 9: a step that fails shows where Repair stopped, keeps the service
     assert.equal(rows.length, 1, "steps after the failure did not run and are not listed as done");
     assert.equal(rows[0]!.getAttribute("data-outcome"), "failed");
     assert.match(rows[0]!.textContent ?? "", /The agents it ran stopped and do not start again by themselves\./);
-    assert.equal(a.node("notice").textContent, "Repair stopped at a step it could not finish. The list shows what changed before it.");
+    assert.equal(a.node("repair-title").textContent, "Repair stopped at a step it couldn't finish.");
+    assert.equal(a.node("repair-cancel").hidden, true, "no Cancel once finished");
     assert.match(a.node("refusal-detail").textContent ?? "", /did not answer within 60s/);
     await a.click("repair-apply");
     await a.emit("desktop-open-repair");
@@ -895,7 +899,8 @@ test("another installation's service offers Repair, which names the agent that s
     const applied = a.calls.filter(call => call.op === "repair-apply");
     assert.equal(applied.length, 1);
     assert.deepEqual(JSON.parse(JSON.stringify(applied[0])), { op: "repair-apply", digest: "d".repeat(64), consent: ["takeover"] });
-    assert.match(a.node("repair-steps").textContent ?? "", /This app now runs the background service\. 1 space was kept\./);
+    assert.equal(a.node("repair-title").textContent, "This app now runs the background service. 1 space was kept.");
+    assert.equal(a.node("repair-steps").children.length, 0, "nothing is left, so nothing is listed");
     await a.click("repair-apply");
     assert.equal(a.node("repair-panel").hidden, true);
     assert.equal(a.node("recovery-panel").hidden, true, "the next status read no longer reports another installation");
