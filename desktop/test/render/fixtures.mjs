@@ -38,6 +38,7 @@ export function nativeStub(scenario) {
       if (command === "linux_package_format") return state.linuxPackage ?? null;
       if (command === "app_update_apply") {
         state.appApplies = [...(state.appApplies ?? []), { explicit: args.explicit }];
+        if (state.applyError) throw state.applyError;
         return state.appUpdate ?? { phase: "unconfigured" };
       }
       if (command === "move_to_applications") { state.updateMoves = [...(state.updateMoves ?? []), args]; return null; }
@@ -76,6 +77,7 @@ export function nativeStub(scenario) {
         if (state.latestBridgeError) return fail("OPERATION_FAILED", state.latestBridgeError);
         return ok(state.linuxFeedFailure ? { failure: state.linuxFeedFailure, checkedAt: Date.now() } : { version: state.linuxFeedVersion ?? "0.156.0", checkedAt: Date.now() });
       }
+      if (request.op === "update-release") state.releaseReads = (state.releaseReads ?? 0) + 1;
       if (request.op === "update-release") return ok({ assets: state.missingAsset ? [] : state.releaseAssets ?? [{ name: "Cotal_0.161.0_aarch64.dmg", url: "https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/Cotal_0.161.0_aarch64.dmg" }] });
       if (request.op === "update-settings") { state.update = { ...state.update, ...(request.auto !== undefined ? { automatic: request.auto } : {}), ...(request.notify !== undefined ? { notify: request.notify } : {}) }; return ok({ update: state.update }); }
       if (request.op === "update-check") state.serviceUpdateChecks = (state.serviceUpdateChecks ?? 0) + 1;
@@ -750,6 +752,79 @@ export const scenarios = [
       assert.deepEqual(await page.evaluate(() => window.__renderState.updateMoves), [{ forUpdate: true }]);
       assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies ?? []), []);
     } },
+
+  // The main-screen banner offers the same action as Settings. Where the app updates itself (macOS and
+  // Windows with the built-in updater) that is Restart to update, never a download, and the release
+  // assets are not even read. A temporary Mac copy is offered Move to Applications.
+  ...[["darwin", "available"], ["darwin", "ready"], ["darwin", "failed"], ["win32", "available"], ["win32", "ready"]].map(([platform, phase]) => ({
+    name: `banner-restart-${platform}-${phase}`,
+    state: { installed: true, signedIn: true, connected: true, platform, arch: platform === "win32" ? "x64" : "arm64", autoUpdates: false, update,
+      appUpdate: { phase, version: "0.161.0", ...(phase === "failed" ? { reason: "Signature verification failed" } : {}) },
+      releaseAssets: ["Cotal_0.161.0_aarch64.dmg", "Cotal_0.161.0_x64-setup.exe"].map(name => ({ name, url: `https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/${name}` })) },
+    expect: async page => {
+      await page.locator("#update-banner:visible").waitFor();
+      assert.equal(await page.locator("#update-banner-copy").textContent(), "Cotal 0.161.0 is available.");
+      const restart = page.locator("#update-banner").getByRole("button", { name: "Restart to update" });
+      assert.equal(await restart.isVisible(), true, "the banner offers Restart to update");
+      assert.equal(await page.locator("#update-download").isVisible(), false, "no download where the app updates itself");
+      assert.equal(await page.locator("#update-move").isVisible(), false);
+      assert.equal(await page.locator("#update-later").isVisible(), true);
+      await restart.click();
+      await page.waitForFunction(() => (window.__renderState.appApplies ?? []).length === 1);
+      const state = await page.evaluate(() => window.__renderState);
+      assert.deepEqual(state.appApplies, [{ explicit: true }], "the same operation as the Settings button");
+      assert.equal(state.browserOpens ?? 0, 0, "nothing opens in the browser");
+      assert.equal(state.releaseReads ?? 0, 0, "the installer list is not read for a button that is not shown");
+    },
+  })),
+  { name: "banner-move-temporary-mac-copy", state: { installed: true, signedIn: true, connected: true, autoUpdates: false, update, appUpdate: { phase: "available", version: "0.161.0", moveRequired: true } },
+    expect: async page => {
+      await page.locator("#update-banner:visible").waitFor();
+      const move = page.locator("#update-banner").getByRole("button", { name: "Move to Applications" });
+      assert.equal(await move.isVisible(), true);
+      assert.equal(await page.locator("#update-restart").isVisible(), false, "a temporary copy cannot restart into an update");
+      assert.equal(await page.locator("#update-download").isVisible(), false);
+      await move.click();
+      await page.waitForFunction(() => (window.__renderState.updateMoves ?? []).length === 1);
+      const state = await page.evaluate(() => window.__renderState);
+      assert.deepEqual(state.updateMoves, [{ forUpdate: true }]);
+      assert.deepEqual(state.appApplies ?? [], []);
+      assert.equal(state.browserOpens ?? 0, 0);
+    } },
+  // A refused restart is said on the main screen, where the person chose it, not only inside Settings.
+  { name: "banner-restart-refused", state: { installed: true, signedIn: true, connected: true, autoUpdates: false, update, appUpdate: { phase: "ready", version: "0.161.0" },
+      applyError: "Cotal could not install 0.161.0: the update file could not be opened." },
+    act: async page => { await page.locator("#update-banner").getByRole("button", { name: "Restart to update" }).click(); },
+    expect: async page => {
+      await page.locator("#notice:visible").waitFor();
+      assert.equal(await page.locator("#notice").textContent(), "Cotal could not install 0.161.0: the update file could not be opened.");
+      assert.equal(await page.locator("#notice").evaluate(node => node.classList.contains("error")), true);
+      assert.equal(await page.locator("#update-restart").isEnabled(), true, "it can be chosen again");
+    } },
+  // While the verified download is still arriving there is nothing to choose yet, and no installer either.
+  { name: "banner-downloading-no-installer", state: { installed: true, signedIn: true, connected: true, update, appUpdate: { phase: "downloading", version: "0.161.0", downloaded: 25, total: 100 } },
+    expect: async page => {
+      await page.locator("#update-banner:visible").waitFor();
+      assert.equal(await page.locator("#update-banner-copy").textContent(), "Cotal 0.161.0 is downloading.");
+      assert.equal(await page.locator("#update-download").isVisible(), false);
+      assert.equal(await page.locator("#update-restart").isVisible(), false);
+      assert.equal(await page.locator("#update-move").isVisible(), false);
+    } },
+  // A Mac or Windows build without the built-in updater still offers its installer.
+  ...["darwin", "win32"].map(platform => ({
+    name: `banner-installer-only-${platform}`,
+    state: { installed: true, signedIn: true, connected: true, platform, arch: platform === "win32" ? "x64" : "arm64", update,
+      releaseAssets: ["Cotal_0.161.0_aarch64.dmg", "Cotal_0.161.0_x64-setup.exe"].map(name => ({ name, url: `https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/${name}` })) },
+    expect: async page => {
+      await page.locator("#update-banner:visible").waitFor();
+      await page.waitForFunction(() => document.querySelector("#update-download").textContent === "Download update");
+      assert.equal(await page.locator("#update-restart").isVisible(), false);
+      assert.equal(await page.locator("#update-move").isVisible(), false);
+      await page.click("#update-download");
+      await page.waitForFunction(() => window.__renderState.browserOpens === 1);
+      assert.equal(await page.evaluate(() => window.__renderState.openedUrls.at(-1)), `https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/${platform === "win32" ? "Cotal_0.161.0_x64-setup.exe" : "Cotal_0.161.0_aarch64.dmg"}`);
+    },
+  })),
 
   ...["available", "current", "failed", "notify-off", "pending", "native-error", "policy-error"].map(mode => ({
     name: `installer-only-${mode}`,
