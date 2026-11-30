@@ -11,6 +11,7 @@ import { RECONNECT_COMMAND } from "./reconnect-command.js";
 import { COMMAND_ROUTES, LISTS_LOAD_MS, readCommandLists } from "./command-routes.js";
 import { OpenCodeHttpError, type OpenCodeApi } from "./opencode2-http.js";
 import { opencode2ModelSwitch } from "./model-switch.js";
+import type { OwnerMessages } from "./sent-runs.js";
 
 const isReconnect = (c: { target: CommandTarget; name: string }) => c.target === "command" && c.name === RECONNECT_COMMAND.name;
 
@@ -41,10 +42,15 @@ export interface Commands2Deps {
   signal: AbortSignal;
   /** The model the launch pinned, absent when it pinned none. */
   launchModel?: string;
+  /** The owner turns' message ids, so each turn's run ties back to it (sent-runs.ts). Absent:
+   *  OpenCode picks the id. */
+  owned?: OwnerMessages;
 }
 
 export interface Commands2 {
   readonly dispatcher: CommandDispatcher;
+  /** The owner turns' message ids the deps passed in. */
+  readonly owned?: OwnerMessages;
   /** Each event the plugin's event loop reads: a list's `loaded` event ends the first list's wait. */
   event(type: string): void;
   /** OpenCode's `model.request` hook named the model a primary request runs on. */
@@ -57,15 +63,16 @@ export function opencode2Commands(deps: Commands2Deps): Commands2 {
   const models = opencode2ModelSwitch({ api: deps.api, ensureSession: deps.ensureSession, launchModel: deps.launchModel });
 
   /** The owner's words as the user's own prompt. The route answers once OpenCode stored it. */
-  async function turn({ text, images }: AgentTurn): Promise<void> {
+  async function turn({ text, images, id: owned }: AgentTurn): Promise<void> {
     const id = await deps.ensureSession();
     if (!id) throw new CommandRefused("failed-precondition", "this agent has no OpenCode session yet");
     const system = deps.firstTurnSystem();
     const files = images.map(({ mimeType, data }) => ({ uri: `data:${mimeType};base64,${data}` }));
+    const messageId = owned !== undefined ? deps.owned?.send(owned) : undefined;
     try {
       await deps.api(
         `/api/session/${encodeURIComponent(id)}/prompt`,
-        { method: "POST", body: JSON.stringify({ text, ...(files.length ? { files } : {}), ...(system ? { system } : {}) }) },
+        { method: "POST", body: JSON.stringify({ ...(messageId ? { id: messageId } : {}), text, ...(files.length ? { files } : {}), ...(system ? { system } : {}) }) },
         10_000,
       );
     } catch (e) {
@@ -168,6 +175,7 @@ export function opencode2Commands(deps: Commands2Deps): Commands2 {
   };
   return {
     dispatcher,
+    ...(deps.owned ? { owned: deps.owned } : {}),
     modelRan: models.ran,
     event(type) {
       if (listsLoading.delete(type) && listsLoading.size === 0) markListsLoaded();
