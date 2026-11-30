@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { connectorConfigDir, canRecoverConnectorConfig, claimExtensionMutationLock, claimUpdateClosureAccess, inspectLock, installationWriter, previousUpdateConnectorConfig, processStartToken, protectedLocalDirectory, protectedResolvedDirectory, assertProtectedFileAccess, readLocalRecordSource } from "@cotal-ai/workspace";
+import { connectorConfigDir, canRecoverConnectorConfig, claimExtensionMutationLock, claimUpdateClosureAccess, inspectLock, installationWriter, previousUpdateConnectorConfig, processStartToken, protectedLocalDirectory, protectedResolvedDirectory, assertProtectedFileAccess, publishConnectorCopy, readLocalRecordSource } from "@cotal-ai/workspace";
 import { claimExtensionMutation } from "./ext-mutation.js";
 import { repairInstallModes } from "./install-umask.js";
 
@@ -146,6 +146,14 @@ export function stageExtensions(): ExtensionStage {
   return {
     config: stageConfig, prefix,
     promote() {
+      // With connector retention, a verified prefix becomes a new copy beside this one and the selection switches
+      // to it, so files a running agent launched from are never renamed or removed here.
+      if (publishConnectorCopy(prefix)) {
+        promoted = true;
+        try { rmSync(stage, { recursive: true, force: true }); }
+        catch (error) { console.error(`! could not remove completed extension stage ${stage} (${error instanceof Error ? error.message : String(error)}); remove it by hand`); }
+        return;
+      }
       const old = join(config, `.extensions.rollback-${randomBytes(8).toString("hex")}`);
       // Move the verified prefix out of the stage's config wrapper before the journal. This is
       // still invisible to readers. Only the final pair of whole-directory renames touches live.

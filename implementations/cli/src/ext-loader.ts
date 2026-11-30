@@ -25,6 +25,7 @@ import {
   isReleaseExtension,
   loadExtensionsManifest,
   materializeFromManifest,
+  pinConnectorConfig,
   type CachedCommand,
   type InstalledExtension,
   type LocalProcess,
@@ -216,6 +217,8 @@ function obsoleteWebCommand(): Command {
 export async function materializeExtensionCommand(stub: Command): Promise<Command> {
   const pkg = (stub as Command & { extension?: string }).extension;
   if (!pkg) return stub; // not a stub — already live
+  // Pin the connector copy before reading the manifest this command imports from (see pinConnectorConfig).
+  pinConnectorConfig();
   const ext = loadExtensionsManifest().extensions.find((e) => e.pkg === pkg);
   if (!ext) throw new Error(`extension ${pkg} vanished from the manifest - \`cotal ext add\` it again`);
   if (isReleaseExtension(ext) && ext.version !== cliVersion()) {
