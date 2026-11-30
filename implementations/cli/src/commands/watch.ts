@@ -34,8 +34,13 @@ export function validateWatchArguments(args: ParsedArgs): void {
 export async function watch(args: ParsedArgs): Promise<void> {
   validateWatchArguments(args);
   const resolved: { space?: string } = {};
-  try { await watchSession(args, resolved); }
-  catch (error) {
+  try {
+    await watchSession(args, resolved);
+    // A handled signal ends observation with its shell status. If cleanup failed, it has already
+    // replaced that status with a failure, so do not describe the exit as just an interruption.
+    if (process.exitCode === 130) recordTelemetryFailure("error", null, "watch ended after SIGINT");
+    if (process.exitCode === 143) recordTelemetryFailure("error", null, "watch ended after SIGTERM");
+  } catch (error) {
     if (!args.values.json) throw error;
     // A refusal says why in its own words, as the plain form does. A target that is not running or
     // will not admit this caller is refused as a ConnectRefusal, which carries the same classified

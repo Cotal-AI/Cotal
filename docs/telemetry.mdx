@@ -191,6 +191,9 @@ At `regular` the event also carries:
 When `chat` exits 3 from its close report, regular telemetry says whether the report was missing or
 whether connection closure or retirement was not confirmed. It omits the local close text.
 
+When `watch` handles `SIGINT` or `SIGTERM` and closes its observer, regular telemetry names the
+signal without a stack. The exit stays 130 or 143, respectively.
+
 ## The `install` event
 
 Sent at `regular` only, at most once per UTC day, before that day's first `command` event. It
