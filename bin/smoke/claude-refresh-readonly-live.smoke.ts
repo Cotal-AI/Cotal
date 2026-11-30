@@ -371,16 +371,18 @@ else if (args === "plugin add cotal@cotal-mesh") {
     assert.ok(loopSetup.output.includes(`${market} is a symbolic-link loop.`), loopSetup.output);
     rmSync(market, { force: true });
 
-    // 4. A non-directory (mode 0644 regular file) at the marketplace path keeps main's EEXIST failure rather than printing the read-only directory remedy.
+    // 4. A non-directory (mode 0644 regular file) at the marketplace path fails rather than printing the read-only directory remedy.
+    // Claude keeps main's EEXIST failure. Codex names the entry and the command to retry after moving it aside.
     writeFileSync(market, "not a directory\n", { mode: 0o644 });
+    const blocked = (retry: string) => kind === "claude" ? "EEXIST" : `${market} is not a directory. Move that entry aside to an unused path, then run \`${retry}\` again.`;
     const fileUpdate = execCli("update");
     assert.equal(fileUpdate.status, 1, fileUpdate.output);
     assert.doesNotMatch(fileUpdate.output, /deferred because/);
-    assert.match(fileUpdate.output, /EEXIST/);
+    assert.ok(fileUpdate.output.includes(blocked("cotal update")), fileUpdate.output);
     const fileSetup = execCli("setup", "--destination", "local", "--harness", kind, "--project", project, "--space", "alpha", "--yes");
     assert.equal(fileSetup.status, 4, fileSetup.output);
     assert.doesNotMatch(fileSetup.output, /is read-only/);
-    assert.match(fileSetup.output, /EEXIST/);
+    assert.ok(fileSetup.output.includes(blocked("cotal setup")), fileSetup.output);
     rmSync(market, { force: true });
     passed++;
     console.log(`PASS parent-pair-${kind}: 0555 home parent refreshes; read-only or dangling-link marketplace defers update, fails explicit setup, and refreshes after repair`);
