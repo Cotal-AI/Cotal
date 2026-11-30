@@ -118,9 +118,9 @@ try {
     const foreignMarker = join(foreignDir, "manager-host.json");
     const foreignData = Buffer.from('{"v":1,"space":"foreign-manager"}');
     writeFileSync(foreignMarker, foreignData, { mode: 0o600 });
-    writeFileSync(join(f.home, "daemon", "account-spaces.json"), "{damaged", { mode: 0o600 });
     const daemon = await f.start();
     try {
+      writeFileSync(join(f.home, "daemon", "account-spaces.json"), "{damaged", { mode: 0o600 });
       const reply = await f.request(localOnly);
       expectLocalSignout(reply);
       assert(reply.result?.disconnectedSpaces?.includes("service-only"));
@@ -181,9 +181,9 @@ try {
     const marker = join(dir, "service-connect.json");
     writeFileSync(marker, JSON.stringify({ v: 1, space: "partial-space" }), { mode: 0o600 });
     mkdirSync(join(dir, "service-identity.json"), { mode: 0o700 });
-    writeFileSync(join(f.home, "daemon", "account-spaces.json"), "{damaged", { mode: 0o600 });
     const daemon = await f.start();
     try {
+      writeFileSync(join(f.home, "daemon", "account-spaces.json"), "{damaged", { mode: 0o600 });
       const reply = await f.request(localOnly);
       assert.equal(reply.ok, false, "a failed cleanup must not be reported as success");
       assert.equal(reply.error?.code, "OPERATION_PARTIAL");
