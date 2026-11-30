@@ -4,14 +4,14 @@
  * is taken only when it passes the checks the schema cannot make, and when its `seq` is not below the
  * highest already taken for its runtime; a lower one is dropped, an equal one with other content is
  * the agent's fault and the first is kept, and one from another runtime starts the reader over. A row
- * shown before and missing from a later valid list is no longer kept. A read that fails changes no
+ * shown before and missing from a later valid list is marked evicted. A read that fails changes no
  * row: it leaves the list stale. Nothing is ever sent again.
  */
 import { sentItemDefect, sentListDefect, type SentItem as WireSentItem, type SentItemOutput, type SentOutput } from "@cotal-ai/core/agent-contract";
 import type { PromptCursor } from "./prompts.js";
 
 /** One row of the read-back list as a reader shows it: the agent's row, or the last row known for an
- *  item the agent no longer keeps. */
+ *  item the agent has evicted. */
 export type SentRow = { readonly item: WireSentItem; readonly kept: true } | { readonly item: WireSentItem; readonly kept: false };
 
 /** A detail as a reader may show it: the bodies, and the state message only when the detail agrees
@@ -27,7 +27,7 @@ export interface SentDetail {
   readonly agrees: boolean;
 }
 
-/** At most this many rows no longer kept stay shown, oldest dropped first. */
+/** At most this many evicted rows stay shown, oldest dropped first. */
 export const SENT_GONE_ROWS_MAX = 128;
 
 const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
@@ -83,7 +83,7 @@ export class SentList {
     this.failedRead = why;
   }
 
-  /** The rows to show, oldest first: those no longer kept, then the kept list. */
+  /** The rows to show, oldest first: the evicted ones, then the kept list. */
   rows(): SentRow[] {
     return [...this.gone.map((item) => ({ item, kept: false as const })), ...(this.list?.items ?? []).map((item) => ({ item, kept: true as const }))];
   }

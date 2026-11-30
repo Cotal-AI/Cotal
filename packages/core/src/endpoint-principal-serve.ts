@@ -315,8 +315,8 @@ export class EndpointPrincipalServe {
   }
 
   /** Record that a read-back store of this runtime reached `seq`, shown or not, so the next store
-   *  starts above it. A store calls it on every step, also while its endpoint closes and presence is no
-   *  longer written, because a `sent` reply can still carry that `seq`. Never lowers the record. */
+   *  starts above it. A store calls it on every step, also while its endpoint closes and presence is
+   *  not written, because a `sent` reply can still carry that `seq`. Never lowers the record. */
   noteSentSeq(seq: number): void {
     const runtimeId = processRuntime(this.requireLifecycleUid("noteSentSeq")).id;
     if (seq > (sentSeqs.get(runtimeId) ?? -1)) sentSeqs.set(runtimeId, seq);

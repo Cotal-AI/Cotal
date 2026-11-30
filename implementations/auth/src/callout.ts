@@ -379,8 +379,7 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
       { algorithm: Algorithms.v2 },
     );
     const sealed = sealXkv1(enc(resp), c.sharedKey);
-    const live = nc.info?.max_payload;
-    const bound = typeof live === "number" && live > 0 ? Math.min(limits.maxResponseBytes, live) : limits.maxResponseBytes;
+    const bound = responseBound(limits.maxResponseBytes, nc.info?.max_payload);
     if (data.jwt !== undefined && sealed.byteLength > bound)
       throw new Error(`the authorization response is ${sealed.byteLength} bytes, over the ${bound} the broker's max_payload carries`);
     return sealed;
@@ -398,12 +397,8 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
     } catch (e) {
       const why = e instanceof Error ? e.message : String(e);
       log(`auth callout: failed to send the ${outcome} response to ${c.id}: ${why}`);
-      // A minted response the client never gets would leave it waiting out its connect timeout, so
-      // it gets the signed denial instead, which is small enough to go.
       if (outcome === "minted") {
-        void seal(c, { error: asciiFold(`the authorization response could not be sent: ${why}`) })
-          .then((denial) => c.msg.respond(denial))
-          .catch((re) => log(`auth callout: failed to send deny response to ${c.id}: ${re instanceof Error ? re.message : String(re)}`));
+        denyUnsent(c.msg, why, (error) => seal(c, { error }), (m) => log(`auth callout: failed to send deny response to ${c.id}: ${m}`));
         journal(c, "denied", ` reason=${JSON.stringify(`response not sent: ${why}`)}`);
         return true;
       }
@@ -668,6 +663,20 @@ function signedIat(jwt: string): number {
   const { iat } = JSON.parse(Buffer.from(jwt.split(".")[1] ?? "", "base64url").toString("utf8")) as { iat?: unknown };
   if (typeof iat !== "number") throw new Error("callout: the minted user JWT carries no iat");
   return iat;
+}
+
+/** The largest sealed response to release: the configured bound, or the connection's live
+ *  `max_payload` when that is smaller (SPEC 13.9). */
+function responseBound(configured: number, live: number | undefined): number {
+  return typeof live === "number" && live > 0 ? Math.min(configured, live) : configured;
+}
+
+/** Answer a request whose minted response the broker would not carry with the signed denial, small
+ *  enough to go, so the client is refused at once instead of waiting out its connect timeout. */
+function denyUnsent(msg: CalloutMsg, why: string, sealDenial: (error: string) => Promise<Uint8Array>, warn: (m: string) => void): void {
+  void sealDenial(asciiFold(`the authorization response could not be sent: ${why}`))
+    .then((denial) => msg.respond(denial))
+    .catch((e) => warn(e instanceof Error ? e.message : String(e)));
 }
 
 /** Fold a string to ASCII so the Latin1-limited auth-response encoder can always send it (a denied

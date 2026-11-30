@@ -48,7 +48,7 @@ export interface SessionState {
   readonly promptsStale?: string;
   readonly sent: readonly SentItem[];
   /** What the seat's read-back store keeps (SPEC 13.22), read from `sent` whenever presence shows
-   *  it changed, with rows the store no longer keeps marked so. Empty while the seat serves no `sent`. */
+   *  it changed, with rows the store has evicted marked so. Empty while the seat serves no `sent`. */
   readonly readBack: readonly SentRow[];
   /** Why the read-back list may be out of date. Never shown as an empty list. */
   readonly readBackStale?: string;
