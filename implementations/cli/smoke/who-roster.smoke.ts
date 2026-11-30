@@ -25,9 +25,11 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import {
   CotalEndpoint,
+  channelBucket,
   createSpaceAuth,
   credsClaims,
   credsFromJwt,
+  isPublishPermissionDenied,
   isReachable,
   mintCreds,
   mintLifecycleUid,
@@ -35,6 +37,7 @@ import {
   presenceBucket,
   provisionAgent,
   probeConnect,
+  readChannelRegistry,
   registry,
   seedChannelRegistry,
   serverConfig,
@@ -287,22 +290,33 @@ try {
     !!rosterRetry && rosterRetry.status === 0 && rosterRetry.stdout.startsWith(`Mesh: ${space}\n`) && rosterRetry.stdout.includes("bob/reviewer"),
     { presence: shown(targetedPresence), rosterCommand, rosterRetry: rosterRetry && shown(rosterRetry) });
 
-  // Narrow a fixture observer to its watches so endpoints selects its real watch-backed path.
+  // Force the watch-backed presence read, and deny the unrelated channel registry at the broker.
   const watcher = join(home, "endpoint-watcher.creds");
   const watchIdentity = newIdentity();
   const { pub, sub } = credsClaims(await mintCreds(auth, watchIdentity, "observer")).nats!;
+  const channelStream = `KV_${channelBucket(space)}`;
   const signer = fromSeed(new TextEncoder().encode(auth.account.signingSeed));
   try {
     const jwt = await encodeUser("observer", fromPublic(watchIdentity.id), fromPublic(auth.account.pub), {
-      pub: { ...pub, deny: [...(pub?.deny ?? []), `$JS.API.DIRECT.GET.KV_${presenceBucket(space)}`] }, sub,
+      pub: { ...pub, deny: [...(pub?.deny ?? []), `$JS.API.DIRECT.GET.KV_${presenceBucket(space)}`,
+        `$JS.API.STREAM.INFO.${channelStream}`, `$JS.API.CONSUMER.CREATE.${channelStream}.>`] }, sub,
     }, { signer, exp: Math.floor(Date.now() / 1000) + 600 });
     writeFileSync(watcher, credsFromJwt(jwt, watchIdentity), { mode: 0o600 });
   } finally { signer.clear(); }
-  const endpointScope = ["endpoints", "--space", space, "--server", servers, "--creds", watcher];
+  let channelDenied = false;
+  try { await readChannelRegistry({ servers, space, creds: readFileSync(watcher, "utf8"), directGet: true }); }
+  catch (error) { channelDenied = isPublishPermissionDenied(error); }
+  check("the broker denies the scoped observer's channel registry read", channelDenied);
+  const watchScope = ["--space", space, "--server", servers, "--creds", watcher];
+  const endpointScope = ["endpoints", ...watchScope];
   const healthyWatch = await run([...endpointScope, "--json"]);
   check("endpoints reads a healthy watch as complete", healthyWatch.status === 0 && healthyWatch.envelope?.completeness === "complete" && !!rowsOf(healthyWatch).alice, {
     exit: healthyWatch.status, code: healthyWatch.envelope?.error?.code,
   });
+  const whoWatch = await run(["who", ...watchScope, "--json"]);
+  check("who returns the authorized roster without channel registry access", whoWatch.status === 0 &&
+    whoWatch.envelope?.outcome === "ok" && whoWatch.envelope.completeness === "complete" && whoWatch.envelope.result?.view === "current" && !!rowsOf(whoWatch).alice,
+    { exit: whoWatch.status, code: whoWatch.envelope?.error?.code, hasAlice: !!rowsOf(whoWatch).alice });
   for (const [fault, code] of [["unpopulated", "ROSTER_INCOMPLETE"], ["stale", "ROSTER_STALE"], ["error", "ROSTER_ERROR"]] as const) {
     const trace = join(home, `endpoints-${fault}.json`);
     const read = await run([...endpointScope, "--json"], { SMOKE_WATCH_ENDPOINT: "endpoints", SMOKE_WHO_WATCH_FAULT: fault, SMOKE_WHO_WATCH_TRACE: trace }, faultPreload);
@@ -362,6 +376,11 @@ try {
   writeFileSync(probe, await mintCreds(auth, newIdentity(), "probe"), { mode: 0o600 });
   const denied = await run(["who", "--json", "--creds", probe, "--space", space, "--server", servers]);
   check("a credential that may not read presence is a PERMISSION_DENIED refusal, exit 2, not an empty roster", denied.status === 2 && denied.envelope?.outcome === "refused" && denied.envelope.error?.code === "PERMISSION_DENIED" && denied.envelope.result === null, shown(denied));
+  const endpointsDenied = await run(["endpoints", "--json", "--creds", probe, "--space", space, "--server", servers]);
+  const endpointRefusal = endpointsDenied.envelope?.error;
+  check("endpoints still refuses a denied presence read and asks only for presence access", endpointsDenied.status === 2 && endpointRefusal?.code === "PERMISSION_DENIED" &&
+    endpointRefusal.remedy?.includes("read the presence bucket") && endpointsDenied.envelope?.result === null,
+    { exit: endpointsDenied.status, code: endpointRefusal?.code });
 
   // ── a --creds credential that may read the roster, with the manager still on it ──────────────────
   const reader = join(home, "reader.creds");
