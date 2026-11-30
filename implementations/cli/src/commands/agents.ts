@@ -1147,7 +1147,11 @@ export function throwScatterFailure(
   command: "ps" | "slots",
   v: FlagValues<typeof psFlags>,
 ): never {
-  if (scatter.preSubmitRefusal) throw readFailure(scatter, target);
+  if (scatter.preSubmitRefusal) {
+    if (scatter.code === "failed-precondition" && scatter.targetRefusal === "TARGET_UNAVAILABLE")
+      recordTelemetryError("the Manager registry read timed out");
+    throw readFailure(scatter, target);
+  }
   // An empty manager registry on this root's own controller stack, whose manager does not run, is
   // a known boundary with a remedy; the registry's own failure stays the cause. So is a registry
   // that still lists that manager after its process died: no manager answered the read. While an
