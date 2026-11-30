@@ -294,11 +294,16 @@ as a command does, and reads `started` once Jcode acknowledges the send. Jcode r
 first ends it `refused` with Jcode's reason. A send Jcode does not acknowledge within 10 seconds
 ends `unknown`, because the turn may still run.
 
-`usage` reports the context Jcode's last provider call used, against the context budget Jcode
-reported with that call. The count follows Jcode's own context meter: the input alone where the
-provider counts cache reads inside it, as OpenAI does, and the input plus cache reads and writes
-where the provider reports them apart, as Anthropic does. A Jcode that reports no budget, such as
-0.99.0, answers with no context. Jcode reports no cost.
+`usage` reports the context Jcode's last provider call used, against the size of the model's
+context. The count follows Jcode's own context meter: the input alone where the provider counts
+cache reads inside it, as OpenAI does, and the input plus cache reads and writes where the provider
+reports them apart, as Anthropic does. The size is the context budget Jcode sends with each call,
+and a Jcode that sends none, such as 0.99.0, has its size read from the context window Jcode's
+`info` runtime command reports for the session's model, the window Jcode's own context meter uses.
+Jcode answers `info` only while no turn runs, so the seat reads it when the session starts a model
+it has no window for and again at each turn's end until it has one. Until Jcode has reported a call
+and a size, and on a Jcode bridge without the `runtime_commands` capability that sends no budget,
+`usage` answers with no context. Jcode reports no cost.
 
 ## Model selection
 
@@ -417,7 +422,9 @@ A switch applies from the next turn. Jcode holds a switch asked for during a tur
 ends, and answers only then, which can be after the SDK's request timeout. So a switch while a turn
 runs, or while the host is starting one, is refused as `failed-precondition`, and the owner asks
 again when the turn ends. A switch before the session exists or while the host replaces its Jcode
-connection is refused the same way. The switch belongs to the session, so turns typed in the
+connection is refused the same way. While Jcode has not answered a switch, the host starts no turn,
+and a second switch is refused. Messages that arrive meanwhile go in the turn after Jcode answers.
+The switch belongs to the session, so turns typed in the
 attached TUI run on it too. Jcode saves it with the session and leaves the operator's own Jcode
 defaults as they were. When the Manager starts the seat again, it launches Jcode on the switched
 model and variant.

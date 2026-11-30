@@ -89,6 +89,25 @@ const REGULAR = [...MINIMAL, "account", "subcommand", "flags", "errorCode", "err
 const INSTALL = [...COMMON, "account", "osRelease", "packageManager", "installMethod", "connectors", "extensions", "runtimes", "meshes", "hostedMesh", "uptimeDays"];
 
 {
+  const s = sandbox(), marker = "fixture-private-subcommand", word = `unlisted-wrong"${marker}`;
+  for (const [label, command, parent, json] of [
+    ["text", "space", [], false], ["JSON", "space", [], true], ["nested", "endpoint", ["work"], false],
+  ] as const) {
+    const r = await s.run([command, ...parent, word, ...(json ? ["--json"] : [])]);
+    const events = r.sent.filter(row => row.event === "command");
+    const [event] = events;
+    const error = r.envelope?.error as Body | undefined;
+    const local = json ? r.stderr === "" && error?.code === "USAGE_INVALID" && typeof error.message === "string" && error.message.includes(word)
+      : r.stdout === "" && r.stderr.includes(word);
+    const sentMarker = JSON.stringify(r.sent).includes(marker);
+    check(`an unknown subcommand keeps the refused word local (${label})`, r.status === 1 && local && !sentMarker && events.length === 1 &&
+      event?.command === command && event.subcommand === (parent[0] ?? null) && event.outcome === "refused" && event.exitCode === 1 &&
+      event.errorCode === "USAGE_INVALID" && event.errorMessage === "unknown subcommand" && event.errorStack === null,
+      { status: r.status, local, sentMarker, events: events.length });
+  }
+}
+
+{
   const s = sandbox(), file = "fixture-private-workflow.cotal.js";
   writeFileSync(join(s.project, file), "const = ;");
   const r = await s.run(["run", "validate", file, "--json"]), event = r.sent.find(row => row.event === "command");
@@ -174,6 +193,27 @@ if (process.platform !== "win32") {
     event?.outcome === "refused" && event.errorCode === "SCHEMA_INVALID" &&
     event.errorMessage === "the mesh registry could not be read during the Manager continuity check" &&
     event.errorStack === null && !JSON.stringify(r.sent).includes(name), shown(r));
+}
+
+for (const denied of [false, true]) {
+  if (denied && (process.platform === "win32" || process.getuid?.() === 0)) continue;
+  const s = sandbox(), marker = "fixture-self-inventory", config = join(s.home, `config ${marker}`);
+  const dir = join(config, "cotal", "extensions"), file = join(dir, "extensions.json"), runtime = join(s.home, "runtime");
+  const bytes = denied ? '{"extensions":[]}' : "{ not valid json";
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  mkdirSync(runtime, { mode: 0o700 });
+  writeFileSync(file, bytes, { mode: 0o600 });
+  if (denied) chmodSync(file, 0);
+  const r = await s.run(["update", "--self"], { XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: runtime, npm_config_offline: "true" });
+  const mode = lstatSync(file).mode & 0o777;
+  if (denied) chmodSync(file, 0o600);
+  const event = r.sent.find(row => row.event === "command" && row.command === "update");
+  check(`self-update classifies an ${denied ? "unreadable" : "invalid"} extensions inventory without sending its details`,
+    r.status === 1 && r.stderr.includes(file) && r.stderr.includes(denied ? "restore this account's read access" : "cotal ext seed --repair") &&
+    (!denied || mode === 0) && readFileSync(file, "utf8") === bytes && event?.outcome === "refused" && event.exitCode === 1 &&
+    event.errorCode === (denied ? "PERMISSION_DENIED" : "SCHEMA_INVALID") &&
+    event.errorMessage === (denied ? null : "the extensions inventory could not be validated before self-update") &&
+    event.errorStack === null && !JSON.stringify(r.sent).includes(marker) && !JSON.stringify(r.sent).includes(bytes), shown(r));
 }
 
 // ---- regular: the first command of the day sends the install event, then its own ----
@@ -450,7 +490,8 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   const usage = await s.run(["ext", "frobnicate"]);
   await settled();
   check("a usage refusal is an event too: refused, USAGE_INVALID, exit 1", usage.status === 1 && usage.sent.length === 1 && usage.sent[0]?.outcome === "refused" && usage.sent[0]?.errorCode === "USAGE_INVALID" && usage.sent[0]?.subcommand === null, { ...shown(usage), sent: usage.sent });
-  check("…whose message masks the unknown word the user typed", typeof usage.sent[0]?.errorMessage === "string" && !(usage.sent[0]!.errorMessage as string).includes("frobnicate") && (usage.sent[0]!.errorMessage as string).includes("<value>"), usage.sent[0]?.errorMessage);
+  check("the refusal shows the unknown word locally and sends only a fixed category", usage.stderr.includes('no subcommand "frobnicate"') &&
+    usage.sent[0]?.errorMessage === "unknown subcommand" && usage.sent[0]?.errorStack === null && !JSON.stringify(usage.sent).includes("frobnicate"));
   for (const path of [[], ["ext"]]) {
     const help = await s.run(["help", ...path, "frobnicate"]);
     await settled();
@@ -693,6 +734,14 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   const failure = new CommandFailure("failed", "OPERATION_FAILED", message, { native: { code: "failed" } });
   const text = telemetryErrorText("spawn", failure);
   check("native spawn messages and stacks stay local", text.message === null && text.stack === null && failure.message === message);
+  const guardMessage = "the launch precondition refused /fixture/home private-launch-marker";
+  const guard = new CommandFailure("refused", "LIFECYCLE_BLOCKED", guardMessage, { native: { code: "failed-precondition", outcome: "not-executed" } });
+  const refused = telemetryErrorText("spawn", guard);
+  check("spawn reports a confirmed pre-execution refusal without native launch details",
+    guard.message === guardMessage && refused.message === "the manager refused the launch before execution" && refused.stack === null);
+  const unproven = new CommandFailure("refused", "LIFECYCLE_BLOCKED", guardMessage, { native: { code: "failed-precondition" } });
+  const generic = telemetryErrorText("spawn", unproven);
+  check("spawn does not report pre-execution without that native outcome", generic.message === null && generic.stack === null);
   const usage = telemetryErrorText("spawn", new CommandFailure("refused", "USAGE_INVALID", "expected a flag"));
   check("local spawn usage errors still carry masked diagnostics", usage.message === "expected a flag" && typeof usage.stack === "string");
 }
@@ -725,19 +774,19 @@ if (process.platform === "linux") {
     const deadline = Date.now() + 15_000;
     while (!existsSync(join(runtime, "cotal", "daemon.sock")) && daemon.exitCode === null && Date.now() < deadline) await wait(25);
     const space = "private-telemetry-space";
-    for (const subcommand of ["status", "service-status"]) {
+    for (const subcommand of ["status", "service-status", "service-connect"]) {
       const r = await s.run(["daemon", subcommand, "--space", space, "--json"], env);
-      const error = r.envelope?.error as { code?: string; message?: string; cause?: { code?: string } } | undefined;
+      const error = r.envelope?.error as { code?: string; message?: string; remedy?: string; cause?: { code?: string } } | undefined;
       const events = r.sent.filter(body => body.event === "command");
-      const event = events[0];
-      const diagnostic = subcommand === "status"
-        ? error?.message?.includes(space) === true && event?.errorMessage === null && event.errorStack === null && !JSON.stringify(events).includes(space)
-        : error?.message === `Space ${space} is not registered on this machine.`
-          && event?.errorMessage === error.message && typeof event.errorStack === "string";
-      check(`daemon ${subcommand} sends only its intended NOT_REGISTERED diagnostics`, r.status === 2
+      const [event] = events;
+      const local = (subcommand === "status" ? error?.message?.includes(space) === true : error?.message === `Space ${space} is not registered on this machine.`)
+        && typeof error?.remedy === "string";
+      const sentSpace = JSON.stringify(r.sent).includes(space);
+      check(`daemon ${subcommand} keeps the unregistered space local`, r.status === 2 && r.stderr === "" && local
         && error?.code === "TARGET_NOT_FOUND" && error.cause?.code === "NOT_REGISTERED"
         && events.length === 1 && event?.command === "daemon" && event.subcommand === subcommand
-        && event.errorCode === "TARGET_NOT_FOUND" && diagnostic, { ...shown(r), event });
+        && event.outcome === "refused" && event.exitCode === 2 && event.errorCode === "TARGET_NOT_FOUND"
+        && event.errorMessage === null && event.errorStack === null && !sentSpace, { status: r.status, local, sentSpace, events: events.length });
     }
   } finally {
     await killAndAwaitExit(daemon);

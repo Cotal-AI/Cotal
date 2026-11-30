@@ -35,7 +35,7 @@ if (!existsSync(BIN)) {
 
 type Envelope = {
   outcome?: string;
-  error?: { code: string; message: string; remedy?: string };
+  error?: { code: string; message: string; remedy?: string; cause?: { code?: string; outcome?: string; detail?: { actionSubmitted?: boolean } } };
   target?: { services?: { definition: string; instanceId: string }[]; recordedState?: string; pid?: number | null } | null;
   result?: Record<string, unknown>;
 };
@@ -155,10 +155,10 @@ try {
       pinnedStart.env.error.remedy === `${stop}, then repeat your original startup command from the same folder with the same options`, shown(pinnedStart));
   const intake = await openTelemetryIntake();
   try {
-    const measured = (words: string[]) => new Promise<{ status: unknown; stderr: string }>(resolve => {
+    const measured = (words: string[]) => new Promise<{ status: unknown; stdout: string; stderr: string }>(resolve => {
       const options = { cwd: root, env: { ...env, DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url }, timeout: 120_000 };
       assertSmokeSandboxDown(anchor, words, options);
-      execFile(process.execPath, [BIN, ...words], options, (error, _stdout, stderr) => resolve({ status: error?.code ?? 0, stderr }));
+      execFile(process.execPath, [BIN, ...words], options, (error, stdout, stderr) => resolve({ status: error?.code ?? 0, stdout, stderr }));
     });
     const foreground = await measured(["up", "--foreground", "--server", server]);
     check("a blocked foreground start keeps its service stop and retries the original invocation",
@@ -171,6 +171,25 @@ try {
     const sent = intake.received.filter(body => body.command === "stop");
     check("stopping an absent agent names the answering Manager only locally", !!answered && miss.status === 2 && miss.stderr.includes(answered) && miss.stderr.includes(absent)
       && sent.length === 1 && sent[0]?.errorCode === "TARGET_NOT_FOUND" && sent[0].errorMessage === null && sent[0].errorStack === null && ![answered, absent].some(value => JSON.stringify(sent).includes(value)));
+
+    if (answered === undefined) throw new Error("fixture manager did not answer the roster read");
+    const marker = "fixture-stop-private";
+    for (const [name, code, native] of [[absent, "TARGET_NOT_FOUND", "not-found"], [`absent"${marker}`, "TARGET_UNAVAILABLE", "unavailable"]] as const) {
+      const before = intake.received.length;
+      const pinned = await measured(["stop", name, "--space", space, "--on", answered, "--json"]);
+      const error = (JSON.parse(pinned.stdout) as Envelope).error;
+      check(`pinned stop ${code} preserves the local diagnostic and proves no stop was sent`,
+        pinned.status === 2 && error?.code === code && error.message.includes(name)
+        && error.cause?.code === native && error.cause?.detail?.actionSubmitted === false
+        && error.remedy?.includes(`ps --on ${answered}`) === true);
+      const diagnostics = intake.received.slice(before).filter(body => body.event === "command" && body.command === "stop");
+      const diagnostic = diagnostics[0];
+      const privateTextSeen = [absent, marker, answered].some(value => JSON.stringify(diagnostic ?? {}).includes(value));
+      check(`stop ${code} lookup telemetry keeps the code and omits private details`, diagnostics.length === 1
+        && diagnostic?.errorCode === code && diagnostic?.outcome === "refused"
+        && diagnostic?.errorMessage === "the stop target could not be resolved before submission"
+        && diagnostic?.errorStack === null && !privateTextSeen, { privateTextSeen });
+    }
   } finally { intake.server.close(); }
   const brokerOnly = cotal("up", "--no-manager", "--json");
   const retry = /then run `([^`]+)` again$/.exec(brokerOnly.env?.error?.remedy ?? "")?.[1];

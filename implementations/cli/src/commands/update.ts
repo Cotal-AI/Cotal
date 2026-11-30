@@ -30,6 +30,7 @@ import {
   setUpdateSetting, bindExtensionPeers, claimGlobalNpmUpdateLock,
   logicalExecutionEntry,
   loadExtensionsManifest,
+  CorruptExtensionsManifestError,
   provenance,
   SEEDED_EXTENSIONS,
   type InstalledExtension,
@@ -392,6 +393,9 @@ async function updateInstallation(args: ParsedArgs, rt: UpdateRuntime): Promise<
       if (error instanceof UnreadableConnectorSelection) connectorSelection = error;
       else {
         rt.err(c.red(`✗ ${refusal(error)}`));
+        if (isCommandFailure(error)) recordOperationContext({ reportedFailure: { outcome: error.outcome, code: error.code } });
+        else if (error instanceof CorruptExtensionsManifestError)
+          recordTelemetryFailure("refused", "SCHEMA_INVALID", "the extensions inventory could not be validated before self-update");
         process.exitCode = 1;
         return;
       }

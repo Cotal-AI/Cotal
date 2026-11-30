@@ -105,6 +105,9 @@ cotal run amend run-3f2a90c41b7e0d5a6c884e19b02df4a1 "/checkpoint:approve#0" --v
 cotal run check run-3f2a90c41b7e0d5a6c884e19b02df4a1 build-v2.cotal.js   # check an edited program against the journal
 ```
 
+If `run show` has an invalid Manager pin and a missing or invalid run ID, correct the pin first.
+The suggested roster lookup keeps the selected space and broker when they can be displayed safely.
+
 Both `answer` and `amend` take JSON in `--value`. Plain text needs the double quotes of a JSON string,
 for example `"yes"`. If the value is refused as invalid JSON, correct only that value and keep the
 other arguments. The CLI sends nothing on this refusal.
@@ -142,6 +145,9 @@ drive settles, `--by <who>` names the answerer, and `cotal run resume <runId> --
 <program>` is how a run with no recorded program is continued. A local resume refuses completed or
 failed runs without running their programs again or changing their journals. When a local drive
 records a failure, its suggested journal read keeps the run's space and any explicit endpoint and broker.
+Local `start` and `resume` print text only. If either refuses `--json` or `--plain`, remove the
+output flag and keep the rest of the original command.
+
 On a static mesh the
 local drive mints the run's own credential from the folder's trust material, so it runs from the
 mesh's project folder. A local start also names the run's channel ceiling itself:
