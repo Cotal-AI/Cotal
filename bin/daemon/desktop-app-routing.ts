@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Socket } from "node:net";
 import { CommandFailure, isCommandFailure } from "@cotal-ai/workspace";
-import { agentApps, agentAppRequest, type AgentAppRequest, type AgentAppResult, type AppManagement, type ServiceAppResult } from "./desktop-agent-apps.js";
+import { agentApps, agentAppRequest, type AgentAppRequest, type AgentAppResult, type AppManagement, type ServiceAppResult, type TypedAppInstall } from "./desktop-agent-apps.js";
 import { ClosedPeerRefusal, EmptyLifetimeRefusal, openVerified, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, EndpointRefusal, ensureStateDir, MAX_LINE_BYTES } from "./endpoint.js";
 import { installationOwner, installedDaemonIdentity, installedDaemonActivity, nativeDaemonPresence, preflightInstalledDaemon } from "./install.js";
@@ -183,7 +183,7 @@ async function listApps(target: Target, req: Extract<AgentAppRequest, { op: "age
   return { ...publicResult(result), serviceRefresh: pickupResult(result) };
 }
 
-async function installApp(target: Target, req: Extract<AgentAppRequest, { op: "agent-app-install" }>, progress: Progress): Promise<AgentAppResult> {
+async function installApp(target: Target, req: Extract<AgentAppRequest, { op: "agent-app-install" }>, progress: Progress, typed?: TypedAppInstall): Promise<AgentAppResult> {
   // The bridge holds mutation admission from installation through the readiness observation.
   return withAppMutation(target.paths, async () => {
     const selected = await route(target);
@@ -191,7 +191,7 @@ async function installApp(target: Target, req: Extract<AgentAppRequest, { op: "a
       await exchange(selected.socket, { op: "agent-apps" }, target.version, () => {});
       assertGeneration(target, selected.generation);
     } else if (selected.management !== "local") throw new AppOwnerRefusal(selected.management, selected.serviceOwner);
-    const result = publicResult(await agentAppRequest(req, selected.management, progress));
+    const result = publicResult(await agentAppRequest(req, selected.management, progress, typed));
     try {
       const current = selected.management === "service" ? selected.generation : await startedService(target);
       if (!current) return result;
@@ -202,6 +202,22 @@ async function installApp(target: Target, req: Extract<AgentAppRequest, { op: "a
         ...(error instanceof AppOwnerRefusal && error.serviceOwner ? { serviceOwner: error.serviceOwner } : {}) };
     }
   });
+}
+
+/** Retained Desktop sessions use the same ownership checks and exclusion as the legacy bridge. */
+export function desktopAgentAppHost(target: Target) {
+  return {
+    async list() {
+      const result = await desktopAppRequest(target, { op: "agent-apps" }, () => {});
+      if (!("apps" in result)) throw new Error("Cotal could not read agent apps.");
+      return result;
+    },
+    async install(app: string, stage: TypedAppInstall["stage"], signal: AbortSignal) {
+      const result = await installApp(target, { op: "agent-app-install", name: app }, () => {}, { stage, signal });
+      if (!("app" in result)) throw new Error("Cotal could not confirm the installation.");
+      return result;
+    },
+  };
 }
 
 async function startedService(target: Target): Promise<Generation | undefined> {

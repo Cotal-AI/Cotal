@@ -18,6 +18,9 @@ import { daemonPaths } from "../daemon/endpoint.js";
 import { generationOf, holdLifetime } from "../daemon/lifetime.js";
 import { withAppMutation } from "../daemon/agent-app-admission.js";
 import { daemonAppApproval } from "../daemon/desktop-agent-apps.js";
+import type { AgentAppReply } from "../daemon/agent-app-request.js";
+import type { AgentAppSessionRequest } from "../daemon/agent-app-session-request.js";
+import { createInterface } from "node:readline";
 import { queryDaemon } from "../daemon/client.js";
 
 if (process.platform === "win32") skipSuite("daemon-desktop-agent-apps: the recording curl and login-shell PATH are POSIX; Windows runs the real installers in the setup proof");
@@ -93,6 +96,58 @@ function request(target: Isolated, body: Record<string, unknown>, timeoutMs = 12
 const resultOf = (frames: Frame[]) => frames.at(-1)!;
 const appsOf = (frames: Frame[]) => (resultOf(frames).result!.apps as App[]);
 const progressOf = (frames: Frame[], name: string) => frames.filter(frame => frame.event === "agent-app-progress" && frame.name === name).map(frame => frame.line!);
+
+async function retainedSessionCells() {
+  const target = isolated("retained-session");
+  const sentinel = "private_vendor_fixture_value_native_session";
+  installer(target, "claude.ai", "claude", claudeStub, 0, `printf '%s\n' '${sentinel}' >&2`);
+  const child = spawn(node, [cli, "daemon", "desktop-agent-app-session"], { env: target.env, cwd: target.dir, stdio: ["pipe", "pipe", "pipe"] });
+  let stderr = "";
+  child.stderr.on("data", bytes => { stderr += String(bytes); });
+  const closed = once(child, "close");
+  const timer = setTimeout(() => child.kill("SIGKILL"), 35_000);
+  const reader = createInterface({ input: child.stdout });
+  const lines = reader[Symbol.asyncIterator]();
+  let seq = 0;
+  const send = async (request: AgentAppSessionRequest): Promise<AgentAppReply> => {
+    const id = String(++seq);
+    child.stdin.write(`${JSON.stringify({ v: 1, id, request })}\n`);
+    const line = await lines.next();
+    assert.ok(!line.done, `retained CLI did not reply: ${stderr}`);
+    assert.ok(!line.value.includes(sentinel), "maker output does not enter the retained pipe");
+    const frame = JSON.parse(line.value);
+    assert.equal(frame.v, 1);
+    assert.equal(frame.id, id);
+    assert.equal(frame.ok, true);
+    return frame.result;
+  };
+  try {
+    const list = await send({ op: "list" });
+    assert.equal(list.kind, "list");
+    const claude = list.apps.find(app => app.name === "claude");
+    check(claude?.state === "missing" && claude.update.state === "unknown" && claude.nextAction === "install", "retained list exposes typed app state");
+    for (const op of ["update", "remove", "sign-out", "switch"] as const) {
+      const refusal = await send({ op, app: "claude" });
+      check(refusal.kind === "refusal" && refusal.reason.code === (op === "switch" ? "local-sign-in-required" : "unsupported"), `${op} gives a typed safe refusal`);
+    }
+    const started = await send({ op: "install", app: "claude" });
+    assert.equal(started.kind, "operation");
+    check(started.state === "running", "install returns a live operation handle");
+    const finished = await waitFor(async () => {
+      const reply = await send({ op: "operation", operationId: started.operationId });
+      assert.equal(reply.kind, "operation");
+      return reply.state !== "running" ? reply : undefined;
+    }, "retained installation");
+    check(finished.state === "succeeded" && finished.app.state === "signed-out", "fixture installed without automatic sign-in");
+    check(finished.events.map(event => event.stage).join(",") === "started,downloading,verifying,finished", "retained replies carry ordered host progress");
+    check(!stderr.includes(sentinel), "maker output does not enter CLI stderr");
+  } finally {
+    child.stdin.end();
+    await closed;
+    clearTimeout(timer);
+    reader.close();
+  }
+}
 
 async function waitFor<T>(read: () => T | Promise<T>, what: string, signal?: AbortSignal): Promise<NonNullable<T>> {
   const deadline = Date.now() + 15_000;
@@ -369,6 +424,7 @@ async function foreignOwnerCells() {
 }
 
 const focused = new Map([
+  ["--retained-session", retainedSessionCells],
   ["--owned-install", ownedInstall], ["--deferred-pickup", oldPickupDoesNotRestart],
   ["--startup-during-install", startupDuringInstall], ["--bridge-crash", bridgeDeathDuringInstall],
   ["--operation-boundary", () => operationBoundaryCells()],

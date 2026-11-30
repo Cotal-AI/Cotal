@@ -72,7 +72,8 @@ interface Ran { readonly code: number | null; readonly timedOut: boolean; readon
 
 /** Run a child without forwarding its output. Capture bounded stdout only for a known probe.
  * On POSIX it leads its own session, with no /dev/tty, so the time limit can stop its group. */
-function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessEnv; timeoutMs: number; capture?: boolean; input?: NodeJS.ReadableStream; verbatim?: boolean }): Promise<Ran> {
+function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessEnv; timeoutMs: number; capture?: boolean; input?: NodeJS.ReadableStream; verbatim?: boolean; signal?: AbortSignal }): Promise<Ran> {
+  opts.signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
     const posixGroup = process.platform !== "win32";
     const child = spawn(file, args, { env: opts.env, stdio: [opts.input ? "pipe" : "ignore", "pipe", "pipe"], detached: posixGroup, windowsHide: true, windowsVerbatimArguments: opts.verbatim === true });
@@ -92,6 +93,7 @@ function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessE
         else child.kill("SIGKILL");
       } catch { /* already ended */ }
     };
+    opts.signal?.addEventListener("abort", kill, { once: true });
     const timer = setTimeout(() => { timedOut = true; kill(); }, opts.timeoutMs);
     // The app waits on this bridge. When the app is gone, nothing waits on the installer or sign-in
     // either, so it stops instead of outliving the app.
@@ -100,6 +102,7 @@ function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessE
     const finish = (code: number | null, error?: Error) => {
       if (finished) return;
       finished = true;
+      opts.signal?.removeEventListener("abort", kill);
       clearTimeout(timer); clearInterval(watch); clearTimeout(drain);
       if (child.stdin && opts.input) opts.input.unpipe(child.stdin);
       child.stdin?.destroy(); child.stdout?.destroy(); child.stderr?.destroy();
@@ -239,7 +242,8 @@ export function serviceAgentAppBinDirs(os: "darwin" | "linux", home = userHome()
  *  that checks the PATH it runs with does not stop to ask about it with no terminal. One that reads
  *  the stored user PATH (Codex on Windows) still adds its folder there itself.
  *  curl and the shell are still found on the account's own PATH. */
-async function runInstaller(installer: HarnessInstaller, path: string): Promise<Ran> {
+async function runInstaller(installer: HarnessInstaller, path: string, signal?: AbortSignal): Promise<Ran> {
+  signal?.throwIfAborted();
   const env = { ...process.env, PATH: path, ...installer.env };
   const dir = folder(installer.binDir);
   const installerEnv = { ...env, PATH: process.platform === "win32" ? `${path.replace(/;+$/, "")};${dir}` : `${dir}:${path}` };
@@ -249,7 +253,7 @@ async function runInstaller(installer: HarnessInstaller, path: string): Promise<
     if (!root) throw new CommandFailure("refused", "UNSUPPORTED", "the Windows system directory is unavailable; no installer was run");
     const powershell = win32.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
     const command = `try { irm '${installer.script}' | iex } catch { exit 1 }`;
-    return await run(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], { env: installerEnv, timeoutMs });
+    return await run(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], { env: installerEnv, timeoutMs, signal });
   }
   const curl = resolveOnPath("curl", env);
   const shell = resolveOnPath(installer.shell ?? "sh", env);
@@ -257,10 +261,20 @@ async function runInstaller(installer: HarnessInstaller, path: string): Promise<
   const download = spawn(curl, ["-fsSL", "--proto", "=https", "--tlsv1.2", installer.script], { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
   download.stderr.resume();
   const downloaded = new Promise<number | null>(resolve => { download.once("error", () => resolve(-1)); download.once("close", resolve); });
-  const ran = await run(shell, [], { env: installerEnv, timeoutMs, input: download.stdout });
-  const code = await downloaded;
-  if (code !== 0) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "The installer could not be downloaded. Check your connection and try again.");
-  return ran;
+  const stopDownload = () => { download.kill("SIGKILL"); };
+  signal?.addEventListener("abort", stopDownload, { once: true });
+  try {
+    const ran = await run(shell, [], { env: installerEnv, timeoutMs, input: download.stdout, signal });
+    if (ran.timedOut) stopDownload();
+    const code = await downloaded;
+    signal?.throwIfAborted();
+    if (!ran.timedOut && code !== 0) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "The installer could not be downloaded. Check your connection and try again.");
+    return ran;
+  } finally {
+    stopDownload();
+    await downloaded;
+    signal?.removeEventListener("abort", stopDownload);
+  }
 }
 
 /** The startup files the account's login shell reads, for the shells whose PATH grammar is known.
@@ -325,20 +339,31 @@ async function addToAccountPath(dir: string): Promise<string> {
 }
 
 /** Install one application with its maker's installer, then make sure this account's PATH finds it. */
-async function installAgentApp(app: Declared, progress: Emit) {
+export interface TypedAppInstall {
+  readonly signal: AbortSignal;
+  readonly stage: (stage: "downloading" | "verifying") => void;
+}
+
+async function installAgentApp(app: Declared, progress: Emit, typed?: TypedAppInstall) {
   const { name } = app;
   const installer = system ? app.install?.installers[system] : undefined;
   if (!app.install || !installer) throw new CommandFailure("refused", "UNSUPPORTED", `${app.install?.title ?? name} has no installer for this operating system`);
   const before = await accountPath();
+  typed?.signal.throwIfAborted();
+  if (typed && app.requires.every(command => resolveOnPath(command, { ...process.env, PATH: before })))
+    throw new CommandFailure("refused", "CONFLICT", "The application is already installed. Choose Check again.");
   const missingNeeds = installer.needs?.filter(command => !resolveOnPath(command, { ...process.env, PATH: before })) ?? [];
   if (missingNeeds.length) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the ${app.install.title} installer needs ${missingNeeds.join(" and ")} on PATH`, { native: { code: "INSTALLER_NEEDS", detail: missingNeeds.join(",") } });
   // Name what is downloaded: Hermes runs through uv, so its installer is uv's.
   const installs = app.requires.every(command => command === app.name) ? app.install.title : new Intl.ListFormat("en", { type: "conjunction" }).format(app.requires);
   progress(`Downloading the ${installs} installer from ${new URL(installer.script).hostname}`);
-  const ran = await runInstaller(installer, before);
+  typed?.stage("downloading");
+  const ran = await runInstaller(installer, before, typed?.signal);
+  typed?.signal.throwIfAborted();
   if (ran.timedOut) throw new CommandFailure("failed", "OPERATION_FAILED", `the ${app.install.title} installer did not finish within 15 minutes and was stopped`, { native: { code: "INSTALLER_FAILED" } });
   if (ran.code !== 0) throw new CommandFailure("failed", "OPERATION_FAILED", `the ${app.install.title} installer stopped with exit code ${ran.code}`, { native: { code: "INSTALLER_FAILED" } });
   progress("Checking the installed application.");
+  typed?.stage("verifying");
   let path = await accountPath();
   let pathAdded: string | undefined;
   const unresolved = () => app.requires.filter(command => !resolveOnPath(command, { ...process.env, PATH: path }));
@@ -407,13 +432,13 @@ export function daemonAppApproval(name: string, line: string): string | undefine
 }
 
 /** One host operation core. The service observes its Manager children separately. */
-export async function agentAppRequest(req: AgentAppRequest, management: "service" | "local", progress: Emit): Promise<ServiceAppResult> {
+export async function agentAppRequest(req: AgentAppRequest, management: "service" | "local", progress: Emit, typed?: TypedAppInstall): Promise<ServiceAppResult> {
   if (req.op === "agent-apps") {
     return { apps: await agentApps(), management, ...(management === "service" ? { serviceAppPickup: true } : {}) };
   }
   if (req.op === "agent-app-sign-in") return { app: await signInAgentApp(req.name, progress) };
   try {
-    return await installAgentApp(declared(req.name), progress);
+    return await installAgentApp(declared(req.name), progress, typed);
   } catch (error) {
     if (management === "local") throw error;
     throw new CommandFailure("failed", "OPERATION_FAILED", "The agent app operation could not finish.");

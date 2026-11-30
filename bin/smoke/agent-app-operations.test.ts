@@ -146,7 +146,9 @@ test("each native pipe has its own requester and disconnects it on EOF or lost o
   let replies = "";
   output.on("data", bytes => { replies += String(bytes); });
   const session = runNativeAgentAppSession(input, output, host);
-  input.end('{"v":1,"id":"1","request":"read"}\n{"v":1,"id":"2","request":"fail"}\n{"v":1,"id":"3","request":"read","session":"forged"}\n');
+  input.write('{"v":1,"id":"1","request":"read"}\n{"v":1,"id":"2","request":"fail"}\n{"v":1,"id":"3","request":"read","session":"forged"}\n');
+  await tick();
+  input.end();
   await session;
   assert.deepEqual(replies.trim().split("\n").map(line => JSON.parse(line)), [
     { v: 1, id: "1", ok: true, result: { state: "checked" } },
@@ -163,6 +165,30 @@ test("each native pipe has its own requester and disconnects it on EOF or lost o
   assert.equal(nextInput.destroyed, true);
   assert.notDeepEqual(closed[0], closed[1]);
   assert.equal(closed.length, 2);
+});
+
+test("EOF cancels a native request before it can return a reply", async () => {
+  const input = new PassThrough(), output = new PassThrough();
+  let called!: () => void;
+  const entered = new Promise<void>(resolve => { called = resolve; });
+  let disconnected = 0;
+  let replies = "";
+  output.on("data", chunk => { replies += String(chunk); });
+  const session = runNativeAgentAppSession(input, output, {
+    decode: decodeAgentAppSessionRequest,
+    request: async (_req, _scope, signal) => {
+      called();
+      await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+      return { kind: "fixture" };
+    },
+    disconnect: () => { disconnected++; },
+  });
+  input.write('{"v":1,"id":"1","request":{"op":"list"}}\n');
+  await entered;
+  input.end();
+  await session;
+  assert.equal(disconnected, 1);
+  assert.equal(replies, "");
 });
 
 test("native app requests name one command and never supply a caller, path or redirect", () => {

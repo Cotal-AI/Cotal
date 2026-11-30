@@ -340,6 +340,7 @@ pub fn run() {
             if !args.iter().any(|arg| arg == "--background") { show(app); }
         }))
         .manage(RequestSlots(Arc::new(Semaphore::new(4))))
+        .manage(crate::agent_app_session::AgentAppSession::default())
         .manage(PaintState(std::sync::Mutex::new(FirstPaint::default())))
         .manage(ActiveWatch(std::sync::Mutex::new(None)))
         .manage(crate::app_activity::Activity::default())
@@ -349,6 +350,7 @@ pub fn run() {
         .plugin(autostart.build())
         .invoke_handler(tauri::generate_handler![
             daemon_request,
+            crate::agent_app_session::agent_app_request,
             open_browser,
             set_connection_state,
             first_paint,

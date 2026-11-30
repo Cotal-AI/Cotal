@@ -70,7 +70,8 @@ impl Session {
             }
             Err(UNCONFIRMED)
         };
-        tokio::time::timeout(Duration::from_secs(55), receive).await.map_err(|_| UNCONFIRMED)?.map_err(str::to_owned)
+        // A fresh list may include a verified service read with its own 90-second limit.
+        tokio::time::timeout(Duration::from_secs(95), receive).await.map_err(|_| UNCONFIRMED)?.map_err(str::to_owned)
     }
 }
 

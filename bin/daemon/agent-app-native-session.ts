@@ -38,6 +38,7 @@ export async function runNativeAgentAppSession<Request, Result>(
     host.disconnect(caller);
   };
   const lostOutput = () => { disconnect(); input.destroy(); };
+  input.once("end", disconnect);
   input.once("error", disconnect);
   output.once("close", lostOutput);
   output.once("error", lostOutput);
@@ -61,6 +62,7 @@ export async function runNativeAgentAppSession<Request, Result>(
     // Malformed input closes the pipe. Never print request data, maker diagnostics, or exceptions.
   } finally {
     disconnect();
+    input.off("end", disconnect);
     input.off("error", disconnect);
     output.off("close", lostOutput);
     output.off("error", lostOutput);
