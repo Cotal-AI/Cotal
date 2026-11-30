@@ -207,8 +207,8 @@ async function installApp(target: Target, req: Extract<AgentAppRequest, { op: "a
 /** Retained Desktop sessions use the same ownership checks and exclusion as the legacy bridge. */
 export function desktopAgentAppHost(target: Target) {
   return {
-    async list() {
-      const result = await desktopAppRequest(target, { op: "agent-apps" }, () => {});
+    async list(refresh?: true) {
+      const result = await desktopAppRequest(target, { op: "agent-apps", ...(refresh ? { refresh } : {}) }, () => {});
       if (!("apps" in result)) throw new Error("Cotal could not read agent apps.");
       return result;
     },

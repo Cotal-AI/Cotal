@@ -1,7 +1,7 @@
 const namedOps = ["install", "update", "remove", "sign-in", "sign-out", "switch"] as const;
 export type AgentAppAction = (typeof namedOps)[number];
 export type AgentAppSessionRequest =
-  | { readonly op: "list" }
+  | { readonly op: "list"; readonly refresh?: true }
   | { readonly op: AgentAppAction; readonly app: string }
   | { readonly op: "operation"; readonly operationId: string; readonly after?: number }
   | { readonly op: "cancel"; readonly operationId: string }
@@ -12,7 +12,10 @@ export function decodeAgentAppSessionRequest(input: unknown): AgentAppSessionReq
   if (!input || typeof input !== "object" || Array.isArray(input)) return;
   const value = input as Record<string, unknown>;
   const only = (...fields: string[]) => Object.keys(value).every(key => key === "op" || fields.includes(key));
-  if (value.op === "list") return only() ? { op: "list" } : undefined;
+  if (value.op === "list" && only("refresh")) {
+    if (value.refresh === undefined) return { op: "list" };
+    if (value.refresh === true) return { op: "list", refresh: true };
+  }
   if ((namedOps as readonly unknown[]).includes(value.op)) {
     if (only("app") && typeof value.app === "string" && value.app.length <= 64 && /^[a-z0-9]/.test(value.app) && !/[^a-z0-9_-]/.test(value.app)) return { op: value.op as AgentAppAction, app: value.app };
     return;
