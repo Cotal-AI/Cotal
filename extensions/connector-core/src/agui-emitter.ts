@@ -1173,7 +1173,10 @@ export class AguiEmitter<T> {
       if (bytes > this.payloadLimit) throw new Error("frozen sibling payload exceeds current broker or stream limit");
       if (payload.ackSeq === undefined) {
         const { ack } = await publish({ parts: payload.body, id: payload.id, expectedLastSubjectSeq: payload.E }, o.retry);
-        if (ack.duplicate) throw this.halt("duplicate-ack", "event payload duplicate ack cannot advance the cursor");
+        if (ack.duplicate) throw this.halt(
+          "duplicate-ack", "event payload duplicate ack cannot advance the cursor",
+          JSON.stringify([this.channel, "payload", payload.id]),
+        );
         await this.wal.recordPayloadAck(ack.seq);
         await frontier.advance(ack.seq);
       } else if (frontier.tip < payload.ackSeq) {
@@ -1294,7 +1297,8 @@ export class AguiEmitter<T> {
             `the subject really is back to 0, no command performs the abandonment, so by hand it ` +
             `means removing ${dirname(dirname(this.wal.path))} whole, and removing less than that ` +
             `leaves a mixed state the next start refuses.`,
-          JSON.stringify([this.channel, o.E, (e as Error).message]),
+          // The observed tip can move on every retry of the same frozen expectation.
+          JSON.stringify([this.channel, o.E, (e as { code: number }).code]),
         );
       }
       throw e;

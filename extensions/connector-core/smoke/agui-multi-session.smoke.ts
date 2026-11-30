@@ -529,7 +529,7 @@ try {
       stale.tip === staleView, { was: staleView, now: stale.tip });
   }
 
-  // The broker refuses the same frozen frame until the other emitter advances the subject again.
+  // Another emitter can move the tip repeatedly without changing which frozen frame is refused.
   {
     const actor = `A${randomUUID().replace(/-/g, "").toUpperCase().slice(0, 40)}`;
     const principal = principalKey(OWNER, actor).key;
@@ -549,13 +549,23 @@ try {
     const realNow = performance.now.bind(performance);
     let clockOffset = 0;
     const clock = mock.method(performance, "now", () => realNow() + clockOffset);
-    const holder = new AguiEmitterHolder(async () => AguiEmitter.start({
-      endpoint: ep,
-      wal: await EventWal.open(loc.walPath, { space: SPACE, principal, threadId, subjectMayExist: false }),
-      subjectFrontier: await FileSubjectFrontier.open(loc.subjectPath, { space: SPACE, principal }),
-      source: new JsonlFileSource(sourcePath),
-      map: () => ({ runId: "halt-run", events: [runStarted({ threadId, runId: "halt-run", timestamp: 1 })] }),
-    }), {
+    const tips: number[] = [];
+    let advance: Promise<void> | undefined;
+    const moveTip = async () => {
+      const result = await session(`halt_writer_${tips.length}`, { actor, workspaceRoot: writerRoot });
+      if (result.published !== 1 || result.tip <= (tips.at(-1) ?? 0)) throw new Error(`second writer did not advance: ${JSON.stringify(result)}`);
+      tips.push(result.tip);
+    };
+    const holder = new AguiEmitterHolder(async () => {
+      await advance;
+      return AguiEmitter.start({
+        endpoint: ep,
+        wal: await EventWal.open(loc.walPath, { space: SPACE, principal, threadId, subjectMayExist: false }),
+        subjectFrontier: await FileSubjectFrontier.open(loc.subjectPath, { space: SPACE, principal }),
+        source: new JsonlFileSource(sourcePath),
+        map: () => ({ runId: "halt-run", events: [runStarted({ threadId, runId: "halt-run", timestamp: 1 })] }),
+      });
+    }, {
       sourceEnd: () => new JsonlFileSource(sourcePath).end(),
       retryMs: 100,
       onError: (error, delay) => {
@@ -563,6 +573,10 @@ try {
         delays.push(delay);
         report(error, delay);
         if (refusals.length === 3) clockOffset += 60_000;
+        if (refusals.length < 4) {
+          advance = moveTip();
+          void advance.catch(() => {});
+        }
       },
     });
     async function waitForRefusals(count: number): Promise<void> {
@@ -573,24 +587,20 @@ try {
     try {
       holder.flush(sourcePath);
       await holder.settled();
-      const displaced = await session("halt_writer_one", { actor, workspaceRoot: writerRoot });
-      c("halt log: the second workspace advanced the public tip", displaced.published === 1, displaced);
+      await moveTip();
       appendFileSync(sourcePath, "{}\n");
       holder.flush(sourcePath);
       await waitForRefusals(4);
-      c("halt log: the initial publish and all three retries really halted", refusals.every((e) =>
-        e instanceof AguiEmitterHalted && e.reason === "cas-loss" && e.message.includes(`wrong last sequence: ${displaced.tip}`)), refusals);
-      c("halt log: the same broker refusal doubles from the first attempt", delays.join(",") === "100,200,400,800", delays);
+      await advance;
+      c("halt log: the initial publish and all three retries saw advancing tips", refusals.every((e, i) =>
+        e instanceof AguiEmitterHalted && e.reason === "cas-loss" && e.message.includes(`wrong last sequence: ${tips[i]})`)), { tips, refusals });
+      c("halt log: advancing tips do not reset the retry delay", delays.join(",") === "100,200,400,800", delays);
       c("halt log: one full diagnostic and one short summary for three repeats",
-        log.length === 2 && log[0]?.includes(`wrong last sequence: ${displaced.tip}`) &&
+        log.length === 2 && log[0]?.includes(`wrong last sequence: ${tips[0]})`) &&
         /halt cause unchanged \(3 retries suppressed\)/.test(log[1] ?? "") && (log[1]?.length ?? 0) < 150, log);
-      const movedAgain = await session("halt_writer_two", { actor, workspaceRoot: writerRoot });
-      c("halt log: the second workspace changed the refusal's tip", movedAgain.published === 1 && movedAgain.tip > displaced.tip, movedAgain);
-      await waitForRefusals(5);
-      c("halt log: a changed tip restarts the backoff and logs the full cause immediately",
-        delays[4] === 100 && log.length === 3 && log[2]?.includes(`wrong last sequence: ${movedAgain.tip}`), { delays, log });
     } finally {
       await holder.close();
+      // The clock mock is process-global. Subsequent cells need the real monotonic clock.
       clock.mock.restore();
       await ep.stop();
     }
