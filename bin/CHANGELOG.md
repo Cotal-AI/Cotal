@@ -1,5 +1,81 @@
 # cotal-ai
 
+## 0.190.0
+
+### Patch Changes
+
+- 835c1f8: A space moved onto the current Cotal Cloud address connects again. When a computer used Cotal Cloud through both `cloud.cotal.ai` and `cotal.cloud`, each space was moved onto `cotal.cloud`. The route its Manager had kept for asking Cloud for authority still named the old address, so every renewal was refused and the window stayed on "This computer is starting" with "Can't connect this space." That kept route now moves with the space, under the same four conditions as the space itself. Both addresses must be on the fixed Cloud list, with the same issuer, the same person and the same space. A computer already in that state recovers by itself the next time the background service checks the account, with nothing to press. Any other change to that route is still refused.
+- Updated dependencies [c46af46]
+- Updated dependencies [cbe2ead]
+- Updated dependencies [f8a9d06]
+- Updated dependencies [16e453d]
+- Updated dependencies [8cd3e14]
+- Updated dependencies [fd7745f]
+- Updated dependencies [4c1768b]
+- Updated dependencies [0cc6b33]
+- Updated dependencies [c9c304c]
+- Updated dependencies [08a4a57]
+- Updated dependencies [6a213ee]
+- Updated dependencies [835c1f8]
+  - @cotal-ai/cli@0.190.0
+  - @cotal-ai/auth@0.190.0
+  - @cotal-ai/workspace@0.190.0
+  - @cotal-ai/connector-core@0.190.0
+  - @cotal-ai/manager@0.190.0
+  - @cotal-ai/delivery@0.190.0
+  - @cotal-ai/runtime@0.190.0
+  - @cotal-ai/registry@0.190.0
+  - @cotal-ai/core@0.190.0
+  - @cotal-ai/seat@0.190.0
+
+## 0.189.0
+
+### Patch Changes
+
+- 1ca0ab6: Make `cotal update --self` finish pending daemon activation after agents exit, or stop them and activate when you pass `--stop-agents`.
+- a0b16ca: Report incomplete, stale, or failed presence reads from `cotal endpoints` as partial results. Keep observed rows and avoid claiming an unfinished empty snapshot has no participants.
+- ba11b17: Wait for the account's space list after restarting the background service so daemon setup does not ask you to reconnect a space that is already enabled.
+- d644bae: On a busy Windows computer, `cotal daemon install` and `cotal daemon setup` now still refuse a shell home that the background service cannot see, instead of sometimes registering the service anyway. The account read now has 15 seconds to finish rather than 2, and `NODE_DEBUG=cotal` prints why the check made no decision when the read gives no answer.
+- Updated dependencies [0982c40]
+- Updated dependencies [4d03f2f]
+- Updated dependencies [3f89b81]
+- Updated dependencies [7eefa52]
+- Updated dependencies [1c4ef90]
+- Updated dependencies [511b903]
+- Updated dependencies [ed9afed]
+- Updated dependencies [fb3abdc]
+- Updated dependencies [f9ad12e]
+- Updated dependencies [5cbbc2d]
+- Updated dependencies [dd37cb3]
+- Updated dependencies [0e6a2c4]
+- Updated dependencies [ab2217b]
+- Updated dependencies [49ee070]
+- Updated dependencies [92017e3]
+- Updated dependencies [2a31946]
+- Updated dependencies [caae754]
+- Updated dependencies [66e5789]
+- Updated dependencies [38002ac]
+- Updated dependencies [95a7be7]
+- Updated dependencies [3fdbb21]
+- Updated dependencies [99e4e14]
+- Updated dependencies [c58ff78]
+- Updated dependencies [64d3f11]
+- Updated dependencies [56be5d8]
+- Updated dependencies [7975ce9]
+- Updated dependencies [b6d75d2]
+- Updated dependencies [a0b16ca]
+- Updated dependencies [a6d8358]
+  - @cotal-ai/workspace@0.189.0
+  - @cotal-ai/connector-core@0.189.0
+  - @cotal-ai/core@0.189.0
+  - @cotal-ai/auth@0.189.0
+  - @cotal-ai/cli@0.189.0
+  - @cotal-ai/delivery@0.189.0
+  - @cotal-ai/manager@0.189.0
+  - @cotal-ai/runtime@0.189.0
+  - @cotal-ai/registry@0.189.0
+  - @cotal-ai/seat@0.189.0
+
 ## 0.188.0
 
 ### Patch Changes

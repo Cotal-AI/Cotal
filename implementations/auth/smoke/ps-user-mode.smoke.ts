@@ -633,7 +633,7 @@ try {
   }
 
   console.log("3b) empty registry discovers the user-mode space, then ps/status resolve it");
-  const { findMesh, loadMeshes, removeMesh, removeMeshes, recordMesh, setCurrent, canonicalRoot, targetFromEntry, workspaceSecretStore } = await import("@cotal-ai/workspace");
+  const { findMesh, getCurrent, loadMeshes, removeMesh, removeMeshes, recordMesh, setCurrent, canonicalRoot, targetFromEntry, workspaceSecretStore } = await import("@cotal-ai/workspace");
   const { loadCalloutAuth } = await import("../src/index.js");
   const original = findMesh(SPACE);
   if (!original?.userAuth) throw new Error("fixture has no user-auth registry entry to advertise");
@@ -821,6 +821,27 @@ try {
   check("meshes refreshes discovery despite a manual current and local root",
     discoveredMeshes.status === 0 && catalogRequests === beforeMeshesRefresh + 1 && discoveredMeshes.out.includes("listed") && findMesh("listed")?.origin === "catalog",
     { out: discoveredMeshes.out.slice(-600), catalogRequests, beforeMeshesRefresh });
+  setCurrent("workflow_new");
+  includeWorkflow = false;
+  await wait(5_100);
+  const namedAfterWithdrawal = await cotal(["ps", "--space", SPACE, "--json"], 20_000);
+  mustHaveRun(namedAfterWithdrawal, "the explicitly named roster after the old default leaves the catalog");
+  const removedOther = findMesh("workflow_new") === undefined && getCurrent() === undefined;
+  const reportedClearing = namedAfterWithdrawal.out.includes("no default mesh is selected");
+  check("an unrelated catalog withdrawal does not refuse an explicitly named roster",
+    namedAfterWithdrawal.status === 0 && namedAfterWithdrawal.out.includes('"outcome":"ok"') &&
+    namedAfterWithdrawal.out.includes(`"space":"${SPACE}"`) && removedOther && reportedClearing,
+    { exit: namedAfterWithdrawal.status, targetNotFound: namedAfterWithdrawal.out.includes('"code":"TARGET_NOT_FOUND"'), removedOther, reportedClearing });
+
+  setCurrent("supervise_new");
+  includeSupervise = false;
+  await wait(5_100);
+  const bareAfterWithdrawal = await cotal(["ps", "--json"], 20_000);
+  mustHaveRun(bareAfterWithdrawal, "the unqualified roster after its default leaves the catalog");
+  check("an unqualified roster refuses when its catalog default disappears",
+    bareAfterWithdrawal.status === 2 && bareAfterWithdrawal.out.includes('"code":"TARGET_NOT_FOUND"') &&
+    bareAfterWithdrawal.out.includes("no default mesh is selected") && findMesh("supervise_new") === undefined && getCurrent() === undefined);
+  setCurrent("manual-current");
   catalogFailure = 503;
   await wait(5_100);
   const beforeLocalRm = catalogRequests;
@@ -843,6 +864,39 @@ try {
   check("target catalog HTTP 503 gives scoped sync recovery", expiredJson.status === 2 && unavailable?.code === "DEPENDENCY_UNAVAILABLE" &&
     unavailable.message?.includes("HTTP 503") === true && scopedSync && !unavailable.remedy?.includes("sign in"),
     { code: unavailable?.code, http503: unavailable?.message?.includes("HTTP 503"), hasRemedy: unavailable?.remedy !== undefined, scopedSync });
+  {
+    const discovered = findMesh(SPACE), otherCatalog = findMesh("joining"), otherLocal = findMesh("manual-current");
+    if (discovered?.origin !== "catalog" || otherCatalog?.origin !== "catalog" || !otherLocal)
+      throw new Error("the broker-only catalog test needs the fixture's discovered and manual registrations");
+    // The catalog advertises several fixture slugs on one live broker. During these checks only
+    // one may name that address: the real resolver must refuse a bare address shared by several spaces.
+    const saved = loadMeshes().filter((entry) => entry.server === original.server);
+    removeMeshes(saved.map((entry) => entry.space));
+    try {
+      const otherAddress = "nats://127.0.0.1:1";
+      recordMesh({ ...otherCatalog, server: otherAddress });
+      recordMesh(original);
+      setCurrent(otherCatalog.space);
+      const direct = await cotal(["ps", "--json", "--server", original.server], 20_000);
+      mustHaveRun(direct, "the roster at the explicitly named non-catalog broker");
+      check("a catalog outage does not block a roster at a different explicit broker",
+        direct.status === 0 && direct.out.includes('"outcome":"ok"') && direct.out.includes(`"space":"${SPACE}"`),
+        { exit: direct.status, code: catalogError(direct)?.code, catalogRefusal: catalogError(direct)?.message?.includes("space catalog") });
+
+      recordMesh(discovered);
+      recordMesh({ ...otherLocal, server: otherAddress });
+      setCurrent(otherLocal.space);
+      const required = await cotal(["ps", "--json", "--server", original.server], 20_000);
+      mustHaveRun(required, "the roster at the explicitly named catalog broker");
+      const error = catalogError(required);
+      check("a catalog target still requires its catalog when selected by broker address",
+        required.status === 2 && error?.code === "DEPENDENCY_UNAVAILABLE" && error.message?.includes("HTTP 503") === true,
+        { exit: required.status, code: error?.code, catalogRefusal: error?.message?.includes("space catalog") });
+    } finally {
+      for (const entry of saved) recordMesh(entry);
+      setCurrent(otherLocal.space);
+    }
+  }
   catalogFailure = 401;
   const rejected = await cotal(["ps", "--json", "--space", SPACE], 20_000);
   mustHaveRun(rejected, "the rejected target catalog read");
@@ -888,6 +942,21 @@ try {
     code: presence?.error?.code, libraryTimeout: presence?.error?.message === "timeout" };
   check("dead manager: ps completes from presence without reading the channel registry",
     psPresence.status === 0 && presence?.result?.kind === "presence" && presence.completeness === "complete" && observed.presenceRead && !observed.channelAttempt, observed);
+
+  const failedTrace = join(scratch, "ps-presence-timeout-trace");
+  const timedOut = await cotal(["ps", "--space", SPACE, "--json"], 30_000, {
+    NODE_OPTIONS: `--import=${fault}`, SMOKE_CHANNEL_READ_TRACE: failedTrace, SMOKE_CHANNEL_READ_ENDPOINT: "ps", SMOKE_PRESENCE_READ_DROP: "1",
+  });
+  mustHaveRun(timedOut, "the dead-manager presence read with a lost presence batch");
+  const refusal = JSON.parse(timedOut.out.split("\n").find(text => text.startsWith('{"schemaVersion"')) ?? "{}") as {
+    outcome?: string; result?: unknown; target?: { space?: string }; error?: { code?: string; message?: string };
+  };
+  const dropped = existsSync(failedTrace) ? readFileSync(failedTrace, "utf8").trim() : "";
+  check("dead manager: ps names a timed-out presence read without returning an empty roster",
+    dropped === "presence batch dropped" && timedOut.status === 2 && refusal.outcome === "refused" && refusal.result === null &&
+      refusal.target?.space === SPACE && refusal.error?.code === "TARGET_UNAVAILABLE" &&
+      refusal.error.message === "the broker connection opened, but the presence read timed out",
+    { exit: timedOut.status, droppedOnce: dropped === "presence batch dropped", code: refusal.error?.code, message: refusal.error?.message });
 
   console.log(`\nPS USER MODE ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);
 } catch (e) {

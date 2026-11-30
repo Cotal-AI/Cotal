@@ -1,7 +1,7 @@
 import { CotalEndpoint, DEV_OWNER, channelBucket, chatStream, credsClaims, dialerFor, dmStream, isPublishPermissionDenied, isStreamNotFound, mintCreds, newIdentity, presenceBucket, standaloneConnectOpts, subjectMatches, taskStream } from "@cotal-ai/core";
 import { CommandFailure, endpointAuth, type Connection } from "@cotal-ai/workspace";
 import { jetstreamManager } from "@nats-io/jetstream";
-import type { NatsConnection } from "@nats-io/transport-node";
+import { TimeoutError, type NatsConnection } from "@nats-io/transport-node";
 import { c } from "../ui.js";
 import { connectOrExit, connectOrThrow } from "./connect.js";
 import { brokerStoreWrite, storeWriteRepair, storeWriteRestart } from "./broker-store-health.js";
@@ -93,8 +93,8 @@ function jetStreamUnanswered(conn: Connection): CommandFailure {
  *  consumer behind. Any other, such as a user bearer or an agent credential passed with `--creds`,
  *  watches them and waits for the presence replay; the consumer lasts until the broker's inactive
  *  threshold. `presenceOnly` holds the roster alone and opens no channel registry, so only the
- *  presence bucket's grant decides whether it is read once. `watch` keeps both watches on an
- *  authenticated connection, for a caller that reports the watch's own state (`cotal who`) and
+ *  presence bucket's grant decides whether it is read once. `watch` keeps the requested watches on
+ *  an authenticated connection, for a caller that reports the watch's own state (`cotal who`) and
  *  waits for the presence replay on its own bound. `throwOnRefusal` hands connection refusals to the
  *  command kernel, and `report` takes endpoint errors and warnings instead of printing them. A
  *  credential the broker will not let read a bucket is refused with `PERMISSION_DENIED`. */
@@ -152,11 +152,14 @@ export async function openTransient(
   } catch (raw) {
     if (raw instanceof DialNotAdmitted) throw notAdmittedRefusal(raw, `space "${conn.space}"`, "nothing was sent", { space: conn.space }, conn.mode === "user");
     const e = raw instanceof AfterOpen ? raw.cause : raw;
-    if (conn.bearer === undefined && !opts.watch && isPublishPermissionDenied(e))
-      throw new CommandFailure("refused", "PERMISSION_DENIED", `this identity may not read the presence or channel registry of ${conn.space}: ${(e as Error).message}`, {
+    if (conn.bearer === undefined && !opts.watch && isPublishPermissionDenied(e)) {
+      const denied = opts.presenceOnly ? "the presence bucket" : "the presence or channel registry";
+      const required = opts.presenceOnly ? "the presence bucket" : "both";
+      throw new CommandFailure("refused", "PERMISSION_DENIED", `this identity may not read ${denied} of ${conn.space}: ${(e as Error).message}`, {
         target: { space: conn.space },
-        remedy: values.creds === undefined ? `use a credential that may read both in ${conn.space}` : `run it without --creds to use the credential this machine records for ${conn.space}, or use one that may read both`,
+        remedy: values.creds === undefined ? `use a credential that may read ${required} in ${conn.space}` : `run it without --creds to use the credential this machine records for ${conn.space}, or use one that may read ${required}`,
       });
+    }
     // The user's connection is minted by the space's auth service. One that refuses the batched read
     // predates the agent profile row that grants it; the command never falls back to a watch.
     if (conn.bearer !== undefined && once && isPublishPermissionDenied(e))
@@ -168,6 +171,10 @@ export async function openTransient(
     // nothing answers either while the broker's JetStream is stopped, as nats-server stops it after a
     // store write it could not make. Only the chat stream's own not-found says the streams are gone.
     if (once && noResponders(e)) throw await chatStreamGoneAt(conn) ? streamsAbsent(conn) : jetStreamUnanswered(conn);
+    if (once && opts.presenceOnly && raw instanceof AfterOpen && e instanceof TimeoutError)
+      throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the broker connection opened, but the presence read timed out", {
+        target: { space: conn.space }, cause: e, remedy: "Check the broker's JetStream health, then retry.",
+      });
     throw e;
   }
   return { ep, space: conn.space, connection: conn, readOnce: once };

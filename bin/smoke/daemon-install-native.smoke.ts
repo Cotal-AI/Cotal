@@ -1815,11 +1815,13 @@ function windowsLocalAppDataAlias(base: string, shellHome: string): void {
     && remedyAccepted(redirected, { profile }, refusal));
 }
 
-/** The real account read while every processor runs two busy loops. Windows PowerShell then takes about five
- *  seconds to start. The read must answer, and its answer must refuse the redirected home. An empty read and a
- *  read that does not refuse are separate failures. An unavailable read adds no refusal. */
+/** The real account read while every processor runs one busy loop, which is past the two seconds the read
+ *  was first given. The read must answer, and its answer must refuse the redirected home. An empty read and a
+ *  read that does not refuse are separate failures. An unavailable read adds no refusal. Two loops per
+ *  processor is more than the read's 15 seconds cover on a hosted four-processor Windows runner: it took
+ *  16.0 to 16.7 seconds there on three runs and the read came back empty. */
 function windowsBusyAccountRead(shellHome: string): void {
-  const spinners = Array.from({ length: availableParallelism() * 2 }, () =>
+  const spinners = Array.from({ length: availableParallelism() }, () =>
     spawn(process.execPath, ["-e", "for (;;) {}"], { stdio: "ignore", windowsHide: true }));
   let account: WindowsAccountValues | undefined;
   let elapsed = 0;

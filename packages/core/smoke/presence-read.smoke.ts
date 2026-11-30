@@ -145,13 +145,14 @@ async function sleepingRows(kv: KV, reader: CotalEndpoint, watcher: CotalEndpoin
   const lifecycleUid = mintLifecycleUid();
   const sleeping = await kv.put(id, JSON.stringify({
     card: { id, name: "sleeper", kind: "agent" }, status: "asleep", ts: Date.now(), lifecycleUid,
-    prompts: { open: 1, seq: 1 }, agentEndpoint: { interrupt: true, turn: true, images: false, usage: false },
+    prompts: { open: 1, seq: 1 }, agentEndpoint: { interrupt: true, turn: true, images: false, usage: false, sent: true }, sent: { waiting: 1, seq: 17 }, options: { seq: 3 },
   }));
   const raw = await kv.get(id);
   const direct = await reader.readPresence();
   const peer = resolvePeer(direct, "sleeper");
   check("asleep round trips from the broker and resolves by name under the same lifecycle", raw?.revision === sleeping && raw.json<Presence>().status === "asleep" && peer?.status === "asleep" && peer.lifecycleUid === lifecycleUid);
-  check("a sleeping record cannot advertise a process serving turns or prompts", peer !== undefined && peer.agentEndpoint === undefined && peer.prompts === undefined);
+  check("a sleeping record cannot advertise a process serving turns, prompts, a read-back store or settings", peer !== undefined && peer.agentEndpoint === undefined && peer.prompts === undefined && peer.sent === undefined && peer.options === undefined, peer);
+  check("the watch strips the same fields from a sleeper", await awaitWatch(() => { const w = byName(watcher.getRoster(), "sleeper"); return w?.status === "asleep" && w.sent === undefined && w.options === undefined && w.prompts === undefined && w.agentEndpoint === undefined; }));
   check("the watch also sees a fresh sleeper as asleep", await awaitWatch(() => byName(watcher.getRoster(), "sleeper")?.status === "asleep"));
   await put("idle", Date.now(), "local.legacy");
   check("an older-shape presence row still reads idle", byName(await reader.readPresence(), "legacy")?.status === "idle");

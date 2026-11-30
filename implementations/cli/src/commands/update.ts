@@ -737,6 +737,7 @@ async function reconcileCurrent(
     releaseMutation = rt.claimUpdatePass();
   } catch (e) {
     rt.err(c.red(`✗ could not reserve the extension update pass: ${message(e)}`));
+    recordTelemetryFailure("failed", "OPERATION_FAILED", "the extension update pass could not be reserved");
     return finish(false);
   }
   let extensionsCurrent: boolean, latest: ReturnType<typeof latestVersion> | undefined;

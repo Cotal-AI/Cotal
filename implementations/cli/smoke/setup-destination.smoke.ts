@@ -476,7 +476,15 @@ exit $LASTEXITCODE`;
 
 {
   const dir = project("p-claude");
-  const partial = await json(FULL("claudespace", dir, "claude"));
+  const intake = await openTelemetryIntake();
+  const partial = await json(FULL("claudespace", dir, "claude"), home, {
+    DO_NOT_TRACK: "0", COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url,
+  }).finally(() => new Promise<void>(resolve => intake.server.close(() => resolve())));
+  const events = intake.received.filter(row => row.event === "command"), [event] = events;
+  check("an unavailable setup application sends only a fixed diagnostic", events.length === 1 && event?.command === "setup" &&
+    event.outcome === "error" && event.exitCode === 4 && event.errorCode === "OPERATION_PARTIAL" &&
+    event.errorMessage === "the selected agent application was unavailable during setup" && event.errorStack === null &&
+    !JSON.stringify(event).includes(dir) && !JSON.stringify(event).includes("claudespace"));
   check("a harness not on PATH is partial, exit 4, naming the tool",
     partial.status === 4 && partial.env?.outcome === "partial" && partial.env.error?.code === "OPERATION_PARTIAL" && /claude is unavailable/.test(partial.env.error.message) && partial.env.result.harness.missing.join() === "claude", shown(partial));
   check("and the rest is saved: the space, the persona and the preference",

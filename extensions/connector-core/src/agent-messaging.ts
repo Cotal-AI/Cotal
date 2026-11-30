@@ -135,10 +135,11 @@ export class AgentMessaging {
   /** The correlation a send carries, and the question it asks (a `contextId` the caller's scope
    *  owns, which {@link recordQuestion} remembers). `answered` is the message a DM answers: a reply
    *  copies its `contextId`, which belongs to the asker, and names it in `replyTo` (SPEC §5). */
-  private stamp(answered?: { id: string; contextId?: string }): { stamp: Correlation; own?: string } {
+  private stamp(answered?: { id: string; contextId?: string }, recipientId?: string): { stamp: Correlation; own?: string } {
     const c = this.correlation.getStore();
-    // A DM's own `replyTo` naming another message wins over the scope's, as in answering().
-    if (c?.replyTo && (!answered || answered.id === c.replyTo))
+    const bound = recipientId !== undefined && c?.replyTo ? this.unanswered.get(c.replyTo) : undefined;
+    // A DM's own `replyTo` wins, and a bound message from another peer cannot supply this DM's correlation.
+    if (c?.replyTo && (!bound || bound.fromId === recipientId) && (!answered || answered.id === c.replyTo))
       return { stamp: { replyTo: c.replyTo, contextId: c.contextId ?? answered?.contextId ?? this._contextId } };
     if (answered?.contextId) return { stamp: { replyTo: answered.id, contextId: answered.contextId } };
     // A scope's `contextId` is the caller's own only when the scope names no message it answers.
@@ -418,7 +419,7 @@ export class AgentMessaging {
     // so a failed send leaves it to the retry.
     const answered = this.answering(recipient.id, opts.replyTo?.trim() || undefined);
     const entry = answered && this.unanswered.get(answered.id);
-    const { stamp, own } = this.stamp(answered);
+    const { stamp, own } = this.stamp(answered, recipient.id);
     this.recordQuestion(own, { peerId: recipient.id });
     if (entry) entry.pending = true;
     try {

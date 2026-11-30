@@ -115,6 +115,23 @@ const listInvariant = (l: SentOutput): boolean =>
   check("a command with no args and no answer has neither text nor output", dc.text === undefined && dc.output === undefined && valid("sent-item", dc));
 }
 {
+  // A dispatcher that resolves with `output` has it kept before the command reads started.
+  const s = await seat();
+  let readAtStart: SentItemOutput | undefined;
+  const c = (await s.call("command", { target: "command", name: "compact" })) as { id: string };
+  s.dispatcher.dispatch = async () => ({ output: "Compaction scheduled." });
+  const lane = s.lane as unknown as { dispatchNext(): Promise<string> };
+  const ran = await lane.dispatchNext();
+  readAtStart = await s.detail(c.id);
+  const item = (await s.list()).items.find((x) => x.id === c.id) as { status?: string; output?: { bytes: number } };
+  check("a command whose dispatch answers output keeps it: sent-item has it once the command reads started",
+    ran === "dispatched" && item.status === "started" && readAtStart.output === "Compaction scheduled." && item.output?.bytes === 21 && valid("sent-item", readAtStart), { ran, item, readAtStart });
+  const quiet = (await s.call("command", { target: "command", name: "rewind", args: "1" })) as { id: string };
+  s.dispatcher.dispatch = async () => ({ output: "" });
+  await lane.dispatchNext();
+  check("an empty output is not kept", (await s.detail(quiet.id)).output === undefined);
+}
+{
   // Normalisation and the preview come from one string.
   const s = await seat();
   const t = (await s.call("turn", { text: "\uD800x" })) as { id: string };
@@ -209,6 +226,30 @@ const listInvariant = (l: SentOutput): boolean =>
   const seq2 = after.seq;
   for (const id of after.items.map((x) => x.id)) s.store.output(id, "c");
   check("a third report after admission stopped is ignored, and seq never passes its bound", (await s.list()).seq === seq2);
+}
+{
+  // Late reports alone, with no admission after them, reach the reserve: the take's end still fits.
+  const SEQ_MAX = SENT_SEQ_RESERVE + 2;
+  const s = await seat({ seqMax: SEQ_MAX });
+  const c = (await s.call("command", { target: "command", name: "slow" })) as { id: string };
+  void s.lane.dispatchNext();
+  await new Promise((r) => setImmediate(r));
+  check("the item is taken at seq 2", (await s.list()).seq === 2 && (await s.list()).items[0]!.status === "taken");
+  for (let i = 0; i < SENT_SEQ_RESERVE; i++) s.store.output(c.id, `answer ${i}`);
+  const mid = await s.list();
+  check("reports that reach the reserve stop at two once inside it, so the reserve is not spent", mid.seq < SEQ_MAX, { seq: mid.seq });
+  s.gates.shift()!();
+  await new Promise((r) => setImmediate(r));
+  const end = await s.list();
+  check("the take's end still moves its row to started", end.items[0]!.status === "started" && end.seq <= SEQ_MAX, { seq: end.seq, status: end.items[0]!.status });
+  check("and sent-item agrees", (await s.detail(c.id)).state.kind === "started");
+}
+{
+  // Before the reserve, a report always replaces the previous one.
+  const s = await seat();
+  const c = (await s.call("command", { target: "command", name: "x" })) as { id: string };
+  for (const v of ["a", "bb", "ccc"]) s.store.output(c.id, v);
+  check("a third report before the reserve replaces the answer", ((await s.list()).items[0] as { output?: { bytes: number } }).output?.bytes === 3);
 }
 
 // ---- open mesh -----------------------------------------------------------------------------------

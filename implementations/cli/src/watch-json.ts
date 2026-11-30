@@ -3,6 +3,7 @@ import { oneLine, renderReport, streamRecord, writeStreamRecord } from "@cotal-a
 import { feedLine, isFeedView, matchesWatchFilter, observedText, watchReport, type WatchFilter } from "./watch-data.js";
 import { MeshView, type FeedEntry, type MeshSnapshot } from "@cotal-ai/workspace/view";
 import { outputFailed, ownStdoutErrors } from "./lib/stdout-owner.js";
+import { recordTelemetryError } from "./telemetry.js";
 
 const WINDOW = 300;
 
@@ -86,7 +87,9 @@ export async function runWatchStream(ep: CotalEndpoint, space: string, tapSubjec
   } catch {
     reason = "observer-failed";
     process.exitCode = 4;
-    emit("error", { code: "OPERATION_PARTIAL", message: "Observer setup or observation failed. No complete snapshot or history is implied." });
+    const message = "Observer setup or observation failed. No complete snapshot or history is implied.";
+    recordTelemetryError(message);
+    emit("error", { code: "OPERATION_PARTIAL", message });
   } finally {
     stopped = true;
     view.off("change", changed);
