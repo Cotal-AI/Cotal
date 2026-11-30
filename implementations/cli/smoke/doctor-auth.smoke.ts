@@ -426,10 +426,12 @@ try {
       chmodSync(state, 0o600);
       try {
         const bin = fileURLToPath(new URL("../../../bin/cotal.ts", import.meta.url));
+        // The child gets this suite's private home and none of the caller's connection settings.
+        const ambient = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_")));
         for (const flags of [[], ["--fix"]]) {
           const run = spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), bin, "doctor", "auth", "--space", SPACE, "--json", ...flags], {
             cwd: root, encoding: "utf8", timeout: 20_000,
-            env: { ...process.env, DO_NOT_TRACK: "1", COTAL_NO_UPDATE_CHECK: "1" },
+            env: { ...ambient, COTAL_HOME: process.env.COTAL_HOME, DO_NOT_TRACK: "1", COTAL_NO_UPDATE_CHECK: "1" },
           });
           assert.ok(run.status !== null && !run.error, "the real CLI exits on its own");
           const result = JSON.parse(run.stdout) as { outcome: string; target?: unknown; error?: { code: string; remedy?: string } };

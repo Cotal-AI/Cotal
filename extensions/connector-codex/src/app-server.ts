@@ -393,6 +393,24 @@ export class AppServerDriver extends EventEmitter {
 
   lastOutput = "";
 
+  /** Record what `thread/start` reported for thread `id`, then send the model and the collaboration
+   *  mode the owner chose again, since a restarted thread starts on Codex's defaults. */
+  private async adoptStartedSettings(id: string, started: { model?: string; reasoningEffort?: string | null; approvalPolicy?: unknown; sandbox?: { type?: unknown } }): Promise<void> {
+    this.settings = {
+      mode: "default",
+      turnMode: "default",
+      model: started.model,
+      effort: started.reasoningEffort ?? null,
+      approvalPolicy: approvalName(started.approvalPolicy),
+      sandbox: typeof started.sandbox?.type === "string" ? started.sandbox.type : undefined,
+    };
+    await this.reapplyModel(id);
+    await this.reapplyMode(id);
+    // A restarted thread has run no turn, so the mode it was given is the one in force.
+    if (this.settings) this.settings = { ...this.settings, turnMode: this.settings.mode };
+    this.emit("settingsChanged");
+  }
+
   /** Spawn `codex app-server`, initialize, and start the thread. Resolves with the thread id.
    *  Re-callable: the host restarts a crashed app-server in place (same mesh lifecycle). */
   async start(): Promise<string> {
@@ -544,19 +562,7 @@ export class AppServerDriver extends EventEmitter {
     this.threadId = id;
     this.context = undefined;
     this.startedModel = started.model;
-    this.settings = {
-      mode: "default",
-      turnMode: "default",
-      model: started.model,
-      effort: started.reasoningEffort ?? null,
-      approvalPolicy: approvalName(started.approvalPolicy),
-      sandbox: typeof started.sandbox?.type === "string" ? started.sandbox.type : undefined,
-    };
-    await this.reapplyModel(id);
-    await this.reapplyMode(id);
-    // A restarted thread has run no turn, so the mode it was given is the one in force.
-    if (this.settings) this.settings = { ...this.settings, turnMode: this.settings.mode };
-    this.emit("settingsChanged");
+    await this.adoptStartedSettings(id, started);
     // Materialize the thread's rollout file. `thread/start` alone writes NOTHING to disk, and
     // `thread/resume` (how the TUI attaches) fails with "no rollout found" until something does
     // — so without this the TUI could not attach until after the agent's first mesh turn.
