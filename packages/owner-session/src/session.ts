@@ -9,8 +9,9 @@
  * never by throwing before its Promise exists. Where the seat serves
  * `sent`, the session reads the seat's read-back list whenever presence shows it changed, and where
  * it serves `options`, its settings the same way. `steer` hands the owner's words to the run the
- * transcript shows as running, under a key the session keeps, so asking again with the item's key
- * learns what became of a steer whose answer was lost and never hands the words over twice.
+ * transcript shows as running, under a key the session keeps. Asking again with an item's key is a
+ * lookup only for a key the agent answered for; a steer whose first request has no answer at all is
+ * not sent again, since the agent may hold no key for it and would take it as a new steer.
  */
 import {
   AGENT_CMD_COMMAND, AGENT_CMD_COMMAND_CANCEL, AGENT_CMD_COMMAND_STATE, AGENT_CMD_COMMANDS, AGENT_CMD_INTERRUPT, AGENT_CMD_OPTIONS, AGENT_CMD_PROMPT,
@@ -249,7 +250,7 @@ export class OwnerSession {
         list.presence(p?.prompts && p.runtime ? { runtime: p.runtime.id, seq: p.prompts.seq } : undefined);
         list.take(out, ticket);
       },
-      failed: (e) => (e instanceof CallRefused && e.code === "unavailable" ? list.gone(messageOf(e)) : list.failed(messageOf(e))),
+      failed: (e, pin) => (e instanceof CallRefused && e.code === "unavailable" ? list.gone(e.process?.runtimeId ?? pin.runtimeId, messageOf(e)) : list.failed(messageOf(e))),
       conflict: () => false,
     });
   }
@@ -262,7 +263,7 @@ export class OwnerSession {
     prepare(): { dirty: boolean; cursor: string | undefined };
     ticket(): number;
     read(pin: ProcessPin, ticket: number): Promise<void>;
-    failed(e: unknown): void;
+    failed(e: unknown, pin: ProcessPin): void;
     conflict(): boolean;
   }): Promise<void> {
     if (l.busy()) return void (this.again.add(l.name), this.changed());
@@ -277,7 +278,7 @@ export class OwnerSession {
         try {
           await l.read(pin, ticket);
         } catch (e) {
-          l.failed(e);
+          l.failed(e, pin);
         }
         this.changed();
         const moved = l.prepare().cursor !== cursor || l.ticket() !== ticket || this.again.has(l.name);
@@ -405,10 +406,16 @@ export class OwnerSession {
    *  first. A refusal that carries the steer's own state records that state on the item and rejects.
    *  One the seat may have taken with no state given stays in `sent` as `lost`, under its key.
    *
-   *  Passing a key is a lookup, never a new steer. It is sent only for a key this session made and
-   *  still holds, with the same text and run, to the process the steer first went to, within
-   *  {@link STEER_KEY_HELD_MS} of when it was first sent, and while no other request under that key
-   *  is out. The session keeps its keys apart from the rows it shows ({@link STEER_KEYS_MAX} at
+   *  Passing a key is a lookup, never a new steer. The agent binds a key only when it hands the words
+   *  over (SPEC 13.22), so a lookup is sent only for a key it answered for: a reply naming the
+   *  steer's item or a refusal carrying the steer's own state. A steer whose first request got
+   *  neither (no reply, or a refusal with no state) is `lost` and is not sent again under its key:
+   *  that first request may never have reached the agent, and then the same key would start a new
+   *  steer. The read-back list (`sent`) shows whether its words arrived. Sending the words again is a
+   *  new steer, which may hand them over twice. A lookup is also sent only for a key this session
+   *  made and still holds, with the same text and run, to the process the steer first went to,
+   *  within {@link STEER_KEY_HELD_MS} of when it was first sent, and while no other request under
+   *  that key is out. The session keeps its keys apart from the rows it shows ({@link STEER_KEYS_MAX} at
    *  most), so a row dropped from the list does not drop the key. A key it does not hold, a later run
    *  of the agent, or a key past its time is refused before anything is sent: there the agent may have
    *  let the key go, and the same request would hand the words over a second time. A session
@@ -429,14 +436,15 @@ export class OwnerSession {
     } catch (e) {
       const refused = e instanceof CallRefused ? e : undefined;
       const own = steerState(refused?.details?.find((d) => d.kind === STEER_STATE_DETAIL));
-      // A refusal before the hand-over binds no key (SPEC 13.22): a new steer's reservation goes, and
-      // a key already bound by an earlier request stays held.
-      this.steerKeys.settle(k, !(fresh && !own && refused?.outcome === "not-executed" && refused.details === undefined));
+      // The agent answered for the key when the refusal carries the steer's own state. A refusal
+      // before the hand-over (not executed, no detail) binds none (SPEC 13.22). Anything else says
+      // nothing about the hand-over: the key is kept but is no lookup.
+      this.steerKeys.settle(k, own ? "bound" : refused?.outcome === "not-executed" && refused.details === undefined ? "free" : "unknown");
       if (own) this.steered(own.id, text, own.state, steer, pin);
       else if ((refused?.outcome ?? "unknown") !== "not-executed" && !this.tracker.byKey(k)) this.unconfirmedSteer(text, steer, e as Error);
       throw e;
     }
-    this.steerKeys.settle(k, true);
+    this.steerKeys.settle(k, "bound");
     const id = typeof data === "object" && data !== null && typeof (data as { id?: unknown }).id === "string" && (data as { id: string }).id.length > 0 ? (data as { id: string }).id : undefined;
     if (id === undefined) {
       if (!this.tracker.byKey(k)) this.unconfirmedSteer(text, steer, new Error("its reply named no item id"));
@@ -460,13 +468,19 @@ export class OwnerSession {
   /** The full prompt, refused when the reply names another prompt, its options repeat an id, its
    *  digest does not match, or its state is not a prompt state. A refused reply changes no state. A
    *  refusal that carries the prompt's state (a `failed-precondition` for a closed prompt) moves the
-   *  state on, and `unavailable` retires the prompts shown, since their process is gone. */
+   *  state on, and `unavailable` retires the prompts of the process asked, since it is gone.
+   *
+   *  The prompt's `state` is the most advanced one the session holds for it, whichever reply carried
+   *  it (SPEC 13.22): a full read that answers an older snapshot than a list already showed comes
+   *  back with the newer state, as `state().prompts` shows it. */
   async prompt(id: string): Promise<AgentPrompt> {
+    const pin = this.need("prompts", "prompts");
+    const ticket = this.promptList.ticket;
     let out: { prompt: AgentPrompt };
     try {
-      out = await this.call<{ prompt: AgentPrompt }>(AGENT_CMD_PROMPT, { id }, this.need("prompts", "prompts"));
+      out = await this.call<{ prompt: AgentPrompt }>(AGENT_CMD_PROMPT, { id }, pin);
     } catch (e) {
-      this.promptRefused(id, e);
+      this.promptRefused(id, e, pin, ticket);
       this.changed();
       throw e;
     }
@@ -474,9 +488,11 @@ export class OwnerSession {
     if (got?.id !== id) throw new Error(`prompt ${id} is not shown: the agent answered with prompt ${String(got?.id)}`);
     const why = (await promptRefusal(out.prompt)) ?? promptStateDefect(out.prompt.state);
     if (why) throw new Error(`prompt ${id} is not shown: ${why}`);
-    this.promptList.observe(id, out.prompt.state);
+    const ranked = this.promptList.observe(id, out.prompt.state, pin.runtimeId, ticket);
     this.changed();
-    return out.prompt;
+    // A full read from a process presence has replaced, or a call found gone, is not shown.
+    if (!this.promptList.holds(pin.runtimeId, ticket)) throw new Error(`prompt ${id} is not shown: it came from a process that is no longer the agent's`);
+    return { ...out.prompt, state: ranked ?? out.prompt.state };
   }
 
   /** Answer a prompt with the digest of the content the caller rendered. The prompt is checked again
@@ -494,13 +510,14 @@ export class OwnerSession {
     if (why) throw new Error(`prompt ${held.prompt.id} is not answered: ${why}`);
     if (!held.prompt.content.options.some((o) => o.id === held.option)) throw new Error(`prompt ${held.prompt.id} is not answered: it has no option ${held.option}`);
     const id = held.prompt.id;
+    const ticket = this.promptList.ticket;
     try {
       const out = await this.call<{ state: unknown }>(AGENT_CMD_PROMPT_ANSWER, { ...held.extra, id, digest: held.prompt.digest, option: held.option }, pin);
       const bad = promptStateDefect((out as { state?: unknown } | null)?.state);
       if (bad) throw new Error(`the answer to prompt ${id} was sent, but its reply is not used: ${bad}`);
-      return this.promptList.observe(id, out.state)!;
+      return this.promptList.observe(id, out.state, pin.runtimeId, ticket) ?? (out.state as PromptState);
     } catch (e) {
-      this.promptRefused(id, e);
+      this.promptRefused(id, e, pin, ticket);
       throw e;
     } finally {
       this.changed();
@@ -508,12 +525,14 @@ export class OwnerSession {
   }
 
   /** What a refused `prompt` or `prompt-answer` says about the prompt list: a `prompt-state` detail is
-   *  a snapshot to rank (SPEC 13.22), and `unavailable` means the process is gone with its prompts. */
-  private promptRefused(id: string, e: unknown): void {
+   *  a snapshot to rank (SPEC 13.22), and `unavailable` means the process asked is gone with its
+   *  prompts. Both apply to the process the call went to, never to one that replaced it. */
+  private promptRefused(id: string, e: unknown, pin: ProcessPin, ticket: number): void {
     if (!(e instanceof CallRefused)) return;
-    if (e.code === "unavailable") return this.promptList.gone(messageOf(e));
+    const runtime = e.process?.runtimeId ?? pin.runtimeId;
+    if (e.code === "unavailable") return this.promptList.gone(runtime, messageOf(e));
     const detail = e.details?.find((d) => d.kind === AGENT_PROMPT_STATE_DETAIL);
-    if (detail) this.promptList.observe(id, detail.state);
+    if (detail) this.promptList.observe(id, detail.state, runtime, ticket);
   }
 
   async commands(): Promise<CommandsOutput> {
@@ -627,7 +646,7 @@ export class OwnerSession {
   }
 
   private unconfirmedSteer(text: string, steer: NonNullable<SentItem["steer"]>, e: Error): void {
-    this.tracker.unconfirmed("steer", text, this.now(), `the words may have reached the turn; ask again with the same key to learn what became of them: ${e.message}`, steer);
+    this.tracker.unconfirmed("steer", text, this.now(), `the words may have reached the turn, and the agent did not say whether it took them. Its read-back list shows whether they arrived. Sending them again is a new steer, which may hand them over twice: ${e.message}`, steer);
     this.changed();
   }
 

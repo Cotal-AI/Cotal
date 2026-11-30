@@ -100,6 +100,7 @@ When the answering managers report that none hosts a requested agent, the local 
 If `stop` cannot resolve its target before submission, the event keeps the refusal code and a fixed diagnostic. The supplied name, native lookup details and stack stay local.
 When a send validation refusal names an invalid channel, role or recipient value, the event reports `USAGE_INVALID` with a fixed diagnostic. The supplied destination, validation details and stack stay local.
 When the shared parser refuses `send` or `run` arguments, the event reports `USAGE_INVALID` and a fixed diagnostic: `invalid send arguments` or `invalid run arguments`. The local diagnostic still explains the refusal. Unknown options on these commands stay local because they can contain unsubmitted message or workflow text.
+When `run answer` reports `TARGET_NOT_FOUND`, the event uses a fixed diagnostic. Run IDs, step keys, Manager details and the stack stay local.
 If the selected manager does not answer a `ps` roster read before the deadline, the event reports `TARGET_UNAVAILABLE`. The instance ID, native diagnostic and stack stay local.
 If a Manager registry read times out before `ps` or `--slots` submits a roster request, the event reports `TARGET_UNAVAILABLE` with a fixed diagnostic. The registry key and stack stay local.
 If `down` refuses because another project owns the stack, space names and paths stay in the local diagnostic. If `space add` refuses an explicit registration root, its path stays in the local remedy.
@@ -112,9 +113,10 @@ When the foreground broker exits unexpectedly and `up` ends as a failure, the ev
 If a foreground connector reports an overlong control socket path, the CLI shows the path and the shorter-directory remedy locally. The command event reports `USAGE_INVALID` without the message or stack.
 If the operating system cannot start a foreground agent, the event reports `OPERATION_FAILED` with fixed text. The executable path, system error and stack stay local.
 When no local daemon answers, the command event reports that fact with `TARGET_UNAVAILABLE`. The endpoint path and stack stay out of telemetry.
-When `daemon serve` refuses an occupied endpoint, the event reports `CONFLICT` and says the endpoint was occupied. The socket path, ownership details and stack stay local.
+When `daemon serve` refuses an occupied endpoint or a held lifetime lock, the event reports `CONFLICT` with a fixed message for that reason. The socket or lock path, holder details and stack stay local.
 When `daemon service-status` or `daemon service-connect` refuses an unregistered space, the event reports `TARGET_NOT_FOUND` without the space name, diagnostic text or stack.
 If a `login` device code expires before approval, the event reports `AUTH_REQUIRED`. An explicit device approval denial reports `PERMISSION_DENIED`. Both use fixed diagnostics; the provider URL, approval details and stack stay local.
+If the provider refuses to start device authorization, the `login` event reports `OPERATION_FAILED` with fixed text. The provider URL, response details and stack stay local.
 If `endpoint check` cannot open its local contract file because of permissions or a refused link, the local diagnostic names the path. The event carries `PERMISSION_DENIED` without the message or stack.
 If `setup` rejects a destination, an unknown runtime, or a scripted project path that is not a directory, its diagnostic stays local. The command event still reports `USAGE_INVALID`.
 Cancelling a guided prompt with Ctrl-C or Esc exits 130. The command event records `a guided prompt was cancelled` at `regular` level without sending prompt content or a stack.
@@ -215,10 +217,11 @@ signal without a stack. The exit stays 130 or 143, respectively. If setup or obs
 the plain or JSON stream, the `OPERATION_PARTIAL` event keeps the stream's fixed diagnostic.
 Broker details and the stack stay local.
 
-When foreground `up` ends after handling `SIGINT`, `SIGTERM` or `SIGHUP` for a controller stack,
-regular telemetry names the signal. If the guarded stop refuses after startup, the event keeps the
-stop's code and reports the refusal with fixed text. Stack paths, recovery instructions and stack
-traces stay local. The signal exit status and stack lifecycle behavior stay unchanged.
+When foreground `up` ends after handling `SIGINT` or `SIGTERM`, regular telemetry names the signal.
+For a controller stack it also reports `SIGHUP` if the hangup releases the foreground hold. If a
+controller stack's guarded stop refuses after startup, the event keeps the stop's code and reports
+the refusal with fixed text. Stack paths, recovery instructions and stack traces stay local. The
+signal exit status and stack lifecycle behavior stay unchanged.
 
 ## The `install` event
 
