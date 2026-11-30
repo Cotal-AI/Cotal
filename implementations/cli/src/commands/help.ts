@@ -1,11 +1,11 @@
 import { findCommand, type FlagValues, type ParsedArgs } from "@cotal-ai/core";
-import { cachedUpdateSummary, CommandFailure, jsonFlag, paintFor, writeResult } from "@cotal-ai/workspace";
+import { cachedUpdateSummary, CommandFailure, jsonFlag, paintFor, recordOperationContext, writeResult } from "@cotal-ai/workspace";
 import { commandSurface } from "../ext-loader.js";
 import { printCommandList, printHelpPath } from "../help.js";
 import { metadataPositionals } from "../lib/command-path.js";
 import { unknownCommandMessage } from "../lib/nearest-word.js";
 import { findServicePreset, servicePresetCommand } from "../lib/service-presets.js";
-import { printVersion, readVersionState } from "../lib/version.js";
+import { partialVersionInventory, printVersion, readVersionState } from "../lib/version.js";
 import { managerServiceCommand } from "./manager-service.js";
 import { manifestRepair } from "../lib/update-pending.js";
 
@@ -45,6 +45,7 @@ export async function version(args: ParsedArgs): Promise<void> {
     const { current, versions, unreadable, remedy, reconciliation } = readVersionState();
     // An unreadable manifest leaves the extension list unread, so the read is partial rather than an
     // empty complete list.
+    if (unreadable !== undefined) recordOperationContext({ reportedFailure: partialVersionInventory });
     writeResult(
       "json",
       {
@@ -56,7 +57,7 @@ export async function version(args: ParsedArgs): Promise<void> {
           : {
               completeness: "partial",
               warnings: [{ code: "EXTENSIONS_UNREADABLE", target: null, message: `the extensions manifest could not be read: ${unreadable}` }],
-              partial: { message: "the installed extensions could not be listed", remedy: remedy ?? manifestRepair },
+              partial: { message: partialVersionInventory.diagnostic, remedy: remedy ?? manifestRepair },
             }),
       },
       () => ({ sections: [] }),
