@@ -71,6 +71,8 @@ export class OptionList {
   private list?: { runtime: string; seq: number; supported: boolean; options: readonly SessionOption[]; unlisted: readonly UnlistedWrite[] };
   private readonly highest = new Map<string, number>();
   private failedRead?: string;
+  private generation = 0;
+  private conflicted = false;
 
   /** Record what presence shows now: the seat's runtime and its settings counter, or undefined while
    *  it serves no `options`. Another runtime's list is dropped. */
@@ -90,9 +92,12 @@ export class OptionList {
     return this.dirty ? this.failedRead : undefined;
   }
 
-  /** Take an `options` or `set-option` reply. Returns why it was not taken, or undefined when it was. */
-  take(reply: OptionsOutput | SetOptionOutput): string | undefined {
+  /** Take an `options` or `set-option` reply. Returns why it was not taken, or undefined when it was.
+   *  `ticket` is {@link ticket} when the read started: a reply to a read an invalidation overtook is
+   *  taken but leaves the list dirty. */
+  take(reply: OptionsOutput | SetOptionOutput, ticket = this.generation): string | undefined {
     const refuse = (why: string): string => (this.failedRead = why);
+    this.conflicted = false;
     if (this.shown && reply.runtime.id !== this.shown.runtime) return refuse("the agent answered from a runtime presence does not show now");
     const supported = !("supported" in reply) || reply.supported;
     const next = { runtime: reply.runtime.id, seq: reply.seq, supported, options: supported ? reply.options ?? [] : [], unlisted: reply.unlisted ?? [] };
@@ -100,11 +105,14 @@ export class OptionList {
     if (defect) return refuse(`the agent's settings were refused: ${defect}`);
     const top = this.highest.get(reply.runtime.id);
     if (top !== undefined && reply.seq < top) return refuse(`the agent answered seq ${reply.seq}, below ${top} already taken`);
-    if (top !== undefined && reply.seq === top && this.list && !same(this.list, next)) return refuse(`the agent answered two different settings lists at seq ${top}`);
+    if (top !== undefined && reply.seq === top && this.list && !same(this.list, next)) {
+      this.conflicted = true;
+      return refuse(`the agent answered two different settings lists at seq ${top}`);
+    }
     this.highest.set(reply.runtime.id, reply.seq);
     boundRuntimes(this.highest);
     // A `set-option` reply may carry a seq presence has not shown yet: it is the newer read.
-    if (!this.read || this.read.runtime !== reply.runtime.id || reply.seq >= this.read.seq) this.read = { runtime: reply.runtime.id, seq: reply.seq };
+    if (ticket === this.generation && (!this.read || this.read.runtime !== reply.runtime.id || reply.seq >= this.read.seq)) this.read = { runtime: reply.runtime.id, seq: reply.seq };
     this.failedRead = undefined;
     this.list = next;
     return undefined;
@@ -118,6 +126,17 @@ export class OptionList {
   /** The list must be read again whatever presence shows, as after a reconnect. */
   invalidate(): void {
     this.read = undefined;
+    this.generation++;
+  }
+
+  /** The last reply was refused as a second, different list at a `seq` already taken. */
+  get conflict(): boolean {
+    return this.conflicted;
+  }
+
+  /** What a read must hand back to {@link take}: the generation it started in. */
+  get ticket(): number {
+    return this.generation;
   }
 
   /** The settings on hand, empty before any list or when the harness reads none. */
