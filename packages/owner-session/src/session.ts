@@ -2,8 +2,10 @@
  * One owner session over one seat, at agent cluster revision 8: one observable state a UI subscribes
  * to, and typed methods for what the owner does. The session reads what the seat serves from its
  * presence and never asks which harness it is. A control the seat does not serve is refused with a
- * reason a UI shows on the disabled control, and nothing falls back to another path. A call whose
- * effect is `unknown` is never sent again: the session reads state instead. Where the seat serves
+ * reason a UI shows on the disabled control, and nothing falls back to another path. A `turn` or
+ * `command` whose effect is `executed` or `unknown`, or whose reply names no usable id, is kept in
+ * `sent` as `lost` and never sent again by the session. Every method reports a refusal by rejecting,
+ * never by throwing before its Promise exists. Where the seat serves
  * `sent`, the session reads the seat's read-back list whenever presence shows it changed.
  */
 import {
@@ -14,7 +16,7 @@ import {
 } from "@cotal-ai/core/agent-contract";
 import { FrameLog, joinHistory, type FrameGap, type SessionFrame } from "./frames.js";
 import { PromptList, promptRefusal } from "./prompts.js";
-import { SentTracker, type SentItem } from "./sent.js";
+import { SentTracker, type SentItem, type SentKind } from "./sent.js";
 import { SentList, type SentDetail, type SentRow } from "./sent-list.js";
 import { CallRefused, type ProcessPin, type SeatPresence, type SessionTransport } from "./transport.js";
 
@@ -165,15 +167,15 @@ export class OwnerSession {
     return detail;
   }
 
-  /** Queue the owner's words and images as a turn. Resolves with the item the seat queued. */
+  /** Queue the owner's words and images as a turn. Resolves with the item the seat queued. A turn
+   *  the seat may have taken without naming its id stays in `sent` as `lost`, and the call rejects. */
   async turn(text: string, images: readonly TurnImage[] = []): Promise<SentItem> {
     const pin = this.need("turn", "a turn");
     if (images.length) this.need("images", "images with a turn");
-    const { id } = await this.call<{ id: string }>(AGENT_CMD_TURN, { text, ...(images.length ? { images: [...images] } : {}) }, pin);
-    return this.track(id, "turn", text, pin);
+    return this.send("turn", text, AGENT_CMD_TURN, { text, ...(images.length ? { images: [...images] } : {}) }, pin);
   }
 
-  interrupt(): Promise<InterruptOutput> {
+  async interrupt(): Promise<InterruptOutput> {
     return this.call<InterruptOutput>(AGENT_CMD_INTERRUPT, {}, this.need("interrupt", "interrupt"));
   }
 
@@ -212,8 +214,7 @@ export class OwnerSession {
 
   async run(input: CommandInput): Promise<SentItem> {
     const pin = this.need("endpoint", "commands");
-    const { id } = await this.call<{ id: string }>(AGENT_CMD_COMMAND, { ...input }, pin);
-    return this.track(id, "command", input.name, pin);
+    return this.send("command", input.name, AGENT_CMD_COMMAND, { ...input }, pin);
   }
 
   /** Take a queued item out of the seat's queue, at the process that queued it. */
@@ -226,7 +227,7 @@ export class OwnerSession {
     return this.readItem(id, AGENT_CMD_COMMAND_STATE);
   }
 
-  setModel(input: SetModelInput): Promise<SetModelOutput> {
+  async setModel(input: SetModelInput): Promise<SetModelOutput> {
     return this.call<SetModelOutput>(AGENT_CMD_SET_MODEL, { ...input }, this.need("setModel", "a model switch"));
   }
 
@@ -271,11 +272,36 @@ export class OwnerSession {
     return (await this.transport.call(command, args, pin)).data as T;
   }
 
-  private track(id: string, kind: "turn" | "command", label: string, pin: ProcessPin): SentItem {
+  private track(id: string, kind: SentKind, label: string, pin: ProcessPin): SentItem {
     this.pins.set(id, pin);
     const item = this.tracker.sent(id, kind, label, this.now());
     this.changed();
     return item;
+  }
+
+  /** Send a `turn` or `command` and track the id its reply names. A refusal whose effect is
+   *  `executed` or `unknown`, a rejection that is not a {@link CallRefused} (whose effect is not
+   *  known), and a reply that names no id or an id already held each leave the item in `sent` as
+   *  `lost` and reject. Only a refusal that did not execute leaves no item. */
+  private async send(kind: SentKind, label: string, command: string, args: Record<string, unknown>, pin: ProcessPin): Promise<SentItem> {
+    let data: unknown;
+    try {
+      data = await this.call<unknown>(command, args, pin);
+    } catch (e) {
+      const outcome = e instanceof CallRefused ? e.outcome : "unknown";
+      if (outcome !== "not-executed") this.unconfirmed(kind, label, `${outcome === "executed" ? "the agent took it but its reply failed" : "it may have been queued"}: ${(e as Error).message}`);
+      throw e;
+    }
+    const id = typeof data === "object" && data !== null && typeof (data as { id?: unknown }).id === "string" && (data as { id: string }).id.length > 0 ? (data as { id: string }).id : undefined;
+    if (id !== undefined && !this.tracker.get(id)) return this.track(id, kind, label, pin);
+    const why = id === undefined ? "the agent took it but its reply named no item id" : `the agent took it but its reply named ${id}, which an earlier item already has`;
+    this.unconfirmed(kind, label, why);
+    throw new Error(`the ${kind} cannot be followed: ${why}`);
+  }
+
+  private unconfirmed(kind: SentKind, label: string, message: string): void {
+    this.tracker.unconfirmed(kind, label, this.now(), message);
+    this.changed();
   }
 
   /** Read or cancel a sent item at the process that queued it. No process answering, for an item
