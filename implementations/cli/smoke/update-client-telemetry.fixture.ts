@@ -1,0 +1,31 @@
+import assert from "node:assert/strict";
+import { registry, type ClientSetupProvider, type Command } from "@cotal-ai/core";
+import { CommandFailure } from "@cotal-ai/workspace";
+import "../src/index.js";
+import { executeUpdate, updateRuntime } from "../src/commands/update.js";
+import { armTelemetry } from "../src/telemetry.js";
+
+const typed = process.env.SMOKE_TYPED_CLIENT_FAILURE === "1";
+for (const name of ["fixture-a", "fixture-b"]) {
+  registry.register({ kind: "client-setup", name, refresh: {
+    name: "refresh", title: name, explain: "Refresh fixture client settings", run: () => {
+      if (name === "fixture-b") return "fixture client refreshed";
+      const message = "private fixture client diagnostic";
+      if (typed) throw new CommandFailure("refused", "SCHEMA_INVALID", message);
+      throw new Error(message);
+    },
+  } } satisfies ClientSetupProvider);
+}
+armTelemetry(registry, registry.resolve<Command>("command", "update"), [], Date.now());
+process.exitCode = await executeUpdate(false, {
+  ...updateRuntime,
+  reportRunningManager: async () => "none",
+  preflightReplacement: async () => {},
+  reconcile: async () => {},
+  refreshConnectors: async () => {},
+  extensions: () => [],
+  npm: args => {
+    assert.equal(args[0], "view");
+    return { status: 0, stdout: JSON.stringify(updateRuntime.version()), stderr: "" };
+  },
+});
