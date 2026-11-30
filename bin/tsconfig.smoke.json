@@ -7,5 +7,5 @@
   // workspace sources directly and noEmit makes layout irrelevant.
   "extends": "./tsconfig.json",
   "compilerOptions": { "noEmit": true, "rootDir": ".." },
-  "include": ["**/*.ts"]
+  "include": ["**/*.ts", "smoke/daemon-released-activation.fixture.mts"]
 }

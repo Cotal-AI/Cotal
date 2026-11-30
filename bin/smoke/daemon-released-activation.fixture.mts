@@ -1,6 +1,6 @@
 /** Drive the unmodified released updater against a guarded candidate and a private hosted Manager. */
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -11,12 +11,14 @@ import { setTimeout as sleep } from 'node:timers/promises';
 const repo = process.cwd();
 const at = (path: string) => pathToFileURL(join(repo, path)).href;
 const { candidateRegistry } = await import(at('scripts/automatic-update-platform-baseline.mjs'));
-const { daemonPaths } = await import(at('bin/dist/daemon/endpoint.js'));
-const { queryDaemon, managerViaDaemon } = await import(at('bin/dist/daemon/client.js'));
-const { killAndAwaitExit } = await import(at('packages/smoke-kit/src/index.ts'));
-const { processBirth } = await import(at('bin/dist/daemon/lifetime.js'));
-const { resolveControlTarget } = await import(at('packages/workspace/dist/index.js'));
-const { askManager } = await import(at('packages/workspace/dist/control/index.js'));
+const { daemonPaths } = await import(at('bin/dist/daemon/endpoint.js')) as typeof import('../daemon/endpoint.js');
+const { queryDaemon, managerViaDaemon } = await import(at('bin/dist/daemon/client.js')) as typeof import('../daemon/client.js');
+const { killAndAwaitExit } = await import('@cotal-ai/smoke-kit');
+const { processBirth } = await import(at('bin/dist/daemon/lifetime.js')) as typeof import('../daemon/lifetime.js');
+const { resolveControlTarget } = await import('@cotal-ai/workspace');
+const { askManager } = await import('@cotal-ai/workspace/control');
+type LaunchStatus = { agentCount: number; stopImpact?: { reservedLaunches?: number } };
+type ManagedRow = { name: string; pid: number; lifecycleUid: string };
 const [prefix, candidate, root] = process.argv.slice(2);
 assert(prefix && candidate && root);
 assert(process.env.TMPDIR, 'run with a private TMPDIR');
@@ -34,7 +36,7 @@ for (const name of ['systemd', 'bus']) {
 const paths = daemonPaths({ XDG_RUNTIME_DIR: runtime }, cotalHome);
 const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('COTAL_')));
 const env = { ...clean, HOME: home, COTAL_HOME: cotalHome, XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: runtime, TMPDIR: join(root, 'tmp'), PATH: `${bin}:${prefix}/bin:${clean.PATH}`, npm_config_prefix: prefix, NO_COLOR: '1', COTAL_NO_UPDATE_CHECK: '1', COTAL_SKIP_CONNECTOR_SEED: '1', DO_NOT_TRACK: '1' };
-const processes = new Set<ReturnType<typeof spawn>>();
+const processes = new Set<ChildProcess>();
 function start(args: string[], timeout = 480_000) {
   const child = spawn(process.execPath, [entry, ...args], { cwd: project, env, stdio: ['ignore', 'pipe', 'pipe'], timeout, killSignal: 'SIGKILL' });
   processes.add(child);
@@ -177,17 +179,18 @@ try {
   process.chdir(project);
   await startDaemon();
   const before = await managerViaDaemon({ paths }, { op: 'manager-start', space });
-  assert(before.state === 'answering' && before.instanceId && before.pid, JSON.stringify(before));
+  assert('instanceId' in before && before.state === 'answering' && before.instanceId && before.pid, JSON.stringify(before));
   const initialDaemon = await status();
   assert.equal(initialDaemon.version, versionExpected);
   const oldDaemon = initialDaemon.pid;
+  const instanceId = before.instanceId;
   const control = { versionSkew: (text: string) => text, roster: async () => [] };
-  const target = () => resolveControlTarget({ space }, 'control-caller-privileged', before.instanceId, { onRefusal: 'throw', readOnly: true });
-  const call = async (op: string, args?: Record<string, unknown>, timeout = 5_000) => {
+  const target = () => resolveControlTarget({ space }, 'control-caller-privileged', instanceId, { onRefusal: 'throw', readOnly: true });
+  const call = async <T = unknown>(op: string, args?: Record<string, unknown>, timeout = 5_000): Promise<T> => {
     const resolved = await target();
-    const answer = await askManager(control, space, resolved.server, op, args, resolved.auth, 'owner', timeout, { instanceId: before.instanceId, signal: launchControl.signal });
+    const answer = await askManager(control, space, resolved.server, op, args, resolved.auth, 'owner', timeout, { instanceId, signal: launchControl.signal });
     assert(answer.ok, JSON.stringify(answer));
-    return answer.data;
+    return answer.data as T;
   };
   let launchSettled = false, launchFailure: unknown;
   const launch = call('start', { name: 'release_budget', agent: 'release-budget-fixture', events: false, persona: { prompt: 'Verify the released updater budget.', subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: [] } }, 1_020_000)
@@ -198,7 +201,7 @@ try {
   });
   const birth = processBirth(row.pid);
   assert(birth && row.lifecycleUid);
-  const pending = await call('managerStatus');
+  const pending = await call<LaunchStatus>('managerStatus');
   assert.equal(pending.agentCount, 1, JSON.stringify(pending));
   assert.equal(pending.stopImpact?.reservedLaunches, 1, JSON.stringify(pending));
   console.log('RELEASED FIRST HOP old daemon answers with one real pending launch');
@@ -231,7 +234,7 @@ try {
   assert.equal(manualRetry.split('Waiting for a hosted spawn to settle').length, 2, manualRetry);
   assert.doesNotMatch(manualRetry, /COTAL_PREINSTALL_PROGRESS|machine daemon: activated installed Cotal/);
   assert.equal(launchSettled, false, String(launchFailure ?? 'launch settled during the retry'));
-  assert.equal((await call('managerStatus')).stopImpact?.reservedLaunches, 1);
+  assert.equal((await call<LaunchStatus>('managerStatus')).stopImpact?.reservedLaunches, 1);
   assert.equal(processBirth(row.pid), birth);
   assert.equal((await status()).pid, oldDaemon);
   assert.deepEqual(operations, []);
@@ -239,7 +242,11 @@ try {
   writeFileSync(joinGate, 'ready\n');
   await launch;
   if (launchFailure) throw launchFailure;
-  const inventory = async () => (await call('ps')).find((item: any) => item.name === 'release_budget');
+  const inventory = async () => {
+    const row = (await call<ManagedRow[]>('ps')).find(item => item.name === 'release_budget');
+    assert(row, 'the hosted seat must remain in inventory');
+    return row;
+  };
   const beforeRetry = await inventory();
   assert.equal(beforeRetry.lifecycleUid, row.lifecycleUid);
   assert.equal(beforeRetry.pid, row.pid);
@@ -258,7 +265,7 @@ try {
   await call('stop', { name: 'release_budget' }, 20_000);
   await until('explicitly stopped seat exits', () => processBirth(row.pid) !== birth ? true : undefined);
   await until('manager confirms settled empty custody', async () => {
-    const row = await call('managerStatus');
+    const row = await call<LaunchStatus>('managerStatus');
     const local = await status();
     const agents = local.agents?.find((inventory: { space: string }) => inventory.space === space);
     return row.agentCount === 0 && row.stopImpact?.reservedLaunches === 0 && agents?.state === 'read' && agents.agents.length === 0 ? true : undefined;
