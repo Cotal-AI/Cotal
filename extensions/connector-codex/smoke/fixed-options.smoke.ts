@@ -108,6 +108,8 @@ const opt = async (d: ReturnType<typeof codexOptionDispatcher>, id: string) => {
 const refusedWrite = async (d: ReturnType<typeof codexOptionDispatcher>, id: string, value: string): Promise<string> =>
   d.setOption!(id, value).then(() => "", (e: unknown) => (e instanceof OptionRefused ? `${e.code}: ${e.message}` : `other: ${(e as Error).message}`));
 
+// The driver's stop waits on unref'd timers; hold the loop open so a slow child exit is waited for.
+const keepAlive = setInterval(() => {}, 1000);
 try {
   // set-option, within and outside the set.
   {
@@ -195,8 +197,9 @@ try {
       await options.setOption!("sandbox", "workspace-write");
       await until(() => driver.threadSettings?.sandbox === "workspaceWrite");
       const before = updates().length;
+      const closed = new Promise((r) => driver.once("closed", r));
       writeFileSync(`${LOG}.crash`, "");
-      await until(() => journal().some((e) => e.ev === "died"));
+      await closed;
       await driver.start();
       const restartWrites = updates().slice(before);
       const firstTurn = journal().findIndex((e, i) => i > 0 && e.ev === "recv" && e.method === "turn/start");
@@ -208,6 +211,7 @@ try {
     }
   }
 } finally {
+  clearInterval(keepAlive);
   rmSync(dir, { recursive: true, force: true });
 }
 finish();
