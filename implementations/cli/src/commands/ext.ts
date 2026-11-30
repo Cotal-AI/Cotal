@@ -254,9 +254,22 @@ async function rebuildLegacyCandidate(pkg: string, metadata: InstalledExtensionP
   const result = await npm(["rebuild", candidate, "--no-audit", "--no-fund", ...extra], physicalPrefix, seeding)
     .finally(() => setConfig(verificationConfig));
   if (result.status !== 0) fail(pkg, `npm rebuild failed: ${npmInstallFailure(result.output, result.scrub)}`);
-  const rebuilt = installedExtensionPackage(pkg);
+  const rebuilt = readStagedPackage(pkg);
   if (!rebuilt || rebuilt.version !== metadata.version || rebuilt.cotal !== undefined)
     fail(pkg, "npm rebuild changed its installed package version or extension contract");
+}
+
+/** Keep malformed staged metadata and its raw npm path out of telemetry. */
+function readStagedPackage(pkg: string): InstalledExtensionPackage | undefined {
+  try { return installedExtensionPackage(pkg); }
+  catch (error) {
+    if (!(error instanceof CorruptExtensionPackageError)) throw error;
+    throw localDiagnostic(new CommandFailure("refused", "SCHEMA_INVALID",
+      `npm installed an invalid package.json for ${oneLine(pkg)}. No change to installed extensions was applied.`, {
+        target: { package: pkg }, cause: error,
+        remedy: "check the source package's package.json and install scripts, then retry with a corrected package or an intact release",
+      }));
+  }
 }
 
 /** Report retained manifest entries whose packages npm did not install. */
@@ -408,16 +421,7 @@ export async function installExtensionSet(
     }
     process.env.XDG_CONFIG_HOME = stage.config;
     for (const request of requests) {
-      let meta: InstalledExtensionPackage | undefined;
-      try { meta = installedExtensionPackage(request.pkg); }
-      catch (error) {
-        if (!(error instanceof CorruptExtensionPackageError)) throw error;
-        throw localDiagnostic(new CommandFailure("refused", "SCHEMA_INVALID",
-          `npm installed an invalid package.json for ${oneLine(request.pkg)}. No change to installed extensions was applied.`, {
-            target: { package: request.pkg }, cause: error,
-            remedy: "check the source package's package.json and install scripts, then retry with a corrected package or an intact release",
-          }));
-      }
+      const meta = readStagedPackage(request.pkg);
       if (!meta) throw localDiagnostic(new CommandFailure("failed", "OPERATION_FAILED",
         `npm completed without installing ${oneLine(request.pkg)} in the managed extensions folder. No change to installed extensions was applied.`, {
           target: { package: request.pkg },

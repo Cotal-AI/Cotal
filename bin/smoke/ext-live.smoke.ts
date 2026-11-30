@@ -286,7 +286,7 @@ await explicitOlderRegistryPin();
 
 {
   const damaged = fixture("damaged extension", GOOD, {
-    name: "cotal-ext-fixture", version: "2.0.0", scripts: { postinstall: "node damage.js" },
+    name: "cotal-ext-fixture", version: "2.0.0", legacy: true, packageFields: { scripts: { postinstall: "node damage.js" } },
   });
   writeFileSync(join(damaged, "damage.js"), `import { realpathSync, writeFileSync } from "node:fs";
 if (realpathSync(".") === ${JSON.stringify(damaged)}) throw new Error("the fixture must install a staged copy");
