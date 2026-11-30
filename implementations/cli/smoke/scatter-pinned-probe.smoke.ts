@@ -54,7 +54,7 @@ const { Manager } = await import("../../manager/src/manager.js");
 const { managerRailGone, pinnedLivenessProbe, scatterResolveCommands } = await import("../../../packages/workspace/dist/control/index.js");
 const { pickFreePort } = await import("../../../packages/core/smoke/_free-port.js");
 
-const EXPECTED_CELLS = 38;
+const EXPECTED_CELLS = 42;
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let pass = 0, fail = 0;
@@ -352,6 +352,27 @@ try {
       event.errorCode === "TARGET_UNAVAILABLE" && event.errorMessage === "the Manager registry read timed out" &&
       event.errorStack === null && privateFree, { count: events.length, code: event?.errorCode, privateFree });
   } finally { await new Promise<void>(resolve => intake.server.close(() => resolve())); }
+  const partialIntake = await openTelemetryIntake();
+  try {
+    for (const flags of [[], ["--slots"]]) {
+      const kind = flags.length ? "slots" : "seats", before = partialIntake.received.length;
+      const partial = await cli(["ps", ...flags, "--space", SPACE, "--server", SERVERS, "--json"], {
+        DO_NOT_TRACK: "0", COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: partialIntake.url,
+      });
+      const report = JSON.parse(partial.stdout);
+      const managers = report.result?.managers as { instanceId: string; state: string }[] | undefined;
+      check(`a partial ${kind} roster still names the answering and stale Managers locally`,
+        partial.status === 4 && report.outcome === "partial" && report.error?.code === "OPERATION_PARTIAL" && report.result?.kind === kind &&
+        managers?.some(row => row.instanceId === IID_LIVE && row.state === "answered") === true &&
+        managers.some(row => row.instanceId === IID_CORPSE && row.state === "silent"), { exit: partial.status, code: report.error?.code });
+      const events = partialIntake.received.slice(before).filter(row => row.event === "command"), [event] = events;
+      check(`a partial ${kind} roster records a fixed diagnostic without Manager details`,
+        events.length === 1 && event?.command === "ps" && event.outcome === "error" && event.exitCode === 4 &&
+        event.errorCode === "OPERATION_PARTIAL" && event.errorStack === null && event.errorMessage === "the Manager roster read was incomplete" &&
+        ![IID_LIVE, IID_CORPSE, SPACE, SERVERS].some(detail => JSON.stringify(events).includes(detail)),
+        { events: events.length, code: event?.errorCode, blank: event?.errorMessage === null });
+    }
+  } finally { await new Promise<void>(resolve => partialIntake.server.close(() => resolve())); }
   const slotRead = await cli(["ps", "--slots", "--space", SPACE, "--server", SERVERS, "--json"]);
   const slotReport = JSON.parse(slotRead.stdout);
   // All fixture arguments are single shell words after substituting the answering instance ID.
