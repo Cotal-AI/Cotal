@@ -556,6 +556,14 @@ try {
       && blanks[1]!.stdout.includes('"message":"--to/-t is empty;')
       && blanks[2]!.stdout.includes('"message":"--role/-r is empty; name one role"') && blanks[2]!.stdout.includes('"remedy":"set --role/-r ')
       && blanks[3]!.stdout.includes('"message":"--channel/-c is empty; name one channel"') && blanks[3]!.stdout.includes('"remedy":"set --channel/-c '), blanks);
+  const rosterLabel = "bob/reviewer";
+  for (const body of [[], ["fixture message"]]) {
+    const r = await run(["send", "-t", rosterLabel, ...body, "--json"]);
+    const error = JSON.parse(r.stdout).error;
+    check("a pasted roster label is refused before giving body advice and keeps the roster scope", r.code === 1 && error.code === "USAGE_INVALID" &&
+      error.message === "use an agent name or full instance id, not a roster label" && error.remedy.includes("original space, server, and credential options") &&
+      !error.remedy.includes(rosterLabel) && !error.remedy.includes("fixture message"));
+  }
   // A channel or role name the subject rules refuse gets their reason; only a wildcard gets the wildcard one.
   const unsafe = await run(["send", "-c", "kanäle", "x", "--json"]);
   check("`cotal send -c` with a name that is not NATS-safe is USAGE_INVALID, exit 1, naming the segment",

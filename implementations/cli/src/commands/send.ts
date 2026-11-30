@@ -101,6 +101,12 @@ export function sendArguments(args: ParsedArgs): SendInput {
     const [option, what] = destination.mode === "msg" ? ["--channel/-c", "channel"] : destination.mode === "ask" ? ["--role/-r", "role"] : ["--to/-t", "agent"];
     throw new CommandFailure("refused", "USAGE_INVALID", `${option} is empty; name one ${what === "agent" ? "agent or full instance id" : what}`, { remedy: `set ${option} in the original command and keep the same message body and options` });
   }
+  // Body recovery copies the recipient, so refuse a pasted roster label before offering it.
+  if (destination.mode === "dm" && /[\/\u0000-\u001f\u007f]/u.test(destination.target))
+    throw new CommandFailure("refused", "USAGE_INVALID", "use an agent name or full instance id, not a roster label", {
+      remedy: "list participants with `cotal who --all` using the original space, server, and credential options. Replace only the recipient in the original send with the intended name or full identity",
+      selfContained: true,
+    });
   if (destination.mode === "ask" && values["reply-to"] !== undefined)
     throw new CommandFailure("refused", "USAGE_INVALID", "role sends do not take --reply-to", {
       remedy: "To send to the role, remove --reply-to and its value. To reply, replace the role destination with --to or --channel. Keep the other options and include a message body.",
@@ -121,7 +127,6 @@ export function sendArguments(args: ParsedArgs): SendInput {
       const problem = concreteChannelProblem(destination.target);
       if (problem) throw new Error(problem);
     } else if (destination.mode === "ask") assertValidRole(destination.target);
-    else if (/[\/\u0000-\u001f\u007f]/u.test(destination.target)) throw new Error("use an agent name or full instance id, not a roster label");
     // No participant can carry a name the endpoint refuses, so it is refused before the presence wait.
     // The lookup trims the name, and an instance id is not held to the name rule.
     else if (!parsePrincipalKey(destination.target)) assertValidName(destination.target.trim());
