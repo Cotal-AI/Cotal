@@ -489,7 +489,9 @@ export async function prepareCatalogCommand(args: ParsedArgs, diagnostics = fals
   const vanished = diffs.map((d) => d.selectionInvalidated).filter((s): s is string => Boolean(s));
   if (vanished.length) {
     const message = `selected space "${vanished.join("\", \"")}" vanished from its account catalog; no default mesh is selected`;
-    if (diagnostics) console.error(c.yellow(message));
+    const independentSpace = named !== undefined && values.space !== undefined &&
+      values.server === undefined && values.creds === undefined && !diffs.some((diff) => diff.removed.includes(named.space));
+    if (diagnostics || independentSpace) console.error(c.yellow(message));
     else throw new CatalogPreparationError(message, "TARGET_NOT_FOUND");
   }
   const failures = results.filter((r) => r.state === "failed");
