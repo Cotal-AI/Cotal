@@ -405,6 +405,29 @@ async function hostFailureCells() {
   check(first === second && !existsSync(join(h4.state, "agent-apps")), "H4 probing is repeatable and writes no record");
 }
 
+async function confirmedVersionCells() {
+  // V1: the channel moved after the person confirmed 2.1.332: refused before the maker runs.
+  const v1 = account("v1", "2.1.300");
+  v1.feed.set(feedUrl("latest"), "2.1.333");
+  writeFileSync(join(v1.home, ".fixture", "next"), "2.1.333");
+  const moved = await runMaintenance(claude, "update", context(v1), "2.1.332");
+  check(moved.state === "refused" && moved.code === "conflict" && calls(v1) === 0, "V1 a channel that moved after confirmation refuses, and the maker never runs");
+  const again = await runMaintenance(claude, "update", context(v1), "2.1.333");
+  check(again.state === "succeeded" && again.version === "2.1.333", "V1 confirming the new version updates");
+
+  // V2: the maker installs a newer release than the one checked: success, reporting what it verified.
+  const v2 = account("v2", "2.1.300");
+  v2.feed.set(feedUrl("latest"), "2.1.332");
+  writeFileSync(join(v2.home, ".fixture", "next"), "2.1.334");
+  const newer = await runMaintenance(claude, "update", context(v2), "2.1.332");
+  check(newer.state === "succeeded" && newer.version === "2.1.334", "V2 the outcome names the version actually installed and verified");
+  // An older build after the maker's run is never success.
+  const v3 = account("v3", "2.1.300");
+  v3.feed.set(feedUrl("latest"), "2.1.332");
+  writeFileSync(join(v3.home, ".fixture", "next"), "2.1.301");
+  check((await runMaintenance(claude, "update", context(v3), "2.1.332")).state !== "succeeded", "V2 a build older than the offered one is not success");
+}
+
 async function abortCell() {
   const aborted = account("abort", "2.1.300");
   aborted.feed.set(feedUrl("latest"), "2.1.332");
@@ -420,6 +443,7 @@ try {
   await removeCells();
   await edgeCells();
   await hostFailureCells();
+  await confirmedVersionCells();
   await codexCells({ root, check, account: name => account(name), context: (target, signal, hook) => context(target as Account, signal, hook) });
   await abortCell();
   console.log(`daemon-desktop-agent-app-maintenance: ${checks} checks passed`);
