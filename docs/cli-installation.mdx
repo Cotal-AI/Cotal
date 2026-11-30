@@ -1097,6 +1097,14 @@ the seed keeps stdout to itself:
 | `--reset` | Discard the record and re-seed all seven built-ins (the six connectors plus the web dashboard). **Resurrects any you removed.** Rebuilds cleanly over corrupt seed state. |
 | `--force` | Re-seed the built-ins even when the version stamp is current. Refuses to downgrade a newer shared store. |
 
+After a successful seed, Cotal can remove older connector sets from this installation when it
+can verify that nothing running or recovering needs them. This also applies after an upgrade
+that uses the package manager instead of `cotal update`. An older set without holder records
+requires a readable local process inventory before Cotal removes it. Cotal does not stop any
+process or remove connector sets from separate installation paths. `cotal ext seed` and
+`cotal status` report sets kept for another installation or because their use cannot be ruled out,
+with the disk size when it can be measured.
+
 Pass at most one maintenance flag. Flags may precede `seed`: `cotal ext --repair seed` is
 equivalent to `cotal ext seed --repair`. When seed records are corrupt, repair keeps built-in
 packages it can verify against the installed CLI's payload. If the extensions manifest is corrupt,
