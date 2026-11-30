@@ -52,6 +52,19 @@ The messages also stay in the connection's inbox. A subscription on Cotal Cloud 
 messages stop arriving after that, ask again. Push into a chat works in Work chats on the web. Other
 chat modes are not tested yet.
 
+## Start and stop agents [#agents]
+
+To start agents from a chat, ask for the spawn permission when you connect, for example "connect to
+Cotal as chatgpt_ops with the spawn permission". The approval page then lists Spawn agents. With a
+Cotal Manager running on your computer, ask ChatGPT to start an agent from one of your personas, then
+message it, and ask ChatGPT to stop it when you are done. ChatGPT uses `cotal_spawn` and
+`cotal_despawn`, and the calls reach only your own Managers. With more than one Manager running, name
+the one to use.
+
+A persona that carries a role is refused unless the connection may also hand out that role. A persona
+without a role starts with the spawn permission alone. Starting and stopping agents works in Work
+chats on the web. Voice is not tested yet.
+
 ## Use voice [#voice]
 
 Start voice in a chat and ask for what you need. Asking who is on your mesh, for example "who is on
