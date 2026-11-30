@@ -50,6 +50,17 @@ export interface SetupResult {
   readonly registration?: RegisterResult;
 }
 
+interface AccountSetupResult {
+  account: string;
+  label?: string;
+  computer: string;
+  machineId: string;
+  spaces: string[];
+  spacesPending: boolean;
+  steps: SetupStep[];
+  unit?: string;
+}
+
 export interface InstallOptions {
   readonly resumeAccountInstall?: boolean;
   readonly noManager?: boolean;
@@ -115,7 +126,7 @@ function restartProgress(opts: InstallOptions): (detail: string) => void {
 }
 
 /** Install the user service unless it is already installed, then wait for the daemon to answer. */
-async function ensureInstalled(opts: InstallOptions, steps: SetupStep[]): Promise<{ unit?: string; activeVersion?: string }> {
+async function ensureInstalled(opts: InstallOptions, steps: SetupStep[]) {
   const closure = claimSuspendableDaemonClosure();
   try { return await withAppMutation(opts.paths, () => ensureInstalledUnderClosure(opts, steps)); }
   finally { closure.release(); }
@@ -138,8 +149,9 @@ async function refuseUnsupervisedDaemon(opts: InstallOptions): Promise<void> {
   });
 }
 
-async function ensureInstalledUnderClosure(opts: InstallOptions, steps: SetupStep[]): Promise<{ unit?: string; activeVersion?: string }> {
+async function ensureInstalledUnderClosure(opts: InstallOptions, steps: SetupStep[]) {
   let unit = installedUnitForSetup(opts.paths, opts.daemonHome);
+  let restartedForVersion = false;
   let outcome: string, detail: string;
   if (unit !== undefined) {
     outcome = "already-installed";
@@ -176,7 +188,7 @@ async function ensureInstalledUnderClosure(opts: InstallOptions, steps: SetupSte
         detail = `${unit} at ${installation.installed} runs compatible Cotal ${reply.result.version}; it was left running`;
         steps.push({ step: "install", outcome, detail });
         opts.report(`service: ${detail}`, steps.at(-1));
-        return { unit, activeVersion: reply.result.version };
+        return { unit, activeVersion: reply.result.version, restartedForVersion };
       }
       if (reply.result.version !== opts.version || reply.result.protocol !== DAEMON_PROTOCOL_VERSION) {
         const hosted = (reply.result.managers ?? []).some((manager) => manager.state !== "stopped");
@@ -192,6 +204,7 @@ async function ensureInstalledUnderClosure(opts: InstallOptions, steps: SetupSte
         }
         if (restarted.recoveredVersion) waitVersion = restarted.recoveredVersion;
         detail = `${unit} restarted through its recorded service to load Cotal ${waitVersion}`;
+        restartedForVersion = true;
       }
     }
   }
@@ -199,7 +212,7 @@ async function ensureInstalledUnderClosure(opts: InstallOptions, steps: SetupSte
   opts.report(`service: ${detail}`, steps.at(-1));
   await waitForDaemon(waitVersion === opts.version ? opts : { ...opts, version: waitVersion }, 60);
   opts.report(`service: the daemon answers at ${opts.paths.socket}`, { step: "install", outcome: "ready", detail: `the daemon answers at ${opts.paths.socket}` });
-  return { unit, activeVersion: waitVersion };
+  return { unit, activeVersion: waitVersion, restartedForVersion };
 }
 
 function hasNewApplications(manager: HostedManager): boolean {
@@ -294,7 +307,7 @@ export function listSavedSetupAccounts(dir: string) {
 }
 
 /** Connect this computer to an account without changing any space intent. */
-export async function runAccountSetup(opts: Omit<SetupOptions, "space" | "waitSeconds"> & { idp: string; existingSignInOnly?: boolean }) {
+export async function runAccountSetup(opts: Omit<SetupOptions, "space" | "waitSeconds"> & { idp: string; existingSignInOnly?: boolean }): Promise<AccountSetupResult> {
   const steps: SetupStep[] = [];
   const reportSignIn = (outcome: string, detail: string) => {
     const step: SetupStep = { step: "sign-in", outcome, detail };
@@ -314,11 +327,12 @@ export async function runAccountSetup(opts: Omit<SetupOptions, "space" | "waitSe
       signedHere = true;
     }
   }
-  const { unit, activeVersion } = await ensureInstalled(opts, steps);
+  const { unit, activeVersion, restartedForVersion } = await ensureInstalled(opts, steps);
   const effectiveOpts = activeVersion === opts.version ? opts : { ...opts, version: activeVersion };
   const beforeRefresh = await queryDaemon(effectiveOpts);
   if (!beforeRefresh.ok) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", beforeRefresh.error.message);
-  if (beforeRefresh.result.managers?.some(hasNewApplications)) await refreshApplications(effectiveOpts, steps);
+  const refreshed = beforeRefresh.result.managers?.some(hasNewApplications) && await refreshApplications(effectiveOpts, steps);
+  const restarted = restartedForVersion || refreshed;
   const discovery = await exchangeDesktopRequest(opts, { op: "spaces", refresh: true });
   const signedIn = discovery.ok && !("event" in discovery) && "signedInProviders" in discovery.result
     && discovery.result.signedInProviders?.includes(opts.idp);
@@ -331,17 +345,30 @@ export async function runAccountSetup(opts: Omit<SetupOptions, "space" | "waitSe
     reportSignIn("signed-in", `signed in as ${signed.result.label || signed.result.sub}`);
   } else if (!signedHere) reportSignIn("already-signed-in", "already signed in; no approval was needed");
   const deadline = Date.now() + 60_000;
+  let pending: AccountSetupResult | undefined;
   for (;;) {
-    const status = await queryDaemon(opts);
-    const registration = status.ok ? (status.result.account?.accounts ?? [status.result.account]).find(item => item?.idpUrl === opts.idp) : undefined;
+    const status = await queryDaemon(pending ? { ...opts, timeoutMs: Math.max(1, Math.min(20_000, deadline - Date.now())) } : opts).catch(error => { if (!pending) throw error; });
+    const registration = status?.ok ? (status.result.account?.accounts ?? [status.result.account]).find(item => item?.idpUrl === opts.idp) : undefined;
+    if (pending && (!status?.ok || registration?.hostSupport === "unsupported" || registration?.mode === "sign-in-required")) return pending;
     if (registration?.hostSupport === "unsupported") throw new CommandFailure("refused", "UNSUPPORTED", "this provider does not support account computers; use setup --space <s>");
     if (registration?.mode === "sign-in-required") throw new CommandFailure("refused", "AUTH_REQUIRED", "sign in again to register this computer");
     if (registration?.lastRegistration && registration.hostSupport === "supported") {
-      steps.push({ step: "register", outcome: "registered", detail: "this computer is registered with the account" });
-      if (!registration.machineId || !registration.sub || !registration.computer) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the daemon did not return this computer's account identity");
-      return { account: registration.sub, label: registration.label, computer: registration.computer, machineId: registration.machineId, spaces: registration.spaces.filter(space => space.desired).map(space => space.space).sort(), steps, ...(unit ? { unit } : {}) };
+      if (!registration.machineId || !registration.sub || !registration.computer) {
+        if (pending) return pending;
+        throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the daemon did not return this computer's account identity");
+      }
+      const spaces = registration.spaces.filter(space => space.desired).map(space => space.space).sort();
+      const spacesPending = restarted === true && spaces.length === 0 && registration.desiredRevision === undefined;
+      const result = { account: registration.sub, label: registration.label, computer: registration.computer, machineId: registration.machineId, spaces, spacesPending, steps, ...(unit ? { unit } : {}) };
+      if (!pending) steps.push({ step: "register", outcome: "registered", detail: "this computer is registered with the account" });
+      if (!spacesPending) return result;
+      if (!pending) opts.report("account: waiting for the account to confirm which spaces use this computer");
+      pending = result;
     }
-    if (Date.now() >= deadline) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the account did not confirm this computer's registration within 60 seconds; run setup again");
+    if (Date.now() >= deadline) {
+      if (pending) return pending;
+      throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the account did not confirm this computer's registration within 60 seconds; run setup again");
+    }
     await sleep(250);
   }
 }

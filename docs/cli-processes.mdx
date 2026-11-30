@@ -861,6 +861,9 @@ several signed-in providers, pass an explicit provider; the several-provider ref
 the choices. An explicit provider keeps the installation and sign-in flow. The result lists
 spaces already turned on for this computer, or explains that no agents can be launched yet
 and prints the space setup command under Next. An enabled-space result omits that guidance.
+After setup restarts the service, it shows progress if it needs to wait for the account to confirm
+which spaces use this computer. If the account has not confirmed the list within 60 seconds, setup says so instead of
+suggesting you connect a space. JSON uses `result.message` and omits `result.next` and `result.dashboard`.
 Hosted Managers pick up newly installed applications after the guarded service restart.
 Active seats block that restart until they stop. When a desired space has no available
 application, `daemon status` shows this recovery under Next.
