@@ -8,7 +8,7 @@ import { resolveOnPath } from "@cotal-ai/workspace";
 import { fullIdentity, ownedDirectory, quickIdentity, sameFull, sameQuick, type FileIdentity } from "./artifact.js";
 import type { MaintenanceApp, MaintenanceContext, MaintenanceOutcome, MaintenanceProbe, MakerMaintenance } from "./index.js";
 import { deleteRecord, readRecord, writeRecord } from "./record.js";
-import { SEMVER, updateState } from "./version.js";
+import { SEMVER, compareVersions, updateState } from "./version.js";
 
 const METHOD = "claude-native";
 const FEED = "https://downloads.claude.ai/claude-code-releases";
@@ -95,12 +95,14 @@ async function probe(app: MaintenanceApp, ctx: MaintenanceContext): Promise<Main
   return { update: found.update, actions: [...(found.update.state === "available" ? ["update" as const] : []), ...(removable ? ["remove" as const] : [])] };
 }
 
-async function update(app: MaintenanceApp, ctx: MaintenanceContext): Promise<MaintenanceOutcome> {
+async function update(app: MaintenanceApp, ctx: MaintenanceContext, confirmed?: string): Promise<MaintenanceOutcome> {
   ctx.stage?.("checking");
   const found = await inspect(app, ctx);
   if (!found) return { state: "refused", code: "unsupported" };
   if (found.update.state !== "available") return { state: "refused", code: "conflict" };
   const wanted = found.update.version;
+  // The channel moved since the person confirmed: they confirm the version that will now install.
+  if (confirmed !== undefined && confirmed !== wanted) return { state: "refused", code: "conflict" };
   const owned = recorded(found.native, ctx);
   // Nothing may have moved between the check and the maker's update.
   const now = locate(app, ctx);
@@ -113,9 +115,10 @@ async function update(app: MaintenanceApp, ctx: MaintenanceContext): Promise<Mai
   const after = locate(app, ctx);
   const moved = !after || after.link !== found.native.link;
   if (ran.code !== 0) return { state: moved ? "unknown" : "failed", code: "failed" };
-  if (!after || after.version !== wanted || !await answers(after, ctx)) return { state: moved ? "unknown" : "failed", code: "failed" };
+  // The maker installs its channel's newest release, which may be newer than the one checked a moment ago.
+  if (!after || compareVersions(after.version, wanted) < 0 || !await answers(after, ctx)) return { state: moved ? "unknown" : "failed", code: "failed" };
   if (owned) await rerecord(after, ctx);
-  return { state: "succeeded", version: wanted };
+  return { state: "succeeded", version: after.version };
 }
 
 /** Keep Remove available after an update of a build Cotal installed. */

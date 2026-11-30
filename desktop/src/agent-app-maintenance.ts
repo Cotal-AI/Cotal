@@ -29,7 +29,7 @@ export type MaintenanceConfirm = { readonly op: "update" | "remove"; readonly se
 /** The buttons a row shows. Update needs an offered version; nothing is shown for unknown. */
 export function maintenanceButtons(row: MaintenanceRow): MaintenanceButton[] {
   const buttons: MaintenanceButton[] = [];
-  if (row.actions.includes("update") && row.update.state === "available") buttons.push({ op: "update", label: `Update to ${row.update.version}` });
+  if (row.actions.includes("update") && row.update.state === "available") buttons.push({ op: "update", label: "Update" });
   if (row.actions.includes("remove")) buttons.push({ op: "remove", label: "Remove" });
   return buttons;
 }
@@ -39,7 +39,7 @@ export function maintenanceConfirm(row: MaintenanceRow, op: "update" | "remove",
   if (op === "update") {
     const version = row.update.state === "available" ? row.update.version : "";
     return { op, agents: [], confirm: "Update",
-      sentence: `Update ${row.title} to version ${version}? This runs ${row.title}'s own update.` };
+      sentence: `Version ${version} of ${row.title} is available. Update now? This runs ${row.title}'s own update, which installs the newest version on its update channel.` };
   }
   const keeps = `Your ${row.title} sign-in and settings stay on this computer.`;
   if (agentsUsing.length) {

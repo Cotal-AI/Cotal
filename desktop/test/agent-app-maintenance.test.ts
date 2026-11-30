@@ -16,7 +16,7 @@ function withDom<T>(run: (container: HTMLElement) => T): T {
 const labels = (container: HTMLElement) => [...container.querySelectorAll("button")].map(button => button.textContent);
 
 test("D1 Update shows only for an offered version, and nothing shows for unknown or current", () => {
-  assert.deepEqual(maintenanceButtons(row({ update: { state: "available", version: "2.1.332" }, actions: ["update"] })), [{ op: "update", label: "Update to 2.1.332" }]);
+  assert.deepEqual(maintenanceButtons(row({ update: { state: "available", version: "2.1.332" }, actions: ["update"] })), [{ op: "update", label: "Update" }]);
   assert.deepEqual(maintenanceButtons(row({ update: { state: "unknown" }, actions: ["update"] })), []);
   assert.deepEqual(maintenanceButtons(row({ update: { state: "current" }, actions: [] })), []);
   assert.deepEqual(maintenanceButtons(row({ update: { state: "available", version: "2.1.332" }, actions: [] })), [], "a version without the offered action shows no button");
@@ -30,7 +30,8 @@ test("D1 Update shows only for an offered version, and nothing shows for unknown
 test("D2 Update and Remove confirm first and say what stays", () => {
   const update = maintenanceConfirm(row({ update: { state: "available", version: "2.1.332" }, actions: ["update"] }), "update");
   assert.equal(update.confirm, "Update");
-  assert.equal(update.sentence, "Update Claude Code to version 2.1.332? This runs Claude Code's own update.");
+  assert.equal(update.sentence, "Version 2.1.332 of Claude Code is available. Update now? This runs Claude Code's own update, which installs the newest version on its update channel.");
+  assert.ok(!/to version 2\.1\.332/.test(update.sentence), "the confirmation does not promise one exact version; the maker installs its channel's newest");
   assert.ok(!/keep working|running/i.test(update.sentence), "no promise about running agents before real continuity is proven");
   const remove = maintenanceConfirm(row({ actions: ["remove"] }), "remove");
   assert.equal(remove.confirm, "Remove");
@@ -75,7 +76,7 @@ test("D3 buttons are disabled while another change runs", () => {
   withDom(container => {
     const offered = row({ update: { state: "available", version: "2.1.332" }, actions: ["update", "remove"] });
     renderMaintenanceActions(container, offered, { disabled: true, request: () => assert.fail("disabled") });
-    assert.deepEqual(labels(container), ["Update to 2.1.332", "Remove"]);
+    assert.deepEqual(labels(container), ["Update", "Remove"]);
     assert.ok([...container.querySelectorAll("button")].every(button => button.disabled));
   });
 });
@@ -93,7 +94,7 @@ test("D4 only {op, app} is sent, and only after the confirmation; Cancel sends n
     (container.querySelectorAll("button")[1] as HTMLButtonElement).click();
     assert.equal(sent.length, 0, "Cancel sends nothing");
     assert.equal(container.style.gridColumn, "", "the buttons return to the action column");
-    assert.deepEqual(labels(container), ["Update to 2.1.332", "Remove"]);
+    assert.deepEqual(labels(container), ["Update", "Remove"]);
     (container.querySelectorAll("button")[1] as HTMLButtonElement).click();
     (container.querySelector("button") as HTMLButtonElement).click();
     assert.deepEqual(sent, [["remove", "claude"]]);
