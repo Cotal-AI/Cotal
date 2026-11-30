@@ -327,6 +327,137 @@ const lane = (d?: OptionDispatcher) => { const l = new OptionLane({ runtime: RT,
   check("A to B to A: a reply to a request from the earlier selection is dropped", !v.take(mk("R2", 2), gen) && v.take(mk("R2", 2), gen2));
 }
 
+// ── the R10 cold read's findings ──
+{
+  // Finding 9: a model switch the harness never answers leaves the lane at 10 s; it still answers its
+  // own caller later.
+  const h = harness();
+  const { l } = lane(h);
+  const g = gate();
+  let modelDone = false;
+  const m = l.runExclusive(() => g.p.then(() => { modelDone = true; return "late"; }));
+  const r = l.options(budget(OPTION_WRITE_MS + 2_000));
+  await tick(OPTION_WRITE_MS - 1);
+  check("R10-9 before 10 s, a read waits behind a silent model switch", (await Promise.race([r.then(() => "settled"), flush().then(() => "pending")])) === "pending");
+  await tick(1);
+  const read = await Promise.race([r, flush().then(() => "still waiting" as const)]);
+  check("R10-9 at 10 s the silent switch leaves the lane and the read is answered", read !== "still waiting" && read.ok, read);
+  g.open(); await flush();
+  await r;
+  check("R10-9 the switch still answers its own caller when the harness does", modelDone && (await m) === "late");
+}
+{
+  // Finding 2: the serve's signal aborts while a write waits behind a model switch; the write is never sent.
+  const h = harness();
+  let writes = 0;
+  const inner = h.write;
+  h.write = (id, v) => { writes++; return inner(id, v); };
+  const { l } = lane(h);
+  const g = gate();
+  const model = l.runExclusive(() => g.p);
+  const ac = new AbortController();
+  const w = l.setOption("mode", "y", budget(), false, ac.signal);
+  const rd = l.options(budget(), false, ac.signal);
+  ac.abort();
+  g.open(); await model; await flush();
+  check("R10-2 a write waiting when the serve's signal aborts is refused unavailable/not-executed, nothing sent", code(await w) === "unavailable/not-executed" && writes === 0, writes);
+  check("R10-2 a read waiting when the serve's signal aborts is refused unavailable/not-executed", code(await rd) === "unavailable/not-executed");
+  check("R10-2 a request arriving with the signal already aborted is refused", code(await l.setOption("mode", "y", budget(), false, ac.signal)) === "unavailable/not-executed" && writes === 0);
+}
+{
+  // Finding 3: the connector stops serving settings while a read and a write wait.
+  const h = harness();
+  let writes = 0, reads0 = 0;
+  const inner = h.write;
+  h.write = (id, v) => { writes++; return inner(id, v); };
+  let cause: string | undefined;
+  h.unsupported = () => cause;
+  const { l } = lane(h);
+  const g = gate();
+  const model = l.runExclusive(() => g.p);
+  const rd = l.options(budget());
+  const w = l.setOption("mode", "y", budget());
+  reads0 = h.reads;
+  cause = "adapter paused";
+  g.open(); await model; await flush();
+  check("R10-3 a queued read whose connector stopped serving settings is refused unimplemented/not-executed, not read", code(await rd) === "unimplemented/not-executed" && h.reads === reads0, h.reads - reads0);
+  check("R10-3 a queued write likewise, and never sent", code(await w) === "unimplemented/not-executed" && writes === 0, writes);
+  cause = undefined;
+  check("R10-3 its reservation is released: the same setting is admitted again", (await l.setOption("mode", "y", budget())).ok);
+}
+{
+  // Finding 5: a change during a read moves seq; the reply names the list it carries.
+  const h = harness();
+  const { l } = lane(h);
+  const first = await l.options(budget());
+  const g = gate();
+  const realOptions = h.options!.bind(h);
+  let paused = true;
+  h.options = async () => { if (paused) { paused = false; await g.p; } return realOptions(); };
+  const r = l.options(budget());
+  await flush();
+  h.state.set("mode", sel("mode", "z"));
+  h.changed?.();
+  g.open();
+  const second = await r;
+  const seqOf = (a: OptionAnswer<OptionsOutput>) => (a.ok ? a.data.seq : -1);
+  const modeOf = (a: OptionAnswer<OptionsOutput>) => (a.ok && a.data.supported ? a.data.options.find((o) => o.id === "mode")?.value : undefined);
+  check("R10-5 a read during which the harness changed is answered with the new list under a new seq, never the old seq",
+    first.ok && second.ok && modeOf(first) === "x" && modeOf(second) === "z" && seqOf(second) > seqOf(first), { first: [modeOf(first), seqOf(first)], second: [modeOf(second), seqOf(second)] });
+  const third = await l.options(budget());
+  check("R10-5 the next read carries the same list under the same seq", modeOf(third) === "z" && seqOf(third) === seqOf(second), [modeOf(third), seqOf(third)]);
+}
+{
+  // Finding 5: a re-serve of the same runtime starts above every seq the earlier serve answered with.
+  const h = harness();
+  const l = new OptionLane({ runtime: RT, now });
+  const d1 = l.attach(h);
+  const before = await l.options(budget());
+  d1();
+  h.state.set("plan", sel("plan", "z")); // changed while nothing watched
+  const d2 = l.attach(harness());
+  const after = await l.options(budget());
+  check("R10-5 after a re-serve, the first read's seq is above the last one before it", before.ok && after.ok && after.data.seq > before.data.seq, [before.ok && before.data.seq, after.ok && after.data.seq]);
+  d2();
+}
+{
+  // Finding 6: a setting whose type changes under the same id keeps its unsettled attempt visible.
+  const h = harness();
+  h.write = () => new Promise<void>(() => {});
+  const { l } = lane(h);
+  void l.setOption("mode", "y", budget());
+  await tick(OPTION_WRITE_MS);
+  h.state.set("mode", { id: "mode", name: "MODE", type: "boolean", applies: "now", value: true });
+  const r = await l.options(budget());
+  const out = r.ok ? r.data : undefined;
+  check("R10-6 the attempt stays in unlisted when its setting is now a boolean, and the boolean carries no unsettled",
+    out !== undefined && JSON.stringify(out.unlisted) === JSON.stringify([{ id: "mode", value: "y" }])
+    && out.supported && out.options.find((o) => o.id === "mode")?.unsettled === undefined, out);
+}
+{
+  // Finding 7: a connector that supplies unlisted (or anything beside supported and options) breaks the contract.
+  const h = harness();
+  const real = h.options!.bind(h);
+  h.options = async () => ({ ...(await real()), unlisted: [{ id: "x", value: "forged" }] } as unknown as OptionRead);
+  const { l } = lane(h);
+  const r = await l.options(budget());
+  check("R10-7 a read carrying unlisted is internal/not-executed", code(r) === "internal/not-executed", r);
+  h.options = async () => ({ supported: false, extra: 1 } as unknown as OptionRead);
+  check("R10-7 an unsupported read with an extra field is internal/not-executed", code(await l.options(budget())) === "internal/not-executed");
+}
+{
+  // Finding 8: the harness confirms, then the read-back is malformed: internal/executed, answered at once.
+  const h = harness();
+  const { l } = lane(h);
+  let reads = 0;
+  const real = h.options!.bind(h);
+  h.options = async () => (++reads >= 1 ? (null as unknown as OptionRead) : real());
+  const started = now();
+  const w = await l.setOption("mode", "y", budget());
+  check("R10-8 a confirmed write with a null read-back answers internal/executed", code(w) === "internal/executed", w);
+  check("R10-8 and answers at once, not at the deadline", now() - started < 1_000, now() - started);
+}
+
 // ── the randomized lane model ──
 {
   mock.timers.reset();

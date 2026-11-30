@@ -87,6 +87,7 @@ console.log("\nopenAgentEndpoint shows it and follows the dispatcher");
     nextPromptsSeq: () => 0,
     setPromptsPresence: async () => {},
     setSentPresence: async () => {},
+    setOptionsPresence: async () => {},
     nextSentSeqStart: () => 0,
     noteSentSeq: () => {},
     setAgentEndpointPresence: async (v: PresenceAgentEndpoint) => void shown.push(v),
@@ -127,7 +128,7 @@ console.log("\nopenAgentEndpoint serves steer through the runtime's lane, fenced
     const ac = new AbortController();
     const ep = {
       maxPayload: 1 << 20, on() {}, off() {}, nextPromptsSeq: () => 0,
-      setPromptsPresence: async () => {}, setSentPresence: async () => {}, setAgentEndpointPresence: async () => {},
+      setPromptsPresence: async () => {}, setSentPresence: async () => {}, setOptionsPresence: async () => {}, setAgentEndpointPresence: async () => {},
       runtimeId,
       servePrincipal: (spec: { handlers: Handler[] }) => { handlers = spec.handlers; return { ready: Promise.resolve(), failed: new Promise<Error>(() => {}), stop: async () => { ac.abort(); } }; },
     };
@@ -178,6 +179,60 @@ console.log("\nopenAgentEndpoint serves steer through the runtime's lane, fenced
     !d.ok && d.code === "unavailable" && d.outcome === "not-executed" && calls.length === 2, { d, calls });
   const e = await two.call({ text: "after", run, key: "steer-key-000000003" });
   check("after close, a request still draining is refused, nothing handed over", !e.ok && e.code === "unavailable" && calls.length === 2, { e, calls });
+}
+
+console.log("\nopenAgentEndpoint and the settings lane (R10 cold read)");
+{
+  type Handler = { command: string; handler: (ctx: unknown) => Promise<unknown> };
+  // One endpoint, as CotalEndpoint: a second servePrincipal on it throws, and setOptionsPresence keeps
+  // what presence shows.
+  const shownFlags: PresenceAgentEndpoint[] = [];
+  const cursors: ({ seq: number } | undefined)[] = [];
+  let serving = false;
+  let handlers: Handler[] = [];
+  const ac = new AbortController();
+  const ep = {
+    maxPayload: 1 << 20, on() {}, off() {}, nextPromptsSeq: () => 0,
+    nextSentSeqStart: () => 0, noteSentSeq: () => {},
+    setPromptsPresence: async () => {}, setSentPresence: async () => {},
+    setAgentEndpointPresence: async (v: PresenceAgentEndpoint) => void shownFlags.push(v),
+    setOptionsPresence: async (v: { seq: number } | undefined) => void cursors.push(v),
+    runtimeId: "rt-options-1",
+    servePrincipal: (spec: { handlers: Handler[] }) => {
+      if (serving) throw new Error('this endpoint already serves "agent" on the principal route');
+      serving = true;
+      handlers = spec.handlers;
+      return { ready: Promise.resolve(), failed: new Promise<Error>(() => {}), stop: async () => { serving = false; ac.abort(); } };
+    },
+  };
+  const call = async (command: string, args: unknown = {}) => {
+    const h = handlers.find((x) => x.command === command)!;
+    try {
+      return { ok: true as const, data: await h.handler({ principal: { owner: "o", actor: "agent", runtimeId: "rt-options-1", uid: "u" }, caller: { owner: "o", actor: "web" }, request: { id: `e-${Math.random()}`, args, deadlineMs: 25_000 }, receivedAtMonotonicMs: performance.now(), signal: ac.signal }) };
+    } catch (err) {
+      return { ok: false as const, code: (err as EpEnvelopeError).code };
+    }
+  };
+  let cause: string | undefined;
+  const watchers: (() => void)[] = [];
+  const settings = (label: string) => ({
+    options: async () => ({ supported: true as const, options: [{ id: "mode", name: label, type: "boolean" as const, applies: "now" as const, value: true }] }),
+    unsupported: () => cause,
+  });
+  const first = await openAgentEndpoint(ep as never, { warn: () => {}, dispatcher: { ...dispatcher(PI_LIKE), options: settings("First connector"), watch: (f: () => void) => void watchers.push(f) } });
+  let refused = false;
+  try { await openAgentEndpoint(ep as never, { warn: () => {}, dispatcher: { ...dispatcher(PI_LIKE), options: settings("Duplicate connector") } }); } catch { refused = true; }
+  const read = await call("options");
+  const name = read.ok ? (read.data as { options: { name: string }[] }).options[0]?.name : undefined;
+  check("R10-1 a second serve on the endpoint is refused and the first serve still reads its own connector", refused && name === "First connector", { refused, read });
+  check("R10-4 a seat that starts serving options shows the cursor", cursors.at(-1) !== undefined && shownFlags.at(-1)?.options === true, { cursor: cursors.at(-1), flags: shownFlags.at(-1) });
+  cause = "adapter paused";
+  for (const w of watchers) w();
+  check("R10-4 when options stops being served, the flag goes false and the cursor is removed", shownFlags.at(-1)?.options === false && cursors.at(-1) === undefined, { cursor: cursors.at(-1), flags: shownFlags.at(-1) });
+  cause = undefined;
+  for (const w of watchers) w();
+  check("R10-4 when it is served again, the flag comes back and so does the cursor", shownFlags.at(-1)?.options === true && cursors.at(-1) !== undefined, { cursor: cursors.at(-1), flags: shownFlags.at(-1) });
+  await first.close();
 }
 
 finish();

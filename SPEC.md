@@ -475,7 +475,7 @@ Presence is a per-space directory keyed by instance id. NATS binding: JetStream 
 | `prompts` | `PresencePrompts` | MAY | `{ open, seq }`, the prompts this process serves on its `agent` endpoint (§13.22). `open` counts the prompts that are `open` or `sent`. `seq` is an integer that goes up by one each time a prompt opens or changes state; it restarts with the process, so it means something only together with `runtime.id`, and under one `runtime.id` it never goes back, also when the process stops serving the endpoint and serves it again. Present exactly while the process serves that endpoint and the broker accepted its subscription on the current connection (§13.21). Each serve takes a fresh `seq` when it starts, one above every `seq` the process used under its `runtime.id`, and shows `open` 0 with it until the server sets the field, so one `(runtime.id, seq)` never names two states. It carries no prompt content and no authority. An offline record omits it. A reader learns from it that it should read the prompts (§13.22, reader rules) |
 | `agentEndpoint` | `PresenceAgentEndpoint` | MAY | `{ interrupt, turn, images, usage, setModel?, sent?, steer?, options?, setOption? }`, four required booleans and optional ones: which `agent` endpoint commands this process serves now (§13.22). `interrupt` and `turn` are true only while the connector would accept that call, `images` only with `turn` and when the harness takes images, `usage` only while the connector reports the harness's usage, `setModel` only while the connector can switch the harness's model, `sent` only while the process keeps a read-back copy of what its owner sent it, `steer` only while the connector resolves displayed runs to native turns and hands words over with the harness's own expected-turn guard, `options` only while the connector reads the harness's settings, and `setOption` only while it also writes them. A false flag means that call answers `unimplemented`, or `{ supported: false }` for `usage`. A process that predates a flag omits it, and a reader reads its absence as false. It follows what the connector runs at the moment, so it can change within a lifecycle, and the process writes presence when it does. Present under the same gate as `prompts`, with all four flags false when the process serves the endpoint and runs none of them. An offline record omits it. Absent means the process serves none of them. It carries no authority: a caller still gets the endpoint's own answer |
 | `sent` | `PresenceSent` | MAY | `{ waiting, seq }`, what this process's read-back store holds (§13.22): `waiting` counts the items it holds `queued`, the launch's first command included, and `seq` is the store's, which moves on every change `sent` would show. Present under the same gate as `prompts`, and only while the process serves `sent`. It restarts with the store, so it means something only together with `runtime.id`. It carries no item and no authority. An offline record omits it. A reader learns from it that it should read `sent` |
-| `options` | `PresenceOptions` | MAY | `{ seq }`, the agent's settings counter (§13.22): it moves on every change `options` would show, including when a write is left unsettled and when one settles. It restarts with the runtime, so it means something only together with `runtime.id`. Present under the same gate as `prompts`, and only while the process serves `options`. An offline record omits it. It carries no setting and no authority |
+| `options` | `PresenceOptions` | MAY | `{ seq }`, the agent's settings counter (§13.22): it moves on every change `options` would show, including when a write is left unsettled and when one settles. It restarts with the runtime, so it means something only together with `runtime.id`. Present under the same gate as `prompts`, and exactly while `agentEndpoint.options` is true: the process removes it when it stops serving `options` and shows it again when it serves `options` again. An offline record omits it. It carries no setting and no authority |
 | `ts` | number | MUST | epoch ms of last heartbeat |
 
 `AgentCard`:
@@ -7327,7 +7327,7 @@ stops, and its outcome leaves with the process.
 | `set-option` | The agent's connector cannot write its settings, or cannot now | `unimplemented`, `not-executed` |
 | `set-option` | The agent is stopping | `unavailable`, `not-executed` |
 | `set-option` | An earlier write to the setting is not settled | `failed-precondition`, `not-executed`, with one `option-unsettled` detail naming that write's value |
-| `set-option` | The agent holds 16 unsettled writes | `resource-exhausted`, `not-executed` |
+| `set-option` | The agent holds 16 writes not yet settled | `resource-exhausted`, `not-executed` |
 | `set-option` | Under 11 s of the request's time is left, at the request or at its turn | `unavailable`, `not-executed` |
 | `set-option` | The harness has no such setting | `not-found`, `not-executed` |
 | `set-option` | The value is not of the setting's type or not among its choices | `bad-request`, `not-executed` |
@@ -7480,18 +7480,25 @@ not yet handed over is refused `unavailable`, also one that was already being ad
 **Settings.** `options` reads the harness's session settings, and `set-option` changes one. The
 connector reads them from the harness for every request; the agent keeps no copy. `options`,
 `set-option` and `set-model` take turns, one at a time, in the order they arrive. The agent waits at
-most 10 s for the harness; a write it has not answered by then leaves the line, and until its own
-late answer arrives reads show its value as the setting's `unsettled`, or in `unlisted` when the
-setting is no longer listed, and another write to that setting is refused. When the connector sends a
+most 10 s for the harness, for a write and for a model switch alike; one it has not answered by then
+leaves the line, so the next operation goes on, and a model switch still answers its own caller when
+the harness does. Until a write's own late answer arrives, reads show its value as the setting's
+`unsettled`, or in `unlisted` when the setting is no longer listed or its type no longer fits the
+value, and another write to that setting is refused. When the connector sends a
 write it checks the setting, the value and the lock against the harness's state at that moment, and
 refuses without sending when one fails. A setting is a select with 1 to 16 choices or a boolean, and
 applies `now` or from the `next-turn`; `pending` exists only with `next-turn`. `unsettled` and
-`unlisted` are the agent's own: a connector's read never carries them. Ids match `^[a-z0-9-]{1,64}$`,
-values and choice values are tokens of at most 64 code points, names are at most 80 code points and
-descriptions and lock reasons at most 200, and a reply lists at most 16 settings. The unsettled
-writes and `seq` belong to the runtime: a re-serve under the same `runtime.id` still shows them, and
-another runtime never does. Once the agent starts to stop, a write that has not reached the harness
-is refused `unavailable` and is never sent.
+`unlisted` are the agent's own: a connector's read never carries them, and a read that carries either,
+or any field beside `supported` and `options`, breaks the settings contract. Ids match `^[a-z0-9-]{1,64}$`
+and are unique in a list, values and choice values are tokens of at most 64 code points, names are at
+most 80 code points and descriptions and lock reasons at most 200, and a reply lists at most 16
+settings. `seq` names one list: two replies with the same `runtime` and `seq` carry the same settings.
+The unsettled writes and `seq` belong to the runtime: a re-serve under the same `runtime.id` still shows
+them and starts at a higher `seq`, and another runtime never does. The 16 writes not yet settled count
+every write admitted and not ended: one waiting for its turn, one with the harness, and one left
+`unknown`. A queued read or write is checked again when its turn comes: a connector that cannot read
+or write its settings by then refuses it `unimplemented`, and once the agent starts to stop, a write
+that has not reached the harness is refused `unavailable` and is never sent.
 
 **Labels from the first message.** A launcher MAY ask a new agent to label itself from the first
 message it receives (the Manager `spawn` field `autoName`, §9). The agent's own connector then

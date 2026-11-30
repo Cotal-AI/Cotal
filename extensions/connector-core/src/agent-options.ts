@@ -39,7 +39,9 @@ function reply<T>(a: OptionAnswer<T>): T {
   throw new EpEnvelopeError(a.code, a.message, a.detail ? [a.detail as unknown as { kind: string }] : undefined, a.outcome);
 }
 
-/** The `options` and `set-option` commands for one served endpoint, wired to `lane`. */
+/** The `options` and `set-option` commands for one served endpoint, wired to `lane`. Each passes the
+ *  serve's abort signal, so a request still waiting when the serve stops is refused, also when the
+ *  endpoint itself is stopped rather than the connector's close. */
 export function optionHandlers(lane: OptionLane): EpPrincipalCommandDef[] {
   return [
     {
@@ -47,7 +49,7 @@ export function optionHandlers(lane: OptionLane): EpPrincipalCommandDef[] {
       contract: AGENT_CONTRACTS.options,
       handler: async (ctx) => {
         bind(lane, ctx);
-        return reply(await lane.options(budget(ctx), self(ctx)));
+        return reply(await lane.options(budget(ctx), self(ctx), ctx.signal));
       },
     },
     {
@@ -56,7 +58,7 @@ export function optionHandlers(lane: OptionLane): EpPrincipalCommandDef[] {
       handler: async (ctx) => {
         bind(lane, ctx);
         const { id, value } = ctx.request.args as unknown as { id: string; value: OptionValue };
-        return reply(await lane.setOption(id, value, budget(ctx), self(ctx)));
+        return reply(await lane.setOption(id, value, budget(ctx), self(ctx), ctx.signal));
       },
     },
   ];
