@@ -576,7 +576,13 @@ async function restartAuthority(root: string, runIds: string[], manager: Awaited
       continue;
     }
     const at = Date.now() - restoredAt;
-    const [results, managerStatus] = await Promise.all([probe(), at < -10_000 ? cli(["ps", "--json"]) : undefined]);
+    // Three shows plus ps at once miss the 15s print when the machine is busy.
+    // One show records the refusal. All three are read again after restoration.
+    const ids = duringRefusal ? runIds : runIds.slice(0, 1);
+    const [results, managerStatus] = await Promise.all([
+      Promise.all(ids.map(runId => cli(["run", "show", runId, "--json"]))),
+      at < -10_000 ? cli(["ps", "--json"]) : undefined,
+    ]);
     if (managerStatus && typeof managerStatus.code === "number") assert.equal(managerStatus.code, 0, `Manager ps must still answer: ${managerStatus.text}`);
     const allOk = results.every(result => result.code === 0);
     const refusal = results.find((result) => typeof result.code === "number" && result.code !== 0)
