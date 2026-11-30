@@ -37,7 +37,7 @@ else if (args === "plugin marketplace list --json") console.log(JSON.stringify({
 else if (args === "plugin add cotal@cotal-mesh") {
   const manifest = join(home, "codex-plugin", "plugins", "cotal", ".codex-plugin", "plugin.json");
   writeFileSync(installed, JSON.parse(readFileSync(manifest, "utf8")).version);
-} else if (args === "plugin list") {
+} else if (args === "plugin list --marketplace cotal-mesh") {
   if (existsSync(installed)) console.log("cotal@cotal-mesh  installed  " + readFileSync(installed, "utf8"));
 } else process.exit(1);
 `);
