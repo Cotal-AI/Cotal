@@ -1311,7 +1311,8 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
   c.answers.pick = (r) => ({ outcome: { outcome: "selected", optionId: r.options.find((o) => o.kind === "allow_once")!.optionId } });
   const s = await c.agent.request(methods.agent.session.new, { cwd: dir, mcpServers: [] });
   space.script = { before: [[{ type: "RUN_STARTED", runId: "r1" }]], after: [] };
-  const first = within(c.agent.request(methods.agent.session.prompt, { sessionId: s.sessionId, prompt: [{ type: "text", text: "go" }] }));
+  // One turn spans every prompt cell below, about 7 s of their waits, so it gets a longer bound.
+  const first = within(c.agent.request(methods.agent.session.prompt, { sessionId: s.sessionId, prompt: [{ type: "text", text: "go" }] }), 15_000);
   await tick(50);
   const seat: SeatRef = { name: "acp-s1", owner: "local", actor: "actor-acp-s1", lifecycleUid: "life-acp-s1" };
   space.counters.set(seat.actor, { runtime: "rt", open: 1, seq });
@@ -1375,6 +1376,31 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
   space.counters.delete(seat.actor);
   await tick(400);
   check("...and presence with no prompt counter asks nothing held", c.asked.length === askedBefore, c.asked.length - askedBefore);
+  // Review-5 R3: the same process reports a newer counter while a full read of its prompt is out.
+  // The reply lands valid, but the snapshot is known dirty: nothing is asked until a list says the
+  // prompt is still open. With open:0 the next list drops it; with the prompt still listed it is asked.
+  for (const stillOpen of [false, true]) {
+    let releaseOld!: () => void;
+    const oldGate = new Promise<void>((r) => { releaseOld = r; });
+    const pid = stillOpen ? "p8" : "p7";
+    prompts.set(pid, promptOf(pid));
+    let held = true;
+    space.onAgentCall = (s2, command, args) => command === "prompt" && args.id === pid && held ? oldGate.then(() => ({ prompt: promptOf(pid) })) : listed!(s2, command, args);
+    const before = c.asked.length;
+    seq += 10;
+    space.counters.set(seat.actor, { runtime: "rt", open: 1, seq });
+    await tick(400);
+    // The same runtime moves on: its prompt is answered elsewhere (open:0), or another one opens.
+    if (!stillOpen) prompts.delete(pid);
+    seq += 1;
+    space.counters.set(seat.actor, { runtime: "rt", open: stillOpen ? 1 : 0, seq });
+    releaseOld();
+    held = false;
+    await tick(700);
+    const asked = c.asked.slice(before).map((a) => a.toolCall.title);
+    check(stillOpen ? "ACP_SAME_RUNTIME_NEWER_COUNTER control: a prompt the newer list still names open is asked once" : "ACP_SAME_RUNTIME_NEWER_COUNTER: a full read landing after the same process's counter moved to open:0 is not asked", stillOpen ? asked.length === 1 : asked.length === 0, asked);
+    prompts.delete(pid);
+  }
   space.onAgentCall = listed;
   space.counters.set(seat.actor, { runtime: "rt", open: 1, seq: 7 });
   space.present.set(seat.actor, "idle");

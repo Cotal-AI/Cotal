@@ -62,8 +62,9 @@ export function permissionRequest(sessionId: string, seatName: string, harness: 
 export class PromptFollower {
   private read?: { runtime: string; seq: number };
   private readonly asked = new Set<string>();
-  /** Prompts read in full and waiting for a turn, each with the runtime it was read from. */
-  private readonly held = new Map<string, { prompt: AgentPrompt; runtime: string }>();
+  /** Prompts read in full and waiting for a turn, each with the runtime it was read from and the
+   *  `seq` of the list that named it. */
+  private readonly held = new Map<string, { prompt: AgentPrompt; runtime: string; seq: number }>();
   private reading = false;
   private asking = 0;
   private readonly timer: NodeJS.Timeout;
@@ -99,6 +100,7 @@ export class PromptFollower {
     this.dropOther(now?.runtime);
     if (!now || this.reading) return;
     if (this.read && this.read.runtime === now.runtime && this.read.seq >= now.seq) return this.release();
+    // The counter moved past the list read: held prompts wait for the next list, which this reads.
     this.reading = true;
     void this.list().finally(() => (this.reading = false));
   }
@@ -116,16 +118,21 @@ export class PromptFollower {
     if (this.read && this.read.runtime === out.runtime.id && out.seq < this.read.seq) return;
     if (!this.current(out.runtime.id)) return this.log(`${this.seat.name}: prompts not taken: they came from a process presence no longer shows`);
     const open = out.open.filter((summary) => summary.state.kind === "open");
-    // A held prompt that closed, as one answered at the seat's terminal, is not asked.
-    for (const id of this.held.keys()) if (!open.some((summary) => summary.id === id)) this.held.delete(id);
+    // A held prompt that closed, as one answered at the seat's terminal, is not asked. One this newer
+    // list still names open is current as of this list.
+    for (const [id, h] of this.held) {
+      if (!open.some((summary) => summary.id === id)) this.held.delete(id);
+      else if (h.runtime === out.runtime.id) h.seq = Math.max(h.seq, out.seq);
+    }
     const fresh = open.filter((summary) => !this.asked.has(summary.id) && !this.held.has(summary.id));
-    const read = await Promise.all(fresh.map((summary) => this.fetch(summary.id, out.runtime.id)));
+    const read = await Promise.all(fresh.map((summary) => this.fetch(summary.id, out.runtime.id, out.seq)));
     if (read.every(Boolean)) this.read = { runtime: out.runtime.id, seq: out.seq };
     this.release();
   }
 
-  /** Read one prompt of `runtime` and hold it to ask. False when the read failed. */
-  private async fetch(id: string, runtime: string): Promise<boolean> {
+  /** Read one prompt of `runtime`, named by the list at `seq`, and hold it to ask. False when the read
+   *  failed. */
+  private async fetch(id: string, runtime: string, seq: number): Promise<boolean> {
     let prompt: AgentPrompt;
     try {
       prompt = ((await this.m.agentCall(this.seat, AGENT_CMD_PROMPT, { id })) as { prompt: AgentPrompt }).prompt;
@@ -159,7 +166,7 @@ export class PromptFollower {
       this.log(`${this.seat.name}: prompt ${id} not asked: it came from a process presence no longer shows`);
       return true;
     }
-    this.held.set(id, { prompt, runtime });
+    this.held.set(id, { prompt, runtime, seq });
     if (!this.inTurn()) this.log(`${this.seat.name}: prompt ${id} waits for the thread's next turn, since a client takes a permission request only within one`);
     return true;
   }
@@ -178,11 +185,16 @@ export class PromptFollower {
   }
 
   /** Ask each held prompt while a turn runs, without waiting for the answers. Presence is read again
-   *  first: a prompt of a process other than the one it shows now is dropped, not asked. */
+   *  first: a prompt of a process other than the one it shows now is dropped, not asked. One read
+   *  from a list older than the counter presence shows now waits: the reader knows its snapshot is
+   *  out of date, and the next list read says whether the prompt is still open (SPEC 13.22). */
   private release(): void {
     if (!this.inTurn()) return;
-    this.dropOther(this.m.promptCounter(this.seat)?.runtime);
-    for (const [id, { prompt }] of this.held) {
+    const now = this.m.promptCounter(this.seat);
+    this.dropOther(now?.runtime);
+    if (!now) return;
+    for (const [id, { prompt, seq }] of this.held) {
+      if (seq < now.seq) continue;
       this.held.delete(id);
       this.asked.add(id);
       this.asking++;
