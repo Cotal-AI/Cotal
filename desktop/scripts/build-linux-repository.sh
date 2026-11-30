@@ -45,7 +45,7 @@ add_rpm() {
   case $arch in x86_64|aarch64) ;; *) fail "Unsupported RPM package architecture: $arch" ;; esac
   add_package "$file" "rpm/$arch"
   dest="$stage/rpm/$arch/${file##*/}"
-  rpmsign --define "_gpg_name $fingerprint" --resign "$dest"
+  rpmsign --define "__gpg $(command -v gpg)" --define "_gpg_name $fingerprint" --resign "$dest"
 }
 
 add_package() {
