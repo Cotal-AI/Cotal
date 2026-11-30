@@ -52,6 +52,7 @@ import {
   terminalWidth,
   wrapWords,
   workspaceErrorParts,
+  targetErrorCode,
   type ErrorCode,
   type LocalProcessContext,
   type MeshTarget,
@@ -63,7 +64,7 @@ import { deliveryResponderFromLease, RESPONDER_UNBOUND_CONSEQUENCE } from "../li
 import { type StoreWriteObservation } from "../lib/broker-store-health.js";
 import { pidfileState } from "./down.js";
 import { displayRemedy } from "../lib/self-exec.js";
-import { recordTelemetryFailure } from "../telemetry.js";
+import { recordTelemetryError, recordTelemetryFailure } from "../telemetry.js";
 import { c } from "../ui.js";
 import { cliControl } from "../lib/control.js";
 import { instanceProjection, serviceInstances } from "../lib/service-instances.js";
@@ -719,7 +720,9 @@ export async function printComponentHealth(selected: Selected, store: StoreWrite
       const verdict = e.code === "not-started" ? "absent" : "refused";
       const { message, remedy } = workspaceErrorParts({ kind: "target", error: e });
       const step = verdict === "absent" ? selectedHint : remedy === undefined ? undefined : displayRemedy(remedy);
-      return printComponents([{ name: "target", verdict, facts: [e.code, starting ?? (report.channelSeedBlocksRestart || step === undefined || step === message ? message : `${message} - ${step}`)] }]);
+      const code = e.code === "unknown-space" ? targetErrorCode(e.code) : undefined;
+      if (code !== undefined) recordTelemetryError("the component status target is not registered");
+      return printComponents([{ name: "target", verdict, facts: [e.code, starting ?? (report.channelSeedBlocksRestart || step === undefined || step === message ? message : `${message} - ${step}`)] }], code);
     }
     if (e instanceof UnregisteredRoot)
       return printComponents([{ name: "target", verdict: "refused", facts: ["unregistered-root", `no space is registered or prepared here for ${e.root}`] }]);

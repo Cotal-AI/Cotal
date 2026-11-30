@@ -1,5 +1,34 @@
 # @cotal-ai/auth
 
+## 0.189.0
+
+### Patch Changes
+
+- 7eefa52: Fixes to the revision 8 read-back (`sent`, `sent-item`) found by its review:
+  
+  - An agent endpoint opened again in the same process now starts its read-back counter above the old one, so a client that already read the old list takes the new one instead of dropping it as stale.
+  - A sleeping agent's presence no longer shows a read-back counter, and `spec/cotal.schema.json` gives that counter as a non-negative integer.
+  - The owner session now reads the seat's read-back list whenever presence shows it changed, and checks every list and detail it receives. The same checks run on the agent before it replies.
+  - A Claude Code turn that also appears in the transcript is now marked as such in the read-back list.
+  - The auth callout now caps a sign-in response at the broker's own message size limit as well. If the broker refuses to send a response, the client gets a prompt signed denial instead of waiting out its connect timeout.
+  - Late reports can no longer use up the counter space a kept item still needs to finish.
+- 1c4ef90: An owner can read back what it sent an agent. The `agent` endpoint advances to revision 8 with `sent`, which lists every turn and command the agent accepted and still keeps (at most 128, in one reply), and `sent-item`, which returns one item's state, words and answer, cut to fit when needed. A reload, a second device or a resumed session now shows the owner's own words even when the harness never wrote them to its transcript. Presence shows `agentEndpoint.sent` and a `sent: { waiting, seq }` counter. On a mesh that does not authenticate its owner the agent keeps no copy and both commands answer `unimplemented`.
+  
+  The command queue now takes one command at a time, so a connector can no longer send a second command to its harness while the first one's take is still running.
+  
+  The auth callout now refuses with a signed denial a sign-in response larger than the cluster's message size limit. Before, the broker dropped it and the client waited out its connect timeout.
+- f9ad12e: Remove unused catalog sentinel credentials when you sign out or switch accounts, even after the space moved to another owner key.
+- Updated dependencies [0982c40]
+- Updated dependencies [3f89b81]
+- Updated dependencies [7eefa52]
+- Updated dependencies [1c4ef90]
+- Updated dependencies [511b903]
+- Updated dependencies [f9ad12e]
+- Updated dependencies [a6d8358]
+  - @cotal-ai/workspace@0.189.0
+  - @cotal-ai/core@0.189.0
+  - @cotal-ai/lang@0.189.0
+
 ## 0.188.0
 
 ### Patch Changes

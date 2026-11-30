@@ -1,6 +1,6 @@
 /** @module index */
 export { observeSpaceQuiescence, type SpaceQuiescenceOptions, type SpaceQuiescenceObservation } from "./space-quiescence.js";
-export { preflightManagerAuthorityRoute, retainManagerAuthorityRoute } from "./provider.js";
+export { foldManagerAuthorityRoute, preflightManagerAuthorityRoute, retainManagerAuthorityRoute } from "./provider.js";
 export { retireConversations, signOutIdpSession, type ConversationCleanupResult, type SignOutIdpSessionResult } from "./logout.js";
 export { clearSharedServiceSessions } from "./service-sessions.js";
 export { mintServiceCallerPayloadObserverCreds, type ServiceCallerPayloadBootstrap } from "./service-caller-payload-bootstrap.js";

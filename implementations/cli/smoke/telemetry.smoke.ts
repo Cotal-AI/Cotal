@@ -15,10 +15,10 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
 import { createServer, type Server } from "node:http";
 import { createServer as createSocketServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { acquireLock } from "@cotal-ai/core";
+import { dirname, join } from "node:path";
+import { acquireLock, createSpaceAuth } from "@cotal-ai/core";
 import { assertSmokeSandboxDown, createSuite, freePort, killAndAwaitExit, listenOn, onFreePort } from "@cotal-ai/smoke-kit";
-import { acquireMaintenanceLock, CommandFailure, maintenancePaths, releaseMaintenanceLock, spaceSegment, userAuthStateDir } from "@cotal-ai/workspace";
+import { acquireMaintenanceLock, authDir, CommandFailure, maintenancePaths, releaseMaintenanceLock, renewalRecordPath, saveSpaceAuth, spaceSegment, userAuthStateDir } from "@cotal-ai/workspace";
 import { telemetryErrorText } from "../src/telemetry.js";
 import { liveServicesRefusal } from "../src/commands/down-services.js";
 import { recordedProcessRefusal } from "../src/commands/service-registry.js";
@@ -87,6 +87,67 @@ const COMMON = ["v", "installId", "level", "event", "version", "os", "arch", "no
 const MINIMAL = [...COMMON, "command", "outcome", "exitCode", "durationMs"];
 const REGULAR = [...MINIMAL, "account", "subcommand", "flags", "errorCode", "errorMessage", "errorStack", "interactive", "shell", "terminal"];
 const INSTALL = [...COMMON, "account", "osRelease", "packageManager", "installMethod", "connectors", "extensions", "runtimes", "meshes", "hostedMesh", "uptimeDays"];
+
+for (const [renewalUnreadable, level] of [[false, "regular"], [true, "regular"], [true, "minimal"]] as const) {
+  const s = sandbox("fixture-private-doctor-root"), space = "fixture-private-doctor-space";
+  const record = renewalRecordPath(s.project, space), marker = "fixture private invalid renewal contents";
+  mkdirSync(join(s.project, ".cotal"), { recursive: true });
+  if (renewalUnreadable) {
+    mkdirSync(authDir(s.project), { recursive: true, mode: 0o700 });
+    saveSpaceAuth(authDir(s.project), await createSpaceAuth(space));
+    mkdirSync(dirname(record), { recursive: true });
+    writeFileSync(record, marker, { mode: 0o600 });
+  }
+  const r = await s.run(["doctor", "auth", "--json"], { COTAL_TELEMETRY: level });
+  const events = r.sent.filter(row => row.event === "command"), [event] = events;
+  const result = r.envelope?.result as Body | undefined, repair = result?.repair as Body | undefined;
+  const diagnosis = renewalUnreadable ? "the credential renewal record could not be read" : "no local credential scope was established";
+  const payload = JSON.stringify(r.sent);
+  check(`partial doctor auth distinguishes ${renewalUnreadable ? "unreadable renewal" : "missing scope"} at ${level}`,
+    r.status === 4 && r.envelope?.outcome === "partial" && (r.envelope.error as Body | undefined)?.code === "OPERATION_PARTIAL" &&
+    r.envelope.completeness === (renewalUnreadable ? "partial" : "not-checked") && repair?.requested === false &&
+    (renewalUnreadable ? (result?.renewal as Body | undefined)?.state === "unreadable" && readFileSync(record, "utf8") === marker : result?.credentialScope === "not-established") &&
+    events.length === 1 && event?.command === "doctor" && event.outcome === "error" && event.exitCode === 4 &&
+    !payload.includes(s.project) && !payload.includes(space) && !payload.includes(marker) && (level === "minimal" ? sameKeys(event, MINIMAL)
+      : event.subcommand === "auth" && event.errorCode === "OPERATION_PARTIAL" && event.errorMessage === diagnosis && event.errorStack === null),
+    { exit: r.status, outcome: event?.outcome, code: event?.errorCode });
+}
+
+{
+  const marker = "fixture-private-login-approval";
+  let port: number, status: number, reply: string, polls: number;
+  const provider = createServer((req, res) => {
+    req.resume();
+    const grant = req.url === `/api/${marker}/device/code`;
+    if (!grant && req.url !== `/api/${marker}/device/token`) { res.writeHead(404).end(); return; }
+    if (!grant) polls++;
+    const verification = `http://127.0.0.1:${port}/${marker}`;
+    res.writeHead(grant ? 200 : status, { "content-type": "application/json" }).end(JSON.stringify(grant ? {
+      device_code: marker, user_code: marker, verification_uri: verification,
+      verification_uri_complete: `${verification}?code=${marker}`, expires_in: 2.5, interval: 1,
+    } : { error: reply, error_description: marker }));
+  });
+  servers.push(provider);
+  port = await onFreePort(p => listenOn(provider, p));
+  for (const [label, pollStatus, pollReply, level] of [
+    ["local deadline", 400, "authorization_pending", "regular"],
+    ["provider expiry", 400, "expired_token", "regular"],
+    ["provider expiry", 400, "expired_token", "minimal"],
+    ["unanswered provider", 503, "fixture_unavailable", "regular"],
+  ] as const) {
+    status = pollStatus; reply = pollReply; polls = 0;
+    const r = await sandbox().run(["login", "--idp", `http://127.0.0.1:${port}/api/${marker}`, "--no-browser", "--plain"], { COTAL_TELEMETRY: level });
+    const events = r.sent.filter(row => row.event === "command"), [event] = events;
+    const expiry = pollStatus === 400;
+    check(`login keeps ${label} classified at ${level}`, polls > 0 && events.length === 1 && event?.command === "login" &&
+      event.outcome === "refused" && event.exitCode === r.status && (expiry
+        ? r.status === 1 && r.stderr.includes("the device code expired") && r.stderr.includes(marker) &&
+          !JSON.stringify(r.sent).includes(marker) && (level === "minimal" ? sameKeys(event, MINIMAL)
+            : event.errorCode === "AUTH_REQUIRED" && event.errorMessage === "the device code expired before approval" && event.errorStack === null)
+        : r.status === 2 && r.stderr.includes("answered HTTP 503 while waiting for approval") && event.errorCode === "DEPENDENCY_UNAVAILABLE"),
+    { exit: r.status, polls, outcome: event?.outcome, code: event?.errorCode });
+  }
+}
 
 for (const level of ["regular", "minimal"]) {
   const s = sandbox(), runtime = join(s.home, "runtime"), space = "fixture-private-update-space";
@@ -757,14 +818,20 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
     { exit: journal.status, code: partial?.errorCode, message: partial?.errorMessage, journalWarning: journal.stdout.includes("MAINTENANCE_JOURNAL_UNREADABLE") });
 }
 
-for (const level of ["regular", "minimal"]) {
-  const s = sandbox();
-  const r = await s.run(["status", "--components", "--space", "missing-fixture-space"], { COTAL_TELEMETRY: level });
+for (const [level, malformedPreferences] of [["regular", false], ["regular", true], ["minimal", true]] as const) {
+  const s = sandbox(), space = "missing-fixture-space";
+  const prefs = join(s.env.XDG_CONFIG_HOME, "cotal");
+  if (malformedPreferences) {
+    mkdirSync(prefs, { recursive: true, mode: 0o700 });
+    writeFileSync(join(prefs, "preferences.json"), "{malformed", { mode: 0o600 });
+  }
+  const r = await s.run(["status", "--components", "--space", space], { COTAL_TELEMETRY: level });
   const events = r.sent.filter((body) => body.event === "command");
   const event = events[0];
-  check(`a refused component target reports refused at ${level}`, r.status === 3 && /target\s+refused/.test(r.stdout) && events.length === 1 && event?.outcome === "refused" && event.exitCode === 3);
-  check(`component facts stay local at ${level}`, !JSON.stringify(events).includes("missing-fixture-space") && (level === "regular"
-    ? sameKeys(event, REGULAR) && event?.errorCode === null && event.errorMessage === null && event.errorStack === null : sameKeys(event, MINIMAL)));
+  const setup = malformedPreferences ? "with malformed preferences" : "with no saved preferences";
+  check(`a refused component target stays refused at ${level} ${setup}`, r.status === 3 && /target\s+refused/.test(r.stdout) && r.stdout.includes(space) && events.length === 1 && event?.outcome === "refused" && event.exitCode === 3);
+  check(`an unregistered component target keeps its code and privacy at ${level} ${setup}`, !JSON.stringify(r.sent).includes(space) && !JSON.stringify(r.sent).includes(prefs) && (level === "regular"
+    ? sameKeys(event, REGULAR) && event?.errorCode === "TARGET_NOT_FOUND" && event.errorMessage === "the component status target is not registered" && event.errorStack === null : sameKeys(event, MINIMAL)));
 }
 
 if (process.platform !== "win32" && process.getuid?.() !== 0) {

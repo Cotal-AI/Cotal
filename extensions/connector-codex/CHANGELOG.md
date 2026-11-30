@@ -1,5 +1,18 @@
 # @cotal-ai/connector-codex
 
+## 0.189.0
+
+### Minor Changes
+
+- 2af659e: A Codex agent serves `options` and `set-option`: its owner can switch it between Codex's Default and Plan collaboration modes from the next turn, and sees its approval policy and sandbox, which stay fixed at launch. A mode picked in the attached terminal shows on the next read.
+
+### Patch Changes
+
+- 3a81fc6: Ask for a Codex upgrade only when Codex reports the queue method is unavailable. Other queue read failures still refuse the connection and explain how to retry.
+- b8e7586: A Codex agent whose seat publishes its activity serves `steer`: the owner's words go to the run the event plane shows open, through Codex's `turn/steer` with that run's own turn as `expectedTurnId`. Codex refuses words aimed at a turn that is not the one running, and the owner then gets `failed-precondition` with nothing delivered. A seat that publishes no activity says it serves no `steer`.
+- 20f8d21: Retry a Codex internal error once when reading the queue before submitting a conversation notice. A queue write with an unconfirmed result is not replayed.
+- 40cf1f2: Let personal Codex conversations retry connecting after the local queue helper fails to initialize. The first failure is still reported, and the next call starts a fresh helper.
+
 ## 0.188.0
 
 ### Minor Changes

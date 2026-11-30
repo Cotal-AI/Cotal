@@ -564,8 +564,8 @@ try {
     check("the owner's turn is accepted at once with an id of the grammar, and reads queued", ID.test(id ?? "") && waiting === "queued", { verdict: verdict(q), waiting });
     const took = await lane.commands.dispatchNext();
     const done = await stateOf(W.byHand, id);
-    check("once taken, the harness got the owner's text and images, and the turn reads started",
-      took === "dispatched" && done === "started" && same(laneHarness.turns.at(-1), { text: "look at this", images: [image] }), { took, done, turn: laneHarness.turns.at(-1) });
+    check("once taken, the harness got the owner's text and images under the turn's own id, and the turn reads started",
+      took === "dispatched" && done === "started" && same(laneHarness.turns.at(-1), { text: "look at this", images: [image], id }), { took, done, turn: laneHarness.turns.at(-1) });
     const r = await settled(call(webEp, W.byHand, "turn", { text: "refuse me" }));
     const rid = r.ok && r.value.ok ? (r.value.data as { id?: string }).id : undefined;
     await lane.commands.dispatchNext();
