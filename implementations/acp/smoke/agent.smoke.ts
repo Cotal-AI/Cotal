@@ -1338,6 +1338,23 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
   space.counters.set(seat.actor, { runtime: "rt", open: 3, seq });
   await tick(600);
   check("a prompt whose options share an id is not asked, though its digest matches", c.asked.length === 1 && callsOf("prompt").some((x) => x.args.id === "p3"), c.asked.length);
+  // The list still shows p4 open, but its full read is already sent: the most advanced state wins.
+  const sentState: AgentPrompt["state"] = { kind: "sent", answer: { by: { id: "local.owner", uid: "u1", authority: "owner" }, option: "yes", effect: "proceed", at }, delivery: "unconfirmed" };
+  prompts.set("p4", { ...promptOf("p4"), state: { kind: "open" } });
+  const full = new Map<string, AgentPrompt>([["p4", { ...promptOf("p4"), state: sentState }], ["p5", promptOf("p1")]]);
+  prompts.set("p5", promptOf("p5"));
+  const listed = space.onAgentCall;
+  space.onAgentCall = (s2, command, args) => command === "prompt" && full.has(args.id as string) ? { prompt: full.get(args.id as string) } : listed!(s2, command, args);
+  const listsBefore = callsOf("prompts").length;
+  seq = 5;
+  space.counters.set(seat.actor, { runtime: "rt", open: 5, seq });
+  await tick(600);
+  check("a listed prompt whose full read is already sent is not asked", c.asked.length === 1 && callsOf("prompt").some((x) => x.args.id === "p4"), c.asked.map((a) => a.toolCall.toolCallId));
+  check("a full read that answers with another prompt's id is not asked", c.asked.length === 1 && callsOf("prompt").some((x) => x.args.id === "p5"), c.asked.length);
+  check("that mismatched read leaves the list unread, so it is read again", callsOf("prompt").filter((x) => x.args.id === "p5").length >= 2 && callsOf("prompts").length > listsBefore + 1,
+    { p5: callsOf("prompt").filter((x) => x.args.id === "p5").length, lists: callsOf("prompts").length - listsBefore });
+  space.onAgentCall = listed;
+  prompts.delete("p4"); prompts.delete("p5");
   space.present.set(seat.actor, "idle");
   space.emit(seat, [{ type: "RUN_FINISHED", runId: "r1" }]);
   check("the turn still ends on its run", (await first)?.stopReason === "end_turn");

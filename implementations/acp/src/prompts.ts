@@ -127,6 +127,20 @@ export class PromptFollower {
       this.log(`${this.seat.name}: prompt ${id} not read: ${(e as Error).message}`);
       return false;
     }
+    // The reader correlates the reply with its request (SPEC 13.22): a reply naming another prompt is
+    // a failed read, so the list stays unread and is read again.
+    const got = (prompt as { id?: unknown } | undefined)?.id;
+    if (got !== id) {
+      this.log(`${this.seat.name}: prompt ${id} not read: the seat answered with prompt ${String(got)}`);
+      return false;
+    }
+    // The full read is the most advanced state on hand: a prompt sent or closed since the list was
+    // read is not asked.
+    if (prompt.state.kind !== "open") {
+      this.asked.add(id);
+      this.log(`${this.seat.name}: prompt ${id} not asked: it is ${prompt.state.kind} since the list was read`);
+      return true;
+    }
     // SPEC 13.22: never render or answer content whose digest does not match, or whose options share an id.
     const refused = await promptRefusal(prompt);
     if (refused) {
