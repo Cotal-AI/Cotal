@@ -90,10 +90,18 @@ const daemon = await serveDaemon({ paths, version: "0.0.0-hidden-cli", sessionDi
 let checks = 0;
 const check = (name: string, value: unknown) => { assert.ok(value, name); checks++; writeSync(1, `  ✓ ${name}\n`); };
 const lineOf = (text: string, start: string) => text.split("\n").find((row) => row.includes(start)) ?? "";
+/** A child environment with the live COTAL_ keys removed, then this fixture's own home put back. */
+function childEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
+  const copy: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of Object.keys(copy)) if (key.startsWith("COTAL_")) delete copy[key];
+  copy.COTAL_HOME = process.env.COTAL_HOME;
+  return { ...copy, DO_NOT_TRACK: "1", NO_COLOR: "1", ...extra };
+}
+
 const run = (args: string[], program = cli) => new Promise<{ code: number | null; out: string; err: string }>((resolve) => {
   const child = spawn(node, [program, ...args], {
     cwd: project,
-    env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", NO_COLOR: "1" },
+    env: childEnv({ COTAL_SKIP_CONNECTOR_SEED: "1" }),
     stdio: ["ignore", "pipe", "pipe"],
   });
   let out = "", err = "";
@@ -228,7 +236,7 @@ try {
   ].join("\n"));
   const observed = spawn(node, ["--import", observer, cli, "status", "--plain"], {
     cwd: project,
-    env: { ...process.env, MODULE_LOG: moduleLog, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", NO_COLOR: "1" },
+    env: childEnv({ MODULE_LOG: moduleLog, COTAL_SKIP_CONNECTOR_SEED: "1" }),
     stdio: ["ignore", "ignore", "inherit"],
   });
   if (await new Promise<number | null>((resolve) => observed.once("close", resolve)) !== 0) throw new Error("the installed status did not load its module graph");
