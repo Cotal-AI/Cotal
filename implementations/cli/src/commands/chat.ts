@@ -18,7 +18,7 @@ import { shellWord } from "../lib/endpoint-errors.js";
 import { cliControl } from "../lib/control.js";
 import { declaredFrom } from "./send.js";
 import { loadChatFrontEnd, selectFrontEnd, type FrontEnd } from "../chat/frontend.js";
-import { recordTelemetryError } from "../telemetry.js";
+import { recordTelemetryError, recordTelemetryFailure } from "../telemetry.js";
 import { USER_CHAT_TTL_SEC, closeSummary, nameInUse, nameInUseText, openChatSession, resolveChatName, type AdmittedChatSession, type ChatAdmission, type ChatWords, type CloseReport, type Recipient } from "@cotal-ai/workspace/chat";
 
 export const chatFlags = [
@@ -231,6 +231,8 @@ export async function chat(args: ParsedArgs): Promise<void> {
     recordTelemetryError(!close ? "no chat session close report was observed"
       : close.connectionClosed !== "confirmed" ? "the chat session connection close was not confirmed"
       : "the chat session retirement was not confirmed");
+  } else if (exit === 5) {
+    recordTelemetryFailure("failed", "OPERATION_FAILED", "the chat session could not continue");
   }
   process.exitCode = exit;
 }
