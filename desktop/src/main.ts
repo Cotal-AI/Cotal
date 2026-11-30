@@ -89,6 +89,8 @@ let manualCheckRunning = false;
 let acknowledgedCheck = false;
 let appApplyRunning = false;
 let appMoveRunning = false;
+/** A Move to Applications started from the main-screen banner is still copying. */
+let bannerMoving = false;
 const busyCheckMessage = "Finish the current operation, then check for updates again.";
 const updatingCheckMessage = "An app update or move is already in progress.";
 let nextAppApplyTick = 0;
@@ -142,8 +144,14 @@ async function applyAppUpdate(explicit = false, tick = false): Promise<void> {
   appApplyRunning = true;
   if (explicit) { appliedUpdate = undefined; text("settings-message", ""); }
   renderSettings();
-  try { appUpdate = await invoke<AppUpdate>("app_update_apply", { explicit }); }
-  catch (error) { text("settings-message", error instanceof Error ? error.message : String(error)); }
+  // A choice made from the main-screen banner (Settings closed) gets its refusal on the main screen too.
+  const fromBanner = explicit && !settingsOpen;
+  try {
+    appUpdate = await invoke<AppUpdate>("app_update_apply", { explicit });
+    // A failed update keeps Restart to update in the banner, so its reason ends with that step.
+    if (fromBanner && appUpdate.reason && ["available", "ready", "failed"].includes(appUpdate.phase)) notice(appUpdate.phase === "failed" ? `Desktop update failed: ${appUpdate.reason}. Choose Restart to update to try again.` : appUpdate.reason, true);
+  }
+  catch (error) { const message = error instanceof Error ? error.message : String(error); text("settings-message", message); if (fromBanner) notice(message, true); }
   finally { if (!explicit) nextAppApplyTick = Date.now() + 600_000; appApplyRunning = false; renderSettings(); }
 }
 async function readAutoUpdates(): Promise<void> {
@@ -282,7 +290,6 @@ function renderSettings(): void {
   const nextTray = configured ? latest : undefined;
   if (isTauri() && nextTray !== trayUpdate) { trayUpdate = nextTray; void invoke("set_update_notice", { version: nextTray ?? null }).catch(error => notice(String(error), true)); }
   el("update-banner").hidden = !configured || settingsOpen || !latest;
-  text("update-banner-copy", latest ? `Cotal ${latest} is available.` : "");
   text("settings-computer", savedComputerName);
   text("settings-versions", `App ${appVersion ?? "Unavailable"} · Service ${daemonVersion}`);
   const applied = appliedUpdateSummary(appliedUpdate, appVersion, serviceStatus);
@@ -293,9 +300,21 @@ function renderSettings(): void {
   const canRestart = !moveRequired && ["darwin", "win32"].includes(appPlatform) && appUpdate?.version && ["available", "ready", "failed"].includes(appUpdate.phase);
   el("restart-update").hidden = !canRestart;
   el("move-update").hidden = !moveRequired;
+  // The banner offers the same action as Settings. Where the built-in updater runs (macOS and Windows) the
+  // installer is offered only while the newest release is still being prepared: otherwise it is Restart to
+  // update, Move to Applications for a temporary copy, or no action while the verified download is still
+  // arriving. A build that cannot update itself always downloads.
+  const selfUpdating = appUpdaterConfigured() && ["darwin", "win32"].includes(appPlatform);
+  // While the newest release is still being prepared the updater has nothing to install yet, so the banner
+  // says what Settings says and offers the installer Settings offers.
+  const preparing = selfUpdating && appUpdate?.phase === "preparing";
+  const bannerAction = moveRequired ? "move" : canRestart ? "restart" : selfUpdating && !preparing ? undefined : "download";
+  text("update-banner-copy", !latest ? "" : bannerMoving ? "Moving Cotal to Applications…" : preparing ? "The newest release is still being prepared." : selfUpdating && appUpdate?.phase === "downloading" ? `Cotal ${latest} is downloading.` : moveRequired ? `Cotal ${latest} is available. Move Cotal to Applications to update it.` : `Cotal ${latest} is available.`);
+  el("update-restart").hidden = bannerAction !== "restart";
+  el("update-move").hidden = bannerAction !== "move";
+  el("update-download").hidden = bannerAction !== "download";
   const updateActionBusy = busy || loginActive || setupActive || appApplyRunning || appMoveRunning || appCheckRunning || manualCheckRunning;
-  el<HTMLButtonElement>("restart-update").disabled = updateActionBusy;
-  el<HTMLButtonElement>("move-update").disabled = updateActionBusy;
+  for (const id of ["restart-update", "move-update", "update-restart", "update-move"]) el<HTMLButtonElement>(id).disabled = updateActionBusy;
   if (checking) {
     text("settings-update-summary", acknowledgedCheck ? "Already checking for updates…" : "Checking for updates…");
     el("settings-update-summary").dataset.updateState = "checking";
@@ -324,7 +343,8 @@ function renderSettings(): void {
   text("check-updates", appUpdaterConfigured() && autoUpdates === "unreadable" ? "Check again" : "Check now");
   const offered = offeredVersion();
   const available = appVersion && newerVersion(offered, appVersion);
-  if (available && offered && (!el("update-banner").hidden || (!moveRequired && !canRestart)) && releaseVersion !== offered && releaseLoading !== offered && releaseFailed !== offered) void loadRelease(offered);
+  // The installer list is read only where a download button can be shown.
+  if (available && offered && !moveRequired && !canRestart && releaseVersion !== offered && releaseLoading !== offered && releaseFailed !== offered) void loadRelease(offered);
   const download = offered && releaseVersion === offered ? installerLink(offered, appPlatform, appArch, releaseAssets, linuxPackage) : undefined;
   for (const id of ["update-download", "settings-download"]) { text(id, download?.label ?? "Checking release…"); el<HTMLButtonElement>(id).disabled = !download; }
   el("settings-download-row").hidden = moveRequired || !!canRestart || !available;
@@ -1664,16 +1684,22 @@ async function settingsAction(body: Request): Promise<void> {
   } catch (error) { text("settings-message", error instanceof Error ? error.message : String(error)); }
   finally { busy = false; refreshGeneration++; renderSettings(); }
 }
-el("restart-update").addEventListener("click", () => void applyAppUpdate(true));
-el("move-update").addEventListener("click", async () => {
-  if (el<HTMLButtonElement>("move-update").disabled || !appUpdate?.moveRequired) return;
+async function moveForUpdate(button: string): Promise<void> {
+  if (el<HTMLButtonElement>(button).disabled || !appUpdate?.moveRequired) return;
+  const fromBanner = !settingsOpen;
   appMoveRunning = true;
+  // Copying the whole app takes a while: the person sees it where they pressed the button.
+  bannerMoving = fromBanner;
   text("settings-message", "Moving Cotal to Applications…");
   renderSettings();
   try { await invoke("move_to_applications", { forUpdate: true }); text("settings-message", ""); }
-  catch (error) { text("settings-message", error instanceof Error ? error.message : String(error)); }
-  finally { appMoveRunning = false; renderSettings(); }
-});
+  catch (error) { const message = error instanceof Error ? error.message : String(error); text("settings-message", message); if (fromBanner) notice(message, true); }
+  finally { appMoveRunning = false; bannerMoving = false; renderSettings(); }
+}
+el("restart-update").addEventListener("click", () => void applyAppUpdate(true));
+el("update-restart").addEventListener("click", () => { if (!el<HTMLButtonElement>("update-restart").disabled) void applyAppUpdate(true); });
+el("move-update").addEventListener("click", () => void moveForUpdate("move-update"));
+el("update-move").addEventListener("click", () => void moveForUpdate("update-move"));
 el("check-updates").addEventListener("click", () => void manualUpdateCheck());
 el("update-preference").addEventListener("change", () => {
   const preference = el<HTMLInputElement>("update-preference");
