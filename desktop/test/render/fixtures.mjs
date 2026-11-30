@@ -636,7 +636,9 @@ export const scenarios = [
       await page.waitForFunction(() => (window.__renderState.repairApplies ?? []).length === 1);
       await page.locator("#repair-steps li button").first().click();
       await page.waitForFunction(() => window.__renderState.repairPlans === 2);
-      await page.waitForFunction(() => document.querySelector("#repair-title")?.textContent === "Repair this computer");
+      // Settled either way: the plan is shown for approval, or it was applied without asking.
+      await page.waitForFunction(() => document.querySelector("#repair-title")?.textContent === "Repair this computer" || window.__renderState.repairApplies.length === 2);
+      await page.waitForTimeout(200);
     }, expect: async page => {
       assert.equal(await page.evaluate(() => window.__renderState.repairApplies.length), 1, "a changed plan is not applied without asking");
       assert.match(await page.locator("#repair-consent").textContent(), /\bresearch\b/, "the approval names the space that is new");
