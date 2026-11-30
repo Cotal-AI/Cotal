@@ -71,7 +71,7 @@ import {
   retireTerminalSeat,
   seatExpiryAt,
 } from "@cotal-ai/workspace";
-import { localDiagnostic, recordTelemetryFailure } from "../telemetry.js";
+import { localDiagnostic, recordTelemetryError, recordTelemetryFailure } from "../telemetry.js";
 import { c, stderrLine } from "../ui.js";
 import { parseChannelFlag, spawnReadAcl } from "../lib/channel-flags.js";
 import { withProvisioner } from "../lib/provisioner.js";
@@ -1023,6 +1023,8 @@ export async function spawn(args: ParsedArgs): Promise<void> {
       child.on("exit", (code, signal) => {
         signals.clearTimer();
         const exitSignal = signals.received() ?? signal;
+        if (exitSignal) recordTelemetryError("the foreground spawn was interrupted");
+        else if (code) recordTelemetryFailure("failed", "OPERATION_FAILED", "the foreground agent exited unsuccessfully");
         process.exitCode = exitSignal ? 128 + osConstants.signals[exitSignal] : (code ?? 0);
         resolve();
       });
