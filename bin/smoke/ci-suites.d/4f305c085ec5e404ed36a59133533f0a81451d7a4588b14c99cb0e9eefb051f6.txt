@@ -1,0 +1,3 @@
+# The option lane against a fake dispatcher: fresh connector reads with lane-owned overlays, checks at
+# send, write records, one FIFO with set-model, and the client reader rule. No broker.
+smoke:option-lane

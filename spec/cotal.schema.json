@@ -496,6 +496,10 @@
           "description": "This incarnation's lifecycle UID (SPEC §6/§13.1: MUST in auth mode from v0.4) — the value the alias currently maps to, published so peers/observers can attribute the alias's live occupant. Advisory observability, never authority (authority is the ledger/broker grants).",
           "type": "string"
         },
+        "options": {
+          "$ref": "#/definitions/PresenceOptions",
+          "description": "The agent's settings counter (SPEC §6, §13.22): it moves on every change `options` would show, so a reader reads again. Present under the same gate as `prompts`, and only while the process serves `options`. Advisory: it carries no setting and no authority."
+        },
         "prompts": {
           "$ref": "#/definitions/PresencePrompts",
           "description": "The prompts this process serves on its `agent` endpoint (SPEC §6, §13.22). Present, with zero, exactly while the endpoint is served and the broker accepted its subscription. Advisory: it carries no prompt content and no authority."
@@ -542,7 +546,7 @@
       "type": "object"
     },
     "PresenceAgentEndpoint": {
-      "description": "Which `agent` endpoint commands a process serves now. `interrupt` stops its turn, `turn` starts one on its owner's words, `images` takes images with such a turn, `usage` reports the harness's context and cost, `setModel` switches the model the harness runs, `sent` reads back what the owner sent it, and `steer` hands the owner's words to the turn it is running. False means that call answers `unimplemented`, or `supported: false` for `usage`. A process older than a flag omits it, which reads as false.",
+      "description": "Which `agent` endpoint commands a process serves now. `interrupt` stops its turn, `turn` starts one on its owner's words, `images` takes images with such a turn, `usage` reports the harness's context and cost, `setModel` switches the model the harness runs, `sent` reads back what the owner sent it, `steer` hands the owner's words to the turn it is running, `options` reads the harness's settings and `setOption` changes one. False means that call answers `unimplemented`, or `supported: false` for `usage`. A process older than a flag omits it, which reads as false.",
       "properties": {
         "images": {
           "type": "boolean"
@@ -550,10 +554,16 @@
         "interrupt": {
           "type": "boolean"
         },
+        "options": {
+          "type": "boolean"
+        },
         "sent": {
           "type": "boolean"
         },
         "setModel": {
+          "type": "boolean"
+        },
+        "setOption": {
           "type": "boolean"
         },
         "steer": {
@@ -616,6 +626,19 @@
         "failed"
       ],
       "type": "string"
+    },
+    "PresenceOptions": {
+      "description": "The settings counter: it moves on every change `options` would show, and restarts with the runtime, so it means something only together with `runtime.id`.",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "seq"
+      ],
+      "type": "object"
     },
     "PresencePrompts": {
       "description": "How many prompts a process holds `open` or `sent`, and a counter that goes up by one each time a prompt opens or changes state. The counter restarts with the process, so it means something only together with `runtime.id`.",

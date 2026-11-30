@@ -96,7 +96,7 @@ console.log("\nopenAgentEndpoint shows it and follows the dispatcher");
   const endpoint = await openAgentEndpoint(fakeEp as never, { warn: () => {}, dispatcher: d });
   // Unauthenticated, so the seat keeps no read-back copy and shows sent false; it has no steer
   // dispatcher, so steer is false too.
-  const shownAs = (p: PresenceAgentEndpoint) => ({ ...p, sent: false, steer: false });
+  const shownAs = (p: PresenceAgentEndpoint) => ({ ...p, sent: false, steer: false, options: false, setOption: false });
   check("it shows the derived value when it serves, and calls watch once", same(shown, [shownAs(served(false, false, false, false))]) && d.watched.length === 1, { shown, watched: d.watched.length });
   cause = undefined;
   d.watched[0]!();
@@ -112,7 +112,7 @@ console.log("\nopenAgentEndpoint shows it and follows the dispatcher");
   await plainEnd.close();
   const authed: PresenceAgentEndpoint[] = [];
   const authedEnd = await openAgentEndpoint({ ...fakeEp, setAgentEndpointPresence: async (v: PresenceAgentEndpoint) => void authed.push(v) } as never, { warn: () => {}, authed: true });
-  check("an authenticated seat shows sent true, and steer false with no steer dispatcher", same(authed, [{ ...served(false, false, false, false), sent: true, steer: false }]), authed);
+  check("an authenticated seat shows sent true, and steer false with no steer dispatcher", same(authed, [{ ...served(false, false, false, false), sent: true, steer: false, options: false, setOption: false }]), authed);
   await authedEnd.close();
 }
 
