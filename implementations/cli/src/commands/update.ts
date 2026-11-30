@@ -30,6 +30,7 @@ import {
   setUpdateSetting, bindExtensionPeers, claimGlobalNpmUpdateLock,
   logicalExecutionEntry,
   loadExtensionsManifest,
+  CorruptExtensionsManifestError,
   provenance,
   SEEDED_EXTENSIONS,
   type InstalledExtension,
@@ -392,6 +393,9 @@ async function updateInstallation(args: ParsedArgs, rt: UpdateRuntime): Promise<
       if (error instanceof UnreadableConnectorSelection) connectorSelection = error;
       else {
         rt.err(c.red(`✗ ${refusal(error)}`));
+        if (isCommandFailure(error)) recordOperationContext({ reportedFailure: { outcome: error.outcome, code: error.code } });
+        else if (error instanceof CorruptExtensionsManifestError)
+          recordTelemetryFailure("refused", "SCHEMA_INVALID", "the extensions inventory could not be validated before self-update");
         process.exitCode = 1;
         return;
       }
@@ -723,6 +727,8 @@ async function reconcileCurrent(
     rt.out(`✓ connector integrations refreshed (${((Date.now() - refreshStarted) / 1000).toFixed(1)} s)`);
   } catch (e) {
     rt.err(c.red(`✗ connector installs: ${message(e)}`));
+    if (isCommandFailure(e)) recordOperationContext({ reportedFailure: { outcome: e.outcome, code: e.code } });
+    else recordTelemetryFailure("failed", "OPERATION_FAILED", "could not refresh connector integrations");
     return finish(false);
   }
 

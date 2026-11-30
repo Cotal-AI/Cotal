@@ -256,9 +256,7 @@ export class MeshAgent extends EventEmitter {
       this._transportConnected = e.connected;
       this.inboxState.onTransport(e.connected);
       this.emit("transport", e);
-      // A notice lost while the transport was down can only matter to a turn this seat holds: the
-      // manager repeats the notice for a turn the seat has not pulled yet. So only a holder pulls.
-      if (e.connected && this.turnNoticeArmed && this.activeTurns.size > 0) this.requestTurnPull();
+      if (e.connected) this.turns.onReconnect();
     });
     // The endpoint's (re)binds are the single source of truth for connectedness: this fires on
     // initial start, manual reconnect, AND the background self-heal — so a recovery the endpoint
@@ -273,8 +271,7 @@ export class MeshAgent extends EventEmitter {
         this.endpointNoticeLog.clear();
       }
       this.emit("connection", e);
-      // A rebuilt connection re-bound the notice subscription first; a holder pulls for the gap.
-      if (e.connected && this.turnNoticeArmed && this.activeTurns.size > 0) this.requestTurnPull();
+      if (e.connected) this.turns.onReconnect();
     });
   }
 
@@ -689,6 +686,11 @@ export class MeshAgent extends EventEmitter {
     return this.inboxState.inboxPreview(scope);
   }
 
+  /** Read the buffered items and a held role request count without taking, pruning or recalling. */
+  overviewInbox(): { items: InboxItem[]; heldRoles: number } {
+    return this.inboxState.overviewInbox();
+  }
+
   /** Choose what to show from {@link inboxPreview}, ask the delivery daemon to record the take of
    *  each held role request in the choice, wait up to `waitMs` for the answers, and return the chosen
    *  items that may be shown now, in the order chosen. A take is a claim that this session's agent is
@@ -982,10 +984,6 @@ export class MeshAgent extends EventEmitter {
     return roster.filter((p) => p.card.role === role && p.status !== "offline" && p.status !== "asleep").map((p) => ({ id: p.card.id, name: p.card.name }));
   }
 
-  private managerCallBearer(argv: string[], signal?: AbortSignal): Promise<string> {
-    return this.managerCalls.managerCallBearer(argv, signal);
-  }
-
   /** Run the spawner's bearer command with this session's environment on every credential path. */
   private async execBearerCmd(argv: string[], signal?: AbortSignal, timeoutMs?: number): Promise<string> {
     return this.managerCalls.execBearerCmd(argv, signal, timeoutMs);
@@ -1004,8 +1002,9 @@ export class MeshAgent extends EventEmitter {
     let ownerInstance = opts.instanceId;
     const seatRead = endpoint === BASELINE_LIFECYCLE_ENDPOINT &&
       command === "inspect" && typeof args?.name === "string";
-    const pauseAnswer = this.config.userAuth?.bearerCmd !== undefined && this.config.managerInstanceId !== undefined &&
-      endpoint === BASELINE_LIFECYCLE_ENDPOINT && command === "run-answer" && opts.target?.mode === "self" &&
+    const user = this.config.userAuth;
+    const pauseAnswer = (user?.bearerCmd !== undefined || user?.managerBearer !== undefined) &&
+      this.config.managerInstanceId !== undefined && endpoint === BASELINE_LIFECYCLE_ENDPOINT && command === "run-answer" && opts.target?.mode === "self" &&
       opts.instanceId === undefined && opts.classInstanceId === undefined && args?.amend !== true &&
       (args?.endpoint === undefined || args.endpoint === endpoint) && this.turns.hasPendingPause(args?.runId, args?.stepKey);
     if (pauseAnswer) ownerInstance = this.config.managerInstanceId;
@@ -1029,17 +1028,16 @@ export class MeshAgent extends EventEmitter {
     }
     try {
       let reply: EpAttributedReply;
-      if ((seatRead || pauseAnswer) && this.config.userAuth) {
-        const bearerCmd = this.config.userAuth.bearerCmd;
-        if (!bearerCmd)
+      if ((seatRead || pauseAnswer) && user) {
+        const credential = this.managerCalls.managerCredential(ownerInstance);
+        if (!credential)
           throw new EpEnvelopeError("failed-precondition", `${command}: this agent's bearer comes from its host, which issues no manager-call bearer, so manager operations are unavailable`, undefined, "not-executed");
-        const bearerArgv = [...bearerCmd, "--manager-call", "--manager-instance", ownerInstance!];
-        const bearer = (signal?: AbortSignal) => this.managerCallBearer(bearerArgv, signal).catch((e: unknown) => {
-          if (e instanceof Error && e.message.startsWith("agent-bearer: exchange refused:"))
+        const bearer = (signal?: AbortSignal) => credential.bearer(signal).catch((e: unknown) => {
+          if (user.bearerCmd && e instanceof Error && e.message.startsWith("agent-bearer: exchange refused:"))
             throw new EpEnvelopeError("permission-denied", e.message, undefined, "not-executed");
           throw e;
         });
-        dropBearer = () => { this.managerCalls.dropBearer(bearerArgv); };
+        dropBearer = credential.drop;
         const { instanceId: _instanceId, classInstanceId: _classInstanceId, follow: _follow, ...invokeOpts } = opts;
         reply = await invokeUserManager({ ...this.config, managerInstanceId: ownerInstance }, bearer, command, args, invokeOpts);
       } else {
@@ -1214,7 +1212,9 @@ export class MeshAgent extends EventEmitter {
   }
 
   private log(msg: string): void {
-    process.stderr.write(`[cotal-connector] ${msg}\n`);
+    const line = `[cotal-connector] ${msg}\n`;
+    if (this.options.writeDiagnostic) this.options.writeDiagnostic(line);
+    else process.stderr.write(line);
   }
 
   /** The manager-facing commands: spawn, despawn, run, personas, history purge. Every dependency reads through at its use. */
@@ -1354,7 +1354,6 @@ export class MeshAgent extends EventEmitter {
   activeTurnCount(): number { return this.turns.activeTurnCount(); }
   private nativeTurnLeaseValid(): boolean { return this.turns.nativeTurnLeaseValid(); }
   private armTurnRelay(): void { return this.turns.armTurnRelay(); }
-  private requestTurnPull(): void { return this.turns.requestTurnPull(); }
   protected async pollTurns(): Promise<void> { return this.turns.pollTurns(); }
   peekPendingTurns(): { text: string; goalIds: string[]; once?: true } | undefined { return this.turns.peekPendingTurns(); }
   commitSurfacedTurns(goalIds: readonly string[]): void { return this.turns.commitSurfacedTurns(goalIds); }

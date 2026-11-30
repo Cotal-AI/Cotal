@@ -48,6 +48,8 @@ export interface InboxItem {
   /** True iff this is backfilled history (a "catching up" block on join), not a live message. */
   historical: boolean;
   text: string;
+  /** Text parts only when the full rendering also contains structured parts or artifact handles. */
+  previewText?: string;
   replyTo?: string;
   contextId?: string;
   /** How many times the broker has delivered this copy, 1 on the first; absent on a live copy.

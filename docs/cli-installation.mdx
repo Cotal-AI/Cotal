@@ -907,6 +907,7 @@ If `add` cannot find npm on your PATH, it returns `DEPENDENCY_UNAVAILABLE` (exit
 If npm completes without putting the package in the managed extensions folder, `add` reports
 `OPERATION_FAILED` (exit 5) and keeps the installed extensions unchanged. Check npm's
 `package-lock-only` and `dry-run` settings before retrying. Cotal does not change either setting.
+If npm leaves a candidate with an invalid `package.json`, `add` reports `SCHEMA_INVALID` (exit 1) and keeps the installed extensions unchanged. Check the source package's manifest and install scripts, then retry with a corrected package or an intact release.
 For a folder below the current directory, include the `./` prefix: `./plugins/example`.
 An unsupported source spelling returns `USAGE_INVALID` before installation.
 A package can declare its entry through a root `exports` entry such as
@@ -1082,8 +1083,9 @@ the seed keeps stdout to itself:
 | `--force` | Re-seed the built-ins even when the version stamp is current. Refuses to downgrade a newer shared store. |
 
 Pass at most one maintenance flag. Flags may precede `seed`: `cotal ext --repair seed` is
-equivalent to `cotal ext seed --repair`. If the extensions manifest is corrupt, repair moves
-the damaged file aside and rebuilds the built-in inventory. Add any third-party extensions
+equivalent to `cotal ext seed --repair`. When seed records are corrupt, repair keeps built-in
+packages it can verify against the installed CLI's payload. If the extensions manifest is corrupt,
+repair moves the damaged file aside and rebuilds the built-in inventory. Add any third-party extensions
 recorded in that file again with `cotal ext add`. If the account lacks read access, repair and reset
 leave the manifest in place. Restore access before retrying.
 

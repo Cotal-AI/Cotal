@@ -275,6 +275,8 @@ this terminal reads the catalog from the application for that check, and only af
 own launch check accepts the variant, so a level the connector rejects gets the preview's refusal and
 starts nothing.
 A managed launch is checked by its manager, against the catalog it read last.
+If the manager has no connector for the harness, the refusal names where to install it. For an
+unrecognized name, check the spelling before installing a custom integration.
 The managed preview shows the requested model override without checking whether the manager can use it.
 To launch without an override, omit `--model` and its value. An empty value is refused.
 A managed preview warns about an unknown local harness and reports `not-checked`, since the

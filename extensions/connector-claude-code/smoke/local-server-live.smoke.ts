@@ -146,6 +146,8 @@ const portOpen = (port: number) => new Promise<boolean>((resolve) => {
   socket.on("error", () => resolve(false));
   socket.setTimeout(400, () => { socket.destroy(); resolve(false); });
 });
+const hasToolLead = (instructions: string) =>
+  /never the `cotal` command line\..*`cotal_connect` first.*show the approval link.*Never approve for them.*`cotal_overview`.*`cotal_roster`.*`cotal_wait` only when asked to listen\./.test(instructions.slice(0, 512));
 let forged: ReturnType<typeof createServer> | undefined;
 let complete = false;
 try {
@@ -167,7 +169,7 @@ try {
     // Two Claude Code conversations, each with its own plugin server, as two sessions would have.
     const codeA = await serve(installed, [], root);
     const codeB = await serve(installed, [], root);
-    check("a personal session receives gateway tools and local-server instructions", ["cotal_connect", "cotal_disconnect", "cotal_dm"].every((name) => codeA.tools.includes(name)) && codeA.instructions.startsWith("This is the Cotal server on this computer"));
+    check("a personal session receives gateway tools and the instruction lead", ["cotal_connect", "cotal_disconnect", "cotal_dm"].every((name) => codeA.tools.includes(name)) && hasToolLead(codeA.instructions), codeA.instructions);
     check("the plugin prefers its own signed-in connection unless the person chooses hosted access",
       /including signed-in remote spaces/.test(codeA.instructions) && /use this one unless the person asks for the hosted one/.test(codeA.instructions), codeA.instructions);
     const sessionA = bindSession(root), sessionB = bindSession(root);
@@ -294,6 +296,7 @@ try {
 
     // Desktop chat supplies no native session, so even with this one mesh running it opens nothing.
     const desktop = await serve(installed, ["--desktop"]);
+    check("the Desktop instruction lead explains which tools to use and when", hasToolLead(desktop.instructions), desktop.instructions);
     check("the Desktop server still names its own signed-in connection limit", /cannot join a signed-in Cotal space/.test(desktop.instructions), desktop.instructions);
     check("the Desktop server prefers the plugin for a signed-in space when both servers are present",
       /For a signed-in space, if the cotal plugin server is present in this session, use that server\./.test(desktop.instructions), desktop.instructions);

@@ -107,13 +107,24 @@ export function telemetryErrorText(command: string, error: unknown, flags: reado
   // A negative daemon lookup shows the whole local endpoint path to the operator.
   if (command === "daemon" && isCommandFailure(error) && error.code === "TARGET_UNAVAILABLE" && error.native?.code === "NOT_RUNNING")
     return { message: "no daemon answered at the selected local endpoint", stack: null };
+  // An occupied endpoint can disclose the full socket path and its owner's UID.
+  if (command === "daemon" && subcommand === "serve" && isCommandFailure(error) && error.code === "CONFLICT" && error.native?.code === "ALREADY_RUNNING")
+    return { message: "the selected daemon endpoint was already occupied", stack: null };
   // A manager's negative attach lookup names the agent and the answering instance.
   if (command === "attach" && isCommandFailure(error) && error.code === "TARGET_NOT_FOUND" && error.native?.code === "not-found") return { message: null, stack: null };
   // A spawn diagnostic can include native terminal output or the original launch arguments.
-  if (command === "spawn" && isCommandFailure(error) && (error.native !== undefined
-      || (error.code === "USAGE_INVALID" && error.message.includes("--on <instance>")))) return { message: null, stack: null };
+  if (command === "spawn" && isCommandFailure(error)) {
+    if (error.code === "LIFECYCLE_BLOCKED" && error.native?.code === "failed-precondition" && error.native.outcome === "not-executed")
+      return { message: "the manager refused the launch before execution", stack: null };
+    if (error.native !== undefined || (error.code === "USAGE_INVALID" && error.message.includes("--on <instance>")))
+      return { message: null, stack: null };
+  }
   // Unhosted or unreadable space status diagnostics name local spaces, hosted sets, and record paths.
   if (command === "daemon" && subcommand === "status" && isCommandFailure(error) && ["NOT_REGISTERED", "NOT_REQUESTED", "ACCOUNT_DESIRED", "UNAVAILABLE"].includes(String(error.native?.code))) return { message: null, stack: null };
+  // A roster deadline can echo the selected Manager's full instance ID.
+  if (command === "ps" && isCommandFailure(error) && error.code === "TARGET_UNAVAILABLE" && error.native?.code === "deadline-exceeded" &&
+      error.target !== null && typeof error.target === "object" && "managerInstanceId" in error.target &&
+      typeof error.target.managerInstanceId === "string") return { message: "the selected manager did not answer the roster read", stack: null };
   // A missing Manager pin names the requested instance, its space and any running instances.
   if (isCommandFailure(error) && (error.code === "TARGET_NOT_FOUND" || error.code === "TARGET_UNAVAILABLE") &&
       error.target !== null && typeof error.target === "object" && "requestedManagerInstance" in error.target &&

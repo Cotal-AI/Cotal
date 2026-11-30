@@ -10,6 +10,7 @@ import { observeUpdateDaemon, sameUpdateDaemon } from "./update-lifetime.js";
 import { processBirth } from "./lifetime.js";
 import { HostedLaunchSettlementTimeout, readSettledHostedStatus } from "./update-launch-settlement.js";
 import { PREINSTALL_PROGRESS } from "./execution-preinstall-client.js";
+import { withStartupReceiptForUpdate } from "./startup-recovery.js";
 
 export interface ExecutionPreinstallRequest {
   readonly v: 1;
@@ -50,7 +51,7 @@ export async function readExecutionPreinstall(request: ExecutionPreinstallReques
   const deferred = (reason: string): UpdateAdmission => ({ disposition: "deferred", occupied: null, hostedSpaces: [], reason: reason.slice(0, 2000) });
   try {
     const state = { state: join(homeCotalDir(), "daemon") };
-    const recorded = preflightInstalledDaemon(state, undefined, request.daemonArgv);
+    const recorded = await withStartupReceiptForUpdate(state, () => preflightInstalledDaemon(state, undefined, request.daemonArgv));
     if (!daemon) {
       // A stopped daemon can still have a draining native PTY unit. Preinstall observes it but
       // never signals it. An idle installation may go on to start its recorded service.

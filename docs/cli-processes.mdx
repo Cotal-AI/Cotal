@@ -686,7 +686,13 @@ search permission to group and other accounts, such as an owned `.config` direct
 Shell-quoted home and config paths, including spaces, are decoded without running a shell.
 Relative paths, control characters and malformed quoting are refused.
 
+The daemon installer accepts long Node options in `--name` or `--name=value` form. Values
+cannot contain whitespace or double quotes. If a wrapper supplies options the service does not
+need, run the original command and Cotal options using the installed `cotal` executable directly.
+
 On Linux, repeating `cotal daemon install` verifies an unchanged recorded service from this installation. It leaves the unit, receipt and running daemon unchanged. It reports `Already installed` when the unit is enabled and linger is on. Otherwise, it reports why autostart is unavailable or could not be verified. `cotal daemon status` reports confirmed autostart problems even when the daemon is running. A modified source or another installation still refuses installation.
+
+When the running service's own cached report says an application is missing, and this shell can run that application, `cotal status` and `cotal setup` say the background service cannot see it and name `cotal daemon setup` as the step to run when no agent is running on this computer. They name that command only while one sign-in is unexpired, the recorded unit pins this installation, this shell's PATH holds only absolute entries, and no unfinished service repair is recorded. The report is the service's first status-watch frame, which does not probe. They stay quiet with no report, no unexpired local sign-in, more than one sign-in, an expired sign-in, no recorded unit, a unit another installation recorded, a relative PATH entry, an unfinished service repair, or a local setup destination. The report itself changes nothing. macOS and Windows take the same path and are untested.
 
 On Linux, if a daemon already answers but there is no install receipt or service unit, desktop
 installation reports a conflict and leaves the running daemon alone.
@@ -705,8 +711,9 @@ Three kinds of step ask first, and `--apply` refuses `LIFECYCLE_BLOCKED` with ca
 `CONSENT_REQUIRED` until they are approved: `takeover` (moving the service from another
 installation), `start-stopped` (starting a service that is not running, which the person may have
 stopped) and `remove-old-registration`. `--yes` approves all three. The spaces step starts only the
-spaces the plan named, and only those this computer still hosts: a space with a hosting intent and no
-registration removal pending or unconfirmed. A space the person disconnected is never started again.
+spaces the plan named, and only if no registration removal is pending or unconfirmed. It includes
+spaces with a saved hosting intent and spaces turned on for this computer in the account that failed
+their first start with a `repair` action. A space the person disconnected is never started again.
 Each space's `manager-status` reply carries `hostingIntent`, and a refused Manager's carries
 `startupFailure`, the stable code from the heartbeat's `managerStartFailures` (for example
 `connector-setup-failed` or `sign-in-required`). The spaces step reports each space's
@@ -718,11 +725,12 @@ removal) runs while Repair holds the agent-app admission lock (`agent-app.lock`)
 install, sign-in or pickup runs across it. A held lock fails the first such step with
 `LIFECYCLE_BLOCKED` and changes nothing.
 
-When a hosted Manager refused because its connector setup failed, the `connectors` step sets the
-connectors up again before the spaces step starts that space. The step reads the Manager's
+When a Manager refused because its connector setup failed, the `connectors` step sets the
+connectors up again before the spaces step, including for an eligible first start. The step reads the Manager's
 `startupFailure` code, `connector-setup-failed`, the same code the account report carries, and never
 the refusal's wording. The service runs its own installed CLI's `ext seed --repair`, so no terminal is
-needed, and a running connector setup finishes first. A refusal from a replaced installation is
+needed, and a running connector setup finishes first. If seed records are corrupt, repair keeps
+built-in packages it can verify against the installed CLI's payload. A refusal from a replaced installation is
 `update-pending`, not this step's: the service-running step restarts the service with this version.
 The step stops nothing, so it asks nothing. The daemon request is `connectors-repair`, with no
 fields. A failed step's `detail` that names a command or a path stays out of the desktop app's
@@ -1283,6 +1291,17 @@ registration request and identity. Removal failures exit non-zero and keep the i
 for retry. The lifetime lock file and unrelated records remain. Remote records may remain until you
 remove the computer in the dashboard. A later install has no Manager or machine-service connection
 to resume from those removed intents. Pause and rename are not implemented.
+
+Before restoring the previous CLI after an interrupted update, the default Linux service saves
+the two versions and the rollback reason in `<COTAL_HOME>/daemon/service-startup-rollback.json`.
+It holds `<COTAL_HOME>/daemon/service-startup-recovery.lock` while it parks the installation receipt
+at `<COTAL_HOME>/daemon/service-startup-recovery.json` and the restored CLI reconciles.
+The service puts the receipt back when the child exits. If the service is killed first, a later
+start or `cotal update` that understands the rollback record finishes the receipt recovery.
+This restores eligibility for automatic updates without changing the saved on or off preference.
+Older releases can start but cannot finish the receipt recovery. The receipt can remain parked
+and automatic updates unavailable until you run `cotal update` with a release that understands the record.
+
 On Windows, uninstall and installed restart keep waiting when the same pinned process lifetime
 still answers after clearing its lifetime record. Nothing is sent on that refused connection.
 A different process, birth or nonempty record still refuses. Completion requires endpoint absence

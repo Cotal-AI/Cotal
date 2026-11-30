@@ -4,6 +4,7 @@ import { readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { validUpdateAdmission, type UpdateAdmission } from "@cotal-ai/workspace";
 import type { ExecutionPreinstallRequest } from "./execution-preinstall.js";
+import { SERVICE_LOCK_WAIT_LINE } from "./startup-recovery.js";
 
 export const PREINSTALL_PROGRESS = "COTAL_PREINSTALL_PROGRESS ";
 // Allow the target's three-minute launch settlement and leave time for custody verification.
@@ -32,13 +33,17 @@ export async function targetExecutionPreinstall(root: string, installedEntry: st
   };
   const result = await new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
     const child = spawn(process.execPath, [entry, JSON.stringify(request)], { env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1" }, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
-    let stdout = "", stderr = "", failure = "", processed = 0;
+    let stdout = "", stderr = "", failure = "", processed = 0, announced = false;
     let escalation: ReturnType<typeof setTimeout> | undefined;
     const terminate = () => { child.kill("SIGTERM"); escalation ??= setTimeout(() => child.kill("SIGKILL"), 2000); };
     const collect = (chunk: Buffer, stream: "stdout" | "stderr") => {
       if (failure) return;
       if (stream === "stdout") stdout += chunk.toString(); else stderr += chunk.toString();
       if (Buffer.byteLength(stdout) + Buffer.byteLength(stderr) > 1024 * 1024) { failure = "target pre-install output exceeded its limit"; terminate(); return; }
+      if (!announced && stderr.split(/\r?\n/).includes(SERVICE_LOCK_WAIT_LINE)) {
+        announced = true;
+        console.error(SERVICE_LOCK_WAIT_LINE);
+      }
       if (stream === "stdout") for (let end = stdout.indexOf("\n", processed); end !== -1; end = stdout.indexOf("\n", processed)) {
         const line = stdout.slice(processed, end);
         processed = end + 1;
