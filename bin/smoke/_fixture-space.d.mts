@@ -9,6 +9,16 @@ export interface FixtureSpaceManager {
 export interface FixtureSpace {
   readonly space: string;
   readonly participant: string;
+  /** The fixture broker's native URL, its auth service public face, the space's sentinel creds and
+   *  the signed-in fixture person's derived owner. */
+  readonly servers: string;
+  readonly publicUrl: string;
+  readonly sentinelCreds: string;
+  readonly owner: string;
+  /** A fresh IdP token for the fixture person, as `/exchange` takes it. */
+  idpToken(): Promise<string>;
+  /** Write one interactive actor row for the fixture person into the space's own ledger. */
+  grant(actor: string, scope: readonly string[]): void;
   close(): Promise<void>;
   startManager(): Promise<FixtureSpaceManager>;
   call(args: readonly string[]): Promise<unknown>;
