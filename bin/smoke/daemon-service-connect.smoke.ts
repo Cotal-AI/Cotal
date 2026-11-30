@@ -118,6 +118,7 @@ import { openLifecycleRegistry, readLifecycleHeadForOperation } from "../../impl
 import { daemonPaths, daemonPathsFor } from "../daemon/endpoint.js";
 import { exchangeDesktopRequest } from "../daemon/desktop.js";
 import { processBirth } from "../daemon/lifetime.js";
+import { managerCleanupFile, writeManagerCleanup } from "../daemon/manager-cleanup.js";
 import { daemonConnectIntentFile } from "../daemon/service.js";
 import { runSetup } from "../daemon/setup.js";
 import { serveDaemon } from "../daemon/server.js";
@@ -4446,7 +4447,8 @@ process.exit(result.status ?? 93);
           await control(manager.instanceId, "stop", { name: "generation_warm" });
           const hostedPersona = readFileSync(join(home, "daemon", spaceSegment(ON), "manager", ".cotal", "agents", "default.md"), "utf8");
           await cli("service-disconnect", "--space", ON);
-          const stockCatalog = join(findMesh(ON)!.root, ".cotal", "agents");
+          const entry = findMesh(ON)!;
+          const stockCatalog = join(entry.root, ".cotal", "agents");
           mkdirSync(stockCatalog, { recursive: true });
           writeFileSync(join(stockCatalog, "default.md"), hostedPersona);
           const stock = spawn(process.execPath, [cliEntry, "manager", "start", "--foreground", "--space", ON], { cwd: participant, env, stdio: ["ignore", "pipe", "pipe"] });
@@ -4465,14 +4467,21 @@ process.exit(result.status ?? 93);
             check("Stock Manager also refuses a changed first-party generation with restart guidance", launched.code === 2 && launched.doc.result === null && launched.output.includes("9.9.9") && launched.output.includes(fixtureVersion) && /restart/.test(launched.output), launched);
             if (launched.code === 0) await control(instance, "stop", { name: "generation_stock" });
           } finally { await killAndAwaitExit(stock, "SIGTERM"); }
+          // A direct machine entry launch needs the same unbound cleanup record as a daemon-launched child.
+          const storeIdentity = workspaceSecretStore(entry.root).identity;
+          assert.ok(entry.userAuth && storeIdentity.kind === "fs");
+          writeManagerCleanup(home, { version: 1, space: ON, provider: entry.userAuth.provider, root: entry.root, storeIdentity, phase: "hosted" });
           const handoff = spawn(process.execPath, [cliEntry, "__machine-manager", "--space", ON, "--runtime", "pty", "--console-port", "0", "--session-directory", home, "--expected-connector-generation", "9.9.9"], { cwd: participant, env, stdio: ["ignore", "pipe", "pipe", "ipc"] });
           let handoffOutput = "";
           handoff.stdout?.on("data", (chunk) => { handoffOutput += String(chunk); });
           handoff.stderr?.on("data", (chunk) => { handoffOutput += String(chunk); });
           try {
             const code = await Promise.race([new Promise<number | null>((resolve) => handoff.once("exit", resolve)), sleep(15_000).then(() => "timeout" as const)]);
-            check("Machine entry refuses a handed generation different from its loaded implementation", code !== "timeout" && code !== 0 && handoffOutput.includes("expected connector generation 9.9.9") && handoffOutput.includes(`loaded generation ${fixtureVersion}`) && handoffOutput.includes("restart"), { code, handoffOutput });
-          } finally { await killAndAwaitExit(handoff, "SIGTERM"); }
+            check("Machine entry refuses a handed generation different from its loaded implementation", code === 1 && handoffOutput.includes("expected connector generation 9.9.9") && handoffOutput.includes(`loaded generation ${fixtureVersion}`) && handoffOutput.includes("restart"), { code, handoffOutput });
+          } finally {
+            await killAndAwaitExit(handoff, "SIGTERM");
+            rmSync(managerCleanupFile(home, ON), { force: true });
+          }
           return;
         }
         if (process.argv.includes("--setup-unsupported-repro")) {
