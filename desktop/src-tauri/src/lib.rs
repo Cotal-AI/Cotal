@@ -4,6 +4,8 @@ use url::{Host, Url};
 
 #[cfg(feature = "desktop")]
 pub mod app;
+#[cfg(all(feature = "desktop", target_os = "linux"))]
+mod linux_text_entry;
 #[cfg(feature = "desktop")]
 mod native_presence;
 #[cfg(feature = "desktop")]

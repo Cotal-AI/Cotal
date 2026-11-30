@@ -121,6 +121,9 @@ details pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
 #computer-name-form button, #computer-name-input { min-height: 30px; padding: 4px 8px; border: 1px solid var(--ink); border-radius: 8px; background: var(--card); }
 #computer-name-input { width: 150px; min-width: 0; max-width: 100%; }
 #computer-name-error { flex-basis: 100%; color: var(--red); font-size: 12px; }
+#rename-error { color: var(--red); }
+#rename-error:empty { margin: 0; }
+#provider-summary { overflow-wrap: anywhere; }
 
 /* Agent apps */
 .apps-message { color: var(--green); }

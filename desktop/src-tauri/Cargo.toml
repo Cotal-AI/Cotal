@@ -17,7 +17,7 @@ required-features = ["desktop"]
 [features]
 default = ["desktop"]
 updater-e2e = []
-desktop = ["dep:tauri", "dep:tauri-build", "dep:tauri-plugin-shell", "dep:tauri-plugin-opener", "dep:tauri-plugin-autostart", "dep:tauri-plugin-single-instance", "dep:tauri-plugin-deep-link", "dep:tokio", "dep:windows", "dep:tauri-plugin-updater", "dep:rustls"]
+desktop = ["dep:tauri", "dep:tauri-build", "dep:tauri-plugin-shell", "dep:tauri-plugin-opener", "dep:tauri-plugin-autostart", "dep:tauri-plugin-single-instance", "dep:tauri-plugin-deep-link", "dep:tokio", "dep:windows", "dep:tauri-plugin-updater", "dep:rustls", "dep:gtk"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [], optional = true }
@@ -41,6 +41,9 @@ windows = { version = "0.62.2", features = ["UI_Shell", "Win32_Foundation", "Win
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = { version = "0.18", optional = true }
 
 [profile.release]
 strip = true

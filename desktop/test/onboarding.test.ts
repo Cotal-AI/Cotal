@@ -17,7 +17,8 @@ const bundle = build({ root: fileURLToPath(new URL("..", import.meta.url)), logL
   const entry = output.output.find(file => file.type === "chunk" && file.isEntry);
   assert.ok(entry && "code" in entry); return entry.code;
 });
-async function app(options: { repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean; interrupted?: boolean; interruptedAbout?: boolean; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}) {
+type TextEdit = { field: string; initial: string; invalid: boolean };
+async function app(options: { editText?: (request: TextEdit) => string | null; repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean; interrupted?: boolean; interruptedAbout?: boolean; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}) {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8").replace(/<script\b[^>]*><\/script>/g, "");
   const dom = new JSDOM(html, { url: "http://localhost/", pretendToBeVisual: true, runScripts: "outside-only" });
   const win = dom.window, doc = win.document as Document;
@@ -44,6 +45,7 @@ async function app(options: { repairPlan?: Record<string, unknown>; repairApply?
   Object.defineProperty(win.navigator, "clipboard", { value: { writeText: async (value: string) => { if (options.copyFailure) throw new Error("Clipboard unavailable"); copied = value; } } });
   win.HTMLImageElement.prototype.decode = async () => {};
   win.isTauri = true;
+  if (options.editText) win.__COTAL_NATIVE_TEXT_ENTRY__ = true;
   win.__TAURI_INTERNALS__ = {
     transformCallback(fn: (frame: unknown) => void) { callbacks.set(++next, fn); return next; }, unregisterCallback() {},
     async invoke(cmd: string, args: { explicit?: boolean; manual?: boolean; request?: Request; url?: string; onEvent?: { id: number }; event?: string; handler?: number } = {}) {
@@ -52,6 +54,7 @@ async function app(options: { repairPlan?: Record<string, unknown>; repairApply?
       if (cmd === "desktop_presence") return { loginEnabled: false, relocationOffer: false, pinOffer: false, pinMessage: "" };
       if (cmd === "first_paint") return;
       if (cmd === "set_connection_state") return;
+      if (cmd === "edit_text" && options.editText) return options.editText({ ...(args as TextEdit) });
       nativeCalls.push(cmd);
       if (cmd === "app_update_check") {
         checkArgs.push({ manual: args.manual });
@@ -1046,6 +1049,52 @@ test("returning to Cotal Cloud sends Continue to the Cloud sign-in", async () =>
     await a.click("cloud-host");
     await a.click("login");
     assert.equal(a.calls.find(request => request.op === "login")?.idp, COTAL_CLOUD_IDP, "Continue sends the Cloud sign-in after returning from another host");
+  } finally { a.dom.window.close(); }
+});
+
+test("Linux chooses and edits a host without starting sign-in", async () => {
+  const opened: TextEdit[] = [];
+  const responses = ["https://example.com/?query", "https://example.com", null];
+  const a = await app({ installed: true, platform: "linux", editText: request => { opened.push(request); return responses.shift()!; } });
+  try {
+    await a.click("other-host");
+    const expected = "https://example.com/api/auth";
+    assert.equal(a.node<HTMLInputElement>("provider").type, "hidden");
+    assert.equal(a.node("provider-summary").textContent, expected);
+    assert.equal(a.doc.activeElement, a.node("login"));
+    await a.click("edit-provider");
+    assert.deepEqual(opened, [
+      { field: "host-url", initial: "", invalid: false },
+      { field: "host-url", initial: "https://example.com/?query", invalid: true },
+      { field: "host-url", initial: expected, invalid: false },
+    ]);
+    assert.equal(a.node("provider-summary").textContent, expected);
+    assert.equal(a.doc.activeElement, a.node("edit-provider"));
+    assert.equal(a.calls.some(r => r.op === "login" || r.op === "install"), false);
+    await a.click("login");
+    assert.equal(a.calls.find(r => r.op === "login")?.idp, expected);
+    await a.login();
+  } finally { a.dom.window.close(); }
+});
+
+test("Linux Rename validates and sends only the confirmed computer name", async () => {
+  const opened: TextEdit[] = [];
+  const responses = ["\u2028invalid", null, "  Renamed computer  "];
+  const a = await app({ installed: true, platform: "linux", editText: request => { opened.push(request); return responses.shift()!; } });
+  try {
+    await a.click("view-settings");
+    await a.click("settings-name");
+    assert.equal(a.calls.some(r => r.op === "name"), false);
+    assert.equal(a.node("computer-name-form").hidden, true);
+    assert.equal(a.doc.activeElement, a.node("settings-name"));
+    await a.click("settings-name");
+    assert.deepEqual(opened, [
+      { field: "computer-name", initial: "My computer", invalid: false },
+      { field: "computer-name", initial: "\u2028invalid", invalid: true },
+      { field: "computer-name", initial: "My computer", invalid: false },
+    ]);
+    assert.deepEqual(a.calls.filter(r => r.op === "name").map(r => ({ ...r })), [{ op: "name", name: "Renamed computer" }]);
+    assert.equal(a.node("settings-computer").textContent, "Renamed computer");
   } finally { a.dom.window.close(); }
 });
 
