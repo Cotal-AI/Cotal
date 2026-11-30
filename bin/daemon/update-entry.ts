@@ -228,6 +228,26 @@ async function preflightUpdateReplacement(): Promise<void> {
   await withStartupReceiptForUpdate(paths, () => preflightInstalledDaemon(paths));
 }
 
+async function restartHostedGeneration(paths: DaemonPaths, expectedVersion: string, hosted: boolean): Promise<boolean> {
+  if (hosted) {
+    try { await managerViaDaemon({ paths }, { op: "managers-prepare-restart" }); }
+    catch (error) {
+      if (!(error instanceof CommandFailure) || error.native?.code !== "GENERATION_PENDING") throw error;
+      console.log(`machine daemon activation deferred: ${error.remedy ?? error.message}`);
+      return false;
+    }
+  }
+  try { await restartInstalled(paths, undefined, false, expectedVersion, detail => console.log(`machine daemon: ${detail}`)); }
+  catch (error) {
+    if (hosted && process.platform !== "win32") {
+      try { await managerViaDaemon({ paths }, { op: "managers-abort-restart" }); }
+      catch { /* The native restart failure remains the primary outcome. */ }
+    }
+    throw error;
+  }
+  return true;
+}
+
 const command = registry.resolve<Command>("command", "update");
 registry.unregister("command", "update");
 const composed: Command = { ...command, async run(args) {
@@ -500,8 +520,9 @@ const composed: Command = { ...command, async run(args) {
     }
     catch (error) {
       if (restoring) throw error;
+      if (!admission && error instanceof CommandFailure && error.native?.code === "GENERATION_PENDING") throw error;
       if (!admission) throw new Error(`daemon unavailable or refused update preparation: ${error instanceof Error ? error.message : String(error)}`);
-      deferActivation(`restart preparation was not confirmed: ${error instanceof Error ? error.message : String(error)}`);
+      deferActivation(error instanceof CommandFailure && error.native?.code === "GENERATION_PENDING" && error.remedy ? error.remedy : `restart preparation was not confirmed: ${error instanceof Error ? error.message : String(error)}`);
       return async () => {};
     }
     preparedRestart = true;
@@ -759,15 +780,7 @@ const composed: Command = { ...command, async run(args) {
   if (releaseCurrentReconciliation) return;
   if (current.result.version !== expectedVersion) {
     const hosted = (current.result.managers ?? []).some((manager) => manager.pid !== undefined);
-    if (hosted) await managerViaDaemon({ paths }, { op: "managers-prepare-restart" });
-    try { await restartInstalled(paths, undefined, false, expectedVersion, detail => console.log(`machine daemon: ${detail}`)); }
-    catch (error) {
-      if (hosted && process.platform !== "win32") {
-        try { await managerViaDaemon({ paths }, { op: "managers-abort-restart" }); }
-        catch { /* The native restart failure remains the primary outcome. */ }
-      }
-      throw error;
-    }
+    if (!await restartHostedGeneration(paths, expectedVersion, hosted)) return;
   }
   const deadline = Date.now() + 120_000;
   for (;;) {

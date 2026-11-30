@@ -105,7 +105,7 @@ import { connect as connectNats } from "@nats-io/transport-node";
 import {
   CotalEndpoint, EpEnvelopeError, SERVICE_AUTHORITY_MAX_BYTES, VOID_SCHEMA, compileContract, epAuthBucket, epCall, unansweredRequest, composeSpaceAuth, createBrokerAuth, createSpaceAccountAuth, isReachable, mintCreds, mintLifecycleUid, mkSecretDir, newIdentity, serverConfig, setupSpaceStreams,
   standaloneConnectOpts, issuedUserCaller, resolveService, invokeCommand,
-  writeSecretFileAtomic, mintMembershipObserverCreds, mintConnectionEvictorCreds, type SecretStore,
+  writeSecretFileAtomic, mintMembershipObserverCreds, mintConnectionEvictorCreds, type RunStatusView, type SecretStore,
 } from "@cotal-ai/core";
 import {
   deleteIdpSession, deriveOwnerForIdpSubject, ensureCalloutAuth, ensureIssuer, ensureOwnerSecret, ensurePinnedIdp, grantActor, loadIdpSession, loadOwnerSecret, saveIdpSession,
@@ -138,6 +138,7 @@ const restoreObstructed = process.argv.includes("--rollback-obstruction");
 const manualAdmissionRace = manualAdmissionEmpty || process.argv.includes("--manual-admission-race-repro");
 const deferredActivationRepro = process.argv.includes("--deferred-activation-repro");
 const deferredActivationEmpty = process.argv.includes("--deferred-activation-empty");
+const workflowActivationRepro = process.argv.includes("--workflow-activation-repro");
 if (manualAdmissionRace && (!process.argv.includes("--hosting-only") || !process.argv.includes("--update-repro"))) throw new Error("manual admission repro requires --hosting-only --update-repro");
 const setupHintsOnly = process.argv.includes("--setup-hints-only");
 const cancelOnly = process.argv.includes("--cancel-only");
@@ -4171,6 +4172,68 @@ process.stdin.once('data', () => {
             assert.ok(activationRecord, "staged update must leave an activation record");
             const record = join(home, activationRecord);
             const validRecord = readFileSync(record, "utf8");
+            if (workflowActivationRepro) {
+              const stopped = await request("stop", { name: seat });
+              assert.ok(stopped.ok, stopped.error);
+              const file = join(root, "activation.cotal.js");
+              writeFileSync(file, 'await checkpoint("release", "Continue the workflow?", { timeout: "3m" });');
+              const run = async (...args: string[]) => {
+                const reply = await installed("run", ...args, "--space", ON, "--json");
+                assert.equal(reply.code, 0, reply.text);
+                return JSON.parse(reply.text.split(/\r?\n/).find(line => line.startsWith("{"))!).result;
+              };
+              const { runId } = (await run("start", "--file", file)).result;
+              const show = async (): Promise<RunStatusView> => (await run("show", runId)).view;
+              const awaitRun = async (reached: (view: RunStatusView) => boolean) => {
+                const deadline = Date.now() + 15_000;
+                for (;;) {
+                  const view = await show();
+                  if (reached(view)) return view;
+                  assert.ok(Date.now() < deadline, JSON.stringify(view));
+                  await sleep(200);
+                }
+              };
+              const open = (view: RunStatusView) => view.journal.some(row => row.kind === "step" && row.state === "pending" && row.asks === "Continue the workflow?");
+              const active = await awaitRun(open);
+              assert.equal(active.status?.state, "running");
+              const during = await daemon();
+              assert(during.agents?.some((row: any) => row.space === ON && row.state === "read" && row.agents.length === 0));
+              for (const flags of [["--self"], [], ["--self", "--stop-agents"]]) {
+                const retry = await installed("update", ...flags);
+                const after = await daemon();
+                const observed = await show();
+                assert.equal(retry.code, 0, retry.text);
+                assert.match(retry.text, /waiting for hosted workflow runs/);
+                assert.equal(after.pid, during.pid);
+                assert.equal(after.managers?.[0]?.pid, during.managers?.[0]?.pid);
+                assert.deepEqual(observed.journal, active.journal);
+                assert.equal(observed.status?.epoch, active.status?.epoch);
+                assert.equal(readFileSync(record, "utf8"), validRecord);
+              }
+              check("update leaves a seatless workflow on the same Manager without waiting for it", true);
+              // A direct package replacement has no manual deferral record. The watcher still
+              // must keep the original Manager when it validates the installed release.
+              renameSync(record, `${record}.saved`);
+              try {
+                const deadline = Date.now() + 30_000;
+                for (;;) {
+                  const watching = await daemon();
+                  assert.equal(watching.pid, during.pid);
+                  if (watching.generation?.waiting?.includes("waiting for hosted workflow runs")) break;
+                  assert.ok(Date.now() < deadline, JSON.stringify(watching.generation));
+                  await sleep(250);
+                }
+                assert.deepEqual((await show()).journal, active.journal);
+                check("the generation watcher keeps the same run and waits for idle", true);
+              } finally { renameSync(`${record}.saved`, record); }
+              await run("answer", runId, "/checkpoint:release#0");
+              const completed = await awaitRun(view => view.status?.state === "completed");
+              assert.equal(completed.status?.epoch, active.status?.epoch);
+              const activation = await installed("update", "--self");
+              const ready = await daemon();
+              check("the deferred release activates once the workflow finishes", activation.code === 0 && ready.version === "0.151.3" && ready.pid !== during.pid && !existsSync(record), { activation, ready });
+              return;
+            }
             if (deferredActivationEmpty) {
               const quotedEntry = `'${join(globalPrefix, "bin", "cotal").replaceAll("'", "'\\''")}'`;
               const terminal = spawn("script", ["-qefc", `${quotedEntry} update --self`, "/dev/null"], { cwd: root, env: { ...env, TERM: "xterm", npm_config_prefix: globalPrefix }, stdio: ["pipe", "pipe", "pipe"], timeout: 90_000 });

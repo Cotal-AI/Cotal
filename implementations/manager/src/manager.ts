@@ -1878,8 +1878,8 @@ export class Manager {
   /** {@link ManagerBoot.serveBound}. */
   serveBound(): boolean { return this.bootComponent.serveBound(); }
 
-  /** {@link StatusAndModels.hostedSeatCount}. */
-  hostedSeatCount(...args: Parameters<StatusAndModels["hostedSeatCount"]>): ReturnType<StatusAndModels["hostedSeatCount"]> { return this.statusAndModelsComponent.hostedSeatCount(...args); }
+  hostedSeatCount(): number { return this.statusAndModelsComponent.hostedSeatCount(); }
+  hasHostedRuns(): boolean { return (this.runHosting?.liveCount ?? 0) > 0; }
 
   /** {@link StatusAndModels.hostedAgents}. */
   hostedAgents(...args: Parameters<StatusAndModels["hostedAgents"]>): ReturnType<StatusAndModels["hostedAgents"]> { return this.statusAndModelsComponent.hostedAgents(...args); }

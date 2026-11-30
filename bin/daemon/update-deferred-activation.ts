@@ -87,6 +87,7 @@ export async function activateDeferredUpdate(entry: string, version: string, fla
     }
   } catch (error) {
     if (restarting || stopping) throw error;
+    if (error instanceof CommandFailure && error.native?.code === "GENERATION_PENDING" && error.remedy) return reportPending(error.remedy);
     return reportPending(error instanceof Error ? error.message : String(error));
   } finally { releaseGlobal?.(); }
 }

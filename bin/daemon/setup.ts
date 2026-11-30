@@ -192,7 +192,16 @@ async function ensureInstalledUnderClosure(opts: InstallOptions, steps: SetupSte
       }
       if (reply.result.version !== opts.version || reply.result.protocol !== DAEMON_PROTOCOL_VERSION) {
         const hosted = (reply.result.managers ?? []).some((manager) => manager.state !== "stopped");
-        if (hosted) await managerViaDaemon(opts, { op: "managers-prepare-restart" });
+        if (hosted) {
+          try { await managerViaDaemon(opts, { op: "managers-prepare-restart" }); }
+          catch (error) {
+            if (!(error instanceof CommandFailure) || error.native?.code !== "GENERATION_PENDING" || reply.result.protocol !== DAEMON_PROTOCOL_VERSION) throw error;
+            detail = `${unit} runs compatible Cotal ${reply.result.version}. Activation is ${error.remedy ?? "pending"}.`;
+            steps.push({ step: "install", outcome, detail });
+            opts.report(`service: ${detail}`, steps.at(-1));
+            return { unit, activeVersion: reply.result.version, restartedForVersion };
+          }
+        }
         let restarted;
         try { restarted = await restartInstalled(opts.paths, opts.daemonHome, false, opts.version, restartProgress(opts)); }
         catch (error) {
@@ -261,6 +270,7 @@ async function refreshApplicationsUnderClosure(opts: InstallOptions, steps: Setu
   opts.report("service: waiting for hosted Managers to confirm readiness and an idle restart fence; readiness observation waits up to 15s", { step: "manager", outcome: "running", detail: "waiting for hosted Managers to confirm readiness and an idle restart fence" });
   try { await managerViaDaemon(opts, { op: "managers-prepare-restart" }); }
   catch (error) {
+    if (error instanceof CommandFailure && error.native?.code === "GENERATION_PENDING") return false;
     if (!application && error instanceof CommandFailure && error.native?.code === "SEATS_ACTIVE") throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${error.message}. The new application will become available after the seats stop and setup runs again. No service was changed or restarted`, { native: error.native, remedy: error.remedy });
     throw error;
   }

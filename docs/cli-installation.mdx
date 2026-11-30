@@ -585,6 +585,10 @@ a terminal asks before stopping them. Without a terminal or consent, the command
 running and reports that activation is waiting. To give consent without a prompt, save their work
 and run `cotal update --self --stop-agents`.
 
+A hosted Manager driving a workflow also keeps activation pending, even when it has no agents.
+The update does not wait for the run, and `--stop-agents` does not stop workflows. When the run
+finishes, retry `cotal update --self` to activate a release that was already installed.
+
 If the daemon is stopped, the update can start its enabled, recorded service as usual. If the
 running daemon is not managed by this installation or its ownership cannot be verified, the update
 reports why activation is waiting and leaves it running. An unreadable activation record is reported
