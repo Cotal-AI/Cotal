@@ -657,6 +657,17 @@ cotal daemon service-status --space <s> [--daemon-home <dir>] [--json|--plain]
 
 `cotal daemon stop` turns automatic start off and then stops the recorded service. The service, its sign-in and its spaces stay in place. `cotal daemon start`, setup and the app's Start turn automatic start back on and start it. A fresh `cotal daemon install` does the same. Install on a service that is already installed leaves it as it is, including a stop you made. While agents are running, or a Manager is still starting, stop names the agents and names a starting Manager as `Manager for <space>`, asks first, then reads the list again and stops only when it is unchanged. `--yes` confirms whatever is running. Without a terminal, it changes nothing unless `--yes` is given, and with names it prints that list to stderr before the stop. A declined answer says nothing was stopped. When `cotal daemon status` reports that you stopped the service, it names `cotal daemon start`. On Linux, if the systemd user manager does not answer, it points you to a logged-in session instead. `--dry-run` changes nothing.
 
+On Windows, `cotal daemon stop --json` reports four scheduled-task failures under `error.cause.code`. The outer error remains `OPERATION_UNKNOWN` and the command exits 3.
+
+| Native code | What happened |
+|---|---|
+| `STOP_DISABLE_FAILED` | Task Scheduler did not confirm the disable command. |
+| `STOP_DISABLE_UNCONFIRMED` | The next read did not show a disabled task. |
+| `STOP_TASK_NOT_DISABLED` | The task was not confirmed disabled before the command could end it. |
+| `STOP_TASK_END_UNCONFIRMED` | The command could not confirm a disabled task with no running instances. |
+
+`error.cause.detail.autostart` is `on` or `off` when the scheduler reports that state. It is `unknown` if the disable command failed or the task was absent at the relevant read.
+
 The app uses the same two actions through `cotal daemon desktop`, one request each way. `{"op":"stop"}` stops when no agent is running. While agents are running, or a Manager is still starting, it changes nothing and answers `{"state":"needs-confirm","agents":[...]}`. Stopping them takes `{"op":"stop","confirm":true,"agents":[...]}` with that same list. A list that changes under the stop answers `needs-confirm` again. `{"op":"start"}` turns automatic start back on and starts the service. Neither request removes the installation. After a person's stop, the window shows **Start**. There is no Stop button in the window.
 
 On Linux, daemon installation and setup require a systemd host and `systemctl` on PATH.
