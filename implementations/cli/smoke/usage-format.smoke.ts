@@ -145,7 +145,7 @@ check("an unknown option names -- for a word that starts with -", usageShape(das
     const hasBody = run(["send", ...scope, option, recipient, "fixture body"]);
     const error = parsed(noBody)?.error;
     check(`send ${option} refuses an invalid address before offering a body retry`, noBody.status === 1 && hasBody.status === 1
-      && error?.code === "USAGE_INVALID" && error.message === parsed(hasBody)?.error?.message
+      && error?.code === "USAGE_INVALID" && typeof error.message === "string" && error.message === parsed(hasBody)?.error?.message
       && !error.message.includes("choose exactly one body") && !error.remedy?.includes(recipient), shown(noBody));
   }
 }
