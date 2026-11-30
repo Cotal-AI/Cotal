@@ -86,8 +86,8 @@ A message that wakes a wait called from ChatGPT, which names every tool call's c
 `_meta["openai/session"]`, ends with `WAIT_REPORT_NOW`: a line telling the model to tell the person
 now and not to wait again in this turn. ChatGPT shows a reply, and in voice speaks it, only when the
 model's tool run ends, and a model asked to keep listening chains waits for a minute or more first.
-With the line, the message is shown or spoken within seconds, and the person asks again to keep
-listening.
+With the line, the message is shown or spoken within seconds. A voice session asked to keep
+listening then starts the next wait by itself.
 When the connection cannot hear from the broker, the timeout opens with the warning `cotal_inbox`
 gives. Keep `waitSeconds` under
 every proxy and client timeout in front of the service. The reply is one JSON body, so nothing is

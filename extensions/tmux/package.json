@@ -1,7 +1,7 @@
 {
   "name": "@cotal-ai/tmux",
   "description": "Cotal tmux integration: a tmux Runtime provider for spawning agents into tmux windows.",
-  "version": "0.187.0",
+  "version": "0.188.0",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -49,7 +49,7 @@
   },
   "cotal": {
     "contract": 1,
-    "core": "0.187.0",
+    "core": "0.188.0",
     "provides": [
       {
         "kind": "runtime",

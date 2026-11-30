@@ -284,27 +284,34 @@ function assertRegistrationHome(): void {
   if (foreign) throw Object.assign(new Error(foreign), { name: "ForeignConnectorRegistrationError" });
 }
 
-function protectedMarketplaceCause(remedyCommand: string): string | undefined {
+function protectedMarketplaceCause(remedyCommand: string): { message: string; nonDirectory?: true } | undefined {
   const market = marketplaceDir();
-  if (!isDirectoryProtected(market)) return undefined;
+  if (!isDirectoryProtected(market)) {
+    const entry = statSync(market, { throwIfNoEntry: false });
+    if (entry && !entry.isDirectory()) return {
+      message: `${market} is not a directory. Move that entry aside to an unused path, then run \`${remedyCommand}\` again.`,
+      nonDirectory: true,
+    };
+    return undefined;
+  }
   try {
     const link = lstatSync(market, { throwIfNoEntry: false });
     if (link?.isSymbolicLink() && !statSync(market, { throwIfNoEntry: false })) {
       const target = readlinkSync(market);
-      return `${market} is a symbolic link to a missing target (${target}). Restore the link's target or replace the broken link, then run \`${remedyCommand}\`.`;
+      return { message: `${market} is a symbolic link to a missing target (${target}). Restore the link's target or replace the broken link, then run \`${remedyCommand}\`.` };
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ELOOP") {
-      return `${market} is a symbolic-link loop. Replace the broken link with a writable and searchable directory, then run \`${remedyCommand}\`.`;
+      return { message: `${market} is a symbolic-link loop. Replace the broken link with a writable and searchable directory, then run \`${remedyCommand}\`.` };
     }
   }
-  return `${market} is read-only. Make that directory writable and searchable, then run \`${remedyCommand}\`.`;
+  return { message: `${market} is read-only. Make that directory writable and searchable, then run \`${remedyCommand}\`.` };
 }
 
 /** Keep materialization, native registration and verification in one cross-process transaction. */
 function withPluginLock<T>(run: () => T): T {
   const blocked = protectedMarketplaceCause("cotal setup");
-  if (blocked) throw new Error(blocked);
+  if (blocked) throw new Error(blocked.message);
   const locks: ReturnType<typeof acquireLock>[] = [];
   try {
     const paths = [
@@ -693,17 +700,23 @@ function pluginRow(entries: PluginEntry[] | undefined, { version }: ConnectorSta
     const drift = release && release !== version ? `${recorded ? "recorded " : ""}v${release} ≠ v${version} · ` : "";
     return row("warn", `${drift}stale · ${remedy}`);
   };
-  if (entries === undefined) {
+  const installs = entries?.filter((entry) => entry.id === `cotal@${MARKETPLACE}`);
+  let blocked: ReturnType<typeof protectedMarketplaceCause>;
+  try { blocked = protectedMarketplaceCause("cotal update"); } catch (error) { return row("error", (error as Error).message); }
+  const fileRemedy = blocked?.nonDirectory ? blocked.message : undefined;
+  if (!installs?.length) {
+    const absent = () => row("off", entries === undefined ? "unknown" : "not installed");
+    if (entries !== undefined && !fileRemedy) return absent();
     let recorded: unknown;
-    try { recorded = installedPluginRecords()[`cotal@${MARKETPLACE}`]; } catch { return row("off", "unknown"); }
-    if (!Array.isArray(recorded) || !recorded.length) return row("off", "unknown");
+    try { recorded = installedPluginRecords()[`cotal@${MARKETPLACE}`]; } catch { return absent(); }
+    if (!Array.isArray(recorded) || !recorded.length) return absent();
+    if (fileRemedy) return stale((recorded[0] as PluginEntry | undefined)?.version, fileRemedy, true);
     const remedy = "run `cotal update` from a shell that has `claude`, then reopen Claude Code";
     const materialized = releaseOf(cotalPluginManifestVersion());
     const release = materialized ?? releaseOf((recorded[0] as PluginEntry | undefined)?.version);
     return release && release !== version ? stale(release, remedy, !materialized) : row("off", "unknown");
   }
-  const installs = entries.filter((entry) => entry.id === `cotal@${MARKETPLACE}`);
-  if (!installs.length) return row("off", "not installed");
+  if (fileRemedy) return stale(installs[0]?.version, fileRemedy);
   if (installs.some((entry) => (Array.isArray(entry.errors) ? entry.errors.length > 0 : Boolean(entry.errors ?? entry.error))))
     return row("error", "load error · run `cotal setup`");
   try {
@@ -845,7 +858,7 @@ export const claudeSetupProvider: ConnectorSetupProvider = {
       const blocked = protectedMarketplaceCause("cotal update");
       if (blocked) {
         const integration = installed === "cotal-skills" ? "Claude skills refresh" : "Claude integration refresh";
-        return `${integration} deferred because ${blocked}`;
+        return `${integration} deferred because ${blocked.message}`;
       }
       const protectedDir = [dirname(claudeUserMcpPath()), pluginCacheDir()]
         .find((dir) => isConfigProtected(join(dir, ".cotal-setup.lock")));

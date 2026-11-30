@@ -446,6 +446,7 @@ export class EndpointPresence {
       channelModes: this.channelModes,
       prompts: this.parts.principalServe.servedPrompts(),
       agentEndpoint: this.parts.principalServe.servedAgentEndpoint(),
+      sent: this.parts.principalServe.servedSent(),
       ts: Date.now(),
     };
     // Wire contract (SPEC §6): an OFFLINE record must not carry the advisory attention fields or
@@ -855,6 +856,8 @@ export class EndpointPresence {
       sameChannelModes(prev.channelModes, p.channelModes) &&
       prev.prompts?.open === p.prompts?.open &&
       prev.prompts?.seq === p.prompts?.seq &&
+      prev.sent?.waiting === p.sent?.waiting &&
+      prev.sent?.seq === p.sent?.seq &&
       sameAgentEndpoint(prev.agentEndpoint, p.agentEndpoint)
     ) {
       this.roster.set(id, p);
@@ -876,10 +879,10 @@ export class EndpointPresence {
    *  not show a stale `[focus]` or "locally muted #x" hint - SPEC: attention removed on offline sweep,
    *  channel modes reset on restart. `statusSince` goes too: it dated the live status, and an observer
    *  that derives offline from a stale heartbeat does not know when the peer left. `prompts` goes as
-   *  well, with `agentEndpoint`: an offline process serves nothing. card/activity/ts are kept. */
+   *  well, with `agentEndpoint` and `sent`: an offline process serves nothing. card/activity/ts are kept. */
   private toOffline(p: Presence): Presence {
     const { sleep, ...row } = p;
-    return { ...row, status: "offline", statusSince: undefined, attention: undefined, channelModes: undefined, prompts: undefined, agentEndpoint: undefined };
+    return { ...row, status: "offline", statusSince: undefined, attention: undefined, channelModes: undefined, prompts: undefined, agentEndpoint: undefined, sent: undefined };
   }
 
   /** Mark a known peer offline (on KV delete/purge), keeping it in the roster. */
@@ -973,5 +976,5 @@ function sameMetaValue(a: unknown, b: unknown): boolean {
 }
 
 function sameAgentEndpoint(a: PresenceAgentEndpoint | undefined, b: PresenceAgentEndpoint | undefined): boolean {
-  return a?.interrupt === b?.interrupt && a?.turn === b?.turn && a?.images === b?.images && a?.usage === b?.usage && a?.setModel === b?.setModel;
+  return a?.interrupt === b?.interrupt && a?.turn === b?.turn && a?.images === b?.images && a?.usage === b?.usage && a?.setModel === b?.setModel && a?.sent === b?.sent;
 }

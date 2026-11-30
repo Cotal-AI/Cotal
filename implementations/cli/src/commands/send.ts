@@ -94,17 +94,38 @@ export function sendArguments(args: ParsedArgs): SendInput {
   if (values.to !== undefined) destinations.push({ mode: "dm", target: values.to });
   if (values.channel !== undefined) destinations.push({ mode: "msg", target: values.channel });
   if (values.role !== undefined) destinations.push({ mode: "ask", target: values.role });
-  if (destinations.length !== 1) throw new CommandFailure("refused", "USAGE_INVALID", "choose one destination: --to/-t, --channel/-c, or --role/-r");
+  if (destinations.length !== 1) throw new CommandFailure("refused", "USAGE_INVALID", "choose one destination: --to/-t, --channel/-c, or --role/-r", {
+    remedy: destinations.length === 0
+      ? "add one destination option and its value to the original command before any `--` separator; keep the body and other options"
+      : "keep only the intended destination option and its value in the original command; leave the body and other options unchanged",
+  });
   const destination = destinations[0]!;
   destination.target = destination.target.replace(destination.mode === "msg" ? /^#/ : /^@/, "");
   if (!destination.target.trim()) {
     const [option, what] = destination.mode === "msg" ? ["--channel/-c", "channel"] : destination.mode === "ask" ? ["--role/-r", "role"] : ["--to/-t", "agent"];
     throw new CommandFailure("refused", "USAGE_INVALID", `${option} is empty; name one ${what === "agent" ? "agent or full instance id" : what}`, { remedy: `set ${option} in the original command and keep the same message body and options` });
   }
+  // Body recovery copies the recipient, so refuse a pasted roster label before offering it.
+  if (destination.mode === "dm" && /[\/\u0000-\u001f\u007f]/u.test(destination.target))
+    throw new CommandFailure("refused", "USAGE_INVALID", "use an agent name or full instance id, not a roster label", {
+      remedy: "list participants with `cotal who --all` using the original space, server, and credential options. Replace only the recipient in the original send with the intended name or full identity",
+      selfContained: true,
+    });
   if (destination.mode === "ask" && values["reply-to"] !== undefined)
     throw new CommandFailure("refused", "USAGE_INVALID", "role sends do not take --reply-to", {
       remedy: "To send to the role, remove --reply-to and its value. To reply, replace the role destination with --to or --channel. Keep the other options and include a message body.",
     });
+  // Validate the address before offering a body retry that would copy it.
+  try {
+    if (destination.mode === "msg") {
+      const problem = concreteChannelProblem(destination.target);
+      if (problem) throw new Error(problem);
+    } else if (destination.mode === "ask") assertValidRole(destination.target);
+    // The lookup trims the name, and an instance id is not held to the name rule.
+    else if (!parsePrincipalKey(destination.target)) assertValidName(destination.target.trim());
+  } catch (error) {
+    throw new CommandFailure("refused", "USAGE_INVALID", (error as Error).message);
+  }
   const bodies = Number(args.positionals.length === 1) + Number(values.file !== undefined) + Number(values.stdin === true);
   const output = values.json ? "--json " : values.plain ? "--plain " : "";
   const again = (body: string) => sendAgain(destination, values, `${output}${body}`);
@@ -115,19 +136,6 @@ export function sendArguments(args: ParsedArgs): SendInput {
     throw new CommandFailure("refused", "USAGE_INVALID", 'a lone "-" is not read as stdin; send stdin with --stdin or --file -', { remedy: again("--stdin") });
   if (args.positionals.length === 1 && !args.positionals[0]?.trim())
     throw new CommandFailure("refused", "USAGE_INVALID", "the message is empty", { remedy: again('"<message>"') });
-  // A channel or role name the subject rules refuse gets their reason, which names what is at fault.
-  try {
-    if (destination.mode === "msg") {
-      const problem = concreteChannelProblem(destination.target);
-      if (problem) throw new Error(problem);
-    } else if (destination.mode === "ask") assertValidRole(destination.target);
-    else if (/[\/\u0000-\u001f\u007f]/u.test(destination.target)) throw new Error("use an agent name or full instance id, not a roster label");
-    // No participant can carry a name the endpoint refuses, so it is refused before the presence wait.
-    // The lookup trims the name, and an instance id is not held to the name rule.
-    else if (!parsePrincipalKey(destination.target)) assertValidName(destination.target.trim());
-  } catch (error) {
-    throw new CommandFailure("refused", "USAGE_INVALID", (error as Error).message);
-  }
   if (values["reply-to"] !== undefined && (!values["reply-to"].trim() || /[\u0000-\u001f\u007f]/u.test(values["reply-to"])))
     throw new CommandFailure("refused", "USAGE_INVALID", "--reply-to takes a message identifier and requires --to or --channel");
   if (values.mention?.length && destination.mode !== "msg")
@@ -474,7 +482,7 @@ export async function send(args: ParsedArgs): Promise<void> {
     if (body.file !== undefined) closeSync(body.fd);
     throw tooLarge(budget.limit, body.size, { space: budget.space, mode: input.mode, destination: input.target });
   }
-  const opened = await openTransient(values, senderName(), { throwOnRefusal: true, senderActor, report: (level) => {
+  const opened = await openTransient(values, senderName(), { throwOnRefusal: true, senderActor, presenceOnly: input.mode !== "msg", report: (level) => {
     warnings.push({ code: level === "error" ? "SENDER_CONNECTION_WARNING" : "SENDER_WARNING", target: { destination: input.target }, message: "The transient sender reported a connection or delivery warning; its receipt confirms only the stated storage outcome." });
   } });
   const { ep, space, connection } = opened;

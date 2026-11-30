@@ -1,5 +1,12 @@
 # @cotal-ai/connector-claude-code
 
+## 0.188.0
+
+### Patch Changes
+
+- 51b005f: `cotal update` succeeds when a file blocks the Claude Code or Codex plugin marketplace and tells you how to finish the deferred plugin refresh.
+- 826c8e6: Cotal chats get connection and roster instructions up front, and Codex still asks before sending messages or starting agents.
+
 ## 0.187.0
 
 ### Patch Changes

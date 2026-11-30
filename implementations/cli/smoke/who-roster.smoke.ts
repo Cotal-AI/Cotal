@@ -19,16 +19,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
+import { encodeUser } from "@nats-io/jwt";
+import { fromPublic, fromSeed } from "@nats-io/nkeys";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import {
   CotalEndpoint,
   createSpaceAuth,
   credsClaims,
+  credsFromJwt,
   isReachable,
   mintCreds,
   mintLifecycleUid,
   newIdentity,
+  presenceBucket,
   provisionAgent,
   probeConnect,
   registry,
@@ -282,6 +286,40 @@ try {
     targetedPresence.status === 0 && rosterCommand === `cotal who --plain --space ${space} --server ${servers}` &&
     !!rosterRetry && rosterRetry.status === 0 && rosterRetry.stdout.startsWith(`Mesh: ${space}\n`) && rosterRetry.stdout.includes("bob/reviewer"),
     { presence: shown(targetedPresence), rosterCommand, rosterRetry: rosterRetry && shown(rosterRetry) });
+
+  // Narrow a fixture observer to its watches so endpoints selects its real watch-backed path.
+  const watcher = join(home, "endpoint-watcher.creds");
+  const watchIdentity = newIdentity();
+  const { pub, sub } = credsClaims(await mintCreds(auth, watchIdentity, "observer")).nats!;
+  const signer = fromSeed(new TextEncoder().encode(auth.account.signingSeed));
+  try {
+    const jwt = await encodeUser("observer", fromPublic(watchIdentity.id), fromPublic(auth.account.pub), {
+      pub: { ...pub, deny: [...(pub?.deny ?? []), `$JS.API.DIRECT.GET.KV_${presenceBucket(space)}`] }, sub,
+    }, { signer, exp: Math.floor(Date.now() / 1000) + 600 });
+    writeFileSync(watcher, credsFromJwt(jwt, watchIdentity), { mode: 0o600 });
+  } finally { signer.clear(); }
+  const endpointScope = ["endpoints", "--space", space, "--server", servers, "--creds", watcher];
+  const healthyWatch = await run([...endpointScope, "--json"]);
+  check("endpoints reads a healthy watch as complete", healthyWatch.status === 0 && healthyWatch.envelope?.completeness === "complete" && !!rowsOf(healthyWatch).alice, {
+    exit: healthyWatch.status, code: healthyWatch.envelope?.error?.code,
+  });
+  for (const [fault, code] of [["unpopulated", "ROSTER_INCOMPLETE"], ["stale", "ROSTER_STALE"], ["error", "ROSTER_ERROR"]] as const) {
+    const trace = join(home, `endpoints-${fault}.json`);
+    const read = await run([...endpointScope, "--json"], { SMOKE_WATCH_ENDPOINT: "endpoints", SMOKE_WHO_WATCH_FAULT: fault, SMOKE_WHO_WATCH_TRACE: trace }, faultPreload);
+    const observed = existsSync(trace) ? JSON.parse(readFileSync(trace, "utf8")) as { fault: string; events: string[] } : undefined;
+    const expectedRows = fault === "unpopulated" ? Object.keys(rowsOf(read)).length === 0 : !!rowsOf(read).alice;
+    check(`endpoints reports a live ${fault} watch as partial`, observed?.fault === fault && observed.events.some(e => e.startsWith("observed "))
+      && expectedRows && read.status === 4 && read.envelope?.outcome === "partial" && read.envelope.completeness === "partial"
+      && read.envelope.warnings.some(w => w.code === code) && read.stderr === "", {
+        observed: observed?.events.some(e => e.startsWith("observed ")) === true, expectedRows, exit: read.status, completeness: read.envelope?.completeness,
+      });
+  }
+  const partialEndpoints = await run([...endpointScope, "--plain"], {
+    SMOKE_WATCH_ENDPOINT: "endpoints", SMOKE_WHO_WATCH_FAULT: "unpopulated", SMOKE_WHO_WATCH_TRACE: join(home, "endpoints-partial-plain.json"),
+  }, faultPreload);
+  check("a partial endpoints report does not declare the snapshot empty", partialEndpoints.status === 4
+    && partialEndpoints.stdout.includes("The partial presence snapshot returned no participant rows.")
+    && !partialEndpoints.stdout.includes("No participants in this presence snapshot."), { exit: partialEndpoints.status });
 
   const plain = await run(["who", "--plain"], { FORCE_COLOR: "1" });
   const rich = await run(["who"], { FORCE_COLOR: "1" });

@@ -504,6 +504,10 @@
           "$ref": "#/definitions/PresenceRuntime",
           "description": "The process that publishes this record, with its observed start. Status, activity, heartbeats and reconnects inside the process leave it unchanged; a new process publishes a new one. An offline record keeps it to name the process that went away, so it dates a running duration only while the record is live. Missing means the publisher reports none: unknown, not zero."
         },
+        "sent": {
+          "$ref": "#/definitions/PresenceSent",
+          "description": "What this process's read-back store holds (SPEC §6, §13.22): the items still waiting and a counter that moves on every change `sent` would show. Present under the same gate as `prompts`, and only while the process serves `sent`. Advisory: it carries no item and no authority."
+        },
         "sleep": {
           "description": "Start of the current sleep, in epoch milliseconds. Present only on an asleep record.",
           "properties": {
@@ -538,12 +542,15 @@
       "type": "object"
     },
     "PresenceAgentEndpoint": {
-      "description": "Which `agent` endpoint commands a process serves now. `interrupt` stops its turn, `turn` starts one on its owner's words, `images` takes images with such a turn, `usage` reports the harness's context and cost, and `setModel` switches the model the harness runs. False means that call answers `unimplemented`, or `supported: false` for `usage`. A process older than `set-model` omits `setModel`, which reads as false.",
+      "description": "Which `agent` endpoint commands a process serves now. `interrupt` stops its turn, `turn` starts one on its owner's words, `images` takes images with such a turn, `usage` reports the harness's context and cost, `setModel` switches the model the harness runs, and `sent` reads back what the owner sent it. False means that call answers `unimplemented`, or `supported: false` for `usage`. A process older than a flag omits it, which reads as false.",
       "properties": {
         "images": {
           "type": "boolean"
         },
         "interrupt": {
+          "type": "boolean"
+        },
+        "sent": {
           "type": "boolean"
         },
         "setModel": {
@@ -651,6 +658,22 @@
       "const": "endpoint-process",
       "description": "Where a  {@link  PresenceRuntime }  start was observed. Closed: a consumer that meets any other value treats the observation as unsupported rather than guessing what it dates.\n- `endpoint-process`: the OS process that holds this presence's mesh connection, observed by   that process itself.",
       "type": "string"
+    },
+    "PresenceSent": {
+      "description": "How many items a process's read-back store holds `queued`, the launch's first command included, and the store's `seq`, which moves on every change `sent` would show. The counter restarts with the store, so it means something only together with `runtime.id`.",
+      "properties": {
+        "seq": {
+          "type": "number"
+        },
+        "waiting": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "waiting",
+        "seq"
+      ],
+      "type": "object"
     },
     "PresenceStatus": {
       "description": "Lifecycle status of a participant.\n- `idle`: connected, no active task\n- `waiting`: blocked — awaiting input, approval, or a peer\n- `working`: actively executing a task / in a turn\n- `asleep`: addressable under the same lifecycle, but not running\n- `offline`: disconnected or heartbeat lapsed (derived by observers, not self-set while live)",

@@ -440,6 +440,9 @@ failed. A failed update does not record a new success or show the next step for 
 If a connector cannot refresh its integration, update still attempts the other connector refreshes.
 It reports completed refreshes and names each failure, then exits nonzero. A Claude marketplace
 owned by another Cotal home stays unchanged, while an independent Codex marketplace can still be repaired.
+If a file occupies the Claude Code or Codex marketplace path, the update defers that plugin refresh
+without failing. Move the named file aside, then run `cotal update` again. Explicit `cotal setup`
+for that harness fails until you clear the path.
 During `cotal update --self`, Cotal reports that it skipped a Claude refresh owned by another Cotal home.
 It leaves that registration unchanged and continues the CLI upgrade and the other refreshes.
 
@@ -571,9 +574,21 @@ With `--self`, the selected running manager is reported before any global instal
 For daemon-hosted Managers whose agents cannot survive replacement, a terminal lists the agents
 and their reported idle times, then asks once whether to stop them and continue. Missing activity
 measurements are shown as unavailable. Save their work before answering yes. Use
-`cotal update --self --stop-agents` to give the same consent without a prompt. Without a terminal
-or this flag, the update refuses without stopping agents. Automatic updates always defer and name
-the blocking agents.
+`cotal update --self --stop-agents` to give the same consent without a prompt. Without consent, a
+staged update can install the software and leave daemon activation pending. Automatic updates defer
+and name the blocking agents. Without a terminal or this flag, an unstaged update that needs to
+stop agents refuses without stopping them.
+
+If a staged update deferred activation because agents were running, retry `cotal update --self`
+after they exit to activate the installed release without reinstalling it. While agents are running,
+a terminal asks before stopping them. Without a terminal or consent, the command leaves them
+running and reports that activation is waiting. To give consent without a prompt, save their work
+and run `cotal update --self --stop-agents`.
+
+If the daemon is stopped, the update can start its enabled, recorded service as usual. If the
+running daemon is not managed by this installation or its ownership cannot be verified, the update
+reports why activation is waiting and leaves it running. An unreadable activation record is reported
+and left unchanged. No restart of a running daemon is attempted on the strength of that record.
 
 If a previous update replaced the CLI but left first-party extensions on older versions,
 `cotal --version` and `cotal update --check` report pending reconciliation and the repair command.
