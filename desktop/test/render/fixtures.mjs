@@ -141,7 +141,7 @@ export function nativeStub(scenario) {
         if (state.serviceReadFails && request.op === "service") return fail("OPERATION_FAILED", "The background service could not be read.");
         if (state.serviceManageFails && request.op !== "service") return fail(state.serviceManageCode ?? "OPERATION_UNKNOWN", state.serviceManageMessage ?? (request.op === "restart" ? "The background service could not be restarted." : "The background service could not be removed."), state.serviceManageNative);
         const portrait = state.servicePortrait ?? (state.installed ? { availability: state.serviceStopped ? "stopped" : "running", version: "0.185.3", kind: "app", own: true, agents: state.serviceAgents ?? [] } : { availability: "absent", version: null, kind: null, own: false, agents: [] });
-        if (request.op === "service") return ok(portrait);
+        if (request.op === "service") return ok(state.serviceBusyAfterRestart && state.serviceRequests.some((item) => item.op === "restart") ? state.serviceBusyAfterRestart : portrait);
         const names = portrait.agents ?? [];
         const lines = Array.isArray(portrait.lines) ? portrait.lines : null;
         const ids = lines ? lines.map((line) => line.id) : names;
@@ -1858,6 +1858,48 @@ export const scenarios = [
     await page.locator("#repair-panel:not([hidden])").waitFor();
   }, expect: async page => {
     assert.equal(await page.locator("#repair-apply").textContent(), "Use this app");
+  } },
+  { name: "service-busy-check-stays", state: {
+    installed: true, connected: true, signedIn: true,
+    servicePortrait: { availability: "unknown", version: null, kind: null, own: false, identityKnown: false, agents: null, busy: true },
+    repairPlan: { digest: "c".repeat(64), steps: [{ step: "service-owner", outcome: "cannot", action: "reinstall", found: "Cotal can't confirm the background service on this computer is the one it set up, so Repair won't change it. Download Cotal and install it again to replace the service." }] },
+  }, act: async page => {
+    await page.click("#view-settings");
+    await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "The background service is busy." && document.querySelector("#service-manage-action")?.textContent === "Check again" && document.querySelector("#service-manage-action")?.disabled === false);
+    await page.click("#service-manage-action");
+    await page.waitForFunction(() => (window.__renderState.serviceRequests ?? []).filter((request) => request.op === "service").length >= 2 && document.querySelector("#service-portrait")?.textContent === "The background service is busy." && document.querySelector("#service-manage-action")?.textContent === "Check again" && document.querySelector("#service-manage-action")?.disabled === false);
+    assert.equal(await page.locator("#repair-panel").isHidden(), true);
+    await page.click("#service-manage-action");
+    await page.waitForFunction(() => (window.__renderState.serviceRequests ?? []).filter((request) => request.op === "service").length >= 3 && document.querySelector("#service-manage-action")?.textContent === "Check again" && document.querySelector("#service-manage-action")?.disabled === false);
+  }, expect: async page => {
+    assert.equal(await page.locator("#service-portrait").textContent(), "The background service is busy.");
+    assert.equal(await page.locator("#service-manage-action").textContent(), "Check again");
+    assert.equal(await page.locator("#repair-panel").isHidden(), true);
+    assert.equal(await page.getByRole("button", { name: "Download installer", exact: true }).count(), 0);
+    assert.equal(await page.locator("#restart-service").isHidden(), true);
+    assert.equal(await page.locator("#remove-service").isHidden(), true);
+  } },
+  { name: "service-still-restarting-check-stays", state: {
+    installed: true, connected: true, signedIn: true,
+    serviceManageFails: true, serviceManageCode: "LIFECYCLE_BLOCKED", serviceManageNative: "LIFECYCLE_BLOCKED",
+    serviceManageMessage: "The background service is still restarting.",
+    serviceBusyAfterRestart: { availability: "unknown", version: null, kind: null, own: false, identityKnown: false, agents: null, busy: true },
+    repairPlan: { digest: "d".repeat(64), steps: [{ step: "service-owner", outcome: "cannot", action: "reinstall", found: "Cotal can't confirm the background service on this computer is the one it set up, so Repair won't change it. Download Cotal and install it again to replace the service." }] },
+  }, act: async page => {
+    await page.click("#view-settings");
+    await page.waitForFunction(() => document.querySelector("#restart-service")?.hidden === false);
+    await page.click("#restart-service");
+    await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "The background service is still restarting." && document.querySelector("#service-manage-action")?.textContent === "Check again" && document.querySelector("#service-manage-action")?.disabled === false);
+    await page.click("#service-manage-action");
+    await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "The background service is busy." && document.querySelector("#service-manage-action")?.textContent === "Check again" && document.querySelector("#service-manage-action")?.disabled === false);
+    assert.equal(await page.locator("#repair-panel").isHidden(), true);
+    await page.click("#service-manage-action");
+    await page.waitForFunction(() => (window.__renderState.serviceRequests ?? []).filter((request) => request.op === "service").length >= 3 && document.querySelector("#service-portrait")?.textContent === "The background service is busy." && document.querySelector("#service-manage-action")?.textContent === "Check again" && document.querySelector("#service-manage-action")?.disabled === false);
+  }, expect: async page => {
+    assert.equal(await page.locator("#repair-panel").isHidden(), true);
+    assert.equal(await page.getByRole("button", { name: "Download installer", exact: true }).count(), 0);
+    assert.equal(await page.locator("#service-manage-action").textContent(), "Check again");
+    assert.equal(await page.locator("#service-portrait").textContent(), "The background service is busy.");
   } },
   { name: "service-agents-check-recovers", state: {
     installed: true, connected: true, signedIn: true,

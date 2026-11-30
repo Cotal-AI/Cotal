@@ -140,9 +140,16 @@ const node = <T extends HTMLElement>(id: string): T => {
   return found as T;
 };
 
+/** The button this row shows is the button its click runs. Busy and still restarting stay Check again. */
+function offeredFix(): ServiceFix | null {
+  if (outcome) return outcome.fix;
+  if (review || !portrait) return null;
+  return portraitFix(servicePortraitCopy(portrait), agentRechecked);
+}
+
 function paint(): void {
   const copy = portrait ? servicePortraitCopy(portrait) : { line: loading ? "Checking the background service\u2026" : "", agents: null, names: [] as readonly string[], fix: null as ServiceFix | null };
-  const fix = outcome ? outcome.fix : review ? null : portraitFix(copy, agentRechecked);
+  const fix = offeredFix();
   const label = outcome ? outcome.label : fix === "setup" ? "Set up again" : fix === "check" ? "Check again" : fix === "repair" ? "Repair" : "";
   node("service-portrait").textContent = outcome?.sentence || copy.line;
   node("service-agents").textContent = outcome || review ? "" : copy.agents ?? "";
@@ -176,7 +183,7 @@ function paint(): void {
 
 /** Stop and Start for this panel. Undefined until the portrait has been read. */
 export function servicePowerShown(): { stop: boolean; start: boolean } | undefined {
-  if (!portrait || review || outcome?.fix || portraitFix(servicePortraitCopy(portrait), agentRechecked)) return portrait ? { stop: false, start: false } : undefined;
+  if (!portrait || review || offeredFix()) return portrait ? { stop: false, start: false } : undefined;
   const manageable = portrait.own && portrait.kind !== null && portrait.identityKnown !== false && (portrait.availability === "running" || portrait.availability === "stopped");
   return { stop: manageable && portrait.availability === "running", start: manageable && portrait.availability === "stopped" };
 }
@@ -199,7 +206,7 @@ async function load(): Promise<void> {
   paint();
   try {
     portrait = readPortrait(await deps.request({ op: "service" }));
-    if (portrait.agents !== null) agentRechecked = false;
+    if (portrait.agents !== null || portrait.busy === true) agentRechecked = false;
     shown = true;
   } catch (error) {
     portrait = undefined;
@@ -301,7 +308,7 @@ export function bindServiceManagement(next: Deps): void {
   node("service-manage-confirm").addEventListener("click", () => { if (review) void submit(review.op, review.lines); });
   node("service-manage-cancel").addEventListener("click", () => { review = undefined; paint(); node("restart-service").focus(); });
   node("service-manage-action").addEventListener("click", () => {
-    const fix = outcome?.fix ?? (portrait ? nextAgentFix(servicePortraitCopy(portrait).fix, agentRechecked) : null);
+    const fix = offeredFix();
     if (fix) void next.action(() => perform(fix));
   });
   document.getElementById("start-service")?.addEventListener("click", () => {

@@ -248,7 +248,10 @@ const nonce = randomBytes(16).toString("hex");
 const owner = { pid: process.pid, nonce, ts: Date.now(), label: "service-restart" };
 const start = startToken(process.pid);
 if (start !== undefined) owner.start = start;
-fs.writeFileSync(lockPath, JSON.stringify(owner) + "\\n");
+const tmp = lockPath + "." + randomBytes(8).toString("hex") + ".tmp";
+fs.writeFileSync(tmp, JSON.stringify(owner) + "\\n", { mode: 0o600 });
+try { fs.renameSync(tmp, lockPath); }
+catch (error) { try { fs.unlinkSync(tmp); } catch { /* the rename already moved it */ } throw error; }
 fs.writeSync(1, "HELD\\n");
 const deadline = Date.now() + 160000;
 while (Date.now() < deadline) {
