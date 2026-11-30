@@ -217,10 +217,11 @@ signal without a stack. The exit stays 130 or 143, respectively. If setup or obs
 the plain or JSON stream, the `OPERATION_PARTIAL` event keeps the stream's fixed diagnostic.
 Broker details and the stack stay local.
 
-When foreground `up` ends after handling `SIGINT`, `SIGTERM` or `SIGHUP` for a controller stack,
-regular telemetry names the signal. If the guarded stop refuses after startup, the event keeps the
-stop's code and reports the refusal with fixed text. Stack paths, recovery instructions and stack
-traces stay local. The signal exit status and stack lifecycle behavior stay unchanged.
+When foreground `up` ends after handling `SIGINT` or `SIGTERM`, regular telemetry names the signal.
+For a controller stack it also reports `SIGHUP` if the hangup releases the foreground hold. If a
+controller stack's guarded stop refuses after startup, the event keeps the stop's code and reports
+the refusal with fixed text. Stack paths, recovery instructions and stack traces stay local. The
+signal exit status and stack lifecycle behavior stay unchanged.
 
 ## The `install` event
 
