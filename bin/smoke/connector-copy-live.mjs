@@ -43,13 +43,32 @@ async function world(label) {
   const up = run("up", "--server", `nats://127.0.0.1:${await freePort()}`, "--detach", "--json");
   if (up.code !== 0) throw new Error(`${label}: up failed: ${up.out.slice(-400)}`);
   let instance;
-  for (let i = 0; i < 80 && !instance; i++) {
-    instance = run("ps", "--space", space, "--json").doc?.result?.managers?.find(m => m.state === "answered")?.instanceId;
-    if (!instance) await sleep(250);
-  }
-  if (!instance) throw new Error(`${label}: Manager did not answer`);
+  const findManager = async () => {
+    instance = undefined;
+    for (let i = 0; i < 120 && !instance; i++) {
+      instance = run("ps", "--space", space, "--json").doc?.result?.managers?.find(m => m.state === "answered")?.instanceId;
+      if (!instance) await sleep(250);
+    }
+    if (!instance) throw new Error(`${label}: Manager did not answer`);
+    return instance;
+  };
+  await findManager();
   const w = {
-    sb, run, sets, space, instance, reports,
+    sb, run, sets, space, reports,
+    get instance() { return instance; },
+    /** A `cotal up` Manager is part of its space's stack, so it restarts as the product says: stop it, then `up`.
+     *  Its instance id names the service definition and survives a restart, so the process id is compared. */
+    async restartManager() {
+      const pid = () => run("status", "--space", space, "--json").doc?.result?.stackManager?.pid;
+      const before = pid();
+      const stopped = run("manager", "stop", "--space", space, "--with-agents", "--yes", "--json");
+      if (stopped.code !== 0) return { code: stopped.code, out: stopped.out };
+      const again = run("up", "--root", root, "--space", space, "--detach", "--json");
+      if (again.code !== 0) return { code: again.code, out: again.out };
+      await findManager();
+      const after = pid();
+      return { code: before && after && after !== before ? 0 : 1, out: `stack Manager pid ${before} -> ${after}` };
+    },
     selected: () => JSON.parse(readFileSync(join(sets, "selection.json"), "utf8")).root,
     copies: () => readdirSync(sets).filter(n => /^cotal(?:-[a-f0-9]{16})?$/.test(n)).map(n => join(sets, n)),
     report: name => { try { return JSON.parse(readFileSync(join(reports, `${name}.json`), "utf8")); } catch { return undefined; } },
@@ -60,7 +79,8 @@ async function world(label) {
       return w.report(name)?.entry?.split("/extensions/")[0];
     },
     stop: name => run("stop", name, "--space", space, "--on", instance, "--json"),
-    down: () => run("down", "--yes", "--json"),
+    // Each cell's home holds two ~250 MB connector copies, so its sandbox goes with its stack.
+    down: () => { run("down", "--yes", "--json"); rmSync(sb, { recursive: true, force: true }); },
   };
   return w;
 }
@@ -105,17 +125,21 @@ const damageClaude = w => rmSync(join(w.selected(), "extensions/node_modules/@co
 {
   const w = await writeCell("repair", damageClaude, w => w.run("ext", "seed", "--repair"));
   const old = w.report("live_seat").entry.split("/extensions/")[0];
-  // A seat started after the repair runs from the new copy.
-  const later = await w.seat("later_seat");
-  check("repair: a seat started after it runs from the new copy", later === w.selected() && later !== old, later);
-  check("repair: both copies are kept while their seats run", existsSync(old) && existsSync(later));
-  // The old copy goes once nothing holds it: its seat stopped, and a process starting on the selected copy frees it.
-  w.stop("live_seat");
-  await sleep(1200);
-  w.run("ext", "list");
-  const after = await w.seat("third_seat");
-  check("repair: the earlier copy is freed once its seat has stopped", !existsSync(old) && existsSync(after), w.copies().map(c => c.split("/").pop()).join(","));
-  w.stop("later_seat"); w.stop("third_seat"); w.down();
+  const fresh = w.selected();
+  // A Manager already running keeps the copy it loaded until it restarts: its next seat launches from it too.
+  const sameManager = await w.seat("same_manager_seat");
+  check("repair: a running Manager keeps launching from its own copy", sameManager === old, sameManager);
+  check("repair: both copies are kept while they are in use", existsSync(old) && existsSync(fresh));
+  w.stop("live_seat"); w.stop("same_manager_seat");
+  await sleep(800);
+  check("repair: the running Manager still holds its copy after its seats stop", existsSync(old));
+  // Restart the Manager: it starts on the new copy, and its start frees the copy nothing holds any more.
+  const restarted = await w.restartManager();
+  check("repair: the Manager restarts", restarted.code === 0, restarted.out.split("\n").filter(Boolean).slice(-1)[0]);
+  const after = await w.seat("after_restart_seat");
+  check("repair: after a restart the Manager launches from the new copy", after === fresh, after);
+  check("repair: the earlier copy is freed once nothing holds it", !existsSync(old), w.copies().map(c => c.split("/").pop()).join(","));
+  w.stop("after_restart_seat"); w.down();
 }
 
 // 2. ext add of another extension while a seat runs.
@@ -175,7 +199,10 @@ const damageClaude = w => rmSync(join(w.selected(), "extensions/node_modules/@co
     await sleep(1200);
     const holders = join(w.sets, "holders");
     writeFileSync(join(holders, `${"f".repeat(32)}.json`), "{not json", { mode: 0o600 });
-    w.run("ext", "list");
+    // The unreadable holder is the only thing pinning the earlier copy once its seat has stopped and the Manager
+    // restarted onto the new one.
+    const restarted = await w.restartManager();
+    check("unreadable holder: the Manager restarts", restarted.code === 0, restarted.out.split("\n").filter(Boolean).slice(-1)[0]);
     await w.seat("probe_seat");
     check("unreadable holder: the earlier copy is kept", existsSync(old));
     rmSync(join(holders, `${"f".repeat(32)}.json`));
