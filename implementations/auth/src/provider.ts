@@ -1083,12 +1083,12 @@ function isGatewayOutage(status: number): boolean {
   return status === 502 || status === 503 || status === 504;
 }
 
-class ManagerAuthorityTransportError extends Error {}
+export class ManagerAuthorityTransportError extends Error {}
 
 function isManagerAuthorityTransportOutage(error: unknown): boolean {
   if (error instanceof DOMException && error.name === "TimeoutError") return true;
   const code = (error as { cause?: { code?: unknown } } | null)?.cause?.code;
-  return typeof code === "string" && ["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET"].includes(code);
+  return typeof code === "string" && ["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "ENETUNREACH", "EHOSTUNREACH", "ENETDOWN", "EHOSTDOWN", "ENOTFOUND", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET"].includes(code);
 }
 
 function isRunAuthorityOutage(error: unknown, space: string): error is Error {

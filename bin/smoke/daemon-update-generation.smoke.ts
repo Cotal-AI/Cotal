@@ -66,6 +66,16 @@ function scripted(steps: (Reply | Error)[]) {
   assert.equal(run.calls(), 2, "the unrelated startup must still settle");
 }
 
+// An old daemon's outage and a new Manager that starts and then crashes do not settle continuity.
+{
+  const old = status("1.0.0", "restarting");
+  assert.ok(old.ok);
+  Object.assign(old.result.managers![0], { connection: { state: "offline", reason: "broker lookup failed" } });
+  const run = scripted([old, status("2.0.0", "starting"), status("2.0.0", "restarting")]);
+  await assert.rejects(waitForInstalledDaemonGeneration("2.0.0", { installed: () => true, query: run.query, timeoutMs: 1200 }), /hosted Manager alpha: restarting/);
+  assert.ok(run.calls() >= 3);
+}
+
 // A refusal that never clears ends at the bound and names the daemon's own reason.
 {
   const run = scripted([refused("MANAGER_UNAVAILABLE", "the daemon could not complete status: hosted Manager parent channel is unavailable")]);

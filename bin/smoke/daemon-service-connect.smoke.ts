@@ -91,6 +91,7 @@
  */
 import assert from "node:assert/strict";
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
 import { connect as netConnect, createServer as createNetServer, type AddressInfo, type Server as NetServer, type Socket } from "node:net";
 import { cpSync, mkdtempSync, chmodSync, mkdirSync, rmSync, existsSync, readFileSync, readdirSync, renameSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -141,7 +142,9 @@ const manualAdmissionRace = manualAdmissionEmpty || process.argv.includes("--man
 const deferredActivationRepro = process.argv.includes("--deferred-activation-repro");
 const brokerUpdateRepro = process.argv.includes("--broker-update-repro");
 const invalidManagerRepro = process.argv.includes("--invalid-manager-update-repro");
-const managerUpdateRepro = brokerUpdateRepro || invalidManagerRepro;
+const wholeHostUpdateRepro = process.argv.includes("--whole-host-update-repro");
+const liveBrokerUpdateRepro = process.argv.includes("--live-broker-update-repro");
+const managerUpdateRepro = brokerUpdateRepro || invalidManagerRepro || wholeHostUpdateRepro || liveBrokerUpdateRepro;
 const deferredActivationEmpty = process.argv.includes("--deferred-activation-empty");
 if (manualAdmissionRace && (!process.argv.includes("--hosting-only") || !process.argv.includes("--update-repro"))) throw new Error("manual admission repro requires --hosting-only --update-repro");
 const setupHintsOnly = process.argv.includes("--setup-hints-only");
@@ -404,7 +407,18 @@ let custodyStatus = 503;
 const custodySubject = (host?: string) => process.argv.includes("--account-recovery-repro") && host !== new URL(idpOrigin).host
   ? { sub: "replacement-owner" }
   : {};
-const idp = createHttpServer(async (req: IncomingMessage, res: ServerResponse) => {
+const privateTls = wholeHostUpdateRepro ? await (async () => {
+  const { getCACertificates, setDefaultCACertificates } = await import("node:tls");
+  const keyFile = join(root, "edge.key"), certFile = join(root, "edge.crt");
+  const result = spawnSync("openssl", ["req", "-x509", "-nodes", "-newkey", "rsa:2048", "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", keyFile, "-out", certFile]);
+  assert.equal(result.status, 0, String(result.stderr));
+  const cert = readFileSync(certFile, "utf8");
+  setDefaultCACertificates([...getCACertificates("default"), cert]);
+  return { key: readFileSync(keyFile), cert, certFile };
+})() : undefined;
+let hostedEdgeUp = true;
+const hostedSockets = new Set<Socket>();
+const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
   res.setHeader("content-type", "application/json");
   if (req.url === "/api/auth/sign-out") {
     signOutRequests++;
@@ -538,9 +552,15 @@ const idp = createHttpServer(async (req: IncomingMessage, res: ServerResponse) =
     return void res.end(JSON.stringify({ token }));
   }
   res.writeHead(401); res.end("{}");
+};
+const idp = privateTls ? createHttpsServer(privateTls, idpRequest) : createHttpServer(idpRequest);
+if (privateTls) idp.on("connection", (socket: Socket) => {
+  if (!hostedEdgeUp) { socket.destroy(); return; }
+  hostedSockets.add(socket);
+  socket.once("close", () => hostedSockets.delete(socket));
 });
 await new Promise<void>((r) => idp.listen(0, "127.0.0.1", () => r()));
-idpOrigin = `http://127.0.0.1:${(idp.address() as AddressInfo).port}`;
+idpOrigin = `${privateTls ? "https" : "http"}://127.0.0.1:${(idp.address() as AddressInfo).port}`;
 const idpUrl = `${idpOrigin}/api/auth`;
 
 // Count every request reaching each public face's authority route, through a counting relay.
@@ -620,8 +640,18 @@ try {
     return { space, auth, store, stateDir, callout };
   }));
   const port = await freePort();
+  const wsPort = wholeHostUpdateRepro ? await freePort() : undefined;
   const servers = `nats://127.0.0.1:${port}`;
-  writeFileSync(join(jsDir, "server.conf"), serverConfig(broker, accounts, { transport: { kind: "plaintext" }, port, storeDir: jsDir, maxPayload: SERVICE_AUTHORITY_MAX_BYTES + 1024, extraAccounts: ctx.map((c) => ({ pub: c.callout.account.pub, jwt: c.callout.account.jwt })) }));
+  writeFileSync(join(jsDir, "server.conf"), serverConfig(broker, accounts, { transport: { kind: "plaintext" }, port, wsPort, storeDir: jsDir, maxPayload: SERVICE_AUTHORITY_MAX_BYTES + 1024, extraAccounts: ctx.map((c) => ({ pub: c.callout.account.pub, jwt: c.callout.account.jwt })) }));
+  if (wsPort !== undefined) idp.on("upgrade", (request, socket, head) => {
+    if (!hostedEdgeUp || request.url !== "/mesh-ws") { socket.destroy(); return; }
+    const upstream = netConnect(wsPort, "127.0.0.1");
+    const close = () => { upstream.destroy(); socket.destroy(); };
+    socket.on("error", close); upstream.on("error", close); socket.on("close", close); upstream.on("close", close);
+    upstream.write(`GET / HTTP/${request.httpVersion}\r\n${request.rawHeaders.map((h, i) => i % 2 ? `${h}\r\n` : `${h}: `).join("")}\r\n`);
+    upstream.write(head);
+    socket.pipe(upstream); upstream.pipe(socket);
+  });
   nats = spawn("nats-server", ["-c", join(jsDir, "server.conf")], { stdio: "ignore" });
   release = teardownOnSignal(nats, jsDir);
   for (let i = 0; i < 50 && !(await isReachable(servers)); i++) await sleep(200);
@@ -648,6 +678,7 @@ try {
   // C13: the BRK space's participant reaches the broker through a TCP pass-through the suite can cut,
   // so a broker loss is the daemon's alone; the auth services keep their own broker connections.
   let brokerPathUp = true;
+  let stallBrokerHandshake = false;
   const coldRestart = process.argv.includes("--cold-restart-repro");
   let brokerReplyDelay = coldRestart ? 100 : 0;
   let contractPublishes = 0;
@@ -657,7 +688,12 @@ try {
     const outbound = netConnect(port, "127.0.0.1");
     pathSockets.add(inbound); pathSockets.add(outbound);
     const drop = () => { inbound.destroy(); outbound.destroy(); pathSockets.delete(inbound); pathSockets.delete(outbound); };
-    inbound.on("error", drop); outbound.on("error", drop); inbound.on("close", drop); outbound.on("close", drop);
+    inbound.on("error", drop); outbound.on("error", drop); inbound.on("close", drop);
+    if (stallBrokerHandshake) {
+      outbound.once("data", bytes => { inbound.write(bytes); outbound.destroy(); });
+      return;
+    }
+    outbound.on("close", drop);
     if (coldRestart) {
       let pending = Buffer.alloc(0);
       inbound.on("data", (chunk: Buffer) => {
@@ -686,7 +722,7 @@ try {
     } })).pipe(inbound);
   });
   await new Promise<void>((r) => brokerPath.listen(0, "127.0.0.1", () => r()));
-  const brokerPathUrl = `nats://127.0.0.1:${(brokerPath.address() as AddressInfo).port}`;
+  const brokerPathUrl = wholeHostUpdateRepro ? `${idpOrigin.replace(/^https:/, "wss:")}/mesh-ws` : `nats://127.0.0.1:${(brokerPath.address() as AddressInfo).port}`;
   const cutBrokerPath = () => { brokerPathUp = false; for (const s of pathSockets) s.destroy(); pathSockets.clear(); };
   for (const [i, c] of ctx.entries()) {
     const face = await relay(c.space, svc[i]!.publicUrl!.replace(/\/$/, ""));
@@ -2169,8 +2205,8 @@ try {
       let secondDelivery: Awaited<ReturnType<typeof startDeliveryService>> | undefined;
       // Like remote-manager-goal-reader: this owned loopback stack is plaintext, while the public
       // face advertises production TLS. Pin the fixture transport explicitly, with a warm policy.
-      recordMesh({ ...original, server: published.server, tlsRequired: false, policyCheckedAt: new Date(Date.now() + 3600_000).toISOString(), userAuth: { ...published.userAuth, remote: true, sentinelCredsPath: original.userAuth!.sentinelCredsPath } });
-      const discovery = { ...published, space: ON, tlsRequired: false, userAuth: { ...published.userAuth, endpoints: { url: `${idpOrigin}/space/${ON}` } } };
+      recordMesh({ ...original, server: published.server, tlsRequired: wholeHostUpdateRepro, policyCheckedAt: new Date(Date.now() + 3600_000).toISOString(), userAuth: { ...published.userAuth, remote: true, sentinelCredsPath: original.userAuth!.sentinelCredsPath } });
+      const discovery = { ...published, space: ON, tlsRequired: wholeHostUpdateRepro, userAuth: { ...published.userAuth, endpoints: { url: `${idpOrigin}/space/${ON}` } } };
       catalogSpace = ON; catalogTarget = svc[0]!.publicUrl!.replace(/\/$/, "");
       catalog = { v: 1, account: { idpUrl, issuer: idpOrigin, sub: "machine-owner" }, spaces: [{ id: ON, slug: ON, name: "Daemon smoke", kind: "team", role: "owner", registration: discovery }] };
       removeMesh(ON);
@@ -2202,6 +2238,7 @@ const ep=new CotalEndpoint({space:process.env.COTAL_SPACE,servers:process.env.CO
       }
       const env: NodeJS.ProcessEnv = { USER: "smoke", LOGNAME: "smoke", PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"), XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rtDir, TMPDIR: scratchParent, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off", NO_COLOR: "1" };
       env.PATH = env.PATH!.split(":").filter(entry => entry.startsWith("/")).join(":");
+      if (privateTls) env.NODE_EXTRA_CA_CERTS = privateTls.certFile;
       const seedBin = join(root, "seed-bin");
       const seedPi = join(seedBin, "pi");
       if (daemonSeedRepro || hostedSeedRepro) {
@@ -2609,10 +2646,15 @@ process.stdin.once('data', () => {
         if (!managerUpdateRepro) return;
         if (interferenceAt !== undefined) {
           if (capRecord) rmSync(capRecord, { force: true });
+          stallBrokerHandshake = false;
           return;
         }
         interferenceAt = Date.now();
-        if (brokerUpdateRepro) cutBrokerPath();
+        if (wholeHostUpdateRepro) {
+          hostedEdgeUp = false;
+          for (const socket of hostedSockets) socket.destroy();
+        } else if (liveBrokerUpdateRepro) stallBrokerHandshake = true;
+        else if (brokerUpdateRepro) cutBrokerPath();
         else if (capRecord) writeFileSync(capRecord, "{", { mode: 0o600, flag: "wx" });
       };
       let recordingRestart = process.argv.includes("--upgrade-repro") || process.argv.includes("--update-repro");
@@ -4118,21 +4160,32 @@ process.stdin.once('data', () => {
             console.log("Manager update result", { code, afterRestartMs, version: after?.version, automatic: after?.update?.automatic, brokerReachable, output });
             assert.notEqual(after?.pid, before?.pid);
             assert.notEqual(afterRestartMs, undefined, "the test must change conditions at replacement");
-            if (brokerUpdateRepro) {
+            if (wholeHostUpdateRepro) {
+              for (const url of [`${idpUrl}/jwks`, `${idpOrigin}/space/${ON}/manager-service-authority`]) {
+                await assert.rejects(fetch(url, { signal: AbortSignal.timeout(2000) }));
+              }
+              assert.equal(await isReachable(servers), true, "the backing broker still answers outside the cut edge");
+            }
+            if (brokerUpdateRepro || wholeHostUpdateRepro) {
               check("a failed broker dial does not delay activation or pause automatic updates", code === 0 && after?.version === "0.151.3" && after.update?.automatic === true && !brokerReachable && afterRestartMs! < 90_000, output);
               assert.equal(output.split(`hosted Manager for ${ON} is not connected: 127.0.0.1 is not answering`).length, 2, output);
               brokerPathUp = true;
+              hostedEdgeUp = true;
               const deadline = Date.now() + 60_000;
               while (Date.now() < deadline && (await cachedDaemonStatus({ paths }))?.managers?.find(row => row.space === ON)?.state !== "answering") await sleep(250);
               const recovered = await cachedDaemonStatus({ paths });
               check("the replacement reconnects without another update", recovered?.pid === after?.pid && recovered?.managers?.find(row => row.space === ON)?.state === "answering", recovered);
             } else {
-              check("a corrupt Manager record fails activation and restores the previous generation", code === 1 && after?.version === "0.151.2" && brokerReachable && after.managers?.find(row => row.space === ON)?.state === "answering", output);
-              assert.match(output, /did not become ready within 120s: hosted Manager .*seat-cap record .*is not valid JSON/);
+              check("a broken Manager with a reachable broker restores the previous generation", code === 1 && after?.version === "0.151.2" && after.update?.automatic === true && brokerReachable && after.managers?.find(row => row.space === ON)?.state === "answering", output);
+              assert.match(output, /did not become ready within 120s: hosted Manager/);
+              if (invalidManagerRepro) assert.match(output, /seat-cap record .*is not valid JSON/);
+              assert.doesNotMatch(output, /hosted Manager for .* is not connected/);
               assert.match(output, /Restoring verified cotal-ai@0\.151\.2/);
             }
           } finally {
             brokerPathUp = true;
+            hostedEdgeUp = true;
+            stallBrokerHandshake = false;
             if (capRecord) rmSync(capRecord, { force: true });
           }
           return;

@@ -27,12 +27,12 @@ import {
 } from "@cotal-ai/core";
 import { MANAGER_ENDPOINT, managerAuthorityContractSource, managerClusterArtifacts } from "./manager-service-contract.js";
 
-function brokerDialFailed(error: unknown): boolean {
+function brokerDialFailed(error: unknown, server: string): boolean {
   if (error instanceof TimeoutError) return true;
   const cause = error instanceof ConnectionError ? error.cause : error;
   const code = (cause as NodeJS.ErrnoException | undefined)?.code;
   return /^(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|ENETDOWN|EHOSTDOWN|ENOTFOUND|EAI_AGAIN)$/.test(code ?? "") ||
-    (error instanceof ConnectionError && error.message === "error connecting - node provided an undefined error");
+    (error instanceof ConnectionError && (/^wss?:\/\//i.test(server.trim()) || error.message === "error connecting - node provided an undefined error"));
 }
 
 async function registerAfterContention<T>(register: () => Promise<T>, deadline: number): Promise<T> {
@@ -113,7 +113,7 @@ export async function registerRemoteManagerAuthority(args: {
         reconnect: false,
         maxReconnectAttempts: 0,
       }).catch(async error => {
-        if (args.onBrokerUnavailable && brokerDialFailed(error)) await args.onBrokerUnavailable();
+        if (args.onBrokerUnavailable && brokerDialFailed(error, args.server)) await args.onBrokerUnavailable();
         throw error;
       });
       const kvm = new Kvm(nc);

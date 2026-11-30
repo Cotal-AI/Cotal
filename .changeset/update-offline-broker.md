@@ -1,5 +1,6 @@
 ---
 "cotal-ai": patch
+"@cotal-ai/auth": patch
 "@cotal-ai/manager": patch
 ---
 
