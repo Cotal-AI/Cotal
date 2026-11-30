@@ -51,7 +51,7 @@ export function writeRecord(stateDir: string, record: InstallRecord): void {
   try { renameSync(temporary, path); } catch (error) { rmSync(temporary, { force: true }); throw error; }
 }
 
-/** Forget an installation, once its files are gone or no longer Cotal's. */
+/** Forget an installation once its files are gone, or when they differ from the record. */
 export function deleteRecord(stateDir: string, app: string): void {
   rmSync(file(stateDir, app), { force: true });
 }
