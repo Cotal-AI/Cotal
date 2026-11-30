@@ -182,6 +182,8 @@
     "smoke:codex-failed-turn-redrive": "tsx extensions/connector-codex/smoke/failed-turn-redrive.smoke.ts",
     "smoke:codex-skill-command:auth": "tsx extensions/connector-codex/smoke/codex-skill-command-auth.smoke.ts",
     "smoke:codex-host": "tsx extensions/connector-codex/smoke/codex-host.smoke.ts",
+    "smoke:codex-steer": "pnpm --filter @cotal-ai/connector-codex... build && tsx extensions/connector-codex/smoke/steer.smoke.ts",
+    "smoke:codex-steer-host": "pnpm --filter @cotal-ai/connector-codex... build && tsx extensions/connector-codex/smoke/steer-host.smoke.ts",
     "smoke:codex-dist": "tsx extensions/connector-codex/smoke/codex-dist.smoke.ts",
     "smoke:tree-hygiene": "tsx bin/smoke/tree-hygiene.smoke.ts",
     "smoke:no-npx-tsx": "tsx bin/smoke/no-npx-tsx.smoke.ts",
