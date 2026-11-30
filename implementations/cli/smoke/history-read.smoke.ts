@@ -20,7 +20,7 @@
  */
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { connect as connectTcp, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -131,6 +131,56 @@ const run = (args: string[], cwd = shell, extra: NodeJS.ProcessEnv = {}, timeout
 const shown = (r: { status: number; stdout: string; stderr: string }) => ({ status: r.status, stdout: r.stdout.slice(0, 1500), stderr: r.stderr.slice(0, 600) });
 const texts = (r: { envelope?: Envelope }) => (r.envelope?.result?.items ?? []).map((i) => i.text);
 const quotedChannel = (name: string) => process.platform === "win32" ? `"#${name}"` : `'#${name}'`;
+
+async function checkHistoryReaderDial(): Promise<void> {
+  let connections = 0;
+  let forwarded = Infinity;
+  const peers = new Set<Socket>();
+  const relay = createServer(socket => {
+    connections++;
+    peers.add(socket);
+    socket.on("error", () => {});
+    socket.once("close", () => peers.delete(socket));
+    if (forwarded-- <= 0) { socket.resume(); return; }
+    const upstream = connectTcp(openPort, "127.0.0.1");
+    upstream.on("error", () => socket.destroy());
+    upstream.once("close", () => socket.destroy());
+    socket.once("close", () => upstream.destroy());
+    socket.pipe(upstream).pipe(socket);
+  });
+  await new Promise<void>((resolve, reject) => {
+    relay.once("error", reject);
+    relay.listen(0, "127.0.0.1", resolve);
+  });
+  try {
+    const address = relay.address();
+    if (!address || typeof address === "string") throw new Error("the history fixture relay did not bind a TCP port");
+    const args = ["history", "general", "--json", "--space", openSpace, "--server", `nats://127.0.0.1:${address.port}`];
+    const healthy = await run(args);
+    check("history reads through a healthy relay after both preflights", healthy.status === 0 && healthy.envelope?.result?.kind === "history" && connections === 3, shown(healthy));
+    connections = 0;
+    // The command's target preparation and connectOrThrow each preflight; only its reader sees silence.
+    forwarded = 2;
+    const stalled = await run(args, shell, {}, 45_000);
+    check("a timed-out history reader connection returns unavailable without a read result",
+      connections === 3 && stalled.status === 2 && stalled.envelope?.outcome === "refused" && stalled.envelope.result === null &&
+      (stalled.envelope.target as { space?: string } | null)?.space === openSpace && stalled.envelope.error?.code === "TARGET_UNAVAILABLE" &&
+      stalled.envelope.error.message === "the history reader's broker connection timed out", { connections, ...shown(stalled) });
+    connections = 0;
+    forwarded = 2;
+    const followed = await run([...args, "--follow"], shell, {}, 45_000);
+    const records = followed.stdout.trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as {
+      type: string; stream: string; target: { space?: string }; data: { code?: string; message?: string; reason?: string };
+    });
+    check("history follow exits after its setup failure without waiting for the silent socket to close",
+      connections === 3 && followed.status === 2 && followed.stderr === "" && records.map(record => record.type).join() === "error,end" &&
+      records.every(record => record.stream === "history" && record.target.space === openSpace) && records[0]?.data.code === "TARGET_UNAVAILABLE" &&
+      records[0]?.data.message === stalled.envelope?.error?.message && records[1]?.data.reason === "setup-failed", { connections, ...shown(followed) });
+  } finally {
+    for (const socket of peers) socket.destroy();
+    await new Promise<void>(resolve => relay.close(() => resolve()));
+  }
+}
 
 async function checkDottedHistory(): Promise<void> {
   const dotted = "a.".repeat(2047) + "bc";
@@ -481,6 +531,7 @@ try {
   await setupSpaceStreams({ servers, space, creds: provisionerCreds });
   await seedChannelRegistry({ servers, space, creds: provisionerCreds, file: { channels: { general: { replay: true, replayWindow: "24h" }, ops: { replay: false } } } });
   await setupSpaceStreams({ servers: openServers, space: openSpace });
+  await checkHistoryReaderDial();
   await setupSpaceStreams({ servers: openServers, space: dottedSpace });
   const watchedSpace = `histwatch-${randomUUID().slice(0, 8)}`;
   await setupSpaceStreams({ servers: openServers, space: watchedSpace });

@@ -15,7 +15,7 @@ import { checkSeatRecordLaunch, HeldSeatRecordError, MAX_AGENTS, reportHeldSeatR
 import type { TeardownTarget } from "./retirement.js";
 import type { AgentHandle, Runtime } from "./runtime/index.js";
 import { watchConnectorHolder } from "./seat-custody.js";
-import { optInLaunchFields } from "./harness-resolution.js";
+import { launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
 import { foreignEventChannels, ownLists, ownPersona, userMeshEndpointsRefusal, type SeatLaunch, type SeatLaunchDeps } from "./seat-launch.js";
 import type { ManagedAgent, SpawnHooks, StartAgentOpts } from "./seat-types.js";
 import { activateStaticLifecycle, casStaticSlot, readStaticSlot } from "./static-lifecycle.js";
@@ -178,6 +178,10 @@ export class SeatStart {
     if (hostOnly) return hostOnly;
     if (opts.askPermissions || opts.reasoningEvents)
       return `${delegatedBy}, and its child launch takes neither askPermissions nor reasoningEvents`;
+    // The child launch has no launch material to carry the map, so its seat keeps every widening
+    // setting locked; a spawn that names fixed options is refused rather than run without them.
+    if (opts.fixedOptions && Object.keys(opts.fixedOptions).length)
+      return `${delegatedBy}, and its child launch cannot carry fixedOptions; its seat keeps every widening setting as launched`;
     const shared = Object.keys(hostFields.mcpServers!);
     if (shared.length)
       return `${delegatedBy}, so it cannot share MCP servers that run on this host (${shared.join(", ")}); pass --share-tools none`;
@@ -546,7 +550,7 @@ export class SeatStart {
     // declared name. Refused before any reserve or mint when the connector cannot reopen an exact
     // session or the recorded assignment does not match this declaration.
     const exact = opts.resolved?.continuity === "exact";
-    const unsupported = this.capabilityRefusal(connector, { variant, modes: opts.modes, prompt, firstCommand: opts.firstCommand, exact, askPermissions: opts.askPermissions, reasoningEvents: opts.reasoningEvents, events })
+    const unsupported = this.capabilityRefusal(connector, { variant, modes: opts.modes, prompt, firstCommand: opts.firstCommand, exact, askPermissions: opts.askPermissions, reasoningEvents: opts.reasoningEvents, fixedOptions: opts.fixedOptions, events })
       ?? (opts.firstCommand && this.firstCommandRefusal(runtime, { prompt, once: opts.once !== undefined }))
       ?? await this.choiceRefusal(connector, runtime, hostFields, { model, variant, modes: opts.modes });
     if (unsupported) return { ok: false, error: unsupported };
@@ -961,6 +965,7 @@ export class SeatStart {
         events,
         eventPayloads,
         ...optInLaunchFields(opts),
+        ...launchFixedOptions(opts),
         cwd,
       };
       // A delegated seat gets no local launch at all: no launch-material file, control token or

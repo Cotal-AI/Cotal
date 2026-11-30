@@ -165,8 +165,11 @@ The broker and native channel policy still decide which publications are authori
 The transient endpoint never joins the roster and binds no inbox. Direct and role sends read the
 roster without opening the channel registry. Channel sends read both. With the space's recorded
 static credential, on an open mesh, or with a user bearer, those startup reads run once and bind no
-watch consumer. A `--creds` credential reads once when its own grant allows the required batched
-reads, as an agent credential from `cotal auth mint` does, and watches otherwise. Each watch's
+watch consumer. If a startup read times out after the broker connection opens, `send` refuses
+with `TARGET_UNAVAILABLE` (exit 2) before sending anything.
+
+A `--creds` credential reads once when its own grant allows the required batched reads, as an
+agent credential from `cotal auth mint` does, and watches otherwise. Each watch's
 consumer stays on the broker for five minutes after the send exits. A sustained send rate on a
 watch can reach the broker's limit of 1000 consumers per stream, after which the broker refuses
 further sends until the old consumers expire. A channel send also reads that channel's policy, with
@@ -713,7 +716,9 @@ cotal history limit [--max-age <age|none>] [--per-sender <n|none>] [--inbox-max-
 Reads the newest retained messages in the selected space, newest last. Name a channel to read
 only that channel. Without a channel, `history` reads every accessible channel, including names
 such as `events.team.standup`. Add `--dms` to also include accessible DMs. Do not combine a channel
-name with `--dms`.
+name with `--dms`. If the history reader's broker connection times out, the command refuses
+with `TARGET_UNAVAILABLE` (exit 2) without returning a history result.
+
 To read a channel named `clear`, use `cotal history '#clear'`.
 Use the same quoted `#` form for `limit`. `channel show` uses this form for every channel in its
 history recommendation. A name holding `*` or `>` is refused with
@@ -877,8 +882,9 @@ An `error` record names a failure on the live feed, and a lost
 connection is one `TARGET_UNAVAILABLE` error. A
 `gap` record says the connection was re-established and messages sent while it was down are not
 shown. If the follow refuses invalid read arguments, cannot open its target or cannot read the
-snapshot, it writes an `error` with the code and any remedy, then an `end` with `reason: "setup-failed"`,
-without a snapshot. Invalid arguments include a missing `--limit` value, an invalid `--server` URL
+snapshot, it writes an `error` with the code and any remedy, then an `end` with `reason: "setup-failed"`.
+It exits without a snapshot or waiting for an unresponsive broker to close the connection.
+Invalid arguments include a missing `--limit` value, an invalid `--server` URL
 and an empty `--space` value.
 Both targets include the requested `channel` (`null` if none) and `dms` flag, along with any known
 space or project root. If `--space` has a missing or blank value, `target.space` is `null` even if

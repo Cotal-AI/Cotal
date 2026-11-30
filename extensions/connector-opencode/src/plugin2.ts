@@ -42,6 +42,7 @@ import { modelRefusalSentence, SurfacedBatch, settleWithin } from "./plugin.js";
 import type { OpenCode2Context, OpenCode2Event } from "./opencode2-types.js";
 import { OpenCode2SessionSource, type OpenCode2MessagePage, type OpenCode2Record } from "./agui-source2.js";
 import { createOpenCode2Mapper, type OpenCode2Mapper } from "./agui-map2.js";
+import { OwnerMessages, withUserRunOpened } from "./sent-runs.js";
 import { OpenCode2DeltaStream } from "./stream2.js";
 import { buildCotalTools2 } from "./tools.js";
 import { ReplyCheck } from "./reply-check.js";
@@ -183,6 +184,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
     primed: () => { primed = true; },
     signal: controller.signal,
     launchModel: config.model,
+    owned: new OwnerMessages((id, run) => agent.reportSentRun(id, run)),
   });
   const agent = new MeshAgent(config, undefined, {
     commands: modes ? { ...commands.dispatcher, options: modes.dispatcher } : commands.dispatcher,
@@ -263,7 +265,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
           wal,
           subjectFrontier,
           source: bound,
-          map: mapper.mapMerged,
+          map: withUserRunOpened(mapper.mapMerged, (messageId, runId) => commands.owned?.opened(id, messageId, runId)),
           onUnreadable: (gap) =>
             log(`AG-UI source: skipped an unreadable ${gap.file ? "delta journal line" : "session record"} at offset ${gap.offset} (${gap.bytes} bytes): ${gap.reason}`),
         });

@@ -1,4 +1,4 @@
-import type { ControlEndpoint, EpErrorCode, FirstCommand, GoalRef, Identity, InlinePersona, IssuedBinding, LaunchModes, LaunchOpts, MeshLaunchAgent, PersonaEndpoint } from "@cotal-ai/core";
+import type { ControlEndpoint, EpErrorCode, FirstCommand, FixedOptions, GoalRef, Identity, InlinePersona, IssuedBinding, LaunchModes, LaunchOpts, MeshLaunchAgent, PersonaEndpoint } from "@cotal-ai/core";
 import type { AgentHandle } from "./runtime/index.js";
 import type { ContinuityAssignment } from "./launch.js";
 import type { FreeSlotCause, ForkProvenance, ManagerResumeAgent } from "./manager.js";
@@ -61,6 +61,11 @@ export interface StartAgentOpts {
   /** Publish the model's reasoning on the event plane. Refused before provisioning on a connector
    *  that does not declare `supportsReasoningEvents`, and on a launch without the event plane. */
   reasoningEvents?: boolean;
+  /** What the owner may choose for each setting that widens what the harness may do (SPEC 13.22
+   *  Settings). No public spawn field sets it yet (its shape is an owner question); a host that embeds
+   *  the Manager may. It is recorded with the launch and written fresh into every relaunch's launch
+   *  material. Without it every widening setting stays as launched. */
+  fixedOptions?: FixedOptions;
   /** `opStart` sets this when a non-owner, non-admin caller omits `events` and the event plane
    *  is disarmed. The reply includes it so the caller sees the downgrade. */
   eventsNotice?: string;
@@ -151,6 +156,9 @@ export interface ManagedLaunch {
   /** Recorded only when true, so every relaunch of the seat asks as its spawn did. */
   askPermissions?: true;
   reasoningEvents?: true;
+  /** Recorded as the launch named it, and written fresh into every relaunch's material from this
+   *  record, never read back from the seat. */
+  fixedOptions?: FixedOptions;
   shareTools?: readonly string[];
   forkSource?: string;
   /** Read from {@link resumeRecordPath} once the seat has written it, then kept. */

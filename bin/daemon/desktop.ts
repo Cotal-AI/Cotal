@@ -17,6 +17,7 @@ import { applyRepair, planRepair, REPAIR_CONSENTS, type RepairConsent } from "./
 import type { ServiceOwner } from "./repair.js";
 import { discoverDesktopApplicationPath } from "./desktop-path.js";
 import { assertDesktopSetupComplete } from "./desktop-setup.js";
+import { readLatestRelease } from "./desktop-latest.js";
 import type { AgentAppRequest } from "./desktop-agent-apps.js";
 import { desktopAppRequest } from "./desktop-app-routing.js";
 import { withAppMutation } from "./agent-app-admission.js";
@@ -26,6 +27,7 @@ export type DesktopRequest =
   | { readonly op: "update-policy"; readonly auto?: boolean }
   | { readonly op: "update-settings"; readonly auto?: boolean; readonly notify?: boolean }
   | { readonly op: "update-check" }
+  | { readonly op: "update-latest" }
   | { readonly op: "update-release"; readonly version: string }
   | { [K in "about" | "status" | "status-watch" | "install" | "log" | "remove-service" | "start"]: { readonly op: K } }["about" | "status" | "status-watch" | "install" | "log" | "remove-service" | "start"]
   | { readonly op: "stop"; readonly confirm?: boolean; readonly agents?: readonly string[] }
@@ -58,7 +60,7 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
       || !Array.isArray(o.consent) || o.consent.length > REPAIR_CONSENTS.length || !o.consent.every(item => (REPAIR_CONSENTS as readonly unknown[]).includes(item))) throw new Error("invalid repair approval");
     return { op: "repair-apply", digest: o.digest, consent: [...new Set(o.consent as RepairConsent[])] };
   }
-  const simple = ["about", "status", "status-watch", "install", "log", "remove-service", "update-check", "start"].includes(String(o.op));
+  const simple = ["about", "status", "status-watch", "install", "log", "remove-service", "update-check", "update-latest", "start"].includes(String(o.op));
   const scoped = ["connect-check", "register", "service-connect", "service-disconnect", "service-status"].includes(String(o.op));
   const fields = o.op === "stop" ? ["op", "confirm", "agents"] : o.op === "update-policy" ? ["op", "auto"] : o.op === "update-release" ? ["op", "version"] : o.op === "update-settings" ? ["op", "auto", "notify"] : o.op === "name" ? ["op", "name"] : o.op === "space-recover" ? ["op", "space", "candidate", "holder"] : o.op === "space-intent" ? ["op", "space", "enabled"] : simple ? ["op"] : scoped ? ["op", "space"] : o.op === "setup" ? ["op", "space", "idp"] : (o.op === "login" || o.op === "logout") ? ["op", "idp"] : o.op === "spaces" || o.op === "agent-apps" ? ["op", "refresh"] : o.op === "agent-app-install" || o.op === "agent-app-sign-in" ? ["op", "name"] : [];
   if (!fields.length || Object.keys(o).some((key) => !fields.includes(key))) throw new Error("unknown operation or field");
@@ -96,7 +98,7 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
     if (o.agents !== undefined && (!Array.isArray(o.agents) || o.agents.some((name) => typeof name !== "string" || name.length === 0 || name.length > 256))) throw new Error("invalid stop agent list");
     return { op: "stop", ...(o.confirm === true ? { confirm: true } : {}), ...(o.agents !== undefined ? { agents: o.agents as string[] } : {}) };
   }
-  if (simple) return { op: o.op as "about" | "status" | "status-watch" | "install" | "log" | "remove-service" | "update-check" | "start" };
+  if (simple) return { op: o.op as "about" | "status" | "status-watch" | "install" | "log" | "remove-service" | "update-check" | "update-latest" | "start" };
   if (scoped) {
     if (!isDaemonSpaceName(o.space)) throw new Error("invalid space");
     return { op: o.op as "connect-check" | "register" | "service-connect" | "service-disconnect" | "service-status", space: o.space };
@@ -315,6 +317,24 @@ function stopNotSentText(message: string): string | undefined {
   }
 }
 
+/** The named release's downloadable files, read from the public release record with a bounded time and size. */
+async function readReleaseAssets(version: string): Promise<{ name: string; url: string }[]> {
+  const response = await fetch(`https://api.github.com/repos/Cotal-AI/Cotal/releases/tags/v${version}`, { headers: { Accept: "application/vnd.github+json", "User-Agent": "Cotal-desktop" }, signal: AbortSignal.timeout(5000), redirect: "error" });
+  if (!response.ok) throw new Error("The release could not be read.");
+  const length = Number(response.headers.get("content-length"));
+  if (length > 256 * 1024) throw new Error("The release response is too large.");
+  let body = "";
+  if (!response.body) throw new Error("The release response is empty.");
+  const decoder = new TextDecoder();
+  const reader = response.body.getReader();
+  try { for (;;) { const { done, value } = await reader.read(); if (done) break; body += decoder.decode(value, { stream: true }); if (body.length > 256 * 1024) throw new Error("The release response is too large."); } }
+  finally { await reader.cancel(); }
+  const release = JSON.parse(body);
+  if (release.tag_name !== `v${version}` || !Array.isArray(release.assets)) throw new Error("The release response is unsupported.");
+  const assets = release.assets.filter((asset: { name?: unknown; browser_download_url?: unknown }) => typeof asset.name === "string" && typeof asset.browser_download_url === "string").map((asset: { name: string; browser_download_url: string }) => ({ name: asset.name, url: asset.browser_download_url }));
+  return assets;
+}
+
 /** Run one app operation through the stock local client. Closing the UI never stops the service. */
 export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void> {
   const output = opts.output ?? process.stdout;
@@ -338,21 +358,13 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       emit({ v: 1, event: "result", ok: true, result: { version: opts.version, machine: defaultComputerName(), platform: platform(), arch: arch(), release: release(), memoryBytes: totalmem() } });
       return;
     }
+    // Answered here, before the service is looked up, so Check now works with it stopped or not set up.
+    if (req.op === "update-latest") {
+      emit({ v: 1, event: "result", ok: true, result: await readLatestRelease() });
+      return;
+    }
     if (req.op === "update-release") {
-      const response = await fetch(`https://api.github.com/repos/Cotal-AI/Cotal/releases/tags/v${req.version}`, { headers: { Accept: "application/vnd.github+json", "User-Agent": "Cotal-desktop" }, signal: AbortSignal.timeout(5000), redirect: "error" });
-      if (!response.ok) throw new Error("The release could not be read.");
-      const length = Number(response.headers.get("content-length"));
-      if (length > 256 * 1024) throw new Error("The release response is too large.");
-      let body = "";
-      if (!response.body) throw new Error("The release response is empty.");
-      const decoder = new TextDecoder();
-      const reader = response.body.getReader();
-      try { for (;;) { const { done, value } = await reader.read(); if (done) break; body += decoder.decode(value, { stream: true }); if (body.length > 256 * 1024) throw new Error("The release response is too large."); } }
-      finally { await reader.cancel(); }
-      const release = JSON.parse(body);
-      if (release.tag_name !== `v${req.version}` || !Array.isArray(release.assets)) throw new Error("The release response is unsupported.");
-      const assets = release.assets.filter((asset: { name?: unknown; browser_download_url?: unknown }) => typeof asset.name === "string" && typeof asset.browser_download_url === "string").map((asset: { name: string; browser_download_url: string }) => ({ name: asset.name, url: asset.browser_download_url }));
-      emit({ v: 1, event: "result", ok: true, result: { assets } }); return;
+      emit({ v: 1, event: "result", ok: true, result: { assets: await readReleaseAssets(req.version) } }); return;
     }
     if (req.op === "status" || req.op === "status-watch" || req.op === "install" || req.op === "setup") assertDesktopSetupComplete();
     target = opts.resolveTarget();
@@ -595,7 +607,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
         ? "You stopped the background service. Start it to run agents on this computer again."
         : stoppedService
         ? "The background service is installed but stopped. Choose Start service to start it."
-        : "The daemon is not running. Install its background service first.")
+        : "The background service is not running on this computer. Choose Start service to set it up and start it.")
       : code === "NO_RUNTIME_DIR" ? "The daemon runtime path is unavailable or too long. On Linux, check XDG_RUNTIME_DIR for the intended operating-system user."
       : code === "UNSUPPORTED_PLATFORM" ? "This platform does not have the required native daemon support."
       : code === "PEER_UID_MISMATCH" || code === "PEER_NOT_LOCK_OWNER" ? "The local daemon identity could not be verified. The requested change was not sent."

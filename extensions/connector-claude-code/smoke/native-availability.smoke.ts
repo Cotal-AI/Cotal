@@ -33,11 +33,11 @@ const home = process.env.COTAL_HOME;
 const installed = join(home, "codex-installed-version");
 const args = process.argv.slice(2).join(" ");
 if (args === "--version") console.log("codex 0.0.0");
-else if (args === "plugin marketplace list") console.log("cotal-mesh");
+else if (args === "plugin marketplace list --json") console.log(JSON.stringify({ marketplaces: [{ name: "cotal-mesh", root: join(home, "codex-plugin") }] }));
 else if (args === "plugin add cotal@cotal-mesh") {
   const manifest = join(home, "codex-plugin", "plugins", "cotal", ".codex-plugin", "plugin.json");
   writeFileSync(installed, JSON.parse(readFileSync(manifest, "utf8")).version);
-} else if (args === "plugin list") {
+} else if (args === "plugin list --marketplace cotal-mesh") {
   if (existsSync(installed)) console.log("cotal@cotal-mesh  installed  " + readFileSync(installed, "utf8"));
 } else process.exit(1);
 `);

@@ -29,10 +29,11 @@ import { observeWrite, writeDirectory, type ObserveWrite } from "./write-observa
 import { plainManagerReason } from "./manager-reason.js";
 import { drainManagerStopOutput, hostedManagerChildren, inspectManagerLaunches, managerChildEnvironment, managerLogLines, retainDesktopManagerRuntime, safeDiagnostic, sendManagerPtyInstall } from "./manager-children.js";
 import { isManagerStartFailureCode, ManagerStartupError, managerStartupCode, type ManagerStartFailureCode } from "./manager-start-failure.js";
+import { daemonManagerRoot } from "./manager-root.js";
 
 const diskFullRestartReason = "The disk is full. Free up space on this computer so Cotal can restart the hosted Manager.";
 
-export const daemonManagerRoot = (space: string, home: string) => join(home, "daemon", spaceSegment(space), "manager");
+export { daemonManagerRoot } from "./manager-root.js";
 export const daemonManagerIntentFile = (space: string, home: string) => join(home, "daemon", spaceSegment(space), "manager-host.json");
 
 /** Forget only the daemon's per-space hosting records after its owned service was removed. */

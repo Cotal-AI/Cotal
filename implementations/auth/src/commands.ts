@@ -20,6 +20,8 @@ import {
   signedInMachineAccounts,
   deleteIdpSpaceCatalog,
   establishIdpSession,
+  IdpDeviceApprovalDeniedError,
+  IdpDeviceCodeExpiredError,
   IdpUnreachableError,
   listIdpAccounts,
   normalizeIdpUrl,
@@ -35,7 +37,7 @@ import { INTERACTIVE_RETIRE_PATH } from "./service.js";
 import { runAuthService } from "./service-host.js";
 import { loadAuthServiceInfo, loadOwnerSecret, loadPinnedIdp } from "./store.js";
 
-import { isDiscoveryName, resolveDiscoveryLogin, resolveNativeMigration, COTAL_CLOUD_IDP, cloudAuthUrl, openLoginBrowser, readCurrent, recordOperationWarning, setAdoptedCurrent } from "@cotal-ai/workspace";
+import { isDiscoveryName, resolveDiscoveryLogin, resolveNativeMigration, COTAL_CLOUD_IDP, cloudAuthUrl, openLoginBrowser, readCurrent, recordOperationContext, recordOperationWarning, setAdoptedCurrent } from "@cotal-ai/workspace";
 
 const DEFAULT_CLIENT_ID = "cotal-cli";
 
@@ -49,6 +51,16 @@ async function legibly(fn: () => Promise<void>, failure?: () => CommandFailure):
     if (isCommandFailure(e)) throw e;
     if (failure) throw failure();
     console.error(e instanceof Error ? e.message : String(e));
+    const denied = e instanceof IdpDeviceApprovalDeniedError;
+    if (denied || e instanceof IdpDeviceCodeExpiredError) {
+      recordOperationContext({ reportedFailure: {
+        outcome: "refused",
+        code: denied ? "PERMISSION_DENIED" : "AUTH_REQUIRED",
+        diagnostic: denied ? "the device approval was denied" : "the device code expired before approval",
+      } });
+      process.exitCode = 1;
+      return;
+    }
     process.exit(1);
   }
 }

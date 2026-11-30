@@ -29,7 +29,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -46,14 +46,14 @@ process.env.COTAL_HOME = join(dir, "home");
 const {
   isReachable, createSpaceAuth, serverConfig, setupSpaceStreams, mintCreds, newIdentity,
   mintLifecycleUid, standaloneConnectOpts, DEV_OWNER, instancePinnedInstrumentCapabilities,
-  freezeExpectedSet, resolveService, scatterCommand,
+  freezeExpectedSet, recordsBucket, resolveService, scatterCommand,
 } = await import("@cotal-ai/core");
 const { authDir, saveSpaceAuth, recordMesh } = await import("@cotal-ai/workspace");
 const { Manager } = await import("../../manager/src/manager.js");
 const { managerRailGone, pinnedLivenessProbe, scatterResolveCommands } = await import("../../../packages/workspace/dist/control/index.js");
 const { pickFreePort } = await import("../../../packages/core/smoke/_free-port.js");
 
-const EXPECTED_CELLS = 33; // Includes three stopped-broker deregistration checks.
+const EXPECTED_CELLS = 36; // Includes three second-freeze checks and three stopped-broker deregistration checks.
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let pass = 0, fail = 0;
@@ -92,20 +92,6 @@ try {
 
   const rootLive = mkRoot("live"), rootCorpse = mkRoot("corpse project");
   for (const r of [rootLive, rootCorpse]) recordMesh({ space: SPACE, server: SERVERS, root: r, mode: "auth", ts: new Date().toISOString() });
-  live = new Manager({ space: SPACE, servers: SERVERS, runtime: "pty", workspaceRoot: rootLive });
-  corpse = new Manager({ space: SPACE, servers: SERVERS, runtime: "pty", workspaceRoot: rootCorpse });
-  await live.start();
-  await corpse.start();
-  const IID_LIVE = (live as unknown as MgrPriv).managerInstanceId;
-  const IID_CORPSE = (corpse as unknown as MgrPriv).managerInstanceId;
-  // The crash shape: connections drop, nothing is written, the registration survives.
-  // The manager treats any serve-connection close that is not its own stop() as a fault and
-  // re-dials it (#2073), which would bring this corpse back to answer. Set the stop fence first,
-  // as a host that dies mid-teardown does, so the close stays a close and nothing deregisters.
-  (corpse as unknown as MgrPriv).leaseStopping = true;
-  await ((corpse as unknown as MgrPriv).servePlane.serviceServe as { nc: NatsConnection }).nc.close();
-  await wait(500);
-
   /** One connection under a `control-caller-privileged` instrument pinned to exactly `pins` — the
    *  credential the CLI re-mints after its freeze, built here the same way and from the same seed. */
   const openPinned = async (pins: string[]): Promise<{ nc: NatsConnection; caller: EpCaller; creds: string }> => {
@@ -126,14 +112,56 @@ try {
   const cliEnv: NodeJS.ProcessEnv = { ...process.env };
   for (const key of Object.keys(cliEnv)) if (key.startsWith("COTAL_")) delete cliEnv[key];
   Object.assign(cliEnv, { HOME: join(dir, "cli-home"), XDG_CONFIG_HOME: join(dir, "cli-xdg"), COTAL_HOME: process.env.COTAL_HOME, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off" });
-  const cli = (args: string[]): Promise<{ status: number | null; stdout: string; stderr: string }> => new Promise((resolve) => {
-    const child = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), join(import.meta.dirname, "..", "..", "..", "bin", "cotal.ts"), ...args], { cwd: rootLive, env: cliEnv, stdio: ["ignore", "pipe", "pipe"] });
+  const cli = (args: string[], extraEnv: NodeJS.ProcessEnv = {}, preload?: string): Promise<{ status: number | null; stdout: string; stderr: string }> => new Promise((resolve) => {
+    const entry = ["--import", import.meta.resolve("tsx"), ...(preload ? ["--import", preload] : []), join(import.meta.dirname, "..", "..", "..", "bin", "cotal.ts")];
+    const child = spawn(process.execPath, [...entry, ...args], { cwd: rootLive, env: { ...cliEnv, ...extraEnv }, stdio: ["ignore", "pipe", "pipe"], ...(preload ? { timeout: 45_000 } : {}) });
     kids.push(child);
     let stdout = "", stderr = "";
     child.stdout!.on("data", (chunk: Buffer) => { stdout += chunk.toString(); });
     child.stderr!.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
     child.on("close", (status) => resolve({ status, stdout, stderr }));
   });
+
+  const fault = new URL("./fixtures/second-manager-freeze-fault.mjs", import.meta.url).href;
+  const trace = join(dir, "last-manager-freeze"), release = join(dir, "release-last-manager-freeze"), bucket = recordsBucket(SPACE);
+  // The withdrawal case owns a different identity from the managers in the remaining cells.
+  live = new Manager({ space: SPACE, servers: SERVERS, runtime: "pty", workspaceRoot: mkRoot("withdrawing") });
+  await live.start();
+  const withdrawal = cli(["ps", "--space", SPACE, "--server", SERVERS, "--json"], {
+    SMOKE_FREEZE_TRACE: trace, SMOKE_FREEZE_SUBJECT: `$JS.API.STREAM.INFO.KV_${bucket}`,
+    SMOKE_FREEZE_FILTER: `$KV.${bucket}.svc.manager.*.spec`, SMOKE_FREEZE_RELEASE: release,
+  }, fault);
+  try {
+    const deadline = Date.now() + 25_000;
+    while (!existsSync(trace) || !readFileSync(trace, "utf8").includes("paused\n")) {
+      if (Date.now() >= deadline) throw new Error("the last Manager never reached the second registry read");
+      await wait(20);
+    }
+    await live.stop();
+    live = undefined;
+  } finally { writeFileSync(release, "release\n"); }
+  const empty = await withdrawal;
+  let emptyReport: { outcome?: string; target?: { space?: string }; result?: unknown; error?: { code?: string; message?: string; cause?: { code?: string } } } | undefined;
+  try { emptyReport = JSON.parse(empty.stdout); } catch { /* reported below */ }
+  check("the last Manager withdrawing after the first freeze leaves an unavailable roster",
+    empty.status === 2 && readFileSync(trace, "utf8") === "forwarded\npaused\nforwarded\n" &&
+    emptyReport?.outcome === "refused" && emptyReport.target?.space === SPACE && emptyReport.result === null &&
+    emptyReport.error?.code === "TARGET_UNAVAILABLE" && emptyReport.error.cause?.code === "failed-precondition" &&
+    emptyReport.error.message?.includes("no roster request was sent") === true, { exit: empty.status, code: emptyReport?.error?.code });
+
+  live = new Manager({ space: SPACE, servers: SERVERS, runtime: "pty", workspaceRoot: rootLive });
+  corpse = new Manager({ space: SPACE, servers: SERVERS, runtime: "pty", workspaceRoot: rootCorpse });
+  await live.start();
+  await corpse.start();
+  const IID_LIVE = (live as unknown as MgrPriv).managerInstanceId;
+  const IID_CORPSE = (corpse as unknown as MgrPriv).managerInstanceId;
+  // The crash shape: connections drop, nothing is written, the registration survives.
+  // The manager treats any serve-connection close that is not its own stop() as a fault and
+  // re-dials it (#2073), which would bring this corpse back to answer. Set the stop fence first,
+  // as a host that dies mid-teardown does, so the close stays a close and nothing deregisters.
+  (corpse as unknown as MgrPriv).leaseStopping = true;
+  await ((corpse as unknown as MgrPriv).servePlane.serviceServe as { nc: NatsConnection }).nc.close();
+  await wait(500);
 
   console.log("1. the freeze names both, because a record is all the freeze knows");
   const observer = await openPinned([IID_LIVE, IID_CORPSE]);
@@ -290,6 +318,19 @@ try {
   const ps = await cli(["ps", "--space", SPACE]);
   check("ps lists the corpse as stale and names endpoint deregister from this space's own root",
     ps.status === 4 && ps.stdout.includes(`remove the record from this space's own root: \`cotal endpoint deregister manager ${IID_CORPSE} --yes\``), { status: ps.status, out: ps.stdout.slice(-700) });
+  for (const flags of [[], ["--slots"]]) {
+    const trace = join(dir, flags.length ? "slots-freeze" : "ps-freeze"), bucket = recordsBucket(SPACE);
+    const timeout = await cli(["ps", ...flags, "--space", SPACE, "--server", SERVERS, "--json"], {
+      SMOKE_FREEZE_TRACE: trace, SMOKE_FREEZE_SUBJECT: `$JS.API.STREAM.INFO.KV_${bucket}`, SMOKE_FREEZE_FILTER: `$KV.${bucket}.svc.manager.*.spec`,
+    }, fault);
+    let report: { outcome?: string; target?: { space?: string }; result?: unknown; error?: { code?: string; message?: string; cause?: { code?: string } } } | undefined;
+    try { report = JSON.parse(timeout.stdout); } catch { /* reported below */ }
+    check(`the second registry freeze timeout is unavailable for ${flags.length ? "slots" : "ps"}`,
+      timeout.status === 2 && existsSync(trace) && readFileSync(trace, "utf8") === "forwarded\nunanswered\n" &&
+      report?.outcome === "refused" && report.target?.space === SPACE && report.result === null &&
+      report.error?.code === "TARGET_UNAVAILABLE" && report.error.cause?.code === "failed-precondition" &&
+      /registry.*unreadable.*timeout/.test(report.error.message ?? ""), { exit: timeout.status, code: report?.error?.code });
+  }
   const slotRead = await cli(["ps", "--slots", "--space", SPACE, "--server", SERVERS, "--json"]);
   const slotReport = JSON.parse(slotRead.stdout);
   // All fixture arguments are single shell words after substituting the answering instance ID.
