@@ -472,8 +472,8 @@ test("relaunch after a refused Windows setup shows code 20 in Settings without i
   } finally { a.dom.window.close(); }
 });
 
-test("Linux deb/rpm builds never request app replacement", async () => {
-  const a = await app({ installed: true, connected: true, platform: "linux", appUpdate: { phase: "available", version: "0.165.0" } });
+test("Linux installer-only builds never request app replacement", async () => {
+  const a = await app({ installed: true, connected: true, platform: "linux", appUpdate: { phase: "unconfigured" } });
   try {
     await a.emit("desktop-open-settings");
     await a.emit("desktop-hidden");

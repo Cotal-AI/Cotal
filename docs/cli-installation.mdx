@@ -241,7 +241,7 @@ or after **Restart to update**. Sign-in, setup and connection operations hold th
 Turning off **Install updates automatically** does not remove **Restart to update**. If you
 opened Cotal from a Mac disk image, choose **Move to Applications** in Settings before updating.
 The app relaunches after replacement, then waits for the target background service and ready
-inventories before reporting success. Linux deb/rpm builds still use the [package installer](installation.mdx#install-the-desktop-app-on-linux).
+inventories before reporting success. A Linux package configured for signed repository updates installs them through the system package manager. In that build the switch applies to the whole computer. Turning it off still lets Cotal check for a new version. A package update leaves the background service and running agents alone. Choose **Restart to update** to reopen the app on the installed version. Linux builds without a configured repository still use the [package installer](installation.mdx#install-the-desktop-app-on-linux).
 There is no automatic rollback.
 The app does not change a separately installed command line.
 

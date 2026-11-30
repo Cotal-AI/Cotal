@@ -1,7 +1,7 @@
 import { agentInventory } from "./agents";
 import { launchReady } from "./model";
 
-export type AppUpdatePhase = "unconfigured" | "idle" | "checking" | "current" | "available" | "downloading" | "ready" | "preparing" | "failed" | "installing";
+export type AppUpdatePhase = "unconfigured" | "unsupported" | "idle" | "checking" | "current" | "available" | "downloading" | "ready" | "preparing" | "failed" | "installing";
 export interface AppUpdate {
   phase: AppUpdatePhase;
   version?: string;
@@ -54,11 +54,12 @@ function appUpdateResult(state: AppUpdate, automatic: AutomaticUpdatePreference)
       : `${updatePhaseSummary(state, automatic)} ${message}`;
   }
   const message = updatePhaseSummary(state, automatic);
-  return state.reason && state.phase !== "failed" && state.phase !== "unconfigured" ? `${message} ${state.reason}` : message;
+  return state.reason && !["failed", "unconfigured", "unsupported"].includes(state.phase) ? `${message} ${state.reason}` : message;
 }
 function updatePhaseSummary(state: AppUpdate, automatic: AutomaticUpdatePreference): string {
   switch (state.phase) {
     case "unconfigured": return state.reason ?? "This build cannot update itself. Use the installer to update Cotal.";
+    case "unsupported": return state.reason ?? "Automatic updates aren't available on this Linux system.";
     case "idle": return "Updates have not been checked yet.";
     case "checking": return "Checking for desktop updates…";
     case "current": return automatic === false ? "Automatic updates are off. You are up to date." : "You are up to date.";
@@ -76,8 +77,17 @@ export function appUpdateNotice(state: AppUpdate, dismissed?: string): string | 
   return state.version && state.version !== dismissed && ["available", "downloading", "ready", "preparing", "failed"].includes(state.phase) ? state.version : undefined;
 }
 
-export function renderAppUpdate(node: HTMLElement, state: AppUpdate, automatic: AutomaticUpdatePreference): void {
-  const message = appUpdateSummary(state, automatic);
+export function renderAppUpdate(node: HTMLElement, state: AppUpdate, automatic: AutomaticUpdatePreference, linuxPackage = false): void {
+  const message = (linuxPackage && linuxPackageSummary(state)) || appUpdateSummary(state, automatic);
   if (node.textContent !== message) node.textContent = message;
   node.dataset.updateState = state.phase;
+}
+
+function linuxPackageSummary(state: AppUpdate): string | undefined {
+  switch (state.phase) {
+    case "failed": return state.reason ?? "Cotal couldn't update. Check again.";
+    case "available": return `Version ${state.version} is available.`;
+    case "ready": return `Cotal ${state.version} is installed. Restart Cotal to use it.`;
+    case "installing": return `Installing Cotal ${state.version}…`;
+  }
 }

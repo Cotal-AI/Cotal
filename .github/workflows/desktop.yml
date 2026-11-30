@@ -288,6 +288,8 @@ jobs:
           SIGNED_BUILD: ${{ steps.signing.outputs.signed }}
           RELEASE_BUILD: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
           UPDATER_PUBLIC_KEY: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && runner.os != 'Linux' && vars.COTAL_UPDATER_PUBLIC_KEY || '' }}
+          LINUX_REPOSITORY_URL: ${{ vars.COTAL_LINUX_REPOSITORY_URL }}
+          LINUX_REPOSITORY_PUBLIC_KEY: ${{ vars.COTAL_LINUX_REPOSITORY_PUBLIC_KEY }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && runner.os != 'Linux' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && runner.os != 'Linux' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
           APPLE_CERTIFICATE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_CERTIFICATE || '' }}
@@ -313,8 +315,17 @@ jobs:
             '{"bundle":{"macOS":{"signingIdentity":"-"}}}' | Set-Content -Encoding utf8 $adhoc
             $args += @('--config', $adhoc)
           }
-          # macOS and Windows release builds carry the app updater: the compiled public key turns it on, and
-          # the private key signs each update bundle. Linux packages update through their installer.
+          # macOS and Windows release builds carry the app updater. Linux packages use the system package manager.
+          if ($env:RELEASE_BUILD -eq 'true' -and $env:RUNNER_OS -eq 'Linux' -and ($env:LINUX_REPOSITORY_URL -or $env:LINUX_REPOSITORY_PUBLIC_KEY)) {
+            if (!$env:LINUX_REPOSITORY_URL -or !$env:LINUX_REPOSITORY_PUBLIC_KEY -or !$env:LINUX_REPOSITORY_URL.StartsWith('https://')) {
+              throw 'Configure both the HTTPS Linux repository URL and its OpenPGP public key.'
+            }
+            $keyPath = Join-Path $env:RUNNER_TEMP 'cotal-linux-repository.asc'
+            $env:LINUX_REPOSITORY_PUBLIC_KEY | Set-Content -Encoding utf8 $keyPath
+            $linuxConfig = & node desktop/scripts/prepare-linux-repository.mjs $env:LINUX_REPOSITORY_URL $keyPath
+            if ($LASTEXITCODE -ne 0) { throw 'Could not configure the Linux repository package.' }
+            $args += @('--config', $linuxConfig)
+          }
           if ($env:RELEASE_BUILD -eq 'true' -and $env:RUNNER_OS -ne 'Linux') {
             if (@($env:UPDATER_PUBLIC_KEY, $env:TAURI_SIGNING_PRIVATE_KEY, $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD | Where-Object { $_ }).Count -ne 3) {
               throw 'A macOS or Windows release build needs the app updater key: repository variable COTAL_UPDATER_PUBLIC_KEY and secrets TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD.'
@@ -524,6 +535,35 @@ jobs:
             ${{ runner.temp }}/desktop-presence/
             ${{ runner.temp }}/desktop-command-line/
           if-no-files-found: warn
+          retention-days: 7
+      - name: Generate signed Linux repository files
+        if: runner.os == 'Linux' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && vars.COTAL_LINUX_REPOSITORY_URL != ''
+        env:
+          SIGNING_KEY: ${{ secrets.COTAL_LINUX_REPOSITORY_SIGNING_KEY }}
+          COTAL_LINUX_REPO_SIGNING_FINGERPRINT: ${{ vars.COTAL_LINUX_REPOSITORY_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          test -n "$SIGNING_KEY"
+          sudo apt-get install -y apt-utils createrepo-c rpm
+          export GNUPGHOME=$(mktemp -d "$RUNNER_TEMP/cotal-signing.XXXXXX")
+          trap 'gpgconf --kill gpg-agent; rm -rf -- "$GNUPGHOME"' EXIT
+          gpg --batch --with-colons --show-keys "$RUNNER_TEMP/cotal-linux-repository.asc" \
+            | awk -F: -v fingerprint="$COTAL_LINUX_REPO_SIGNING_FINGERPRINT" '
+                $1 == "pub" { primary++ }
+                $1 == "fpr" && toupper($10) == toupper(fingerprint) { found=1 }
+                END { exit !(primary == 1 && found) }
+              '
+          printf '%s\n' "$SIGNING_KEY" | gpg --batch --import
+          unset SIGNING_KEY
+          bundle=desktop/src-tauri/target/release/bundle
+          bash desktop/scripts/build-linux-repository.sh "$RUNNER_TEMP/linux-package-repository" "$bundle"/deb/*.deb "$bundle"/rpm/*.rpm
+      - name: Stage signed Linux repository files for publication
+        if: runner.os == 'Linux' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && vars.COTAL_LINUX_REPOSITORY_URL != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: desktop-release-linux-repository
+          path: ${{ runner.temp }}/linux-package-repository/
+          if-no-files-found: error
           retention-days: 7
       - name: Stage release installers
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')

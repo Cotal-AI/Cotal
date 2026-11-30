@@ -1,0 +1,12 @@
+[Unit]
+Description=Cotal package update (%i)
+ConditionPathExists=!/run/ostree-booted
+
+[Service]
+Type=oneshot
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LC_ALL=C
+ExecStart=/bin/bash /usr/lib/Cotal/package-update %i
+StateDirectory=cotal-package-update
+ProtectHome=yes
+PrivateTmp=yes
+TimeoutStartSec=infinity

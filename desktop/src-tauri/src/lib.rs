@@ -9,6 +9,8 @@ mod native_presence;
 #[cfg(feature = "desktop")]
 pub mod updater;
 pub mod linux_package;
+#[cfg(all(feature = "desktop", target_os = "linux"))]
+mod linux_update;
 #[cfg(any(test, all(feature = "desktop", cotal_updater, not(target_os = "linux"))))]
 mod update_check_time;
 pub mod app_activity;

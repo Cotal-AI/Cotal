@@ -2,4 +2,4 @@
 "@cotal-ai/desktop": patch
 ---
 
-Prepare signed apt and RPM repositories from Cotal desktop packages.
+Let configured Linux desktop packages install signed Cotal updates without restarting the background service or its agents.
