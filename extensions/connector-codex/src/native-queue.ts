@@ -120,8 +120,15 @@ export class CodexController {
       else w.resolve(m.result);
     });
     this.ready = this.send("initialize", { clientInfo: { name: "cotal", title: "Cotal", version: "1" }, capabilities: { experimentalApi: true } })
-      .then(() => { child.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", method: "initialized" })}\n`); });
-    this.ready.catch(() => {});
+      .then(() => { child.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", method: "initialized" })}\n`); })
+      .catch((error: Error) => {
+        // A failed handshake can leave the child alive. Retire this transport so the next call can initialize.
+        if (this.child === child) {
+          fail(error);
+          child.kill("SIGTERM");
+        }
+        throw error;
+      });
     return this.ready;
   }
 
