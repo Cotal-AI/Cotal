@@ -51,9 +51,11 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync, appendFileSync, readFile
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { mock } from "node:test";
 import { CotalEndpoint, isReachable, mintLifecycleUid, principalKey } from "@cotal-ai/core";
 import { runFinished, runStarted } from "../src/agui.js";
-import { AguiEmitter } from "../src/agui-emitter.js";
+import { AguiEmitter, AguiEmitterHalted } from "../src/agui-emitter.js";
+import { AguiEmitterHolder, eventPlaneStopped } from "../src/agui-holder.js";
 import { MeshAgent } from "../src/agent.js";
 import { JsonlFileSource } from "../src/durable-source.js";
 import { EventWal } from "../src/event-wal.js";
@@ -525,6 +527,73 @@ try {
       onDisk.tip === mid.tip && onDisk.tip > staleView, { onDisk: onDisk.tip, mid: mid.tip, staleView });
     c("fence:...and-the-stale-view-itself-never-moved-either",
       stale.tip === staleView, { was: staleView, now: stale.tip });
+  }
+
+  // The broker refuses the same frozen frame until the other emitter advances the subject again.
+  {
+    const actor = `A${randomUUID().replace(/-/g, "").toUpperCase().slice(0, 40)}`;
+    const principal = principalKey(OWNER, actor).key;
+    const threadId = "halt_retries";
+    const loc = locFor(threadId, actor);
+    mkdirSync(loc.threadDir, { recursive: true });
+    const sourcePath = join(loc.threadDir, "source.jsonl");
+    writeFileSync(sourcePath, "");
+    const writerRoot = join(root, "halt-writer");
+    const ep = endpoint(actor);
+    await ep.start();
+
+    const log: string[] = [];
+    const refusals: Error[] = [];
+    const delays: (number | null)[] = [];
+    const report = eventPlaneStopped({ log: (line) => log.push(line) });
+    const realNow = performance.now.bind(performance);
+    let clockOffset = 0;
+    const clock = mock.method(performance, "now", () => realNow() + clockOffset);
+    const holder = new AguiEmitterHolder(async () => AguiEmitter.start({
+      endpoint: ep,
+      wal: await EventWal.open(loc.walPath, { space: SPACE, principal, threadId, subjectMayExist: false }),
+      subjectFrontier: await FileSubjectFrontier.open(loc.subjectPath, { space: SPACE, principal }),
+      source: new JsonlFileSource(sourcePath),
+      map: () => ({ runId: "halt-run", events: [runStarted({ threadId, runId: "halt-run", timestamp: 1 })] }),
+    }), {
+      sourceEnd: () => new JsonlFileSource(sourcePath).end(),
+      retryMs: 100,
+      onError: (error, delay) => {
+        refusals.push(error);
+        delays.push(delay);
+        report(error, delay);
+        if (refusals.length === 3) clockOffset += 60_000;
+      },
+    });
+    async function waitForRefusals(count: number): Promise<void> {
+      const deadline = Date.now() + 10_000;
+      while (refusals.length < count && Date.now() < deadline) await wait(10);
+      if (refusals.length < count) throw new Error(`expected ${count} broker refusals, got ${refusals.length}`);
+    }
+    try {
+      holder.flush(sourcePath);
+      await holder.settled();
+      const displaced = await session("halt_writer_one", { actor, workspaceRoot: writerRoot });
+      c("halt log: the second workspace advanced the public tip", displaced.published === 1, displaced);
+      appendFileSync(sourcePath, "{}\n");
+      holder.flush(sourcePath);
+      await waitForRefusals(4);
+      c("halt log: the initial publish and all three retries really halted", refusals.every((e) =>
+        e instanceof AguiEmitterHalted && e.reason === "cas-loss" && e.message.includes(`wrong last sequence: ${displaced.tip}`)), refusals);
+      c("halt log: the same broker refusal doubles from the first attempt", delays.join(",") === "100,200,400,800", delays);
+      c("halt log: one full diagnostic and one short summary for three repeats",
+        log.length === 2 && log[0]?.includes(`wrong last sequence: ${displaced.tip}`) &&
+        /halt cause unchanged \(3 retries suppressed\)/.test(log[1] ?? "") && (log[1]?.length ?? 0) < 150, log);
+      const movedAgain = await session("halt_writer_two", { actor, workspaceRoot: writerRoot });
+      c("halt log: the second workspace changed the refusal's tip", movedAgain.published === 1 && movedAgain.tip > displaced.tip, movedAgain);
+      await waitForRefusals(5);
+      c("halt log: a changed tip restarts the backoff and logs the full cause immediately",
+        delays[4] === 100 && log.length === 3 && log[2]?.includes(`wrong last sequence: ${movedAgain.tip}`), { delays, log });
+    } finally {
+      await holder.close();
+      clock.mock.restore();
+      await ep.stop();
+    }
   }
 
   // ------------------------------------------------------------------ the runtime requirement
