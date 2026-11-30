@@ -32,6 +32,7 @@ const plan = JSON.parse(fs.readFileSync(root + '/plan.json', 'utf8'));
 const n = fs.existsSync(root + '/count') ? Number(fs.readFileSync(root + '/count', 'utf8')) : 0;
 fs.writeFileSync(root + '/count', String(n + 1));
 const reply = plan[Math.min(n, plan.length - 1)];
+if (reply.stderr) process.stderr.write(reply.stderr);
 if (reply.crash) { process.exitCode = 1; return; }
 console.log(JSON.stringify(reply));
 if (!reply.ok) process.exitCode = 1;
@@ -108,5 +109,18 @@ try {
   checks++;
   console.log("  ✓ a direct permanent error stops an existing watcher");
 } finally { await direct.close(); }
-assert.equal(checks, 6);
+const startupDiagnostic = "the connector config folder is not protected against other local writers";
+const diagnostic = scenario([
+  { crash: true, stderr: `earlier note\n\x1b[31m✗ ${startupDiagnostic}\x1b[0m\r\n` },
+  { ok: false, error: "structured refusal", stderr: "unrelated stderr\n" },
+  { crash: true },
+]);
+try {
+  await assert.rejects(diagnostic.open(), (e: unknown) => e instanceof Error && e.message === startupDiagnostic);
+  await assert.rejects(diagnostic.open(), (e: unknown) => e instanceof Error && e.message === "structured refusal");
+  await assert.rejects(diagnostic.open(), /did not return an identity result/);
+  checks++;
+  console.log("  ✓ startup failure reports the final CLI diagnostic, while JSON and empty-stderr failures keep their own results");
+} finally { await diagnostic.close(); }
+assert.equal(checks, 7);
 console.log(`personal-approval-resume: ${checks} checks passed`);

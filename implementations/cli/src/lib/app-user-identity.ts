@@ -135,6 +135,20 @@ export class ConversationRefusal extends Error {
 
 export { ConversationRequestError } from "./conversation-resume.js";
 
+/** Display only a bounded reason from an account refusal, never arbitrary error prose. */
+function accountRefusalReason(status: number, value: unknown): string | undefined {
+  if (status !== 401 || !value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const { reason, error } = value as Record<string, unknown>;
+  const detail = typeof reason === "string" && reason.length <= 160
+    ? reason.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "").trim()
+    : undefined;
+  // Some account services put their known sign-in reason in `error` instead.
+  const text = detail || (error === "not signed in" || error === "machine-forgotten" ? error : "");
+  // A reason is a short human label, not a URL, credential assignment, or opaque identifier.
+  return /^[\p{L}\p{N}][\p{L}\p{N} .,'’_()-]*$/u.test(text) && !/[\w-]{25,}|\b(?:bearer|cookie|token|password|secret|account)[ :]+\S/i.test(text)
+    ? text : undefined;
+}
+
 /** What one creation answer proves. A selection refusal, a recorded denial, expiry or cap refusal,
  *  and a pending approval each prove that nothing was issued. Any other answer than an exact issued identity
  *  leaves the outcome unknown, so it throws and the request stays saved. */
@@ -160,10 +174,15 @@ function creationOutcome(
       return { pending };
     }
   }
-  if (response.status !== 200 && response.status !== 201)
+  if (response.status !== 200 && response.status !== 201) {
+    const reason = accountRefusalReason(response.status, response.body);
+    const hint = reason === "not signed in" || reason === "machine-forgotten"
+      ? ". Sign in on this computer again with `cotal login` for the space's provider."
+      : "";
     throw new ConversationRequestError(legacyNameTakenRefusal(response.status, response.body) ?? legacyAgentCapRefusal(response.status, response.body) ??
-      `conversation identity ${what} answered HTTP ${response.status}; its original request was retained`,
+      `conversation identity ${what} answered HTTP ${response.status}${reason ? ` (${reason})` : ""}; its original request was retained${hint}`,
       response.status >= 500 || [408, 425, 429].includes(response.status));
+  }
   return { material: checkConversationMaterial(response.body, authority, record.requestId, record.selection, approvalExpectation(remote)) };
 }
 

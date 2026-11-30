@@ -722,10 +722,11 @@ preflight. When it fails there without printing a sentence of its own, the refus
 timeout, the signal that killed it, or its exit code. The removed `cotal start` command refuses and
 points you to `cotal spawn`.
 
-`cotal app-identity` is plumbing for a Claude app conversation, and you never run it directly
-either. The Claude connector's local server runs `cotal app-identity provision --name <name>` when
-a conversation connects. It picks the mesh as `cotal spawn` does (`--space` selects one) and prints
-one JSON line. A new identity opens only after a person approves it at the mesh's authority, so
+`cotal app-identity` is plumbing for an app conversation. The local connector runs
+`cotal app-identity provision --name <name>` when a conversation connects. It picks the mesh as
+`cotal spawn` does (`--space` selects one) and prints one JSON line. If CLI startup fails before
+that reply, `cotal_connect` shows the CLI's final diagnostic. A new identity opens only after a
+person approves it at the mesh's authority, so
 provision needs a signed-in mesh whose authority advertises connection approval v1, and the
 conversation's native `--session`. It keeps the request and its secret in a private record under
 `~/.cotal/app-identities`. Until the person decides, it answers
@@ -741,6 +742,12 @@ The connector passes `--require-approval`. Every provision needs approval with o
 an earlier CLI that opened identities without approval refuses the unknown flag before doing
 anything. A saved request that was never issued needs the person's decision even when an earlier
 version saved it.
+
+If the account service rejects the request with HTTP 401, the connect error includes a short
+reason when the service supplies one that can be shown safely. The original request stays saved.
+If the service says the computer was signed out or forgotten, run `cotal login` on this computer
+and sign in to the space's provider before trying again.
+
 `cotal app-identity retire --dir <dir>` still removes an identity an earlier version opened on a
 static mesh: its broker footprint, then its files and directory. When the broker is not answering it
 keeps them. Each provision also retires those directories whose owning process has exited. For a

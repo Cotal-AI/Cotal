@@ -16,6 +16,7 @@
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Readable, Writable } from "node:stream";
+import { stripVTControlCharacters } from "node:util";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
@@ -342,6 +343,12 @@ function accessLine(config: AgentConfig): string {
 
 function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
+}
+
+/** The last diagnostic from an app-identity subprocess that exited without a JSON reply. */
+export function appIdentityDiagnostic(stderr: string): string | undefined {
+  return stripVTControlCharacters(stderr).trim().split(/\r?\n/).at(-1)
+    ?.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "").trim().replace(/^✗\s+/, "").slice(0, 500) || undefined;
 }
 
 /** Focus @mentions per agent since a gateway read last cleared them. In `focus` an @mention is
