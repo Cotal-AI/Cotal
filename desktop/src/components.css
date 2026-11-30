@@ -20,7 +20,7 @@
 
 /* The Repair panel inside the Connection view. */
 .repair-panel { margin-top: 16px; }
-.repair-panel h2 { font-size: var(--t-small); margin: 0 0 8px; }
+.repair-panel h2 { font-size: var(--t-small); margin: 0 0 8px; overflow-wrap: anywhere; }
 .repair-panel ol { list-style: none; padding: 0; margin: 0 0 12px; display: grid; gap: 8px; }
 .repair-panel li { display: grid; gap: 2px; font-size: 12px; overflow-wrap: anywhere; }
 .repair-panel li small { color: var(--dim); }

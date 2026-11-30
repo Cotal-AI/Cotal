@@ -9,7 +9,7 @@ import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
 import { refreshPresence, setLoginPreference, startPresence } from "./presence";
 import { forTerminal, canonicalProvider, activeComputerAccount, catalogRefreshNotice, keptCredentialsNotice, type ComputerAccount, approvalUrl, connectionView, refusalView, requireResult, onboardingLink, launchReady, machinesUrl, COTAL_CLOUD_IDP, isCotalCloudIdp, DaemonRefusal, initialSpace, computerSpaces, computerSpaceState, computerSummary, spaceRowRefusal, CONNECTION_COPY, networkState, surfaceState, surfaceInputs, SERVICE_START, type SurfaceFrame, shownSpaceLabel, shownSpaceKind, shownAccountLabel, type ComputerSpace, type AccountSpace, type Frame, type Request, type SurfaceState } from "./model";
 import { icon, type Icon } from "./icons";
-import { consents, failedDetail, readPlan, reinstallNeeded, renderRepair, renderRepairResult, resultScreen, signInNeeded, updateNeeded, type RepairPlanView, type RepairResultView, type RepairRowAction } from "./repair";
+import { approvedAlready, consents, failedDetail, readPlan, reinstallNeeded, renderRepair, renderRepairResult, resultScreen, signInNeeded, updateNeeded, type RepairPlanView, type RepairResultView, type RepairRowAction } from "./repair";
 import { reportFirstPaint } from "./first-paint";
 import { servicePowerUnconfirmed, stopOutcomeView } from "./model";
 import "./style.css";
@@ -852,8 +852,8 @@ async function request(body: Request): Promise<Record<string, unknown>> {
 }
 let repairPlan: RepairPlanView | undefined;
 let repairDone = false;
-/** The consents the last run was given, so Repair again on the same kind of change asks nothing new. */
-let repairConsented: string[] = [];
+/** The plan the person last approved, so Repair again runs at once only on exactly that approval. */
+let repairApproved: RepairPlanView | undefined;
 /** The plan whose apply stopped at a failed step, so opening the same plan again says so. */
 let repairFailedDigest: string | undefined;
 /** Open the Repair panel with a fresh plan. Nothing changes until the person chooses its button. */
@@ -883,18 +883,19 @@ function repairFollowUp(next: RepairRowAction | "refresh"): void {
     void action(refresh);
   }
 }
-/** Repair again: a fresh plan runs at once when it asks for nothing new, and otherwise is shown for approval. */
+/** Repair again: a fresh plan runs at once only when every change in it was approved exactly as it
+ *  stands (the same steps, spaces and agents). Anything new or different is shown with its approval. */
 async function repairAgain(): Promise<void> {
   await openRepair();
   const plan = repairPlan!;
-  if (repairFailedDigest !== plan.digest && plan.steps.some(step => step.outcome === "fix") && consents(plan).every(consent => repairConsented.includes(consent))) await applyRepair(plan);
+  if (repairFailedDigest !== plan.digest && repairApproved && approvedAlready(plan, repairApproved)) await applyRepair(plan);
 }
 async function applyRepair(plan: RepairPlanView): Promise<void> {
   try {
     const consent = consents(plan);
     const raw = await request({ op: "repair-apply", digest: plan.digest, consent });
     const result: RepairResultView = { steps: Array.isArray(raw.steps) ? raw.steps : [], repaired: raw.repaired === true, ...(Array.isArray(raw.remaining) ? { remaining: raw.remaining } : {}) };
-    repairDone = true; repairConsented = consent;
+    repairDone = true; repairApproved = plan;
     const failed = result.steps.find(step => step.failed);
     repairFailedDigest = failed ? plan.digest : undefined;
     problem = undefined; clearDetails();

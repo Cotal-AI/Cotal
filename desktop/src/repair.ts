@@ -67,21 +67,41 @@ function rowAction(step: RepairStepView): RepairRowAction | undefined {
   return step.outcome === "cannot" ? step.action : undefined;
 }
 
+/** A run's words for a step it left as it was: not a fix, whatever the new check says. */
+const leftAsItWas = (changed: string): boolean => /^Nothing needed|\bleft it (?:alone|as it was)\b/.test(changed);
+
+/** What the person approves about one fix step: what changes, where, and which agents stop. */
+function approvalOf(step: RepairStepView): string {
+  const agents = (step.agents ?? []).map(agent => `${agent.space}/${agent.name}/${agent.application}`).sort();
+  return JSON.stringify([step.step, step.consent ?? "", step.space ?? "", [...(step.spaces ?? [])].sort(), agents, step.agentsUnknown === true, step.owner?.kind ?? "", step.disconnected === true, step.action ?? ""]);
+}
+
+/** A fresh plan may run without asking again only when every change it would make was approved
+ *  exactly as it stands: the same step, spaces and agents. Anything new or different is shown first. */
+export function approvedAlready(fresh: RepairPlanView, approved: RepairPlanView): boolean {
+  const given = new Set(approved.steps.filter(step => step.outcome === "fix").map(approvalOf));
+  const changes = fresh.steps.filter(step => step.outcome === "fix");
+  return changes.length > 0 && changes.every(step => given.has(approvalOf(step)));
+}
+
 export function resultScreen(result: RepairResultView): RepairResultScreen {
   const failed = result.steps.find(step => step.failed);
   // A repaired computer was checked again and nothing was left.
   const remaining = result.remaining ?? (result.repaired ? [] : undefined);
   const left = new Set((remaining ?? []).map(stepKey));
   // Fixed: the step changed something and the new check no longer finds it.
-  const fixed = result.steps.flatMap(step => step.changed && !left.has(stepKey(step)) && !/^Nothing needed/.test(step.changed) ? [step.changed] : []);
+  const fixed = result.steps.flatMap(step => step.changed && !left.has(stepKey(step)) && !leftAsItWas(step.changed) ? [step.changed] : []);
   const rows = new Map<string, RepairResultRow>();
-  // After a failed step the new check repeats what that step names, so only the failed step is listed.
-  if (failed) rows.set(stepKey(failed), { key: stepKey(failed), text: failed.failed!, outcome: "failed" });
-  else for (const step of remaining ?? []) {
-    if (step.outcome === "ok" || step.outcome === "unchecked" || rows.has(stepKey(step))) continue;
+  const add = (step: RepairStepView) => {
+    if (step.outcome === "ok" || step.outcome === "unchecked" || rows.has(stepKey(step))) return;
     const action = rowAction(step);
     rows.set(stepKey(step), { key: stepKey(step), text: step.found, outcome: step.outcome, ...(action ? { action } : {}) });
-  }
+  };
+  // After a failed step the new check repeats what that step names, so only the failed step is listed.
+  if (failed) rows.set(stepKey(failed), { key: stepKey(failed), text: failed.failed!, outcome: "failed" });
+  else if (remaining) remaining.forEach(add);
+  // No new check: a step the run left as it was is still left, never a fix.
+  else result.steps.filter(step => step.changed && leftAsItWas(step.changed)).forEach(add);
   const count = rows.size;
   const tail = failed ? (fixed.length ? "Then Repair stopped at a step it couldn't finish." : "Repair stopped at a step it couldn't finish.")
     : !remaining ? "Repair couldn't check this computer again."
@@ -132,14 +152,16 @@ export function renderRepair(root: HTMLElement, plan: RepairPlanView, retried = 
 /** The finished screen: the line in the heading's place, each row left with its one button, and Done. */
 export function renderRepairResult(root: HTMLElement, screen: RepairResultScreen, act: (action: RepairRowAction) => void): void {
   root.querySelector("#repair-title")!.textContent = screen.line;
-  root.querySelector<HTMLOListElement>("#repair-steps")!.replaceChildren(...screen.rows.map(row => {
+  root.querySelector<HTMLOListElement>("#repair-steps")!.replaceChildren(...screen.rows.map((row, index) => {
     const li = document.createElement("li");
     li.dataset.outcome = row.outcome; li.className = "repair-left";
-    const text = document.createElement("span"); text.textContent = row.text;
+    const text = document.createElement("span"); text.textContent = row.text; text.id = `repair-left-${index}`;
     li.append(text);
     if (row.action) {
       const action = row.action, button = document.createElement("button");
       button.type = "button"; button.className = "button"; button.textContent = ROW_BUTTON[action];
+      // Two rows can carry the same label: the row's own sentence tells them apart for a screen reader.
+      button.setAttribute("aria-describedby", text.id);
       button.addEventListener("click", () => act(action));
       li.append(button);
     }
