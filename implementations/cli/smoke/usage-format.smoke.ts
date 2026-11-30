@@ -179,6 +179,22 @@ for (const words of [["sample", "--dry-run"], ["--self", "--force", "--dry-run"]
       refusal.status === 1 && refusal.stderr === "" && error?.code === "USAGE_INVALID" && error.message === "Unknown option '--dry-run'" &&
       error.remedy === "no workflow was started; use `cotal run start --help` to see its options or `cotal run plan <file>` to inspect the program offline", shown(refusal));
   }
+  for (const [verb, ...operands] of [
+    ["resume", "demo-run"],
+    ["answer", "demo-run", "checkpoint", "--value", "42"],
+    ["amend", "demo-run", "checkpoint", "--value", "42"],
+    ["yield", "demo-turn", "--status", "done"],
+  ] as const) {
+    const refusal = run(["run", verb, ...operands, "--dry-run", "--json"]);
+    const error = parsed(refusal)?.error;
+    check(`unknown workflow ${verb} option points to help without suggesting a write`,
+      refusal.status === 1 && refusal.stderr === "" && error?.code === "USAGE_INVALID" && error.message === "Unknown option '--dry-run'" &&
+      error.remedy === `no workflow change was submitted; use \`cotal run ${verb} --help\` to see its options`, shown(refusal));
+  }
+  const revoke = run(["run", "revoke", "demo-run", "--local", "--by", "fixture", "--reason", "fixture", "--dry-run"]);
+  check("unknown workflow revoke option points to help without suggesting a write",
+    usageShape(revoke, /Unknown option '--dry-run'/) && revoke.stderr.includes("no workflow change was submitted; use `cotal run revoke --help` to see its options") &&
+    !revoke.stderr.includes("drop the unknown option"), shown(revoke));
   const dashed = run(["run", "start", "--dash-prefixed-file.cotal.js", "--json"]);
   check("workflow start can still suggest the separator for a dash-prefixed source file",
     dashed.status === 1 && parsed(dashed)?.error?.remedy === 'to pass a word that starts with "-", put -- before it', shown(dashed));
