@@ -2525,6 +2525,10 @@ process.stdin.once('data', () => {
         writeFileSync(pathReceipt, JSON.stringify({ ...receipt, unitSha256: createHash("sha256").update(bytes).digest("hex") }));
       }
       if (pathRecovery) {
+        // The retained Manager's account read fails persistently. Setup still has the caller's PATH
+        // and must try the existing native PATH repair when a new executable appears there.
+        for (const profile of [".bash_profile", ".bashrc", ".zprofile", ".zshrc", ".profile"])
+          writeFileSync(join(home, profile), "exit 42\n", { mode: 0o600 });
         writeFileSync(join(oldBin, "old-application"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
         const source = readFileSync(join(pkg, "index.js"), "utf8");
         writeFileSync(join(pkg, "index.js"), source.replace('requires:["node"]', 'requires:["cotal-owned-first-app"]') + "\n" + source.slice(source.indexOf("registry.register")).replace('name:"daemon-smoke"', 'name:"daemon-second"').replace('requires:["node"]', 'requires:["cotal-owned-second-app"]'));
@@ -3469,7 +3473,7 @@ process.stdin.once('data', () => {
           env.PATH = env.PATH!.split(":").filter(entry => entry !== oldBin).join(":");
           const recovered = await cli("setup", "--space", ON);
           console.log("  P1 setup after PATH addition", JSON.stringify(recovered));
-          check("P1 same setup becomes launch-ready after terminal PATH addition", recovered.code === 0 && recovered.doc.result?.launchReady === true && child.pid !== daemonBefore, recovered);
+          check("P1 Setup repairs the service PATH after a late install even while the account PATH read fails", recovered.code === 0 && recovered.doc.result?.launchReady === true && child.pid !== daemonBefore, recovered);
           if (recovered.code !== 0) return;
           let manager = recovered.doc.result.manager;
           const target = await resolveControlTarget({ space: ON }, "control-caller-privileged", manager.instanceId, { onRefusal: "throw", readOnly: true });
@@ -3647,7 +3651,7 @@ process.stdin.once('data', () => {
             check("explicit daemon status returns the unavailable Claude row before wake registration completes", first.code === 0 && Date.now() - started < 10_000 && first.doc.result?.pid === daemonPid && sameManager(first.doc.result.managers[0]) && inventory(first.doc.result.managers[0])?.state === "unavailable" && !existsSync(userConfig), first);
             for (let i = 0; i < 100 && !existsSync(entered); i++) await sleep(50);
             const pending = await status();
-            check("status starts wake setup and keeps answering while registration is pending", existsSync(entered) && sameManager(pending) && inventory(pending)?.state === "unavailable" && inventory(pending)?.reason?.includes("needs claude on PATH") && !existsSync(userConfig), pending);
+            check("status reports that Claude was found and wake setup is running", existsSync(entered) && sameManager(pending) && inventory(pending)?.state === "unavailable" && inventory(pending)?.reason?.includes("Claude Code was found. Wake setup is running") && !existsSync(userConfig), pending);
             rmSync(delayRegistration);
             const refused = await launch(view.instanceId);
             const failed = await status();
