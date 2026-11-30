@@ -221,7 +221,8 @@ export async function stop(args: ParsedArgs): Promise<void> {
   if (!reply.ok) {
     // The lookup diagnostic can repeat the supplied name and native store details.
     if (reply.preSubmitRefusal) recordTelemetryError("the stop target could not be resolved before submission");
-    throw unansweredDescribeRefusal(reply, "agent stop", target) ?? managerFailure(reply, "agent stop", target, rosterCommand(v, v.on !== undefined && on ? ["--on", on] : []));
+    throw unansweredDescribeRefusal(reply, "agent stop", target, unansweredActionRemedy(v, target))
+      ?? managerFailure(reply, "agent stop", target, rosterCommand(v, v.on !== undefined && on ? ["--on", on] : []));
   }
   const data = reply.data as { name?: unknown; stopped?: unknown; graceful?: unknown } | undefined;
   if (!data || typeof data.name !== "string" || typeof data.stopped !== "boolean" || typeof data.graceful !== "boolean")
@@ -716,6 +717,15 @@ function rosterCommand(v: FlagValues<typeof psFlags>, words: readonly string[] =
 function psCommand(v: FlagValues<typeof psFlags>, slots = false): string | undefined {
   if (v.server !== undefined && brokerAddressForDisplay(v.server) !== v.server) return undefined;
   return rosterCommand(v, [...(slots ? ["--slots"] : []), ...(v.on === undefined ? [] : ["--on", v.on]), ...(v.wide ? ["--wide"] : [])]);
+}
+
+function unansweredActionRemedy(v: Pick<FlagValues<typeof psFlags>, "server" | "json" | "plain">,
+  target: { space: string; managerInstanceId: string | null }): string {
+  const roster = psCommand({ ...v, space: target.space, on: target.managerInstanceId ?? undefined });
+  const inspect = roster === undefined
+    ? "check the selected manager with a roster read using the original space, broker and Manager options"
+    : `check whether the selected manager answers with ${codeSpan(roster)}`;
+  return `${inspect}, then retry the original command only once the manager answers`;
 }
 
 function psRerun(v: FlagValues<typeof psFlags>, slots = false): string {
@@ -1399,7 +1409,8 @@ export async function input(args: ParsedArgs): Promise<void> {
   const reach = t.auth.bearer ? "owner" : "any";
   const reply = await askManager(cliControl, t.space, t.server, "input", { name: v.name, text: v.text, enter: v["no-enter"] !== true }, t.auth, reach, undefined, pin);
   const target = { space: t.space, managerInstanceId: reply.managerInstanceId ?? on ?? null, agent: v.name };
-  if (!reply.ok) throw unansweredDescribeRefusal(reply, "terminal input", target) ?? managerFailure(reply, "terminal input", target, rosterCommand(v, v.on !== undefined && on ? ["--on", on] : []));
+  if (!reply.ok) throw unansweredDescribeRefusal(reply, "terminal input", target, unansweredActionRemedy(v, target))
+    ?? managerFailure(reply, "terminal input", target, rosterCommand(v, v.on !== undefined && on ? ["--on", on] : []));
   const data = reply.data as { name?: unknown; bytes?: unknown } | undefined;
   if (!data || typeof data.name !== "string" || typeof data.bytes !== "number" || !Number.isSafeInteger(data.bytes) || data.bytes < 0)
     throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the manager answered, but the terminal-input receipt was unreadable; the text was not sent again", { target, ...(reply.request ? { native: { detail: { request: reply.request } } } : {}) });
