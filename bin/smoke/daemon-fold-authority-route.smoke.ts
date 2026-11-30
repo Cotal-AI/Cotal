@@ -54,6 +54,7 @@ try {
   const { retainManagerAuthorityRoute } = await import("@cotal-ai/auth");
   const { pinManagerAuthorityRoute, loadManagerAuthorityRoute } = await import("../../implementations/auth/src/manager-authority-route.js");
   const { createAccountReconciler } = await import("../daemon/account-reconcile.js");
+  const { daemonManagerRoot } = await import("../daemon/manager.js");
 
   const where = (slug: string) => { const entry = readMesh(slug)!; return { store: workspaceSecretStore(entry.root), dir: userAuthStateDir(entry.root, slug) }; };
   const pinned = (slug: string) => { const { store, dir } = where(slug); return loadManagerAuthorityRoute(store, dir, slug); };
@@ -84,16 +85,26 @@ try {
   check("the Manager renews against the folded registration", await renews("alpha") === "ok", await renews("alpha"));
 
   // 3. A computer already folded by 0.186.0 to 0.188.0: registration and custody already on the
-  //    current owner, the retained route still on the old address. The next poll recovers it.
+  //    current owner, the retained route still on the old address. The next poll recovers it. Two
+  //    pins exist on a real computer: the daemon's under the registration root, and the hosted
+  //    Manager's own under <home>/daemon/<space>/manager, which every renewal reads.
   importAccountComputerSpace(account(OLD), row(OLD, "stuck"));
   pin("stuck", authority("https://cloud.cotal.ai"));
+  const managerRoot = daemonManagerRoot("stuck", home);
+  mkdirSync(join(managerRoot, ".cotal"), { recursive: true, mode: 0o700 });
+  const managerStore = workspaceSecretStore(managerRoot), managerDir = userAuthStateDir(managerRoot, "stuck");
+  mkdirSync(managerDir, { recursive: true, mode: 0o700 });
+  pinManagerAuthorityRoute(managerStore, managerDir, "stuck", authority("https://cloud.cotal.ai"));
+  const managerRenews = async () => { try { await retainManagerAuthorityRoute(managerStore, managerDir, "stuck"); return "ok"; } catch (error) { return error instanceof Error ? error.message : String(error); } };
   importAccountComputerSpace(account(CURRENT), row(CURRENT, "stuck"));
   saveCustody({ stuck: keyOf(CURRENT) });
   check("the stuck state: folded registration, retained route on the old address", readMesh("stuck")?.catalogOwner === keyOf(CURRENT) && pinned("stuck")?.idpUrl === OLD, { owner: readMesh("stuck")?.catalogOwner, pin: pinned("stuck") });
   check("the stuck state refuses renewal, as on the owner's computer", /changed remote manager-authority route/.test(await renews("stuck")), await renews("stuck"));
+  check("the hosted Manager's own renewal refuses too", /changed remote manager-authority route/.test(await managerRenews()), await managerRenews());
   await applyCurrent(["stuck"], undefined, 2);
   check("the next poll moves the retained route by itself", JSON.stringify(pinned("stuck")) === JSON.stringify(authority("https://cotal.cloud")), pinned("stuck"));
-  check("and the Manager renews again, with nobody pressing Remove or Add", await renews("stuck") === "ok", await renews("stuck"));
+  check("and the hosted Manager's own retained route", JSON.stringify(loadManagerAuthorityRoute(managerStore, managerDir, "stuck")) === JSON.stringify(authority("https://cotal.cloud")), loadManagerAuthorityRoute(managerStore, managerDir, "stuck"));
+  check("and the Manager renews again, with nobody pressing Remove or Add", await renews("stuck") === "ok" && await managerRenews() === "ok", { daemon: await renews("stuck"), manager: await managerRenews() });
 
   // 4. Negative cells. Every one is a folded registration whose retained route differs in a way the
   //    fold does not cover, or a registration that never folded. Each must still refuse.

@@ -9,6 +9,7 @@ import { observeWrite, writeDirectory, type ObserveWrite } from "./write-observa
 import { foldManagerAuthorityRoute, knownMachineAccounts } from "@cotal-ai/auth";
 import { checkHostingPrerequisite, ensureHostedManager } from "./hosting.js";
 import { managerStartFailure, ManagerStartupError, managerStartupCode, type ManagerStartFailureCode } from "./manager-start-failure.js";
+import { daemonManagerRoot } from "./manager-root.js";
 
 interface ManagedSpace { owner: string; id: string; revision: number; removedAt?: number }
 interface Saved { v: 1; spaces: Record<string, ManagedSpace> }
@@ -88,13 +89,17 @@ function custodyFromOldCloud(slug: string, account: AuthSpaceCatalogAccount): bo
  *  the row's stable id, it is catalog-owned by this account, and its custody root still sits under the
  *  old address's owner key. The auth package then moves only an old-to-current Cloud route with the
  *  same path; anything else keeps refusing at the authority endpoint. */
-function foldCloudAuthorityRoute(row: { slug: string; id: string }, account: AuthSpaceCatalogAccount): boolean {
+function foldCloudAuthorityRoute(home: string, row: { slug: string; id: string }, account: AuthSpaceCatalogAccount): boolean {
   const entry = findMesh(row.slug);
   if (!entry || cloudAliasOwnerKeys(account).size === 0 || !custodyFromOldCloud(row.slug, account)) return false;
   if (!cloudAliasRegistration(entry, account, row, new Set([account.ownerKey]))) return false;
   if (entry.userAuth?.provider !== "cotal") return false;
-  // The same store and directory the Manager retains its route in (manager.ts, before it starts).
-  return foldManagerAuthorityRoute(workspaceSecretStore(entry.root), userAuthStateDir(entry.root, row.slug, { readOnly: true }), row.slug);
+  // Two retained routes exist: the daemon's, under the registration's root (retained before every
+  // start), and the hosted Manager's own, under its daemon root, which every renewal reads.
+  let moved = false;
+  for (const root of [entry.root, daemonManagerRoot(row.slug, home)])
+    if (existsSync(join(root, ".cotal"))) moved = foldManagerAuthorityRoute(workspaceSecretStore(root), userAuthStateDir(root, row.slug, { readOnly: true }), row.slug) || moved;
+  return moved;
 }
 
 /** The old Cloud address's own snapshot, while the same person is also signed in through the current
@@ -231,7 +236,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
       try {
         if ("unavailable" in row) throw new ManagerStartupError("space-unavailable", "account space is currently unavailable");
         const legacy = !prior && connectedHere(row.slug);
-        catalogWrite(observe, () => { importAccountComputerSpace(account, row); foldCloudAuthorityRoute(row, account); });
+        catalogWrite(observe, () => { importAccountComputerSpace(account, row); foldCloudAuthorityRoute(home, row, account); });
         if (legacy) { failures.delete(row.id); continue; }
         // Persist custody before the first operation, so restart knows which spaces it may remove.
         saved.spaces[row.slug] = { owner: account.ownerKey, id: row.id, revision: bindingRevisions[row.id]! }; persist();
