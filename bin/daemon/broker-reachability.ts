@@ -15,7 +15,8 @@ export async function brokerUnavailable(servers: string, tlsRequired: boolean): 
     try {
       const address = raw.trim();
       const url = new URL(address.includes("://") ? address : `nats://${address}`);
-      if (!url.hostname || url.username || url.password || url.search || url.hash) return false;
+      if (!url.hostname) return false;
+      url.username = ""; url.password = ""; url.search = ""; url.hash = "";
       if (url.protocol === "wss:" || url.protocol === "ws:") return (!tlsRequired || url.protocol === "wss:") && await webSocketUnavailable(url);
       if (url.protocol !== "nats:" && url.protocol !== "tls:") return false;
       const host = url.hostname.replace(/^\[(.*)\]$/, "$1");
@@ -31,17 +32,19 @@ export async function brokerUnavailable(servers: string, tlsRequired: boolean): 
 function tcpUnavailable(host: string, port: number, tls: boolean): Promise<boolean> {
   return new Promise(resolve => {
     const socket = tls ? tlsConnect({ host, port, servername: isIP(host) ? undefined : host }) : createConnection({ host, port });
+    let connected = false;
     const finish = (down: boolean) => { clearTimeout(timer); resolve(down); socket.destroy(); };
-    const timer = setTimeout(() => finish(true), PROBE_MS);
+    const timer = setTimeout(() => finish(!connected), PROBE_MS);
+    socket.once("connect", () => { connected = true; });
     // INFO proves the broker is up. Other bytes are indeterminate, not proof it is down.
     socket.once("data", () => finish(false));
     socket.on("secureConnect", () => finish(false));
-    socket.on("end", () => finish(true));
-    socket.on("error", error => finish(networkFailure(error)));
+    socket.on("end", () => finish(false));
+    socket.on("error", error => finish(!connected && networkFailure(error)));
   });
 }
 
-/** Ask the recorded path to upgrade, without cookies, authorization, redirects, or NATS CONNECT. */
+/** Ask the recorded path to upgrade, without query parameters, credentials, or redirects. */
 function webSocketUnavailable(url: URL): Promise<boolean> {
   const secure = url.protocol === "wss:";
   url.protocol = secure ? "https:" : "http:";
@@ -49,11 +52,13 @@ function webSocketUnavailable(url: URL): Promise<boolean> {
     const request = (secure ? httpsRequest : httpRequest)(url, { agent: false, headers: {
       connection: "Upgrade", upgrade: "websocket", "sec-websocket-version": "13", "sec-websocket-key": randomBytes(16).toString("base64"),
     } });
+    let connected = false;
     const finish = (down: boolean) => { clearTimeout(timer); resolve(down); request.destroy(); };
-    const timer = setTimeout(() => finish(true), PROBE_MS);
+    const timer = setTimeout(() => finish(!connected), PROBE_MS);
+    request.on("socket", socket => socket.once("connect", () => { connected = true; }));
     request.on("upgrade", (_response, socket) => { socket.destroy(); finish(false); });
     request.on("response", response => { response.destroy(); finish(false); });
-    request.on("error", error => finish(networkFailure(error)));
+    request.on("error", error => finish(!connected && networkFailure(error)));
     request.end();
   });
 }

@@ -722,7 +722,8 @@ try {
     } })).pipe(inbound);
   });
   await new Promise<void>((r) => brokerPath.listen(0, "127.0.0.1", () => r()));
-  const brokerPathUrl = wholeHostUpdateRepro ? `${idpOrigin.replace(/^https:/, "wss:")}/mesh-ws` : `nats://127.0.0.1:${(brokerPath.address() as AddressInfo).port}`;
+  const brokerPathPort = (brokerPath.address() as AddressInfo).port;
+  const brokerPathUrl = wholeHostUpdateRepro ? `${idpOrigin.replace(/^https:/, "wss:")}/mesh-ws` : `nats://127.0.0.1:${brokerPathPort}`;
   const cutBrokerPath = () => { brokerPathUp = false; for (const s of pathSockets) s.destroy(); pathSockets.clear(); };
   for (const [i, c] of ctx.entries()) {
     const face = await relay(c.space, svc[i]!.publicUrl!.replace(/\/$/, ""));
@@ -2642,6 +2643,7 @@ process.stdin.once('data', () => {
       let child = await startDaemon();
       let interferenceAt: number | undefined;
       const capRecord = invalidManagerRepro ? canonicalLocalProcessPath(MANAGER_SEAT_CAP_RECORD, { root: daemonManagerRoot(ON, home), space: ON }) : undefined;
+      let cutListener: Promise<void> | undefined;
       const beforeReplacement = () => {
         if (!managerUpdateRepro) return;
         if (interferenceAt !== undefined) {
@@ -2652,10 +2654,13 @@ process.stdin.once('data', () => {
         interferenceAt = Date.now();
         if (wholeHostUpdateRepro) {
           hostedEdgeUp = false;
+          cutListener = new Promise<void>(resolve => idp.close(() => resolve()));
           for (const socket of hostedSockets) socket.destroy();
         } else if (liveBrokerUpdateRepro) stallBrokerHandshake = true;
-        else if (brokerUpdateRepro) cutBrokerPath();
-        else if (capRecord) writeFileSync(capRecord, "{", { mode: 0o600, flag: "wx" });
+        else if (brokerUpdateRepro) {
+          cutListener = new Promise<void>(resolve => brokerPath.close(() => resolve()));
+          cutBrokerPath();
+        } else if (capRecord) writeFileSync(capRecord, "{", { mode: 0o600, flag: "wx" });
       };
       let recordingRestart = process.argv.includes("--upgrade-repro") || process.argv.includes("--update-repro");
       const watchRecordedRestart = (owned: ChildProcess) => owned.once("exit", (code) => {
@@ -4171,6 +4176,10 @@ process.stdin.once('data', () => {
               assert.equal(output.split(`hosted Manager for ${ON} is not connected: 127.0.0.1 is not answering`).length, 2, output);
               brokerPathUp = true;
               hostedEdgeUp = true;
+              await cutListener;
+              const listener = wholeHostUpdateRepro ? idp : brokerPath;
+              const port = wholeHostUpdateRepro ? Number(new URL(idpOrigin).port) : brokerPathPort;
+              await new Promise<void>(resolve => listener.listen(port, "127.0.0.1", resolve));
               const deadline = Date.now() + 60_000;
               while (Date.now() < deadline && (await cachedDaemonStatus({ paths }))?.managers?.find(row => row.space === ON)?.state !== "answering") await sleep(250);
               const recovered = await cachedDaemonStatus({ paths });

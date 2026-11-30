@@ -927,7 +927,8 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     if (authorityTerminal) return refuse(l, reason, authorityStatus === 403
       ? `ask the space owner to grant your cli actor the supervise scope, then run \`cotal daemon setup --space ${space}\``
       : `run \`cotal daemon login --idp ${entry.userAuth.idp.url}\`, correct the reported cause, then run \`cotal daemon setup --space ${space}\``, l.startupFailure);
-    const connection = nativeCode === "space-unavailable" && await brokerUnavailable(entry.server, entry.tlsRequired === true) ? await describeLoss(space) : undefined;
+    const connection = nativeCode === "space-unavailable" && !ready && child.exitCode === 1 && child.signalCode === null &&
+      await brokerUnavailable(entry.server, entry.tlsRequired === true) ? await describeLoss(space) : undefined;
     if (closed || l.stopping || l.child) return l.view;
     l.view = { ...l.view, reason, connection, next: `read \`cotal daemon status --space ${space}\`; the daemon will retry` };
     schedule(l);
