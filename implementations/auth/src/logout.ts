@@ -1,10 +1,10 @@
 import { registry } from "@cotal-ai/core";
-import { CommandFailure, COTAL_CLOUD_IDP, loginRecoveryCommand, removeCatalogMeshes, type ConversationSignOut, type UnconfirmedConversation } from "@cotal-ai/workspace";
+import { CommandFailure, COTAL_CLOUD_IDP, loginRecoveryCommand, removeCatalogAccount, type ConversationSignOut, type KeptCatalogCredential, type UnconfirmedConversation } from "@cotal-ai/workspace";
 import { clearSharedServiceSessions } from "./service-sessions.js";
-import { conversationAccountKey, deleteIdpSession, deleteIdpSpaceCatalog, loadIdpSession, normalizeIdpUrl, revokeIdpSession, withIdpSessionLock } from "./login.js";
+import { conversationAccountKey, deleteIdpSession, deleteIdpSpaceCatalog, loadIdpSession, normalizeIdpUrl, revokeIdpSession, withIdpSessionLock, type IdpSession } from "./login.js";
 import { withConversationLogoutSession, withIdpSessionDir } from "./session-context.js";
 
-type ConversationCleanupResult = {
+export type ConversationCleanupResult = {
   unconfirmedConversations?: readonly UnconfirmedConversation[];
   conversationCheck?: "unavailable";
 };
@@ -13,7 +13,7 @@ export type SignOutIdpSessionResult =
   | { kind: "logout"; localLogin: "absent"; serverRevoked: null }
   | ({ kind: "logout"; serverRevoked: boolean; localLoginCleared: true; removedRegistrations: string[]; skippedServices: string[] } & ConversationCleanupResult);
 
-async function retireConversations(dir: string, idp: string, session: NonNullable<ReturnType<typeof loadIdpSession>>): Promise<ConversationCleanupResult> {
+export async function retireConversations(dir: string, idp: string, session: IdpSession): Promise<ConversationCleanupResult> {
   const hooks = registry.all<ConversationSignOut>("conversation-sign-out");
   const unconfirmedConversations: UnconfirmedConversation[] = [];
   let unavailable = hooks.length === 0;
@@ -57,10 +57,11 @@ export function conversationLogoutWarnings(result: ConversationCleanupResult): s
 }
 
 /** Revoke or locally forget one provider session and remove its discovered spaces. */
-export async function signOutIdpSession({ dir, idp, local }: {
+export async function signOutIdpSession({ dir, idp, local, onCredentialKept }: {
   dir: string;
   idp: string;
   local: boolean;
+  onCredentialKept?: (credential: KeptCatalogCredential) => void;
 }): Promise<SignOutIdpSessionResult> {
   let session: ReturnType<typeof loadIdpSession>;
   try { session = loadIdpSession(dir, idp); }
@@ -82,7 +83,11 @@ export async function signOutIdpSession({ dir, idp, local }: {
       if (current && current.token !== session!.token) return;
       deleteIdpSession(dir, idp);
       localCleared = true;
-      if (session!.sub) removed = removeCatalogMeshes(deleteIdpSpaceCatalog(dir, idp, session!.sub));
+      if (session!.sub) {
+        const cleanup = removeCatalogAccount(deleteIdpSpaceCatalog(dir, idp, session!.sub));
+        removed = cleanup.removed;
+        cleanup.credentialsKept.forEach(credential => onCredentialKept?.(credential));
+      }
     });
     localCleared = true;
   } catch {

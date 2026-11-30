@@ -143,6 +143,9 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
       // `--recreate-issued-stores` (2026-10): on a fresh broker start, back up the space's pre-0.111.0
       // issued-authority stores into a new directory, delete them and create them again.
       "recreate-issued-stores:string",
+      // `--serve` (2026-11): the delivery daemon also serves these endpoints (the artifacts plane),
+      // registered from the signer holder and recorded so every relaunch keeps them.
+      "serve:string",
       "store-dir:string", "tls-cert:string", "tls-key:string", "user-auth:boolean",
     ],
     positionals: false,
@@ -307,7 +310,7 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
     positionals: true,
   },
   login: { flags: ["client-id:string", "cloud:boolean", "idp:string", "migrate-from:string", "no-browser:boolean", "plain:boolean"], positionals: true },
-  logout: { flags: ["idp:string", "json:boolean:j", "local:boolean", "plain:boolean"], positionals: false },
+  logout: { flags: ["idp:string", "json:boolean:j", "local:boolean", "plain:boolean", "stop-agents:boolean"], positionals: false },
   // Account metadata, actor grants (the actor ledger's flags), credential mint (`--endpoint` mints an
   // endpoint caller), signer export and `retire --yes`, which refuses until its native path exists.
   // `--full` (2026-10): a grant takes the wide ACL defaults only when asked; without it the grant
@@ -357,16 +360,17 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
     // has carried a `tls:boolean` in this same inventory all along: the CLIENT half of TLS shipped
     // long ago and the SERVER half did not, which is this whole feature in one line.
     // `--root` (2026-10): name the workspace root instead of inheriting it from the cwd walk.
+    // `--serve` (2026-11): also serve the named endpoints (the artifacts plane); not given means none.
     flags: [
       "creds:string", "dev-mint:boolean", "durable:string", "json:boolean:j", "limit:string",
-      "root:string", "server:string", "shard:string", "shards:string", "space:string", "spaces:string", "tls:boolean",
+      "root:string", "serve:string", "server:string", "shard:string", "shards:string", "space:string", "spaces:string", "tls:boolean",
     ],
     positionals: true,
   },
   "__daemon-deliver": {
     flags: [
       "creds:string", "dev-mint:boolean", "durable:string", "json:boolean:j", "limit:string",
-      "root:string", "server:string", "shard:string", "shards:string", "space:string", "spaces:string", "tls:boolean",
+      "root:string", "serve:string", "server:string", "shard:string", "shards:string", "space:string", "spaces:string", "tls:boolean",
     ],
     positionals: true,
   },
@@ -431,7 +435,7 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
     positionals: false,
   },
   "__service-delivery": {
-    flags: ["creds:string", "ready-file:string", "root:string", "server:string", "service-instance:string", "service-request:string", "space:string", "tls:boolean"],
+    flags: ["creds:string", "ready-file:string", "root:string", "serve:string", "server:string", "service-instance:string", "service-request:string", "space:string", "tls:boolean"],
     positionals: false,
   },
   "__service-exec-endpoint": {

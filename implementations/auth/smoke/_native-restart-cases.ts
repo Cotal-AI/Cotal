@@ -122,6 +122,22 @@ async function observeRenewal(o: Observation, native: Native, signal: Shutdown, 
   const whileAway = childRenewals.refused ?? "issued";
   const second = await o.gateway([session], o.deviceHome, native,
     process.env.NATIVE_RESTART_COMPARISON_CLI ? [process.env.NATIVE_RESTART_COMPARISON_CLI] : sweep?.argv ?? cli);
+  if (fixed && replacement) {
+    const probes = counts.resumeProbes, requests = authority.requests.size;
+    authority.availability.resumeReply = { status: 503 };
+    try {
+      const failedResume = await second.call("cotal_connect", { name, space });
+      assert(failedResume.error && failedResume.text.includes("HTTP 503"), failedResume.text);
+      assert.equal(counts.resumeProbes, probes + 1);
+      assert.equal(authority.requests.size, requests);
+      assert.equal(counts.deletes, deletesOnExit);
+      assert.equal(o.record(session)?.requestId, asked.requestId);
+      assert(await o.granted(granted.actor));
+      const before = childRenewals.issued;
+      await child.until(() => childRenewals.issued > before && !!child.status()?.connected && !childRenewals.refused,
+        "the child did not renew during the resume exchange outage");
+    } finally { delete authority.availability.resumeReply; }
+  }
   const probes = counts.resumeProbes;
   const reply = await second.call("cotal_connect", replacement ? { name, space, channels, capabilities: permissions.capabilities } : req);
   const id = connectionId(reply);

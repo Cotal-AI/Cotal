@@ -130,7 +130,8 @@ must answer as the issuer it pins. An open broker answers for any name, so an op
 be one the broker serves, as its streams show. A name it does not serve is refused with
 `TARGET_NOT_FOUND`, exit 2, naming the spaces it does serve. When run in a terminal, it shows what
 it will trust and asks before writing a registration. `--yes` skips that question, but not the
-confirmation of fetched pins. It never changes the selection.
+confirmation of fetched pins. It never changes the selection. Registration does not install or
+repair connectors.
 
 A refusal writes nothing and carries its code: `USAGE_INVALID` or `SCHEMA_INVALID` (exit 1) for
 input, and `CONFLICT`, `TARGET_UNAVAILABLE`, `TARGET_NOT_FOUND`, `DEPENDENCY_UNAVAILABLE`,
@@ -510,8 +511,9 @@ deleted under its running stack and name `cotal down --yes`, then `cotal up`. Th
 the broker answers that the chat stream is not found. A broker that answers no JetStream request
 has not lost its streams: nats-server stops JetStream after a store write it could not make and
 keeps the streams in its store. `send` and the other commands that read the space first then refuse
-`DEPENDENCY_UNAVAILABLE`, naming the write failure the broker's log records and its repair, and a
-broker restart brings the history back. To drop
+`DEPENDENCY_UNAVAILABLE`, naming the write failure the broker's log records and its repair. After
+repair, restarting the broker brings the history back. If the stack was started without a Manager,
+the suggested restart keeps `--no-manager`. To drop
 the space instead, run `cotal down --yes` in its root, then `space forget`. On a legacy root, run
 `cotal down`, then `cotal up` to start it again with empty streams.
 
@@ -1011,8 +1013,15 @@ An IdP may advertise a same-origin space catalog during login. Cotal reads the c
 adds every valid registration without a separate `meshes add`. A snapshot younger than five seconds
 is used without a request. After that, commands that resolve a mesh target conditionally refresh the
 saved catalogs. An operation targeting a discovered space refreshes only that space's account and
-refuses if that account fails. Operations targeting local or manually registered meshes refresh every
-account and continue. They warn once when an account's catalog starts failing and stay quiet while
+refuses if that account fails. With `--server` alone, preparation follows the broker's resolved
+registration rather than the saved default space. An explicitly rejected cached session reports `AUTH_REQUIRED` and
+asks you to sign in again. Other refresh failures report `DEPENDENCY_UNAVAILABLE` and point to
+`cotal sync --idp <url>` for the affected account. Retry the original operation after refresh succeeds.
+When a refresh removes the saved default space, Cotal clears the selection. An operation relying on
+that selection refuses with `TARGET_NOT_FOUND`. An operation that uses `--space` as its only target
+option can still use a different registered space that was not removed. It reports that the default
+was cleared.
+Operations targeting local or manually registered meshes refresh every account and continue. They warn once when an account's catalog starts failing and stay quiet while
 it keeps failing; the next failure after a successful refresh warns again. `cotal status` refreshes every account,
 never refuses on a refresh failure, and lists each account as `fresh`, `updated`, `not-modified`,
 `no-catalog`, or `failed` with its error. With no cached sign-in, catalog preparation reads without
@@ -1162,10 +1171,11 @@ the space named. A connector without an event plane is refused with both the spa
 named. A session whose own grant omits `events.<owner>.<actor>` is refused before joining and the
 message names a full-row `actor grant` repair. A running seat whose event plane stops keeps running
 and keeps its mesh connection on that space as on any other; the connector re-establishes the plane
-itself and reports every failure with the delay before the next attempt. A seat the manager resumes
-from a preserved cut meets the same rules as a fresh
-spawn: a seat retained with `--no-events`, or on a connector without an event plane, is refused, and
-a resumed seat carries the requirement in its launch material.
+itself and reports the failure with the delay before the next attempt. For an unchanged halt, it
+logs the full cause once and summarizes repeated retries at most once a minute. A seat the
+manager resumes from a preserved cut meets the same rules as a fresh spawn: a seat retained with
+`--no-events`, or on a connector without an event plane, is refused, and a resumed seat carries
+the requirement in its launch material.
 
 `join`, one-shot sends and passive protocol views host no native harness turns. They publish no
 AG-UI runs, regardless of who drives their input. Required events do not turn terminal messages

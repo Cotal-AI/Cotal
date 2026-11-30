@@ -198,7 +198,10 @@ A managed Pi seat publishes AG-UI runs, assistant text as Pi streams it, and too
 boundaries to `events.<owner>.<actor>`. Each tool call's arguments and its result text publish by
 default on the separate `cotal.<space>.evp.<owner>.<actor>` payload rail, and the channel carries a
 `cotal.toolResult` marker for each finished call with its error flag. A result whose content holds
-anything other than text, such as an image, publishes the whole content array as JSON. Pass
+anything other than text, such as an image, publishes the whole content array as JSON. The
+arguments of `bash`, `read`, `write`, `edit`, `grep`, `find` and `ls` also carry a `cotal.view`:
+the call's kind, a one-line title, the file it touches and, for an edit or a write, its diff
+([SPEC 13.19](../SPEC.md#1319-private-tool-results)). Tools an extension adds carry none. Pass
 `--no-event-payloads` to withhold payloads while keeping tool activity. See the
 [payload rules](claude-connector-reference.mdx#event-plane) for admission, cut markers and limits.
 The thread id is Pi's native session id. Pi's native session JSONL is the durable source, read
@@ -246,6 +249,16 @@ The desk is the one path. When it cannot take the prompt, because the agent endp
 serve it, it is full, or the prompt closes unanswered, the call is blocked with a reason that
 names the cause, and Pi's log records it. Stopping the turn withdraws the prompt and blocks the
 call. Pi's own UI is never asked.
+
+The owner reads and changes the gate as the session setting `ask-before-tools` with the `agent`
+endpoint's `options` and `set-option`. It is a boolean that applies `now`: the next tool call reads
+it, and a call already waiting keeps its prompt. Turning it on is allowed whenever the seat serves its
+prompt desk. Turning it off lets Pi run tools without asking, so it is allowed only when the launch's
+`fixedOptions` lists `false` for `ask-before-tools`, or when the seat was launched without
+`askPermissions` and the owner turned asking on since. Otherwise the setting is `locked` and a write
+is refused as `failed-precondition`, as it is on a seat launched under a role's `modelPolicy`. No
+other path reaches the gate: it is this connector's code, and no Pi command or terminal changes it.
+A launch whose `fixedOptions` does not allow its own `askPermissions` value is refused.
 
 ## Launch restrictions
 

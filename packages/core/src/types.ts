@@ -59,7 +59,7 @@ export interface AgentCard {
  */
 export type PresenceStatus = "idle" | "waiting" | "working" | "asleep" | "offline";
 
-/** Closed, provider-neutral categories a connector may relay from its harness's native signal. */
+/** Closed, provider-neutral categories for a reported presence condition. */
 export type PresenceConditionCode =
   | "rate_limit"
   | "overloaded"
@@ -75,12 +75,12 @@ export type PresenceConditionCode =
   | "input"
   | "failed";
 
-/** A condition the harness reported. Connectors relay it and never infer one from absence. */
+/** A condition reported by the harness or the seat's own exchange. Never inferred from absence. */
 export interface PresenceCondition {
   code: PresenceConditionCode;
   /** The harness's native value, preserved verbatim. */
   source?: string;
-  /** Free-text detail reported by the harness. */
+  /** Free-text detail describing the reported condition. */
   message?: string;
   /** Epoch ms when this condition began. */
   since?: number;
@@ -168,6 +168,14 @@ export interface Presence {
    *  required flags, under the same gate as `prompts`. It follows what the connector runs at the
    *  moment, so it can change within a lifecycle. Advisory: it carries no authority. */
   agentEndpoint?: PresenceAgentEndpoint;
+  /** What this process's read-back store holds (SPEC §6, §13.22): the items still waiting and a
+   *  counter that moves on every change `sent` would show. Present under the same gate as `prompts`,
+   *  and only while the process serves `sent`. Advisory: it carries no item and no authority. */
+  sent?: PresenceSent;
+  /** The agent's settings counter (SPEC §6, §13.22): it moves on every change `options` would show, so a
+   *  reader reads again. Present under the same gate as `prompts`, and only while the process serves
+   *  `options`. Advisory: it carries no setting and no authority. */
+  options?: PresenceOptions;
   /** Epoch ms of the last heartbeat. */
   ts: number;
 }
@@ -182,15 +190,35 @@ export interface PresencePrompts {
 
 /** Which `agent` endpoint commands a process serves now. `interrupt` stops its turn, `turn` starts one
  *  on its owner's words, `images` takes images with such a turn, `usage` reports the harness's
- *  context and cost, and `setModel` switches the model the harness runs. False means that call
- *  answers `unimplemented`, or `supported: false` for `usage`. A process older than `set-model`
- *  omits `setModel`, which reads as false. */
+ *  context and cost, `setModel` switches the model the harness runs, `sent` reads back what the
+ *  owner sent it, `steer` hands the owner's words to the turn it is running, `options` reads the
+ *  harness's settings and `setOption` changes one. False means that
+ *  call answers `unimplemented`, or `supported: false` for `usage`.
+ *  A process older than a flag omits it, which reads as false. */
 export interface PresenceAgentEndpoint {
   interrupt: boolean;
   turn: boolean;
   images: boolean;
   usage: boolean;
   setModel?: boolean;
+  sent?: boolean;
+  steer?: boolean;
+  options?: boolean;
+  setOption?: boolean;
+}
+
+/** The settings counter: it moves on every change `options` would show, and restarts with the
+ *  runtime, so it means something only together with `runtime.id`. */
+export interface PresenceOptions {
+  seq: number;
+}
+
+/** How many items a process's read-back store holds `queued`, the launch's first command included,
+ *  and the store's `seq`, which moves on every change `sent` would show. The counter restarts with the
+ *  store, so it means something only together with `runtime.id`. */
+export interface PresenceSent {
+  waiting: number;
+  seq: number;
 }
 
 /**
@@ -392,6 +420,40 @@ export interface MembershipSnapshot {
    *  the feed has never been written (no daemon / pre-feature space → the graph degrades to traffic-only). */
   asOf?: number;
   members: MembershipEntry[];
+}
+
+/** What a tool call does, as a client groups it: ACP's tool kinds (SPEC 13.19). */
+export type ToolViewKind = "read" | "edit" | "delete" | "move" | "search" | "execute" | "think" | "fetch" | "switch_mode" | "other";
+
+/** A file a tool call reads or changes, with the line it starts at when the call names one. */
+export interface ToolViewLocation {
+  /** At most 4096 code points, never empty. */
+  path: string;
+  /** 1-based. */
+  line?: number;
+}
+
+/** One file edit a tool call makes, as the call's own arguments state it. `oldText` is null for a
+ *  file the call writes whole, and `newText` is empty for one it deletes. */
+export interface ToolViewDiff {
+  /** At most 4096 code points, never empty. */
+  path: string;
+  oldText: string | null;
+  newText: string;
+}
+
+/**
+ * How one tool call reads to a person (SPEC 13.19): `cotal.view` on that call's `TOOL_CALL_ARGS`
+ * event on the payload rail. A connector builds it from the call's own arguments only. Closed: no
+ * other key is allowed at any level. A title is at most 256 code points, a view names at most 64
+ * locations and carries at most 64 diffs, and the whole view is at most 1 MiB as JSON.
+ */
+export interface ToolView {
+  kind: ToolViewKind;
+  /** One line for the call, never empty. */
+  title: string;
+  locations?: ToolViewLocation[];
+  diffs?: ToolViewDiff[];
 }
 
 /** Reverse-DNS extension part kind, e.g. `com.acme.snapshot`.

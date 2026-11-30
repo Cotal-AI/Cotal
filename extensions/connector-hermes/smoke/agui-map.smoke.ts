@@ -222,6 +222,24 @@ check("the emitter publishes the split call and result without refusing", pumpEr
 check("the arguments and the result ride the payload rail", rail.includes("TOOL_CALL_ARGS") && rail.includes("echo hi") && rail.includes("TOOL_CALL_RESULT"), rail.slice(0, 300));
 check("the channel carries the call by name and the marker, never its arguments or result", pub.includes("TOOL_CALL_START") && pub.includes("cotal.toolResult") && !pub.includes("TOOL_CALL_ARGS") && !pub.includes("TOOL_CALL_RESULT"), pub.slice(0, 300));
 check("the channel carries the run and the text", pub.includes("RUN_STARTED") && pub.includes("RUN_FINISHED") && pub.includes("It printed hi."));
+check("the terminal call's view rides the payload rail and never the channel", rail.includes('"view":{"kind":"execute","title":"echo hi"}') && !pub.includes('"view"'), rail.slice(0, 400));
+
+// Tool views from each call's own arguments.
+const viewed = mapAll([
+  rec("start", { key: "v" }),
+  rec("assistant", { calls: [
+    { id: "v1", name: "patch", arguments: JSON.stringify({ path: "/w/a.py", old_string: "x = 1", new_string: "x = 2" }) },
+    { id: "v2", name: "patch", arguments: JSON.stringify({ mode: "patch", patch: "*** Begin Patch\n*** Delete File: old.py\n*** End Patch" }) },
+    { id: "v3", name: "todo", arguments: JSON.stringify({ todos: [{ id: 1, content: "x" }], merge: true }) },
+    { id: "v4", name: "terminal", arguments: "not json" },
+  ] }),
+]);
+const hermesView = (id: string) => (viewed.events.find((e) => e.type === "TOOL_CALL_ARGS" && e.toolCallId === id)?.cotal as { view?: unknown } | undefined)?.view;
+check("a span patch carries its diff, and an envelope patch one diff per file",
+  JSON.stringify(hermesView("v1")) === JSON.stringify({ kind: "edit", title: "Edit /w/a.py", locations: [{ path: "/w/a.py" }], diffs: [{ path: "/w/a.py", oldText: "x = 1", newText: "x = 2" }] }) &&
+    JSON.stringify(hermesView("v2")) === JSON.stringify({ kind: "edit", title: "Edit old.py", locations: [{ path: "old.py" }], diffs: [{ path: "old.py", oldText: "", newText: "" }] }),
+  [hermesView("v1"), hermesView("v2")]);
+check("todo carries no view, nor do arguments that are not a JSON object", hermesView("v3") === undefined && hermesView("v4") === undefined, [hermesView("v3"), hermesView("v4")]);
 
 console.log(`hermes agui-map: ${pass} passed, ${fail} failed`);
 if (fail > 0) process.exit(1);

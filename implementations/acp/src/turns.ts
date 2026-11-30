@@ -6,9 +6,9 @@
  * and images queued on the seat's command lane; otherwise it is typed into the seat through its
  * manager's `input`, which takes text only. A path that fails is reported, never retried another way.
  */
-import { AGENT_CMD_COMMAND_CANCEL, AGENT_CMD_COMMAND_STATE, AGENT_CMD_TURN, AGENT_CMD_USAGE, AGENT_TURN_IMAGE_TYPES, type CommandState, type TurnImage, type UsageOutput } from "@cotal-ai/core";
+import { AGENT_CMD_COMMAND_CANCEL, AGENT_CMD_COMMAND_STATE, AGENT_CMD_SENT_ITEM, AGENT_CMD_TURN, AGENT_CMD_USAGE, AGENT_TURN_IMAGE_TYPES, sentItemDefect, type CommandState, type SentItemOutput, type TurnImage, type UsageOutput } from "@cotal-ai/core";
 import { RequestError, type ContentBlock, type SessionUpdate } from "@agentclientprotocol/sdk";
-import { AgentCallFailed, type Mesh, type SeatCondition, type SeatRef } from "./mesh.js";
+import { AgentCallFailed, type Mesh, type SeatCondition, type SeatRef } from "@cotal-ai/workspace/owner-session";
 
 const POLL_MS = 250;
 
@@ -50,6 +50,40 @@ export async function awaitTaken(m: Mesh, seat: SeatRef, id: string, label: stri
     if (state.kind === "cancelled") throw new Error(`${label} was cancelled before ${seat.name} started it`);
     since = sent;
     await pause(POLL_MS, cancelled ? undefined : signal);
+  }
+}
+
+/** How long after a command started the bridge looks for its answer on `sent-item`. A connector may
+ *  report the answer once the harness gave it, after the command reads `started`. */
+export const ANSWER_MS = 3_000;
+
+/**
+ * What a seat command answered, as the seat keeps it for its owner on `sent-item` (SPEC 13.22): its
+ * `output`, with a line saying how much of it is shown when the seat cut it. Undefined when the seat
+ * keeps no read-back copy (`sent` false), the command answered nothing within {@link ANSWER_MS}, or
+ * the read failed (`log` hears why). It never reads the event channel, which every reader of the
+ * seat sees.
+ */
+export async function commandAnswer(m: Mesh, seat: SeatRef, id: string, log: (line: string) => void, waitMs = ANSWER_MS): Promise<string | undefined> {
+  if (m.served(seat)?.sent !== true) return undefined;
+  for (const end = Date.now() + waitMs; ; await pause(POLL_MS)) {
+    let out: SentItemOutput;
+    try {
+      out = (await m.agentCall(seat, AGENT_CMD_SENT_ITEM, { id })) as SentItemOutput;
+    } catch (e) {
+      log(`${seat.name}: the answer of command ${id} not read: ${(e as Error).message}`);
+      return undefined;
+    }
+    const defect = sentItemDefect(out, id);
+    if (defect) {
+      log(`${seat.name}: the answer of command ${id} not used: ${defect}`);
+      return undefined;
+    }
+    if (out.output !== undefined && out.output !== "") {
+      const cut = out.cut?.output;
+      return cut ? `${out.output}\n\n(${seat.name} answered ${cut.of} bytes; ${cut.kept} are shown.)` : out.output;
+    }
+    if (Date.now() >= end) return undefined;
   }
 }
 

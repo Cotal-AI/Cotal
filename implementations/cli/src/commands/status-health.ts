@@ -52,6 +52,7 @@ import {
   terminalWidth,
   wrapWords,
   workspaceErrorParts,
+  targetErrorCode,
   type ErrorCode,
   type LocalProcessContext,
   type MeshTarget,
@@ -63,7 +64,7 @@ import { deliveryResponderFromLease, RESPONDER_UNBOUND_CONSEQUENCE } from "../li
 import { type StoreWriteObservation } from "../lib/broker-store-health.js";
 import { pidfileState } from "./down.js";
 import { displayRemedy } from "../lib/self-exec.js";
-import { recordTelemetryFailure } from "../telemetry.js";
+import { recordTelemetryError, recordTelemetryFailure } from "../telemetry.js";
 import { c } from "../ui.js";
 import { cliControl } from "../lib/control.js";
 import { instanceProjection, serviceInstances } from "../lib/service-instances.js";
@@ -656,7 +657,10 @@ async function brokerHealth(target: MeshTarget, store: StoreWriteObservation | u
       : store?.state === "full" ? `store full: ${store.used} bytes exceeds ${store.cap} bytes at ${store.path}` : undefined;
     if (target.mode !== "user") {
       const preflight = await preflightTarget(target);
-      if (!preflight.ok) return { name: "broker", verdict: "not-serving", facts: [`registered ${address}`, workspaceErrorParts({ kind: "preflight", failure: preflight.kind, target, pruned: false, ...(preflight.pid === undefined ? {} : { pid: preflight.pid }) }).message] };
+      if (!preflight.ok) {
+        if (preflight.kind === "broker-stopped") recordTelemetryError("the broker process was suspended during the component health check");
+        return { name: "broker", verdict: "not-serving", facts: [`registered ${address}`, workspaceErrorParts({ kind: "preflight", failure: preflight.kind, target, pruned: false, ...(preflight.pid === undefined ? {} : { pid: preflight.pid }) }).message] };
+      }
       return { name: "broker", verdict: storeFailure ? "not-serving" : "serving", facts: [`registered ${address}`, "reachable", ...(storeFailure ? [storeFailure] : [])] };
     }
     const reachable = await isReachable(target.server, target.tlsRequired ? { tls: true } : {});
@@ -719,7 +723,12 @@ export async function printComponentHealth(selected: Selected, store: StoreWrite
       const verdict = e.code === "not-started" ? "absent" : "refused";
       const { message, remedy } = workspaceErrorParts({ kind: "target", error: e });
       const step = verdict === "absent" ? selectedHint : remedy === undefined ? undefined : displayRemedy(remedy);
-      return printComponents([{ name: "target", verdict, facts: [e.code, starting ?? (report.channelSeedBlocksRestart || step === undefined || step === message ? message : `${message} - ${step}`)] }]);
+      const diagnostic = e.code === "unknown-space" ? "the component status target is not registered"
+        : e.code === "no-meshes" ? "no mesh was selected for component status"
+        : e.code === "not-started" ? "the component status target is not available"
+        : undefined;
+      if (diagnostic !== undefined) recordTelemetryError(diagnostic);
+      return printComponents([{ name: "target", verdict, facts: [e.code, starting ?? (report.channelSeedBlocksRestart || step === undefined || step === message ? message : `${message} - ${step}`)] }], diagnostic === undefined ? undefined : targetErrorCode(e.code));
     }
     if (e instanceof UnregisteredRoot)
       return printComponents([{ name: "target", verdict: "refused", facts: ["unregistered-root", `no space is registered or prepared here for ${e.root}`] }]);

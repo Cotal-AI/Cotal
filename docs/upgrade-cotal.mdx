@@ -146,8 +146,10 @@ run in a worker, so a restarted retained daemon still matches its recorded nativ
 A standalone Manager can keep its
 loaded generation without stopping seats, including when the machine daemon is running.
 Plain `cotal update` retains that generation while reconciling the installed connectors.
-New launches still enforce extension generation
-compatibility. On Linux, an already-current installed package closure reports the same retained
+Core goal reconciliation and admission-store creation use code loaded with the process.
+For new launches, the Manager loads installed connectors and runtimes on demand from the selected
+extension manifest. It checks generation pins only for first-party extensions.
+On Linux, an already-current installed package closure reports the same retained
 standalone Manager generation without asking you to stop it.
 Restarting the machine daemon still requires its existing hosted-seat admission
 and consent checks.
@@ -356,8 +358,17 @@ finishes a pending extension reconciliation even when the CLI is already at the 
 It checks running-manager continuity before installation repair.
 On Linux, a supervisor in another user's installation or an isolated container does not add local
 custody. A supervisor that resolves to this installation still counts, including one launched
-through sudo. If attribution remains uncertain, update refuses with the process ID, numeric user
-ID and stop command before contacting an unselected remote Manager.
+through sudo. After an npm prefix is renamed within its parent directory, update can identify it
+from the supervisor's live native PTY mapping and the prefix directory's identity. It checks
+custody for a supervisor from the installation being updated, whether it loaded the installed
+package or a retained generation. A supervisor from a separate installation does not count.
+If update cannot read custody from a supervisor identified only by its native mapping, it
+preserves the loaded connector files and asks you to check the Manager's connection. This applies
+to unpinned updates, including `cotal update --self`. Update waits up to 10 seconds per Manager
+in each update process for the Manager to describe its endpoint. An explicit `--on` still
+requires a custody reply.
+If attribution remains uncertain, update refuses with the process ID, numeric user ID and stop
+command before contacting an unselected remote Manager.
 From 0.167.1, an update run inside another account's controller project leaves that project's
 records and processes untouched and reports that continuity was not checked. It does not borrow
 the account's credentials or reconcile its configuration. Explicit space, server, credential and
@@ -575,6 +586,13 @@ Cleanup is silent, and a later self-update can retry a skipped copy if the write
 If a recorded npm install child is still running, `cotal update --self` skips preliminary
 cleanup and can wait for the child to finish. Run the command again only if it stops and asks
 you to retry.
+
+On Linux and macOS, a successful `cotal update --self` also removes the temporary extension
+dependency check when its records identify this installation and confirm both the updater and
+its npm worker have stopped. A retry leaves checks still in use alone. A
+`cotal-update-*/cotal-closure-check-*` project without records (left by an older release, or by an
+updater killed before npm was permitted to start) and its `cotal-update-*` scratch folder are never
+removed automatically and can be removed by hand.
 
 If an interrupted self-update already selected its target, `cotal update --self` verifies that
 installation and finishes reconciliation before looking for another release. The built-in connectors

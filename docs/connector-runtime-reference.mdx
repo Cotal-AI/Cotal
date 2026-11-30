@@ -70,6 +70,14 @@ A failed post-connect bind closes its partial transport before another attempt b
 Unacknowledged durable messages remain eligible for redelivery after the endpoint rebinds.
 `cotal_reconnect` requests this recovery manually.
 
+`CotalEndpoint.reconnect()` stops admitting work on the old connection immediately. It disables
+redial and allows up to five seconds for replies to control, delivery, delivery-admin, anycast take,
+liveness, and service requests already sent by the endpoint. It does not resend requests or extend
+their deadlines. Stop or socket loss ends the reply wait.
+
+Discovery and listing, low-level endpoint calls, casts and gathers, JetStream publishes and pulls,
+and the session rail do not get a reply grace period. Credential renewal uses its own reconnect path.
+
 A websocket connection can die without a reset, for example while a laptop sleeps. When the
 native ping check then finds the connection stale, the client closes the socket and waits at most
 5 seconds for the server to answer the closing handshake. After that it treats the socket as closed
@@ -106,6 +114,7 @@ When no reply is selected or bound, a scoped `contextId` takes precedence over t
 
 `MeshAgent.withCorrelation` supplies correlation for one host call.
 For implicit reply selection, a scope with `replyTo` uses that message if it came from the peer.
+A DM to another peer does not copy the bound waiting message's reply or conversation ID.
 A scope with only `contextId` suppresses implicit replies to other peers.
 For its peer, the runtime uses the same waiting-message selection described above, without requiring the scope's own `contextId` to match.
 A connector serving several host sessions, such as Hermes, can assign each question its own ID.
@@ -280,7 +289,7 @@ In this release [OpenCode](opencode-connector-reference.mdx) 1.x and 2.x, [pi](p
 Pi's also takes `turn` with images and answers `usage`, on every Pi version, and so does Claude Code's while its mod runs, with images only in a session Cotal launched.
 [Hermes](hermes-connector-reference.mdx#agent-commands) has one that runs the gateway's slash commands and skill commands, and takes `turn` with images, `interrupt` and `usage`.
 Jcode's, Codex's and OpenCode's also take `turn` with images and answer `usage`.
-Codex's, OpenCode's, Jcode's, pi's from 0.84.3 and Claude Code's while its mod runs also switch the model. Hermes's does not.
+Codex's, OpenCode's, Jcode's, pi's from 0.84.3 and Claude Code's while its mod runs also switch the model, and so does Hermes's on a managed profile.
 
 The agent's presence carries `agentEndpoint: { interrupt, turn, images, usage, setModel }` while it serves the endpoint, so a caller can pick its path before it sends anything.
 `MeshAgent` derives it from the dispatcher, and a connector declares nothing:

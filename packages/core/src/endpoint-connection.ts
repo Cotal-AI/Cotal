@@ -15,6 +15,7 @@ import { requireBrokerFloor } from "./broker-floor.js";
 import { openChannelRegistry } from "./channels.js";
 import { drainAndClose } from "./connection-cleanup.js";
 import { withDeadline } from "./deadline.js";
+import { watchCleanupScope } from "./endpoint-reply-waits.js";
 import { bearerExpiryMs, bearerRenewalDeadlineMs, RepeatedRefusal, dialerFor, authOpts, describeStatusError, expiryAwareErrorEvent, isAuthRejection, kvWatchConsumer } from "./endpoint-dial.js";
 import type { TransportState } from "./endpoint-options.js";
 import { credsRenewalDelayMs, credsClaims } from "./identity.js";
@@ -381,11 +382,13 @@ export class EndpointConnection {
 
   /** Subscribe one {@link tap} on the current connection; with none, the next bind subscribes it. */
   private bindTap(tap: (typeof this.taps)[number]): void {
-    if (!this.conn.nc) return;
-    const sub = this.conn.nc.subscribe(tap.subject);
+    const nc = this.conn.nc;
+    if (!nc) return;
+    const sub = nc.subscribe(tap.subject);
     this.delivery.subs.push(sub);
     void (async () => {
       for await (const m of sub) {
+        if (this.conn.nc !== nc) break;
         if (hasStoredOrigin(m.headers)) continue;
         let decoded: CotalMessage | undefined;
         try {
@@ -658,7 +661,8 @@ export class EndpointConnection {
    *  exclude. Any other subject, and a delete whose claims are unknown, is sent. */
   private ungrantedOwnWatchDelete(subject: string): boolean {
     if (!this.isOwnWatchDelete(subject)) return false;
-    const permission = this.conn.watchDeletePermissions.get(this.conn.nc!)?.();
+    const nc = this.conn.nc ?? this.conn.retiringConnection?.nc;
+    const permission = nc && this.conn.watchDeletePermissions.get(nc)?.();
     return Boolean(permission && !issuedPermitsSubject(permission, subject));
   }
 
@@ -667,10 +671,10 @@ export class EndpointConnection {
    *  that closed on its own cannot carry the delete, so that consumer is left to the threshold. A
    *  failed delete is a warning: the broker still reaps the consumer, and a rejected {@link stop}
    *  would read as unproved consumer custody. */
-  retireKvWatch(iter: Awaited<ReturnType<KV["watch"]>>): void {
+  retireKvWatch(iter: Awaited<ReturnType<KV["watch"]>>, nc = this.conn.nc ?? this.conn.retiringConnection?.nc): void {
     try { iter.stop(); } catch { /* already closed with its connection */ }
-    if (!this.conn.nc || this.conn.nc.isClosed()) return;
-    const deleting = this.deps.deleteOwnConsumer(kvWatchConsumer(iter)).catch((e: Error) => this.emitRecoverable(
+    if (!nc || nc.isClosed()) return;
+    const deleting = watchCleanupScope.run(nc, () => this.deps.deleteOwnConsumer(kvWatchConsumer(iter))).catch((e: Error) => this.emitRecoverable(
       new Error(`a retired KV watch consumer was not deleted (${e.message}); the broker reaps it at its inactive threshold`),
     ));
     this.kvWatchDeletes.add(deleting);
@@ -694,13 +698,19 @@ export class EndpointConnection {
     if (this.lifecycle.stopped) return Promise.resolve(undefined);
     const epoch = this.lifecycle.presenceEpoch;
     const binding = (async () => {
-      const permission = this.conn.nc && this.conn.watchDeletePermissions.get(this.conn.nc);
+      const nc = this.conn.nc;
+      const permission = nc && this.conn.watchDeletePermissions.get(nc);
       const iter = await kv.watch();
-      const info = await kvWatchConsumer(iter).info(true);
+      const consumer = kvWatchConsumer(iter);
+      if (permission) this.conn.watchDeletePermissions.set(consumer, permission);
+      if (epoch !== this.lifecycle.presenceEpoch || this.lifecycle.stopped) {
+        this.retireKvWatch(iter, nc);
+        return undefined;
+      }
+      const info = await consumer.info(true);
       this.recordOwnWatchConsumer(info);
-      if (permission) this.conn.watchDeletePermissions.set(kvWatchConsumer(iter), permission);
       if (epoch === this.lifecycle.presenceEpoch && !this.lifecycle.stopped) return { iter, info };
-      this.retireKvWatch(iter);
+      this.retireKvWatch(iter, nc);
       return undefined;
     })();
     const settled = () => { this.kvWatchBinds.delete(binding); };
@@ -709,9 +719,8 @@ export class EndpointConnection {
     return binding;
   }
 
-  /** Tear down everything {@link connectAndBind} (re)creates, so a rebind can't leak a
-   *  second heartbeat, double-pump a consumer, or keep stale roster ghosts. Caller-owned
-   *  subs (tap/serve) are left alone — they aren't rebuilt here. */
+  /** Disarm connection timers, consumers and watches. A connection kept for replies also
+   *  disarms its serve and tap subscriptions before waiting. */
   clearConnectionScoped(): void {
     if (this.cred.authExpiryReconnectTimer) {
       clearTimeout(this.cred.authExpiryReconnectTimer);
@@ -744,6 +753,14 @@ export class EndpointConnection {
         sub.unsubscribe();
       } catch {
         /* already closed with the connection */
+      }
+    }
+    if (this.conn.retiringConnection) {
+      this.parts.anycastRail.dropAnycastRequests();
+      for (const sub of this.delivery.subs) sub.unsubscribe();
+      this.delivery.subs.length = 0;
+      for (const intent of this.delivery.principalServes.values()) {
+        void intent.binding?.handle.stop();
       }
     }
     this.delivery.chatSubs.clear();
@@ -876,6 +893,7 @@ export class EndpointConnection {
   async stopOnce(): Promise<void> {
     if (this.conn.nc) this.parts.credentials.disableLibraryReconnect(this.conn.nc);
     this.lifecycle.stopped = true;
+    this.conn.retiringConnection?.stop.abort();
     for (const follower of this.delivery.activeGoalFollowers) {
       follower.cancel();
     }

@@ -54,9 +54,10 @@ import {
   serveIssuanceGateKv,
   writeServiceStatus,
 } from "@cotal-ai/core";
-import { DELIVERY_PIDFILE, MANAGER_PIDFILE, WEB_PIDFILE, WEB_SERVICE_ADAPTER, WEB_SESSION_FILE, canonicalLocalProcessPath, defaultStartToken, deliveryCredsKey, processStopped, renewalRecordPath, setAdoptedCurrent, spaceKey, writeRenewalRecord } from "@cotal-ai/workspace";
+import { DELIVERY_PIDFILE, MANAGER_PIDFILE, WEB_PIDFILE, WEB_SERVICE_ADAPTER, WEB_SESSION_FILE, assertRecordIdentity, canonicalLocalProcessPath, defaultStartToken, deliveryCredsKey, processStopped, renewalRecordPath, setAdoptedCurrent, spaceKey, writeRenewalRecord } from "@cotal-ai/workspace";
 import { SMOKE_BROKER_TOKEN, assertSmokeSandboxDown, freePort, recordSmokeSandbox, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import type { StatusResult } from "../src/commands/status.js";
+import { readStackJournal } from "../src/lib/stack-journal.js";
 import { openTelemetryIntake } from "./_telemetry-intake.js";
 
 const WT = resolve(import.meta.dirname, "..", "..", "..");
@@ -210,8 +211,8 @@ function checkStoppedDirectoryRepair(cwd: string, space: string): void {
   } finally { chmodSync(control, mode); }
 }
 
-async function cliAsync(args: string[], childEnv = env): Promise<{ status: number | null; stdout: string; stderr: string }> {
-  const child = spawn(process.execPath, ["--import", TSX_LOADER, CLI, ...args], { cwd: root, env: childEnv, stdio: ["ignore", "pipe", "pipe"] });
+async function cliAsync(args: string[], childEnv = env, cwd = root): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  const child = spawn(process.execPath, ["--import", TSX_LOADER, CLI, ...args], { cwd, env: childEnv, stdio: ["ignore", "pipe", "pipe"] });
   let stdout = "";
   let stderr = "";
   child.stdout?.setEncoding("utf8");
@@ -221,10 +222,10 @@ async function cliAsync(args: string[], childEnv = env): Promise<{ status: numbe
   const status = await new Promise<number | null>((resolve, reject) => {
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
-      reject(new Error(`CLI timed out: ${args.join(" ")}`));
+      reject(new Error("CLI timed out"));
     }, 30_000);
     child.once("error", (error) => { clearTimeout(timer); reject(error); });
-    child.once("exit", (code) => { clearTimeout(timer); resolve(code); });
+    child.once("close", (code) => { clearTimeout(timer); resolve(code); });
   });
   return { status, stdout, stderr };
 }
@@ -258,11 +259,26 @@ async function stop(target: ChildProcess | undefined): Promise<void> {
 async function writeDeliveryHolder(): Promise<ChildProcess> {
   const script = join(WT, "implementations", "cli", "smoke", "component-health-delivery-holder.mjs");
   const child = spawn(process.execPath, [script, server, SPACE], { cwd: root, stdio: ["ignore", "pipe", "pipe"] });
+  teardownOnSignal(child);
   child.stderr?.on("data", (chunk) => process.stderr.write(`delivery fixture: ${chunk}`));
-  assert.ok(child.pid, "delivery holder received a pid");
-  writeFileSync(join(root, ".cotal", "delivery.pid"), String(child.pid));
-  await sleep(300);
-  return child;
+  try {
+    // The holder prints its PID after the broker acknowledges the not-ready lease.
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("delivery holder did not report its lease")), 60_000);
+      child.once("error", (error) => { clearTimeout(timer); reject(error); });
+      child.once("close", (code, signal) => {
+        clearTimeout(timer);
+        reject(new Error(`delivery holder exited before reporting its lease (${signal ?? code})`));
+      });
+      child.stdout.once("data", () => { clearTimeout(timer); resolve(); });
+    });
+    assert.ok(child.pid, "delivery holder received a pid");
+    writeFileSync(join(root, ".cotal", "delivery.pid"), String(child.pid));
+    return child;
+  } catch (error) {
+    await stop(child);
+    throw error;
+  }
 }
 
 const SERVED_INSTANCE = "s".repeat(26);
@@ -627,19 +643,31 @@ try {
     notStarted.status === 0 && /web\s+not-started · optional/.test(notStartedText) &&
       ["manager", "delivery", "broker"].every(name => new RegExp(`${name}\\s+serving`).test(notStartedText)), notStartedText);
   if (process.platform === "linux") {
-    const pid = Number(readFileSync(join(webRoot, ".cotal", "nats.pid"), "utf8"));
-    assert.ok(Number.isSafeInteger(pid) && pid > 0);
-    process.kill(pid, "SIGSTOP");
+    const broker = readStackJournal(webRoot)?.journal.members.find(row => row.role === "broker")?.process;
+    assert.ok(broker && assertRecordIdentity(broker).kind === "match", "the fixture broker has an owned process pin");
+    const { pid } = broker;
+    const intake = await openTelemetryIntake();
+    const childEnv = { ...env, DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url };
     try {
+      process.kill(pid, "SIGSTOP");
       for (let i = 0; i < 100 && !processStopped(pid); i++) await sleep(20);
       assert.ok(processStopped(pid), `broker ${pid} did not stop`);
-      const stopped = cliIn(webRoot, ["status", "--components", "--space", WEB_SPACE]);
+      const stopped = await cliAsync(["status", "--components", "--space", WEB_SPACE], childEnv, webRoot);
       const health = stopped.stdout.split("Component Health")[1] ?? "";
       check(`a suspended broker exits 3 and names PID ${pid}`,
         stopped.status === 3 && new RegExp(`broker\\s+not-serving[^\\n]*is served by process ${pid}, which is stopped`).test(health) &&
         stopped.stdout.includes(`broker process ${pid} is stopped`) && stopped.stdout.includes(`kill -CONT ${pid} `),
         `${stopped.stdout}${stopped.stderr}`);
-    } finally { process.kill(pid, "SIGCONT"); }
+      const events = intake.received.filter(row => row.event === "command" && row.command === "status"), [event] = events;
+      check("suspended broker telemetry keeps the verdict and omits local process details",
+        events.length === 1 && event?.exitCode === 3 && event.outcome === "refused" &&
+        event.errorMessage === "the broker process was suspended during the component health check" && event.errorStack === null &&
+        !JSON.stringify(events).includes(WEB_SPACE) && !JSON.stringify(events).includes(webRoot),
+        { events: events.length, outcome: event?.outcome, code: event?.errorCode });
+    } finally {
+      if (assertRecordIdentity(broker).kind === "match") process.kill(pid, "SIGCONT");
+      intake.server.close();
+    }
     const resumed = cliIn(webRoot, ["status", "--components", "--space", WEB_SPACE]);
     check("resuming that broker restores serving health", resumed.status === 0 && /broker\s+serving/.test(resumed.stdout), `${resumed.stdout}${resumed.stderr}`);
   }

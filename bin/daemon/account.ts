@@ -1,9 +1,12 @@
+import { existsSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import type { ComputerVitals } from "@cotal-ai/manager";
 import { defaultComputerName, readComputerName, saveComputerName } from "./computer-name.js";
 import { codeSpan, findMesh } from "@cotal-ai/workspace";
+import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
 import { daemonCommandCopy } from "./guidance.js";
 import { ACCOUNT_CLOUD_QUIET_MS, accountCloudNotice, accountSignInRequired, clearAccountRetry, noteAccountRetry, pollAccountComputer, writeAccountSpaceIntent, type AccountCloud, type AccountCloudReason } from "./account-retry.js";
-import { IdpSessionRejectedError, IdpUnreachableError, loadIdpSession, signedInMachineAccounts, withIdpSessionDir } from "@cotal-ai/auth";
+import { IdpSessionRejectedError, IdpUnreachableError, loadIdpSession, normalizeIdpUrl, signedInMachineAccounts, withIdpSessionDir } from "@cotal-ai/auth";
 import type { SpaceCatalogSnapshot } from "@cotal-ai/cli";
 import { accountComputerId, accountRecordDir } from "./account-identity.js";
 import type { AccountComputerStatus } from "./account-state.js";
@@ -13,6 +16,80 @@ import type { AccountScope, CloudRepair } from "./cloud-repair.js";
 
 const ACCOUNT_POLL_MS = 5_000;
 type AccountContext = { state: AccountComputerStatus; etag?: string; lastHeartbeat: number; sentHosting?: string; sentAck?: string; snapshot?: SpaceCatalogSnapshot; revision?: number; bindingRevisions?: Record<string, number>; abort: AbortController; work?: Promise<void>; failures: number; retryAt: number; pollAt?: number; logged?: string; cloud?: AccountCloud };
+
+function readSignedOutIdp(home: string): string | undefined {
+  const file = join(home, "daemon", "signed-out-account.json");
+  if (!existsSync(file)) return undefined;
+  try {
+    const raw = JSON.parse(readFileSync(file, "utf8")) as { v?: unknown; idpUrl?: unknown };
+    return raw?.v === 1 && typeof raw.idpUrl === "string" ? normalizeIdpUrl(raw.idpUrl) : undefined;
+  } catch { return undefined; }
+}
+export function saveSignedOutIdp(home: string, idpUrl: string): string {
+  const normalized = normalizeIdpUrl(idpUrl);
+  const file = join(home, "daemon", "signed-out-account.json");
+  mkSecretDir(join(file, ".."));
+  writeSecretFileAtomic(file, JSON.stringify({ v: 1, idpUrl: normalized }));
+  return normalized;
+}
+function clearSignedOutIdp(home: string): void {
+  rmSync(join(home, "daemon", "signed-out-account.json"), { force: true });
+}
+
+async function pauseAccountLogout(
+  idpUrl: string,
+  pausedLogoutIdps: Set<string>,
+  contexts: Map<string, AccountContext>,
+  waitIdle: () => Promise<void>,
+  resumeRun: () => void,
+): Promise<() => void> {
+  const normalized = normalizeIdpUrl(idpUrl);
+  pausedLogoutIdps.add(normalized);
+  for (const context of contexts.values()) {
+    if (context.state.idpUrl && normalizeIdpUrl(context.state.idpUrl) === normalized) context.abort.abort();
+  }
+  await waitIdle();
+  return () => {
+    pausedLogoutIdps.delete(normalized);
+    for (const [key, context] of contexts) if (context.abort.signal.aborted) contexts.delete(key);
+    resumeRun();
+  };
+}
+
+async function runAccountSpaceIntent(
+  home: string,
+  reconciler: ReturnType<typeof createAccountReconciler>,
+  contexts: Map<string, AccountContext>,
+  settlePoll: (owner: string) => Promise<void>,
+  abortSignal: AbortSignal,
+  requireSignIn: (context: AccountContext, reason?: "computer-removed") => void,
+  space: string,
+  enabled: boolean,
+  observe?: ObserveWrite,
+): Promise<boolean> {
+  const entry = findMesh(space);
+  if (!entry) throw new Error("Refresh your spaces before changing this computer's connection.");
+  if (entry.mode !== "user") return false;
+  // Manual service registrations use their own prerequisite and renewal flow.
+  // Only catalog-owned spaces change an account computer's desired spaces.
+  if (!entry.catalogOwner && !entry.catalogId) return false;
+  const candidates = signedInMachineAccounts(home).filter(item => entry.catalogOwner ? item.ownerKey === entry.catalogOwner : item.idpUrl === entry.userAuth?.idp.url);
+  const account = candidates.length === 1 ? candidates[0] : undefined;
+  if (!account) throw new Error("Sign in again and refresh your spaces before changing this computer's connection.");
+  if (contexts.get(account.ownerKey)?.state.mode === "per-space") return false;
+  await settlePoll(account.ownerKey);
+  const context = contexts.get(account.ownerKey)!;
+  if (context.state.mode === "per-space") return false;
+  if (!entry.catalogId || !entry.catalogOwner) throw new Error("Refresh your account's spaces before connecting this computer.");
+  if (context.state.mode === "sign-in-required") throw new Error("Sign in again before changing this computer's spaces.");
+  if (context.state.hostSupport !== "supported") throw new Error("The account host is unavailable. Check your connection and try again.");
+  const machineId = observedComputerId(home, account, observe);
+  await writeAccountSpaceIntent(home, account, machineId, entry.catalogId, enabled, context, abortSignal, { requireSignIn });
+  if (enabled) reconciler.localAddition(space);
+  delete context.etag;
+  await settlePoll(account.ownerKey);
+  return true;
+}
 
 async function recoverAccountSpace(home: string, reconciler: ReturnType<typeof createAccountReconciler>, contexts: Map<string, AccountContext>, tick: () => Promise<void>, space: string, candidate: string, holder: string) {
   await tick();
@@ -59,7 +136,10 @@ export function createAccountComputer(home: string, version: string, reconciler:
     nameWarning = `Computer name record is unreadable. Replace it with ${codeSpan(`${daemonCommandCopy("name", home)} "<name>"`)}.`;
   }
   const pendingNames = new Set<string>();
-  let state: AccountComputerStatus = { mode: "signed-out", hostSupport: "unknown", spaces: [] };
+  const pausedLogoutIdps = new Set<string>();
+  let signedOutIdp = readSignedOutIdp(home);
+  const signedOutState = (): AccountComputerStatus => ({ mode: "signed-out", hostSupport: "unknown", ...(signedOutIdp ? { idpUrl: signedOutIdp } : {}), spaces: [] });
+  let state: AccountComputerStatus = signedOutState();
   const contexts = new Map<string, AccountContext>();
   const tasks = new Set<Promise<void>>();
   let stopped = false;
@@ -104,9 +184,10 @@ export function createAccountComputer(home: string, version: string, reconciler:
   };
   const tick = async (scheduled = false) => {
     void sample();
-    const accounts = signedInMachineAccounts(home);
+    const accounts = signedInMachineAccounts(home).filter(account => !pausedLogoutIdps.has(normalizeIdpUrl(account.idpUrl)));
     reconciler.retainAccounts(accounts.map(account => account.ownerKey));
-    if (!accounts.length) { state = { mode: "signed-out", hostSupport: "unknown", spaces: [] }; for (const context of contexts.values()) context.abort.abort(); contexts.clear(); return; }
+    if (!accounts.length) { state = signedOutState(); for (const context of contexts.values()) context.abort.abort(); contexts.clear(); return; }
+    if (signedOutIdp) { signedOutIdp = undefined; clearSignedOutIdp(home); }
     for (const key of contexts.keys()) if (!accounts.some(account => account.ownerKey === key)) { contexts.get(key)!.abort.abort(); contexts.delete(key); }
     accounts.forEach((account) => {
       const machineId = observedComputerId(home, account, observe);
@@ -166,30 +247,8 @@ export function createAccountComputer(home: string, version: string, reconciler:
     await contexts.get(owner)?.work;
   };
   /** Return false only when this space's authenticated host explicitly lacks account computers. */
-  const intent = async (space: string, enabled: boolean): Promise<boolean> => {
-    const entry = findMesh(space);
-    if (!entry) throw new Error("Refresh your spaces before changing this computer's connection.");
-    if (entry.mode !== "user") return false;
-    // Manual service registrations use their own prerequisite and renewal flow.
-    // Only catalog-owned spaces change an account computer's desired spaces.
-    if (!entry.catalogOwner && !entry.catalogId) return false;
-    const candidates = signedInMachineAccounts(home).filter(item => entry.catalogOwner ? item.ownerKey === entry.catalogOwner : item.idpUrl === entry.userAuth?.idp.url);
-    const account = candidates.length === 1 ? candidates[0] : undefined;
-    if (!account) throw new Error("Sign in again and refresh your spaces before changing this computer's connection.");
-    if (contexts.get(account.ownerKey)?.state.mode === "per-space") return false;
-    await settlePoll(account.ownerKey);
-    const context = contexts.get(account.ownerKey)!;
-    if (context.state.mode === "per-space") return false;
-    if (!entry.catalogId || !entry.catalogOwner) throw new Error("Refresh your account's spaces before connecting this computer.");
-    if (context.state.mode === "sign-in-required") throw new Error("Sign in again before changing this computer's spaces.");
-    if (context.state.hostSupport !== "supported") throw new Error("The account host is unavailable. Check your connection and try again.");
-    const machineId = observedComputerId(home, account, observe);
-    await writeAccountSpaceIntent(home, account, machineId, entry.catalogId, enabled, context, abort.signal, { requireSignIn });
-    if (enabled) reconciler.localAddition(space);
-    delete context.etag;
-    await settlePoll(account.ownerKey);
-    return true;
-  };
+  const intent = (space: string, enabled: boolean): Promise<boolean> =>
+    runAccountSpaceIntent(home, reconciler, contexts, settlePoll, abort.signal, requireSignIn, space, enabled, observe);
   return {
     /** Start polling and settle every account's initial attempt before saved hosting resumes. */
     async start() { run(); await work; await Promise.all([...tasks]); if (!vitals && !vitalsError) void sample(); }, intent,
@@ -211,7 +270,20 @@ export function createAccountComputer(home: string, version: string, reconciler:
       void tick().catch(() => { for (const context of contexts.values()) if (context.state.mode === "account") beginRetry(context, "unreachable"); });
       return name;
     },
-    signedIn() { for (const context of contexts.values()) context.abort.abort(); contexts.clear(); if (timer) clearTimeout(timer); notify(); run(); },
+    beginLogout: (idpUrl: string) => pauseAccountLogout(idpUrl, pausedLogoutIdps, contexts, async () => { await work; await Promise.all([...tasks]); await reconciler.settled(); }, run),
+    signedIn(idpUrl?: string) {
+      if (idpUrl) {
+        signedOutIdp = saveSignedOutIdp(home, idpUrl);
+        for (const [key, context] of contexts) {
+          if (context.state.idpUrl !== signedOutIdp) continue;
+          context.abort.abort(); contexts.delete(key);
+        }
+      } else {
+        for (const context of contexts.values()) context.abort.abort();
+        contexts.clear();
+      }
+      if (timer) clearTimeout(timer); state = signedOutState(); notify(); run();
+    },
     status: (): AccountComputerStatus => {
       const ordered = [...contexts.values()].sort((a, b) => Number(b.state.hostSupport === "supported") - Number(a.state.hostSupport === "supported") || (a.state.idpUrl ?? "").localeCompare(b.state.idpUrl ?? "") || (a.state.sub ?? "").localeCompare(b.state.sub ?? ""));
       const computers = new Map<string | undefined, typeof ordered[number]>();

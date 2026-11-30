@@ -20,6 +20,7 @@ import {
   type StreamDelta,
   type StreamSeed,
 } from "@cotal-ai/connector-core";
+import { jcodeViewMeta } from "./tool-views.js";
 
 interface JcodeContentBlock {
   type?: string;
@@ -156,7 +157,7 @@ function partEvents(s: JcodeMapState, message: JcodeMessage, part: JcodeContentB
         timestamp,
         ...timeMeta,
       }),
-      toolCallArgs({ toolCallId: part.id, delta: JSON.stringify(part.input ?? null), timestamp }),
+      toolCallArgs({ toolCallId: part.id, delta: JSON.stringify(part.input ?? null), timestamp, ...jcodeViewMeta(part.name, part.input) }),
     ];
   }
   if (message.role === "user" && part.type === "tool_result" && typeof part.tool_use_id === "string" && part.tool_use_id.length > 0) {

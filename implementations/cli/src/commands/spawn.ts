@@ -71,7 +71,7 @@ import {
   retireTerminalSeat,
   seatExpiryAt,
 } from "@cotal-ai/workspace";
-import { localDiagnostic, recordTelemetryFailure } from "../telemetry.js";
+import { localDiagnostic, recordTelemetryError, recordTelemetryFailure } from "../telemetry.js";
 import { c, stderrLine } from "../ui.js";
 import { parseChannelFlag, spawnReadAcl } from "../lib/channel-flags.js";
 import { withProvisioner } from "../lib/provisioner.js";
@@ -1015,6 +1015,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
         // The exec never started, so the just-provisioned static-auth identity is orphaned; roll it
         // back. (User-mode revoke runs unconditionally once this promise settles, below.)
         stderrLine("✗ ", `failed to launch ${spec.command}: ${e.message}`, (line) => line);
+        recordTelemetryFailure("failed", "OPERATION_FAILED", "the foreground agent could not be started");
         void retireProvision("exec failed").finally(() => {
           process.exitCode = 1;
           resolve();
@@ -1023,6 +1024,8 @@ export async function spawn(args: ParsedArgs): Promise<void> {
       child.on("exit", (code, signal) => {
         signals.clearTimer();
         const exitSignal = signals.received() ?? signal;
+        if (exitSignal) recordTelemetryError("the foreground spawn was interrupted");
+        else if (code) recordTelemetryFailure("failed", "OPERATION_FAILED", "the foreground agent exited unsuccessfully");
         process.exitCode = exitSignal ? 128 + osConstants.signals[exitSignal] : (code ?? 0);
         resolve();
       });

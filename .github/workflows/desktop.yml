@@ -344,6 +344,8 @@ jobs:
           mkdir -p "$HOME" "$COTAL_HOME" "$XDG_CONFIG_HOME" "$TMPDIR"
           dnf install -y /packages/*.rpm
           rpm -V cotal
+          test "$(cat /usr/lib/Cotal/package-format)" = rpm
+          rpm -qf /usr/lib/Cotal/package-format
           /usr/bin/cotal-node /usr/lib/Cotal/runtime/dist/cotal.js --version
           FEDORA
       # The only notarization: Tauri gets no notarization login, so it signs the app and the disk image and
@@ -479,6 +481,11 @@ jobs:
             grep -E 'share/applications/.*\.desktop' "$manifest"
             grep -E 'share/icons/.*\.png' "$manifest"
           done
+          # Each package names its own format, so Check now offers the matching download. The deb's is read
+          # here; the rpm's is read from a real install in the Fedora step above.
+          deb_format=$(dpkg-deb --fsys-tarfile "$deb" | tar -xO --wildcards '*usr/lib/Cotal/package-format')
+          echo "deb marker: $deb_format"
+          test "$deb_format" = deb
       - name: Verify the cotal command from the Linux deb
         if: runner.os == 'Linux'
         run: |
@@ -649,7 +656,7 @@ jobs:
             $final && { echo "::error::Builds ended without installers for: ${missing[*]}"; exit 1; }
             sleep 30
           done
-      # Installed Mac and Windows apps poll releases/latest/download/desktop-latest.json. It is attached last,
+      # Installed Mac and Windows apps poll releases/latest/download/desktop-latest.json. It is attached
       # after every update bundle it names, and only when all three are there.
       - name: Publish the app update feed
         env:
@@ -673,3 +680,48 @@ jobs:
             '{version: $version, notes: $notes, pub_date: $date, platforms: {"darwin-aarch64": $arm, "darwin-x86_64": $intel, "windows-x86_64": $windows}}' > desktop-latest.json
           jq . desktop-latest.json
           gh release upload "$TAG" --clobber desktop-latest.json
+      - name: Report incomplete installer publication
+        if: failure()
+        run: echo '::notice::Installer publication failed. This run did not change GitHub Latest.'
+
+  promote-release:
+    needs: [native-build, release]
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: desktop-release-latest
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: write
+    steps:
+      - name: Mark the complete release as GitHub Latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          release=$(gh release view "$TAG" --json isDraft,isPrerelease,assets)
+          if jq -e '.isDraft or .isPrerelease' <<< "$release" > /dev/null; then
+            echo "Release $TAG is a draft or prerelease. GitHub Latest is unchanged."
+            exit 0
+          fi
+          version=${TAG#v}
+          expected=("Cotal_${version}_amd64.deb" "Cotal-${version}-1.x86_64.rpm"
+                    "Cotal_${version}_aarch64.dmg" "Cotal_${version}_x64.dmg"
+                    "Cotal_${version}_x64-setup.exe" "Cotal_${version}_x64_en-US.msi" desktop-latest.json)
+          for asset in "${expected[@]}"; do
+            if ! jq -e --arg name "$asset" 'any(.assets[]; .name == $name and .state == "uploaded" and .size > 0)' <<< "$release" > /dev/null; then
+              echo "::error::Release $TAG is missing uploaded asset $asset. GitHub Latest is unchanged."
+              exit 1
+            fi
+          done
+          # Installer runs for different versions can finish out of order. Only advance Latest.
+          latest=$(gh api graphql -f owner="${GH_REPO%%/*}" -f repo="${GH_REPO#*/}" \
+            -f query='query($owner: String!, $repo: String!) { repository(owner: $owner, name: $repo) { latestRelease { tagName } } }' \
+            --jq '.data.repository.latestRelease.tagName // empty')
+          if [ -z "$latest" ] || { [ "$latest" != "$TAG" ] && [ "$(printf '%s\n' "$latest" "$TAG" | sort -V | tail -n 1)" = "$TAG" ]; }; then
+            gh release edit "$TAG" --latest
+          else
+            echo "Release $latest stays GitHub Latest."
+          fi

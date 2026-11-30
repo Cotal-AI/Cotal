@@ -5,6 +5,7 @@ import type { ControlEndpoint } from "./control-exchange.js";
 import type { PersonaEndpoint } from "./persona-endpoints.js";
 import type { CommandTarget } from "./agent-endpoint.js";
 import type { CommandCatalog, FirstCommand } from "./agent-command-list.js";
+import type { FixedOptions } from "./fixed-options.js";
 
 /** User-mode launch identity shared by the manager, connector and launch-material carrier. The
  *  sentinel is a file path, and the bearer command is argv. The material reader checks its rebuilt
@@ -162,6 +163,10 @@ export interface LaunchOpts {
   /** Publish the model's reasoning (`REASONING_*`) on the session's event plane. Absent or false
    *  publishes none. Gated upstream by {@link Connector.supportsReasoningEvents}. */
   reasoningEvents?: boolean;
+  /** What the launcher allows the owner to choose for each setting that widens what the harness may
+   *  do (SPEC 13.22 Settings). The connector writes it into the launch material, and the seat
+   *  enforces it. A setting it does not name, and every setting when it is absent, stays as launched. */
+  fixedOptions?: FixedOptions;
   /** The selected registration requires this session's structured event plane. A launcher sets this
    *  from trusted registration material; connectors carry it into launch material for session-side
    *  enforcement as well as arming the emitter. */
@@ -496,6 +501,11 @@ export interface Connector extends Extension {
   /** Whether this connector can honor {@link LaunchOpts.reasoningEvents}. Default-deny, so a launch
    *  that asks for it fails before any provisioning rather than publishing no reasoning. */
   readonly supportsReasoningEvents?: boolean;
+  /** The settings whose allowed values this connector's seats enforce from
+   *  {@link LaunchOpts.fixedOptions} on every path with that effect. Default-deny: a spawn that names
+   *  a setting not listed here is refused before any provisioning, rather than started with a limit
+   *  nothing enforces. */
+  readonly fixedOptions?: readonly string[];
   /** The bytes a terminal sends for the key that interrupts the harness's live turn, such as
    *  `"\x1b"` for Escape. The manager's `interrupt` command writes them into a seat's terminal.
    *  Declare it only after a live check shows the key ending a turn. Absent, the command refuses

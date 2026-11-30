@@ -5,7 +5,7 @@ import { extname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 import axe from "axe-core";
-import { nativeStub, scenarios } from "./fixtures.mjs";
+import { nativeStub, rowGroupGeometry, scenarios } from "./fixtures.mjs";
 import { sidebarScenarios } from "./sidebar.mjs";
 import { normalRun, recordMotion, reducedRun, reducedViolations } from "./motion.mjs";
 
@@ -272,6 +272,8 @@ try {
       assert.deepEqual(reachability, [], `${name}: G reachable controls and Settings text`);
       assert.ok(await page.locator("footer").evaluate(el => { const box = el.getBoundingClientRect(); return box.top >= 0 && box.bottom <= innerHeight; }), `${name}: footer inside viewport`);
       assert.deepEqual(geometry, [], `${name}: geometry`);
+      // Every bordered card: text keeps the row inset, and an empty or hidden child draws no rule.
+      assert.deepEqual(await page.evaluate(rowGroupGeometry), [], `${name}: card geometry`);
       await page.addScriptTag({ url: `${address}/axe.js` });
       const violations = await page.evaluate(async () => (await axe.run(document)).violations.map(v => ({ id: v.id, targets: v.nodes.map(n => n.target) })));
       assert.deepEqual(violations, [], `${name}: accessibility`);

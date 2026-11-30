@@ -20,7 +20,7 @@
  *
  * Run: pnpm smoke:runtime-run-command   (needs nats-server on PATH; part of smoke:ci)
  */
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -41,7 +41,7 @@ import { runWorkflow, journalOutcomeOf, journalStepRow } from "../src/index.js";
 import { printRunDetail } from "../src/workflow-views.js";
 import { cotalLangRunHost } from "../src/run-host.js";
 import { pickFreePort } from "./_free-port.js";
-import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { openTelemetryIntake, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
 // The command resolves its mesh through the registry under COTAL_HOME. Pin that to scratch and drop
 // every ambient COTAL_* so the operator's own meshes never enter the suite.
@@ -375,6 +375,24 @@ const takeoverRun = startedId()!;
   const openView = (await envelopeOf(["journal", cid]))?.result as { view?: { journal?: JournalRowJson[] } } | undefined;
   c("show --json carries the checkpoint's recorded schema",
     JSON.stringify(openView?.view?.journal?.filter((r) => r.step === "/checkpoint:approve#0").at(-1)?.schema) === JSON.stringify(CHECKPOINT_SCHEMA));
+  const step = "/checkpoint:private-answer-step#0", intake = await openTelemetryIntake();
+  const cli = join(import.meta.dirname, "../../../bin/cotal.ts");
+  const wrongAnswer = await new Promise<{ status: number | string | null | undefined; output: string }>(resolve => {
+    execFile(process.execPath, ["--import", import.meta.resolve("tsx"), cli, "run", "answer", cid, step,
+      "--local", "--space", SPACE, "--by", "smoke", "--value", "null", "--json"], {
+      cwd: root, timeout: 60_000, env: { ...process.env, HOME: home, DO_NOT_TRACK: undefined, CI: undefined,
+        COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url },
+    }, (error, output) => resolve({ status: error?.code, output }));
+  }).finally(() => intake.server.close());
+  const local = wrongAnswer.status === 2 && wrongAnswer.output.includes("TARGET_NOT_FOUND") && wrongAnswer.output.includes(step) &&
+    wrongAnswer.output.includes("no step is recorded under that key");
+  c("an unknown checkpoint answer preserves the missing step locally", local, { status: wrongAnswer.status });
+  const events = intake.received.filter(event => event.event === "command"), [event] = events;
+  const payload = JSON.stringify(event ?? {}), privateFree = !payload.includes("private-answer-step") && !payload.includes(cid);
+  c("an unknown checkpoint answer keeps its run and step out of telemetry", events.length === 1 && event?.command === "run" &&
+    event.subcommand === "answer" && event.exitCode === 2 && event.outcome === "refused" && event.errorCode === "TARGET_NOT_FOUND" &&
+    event.errorMessage === "the workflow answer target was not found" && event.errorStack === null && privateFree,
+  { count: events.length, code: event?.errorCode, privateFree });
   // A THROW here must fail the cell rather than kill the suite: the holder-bound presenter is the
   // load-bearing part of `answer`, and a suite that dies names no claim.
   // Its receipt is the hosted path's, read here as the envelope `--json` writes to stdout.
@@ -1329,7 +1347,7 @@ const takeoverRun = startedId()!;
 
 // The sentinel: a skipped block above would exit green while running fewer cells than the suite
 // declares, and a count is the only reader that can see that.
-const DECLARED = 156;
+const DECLARED = 158;
 if (ok + fail !== DECLARED) {
   fail += 1;
   console.error(`  ✗ FAIL: the suite declares ${DECLARED} cells but ran ${ok + fail - 1}`);
