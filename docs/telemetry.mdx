@@ -123,6 +123,7 @@ If `update` cannot read the mesh registry while checking Manager continuity, the
 If the continuity connection refuses, the event keeps its error code and reports fixed text about the failed check. The target, connection details and stack stay local.
 If built-in connector and extension reconciliation fails without a typed reason, the `update` event reports `OPERATION_FAILED` and names the failed step. Package manager details and the stack stay local.
 If refreshing connector integrations fails without a typed reason, `update` reports `OPERATION_FAILED` and names that step. Connector names, local paths and diagnostic details stay local.
+If `update` cannot reserve the extension update pass, the event reports `OPERATION_FAILED` with fixed text. Lock paths, owner details and the stack stay local.
 When npm completes an extension install without putting the package in the managed folder, the event reports `OPERATION_FAILED`. If npm leaves a candidate with an invalid `package.json`, the event reports `SCHEMA_INVALID`. For both, package names, diagnostics and stacks stay local.
 If `models` cannot read every catalog, the event reports `OPERATION_PARTIAL` and says a catalog could not be read. The application names, catalog details and stack stay local.
 For infrastructure `status` without `--components`, an `OPERATION_PARTIAL` event names an unreadable default launch persona, saved agent defaults or mesh registry. Other incomplete infrastructure reports use a fixed diagnostic. Warning details, names, paths and stacks stay local.
