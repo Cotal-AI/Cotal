@@ -54,6 +54,8 @@ let recoveryRunId: string | undefined;
 let recoveryRoot = "";
 const recoveryFailures: string[] = [];
 let recoveryRetryNoted = false;
+/** When this run logged its retry after an identity-provider 429. */
+let idpRateNotedAt: number | undefined;
 let permanentRefusals = 0;
 const idp = createServer(async (req, res) => {
   if (req.url === "/api/auth/token" && runRecovery === "idp") {
@@ -74,9 +76,9 @@ const idp = createServer(async (req, res) => {
     runRecovery = undefined;
   }
   if (req.url === "/api/auth/token" && runRecovery === "idp-rate") {
-    // The identity provider retries a 429 once itself. The third read is recovery's.
-    const limited = recoveryFailures.filter((row) => row.startsWith("IdP HTTP 429")).length;
-    if (limited >= 2) {
+    // A token read is shared by every run still recovering. Answer 429 until this run logs its
+    // retry, so an earlier run cannot spend the refusal or be timed as this run's retry.
+    if (idpRateNotedAt !== undefined) {
       recoveryFailures.push(`retried at ${Date.now()}`);
       runRecovery = undefined;
     } else {
@@ -278,6 +280,8 @@ async function recoverInterruptedRun(
 ) {
   recoveryFailures.length = 0;
   recoveryRetryNoted = false;
+  idpRateNotedAt = undefined;
+  let resumedAt: number | undefined;
   saveIdpSession(homeCotalDir(), `${origin}/api/auth`, { token: "fixture-session", expiresAt: Math.floor(Date.now() / 1000) + 600, sub: "keyed-human" });
   const runId = await start();
   const parked = await until("run did not park before the outage", async () => {
@@ -297,6 +301,8 @@ async function recoverInterruptedRun(
       || line.includes("released - JournalAppendRejected"));
     if (line.includes(runId) && /retrying automatic recovery|could not resume after the broker interruption/.test(line)) recoveryLogs.push(line);
     if (line.includes(runId) && line.includes("retrying automatic recovery") && line.includes("HTTP 501")) recoveryRetryNoted = true;
+    if (line.includes(runId) && line.includes("retrying automatic recovery") && line.includes("HTTP 429")) idpRateNotedAt ??= Date.now();
+    if (line.includes(runId) && line.includes("resumed on endpoint")) resumedAt ??= Date.now();
     if (line.includes(runId) && line.includes("resumed on endpoint")) resumedLogs.push(line);
     log(...args);
   };
@@ -397,11 +403,12 @@ async function recoverInterruptedRun(
         return view.status && ["running", "completed"].includes(view.status.state) && view.status.epoch === 2 ? view : undefined;
       }, 40_000);
       const limited = recoveryFailures.filter((row) => row.startsWith("IdP HTTP 429"));
-      assert.equal(limited.length, 2, recoveryFailures.join("\n"));
-      const limitedAt = Number(/at (\d+)/.exec(limited[1] ?? "")?.[1]);
-      const retriedAt = Number(/retried at (\d+)/.exec(recoveryFailures.find((row) => row.startsWith("retried")) ?? "")?.[1]);
-      const gap = retriedAt - limitedAt;
-      assert.ok(gap >= 2_500, `recovery retried ${gap}ms after the identity provider returned HTTP 429`);
+      // The reader retries a 429 once itself, so this run saw at least two before it logged.
+      assert.ok(limited.length >= 2, recoveryFailures.join("\n"));
+      assert.match(recoveryLogs[0] ?? "", /retrying automatic recovery.*HTTP 429/);
+      // The retry line is logged before the Retry-After wait, and the resume follows the retry.
+      const gap = (resumedAt ?? 0) - (idpRateNotedAt ?? Infinity);
+      assert.ok(gap >= 2_500, `run ${runId} resumed ${gap}ms after it logged the identity provider's HTTP 429 with Retry-After: 2`);
       assert.equal(recovered.status?.epoch, 2);
       console.log("PASS one identity-provider HTTP 429 recovered inside the same window");
       return;
