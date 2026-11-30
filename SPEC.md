@@ -5031,7 +5031,9 @@ CONNECT line whose byte size exceeds the control line minus the CONNECT envelope
 (`MAX_MINTED_JWT_BYTES`), so a composition of individually valid grants can never produce a
 credential the broker drops silently. A user JWT issued by auth callout rides the sealed
 authorization response instead: the callout MUST refuse, with a signed denial, a response larger
-than the smallest `max_payload` asserted for the cluster (§13.12), and the §13.12 operator
+than the smallest `max_payload` asserted for the cluster (§13.12) or than its own connection's
+`max_payload`, whichever is smaller, and a minted response the broker refuses to carry MUST be
+answered with that denial rather than left to the client's connect timeout. The §13.12 operator
 assertion adds the maximum-capability fixture's sealed callout response to its `max_payload`
 check. The fixture agent is an interactive ledger row, so it also carries the principal-route rows
 of §13.21: two serve rows, one `owner` request row for `describe` and for each command the `agent`

@@ -102,9 +102,10 @@ export interface AuthCalloutLimits {
   /** A callout that takes longer than this, in milliseconds, logs its line at warn. Default 500. */
   slowMs?: number;
   /** The largest sealed authorization response the callout releases, in bytes: the smallest
-   *  `max_payload` asserted for the cluster (SPEC 13.9, 13.12). A minted response over it gets a
-   *  signed denial instead, since the broker would drop it and the client time out. Default
-   *  {@link CALLOUT_RESPONSE_MAX_BYTES}. */
+   *  `max_payload` asserted for the cluster (SPEC 13.9, 13.12). The callout also never releases more
+   *  than its own connection's live `max_payload`, so on a broker with a smaller limit the bound is
+   *  that limit. A minted response over the bound gets a signed denial instead, since the broker would
+   *  drop it and the client time out. Default {@link CALLOUT_RESPONSE_MAX_BYTES}. */
   maxResponseBytes?: number;
 }
 
@@ -214,6 +215,9 @@ export async function createCalloutAuth(input: CalloutProvisionInput): Promise<C
  *  `NatsConnection` without this package depending on a transport. */
 export interface CalloutConnection {
   subscribe(subject: string, opts?: { queue?: string }): AsyncIterable<CalloutMsg>;
+  /** The broker's INFO for this connection. Its `max_payload` is the largest message the broker
+   *  carries here, so the callout never releases a response larger than it (SPEC 13.9). */
+  readonly info?: { readonly max_payload?: number };
 }
 export interface CalloutMsg {
   data: Uint8Array;
@@ -364,7 +368,8 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
   };
 
   /** Sign and seal a response to one request. A minted response larger than the bound throws, so
-   *  the request gets the signed denial instead of a response the broker would drop. */
+   *  the request gets the signed denial instead of a response the broker would drop. The bound is
+   *  the configured one or this connection's live `max_payload`, whichever is smaller. */
   const seal = async (c: Callout, data: { jwt?: string; error?: string }): Promise<Uint8Array> => {
     const resp = await encodeAuthorizationResponse(
       fromPublic(c.req.user_nkey),
@@ -374,8 +379,10 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
       { algorithm: Algorithms.v2 },
     );
     const sealed = sealXkv1(enc(resp), c.sharedKey);
-    if (data.jwt !== undefined && sealed.byteLength > limits.maxResponseBytes)
-      throw new Error(`the authorization response is ${sealed.byteLength} bytes, over the ${limits.maxResponseBytes} the cluster's max_payload carries`);
+    const live = nc.info?.max_payload;
+    const bound = typeof live === "number" && live > 0 ? Math.min(limits.maxResponseBytes, live) : limits.maxResponseBytes;
+    if (data.jwt !== undefined && sealed.byteLength > bound)
+      throw new Error(`the authorization response is ${sealed.byteLength} bytes, over the ${bound} the broker's max_payload carries`);
     return sealed;
   };
 
@@ -389,7 +396,17 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
     try {
       c.msg.respond(sealed);
     } catch (e) {
-      log(`auth callout: failed to send the ${outcome} response to ${c.id}: ${e instanceof Error ? e.message : String(e)}`);
+      const why = e instanceof Error ? e.message : String(e);
+      log(`auth callout: failed to send the ${outcome} response to ${c.id}: ${why}`);
+      // A minted response the client never gets would leave it waiting out its connect timeout, so
+      // it gets the signed denial instead, which is small enough to go.
+      if (outcome === "minted") {
+        void seal(c, { error: asciiFold(`the authorization response could not be sent: ${why}`) })
+          .then((denial) => c.msg.respond(denial))
+          .catch((re) => log(`auth callout: failed to send deny response to ${c.id}: ${re instanceof Error ? re.message : String(re)}`));
+        journal(c, "denied", ` reason=${JSON.stringify(`response not sent: ${why}`)}`);
+        return true;
+      }
     }
     journal(c, outcome, extra);
     return true;
