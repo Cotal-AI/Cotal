@@ -1212,7 +1212,9 @@ export class MeshAgent extends EventEmitter {
   }
 
   private log(msg: string): void {
-    process.stderr.write(`[cotal-connector] ${msg}\n`);
+    const line = `[cotal-connector] ${msg}\n`;
+    if (this.options.writeDiagnostic) this.options.writeDiagnostic(line);
+    else process.stderr.write(line);
   }
 
   /** The manager-facing commands: spawn, despawn, run, personas, history purge. Every dependency reads through at its use. */

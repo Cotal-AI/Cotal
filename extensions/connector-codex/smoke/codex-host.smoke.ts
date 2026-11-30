@@ -860,11 +860,14 @@ try {
   // UI must be retired as EXPECTED synchronously, before the replacement is awaited.
   const tcLog = join(dir, "tuicrash.log.jsonl");
   const tcEntries = (): LogEntry[] => readJsonLines<LogEntry>(tcLog);
-  const tuiCrash = spawn(TSX, [HOST_ENTRY], {
+  const tuiCrash = (tuiHostRef = spawn(TSX, [HOST_ENTRY], {
     env: {
       ...cleanEnv,
       COTAL_SPACE: space,
       COTAL_NAME: "tuicrashpeer",
+      COTAL_ID: "tuicrashpeer",
+      COTAL_LIFECYCLE_UID: "v".repeat(30),
+      COTAL_MANAGER_INSTANCE: "k".repeat(30),
       COTAL_SERVERS: servers,
       COTAL_SUBSCRIBE: "team",
       COTAL_CODEX_BIN: BIN,
@@ -874,10 +877,23 @@ try {
       FAKE_CODEX_TUI_ATTACH: "1",
     },
     stdio: ["ignore", "ignore", "pipe"],
-  });
+  }));
   let tcExited: number | null | "alive" = "alive";
+  let tcStderr = "";
+  tuiCrash.stderr!.setEncoding("utf8").on("data", (chunk: string) => { tcStderr += chunk; });
   tuiCrash.on("exit", (code) => (tcExited = code));
   await waitFor("tuicrash: TUI attached to the listener", () => tcEntries().find((e) => e.ev === "tuiAttached"));
+  const hostLog = await waitFor("Codex host log announcement", () => /host log continues in ([^\n]+)\n/.exec(tcStderr)?.[1]);
+  const handoff = tcStderr.indexOf("handing the terminal to Codex");
+  check("Codex startup still reports readiness on stderr before the TUI handoff", handoff >= 0 && tcStderr.slice(0, handoff).includes("[cotal-codex] ready"));
+  // The fixture has no Manager on the pinned turn rail. The real relay emits a diagnostic when
+  // the unanswered pull ends, after the terminal was handed to the attached TUI.
+  const diagnostic = "[cotal-connector] the run-turn pull is not answering";
+  const inHostLog = () => existsSync(hostLog) && readFileSync(hostLog, "utf8").includes(diagnostic);
+  const onTerminal = () => tcStderr.slice(handoff).includes(diagnostic);
+  await waitFor("the unanswered turn-pull diagnostic", () => inHostLog() || onTerminal() ? true : undefined);
+  check("shared connector diagnostics stay in the private host log while the Codex TUI owns stderr",
+    tcExited === "alive" && inHostLog() && !onTerminal());
   const tcOnline = await waitFor("tuicrash peer online", () =>
     operator.getRoster().find((p) => p.card.name === "tuicrashpeer")?.card.id,
   );

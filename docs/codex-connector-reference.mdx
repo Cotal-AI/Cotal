@@ -99,11 +99,11 @@ pipe, which is what lets Codex's own TUI attach to the very thread the mesh is d
 
   A detached agent gets the manager's pty, which *is* a terminal, so the default there is the TUI,
   which is what `cotal attach` streams.
-  Once the TUI paints, the terminal belongs to Codex, so the host's own diagnostics move to
-  `host.log` inside the agent's private home
-  (`<workspace>/.cotal/codex/<space>-<name>-<hash>/host.log`; the handoff line prints the exact
-  path, and `ls -t .cotal/codex/*/host.log` finds it after the fact). Attached, a failure is also
-  reported on the terminal; detached, that report goes to the pty, so the file is the durable copy.
+  Once the host hands the terminal to Codex, host and shared connector diagnostics go to `host.log`
+  inside the agent's private home (`<workspace>/.cotal/codex/<space>-<name>-<hash>/host.log`).
+  The handoff prints the path. Startup and headless diagnostics still go to stderr. If the TUI
+  fails to start or exits unexpectedly, the host reports that failure on the terminal and names
+  the log.
 - **Presence from events.** working/idle/waiting are derived from the app-server event stream;
   a user-input request's temporary waiting presence does not end the host turn. A completed
   native turn still yields `done` for its surfaced workflow turn after the host answers a
