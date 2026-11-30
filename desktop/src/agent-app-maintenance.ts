@@ -13,10 +13,14 @@ export interface MaintenanceRow {
 export interface MaintenanceOptions {
   /** Another change for this app or the list is running. */
   readonly disabled: boolean;
-  /** Agents that run this app now, by name. Removal stops exactly these first. */
+  /** Agents that run this app now, by name, as the host listed them for review. */
   readonly agentsUsing?: readonly string[];
-  /** Sends only the operation and the app, after the person confirmed. */
-  request(op: "update" | "remove", app: string): void;
+  /** The host's one-use consent for stopping exactly the listed agents. Without it the person can
+   *  only start the review; the host shows any changed set again for fresh consent. */
+  readonly removeConsent?: string;
+  /** Sends the operation and the app after the person confirmed, plus the host's consent when the
+   *  confirmation listed agents to stop. */
+  request(op: "update" | "remove", app: string, consent?: string): void;
 }
 
 export type MaintenanceButton = { readonly op: "update" | "remove"; readonly label: string };
@@ -35,7 +39,7 @@ export function maintenanceConfirm(row: MaintenanceRow, op: "update" | "remove",
   if (op === "update") {
     const version = row.update.state === "available" ? row.update.version : "";
     return { op, agents: [], confirm: "Update",
-      sentence: `Update ${row.title} to version ${version}? Agents already running keep working. New agents start with the new version.` };
+      sentence: `Update ${row.title} to version ${version}? This runs ${row.title}'s own update.` };
   }
   const keeps = `Your ${row.title} sign-in and settings stay on this computer.`;
   if (agentsUsing.length) {
@@ -81,7 +85,11 @@ export function renderMaintenanceActions(container: HTMLElement, row: Maintenanc
   }
   const go = button(view.confirm, "button", `${view.confirm}: ${row.title}`);
   go.disabled = opts.disabled;
-  go.addEventListener("click", () => { delete container.dataset.confirm; opts.request(confirming, row.name); });
+  go.addEventListener("click", () => {
+    delete container.dataset.confirm;
+    if (view.agents.length && opts.removeConsent) opts.request(confirming, row.name, opts.removeConsent);
+    else opts.request(confirming, row.name);
+  });
   const cancel = button("Cancel", "text-button");
   cancel.addEventListener("click", () => { delete container.dataset.confirm; renderMaintenanceActions(container, row, opts); });
   const actions = document.createElement("div"); actions.className = "app-maintenance-actions"; actions.append(go, cancel);

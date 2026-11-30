@@ -30,7 +30,8 @@ test("D1 Update shows only for an offered version, and nothing shows for unknown
 test("D2 Update and Remove confirm first and say what stays", () => {
   const update = maintenanceConfirm(row({ update: { state: "available", version: "2.1.332" }, actions: ["update"] }), "update");
   assert.equal(update.confirm, "Update");
-  assert.equal(update.sentence, "Update Claude Code to version 2.1.332? Agents already running keep working. New agents start with the new version.");
+  assert.equal(update.sentence, "Update Claude Code to version 2.1.332? This runs Claude Code's own update.");
+  assert.ok(!/keep working|running/i.test(update.sentence), "no promise about running agents before real continuity is proven");
   const remove = maintenanceConfirm(row({ actions: ["remove"] }), "remove");
   assert.equal(remove.confirm, "Remove");
   assert.equal(remove.sentence, "Remove Claude Code from this computer? Your Claude Code sign-in and settings stay on this computer.");
@@ -42,14 +43,21 @@ test("R4b a Remove with running agents names them and offers one button that sto
   assert.equal(view.confirm, "Stop these agents and remove");
   assert.equal(view.sentence, "These agents use Claude Code. Removing it stops them first. Your Claude Code sign-in and settings stay on this computer.");
   withDom(container => {
-    const sent: unknown[] = [];
-    const opts = { disabled: false, agentsUsing: ["reviewer", "builder"], request: (op: string, app: string) => sent.push({ op, app }) };
+    const sent: unknown[][] = [];
+    const opts = { disabled: false, agentsUsing: ["reviewer", "builder"], removeConsent: "challenge-1", request: (...args: unknown[]) => sent.push(args) };
     renderMaintenanceActions(container, row({ actions: ["remove"] }), opts);
     container.querySelector("button")!.click();
     assert.deepEqual([...container.querySelectorAll("li")].map(item => item.textContent), ["reviewer", "builder"]);
     assert.deepEqual(labels(container), ["Stop these agents and remove", "Cancel"]);
     container.querySelector("button")!.click();
-    assert.deepEqual(sent, [{ op: "remove", app: "claude" }]);
+    assert.deepEqual(sent, [["remove", "claude", "challenge-1"]], "the host's consent for exactly the listed agents goes with the confirmation");
+  });
+  withDom(container => {
+    const sent: unknown[][] = [];
+    renderMaintenanceActions(container, row({ actions: ["remove"] }), { disabled: false, request: (...args: unknown[]) => sent.push(args) });
+    container.querySelector("button")!.click();
+    container.querySelector("button")!.click();
+    assert.deepEqual(sent, [["remove", "claude"]], "with no agents listed only {op, app} is sent, which starts the host's review");
   });
 });
 
