@@ -541,8 +541,15 @@ const counts = schema.definitions.PresencePrompts?.properties;
 check("spec/cotal.schema.json gives prompts.open and prompts.seq as non-negative integers",
   ["open", "seq"].every((k) => counts?.[k]?.type === "integer" && counts[k].minimum === 0), counts);
 const served = schema.definitions.PresenceAgentEndpoint as { properties: Record<string, { type?: string }>; required?: string[] } | undefined;
-check("spec/cotal.schema.json gives the presence agentEndpoint field four required booleans and optional setModel and sent booleans",
+check("spec/cotal.schema.json gives the presence agentEndpoint field four required booleans and optional setModel, sent and steer booleans",
   ["interrupt", "turn", "images", "usage"].every((k) => served?.properties[k]?.type === "boolean" && served.required?.includes(k))
-  && ["setModel", "sent"].every((k) => served?.properties[k]?.type === "boolean" && !served.required?.includes(k)) && Object.keys(served?.properties ?? {}).length === 6, served);
+  && ["setModel", "sent", "steer"].every((k) => served?.properties[k]?.type === "boolean" && !served.required?.includes(k)) && Object.keys(served?.properties ?? {}).length === 7, served);
+
+// ── the steer input bounds (SPEC §13.22): text is 1 to 16,384 code points ──
+const steerIn = AGENT_CONTRACTS.steer.input.validate;
+const steerArgs = (text: string) => ({ text, run: { threadId: "t", runId: "r" }, key: "k".repeat(16) });
+check("steer refuses empty text", !steerIn(steerArgs("")));
+check("steer takes one code point of text", steerIn(steerArgs("x")));
+check("steer takes 16,384 astral code points and refuses 16,385", steerIn(steerArgs("😀".repeat(16_384))) && !steerIn(steerArgs("😀".repeat(16_385))));
 
 finish();

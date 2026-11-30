@@ -80,6 +80,7 @@ import type { EndpointParts } from "./endpoint-parts.js";
 import { isRecord } from "./endpoint-inbound.js";
 import { isCasLoss } from "./endpoint-records.js";
 import type { EndpointIdentity } from "./endpoint-identity.js";
+import { processRuntime } from "./process-runtime.js";
 import { newConnectionState, type ConnectionState } from "./endpoint-connection-state.js";
 import { newLifecycleState, type LifecycleState } from "./endpoint-lifecycle-state.js";
 import { newCredentialState, type CredentialState } from "./endpoint-credential-state.js";
@@ -218,6 +219,14 @@ export class CotalEndpoint extends EventEmitter {
   get presenceBindingDropCount(): number {
     return this.presence.bindingDropCount;
   }
+
+  /** This endpoint's runtime id (SPEC §6 `runtime.id`): one per OS process and lifecycle UID, the one
+   *  its presence carries and its principal-route subject names. State that must live exactly as long
+   *  as one runtime keys on it. */
+  get runtimeId(): string {
+    return processRuntime(this.identity.ownLifecycleUid).id;
+  }
+
   /** The endpoint's own lifecycle UID, REQUIRED for every lifecycle-keyed messaging resource; absent
    *  ⇒ loud refusal naming the operation (the hard cut of SPEC §13.1 — no alias-keyed fallback). */
   private requireLifecycleUid(what: string): string {

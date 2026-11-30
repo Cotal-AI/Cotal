@@ -7297,12 +7297,12 @@ stops, and its outcome leaves with the process.
 | `set-label` | The agent is stopping | `unavailable`, `not-executed` |
 | `set-label` | Otherwise | `ok`, with `{ label }`: the card carries the label and its name as before |
 | `steer` | The caller principal is the agent itself | `permission-denied`, `not-executed`, whatever its row |
-| `steer` | `text` holds a lone surrogate | `bad-request`, `not-executed` |
+| `steer` | `text` is empty or holds a lone surrogate | `bad-request`, `not-executed` |
 | `steer` | `key` names an earlier steer with other text or another run | `bad-request`, `not-executed`, with one `steer-key-conflict` detail |
 | `steer` | `key` names an earlier steer with the same text and run | that steer's answer: the same success, or `not-executed` with its code and one `steer-state` detail |
 | `steer` | The agent's connector cannot steer a turn, or cannot now | `unimplemented`, `not-executed` |
 | `steer` | The agent is stopping | `unavailable`, `not-executed` |
-| `steer` | The agent holds 256 steer keys | `resource-exhausted`, `unknown` |
+| `steer` | The agent holds 256 steer records | `resource-exhausted`, `unknown` |
 | `steer` | `run` is not the run the harness is running | `failed-precondition`, `not-executed` |
 | `steer` | Another steer is still with the harness | `unavailable`, `not-executed` |
 | `steer` | Under 11 s of the request's time is left | `unavailable`, `not-executed` |
@@ -7423,23 +7423,33 @@ bypass it. The reference launchers pass the role in the launch environment as
 **Steering a turn.** `steer` hands the owner's words to the turn the agent is running, for the run
 the owner names as the transcript shows it. It never starts or queues a turn. The connector resolves
 `run` to the native turn its map holds and hands the words over with the harness's own expected-turn
-guard, so a turn that ended in between refuses them. One steer is with the harness at a time; another
+guard, so a turn that ended in between refuses them. One steer is with the harness at a time, from
+the hand-over until the harness answers it, also after the agent has replied `unknown`; another
 meanwhile is refused at once, and the client keeps its words. `key` is 16 to 64 characters of
-`[A-Za-z0-9_-]` that the caller makes for this one steer. A key keeps its first answer: a later
-request with the same key, text and run hands nothing over, and one with other text or another run
-is refused. The agent holds a key until 60 s after the later of the first request's deadline and the
-steer's outcome, and never drops a key whose steer is still with the harness. A second delivery of
-one request, the same envelope `id`, answers what the first answered. `error.outcome` describes the
-request that drew the reply, so a request that met a held key is `not-executed`, and the steer's own
-state is in its one detail: `{ kind: "ai.cotal.agent.steer-state", id, state, code? }`, `state` one of
-`handed-over`, `delivered`, `refused` and `unknown` and `code` exactly with `refused`; or `{ kind:
-"ai.cotal.agent.steer-key-conflict", heldId?, heldState }`. A refusal from `steer` carries at most one
-detail. `delivered` means the harness enqueued the words into that turn, not that the model read them.
+`[A-Za-z0-9_-]` that the caller makes for this one steer. A key binds to a steer when the words are
+handed over, and a refusal before the hand-over binds nothing, so a later request may use that key
+again. A bound key keeps its first answer: a later request with the same key, text and run hands
+nothing over, and one with other text or another run is refused. The agent holds a bound key until 60
+s after the later of the last deadline of a request that met it and the harness's answer, and never
+drops a key whose words are still with the harness. A second delivery of one request, the same
+envelope `id`, answers what the first answered, while its key is held or, for a refusal before the
+hand-over, until 60 s after its deadline. The agent holds at most 256 records in all: bound keys, the
+answers it keeps for second deliveries, and its refusals before a hand-over. At that bound a new key
+is refused `resource-exhausted`, unless an earlier step refuses the request, and an answer is given
+but not kept. `error.outcome` describes the request that drew the reply, so a request that met a held
+key is `not-executed`, and the steer's own state is in its one detail: `{ kind:
+"ai.cotal.agent.steer-state", id, state, code? }`, `state` one of `handed-over`, `delivered`,
+`refused` and `unknown` and `code` exactly with `refused`; or `{ kind:
+"ai.cotal.agent.steer-key-conflict", heldId, heldState }` naming the steer the key is bound to. A
+refusal from `steer` carries at most one detail, and a refusal before the hand-over carries none.
+`delivered` means the harness enqueued the words into that turn, not that the model read them.
 A connector serves `steer` only when its harness offers an expected-turn guard, a success it emits
 only after the words are in that turn's queue, and refusals it emits only when they are not. `text`
-is at most 16,384 code points, each run id a token of at most 128 code points with no white space
+is 1 to 16,384 code points, each run id a token of at most 128 code points with no white space
 and no control, format, surrogate, private-use or unassigned code point. The agent waits at most 10 s
-for the harness, and a refusal message is at most 512 UTF-8 bytes.
+for the harness before it replies, and a refusal message is at most 512 UTF-8 bytes. A steer is
+handed over only while the serve that received it is open: once the agent starts to stop, a request
+not yet handed over is refused `unavailable`, also one that was already being admitted.
 
 **Labels from the first message.** A launcher MAY ask a new agent to label itself from the first
 message it receives (the Manager `spawn` field `autoName`, §9). The agent's own connector then
@@ -8780,7 +8790,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
-| 2026-11-30 | **`steer` on the `agent` endpoint (§6, §13.9, §13.21, §13.22), additive.** The `agent` cluster advances to revision 9 with the owner-only `steer`, capability `agent.turn.steer`: the owner's words for the turn the agent is running, for a named run, with a key that keeps its first answer. Presence `agentEndpoint` gains an optional `steer` flag, read as false when absent. §13.9 counts one `owner` row for `describe` and each owner command, and binds `MAX_MINTED_JWT_BYTES` to CONNECT credentials only. The earlier commands and their digests are unchanged. |
+| 2026-11-30 | **`steer` on the `agent` endpoint (§6, §13.9, §13.21, §13.22), additive.** The `agent` cluster advances to revision 9 with the owner-only `steer`, capability `agent.turn.steer`: the owner's words for the turn the agent is running, for a named run, with a key that binds when the words are handed over and then keeps its first answer. One steer is with the harness until the harness answers it; a second delivery of one envelope answers what the first answered; the agent holds at most 256 steer records; nothing is handed over once the agent starts to stop; `text` is 1 to 16,384 code points. Presence `agentEndpoint` gains an optional `steer` flag, read as false when absent. §13.9 counts one `owner` row for `describe` and each owner command, and binds `MAX_MINTED_JWT_BYTES` to CONNECT credentials only. The earlier commands and their digests are unchanged. |
 | 2026-11-30 | **The owner reads back what it sent an agent (§6, §13.9, §13.12, §13.21, §13.22, Appendix B), additive.** The `agent` cluster advances to revision 8 with `sent` and `sent-item`, capability `agent.sent.read`, `authorities: ["owner"]`. The agent keeps a read-back store per endpoint open of every turn and command it accepted, at most 128 items and 4 MiB of bodies, evicting ended items oldest first. `sent` returns every kept item in one reply with `accepted` and `dropped`, so `items.length + dropped = accepted` proves the list whole; `sent-item` returns one item's state, text and answer, cut to fit 524,288 bytes and marked `{ of, kept }` when cut. The item schema reserves a `steer` kind no revision 8 agent lists. On a mesh that does not authenticate its owner both answer `unimplemented`. Presence `agentEndpoint` gains an optional boolean `sent`, and presence gains `sent: { waiting, seq }`. The queue takes one command at a time and answers an overlapping take once the first settles. An `interactive` ledger row and a static `agent-caller` gain the `owner` rows for `sent` and `sent-item`; no `grant` row admits them. The mint's `MAX_MINTED_JWT_BYTES` refusal now covers a user JWT released for the CONNECT line; the auth callout refuses, with a signed denial, a sealed authorization response larger than the cluster's smallest `max_payload`, and §13.12's operator assertion adds that response to its `max_payload` check. Earlier commands and their digests are unchanged. No subject changes. |
 | 2026-11-29 | **A principal-route caller refuses a request too large for its connection (§13.21), additive.** Before it subscribes or publishes, a caller refuses a request body over the sending connection's `max_payload` as `resource-exhausted`, `not-executed`, with an `ai.cotal.ep.request-size` detail giving `{ endpoint, command, bytes, limit }`. No subject, schema or digest changes. |
 | 2026-11-29 | **Permanent agent identity readers (§13.1), additive.** Define the agent ID and link operation ID grammars and the closed v1 identity record. No writer, credential, command or wire field is enabled. |

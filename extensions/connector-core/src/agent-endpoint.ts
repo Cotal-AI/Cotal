@@ -68,9 +68,9 @@ export async function openAgentEndpoint(
   const lane = createCommandLane(opts.dispatcher, opts.onQueued ?? (() => {}), opts.first, store.serves ? store : undefined);
   const naming = createNameLane(ep, warn, opts.onNamed);
   const model = createModelLane(opts.dispatcher, { show: opts.showModel ?? ((s) => ep.setCardModel(s.model, s.variant)), warn, policed: opts.policed });
-  // The steer lane is the process's for this dispatcher: attach before serving, detach after the serve stopped.
-  const steer = steerLaneFor(opts.dispatcher?.steer, warn);
-  const detachSteer = steer.attach();
+  // The steer lane is the runtime's: attach before serving, detach when the close starts, so no steer
+  // is handed over while the serve drains.
+  const steer = steerLaneFor(ep.runtimeId, warn).attach(opts.dispatcher?.steer);
   const serve = ep.servePrincipal({ handlers: [...desk.handlers(), ...lane.handlers, ...naming.handlers, model.handler, ...store.handlers, steerHandler(steer)] });
   desk.served(serve.ready);
 
@@ -88,11 +88,12 @@ export async function openAgentEndpoint(
   opts.dispatcher?.watch?.(showServed);
   const close = (): Promise<void> => (closing ??= (() => {
     ep.off("transport", onTransport);
+    steer.detach();
     desk.close();
     lane.close();
     naming.close();
     model.close();
-    return serve.stop().finally(detachSteer);
+    return serve.stop();
   })());
   const onTransport = (t: { connected: boolean }): void => {
     if (!t.connected || closing) return;
