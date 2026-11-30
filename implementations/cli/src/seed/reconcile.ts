@@ -85,8 +85,8 @@ import { assertAutomaticSeedManagers } from "./manager-guard.js";
  *  - a health preamble BEFORE the stamp fast path, so a lost authority can't hide behind a current
  *    stamp; the ever-seeded authority (unioned with its monotonic backup on read) is the sole arbiter
  *    of removed-vs-never-seeded.
- *  - every still-installed first-party extension (`@cotal-ai/*`) is brought to the running generation
- *    on upgrade, or the reconcile refuses loud naming `cotal update --self`.
+ *  - reconcile first-party extensions to the running generation. Automatic reconciliation can leave
+ *    an optional package pending with a warning when npm cannot fetch it. Explicit repair stays strict.
  */
 
 /** `verify` is `cotal update`'s mode: every built-in is reconciled under the locks like `force`, but a
@@ -656,7 +656,7 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
         ? operatorInstallDiffers(entry, generation) !== undefined
         : mode === "force" || (mode === "repair" && repairAllSeeded) || operatorPackageDiffers(entry, generation) !== undefined
     ),
-  ).map((entry) => ({ pkg: entry.pkg, spec: operatorUpdateSpec(entry, generation), version: generation }));
+  ).map((entry) => ({ pkg: entry.pkg, spec: operatorUpdateSpec(entry, generation), version: generation, recordedVersion: entry.version }));
 
   if (mode === "verify") {
     await installVerifiedSet(staged, operators, generation);
@@ -693,12 +693,14 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
 
 const OPERATOR_RETRY_MS = 60_000;
 
-/** A retry hint is not a seed journal. Only the automatic path consults it under the seed lock. */
-async function reconcileOperators(requests: readonly ExtensionInstallRequest[], generation: string, automatic: boolean): Promise<boolean> {
+/** Defer repeat repairs at the same generation. A CLI upgrade makes the old version unusable, so
+ * the next launch must retry even if the preceding launch could not reach npm. */
+async function reconcileOperators(requests: readonly (ExtensionInstallRequest & { recordedVersion: string })[], generation: string, automatic: boolean): Promise<boolean> {
   const retry = join(seedDir(), "operator-fetch.retry");
-  const key = createHash("sha256").update(JSON.stringify(requests)).digest("hex");
+  const versionSkew = requests.some(({ recordedVersion }) => recordedVersion !== generation);
+  const key = createHash("sha256").update(JSON.stringify(requests.map(({ pkg, spec, version }) => ({ pkg, spec, version })))).digest("hex");
   const listed = requests.map(({ pkg }) => pkg).join(", ");
-  if (automatic) {
+  if (automatic && !versionSkew) {
     try {
       const age = Date.now() - statSync(retry).mtimeMs;
       if (age >= 0 && age < OPERATOR_RETRY_MS && readFileSync(retry, "utf8").trim() === JSON.stringify(key)) {
@@ -715,6 +717,12 @@ async function reconcileOperators(requests: readonly ExtensionInstallRequest[], 
     return true;
   } catch (error) {
     const failure = automatic && error instanceof Error ? error.cause : undefined;
+    if (versionSkew && (failure === "timeout" || failure === "transient" || failure === "unreachable" || failure === "uncached")) {
+      const pending = requests.map(({ pkg, recordedVersion }) => recordedVersion === generation ? pkg : `${pkg}@${recordedVersion}`).join(", ");
+      const next = isBundledDesktopRuntime() ? "Try again when the npm registry is reachable." : `Run \`${displayCmd()} update\` when the registry is reachable.`;
+      console.error(c.yellow(`! Could not reconcile ${pending} to ${generation} after npm's registry attempts. ${next}`));
+      return false;
+    }
     if (failure === "timeout") {
       console.error(c.yellow(`! The npm registry timed out while fetching ${listed}.`));
       return false;
