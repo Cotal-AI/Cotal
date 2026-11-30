@@ -37,8 +37,10 @@ The recipient grammar is checked before connector installation or target prepara
 and role names use the native subject grammar. A channel name holding `*` or `>` is refused with
 `name one concrete channel, without wildcards`, and a channel or role name outside the grammar is
 refused with the rule it breaks.
-A direct target resolves by its full identity or an unambiguous name. Names match without regard
-to case, so `bob`, `Bob` and `BOB` are one name, and a participant whose name another shares in any
+A direct target resolves by its full identity or an unambiguous name. If you paste a `name/role`
+roster label, check `cotal who --all` with the original target options and replace only the
+recipient. The CLI checks the label before suggesting how to fix a missing body.
+Names match without regard to case, so `bob`, `Bob` and `BOB` are one name, and a participant whose name another shares in any
 case is reached by its full identity. A name that no participant
 can carry, such as one holding `\` or longer than 128 characters, is refused with the name rule
 before any presence lookup. A name collision refuses
