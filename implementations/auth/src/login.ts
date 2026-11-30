@@ -171,6 +171,9 @@ export class IdpUnreachableError extends Error {
   readonly remedy = "check that this computer can reach the identity provider, then retry the original command";
 }
 
+/** The HTTP request deadline elapsed before the provider sent response headers. */
+class IdpRequestTimeoutError extends IdpUnreachableError {}
+
 /** The IdP answered a token request with a server error. */
 export class IdpTokenServerError extends Error {}
 
@@ -242,7 +245,7 @@ async function idpFetch(url: string, init?: RequestInit, cancel?: AbortSignal, m
   } catch (e) {
     throwIfCancelled(cancel);
     if (e instanceof DOMException && e.name === "TimeoutError")
-      throw new IdpUnreachableError(`idp request to ${url} timed out after ${ms}ms - the IdP is unreachable or not responding`);
+      throw new IdpRequestTimeoutError(`idp request to ${url} timed out after ${ms}ms - the IdP is unreachable or not responding`);
     throw new IdpUnreachableError(`idp request to ${url} failed: ${e instanceof Error ? e.message : String(e)}`);
   }
 }
@@ -387,6 +390,8 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
       }, opts.signal, Math.min(idpTimeoutMs(), Math.ceil(remainingForPoll)));
     } catch (e) {
       if (!(e instanceof IdpUnreachableError)) throw e;
+      // RFC 8628 §3.5 requires slower polling after a connection timeout.
+      if (e instanceof IdpRequestTimeoutError) intervalSec *= 2;
       unanswered = new IdpUnreachableError(`idp login: ${base} could not be reached while waiting for approval, and the device code expired - ${e.message}`);
       continue;
     }
