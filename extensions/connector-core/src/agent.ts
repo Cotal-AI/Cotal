@@ -256,9 +256,7 @@ export class MeshAgent extends EventEmitter {
       this._transportConnected = e.connected;
       this.inboxState.onTransport(e.connected);
       this.emit("transport", e);
-      // A notice lost while the transport was down can only matter to a turn this seat holds: the
-      // manager repeats the notice for a turn the seat has not pulled yet. So only a holder pulls.
-      if (e.connected && this.turnNoticeArmed && this.activeTurns.size > 0) this.requestTurnPull();
+      if (e.connected) this.turns.onReconnect();
     });
     // The endpoint's (re)binds are the single source of truth for connectedness: this fires on
     // initial start, manual reconnect, AND the background self-heal — so a recovery the endpoint
@@ -273,8 +271,7 @@ export class MeshAgent extends EventEmitter {
         this.endpointNoticeLog.clear();
       }
       this.emit("connection", e);
-      // A rebuilt connection re-bound the notice subscription first; a holder pulls for the gap.
-      if (e.connected && this.turnNoticeArmed && this.activeTurns.size > 0) this.requestTurnPull();
+      if (e.connected) this.turns.onReconnect();
     });
   }
 
@@ -1355,7 +1352,6 @@ export class MeshAgent extends EventEmitter {
   activeTurnCount(): number { return this.turns.activeTurnCount(); }
   private nativeTurnLeaseValid(): boolean { return this.turns.nativeTurnLeaseValid(); }
   private armTurnRelay(): void { return this.turns.armTurnRelay(); }
-  private requestTurnPull(): void { return this.turns.requestTurnPull(); }
   protected async pollTurns(): Promise<void> { return this.turns.pollTurns(); }
   peekPendingTurns(): { text: string; goalIds: string[]; once?: true } | undefined { return this.turns.peekPendingTurns(); }
   commitSurfacedTurns(goalIds: readonly string[]): void { return this.turns.commitSurfacedTurns(goalIds); }
