@@ -1,6 +1,7 @@
 import { basename, dirname } from "node:path";
 import { displayCmd } from "@cotal-ai/cli/self-exec";
 import { claimIdleGlobalUpdateRoot, claimUpdateClosureAccess, deferredUpdateActivation, installationWriter, readUpdateRecovery, recordUpdateActivation } from "@cotal-ai/workspace";
+import { observeExecutionVersion } from "../cotal.js";
 import { cachedDaemonStatus, inspectHostedLaunches, managerViaDaemon } from "./client.js";
 import { daemonPaths } from "./endpoint.js";
 import { installedGenerationVersion } from "./generation.js";
@@ -41,8 +42,9 @@ async function hostedWorkIdle(paths: ReturnType<typeof daemonPaths>, status: Dae
 /** Resume only a completed publication that named a pending launch. Failure leaves it deferred. */
 export async function activateDeferredLaunch(entry: string, version: string): Promise<void> {
   const pending = () => !readUpdateRecovery() && !installationWriter() && deferredUpdateActivation(entry, version) === pendingLaunchDeferral;
-  const globalRoot = dirname(dirname(dirname(entry)));
-  if (basename(globalRoot) !== "node_modules" || !pending() || installedGenerationVersion() !== version) return;
+  const installation = dirname(dirname(entry));
+  const globalRoot = dirname(installation);
+  if (basename(globalRoot) !== "node_modules" || !pending()) return;
   const paths = daemonPaths();
   const current = await cachedDaemonStatus({ paths });
   if (!current || current.state !== "ready" || (current.version !== version && !await hostedWorkIdle(paths, current))) return;
@@ -55,10 +57,10 @@ export async function activateDeferredLaunch(entry: string, version: string): Pr
     const identity = installedDaemonIdentity(paths);
     if (!identity.same) return;
     const clear = () => {
-      if (!pending() || installedGenerationVersion() !== version) throw new Error("the installed release or activation record changed");
+      if (!pending() || observeExecutionVersion(installation) !== version) throw new Error("the installed release or activation record changed");
       const done = claimUpdateClosureAccess();
       try {
-        if (!pending() || installedGenerationVersion() !== version) throw new Error("the installed release or activation record changed");
+        if (!pending() || observeExecutionVersion(installation) !== version) throw new Error("the installed release or activation record changed");
         recordUpdateActivation(entry, version);
       } finally { done(); }
     };
