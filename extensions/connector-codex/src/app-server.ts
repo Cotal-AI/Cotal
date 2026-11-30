@@ -551,7 +551,12 @@ export class AppServerDriver extends EventEmitter {
     })) as { userAgent?: string };
     this.notify("initialized");
     if (init?.userAgent) this.log(`app-server up: ${init.userAgent}`);
+    return this.startThread();
+  }
 
+  /** Start the thread on the initialized app-server: its settings baseline from the response, the
+   *  owner's model and mode applied again, and the rollout written so the TUI can attach. */
+  private async startThread(): Promise<string> {
     const started = (await this.request("thread/start", {
       cwd: this.opts.cwd,
       ...(this.opts.developerInstructions ? { developerInstructions: this.opts.developerInstructions } : {}),
