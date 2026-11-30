@@ -61,9 +61,9 @@ The event builders do not collect command argument values, mesh, space, agent, u
 names, prompts or messages. They do collect the environment-derived fields listed below,
 including `TERM_PROGRAM` at `regular`. Failure text is sent at `regular` after pattern-based
 masking (see `errorMessage`); masking is not a guarantee that arbitrary error text contains no
-identifying information. When `spawn` reports a failure with a native cause, its message and
+identifying information. When `spawn` reports a failure with a native cause, its original message and
 stack stay local because the diagnostic can include the agent's terminal output. The event still
-records the typed error code. When `input` refuses a Manager pin, its retry can contain the text meant for the terminal. The event omits that diagnostic and its stack. When a local session lookup refuses a resume, or the session needs a
+records the typed error code. If a Manager precondition confirms the launch did not execute, the event says so with a fixed diagnostic. When `input` refuses a Manager pin, its retry can contain the text meant for the terminal. The event omits that diagnostic and its stack. When a local session lookup refuses a resume, or the session needs a
 manager pin, `spawn` also keeps the message and stack local. Session IDs, candidate transcripts and
 host names in those diagnostics are not sent. When a JSON watch stream reports a typed setup failure, its command
 event records the code without collecting the stream message or stack. If `up` refuses to convert a
@@ -176,7 +176,7 @@ At `regular` the event also carries:
 | `subcommand` | string or `null` | The registered subcommand the first positional names (`ext add`, `daemon status`), never a user value. |
 | `flags` | string array, at most 32 | Flag names as typed (`--json`, `-j`, `--server`), values stripped; an unknown flag counts by name. |
 | `errorCode` | string or `null` | The typed code of a refusal or failure (`USAGE_INVALID`, `AUTH_REQUIRED`, `OPERATION_PARTIAL`); `null` on success or when the exit carried no code. |
-| `errorMessage` | string or `null`, at most 500 characters | The failure's message after masking: quoted words become `<value>`, URLs `<url>`, email addresses `<email>`, IPv4 addresses `<ip>`, paths `<path>` and any run of 32 or more token characters `<token>`. When the failure identifies a project root, the CLI masks the full root, including spaces. `null` on success or for a `spawn` failure with a native cause. |
+| `errorMessage` | string or `null`, at most 500 characters | A fixed diagnostic or the failure's message after masking: quoted words become `<value>`, URLs `<url>`, email addresses `<email>`, IPv4 addresses `<ip>`, paths `<path>` and any run of 32 or more token characters `<token>`. When the failure identifies a project root, the CLI masks the full root, including spaces. `null` on success or when the diagnostic is omitted. |
 | `errorStack` | string or `null`, at most 2000 characters | At most 12 frames of the failure's stack, each file path cut down to its part inside `node_modules` (the installed package and file, never the directory it is installed under); a frame outside one reads `<path>`. `null` on success, when the failure had no stack, or for a `spawn` failure with a native cause. |
 | `interactive` | boolean | Whether stdout is a terminal. |
 | `shell` | string or `null` | The basename of `SHELL`. |
