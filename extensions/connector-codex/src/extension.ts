@@ -18,6 +18,7 @@ import { aclEnv, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel,
 import { askAppServer } from "./app-server-once.js";
 import type { CodexSkill } from "./app-server.js";
 import { codexSkillEntries } from "./skills.js";
+import { CODEX_FIXED_OPTIONS, launchedWidening, launchRefusal } from "./fixed-options.js";
 
 /** The bundled host loop (self-contained — core + connector-core inlined, see package.json's
  *  bundle script) run with this same node; from SOURCE (dev), the `.ts` entry through tsx. */
@@ -171,6 +172,8 @@ export const codexConnector: Connector = {
   supportsAskPermissions: true,
   // reasoningEvents asks Codex for reasoning summaries on every turn (codex-config.ts).
   supportsReasoningEvents: true,
+  // A launch may name the approval policies and sandboxes its owner may choose (fixed-options.ts).
+  fixedOptions: CODEX_FIXED_OPTIONS,
 
   supportsLaunchValidation: true,
   buildLaunch(opts: LaunchOpts): LaunchSpec {
@@ -190,6 +193,9 @@ export const codexConnector: Connector = {
     // separate feature. Throw rather than silently ignore (no fallbacks).
     if (opts.mcpServers && Object.keys(opts.mcpServers).length > 0)
       throw new Error("codex connector: tool-sharing (connectors.codex.mcpServers) is not implemented");
+    // A launch named a set its own start values lie outside: refused, not narrowed by a guess.
+    const outsideSet = launchRefusal(opts.fixedOptions, launchedWidening(opts.launchOptions, opts.askPermissions === true));
+    if (outsideSet) throw new Error(outsideSet);
 
     // The launch's artifact list (core launch-artifacts): the launcher removes every entry once the
     // child has exited.
@@ -316,7 +322,7 @@ export const codexConnector: Connector = {
     // host drops even that once it has read it, so a shell this seat runs inherits neither. Written
     // after every refusal above, and its directory is a launch artifact the launcher removes once the
     // child has exited (core launch-artifacts).
-    Object.assign(env, materialEnv({ creds: opts.creds, servers: opts.servers, control, eventsRequired: opts.eventsRequired, eventPayloads: opts.eventPayloads, askPermissions: opts.askPermissions, reasoningEvents: opts.reasoningEvents, userAuth: opts.userAuth }, artifacts));
+    Object.assign(env, materialEnv({ creds: opts.creds, servers: opts.servers, control, eventsRequired: opts.eventsRequired, eventPayloads: opts.eventPayloads, askPermissions: opts.askPermissions, reasoningEvents: opts.reasoningEvents, fixedOptions: opts.fixedOptions, userAuth: opts.userAuth }, artifacts));
     Object.assign(env, firstCommandEnv(opts.firstCommand, artifacts));
 
     return { command: HOST_COMMAND, args: [HOST_ENTRY], env, control, ...(artifacts.length > 0 ? { artifacts } : {}) };
