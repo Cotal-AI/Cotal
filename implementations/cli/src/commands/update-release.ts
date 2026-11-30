@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isIP, SocketAddress } from "node:net";
 import { join } from "node:path";
-import { isReleaseExtension, oneLine, processStartToken, recordUpdateDeferral, type OutputWarning } from "@cotal-ai/workspace";
+import { isCommandFailure, isReleaseExtension, oneLine, processStartToken, recordUpdateDeferral, type OutputWarning } from "@cotal-ai/workspace";
 import { displayRemedy } from "../lib/self-exec.js";
 import { recordTelemetryFailure } from "../telemetry.js";
 import { c } from "../ui.js";
@@ -63,6 +63,18 @@ function npmOfflineCacheMiss(result: CommandResult): boolean {
 
 export function reportConnectorAccessRestored(rt: UpdateRuntime, permissionsRestored: boolean, offline = false): void {
   if (permissionsRestored) rt.out(`Restored owner access to the Cotal connector configuration${offline ? "; no installed packages were replaced." : "."}`);
+}
+
+export function reportRestartAdmission(error: unknown, targetVersion: string, rt: UpdateRuntime): number {
+  if (isCommandFailure(error) && error.native?.code === "GENERATION_PENDING") {
+    const reason = error.remedy ?? error.message;
+    recordUpdateDeferral(targetVersion, reason);
+    rt.out(`Update deferred: ${reason}`);
+    return 0;
+  }
+  recordUpdateDeferral(targetVersion, "waiting for agents to stop");
+  rt.err(`update admission refused: ${message(error)}`);
+  return 1;
 }
 
 export async function handleLatestVersionFailure(latest: LatestVersionFailure, current: string, rt: UpdateRuntime, unavailable: string, promotionRecovered: boolean, permissionsRestored = false): Promise<number> {

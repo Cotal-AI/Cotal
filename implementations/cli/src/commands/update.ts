@@ -85,7 +85,7 @@ import {
   latestVersionCheckRemedy,
   latestVersionCheckWarning,
   handleLatestVersionFailure,
-  reportConnectorAccessRestored,
+  reportConnectorAccessRestored, reportRestartAdmission,
   checkReleaseArchives,
   ReleaseNotAvailable,
   ReleaseDateExcluded,
@@ -1034,9 +1034,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
   } catch (error) {
     try { execution?.discard?.(); } catch { /* an unpublished copy left behind selects nothing */ }
     if (hangup) return 129;
-    recordUpdateDeferral(targetVersion, "waiting for agents to stop");
-    rt.err(`update admission refused: ${message(error)}`);
-    return 1;
+    return reportRestartAdmission(error, targetVersion, rt);
   }
   if (hangup) { execution?.discard?.(); return 129; }
   const snapshotStarted = Date.now();

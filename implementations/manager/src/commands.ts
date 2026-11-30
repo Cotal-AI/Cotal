@@ -346,6 +346,47 @@ function answerConnectionQuestion(frame: { kind?: unknown; attemptId?: unknown }
   return true;
 }
 
+/** Answer only on the owning daemon's private parent channel. */
+function serveParentGeneration(mgr: Manager): void {
+  let pending = Promise.resolve();
+  let heldAttempt: string | undefined;
+  process.on("message", (raw: unknown) => {
+    if (!raw || typeof raw !== "object") return;
+    const frame = raw as { kind?: unknown; attemptId?: unknown; op?: unknown };
+    if (frame.kind === "machine-agents" && typeof frame.attemptId === "string" && /^[A-Za-z0-9-]{1,64}$/.test(frame.attemptId)) {
+      try { process.send?.({ kind: "machine-agents-result", attemptId: frame.attemptId, ok: true, agents: mgr.hostedAgents() }); }
+      catch { process.send?.({ kind: "machine-agents-result", attemptId: frame.attemptId, ok: false }); }
+      return;
+    }
+    if (answerConnectionQuestion(frame, mgr)) return;
+    if (answerConnectorQuestion(frame, mgr)) return;
+    if (frame.kind !== "machine-generation" || typeof frame.attemptId !== "string" || !["inspect", "prepare", "abort"].includes(String(frame.op))) return;
+    const attemptId = frame.attemptId;
+    const reply = (ok: boolean, seats?: number) => process.send?.({ kind: "machine-generation-result", attemptId, op: frame.op, ok, ...(seats === undefined ? {} : { seats }) });
+    pending = pending.then(async () => {
+      try {
+        if (frame.op === "inspect") { reply(!mgr.hasHostedRuns(), mgr.hostedSeatCount()); return; }
+        if (frame.op === "abort") {
+          if (heldAttempt === attemptId) { mgr.abortPreservation(attemptId); heldAttempt = undefined; }
+          else if (heldAttempt) throw new Error("another parent attempt holds the manager");
+        } else {
+          if (mgr.hasHostedRuns()) { reply(false, mgr.hostedSeatCount()); return; }
+          heldAttempt = attemptId;
+          const plan = await mgr.preparePreservation(attemptId);
+          const workflowsActive = mgr.hasHostedRuns();
+          if (!plan.ok || plan.inventory.agents.length !== 0 || workflowsActive) {
+            mgr.abortPreservation(attemptId);
+            heldAttempt = undefined;
+            reply(false, workflowsActive ? mgr.hostedSeatCount() : undefined);
+            return;
+          }
+        }
+        reply(true);
+      } catch { reply(false); }
+    });
+  });
+}
+
 /** The machine daemon's private composition path can supply its same-user PATH reader. */
 export function runMachineManager(args: ParsedArgs, readApplicationPath: () => Promise<ApplicationPathRead>): Promise<void> {
   return runManager(args, "auto", undefined, readApplicationPath);
@@ -750,47 +791,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
     console.error(c.red(`✗ ${rejectionText(e)}`));
     process.exit(1);
   }
-  // Only the machine-daemon composition root opts into its private parent channel.
-  if (args.values["machine-parent"] === true && process.connected) {
-    let pending = Promise.resolve();
-    let heldAttempt: string | undefined;
-    process.on("message", (raw: unknown) => {
-      if (!raw || typeof raw !== "object") return;
-      const frame = raw as { kind?: unknown; attemptId?: unknown; op?: unknown };
-      if (frame.kind === "machine-agents" && typeof frame.attemptId === "string" && /^[A-Za-z0-9-]{1,64}$/.test(frame.attemptId)) {
-        try { process.send?.({ kind: "machine-agents-result", attemptId: frame.attemptId, ok: true, agents: mgr.hostedAgents() }); }
-        catch { process.send?.({ kind: "machine-agents-result", attemptId: frame.attemptId, ok: false }); }
-        return;
-      }
-      if (answerConnectionQuestion(frame, mgr)) return;
-      if (answerConnectorQuestion(frame, mgr)) return;
-      if (frame.kind !== "machine-generation" || typeof frame.attemptId !== "string" || !["inspect", "prepare", "abort"].includes(String(frame.op))) return;
-      const attemptId = frame.attemptId;
-      pending = pending.then(async () => {
-        try {
-          if (frame.op === "inspect") {
-            process.send?.({ kind: "machine-generation-result", attemptId, op: frame.op, ok: true, seats: mgr.hostedSeatCount() });
-            return;
-          } else if (frame.op === "abort") {
-            if (heldAttempt === attemptId) { mgr.abortPreservation(attemptId); heldAttempt = undefined; }
-            else if (heldAttempt) throw new Error("another parent attempt holds the manager");
-          } else {
-            heldAttempt = attemptId;
-            const plan = await mgr.preparePreservation(attemptId);
-            if (!plan.ok || plan.inventory.agents.length !== 0) {
-              mgr.abortPreservation(attemptId);
-              heldAttempt = undefined;
-              process.send?.({ kind: "machine-generation-result", attemptId, op: frame.op, ok: false });
-              return;
-            }
-          }
-          process.send?.({ kind: "machine-generation-result", attemptId, op: frame.op, ok: true });
-        } catch {
-          process.send?.({ kind: "machine-generation-result", attemptId, op: frame.op, ok: false });
-        }
-      });
-    });
-  }
+  if (args.values["machine-parent"] === true && process.connected) serveParentGeneration(mgr);
   const managerContext = { root: managerRoot, space };
   // Until the settled record exists, a release only drops a managed child's exact starting slot.
   // A failed start or a stop that wins the start leaves no settled legacy record behind.
