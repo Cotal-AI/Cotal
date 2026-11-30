@@ -310,6 +310,62 @@ async function removeCells() {
   check(record.version === "2.1.332" && (lstatSync(join(kept2.state, "agent-apps", "installed", "claude.json")).mode & 0o077) === 0, "R5 the record names the new build and only this account can read it");
 }
 
+async function edgeCells() {
+  // E1: a launcher whose target is outside the versions folder is not the native layout.
+  const outside = account("e1", "2.1.300");
+  const elsewhere = join(root, "e1", "elsewhere-2.1.300");
+  writeFileSync(elsewhere, build("2.1.300"), { mode: 0o755 });
+  rmSync(join(outside.home, ".local", "bin", "claude"));
+  symlinkSync(elsewhere, join(outside.home, ".local", "bin", "claude"));
+  outside.feed.set(feedUrl("latest"), "2.1.332");
+  check((await probeMaintenance(claude, context(outside))).update.state === "unknown" && outside.fetched.length === 0, "E1 a launcher pointing outside the versions folder gives unknown");
+
+  // E2: a versions folder that is itself a link is refused.
+  const linked = account("e2");
+  const real = join(root, "e2", "real-versions");
+  mkdirSync(real, { mode: 0o755 });
+  writeFileSync(join(real, "2.1.300"), build("2.1.300"), { mode: 0o755 });
+  mkdirSync(join(linked.home, ".local", "share", "claude"), { recursive: true, mode: 0o755 });
+  symlinkSync(real, join(linked.home, ".local", "share", "claude", "versions"));
+  symlinkSync(join(linked.home, ".local", "share", "claude", "versions", "2.1.300"), join(linked.home, ".local", "bin", "claude"));
+  linked.feed.set(feedUrl("latest"), "2.1.332");
+  check((await probeMaintenance(claude, context(linked))).update.state === "unknown", "E2 a versions folder that is a link gives unknown");
+
+  // E3: a tampered or malformed record offers no Remove and removes nothing.
+  for (const [what, text] of [["not JSON", "{"], ["another app's name", null], ["a bad digest", null]] as const) {
+    const tampered = account(`e3-${what.replaceAll(" ", "-").replaceAll("'", "")}`, "2.1.300");
+    tampered.agents = 0;
+    await recordInstalled(claude, context(tampered));
+    const file = join(tampered.state, "agent-apps", "installed", "claude.json");
+    const record = JSON.parse(readFileSync(file, "utf8"));
+    writeFileSync(file, text ?? JSON.stringify(what === "another app's name" ? { ...record, app: "codex" } : { ...record, identity: { ...record.identity, sha256: "0".repeat(64) } }));
+    const offered = (await probeMaintenance(claude, context(tampered))).actions.includes("remove");
+    // The probe compares the cheap identity only; the content digest is read at removal itself.
+    if (what === "a bad digest") check(offered, "E3 a bad digest is still offered by the cheap probe, and refused at removal below");
+    else check(!offered, `E3 ${what}: no Remove offered from a record that does not read back`);
+    const outcome = await runMaintenance(claude, "remove", context(tampered));
+    check(outcome.state === "refused" && existsSync(join(tampered.home, ".local", "share", "claude", "versions", "2.1.300")), `E3 ${what}: Remove refuses and deletes nothing`);
+  }
+
+  // E4: an update made outside Cotal moves the launcher off the record, so Remove is no longer offered.
+  const external = account("e4", "2.1.300");
+  external.agents = 0;
+  external.feed.set(feedUrl("latest"), "2.1.332");
+  await recordInstalled(claude, context(external));
+  installNative(external, "2.1.332");
+  const afterExternal = await probeMaintenance(claude, context(external));
+  check(afterExternal.update.state === "current" && afterExternal.actions.length === 0, "E4 after an update outside Cotal the new build is not offered for removal");
+  check((await runMaintenance(claude, "remove", context(external))).state === "refused" && existsSync(join(external.home, ".local", "share", "claude", "versions", "2.1.332")), "E4 Remove of a build Cotal did not record deletes nothing");
+
+  // E5: an update cancelled while the maker runs ends unknown, never succeeded or rolled back.
+  const cancelled = account("e5", "2.1.300");
+  cancelled.feed.set(feedUrl("latest"), "2.1.332");
+  writeFileSync(join(cancelled.home, ".fixture", "next"), "2.1.332");
+  const controller = new AbortController();
+  const outcome = await runMaintenance(claude, "update", context(cancelled, controller.signal, (_file, args) => { if (args[0] === "update") controller.abort(); }));
+  check(outcome.state === "unknown", "E5 an update cancelled during the maker's run ends unknown");
+}
+
 async function abortCell() {
   const aborted = account("abort", "2.1.300");
   aborted.feed.set(feedUrl("latest"), "2.1.332");
@@ -323,6 +379,7 @@ try {
   await updateCells();
   await runUpdateCells();
   await removeCells();
+  await edgeCells();
   await codexCells({ root, check, account: name => account(name), context: (target, signal, hook) => context(target as Account, signal, hook) });
   await abortCell();
   console.log(`daemon-desktop-agent-app-maintenance: ${checks} checks passed`);

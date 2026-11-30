@@ -146,6 +146,27 @@ async function refusals(h: CodexHarness) {
     renameSync(join(root, ".swap"), join(root, "current"));
   }), runMakerInstaller: maker.run });
   h.check(racing.state === "refused" && maker.runs() === 0, "C6 a selection moved after the check refuses before the installer runs");
+
+  // C7: `current` outside the releases folder, or a release for another platform, gives unknown.
+  const astray = install(h, "c7-outside", "0.170.0");
+  const elsewhere = join(h.root, "c7-outside", `0.170.0-${target}`);
+  mkdirSync(join(elsewhere, "bin"), { recursive: true, mode: 0o755 });
+  writeFileSync(join(elsewhere, "bin", "codex"), "#!/bin/sh\necho 'codex-cli 0.170.0'\n", { mode: 0o755 });
+  const root7 = standalone(astray.home);
+  symlinkSync(elsewhere, join(root7, ".c"));
+  renameSync(join(root7, ".c"), join(root7, "current"));
+  const foreign = install(h, "c7-target", "0.170.0");
+  const other = join(standalone(foreign.home), "releases", "0.170.0-x86_64-pc-windows-msvc");
+  mkdirSync(join(other, "bin"), { recursive: true, mode: 0o755 });
+  writeFileSync(join(other, "bin", "codex"), "#!/bin/sh\necho 'codex-cli 0.170.0'\n", { mode: 0o755 });
+  symlinkSync(other, join(standalone(foreign.home), ".c"));
+  renameSync(join(standalone(foreign.home), ".c"), join(standalone(foreign.home), "current"));
+  writeFileSync(join(standalone(foreign.home), "auto-update-version"), "0.170.0-x86_64-pc-windows-msvc");
+  for (const [what, account] of [["a selection outside the releases folder", astray], ["a release for another platform", foreign]] as const) {
+    account.feed.set(feedUrl, feed("0.172.0"));
+    const probe = await probeMaintenance(codex, { ...h.context(account), runMakerInstaller: installer(account, "0.172.0").run });
+    h.check(probe.update.state === "unknown" && account.fetched.length === 0, `C7 ${what} gives unknown`);
+  }
 }
 
 export async function codexCells(h: CodexHarness): Promise<void> {
