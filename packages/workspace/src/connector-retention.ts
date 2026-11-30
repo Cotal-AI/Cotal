@@ -525,6 +525,9 @@ export function pinConnectorConfig(): string {
     // Pin only with a holder on disk: an unheld pinned copy could be removed under this process. Without process
     // identity or a writable holder, the process follows the selection as before and pins nothing.
     try { pinTo(id, root, true); } catch { /* unpinned: reads follow the selection */ }
+    // A process starting on the selected copy is when an earlier one most often becomes free: a Manager restarted
+    // after a repair. Exit handlers can't wait for the closure, so freeing happens here and at the next write.
+    pruneRetiredCopies(id);
     return root;
   } finally { release(); }
 }
