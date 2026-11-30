@@ -32,12 +32,14 @@ export function nativeStub(scenario) {
         state.appChecks = [...(state.appChecks ?? []), { manual: args?.manual === true }];
         if (state.nativeCheckError) throw new Error("Native check unavailable");
         if (state.nativeCheckPending) await new Promise(() => {});
+        // A cell can model the updater learning of a release only when someone checks by hand.
+        if (state.appUpdateAfterCheck && args?.manual === true) state.appUpdate = state.appUpdateAfterCheck;
         return state.appUpdate ?? { phase: "unconfigured" };
       }
       if (command === "app_update_receipt") return state.appReceipt;
       if (command === "linux_package_format") return state.linuxPackage ?? null;
       if (command === "app_update_apply") {
-        state.appApplies = [...(state.appApplies ?? []), { explicit: args.explicit }];
+        state.appApplies = [...(state.appApplies ?? []), { explicit: args.explicit, ...(state.recordApplyVersion ? { version: state.appUpdate?.version } : {}) }];
         return state.appUpdate ?? { phase: "unconfigured" };
       }
       if (command === "move_to_applications") { state.updateMoves = [...(state.updateMoves ?? []), args]; return null; }
@@ -976,7 +978,7 @@ export const scenarios = [
   // open, so the service reports SETUP_INTERRUPTED, and the updater still offers the same signed version.
   { name: "update-stopped-partway",
     state: { installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: true, update,
-      statusRefusal: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." },
+      recordApplyVersion: true, statusRefusal: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." },
       appReceipt: { schema: 1, from: "0.156.0", target: "0.161.0", phase: "failed", reopen: true, reason: "Setup code 25: Setup could not replace a file and stopped partway. Run the installer again to finish." },
       appUpdate: { phase: "available", version: "0.161.0" } },
     expect: async page => {
@@ -990,21 +992,60 @@ export const scenarios = [
       assert.equal(await page.locator("#recover").isVisible(), true);
       await page.click("#recover");
       await page.waitForFunction(() => (window.__renderState.appApplies ?? []).length === 1);
-      assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies), [{ explicit: true }]);
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies), [{ explicit: true, version: "0.161.0" }]);
       assert.equal(await page.evaluate(() => (window.__renderState.openedUrls ?? []).length), 0);
     } },
-  // Without a verified update for that version the in-app button cannot work, so the screen keeps the installer.
-  { name: "update-stopped-partway-no-update",
+  // Right after launch the updater holds nothing yet: Install again checks once, then applies what it found.
+  { name: "update-stopped-partway-not-checked",
     state: { installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: true, update,
-      statusRefusal: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." },
+      recordApplyVersion: true, statusRefusal: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." },
       appReceipt: { schema: 1, from: "0.156.0", target: "0.161.0", phase: "failed", reopen: true, reason: "Setup code 25: Setup could not replace a file and stopped partway. Run the installer again to finish." },
-      appUpdate: { phase: "current" } },
+      appUpdate: { phase: "idle" }, appUpdateAfterCheck: { phase: "available", version: "0.161.0" } },
+    expect: async page => {
+      await page.waitForFunction(() => document.querySelector("#recover")?.textContent === "Install again");
+      const before = await page.evaluate(() => (window.__renderState.appChecks ?? []).length);
+      await page.click("#recover");
+      await page.waitForFunction(() => (window.__renderState.appApplies ?? []).length === 1);
+      assert.equal(await page.evaluate(() => (window.__renderState.appChecks ?? []).length), before + 1);
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies), [{ explicit: true, version: "0.161.0" }]);
+      assert.equal(await page.evaluate(() => (window.__renderState.openedUrls ?? []).length), 0);
+    } },
+  // A newer verified version is out: Install again applies that one.
+  { name: "update-stopped-partway-newer",
+    state: { installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: true, update,
+      recordApplyVersion: true, statusRefusal: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." },
+      appReceipt: { schema: 1, from: "0.156.0", target: "0.161.0", phase: "failed", reopen: true, reason: "Setup code 25: Setup could not replace a file and stopped partway. Run the installer again to finish." },
+      appUpdate: { phase: "available", version: "0.162.0" } },
+    expect: async page => {
+      await page.waitForFunction(() => document.querySelector("#recover")?.textContent === "Install again");
+      await page.click("#recover");
+      await page.waitForFunction(() => (window.__renderState.appApplies ?? []).length === 1);
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies), [{ explicit: true, version: "0.162.0" }]);
+    } },
+  // While Install again runs, the card shows the updater's progress and the same button, disabled.
+  { name: "update-stopped-partway-downloading",
+    state: { installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: true, update,
+      recordApplyVersion: true, statusRefusal: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." },
+      appReceipt: { schema: 1, from: "0.156.0", target: "0.161.0", phase: "failed", reopen: true, reason: "Setup code 25: Setup could not replace a file and stopped partway. Run the installer again to finish." },
+      appUpdate: { phase: "downloading", version: "0.161.0", downloaded: 40, total: 100 } },
+    expect: async page => {
+      await page.waitForFunction(() => document.querySelector("#recover")?.textContent === "Install again");
+      assert.equal(await page.locator("#recover").isDisabled(), true);
+      assert.match(await page.locator("main").innerText(), /Downloading Cotal 0\.161\.0 \(40%\)/);
+      assert.equal(await page.locator("#setup-installer").isVisible(), false);
+    } },
+  // A build whose updater is not configured has no in-app path, so the card keeps the installer download.
+  { name: "update-stopped-partway-unconfigured",
+    state: { installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: true, update,
+      recordApplyVersion: true, statusRefusal: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." },
+      appReceipt: { schema: 1, from: "0.156.0", target: "0.161.0", phase: "failed", reopen: true, reason: "Setup code 25: Setup could not replace a file and stopped partway. Run the installer again to finish." },
+      appUpdate: { phase: "unconfigured" } },
     expect: async page => {
       await page.waitForFunction(() => document.querySelector("#recover")?.textContent === "Download installer");
       assert.equal(await page.locator("#recover").isVisible(), true);
     } },
   { name: "update-still-closing",
-    state: { installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: true, update,
+    state: { recordApplyVersion: true, installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: true, update,
       appReceipt: { schema: 1, from: "0.156.0", target: "0.161.0", phase: "failed", reopen: true, reason: "Setup code 24: Programs from this installation were still running when setup was ready to replace its files: node.exe (5724). No files were replaced. The previous version is still installed and its background service is running." },
       appUpdate: { phase: "available", version: "0.161.0" } },
     expect: async page => {
@@ -1014,7 +1055,7 @@ export const scenarios = [
       assert.equal(await page.locator("#restart-update").textContent(), "Try again");
       await page.click("#restart-update");
       await page.waitForFunction(() => (window.__renderState.appApplies ?? []).length === 1);
-      assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies), [{ explicit: true }]);
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies), [{ explicit: true, version: "0.161.0" }]);
     } },
   ...["checking", "current", "downloading", "ready", "preparing", "unconfigured", "failed", "off"].map(phase => ({
     name: `app-updater-${phase}`,

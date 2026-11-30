@@ -33,12 +33,20 @@ export function updateStoppedPartway(receipt: AppUpdateReceipt | undefined): boo
   return receipt?.phase === "failed" && /^Setup code 25:/.test(receipt.reason ?? "");
 }
 
-/** The interrupted-setup screen after setup stopped partway: one in-app button that runs the same
- *  signed update again, which the updater downloads and verifies as usual. Undefined when the updater
- *  holds no verified update for that version, so the screen keeps offering the installer download. */
-export function stoppedPartwayRecovery(receipt: AppUpdateReceipt | undefined, update: AppUpdate | undefined): { title: string; description: string; action: "reinstall"; label: string } | undefined {
-  if (!updateStoppedPartway(receipt) || !update?.version || update.version !== receipt!.target || !["available", "ready", "failed"].includes(update.phase) || update.moveRequired) return undefined;
-  return { title: "Cotal didn't finish updating", description: `Cotal ${receipt!.target} stopped partway through installing, so its background service is off. Install again finishes the update.`, action: "reinstall", label: "Install again" };
+/** The interrupted-setup card after setup stopped partway: one in-app button, Install again, which
+ *  checks for an update if the updater holds none, then downloads, verifies and applies the verified
+ *  version it offers (the stopped one or a newer one). While that runs the card shows its progress with
+ *  the same button, disabled. Undefined only when this build's updater is not configured, the one case
+ *  with no in-app path, so the card keeps offering the installer download. */
+export function stoppedPartwayRecovery(receipt: AppUpdateReceipt | undefined, update: AppUpdate | undefined, running = false): { title: string; description: string; action: "reinstall"; label: string; busy: boolean } | undefined {
+  if (!updateStoppedPartway(receipt) || update?.phase === "unconfigured") return undefined;
+  const working = running || ["checking", "downloading", "installing"].includes(update?.phase ?? "");
+  const progress = update && ["checking", "downloading", "installing"].includes(update.phase) ? appUpdateSummary(update, true) : "Checking for the update…";
+  return {
+    title: "Cotal didn't finish updating",
+    description: working ? progress : `Cotal ${receipt!.target} stopped partway through installing, so its background service is off. Install again finishes the update.`,
+    action: "reinstall", label: "Install again", busy: working,
+  };
 }
 
 /** Installed app bytes alone do not prove that the service has activated the target. */

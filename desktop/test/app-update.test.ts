@@ -64,9 +64,16 @@ test("setup finding Cotal still closing says nothing changed and offers one Try 
   const partway = appliedUpdateSummary({ ...receipt, reason: "Setup code 25: Setup could not replace a file and stopped partway. Run the installer again to finish." }, "0.164.8", undefined)!;
   assert.equal(partway, "Cotal 0.164.9 stopped partway through installing, so its background service is off. Choose Install again to finish.");
   assert.equal(forTerminal(partway), false);
-  // The interrupted-setup screen offers Install again only when the updater holds that same version.
-  assert.equal(stoppedPartwayRecovery({ ...receipt, reason: "Setup code 25: x" }, { phase: "available", version: "0.164.9" })?.label, "Install again");
-  assert.equal(stoppedPartwayRecovery({ ...receipt, reason: "Setup code 25: x" }, { phase: "current" }), undefined);
-  assert.equal(stoppedPartwayRecovery({ ...receipt, reason: "Setup code 25: x" }, { phase: "available", version: "0.165.0" }), undefined);
+  // The interrupted-setup card offers Install again whenever the updater is configured, and keeps the
+  // installer download only for a build without one.
+  const stopped = { ...receipt, reason: "Setup code 25: x" };
+  assert.equal(stoppedPartwayRecovery(stopped, { phase: "available", version: "0.164.9" })?.label, "Install again");
+  assert.equal(stoppedPartwayRecovery(stopped, { phase: "idle" })?.label, "Install again");
+  assert.equal(stoppedPartwayRecovery(stopped, undefined)?.label, "Install again");
+  assert.equal(stoppedPartwayRecovery(stopped, { phase: "available", version: "0.165.0" })?.label, "Install again");
+  assert.equal(stoppedPartwayRecovery(stopped, { phase: "unconfigured" }), undefined);
+  assert.equal(stoppedPartwayRecovery(stopped, { phase: "downloading", version: "0.164.9", downloaded: 1, total: 4 })?.busy, true);
+  assert.match(stoppedPartwayRecovery(stopped, { phase: "downloading", version: "0.164.9", downloaded: 1, total: 4 })!.description, /Downloading Cotal 0\.164\.9 \(25%\)/);
+  assert.equal(stoppedPartwayRecovery(stopped, { phase: "available", version: "0.164.9" }, true)?.busy, true);
   assert.equal(stoppedPartwayRecovery(receipt, { phase: "available", version: "0.164.9" }), undefined);
 });
