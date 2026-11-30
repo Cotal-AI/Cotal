@@ -273,7 +273,7 @@ if (process.platform === "linux") {
       const ctx = { start, daemon: () => daemon!, paths, space, entry, project, home, env };
       if (!("instanceId" in before) || !before.instanceId) throw new Error("the hosted fixture has no Manager instance");
       const instanceId = before.instanceId;
-      await proveRestoreWaitsForSharedPredecessor(ctx);
+      await proveRestoreWaitsForSharedPredecessor(ctx, instanceId, directory);
       await withPublicUpdateFixture(ctx, version, async run => {
         await proveUpdateDuringSpawn(ctx, instanceId, directory, run);
         await proveStagedPreinstallDuringSpawn(ctx, instanceId, directory, run);
@@ -550,28 +550,48 @@ function userUnits(ctx: HostedPtyProof, args: string[]): string {
   return ran.stdout.trim();
 }
 
-async function proveRestoreWaitsForSharedPredecessor(ctx: HostedPtyProof): Promise<void> {
+async function proveRestoreWaitsForSharedPredecessor(ctx: HostedPtyProof, instance: string, directory: string): Promise<void> {
   const tag = sharedPtyInstallation(ctx.entry, ctx.env.COTAL_HOME);
   const lineage = sharedPtyLineage(ctx.entry, ctx.space).split("/").at(-1)!;
   const unit = `cotal-pty-${tag.slice(0, 16)}${createHash("sha256").update(ctx.home).digest("hex").slice(0, 16)}.service`;
   const start = processStartToken(process.pid), boot = bootToken();
   assert.ok(start && boot);
-  // An owned transient fixture represents a predecessor that the daemon cannot yet drain.
-  const started = spawnSync("/usr/bin/systemd-run", ["--user", "--quiet", "--collect", "--service-type=exec", `--unit=${unit}`,
-    `--description=Cotal shared PTY ${tag} ${lineage} ${process.pid} ${start} ${boot}`, "--", "/usr/bin/sleep", "30"],
-  { env: ctx.env, encoding: "utf8", timeout: 5_000 });
-  assert.equal(started.status, 0, started.stderr);
   let waiting: Promise<boolean> | undefined;
+  const name = "restore_shared_pty", proof = join(directory, `${name}.json`);
+  const pending = () => Promise.race([waiting, new Promise(resolve => setTimeout(resolve, 750, "waiting"))]);
+  let launched = false;
+  let predecessor = false;
   try {
+    hostedCli(ctx, ["spawn", "--agent", "shared-pty-smoke", "--name", name, "--space", ctx.space, "--on", instance, "--detach", "--no-events"]);
+    launched = true;
+    const seat = JSON.parse(readFileSync(proof, "utf8")) as HostedSeat;
+    assert.match(readFileSync(`/proc/${seat.child.pid}/cgroup`, "utf8"), /\/cotal-pty-[a-f\d]{32}\.service\//);
+    // An owned transient fixture represents a predecessor that the daemon cannot yet drain.
+    const started = spawnSync("/usr/bin/systemd-run", ["--user", "--quiet", "--collect", "--service-type=exec", `--unit=${unit}`,
+      `--description=Cotal shared PTY ${tag} ${lineage} ${process.pid} ${start} ${boot}`, "--", "/usr/bin/sleep", "30"],
+    { env: ctx.env, encoding: "utf8", timeout: 5_000 });
+    assert.equal(started.status, 0, started.stderr);
+    predecessor = true;
     await assert.rejects(managerViaDaemon({ paths: ctx.paths, timeoutMs: 5_000 }, { op: "managers-prepare-restart" }), /a previous Manager's shared PTY unit has not stopped/);
     waiting = prepareRestoreFence(ctx.paths);
-    assert.equal(await Promise.race([waiting, new Promise(resolve => setTimeout(resolve, 750, "waiting"))]), "waiting");
+    assert.equal(await pending(), "waiting");
+    assert.ok(stillLive(seat.child), "restore leaves the live shared PTY alone while the predecessor blocks admission");
+    userUnits(ctx, ["stop", "--", unit]);
+    predecessor = false;
+    assert.equal(userUnits(ctx, ["list-units", "--state=active,activating,deactivating", "--no-legend", "--plain", unit]), "");
+    assert.equal(await pending(), "waiting", "the real shared PTY still blocks admission after the predecessor stops");
+    hostedCli(ctx, ["stop", name, "--space", ctx.space, "--on", instance]);
+    launched = false;
+    await waitGone(seat.descendant ? [seat.child, seat.descendant] : [seat.child]);
+    assert.equal(await waiting, true, "restore acquires admission after the predecessor and the shared seat exit");
   } finally {
     try {
-      userUnits(ctx, ["stop", "--", unit]);
-      assert.equal(await waiting, true, "restore acquires admission after the predecessor disappears");
-      assert.equal(userUnits(ctx, ["list-units", "--state=active,activating,deactivating", "--no-legend", "--plain", unit]), "");
-    } finally { await managerViaDaemon({ paths: ctx.paths, timeoutMs: 5_000 }, { op: "managers-abort-restart" }); }
+      if (predecessor) userUnits(ctx, ["stop", "--", unit]);
+      if (launched) hostedCli(ctx, ["stop", name, "--space", ctx.space, "--on", instance]);
+      await waiting?.catch(() => {});
+    } finally {
+      await managerViaDaemon({ paths: ctx.paths, timeoutMs: 5_000 }, { op: "managers-abort-restart" });
+    }
   }
 }
 

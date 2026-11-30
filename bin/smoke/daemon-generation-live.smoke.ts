@@ -64,7 +64,7 @@ if (args.includes("--cold-reconcile") || args.includes("--cold-reconcile-quota")
   process.exit(0);
 } else {
   const cases = args.includes("--manual-admission-repros")
-    ? [["--update-repro", "--manual-admission-race-repro", "--shared-restore-seat"], ["--update-repro", "--manual-admission-empty-repro"],
+    ? [["--update-repro", "--manual-admission-race-repro"], ["--update-repro", "--manual-admission-empty-repro"],
        ["--update-repro", "--manual-admission-empty-repro", "--round-three-rollback-private"],
        ["--update-repro", "--manual-admission-empty-repro", "--round-three-rollback-private", "--rollback-wait-bound"],
        ["--update-repro", "--manual-admission-empty-repro", "--rollback-obstruction"]]

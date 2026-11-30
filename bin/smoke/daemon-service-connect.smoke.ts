@@ -137,8 +137,6 @@ const deferredActivationRepro = process.argv.includes("--deferred-activation-rep
 const deferredActivationEmpty = process.argv.includes("--deferred-activation-empty");
 const ordinaryActivation = process.argv.includes("--ordinary-activation");
 const ordinaryStartRefused = ordinaryActivation && process.argv.includes("--ordinary-start-refused");
-const sharedRestoreSeat = process.argv.includes("--shared-restore-seat");
-const hostRuntime = process.env.XDG_RUNTIME_DIR ?? `/run/user/${process.getuid?.()}`;
 if (manualAdmissionRace && (!process.argv.includes("--hosting-only") || !process.argv.includes("--update-repro"))) throw new Error("manual admission repro requires --hosting-only --update-repro");
 const setupHintsOnly = process.argv.includes("--setup-hints-only");
 const cancelOnly = process.argv.includes("--cancel-only");
@@ -355,12 +353,6 @@ const root = mkdtempSync(join(scratchParent, process.argv.includes("--account-in
 chmodSync(root, 0o700);
 const home = join(root, claudeCurrentUpdate ? "home with spaces" : "home"), participant = join(root, "participant"), rtDir = join(root, "rt"), jsDir = mkdtempSync(join(tmpdir(), `${SMOKE_BROKER_TOKEN}a2b2-js-`));
 for (const d of [home, participant, rtDir]) mkdirSync(d, { mode: 0o700 });
-if (sharedRestoreSeat) {
-  for (const name of ["systemd", "bus"]) {
-    const source = join(hostRuntime, name);
-    if (existsSync(source)) symlinkSync(source, join(rtDir, name));
-  }
-}
 process.env.COTAL_HOME = home;
 process.env.DO_NOT_TRACK = "1";
 {
@@ -4256,18 +4248,6 @@ process.exit(result.status ?? 93);
               assert.equal(started.ok, true, "real seat must be admitted after the updater continuity read");
               racedLifecycle = (started.data as { lifecycleUid?: string }).lifecycleUid;
               assert.ok(racedLifecycle, "real seat must have a lifecycle identity");
-              if (sharedRestoreSeat) {
-                const { linuxSharedCustodyAvailable } = await import("@cotal-ai/seat");
-                const linger = spawnSync("/usr/bin/loginctl", ["show-user", "--property=Linger", "--value", "--", String(process.getuid?.())], { encoding: "utf8" });
-                if (linuxSharedCustodyAvailable() && typeof Reflect.get(process, "execve") === "function" && linger.stdout?.trim() === "yes") {
-                  const ps = await askManager(caller, ON, target.server, "ps", undefined, target.auth, "owner", 10_000, pin);
-                  assert.ok(ps.ok, ps.error);
-                  const pid = (ps.data as { name: string; pid?: number }[]).find(row => row.name === "manual_install_race")?.pid;
-                  assert.ok(pid);
-                  assert.match(readFileSync(`/proc/${pid}/cgroup`, "utf8"), /\/cotal-pty-[a-f\d]{32}\.service\//);
-                  check("The raced launch entered its own shared PTY cgroup before rollback", true);
-                } else console.log("Shared PTY rollback cell needs cgroup v2, linger, process.execve and a systemd user manager");
-              }
               assert.ok(during.ok && (during.data as any)?.agentCount === 1, "real Manager inventory must agree with spawn result");
               assert.ok(inventory?.state === "read" && inventory.agents.length === 1, "daemon IPC inventory must independently observe the seat count");
               assert.equal(inventory.agents[0].name, "manual_install_race");
