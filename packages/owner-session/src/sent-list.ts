@@ -9,6 +9,7 @@
  */
 import { sentItemDefect, sentListDefect, type SentItem as WireSentItem, type SentItemOutput, type SentOutput } from "@cotal-ai/core/agent-contract";
 import { boundRuntimes, type PromptCursor } from "./prompts.js";
+import { sameValue as same } from "./same.js";
 
 /** One row of the read-back list as a reader shows it: the agent's row, or the last row known for an
  *  item the agent has evicted. */
@@ -29,8 +30,6 @@ export interface SentDetail {
 
 /** At most this many evicted rows stay shown, oldest dropped first. */
 export const SENT_GONE_ROWS_MAX = 128;
-
-const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
 
 /** The read-back list of one seat. */
 export class SentList {

@@ -6,6 +6,7 @@
  * read leaves the list stale, never empty.
  */
 import { boundRuntimes, type PromptCursor } from "./prompts.js";
+import { sameValue as same } from "./same.js";
 
 /** One choice of a select setting. */
 export interface OptionChoice {
@@ -52,8 +53,6 @@ export interface SetOptionOutput {
   readonly options: readonly SessionOption[];
   readonly unlisted?: readonly UnlistedWrite[];
 }
-
-const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
 
 /** Why a list must not be used: an id listed twice. */
 function listDefect(options: readonly SessionOption[]): string | undefined {

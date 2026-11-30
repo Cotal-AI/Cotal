@@ -283,10 +283,20 @@ export class OwnerSession {
 
   /** Change one setting, and resolve with the settings after the write. A refusal rejects as the
    *  seat sent it: `not-executed` changed nothing, and `unknown` may change the setting later, which
-   *  the read after the next counter move shows as `unsettled`. */
+   *  the read after the next counter move shows as `unsettled`. A reply whose `written` names another
+   *  setting confirms nothing: it rejects, its settings are not taken, and the settings are read
+   *  again. */
   async setOption(id: string, value: string | boolean): Promise<readonly SessionOption[]> {
     const pin = this.need("setOption", "changes to its settings");
     const out = await this.call<SetOptionOutput>(AGENT_CMD_SET_OPTION, { id, value }, pin);
+    const written = (out as { written?: unknown } | null)?.written;
+    if (written !== id) {
+      this.optionList.failed(`the agent's reply to a change of ${id} names ${JSON.stringify(written)}, so the change is not confirmed`);
+      this.optionList.invalidate();
+      this.changed();
+      void this.refreshOptions();
+      throw new Error(`the change to ${id} is not confirmed: the agent's reply names ${JSON.stringify(written)}`);
+    }
     const why = this.optionList.take(out);
     this.changed();
     if (why) throw new Error(`the setting was written, but the settings in the reply were refused: ${why}`);
