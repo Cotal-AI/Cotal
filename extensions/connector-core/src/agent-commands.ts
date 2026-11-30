@@ -9,6 +9,7 @@
  */
 import { randomBytes } from "node:crypto";
 import type { SentAdmission } from "./sent-store.js";
+import type { SteerDispatcher } from "./steer-lane.js";
 import {
   AGENT_COMMAND_MESSAGE_MAX, AGENT_COMMAND_STATE_DETAIL, AGENT_CONTRACTS, EpEnvelopeError, fitCommandEntries,
   type CommandEntry, type CommandIdInput, type CommandInput, type CommandOutput, type CommandState, type CommandStateOutput, type CommandTarget,
@@ -89,6 +90,11 @@ export interface CommandDispatcher {
    *  nothing changed; any other throw leaves the model unknown. Without it, `set-model` is
    *  `unimplemented`. */
   setModel?(model: string | undefined, variant: string | undefined): Promise<SetModelOutput>;
+  /** What the connector provides to serve `steer` (SPEC 13.22): its map from a displayed run to the
+   *  native turn and the harness's own guarded hand-over. A connector serves it only with a native
+   *  expected-turn guard and native evidence that a success means the words were enqueued and that a
+   *  refusal means they were not. Without it, `steer` is `unimplemented`. */
+  readonly steer?: SteerDispatcher;
 }
 
 /** The harness refused a command, and nothing started. */

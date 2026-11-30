@@ -186,8 +186,9 @@ export interface PresencePrompts {
 
 /** Which `agent` endpoint commands a process serves now. `interrupt` stops its turn, `turn` starts one
  *  on its owner's words, `images` takes images with such a turn, `usage` reports the harness's
- *  context and cost, `setModel` switches the model the harness runs, and `sent` reads back what the
- *  owner sent it. False means that call answers `unimplemented`, or `supported: false` for `usage`.
+ *  context and cost, `setModel` switches the model the harness runs, `sent` reads back what the
+ *  owner sent it, and `steer` hands the owner's words to the turn it is running. False means that
+ *  call answers `unimplemented`, or `supported: false` for `usage`.
  *  A process older than a flag omits it, which reads as false. */
 export interface PresenceAgentEndpoint {
   interrupt: boolean;
@@ -196,6 +197,7 @@ export interface PresenceAgentEndpoint {
   usage: boolean;
   setModel?: boolean;
   sent?: boolean;
+  steer?: boolean;
 }
 
 /** How many items a process's read-back store holds `queued`, the launch's first command included,

@@ -695,6 +695,7 @@
     "smoke:agent-commands:auth": "tsx extensions/connector-core/smoke/agent-commands-auth.smoke.ts",
     "smoke:agent-endpoint-served": "tsx extensions/connector-core/smoke/agent-endpoint-served.smoke.ts",
     "smoke:first-command": "tsx extensions/connector-core/smoke/first-command.smoke.ts",
+    "smoke:steer-lane": "tsx extensions/connector-core/smoke/steer-lane.smoke.ts",
     "smoke:sent-store": "tsx extensions/connector-core/smoke/sent-store.smoke.ts",
     "smoke:command-catalogs": "tsx bin/smoke/command-catalogs.smoke.ts",
     "smoke:catalog-one-owner": "tsx implementations/cli/smoke/catalog-one-owner.smoke.ts",

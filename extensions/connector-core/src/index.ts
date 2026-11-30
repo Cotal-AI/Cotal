@@ -40,6 +40,7 @@ export {
 } from "./agent-commands.js";
 export { firstCommandEnv } from "./first-command.js";
 export { SENT_ITEM_REPLY_CEILING, SENT_SEQ_RESERVE, type SentReports } from "./sent-store.js";
+export { STEER_HANDOVER_MS, STEER_MIN_BUDGET_MS, SteerRefused, type DisplayedRun, type SteerDispatcher } from "./steer-lane.js";
 export {
   PromptRefused, PROMPT_ANSWER_REPLY_MS, PROMPT_DESK_MIN_MAX_PAYLOAD, PROMPT_OPEN_MS, PROMPT_SETTLE_MS,
   PROMPT_SUMMARY_MAX_BYTES,

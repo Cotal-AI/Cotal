@@ -246,7 +246,7 @@ try {
   if (presence?.runtime) cody = { owner: A, actor: "cody", uid: W.cody.uid, runtimeId: presence.runtime.id };
   check(`the host came online${live ? " on the installed codex" : ""}`, served && cody !== undefined, served ? undefined : hostOut.join("").slice(-3000));
   check("presence says the agent serves interrupt, turn, images, usage, set-model and sent",
-    same(presence?.agentEndpoint, { interrupt: true, turn: true, images: true, usage: true, setModel: true, sent: true }), presence?.agentEndpoint);
+    same(presence?.agentEndpoint, { interrupt: true, turn: true, images: true, usage: true, setModel: true, sent: true, steer: false }), presence?.agentEndpoint);
   const fresh = await call("usage");
   check("before Codex reports token usage, usage answers supported with no context",
     fresh.ok && fresh.value.ok && same(fresh.value.data, { supported: true }), fresh.ok ? fresh.value : verdict(fresh));
