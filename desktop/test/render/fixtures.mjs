@@ -77,6 +77,14 @@ export function nativeStub(scenario) {
           return { kind: "list", apps, management: state.appManagement ?? (state.installed ? "service" : "local"), serviceOwner: state.serviceOwner,
             ...(request.refresh && state.refreshService ? { serviceRefresh: state.refreshService } : {}) };
         }
+        if (state.updateOffer && request.op === "update") {
+          state.updateRequests = [...(state.updateRequests ?? []), request];
+          return { kind: "operation", state: "running", operationId: "fixture-update", events: [{ seq: 1, stage: "checking" }] };
+        }
+        if (state.updateOffer && request.op === "operation" && request.operationId === "fixture-update") {
+          return { kind: "operation", state: "succeeded", operationId: "fixture-update", events: [{ seq: 2, stage: "finished" }],
+            app: { ...apps.find(item => item.name === "claude"), version: "2.1.333", update: { state: "unknown" }, actions: [] } };
+        }
         const app = apps.find(item => item.name === (request.app ?? request.operationId));
         if (request.op === "install") {
           (state.appActions ??= []).push(`install:${request.app}`);
@@ -327,6 +335,18 @@ const appOwnerRefusals = [
   ["no-user-services", "Cotal can't reach this Linux session's user services. Open Cotal from a desktop session, then choose Check again.", "Check again"],
 ];
 const appsScenarios = [
+  { name: "agent-apps-update-confirmed-channel", state: { ...connectedApps, updateOffer: true, agentApps: [appState("claude", "signed-in", { version: "2.1.300", update: { state: "available", version: "2.1.332" }, actions: ["update"] })] }, act: async page => {
+    await openApps(page);
+    await appButton(page, "Update: Claude Code").click();
+    await page.getByText(/newest version on its update channel/).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.__renderState.updateRequests ?? []), []);
+    await appButton(page, "Update: Claude Code").click();
+    await page.locator('[data-app="claude"] .app-status').getByText(/version 2\.1\.333/).waitFor();
+  }, expect: async page => {
+    assert.deepEqual(await page.evaluate(() => window.__renderState.updateRequests), [{ op: "update", app: "claude", confirmedVersion: "2.1.332" }]);
+    assert.doesNotMatch(await page.locator('[data-app="claude"]').textContent(), /Up to date/);
+    assert.equal(await appButton(page, "Update: Claude Code").count(), 0);
+  } },
   ...["success", "lost"].map(outcome => ({
     name: `agent-apps-retained-install-${outcome}`,
     state: { ...accountOnly, agentApps: noApps, retainedInstall: outcome },

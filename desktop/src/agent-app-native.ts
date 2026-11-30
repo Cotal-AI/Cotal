@@ -29,14 +29,17 @@ export async function retainedAppList(refresh: boolean): Promise<AppResult> {
   return { ...details(reply), management: management as AppManagement, apps: parseApps(reply) };
 }
 
-export async function retainedAppChange(op: "install" | "update", name: string, onProgress: (line: string) => void): Promise<AppResult> {
+type AppChange = { op: "install"; app: string } | { op: "update"; app: string; confirmedVersion: string };
+
+export async function retainedAppChange(change: AppChange, onProgress: (line: string) => void): Promise<AppResult> {
+  const { op, app: name } = change;
   const unknown = () => new DaemonRefusal("OPERATION_UNKNOWN", unknownAppChange);
   const call = async (request: object) => {
     try { return await invoke<Record<string, unknown>>("agent_app_request", { request }); }
     catch { throw unknown(); }
   };
   const failure = op === "update" ? "The update did not finish" : "The installer did not finish";
-  let reply = await call({ op, app: name });
+  let reply = await call(change);
   if (reply?.kind === "refusal") {
     const reason = (reply.reason as { code?: unknown } | undefined)?.code;
     if (reason === "conflict" || reason === "not-found") throw unknown();

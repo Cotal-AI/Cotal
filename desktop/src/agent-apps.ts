@@ -211,7 +211,7 @@ export class AgentApps {
     this.lastIdlePickup = -Infinity;
     this.host.announce(`Installing ${title}.`);
     try {
-      const result = await retainedAppChange("install", name, this.progress(name, "installing"));
+      const result = await retainedAppChange({ op: "install", app: name }, this.progress(name, "installing"));
       this.activity.delete(name);
       if (result.app) this.replace(result.app);
       if (result.serviceOwner) {
@@ -233,14 +233,14 @@ export class AgentApps {
     } finally { this.host.changed(); }
   }
 
-  private async update(name: string): Promise<void> {
+  private async update(name: string, confirmedVersion: string): Promise<void> {
     if (this.busy || this.loading || this.readOnly) return;
     const app = this.apps?.find(item => item.name === name);
-    if (!app || app.update?.state !== "available" || !app.actions?.includes("update")) return;
+    if (!app || app.update?.state !== "available" || app.update.version !== confirmedVersion || !app.actions?.includes("update")) return;
     this.activity.set(name, { kind: "updating" }); this.message = ""; this.host.changed();
     this.host.announce(`Updating ${app.title}.`);
     try {
-      const result = await retainedAppChange("update", name, this.progress(name, "updating"));
+      const result = await retainedAppChange({ op: "update", app: name, confirmedVersion }, this.progress(name, "updating"));
       this.activity.delete(name);
       if (result.app) this.replace(result.app);
       this.message = `${app.title} was updated.`;
@@ -299,12 +299,15 @@ export class AgentApps {
       if (this.readOnly && view.action?.kind !== "open-page") delete view.action;
       const action = row.querySelector<HTMLElement>(".app-action");
       const confirm = action?.dataset.confirm;
+      const previousOffer = action?.dataset.updateVersion;
       renderRow(row, app, view, kind => this.act(app, kind));
       const holder = row.querySelector<HTMLElement>(".app-action")!;
       if (!this.readOnly && !view.action && view.tone !== "busy" && app.update?.state === "available" && app.actions?.includes("update")) {
-        if (confirm === "update") holder.dataset.confirm = confirm;
+        const version = app.update.version;
+        holder.dataset.updateVersion = version;
+        if (confirm === "update" && previousOffer === version) holder.dataset.confirm = confirm;
         renderMaintenanceActions(holder, { ...app, update: app.update, actions: ["update"] }, {
-          disabled: this.busy || !!this.loading, request: (op, name) => { if (op === "update") void this.update(name); },
+          disabled: this.busy || !!this.loading, request: (op, name) => { if (op === "update") void this.update(name, version); },
         });
         return;
       }

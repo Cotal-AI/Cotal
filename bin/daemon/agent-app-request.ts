@@ -24,7 +24,7 @@ interface Host {
   list(refresh?: true): Promise<List>;
   install(app: string, stage: (stage: "downloading" | "verifying") => void, signal: AbortSignal): Promise<Install>;
   maintenance?(names: readonly string[], signal: AbortSignal): Promise<readonly (readonly [string, MaintenanceProbe | undefined])[]>;
-  update?(name: string, stage: NonNullable<MaintenanceContext["stage"]>, signal: AbortSignal): Promise<MaintenanceOutcome & { app?: AgentApp }>;
+  update?(name: string, version: string, stage: NonNullable<MaintenanceContext["stage"]>, signal: AbortSignal): Promise<MaintenanceOutcome & { app?: AgentApp }>;
 }
 
 function refusal(code: ReasonCode, app?: AgentAppRow): AgentAppReply {
@@ -78,12 +78,14 @@ export function createAgentAppRequest(host: Host) {
     if (!writable || signal?.aborted) return refusal("conflict", app);
     if (req.op === "sign-in" || req.op === "switch") return refusal("local-sign-in-required", app);
     if (req.op === "update" && caller.kind === "native" && host.update && app.state !== "missing" && !app.package) {
+      const version = req.confirmedVersion;
+      if (!version) return refusal("conflict", app);
       const update = host.update;
       const started = operations.start(caller, app, 16 * 60_000, async work => {
         if (work.signal.aborted) return { state: "cancelled" };
         work.event({ stage: "started" });
         try {
-          const outcome = await update(req.app, stage => work.event({ stage }), work.signal);
+          const outcome = await update(req.app, version, stage => work.event({ stage }), work.signal);
           if (outcome.state !== "succeeded") return { state: outcome.state, reason: { code: outcome.code } };
           if (!outcome.app) return { state: "unknown" };
           work.event({ stage: "finished" });

@@ -205,7 +205,7 @@ async function installApp(target: Target, req: Extract<AgentAppRequest, { op: "a
   });
 }
 
-async function updateApp(target: Target, name: string, stage: NonNullable<MaintenanceContext["stage"]>, signal: AbortSignal): Promise<MaintenanceOutcome & { app?: AgentApp }> {
+async function updateApp(target: Target, name: string, version: string, stage: NonNullable<MaintenanceContext["stage"]>, signal: AbortSignal): Promise<MaintenanceOutcome & { app?: AgentApp }> {
   return withAppMutation(target.paths, async () => {
     const selected = await route(target);
     if (selected.management === "service") {
@@ -223,11 +223,12 @@ async function updateApp(target: Target, name: string, stage: NonNullable<Mainte
     const host = await desktopMaintenanceContext(target.paths.state, signal, { stage, assertOwner });
     const app = host?.appFor(name);
     if (!host || !app) return { state: "refused", code: "unsupported" };
-    const outcome = await runMaintenance(app, "update", host.ctx);
+    const outcome = await runMaintenance(app, "update", host.ctx, version);
     if (outcome.state !== "succeeded") return outcome;
     const confirmed = await host.observe(name);
     if (confirmed.state === "missing" || confirmed.version !== outcome.version) return { state: "unknown", code: "failed" };
-    return { ...outcome, app: { ...confirmed, update: { state: "current" } } };
+    const { update } = await probeMaintenance(app, host.ctx);
+    return { ...outcome, app: { ...confirmed, update } };
   });
 }
 
@@ -255,8 +256,8 @@ export function desktopAgentAppHost(target: Target) {
         }));
       } catch { return []; }
     },
-    update(app: string, stage: NonNullable<MaintenanceContext["stage"]>, signal: AbortSignal) {
-      return updateApp(target, app, stage, signal);
+    update(app: string, version: string, stage: NonNullable<MaintenanceContext["stage"]>, signal: AbortSignal) {
+      return updateApp(target, app, version, stage, signal);
     },
   };
 }

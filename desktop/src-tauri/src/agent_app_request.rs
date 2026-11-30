@@ -9,7 +9,7 @@ pub(crate) enum AgentAppRequest {
         refresh: Option<bool>,
     },
     Install { app: String },
-    Update { app: String },
+    Update { app: String, confirmed_version: String },
     Remove { app: String },
     SignIn { app: String },
     SignOut { app: String },
@@ -29,7 +29,7 @@ impl AgentAppRequest {
             Self::List { refresh } => {
                 if *refresh == Some(false) { return Err("Invalid agent app refresh."); }
             },
-            Self::Install { app } | Self::Update { app } | Self::Remove { app } | Self::SignIn { app }
+            Self::Install { app } | Self::Update { app, .. } | Self::Remove { app } | Self::SignIn { app }
             | Self::SignOut { app } | Self::Switch { app } => {
                 let bytes = app.as_bytes();
                 let alphanumeric = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
@@ -55,6 +55,13 @@ impl AgentAppRequest {
                 }
             },
         }
+        if let Self::Update { confirmed_version, .. } = self {
+            let bytes = confirmed_version.as_bytes();
+            if bytes.is_empty() || bytes.len() > 64 || !bytes[0].is_ascii_digit() ||
+                !bytes.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'.' || *c == b'-') {
+                return Err("Invalid agent app version.");
+            }
+        }
         Ok(())
     }
 }
@@ -74,6 +81,7 @@ mod tests {
     #[test]
     fn only_closed_native_requests_are_serialized() {
         for request in [json!({"op":"list"}), json!({"op":"list","refresh":true}), json!({"op":"install","app":"claude"}),
+                        json!({"op":"update","app":"claude","confirmedVersion":"2.1.332"}),
                         json!({"op":"operation","operationId":"fixture-1","after":0}),
                         json!({"op":"cancel","operationId":"fixture-1"}),
                         json!({"op":"answer","operationId":"fixture-1","code":"fixture-only"})] {
@@ -82,6 +90,8 @@ mod tests {
             assert_eq!(serde_json::to_value(parsed).unwrap(), request);
         }
         for request in [json!({"op":"list","session":"forged"}),
+                        json!({"op":"update","app":"claude"}),
+                        json!({"op":"install","app":"claude","confirmedVersion":"2.1.332"}),
                         json!({"op":"install","app":"claude","command":"other"}),
                         json!({"op":"sign-out","app":"claude","path":"/other"}),
                         json!({"op":"operation","operationId":"a","after":-1}),

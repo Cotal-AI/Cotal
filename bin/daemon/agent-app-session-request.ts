@@ -2,7 +2,8 @@ const namedOps = ["install", "update", "remove", "sign-in", "sign-out", "switch"
 export type AgentAppAction = (typeof namedOps)[number];
 export type AgentAppSessionRequest =
   | { readonly op: "list"; readonly refresh?: true }
-  | { readonly op: AgentAppAction; readonly app: string }
+  | { readonly op: Exclude<AgentAppAction, "update">; readonly app: string }
+  | { readonly op: "update"; readonly app: string; readonly confirmedVersion?: string }
   | { readonly op: "operation"; readonly operationId: string; readonly after?: number }
   | { readonly op: "cancel"; readonly operationId: string }
   | { readonly op: "answer"; readonly operationId: string; readonly code: string };
@@ -17,7 +18,14 @@ export function decodeAgentAppSessionRequest(input: unknown): AgentAppSessionReq
     if (value.refresh === true) return { op: "list", refresh: true };
   }
   if ((namedOps as readonly unknown[]).includes(value.op)) {
-    if (only("app") && typeof value.app === "string" && value.app.length <= 64 && /^[a-z0-9]/.test(value.app) && !/[^a-z0-9_-]/.test(value.app)) return { op: value.op as AgentAppAction, app: value.app };
+    const app = value.app;
+    if (typeof app !== "string" || app.length > 64 || !/^[a-z0-9]/.test(app) || /[^a-z0-9_-]/.test(app)) return;
+    if (value.op === "update" && only("app", "confirmedVersion")) {
+      if (value.confirmedVersion === undefined) return { op: "update", app };
+      const version = value.confirmedVersion;
+      if (typeof version === "string" && version.length <= 64 && /^[0-9][0-9A-Za-z.-]*$/.test(version) && !/[^0-9A-Za-z.-]/.test(version)) return { op: "update", app, confirmedVersion: version };
+    }
+    if (value.op !== "update" && only("app")) return { op: value.op as Exclude<AgentAppAction, "update">, app };
     return;
   }
   const id = value.operationId;
