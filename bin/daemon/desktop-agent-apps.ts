@@ -4,11 +4,12 @@
 import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
-import { basename, dirname, join, posix, win32 } from "node:path";
+import { basename, dirname, isAbsolute, join, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { HarnessInstall, HarnessInstaller } from "@cotal-ai/core";
 import { checkedHarnessInstall, cmdSpawnSpec, CommandFailure, extensionConnectors, extensionsManifestPath, loadExtensionsManifest, OFFICIAL_CONNECTORS, resolveOnPath } from "@cotal-ai/workspace";
 import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
+import { recordInstalled, type MaintenanceApp, type MaintenanceContext } from "./agent-app-maintenance/index.js";
 
 export type AgentAppState = "signed-in" | "installed" | "signed-out" | "missing";
 export type AgentAppUpdate = { readonly state: "available"; readonly version: string } | { readonly state: "current" } | { readonly state: "unknown" };
@@ -342,8 +343,56 @@ async function addToAccountPath(dir: string): Promise<string> {
 export interface TypedAppInstall {
   readonly signal: AbortSignal;
   readonly stage: (stage: "downloading" | "verifying") => void;
+  readonly stateDir?: string;
   /** Remote callers may only use official connector declarations, rechecked at execution. */
   readonly officialOnly?: true;
+}
+
+async function maintenanceFeed(url: string, opts: { maxBytes: number; timeoutMs: number }, signal: AbortSignal): Promise<string | undefined> {
+  try {
+    const address = new URL(url);
+    if (address.protocol !== "https:" || address.username || address.password) return undefined;
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(opts.timeoutMs)]);
+    const response = await fetch(address, { signal: deadline, redirect: "error" });
+    if (!response.ok || !response.body) { await response.body?.cancel(); return undefined; }
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let bytes = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return Buffer.concat(chunks, bytes).toString("utf8");
+        bytes += value.byteLength;
+        if (bytes > opts.maxBytes) return undefined;
+        chunks.push(value);
+      }
+    } finally { await reader.cancel().catch(() => {}); }
+  } catch { return undefined; }
+}
+
+export async function desktopMaintenanceContext(stateDir: string, signal: AbortSignal, stage?: MaintenanceContext["stage"], verifiedPath?: string) {
+  if (!system) return undefined;
+  const path = verifiedPath ?? await accountPath();
+  const appFor = (name: string): MaintenanceApp | undefined => {
+    const app = declaredApps().find(candidate => candidate.name === name);
+    if (!app || !Object.hasOwn(OFFICIAL_CONNECTORS, name) || OFFICIAL_CONNECTORS[name] !== app.pkg) return undefined;
+    return { ...app, official: true };
+  };
+  const ctx: MaintenanceContext = {
+    platform: system, home: userHome(), stateDir, path, signal, ...(stage ? { stage } : {}),
+    run(file, args, opts) {
+      if (!isAbsolute(file) || (system === "win32" && !/\.exe$/i.test(file))) throw new Error("An exact native application is required.");
+      return run(file, args, { ...opts, env: { ...process.env, PATH: path }, signal });
+    },
+    fetchText: (url, opts) => maintenanceFeed(url, opts, signal),
+    async runMakerInstaller({ name }) {
+      const installer = appFor(name)?.install?.installers[system];
+      if (!installer) throw new Error("There is no verified installer for this application.");
+      const { code, timedOut } = await runInstaller(installer, path, signal);
+      return { code, timedOut };
+    },
+  };
+  return { ctx, appFor, observe: (name: string) => row(declared(name), path) };
 }
 
 async function installAgentApp(app: Declared, progress: Emit, typed?: TypedAppInstall) {
@@ -379,7 +428,15 @@ async function installAgentApp(app: Declared, progress: Emit, typed?: TypedAppIn
     path = await accountPath();
     if (unresolved().length) throw new CommandFailure("failed", "OPERATION_FAILED", `${app.install.title} is installed in ${dir} and Cotal added it to PATH in ${pathAdded}, but your login shell still does not find it`, { remedy: `add ${dir} to PATH in the startup file your login shell reads, then choose Check again` });
   }
-  return { app: await row(app, path), ...(pathAdded ? { pathAdded } : {}) };
+  const installed = await row(app, path);
+  if (typed?.stateDir && name === "claude" && installed.state !== "missing") {
+    try {
+      const host = await desktopMaintenanceContext(typed.stateDir, typed.signal, undefined, path);
+      const official = host?.appFor(name);
+      if (host && official) await recordInstalled(official, host.ctx);
+    } catch { /* Removal stays unavailable. */ }
+  }
+  return { app: installed, ...(pathAdded ? { pathAdded } : {}) };
 }
 
 /** Start the harness's own browser sign-in and wait for it to finish, then check it. */

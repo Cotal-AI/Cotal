@@ -1,6 +1,7 @@
 import type { AgentApp, AgentAppResult, AppManagement } from "./desktop-agent-apps.js";
 import { AgentAppOperations, type AgentAppRequester, type OperationSnapshot } from "./agent-app-operations.js";
 import type { AgentAppAction, AgentAppSessionRequest } from "./agent-app-session-request.js";
+import type { MaintenanceProbe } from "./agent-app-maintenance/index.js";
 
 export interface AgentAppRow extends AgentApp {
   readonly actions: readonly AgentAppAction[];
@@ -22,6 +23,7 @@ export type AgentAppReply =
 interface Host {
   list(refresh?: true): Promise<List>;
   install(app: string, stage: (stage: "downloading" | "verifying") => void, signal: AbortSignal): Promise<Install>;
+  maintenance?(names: readonly string[], signal: AbortSignal): Promise<readonly (readonly [string, MaintenanceProbe | undefined])[]>;
 }
 
 function refusal(code: ReasonCode, app?: AgentAppRow): AgentAppReply {
@@ -57,8 +59,16 @@ export function createAgentAppRequest(host: Host) {
     }
     const { apps, management, serviceOwner, serviceRefresh } = await host.list(caller.kind === "native" && req.op === "list" ? req.refresh : undefined);
     const writable = management === "local" || management === "service";
-    if (req.op === "list") return { kind: "list", apps: apps.map(app => publicApp(app, writable, caller)),
-      ...(caller.kind === "native" ? { management, ...(serviceOwner ? { serviceOwner } : {}), ...(serviceRefresh ? { serviceRefresh } : {}) } : {}) };
+    if (req.op === "list") {
+      const native = caller.kind === "native";
+      const names = native && writable ? apps.filter(app => app.state !== "missing" && !app.package && (app.name === "claude" || app.name === "codex")).map(app => app.name) : [];
+      const probes = new Map(await host.maintenance?.(names, signal ?? new AbortController().signal));
+      return { kind: "list", apps: apps.map(app => {
+        const row = publicApp(app, writable, caller);
+        const checked = probes.get(app.name);
+        return checked ? { ...row, update: checked.update } : row;
+      }), ...(native ? { management, ...(serviceOwner ? { serviceOwner } : {}), ...(serviceRefresh ? { serviceRefresh } : {}) } : {}) };
+    }
     const observed = apps.find(app => app.name === req.app);
     if (!observed) return refusal("not-found");
     const app = publicApp(observed, writable, caller);

@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import type { Socket } from "node:net";
 import { CommandFailure, isCommandFailure } from "@cotal-ai/workspace";
-import { agentApps, agentAppRequest, type AgentAppRequest, type AgentAppResult, type AppManagement, type ServiceAppResult, type TypedAppInstall } from "./desktop-agent-apps.js";
+import { agentApps, agentAppRequest, desktopMaintenanceContext, type AgentAppRequest, type AgentAppResult, type AppManagement, type ServiceAppResult, type TypedAppInstall } from "./desktop-agent-apps.js";
+import { probeMaintenance } from "./agent-app-maintenance/index.js";
 import { ClosedPeerRefusal, EmptyLifetimeRefusal, openVerified, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, EndpointRefusal, ensureStateDir, MAX_LINE_BYTES } from "./endpoint.js";
 import { installationOwner, installedDaemonIdentity, installedDaemonActivity, nativeDaemonPresence, preflightInstalledDaemon } from "./install.js";
@@ -213,9 +214,20 @@ export function desktopAgentAppHost(target: Target) {
       return result;
     },
     async install(app: string, stage: TypedAppInstall["stage"], signal: AbortSignal) {
-      const result = await installApp(target, { op: "agent-app-install", name: app }, () => {}, { stage, signal });
+      const result = await installApp(target, { op: "agent-app-install", name: app }, () => {}, { stage, signal, stateDir: target.paths.state });
       if (!("app" in result)) throw new Error("Cotal could not confirm the installation.");
       return result;
+    },
+    async maintenance(names: readonly string[], signal: AbortSignal) {
+      if (!names.length || signal.aborted) return [];
+      try {
+        const host = await desktopMaintenanceContext(target.paths.state, signal);
+        if (!host) return [];
+        return await Promise.all(names.map(async name => {
+          const app = host.appFor(name);
+          return [name, app && await probeMaintenance(app, host.ctx)] as const;
+        }));
+      } catch { return []; }
     },
   };
 }
