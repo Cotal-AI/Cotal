@@ -16,7 +16,7 @@ export interface AgentEndpoint {
   /** The commands waiting for an idle turn, which the connector runs one per turn. */
   readonly commands: CommandQueue;
   /** Where a connector reports, late, the run an owner's turn shows in and a command's answer, for
-   *  the read-back store `sent` lists. A report for an id the store no longer keeps is dropped. */
+   *  the read-back store `sent` lists. A report for an id the store has evicted is dropped. */
   readonly sent: SentReports;
   /** Close every prompt and reply to every caller still waiting, refuse every queued command and
    *  every later `set-name`, `set-label` and `set-model`, then stop serving and wait for the handlers

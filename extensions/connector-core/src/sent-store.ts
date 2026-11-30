@@ -38,9 +38,9 @@ export type SentAdmission =
 /** The store's view of what a seat may report late about one item: the run its turn shows in, and
  *  a command's answer. */
 export interface SentReports {
-  /** The item's turn shows in this run. Ignored for an id the store no longer keeps. */
+  /** The item's turn shows in this run. Ignored for an id the store has evicted. */
   run(id: string, run: SentRun): void;
-  /** A command answered with `output`. Ignored for an id the store no longer keeps. */
+  /** A command answered with `output`. Ignored for an id the store has evicted. */
   output(id: string, output: string): void;
 }
 

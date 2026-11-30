@@ -763,7 +763,7 @@ try {
       list.ok && list.value.ok && same(list.value.data, { supported: false }) && verdict(run) === "unimplemented/not-executed", [verdict(list), verdict(run)]);
     check("...and has nothing waiting to dispatch", plain.queuedCommands === 0 && await plain.dispatchNextCommand() === "empty");
     const shown = rosterOf(W.meshNoDispatcher)?.agentEndpoint;
-    check("...and its presence shows agentEndpoint with all five false", same(shown, { interrupt: false, turn: false, images: false, usage: false, setModel: false }), shown);
+    check("...and its presence shows agentEndpoint with all five false, and sent, since an authenticated seat keeps a read-back copy", same(shown, { interrupt: false, turn: false, images: false, usage: false, setModel: false, sent: true }), shown);
   }
   {
     let cause: string | undefined;
@@ -775,7 +775,7 @@ try {
     stops.push(() => agent.stop());
     await agent.start();
     const shown = () => rosterOf(W.meshServed)?.agentEndpoint;
-    const ALL = { interrupt: true, turn: true, images: true, usage: true, setModel: true };
+    const ALL = { interrupt: true, turn: true, images: true, usage: true, setModel: true, sent: true };
     check("a MeshAgent with a pi-like dispatcher shows agentEndpoint with interrupt, turn, images, usage and setModel once it serves", await until(() => same(shown(), ALL), 10_000), shown());
     const metaOf = () => (rosterOf(W.meshServed)?.card.meta ?? {}) as Record<string, unknown>;
     const switched = await settled(call(webEp, W.meshServed, "set-model", { model: "big", variant: "high" }));
@@ -787,7 +787,7 @@ try {
     cause = "the command mod is not running";
     changed?.();
     check("when its dispatcher reports that unsupported() names a cause, presence shows none of the five",
-      await until(() => same(shown(), { interrupt: false, turn: false, images: false, usage: false, setModel: false })), shown());
+      await until(() => same(shown(), { interrupt: false, turn: false, images: false, usage: false, setModel: false, sent: true })), shown());
     const notNow = await settled(call(webEp, W.meshServed, "set-model", { model: "small" }));
     check("...and set-model is unimplemented, not-executed, naming the cause", verdict(notNow) === "unimplemented/not-executed"
       && notNow.ok && !notNow.value.ok && notNow.value.error.message.includes("the command mod is not running"), notNow.ok ? notNow.value : verdict(notNow));
@@ -868,7 +868,7 @@ try {
       const served = await until(() => watcher.getRoster().find((p: Presence) => p.card.id === open.id)?.prompts !== undefined, 8000);
       const presence = watcher.getRoster().find((p: Presence) => p.card.id === open.id);
       check("a MeshAgent with a dispatcher on an open mesh serves its agent endpoint, logs nothing about it, and its presence shows the prompts and agentEndpoint fields",
-        open.connected && served && presence?.prompts !== undefined && same(presence?.agentEndpoint, { interrupt: true, turn: false, images: false, usage: false, setModel: false }) && said.length === 0,
+        open.connected && served && presence?.prompts !== undefined && same(presence?.agentEndpoint, { interrupt: true, turn: false, images: false, usage: false, setModel: false, sent: false }) && said.length === 0,
         { prompts: presence?.prompts, agentEndpoint: presence?.agentEndpoint, said });
       // No row exists on an open mesh: any client that reaches the broker calls as the owner.
       const at = { owner: presence!.card.owner ?? "local", actor: open.id.split(".").pop()!, uid: presence!.lifecycleUid!, runtimeId: presence!.runtime!.id };

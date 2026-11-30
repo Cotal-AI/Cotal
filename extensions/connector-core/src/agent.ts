@@ -578,7 +578,7 @@ export class MeshAgent extends EventEmitter {
 
   /** Tell the read-back store which run an owner's turn or command shows in (SPEC 13.22), once the
    *  connector tied the id it dispatched to the run its mapper displays. Dropped for an id the store
-   *  no longer keeps, and on a mesh where the agent keeps no read-back copy. */
+   *  has evicted, and on a mesh where the agent keeps no read-back copy. */
   reportSentRun(id: string, run: SentRun): void {
     this.agentEndpoint?.sent.run(id, run);
   }
