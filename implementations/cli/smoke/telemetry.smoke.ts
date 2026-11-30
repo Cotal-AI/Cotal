@@ -115,14 +115,14 @@ for (const [renewalUnreadable, level] of [[false, "regular"], [true, "regular"],
 
 {
   const marker = "fixture-private-login-approval";
-  let port: number, status: number, reply: string, polls: number;
+  let port: number, status: number, reply: string, polls: number, grants = 0, grantStatus = 200;
   const provider = createServer((req, res) => {
     req.resume();
     const grant = req.url === `/api/${marker}/device/code`;
     if (!grant && req.url !== `/api/${marker}/device/token`) { res.writeHead(404).end(); return; }
-    if (!grant) polls++;
+    if (grant) grants++; else polls++;
     const verification = `http://127.0.0.1:${port}/${marker}`;
-    res.writeHead(grant ? 200 : status, { "content-type": "application/json" }).end(JSON.stringify(grant ? {
+    res.writeHead(grant ? grantStatus : status, { "content-type": "application/json" }).end(JSON.stringify(grant && grantStatus === 200 ? {
       device_code: marker, user_code: marker, verification_uri: verification,
       verification_uri_complete: `${verification}?code=${marker}`, expires_in: 2.5, interval: 1,
     } : { error: reply, error_description: marker }));
@@ -150,6 +150,21 @@ for (const [renewalUnreadable, level] of [[false, "regular"], [true, "regular"],
             : event.errorCode === (denied ? "PERMISSION_DENIED" : "AUTH_REQUIRED") && event.errorMessage === diagnostic && event.errorStack === null)
         : r.status === 2 && r.stderr.includes("answered HTTP 503 while waiting for approval") && event.errorCode === "DEPENDENCY_UNAVAILABLE"),
     { exit: r.status, polls, outcome: event?.outcome, code: event?.errorCode });
+  }
+  grantStatus = 400;
+  reply = "invalid_client";
+  for (const level of ["regular", "minimal"]) {
+    grants = 0; polls = 0;
+    const s = sandbox();
+    const r = await s.run(["login", "--idp", `http://127.0.0.1:${port}/api/${marker}`, "--no-browser", "--plain"], { COTAL_TELEMETRY: level });
+    const events = r.sent.filter(row => row.event === "command"), [event] = events;
+    const local = r.status === 1 && r.stderr.includes("refused the device authorization") && r.stderr.includes(marker) &&
+      !existsSync(join(s.home, ".cotal", "idp-sessions.json"));
+    check(`login classifies refusal before device approval at ${level}`, local && grants === 1 && polls === 0 &&
+      events.length === 1 && event?.command === "login" && event.exitCode === 1 && event.outcome === "error" &&
+      !JSON.stringify(r.sent).includes(marker) && (level === "minimal" ? sameKeys(event, MINIMAL)
+        : event.errorCode === "OPERATION_FAILED" && event.errorMessage === "the provider refused to start device authorization" && event.errorStack === null),
+    { exit: r.status, local, grants, polls, count: events.length, outcome: event?.outcome, code: event?.errorCode });
   }
 }
 
