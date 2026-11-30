@@ -144,6 +144,10 @@ export function nativeStub(scenario) {
         state.appActions = [...(state.appActions ?? []), `${request.op}:${request.name}`];
         const installing = request.op === "agent-app-install";
         for (const line of installing ? state.installLines ?? [] : ["Waiting for the application to finish sign-in."]) send({ v: 1, event: "agent-app-progress", name: request.name, line });
+        if (!installing && state.signInApproval) {
+          await new Promise(resolve => { window.__releaseAppApproval = resolve; });
+          send({ v: 1, event: "agent-app-progress", name: request.name, line: state.signInApproval });
+        }
         if (installing ? state.appInstallHold : state.signInHold) await new Promise(() => {});
         if (installing && state.appInstallUnknown) return fail("OPERATION_UNKNOWN", "The service disconnected before returning the install result.");
         if (installing && state.appInstallFails) return { v: 1, event: "result", ok: false, error: { code: "OPERATION_FAILED", message: "the installer stopped with exit code 1", native: { code: "INSTALLER_FAILED", detail: "curl: (56) Recv failure: Connection reset by peer\nerror: the download did not finish" } } };
@@ -686,6 +690,22 @@ const appsScenarios = [
     await page.locator('[data-app="claude"] .app-status:has-text("Finish signing in")').waitFor();
     assert.deepEqual((await page.evaluate(() => window.__renderState.appActions)), ["install:claude", "agent-app-sign-in:claude"]);
     assert.equal(await appButton(page, "Open sign-in page: Claude Code").count(), 0, "no invented link before the host reports a validated URL");
+  } },
+  { name: "agent-apps-sign-in-validated-link", state: {
+    ...accountOnly, agentApps: [appState("claude", "signed-out")], signInHold: true,
+    signInApproval: `https://claude.ai/oauth/authorize?client_id=fixture&response_type=code&redirect_uri=https%3A%2F%2Fclaude.ai%2Foauth%2Fcode%2Fcallback&code_challenge_method=S256&code_challenge=${"a".repeat(43)}&state=${"b".repeat(64)}&code=true`,
+  }, act: async page => {
+    await openApps(page);
+    await appButton(page, "Sign in: Claude Code").click();
+    await page.waitForFunction(() => typeof window.__releaseAppApproval === "function");
+    assert.equal(await appButton(page, "Open sign-in page: Claude Code").count(), 0);
+    await page.evaluate(() => window.__releaseAppApproval());
+    await appButton(page, "Open sign-in page: Claude Code").waitFor();
+  }, expect: async page => {
+    assert.equal(await page.locator('[data-app="claude"] .app-line').textContent(), "Waiting for the application to finish sign-in.");
+    await appButton(page, "Open sign-in page: Claude Code").click();
+    await page.waitForFunction(() => window.__renderState.openedUrls?.length === 1);
+    assert.equal(await page.evaluate(() => window.__renderState.openedUrls[0] === window.__renderState.signInApproval), true);
   } },
   { name: "agent-apps-sign-in-keeps-service-check", state: { ...accountOnly, agentApps: noApps, appService: { state: "pending", reason: "unconfirmed" } }, act: async page => { await installClaude(page); await appButton(page, "Sign in: Claude Code").click(); await page.locator('[data-app="claude"][data-state="ready"]').waitFor(); }, expect: async page => {
     // Signing in does not confirm the service can use the app. Only a fresh observation clears it.
@@ -2332,6 +2352,24 @@ export const scenarios = [
     assert.equal(await page.locator("#restart-service").isHidden(), true);
     assert.equal(await page.locator("#stop-service").isVisible(), false);
   } },
+  ...["restart", "remove"].map(action => ({ name: `service-${action}-agent-app-busy`, state: {
+    installed: true, connected: true, signedIn: true, serviceManageFails: true,
+    serviceManageCode: "LIFECYCLE_BLOCKED", serviceManageNative: "APP_MUTATION_BUSY",
+    serviceManageMessage: "Wait for the current change to finish, then try again.",
+  }, act: async page => {
+    await page.click("#view-settings");
+    await page.click(`#${action}-service`);
+    if (action === "remove") await page.click("#service-manage-confirm");
+    await page.locator("#service-portrait").filter({ hasText: "Wait for the current change to finish, then try again." }).waitFor();
+  }, expect: async page => {
+    const recovery = page.locator("#service-manage-action");
+    assert.equal(await recovery.textContent(), "Check again");
+    const before = await page.evaluate(() => window.__renderState.serviceRequests.length);
+    await recovery.click();
+    await page.waitForFunction(count => window.__renderState.serviceRequests.length > count, before);
+    assert.deepEqual(await page.evaluate(count => window.__renderState.serviceRequests.slice(count), before), [{ op: "service" }]);
+    assert.equal(await page.locator("#repair-panel").isHidden(), true);
+  } })),
   { name: "service-restart-still-on", state: {
     installed: true, connected: true, signedIn: true, serviceManageFails: true, serviceManageNative: "RESTART_FAILED",
     serviceManageMessage: "The background service could not be restarted. Automatic start is still on.",
