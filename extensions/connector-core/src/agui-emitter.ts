@@ -51,7 +51,7 @@ export interface EmitterEndpoint {
   readonly principal: { owner: string; actor: string };
   readonly actorIsEphemeral: boolean;
   eventPayloadLimit?(): Promise<number | null>;
-  publishEventPayload?(o: { parts: Part[]; id: string; expectedLastSubjectSeq: number }): Promise<{ ack: { seq: number; duplicate: boolean } }>;
+  publishEventPayload?(o: { parts: Part[]; id: string; expectedLastSubjectSeq: number }, retry?: boolean): Promise<{ ack: { seq: number; duplicate: boolean } }>;
   /** The broker's live `max_payload`. Throws when not connected — never guesses a default. */
   readonly maxPayload: number;
   /** The single-replica preflight. The emitter calls this at startup, before anything can publish. */
@@ -1171,7 +1171,7 @@ export class AguiEmitter<T> {
       const bytes = this.ep.encodedSize({ channel: this.channel, parts: payload.body, id: payload.id, expectedLastSubjectSeq: payload.E });
       if (bytes > this.payloadLimit) throw new Error("frozen sibling payload exceeds current broker or stream limit");
       if (payload.ackSeq === undefined) {
-        const { ack } = await publish({ parts: payload.body, id: payload.id, expectedLastSubjectSeq: payload.E });
+        const { ack } = await publish({ parts: payload.body, id: payload.id, expectedLastSubjectSeq: payload.E }, o.retry);
         if (ack.duplicate) throw this.halt("duplicate-ack", "event payload duplicate ack cannot advance the cursor");
         await this.wal.recordPayloadAck(ack.seq);
         await frontier.advance(ack.seq);
