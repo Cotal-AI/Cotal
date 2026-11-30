@@ -290,7 +290,7 @@ try {
   check("the plugin came online and serves its agent endpoint", served);
   await sleep(300);
   check("presence says it serves interrupt, the owner's turns with images, usage, the model switch and the read-back",
-    same(row()?.agentEndpoint, { interrupt: true, turn: true, images: true, usage: true, setModel: true, sent: true }), row()?.agentEndpoint);
+    same(row()?.agentEndpoint, { interrupt: true, turn: true, images: true, usage: true, setModel: true, sent: true, steer: false }), row()?.agentEndpoint);
 
   const listed = await call(webEp, "commands");
   const catalog = listed.ok && listed.value.ok ? listed.value.data : verdict(listed);
