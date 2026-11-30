@@ -20,6 +20,7 @@ export async function runWatchStream(ep: CotalEndpoint, space: string, tapSubjec
   let stopped = false;
   let closed = false;
   let wroteRecord = false;
+  let plainSetupFailed = false;
   let terminalRecords: StreamRecord[] | undefined;
   let reason = "interrupted";
   let end: () => void = () => {};
@@ -95,6 +96,7 @@ export async function runWatchStream(ep: CotalEndpoint, space: string, tapSubjec
     process.exitCode = 4;
     const message = "Observer setup or observation failed. No complete snapshot or history is implied.";
     if (presentation === "json" && !closed && !wroteRecord) terminalRecords = [];
+    plainSetupFailed = presentation === "plain" && !closed && currentSnapshot === undefined;
     recordTelemetryError(message);
     emit("error", { code: "OPERATION_PARTIAL", message });
   } finally {
@@ -107,5 +109,12 @@ export async function runWatchStream(ep: CotalEndpoint, space: string, tapSubjec
     emit("end", { reason });
     releaseOutput();
     if (terminalRecords) exitAfterStreamSetupFailure(terminalRecords, Number(process.exitCode ?? 4));
+    if (plainSetupFailed) {
+      // Drain the plain heading and diagnostics, without waiting for a failed dial's socket.
+      await Promise.all([process.stdout, process.stderr].map(stream =>
+        !stream.destroyed && !stream.writableEnded && stream.writableLength > 0
+          ? new Promise<void>(resolve => { stream.write("", () => resolve()); }) : undefined));
+      process.exit(Number(process.exitCode ?? 4));
+    }
   }
 }

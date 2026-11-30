@@ -155,8 +155,8 @@ async function checkHistoryReaderDial(): Promise<void> {
   try {
     const address = relay.address();
     if (!address || typeof address === "string") throw new Error("the history fixture relay did not bind a TCP port");
-    const target = ["--json", "--space", openSpace, "--server", `nats://127.0.0.1:${address.port}`];
-    const args = ["history", "general", ...target];
+    const target = ["--space", openSpace, "--server", `nats://127.0.0.1:${address.port}`];
+    const args = ["history", "general", "--json", ...target];
     const healthy = await run(args);
     check("history reads through a healthy relay after both preflights", healthy.status === 0 && healthy.envelope?.result?.kind === "history" && connections === 3, shown(healthy));
     connections = 0;
@@ -176,7 +176,7 @@ async function checkHistoryReaderDial(): Promise<void> {
     ]) {
       connections = 0;
       forwarded = 2;
-      const followed = await run([...fixture.words, ...target], shell, {}, 45_000);
+      const followed = await run([...fixture.words, "--json", ...target], shell, {}, 45_000);
       const records = followed.stdout.trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as {
         type: string; stream: string; target: { space?: string }; data: { code?: string; message?: string; reason?: string };
       });
@@ -186,6 +186,13 @@ async function checkHistoryReaderDial(): Promise<void> {
         (fixture.message === undefined || records[0]?.data.message === fixture.message) && records[1]?.data.reason === fixture.reason,
         { connections, ...shown(followed) });
     }
+    connections = 0;
+    forwarded = 2;
+    const plain = await run(["watch", "--plain", ...target], shell, {}, 45_000);
+    check("plain watch prints its setup failure and exits while the reader socket is still held",
+      connections === 3 && plain.status === 4 && plain.stdout.includes(openSpace) &&
+      plain.stderr.includes("Observer error: Observer setup or observation failed.") &&
+      plain.stderr.includes("Observer ended. No agent stop request was sent."), { connections, ...shown(plain) });
   } finally {
     for (const socket of peers) socket.destroy();
     await new Promise<void>(resolve => relay.close(() => resolve()));
