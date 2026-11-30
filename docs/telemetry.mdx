@@ -61,9 +61,9 @@ The event builders do not collect command argument values, mesh, space, agent, u
 names, prompts or messages. They do collect the environment-derived fields listed below,
 including `TERM_PROGRAM` at `regular`. Failure text is sent at `regular` after pattern-based
 masking (see `errorMessage`); masking is not a guarantee that arbitrary error text contains no
-identifying information. When `spawn` reports a failure with a native cause, its message and
+identifying information. When `spawn` reports a failure with a native cause, its original message and
 stack stay local because the diagnostic can include the agent's terminal output. The event still
-records the typed error code. When `input` refuses a Manager pin, its retry can contain the text meant for the terminal. The event omits that diagnostic and its stack. When a local session lookup refuses a resume, or the session needs a
+records the typed error code. If a Manager precondition confirms the launch did not execute, the event says so with a fixed diagnostic. When `input` refuses a Manager pin, its retry can contain the text meant for the terminal. The event omits that diagnostic and its stack. When a local session lookup refuses a resume, or the session needs a
 manager pin, `spawn` also keeps the message and stack local. Session IDs, candidate transcripts and
 host names in those diagnostics are not sent. When a JSON watch stream reports a typed setup failure, its command
 event records the code without collecting the stream message or stack. If `up` refuses to convert a
@@ -100,18 +100,20 @@ When `space create` or `setup` cannot write the project's `.cotal` directory, th
 If a broker requires authentication and the registration folder holds trust for a different space, the event reports the mismatch. The names, broker address and trust path stay in the local remedy.
 If a project command refuses to use a control directory as the project folder, the paths stay local. A refusal to write the machine's connector store from a checkout or unrecognized executable also keeps the store and executable paths local.
 When a foreground launch or its preview refuses a missing or malformed persona, the file path and validation details stay in the local diagnostic. A connection refusal for a space that has not started also keeps its restart path and space name local.
+When the foreground broker exits unexpectedly and `up` ends as a failure, the event reports `OPERATION_FAILED` with a fixed diagnostic. Broker output, addresses, paths and recovery details stay local.
 If a foreground connector reports an overlong control socket path, the CLI shows the path and the shorter-directory remedy locally. The command event reports `USAGE_INVALID` without the message or stack.
 When no local daemon answers, the command event reports that fact with `TARGET_UNAVAILABLE`. The endpoint path and stack stay out of telemetry.
 When `daemon serve` refuses an occupied endpoint, the event reports `CONFLICT` and says the endpoint was occupied. The socket path, ownership details and stack stay local.
 If `endpoint check` cannot open its local contract file because of permissions or a refused link, the local diagnostic names the path. The event carries `PERMISSION_DENIED` without the message or stack.
 If `setup` rejects a destination, an unknown runtime, or a scripted project path that is not a directory, its diagnostic stays local. The command event still reports `USAGE_INVALID`.
 If `update` refuses an unprotected parent of the config folder, the event records `refused` and `PERMISSION_DENIED`. The folder path and repair instructions stay local.
+If `update --self` finds a malformed extensions inventory, the event reports `SCHEMA_INVALID` with fixed text. If the account lacks read access, the event reports `PERMISSION_DENIED` without the diagnostic. The file path, contents and stack stay local.
 If `update` cannot read the mesh registry while checking Manager continuity, the event reports a registry refusal without the file name, local diagnostic or stack.
 If built-in connector and extension reconciliation fails without a typed reason, the `update` event reports `OPERATION_FAILED` and names the failed step. Package manager details and the stack stay local.
 If refreshing connector integrations fails without a typed reason, `update` reports `OPERATION_FAILED` and names that step. Connector names, local paths and diagnostic details stay local.
 When npm completes an extension install without putting the package in the managed folder, the event reports `OPERATION_FAILED`. If npm leaves a candidate with an invalid `package.json`, the event reports `SCHEMA_INVALID`. For both, package names, diagnostics and stacks stay local.
 If `models` cannot read every catalog, the event reports `OPERATION_PARTIAL` and says a catalog could not be read. The application names, catalog details and stack stay local.
-If `status` cannot read the default launch persona, the event reports `OPERATION_PARTIAL` and names that step. The persona name, path and validation details stay local.
+If `status` cannot read the default launch persona or saved agent defaults, the event reports `OPERATION_PARTIAL` and names that step. Names, paths and validation details stay local.
 Use `minimal` to exclude all error text or `off` to send nothing.
 
 The install id is a persistent identifier for the settings file. The `account` field at
@@ -176,7 +178,7 @@ At `regular` the event also carries:
 | `subcommand` | string or `null` | The registered subcommand the first positional names (`ext add`, `daemon status`), never a user value. |
 | `flags` | string array, at most 32 | Flag names as typed (`--json`, `-j`, `--server`), values stripped; an unknown flag counts by name. |
 | `errorCode` | string or `null` | The typed code of a refusal or failure (`USAGE_INVALID`, `AUTH_REQUIRED`, `OPERATION_PARTIAL`); `null` on success or when the exit carried no code. |
-| `errorMessage` | string or `null`, at most 500 characters | The failure's message after masking: quoted words become `<value>`, URLs `<url>`, email addresses `<email>`, IPv4 addresses `<ip>`, paths `<path>` and any run of 32 or more token characters `<token>`. When the failure identifies a project root, the CLI masks the full root, including spaces. `null` on success or for a `spawn` failure with a native cause. |
+| `errorMessage` | string or `null`, at most 500 characters | A fixed diagnostic or the failure's message after masking: quoted words become `<value>`, URLs `<url>`, email addresses `<email>`, IPv4 addresses `<ip>`, paths `<path>` and any run of 32 or more token characters `<token>`. When the failure identifies a project root, the CLI masks the full root, including spaces. `null` on success or when the diagnostic is omitted. |
 | `errorStack` | string or `null`, at most 2000 characters | At most 12 frames of the failure's stack, each file path cut down to its part inside `node_modules` (the installed package and file, never the directory it is installed under); a frame outside one reads `<path>`. `null` on success, when the failure had no stack, or for a `spawn` failure with a native cause. |
 | `interactive` | boolean | Whether stdout is a terminal. |
 | `shell` | string or `null` | The basename of `SHELL`. |

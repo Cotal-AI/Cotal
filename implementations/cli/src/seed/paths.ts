@@ -68,8 +68,8 @@ export function reconcileChildPath(): string {
 
 /** The durable maintenance-recovery obligation `{rebuildFromDisk?, repairAllSeeded?}`: a `--repair`/
  *  `--reset` writes it BEFORE it destructively quarantines a corrupt manifest/cursor, so a SIGKILL
- *  after the quarantine but before the reinstalls doesn't forget that the built-ins must be rebuilt
- *  from disk (or all reinstalled). Cleared only at the final commit. */
+ *  after the quarantine but before repair commits doesn't forget to rebuild the inventory from
+ *  disk or check all built-ins for damage. Cleared only at the final commit. */
 export function reconcileRecoveryPath(): string {
   return join(seedDir(), "reconcile.recovery.json");
 }

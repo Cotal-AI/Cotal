@@ -176,6 +176,27 @@ if (process.platform !== "win32") {
     event.errorStack === null && !JSON.stringify(r.sent).includes(name), shown(r));
 }
 
+for (const denied of [false, true]) {
+  if (denied && (process.platform === "win32" || process.getuid?.() === 0)) continue;
+  const s = sandbox(), marker = "fixture-self-inventory", config = join(s.home, `config ${marker}`);
+  const dir = join(config, "cotal", "extensions"), file = join(dir, "extensions.json"), runtime = join(s.home, "runtime");
+  const bytes = denied ? '{"extensions":[]}' : "{ not valid json";
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  mkdirSync(runtime, { mode: 0o700 });
+  writeFileSync(file, bytes, { mode: 0o600 });
+  if (denied) chmodSync(file, 0);
+  const r = await s.run(["update", "--self"], { XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: runtime, npm_config_offline: "true" });
+  const mode = lstatSync(file).mode & 0o777;
+  if (denied) chmodSync(file, 0o600);
+  const event = r.sent.find(row => row.event === "command" && row.command === "update");
+  check(`self-update classifies an ${denied ? "unreadable" : "invalid"} extensions inventory without sending its details`,
+    r.status === 1 && r.stderr.includes(file) && r.stderr.includes(denied ? "restore this account's read access" : "cotal ext seed --repair") &&
+    (!denied || mode === 0) && readFileSync(file, "utf8") === bytes && event?.outcome === "refused" && event.exitCode === 1 &&
+    event.errorCode === (denied ? "PERMISSION_DENIED" : "SCHEMA_INVALID") &&
+    event.errorMessage === (denied ? null : "the extensions inventory could not be validated before self-update") &&
+    event.errorStack === null && !JSON.stringify(r.sent).includes(marker) && !JSON.stringify(r.sent).includes(bytes), shown(r));
+}
+
 // ---- regular: the first command of the day sends the install event, then its own ----
 {
   const s = sandbox();
@@ -363,6 +384,16 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   const r = await s.run(["history", "--json"], { XDG_CONFIG_HOME: config }), event = r.sent.find(row => row.event === "command");
   check("invalid preferences name the file and parse error only locally", r.status === 1 && r.stdout.includes(marker) && r.stdout.includes("not JSON") && readFileSync(file, "utf8") === "{" &&
     event?.errorCode === "SCHEMA_INVALID" && event.errorMessage === null && event.errorStack === null && !JSON.stringify(r.sent).includes(marker), shown(r));
+  const status = await s.run(["status", "--json"], { XDG_CONFIG_HOME: config });
+  const partial = status.sent.find(row => row.event === "command" && row.command === "status");
+  const result = status.envelope?.result as Body | undefined;
+  check("status reports partial saved defaults without sending the preferences file or parser details",
+    status.status === 4 && status.envelope?.outcome === "partial" && status.stdout.includes("PREFERENCES_UNREADABLE") &&
+    status.stdout.includes(marker) && status.stdout.includes("not JSON") && readFileSync(file, "utf8") === "{" &&
+    Array.isArray(result?.hints) && result.hints.includes(`fix or remove ${file}; nothing resets it`) &&
+    partial?.outcome === "error" && partial.exitCode === 4 && partial.errorCode === "OPERATION_PARTIAL" &&
+    partial.errorMessage === "the saved agent defaults could not be read" && partial.errorStack === null &&
+    !JSON.stringify(status.sent).includes(marker) && !JSON.stringify(status.sent).includes("not JSON"), shown(status));
   if (process.platform !== "win32" && process.getuid?.() !== 0) {
     const body = JSON.stringify({ schemaVersion: 1, revision: 3, defaults: { color: "never" }, spaces: {} });
     writeFileSync(file, body);
@@ -683,6 +714,14 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   const failure = new CommandFailure("failed", "OPERATION_FAILED", message, { native: { code: "failed" } });
   const text = telemetryErrorText("spawn", failure);
   check("native spawn messages and stacks stay local", text.message === null && text.stack === null && failure.message === message);
+  const guardMessage = "the launch precondition refused /fixture/home private-launch-marker";
+  const guard = new CommandFailure("refused", "LIFECYCLE_BLOCKED", guardMessage, { native: { code: "failed-precondition", outcome: "not-executed" } });
+  const refused = telemetryErrorText("spawn", guard);
+  check("spawn reports a confirmed pre-execution refusal without native launch details",
+    guard.message === guardMessage && refused.message === "the manager refused the launch before execution" && refused.stack === null);
+  const unproven = new CommandFailure("refused", "LIFECYCLE_BLOCKED", guardMessage, { native: { code: "failed-precondition" } });
+  const generic = telemetryErrorText("spawn", unproven);
+  check("spawn does not report pre-execution without that native outcome", generic.message === null && generic.stack === null);
   const usage = telemetryErrorText("spawn", new CommandFailure("refused", "USAGE_INVALID", "expected a flag"));
   check("local spawn usage errors still carry masked diagnostics", usage.message === "expected a flag" && typeof usage.stack === "string");
 }

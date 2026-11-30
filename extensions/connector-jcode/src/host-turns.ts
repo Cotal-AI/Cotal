@@ -171,7 +171,8 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     if (events) {
       await ensureEventsBound();
       await events.settled();
-      if (hostState.stopping) return;
+      // Another drive, or a model switch, may have claimed the session during those awaits.
+      if (hostState.stopping || hostState.driving || hostState.turnActive) return;
     }
     hostState.driving = true;
     if (hostState.pendingKickoff !== undefined && hostState.steering)

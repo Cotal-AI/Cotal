@@ -338,6 +338,8 @@ export async function status(args: ParsedArgs): Promise<void> {
   if (values.components) await printComponentHealth(selected, store, target, meshes, recovery && !recoveringOtherSpace ? recovery : selectedHints[0], !target.resolved && selectedStarting ? target.message : undefined, recoveryBroker, recoveryMembers);
   if (gaps.warnings.some((warning) => warning.code === "DEFAULT_PERSONA_UNREADABLE"))
     recordTelemetryFailure("partial", "OPERATION_PARTIAL", "the default launch persona could not be read");
+  else if (gaps.warnings.some((warning) => warning.code === "PREFERENCES_UNREADABLE"))
+    recordTelemetryFailure("partial", "OPERATION_PARTIAL", "the saved agent defaults could not be read");
 }
 
 /** Why this account cannot list or search `root`, or undefined when it can. */

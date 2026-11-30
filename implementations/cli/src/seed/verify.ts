@@ -1,9 +1,9 @@
 import { spawnSync } from "node:child_process";
-import { lstatSync, readdirSync, readFileSync, realpathSync, statSync, type Dirent } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, type Dirent } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { SEEDED_EXTENSIONS, extensionPackageDir, extensionsDir, hostPackageDir, installedExtensionPackage, isExtensionPathSpec, isReleaseExtension, matchesInstalledPluginDeclaration, readPluginDeclaration, resolveExtensionEntry, type InstalledExtension, type InstalledExtensionPackage } from "@cotal-ai/workspace";
-import { seedStorePath, shippedSourceDir } from "./paths.js";
+import { cliPackageRoot, seedStorePath, shippedSourceDir } from "./paths.js";
 import { sharedPlacements, type SharedPlacement } from "./shared.js";
 
 /** Check the links installed by the peer binder without changing the extension tree. */
@@ -18,6 +18,31 @@ export function seededPeerLinksCurrent(pkg: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** Check recovery candidates independently: one torn built-in is not evidence against its siblings. */
+export function recoverableSeedCopy(): (name: string, generation: string, entry?: InstalledExtension) => boolean {
+  const prefix = extensionsDir();
+  const builtIns = new Set(Object.values(SEEDED_EXTENSIONS).map(({ pkg }) => `node_modules/${pkg}`));
+  let deps: Record<string, string> | undefined;
+  try {
+    if (prefixLockDiffers(builtIns) !== undefined) return () => false;
+    deps = JSON.parse(readFileSync(join(prefix, "package.json"), "utf8")).dependencies;
+  } catch {
+    return () => false;
+  }
+  return (name, generation, entry) => {
+    const pkg = SEEDED_EXTENSIONS[name].pkg;
+    const spec = seedStorePath(generation, name);
+    const npmSpec = deps?.[pkg];
+    try {
+      return typeof npmSpec === "string" && npmSpec.startsWith("file:") && resolve(prefix, npmSpec.slice(5)) === spec &&
+        (entry ? seededInstallDiffers(name, generation, entry, true) : seedPayloadDiffers(name, generation, true)) === undefined &&
+        seededPeerLinksCurrent(pkg);
+    } catch {
+      return false;
+    }
+  };
 }
 
 const claudeTypesDir = join(".claude-plugin", "types");
@@ -39,13 +64,18 @@ function isGeneratedClaudeMetadata(file: string): boolean {
  * and the entry is the seeded one at this generation. Any doubt is a reason, and a reason runs the
  * ordinary reinstall; nothing here repairs, and nothing is skipped on a guess.
  */
-export function seededInstallDiffers(name: string, generation: string, entry: InstalledExtension): string | undefined {
-  const pkg = SEEDED_EXTENSIONS[name].pkg;
+export function seededInstallDiffers(name: string, generation: string, entry: InstalledExtension, comparePacked = false): string | undefined {
   const store = seedStorePath(generation, name);
   if (entry.source !== "seeded") return "the installed entry is operator-managed";
   if (entry.version !== generation) return `recorded at ${entry.version}, not ${generation}`;
   if (typeof entry.spec !== "string") return "the seed store spec is not recorded";
   if (resolve(entry.spec) !== store) return `recorded spec ${entry.spec} is not this generation's store payload`;
+  return seedPayloadDiffers(name, generation, comparePacked, entry);
+}
+
+function seedPayloadDiffers(name: string, generation: string, comparePacked: boolean, entry?: InstalledExtension): string | undefined {
+  const pkg = SEEDED_EXTENSIONS[name].pkg;
+  const store = seedStorePath(generation, name);
   const installed = extensionPackageDir(pkg);
   let kind: ReturnType<typeof lstatSync>;
   try {
@@ -56,11 +86,15 @@ export function seededInstallDiffers(name: string, generation: string, entry: In
   if (kind.isSymbolicLink()) return "installed as a link, not a copy";
   if (!kind.isDirectory()) return "the installed path is not a directory";
   if (!realpathSync(installed).startsWith(realpathSync(extensionsDir()) + sep)) return "the installed copy resolves outside the extensions prefix";
-  const metadata = installedExtensionPackage(pkg);
-  if (!metadata) return "the installed copy has no package metadata";
-  const declarationProblem = installedDeclarationDiffers(entry, metadata, generation);
-  if (declarationProblem) return declarationProblem;
-  const shipped = shippedSourceDir(name);
+  if (entry) {
+    const metadata = installedExtensionPackage(pkg);
+    if (!metadata) return "the installed copy has no package metadata";
+    const declarationProblem = installedDeclarationDiffers(entry, metadata, generation);
+    if (declarationProblem) return declarationProblem;
+  }
+  const sourceDir = shippedSourceDir(name);
+  const packedDir = comparePacked ? join(cliPackageRoot(), "seeded-connectors", name) : sourceDir;
+  const shipped = existsSync(join(packedDir, "package.json")) ? packedDir : sourceDir;
   const own = payloadFiles(shipped);
   if (typeof own === "string") return `the shipped payload ${own}`;
   // A published payload's docs data ships once in the shared directory; each copy is compared with that.
@@ -80,7 +114,8 @@ export function seededInstallDiffers(name: string, generation: string, entry: In
   for (const [copy, label] of [[store, "the seed store copy"], [installed, "the installed copy"]] as const) {
     const listed = payloadFiles(copy);
     if (typeof listed === "string") return `${label} ${listed}`;
-    const have = (name === "claude" && copy === installed
+    // The checkout store is staged before npm selects the package's published files.
+    const have = (copy === store && shipped !== sourceDir ? listed.filter(file => sources.has(file)) : name === "claude" && copy === installed
       ? listed.filter(file => sources.has(file) || !isGeneratedClaudeMetadata(file))
       : listed).sort();
     if (have.length !== files.length) return `${label} holds ${have.length} files, the shipped payload ${files.length}`;
@@ -168,7 +203,7 @@ export function operatorInstallDiffers(entry: InstalledExtension, generation: st
  * decides a reinstall changes nothing, made once for the whole prefix rather than once per
  * built-in, so an update that skips a reinstall still leaves no missing or skewed dependency behind.
  */
-export function prefixLockDiffers(): string | undefined {
+export function prefixLockDiffers(checkSeparately?: ReadonlySet<string>): string | undefined {
   const prefix = extensionsDir();
   let lock: { packages?: Record<string, LockEntry> };
   try {
@@ -178,7 +213,7 @@ export function prefixLockDiffers(): string | undefined {
   }
   if (!lock.packages || typeof lock.packages !== "object") return "the prefix lock records no packages";
   for (const [key, recorded] of Object.entries(lock.packages)) {
-    if (key === "" || recorded.link === true) continue;
+    if (key === "" || recorded.link === true || checkSeparately?.has(key)) continue;
     if (typeof recorded.version !== "string") return `the prefix lock records no version for ${key}`;
     let actual: unknown;
     try {

@@ -1,4 +1,4 @@
-import { registry, type Command, type Connector } from "@cotal-ai/core";
+import { registry, type Command, type Connector, type Extension } from "@cotal-ai/core";
 import {
   RESERVED_CONNECTOR_NAMES, cacheCommand, cacheConnector, cacheExtension, cacheExtensionServiceMetadata,
   cacheLocalProcess, cacheServicePreset, extensionProvides, importExtensionEntry, providedWords,
@@ -21,6 +21,11 @@ export async function legacyExtensionEntry(pkg: string, spec: string, metadata: 
   const version = metadata.version;
   const { staged: contributed } = await registry.runStaged(() =>
     importExtensionEntry(pkg, version, "the add was rolled back; replace this build", metadata));
+  return legacyExtensionRecord(pkg, spec, version, recorded, seeded, contributed);
+}
+
+/** Validate and cache providers obtained from a staged legacy import. */
+export function legacyExtensionRecord(pkg: string, spec: string, version: string, recorded: readonly InstalledExtension[], seeded: boolean, contributed: readonly Extension[]): InstalledExtension {
   if (!contributed.length) {
     throw new Error(`${pkg} imported cleanly but registered no extensions in THIS CLI's registry - if it bundles its own @cotal-ai/core, make core a peerDependency`);
   }
