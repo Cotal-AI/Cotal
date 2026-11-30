@@ -58,6 +58,21 @@ test("agent app update availability comes from the host", () => {
   assert.equal(rowView({ ...row, update: { state: "current" } }, undefined, "linux").status, "Installed · version 2.1.4 · Up to date");
 });
 
+test("an unknown update may explain why it is not offered, without changing sign-in", () => {
+  const reason = "Cotal can't confirm this Claude Code install on Windows yet, so it won't update it from here.";
+  const update = { state: "unknown", reason } as const;
+  const installed = app("claude", "installed");
+  const read = (update: unknown) => parseApps({ apps: [{ ...installed, update }] })[0]!;
+  assert.deepEqual(read(update).update, update);
+  assert.deepEqual(rowView(read(update), undefined, "win32"), { tone: "ready", status: "Installed", updateReason: reason });
+  assert.equal(rowView({ ...installed, state: "signed-out", update }, undefined, "win32").action?.kind, "sign-in");
+  assert.equal(rowView({ ...installed, state: "missing", update }, undefined, "win32").updateReason, undefined);
+  for (const reason of [42, " ", "x".repeat(241), "new\nline", "bidi\u202e control"]) {
+    assert.deepEqual(read({ state: "unknown", reason }).update, { state: "unknown" });
+  }
+  assert.deepEqual(read({ state: "available", reason }).update, { state: "unknown" });
+});
+
 test("sign-in pages are only https addresses the CLI printed", () => {
   assert.equal(signInUrl("https://claude.ai/oauth/authorize?code=true&state=abc"), "https://claude.ai/oauth/authorize?code=true&state=abc");
   assert.equal(signInUrl("If the browser didn't open, visit: https://auth.openai.com/x \"quoted\""), "https://auth.openai.com/x");

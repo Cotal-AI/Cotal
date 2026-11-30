@@ -11,7 +11,8 @@ import { checkedHarnessInstall, cmdSpawnSpec, CommandFailure, extensionConnector
 import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
 
 export type AgentAppState = "signed-in" | "installed" | "signed-out" | "missing";
-export type AgentAppUpdate = { readonly state: "available"; readonly version: string } | { readonly state: "current" } | { readonly state: "unknown" };
+export type AgentAppUpdate = { readonly state: "available"; readonly version: string } | { readonly state: "current" }
+  | { readonly state: "unknown"; readonly reason?: string }; // Host-authored copy, never maker output.
 
 /** One application row the app shows. */
 export interface AgentApp {

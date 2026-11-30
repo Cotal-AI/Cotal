@@ -2,7 +2,7 @@
 import { DaemonRefusal } from "./model";
 
 export type AgentAppState = "signed-in" | "installed" | "signed-out" | "missing";
-type AgentAppUpdate = { state: "available"; version: string } | { state: "current" } | { state: "unknown" };
+type AgentAppUpdate = { state: "available"; version: string } | { state: "current" } | { state: "unknown"; reason?: string };
 export interface AgentApp {
   name: string; title: string; maker?: string; state: AgentAppState; version?: string;
   update?: AgentAppUpdate;
@@ -32,7 +32,9 @@ export function parseApps(result: Record<string, unknown>): AgentApp[] {
     const update = app.update;
     if (update?.state === "current") return { ...app, update: { state: "current" } };
     if (update?.state === "available" && typeof update.version === "string" && /^v?\d{1,6}\.\d{1,6}(?:\.\d{1,6})?(?:-(?:alpha|beta|rc|preview)(?:[.-]?\d{1,6})?)?$/.test(update.version)) return { ...app, update: { state: "available", version: update.version } };
-    return { ...app, update: { state: "unknown" } };
+    const reason = update?.state === "unknown" ? update.reason : undefined;
+    const singleSentence = typeof reason === "string" && reason.length <= 240 && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(reason) ? reason.trim() : "";
+    return { ...app, update: { state: "unknown", ...(singleSentence ? { reason: singleSentence } : {}) } };
   });
 }
 
@@ -42,6 +44,7 @@ export interface RowView {
   tone: "ready" | "warn" | "missing" | "busy" | "failed" | "off";
   status: string;
   line?: string;
+  updateReason?: string;
   action?: { kind: "install" | "sign-in" | "open-page"; label: string; primary?: boolean };
   detail?: string;
 }
@@ -61,10 +64,11 @@ export function rowView(app: AgentApp, activity: Activity | undefined, platform:
   const version = app.version ? ` · version ${app.version}` : "";
   const update = appUpdateLabel(app);
   const noted = (status: string) => update ? `${status} · ${update}` : status;
+  const reason = app.update?.state === "unknown" && app.update.reason ? { updateReason: app.update.reason } : {};
   if (activity?.kind === "failed") return { tone: "failed", status: `${activity.action === "install" ? "Couldn’t install" : "Couldn’t sign in"}: ${activity.message}`, action: { kind: activity.action, label: "Try again" }, ...(activity.detail ? { detail: activity.detail } : {}) };
-  if (app.state === "signed-in") return { tone: "ready", status: noted(`Signed in${version}`) };
-  if (app.state === "installed") return { tone: "ready", status: noted(`Installed${version}`) };
-  if (app.state === "signed-out") return { tone: "warn", status: noted(`Installed${version}, not signed in`), action: { kind: "sign-in", label: "Sign in", primary: true } };
+  if (app.state === "signed-in") return { tone: "ready", status: noted(`Signed in${version}`), ...reason };
+  if (app.state === "installed") return { tone: "ready", status: noted(`Installed${version}`), ...reason };
+  if (app.state === "signed-out") return { tone: "warn", status: noted(`Installed${version}, not signed in`), ...reason, action: { kind: "sign-in", label: "Sign in", primary: true } };
   if (!app.install) return { tone: "off", status: SYSTEM_NAMES[platform] && app.maker ? `No installer for ${SYSTEM_NAMES[platform]}` : "Not installed" };
   if (app.install.needs?.length) return { tone: "off", status: `Needs ${new Intl.ListFormat("en", { type: "conjunction" }).format(app.install.needs)} installed first` };
   return { tone: "missing", status: `Not installed · ${installsFrom(app)}`, action: { kind: "install", label: "Install" } };

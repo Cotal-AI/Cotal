@@ -63,6 +63,11 @@ export function renderRow(row: HTMLElement, app: AgentApp, view: RowView, act: (
     status.dataset.text = `${mark}:${view.status}`;
     status.replaceChildren(...(mark ? [icon(mark)] : []), document.createTextNode(view.status));
   }
+  let updateReason = copy.querySelector<HTMLElement>(".app-update-reason");
+  if (view.updateReason) {
+    if (!updateReason) { updateReason = document.createElement("p"); updateReason.className = "app-update-reason"; status.after(updateReason); }
+    if (updateReason.textContent !== view.updateReason) updateReason.textContent = view.updateReason;
+  } else updateReason?.remove();
   let line = copy.querySelector<HTMLElement>(".app-line");
   if (view.line || view.tone === "busy") {
     if (!line) { line = document.createElement("p"); line.className = "app-line"; copy.append(line); const bar = document.createElement("div"); bar.className = "app-bar"; bar.setAttribute("aria-hidden", "true"); copy.append(bar); }
