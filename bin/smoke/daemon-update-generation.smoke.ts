@@ -446,9 +446,9 @@ async function provePlainUpdateAtReservationDeadline(ctx: HostedPtyProof, instan
     assert.deepEqual(await inspectHostedLaunches(ctx.paths, ctx.space, instance, 3_000), { reserved: 1, held: 0, names: [] }, launch.text());
     const started = performance.now();
     update = run(["update", "--space", ctx.space], 215_000);
-    await waitForCommandText(update, "Waiting for a hosted spawn to settle");
     assert.equal(await update.exited, 0, update.text());
     assert.ok(performance.now() - started >= 180_000, update.text());
+    assert.match(update.text(), /Waiting for a hosted spawn to settle/);
     assert.match(update.text(), /^No new packages were installed and the background service was not restarted because a hosted spawn is still in progress; run `cotal update` after it settles and its agents finish\.$/m);
     assert.doesNotMatch(update.text(), /Built-in connectors/);
     assert.deepEqual(await inspectHostedLaunches(ctx.paths, ctx.space, instance, 3_000), { reserved: 1, held: 0, names: [] });

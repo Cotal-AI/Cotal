@@ -455,7 +455,7 @@ await h.waitForExit();
       name: "dead-leader-grandchild",
       spec: {
         command: process.execPath,
-        args: ["-e", "const c = require('child_process').spawn(process.execPath, ['-e', 'process.on(\"SIGHUP\", ()=>{}); setInterval(()=>{},1000)'], { stdio: 'ignore' }); c.on('spawn', () => { setTimeout(() => process.exit(0), 100); });"],
+        args: ["-e", "const c = require('child_process').spawn(process.execPath, ['-e', 'process.on(\"SIGHUP\", ()=>{}); process.stdout.write(\"ready\"); setInterval(()=>{},1000)'], { stdio: ['ignore', 'pipe', 'ignore'] }); c.stdout.once('data', () => process.exit(0));"],
         env: { PATH: process.env.PATH ?? "" },
       },
       cwd: process.cwd(),
