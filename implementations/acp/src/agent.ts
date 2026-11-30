@@ -42,7 +42,7 @@ import { launchManagers } from "./manager-start.js";
 import type { ClientTitle } from "./thread-title.js";
 import { OptionWatch, projectOptions, SEAT_OPTION_PREFIX, setSeatOption, takesBooleans, type SeatOption } from "./seat-options.js";
 import { Titles } from "./titles.js";
-import { awaitTaken, promptParts, takeTurn, turnFailure, usageUpdate } from "./turns.js";
+import { awaitTaken, commandAnswer, promptParts, takeTurn, turnFailure, usageUpdate } from "./turns.js";
 import { applyOption, configOptions, cutShort, modelState, DEFAULT_PERSONA, DEFAULT_VARIANT, defaultManager, initialSelection, NO_CHANNEL, noMachine, parseModel, reconcile, refusal, seatRefusal, seatSelection, spawnModel, type Offer, type Selection } from "./options.js";
 
 /** The slash commands every session offers. */
@@ -722,11 +722,13 @@ function slashCommands(b: Bridge, offers: Offers, runTurn: ReturnType<typeof tur
   const open = openCommand(b, offers);
   const choose = chooseCommand(b);
 
-  /** Queue a seat command and wait until the seat started it, as {@link awaitTaken} does. */
-  const queue = async (m: Mesh, seat: SeatRef, entry: CommandEntry, args: string, signal: AbortSignal): Promise<number> => {
+  /** Queue a seat command and wait until the seat started it, as {@link awaitTaken} does. `queued`
+   *  hears the id the seat gave it. */
+  const queue = async (m: Mesh, seat: SeatRef, entry: CommandEntry, args: string, signal: AbortSignal, queued: (id: string) => void): Promise<number> => {
     const label = entry.target === "skill" ? `the ${entry.name} skill` : `/${entry.name}`;
     const since = Date.now();
     const { id } = (await m.agentCall(seat, AGENT_CMD_COMMAND, { target: entry.target, name: entry.name, ...(args ? { args } : {}) })) as { id: string };
+    queued(id);
     return awaitTaken(m, seat, id, label, since, signal);
   };
 
@@ -741,7 +743,12 @@ function slashCommands(b: Bridge, offers: Offers, runTurn: ReturnType<typeof tur
       const seat = session.seat;
       b.options.log(`session ${session.id}: ${seat.name} runs its ${theirs.entry.target} ${theirs.entry.name}`);
       // A command that runs no turn, such as one that clears the session, ends its prompt soon.
-      return runTurn(session, m, "idle", (signal) => queue(m, seat, theirs.entry, theirs.args, signal), { startMs: settleMs * 2, quiet: true }).then(async (stop) => {
+      let id: string | undefined;
+      return runTurn(session, m, "idle", (signal) => queue(m, seat, theirs.entry, theirs.args, signal, (got) => (id = got)), { startMs: settleMs * 2, quiet: true }).then(async (stop) => {
+        // What a command answered, which the seat keeps for its owner on `sent-item` (SPEC 13.22). A
+        // skill runs a turn, whose reply is in the transcript.
+        const answer = id === undefined || theirs.entry.target !== "command" ? undefined : await commandAnswer(m, seat, id, (line) => b.options.log(`session ${session.id}: ${line}`));
+        if (answer) await say(answer);
         await b.reportUsage(session, m);
         return stop;
       }, async (e: Error) => {
