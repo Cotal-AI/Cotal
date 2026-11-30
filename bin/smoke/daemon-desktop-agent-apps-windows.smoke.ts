@@ -110,8 +110,14 @@ async function retainedInstall() {
       assert.equal(polled.kind, "operation");
       result = polled;
     }
-    check(result.state === "succeeded" && result.app.state === "signed-out" && result.app.version === "9.8.7", "the Windows retained install reports verified pickup without signing in");
-    check(result.events.map(event => event.stage).join(",") === "started,downloading,verifying,finished", "progress uses the host's stages");
+    const observed = `operation=${result.state}, app=${result.app.state}, version=${result.app.version ?? "missing"}`;
+    const stages = result.events.map(event => event.stage).join(",");
+    const calls = fx.calls().filter(step => ["read-path", "install-claude", "append-path"].includes(step));
+    const detail = `${observed}; stages=${stages}; fixture calls=${calls.join(",")}`;
+    check(result.state === "succeeded", `Windows retained install expected succeeded: ${detail}`);
+    check(result.app.state === "signed-out", `Windows retained install expected signed-out: ${detail}`);
+    check(result.app.version === "9.8.7", `Windows retained install expected version 9.8.7: ${detail}`);
+    check(stages === "started,downloading,verifying,finished", `progress uses the host's stages: ${detail}`);
     check(!existsSync(fx.loginMarker) && !fx.stderr().includes(privateOutput), "no sign-in and no vendor output on stderr");
   } finally {
     fx.child.stdin.end();
