@@ -13,6 +13,12 @@ export const STEER_STATE_DETAIL = "ai.cotal.agent.steer-state";
 /** The detail kind of a refusal whose key is bound to another steer. */
 export const STEER_KEY_CONFLICT_DETAIL = "ai.cotal.agent.steer-key-conflict";
 
+/** How long after a steer was first sent the session still asks the agent about it under its key.
+ *  The agent holds a key for 60 s after the later of its request's deadline and the harness's answer
+ *  (SPEC 13.22), and the harness answers within 10 s; a caller's deadline adds at most the host's
+ *  20 s. Past this, the key may be gone and the same request would be a new steer. */
+export const STEER_KEY_HELD_MS = 60_000;
+
 /** The run a steer is for, as the transcript shows it. */
 export interface SteerRun {
   readonly threadId: string;
