@@ -57,6 +57,14 @@ for (const [what, plane, subject] of [
 for (const [what, over] of [["no epoch", { epoch: undefined }], ["an empty epoch", { epoch: "" }], ["an empty thread", { threadId: "" }], ["an empty run", { runId: "" }], ["seq -1", { seq: -1 }]] as const)
   check(`decodeFrame drops a frame with ${what}`, decodeFrame(msg("events.u_alice.coder", "u_alice.coder", [part(over)])) === undefined, decodeFrame(msg("events.u_alice.coder", "u_alice.coder", [part(over)])));
 check("decodeFrame reads seq 0", decodeFrame(msg("events.u_alice.coder", "u_alice.coder", [part({ seq: 0 })]))?.seq === 0);
+// Each rail carries its own events (SPEC 13.19): tool arguments and results only on the payload rail.
+{
+  const mixed = [{ type: "TOOL_CALL_ARGS", toolCallId: "c", delta: "{}" }, { type: "TOOL_CALL_RESULT", toolCallId: "c", content: "out" }, { type: "RUN_FINISHED" }];
+  const onEvents = decodeFrame(msg("events.u_alice.coder", "u_alice.coder", [part({ events: mixed })]));
+  check("decodeFrame drops tool arguments and results that arrive on the event channel", JSON.stringify(onEvents?.events.map((e) => e.type)) === '["RUN_FINISHED"]', onEvents?.events);
+  const onPayloads = decodeFrame(msg("events.u_alice.coder", "u_alice.coder", [part({ events: mixed })]), "payloads");
+  check("decodeFrame drops an event that is not a tool argument or result from the payload rail", JSON.stringify(onPayloads?.events.map((e) => e.type)) === '["TOOL_CALL_ARGS","TOOL_CALL_RESULT"]', onPayloads?.events);
+}
 
 const f = (plane: SessionFrame["plane"], epoch: string, seq: number, events: AguiEventLike[] = [{ type: "CUSTOM" }]): SessionFrame =>
   ({ plane, owner: "u_alice", actor: "coder", threadId: "t", runId: "r", epoch, seq, events, ts: seq });

@@ -7,7 +7,7 @@
  * it, so either may arrive first: a payload frame is placed right before the event frame it belongs
  * to. `seq` is the writer's frame counter within one epoch, which is what lets a reader see a gap.
  */
-import { AGUI_FRAME_KIND, eventChannelPrincipal } from "@cotal-ai/core/agent-contract";
+import { AGUI_EVENT_TYPE, AGUI_FRAME_KIND, eventChannelPrincipal } from "@cotal-ai/core/agent-contract";
 
 /** One AG-UI event as the reader passes it on. Only `type` is read here. */
 export interface AguiEventLike {
@@ -70,6 +70,9 @@ const TRIMMED_EPOCHS_MAX = 64;
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
 const filled = (v: unknown): v is string => typeof v === "string" && v.length > 0;
 
+/** The event types the payload rail carries, and the only ones the event channel withholds. */
+const PAYLOAD_EVENT_TYPES: ReadonlySet<string> = new Set([AGUI_EVENT_TYPE.TOOL_CALL_ARGS, AGUI_EVENT_TYPE.TOOL_CALL_RESULT]);
+
 /** The sender a delivery subject names, when it is the subject a frame of `plane` rides: the
  *  sender's chat subject for an event frame (`cotal.<space>.chat.<owner>.<actor>.<channel...>`, with
  *  the channel it names) and its payload rail for a payload frame (`cotal.<space>.evp.<owner>.<actor>`).
@@ -91,7 +94,11 @@ function subjectSender(subject: string, plane: FramePlane): { sender: string; ch
  *
  *  A frame the agent's emitter could not have written is none too: thread, run and epoch are
  *  non-empty strings and `seq` is a non-negative integer. Without an epoch, frames of different
- *  threads would share one and collide on `seq`. */
+ *  threads would share one and collide on `seq`.
+ *
+ *  Each rail carries its own events (SPEC 13.19): the payload rail only `TOOL_CALL_ARGS` and
+ *  `TOOL_CALL_RESULT`, and the event channel never those two. An event on the wrong rail is dropped;
+ *  the frame keeps its place in the sequence. */
 export function decodeFrame(msg: FrameMessage, plane: FramePlane = "events", subject?: string): SessionFrame | undefined {
   const seat = msg.channel === undefined ? null : eventChannelPrincipal(msg.channel);
   if (!seat || msg.from?.id !== `${seat.owner}.${seat.actor}`) return undefined;
@@ -109,7 +116,7 @@ export function decodeFrame(msg: FrameMessage, plane: FramePlane = "events", sub
     runId: part.runId,
     epoch: part.epoch,
     seq: part.seq as number,
-    events: (part.events as unknown[]).filter((e): e is AguiEventLike => isRecord(e) && typeof e.type === "string"),
+    events: (part.events as unknown[]).filter((e): e is AguiEventLike => isRecord(e) && typeof e.type === "string" && PAYLOAD_EVENT_TYPES.has(e.type) === (plane === "payloads")),
     ts: msg.ts,
   };
 }
