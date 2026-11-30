@@ -54,6 +54,9 @@ export interface SessionState {
   /** How many frames of another seat the transport handed over and the session refused. Absent at
    *  zero. Any count means the host mixes seats, which a UI may report. */
   readonly framesRefused?: number;
+  /** How many payload frames shared an event frame's epoch and seq but named another thread or run,
+   *  and were left out of the transcript. Absent at zero. */
+  readonly payloadsContradicted?: number;
   /** Why the retained event history was not read. The live frames still show. */
   readonly historyUnread?: string;
   /** Why the payload rail's history was not read; those tool calls show by name and status only. */
@@ -151,6 +154,7 @@ function answerSnapshot(prompt: AgentPrompt, option: string, extra: AnswerExtra)
 export class OwnerSession {
   private readonly log: FrameLog;
   private historyRefused = 0;
+  private historyContradicted = 0;
   private readingHistory = false;
   private historyAgain = false;
   private readonly promptList = new PromptList();
@@ -207,6 +211,7 @@ export class OwnerSession {
       this.log.addHistory(joined.frames, heldBefore);
       this.log.addAll(joined.waiting);
       this.historyRefused += joined.refused ?? 0;
+      this.historyContradicted += joined.contradicted ?? 0;
       const { historyUnread: _h, payloadsUnread: _p, ...rest } = this.extra;
       this.extra = { ...rest, ...(joined.payloadsUnread !== undefined ? { payloadsUnread: joined.payloadsUnread.trim() ? joined.payloadsUnread : "the payload history read failed with no reason given" } : {}) };
     } catch (e) {
@@ -556,9 +561,10 @@ export class OwnerSession {
     const stale = this.promptList.stale;
     const refused = this.log.refused + this.historyRefused;
     const waiting = this.log.waitingPayloads;
+    const contradicted = this.log.contradicted + this.historyContradicted;
     return {
       ...(presence ? { presence } : {}), serves: servesOf(presence), ...(process ? { process } : {}),
-      frames: this.log.frames(), gaps: this.log.gaps(), ...(waiting ? { payloadsWaiting: waiting } : {}), ...(refused ? { framesRefused: refused } : {}), prompts: this.promptList.open(), ...(stale ? { promptsStale: stale } : {}),
+      frames: this.log.frames(), gaps: this.log.gaps(), ...(waiting ? { payloadsWaiting: waiting } : {}), ...(refused ? { framesRefused: refused } : {}), ...(contradicted ? { payloadsContradicted: contradicted } : {}), prompts: this.promptList.open(), ...(stale ? { promptsStale: stale } : {}),
       sent: this.tracker.list(), readBack: this.sentList.rows(), ...(this.sentList.stale ? { readBackStale: this.sentList.stale } : {}),
       options: this.optionList.options(), optionsUnlisted: this.optionList.unlisted(), ...(this.optionList.stale ? { optionsStale: this.optionList.stale } : {}), ...this.extra,
     };
