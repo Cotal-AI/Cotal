@@ -1,6 +1,6 @@
-import { existsSync, readdirSync, renameSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, renameSync, statSync } from "node:fs";
 import { spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { join } from "node:path";
 import {
   CommandFailure,
@@ -28,11 +28,12 @@ import {
   type InstalledExtensionPackage,
 } from "@cotal-ai/workspace";
 import { c } from "../ui.js";
-import { selfArgv, verifiedCotalExecutables } from "../lib/self-exec.js";
+import type { ExtensionInstallRequest } from "../commands/ext.js";
+import { displayCmd, selfArgv, verifiedCotalExecutables } from "../lib/self-exec.js";
 import { claimExtensionMutation } from "../lib/ext-mutation.js";
 import { recoverExtensionPromotion } from "../lib/extension-stage.js";
 import { exitInterrupted, handOverStartupNotice, INTERRUPT_SIGNALS, type InterruptSignal } from "../lib/interrupt-notice.js";
-import { assertReleasedSeedWriter, entryScript, isValidSemver, parseSemver, SEED_BUILTINS, seedDir, seedGeneration, seedStoreDir, seedStorePath, seedWriterKind, stampPath } from "./paths.js";
+import { assertReleasedSeedWriter, entryScript, isValidSemver, parseSemver, SEED_BUILTINS, seedDir, seedGeneration, seedStoreDir, seedStorePath, seedWriterKind, stampPath, writeJsonAtomic } from "./paths.js";
 import {
   acquireReconcileLock,
   clearChildMarker,
@@ -63,7 +64,7 @@ import {
   type Stamp,
 } from "./authority.js";
 import { gcSeedStore, stageSeedPayload } from "./store.js";
-import { prefixLockDiffers, recoverableSeedCopy, seededInstallDiffers, operatorInstallDiffers, operatorUpdateSpec, reconcilesOperatorExtension, seededPeerLinksCurrent } from "./verify.js";
+import { builtInLockDiffers, prefixLockDiffers, recoverableSeedCopy, seededInstallDiffers, operatorInstallDiffers, operatorUpdateSpec, reconcilesOperatorExtension, seededPeerLinksCurrent } from "./verify.js";
 import { assertAutomaticSeedManagers } from "./manager-guard.js";
 
 /**
@@ -84,8 +85,8 @@ import { assertAutomaticSeedManagers } from "./manager-guard.js";
  *  - a health preamble BEFORE the stamp fast path, so a lost authority can't hide behind a current
  *    stamp; the ever-seeded authority (unioned with its monotonic backup on read) is the sole arbiter
  *    of removed-vs-never-seeded.
- *  - every still-installed first-party extension (`@cotal-ai/*`) is brought to the running generation
- *    on upgrade, or the reconcile refuses loud naming `cotal update --self`.
+ *  - reconcile first-party extensions to the running generation. Automatic reconciliation can leave
+ *    an optional package pending with a warning when npm cannot fetch it. Explicit repair stays strict.
  */
 
 /** `verify` is `cotal update`'s mode: every built-in is reconciled under the locks like `force`, but a
@@ -150,6 +151,13 @@ export function readSeedRepairRefusal(generation: string): Error | undefined {
   if (child.kind !== "none") return;
   if (cursor && (olderFailedSeed(cursor, generation) || interruptedUpgrade(cursor, generation))) return;
   return seedRepairRefusal(cursor, generation);
+}
+
+/** Under the extension writer lock, do not remove files an orphaned seed child might still write. */
+export function assertSeedRemovalIdle(): void {
+  const child = seedChildStatus();
+  if (child.kind === "live") throw new Error(`a connector seed child (pid ${child.pid}) is still installing - retry once it finishes`);
+  if (child.kind === "ambiguous") throw ambiguousSeedChild(child.path);
 }
 
 /** `cotal ext seed [--repair|--reset|--force]`: the maintenance entry. Prints a summary. */
@@ -569,9 +577,10 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
   const unverifiable = (): string | undefined => {
     if (!voidedRead) {
       voidedRead = true;
+      const builtIns = new Set(Object.values(SEEDED_EXTENSIONS).map((entry) => entry.pkg));
       voided = cursor ? `a previous seed of "${cursor.package}" did not finish`
         : recoveryPending() ? "a previous repair did not finish"
-        : prefixLockDiffers();
+        : builtInLockDiffers(builtIns);
       if (voided) console.error(c.dim(`reinstalling every built-in: ${voided}`));
     }
     return voided;
@@ -647,35 +656,17 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
         ? operatorInstallDiffers(entry, generation) !== undefined
         : mode === "force" || (mode === "repair" && repairAllSeeded) || operatorPackageDiffers(entry, generation) !== undefined
     ),
-  ).map((entry) => ({ pkg: entry.pkg, spec: operatorUpdateSpec(entry, generation), version: generation }));
+  ).map((entry) => ({ pkg: entry.pkg, spec: operatorUpdateSpec(entry, generation), version: generation, recordedVersion: entry.version }));
 
-  for (const entry of operators) console.error(c.dim(`Reconciling extension ${entry.pkg}@${generation}`));
   if (mode === "verify") {
-    const { installExtensionSet } = await import("../commands/ext.js");
-    await installExtensionSet([...staged, ...operators]);
+    await installVerifiedSet(staged, operators, generation);
     for (const entry of staged) verifyInstalled(entry.name, generation);
     for (const entry of operators) verifyOperatorInstalled(entry.pkg, generation);
   } else if (operators.length) {
     clearCursor();
-    const { installExtensionSet } = await import("../commands/ext.js");
-    try {
-      await installExtensionSet(operators, console.error, { isolate: true });
-      for (const entry of operators) {
-        verifyOperatorInstalled(entry.pkg, generation);
-        refreshed.push(entry.pkg);
-      }
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      const desktop = isBundledDesktopRuntime();
-      throw new CommandFailure(
-        "refused",
-        "DEPENDENCY_UNAVAILABLE",
-        desktop
-          ? `failed to reconcile ${operators.map((entry) => `${entry.pkg}@${generation}`).join(", ")}: ${detail}`
-          : `failed to reconcile ${operators.map((entry) => `${entry.pkg}@${generation}`).join(", ")}: ${detail} - run \`cotal update --self\` to reconcile this installation`,
-        { cause: error, ...(desktop ? {} : { remedy: "run `cotal update --self` to reconcile this installation" }) },
-      );
-    }
+    if (!await reconcileOperators(operators, generation, mode === "auto" && automatic))
+      return { noop: false, seeded, refreshed, verified, removedKept };
+    refreshed.push(...operators.map(({ pkg }) => pkg));
   }
 
   // An npm upgrade reaches this path before the command runs. Refresh harness-owned copies before
@@ -698,6 +689,78 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
     loadExtensionsManifest().extensions.map((e) => e.spec),
   );
   return { noop: false, seeded, refreshed, verified, removedKept };
+}
+
+const OPERATOR_RETRY_MS = 60_000;
+
+/** Defer repeat repairs at the same generation. A CLI upgrade makes the old version unusable, so
+ * the next launch must retry even if the preceding launch could not reach npm. */
+async function reconcileOperators(requests: readonly (ExtensionInstallRequest & { recordedVersion: string })[], generation: string, automatic: boolean): Promise<boolean> {
+  const retry = join(seedDir(), "operator-fetch.retry");
+  const versionSkew = requests.some(({ recordedVersion }) => recordedVersion !== generation);
+  const key = createHash("sha256").update(JSON.stringify(requests.map(({ pkg, spec, version }) => ({ pkg, spec, version })))).digest("hex");
+  const listed = requests.map(({ pkg }) => pkg).join(", ");
+  if (automatic && !versionSkew) {
+    try {
+      const age = Date.now() - statSync(retry).mtimeMs;
+      if (age >= 0 && age < OPERATOR_RETRY_MS && readFileSync(retry, "utf8").trim() === JSON.stringify(key)) {
+        console.error(c.yellow(`! Still waiting to install ${listed}. Cotal will try again.`));
+        return false;
+      }
+    } catch { /* An absent or unreadable hint does not prevent an attempt. */ }
+  }
+  const { installExtensionSet } = await import("../commands/ext.js");
+  for (const { pkg } of requests) console.error(c.dim(`Reconciling extension ${pkg}@${generation}`));
+  try {
+    await installExtensionSet(requests, console.error, { isolate: true, ...(automatic ? { automatic: true } : {}) });
+    for (const { pkg } of requests) verifyOperatorInstalled(pkg, generation);
+    return true;
+  } catch (error) {
+    const failure = automatic && error instanceof Error ? error.cause : undefined;
+    if (versionSkew && (failure === "timeout" || failure === "transient" || failure === "unreachable" || failure === "uncached")) {
+      const pending = requests.map(({ pkg, recordedVersion }) => recordedVersion === generation ? pkg : `${pkg}@${recordedVersion}`).join(", ");
+      const next = isBundledDesktopRuntime() ? "Try again when the npm registry is reachable." : `Run \`${displayCmd()} update\` when the registry is reachable.`;
+      console.error(c.yellow(`! Could not reconcile ${pending} to ${generation} after npm's registry attempts. ${next}`));
+      return false;
+    }
+    if (failure === "timeout") {
+      console.error(c.yellow(`! The npm registry timed out while fetching ${listed}.`));
+      return false;
+    }
+    if (failure === "transient") {
+      console.error(c.yellow(`! Could not fetch ${listed} after npm's registry attempts. Cotal will try again.`));
+      return false;
+    }
+    if (failure === "unreachable" || failure === "uncached") {
+      try { writeJsonAtomic(retry, key); } catch { /* A retry hint must not block the command. */ }
+      const manual = isBundledDesktopRuntime() ? "" : `, or run \`${displayCmd()} update\` to retry now`;
+      console.error(c.yellow(`! Could not fetch ${listed}. Automatic reconciliation will retry after ${OPERATOR_RETRY_MS / 1000} seconds${manual}.`));
+      return false;
+    }
+    const detail = error instanceof Error ? error.message : String(error);
+    const desktop = isBundledDesktopRuntime();
+    const packages = requests.map(({ pkg }) => `${pkg}@${generation}`).join(", ");
+    const remedy = "run `cotal update --self` to reconcile this installation";
+    throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE",
+      desktop ? `failed to reconcile ${packages}: ${detail}` : `failed to reconcile ${packages}: ${detail} - ${remedy}`,
+      { cause: error, ...(desktop ? {} : { remedy }) });
+  }
+}
+
+/** A verify pass stages one set. When only operators need installing, name them in the failure. */
+async function installVerifiedSet(
+  builtIns: readonly ExtensionInstallRequest[],
+  operators: readonly ExtensionInstallRequest[],
+  generation: string,
+): Promise<void> {
+  const { installExtensionSet } = await import("../commands/ext.js");
+  for (const { pkg } of operators) console.error(c.dim(`Reconciling extension ${pkg}@${generation}`));
+  try {
+    await installExtensionSet([...builtIns, ...operators]);
+  } catch (error) {
+    if (builtIns.length || !operators.length || !(error instanceof Error)) throw error;
+    throw new Error(`${operators.map(({ pkg }) => pkg).join(", ")}: ${error.message}`, { cause: error });
+  }
 }
 
 /** What refuses an `up` at the boot gate, where it defers its seed to its first launch, in the order

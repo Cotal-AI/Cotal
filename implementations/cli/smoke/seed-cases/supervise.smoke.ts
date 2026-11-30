@@ -20,11 +20,13 @@ try {
       env: { ...HOST_ENV, XDG_CONFIG_HOME: cfg, COTAL_ALLOW_CHECKOUT_SEED: "1" },
       stdio: "ignore",
     });
-    const deadline = Date.now() + 90000;
+    // A cold seed runs npm for seven packages and may share the runner with another cold seed.
+    const deadline = Date.now() + 300_000;
+    const committed = (): boolean => seededOnDisk() === 6 && existsSync(join(seedDir(cfg), "stamp.json"));
     // Wait for the COMPLETE seed commit (the stamp lands after all seven extensions + authority),
     // not the connector subtotal — killing mid-commit would tear the web seed / cursor state.
     try {
-      while (Date.now() < deadline && !(seededOnDisk() >= 6 && existsSync(join(seedDir(cfg), "stamp.json"))))
+      while (Date.now() < deadline && child.exitCode === null && child.signalCode === null && !committed())
         await new Promise((r) => setTimeout(r, 1000));
     } finally {
       if (child.exitCode === null && child.signalCode === null) {
@@ -33,7 +35,7 @@ try {
         await closed;
       }
     }
-    check("direct `supervise` seeds all six connectors on a fresh config (public command, not exempted)", seededOnDisk() === 6);
+    check("direct `supervise` seeds all six connectors on a fresh config (public command, not exempted)", committed());
   }
 } finally {
   finishScenario();

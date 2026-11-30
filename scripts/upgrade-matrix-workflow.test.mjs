@@ -316,8 +316,12 @@ function followOnEvidence(data, directory, route = 'in-place') {
     const reconciledRuntimes = { exit: 0, signal: null, timeout: false, stdout: JSON.stringify({ result: { items: [{ name: 'tmux', state: 'installed', package: '@cotal-ai/tmux', reachable: true, error: null }] } }), stderr: '' };
     const bareDaemonStatus = { exit: 0, signal: null, timeout: false, stdout: JSON.stringify({ result: { state: 'ready', version: c, pid: 1234 } }), stderr: '' };
     const bareRoute = { name: 'cotal-ai', version: c, selectedCliVersion: c, packageManagerRecordVersion: c, updateRoute: 'in-place' };
-    const bareExtensions = [{ pkg: '@cotal-ai/tmux', version: b }, ...Array.from({ length: 7 }, (_, i) => ({ pkg: `@cotal-ai/ext-${i}`, version: b }))];
-    const reconciledExtensions = [{ pkg: '@cotal-ai/tmux', version: c }, ...Array.from({ length: 7 }, (_, i) => ({ pkg: `@cotal-ai/ext-${i}`, version: c }))];
+    const builtinPkgs = ['connector-claude-code', 'connector-opencode', 'connector-codex', 'connector-hermes', 'connector-jcode', 'pi', 'web'];
+    const reconciledExtensions = [{ pkg: '@cotal-ai/tmux', version: c }, ...builtinPkgs.map(name => ({ pkg: `@cotal-ai/${name}`, version: c }))];
+    const bareExtensions = reconciledExtensions.map(row => ({ ...row, version: b }));
+    const offlineExtensions = [bareExtensions[0], ...reconciledExtensions.slice(1)];
+    const offlineLaunch = { ...followUpdate, stderr: `! Could not reconcile @cotal-ai/tmux@${b} to ${c} after npm's registry attempts. Run \`cotal update\` when the registry is reachable.\n` };
+    const offlineRuntimes = { ...bareRuntimes, exit: 4 };
     const bareBytes = JSON.stringify({
       version: bareVersion,
       daemonStatus: bareDaemonStatus,
@@ -326,13 +330,12 @@ function followOnEvidence(data, directory, route = 'in-place') {
       recovery: null,
       extensions: bareExtensions,
       installedExtensions: bareExtensions,
-      launchGateRefusal: {
-        command: { exit: 2, signal: null, timeout: false, stdout: '', stderr: `✗ failed to reconcile @cotal-ai/tmux@${c} - run \`cotal update --self\` to reconcile this installation\n` },
-        extensions: bareExtensions,
-        installedExtensions: bareExtensions,
+      launchGateOffline: {
+        command: offlineLaunch, runtimes: offlineRuntimes,
+        extensions: offlineExtensions, installedExtensions: offlineExtensions,
       },
       launchGateReconcile: {
-        command: { exit: 2, signal: null, timeout: false, stdout: '', stderr: '' },
+        command: followUpdate,
         version: reconciledVersion,
         runtimes: reconciledRuntimes,
         extensions: reconciledExtensions,
@@ -357,6 +360,9 @@ function followOnEvidence(data, directory, route = 'in-place') {
       { label: 'manual npm install follow-on target', startedAt: '2026-11-14T11:00:01.000Z', finishedAt: '2026-11-14T11:00:02.000Z', argv: ['install', '-g', '--prefix', '/prefix', `cotal-ai@${c}`, '--no-audit', '--no-fund'], ...followUpdate },
       { label: 'bare manual npm CLI version observation', startedAt: '2026-11-14T11:00:02.000Z', finishedAt: '2026-11-14T11:00:02.000Z', argv: ['/owned/dist/cotal.js', '--version'], ...bareVersion },
       { label: 'bare manual npm daemon status', startedAt: '2026-11-14T11:00:02.000Z', finishedAt: '2026-11-14T11:00:02.000Z', argv: ['/owned/dist/cotal.js', 'daemon', 'status', '--json'], ...bareDaemonStatus },
+      { label: 'bare manual npm launch gate when registry unreachable', startedAt: '2026-11-14T11:00:02.000Z', finishedAt: '2026-11-14T11:00:02.000Z', argv: ['/owned/dist/cotal.js', 'space', 'forget', 'manual-npm-gate-offline'], ...offlineLaunch },
+      { label: 'bare manual npm runtimes while registry unreachable', startedAt: '2026-11-14T11:00:02.000Z', finishedAt: '2026-11-14T11:00:02.000Z', argv: ['/owned/dist/cotal.js', 'runtimes', '--json'], ...offlineRuntimes },
+      { label: 'bare manual npm launch gate reconciles official extensions', startedAt: '2026-11-14T11:00:02.000Z', finishedAt: '2026-11-14T11:00:02.000Z', argv: ['/owned/dist/cotal.js', 'space', 'forget', 'manual-npm-gate-online'], ...followUpdate },
       { label: 'reconcile manual npm follow-on target', startedAt: '2026-11-14T11:00:02.000Z', finishedAt: '2026-11-14T11:00:03.000Z', argv: ['/owned/dist/cotal.js', 'update', '--self'], ...followUpdate },
     );
     data.report.assertions.push({ name: 'bare manual npm install reaches target in-place and names any pending extension reconciliation', passed: true });
