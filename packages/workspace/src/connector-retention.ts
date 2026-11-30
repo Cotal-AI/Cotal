@@ -494,11 +494,12 @@ function pinnedRoot(id: { path: string }): string | undefined {
   return processPin && processPin.set === id.path ? processPin.root : undefined;
 }
 
-/** The unpublished working copy a parent connector writer handed this child, checked to be its own set's. */
+/** The unpublished working copy a parent connector writer handed this child. A child that reads another config
+ *  (a stage verifier points XDG_CONFIG_HOME into its stage) is not writing that set, and ignores it. */
 function inheritedWrite(id: { path: string }): string | undefined {
   const root = process.env[CONNECTOR_WRITE_ENV];
-  if (!root) return undefined;
-  if (resolve(root) !== root || dirname(root) !== id.path || !/^cotal-[a-f0-9]{16}$/.test(basename(root)))
+  if (!root || dirname(root) !== id.path) return undefined;
+  if (resolve(root) !== root || !/^cotal-[a-f0-9]{16}$/.test(basename(root)))
     throw new Error("the inherited connector working copy is not in this installation's connector set");
   ownedAncestors(root);
   return root;
@@ -708,8 +709,7 @@ let openWrite: { readonly set: string; readonly root: string; readonly from: str
 export function beginConnectorWrite(): boolean {
   const id = identity();
   if (!id || openWrite) return false;
-  const inherited = process.env[CONNECTOR_WRITE_ENV];
-  if (inherited) { inheritedWrite(id); return false; }
+  if (inheritedWrite(id)) return false;
   const release = claimUpdateClosureAccess();
   try {
     if (updateSnapshot(id)) return false;
