@@ -16,6 +16,7 @@ import {
   OptionLane, OptionRefused, OptionView, listFault, optionFlags,
   type OptionAnswer, type OptionDispatcher, type OptionRead, type OptionsOutput, type SessionOption,
 } from "../src/option-lane.js";
+import { optionLaneFor } from "../src/agent-options.js";
 
 const { check, finish } = createSuite();
 mock.timers.enable({ apis: ["setTimeout", "Date"] });
@@ -53,7 +54,7 @@ function harness(): Harness {
   h.write = async (id, value) => { const o = h.state.get(id)!; h.state.set(id, { ...o, value } as SessionOption); h.changed?.(); };
   return h;
 }
-const lane = (d?: OptionDispatcher) => { const l = new OptionLane({ dispatcher: d, runtime: RT, now }); const detach = l.attach(); return { l, detach }; };
+const lane = (d?: OptionDispatcher) => { const l = new OptionLane({ runtime: RT, now }); const detach = l.attach(d); return { l, detach }; };
 
 // ── serving and flags (finding 1: the capability matrix) ──
 {
@@ -246,11 +247,11 @@ const lane = (d?: OptionDispatcher) => { const l = new OptionLane({ dispatcher: 
   const g = gate();
   const h = harness();
   h.write = () => g.p;
-  const l = new OptionLane({ dispatcher: h, runtime: RT, now });
-  const d1 = l.attach();
+  const l = new OptionLane({ runtime: RT, now });
+  const d1 = l.attach(h);
   const active = l.setOption("mode", "y", budget());
   const waiting = l.options(budget());
-  const d2 = l.attach();
+  const d2 = l.attach(h);
   d1();
   check("one of two endpoints detached: the lane keeps admitting", (await Promise.race([waiting.then(() => "settled"), flush().then(() => "pending")])) === "pending");
   d2();
@@ -259,6 +260,50 @@ const lane = (d?: OptionDispatcher) => { const l = new OptionLane({ dispatcher: 
   g.open();
   const settledActive = await active;
   check("an active write keeps its native call after the last detach and settles by it", settledActive.ok, settledActive);
+}
+{
+  // A write waiting behind a model switch when the last serve detaches is refused, and never reaches
+  // the harness, also when its turn would come before its deadline.
+  const h = harness();
+  let writes = 0;
+  const inner = h.write;
+  h.write = (id, value) => { writes++; return inner(id, value); };
+  const l = new OptionLane({ runtime: RT, now });
+  const detach = l.attach(h);
+  const g = gate();
+  const model = l.runExclusive(() => g.p);
+  const waitingWrite = l.setOption("mode", "y", budget());
+  detach();
+  g.open(); await model; await flush();
+  check("a write still waiting when the serve detaches is refused, nothing written", code(await waitingWrite) === "unavailable/not-executed" && writes === 0, writes);
+}
+
+// ── one lane per runtime, shared by its serves ──
+{
+  const g = gate();
+  const h = harness();
+  h.write = () => g.p;
+  const rt = `rt-opt-${Math.random().toString(36).slice(2)}`;
+  const wrap = (): OptionDispatcher => ({ options: () => h.options!(), setOption: (id, v) => h.setOption!(id, v), watchOptions: (c) => h.watchOptions!(c) });
+  const first = optionLaneFor(rt, { warn: () => {} });
+  const d1 = first.attach(wrap());
+  const w = first.setOption("mode", "y", budget());
+  await tick(OPTION_WRITE_MS); // unknown, kept as unsettled
+  check("a silent write leaves internal/unknown", code(await w) === "internal/unknown");
+  d1();
+  const again = optionLaneFor(rt, { warn: () => {} });
+  const seen: number[] = [];
+  const d2 = again.attach(wrap(), (s) => seen.push(s)); // a re-serve with a fresh wrapper
+  const r = await again.options(budget());
+  const listed = r.ok && r.data.supported ? r.data.options : [];
+  check("a re-serve of one runtime is the same lane, and still shows the earlier serve's unsettled write", again === first && listed.some((o) => o.id === "mode" && o.unsettled === "y"), r);
+  const blocked = await again.setOption("mode", "z", budget());
+  check("and refuses another write to that setting", code(blocked) === "failed-precondition/not-executed", blocked);
+  g.open(); await flush();
+  check("the late answer moves seq for the new serve's presence", seen.length > 0, seen);
+  const other = optionLaneFor(`${rt}-other`, { warn: () => {} });
+  check("another runtime is another lane", other !== first);
+  d2();
 }
 
 // ── the client reader rule (finding 7) ──
@@ -319,8 +364,8 @@ const lane = (d?: OptionDispatcher) => { const l = new OptionLane({ dispatcher: 
         if (kind === "silent-applied") later(clock + d, () => apply());
       });
     };
-    const l = new OptionLane({ dispatcher: h, runtime: RT, now: () => clock });
-    l.attach();
+    const l = new OptionLane({ runtime: RT, now: () => clock });
+    l.attach(h);
     const outcomes: { answer: OptionAnswer<unknown>; n: () => number }[] = [];
     const steps = 10 + Math.floor(rnd() * 25);
     for (let i = 0; i < steps; i++) {

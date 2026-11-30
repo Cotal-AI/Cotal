@@ -543,9 +543,12 @@ const counts = schema.definitions.PresencePrompts?.properties;
 check("spec/cotal.schema.json gives prompts.open and prompts.seq as non-negative integers",
   ["open", "seq"].every((k) => counts?.[k]?.type === "integer" && counts[k].minimum === 0), counts);
 const served = schema.definitions.PresenceAgentEndpoint as { properties: Record<string, { type?: string }>; required?: string[] } | undefined;
-check("spec/cotal.schema.json gives the presence agentEndpoint field four required booleans and optional setModel, sent and steer booleans",
+check("spec/cotal.schema.json gives the presence agentEndpoint field four required booleans and optional setModel, sent, steer, options and setOption booleans",
   ["interrupt", "turn", "images", "usage"].every((k) => served?.properties[k]?.type === "boolean" && served.required?.includes(k))
-  && ["setModel", "sent", "steer"].every((k) => served?.properties[k]?.type === "boolean" && !served.required?.includes(k)) && Object.keys(served?.properties ?? {}).length === 7, served);
+  && ["setModel", "sent", "steer", "options", "setOption"].every((k) => served?.properties[k]?.type === "boolean" && !served.required?.includes(k)) && Object.keys(served?.properties ?? {}).length === 9, served);
+const optionsCounter = (schema.definitions as Record<string, { properties: Record<string, { type?: string; minimum?: number }>; required?: string[] }>).PresenceOptions;
+check("spec/cotal.schema.json gives presence options.seq as a required non-negative integer",
+  optionsCounter?.properties.seq?.type === "integer" && optionsCounter.properties.seq.minimum === 0 && optionsCounter.required?.includes("seq") === true, optionsCounter);
 
 // ── the steer input bounds (SPEC §13.22): text is 1 to 16,384 code points ──
 const steerIn = AGENT_CONTRACTS.steer.input.validate;

@@ -191,7 +191,8 @@ export interface PresencePrompts {
 /** Which `agent` endpoint commands a process serves now. `interrupt` stops its turn, `turn` starts one
  *  on its owner's words, `images` takes images with such a turn, `usage` reports the harness's
  *  context and cost, `setModel` switches the model the harness runs, `sent` reads back what the
- *  owner sent it, and `steer` hands the owner's words to the turn it is running. False means that
+ *  owner sent it, `steer` hands the owner's words to the turn it is running, `options` reads the
+ *  harness's settings and `setOption` changes one. False means that
  *  call answers `unimplemented`, or `supported: false` for `usage`.
  *  A process older than a flag omits it, which reads as false. */
 export interface PresenceAgentEndpoint {
@@ -206,15 +207,15 @@ export interface PresenceAgentEndpoint {
   setOption?: boolean;
 }
 
-/** How many items a process's read-back store holds `queued`, the launch's first command included,
- *  and the store's `seq`, which moves on every change `sent` would show. The counter restarts with the
- *  store, so it means something only together with `runtime.id`. */
 /** The settings counter: it moves on every change `options` would show, and restarts with the
  *  runtime, so it means something only together with `runtime.id`. */
 export interface PresenceOptions {
   seq: number;
 }
 
+/** How many items a process's read-back store holds `queued`, the launch's first command included,
+ *  and the store's `seq`, which moves on every change `sent` would show. The counter restarts with the
+ *  store, so it means something only together with `runtime.id`. */
 export interface PresenceSent {
   waiting: number;
   seq: number;

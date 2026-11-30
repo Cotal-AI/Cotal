@@ -120,7 +120,6 @@ export interface OptionBudget {
 }
 
 export interface OptionLaneOptions {
-  readonly dispatcher?: OptionDispatcher;
   /** The runtime the lane's replies name. When absent, the first request that reaches the lane binds
    *  it with {@link OptionLane.bindRuntime}; a runtime-scoped lane never sees another. */
   readonly runtime?: OptionRuntime;
@@ -239,8 +238,15 @@ export class OptionLane {
   private readonly fifo: Job[] = [];
   private busy = false;
   private attached = 0;
+  /** The dispatcher whose `watchOptions` the lane registered with, so a re-serve that wraps the
+   *  harness afresh registers again. */
+  private watched: OptionDispatcher | undefined;
   private watching = false;
   private runtime: OptionRuntime | undefined;
+  /** The connector the latest serve attached with. One serve of a runtime runs at a time (SPEC 13.21),
+   *  so the latest is the live one; a serve that is still draining keeps its handlers on this lane. */
+  private dispatcher: OptionDispatcher | undefined;
+  private readonly seqListeners = new Set<(seq: number) => void>();
 
   constructor(private readonly opts: OptionLaneOptions) {
     this.now = opts.now ?? (() => performance.now());
@@ -257,19 +263,29 @@ export class OptionLane {
     return this.seqValue;
   }
 
+  /** Whether a serve is attached: the fence a write checks before it reaches the harness. */
+  get open(): boolean {
+    return this.attached > 0;
+  }
+
   /** The presence flags. */
   flags(): { options: boolean; setOption: boolean } {
-    const { options, setOption } = optionFlags(this.opts.dispatcher);
+    const { options, setOption } = optionFlags(this.dispatcher);
     return { options, setOption };
   }
 
-  /** An endpoint attaches before it subscribes, and calls the returned detach after its serve
-   *  stopped. While nothing is attached the lane admits nothing and refuses what waits. */
-  attach(): () => void {
+  /** A serve attaches before it subscribes, with its own connector (undefined when it serves no
+   *  settings) and a listener for `seq`, and calls the returned detach when its close starts. While
+   *  nothing is attached the lane admits nothing and refuses what waits; the writes still outstanding
+   *  keep their records, so a re-serve of the same runtime shows them. */
+  attach(dispatcher: OptionDispatcher | undefined, onSeq?: (seq: number) => void): () => void {
     this.attached++;
-    if (!this.watching) {
+    this.dispatcher = dispatcher;
+    if (onSeq) this.seqListeners.add(onSeq);
+    const d = this.dispatcher;
+    if (!this.watching || this.watched !== d) {
       this.watching = true;
-      const d = this.opts.dispatcher;
+      this.watched = d;
       const f = optionFlags(d);
       if (f.fault) this.opts.warn?.(f.fault);
       d?.watchOptions?.(() => this.bump());
@@ -279,6 +295,7 @@ export class OptionLane {
       if (done) return;
       done = true;
       this.attached--;
+      if (onSeq) this.seqListeners.delete(onSeq);
       if (this.attached === 0) for (const j of this.fifo.splice(0)) { clearTimeout(j.timer); j.refuse(); }
     };
   }
@@ -286,6 +303,7 @@ export class OptionLane {
   private bump(): void {
     this.seqValue++;
     this.opts.onSeq?.(this.seqValue);
+    for (const f of this.seqListeners) f(this.seqValue);
   }
 
   private remaining(b: OptionBudget): number {
@@ -358,7 +376,7 @@ export class OptionLane {
 
   /** One dispatcher read with its bound; a connector fault is `internal`. */
   private async readOnce(bound: number): Promise<OptionAnswer<OptionsOutput>> {
-    const d = this.opts.dispatcher!;
+    const d = this.dispatcher!;
     if (bound <= 0) return fail("unavailable", "too little of the request's time is left to read the settings");
     const s = this.sample();
     let read: OptionRead;
@@ -383,7 +401,7 @@ export class OptionLane {
 
   private refusalBefore(self: boolean | undefined, what: string): OptionFailure | undefined {
     if (self) return fail("permission-denied", `an agent never ${what} its own settings`);
-    const d = this.opts.dispatcher;
+    const d = this.dispatcher;
     const cause = d?.unsupported?.();
     if (cause !== undefined) return fail("unimplemented", `this agent's connector cannot read or write its settings now: ${cause}`);
     if (d === undefined || typeof d.options !== "function") return fail("unimplemented", "this agent's connector does not serve settings");
@@ -412,7 +430,7 @@ export class OptionLane {
   setOption(id: string, value: OptionValue, budget: OptionBudget, self?: boolean): Promise<OptionAnswer<SetOptionOutput>> {
     const early = this.refusalBefore(self, "writes");
     if (early) return Promise.resolve(early);
-    const d = this.opts.dispatcher!;
+    const d = this.dispatcher!;
     if (!optionFlags(d).setOption) return Promise.resolve(fail("unimplemented", "this agent's connector reads its settings but does not write them"));
     const held = this.records.get(id);
     if (held) return Promise.resolve(fail("failed-precondition", "an earlier write to this option is not settled yet", "not-executed", { kind: OPTION_UNSETTLED_DETAIL, id, value: held.value }));
@@ -431,7 +449,14 @@ export class OptionLane {
   }
 
   private take(record: WriteRecord, budget: OptionBudget, release: () => void, resolve: (a: OptionAnswer<SetOptionOutput>) => void): void {
-    const d = this.opts.dispatcher!;
+    const d = this.dispatcher!;
+    // A write whose turn comes after the last serve began to stop never reaches the harness.
+    if (!this.open) {
+      if (this.records.get(record.id) === record) this.records.delete(record.id);
+      release();
+      resolve(fail("unavailable", "this agent is stopping"));
+      return;
+    }
     record.phase = "active";
     let replied = false;
     const end = () => { if (this.records.get(record.id) === record) { this.records.delete(record.id); this.bump(); } };

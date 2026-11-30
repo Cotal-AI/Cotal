@@ -70,6 +70,12 @@ for (const field of ["open", "seq"]) {
   presencePrompts.properties[field].minimum = 0;
 }
 
+// SPEC §6: the presence `options.seq` settings counter is a non-negative integer too.
+const presenceOptions = definitions.PresenceOptions;
+if (!presenceOptions?.properties?.seq) throw new Error("expected PresenceOptions with seq");
+presenceOptions.properties.seq.type = "integer";
+presenceOptions.properties.seq.minimum = 0;
+
 const sleepAt = definitions.Presence?.properties?.sleep?.properties?.at;
 if (!sleepAt) throw new Error("expected Presence.sleep.at");
 sleepAt.type = "integer";

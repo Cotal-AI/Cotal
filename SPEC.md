@@ -7486,7 +7486,10 @@ refuses without sending when one fails. A setting is a select with 1 to 16 choic
 applies `now` or from the `next-turn`; `pending` exists only with `next-turn`. `unsettled` and
 `unlisted` are the agent's own: a connector's read never carries them. Ids match `^[a-z0-9-]{1,64}$`,
 values and choice values are tokens of at most 64 code points, names are at most 80 code points and
-descriptions and lock reasons at most 200, and a reply lists at most 16 settings.
+descriptions and lock reasons at most 200, and a reply lists at most 16 settings. The unsettled
+writes and `seq` belong to the runtime: a re-serve under the same `runtime.id` still shows them, and
+another runtime never does. Once the agent starts to stop, a write that has not reached the harness
+is refused `unavailable` and is never sent.
 
 **Labels from the first message.** A launcher MAY ask a new agent to label itself from the first
 message it receives (the Manager `spawn` field `autoName`, §9). The agent's own connector then

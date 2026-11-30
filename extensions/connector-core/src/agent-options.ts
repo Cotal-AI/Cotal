@@ -3,27 +3,28 @@
  * lane. The lane holds the rules; this module turns requests into lane calls and lane answers into
  * replies with their outcome and at most one `details[]` entry.
  *
- * The lane is runtime-scoped, like the steer lane: every agent endpoint the process opens shares the
- * one lane for its dispatcher, and `set-model` runs through the same lane so a model switch and a
- * setting write never overlap. An endpoint attaches before it serves and detaches after its serve
- * stopped.
+ * The lane is runtime-scoped, like the steer lane: one per runtime id (the OS process and its
+ * lifecycle UID, SPEC §6), so the writes a serve left outstanding still show after a re-serve of
+ * that runtime, also one that wraps the harness afresh, and two runtimes in one process never share
+ * records or `seq`. `set-model` runs through the same lane so a model switch and a setting write never
+ * overlap. A serve attaches before it subscribes, with its connector and its presence listener, and
+ * detaches when its close starts, so nothing new reaches the harness while the serve drains.
  */
 import {
   AGENT_CONTRACTS, EpEnvelopeError, processRuntime,
   type EpPrincipalCommandDef, type EpPrincipalServeContext,
 } from "@cotal-ai/core";
-import { OptionLane, type OptionAnswer, type OptionDispatcher, type OptionValue } from "./option-lane.js";
+import { OptionLane, type OptionAnswer, type OptionValue } from "./option-lane.js";
 
-const lanes = new WeakMap<object, OptionLane>();
-const noDispatcher = {};
+const lanes = new Map<string, OptionLane>();
 
-/** The process's option lane for `dispatcher`, made on first use. */
-export function optionLaneFor(dispatcher: OptionDispatcher | undefined, o: { warn(m: string): void; onSeq(seq: number): void }): OptionLane {
-  const key = dispatcher ?? noDispatcher;
-  let lane = lanes.get(key);
+/** The option lane of runtime `runtimeId`, made on first use. It lives as long as the process, as the
+ *  runtime id does. */
+export function optionLaneFor(runtimeId: string, o: { warn(m: string): void }): OptionLane {
+  let lane = lanes.get(runtimeId);
   if (!lane) {
-    lane = new OptionLane({ dispatcher, warn: o.warn, onSeq: o.onSeq });
-    lanes.set(key, lane);
+    lane = new OptionLane({ warn: o.warn });
+    lanes.set(runtimeId, lane);
   }
   return lane;
 }

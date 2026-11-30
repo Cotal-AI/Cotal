@@ -1817,6 +1817,7 @@
   "presence:condition": "current:who",
   "presence:environment": "pending:who",
   "presence:lifecycleUid": "current:who",
+  "presence:options": "pending:who",
   "presence:prompts": "pending:who",
   "presence:runtime": "pending:who",
   "presence:sent": "pending:who",
