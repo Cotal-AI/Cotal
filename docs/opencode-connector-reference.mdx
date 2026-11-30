@@ -343,7 +343,12 @@ the tool, so a client shows the call while it runs, and its result once it has c
 OpenCode 2.x keeps a streaming text empty in that list until its step ends. A 2.x session's activity
 on the event stream is what prompts each read. Each finished tool call is followed by a
 `cotal.toolResult` marker, which carries the call id and whether OpenCode recorded the call as
-failed, and nothing the tool read or returned.
+failed, and nothing the tool read or returned. On both lines the arguments of `bash`, `shell`,
+`execute`, `read`, `write`, `edit`, `apply_patch`, `patch`, `glob`, `grep`, `list`, `webfetch` and
+`websearch` carry a `cotal.view` on the payload rail: the call's kind, a one-line title, the files
+it touches and, for an edit, a write or a patch, its diff
+([SPEC 13.19](../SPEC.md#1319-private-tool-results)). `todowrite`, MCP tools and every other tool
+carry none.
 
 A reply also streams. OpenCode 1.x creates a text or reasoning part empty, sends its text as
 `message.part.delta` events and then saves the part whole. OpenCode 2.x sends an element's text as

@@ -9,6 +9,16 @@ The tools are defined once, platform-neutrally, in `@cotal-ai/connector-core` an
 
 Hosted HTTP gateways can also implement the draft MCP Events methods through an optional `GatewayRequest.events` adapter. Only an endpoint with that adapter advertises `events` and serves `events/list`, `events/subscribe`, and `events/unsubscribe`. The gateway resolves the account from transport authentication before calling the adapter. Subscription validation, consent, callback verification, delivery, expiry, and revocation belong to the embedding service; the stock gateway does not deliver events by itself.
 
+The conversation MCP gateway, including the personal Codex plugin, declares `openWorldHint: false` for every tool it lists. The annotations below apply when the gateway offers the tool.
+
+| Tools                                                                                                                                                                                                                                                  | `readOnlyHint` | `destructiveHint` |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------- | ----------------- |
+| `cotal_orientation`, `cotal_connection_status`, `cotal_roster`, `cotal_overview`, `cotal_docs`, `cotal_channel_info`, `cotal_channels`, `cotal_personas`                                                                                               | `true`         | `false`           |
+| `cotal_connect`, `cotal_join`, `cotal_reconnect`                                                                                                                                                                                                       | `false`        | `false`           |
+| `cotal_disconnect`, `cotal_wait`, `cotal_inbox`, `cotal_send`, `cotal_dm`, `cotal_anycast`, `cotal_status`, `cotal_channel_mode`, `cotal_leave`, `cotal_spawn`, `cotal_persona`, `cotal_despawn`, `cotal_run`, `cotal_turn_participate`, `cotal_yield` | `false`        | `true`            |
+
+With default Codex MCP approval mode (`auto`), the last group requires a Codex prompt unless an approval already applies. Channel posts and direct messages cannot be unsent, and spawning starts a process on the person's behalf. A signed-in space still asks the person to approve its Cotal connection separately.
+
 `cotal_orientation` is the entry point. The card it returns reflects the same gated tool list the connector exposes; it never claims a tool the agent can't call. In auth mode the manager-op tools (`cotal_spawn`, `cotal_persona`, `cotal_personas`) are injected only for personas declaring `capabilities: [spawn]`, and `cotal_run` only for `capabilities: [run]` ([identity & auth](identity-and-auth.mdx)).
 
 **Arguments are closed.** Every tool accepts only the arguments listed for it and REFUSES any other key, including tools that take no arguments at all. An unlisted key is an error. A call that supplies an identity (`owner`, `actor`, `caller`) is turned away before anything runs. The identity a tool acts under comes from the connector's own credential and can never be supplied as an argument. Every refusal names the offending keys, but its shape depends on who refuses: where the host validates the published schema (Claude Code, Codex, pi) you get that host's own schema error, and where it does not (OpenCode, Hermes) the connector refuses at its own dispatch and additionally lists the arguments the tool does accept, or says it takes none. In both cases the call did not run.
@@ -21,6 +31,7 @@ A manager on another Cotal release can refuse an argument its contract does not 
 | [`cotal_connection_status`](#cotal_connection_status) | connection status                      | read-only                                                                                                |
 | [`cotal_docs`](#cotal_docs)                           | read the docs (version-exact)          | read-only                                                                                                |
 | [`cotal_roster`](#cotal_roster)                       | who's present                          | read-only                                                                                                |
+| [`cotal_overview`](#cotal_overview)                   | short mesh overview                    | read-only                                                                                                |
 | [`cotal_inbox`](#cotal_inbox)                         | read incoming messages                 | clears only the messages it returns (nothing at all when peek is true)                                   |
 | [`cotal_send`](#cotal_send)                           | broadcast to a channel                 | publishes to a channel                                                                                   |
 | [`cotal_dm`](#cotal_dm)                               | direct-message a peer                  | sends a private message to one peer                                                                      |
@@ -93,6 +104,20 @@ List the agents currently present in your Cotal space, with their role, status, 
 * **Available:** always.
 
 No arguments.
+
+## `cotal_overview`
+
+*short mesh overview*
+
+Summarize who is present and what is waiting in the current inbox, without clearing messages or taking role requests. Use agent to check one agent's presence and activity. In focus mode the summary does not count channel posts.
+
+* **Side-effect:** read-only.
+* **Available:** always with an active connection, or for presence only on a gateway with a host viewer.
+* Shows up to five agents and up to three one-line previews, without internal IDs. For a gateway call, pass this conversation's `connection_id` to include inbox counts. A [gateway host](embedding-remote-clients.mdx#host-contract) with a viewer can answer without a connection and returns presence and activity only.
+
+| Argument | Type   | Required | Meaning                                                         |
+| -------- | ------ | -------- | --------------------------------------------------------------- |
+| `agent`  | string | no       | Display name of the agent to check. Omit to summarize the mesh. |
 
 ## `cotal_inbox`
 
@@ -415,7 +440,7 @@ Example:
 | `subscribe`      | string\[] | no       | Optional active read set written into the persona file. Wins over subscribe: in the prompt's frontmatter.                                                                                                                                                                                                                                                                                                                                                                       |
 | `allowSubscribe` | string\[] | no       | Optional read ACL written into the persona file. Wins over allowSubscribe: in the prompt's frontmatter.                                                                                                                                                                                                                                                                                                                                                                         |
 | `allowPublish`   | string\[] | no       | Optional post ACL written into the persona file. Wins over allowPublish: in the prompt's frontmatter.                                                                                                                                                                                                                                                                                                                                                                           |
-| `capabilities`   | string\[] | no       | Optional capabilities written into the persona file, such as spawn or run. Each must be one you hold; the manager refuses anything more and writes nothing. A redefine that omits it keeps the saved list, which is checked the same way; pass \[] to clear it. Capabilities in the prompt's frontmatter are dropped.                                                                                                                                                           |
+| `capabilities`   | string\[] | no       | Optional capabilities written into the persona file, such as spawn, run or artifacts. Each must be one you hold; the manager refuses anything more and writes nothing. A redefine that omits it keeps the saved list, which is checked the same way; pass \[] to clear it. Capabilities in the prompt's frontmatter are dropped.                                                                                                                                                |
 | `endpoints`      | object\[] | no       | Optional endpoint commands written into the persona file, as \{ endpoint, commands } entries, with instanceId for a command held on one instance. Each must be one you hold; the manager refuses anything more and writes nothing. A redefine that omits it keeps the saved list, which is checked the same way; pass \[] to clear it. Endpoints in the prompt's frontmatter are dropped.                                                                                       |
 | `announce`       | string    | no       | Optional channel to post a one-line note on once the persona is saved. Omit it to keep the definition private to the manager's persona catalog. Name the channel your team is actually working on, not `general`: a peer that did not ask for this persona has no way to judge whether spawning it is wanted, and a broadcast soliciting spawns from an unfamiliar principal gives peers no reason to trust the request. Your post ACL applies as it does to any other message. |
 

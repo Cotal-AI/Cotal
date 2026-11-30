@@ -184,7 +184,7 @@ export function Composer({ store, target, where, to }: { store: Store<DashboardS
         </InputGroupAddon>
       </InputGroup>
       {refused === undefined ? (
-        <FieldDescription className="truncate">{withCode(composerNote(post))}</FieldDescription>
+        <FieldDescription className="truncate">{draft.warning ?? withCode(composerNote(post))}</FieldDescription>
       ) : (
         <Tooltip>
           <TooltipTrigger asChild>

@@ -45,6 +45,7 @@ import {
 } from "@cotal-ai/connector-core";
 import type { OpenCodeRecord } from "./agui-source.js";
 import { streamKey1 } from "./stream1.js";
+import { openCodeViewMeta } from "./tool-views.js";
 
 interface OpenCodeMapperOptions {
   /** The native session id. It is the `threadId` on every event and nothing else may claim it. */
@@ -122,7 +123,7 @@ function stampOf(record: OpenCodeRecord, now: () => number): { ts: number; arriv
 function toolCall(part: OpenCodeRecord["part"], toolCallId: string, ts: number, cotal: CotalMeta): AguiEvent[] {
   return [
     toolCallStart({ toolCallId, toolCallName: part.tool ?? "", timestamp: ts, parentMessageId: part.id, cotal }),
-    toolCallArgs({ toolCallId, delta: JSON.stringify(part.state?.input ?? null), timestamp: ts }),
+    toolCallArgs({ toolCallId, delta: JSON.stringify(part.state?.input ?? null), timestamp: ts, ...openCodeViewMeta(part.tool, part.state?.input) }),
     toolCallEnd({ toolCallId, timestamp: ts }),
   ];
 }

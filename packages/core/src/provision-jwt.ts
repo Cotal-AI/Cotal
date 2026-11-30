@@ -15,6 +15,7 @@ import { credsClaims, isAccountNkey, isUserNkey, type Identity } from "./identit
 import { type BackupPermissionScope, type RestorePermissionScope } from "./backup.js";
 import type { Profile } from "./provision-permissions.js";
 import { INSTRUMENT_PROFILES, connectionEvictorPermissions, endpointServePermissions, membershipObserverPermissions, permissionsFor } from "./provision-permissions.js";
+import { withLegacyPluginChannelDeny } from "./provision-permission-builders.js";
 
 
 export type CredentialLifetimeClass =
@@ -89,6 +90,8 @@ export const CREDENTIAL_LIFETIMES: Record<CredentialKind, CredentialLifetimePoli
   admin: { class: "static-operator-managed", note: "out-of-band elevated dashboard/audit credential from `cotal mint`" },
   supervisor: { class: "standing-renewable", defaultTtlSeconds: STANDING_RENEWABLE_TTL_SEC, renewalOwner: "manager", note: "manager's always-on endpoint; the manager holds the DATA seed and self-remints via the endpoint creds source" },
   delivery: { class: "standing-renewable", defaultTtlSeconds: STANDING_RENEWABLE_TTL_SEC, renewalOwner: "manager", note: "server-side Plane-3 daemon; seed-less - the manager re-signs .cotal/delivery.creds for the SAME nkey, requests delivery-admin reloadCreds for explicit adoption, and the endpoint source re-read is only a backstop" },
+  "artifact-data": { class: "standing-renewable", defaultTtlSeconds: STANDING_RENEWABLE_TTL_SEC, renewalOwner: "manager", note: "the delivery daemon's artifacts request-path store connection; seed-less, re-signed for the SAME nkey by the signer holder and adopted through delivery-admin, like delivery.creds" },
+  "artifact-sweeper": { class: "standing-renewable", defaultTtlSeconds: STANDING_RENEWABLE_TTL_SEC, renewalOwner: "manager", note: "the delivery daemon's artifacts sweep connection, used only while it holds the lease; seed-less, renewed and adopted like artifact-data" },
   "membership-rw": { class: "standing-renewable", defaultTtlSeconds: STANDING_RENEWABLE_TTL_SEC, renewalOwner: "manager", note: "membership feed writer; seed-less - the manager re-signs the membership-rw.creds store key for the SAME nkey, the feed adopts it on a 75% preflight-proven renewal timer (its active self-heal), and delivery-admin reloadCreds is the explicit adoption on top" },
   provisioner: { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "setup/spawn provisioning window only" },
   deprovisioner: { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "target-pinned teardown window only" },
@@ -421,6 +424,10 @@ export interface IssuedBinding {
 
 /** Options shaping a minted user's permissions. */
 export interface MintOpts {
+  /** Routing decision from trusted space state. Omission preserves legacy channel grants. */
+  pluginChannelsEnabled?: boolean;
+  /** One-shot provisioner mint for creating the disabled channel-routing record. */
+  initializePluginChannelState?: boolean;
   /** Trusted issuance restriction: exclude the tool-payload publish rail when false. */
   eventPayloads?: boolean;
   /** The owner+actor principal to mint for. Omitted ⇒ the no-login dev default (owner `"local"`, actor
@@ -609,8 +616,8 @@ export interface MintOpts {
   transferWriter?: { instanceId: string; hex: string };
   /** `transfer-reader` profile only: the manager instance whose own transfer bucket this reads. */
   transferReader?: { instanceId: string };
-  /** `teardown` profile only: the space's transfer streams, listed before the mint, that this
-   *  teardown may inspect and delete by name ({@link deleteSpace} lists and names them). */
+  /** `teardown` profile only: observed transfer streams and the exact plugin history stream of
+   *  this space. Teardown may inspect and delete only those requested by name. */
   transferStreams?: string[];
   /** `backup` profile only: one discriminated inspector or snapshot phase. */
   backup?: BackupPermissionScope;
@@ -731,7 +738,7 @@ export async function mintCreds(
   const validDates = userValidDates(profile, opts);
   const listing = await prepareStaticListing(auth.space, profile, pr, opts, validDates.exp);
   const perms = profile === "endpoint-serve"
-    ? endpointServePermissions(auth.space, pr, opts)
+    ? withLegacyPluginChannelDeny(auth.space, endpointServePermissions(auth.space, pr, opts), opts.pluginChannelsEnabled)
     : listing?.permissions ?? permissionsFor(profile, auth.space, pr, opts);
   const userJwt = await encodeUser(
     profile,
@@ -757,9 +764,12 @@ export async function mintCreds(
   const userJwtBytes = Buffer.byteLength(userJwt, "utf8");
   if (userJwtBytes > MAX_MINTED_JWT_BYTES) {
     const channelCount = (opts.allowSubscribe?.length ?? 0) + (opts.allowPublish?.length ?? 0);
+    // Name the capability tokens too: a token such as `artifacts` adds rows, so a channel set that fit
+    // without it can stop fitting with it. The refusal says which, and drops no row to make it fit.
+    const tokens = opts.capabilities?.length ? `, capabilities [${opts.capabilities.join(", ")}]` : "";
     throw new Error(
       `mintCreds: minted JWT is ${userJwtBytes} bytes, exceeding the ${MAX_MINTED_JWT_BYTES}-byte ` +
-        `mint bound (${channelCount} allowSubscribe+allowPublish channel(s)) - the composed credential ` +
+        `mint bound (${channelCount} allowSubscribe+allowPublish channel(s)${tokens}) - the composed credential ` +
         `would exceed the broker's CONNECT line and the connect would hang silently (issue #375)`,
     );
   }
@@ -885,7 +895,7 @@ export async function mintPublicUserJwt(
     ...(opts.lifecycleUid ? { lifecycleUid: opts.lifecycleUid } : {}),
   };
   const perms = profile === "endpoint-serve"
-    ? endpointServePermissions(auth.space, pr, opts)
+    ? withLegacyPluginChannelDeny(auth.space, endpointServePermissions(auth.space, pr, opts), opts.pluginChannelsEnabled)
     : permissionsFor(profile, auth.space, pr, opts);
   const validDates = userValidDates(profile, opts);
   if (validDates.exp === undefined) throw new Error(`mintPublicUserJwt: profile "${profile}" must be bounded`);
@@ -929,6 +939,7 @@ export async function mintServiceCalloutJwt(
     serve: EpServeGrant; gate: EpIssuanceGate; principal: { owner: string; actor: string };
     connection: ServiceConnectionBinding; inboxNonce: string;
     admittedAt: number; accessExpiresAt: number; expiresAt: number;
+    pluginChannelsEnabled?: boolean;
   },
 ): Promise<{ jwt: string; credentialId: string; iat: number; exp: number }> {
   const connection = parseServiceConnectionBinding(args.connection), inboxNonce = assertInboxConnId(args.inboxNonce);
@@ -944,7 +955,7 @@ export async function mintServiceCalloutJwt(
   const permissions = endpointServePermissions(auth.space, { ...principal, connId: inboxNonce },
     { endpointServe: serve, serveIssuance: gate });
   const jwt = await encodeUser(identity.name, fromPublic(connection.userNkey), fromPublic(auth.account.pub),
-    { ...permissions, tags: principalTags(principal.owner, principal.actor) },
+    { ...withLegacyPluginChannelDeny(auth.space, permissions, args.pluginChannelsEnabled), tags: principalTags(principal.owner, principal.actor) },
     { signer: nativeNkeySigner(new TextEncoder().encode(auth.account.signingSeed)), exp: expiresAt });
   if (Buffer.byteLength(jwt, "utf8") > MAX_MINTED_JWT_BYTES)
     throw new Error("service callout mint exceeds the native JWT byte limit");

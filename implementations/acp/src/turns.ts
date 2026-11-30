@@ -8,7 +8,7 @@
  */
 import { AGENT_CMD_COMMAND_CANCEL, AGENT_CMD_COMMAND_STATE, AGENT_CMD_TURN, AGENT_CMD_USAGE, AGENT_TURN_IMAGE_TYPES, type CommandState, type TurnImage, type UsageOutput } from "@cotal-ai/core";
 import { RequestError, type ContentBlock, type SessionUpdate } from "@agentclientprotocol/sdk";
-import { AgentCallFailed, type Mesh, type SeatCondition, type SeatRef } from "./mesh.js";
+import { AgentCallFailed, type Mesh, type SeatCondition, type SeatRef } from "@cotal-ai/workspace/owner-session";
 
 const POLL_MS = 250;
 

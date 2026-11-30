@@ -77,15 +77,18 @@
  *
  * Sandboxes COTAL_HOME and every project root. Run: pnpm smoke:space-teardown:live
  */
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { connect as tcpConnect, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { connect } from "@nats-io/transport-node";
-import { jetstreamManager } from "@nats-io/jetstream";
-import { deliveryBucket, mintCreds, mintLifecycleUid, newIdentity, standaloneConnectOpts } from "@cotal-ai/core";
+import { jetstream, jetstreamManager } from "@nats-io/jetstream";
+import { canonicalBackupStreamConfig, deliveryBucket, isStreamNotFound, mintCreds, mintLifecycleUid, newIdentity, pluginChannelStream, pluginFanoutDurableConfig, PLUGIN_CHANNEL_ROOT, PLUGIN_FANOUT_DURABLE, standaloneConnectOpts } from "@cotal-ai/core";
 import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox, type SmokeSandboxAnchor } from "@cotal-ai/smoke-kit";
+import { openSigned } from "../../../packages/core/smoke/_snapshot-ack.js";
+import { pluginChannelSubject } from "../../../packages/core/src/plugin-channel-route.js";
 import { clean, cotalPty, wait } from "./_console-pty.js";
 
 const WT = resolve(import.meta.dirname, "..", "..", "..");
@@ -126,6 +129,103 @@ const cliWithEnv = (cwd: string, args: string[], childEnv: NodeJS.ProcessEnv): R
 };
 const cli = (cwd: string, ...args: string[]) => cliWithEnv(cwd, args, env);
 const shown = (run: Run) => ({ status: run.status, error: run.env?.error, out: run.stdout.slice(-1000), err: run.stderr.slice(-1500) });
+
+async function checkPluginInspectionDisconnect(space: string, stream: string, manager: Awaited<ReturnType<typeof jetstreamManager>>): Promise<void> {
+  const entry = findMesh(space)!;
+  const upstreamPort = Number(new URL(entry.server).port);
+  const subject = `$JS.API.STREAM.INFO.${stream} `;
+  const sockets = new Set<Socket>();
+  let interrupted = false;
+  const relay = createServer((client) => {
+    const upstream = tcpConnect(upstreamPort, "127.0.0.1");
+    for (const socket of [client, upstream]) {
+      sockets.add(socket);
+      socket.once("close", () => { sockets.delete(socket); client.destroy(); upstream.destroy(); });
+      socket.on("error", () => { client.destroy(); upstream.destroy(); });
+    }
+    upstream.pipe(client);
+    let tail = "";
+    client.on("data", (chunk) => {
+      const text = tail + chunk.toString("latin1");
+      if (text.includes(subject)) {
+        interrupted = true;
+        client.destroy();
+        upstream.destroy();
+        return;
+      }
+      tail = text.slice(1 - subject.length);
+      upstream.write(chunk);
+    });
+  });
+  await new Promise<void>((ready, reject) => {
+    relay.once("error", reject);
+    relay.listen(0, "127.0.0.1", ready);
+  });
+  try {
+    const address = relay.address();
+    if (!address || typeof address === "string") throw new Error("the inspection relay did not bind a TCP port");
+    recordMesh({ ...entry, server: `nats://127.0.0.1:${address.port}` });
+    const result = await new Promise<Run>((done) => {
+      execFile(process.execPath, [CLI, "space", "delete", space, "--dry-run", "--json"], { cwd: home, env, timeout: 30_000 }, (error, stdout, stderr) => {
+        let envelope: Envelope | undefined;
+        try { envelope = JSON.parse(stdout) as Envelope; } catch { envelope = undefined; }
+        done({ status: error ? typeof error.code === "number" ? error.code : null : 0, stdout, stderr, env: envelope });
+      });
+    });
+    const remaining = await manager.streams.info(stream);
+    check("a plugin stream inspection disconnect keeps OPERATION_FAILED and exit 5 without deleting history",
+      interrupted && result.status === 5 && result.env?.outcome === "failed" && result.env.error?.code === "OPERATION_FAILED"
+        && remaining.state.messages === 1, { interrupted, run: shown(result), messages: remaining.state.messages });
+  } finally {
+    try { recordMesh(entry); }
+    finally {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((done) => relay.close(() => done()));
+    }
+  }
+}
+
+async function deleteWithPluginHistory(root: string, space: string): Promise<Run> {
+  const server = findMesh(space)!.server;
+  const auth = (await getSpaceAuth(workspaceSecretStore(root), space))!;
+  const decoy = `${space}_decoy`;
+  const spaces = [space, decoy];
+  const names = spaces.map(pluginChannelStream);
+  const actor = newIdentity().id;
+  const subjects = spaces.map((name) => pluginChannelSubject(name, actor, actor, `${PLUGIN_CHANNEL_ROOT}.fixture.post`));
+  const nc = await openSigned(server, auth, "space_delete_fixture", {
+    pub: { allow: ["$JS.API.INFO", ...subjects, ...names.flatMap((name) => [
+      `$JS.API.STREAM.CREATE.${name}`, `$JS.API.STREAM.INFO.${name}`, `$JS.API.STREAM.MSG.GET.${name}`,
+      `$JS.API.CONSUMER.CREATE.${name}.>`, `$JS.API.CONSUMER.INFO.${name}.${PLUGIN_FANOUT_DURABLE}`,
+    ]), `$JS.API.STREAM.DELETE.${names[1]}`] },
+    sub: { allow: ["_INBOX_space_delete_fixture.>"] },
+  });
+  try {
+    const manager = await jetstreamManager(nc);
+    for (const [index, name] of spaces.entries()) {
+      await manager.streams.add(canonicalBackupStreamConfig(name, names[index]));
+      await manager.consumers.add(names[index], pluginFanoutDurableConfig(name));
+      await jetstream(nc).publish(subjects[index], new Uint8Array([42 + index]));
+    }
+    const preview = cli(home, "space", "delete", space, "--dry-run", "--json");
+    const streams = preview.env?.result?.streams as { name: string; messages: number }[] | undefined;
+    check("authenticated plugin teardown preview names the exact history and omits the decoy", preview.status === 0 && streams !== undefined && streams.some((entry) => entry.name === names[0] && entry.messages === 1) && !streams.some((entry) => entry.name === names[1]), shown(preview));
+    await checkPluginInspectionDisconnect(space, names[0], manager);
+    const deleted = cli(home, "space", "delete", space, "--yes");
+    const gone = await manager.streams.info(names[0]).then(() => false, isStreamNotFound);
+    const durableGone = await manager.consumers.info(names[0], PLUGIN_FANOUT_DURABLE).then(() => false, isStreamNotFound);
+    check("authenticated plugin teardown removes the exact stream and its fan-out", deleted.status === 0 && gone && durableGone, shown(deleted));
+    const kept = await manager.streams.getMessage(names[1], { last_by_subj: subjects[1] });
+    const durable = await manager.consumers.info(names[1], PLUGIN_FANOUT_DURABLE);
+    check("authenticated plugin teardown leaves the decoy post and fan-out intact", kept?.data[0] === 43 && durable.num_pending === 1);
+    const repeated = cli(home, "space", "delete", space, "--yes");
+    check("repeated authenticated plugin teardown succeeds after records deletion", repeated.status === 0, shown(repeated));
+    return deleted;
+  } finally {
+    try { await (await jetstreamManager(nc)).streams.delete(names[1]).catch((error: unknown) => { if (!isStreamNotFound(error)) throw error; }); }
+    finally { await nc.close(); }
+  }
+}
 
 function checkStoppedDeliveryLog(root: string, space: string, instanceId: string | null | undefined): void {
   const credential = join(root, ".cotal", deliveryCredsKey(space, { injected: false, root }));
@@ -422,7 +522,7 @@ try {
       first.status === 0 && asked && during.status === 0 && typedExit === 2 && clean(typedOut).includes(`CHAT_${space} holds 2 messages, 1 message when reviewed`) && /CONFLICT/.test(typedOut),
       { first: shown(first), during: shown(during), exit: typedExit, out: clean(typedOut).slice(-1500) });
 
-    const deleted = cli(home, "space", "delete", space, "--yes");
+    const deleted = await deleteWithPluginHistory(root, space);
     check("space delete applies with only the broker running", deleted.status === 0 && /Space streams deleted/.test(deleted.stdout), shown(deleted));
     check("its receipt lists the waiting run it removed", /Workflow runs removed/.test(deleted.stdout) && deleted.stdout.includes(runId ?? "-"), shown(deleted));
     check("its receipt names the route back: cotal up there, or cotal down --yes and cotal space forget",
@@ -806,13 +906,13 @@ try {
       }
       check("the send whose block the broker cannot create exits 3 naming the logged permission failure, and its Next makes the store writable, not free disk",
         failed?.status === 3 && failed.env?.error?.code === "OPERATION_UNKNOWN" && /broker logged a store write failure at .*: permission denied/.test(failed.env.error.message) &&
-          failed.env.error.remedy === `Make ${store} writable by this account again, as chmod -R u+w ${store} does, then restart the broker with \`cotal down\` and \`cotal up\` before sending again. The broker disabled JetStream, so if \`cotal down\` refuses because the manager's stop cannot be recorded, it names the manager process to end on this host first.`, failed && shown(failed));
+          failed.env.error.remedy === `Make ${store} writable by this account again, as chmod -R u+w ${store} does, then restart the broker with \`cotal down\` and \`cotal up --no-manager\` before sending again. The broker disabled JetStream, so if \`cotal down\` refuses because the manager's stop cannot be recorded, it names the manager process to end on this host first.`, failed && shown(failed));
       const after = cli(root, "send", "-c", "general", "after the failure", "--json");
       const message = after.env?.error?.message ?? "";
       check("a later send refuses DEPENDENCY_UNAVAILABLE naming the write failure, and does not say the space was deleted",
         after.status === 2 && after.env?.error?.code === "DEPENDENCY_UNAVAILABLE" && message.startsWith(`the broker of ${space} has answered no JetStream request since it logged a store write failure at `) && message.includes(": permission denied") && !/deleted/.test(message), shown(after));
-      check("its Next makes the store writable and restarts the broker, which keeps the history, and creates nothing again empty",
-        after.env?.error?.remedy === `make ${store} writable by this account again, as chmod -R u+w ${store} does, then restart the broker with \`cotal down --yes\` and \`cotal up\` in ${root}, which keeps the history` && !/empty/.test(after.env.error.remedy), shown(after));
+      check("its Next makes the store writable and restarts the broker without a manager, keeping history",
+        after.env?.error?.remedy === `make ${store} writable by this account again, as chmod -R u+w ${store} does, then restart the broker with \`cotal down --yes\` and \`cotal up --no-manager\` in ${root}, which keeps the history`, shown(after));
       const status = cli(root, "status", "--json");
       const selected = status.env?.result?.selected as { spaceStreams?: { state: string } } | undefined;
       check("status names the write failure and does not report the streams absent", (status.env?.result?.store as { state?: string; cause?: string } | undefined)?.state === "write-failed" && selected?.spaceStreams?.state !== "absent", shown(status));
@@ -824,10 +924,12 @@ try {
         statusText.stdout.split("\n").some((line) => /cotal down +First make /.test(line) && line.includes(`${store} writable by this account again`)) && !statusText.stdout.includes("deleted under"), shown(statusText));
       spawnSync("chmod", ["-R", "u+w", join(store, "jetstream")]);
       const stopped = cli(root, "down", "--yes", "--json");
-      const restarted = cli(root, "up", "--json");
+      const restarted = cli(root, "up", "--no-manager", "--json");
+      const manager = readStackJournal(root)?.journal.members.find((member) => member.role === "manager");
+      check("the suggested restart leaves the manager unattempted", restarted.status === 0 && manager?.state === "not-attempted", shown(restarted));
       const kept = cli(root, "history", "general", "--limit", "100", "--json");
       const held = ((kept.env?.result?.items ?? []) as { text?: string }[]).map((m) => m.text);
-      check("with the store writable, down --yes and up bring back every message stored before the failure",
+      check("the broker-only restart brings back every message stored before the failure",
         stopped.status === 0 && restarted.status === 0 && kept.status === 0 && texts.every((text) => held.includes(text)) && held.length === texts.length + stored, { down: shown(stopped), up: shown(restarted), held: held.map((text) => text?.slice(0, 12)), stored });
     } finally {
       spawnSync("chmod", ["-R", "u+w", join(store, "jetstream")]);
@@ -913,17 +1015,27 @@ try {
     const stopped = cli(root, "down", "--yes", "--json");
     check("down --yes stops every member, and no member process is left", stopped.status === 0 && JSON.stringify(ids(rows(stopped))) === JSON.stringify(ids(first)) && gone(firstPids), shown(stopped));
     checkStoppedDeliveryLog(root, space, first.find((row) => row.role === "delivery")?.instanceId);
-    const cycledUp = cli(root, "up", "--json"), cycledRows = rows(cycledUp), cycledPids = pidsOf();
+    const brokerLaunchId = () => serviceInstances(space, "stack-broker")[0]?.record.value.launchRequestId;
+    const firstBrokerLaunch = brokerLaunchId();
+    // Change the saved manager definition so this restart retires its instance rather than reusing it.
+    const cycledUp = cli(root, "up", "--max-sessions", "2", "--json"), cycledRows = rows(cycledUp), cycledPids = pidsOf();
+    const cycledManager = cycledRows.find((row) => row.role === "manager")?.instanceId;
+    const cycledBrokerLaunch = brokerLaunchId();
     const cycledDown = cli(root, "down", "--yes", "--json");
     const spaceServiceDir = join(home, "services", Buffer.from(space, "utf8").toString("hex"));
     const instanceEntries = existsSync(join(spaceServiceDir, "instances")) ? readdirSync(join(spaceServiceDir, "instances")).sort() : [];
     check("restarting and stopping the stack replaces retired manager logs and prior broker launch scratch without leaking retired files",
       cycledUp.status === 0 && cycledDown.status === 0 && gone(cycledPids)
+        && typeof manager === "string" && typeof cycledManager === "string" && cycledManager !== manager
+        && instanceEntries.includes(`${Buffer.from(cycledManager, "utf8").toString("hex")}.log`)
+        && !instanceEntries.some((f) => f.includes(Buffer.from(manager, "utf8").toString("hex")) || f.includes(manager))
         && instanceEntries.filter((f) => f.endsWith(".log")).length === 3
+        && firstBrokerLaunch !== undefined && cycledBrokerLaunch !== undefined && cycledBrokerLaunch !== firstBrokerLaunch
         && instanceEntries.filter((f) => f.startsWith(".broker-ports-")).length === 1
+        && instanceEntries.includes(`.broker-ports-${cycledBrokerLaunch}`)
         && instanceEntries.filter((f) => f.startsWith(".broker-launch-")).length === 1
-        && !instanceEntries.some((f) => f.includes(Buffer.from(manager!, "utf8").toString("hex"))),
-      { cycledRows, instanceEntries });
+        && instanceEntries.includes(`.broker-launch-${cycledBrokerLaunch}.json`),
+      { manager, cycledRows, firstBrokerLaunch, cycledBrokerLaunch, spaceServiceDir, instanceEntries });
     const forgot = cli(home, "space", "forget", space, "--json");
     check("space forget removes the three stack definitions, the journal names none of their instances, and the space's services directory is gone",
       forgot.status === 0 && JSON.stringify(forgot.env?.result?.releasedDefinitions) === JSON.stringify(["stack-broker", "stack-delivery", "stack-manager"]) && ids(journalRows()).length === 0 && !existsSync(spaceServiceDir), { forget: shown(forgot), journal: journalRows(), exists: existsSync(spaceServiceDir) });

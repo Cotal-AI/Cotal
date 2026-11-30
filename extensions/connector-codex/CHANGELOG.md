@@ -1,5 +1,50 @@
 # @cotal-ai/connector-codex
 
+## 0.187.0
+
+### Patch Changes
+
+- 2960d2c: A Codex seat now publishes a view with the arguments of its shell, patch and image calls (`exec_command`, `shell_command`, `shell`, `write_stdin`, `apply_patch`, `view_image`), in direct calls and in calls a code mode script makes, so a client shows the command and each file's diff without knowing Codex's tools. `update_plan` and MCP tools carry no view.
+- 9fe289d: Explain how to recover when a file blocks the local Codex marketplace path. Keep the file and existing plugin unchanged.
+
+## 0.186.0
+
+No changes in this release.
+
+## 0.185.4
+
+No changes in this release.
+
+## 0.185.3
+
+No changes in this release.
+
+## 0.185.2
+
+No changes in this release.
+
+## 0.185.1
+
+No changes in this release.
+
+## 0.185.0
+
+No changes in this release.
+
+## 0.184.1
+
+No changes in this release.
+
+## 0.184.0
+
+### Minor Changes
+
+- 3dc025c: Codex agents can now launch on Codex's Fast tier with `cotal spawn --mode fast=true`, and `cotal models -H codex` shows Codex's default model, each model's default effort and description, and which models run Fast by default. The catalog is read from Codex's own `model/list` answer, so a launch is checked against the efforts and modes Codex lists for the logged-in account. The connector renders the `fast` toggle as Codex's `service_tier` (`priority` on, `default` off), and refuses a spawn that also sets `--opt service_tier=...`.
+
+### Patch Changes
+
+- fcf78b1: Cotal updates finish when the local Claude or Codex plugin marketplace directory is read-only or a broken symbolic link, deferring that plugin refresh and naming the repair command.
+
 ## 0.183.1
 
 No changes in this release.

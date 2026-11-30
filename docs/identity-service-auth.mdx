@@ -32,9 +32,14 @@ and removes verified terminal connection receipts. It creates no store and write
 Like the full service, it holds its own issuer session for
 the connects that need issued authority. A replica reads the actor ledger in the space's state dir
 and the same secret entries the full service's callout reads, the bearer issuer key among them, so
-it runs only on a host trusted like the full service's. A replica that loses a store connection or
-the broker stops answering and exits non-zero, and the broker sends later connects to the other
-members; restart it with the unit that runs it. It refuses the HTTP flags and `--service-endpoints`.
+it runs only on a host trusted like the full service's. A replica stays in the queue group during
+routine store credential renewal. A busy connection keeps serving while the replica retries renewal.
+Before the current credential expires, the replica stops sending new store requests briefly so
+outstanding requests can finish. New requests wait within their original timeouts. Sign-ons wait
+within the callout deadline until each reconnected store connection proves its stores. A replica
+that loses a store connection or the broker, or cannot renew a store credential, stops answering
+and exits non-zero. The broker sends later connects to the other members.
+Restart it with the unit that runs it. It refuses the HTTP flags and `--service-endpoints`.
 A replica cannot issue a service-endpoint connection, so it refuses to start in a space that admits
 service endpoints: one whose full service has run with `--service-endpoints`, or as a lane whose
 manifest entry sets `serviceEndpoints`. That first run opens the space's admission and nothing closes

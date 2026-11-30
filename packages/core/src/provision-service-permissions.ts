@@ -2,7 +2,10 @@
 // provisioner, issuer, registry reader, run admitter, lifecycle executor, goal writer, session,
 // endpoint-serve executor, deprovisioner, delivery, membership and connection-evictor profiles.
 // provision-permission-builders.ts re-exports each of them, so import paths are unchanged.
+import { PLUGIN_FANOUT_DURABLE, pluginChannelStream } from "./plugin-channel-route.js";
+import { pluginChannelSpaceStateSubject } from "./plugin-channel-space-state.js";
 import { eventPayloadStream } from "./event-payloads.js";
+import { artifactIndexStreamNames } from "./artifact-index-stores.js";
 import { TTL_RECONCILE_CANARY_KEY, ttlBuckets } from "./streams.js";
 import { BROKER_USER_INFO_SUBJECT } from "./broker-identity.js";
 import { spacePrefix, principalKey, deprovisionTargetPrincipal, unicastSubject, artifactBucket, objectStoreStream, chatStream, dmStream, taskStream, dlvStream, inboxStream, dmDurable, dlvDurable, presenceBucket, channelBucket, membersBucket, aclBucket, aclKey, memberKey, assertLifecycleToken, type DeprovisionTarget, membershipBucket, deliveryBucket, managerBucket, connzRequestSubject, accountConnectSubject, accountDisconnectSubject, MEMBERSHIP_INBOX_PREFIX, INBOX_READER_DURABLE, livenessServeFilter, livenessReplyGrant, takeServeFilter, takeReplyGrant, anycastBucket } from "./subjects.js";
@@ -68,7 +71,7 @@ export function purgerPermissions(space: string, pr: MintPrincipal): Record<stri
  *  power is worse than none — it is the document a reader trusts instead of checking. KV value-writes are
  *  scoped to exactly the two
  *  registries provisioning touches: the read-ACL bucket (`commitAcl`) and the channel registry (seed). */
-export function provisionerPermissions(space: string, pr: MintPrincipal): Record<string, unknown> {
+export function provisionerPermissions(space: string, pr: MintPrincipal, opts: Pick<MintOpts, "initializePluginChannelState" | "pluginChannelsEnabled"> = {}): Record<string, unknown> {
   const CHAT = chatStream(space), DM = dmStream(space), TASK = taskStream(space);
   const INBOX = inboxStream(space), DLV = dlvStream(space);
   // Every non-endpoint KV backing stream the provisioner pre-creates. Endpoint control streams and
@@ -100,7 +103,10 @@ export function provisionerPermissions(space: string, pr: MintPrincipal): Record
   // object-store client reads by creating an ephemeral PUSH consumer with a caller-chosen
   // `deliver_subject`, so a CONSUMER.CREATE here would be an exporter of every artifact in the space.
   const OBJ = objectStoreStream(artifactBucket(space));
-  const streamSetup = [CHAT, DM, TASK, INBOX, DLV, eventPayloadStream(space), OBJ, ...endpointPlaneStreamNames(space), ...buckets].flatMap((s) => [
+  // The three artifact index buckets: create-or-verify only, exactly like the object store above. The
+  // provisioner holds no value write and no read on them; the artifacts service is their only writer.
+  const pluginStream = opts.pluginChannelsEnabled ? pluginChannelStream(space) : undefined;
+  const streamSetup = [CHAT, DM, TASK, INBOX, DLV, eventPayloadStream(space), OBJ, ...artifactIndexStreamNames(space), ...endpointPlaneStreamNames(space), ...buckets, ...(pluginStream ? [pluginStream] : [])].flatMap((s) => [
     `$JS.API.STREAM.CREATE.${s}`,
     `$JS.API.STREAM.INFO.${s}`,
   ]);
@@ -130,7 +136,7 @@ export function provisionerPermissions(space: string, pr: MintPrincipal): Record
   // (SPEC §8). STREAM.UPDATE is a whole-config write, so the grant reaches every setting of them;
   // `setHistoryLimit` changes only `max_age` and `max_msgs_per_subject` and refuses a read back that is
   // not canonical apart from those two. TASK stays create-only.
-  const streamReconcile = [...ttlStreams, `KV_${membershipBucket(space)}`, OBJ, CHAT, INBOX, DLV, DM]
+  const streamReconcile = [...ttlStreams, `KV_${membershipBucket(space)}`, OBJ, CHAT, INBOX, DLV, DM, ...(pluginStream ? [pluginStream] : [])]
     .map((s) => `$JS.API.STREAM.UPDATE.${s}`);
   // #404: one EXACT reserved key on each TTL bucket is the post-update enforcement canary. The
   // provisioner still cannot write presence identities or lease keys; it can only write this fixed
@@ -161,6 +167,7 @@ export function provisionerPermissions(space: string, pr: MintPrincipal): Record
         // membership-rw cred own those).
         `$KV.${aclBucket(space)}.>`,
         `$KV.${channelBucket(space)}.>`,
+        ...(opts.initializePluginChannelState ? [pluginChannelSpaceStateSubject(space)] : []),
         // ...and READ both: commitAcl read-before-writes the ACL (`kvm.open`, direct=false ⇒ STREAM.MSG.GET);
         // the channel seed read-before-writes defaults (`kvm.create`, direct=true ⇒ DIRECT.GET). Grant both
         // read verbs on both buckets to cover the open/create-path variance — reads of registries it already
@@ -551,7 +558,7 @@ export function deprovisionerPermissions(space: string, pr: MintPrincipal, depro
  *  subscription — a leaked cred can't natively sniff the mixed pre-auth store. Honest blast radius
  *  (delivery-daemon.mdx): it can write any owner's `dlv` (the post-auth store agents trust); the future
  *  fan-out/reader cred split bounds that. */
-export function deliveryPermissions(space: string, pr: MintPrincipal): Record<string, unknown> {
+export function deliveryPermissions(space: string, pr: MintPrincipal, pluginChannelsEnabled = false): Record<string, unknown> {
   const p = spacePrefix(space);
   const CHAT = chatStream(space), INBOX = inboxStream(space), DLV = dlvStream(space);
   const PKV = `KV_${presenceBucket(space)}`, CHKV = `KV_${channelBucket(space)}`;
@@ -581,11 +588,17 @@ export function deliveryPermissions(space: string, pr: MintPrincipal): Record<st
     // this stream and already reads all of it.
     `$JS.API.CONSUMER.CREATE.${CHAT}`,
     `$JS.API.CONSUMER.CREATE.${CHAT}.>`,
+    // `confirm-attach` (A1, S3) reads the ONE chat entry the caller names by its acknowledged sequence,
+    // to check the caller published the artifact reference it confirms. A strict subset of the consume
+    // power above: the daemon already reads every chat entry through the fan-out. It sits behind one
+    // sealed helper in the delivery daemon that returns the subject and parts only.
+    `$JS.API.STREAM.MSG.GET.${CHAT}`,
     `$JS.API.CONSUMER.DURABLE.CREATE.${CHAT}.>`,
     `$JS.API.CONSUMER.INFO.${CHAT}.>`,
     `$JS.API.CONSUMER.MSG.NEXT.${CHAT}.>`,
     `$JS.API.CONSUMER.DELETE.${CHAT}.>`,
     `$JS.ACK.${CHAT}.>`,
+    ...(pluginChannelsEnabled ? pluginHistoryDeliveryRows(space) : []),
     // Trusted reader on INBOX — NAME-PINNED to the single `reader` durable (the meaningful confinement:
     // no arbitrary INBOX consumer create against the mixed pre-auth store).
     `$JS.API.CONSUMER.CREATE.${INBOX}.${INBOX_READER_DURABLE}.>`,
@@ -629,6 +642,12 @@ export function deliveryPermissions(space: string, pr: MintPrincipal): Record<st
     `$JS.API.STREAM.MSG.GET.${eptStreamName(space)}`,
     `$JS.API.STREAM.INFO.KV_${recordsBucket(space)}`,
     `$JS.API.STREAM.MSG.GET.KV_${recordsBucket(space)}`,
+    // A delivery-served endpoint's bind (the `artifacts` service): before it serves on a credential
+    // the daemon re-proves the instance's issuance gate with two leader-served point reads of the
+    // `epgate` key. Read-only and body-selected: the same named residual the auth profile accepts for
+    // its gate read above. No auth-store write of any shape.
+    `$JS.API.STREAM.INFO.KV_${epAuthBucket(space)}`,
+    `$JS.API.STREAM.MSG.GET.KV_${epAuthBucket(space)}`,
     `${p}.ept.*.*.*.*.armed`,
     // Plane-3 data writes: dinbox (fan-out target) + dlv (post-auth handoff) for ANY lifecycle — the
     // identity slots widen to `.*.*.*` (owner+actor+lifecycleUid: dinbox/dlv are per-LIFECYCLE now,
@@ -676,6 +695,20 @@ export function deliveryPermissions(space: string, pr: MintPrincipal): Record<st
     livenessServeFilter(space, "delivery"),
   ];
   return { pub: { allow: pub }, sub: { allow: sub } };
+}
+
+function pluginHistoryDeliveryRows(space: string): string[] {
+  const stream = pluginChannelStream(space);
+  return [
+    `$JS.API.STREAM.INFO.${stream}`,
+    `$JS.API.CONSUMER.CREATE.${stream}`,
+    `$JS.API.CONSUMER.CREATE.${stream}.>`,
+    `$JS.API.CONSUMER.DURABLE.CREATE.${stream}.${PLUGIN_FANOUT_DURABLE}`,
+    `$JS.API.CONSUMER.INFO.${stream}.>`,
+    `$JS.API.CONSUMER.MSG.NEXT.${stream}.>`,
+    `$JS.API.CONSUMER.DELETE.${stream}.>`,
+    `$JS.ACK.${stream}.${PLUGIN_FANOUT_DURABLE}.>`,
+  ];
 }
 
 /** The scoped DATA-account `membership-rw` permission set (the graph feed's conn B; NEVER allow-all,

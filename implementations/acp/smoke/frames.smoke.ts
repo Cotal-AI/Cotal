@@ -39,11 +39,11 @@ import type { CotalMessage, Presence } from "@cotal-ai/core";
 import type { SessionUpdate } from "@agentclientprotocol/sdk";
 import { FrameMapper } from "../src/frames.js";
 import { patchDiffs } from "../src/tools.js";
-import { agentCatalogs, answeredReads, frameOf, listedChoice, managerChoice, managerPlan, namesDeregister, runningManagers } from "../src/live-mesh.js";
+import { agentCatalogs, answeredReads, frameOf, listedChoice, managerChoice, managerPlan, namesDeregister, runningManagers } from "@cotal-ai/workspace/owner-session";
 import { launchManagers } from "../src/manager-start.js";
 import { applyOption, configOptions, initialSelection, modelState, noMachine, refusal, spawnModel, type Offer } from "../src/options.js";
-import { NoLaunchManager } from "../src/mesh.js";
-import type { AguiEventLike, ManagerChoice, SeatFrame } from "../src/mesh.js";
+import { NoLaunchManager } from "@cotal-ai/workspace/owner-session";
+import type { AguiEventLike, ManagerChoice, SeatFrame } from "@cotal-ai/workspace/owner-session";
 
 let pass = 0, fail = 0;
 const check = (n: string, c: boolean, x?: unknown): void => { if (c) { pass++; console.log(`  ✓ ${n}`); } else { fail++; console.log(`  ✗ FAIL: ${n}`, x ?? ""); } };
@@ -210,6 +210,28 @@ check("frameOf ignores a frame that another sender put on an agent's event chann
   const hTerm = view("hermes", "ht", "terminal", { command: "echo ok" }, 1006);
   const hSearch = view("hermes", "hs", "search_files", { pattern: "TODO", path: "src" }, 1007);
   check("Hermes's terminal and search_files read by kind", hTerm.kind === "execute" && hTerm.title === "echo ok" && hSearch.kind === "search", [hTerm, hSearch]);
+}
+
+// A seat's own view (SPEC 13.19) draws the call; the tables draw a frame with none.
+{
+  const drawn = (harness: string, id: string, name: string, args: unknown, cotal: unknown, at: number) => {
+    const fm = new FrameMapper(harness, "/w");
+    fm.map(frame([{ type: "TOOL_CALL_ARGS", toolCallId: id, delta: JSON.stringify(args), ...(cotal === undefined ? {} : { cotal }) }], { plane: "payloads", seq: at }));
+    return fm.map(frame([{ type: "TOOL_CALL_START", toolCallId: id, toolCallName: name }], { seq: at })).updates[0] as unknown as Record<string, unknown>;
+  };
+  const seatView = { kind: "edit", title: "Edit src/v.ts", locations: [{ path: "src/v.ts", line: 3 }], diffs: [{ path: "src/v.ts", oldText: "a", newText: "b" }] };
+  const fromSeat = drawn("some-harness-no-table-names", "sv1", "custom_edit", { anything: 1 }, { view: seatView }, 2001);
+  check("a seat's view draws a call no table names, its paths in the seat's folder",
+    fromSeat.kind === "edit" && fromSeat.title === "Edit /w/src/v.ts" && JSON.stringify(fromSeat.locations) === JSON.stringify([{ path: "/w/src/v.ts", line: 3 }]) &&
+      JSON.stringify(fromSeat.content) === JSON.stringify([{ type: "diff", path: "/w/src/v.ts", oldText: "a", newText: "b" }]), fromSeat);
+  const bad = drawn("jcode", "sv2", "bash", { command: "ls" }, { view: { kind: "browse", title: "x" } }, 2002);
+  check("a view outside the closed shape is ignored and the table draws the call", bad.kind === "execute" && bad.title === "ls", bad);
+  const none = drawn("claude", "sv3", "Bash", { command: "npm test" }, undefined, 2003);
+  check("a frame with no view, from an older seat, is drawn by the table as before", none.kind === "execute" && none.title === "npm test", none);
+  const fm = new FrameMapper("claude", "/w");
+  fm.map(frame([{ type: "TOOL_CALL_START", toolCallId: "sv4", toolCallName: "TodoWrite" }], { seq: 2004 }));
+  const planned = fm.map(frame([{ type: "TOOL_CALL_ARGS", toolCallId: "sv4", delta: JSON.stringify({ todos: [{ content: "ship", status: "pending" }] }), cotal: { view: { kind: "other", title: "x" } } }], { plane: "payloads", seq: 2004 })).updates;
+  check("a to-do tool stays the session's plan even beside a view", planned.length === 1 && (planned[0] as { sessionUpdate?: string }).sessionUpdate === "plan", planned);
 }
 
 // A patch envelope as diffs.
@@ -447,17 +469,17 @@ const HERE = "1".repeat(64), THERE = "2".repeat(64);
   check("and so does the model select", choice?.name === "hermes: Hermes pick", choice);
   let variant: string;
   try {
-    variant = applyOption(offer, selection, "variant", "high").variant;
+    variant = applyOption(offer, selection, "reasoning", "high").variant;
   } catch (e) {
     variant = (e as Error).message;
   }
   check("one of its variants can be chosen on <agent>/default", variant === "high", variant);
   const alone = offerOf([{ id: "default", variants: [{ name: "high" }] }]);
-  const reasoning = configOptions(alone, initialSelection(alone)).find((o) => o.id === "variant") as unknown as { options: { value: string }[] } | undefined;
+  const reasoning = configOptions(alone, initialSelection(alone)).find((o) => o.id === "reasoning") as unknown as { options: { value: string }[] } | undefined;
   check("where it is the only model, the Reasoning select holds its variants", JSON.stringify(reasoning?.options.map((o) => o.value)) === JSON.stringify(["default", "high"]), reasoning);
   // The Manager checks a variant against the model a launch names, or the catalog's marked default
   // when it names none, so a variant chosen on <agent>/default launches naming the model it came from.
-  const chosen = applyOption(offer, selection, "variant", "high");
+  const chosen = applyOption(offer, selection, "reasoning", "high");
   check("a variant chosen on <agent>/default launches naming the model default, with that variant", spawnModel(offer, chosen.model) === "default" && chosen.variant === "high", chosen);
   const plainOffer = offerOf([{ id: "a", variants: [{ name: "low" }] }]);
   check("where no catalog model is named default, <agent>/default launches naming no model", spawnModel(plainOffer, initialSelection(plainOffer).model) === undefined);

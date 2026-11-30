@@ -61,6 +61,12 @@ const DERIVED = [
   "renewal.json",
 ];
 
+const seatFixture = (root: string, name: string) => join(root, ".cotal", "seat-records", "demo", `${name}.json`);
+const seatFixtures = {
+  live: '{"version":"cotal-seat-record/v2","state":"live"}\n',
+  asleep: '{"version":"cotal-seat-record/v2","state":"asleep"}\n',
+};
+
 /** A project root whose `.cotal/` looks like a CRASHED mesh's leftovers: store, identity, every
  *  derived cred, a stale (dead-pid) pidfile, and transient launch artifacts. */
 function meshRoot(): string {
@@ -78,6 +84,8 @@ function meshRoot(): string {
   mkdirSync(join(dot, "run"), { recursive: true });
   writeFileSync(join(dot, "run", "launch.json"), "{}");
   for (const f of [...DERIVED, "nats.log"]) writeFileSync(join(dot, f), "x");
+  mkdirSync(join(dot, "seat-records", "demo"), { recursive: true });
+  for (const [name, bytes] of Object.entries(seatFixtures)) writeFileSync(seatFixture(root, name), bytes, { mode: 0o600 });
   return root;
 }
 
@@ -246,6 +254,7 @@ try {
   check("store: auth + derived creds survive", existsSync(join(storeRoot, ".cotal", "auth", "auth.json")) && existsSync(join(storeRoot, ".cotal", "delivery.creds")));
   check("store: per-agent standing secrets survive", existsSync(join(storeRoot, ".cotal", "auth", "creds", "worker.creds")));
   check("store: personas survive", existsSync(join(storeRoot, ".cotal", "agents", "default.md")));
+  check("store: v2 seat files are left byte for byte", Object.entries(seatFixtures).every(([name, bytes]) => readFileSync(seatFixture(storeRoot, name), "utf8") === bytes));
   rmSync(storeRoot, { recursive: true, force: true });
 
   // --- `all` removes store + identity + derived creds + crash residue ------------------------
@@ -264,6 +273,7 @@ try {
   check("all: sweeps stale pidfiles", !existsSync(join(allRoot, ".cotal", "nats.pid")));
   check("all: sweeps run/ launch artifacts", !existsSync(join(allRoot, ".cotal", "run")));
   check("all: personas survive", existsSync(join(allRoot, ".cotal", "agents", "default.md")));
+  check("all: v2 seat files are left byte for byte", Object.entries(seatFixtures).every(([name, bytes]) => readFileSync(seatFixture(allRoot, name), "utf8") === bytes));
   check("all: logs are left alone", existsSync(join(allRoot, ".cotal", "nats.log")));
   check("all: reports what it removed", removedAll.length >= 9, removedAll);
 

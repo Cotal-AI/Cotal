@@ -1206,13 +1206,39 @@ c("real:the-mapper-ALONE-leaves-the-LAST-run-open-at-EOF", (() => {
   return openRunOf(m) !== null;
 })());
 
+// TOOL VIEWS (SPEC 13.19). A view is built from the call's own input, rides its ARGS event only,
+// and a tool whose reading needs its result gets none.
+{
+  const m = createClaudeMapper({ threadId: THREAD, mintRunId: () => "r-view", now: () => 1 });
+  unitOf(m.map(OPENER));
+  const unit = unitOf(m.map({
+    type: "assistant",
+    uuid: "view-calls",
+    timestamp: "2026-08-14T21:00:01.000Z",
+    message: { content: [
+      { type: "tool_use", id: "t-edit", name: "Edit", input: { file_path: "/w/a.ts", old_string: "one", new_string: "two" } },
+      { type: "tool_use", id: "t-bash", name: "Bash", input: { command: "npm test\n  --silent" } },
+      { type: "tool_use", id: "t-task", name: "TaskCreate", input: { subject: "ship it" } },
+      { type: "tool_use", id: "t-todo", name: "TodoWrite", input: { todos: [] } },
+      { type: "tool_use", id: "t-mcp", name: "mcp__cotal__cotal_send", input: { text: "hi" } },
+    ] },
+  }));
+  const events = (unit?.events ?? []) as unknown as { type: string; toolCallId?: string; cotal?: { view?: unknown } }[];
+  const viewOf = (id: string) => events.find((e) => e.type === "TOOL_CALL_ARGS" && e.toolCallId === id)?.cotal?.view;
+  c("synthetic:an-Edit's-ARGS-carries-its-diff-as-a-view", JSON.stringify(viewOf("t-edit")) === JSON.stringify({
+    kind: "edit", title: "Edit /w/a.ts", locations: [{ path: "/w/a.ts" }], diffs: [{ path: "/w/a.ts", oldText: "one", newText: "two" }] }), viewOf("t-edit"));
+  c("synthetic:a-Bash-view-is-its-command-on-one-line", JSON.stringify(viewOf("t-bash")) === JSON.stringify({ kind: "execute", title: "npm test --silent" }), viewOf("t-bash"));
+  c("synthetic:TaskCreate,-TodoWrite-and-MCP-tools-get-no-view", ["t-task", "t-todo", "t-mcp"].every((id) => viewOf(id) === undefined));
+  c("synthetic:no-view-rides-any-event-but-ARGS", events.every((e) => e.type === "TOOL_CALL_ARGS" || e.cotal?.view === undefined));
+}
+
 // A COUNT, but only on the FIXTURE arm. Pointed at an operator's own session (`smoke:agui-map:real`)
 // the `real:` cells vary with what that session contains, so a flat total would be a false gate.
 // Pointed at the committed fixture, every cell is deterministic, and a regression that DELETES one
 // otherwise leaves the run green with a smaller number that nobody compares. The PR body leans on
 // this total, so the suite is what holds it.
 if (SESSION.endsWith("session-shape.jsonl")) {
-  const EXPECTED = 53;
+  const EXPECTED = 57;
   c(`fixture:every cell ran - ${EXPECTED} expected`, pass + fail === EXPECTED, `${pass + fail} cells reported`);
 }
 

@@ -1,11 +1,13 @@
 /** Codex refresh must distinguish no installed plugin from an installed plugin it cannot update. */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const ROOT = mkdtempSync(join(tmpdir(), "cotal-codex-refresh-"));
+const ROOT = realpathSync(mkdtempSync(join(tmpdir(), "cotal-codex-refresh-")));
 const keys = ["HOME", "USERPROFILE", "CODEX_HOME", "COTAL_HOME", "PATH"] as const;
 const before = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
 const bin = join(ROOT, "empty-bin");
@@ -13,6 +15,164 @@ mkdirSync(bin);
 process.env.PATH = bin;
 let passed = 0;
 let failed = 0;
+
+const desktopPaths = {
+  linux: "/usr/lib/chatgpt/resources/codex",
+  darwin: "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+} as const;
+const absentPaths = new Set<string>(Object.values(desktopPaths));
+const originalStat = fs.statSync;
+const statWithoutHostApp: typeof fs.statSync = ((path, opts) =>
+  originalStat(typeof path === "string" && absentPaths.has(path) ? join(ROOT, "absent-app", path) : path, opts)) as typeof fs.statSync;
+Object.defineProperty(fs, "statSync", { value: statWithoutHostApp });
+syncBuiltinESMExports();
+
+/** Redirect only executable probes and launches at the two app paths. No production test override. */
+function desktopPreload(folder: string): string {
+  const preload = join(folder, "desktop-preload.mjs");
+  writeFileSync(preload, `import fs from "node:fs";
+import cp from "node:child_process";
+import { join } from "node:path";
+import { syncBuiltinESMExports } from "node:module";
+const paths = new Set(${JSON.stringify(Object.values(desktopPaths))});
+const map = file => paths.has(file) ? join(${JSON.stringify(folder)}, file) : file;
+for (const method of ["statSync", "accessSync"]) {
+  const original = fs[method];
+  fs[method] = (file, ...args) => original(map(file), ...args);
+}
+const spawn = cp.spawnSync;
+cp.spawnSync = (file, ...args) => spawn(map(file), ...args);
+syncBuiltinESMExports();
+`);
+  return preload;
+}
+
+function runSetupCase(root: string, platform: keyof typeof desktopPaths | "path" | "missing"): void {
+  const cli = fileURLToPath(new URL("../../../bin/dist/cotal.js", import.meta.url));
+  const connector = fileURLToPath(new URL("..", import.meta.url));
+  const fake = fileURLToPath(new URL("./fake-codex.mjs", import.meta.url));
+  const h = join(root, "home");
+  const project = join(root, "project");
+  const codexHome = join(root, "codex-home");
+  const cotalHome = join(root, "cotal-home");
+  const config = join(root, "config");
+  const pathBin = join(root, "path");
+  const log = join(root, "invocations.jsonl");
+  const appRoot = join(root, "app");
+  for (const dir of [h, project, codexHome, config, pathBin, appRoot]) mkdirSync(dir, { recursive: true });
+  const preload = desktopPreload(appRoot);
+  const writeFake = (path: string, tag: string) => {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `#!/bin/sh\nFAKE_CODEX_SOURCE=${tag} exec ${JSON.stringify(process.execPath)} ${JSON.stringify(fake)} "$@"\n`, { mode: 0o755 });
+  };
+  const native = process.platform === "darwin" ? "darwin" : "linux";
+  const bundledPath = desktopPaths[platform === "darwin" || platform === "linux" ? platform : native];
+  if (platform !== "missing") writeFake(join(appRoot, bundledPath), "desktop");
+  const pathCodex = join(pathBin, "codex");
+  if (platform === "path") writeFake(pathCodex, "path");
+
+  const brew = join(root, "homebrew");
+  const physical = join(brew, "Cellar/node/1.0/bin/node");
+  const alias = join(brew, "bin/node");
+  for (const dir of [dirname(physical), dirname(alias)]) mkdirSync(dir, { recursive: true });
+  copyFileSync(process.execPath, physical);
+  chmodSync(physical, 0o755);
+  symlinkSync(physical, alias);
+  const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(?:COTAL_|CODEX_|XDG_|NODE_OPTIONS$)/.test(name)));
+  Object.assign(env, {
+    HOME: h, XDG_CONFIG_HOME: config, COTAL_HOME: cotalHome, CODEX_HOME: codexHome,
+    COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_UPDATE_CHECK: "1", COTAL_SKIP_ASSIST: "1", DO_NOT_TRACK: "1", NO_COLOR: "1",
+    FAKE_CODEX_LOG: log,
+  });
+  const run = (node: string, args: string[], path: string) => spawnSync(node, ["--import", preload, ...args], {
+    env: { ...env, PATH: path }, cwd: h, encoding: "utf8", timeout: 60_000,
+  });
+  const setupPath = [dirname(alias), pathBin].join(delimiter);
+  if (platform !== "path" && platform !== "missing" && platform !== native) {
+    // Exercise a foreign platform's app path in a child without changing the host platform in this suite.
+    writeFileSync(preload, `Object.defineProperty(process, "platform", { value: ${JSON.stringify(platform)} });\n`, { flag: "a" });
+    const provider = fileURLToPath(new URL("../dist/index.js", import.meta.url));
+    const source = `const { codexSetupProvider: p } = await import(${JSON.stringify(provider)});\n` +
+      `console.log(p.connector.run({ cotal: [process.execPath, "cotal.js"] }));`;
+    const result = run(alias, ["--input-type=module", "-e", source], pathBin);
+    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+    assert.ok(result.stdout.includes(`using Codex from ChatGPT desktop app (${bundledPath})`), result.stdout);
+  } else {
+    const installPath = [dirname(alias), before.PATH].filter(Boolean).join(delimiter);
+    const added = run(alias, [cli, "ext", "add", connector], installPath);
+    assert.equal(added.status, 0, `${added.stdout}\n${added.stderr}`);
+    const setup = run(alias, [cli, "setup", "--destination", "local", "--harness", "codex", "--project", project, "--space", "desktop-fixture", "--configure-only", "--no-input", "--plain"], setupPath);
+    if (platform === "missing") {
+      assert.notEqual(setup.status, 0);
+      assert.match(`${setup.stdout}\n${setup.stderr}`.replace(/\s+/g, " "), /install the Codex CLI.*install the ChatGPT desktop app/);
+      assert.equal(existsSync(log), false);
+      assert.equal(existsSync(join(cotalHome, "codex-plugin")), false);
+      const provider = fileURLToPath(new URL("../dist/index.js", import.meta.url));
+      const check = run(alias, ["--input-type=module", "-e", `import assert from "node:assert/strict";
+        const { codexSetupProvider: p } = await import(${JSON.stringify(provider)});
+        assert.equal(p.available(), false);
+        assert.throws(() => p.connector.run({ cotal: [process.execPath, "cotal.js"] }), /Install the Codex CLI.*install the ChatGPT desktop app/);`], pathBin);
+      assert.equal(check.status, 0, `${check.stdout}\n${check.stderr}`);
+      return;
+    }
+    assert.equal(setup.status, 0, `${setup.stdout}\n${setup.stderr}`);
+    const selected = platform === "path" ? `PATH (${pathCodex})` : `ChatGPT desktop app (${bundledPath})`;
+    assert.ok(setup.stdout.replace(/\s+/g, " ").includes(`using Codex from ${selected}`), setup.stdout);
+    const plugin = join(cotalHome, "codex-plugin/plugins/cotal");
+    const mcp = JSON.parse(readFileSync(join(plugin, ".mcp.json"), "utf8"));
+    assert.equal(mcp.mcpServers.cotal.command, alias);
+    const cliRecord = JSON.parse(readFileSync(join(plugin, "dist/cli.json"), "utf8"));
+    assert.equal(cliRecord.argv[0], alias);
+    if (platform !== "path") {
+      const status = run(alias, [cli, "status", "--space", "desktop-fixture", "--plain", "--verbose"], setupPath);
+      assert.equal(status.status, 0, `${status.stdout}\n${status.stderr}`);
+      assert.match(status.stdout, /^\s*codex\b[^\n]*codex not on PATH/m);
+      assert.match(status.stdout, /Codex plugin[^\n]*current/);
+    }
+    const replacement = join(dirname(physical), "node-next");
+    renameSync(physical, replacement);
+    rmSync(alias);
+    symlinkSync(replacement, alias);
+    assert.equal(realpathSync(mcp.mcpServers.cotal.command), realpathSync(replacement));
+  }
+  const calls = readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line))
+    .filter((entry) => entry.ev === "plugin-route");
+  assert.deepEqual([...new Set(calls.map((entry) => entry.source))], [platform === "path" ? "path" : "desktop"]);
+  assert.ok(calls.some((entry) => entry.argv.join(" ") === "plugin add cotal@cotal-mesh"));
+  assert.ok(calls.some((entry) => entry.argv.join(" ") === "plugin list --marketplace cotal-mesh"));
+}
+
+function checkNodeAliases(root: string): void {
+  const entry = fileURLToPath(new URL("../../../bin/dist/cotal.js", import.meta.url));
+  const helper = fileURLToPath(new URL("../../../implementations/cli/dist/lib/self-exec.js", import.meta.url));
+  const nodeDir = join(root, "fnm/versions/node/v26.1.0/bin");
+  const node = join(nodeDir, "node");
+  const session = join(root, "shell-session");
+  const nodebin = join(root, "installer/nodebin");
+  const pinned = join(nodebin, "node");
+  for (const path of [nodeDir, nodebin]) mkdirSync(path, { recursive: true });
+  copyFileSync(process.execPath, node);
+  chmodSync(node, 0o755);
+  symlinkSync(nodeDir, session);
+  symlinkSync(node, pinned);
+  const source = `const { connectorArgv } = await import(${JSON.stringify(helper)});
+  process.argv[1] = ${JSON.stringify(entry)};
+  process.stdout.write(connectorArgv()[0]);`;
+  const run = (executable: string, path: string, installer = false) => {
+    const result = spawnSync(executable, ["--input-type=module", "-e", source], {
+      env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), PATH: path, COTAL_LAUNCHER: installer ? "1" : "0", npm_config_prefix: join(root, "installer") },
+      encoding: "utf8", timeout: 10_000,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout;
+  };
+  assert.equal(run(join(session, "node"), session), node, "a per-shell directory alias is not durable");
+  assert.equal(run(node, nodeDir), node, "a version manager without an alias keeps the running Node");
+  assert.equal(run(node, nodeDir, true), pinned, "the installer-owned alias survives direct update re-exec");
+  rmSync(pinned);
+  symlinkSync(process.execPath, pinned);
+  assert.equal(run(node, nodeDir, true), node, "an alias to a different runtime cannot replace the running Node");
+}
 
 try {
   const { codexSetupProvider } = await import("../src/setup.js");
@@ -33,10 +193,28 @@ try {
     catch (error) { failed++; console.error(`  ✗ ${name}: ${(error as Error).message}`); }
   };
 
+  if (process.platform !== "win32") {
+    for (const platform of ["linux", "darwin", "path", "missing"] as const) {
+      await check(`personal plugin setup route: ${platform}`, async () => runSetupCase(join(ROOT, `route-${platform}`), platform));
+    }
+    await check("plugin Node aliases must target the running runtime and survive their launcher", async () => checkNodeAliases(join(ROOT, "node-aliases")));
+  }
+
   await check("a host with no Codex installation needs no executable", async () => {
     fixture("absent");
     assert.equal(await refresh(), "not installed");
     assert.equal(existsSync(join(process.env.COTAL_HOME!, "codex-plugin", ".setup.lock")), false);
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      const market = join(process.env.COTAL_HOME!, "codex-plugin");
+      mkdirSync(market, { recursive: true, mode: 0o700 });
+      chmodSync(market, 0o500);
+      try {
+        assert.equal(await refresh(), "not installed");
+        assert.deepEqual(readdirSync(market), []);
+      } finally {
+        chmodSync(market, 0o700);
+      }
+    }
   });
   await check("an empty custom Codex home needs no executable", async () => {
     const f = fixture("empty-home");
@@ -78,7 +256,7 @@ try {
     const f = fixture("permission-denied");
     mkdirSync(join(cache(f.codex), "0.1.0"), { recursive: true });
     writeFileSync(join(bin, "codex"), "not executable", { mode: 0o600 });
-    try { await assert.rejects(async () => refresh(), /codex plugin list could not run/); }
+    try { await assert.rejects(async () => refresh(), /Codex executable is not usable|codex plugin list --marketplace cotal-mesh could not run/); }
     finally { rmSync(join(bin, "codex")); }
   });
   await check("CODEX_HOME selects the native cache instead of the default home", async () => {
@@ -108,9 +286,9 @@ const market = ${JSON.stringify(market)};
 const cacheRoot = ${JSON.stringify(cache(f.codex))};
 const args = process.argv.slice(2).join(" ");
 appendFileSync(${JSON.stringify(calls)}, args + "\\n");
-if (args === "plugin list") {
+if (args === "plugin list --marketplace cotal-mesh") {
   const versions = readdirSync(cacheRoot).sort();
-  if (versions.length) console.log("cotal@cotal-mesh  disabled, installed  " + versions.at(-1));
+  if (versions.length) console.log("cotal@cotal-mesh  installed, disabled  " + versions.at(-1));
 } else if (args === "plugin marketplace list") {
   console.log("cotal-mesh");
 } else if (args === "plugin marketplace list --json") {
@@ -128,7 +306,10 @@ if (args === "plugin list") {
   writeFileSync(cache + "/.mcp.json", "{}");
   writeFileSync(config + ".tmp", readFileSync(config, "utf8").replace("# stale\\n", ""), { mode: 0o600 });
   renameSync(config + ".tmp", config);
-} else process.exit(1);
+} else {
+  console.error("Unexpected Codex command: " + args);
+  process.exit(1);
+}
 `, { mode: 0o755 });
     try {
       const cotal = [process.execPath, join(ROOT, "cotal.js")];
@@ -167,7 +348,9 @@ if (args === "plugin list") {
       assert.notEqual(current, version);
       assert.equal(existsSync(join(cache(f.codex), version)), false);
       assert.deepEqual(readFileSync(join(cache(f.codex), current, ".codex-plugin/plugin.json")), readFileSync(manifest));
-      assert.deepEqual(readFileSync(calls, "utf8").trim().split("\n"), ["plugin list", "plugin marketplace list --json", "plugin list"]);
+      assert.deepEqual(readFileSync(calls, "utf8").trim().split("\n"), [
+        "plugin list --marketplace cotal-mesh", "plugin marketplace list --json", "plugin list --marketplace cotal-mesh",
+      ]);
       assert.equal(statSync(config).mode & 0o777, 0o444);
       assert.equal(readFileSync(config, "utf8"), disabledConfig);
 
@@ -191,22 +374,100 @@ if (args === "plugin list") {
       assert.doesNotMatch(repaired, /read-only/);
       assert.equal(status().state, "off");
       assert.ok(!status().text.includes(config));
-      if (process.platform !== "win32") {
+      if (process.platform !== "win32" && process.getuid?.() !== 0) {
         chmodSync(cache(f.codex), 0o500);
         const protectedCache = await codexSetupProvider.refresh!.run(changed);
         assert.ok(protectedCache.includes(cache(f.codex)));
         assert.match(protectedCache, /read-only.*run `cotal update`/);
         assert.ok(existsSync(join(cache(f.codex), version, ".codex-plugin/plugin.json")));
+        chmodSync(cache(f.codex), 0o700);
+        for (const mode of [0o500, 0o600] as const) {
+          chmodSync(market, mode);
+          for (const input of [{ cotal }, changed]) {
+            const protectedMarket = await codexSetupProvider.refresh!.run(input);
+            assert.equal(
+              protectedMarket,
+              `Codex plugin refresh deferred because ${market} is read-only. cotal@cotal-mesh remains at ${version}. Make that directory writable and searchable, then run \`cotal update\`.`,
+            );
+            assert.equal(statSync(market).mode & 0o777, mode);
+          }
+          await assert.rejects(
+            async () => codexSetupProvider.connector!.run({ cotal }),
+            new Error(`${market} is read-only. Make that directory writable and searchable, then run \`cotal setup\`.`),
+          );
+          chmodSync(market, 0o700);
+          assert.equal(existsSync(join(market, ".setup.lock")), false);
+        }
+
+        const marketLock = join(market, ".setup.lock");
+        writeFileSync(marketLock, "{}", { mode: 0o400 });
+        const setupOverLock = await codexSetupProvider.connector!.run({ cotal });
+        assert.equal(setupOverLock, `cotal@cotal-mesh ${version} using Codex from PATH (${join(bin, "codex")})`);
+        assert.equal(existsSync(marketLock), false);
+
+        writeFileSync(marketLock, "{}", { mode: 0o400 });
+        const refreshOverLock = await codexSetupProvider.refresh!.run(changed);
+        assert.doesNotMatch(refreshOverLock, /deferred/);
+        assert.match(refreshOverLock, /remains disabled/);
+        assert.equal(existsSync(marketLock), false);
+        rmSync(join(cache(f.codex), current), { recursive: true, force: true });
+        await codexSetupProvider.connector!.run({ cotal });
+
+        const marketBackup = join(f.root, "market-backup");
+        renameSync(market, marketBackup);
+        const missingTarget = join(f.root, "missing-codex-marketplace");
+        symlinkSync(missingTarget, market);
+        try {
+          assert.equal(
+            await codexSetupProvider.refresh!.run(changed),
+            `Codex plugin refresh deferred because ${market} is a symbolic link to a missing target (${missingTarget}). cotal@cotal-mesh remains at ${version}. Restore the link's target or replace the broken link, then run \`cotal update\`.`,
+          );
+          await assert.rejects(
+            async () => codexSetupProvider.connector!.run({ cotal }),
+            new Error(`${market} is a symbolic link to a missing target (${missingTarget}). Restore the link's target or replace the broken link, then run \`cotal setup\`.`),
+          );
+        } finally {
+          rmSync(market, { force: true });
+        }
+        symlinkSync(market, market);
+        try {
+          assert.equal(
+            await codexSetupProvider.refresh!.run(changed),
+            `Codex plugin refresh deferred because ${market} is a symbolic-link loop. cotal@cotal-mesh remains at ${version}. Replace the broken link with a writable and searchable directory, then run \`cotal update\`.`,
+          );
+          await assert.rejects(
+            async () => codexSetupProvider.connector!.run({ cotal }),
+            new Error(`${market} is a symbolic-link loop. Replace the broken link with a writable and searchable directory, then run \`cotal setup\`.`),
+          );
+        } finally {
+          rmSync(market, { force: true });
+        }
+        writeFileSync(market, "not a directory\n", { mode: 0o644 });
+        const blockedMode = statSync(market).mode;
+        const callsBeforeBlock = readFileSync(calls);
+        try {
+          await assert.rejects(async () => codexSetupProvider.refresh!.run(changed),
+            new Error(`${market} is not a directory. Move that entry aside to an unused path, then run \`cotal update\` again.`));
+          await assert.rejects(async () => codexSetupProvider.connector!.run({ cotal }),
+            new Error(`${market} is not a directory. Move that entry aside to an unused path, then run \`cotal setup\` again.`));
+          assert.equal(readFileSync(market, "utf8"), "not a directory\n");
+          assert.equal(statSync(market).mode, blockedMode);
+          assert.deepEqual(readFileSync(calls), callsBeforeBlock);
+        } finally {
+          rmSync(market, { force: true });
+          renameSync(marketBackup, market);
+        }
       }
     } finally {
-      for (const dir of [f.codex, cache(f.codex)]) chmodSync(dir, 0o700);
+      for (const dir of [f.codex, cache(f.codex), market]) if (existsSync(dir)) chmodSync(dir, 0o700);
       rmSync(join(bin, "codex"));
     }
   });
   if (process.platform !== "win32") {
     process.env.PATH = before.PATH;
     const codex = (...args: string[]) => spawnSync("codex", args, { encoding: "utf8", timeout: 60_000 });
-    if (codex("--version").status === 0) await check("native Codex keeps a read-only cache and refreshes after write access returns", async () => {
+    const list = () => codex("plugin", "list", "--marketplace", "cotal-mesh");
+    if (codex("--version").status === 0) await check("native Codex keeps a read-only marketplace or cache and refreshes after write access returns", async () => {
       const f = fixture("native");
       const cotal = [process.execPath, join(ROOT, "cotal.js")];
       await codexSetupProvider.connector!.run({ cotal });
@@ -214,32 +475,83 @@ if (args === "plugin list") {
       chmodSync(config, 0o444);
       const original = readFileSync(config);
       const inode = statSync(config).ino;
-      const beforeRefresh = codex("plugin", "list");
+      const beforeRefresh = list();
       assert.equal(beforeRefresh.status, 0, beforeRefresh.stderr);
       const changed = [process.execPath, join(ROOT, "updated-cotal.js")];
+      const marketDir = join(process.env.COTAL_HOME!, "codex-plugin");
       const cacheDir = cache(f.codex);
       const [oldVersion] = readdirSync(cacheDir);
       assert.ok(oldVersion);
       chmodSync(config, 0o600);
+      chmodSync(marketDir, 0o500);
+      try {
+        const deferredMarket = await codexSetupProvider.refresh!.run({ cotal: changed });
+        assert.equal(
+          deferredMarket,
+          `Codex plugin refresh deferred because ${marketDir} is read-only. cotal@cotal-mesh remains at ${oldVersion}. Make that directory writable and searchable, then run \`cotal update\`.`,
+        );
+        assert.equal(statSync(marketDir).mode & 0o777, 0o500);
+        assert.equal(existsSync(join(marketDir, ".setup.lock")), false);
+        assert.deepEqual(readdirSync(cacheDir), [oldVersion]);
+      } finally {
+        chmodSync(marketDir, 0o700);
+      }
+      chmodSync(marketDir, 0o600);
+      try {
+        const deferredUnsearchable = await codexSetupProvider.refresh!.run({ cotal: changed });
+        assert.equal(
+          deferredUnsearchable,
+          `Codex plugin refresh deferred because ${marketDir} is read-only. Make that directory writable and searchable, then run \`cotal update\`.`,
+        );
+        assert.equal(statSync(marketDir).mode & 0o777, 0o600);
+        assert.deepEqual(readdirSync(cacheDir), [oldVersion]);
+      } finally {
+        chmodSync(marketDir, 0o700);
+      }
       chmodSync(cacheDir, 0o500);
       try {
         const deferred = await codexSetupProvider.refresh!.run({ cotal: changed });
         assert.ok(deferred.includes(`cotal@cotal-mesh remains at ${oldVersion}`), deferred);
         assert.equal(statSync(cacheDir).mode & 0o777, 0o500);
         assert.deepEqual(readdirSync(cacheDir), [oldVersion]);
-        assert.equal(codex("plugin", "list").stdout, beforeRefresh.stdout);
+        assert.equal(list().stdout, beforeRefresh.stdout);
         assert.deepEqual(readFileSync(config), original);
       } finally {
         chmodSync(cacheDir, 0o700);
       }
       chmodSync(config, 0o444);
       await codexSetupProvider.refresh!.run({ cotal: changed });
-      const afterRefresh = codex("plugin", "list");
+      const afterRefresh = list();
       assert.equal(afterRefresh.status, 0, afterRefresh.stderr);
       const manifest = join(process.env.COTAL_HOME!, "codex-plugin/plugins/cotal/.codex-plugin/plugin.json");
       const { version } = JSON.parse(readFileSync(manifest, "utf8")) as { version: string };
       assert.ok(afterRefresh.stdout.includes(version), afterRefresh.stdout);
       assert.ok(!beforeRefresh.stdout.includes(version), beforeRefresh.stdout);
+
+      const installedMcp = join(cacheDir, version, ".mcp.json");
+      const expectedMcp = readFileSync(installedMcp);
+      const currentInode = statSync(installedMcp).ino;
+      await codexSetupProvider.refresh!.run({ cotal: changed });
+      assert.equal(statSync(installedMcp).ino, currentInode, "a healthy current cache is not replaced");
+      renameSync(installedMcp, join(f.root, "original-mcp.json"));
+      const incomplete = list();
+      assert.equal(incomplete.status, 0);
+      assert.ok(incomplete.stdout.includes(version), "Codex still lists the version without its MCP config");
+      chmodSync(cacheDir, 0o500);
+      try {
+        assert.match(await codexSetupProvider.refresh!.run({ cotal: changed }), /refresh deferred.*read-only/);
+        assert.equal(existsSync(installedMcp), false);
+        assert.equal(statSync(cacheDir).mode & 0o777, 0o500);
+      } finally {
+        chmodSync(cacheDir, 0o700);
+      }
+      await codexSetupProvider.refresh!.run({ cotal: changed });
+      assert.deepEqual(readFileSync(installedMcp), expectedMcp, "repair restores the current plugin's MCP config");
+      const installedServer = join(cacheDir, version, "dist/personal.js");
+      const expectedServer = readFileSync(installedServer);
+      writeFileSync(installedServer, "// incomplete cache fixture\n");
+      await codexSetupProvider.refresh!.run({ cotal: changed });
+      assert.deepEqual(readFileSync(installedServer), expectedServer, "repair restores the current plugin's server");
       assert.deepEqual(readFileSync(config), original);
       assert.equal(statSync(config).ino, inode);
       assert.equal(statSync(config).mode & 0o777, 0o444);
@@ -264,7 +576,7 @@ if (args === "plugin list") {
         const missing = join(f.root, "not the Cotal marketplace");
         renameSync(original, missing);
 
-        const broken = codex("plugin", "list");
+        const broken = list();
         assert.notEqual(broken.status, 0);
         assert.match(broken.stderr, /marketplace root does not contain a supported manifest/);
         assert.match(await refresh(), /Restore the Cotal marketplace/);
@@ -272,6 +584,20 @@ if (args === "plugin list") {
         renameSync(missing, replacement);
 
         const changed = [process.execPath, join(ROOT, "updated-cotal.js")];
+        chmodSync(replacement, 0o500);
+        try {
+          const beforeDeferredBytes = readFileSync(config);
+          const beforeDeferredInode = statSync(config).ino;
+          const deferredMoved = await codexSetupProvider.refresh!.run({ cotal: changed });
+          assert.equal(
+            deferredMoved,
+            `Codex marketplace cotal-mesh could not be refreshed. Restore the Cotal marketplace at ${original}, then run \`cotal update\`.`,
+          );
+          assert.deepEqual(readFileSync(config), beforeDeferredBytes);
+          assert.equal(statSync(config).ino, beforeDeferredInode);
+        } finally {
+          chmodSync(replacement, 0o700);
+        }
         chmodSync(config, 0o444);
         assert.match(await codexSetupProvider.refresh!.run({ cotal: changed }), /read-only/);
         assert.equal(statSync(config).mode & 0o777, 0o444);
@@ -279,7 +605,7 @@ if (args === "plugin list") {
         chmodSync(config, 0o600);
         await codexSetupProvider.refresh!.run({ cotal: changed });
 
-        const listed = codex("plugin", "list");
+        const listed = list();
         assert.equal(listed.status, 0, listed.stderr);
         assert.match(listed.stdout, new RegExp(`^cotal@cotal-mesh\\s+installed, ${enabled ? "enabled" : "disabled"}\\s+`, "m"));
         assert.equal(readFileSync(config, "utf8"), originalConfig.replace(original, replacement));
@@ -292,6 +618,8 @@ if (args === "plugin list") {
     }
   }
 } finally {
+  Object.defineProperty(fs, "statSync", { value: originalStat });
+  syncBuiltinESMExports();
   for (const key of keys) {
     if (before[key] === undefined) delete process.env[key];
     else process.env[key] = before[key];

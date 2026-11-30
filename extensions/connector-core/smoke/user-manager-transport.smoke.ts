@@ -49,6 +49,7 @@ const {
   dlvStream,
   dmDurableConfig,
   dmStream,
+  EpEnvelopeError,
   epAuthBucket,
   eventChannel,
   isReachable,
@@ -91,6 +92,7 @@ const { cotalAuthProvider, grantActor, grantManagedActor, loadCalloutAuth, newAc
 const { managerAuthorityContractSource, managerClusterArtifacts } = await import(managerContractIndex);
 const { Manager } = await import("@cotal-ai/manager");
 const { MeshAgent } = await import(agentIndex);
+type AgentConfig = import("../src/config.js").AgentConfig;
 const { cotalToolSpecs } = await import(pathToFileURL(join(repoRoot, "extensions/connector-core/src/tool-specs.js")).href);
 const { runRegistryFixture } = await import(pathToFileURL(join(repoRoot, "implementations/registry/smoke/_fixture.js")).href);
 const { generateKeyPair, exportJWK } = await import(pathToFileURL(authRequire.resolve("jose")).href);
@@ -783,7 +785,7 @@ try {
     if (r.code !== 0 || !r.stdout.trim()) throw new Error(`host bearer failed: ${r.stderr.trim()}`);
     return r.stdout.trim();
   };
-  agent = new MeshAgent({
+  const hostedConfig: AgentConfig = {
     space: SPACE,
     name: "agent-hosted",
     kind: "agent",
@@ -791,10 +793,12 @@ try {
     tls: false,
     lifecycleUid: ownerAUid,
     userAuth: { owner: OWNER_A, actor: AGENT_ACTOR, sentinelCreds: callout.sentinelCreds, bearer: hostBearer },
+    capabilities: ["spawn"],
     subscribe: [],
     allowSubscribe: [],
     allowPublish: [],
-  });
+  };
+  agent = new MeshAgent(hostedConfig);
   // Bounded: a bearer source that never yields must turn this scenario red, not hang the suite.
   const hostedStart = await Promise.race([
     agent.start().then(() => agent!.whenConnected()).then(() => "connected", (e: unknown) => `failed: ${(e as Error).message}`),
@@ -910,6 +914,40 @@ try {
   check("refusal indicates multiple candidate managers",
     ambiguousResult.stderr.includes("candidates") && ambiguousResult.stderr.includes("exactly one is required"), ambiguousResult.stderr);
 
+  const pins: (string | undefined)[] = [];
+  const managerBearer = async ({ managerInstanceId, signal }: { managerInstanceId?: string; signal?: AbortSignal }) => {
+    pins.push(managerInstanceId);
+    const res = await fetch(`http://127.0.0.1:${publicPort}/exchange`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ owner: OWNER_A, actor: AGENT_ACTOR, actorToken: ownerASecret.actorToken, view: "manager-caller", managerInstanceId }),
+      signal,
+    });
+    const result = await res.json() as { token?: string; error?: string };
+    if (!res.ok) throw new EpEnvelopeError("permission-denied", result.error ?? `HTTP ${res.status}`, undefined, "not-executed");
+    assert.ok(result.token);
+    return result.token;
+  };
+  const candidates = [ownerARemoteInstanceId, ownerARemoteInstanceId2].sort().join(", ");
+  const spawnTool = cotalToolSpecs(hostedConfig, "smoke").find((t: { name: string }) => t.name === "cotal_spawn");
+  agent = new MeshAgent(scenario1Config, cleanEnv);
+  await agent.start();
+  await agent.whenConnected();
+  const cliAmbiguity = await spawnTool.run(agent, scenario1Config, { name: "ambiguous_child" });
+  check("the subprocess-backed spawn tool preserves the candidate list and names its instance argument",
+    cliAmbiguity.isError === true && cliAmbiguity.text.includes(`(${candidates})`) && cliAmbiguity.text.includes("name one with the instance argument"), cliAmbiguity.text);
+  await agent.stop();
+  const hostedManagerConfig: AgentConfig = { ...hostedConfig, userAuth: { owner: OWNER_A, actor: AGENT_ACTOR, sentinelCreds: callout.sentinelCreds, bearer: hostBearer, managerBearer } };
+  agent = new MeshAgent(hostedManagerConfig);
+  await agent.start();
+  await agent.whenConnected();
+  const hostedAmbiguity = await spawnTool.run(agent, hostedManagerConfig, { name: "ambiguous_child" });
+  check("the host-backed spawn tool preserves the stock exchange's candidate list",
+    hostedAmbiguity.isError === true && hostedAmbiguity.text.includes(`(${candidates})`) && hostedAmbiguity.text.includes("name one with the instance argument")
+      && pins.length === 1 && pins[0] === undefined, hostedAmbiguity.text);
+  await agent.stop();
+  agent = undefined;
+
   const explicitSecondResult = await execBearer(bearerArgv(["--manager-call", "--manager-instance", ownerARemoteInstanceId2]));
   check("explicit selection of second manager succeeds", explicitSecondResult.code === 0, explicitSecondResult.stderr);
   const secondBearer = explicitSecondResult.stdout.trim();
@@ -980,6 +1018,11 @@ try {
     "allowPublish: [general]",
     "---",
     "Producer worker 2 persona prompt.",
+  ].join("\n"));
+
+  const hostedPersona = "hosted_worker";
+  writeFileSync(join(agentsDir, `${hostedPersona}.md`), [
+    "---", `name: ${hostedPersona}`, "role: worker", "agent: fixture", "---", "Hosted worker persona prompt.",
   ].join("\n"));
 
   realManager = new Manager({
@@ -1053,6 +1096,32 @@ try {
 
   await realAgent.stop();
   realAgent = undefined;
+  const managerInstanceId = (realManager as unknown as { managerInstanceId: string }).managerInstanceId;
+  agent = new MeshAgent(hostedConfig);
+  await agent.start();
+  await agent.whenConnected();
+  const refusedSpawn = await spawnTool.run(agent, hostedConfig, { name: hostedPersona, instance: managerInstanceId });
+  check("without the callback the same hosted spawn retains the no-manager-bearer refusal",
+    refusedSpawn.isError === true && refusedSpawn.text === `Couldn't spawn ${hostedPersona}: failed-precondition: spawn: this agent's bearer comes from its host, which issues no manager-call bearer, so manager operations are unavailable`, refusedSpawn.text);
+  await agent.stop();
+  agent = new MeshAgent(hostedManagerConfig);
+  await agent.start();
+  await agent.whenConnected();
+  const hostedManagerView = await endpointsTool.run(agent, hostedManagerConfig, { view: "manager", instance: managerInstanceId });
+  check("an opted-in hosted agent can list the separate manager credential's commands",
+    hostedManagerView.isError !== true && commandsIn(pageOf(hostedManagerView), "manager").includes("spawn"), hostedManagerView.text.slice(0, 300));
+  const previousChildren = childHandles.length;
+  const hostedSpawn = await spawnTool.run(agent, hostedManagerConfig, { name: hostedPersona, instance: managerInstanceId });
+  const hostedChild = childHandles[previousChildren];
+  check("an opted-in hosted agent spawns a persona on a real user-auth Manager",
+    hostedSpawn.isError !== true && hostedSpawn.text.startsWith(`Started ${hostedPersona}`) && hostedChild?.status() === "running", hostedSpawn.text);
+  const despawnTool = cotalToolSpecs(hostedManagerConfig, "smoke").find((t: { name: string }) => t.name === "cotal_despawn");
+  const hostedDespawn = await despawnTool.run(agent, hostedManagerConfig, { name: hostedPersona, instance: managerInstanceId, graceful: false });
+  for (let i = 0; hostedChild?.status() === "running" && i < 50; i++) await wait(100);
+  check("an opted-in hosted agent despawns its persona on the same Manager",
+    hostedDespawn.isError !== true && hostedDespawn.text.startsWith(`Stopping ${hostedPersona}`) && hostedChild?.status() === "exited" && pins.length >= 5 && pins.slice(1).every((pin) => pin === managerInstanceId), hostedDespawn.text);
+  await agent.stop();
+  agent = undefined;
   await realManager.stop();
   realManager = undefined;
   check("Real user-mode Manager and producer agent stopped cleanly", true);
@@ -1066,10 +1135,10 @@ try {
   }
 }
 
-const EXPECTED_CHECKS = 54;
+const EXPECTED_CHECKS = 60;
 check("all smoke checks passed", pass + fail === EXPECTED_CHECKS, { pass, fail, expected: EXPECTED_CHECKS });
 
-const ACTUAL_COUNT_GUARD = 55;
+const ACTUAL_COUNT_GUARD = 61;
 emitSentinel({ passed: pass, failed: fail, cells: pass + fail });
 console.log(`\n${fail === 0 ? "PASS" : "FAIL"} — ${pass} passed, ${fail} failed`);
 console.log("USER-MANAGER-TRANSPORT SMOKE COMPLETE");

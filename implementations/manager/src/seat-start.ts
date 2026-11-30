@@ -10,7 +10,7 @@ import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
 import { withTimeout } from "./manager-timeout.js";
 import { enrolledAcl } from "./remote-authority.js";
-import { MAX_AGENTS, supervisePolicy } from "./resume.js";
+import { checkSeatRecordLaunch, HeldSeatRecordError, MAX_AGENTS, reportHeldSeatRecord, supervisePolicy } from "./resume.js";
 import type { TeardownTarget } from "./retirement.js";
 import type { AgentHandle, Runtime } from "./runtime/index.js";
 import { watchConnectorHolder } from "./seat-custody.js";
@@ -230,7 +230,7 @@ export class SeatStart {
     // spawns could overshoot the ceiling or pick the same name.
     let occupancy = this.namesCapacity.occupancy(); // prunes expired cooling stamps; counts each name once
     if (occupancy.used >= MAX_AGENTS) return { ok: false, error: this.namesCapacity.capacityRefusal(occupancy) };
-    const recheck = this.parts.connectorInventory.refreshUnavailableConnectors(connector.name, true);
+    const recheck = this.parts.connectorInventory.refreshConnectors(connector.name, true);
     if (recheck) {
       await recheck;
       occupancy = this.namesCapacity.occupancy();
@@ -241,7 +241,7 @@ export class SeatStart {
     // fails here with a clear name, not obscurely at process spawn. No fallback. All synchronous, so
     // the reserve gate stays atomic. (The connector itself was resolved up top, before the capacity gate.)
     const harness = this.parts.harnessResolution.launchHarness(connector);
-    if ("refusal" in harness) return { ok: false, error: this.harnessUnavailableError(harness.refusal, opts.route ?? "inst") };
+    if ("refusal" in harness) return { ok: false, error: this.harnessUnavailableError(harness.refusal, opts.route) };
     // Resume is a connector capability: reject an unsupported resume HERE, before the reserve/mint, so
     // it can never provision creds + durables and then throw at buildLaunch (mint-then-orphan). Same
     // reject-before-side-effects window as the harness preflight above; buildLaunch stays the backstop.
@@ -578,6 +578,15 @@ export class SeatStart {
         } catch (e) {
           return { ok: false, error: rejectionText(e) };
         }
+      }
+      try {
+        checkSeatRecordLaunch(this.config.workspaceRoot, this.config.space, name);
+      } catch (error) {
+        if (!(error instanceof HeldSeatRecordError)) throw error;
+        reportHeldSeatRecord(this.state, error);
+        if (hardPinned) return { ok: false, code: "already-exists", error: error.message };
+        unavailable.add(name);
+        continue;
       }
       // In user mode the name is the principal's actor. A fresh nkey in static/open mode
       // cannot collide with an earlier transcript. Use the connector's own startup proof.
@@ -953,7 +962,7 @@ export class SeatStart {
         spec = connector.buildLaunch(launchOpts);
         if (carried) this.transcripts!.consume(opts.resumeClaim!, opts.resume!);
         spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...modelPolicyEnv(cotalConfig, role) };
-        handle = await this.seatCustody.spawnCustodied(runtime, name, spec, cwd, custody);
+        handle = await this.seatCustody.spawnCustodied(runtime, name, spec, cwd, custody, !this.userMode && !this.remoteAuthority);
       }
       if (onceTask && !handle.waitForExit)
         throw new Error(`once: runtime "${handle.kind}" cannot prove the seat's exit, which is what ends its task when the seat goes first`);
@@ -1161,10 +1170,8 @@ export class SeatStart {
           try {
             this.seatCustody.recordSeat(managed);
           } catch (error) {
-            const detail = `${managed.name} joined, but supervise cannot cover a manager restart for it: ${rejectionText(error)}`;
-            this.stopAndTrack(managed, "supervise-record-failed");
-            await hooks?.onOutcome?.({ kind: "failed", data: { error: detail } });
-            return { ok: false, error: detail };
+            if (error instanceof HeldSeatRecordError) reportHeldSeatRecord(this.state, error);
+            else return await this.failSuperviseRecord(managed, error, hooks);
           }
         }
       }
@@ -1226,5 +1233,12 @@ export class SeatStart {
         this.trackDeprovision(orphan, "(orphaned spawn)");
       }
     }
+  }
+
+  private async failSuperviseRecord(managed: ManagedAgent, error: unknown, hooks?: SpawnHooks): Promise<ControlReply> {
+    const detail = `${managed.name} joined, but supervise cannot cover a manager restart for it: ${rejectionText(error)}`;
+    this.stopAndTrack(managed, "supervise-record-failed");
+    await hooks?.onOutcome?.({ kind: "failed", data: { error: detail } });
+    return { ok: false, error: detail };
   }
 }
