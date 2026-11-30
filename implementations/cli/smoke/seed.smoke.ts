@@ -3,7 +3,7 @@
  * `XDG_CONFIG_HOME` dirs so the reconcile, its crash-safety spine, and the publish-path resolution are
  * retained as CI evidence (not just an ad-hoc script). Covers, per the review panel's blockers:
  *
- *  - first-run auto-seed of the seven first-party exts (six connectors + the web dashboard) + idempotent no-op + removability (removed stays removed)
+ *  - first-run auto-seed of six connectors + idempotent no-op + removability (removed stays removed)
  *  - crash cursor → auto fails loud → `--repair` re-installs the interrupted connector
  *  - a seed that fails reports its reason; the next boot says it failed, not that it was interrupted
  *  - a recorded third-party package whose directory is gone (never there, or pruned by npm) is
@@ -17,7 +17,7 @@
  *  - the binary invoked through a bin SYMLINK (how every global install runs) still resolves its
  *    generation and payloads
  *  - `cotal update` removes group write from a config folder an earlier seed left group-writable, and
- *    the web seed still refuses a group-writable folder above it
+ *    the seed still refuses a group-writable folder above it
  *
  * Requires the binary built (`pnpm --filter cotal-ai... build`); `pnpm smoke:seed` does that first.
  * Run: pnpm smoke:seed
@@ -164,7 +164,11 @@ try {
     const passed = unit.passed + result.results.reduce((sum, row) => sum + row.cells, 0);
     // The manifest-repair and store-cleanup permission cells run only for a non-root user.
     const permissionChecks = process.getuid && process.getuid() !== 0 ? 5 : 0;
-    const expected = (process.platform === "win32" ? 123 : process.platform === "linux" ? 200 : 194) + permissionChecks;
+    // The lane already counts both Unix retry checks. Main adds one provenance check
+    // and one additional five-check manifest-repair case on every platform.
+    const declaredRepairChecks = 7; // Three manifest rebuilds check both factory inode and receipt; one checks factory restoration.
+    const preservedCopyChecks = 5; // Three manifest rebuilds, malformed recovery, and a partially torn seed.
+    const expected = (process.platform === "win32" ? 128 : process.platform === "linux" ? 209 : 203) + permissionChecks + declaredRepairChecks + preservedCopyChecks;
     if (passed !== expected) throw new Error(`seed smoke: expected ${expected} checks, observed ${passed}`);
     console.log(`seed smoke: ${passed} passed, 0 failed`);
     emitSentinel({ passed, failed: 0 });

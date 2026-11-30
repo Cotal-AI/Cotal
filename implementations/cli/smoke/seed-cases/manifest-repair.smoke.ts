@@ -38,13 +38,18 @@ try {
     }
     const label = Buffer.isBuffer(damaged) ? "repair of invalid UTF-8" : args.join(" ");
     const claude = join(dirname(manifestPath(cfg)), "node_modules", "@cotal-ai", "connector-claude-code", "dist", "index.js");
+    const factory = join(dirname(claude), "factory.js");
     const held = openSync(claude, "r");
+    const heldFactory = openSync(factory, "r");
     try {
       const rep = cotal(cfg, args);
       check(`on-disk rebuild: ${label} exits 0 over a corrupt manifest`, rep.status === 0, rep.stderr);
       check(`on-disk rebuild: ${label} leaves the open connector entry in place`, fstatSync(held).ino === statSync(claude).ino, rep);
-    } finally { closeSync(held); }
+      check(`on-disk rebuild: ${label} leaves the open private factory in place`, fstatSync(heldFactory).ino === statSync(factory).ino, rep);
+    } finally { closeSync(heldFactory); closeSync(held); }
     check(`on-disk rebuild: ${label} rebuilds connectors still on disk, not reported removed`, listNames(cfg).length === 6);
+    const entries = JSON.parse(readFileSync(manifestPath(cfg), "utf8")).extensions;
+    check(`on-disk rebuild: ${label} restores six declared install identities`, entries.length === 6 && entries.every((entry: { installId?: string }) => typeof entry.installId === "string" && entry.installId.length > 0));
     const dir = dirname(manifestPath(cfg));
     const quarantined = readdirSync(dir).filter((name) => name.startsWith("extensions.json.corrupt."));
     check(`on-disk rebuild: ${label} preserves the corrupt manifest in quarantine`, quarantined.length === 1 && readFileSync(join(dir, quarantined[0]!)).equals(bytes));

@@ -3,7 +3,7 @@ import { readFileSync, existsSync, closeSync, ftruncateSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { openPrivateAppend, writeSecretFileAtomic } from "@cotal-ai/core";
-import { homeCotalDir, isDiskFull, isWaitingRestore, loadExtensionsManifest, logicalExecutionEntry, newerUpdate, readUpdateCheck, readUpdateRecovery, readUpdateSettings, recoveryDisposition, UPDATE_DAY_MS, UPDATE_HOUR_MS } from "@cotal-ai/workspace";
+import { BUILT_IN_PACKAGES, homeCotalDir, isDiskFull, isWaitingRestore, loadExtensionsManifest, logicalExecutionEntry, newerUpdate, readUpdateCheck, readUpdateRecovery, readUpdateSettings, recoveryDisposition, UPDATE_DAY_MS, UPDATE_HOUR_MS } from "@cotal-ai/workspace";
 import type { DaemonUpdateStatus } from "./protocol.js";
 import { checkInstalledRegistry } from "../update-registry.js";
 import { cleanWindowsUpdate, startWindowsUpdate } from "./update-windows.js";
@@ -13,7 +13,7 @@ import { observeAsyncWrite, observeWrite, type ObserveWrite } from "./write-obse
 
 function reconciliationPending(version: string): boolean {
   try {
-    return loadExtensionsManifest().extensions.some((entry) => entry.pkg.startsWith("@cotal-ai/") && entry.version !== version);
+    return loadExtensionsManifest().extensions.some((entry) => entry.pkg.startsWith("@cotal-ai/") && !Object.hasOwn(BUILT_IN_PACKAGES, entry.pkg) && entry.version !== version);
   } catch {
     return false;
   }

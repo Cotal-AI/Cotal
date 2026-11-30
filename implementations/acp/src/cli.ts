@@ -13,8 +13,6 @@ import { cotalAgent, type HiddenSessions, type ThreadLink, type ThreadLinks } fr
 import { openLiveMesh } from "@cotal-ai/workspace/owner-session";
 import { recordedManager, startManager } from "./manager-start.js";
 
-export const USAGE = "cotal acp [--space <name>] [--server <url>] | cotal acp --auth [--space <name>]";
-
 const version = (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
 
 /** Seat runs that `session/delete` hid, one lifecycle UID per line. Every read goes to the file,

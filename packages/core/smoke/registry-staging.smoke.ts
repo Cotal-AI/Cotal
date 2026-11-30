@@ -12,8 +12,12 @@
  * (ALS crosses module evaluation), invisible until commit, then resolvable.
  */
 import nodeAssert from "node:assert/strict";
+import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
-import { Registry, registry } from "../src/registry.js";
+import { commitPlugin, Registry, registry, stagePlugin, type PluginHost } from "../src/registry.js";
 const counted = countedAssert(nodeAssert);
 const assert: typeof nodeAssert = counted.assert;
 const cells = counted.cells;
@@ -111,6 +115,116 @@ const cells = counted.cells;
   registry.commitStaged(staged);
   assert.equal(registry.resolve("connector", "fixture-import").name, "fixture-import");
 }
+
+{
+  const r = new Registry();
+  const extension = { kind: "command", name: "example", aliases: ["short"] };
+  let captured!: PluginHost;
+  const staged = await stagePlugin(r, (host) => {
+    captured = host;
+    host.register(extension);
+  });
+  assert.deepEqual(Object.keys(captured).sort(), ["contract", "register"]);
+  assert.equal(captured.contract, 1);
+  assert.equal(r.has("command", "short"), false);
+  assert.throws(() => captured.register(extension), /registration is closed/);
+  const scope = commitPlugin(r, staged);
+  assert.equal(r.resolve("command", "short"), extension);
+  assert.equal(r.unregister("command", "example"), true);
+  const replacement = { ...extension };
+  r.register(replacement);
+  scope.dispose();
+  scope.dispose();
+  assert.equal(r.resolve("command", "short"), replacement);
+
+  const removable = { kind: "command", name: "removable", aliases: ["remove-me"] };
+  const disposable = commitPlugin(r, await stagePlugin(r, (host) => host.register(removable)));
+  disposable.dispose();
+  assert.equal(r.has("command", "removable"), false);
+  assert.equal(r.has("command", "remove-me"), false);
+}
+
+{
+  const r = new Registry();
+  const root = { kind: "command", name: "root-word" };
+  const plugin = { kind: "command", name: "plugin-word", aliases: [root.name] };
+  const unrelated = { kind: "command", name: "unrelated" };
+  r.provide({ provides: [root], load: async () => r.register(root) });
+  const staged = await stagePlugin(r, (host) => host.register(unrelated, plugin));
+  assert.throws(() => commitPlugin(r, staged), /already registered: command:root-word/);
+  assert.equal(r.has("command", "unrelated"), false);
+  assert.equal(r.has("command", "plugin-word"), false);
+  assert.equal(await r.load("command", "root-word"), root);
+}
+
+{
+  const r = new Registry();
+  const extension = { kind: "command", name: "discarded" };
+  await assert.rejects(stagePlugin(r, (host) => {
+    host.register(extension);
+    throw new Error("factory failed");
+  }), /factory failed/);
+  assert.equal(r.has("command", "discarded"), false);
+  await assert.rejects(stagePlugin(r, async (host) => {
+    host.register(extension);
+    await Promise.resolve();
+    host.register({ kind: "command", name: "late" });
+  }), /factory must be synchronous/);
+  assert.equal(r.has("command", "discarded"), false);
+  assert.equal(r.has("command", "late"), false);
+}
+
+async function checkCoreErrorCopies(): Promise<void> {
+  const root = fileURLToPath(new URL("../", import.meta.url));
+  const clone = mkdtempSync(join(tmpdir(), "cotal-core-copy-"));
+  try {
+    cpSync(join(root, "dist"), join(clone, "dist"), { recursive: true });
+    writeFileSync(join(clone, "package.json"), '{"type":"module"}');
+    symlinkSync(join(root, "node_modules"), join(clone, "node_modules"), "junction");
+    type Surface = Record<string, unknown>;
+    const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { exports: Record<string, { import?: string } | string> };
+    const left = pathToFileURL(root);
+    const right = pathToFileURL(`${clone}/`);
+    const seen = new Set<Function>();
+    const entries = Object.values(pkg.exports).flatMap((entry) => {
+      const filename = typeof entry === "string" ? entry : entry.import;
+      return filename?.endsWith(".js") ? [filename] : [];
+    });
+    // The dial module also exports a typed error to other core modules.
+    entries.push("./dist/endpoint-dial.js");
+    for (const entry of entries) {
+      const a: Surface = await import(new URL(entry, left).href);
+      const b: Surface = await import(new URL(entry, right).href);
+      for (const [name, ctor] of Object.entries(a)) {
+        if (typeof ctor !== "function" || !ctor.prototype || !(ctor.prototype instanceof Error) || seen.has(ctor)) continue;
+        seen.add(ctor);
+        const other = b[name];
+        assert.ok(typeof other === "function" && other !== ctor, `${name}: copies must load distinct constructors`);
+        assert.equal(Object.create(other.prototype) instanceof ctor, true, `${name}: host must recognize the plugin error`);
+        assert.equal(Object.create(ctor.prototype) instanceof other, true, `${name}: plugin must recognize the host error`);
+        assert.equal(new Error() instanceof ctor, false, `${name}: plain errors must remain distinct`);
+      }
+    }
+    assert.ok(seen.size >= 45, `expected at least 45 exported core errors, found ${seen.size}`);
+
+    type Core = typeof import("../src/index.js");
+    const a: Core = await import(new URL("./dist/index.js", left).href);
+    const b: Core = await import(new URL("./dist/index.js", right).href);
+    class HostOnlySubclass extends a.EpEnvelopeError {}
+    const remoteChild = new b.ContractStoreCorruptError("corrupt");
+    assert.ok(remoteChild instanceof a.ContractStoreCorruptError);
+    assert.ok(remoteChild instanceof a.EpEnvelopeError);
+    assert.ok(remoteChild instanceof Error);
+    assert.equal(remoteChild instanceof a.RunAdmissionDenied, false);
+    assert.equal(remoteChild instanceof HostOnlySubclass, false);
+    assert.ok(new HostOnlySubclass("internal", "host-only") instanceof HostOnlySubclass);
+    assert.equal(new b.EpEnvelopeError("internal", "plain envelope") instanceof a.ContractStoreCorruptError, false);
+  } finally {
+    rmSync(clone, { recursive: true, force: true });
+  }
+}
+
+await checkCoreErrorCopies();
 
 console.log("registry-staging.smoke: all assertions passed");
 emitSentinel({ passed: cells(), failed: 0 });

@@ -21,12 +21,13 @@
  * Run: pnpm smoke:operation-space
  */
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { agentFilePath } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { recordMesh } from "@cotal-ai/workspace";
+import { readPluginDeclaration, recordMesh, type InstalledExtension } from "@cotal-ai/workspace";
 import { execWords } from "../src/lib/exec-words.js";
 import { installNoVariantConnector, NO_VARIANT_HARNESS } from "./_no-variant-connector.js";
 
@@ -512,11 +513,12 @@ if (process.getuid && process.getuid() !== 0) {
 }
 const prefix = join(env.XDG_CONFIG_HOME, "cotal", "extensions");
 mkdirSync(join(prefix, "node_modules", "@cotal-ai"), { recursive: true });
-const previewExtensions = ["connector-claude-code", "connector-opencode"].map((pkg) => {
+const previewExtensions = ["connector-claude-code", "connector-opencode"].map((pkg): InstalledExtension => {
   const source = join(import.meta.dirname, "..", "..", "..", "extensions", pkg);
   symlinkSync(source, join(prefix, "node_modules", "@cotal-ai", pkg), "dir");
-  const name = pkg === "connector-claude-code" ? "claude" : pkg.slice("connector-".length);
-  return { pkg: `@cotal-ai/${pkg}`, version: JSON.parse(readFileSync(join(source, "package.json"), "utf8")).version, commands: [], provides: [{ kind: "connector", name }], connectors: [{ name, requires: [name], eventPlane: true, setup: null }] };
+  const { version, cotal } = JSON.parse(readFileSync(join(source, "package.json"), "utf8")) as { version: string; cotal: unknown };
+  const { provides, commands, connectors, localProcesses, servicePresets } = readPluginDeclaration(cotal);
+  return { pkg: `@cotal-ai/${pkg}`, version, installId: randomUUID(), provides, commands, connectors, localProcesses, servicePresets };
 });
 writeFileSync(join(prefix, "extensions.json"), JSON.stringify({ extensions: [...previewExtensions, installNoVariantConnector(prefix)] }));
 if (process.platform !== "win32") {

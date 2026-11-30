@@ -499,6 +499,7 @@ async function readMachine(selected: Selected, gaps: Gaps, hints: string[]): Pro
   } catch (e) {
     installedError = (e as Error).message;
     gaps.add("WEB_UNREADABLE", `the web extension's record could not be read: ${installedError}`);
+    if (isCommandFailure(e) && e.remedy) hints.push(e.remedy);
   }
   let url: string | null = null;
   let urlError: string | null = null;

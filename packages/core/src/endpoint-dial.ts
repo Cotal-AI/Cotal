@@ -17,6 +17,7 @@ import { type KV } from "@nats-io/kv";
 import { nativeCredsAuthenticator } from "./creds-authenticator.js";
 import { renewalDeadlineMs } from "./renewal.js";
 import { inspectCredHealth } from "./provision.js";
+import { brandCoreError } from "./error-brand.js";
 
 export const DEFAULT_SERVER = "nats://127.0.0.1:4222";
 
@@ -101,7 +102,9 @@ export function bearerRenewalDeadlineMs(bearer: string, adoptedAtMs: number): nu
 
 /** A refusal already surfaced once for this outage. The rebuild loop retries it without a notice,
  *  so an endpoint that cannot renew shows one status line rather than one per attempt. */
-export class RepeatedRefusal extends Error {}
+export class RepeatedRefusal extends Error {
+  static { brandCoreError(this, "RepeatedRefusal"); }
+}
 
 /** Decode the owner+actor PRINCIPAL from a user bearer WITHOUT verifying it — the client trusts its own
  *  bearer only to build its subjects; the broker's minted grant (from the callout, which DOES verify the

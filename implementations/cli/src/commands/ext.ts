@@ -1,8 +1,8 @@
 import { spawn } from "node:child_process";
 import { closeSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve, relative, sep } from "node:path";
-import { registry, type Command, type Connector, type Extension, type FlagSpec, type FlagValues, type ParsedArgs } from "@cotal-ai/core";
-import { CommandFailure, RESERVED_CONNECTOR_NAMES, beginExtensionNpmMutation, bindExtensionPeers, cacheExtensionServiceMetadata, cacheServicePreset, cacheCommand, cacheConnector, cacheExtension, cacheLocalProcess, cmdSpawnSpec, extensionLocalProcesses, extensionPackageDir, extensionProvides, extensionsDir, extensionsManifestPath, importExtensionEntry, installedExtensionPackage, loadExtensionsManifest, loadMeshes, localProcessPath, parsePid, probeLiveness, providedWords, jsonFlag, plainFlag, presentationOf, provenance, saveExtensionsManifest, seededCommandsMismatch, writeResult, type InstalledExtension, type InstalledExtensionPackage, type LocalProcess, type LocalProcessContext, type Presentation, type Report, type ServicePreset } from "@cotal-ai/workspace";
+import type { FlagSpec, FlagValues, ParsedArgs } from "@cotal-ai/core";
+import { CommandFailure, beginExtensionNpmMutation, cmdSpawnSpec, extensionLocalProcesses, extensionPackageDir, extensionProvides, extensionsDir, extensionsManifestPath, installedExtensionPackage, loadExtensionsManifest, loadMeshes, localProcessPath, parsePid, probeLiveness, jsonFlag, plainFlag, presentationOf, provenance, saveExtensionsManifest, writeResult, type InstalledExtension, type LocalProcess, type LocalProcessContext, type Presentation, type Report } from "@cotal-ai/workspace";
 import { c } from "../ui.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { assertExtensionServiceInstancesStopped } from "../lib/service-instances.js";
@@ -11,15 +11,20 @@ import { resolveSpace } from "../lib/status.js";
 import { claimExtensionMutation, extensionUpdatePassOwnedBy } from "../lib/ext-mutation.js";
 import { withInstallUmask } from "../lib/install-umask.js";
 import { npmInvocation, npmLifecycleEnvironment } from "../lib/npm-invocation.js";
-import { assertExtensionCorePeer } from "../lib/extension-core-peer.js";
 import { runSeed } from "../seed/reconcile.js";
 import { assertStageVerifier, stageExtensions } from "../lib/extension-stage.js";
 import { connectorConfigDir, extensionReinstallAdvice, isExtensionPathSpec as isPathSpec, resolveExtensionEntry } from "@cotal-ai/workspace";
-import { codeSpan, CorruptExtensionPackageError, CorruptExtensionsManifestError, ExtensionLoadError, inspectLock, extensionNpmMutationPath, oneLine, windowsShellWord, type OutputWarning } from "@cotal-ai/workspace";
+import { codeSpan, CorruptExtensionPackageError, CorruptExtensionsManifestError, inspectLock, extensionNpmMutationPath, oneLine, windowsShellWord, type OutputWarning } from "@cotal-ai/workspace";
 import { displayCmd, selfArgv } from "../lib/self-exec.js";
 import { spawnSync } from "node:child_process";
 import { isAuthenticSeedChild, markSeedChildLive, clearChildMarker } from "../seed/lock.js";
 import { cliVersion, seedStoreDir } from "../seed/paths.js";
+import { generateExtensionManifest } from "../lib/extension-manifest-command.js";
+import { declaredExtensionEntry, readExtensionDeclaration } from "../lib/extension-install-declaration.js";
+import { BUILT_IN_PACKAGES, bindExtensionPeers, checkPluginCore, commandFailureReport, isCommandFailure, renderReport, type InstalledExtensionPackage } from "@cotal-ai/workspace";
+import { builtInExtension, builtInWebAdd } from "../lib/built-in-extension.js";
+import { assertLegacyExtensionCorePeer } from "../lib/extension-core-peer.js";
+import { assertLegacyExtensionDependencies, legacyExtensionEntry } from "../lib/extension-install-legacy.js";
 import { localDiagnostic } from "../telemetry.js";
 
 export const extFlags = [
@@ -32,7 +37,7 @@ export const extFlags = [
 
 const usage = (message: string): CommandFailure => new CommandFailure("refused", "USAGE_INVALID", message);
 const REGISTRY_SPEC = /^(@[^/@]+\/[^/@]+|[^/@]+)(@.*)?$/;
-const EXT_USAGE = "usage: cotal ext [list] [--json|--plain] | ext add <npm-package> | ext remove <name> | ext root | ext seed [--repair|--reset|--force]";
+const EXT_USAGE = "usage: cotal ext [list] [--json|--plain] | ext add <npm-package> | ext remove <name> | ext root | ext seed [--repair|--reset|--force] | ext manifest [<dir>]";
 
 /** Parent binding for update's internal isolated re-add. Ordinary `ext add` never reads it. */
 export const EXT_UPDATE_PARENT_ENV = "COTAL_EXT_UPDATE_PARENT";
@@ -40,7 +45,7 @@ export const EXT_UPDATE_PARENT_ENV = "COTAL_EXT_UPDATE_PARENT";
 export { isPathSpec };
 
 /** A first-party package named without a version installs this cotal's own version, as setup and
- *  `update` install it: the official packages release in lockstep with the core they link to, so the
+ *  `update` install it: the official packages release in lockstep with their bundled core, so the
  *  registry's newest may be a release this binary does not match. A version or tag given is kept. */
 function atThisVersion(spec: string): string {
   return /^@cotal-ai\/[^/@]+$/.test(spec) ? `${spec}@${cliVersion()}` : spec;
@@ -58,7 +63,8 @@ export function validateExtArguments(args: ParsedArgs): void {
     throw usage("cotal ext seed takes only one of --repair, --reset, or --force");
   }
   // `ext root` stays a raw path for `$(cotal ext root)`.
-  if (sub !== undefined && (sub !== "list" || args.positionals.length !== 1) && (v.json || v.plain)) {
+  if (sub !== undefined && (sub !== "list" || args.positionals.length !== 1) && (v.json || v.plain) &&
+      !(sub === "add" && args.positionals.length === 2 && v.json && builtInWebAdd(operand))) {
     throw usage(sub === "root" ? "ext root prints its path raw and has no --json or --plain" : `ext ${sub}: --json and --plain are taken by the listing only`);
   }
   if ((sub === "add" || sub === "remove") && (args.positionals.length !== 2 || !operand)) throw usage(EXT_USAGE);
@@ -69,24 +75,10 @@ export function validateExtArguments(args: ParsedArgs): void {
     throw usage(`invalid extension package name "${oneLine(operand)}". Give the package name as shown by \`cotal ext list\``);
   }
   if (sub === "seed" && args.positionals.length !== 1) throw usage("cotal ext seed takes no operands");
+  if (sub === "manifest" && args.positionals.length > 2) throw usage("cotal ext manifest takes at most one directory");
 }
 
-/**
- * `cotal ext` — operator-installed extensions. `add` installs an npm package into the
- * cotal-owned prefix (never the user's project), imports it ONCE so it self-registers into the
- * live `Registry`, verifies the registration actually landed, and caches every contributed key
- * plus command display metadata. From then on, help and <TAB> read the cache (no import), and
- * dispatch/provider resolution imports the package lazily with live objects.
- *
- * Add-time guarantees (design-review conditions — each converts a silent failure into a loud one):
- *  - shared `@cotal-ai/*` packages must be PEER dependencies of the extension; each is linked to
- *    the running binary's copy (core is mandatory — otherwise the extension registers into ITS
- *    OWN module's registry singleton and the binary never sees the commands; others, e.g.
- *    `@cotal-ai/workspace`, would silently drift from the binary's).
- *  - after import, the expected commands must have appeared in OUR registry, else the add fails.
- *  - a contributed name colliding with an existing command fails the add (builtins win).
- */
-
+/** Install and list metadata in the Cotal prefix. Only dispatch loads a plugin factory. */
 export async function ext(args: ParsedArgs): Promise<void> {
   validateExtArguments(args);
   const [sub, ...rest] = args.positionals;
@@ -95,6 +87,19 @@ export async function ext(args: ParsedArgs): Promise<void> {
   // and these extensions never appear in `npm list -g` (they live in a cotal-owned prefix, not npm's
   // global tree), so erroring here left the honest answer undiscoverable.
   if (sub === undefined || (sub === "list" && !rest.length)) return list(presentationOf(v));
+  const web = sub === "add" ? builtInWebAdd(rest[0]) : undefined;
+  if (web) {
+    const message = `${web} is built into this CLI.`;
+    if (!v.json) { console.log(message); return; }
+    return writeResult("json", {
+      command: "ext add", target: null, result: { kind: "built-in-extension", pkg: web, message }, noOp: true,
+    }, (result) => ({ sections: [{ blocks: [{ kind: "lines", lines: [result.message] }] }] }));
+  }
+  const builtin = sub === "add" || sub === "remove" ? builtInExtension(rest[0]) : undefined;
+  if (builtin) {
+    console.log(`${builtin} is built into this CLI.`);
+    return;
+  }
   if (sub === "add") return addExtension(atThisVersion(rest[0]!)).catch(exitOnInterruptedAdd);
   if (sub === "__update-add" && rest[0] && rest[1]) {
     if (Number(process.env[EXT_UPDATE_PARENT_ENV]) !== process.ppid)
@@ -106,11 +111,12 @@ export async function ext(args: ParsedArgs): Promise<void> {
   if (sub === "__stage-verify" && rest.length === 6) {
     const [pkg, spec, ownerConfig, nonce, parent, source] = rest as [string, string, string, string, string, string];
     assertStageVerifier(Number(parent), ownerConfig, nonce);
-    const lines = await verifyCandidate(pkg, spec, extensionsDir(), loadExtensionsManifest().extensions, source === "seeded", false, console.error);
+    const lines = await verifyCandidate(pkg, spec, extensionsDir(), loadExtensionsManifest().extensions, source === "seeded");
     for (const line of lines) console.log(line);
     return;
   }
   if (sub === "remove") return remove(rest[0]!);
+  if (sub === "manifest") return generateExtensionManifest(rest[0]);
   // `cotal ext root` prints just the prefix path — a one-line scripting primitive (cf. `npm root -g`,
   // `brew --prefix`) so tooling can locate the store without parsing the human inventory.
   if (sub === "root" && !rest.length) {
@@ -119,17 +125,31 @@ export async function ext(args: ParsedArgs): Promise<void> {
   }
   if (sub === "seed") {
     const { repair, reset, force } = args.values as { repair?: boolean; reset?: boolean; force?: boolean };
-    return runSeed({ repair, reset, force }, false, process.connected === true && process.env.COTAL_SKIP_CONNECTOR_SEED === "1");
+    try { return await runSeed({ repair, reset, force }, false, process.connected === true && process.env.COTAL_SKIP_CONNECTOR_SEED === "1"); }
+    catch (error) {
+      if (!isCommandFailure(error) || error.code !== "PERMISSION_DENIED") throw error;
+      // Seed's text maintenance surface keeps exit 1 while showing the permission remedy.
+      const report = renderReport(commandFailureReport(error), "rich", process.stderr);
+      process.stderr.write(`${report.replace(/^Next$/m, "  Next")}\n`);
+      process.exitCode = 1;
+      return;
+    }
   }
   throw usage(EXT_USAGE);
 }
 
-async function npm(args: string[], prefix: string, seeding = false): Promise<{ status: number | null; output: string; scrub?: (text: string) => string }> {
+interface ExtensionNpmResult { status: number | null; output: string; scrub?: (text: string) => string }
+
+export async function runExtensionNpm(args: string[], prefix: string, seeding = false): Promise<{ status: number | null; output: string }> {
+  const { status, output, scrub } = await npm(args, prefix, seeding);
+  return { status, output: scrub?.(output) ?? output };
+}
+
+async function npm(args: string[], prefix: string, seeding = false): Promise<ExtensionNpmResult> {
   // On Windows `npm` is `npm.cmd`; Node refuses to spawn a `.cmd` without a shell (CVE-2024-27980),
   // and a naive shell re-parses cmd metachars, so run it through cmd.exe with a byte-for-byte command
   // line (shared with the manager's PtyRuntime launch).
-  // Use the same peer policy for installs and removals, including failed-add cleanup. Cotal links
-  // its shared peers to the running binary's copies after npm changes the prefix.
+  // Ignore npm peer installation. Only legacy extensions get shared host peer links after mutation.
   // The prefix verifier requires a current package-lock.json and every host-compatible dependency,
   // including native optional packages. CLI flags win over ambient package-lock=false or omit=optional,
   // also when npm removes a sibling.
@@ -142,11 +162,14 @@ async function npm(args: string[], prefix: string, seeding = false): Promise<{ s
       throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "npm is not on PATH; the extension install did not start", {
         remedy: "make npm available on PATH, check that `npm --version` works, then retry the original extension install",
       });
-    return await runExtensionNpm(npm, prefix, seeding);
+    // Rebuild runs the legacy hooks separately. Direct Node launches need the same
+    // temporary `node` on PATH that a script-enabled install would have received.
+    const rebuildViaNode = process.platform !== "win32" && args[0] === "rebuild" && npm.args[0] !== "rebuild";
+    return await spawnExtensionNpm(rebuildViaNode ? { ...npm, lifecycleNode: true } : npm, prefix, seeding);
   } finally { npm.config?.dispose(); }
 }
 
-async function runExtensionNpm(npm: ReturnType<typeof npmInvocation>, prefix: string, seeding: boolean): Promise<ExtensionNpmResult> {
+async function spawnExtensionNpm(npm: ReturnType<typeof npmInvocation>, prefix: string, seeding: boolean): Promise<ExtensionNpmResult> {
   const { file, args: spawnArgs, windowsVerbatimArguments } = cmdSpawnSpec(npm.file, npm.args, npm.env);
   const seedGroup = seeding && process.platform === "linux";
   const mutation = beginExtensionNpmMutation(undefined, seedGroup);
@@ -205,30 +228,67 @@ async function runExtensionNpm(npm: ReturnType<typeof npmInvocation>, prefix: st
     return { status: null, output: `spawn error: ${message}`, scrub: npm.config?.scrub };
   } finally {
     stopForwarding();
-    if (!published && !preservePending) mutation.clear();
-    lifecycle?.dispose();
+    try {
+      if (!published && !preservePending) mutation.clear();
+    } finally { lifecycle?.dispose(); }
   }
 }
 
-interface ExtensionNpmResult { status: number | null; output: string; scrub?: (text: string) => string }
-
-/** Rebuild each installed package's private links after npm mutates the shared prefix: every
- * `recorded` package's and, with `candidate`, the operation's own. Keeping the links inside the
- * owning package prevents a later sibling add/remove from pruning its peers. A recorded package whose
- * directory is gone has no links to keep. `note` reports it with the command that reinstalls it and
- * the one that drops its entry, and the entry stays in the manifest. The reinstall command names a
- * third-party package's spec as a placeholder, because a recorded spec can be a URL that carries a
- * credential. */
-function linkExtensionPeers(recorded: readonly InstalledExtension[], operationPkg: string, note: (line: string) => void, candidate = false, operationMetadata?: InstalledExtensionPackage): void {
-  const onAbsent = (owner: string): void => {
-    // Only a recorded package is skipped: the binder never skips the operation's own.
-    const entry = recorded.find((e) => e.pkg === owner)!;
-    const reinstall = entry.source === "seeded" ? "cotal ext seed --repair" : "cotal ext add <original-spec>";
-    note(c.yellow(`! ${owner} is in the extensions manifest but not installed at ${extensionPackageDir(owner)}, so its shared peers were not linked`) +
-      c.dim(` - \`${reinstall}\` reinstalls it, or \`cotal ext remove ${shellWord(owner)}\` drops the entry`));
+async function rebuildLegacyCandidate(pkg: string, metadata: InstalledExtensionPackage, prefix: string, extra: string[], seeding = false, ownerConfig: string | null = process.env.XDG_CONFIG_HOME ?? null): Promise<void> {
+  if (metadata.cotal !== undefined) return;
+  if (Object.hasOwn(BUILT_IN_PACKAGES, pkg)) fail(pkg, "is built into this CLI.");
+  assertLegacyExtensionDependencies(pkg, metadata);
+  const physicalPrefix = realpathSync(prefix);
+  const candidate = join(physicalPrefix, "node_modules", pkg);
+  if (!lstatSync(candidate).isDirectory() || realpathSync(candidate) !== candidate)
+    fail(pkg, "must be installed as a copy before running its npm lifecycle");
+  relinkExtensionPeers([], pkg, metadata);
+  // npm's absolute directory selector matches one installed node. Name/range selectors can
+  // also match nested copies. Leave npm's configured ignore-scripts policy in effect.
+  const verificationConfig = process.env.XDG_CONFIG_HOME;
+  const setConfig = (config: string | undefined): void => {
+    if (config === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = config;
   };
-  const owners = [...recorded.map((entry) => entry.pkg), ...(candidate ? [operationPkg] : [])];
-  for (const link of bindExtensionPeers(owners, operationPkg, { force: true, onAbsent, operationMetadata }))
+  setConfig(ownerConfig ?? undefined);
+  const result = await npm(["rebuild", candidate, "--no-audit", "--no-fund", ...extra], physicalPrefix, seeding)
+    .finally(() => setConfig(verificationConfig));
+  if (result.status !== 0) fail(pkg, `npm rebuild failed: ${npmInstallFailure(result.output, result.scrub)}`);
+  const rebuilt = readStagedPackage(pkg);
+  if (!rebuilt || rebuilt.version !== metadata.version || rebuilt.cotal !== undefined)
+    fail(pkg, "npm rebuild changed its installed package version or extension contract");
+}
+
+/** Keep malformed staged metadata and its raw npm path out of telemetry. */
+function readStagedPackage(pkg: string): InstalledExtensionPackage | undefined {
+  try { return installedExtensionPackage(pkg); }
+  catch (error) {
+    if (!(error instanceof CorruptExtensionPackageError)) throw error;
+    throw localDiagnostic(new CommandFailure("refused", "SCHEMA_INVALID",
+      `npm installed an invalid package.json for ${oneLine(pkg)}. No change to installed extensions was applied.`, {
+        target: { package: pkg }, cause: error,
+        remedy: "check the source package's package.json and install scripts, then retry with a corrected package or an intact release",
+      }));
+  }
+}
+
+/** Report retained manifest entries whose packages npm did not install. */
+function warnAbsentExtensions(recorded: readonly InstalledExtension[], checkedPrefix: string, livePrefix: string, note: (line: string) => void): void {
+  for (const entry of recorded) {
+    const owner = entry.pkg;
+    if (Object.hasOwn(BUILT_IN_PACKAGES, owner) || lstatSync(join(checkedPrefix, "node_modules", owner), { throwIfNoEntry: false })) continue;
+    const reinstall = entry.source === "seeded" ? "cotal ext seed --repair" : "cotal ext add <original-spec>";
+    const suffix = entry.installId ? "" : ", so its shared peers were not linked";
+    note(c.yellow(`! ${owner} is in the extensions manifest but not installed at ${join(livePrefix, "node_modules", owner)}${suffix}`) +
+      c.dim(` - \`${reinstall}\` reinstalls it, or \`cotal ext remove ${shellWord(owner)}\` drops the entry`));
+  }
+}
+
+function relinkExtensionPeers(recorded: readonly InstalledExtension[], operationPkg: string, metadata?: InstalledExtensionPackage): void {
+  const owners = recorded.filter(({ pkg, installId }) => !installId && !Object.hasOwn(BUILT_IN_PACKAGES, pkg) &&
+    lstatSync(extensionPackageDir(pkg), { throwIfNoEntry: false }) !== undefined).map(({ pkg }) => pkg);
+  if (metadata) owners.push(operationPkg);
+  for (const link of bindExtensionPeers(owners, operationPkg, { force: true, operationMetadata: metadata }))
     provenance.wrote(`${link.peer} link (${link.owner} → this CLI's copy)`, link.destination);
 }
 
@@ -273,7 +333,7 @@ export async function addExtension(spec: string, expectedPkg?: string, borrowMut
       const selector = resolved.slice(pkg.length + 1);
       const officialRelease = !isPath && pkg.startsWith("@cotal-ai/") && /^[a-z0-9._~^*<>=|+ -]*$/i.test(selector)
         && !/\.(?:tgz|tar(?:\.gz)?)$/i.test(selector);
-      await installExtensionSet([{ pkg, spec: resolved }], announce, { checkCorePeer: expectedPkg === undefined && !officialRelease, ...(isPath ? { localOperand: spec } : {}) });
+      await installExtensionSet([{ pkg, spec: resolved }], announce, { checkCoreVersion: expectedPkg === undefined && !officialRelease, ...(isPath ? { localOperand: spec } : {}) });
     }
   } finally {
     if (seeding) clearChildMarker();
@@ -299,14 +359,14 @@ function dropForeignLockEntries(lock: { packages?: Record<string, { extraneous?:
 export async function installExtensionSet(
   requests: readonly ExtensionInstallRequest[],
   announce: (line: string) => void = console.error,
-  opts?: { isolate?: boolean; localOperand?: string; offline?: true; checkCorePeer?: boolean },
+  opts?: { isolate?: boolean; localOperand?: string; offline?: true; checkCoreVersion?: boolean },
 ): Promise<void> {
   if (!requests.length) return;
   const ownerConfig = connectorConfigDir();
   const owner = inspectLock(join(ownerConfig, ".extensions.lock"));
   if (owner.state !== "active" || owner.owner.pid !== process.pid) throw new Error("extension set requires its caller's prefix writer lock");
-  const stage = stageExtensions();
   const manifestBefore = loadExtensionsManifest();
+  const stage = stageExtensions();
   const closing: string[] = [];
   const originalConfig = process.env.XDG_CONFIG_HOME;
   let interrupted = false;
@@ -351,34 +411,34 @@ export async function installExtensionSet(
     const specs = requests.map(({ spec }) => isPathSpec(spec) ? realpathSync(spec) : spec);
     // npm's own update notifier can query the registry even in offline mode.
     const cacheOnly = opts?.offline ? ["--offline", "--update-notifier=false"] : [];
-    const result = await npm(["install", "--save", "--no-audit", "--no-fund", "--install-links", ...cacheOnly, ...specs], npmPrefix);
-    if (existsSync(mutationPath)) stage.retain();
+    const result = await npm(["install", "--save", "--no-audit", "--no-fund", "--install-links", "--ignore-scripts", ...cacheOnly, ...specs], npmPrefix)
+      .finally(() => { if (existsSync(mutationPath)) stage.retain(); });
     if (interrupted) throw new ExtensionAddInterrupted(requests[0]!.pkg);
     if (result.status !== 0) {
       const localFailure = opts?.localOperand === undefined ? undefined : localTarballFailure(result.output, npmPrefix, requests[0]!, opts.localOperand);
-      throw new Error(localFailure ?? `extension set npm install failed: ${npmInstallFailure(result.output, result.scrub)}`);
+      if (localFailure !== undefined) throw new Error(result.scrub?.(localFailure) ?? localFailure);
+      throw new Error(`extension set npm install failed: ${npmInstallFailure(result.output, result.scrub)}`);
     }
     process.env.XDG_CONFIG_HOME = stage.config;
     for (const request of requests) {
-      let meta: InstalledExtensionPackage | undefined;
-      try { meta = installedExtensionPackage(request.pkg); }
-      catch (error) {
-        if (!(error instanceof CorruptExtensionPackageError)) throw error;
-        throw localDiagnostic(new CommandFailure("refused", "SCHEMA_INVALID",
-          `npm installed an invalid package.json for ${oneLine(request.pkg)}. No change to installed extensions was applied.`, {
-            target: { package: request.pkg }, cause: error,
-            remedy: "check the source package's package.json and install scripts, then retry with a corrected package or an intact release",
-          }));
-      }
+      const meta = readStagedPackage(request.pkg);
       if (!meta) throw localDiagnostic(new CommandFailure("failed", "OPERATION_FAILED",
         `npm completed without installing ${oneLine(request.pkg)} in the managed extensions folder. No change to installed extensions was applied.`, {
           target: { package: request.pkg },
           remedy: "check npm's `package-lock-only` and `dry-run` settings. Configure npm to install package files rather than only write a lockfile or report a dry run, then retry the original command",
         }));
       if (request.version !== undefined && meta.version !== request.version) throw new Error(`extension set installed an unexpected version of ${request.pkg}`);
-      if (opts?.checkCorePeer) assertExtensionCorePeer(request.pkg, meta.peerDependencies?.["@cotal-ai/core"]);
       const dir = extensionPackageDir(request.pkg);
-      const entry = resolveExtensionEntry(dir, meta);
+      if (opts?.checkCoreVersion) {
+        if (meta.cotal === undefined) assertLegacyExtensionCorePeer(request.pkg, meta);
+        else checkPluginCore(request.pkg, meta, readExtensionDeclaration(request.pkg, meta.cotal), resolveExtensionEntry(dir, meta, "factory"));
+      }
+      await rebuildLegacyCandidate(request.pkg, meta, npmPrefix, cacheOnly, false, originalConfig ?? null).finally(() => {
+        if (existsSync(mutationPath)) stage.retain();
+      });
+      if (interrupted) throw new ExtensionAddInterrupted(request.pkg);
+      const installed = installedExtensionPackage(request.pkg) ?? meta;
+      const entry = resolveExtensionEntry(dir, installed, installed.cotal === undefined ? "public" : "factory");
       if (!existsSync(entry)) {
         const path = codeSpan(`./${oneLine(relative(dir, entry).split(sep).join("/"))}`);
         const message = `the installed npm package ${oneLine(request.pkg)} is missing its entry ${path}.`;
@@ -393,7 +453,7 @@ export async function installExtensionSet(
     const invocation = requests.length > 1 || opts?.isolate ? selfArgv() : undefined;
     for (const request of requests) {
       if (!invocation) {
-        closing.push(...await verifyCandidate(request.pkg, request.spec, stage.prefix, loadExtensionsManifest().extensions, request.source === "seeded", false, console.error));
+        closing.push(...await verifyCandidate(request.pkg, request.spec, stage.prefix, loadExtensionsManifest().extensions, request.source === "seeded"));
         continue;
       }
       const [file, ...argv] = invocation;
@@ -404,9 +464,8 @@ export async function installExtensionSet(
       if (child.status !== 0) throw new Error(`extension set verification failed for ${request.pkg}: ${child.stderr || child.error?.message || child.status}`);
       if (child.stdout) closing.push(child.stdout.trimEnd());
     }
-    // The verifiers wrote one complete inventory inside the stage. Rebind every retained package,
-    // including packages not changed by this pass, just as each former individual add did.
-    linkExtensionPeers(loadExtensionsManifest().extensions, requests[0]!.pkg, console.error);
+    warnAbsentExtensions(loadExtensionsManifest().extensions, stage.prefix, livePrefix, console.error);
+    relinkExtensionPeers(loadExtensionsManifest().extensions, requests[0]!.pkg);
     for (const name of ["package.json", "package-lock.json"]) {
       const path = join(stage.prefix, name);
       if (!existsSync(path)) continue;
@@ -505,7 +564,7 @@ async function addTransaction(pkg: string, resolved: string, expectedPkg: string
     // The existing writer lock remains held while workspace helpers resolve into the stage.
     if (stageRoot) process.env.XDG_CONFIG_HOME = stageRoot;
     try {
-      added = await installCandidate(pkg, resolved, stageDir ?? liveDir, manifest.extensions, seeding, stageDir !== undefined, announce);
+      added = await installCandidate(pkg, resolved, stageDir ?? liveDir, manifest.extensions, seeding, liveDir, announce);
     } finally {
       if (configHome === undefined) delete process.env.XDG_CONFIG_HOME;
       else process.env.XDG_CONFIG_HOME = configHome;
@@ -542,8 +601,9 @@ async function addTransaction(pkg: string, resolved: string, expectedPkg: string
     } else if (stageRoot) {
       rmSync(stageRoot, { recursive: true, force: true });
     } else {
-      await npm(["remove", "--no-audit", "--no-fund", "--install-links", pkg], liveDir, seeding);
-      linkExtensionPeers(manifest.extensions, pkg, announce);
+      await npm(["remove", "--no-audit", "--no-fund", "--ignore-scripts", "--install-links", pkg], liveDir, seeding);
+      warnAbsentExtensions(manifest.extensions.filter((entry) => entry.pkg !== pkg), liveDir, liveDir, announce);
+      relinkExtensionPeers(manifest.extensions, pkg);
     }
     throw interrupted ? new ExtensionAddInterrupted(pkg) : e;
   } finally {
@@ -560,23 +620,23 @@ async function addTransaction(pkg: string, resolved: string, expectedPkg: string
   }
 }
 
-/** Installs `resolved` into the prefix at `dir`, checks what it registers against the `recorded`
- *  extensions and records it in that prefix's manifest. `staged`: `dir` is a fresh stage, which holds
- *  no other extension. `note` takes warnings as they happen; the returned lines announce the add, for
- *  the caller to print once it has committed. */
-async function installCandidate(pkg: string, resolved: string, dir: string, recorded: readonly InstalledExtension[], seeding: boolean, staged: boolean, note: (line: string) => void): Promise<string[]> {
+/** Install and verify the package, then return lines for the caller to print after commit. */
+async function installCandidate(pkg: string, resolved: string, dir: string, recorded: readonly InstalledExtension[], seeding: boolean, liveDir: string, note: (line: string) => void): Promise<string[]> {
   console.error(c.dim(`installing ${resolved} into ${dir} …`));
-  // --install-links: a file:/path spec is COPIED into the prefix, not symlinked — a symlink's
-  // realpath would escape the prefix and Node could no longer resolve the linked core from it.
-  const r = await npm(["install", "--save", "--no-audit", "--no-fund", "--install-links", resolved], dir, seeding);
+  // --install-links copies a file: package into the prefix so its entry stays within the install.
+  const r = await npm(["install", "--save", "--no-audit", "--no-fund", "--install-links", "--ignore-scripts", resolved], dir, seeding);
   if (r.status !== 0) {
     fail(pkg, `npm install failed: ${npmInstallFailure(r.output, r.scrub)}`);
   }
+  const metadata = installedExtensionPackage(pkg);
+  if (metadata) await rebuildLegacyCandidate(pkg, metadata, dir, [], seeding);
 
-  return verifyCandidate(pkg, resolved, dir, recorded, seeding, staged, note);
+  warnAbsentExtensions(recorded.filter((entry) => entry.pkg !== pkg), dir, liveDir, note);
+  relinkExtensionPeers(recorded.filter((entry) => entry.pkg !== pkg), pkg);
+  return verifyCandidate(pkg, resolved, dir, recorded, seeding);
 }
 
-async function verifyCandidate(pkg: string, resolved: string, dir: string, recorded: readonly InstalledExtension[], seeding: boolean, staged: boolean, note: (line: string) => void): Promise<string[]> {
+async function verifyCandidate(pkg: string, resolved: string, dir: string, recorded: readonly InstalledExtension[], seeding: boolean): Promise<string[]> {
   // The spec's package must now be a prefix dependency — anything else is a failed install.
   let deps: Record<string, string>;
   try {
@@ -589,108 +649,41 @@ async function verifyCandidate(pkg: string, resolved: string, dir: string, recor
   }
   const pkgMeta = installedExtensionPackage(pkg);
   if (!pkgMeta) fail(pkg, `npm install left no package.json at ${extensionPackageDir(pkg)} - remove and retry`);
-
-  // Shared @cotal-ai/* packages must be PEER dependencies — a regular dependency vendors a second
-  // copy: core's would swallow the extension's registrations into its own registry singleton, and
-  // any other shared package would silently drift from the binary's. Fail with the exact reason.
-  const vendored = Object.keys(pkgMeta.dependencies ?? {}).filter((d) => d.startsWith("@cotal-ai/"));
-  if (vendored.length) {
-    fail(pkg, `declares ${vendored.join(", ")} as a regular dependency - shared @cotal-ai/* packages must be peerDependencies, or the extension runs its own copy (core's would swallow its command registrations; any other's drifts from this CLI's)`);
+  if (Object.hasOwn(BUILT_IN_PACKAGES, pkg)) throw new Error(`${pkg} is built into this CLI.`);
+  let entry: InstalledExtension;
+  if (pkgMeta.cotal === undefined) {
+    assertLegacyExtensionDependencies(pkg, pkgMeta);
+    relinkExtensionPeers([], pkg, pkgMeta);
+    entry = await legacyExtensionEntry(pkg, resolved, pkgMeta, recorded, seeding);
+  } else {
+    entry = declaredExtensionEntry(pkg, resolved, pkgMeta, recorded, seeding);
   }
-  if (!pkgMeta.peerDependencies?.["@cotal-ai/core"]) {
-    fail(pkg, `does not declare @cotal-ai/core as a peerDependency - a cotal CLI extension must (its extension objects register into core's registry)`);
-  }
-  // npm mutates the shared prefix, so restore every package's private shared-peer links, not only
-  // the candidate's. All extensions resolve the exact same host package instances.
   try {
-    linkExtensionPeers(staged ? [] : recorded.filter((entry) => entry.pkg !== pkg), pkg, note, true, pkgMeta);
+    saveExtensionsManifest({ extensions: [...recorded.filter((item) => item.pkg !== pkg), entry] });
   } catch (e) {
-    fail(pkg, (e as Error).message);
+    fail(pkg, `could not update the extensions manifest: ${(e as Error).message}`);
   }
-
-  // Import once; every registration must LAND IN OUR REGISTRY. Runtime-only and other provider
-  // packages are first-class extensions too; commands are only the display/dispatch subset.
-  const before = new Set(registry.all().map((ext) => `${ext.kind}:${ext.name}`));
-  const version = pkgMeta.version;
-  await importExtensionEntry(pkg, version, "the add was rolled back; replace this build", pkgMeta);
-  const contributed = registry.all().filter((ext) => !before.has(`${ext.kind}:${ext.name}`));
-  const entry = recordExtension(pkg, resolved, version, recorded, seeding, contributed);
-  const providers = contributed.filter((ext) => ext.kind !== "commands");
-  const pluralCommands = contributed.filter((ext) => ext.kind === "commands");
+  provenance.wrote(`extensions manifest (+${pkg}@${entry.version})`, extensionsManifestPath());
+  const providers = (entry.provides ?? []).filter((item) => item.kind !== "commands");
+  const pluralCommands = (entry.provides ?? []).filter((item) => item.kind === "commands");
   return [
-    c.green(`✓ added ${pkg}@${version}`) + (providers.length ? c.dim(` - provides: ${providers.map((ext) => `${ext.kind}:${ext.name}`).join(", ")}`) : ""),
+    c.green(`✓ added ${pkg}@${entry.version}`) + (providers.length ? c.dim(` - provides: ${providers.map((item) => `${item.kind}:${item.name}`).join(", ")}`) : ""),
     ...(pluralCommands.length
-      ? [c.yellow(`  Registered ${pluralCommands.map((ext) => `commands:${oneLine(ext.name)}`).join(", ")} in the registry only. Use kind \`command\` in the extension to add a CLI command.`)]
+      ? [c.yellow(`  Registered ${pluralCommands.map((item) => `commands:${oneLine(item.name)}`).join(", ")} in the registry only. Use kind \`command\` in the extension to add a CLI command.`)]
       : []),
+    ...(!seeding && hasManagerProvider(entry) ? [managerExtensionRestartHint()] : []),
     ...(!entry.serviceMetadata && (entry.servicePresets?.length || entry.localProcesses?.some((component) => component.service !== undefined))
       ? [c.dim(`  its services cannot run on this platform: protected workstation file access is not available in this release`)]
       : []),
   ];
 }
 
-/** Rebuild a missing manifest row for a verified seeded copy. The caller holds both seed locks. */
-export async function recordSeededCopy(pkg: string, spec: string, version: string): Promise<boolean> {
-  const recorded = loadExtensionsManifest().extensions;
-  try {
-    const { staged } = await registry.runStaged(() => importExtensionEntry(pkg, version, "run `cotal ext seed --repair` to reinstall it"));
-    if (!staged.length) return false;
-    recordExtension(pkg, spec, version, recorded, true, staged);
-    return true;
-  } catch (error) {
-    if (!(error instanceof ExtensionLoadError)) throw error;
-    return false;
-  }
+function hasManagerProvider(entry: InstalledExtension): boolean {
+  return extensionProvides(entry).some(({ kind }) => kind === "connector" || kind === "runtime");
 }
 
-function recordExtension(pkg: string, resolved: string, version: string, recorded: readonly InstalledExtension[], seeding: boolean, contributed: Extension[]): InstalledExtension {
-  if (!contributed.length) {
-    fail(pkg, `imported cleanly but registered no extensions in THIS CLI's registry - if it bundles its own @cotal-ai/core, make core a peerDependency`);
-  }
-  // `cotal` is reserved (the binary's own name — there is no runtime alias anymore); a connector must
-  // never claim it, or `--agent cotal` would be ambiguous with the CLI.
-  const reserved = contributed.find((ext) => ext.kind === "connector" && RESERVED_CONNECTOR_NAMES.includes(ext.name));
-  if (reserved) fail(pkg, `contributes connector "${reserved.name}", which is a reserved name - a connector cannot be named ${RESERVED_CONNECTOR_NAMES.join(", ")}`);
-
-  // Builtin collisions can't happen here (registry.register throws on a duplicate name or alias,
-  // surfacing as failed-to-import above, naming the extension). OTHER installed extensions are
-  // invisible to the registry during this add (they aren't imported), so their CACHED names and
-  // aliases are checked explicitly — a duplicate fails the add under the same contract, naming both sides.
-  for (const provided of contributed) {
-    for (const word of providedWords(cacheExtension(provided))) {
-      const other = recorded.find((e) =>
-        e.pkg !== pkg && extensionProvides(e).some((ref) => ref.kind === provided.kind && providedWords(ref).includes(word)),
-      );
-      if (other) {
-        fail(pkg, `contributes ${provided.kind} "${word}", already provided by installed extension ${other.pkg}@${other.version} - two extensions cannot claim one registry name or alias; \`cotal ext remove ${other.pkg}\` first if you want this one`);
-      }
-    }
-  }
-  const commands = contributed.filter((ext): ext is Command => ext.kind === "command");
-  // The dispatcher resolves a seeded package's commands before its first seed, from the declared list.
-  const mismatch = seeding ? seededCommandsMismatch(pkg, commands) : undefined;
-  if (mismatch) fail(pkg, mismatch);
-  const connectors = contributed.filter((ext): ext is Connector => ext.kind === "connector");
-  const localProcesses = contributed.filter((ext): ext is LocalProcess => ext.kind === "local-process");
-  const servicePresets = contributed.filter((ext): ext is ServicePreset => ext.kind === "service-preset").map(cacheServicePreset);
-  const entry: InstalledExtension = {
-    pkg,
-    version,
-    spec: resolved,
-    ...(seeding ? { source: "seeded" as const } : {}),
-    provides: contributed.map(cacheExtension),
-    commands: commands.map(cacheCommand),
-    connectors: connectors.map(cacheConnector),
-    localProcesses: localProcesses.map(cacheLocalProcess),
-    servicePresets,
-    serviceMetadata: cacheExtensionServiceMetadata(pkg, version, localProcesses, servicePresets),
-  };
-  try {
-    saveExtensionsManifest({ extensions: [...recorded.filter((e) => e.pkg !== pkg), entry] });
-  } catch (e) {
-    fail(pkg, `could not update the extensions manifest: ${(e as Error).message}`);
-  }
-  provenance.wrote(`extensions manifest (+${pkg}@${version})`, extensionsManifestPath());
-  return entry;
+function managerExtensionRestartHint(): string {
+  return c.dim("  A running manager that loaded this package needs a restart before it can use the change. Running seats are not stopped.");
 }
 
 /** Explain a missing tarball only when npm's path matches a relative file dependency of the candidate. */
@@ -759,6 +752,19 @@ async function remove(pkg: string): Promise<void> {
   }
 }
 
+/** Check whether reconciliation has already removed the package and all its npm records. */
+function extensionIsOnlyRecorded(pkg: string, prefix: string): boolean {
+  if (lstatSync(extensionPackageDir(pkg), { throwIfNoEntry: false })) return false;
+  try {
+    const metadata = JSON.parse(readFileSync(join(prefix, "package.json"), "utf8"));
+    const lock = JSON.parse(readFileSync(join(prefix, "package-lock.json"), "utf8"));
+    const key = `node_modules/${pkg}`;
+    return lock.lockfileVersion >= 2 && lock.packages?.[""] !== undefined &&
+      !Object.hasOwn(metadata.dependencies ?? {}, pkg) && !Object.hasOwn(lock.packages[""].dependencies ?? {}, pkg) &&
+      !Object.hasOwn(lock.dependencies ?? {}, pkg) && !Object.keys(lock.packages).some(path => path === key || path.startsWith(`${key}/`));
+  } catch { return false; }
+}
+
 async function removeUnlocked(pkg: string): Promise<void> {
   const manifest = loadExtensionsManifest();
   const entry = manifest.extensions.find((e) => e.pkg === pkg);
@@ -806,16 +812,21 @@ async function removeUnlocked(pkg: string): Promise<void> {
       reservations.push(pidPath);
     }
     assertExtensionServiceInstancesStopped(pkg);
-    const r = await npm(["remove", "--no-audit", "--no-fund", "--install-links", pkg], extensionsDir());
-    if (r.status !== 0) {
-      const output = r.output.split("\n").slice(-6).join("\n");
-      throw new Error(`npm remove failed:\n${r.scrub?.(output) ?? output}`);
+    const prefix = extensionsDir();
+    if (!extensionIsOnlyRecorded(pkg, prefix)) {
+      const r = await npm(["remove", "--no-audit", "--no-fund", "--ignore-scripts", "--install-links", pkg], prefix);
+      if (r.status !== 0) {
+        const output = r.output.split("\n").slice(-6).join("\n");
+        throw new Error(`npm remove failed:\n${r.scrub?.(output) ?? output}`);
+      }
     }
     const remaining = manifest.extensions.filter((e) => e.pkg !== pkg);
-    linkExtensionPeers(remaining, pkg, console.error);
+    warnAbsentExtensions(remaining, extensionsDir(), extensionsDir(), console.error);
+    relinkExtensionPeers(remaining, pkg);
     saveExtensionsManifest({ extensions: remaining });
     provenance.wrote(`extensions manifest (−${pkg})`, extensionsManifestPath());
     console.log(c.green(`✓ removed ${pkg}`) + c.dim(` - removed: ${extensionProvides(entry).map((ref) => `${ref.kind}:${ref.name}`).join(", ")}`));
+    if (hasManagerProvider(entry)) console.log(managerExtensionRestartHint());
   } finally {
     for (const pidPath of reservations) {
       try {
@@ -900,7 +911,7 @@ export interface ExtensionRow {
 function list(presentation: Presentation): void {
   let entries: readonly InstalledExtension[];
   try {
-    entries = loadExtensionsManifest().extensions;
+    entries = loadExtensionsManifest().extensions.filter((entry) => !Object.hasOwn(BUILT_IN_PACKAGES, entry.pkg));
   } catch (error) {
     if (presentation !== "json" || !(error instanceof CorruptExtensionsManifestError)) throw error;
     throw new CommandFailure("refused", "SCHEMA_INVALID", error.diagnosis, { remedy: error.remedy, cause: error });

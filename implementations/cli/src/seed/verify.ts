@@ -2,16 +2,22 @@ import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, type Dirent } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { SEEDED_EXTENSIONS, extensionPackageDir, extensionsDir, hostPackageDir, installedExtensionPackage, isExtensionPathSpec, isReleaseExtension, resolveExtensionEntry, type InstalledExtension } from "@cotal-ai/workspace";
+import { SEEDED_EXTENSIONS, extensionPackageDir, extensionsDir, hostPackageDir, installedExtensionPackage, isExtensionPathSpec, isReleaseExtension, matchesInstalledPluginDeclaration, readPluginDeclaration, resolveExtensionEntry, type InstalledExtension, type InstalledExtensionPackage } from "@cotal-ai/workspace";
 import { cliPackageRoot, seedStorePath, shippedSourceDir } from "./paths.js";
 import { sharedPlacements, type SharedPlacement } from "./shared.js";
 
 /** Check the links installed by the peer binder without changing the extension tree. */
 export function seededPeerLinksCurrent(pkg: string): boolean {
   const installed = installedExtensionPackage(pkg);
-  return installed !== undefined && Object.keys(installed.peerDependencies ?? {}).every(peer =>
-    !peer.startsWith("@cotal-ai/") ||
-    realpathSync(join(extensionPackageDir(pkg), "node_modules", peer)) === realpathSync(hostPackageDir(peer)));
+  if (!installed) return false;
+  if (installed.cotal !== undefined) return true;
+  try {
+    return Object.keys(installed.peerDependencies ?? {}).every(peer =>
+      !peer.startsWith("@cotal-ai/") ||
+      realpathSync(join(extensionPackageDir(pkg), "node_modules", peer)) === realpathSync(hostPackageDir(peer)));
+  } catch {
+    return false;
+  }
 }
 
 /** Check recovery candidates independently: one torn built-in is not evidence against its siblings. */
@@ -31,7 +37,7 @@ export function recoverableSeedCopy(): (name: string, generation: string, entry?
     const npmSpec = deps?.[pkg];
     try {
       return typeof npmSpec === "string" && npmSpec.startsWith("file:") && resolve(prefix, npmSpec.slice(5)) === spec &&
-        seededInstallDiffers(name, generation, entry ?? { pkg, version: generation, spec, source: "seeded", commands: [] }, true) === undefined &&
+        (entry ? seededInstallDiffers(name, generation, entry, true) : seedPayloadDiffers(name, generation, true)) === undefined &&
         seededPeerLinksCurrent(pkg);
     } catch {
       return false;
@@ -59,12 +65,17 @@ function isGeneratedClaudeMetadata(file: string): boolean {
  * ordinary reinstall; nothing here repairs, and nothing is skipped on a guess.
  */
 export function seededInstallDiffers(name: string, generation: string, entry: InstalledExtension, comparePacked = false): string | undefined {
-  const pkg = SEEDED_EXTENSIONS[name].pkg;
   const store = seedStorePath(generation, name);
   if (entry.source !== "seeded") return "the installed entry is operator-managed";
   if (entry.version !== generation) return `recorded at ${entry.version}, not ${generation}`;
   if (typeof entry.spec !== "string") return "the seed store spec is not recorded";
   if (resolve(entry.spec) !== store) return `recorded spec ${entry.spec} is not this generation's store payload`;
+  return seedPayloadDiffers(name, generation, comparePacked, entry);
+}
+
+function seedPayloadDiffers(name: string, generation: string, comparePacked: boolean, entry?: InstalledExtension): string | undefined {
+  const pkg = SEEDED_EXTENSIONS[name].pkg;
+  const store = seedStorePath(generation, name);
   const installed = extensionPackageDir(pkg);
   let kind: ReturnType<typeof lstatSync>;
   try {
@@ -75,6 +86,12 @@ export function seededInstallDiffers(name: string, generation: string, entry: In
   if (kind.isSymbolicLink()) return "installed as a link, not a copy";
   if (!kind.isDirectory()) return "the installed path is not a directory";
   if (!realpathSync(installed).startsWith(realpathSync(extensionsDir()) + sep)) return "the installed copy resolves outside the extensions prefix";
+  if (entry) {
+    const metadata = installedExtensionPackage(pkg);
+    if (!metadata) return "the installed copy has no package metadata";
+    const declarationProblem = installedDeclarationDiffers(entry, metadata, generation);
+    if (declarationProblem) return declarationProblem;
+  }
   const sourceDir = shippedSourceDir(name);
   const packedDir = comparePacked ? join(cliPackageRoot(), "seeded-connectors", name) : sourceDir;
   const shipped = existsSync(join(packedDir, "package.json")) ? packedDir : sourceDir;
@@ -124,13 +141,24 @@ export function operatorUpdateSpec(entry: InstalledExtension, generation: string
   return matchingOperatorPath(entry, generation) ?? `${entry.pkg}@${generation}`;
 }
 
+/** Compare the package declaration with the generation and the cached installation receipt. */
+export function installedDeclarationDiffers(entry: InstalledExtension, installed: InstalledExtensionPackage, generation: string): string | undefined {
+  if (installed.cotal === undefined && !entry.installId) return undefined;
+  try {
+    const declared = readPluginDeclaration(installed.cotal);
+    if (!entry.installId || declared.core !== generation) return "plugin declaration does not match this release";
+    if (!matchesInstalledPluginDeclaration(declared, entry)) return "plugin declaration does not match the installed manifest";
+  } catch { return "plugin declaration is absent or invalid"; }
+}
+
 /**
  * Why `cotal update` still has to reinstall a first-party operator extension, or undefined when npm's
  * own record in the prefix proves it installed at this generation: the entry is recorded at this
  * generation and any recorded spec matches what the update would install. The prefix lock records
  * the package at that version, every package the lock records is on disk at its recorded version
  * ({@link prefixLockDiffers}), and the extension's resolved entry is a nonempty regular file
- * that Node can import with its dependencies.
+ * that Node can import with its dependencies. A declared plugin must also match its recorded
+ * declaration and export a factory, but verification does not invoke that factory.
  * Any doubt is a reason, and a reason runs the ordinary reinstall.
  */
 export function operatorInstallDiffers(entry: InstalledExtension, generation: string): string | undefined {
@@ -146,12 +174,24 @@ export function operatorInstallDiffers(entry: InstalledExtension, generation: st
   const installed = installedExtensionPackage(entry.pkg);
   if (!installed) return "not installed on disk";
   if (installed.version !== generation) return `installed at ${installed.version}, not ${generation}`;
-  const path = resolveExtensionEntry(extensionPackageDir(entry.pkg), installed);
+  const declarationProblem = installedDeclarationDiffers(entry, installed, generation);
+  if (declarationProblem) return declarationProblem;
+  const dir = extensionPackageDir(entry.pkg);
+  const publicPath = resolveExtensionEntry(dir, installed);
+  const path = installed.cotal === undefined ? publicPath : resolveExtensionEntry(dir, installed, "factory");
+  if (path !== publicPath) {
+    const wrapper = statSync(publicPath, { throwIfNoEntry: false });
+    if (!wrapper?.isFile()) return "entry file is missing";
+    if (wrapper.size === 0) return "entry file is empty";
+  }
   const file = statSync(path, { throwIfNoEntry: false });
   if (!file?.isFile()) return "entry file is missing";
   if (file.size === 0) return "entry file is empty";
-  // Import in a fresh process so registrations and Node's module cache stay out of the updater.
-  const probe = spawnSync(process.execPath, ["--input-type=module", "-e", "await import(process.argv[1]); process.exit(0)", pathToFileURL(path).href], {
+  // Keep import side effects and Node's module cache out of the update process.
+  const script = installed.cotal === undefined
+    ? "await import(process.argv[1]); process.exit(0)"
+    : "const entry = await import(process.argv[1]); process.exit(typeof entry.default === 'function' ? 0 : 1)";
+  const probe = spawnSync(process.execPath, ["--input-type=module", "-e", script, pathToFileURL(path).href], {
     stdio: "ignore", timeout: 15_000, killSignal: "SIGKILL", windowsHide: true,
   });
   return probe.status === 0 ? undefined : "entry file failed to load";

@@ -2,18 +2,6 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { hostPackageDir } from "./extensions.js";
 
-/**
- * Name which side of a failed extension import is behind.
- *
- * When an installed extension imports a symbol its linked `@cotal-ai/*` peer does not export, the
- * pair is skewed — and the skew has a direction. Prescribing "reinstall the extension" without
- * establishing that direction points the operator at whichever side happens to be CURRENT, which is
- * how an operator ends up running a prescribed command that cannot change anything.
- *
- * Everything here is total and non-throwing on purpose: it runs while an error is already being
- * formatted, and a throw from a diagnosis would replace a real failure with its own.
- */
-
 /** Semver precedence, or `undefined` when either side does not parse. Deliberately NOT the seed
  *  store's comparator: that one throws (with a `cotal ext seed` remedy in the message) so a corrupt
  *  stamp can't be silently mis-ordered, and it lives above this tier where this package can't reach
@@ -31,18 +19,20 @@ export function comparePeerVersions(a: string, b: string): number | undefined {
     if (x === undefined) return -1; // fewer prerelease fields ⇒ lower precedence
     if (y === undefined) return 1;
     if (x === y) continue;
-    const numeric = /^\d+$/.test(x) && /^\d+$/.test(y);
-    return numeric ? (Number(x) > Number(y) ? 1 : -1) : x > y ? 1 : -1;
+    const xNumber = /^\d+$/.test(x), yNumber = /^\d+$/.test(y);
+    if (xNumber !== yNumber) return xNumber ? -1 : 1;
+    return xNumber ? (x.length === y.length ? (x > y ? 1 : -1) : x.length > y.length ? 1 : -1) : x > y ? 1 : -1;
   }
   return 0;
 }
 
 function parse(v: string): { rel: [number, number, number]; pre: string[] } | undefined {
-  const core = v.split("+")[0];
-  const dash = core.indexOf("-");
-  const rel = (dash >= 0 ? core.slice(0, dash) : core).split(".");
-  if (rel.length !== 3 || rel.some((s) => !/^\d+$/.test(s))) return undefined;
-  return { rel: [Number(rel[0]), Number(rel[1]), Number(rel[2])], pre: dash >= 0 ? core.slice(dash + 1).split(".") : [] };
+  const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([\da-z-]+(?:\.[\da-z-]+)*))?(?:\+[\da-z-]+(?:\.[\da-z-]+)*)?$/i.exec(v);
+  if (!match) return undefined;
+  const rel = [Number(match[1]), Number(match[2]), Number(match[3])] as [number, number, number];
+  const pre = match[4]?.split(".") ?? [];
+  if (rel.some((item) => !Number.isSafeInteger(item)) || pre.some((item) => /^0\d+$/.test(item))) return undefined;
+  return { rel, pre };
 }
 
 /** The lowest version a declared peer range admits, when the range states one. `*`, `x`, and every
@@ -65,17 +55,12 @@ interface PeerSkewBase {
 export type PeerSkew =
   | (PeerSkewBase & {
       readonly side: "peer-behind";
-      /** The version the peer must reach for this pair to match — so the remedy can be an exact
-       *  command instead of an instruction to go find one. */
+      /** The version the peer must reach for this pair to match. */
       readonly needsAtLeast: string;
     })
   | (PeerSkewBase & { readonly side: "same-version" | "extension-behind" | "unrankable" });
 
-/**
- * The command that fixes a behind peer, chosen by what the resolved path actually IS. An installed
- * copy lives under `node_modules` and is upgraded; a path outside one is a source checkout, where
- * `npm i -g` would be the wrong instruction entirely and a rebuild is the real remedy.
- */
+/** Recommend upgrading an installed peer or rebuilding its source checkout. */
 export function upgradeRemedy(peerPath: string, needsAtLeast: string): string {
   const installed = /(^|[/\\])node_modules[/\\]/.test(peerPath);
   return installed
@@ -93,12 +78,11 @@ export function diagnosePeerSkew(pkg: string, extVersion: string, peer: string, 
     if (typeof v !== "string") return undefined;
     peerVersion = v;
   } catch {
-    return undefined; // can't see the peer at all: the caller says so rather than naming a side
+    return undefined;
   }
   const base = { peer, peerVersion, peerPath } as const;
 
-  // A declared floor above the installed peer is the strongest statement available: the extension
-  // itself says it needs a newer peer than the one that got linked.
+  // A declared floor above the installed peer gives a minimum version for the remedy.
   const floor = declared === undefined ? undefined : declaredFloor(declared);
   if (floor !== undefined && (comparePeerVersions(peerVersion, floor) ?? 0) < 0) {
     return {
@@ -109,9 +93,7 @@ export function diagnosePeerSkew(pkg: string, extVersion: string, peer: string, 
     };
   }
 
-  // Otherwise only first-party packages can be ranked against each other: `@cotal-ai/*` versions move
-  // in lockstep (one changeset bumps the fixed group), so their numbers are comparable. A
-  // third-party extension's own version says nothing about core's.
+  // Without a declared floor, only first-party versions can be compared because they move together.
   if (!pkg.startsWith("@cotal-ai/")) {
     return { ...base, side: "unrankable", because: `${pkg} is not a @cotal-ai/* package, so its version does not rank against ${peer}'s` };
   }

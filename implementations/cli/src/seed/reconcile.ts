@@ -9,6 +9,7 @@ import {
   waitForLocalLaunchClosure,
   CorruptExtensionPackageError,
   CorruptExtensionsManifestError,
+  BUILT_IN_PACKAGES,
   SEEDED_EXTENSIONS,
   bindExtensionPeers,
   connectorConfigDir,
@@ -31,6 +32,8 @@ import { c } from "../ui.js";
 import { selfArgv, verifiedCotalExecutables } from "../lib/self-exec.js";
 import { claimExtensionMutation } from "../lib/ext-mutation.js";
 import { recoverExtensionPromotion } from "../lib/extension-stage.js";
+import { assertConfigAncestorProtected } from "../lib/update-connector-config.js";
+import { builtInRetirementsCurrent, builtInRetirementSpecs, retireBuiltInPackages } from "./builtin-retire.js";
 import { exitInterrupted, handOverStartupNotice, INTERRUPT_SIGNALS, type InterruptSignal } from "../lib/interrupt-notice.js";
 import { assertReleasedSeedWriter, entryScript, isValidSemver, parseSemver, SEED_BUILTINS, seedDir, seedGeneration, seedStoreDir, seedStorePath, seedWriterKind, stampPath } from "./paths.js";
 import {
@@ -63,7 +66,8 @@ import {
   type Stamp,
 } from "./authority.js";
 import { gcSeedStore, stageSeedPayload } from "./store.js";
-import { prefixLockDiffers, recoverableSeedCopy, seededInstallDiffers, operatorInstallDiffers, operatorUpdateSpec, reconcilesOperatorExtension, seededPeerLinksCurrent } from "./verify.js";
+import { installedDeclarationDiffers, prefixLockDiffers, recoverableSeedCopy, seededInstallDiffers, operatorInstallDiffers, operatorUpdateSpec, reconcilesOperatorExtension, seededPeerLinksCurrent } from "./verify.js";
+import { recordSeededCopy } from "./record-seeded-copy.js";
 import { assertAutomaticSeedManagers } from "./manager-guard.js";
 
 /**
@@ -120,12 +124,12 @@ export async function reconcileSeededConnectors(resumeFirstSeed = false, retryFa
   await reconcile("auto", true, resumeFirstSeed, false, retryFailed, localLaunch);
 }
 
-/** Whether the seed journal, authority, installed built-in payloads and shared peers need no repair. */
+/** Whether the seed journal, authority and installed payloads need no repair. */
 export function seedInstallationCurrent(): boolean {
   try {
     const generation = seedGeneration();
     if (readCursor() || readRecovery() || seedChildStatus().kind !== "none" || reconcileLockActive()) return false;
-    if (!readWitness() || !authorityIntact() || !builtinsAccounted() || !builtinsMetadataCurrent() || readStamp()?.generation !== generation) return false;
+    if (!readWitness() || !authorityIntact() || !builtinsAccounted() || !builtinsMetadataCurrent() || !builtInRetirementsCurrent() || readStamp()?.generation !== generation) return false;
     const entries = SEED_BUILTINS.map(name => ({ name, entry: installedEntry(name) }));
     if (entries.some(({ entry }) => entry !== undefined) && prefixLockDiffers() !== undefined) return false;
     return entries.every(({ name, entry }) => entry === undefined ||
@@ -199,6 +203,7 @@ async function reconcileUnderClosure(mode: Mode, automatic: boolean, resumeFirst
   const generation = seedGeneration();
   const downgrade = seedDowngradeRefusal(generation);
   if (downgrade) throw downgrade;
+  if (!automatic && mode !== "verify") assertConfigAncestorProtected();
   if (mode === "repair" && !automatic) {
     assertReleasedSeedWriter(generation, "reconcile");
     const release = claimUpdateClosureAccess();
@@ -243,7 +248,7 @@ async function reconcileUnderClosure(mode: Mode, automatic: boolean, resumeFirst
         }
         if (!canResumeSeed(cursor, generation, resumeFirstSeed, retryFailed)) throw seedRepairRefusal(cursor, generation);
       }
-    } else if (readWitness() && authorityIntact() && builtinsAccounted() && builtinsMetadataCurrent() && officialExtensionsCurrent(generation) && readStamp()?.generation === generation && !reconcileLockActive()) {
+    } else if (readWitness() && authorityIntact() && builtinsAccounted() && builtinsMetadataCurrent() && officialExtensionsCurrent(generation) && builtInRetirementsCurrent() && readStamp()?.generation === generation && !reconcileLockActive()) {
       // Steady state AND no reconcile in flight. The lock check is LAST (immediately before NOOP) so
       // it is the linearization point: a `--force` that link-publishes the lock during the slower
       // health/stamp reads is still caught here, and we fall through to acquire/wait rather than
@@ -251,6 +256,7 @@ async function reconcileUnderClosure(mode: Mode, automatic: boolean, resumeFirst
       return NOOP;
     }
   }
+  if (automatic) assertConfigAncestorProtected();
   const releaseClosure = claimUpdateClosureAccess();
   let interrupted: InterruptSignal | undefined;
   const onInterrupt = (signal: InterruptSignal): void => { interrupted ??= signal; };
@@ -418,9 +424,29 @@ function builtinsAccounted(): boolean {
 function builtinsMetadataCurrent(generation: string = seedGeneration()): boolean {
   for (const name of SEED_BUILTINS) {
     const entry = installedEntry(name);
-    if (entry && (entry.source !== "seeded" || entry.version !== generation || connectorMetadataStale(entry))) return false;
+    if (entry && seededInstallStale(entry, generation)) return false;
   }
   return true;
+}
+
+/** Check the declaration and, on repair, the resolved entry from one metadata read. */
+function seededInstallStale(entry: InstalledExtension, generation: string, repair = false): boolean {
+  const receiptStale = entry.source !== "seeded" || entry.version !== generation || connectorMetadataStale(entry);
+  if (receiptStale && !repair) return true;
+  let installed: InstalledExtensionPackage | undefined;
+  try {
+    installed = installedExtensionPackage(entry.pkg);
+  } catch (error) {
+    if (repair && !(error instanceof CorruptExtensionPackageError)) throw error;
+    return true;
+  }
+  return receiptStale || !installed || (repair && !entryPresent(entry.pkg, installed)) ||
+    installedDeclarationDiffers(entry, installed, generation) !== undefined;
+}
+
+function rebindSeededPeers(pkg: string): void {
+  for (const link of bindExtensionPeers([pkg], pkg))
+    provenance.wrote(`${link.peer} link (${link.owner} → this CLI's copy)`, link.destination);
 }
 
 /** Why an operator-installed official extension needs to be brought to `generation`, or undefined when
@@ -436,7 +462,7 @@ function operatorPackageDiffers(entry: InstalledExtension, generation: string): 
   if (!installed) return "not installed on disk";
   if (installed.version !== generation) return `installed at ${installed.version}, not ${generation}`;
   if (!entryPresent(entry.pkg, installed)) return "entry file is missing";
-  return undefined;
+  return installedDeclarationDiffers(entry, installed, generation);
 }
 
 /** Whether every operator extension eligible for reconciliation is on disk at `generation`. */
@@ -444,7 +470,7 @@ function officialExtensionsCurrent(generation: string): boolean {
   try {
     const builtIns = new Set(Object.values(SEEDED_EXTENSIONS).map((entry) => entry.pkg));
     return loadExtensionsManifest().extensions.every(
-      (entry) => !reconcilesOperatorExtension(entry, generation) || builtIns.has(entry.pkg) || operatorPackageDiffers(entry, generation) === undefined,
+      (entry) => !reconcilesOperatorExtension(entry, generation) || builtIns.has(entry.pkg) || Object.hasOwn(BUILT_IN_PACKAGES, entry.pkg) || operatorPackageDiffers(entry, generation) === undefined,
     );
   } catch {
     return false;
@@ -523,11 +549,13 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
     readWitness() &&
     builtinsMetadataCurrent() &&
     officialExtensionsCurrent(generation) &&
+    builtInRetirementsCurrent() &&
     readStamp()?.generation === generation &&
     SEED_BUILTINS.every((name) => everSeeded.has(name))
   )
     return NOOP;
 
+  await retireBuiltInPackages();
   const stampGen = readStamp()?.generation;
   const quietFirstUse = automatic && mode === "auto" && stampGen === undefined && everSeeded.size === 0 && seedWriterKind() === "released";
   const migrationFrom =
@@ -582,7 +610,7 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
     const entry = installedEntry(name);
     const wasSeeded = everSeeded.has(name) && mode !== "reset";
     if (canKeep && wasSeeded && name !== repairTarget && (entry ? repairAllSeeded && !connectorMetadataStale(entry) : manifestRebuilt) && canKeep(name, generation, entry)) {
-      if (entry || await (await import("../commands/ext.js")).recordSeededCopy(SEEDED_EXTENSIONS[name].pkg, seedStorePath(generation, name), generation)) {
+      if (entry || await recordSeededCopy(SEEDED_EXTENSIONS[name].pkg, seedStorePath(generation, name), generation)) {
         verified.push(name);
         continue;
       }
@@ -604,21 +632,18 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
       // every unverified seeded built-in; and on an ordinary --repair a seeded entry that is not fully intact on
       // disk (a partial tear can leave package.json while a required file is gone).
       const isSeeded = entry.source === "seeded";
-      const torn = mode === "repair" && isSeeded && (repairAllSeeded || typeof entry.spec !== "string" || installState(name) !== "intact");
-      const metadataStale = !isSeeded || entry.version !== generation || connectorMetadataStale(entry);
-      let refresh = mode === "force" || torn || metadataStale || isStrictlyNewer(generation, stampGen);
-      if (mode === "auto" && refresh && !torn && !metadataStale && entry.version === generation && seededInstallDiffers(name, generation, entry) === undefined) {
-        for (const link of bindExtensionPeers([entry.pkg], entry.pkg))
-          provenance.wrote(`${link.peer} link (${link.owner} → this CLI's copy)`, link.destination);
+      const repair = mode === "repair" && isSeeded;
+      const repairRequired = repair && (repairAllSeeded || typeof entry.spec !== "string");
+      const stale = !repairRequired && seededInstallStale(entry, generation, repair);
+      let refresh = mode === "force" || repairRequired || stale || isStrictlyNewer(generation, stampGen);
+      if (mode === "auto" && refresh && !stale && entry.version === generation && seededInstallDiffers(name, generation, entry) === undefined) {
+        rebindSeededPeers(entry.pkg);
         refresh = false;
       }
       if (mode === "verify" && !refresh) {
         const differs = unverifiable() ?? seededInstallDiffers(name, generation, entry);
         if (differs === undefined) {
-          // Proven identical to the shipped payload. The reinstall it replaces also rebinds the shared
-          // peers to this binary's copies, so a stale link is rebound here too, under the same locks.
-          for (const link of bindExtensionPeers([entry.pkg], entry.pkg))
-            provenance.wrote(`${link.peer} link (${link.owner} → this CLI's copy)`, link.destination);
+          rebindSeededPeers(entry.pkg);
           verified.push(name);
         } else {
           if (!voided) console.error(c.dim(`${name}: ${differs}; reinstalling`));
@@ -642,7 +667,7 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
 
   const builtIns = new Set(Object.values(SEEDED_EXTENSIONS).map((entry) => entry.pkg));
   const operators = mode === "reset" ? [] : loadExtensionsManifest().extensions.filter((entry) =>
-    reconcilesOperatorExtension(entry, generation) && !builtIns.has(entry.pkg) && (
+    reconcilesOperatorExtension(entry, generation) && !builtIns.has(entry.pkg) && !Object.hasOwn(BUILT_IN_PACKAGES, entry.pkg) && (
       mode === "verify"
         ? operatorInstallDiffers(entry, generation) !== undefined
         : mode === "force" || (mode === "repair" && repairAllSeeded) || operatorPackageDiffers(entry, generation) !== undefined
@@ -695,7 +720,7 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
   clearRecovery();
   gcSeedStore(
     generation,
-    loadExtensionsManifest().extensions.map((e) => e.spec),
+    [...loadExtensionsManifest().extensions.map((e) => e.spec), ...builtInRetirementSpecs()],
   );
   return { noop: false, seeded, refreshed, verified, removedKept };
 }
@@ -707,7 +732,7 @@ export function deferredSeedRefusal(): Error | undefined {
   const generation = seedGeneration();
   let current = false;
   try {
-    current = !readCursor() && !recoveryPending() && !!readWitness() && authorityIntact() && builtinsAccounted() && builtinsMetadataCurrent() && officialExtensionsCurrent(generation) && readStamp()?.generation === generation;
+    current = !readCursor() && !recoveryPending() && !!readWitness() && authorityIntact() && builtinsAccounted() && builtinsMetadataCurrent() && officialExtensionsCurrent(generation) && builtInRetirementsCurrent() && readStamp()?.generation === generation;
   } catch {
     current = false; // unreadable seed state: the deferred reconcile reports it
   }
@@ -979,6 +1004,9 @@ function verifyInstalled(name: string, generation: string): void {
     throw new Error(`connector "${name}" (${pkg}) installed at version ${installed.version} but the seed generation is ${generation} (a version-skewed payload) - rerun \`cotal ext seed --repair\``);
   if (!entryPresent(pkg, installed))
     throw new Error(`connector "${name}" (${pkg}) is installed but its entry file is missing (a torn install) - rerun \`cotal ext seed --repair\``);
+  const declarationProblem = installedDeclarationDiffers(entry, installed, generation);
+  if (declarationProblem)
+    throw new Error(`connector "${name}" (${pkg}): ${declarationProblem} - rerun \`cotal ext seed --repair\``);
 }
 
 function verifyOperatorInstalled(pkg: string, generation: string): void {
@@ -991,7 +1019,12 @@ function verifyOperatorInstalled(pkg: string, generation: string): void {
 /** The package's resolved entry file exists on disk. Used to
  *  detect a torn install where package.json survived a partial npm copy but the built dist did not. */
 function entryPresent(pkg: string, installed: InstalledExtensionPackage): boolean {
-  return existsSync(resolveExtensionEntry(extensionPackageDir(pkg), installed));
+  const dir = extensionPackageDir(pkg);
+  const entry = resolveExtensionEntry(dir, installed);
+  if (!existsSync(entry)) return false;
+  if (installed.cotal === undefined) return true;
+  const factory = resolveExtensionEntry(dir, installed, "factory");
+  return factory === entry || existsSync(factory);
 }
 
 /** A seeded built-in's install on disk. It is intact only with a package.json carrying a version AND

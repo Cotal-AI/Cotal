@@ -1,5 +1,5 @@
 import { statSync } from "node:fs";
-import { claimExtensionMutationLock, extensionPackageDir, installedExtensionPackage, isReleaseExtension, oneLine, resolveExtensionEntry, SEEDED_EXTENSIONS, type InstalledExtension } from "@cotal-ai/workspace";
+import { BUILT_IN_PACKAGES, claimExtensionMutationLock, extensionPackageDir, installedExtensionPackage, isReleaseExtension, oneLine, resolveExtensionEntry, SEEDED_EXTENSIONS, type InstalledExtension } from "@cotal-ai/workspace";
 import { displayCmd } from "../lib/self-exec.js";
 import { stageSeedPayload } from "../seed/store.js";
 import { operatorInstallDiffers, seededInstallDiffers } from "../seed/verify.js";
@@ -8,7 +8,7 @@ import { exitOnInterruptedAdd, ExtensionAddInterrupted, installExtensionSet } fr
 import { message } from "./update-process.js";
 import type { UpdateRuntime } from "./update.js";
 
-const builtIns = new Map(Object.entries(SEEDED_EXTENSIONS).map(([name, entry]) => [entry.pkg, name]));
+const seededConnectors = new Map(Object.entries(SEEDED_EXTENSIONS).map(([name, entry]) => [entry.pkg, name]));
 
 function damaged(entry: InstalledExtension, current: string, name: string | undefined): boolean {
   try {
@@ -16,15 +16,20 @@ function damaged(entry: InstalledExtension, current: string, name: string | unde
     if (!isReleaseExtension(entry) || entry.spec === `${entry.pkg}@${current}`) return false;
     const meta = installedExtensionPackage(entry.pkg);
     if (!meta || meta.version !== current) return true;
-    const file = statSync(resolveExtensionEntry(extensionPackageDir(entry.pkg), meta), { throwIfNoEntry: false });
-    return !file?.isFile() || file.size === 0;
+    const dir = extensionPackageDir(entry.pkg);
+    const paths = new Set([resolveExtensionEntry(dir, meta)]);
+    if (meta.cotal !== undefined) paths.add(resolveExtensionEntry(dir, meta, "factory"));
+    return [...paths].some(path => {
+      const file = statSync(path, { throwIfNoEntry: false });
+      return !file?.isFile() || file.size === 0;
+    });
   } catch { return true; }
 }
 
 async function repairBundledAndUnpinned(current: string, rt: UpdateRuntime, admit: () => Promise<boolean>): Promise<void> {
   const repairs = () => rt.extensions().flatMap(entry => {
-    const name = builtIns.get(entry.pkg);
-    return entry.version === current && damaged(entry, current, name) ? [{ pkg: entry.pkg, name }] : [];
+    const name = seededConnectors.get(entry.pkg);
+    return !Object.hasOwn(BUILT_IN_PACKAGES, entry.pkg) && entry.version === current && damaged(entry, current, name) ? [{ pkg: entry.pkg, name }] : [];
   });
   const report = (pkg: string, name: string | undefined, detail: string): void => {
     const retry = name === undefined ? `ext add ${pkg}` : "ext seed --repair";
@@ -62,7 +67,7 @@ export async function repairOfflineExtensions(current: string, rt: UpdateRuntime
   const admitOnce = () => admission ??= admit();
   const repairs = () => rt.extensions().flatMap(entry => {
     const spec = `${entry.pkg}@${current}`;
-    return isReleaseExtension(entry) && !builtIns.has(entry.pkg) && entry.version === current && entry.spec === spec
+    return isReleaseExtension(entry) && !seededConnectors.has(entry.pkg) && !Object.hasOwn(BUILT_IN_PACKAGES, entry.pkg) && entry.version === current && entry.spec === spec
       && operatorInstallDiffers(entry, current) !== undefined ? [{ pkg: entry.pkg, version: current, spec }] : [];
   });
   let packages: string | undefined;

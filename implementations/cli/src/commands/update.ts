@@ -33,6 +33,7 @@ import {
   CorruptExtensionsManifestError,
   provenance,
   SEEDED_EXTENSIONS,
+  BUILT_IN_PACKAGES,
   type InstalledExtension,
   targetFlags,
   recoveryDisposition,
@@ -227,7 +228,7 @@ export const updateRuntime: UpdateRuntime = {
     if (process.platform !== "linux") return false;
     if (!seedInstallationCurrent()) return false;
     try {
-      const builtIns = new Set(Object.values(SEEDED_EXTENSIONS).map(entry => entry.pkg));
+      const builtIns = new Set([...Object.keys(BUILT_IN_PACKAGES), ...Object.values(SEEDED_EXTENSIONS).map(entry => entry.pkg)]);
       return updateRuntime.extensions().filter(entry => reconcilesOperatorExtension(entry, cliVersion()) && !builtIns.has(entry.pkg))
         .every(entry => operatorInstallDiffers(entry, cliVersion()) === undefined);
     } catch { return false; }
@@ -777,10 +778,8 @@ async function updateOperatorExtensions(rt: UpdateRuntime, current: string): Pro
   rt.out(c.bold("Operator extensions"));
   let entries: readonly InstalledExtension[];
   try {
-    // Exclude every seeded built-in (the connectors AND the bundled web dashboard) — runSeed already
-    // reconciled them from the bundled store; letting web fall through here reinstalls it from npm on
-    // top of the seed, drops its seeded marker, and makes `cotal update` fail offline on a bundled pkg.
-    const builtIns = new Set(Object.values(SEEDED_EXTENSIONS).map((e) => e.pkg));
+    // Seeded connectors use the bundled store. The other built-ins ship in the CLI itself.
+    const builtIns = new Set([...Object.keys(BUILT_IN_PACKAGES), ...Object.values(SEEDED_EXTENSIONS).map((e) => e.pkg)]);
     entries = rt.extensions().filter((entry) => !builtIns.has(entry.pkg));
   } catch (e) {
     rt.err(c.red(`✗ could not read installed extensions: ${message(e)}`));
@@ -840,8 +839,7 @@ async function updateOperatorExtensions(rt: UpdateRuntime, current: string): Pro
 }
 
 /** Keep a first-party extension that npm's record in the prefix proves installed at `generation`,
- *  rebinding its shared peers to this binary's copies as its reinstall would; otherwise say why it
- *  still needs that reinstall. The update pass calls it under its own claim, so it needs no child. */
+ *  without reinstalling it, or say why it needs a reinstall. The update pass holds the writer claim. */
 export function verifyCurrentExtension(entry: InstalledExtension, generation: string): string | undefined {
   const differs = operatorInstallDiffers(entry, generation);
   if (differs !== undefined) return differs;

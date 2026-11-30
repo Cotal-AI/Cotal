@@ -17,17 +17,28 @@
       "import": "./dist/index.js"
     }
   },
+  "imports": {
+    "#cotal-plugin": "./dist/factory.js"
+  },
   "scripts": {
     "test": "tsx package.smoke.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.smoke.json",
-    "build": "tsc -p tsconfig.json",
+    "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.json --emitDeclarationOnly && pnpm run bundle && pnpm run manifest",
+    "bundle": "esbuild src/index.ts --minify-whitespace --platform=node --format=esm --target=node20 --outfile=dist/index.js && esbuild src/factory.ts --bundle --minify-whitespace --platform=node --format=esm --target=node20 --outfile=dist/factory.js --banner:js=\"import { createRequire as __cotalCreateRequire } from 'node:module'; const require = __cotalCreateRequire(import.meta.url);\"",
+    "manifest": "node ../../scripts/plugin-manifest.mjs",
     "prepublishOnly": "pnpm run build"
   },
   "peerDependencies": {
     "@cotal-ai/core": "*"
   },
+  "peerDependenciesMeta": {
+    "@cotal-ai/core": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "@cotal-ai/core": "workspace:*",
+    "esbuild": "^0.28.0",
     "tsx": "^4.22.4"
   },
   "files": [
@@ -35,5 +46,20 @@
   ],
   "publishConfig": {
     "access": "public"
+  },
+  "cotal": {
+    "contract": 1,
+    "core": "0.190.0",
+    "provides": [
+      {
+        "kind": "runtime",
+        "name": "herdr",
+        "aliases": []
+      }
+    ],
+    "commands": [],
+    "connectors": [],
+    "localProcesses": [],
+    "servicePresets": []
   }
 }

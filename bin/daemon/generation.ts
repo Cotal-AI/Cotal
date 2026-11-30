@@ -2,7 +2,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { connectorConfigDir, deferredUpdateActivation, loadExtensionsManifest, logicalExecutionEntry, updateActivationBlocked } from "@cotal-ai/workspace";
+import { BUILT_IN_PACKAGES, connectorConfigDir, deferredUpdateActivation, loadExtensionsManifest, logicalExecutionEntry, updateActivationBlocked } from "@cotal-ai/workspace";
 import { observeExecutionVersion, selectExecutionProgram } from "../cotal.js";
 import { fileURLToPath } from "node:url";
 import { ManagerStartupError } from "./manager-start-failure.js";
@@ -28,7 +28,7 @@ export async function reconcileHostedConnectors(version: string): Promise<void> 
   try {
     const seed = join(connectorConfigDir(), "seed");
     const stamp = JSON.parse(readFileSync(join(seed, "stamp.json"), "utf8"));
-    const skewed = loadExtensionsManifest().extensions.some((entry) => entry.pkg.startsWith("@cotal-ai/") && entry.version !== version);
+    const skewed = loadExtensionsManifest().extensions.some((entry) => entry.pkg.startsWith("@cotal-ai/") && !Object.hasOwn(BUILT_IN_PACKAGES, entry.pkg) && entry.version !== version);
     if (stamp?.generation === version && !skewed && !existsSync(join(seed, "reconcile.cursor.json"))) return;
   } catch (error) {
     if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;

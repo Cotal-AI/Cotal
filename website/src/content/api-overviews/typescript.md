@@ -1,7 +1,8 @@
 TypeDoc generates this reference from the source of each published `@cotal-ai/*` package
-when the documentation site is built. Each import path is a module. A package's main import
+when the documentation site is built. Each code import path is a module. A package's main import
 path is its `index` module, so `@cotal-ai/core` is documented as `index` and
 `@cotal-ai/core/session-browser` as `session-browser`.
+The `@cotal-ai/core/package.json` export is npm package metadata, not a TypeScript module.
 
 A signature can name a type that no import path exports. That type appears by name, without
 a link, and the docs build reports it as a TypeDoc warning.

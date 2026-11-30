@@ -82,6 +82,8 @@ export interface InstalledExtension {
   readonly pkg: string;
   /** Exact installed version, pinned at add time and verified at run-import. */
   readonly version: string;
+  /** Identity of this install, even when an operator re-adds the same version. */
+  readonly installId?: string;
   /** The original install spec, when recorded. */
   readonly spec?: string;
   /** `"seeded"` iff installed by the built-in-connector reconcile (not an operator `ext add`). Keys
@@ -381,8 +383,7 @@ export interface BoundExtensionPeer {
   readonly destination: string;
 }
 
-/** Locate a shared package in this host's module graph. Exported so a failed import can name the
- *  EXACT peer copy the binder linked, rather than a second resolution that might not be the same one. */
+/** Locate a package in the host's own module graph. */
 export function hostPackageDir(name: string): string {
   let dir = dirname(fileURLToPath(import.meta.resolve(name)));
   for (;;) {
@@ -394,11 +395,72 @@ export function hostPackageDir(name: string): string {
   }
 }
 
-/** Bind installed extensions' shared peers to the current host. Callers must hold the extension lock.
- *  `onAbsent` receives another owner whose package directory does not exist, which has no links to
- *  keep, instead of the bind failing on it. Without it, or for `operationPkg` itself, an absent
- *  package throws like any other unreadable one. `operationMetadata` reuses the operation's already
- *  validated package read; other owners are read through {@link installedExtensionPackage}. */
+/** An installed extension's package.json is present but is not JSON or names no version: the package
+ *  is installed and damaged, so it must never read as not installed. */
+export class CorruptExtensionPackageError extends Error {
+  constructor(pkg: string, path: string, reason: string) {
+    super(`extension ${pkg} has a corrupt package.json ${path}: ${reason} - re-add it with \`cotal ext add\`, or \`cotal ext seed --repair\` for a built-in`);
+  }
+}
+
+/** One installed package metadata read, shared by validation and entry loading. */
+export interface InstalledExtensionPackage {
+  version: string;
+  main: string | undefined;
+  cotal?: unknown;
+  exports?: unknown;
+  imports?: unknown;
+  dependencies?: Record<string, string>;
+  peerDependencies?: Record<string, string>;
+}
+
+/** The installed package's CURRENT metadata from one read of its package.json (undefined when not
+ *  installed; `main` is undefined when the package declares none). Only a missing package.json means
+ *  not installed; one that cannot be reached or read throws, and one that is not JSON or has no version
+ *  throws {@link CorruptExtensionPackageError}. Pass this snapshot through one load or add. */
+export function installedExtensionPackage(pkg: string): InstalledExtensionPackage | undefined {
+  const dir = extensionPackageDir(pkg);
+  const path = join(dir, "package.json");
+  let raw: string;
+  try {
+    raw = readFileSync(path, "utf8");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") {
+      if (lstatSync(dir, { throwIfNoEntry: false }))
+        throw new CorruptExtensionPackageError(pkg, path, "file is missing from the installed package");
+      return undefined;
+    }
+    throw e;
+  }
+  let version: unknown;
+  let main: unknown;
+  let meta: Record<string, unknown>;
+  try {
+    meta = JSON.parse(raw) as Record<string, unknown>;
+    ({ version, main } = meta);
+  } catch (e) {
+    throw new CorruptExtensionPackageError(pkg, path, (e as Error).message);
+  }
+  if (typeof version !== "string" || !version) throw new CorruptExtensionPackageError(pkg, path, 'no "version" string');
+  return {
+    version,
+    main: typeof main === "string" && main ? main : undefined,
+    ...(meta.cotal === undefined ? {} : { cotal: meta.cotal }),
+    ...(meta.exports === undefined ? {} : { exports: meta.exports }),
+    ...(meta.imports === undefined ? {} : { imports: meta.imports }),
+    ...(meta.dependencies === undefined ? {} : { dependencies: meta.dependencies as Record<string, string> }),
+    ...(meta.peerDependencies === undefined ? {} : { peerDependencies: meta.peerDependencies as Record<string, string> }),
+  };
+}
+
+/** The installed package's CURRENT version, as {@link installedExtensionPackage} reads it. */
+export function installedExtensionVersion(pkg: string): string | undefined {
+  return installedExtensionPackage(pkg)?.version;
+}
+
+/** Bind legacy extensions' shared peers to the current host. Callers must hold the extension lock.
+ * `onAbsent` receives a missing sibling package. `operationMetadata` reuses the validated package
+ * read for the operation package, while other owners are read through {@link installedExtensionPackage}. */
 export function bindExtensionPeers(
   owners: readonly string[],
   operationPkg: string,
@@ -410,8 +472,6 @@ export function bindExtensionPeers(
       ? opts.operationMetadata
       : installedExtensionPackage(owner);
     if (!meta) {
-      // Only a directory that does not exist is absent. A dangling link, or a directory left without
-      // its package.json, is a damaged install and still fails.
       const dir = extensionPackageDir(owner);
       if (!lstatSync(dir, { throwIfNoEntry: false })) {
         if (opts.onAbsent && owner !== operationPkg) {
@@ -422,6 +482,7 @@ export function bindExtensionPeers(
       }
       throw new CorruptExtensionPackageError(owner, join(dir, "package.json"), "file is missing from the installed package");
     }
+    if (meta.cotal !== undefined) continue;
     for (const peer of Object.keys(meta.peerDependencies ?? {}).filter((name) => name.startsWith("@cotal-ai/"))) {
       let source: string;
       try {
@@ -429,12 +490,7 @@ export function bindExtensionPeers(
       } catch {
         throw new Error(`${operationPkg}: ${owner} peer-depends on ${peer}, which this cotal binary does not carry - the peer can't be linked`);
       }
-      planned.push({
-        owner,
-        peer,
-        source,
-        destination: join(extensionPackageDir(owner), "node_modules", ...peer.split("/")),
-      });
+      planned.push({ owner, peer, source, destination: join(extensionPackageDir(owner), "node_modules", ...peer.split("/")) });
     }
   }
 
@@ -458,58 +514,4 @@ export function bindExtensionPeers(
     bound.push(link);
   }
   return bound;
-}
-
-/** An installed extension's package.json is present but is not JSON or names no version: the package
- *  is installed and damaged, so it must never read as not installed. */
-export class CorruptExtensionPackageError extends Error {
-  constructor(pkg: string, path: string, reason: string) {
-    super(`extension ${pkg} has a corrupt package.json ${path}: ${reason} - re-add it with \`cotal ext add\`, or \`cotal ext seed --repair\` for a built-in`);
-  }
-}
-
-/** One installed package metadata read, shared by version checks, peer binding and entry loading. */
-export interface InstalledExtensionPackage {
-  version: string;
-  main: string | undefined;
-  exports?: unknown;
-  dependencies?: Record<string, string>;
-  peerDependencies?: Record<string, string>;
-}
-
-/** The installed package's CURRENT metadata from one read of its package.json (undefined when not
- *  installed; `main` is undefined when the package declares none). Only a missing package.json means
- *  not installed; one that cannot be reached or read throws, and one that is not JSON or has no version
- *  throws {@link CorruptExtensionPackageError}. Pass this snapshot through one load or add. */
-export function installedExtensionPackage(pkg: string): InstalledExtensionPackage | undefined {
-  const path = join(extensionPackageDir(pkg), "package.json");
-  let raw: string;
-  try {
-    raw = readFileSync(path, "utf8");
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw e;
-  }
-  let version: unknown;
-  let main: unknown;
-  let meta: Record<string, unknown>;
-  try {
-    meta = JSON.parse(raw) as Record<string, unknown>;
-    ({ version, main } = meta);
-  } catch (e) {
-    throw new CorruptExtensionPackageError(pkg, path, (e as Error).message);
-  }
-  if (typeof version !== "string" || !version) throw new CorruptExtensionPackageError(pkg, path, 'no "version" string');
-  return {
-    version,
-    main: typeof main === "string" && main ? main : undefined,
-    ...(meta.exports === undefined ? {} : { exports: meta.exports }),
-    ...(meta.dependencies === undefined ? {} : { dependencies: meta.dependencies as Record<string, string> }),
-    ...(meta.peerDependencies === undefined ? {} : { peerDependencies: meta.peerDependencies as Record<string, string> }),
-  };
-}
-
-/** The installed package's CURRENT version, as {@link installedExtensionPackage} reads it. */
-export function installedExtensionVersion(pkg: string): string | undefined {
-  return installedExtensionPackage(pkg)?.version;
 }

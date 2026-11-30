@@ -1,5 +1,3 @@
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
 import {
   registry,
   type Command,
@@ -9,11 +7,9 @@ import {
   type RuntimeProvider,
 } from "@cotal-ai/core";
 import {
+  BUILT_IN_PACKAGES,
   SEEDED_EXTENSIONS,
-  CommandFailure,
   runtimeInstallHint,
-  jsonFlag,
-  plainFlag,
   connectorInstallHint,
   extensionCorePeerProblem,
   extensionLocalProcesses,
@@ -25,6 +21,7 @@ import {
   isReleaseExtension,
   loadExtensionsManifest,
   materializeFromManifest,
+  reconcileExtensionScopes,
   type CachedCommand,
   type InstalledExtension,
   type LocalProcess,
@@ -47,32 +44,6 @@ export const OFFICIAL_RUNTIME_TOOLS: Readonly<Record<string, { readonly names: r
   herdr: { names: ["herdr"] },
 };
 
-/** The ACP clients `cotal setup` connects, client-setup provider name → the package that registers it
- *  and how to tell the application is on this machine before that package is installed: any one of
- *  `tools` on PATH, or one of `dirs` present. Once installed, the provider's own `available()`
- *  decides. Kept beside {@link OFFICIAL_RUNTIME_TOOLS} because an uninstalled provider cannot be asked. */
-export const OFFICIAL_CLIENT_APPS: Readonly<Record<string, { readonly package: string; readonly title: string; readonly tools: readonly string[]; readonly dirs: () => readonly string[] }>> = {
-  // T3 Code's base directory (its `resolveBaseDir`).
-  t3: { package: "@cotal-ai/acp", title: "T3 Code", tools: ["t3"], dirs: () => [process.env.T3CODE_HOME?.trim() ? resolve(process.env.T3CODE_HOME.trim().replace(/^~(?=$|[/\\])/, homedir())) : join(homedir(), ".t3")] },
-  // Zed's config directory (its `paths::config_dir`).
-  zed: {
-    package: "@cotal-ai/acp",
-    title: "Zed",
-    tools: ["zed", "zeditor"],
-    dirs: () => [process.platform === "win32" ? join(process.env.APPDATA ?? join(homedir(), "AppData", "Roaming"), "Zed")
-      : process.platform === "linux" && process.env.XDG_CONFIG_HOME?.trim() ? join(process.env.XDG_CONFIG_HOME.trim(), "zed")
-      : join(homedir(), ".config", "zed")],
-  },
-};
-
-/** The commands official first-party extensions add that the binary does not seed, command name →
- *  npm package, so running one before its extension is added names the package. Not authority, as
- *  for {@link OFFICIAL_RUNTIMES}: the command exists only once `cotal ext add` installs it. */
-export const OFFICIAL_COMMANDS: Readonly<Record<string, string>> = {
-  acp: "@cotal-ai/acp",
-  linear: "@cotal-ai/linear",
-};
-
 /**
  * The installed-extensions loader — opt-in for the PUBLISHED binary only (`runCli(…, { extensions:
  * true })`); library composition roots keep the explicit-import model.
@@ -80,7 +51,7 @@ export const OFFICIAL_COMMANDS: Readonly<Record<string, string>> = {
  * Discipline (design-review conditions):
  *  - Help and `__complete` see extension commands as manifest-cached STUBS (display surface only;
  *    a <TAB> or `--help` never imports an extension).
- *  - Running one imports its package lazily, which self-registers the LIVE command; parsing then
+ *  - Running one invokes its package's factory lazily and resolves the live command; parsing then
  *    uses the live specs — the cache never drives `run`'s input.
  *  - The pinned `name@version` is verified before the import; skew is a loud error prescribing
  *    `cotal ext add` again.
@@ -89,8 +60,8 @@ export const OFFICIAL_COMMANDS: Readonly<Record<string, string>> = {
  *    builtin command NEVER throws over the collision.
  */
 
-/** A metadata stub for help, completion and the read-only seed decision. Running it resolves the
- *  real command: verify pin → import (self-registers) → re-resolve → parse live specs → run. */
+/** A metadata stub for help, completion and the read-only seed decision. Dispatch verifies the pin
+ * and activates the factory before parsing the live command's flags. */
 function stubFor(ext: InstalledExtension, cached: CachedCommand): Command {
   return {
     kind: "command",
@@ -140,6 +111,7 @@ export function extensionNames(kind: string): string[] {
   const names = new Set(registry.all().filter((ext) => ext.kind === kind && (kind !== "local-process" || (ext as LocalProcess).controllerOnly !== true)).map((ext) => ext.name));
   if (installedEnabled) {
     for (const ext of loadExtensionsManifest().extensions) {
+      if (Object.hasOwn(BUILT_IN_PACKAGES, ext.pkg)) continue;
       if (kind === "local-process") {
         for (const process of extensionLocalProcesses(ext)) if (!process.controllerOnly) names.add(process.name);
       } else {
@@ -156,6 +128,7 @@ export function localProcessSurface(): LocalProcess[] {
   const owners = new Map(processes.map((process) => [process.name, "this CLI"]));
   if (!installedEnabled) return processes;
   for (const ext of loadExtensionsManifest().extensions) {
+    if (Object.hasOwn(BUILT_IN_PACKAGES, ext.pkg)) continue;
     for (const process of extensionLocalProcesses(ext)) {
       if (process.controllerOnly) continue;
       const owner = owners.get(process.name);
@@ -179,6 +152,7 @@ export function overlayExtensions(reg: Registry, warn = (message: string) => con
   const owner = new Map<string, string>(); // command name or alias → "" for a builtin, else the owning ext pkg
   for (const cm of commands) for (const word of [cm.name, ...(cm.aliases ?? [])]) owner.set(word, "");
   for (const ext of loadExtensionsManifest().extensions) {
+    if (Object.hasOwn(BUILT_IN_PACKAGES, ext.pkg)) continue;
     for (const cached of ext.commands) {
       const words = [cached.name, ...(cached.aliases ?? [])];
       const clash = words.find((word) => owner.has(word));
@@ -193,26 +167,13 @@ export function overlayExtensions(reg: Registry, warn = (message: string) => con
         continue;
       }
       for (const word of words) owner.set(word, ext.pkg);
-      commands.push(ext.pkg === "@cotal-ai/web" && cached.name === "web" ? obsoleteWebCommand() : stubFor(ext, cached));
+      commands.push(stubFor(ext, cached));
     }
   }
   return commands;
 }
 
-/** An obsolete first-party descriptor is diagnostic only. Preserve normal collision ownership,
- *  but never import its old command, repair the installation, or suggest removing the dashboard. */
-function obsoleteWebCommand(): Command {
-  const refuse = (): never => { throw new CommandFailure("refused", "CONFLICT", "this installed dashboard still declares the retired web command; no package was loaded, removed or reinstalled", { remedy: "run `cotal update` to refresh the matching @cotal-ai/web service preset; then use `cotal service add web --preset web` with its explicit options" }); };
-  return { kind: "command", name: "web", hidden: true, rawArgs: true,
-    summary: "outdated dashboard descriptor; refresh it with `cotal update`",
-    flags: [jsonFlag, plainFlag], outputs: ["json", "plain"], prepareMeshTarget: false,
-    validate: refuse, run: refuse,
-  };
-}
-
-/** Swap an extension STUB for its live command: verify the version pin, import the package (it
- *  self-registers), and return the freshly-registered command. Every failure is loud and names
- *  the package. */
+/** Load the installed extension and resolve the live command behind its cached stub. */
 export async function materializeExtensionCommand(stub: Command): Promise<Command> {
   const pkg = (stub as Command & { extension?: string }).extension;
   if (!pkg) return stub; // not a stub — already live
@@ -225,7 +186,7 @@ export async function materializeExtensionCommand(stub: Command): Promise<Comman
     }
     throw new Error(`${ext.pkg} is ${ext.version} and this cotal is ${cliVersion()} - run \`${seeded ? "cotal ext seed" : "cotal update --self"}\` to ${seeded ? "bring it to this version" : "reconcile this installation"}`);
   }
-  await importInstalledExtension(ext, { kind: "command", name: stub.name }); // throws if the import doesn't advertise the stubbed command
+  await importInstalledExtension(ext, { kind: "command", name: stub.name }, { requireCurrent: true });
   return registry.resolve<Command>("command", stub.name);
 }
 
@@ -233,8 +194,10 @@ export async function materializeExtensionCommand(stub: Command): Promise<Comman
  *  The registered short-circuit and the composition-root gate stay here (CLI process state); the
  *  actual manifest read + transactional import is the shared workspace primitive. */
 export async function materializeExtension<T extends Extension = Extension>(ref: ExtensionRef): Promise<T> {
+  if (installedEnabled) reconcileExtensionScopes();
   const registered = registry.all().find((ext) => ext.kind === ref.kind && ext.name === ref.name);
   if (registered) return registered as T;
+  if (registry.provides(ref.kind, ref.name)) return registry.load<T>(ref.kind, ref.name);
   if (!installedEnabled)
     throw new Error(`no ${ref.kind} registered for "${ref.name}" - import its integration in this composition root`);
   const skew = seededVersionSkew(ref);
@@ -264,7 +227,7 @@ function seededVersionSkew(ref: ExtensionRef): string | undefined {
   return `${ext.pkg} is ${ext.version} and this cotal is ${cliVersion()} - run \`${seeded ? "cotal ext seed" : "cotal update --self"}\` to ${seeded ? "bring it to this version" : "reconcile this installation"}`;
 }
 
-/** Why a non-release `@cotal-ai/*` package providing `ref` cannot load against this core, or undefined. */
+/** Why a legacy non-release `@cotal-ai/*` package providing `ref` cannot load against this core, or undefined. */
 export function nonReleaseCoreSkew(ref: ExtensionRef): string | undefined {
   if (!installedEnabled) return undefined;
   const ext = loadExtensionsManifest().extensions.find((candidate) =>
@@ -272,7 +235,7 @@ export function nonReleaseCoreSkew(ref: ExtensionRef): string | undefined {
   );
   if (!ext || !ext.pkg.startsWith("@cotal-ai/") || isReleaseExtension(ext)) return undefined;
   const onDisk = installedExtensionPackage(ext.pkg);
-  if (!onDisk) return undefined;
+  if (!onDisk || onDisk.cotal !== undefined) return undefined;
   const problem = extensionCorePeerProblem(ext.pkg, onDisk.peerDependencies?.["@cotal-ai/core"]);
   return problem ? `${problem} ${extensionReinstallAdvice(ext)}` : undefined;
 }

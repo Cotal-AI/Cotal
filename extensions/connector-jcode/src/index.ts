@@ -1,2 +1,6 @@
-export * from "./extension.js";
-export { JCODE_READINESS_TIMEOUT_MS } from "./readiness-bound.js";
+import { registry } from "@cotal-ai/core";
+import register from "./factory.js";
+
+export * from "./factory.js";
+
+register({ contract: 1, register: (...providers) => registry.register(...providers) });

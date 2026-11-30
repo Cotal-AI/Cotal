@@ -50,6 +50,7 @@ export function packageName(specifier) {
 
 // These are file/native/plugin boundaries, not missing npm dependencies. New expressions refuse.
 const COMPUTED_LOADS = new Map([
+  ['@cotal-ai/cli/dist/lib/extension-manifest-command.js/pathToFileURL(entry).href', 'local package entry selected by the author generating its declaration'],
   ['cotal-ai/dist/cotal.js/pathToFileURL(selected.entry).href', 'inventory-validated retained or installed execution program'],
   ['cotal-ai/dist/daemon-cwd.js/entry.href', 'adjacent CLI file URL'],
   ['cotal-ai/dist/daemon-native.js/entry.href', 'adjacent CLI file URL'],
@@ -58,12 +59,13 @@ const COMPUTED_LOADS = new Map([
   ['@cotal-ai/seat/dist/peercred.js/path', 'shipped native binding path'],
   ['@cotal-ai/workspace/dist/darwin-process.js/fileURLToPath(path)', 'shipped native binding file URL'],
   ['@cotal-ai/workspace/dist/win32-process.js/fileURLToPath(path)', 'shipped native binding file URL'],
-  ['@cotal-ai/workspace/dist/extensions.js/name', 'declared peer of an operator-installed extension'],
-  ['@cotal-ai/workspace/dist/materialize.js/pathToFileURL(resolveExtensionEntry(dir, meta)).href', 'operator-installed extension entry'],
+  ['@cotal-ai/workspace/dist/extensions.js/name', 'resolution of host package metadata or a legacy extension peer'],
+  ['@cotal-ai/workspace/dist/materialize.js/pathToFileURL(resolveExtensionEntry(dir, meta)).href', 'legacy operator-installed extension entry'],
+  ['@cotal-ai/workspace/dist/materialize.js/pathToFileURL(entry).href', 'operator-installed extension factory entry'],
 ]);
 
 export function runtimeDependencyExemption(name, file, specifier) {
-  if (name === '@cotal-ai/connector-jcode' && file === 'dist/index.js' && specifier === 'tsx')
+  if (name === '@cotal-ai/connector-jcode' && file === 'dist/factory.js' && specifier === 'tsx')
     return 'The source-launch branch resolves the TypeScript loader; published dist selects host.js without evaluating that branch.';
   return undefined;
 }

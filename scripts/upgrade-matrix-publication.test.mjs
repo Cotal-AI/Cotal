@@ -41,6 +41,9 @@ test('actual selector freezes newest public predecessor rather than a literal so
   assert.equal(result.plan.sourceVersion,'0.164.7');
   const ordinary=result.plan.cells.filter(cell=>!['candidate-next-two-homes','candidate-next-other-home-auth','candidate-next-foreign-config-recovery','candidate-next-dead-updater','candidate-next-daemon-self','candidate-next-stopped-daemon-self','candidate-next-disabled-daemon-self','candidate-next-stopped-desktop-self','source-0.164.10-daemon-self-chain','project-trust-migration-0.182.1'].includes(cell.scenario) && !cell.followOnAction);
   assert(ordinary.every(cell=>cell.sourceVersion==='0.164.7'));
+  const pinnedTrust=result.plan.cells.filter(cell=>cell.scenario==='project-trust-migration-0.182.1');
+  assert.equal(pinnedTrust.length,3);
+  assert(pinnedTrust.every(cell=>cell.pinnedTrustSource===true&&cell.sourceVersion==='0.182.1'));
   assert.equal(result.plan.cells.filter(cell=>cell.scenario==='candidate-next-daemon-self'&&cell.sourceVersion==='0.164.8').length,3);
   assert.equal(result.plan.cells.filter(cell=>cell.scenario==='candidate-next-stopped-daemon-self'&&cell.sourceVersion==='0.164.8').length,3);
   assert.equal(result.plan.cells.filter(cell=>cell.scenario==='candidate-next-disabled-daemon-self'&&cell.sourceVersion==='0.164.8').length,2);

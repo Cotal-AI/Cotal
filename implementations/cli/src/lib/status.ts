@@ -1,5 +1,5 @@
 import { registry, type ClientSetupProvider, type Connector, type ConnectorSetupProvider, type ConnectorStatusRow, type ExtensionRef, type SignedInSpace } from "@cotal-ai/core";
-import { assertRecordIdentity, codeSpan, extensionConnectors, installedExtensionVersion, loadExtensionsManifest, localProcessPath, OFFICIAL_CONNECTORS, oneLine, parsePid, probeLiveness, readPidfile, readWebSession, webBoundUrl, serviceWebSessionPath, WEB_PIDFILE, WEB_SERVICE_ADAPTER, WEB_SESSION_FILE, type LocalProcessContext } from "@cotal-ai/workspace";
+import { assertRecordIdentity, codeSpan, CommandFailure, CorruptExtensionPackageError, extensionConnectors, installedExtensionVersion, loadExtensionsManifest, localProcessPath, OFFICIAL_CONNECTORS, oneLine, parsePid, probeLiveness, readPidfile, readWebSession, webBoundUrl, serviceWebSessionPath, WEB_PIDFILE, WEB_SERVICE_ADAPTER, WEB_SESSION_FILE, type LocalProcessContext } from "@cotal-ai/workspace";
 import { extensionNames, materializeExtension } from "../ext-loader.js";
 import { findNatsServer, natsServerProblem } from "./nats-bin.js";
 import { displayCmd } from "./self-exec.js";
@@ -66,11 +66,26 @@ export function recordedWebUrl(context: LocalProcessContext): string | undefined
   }
 }
 
-/** True when an installed extension contributes the `web` service preset and its package is on disk,
- * so `cotal service add --preset web` can configure the dashboard. A manifest or package record that
- * cannot be read throws, like every other reader. */
+/** Report a recorded dashboard package before falling back to the CLI's built-in preset.
+ * A record that cannot be read throws. */
 export function webInstalled(): boolean {
-  return loadExtensionsManifest().extensions.some((e) => e.servicePresets?.some((preset) => preset.name === "web") === true && installedExtensionVersion(e.pkg) !== undefined);
+  const records = loadExtensionsManifest().extensions.filter((entry) =>
+    entry.pkg === "@cotal-ai/web" || entry.servicePresets?.some((preset) => preset.name === "web"));
+  if (records.length) return records.map((entry) => dashboardPackageVersion(entry.pkg)).some((version) => version !== undefined);
+  // A live older dashboard can keep its package while retirement hides its manifest entry.
+  return dashboardPackageVersion("@cotal-ai/web") !== undefined || registry.has("service-preset", "web");
+}
+
+function dashboardPackageVersion(pkg: string): string | undefined {
+  try { return installedExtensionVersion(pkg); }
+  catch (error) {
+    if (pkg !== "@cotal-ai/web" || !(error instanceof CorruptExtensionPackageError)) throw error;
+    const message = error.message.split(" - re-add it with ")[0]!;
+    throw new CommandFailure("refused", "SCHEMA_INVALID", message, {
+      remedy: `retire the old dashboard package with ${codeSpan(`${displayCmd()} ext seed --repair`)}`,
+      cause: error,
+    });
+  }
 }
 
 export interface MachineStatus {

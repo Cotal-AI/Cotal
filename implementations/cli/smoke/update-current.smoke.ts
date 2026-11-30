@@ -2199,12 +2199,41 @@ esac
 await npmNodeEngine();
 if (process.platform !== "win32") {
   const home = mkdtempSync(join(tmpdir(), "cotal-update-cwd-"));
+  let registry: ReturnType<typeof spawn> | undefined;
   try {
     const gone = join(home, "gone");
     mkdirSync(gone);
     mkdirSync(join(home, "runtime"), { recursive: true, mode: 0o700 });
     const repoBin = join(import.meta.dirname, "../../../bin");
     const entry = [process.execPath, join(repoBin, "dist/cotal.js")];
+    const version = JSON.parse(readFileSync(join(repoBin, "package.json"), "utf8")).version as string;
+    // Exercise the real npm lookup without racing a public release between the two updates.
+    // Seed dependencies still come from npm, through redirects from this private registry.
+    registry = spawn(process.execPath, ["--input-type=module", "-e", `
+      import { createServer } from "node:http";
+      const version = process.argv[1];
+      const server = createServer((request, response) => {
+        if (request.url === "/cotal-ai") {
+          response.writeHead(200, { "content-type": "application/json" });
+          response.end(JSON.stringify({ name: "cotal-ai", "dist-tags": { latest: version }, versions: { [version]: { name: "cotal-ai", version } } }));
+        } else {
+          const url = new URL("https://registry.npmjs.org");
+          url.pathname = (request.url ?? "/").split("?")[0];
+          response.writeHead(307, { location: url.href });
+          response.end();
+        }
+      });
+      server.listen(0, "127.0.0.1", () => console.log(server.address().port));
+    `, version], { stdio: ["ignore", "pipe", "inherit"] });
+    const port = await new Promise<number>((resolve, reject) => {
+      registry!.once("error", reject);
+      registry!.once("exit", (code) => reject(new Error(`removed-cwd registry exited: ${code}`)));
+      registry!.stdout!.once("data", (chunk) => {
+        const value = Number(String(chunk).trim());
+        if (!Number.isInteger(value) || value <= 0) reject(new Error(`invalid removed-cwd registry port: ${chunk}`));
+        else resolve(value);
+      });
+    });
     if (process.platform === "linux") {
       const prefix = join(home, "prefix"), installed = join(prefix, "lib/node_modules/cotal-ai");
       const launcher = join(prefix, "bin/cotal"), pinScript = "scripts/pin-npm-node.cjs";
@@ -2220,15 +2249,20 @@ if (process.platform !== "win32") {
       assert.equal(readlinkSync(launcher), "../lib/node_modules/cotal-ai/dist/cotal-npm");
       if (readFileSync(launcher, "utf8").startsWith("#!/usr/bin/env -S ")) entry.splice(0, entry.length, launcher);
     }
-    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:cotal_|npm_config_)/i.test(key)));
+    const env = {
+      ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:cotal_|npm_config_)/i.test(key))),
+      npm_config_registry: `http://127.0.0.1:${port}`,
+    };
+    // Each shell runs two updates, including npm reconciliation of a fresh private prefix.
+    const retryDeadlineMs = 420_000;
     const result = spawnSync("/bin/sh", ["-c", 'cd "$1" && rmdir "$1" && shift && "$@" update --self && "$@" update --self', "sh", gone,
       ...entry], {
-      cwd: home, encoding: "utf8", timeout: 180_000,
+      cwd: home, encoding: "utf8", timeout: retryDeadlineMs,
       env: { ...env, HOME: home, USERPROFILE: home, COTAL_HOME: join(home, "cotal"),
         XDG_CONFIG_HOME: join(home, "xdg"), XDG_RUNTIME_DIR: join(home, "runtime"),
         COTAL_TELEMETRY: "off", COTAL_NO_UPDATE_CHECK: "1", COTAL_ALLOW_CHECKOUT_SEED: "1" },
     });
-    assert.equal(result.status, 0, `plain self-update and retry run from an already removed folder: ${result.stdout}\n${result.stderr}`);
+    assert.equal(result.status, 0, `plain self-update and retry run from an already removed folder: ${result.error?.message ?? ""}\n${result.stdout}\n${result.stderr}`);
     assert.doesNotMatch(result.stdout + result.stderr, /getcwd\(\) failed|this folder no longer exists|update preflight failed|registry cannot be reached/i,
       "removed cwd does not refuse update or masquerade as unavailable registry metadata");
     assert.match(result.stdout, /Registry latest:/, "the actual updater completed its registry check");
@@ -2242,7 +2276,7 @@ if (process.platform !== "win32") {
           COTAL_TELEMETRY: "off", COTAL_NO_UPDATE_CHECK: "1", COTAL_ALLOW_CHECKOUT_SEED: "1" },
       });
       let output = "", removed = false;
-      const timer = setTimeout(() => child.kill("SIGTERM"), 180_000);
+      const timer = setTimeout(() => child.kill("SIGTERM"), retryDeadlineMs);
       child.stdout.on("data", chunk => {
         output += chunk.toString();
         if (!removed && /Built-in connectors|No newer CLI version/.test(output)) {
@@ -2257,7 +2291,14 @@ if (process.platform !== "win32") {
     assert.equal(during.removed, true, `remove the original folder after plain update begins: ${during.output}`);
     assert.equal(during.status, 0, during.output);
     assert.doesNotMatch(during.output, /getcwd\(\) failed|this folder no longer exists|update preflight failed|registry cannot be reached/i);
-  } finally { rmSync(home, { recursive: true, force: true }); }
+  } finally {
+    if (registry && registry.exitCode === null && registry.signalCode === null) {
+      const closed = new Promise<void>((resolve) => registry!.once("close", () => resolve()));
+      registry.kill();
+      await closed;
+    }
+    rmSync(home, { recursive: true, force: true });
+  }
 }
 const totalSkipped = skippedCells + registryArrivalSkippedCount();
 console.log(`UPDATE CURRENT SMOKE OK (${counted.cells()} passed, 0 failed; ${totalSkipped} skipped)`);

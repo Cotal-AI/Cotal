@@ -123,11 +123,16 @@ const added = run(["service", "add", "mymgr", "--preset", "manager", "--root", r
 check("rig: the manager preset is saved without starting anything", added.status === 0 && added.envelope?.outcome === "ok", shown(added));
 
 for (const format of ["--json", "--plain"]) {
-  const absent = run(["service", "start", "web", "--space", "b1", "--no-open", "--dry-run", format]);
+  const absent = run(["service", "start", "not-saved", "--space", "b1", "--dry-run", format]);
   const next = format === "--json" ? absent.envelope?.error?.remedy ?? "" : absent.stderr;
-  check(`a missing dashboard start preview offers only a catalog read in ${format}`, absent.status === 2 && next.includes(`service --space b1 ${format}`)
-    && !next.includes("ext add") && !next.includes("service start web"), shown(absent));
+  check(`a missing service start preview offers only a catalog read in ${format}`, absent.status === 2 && next.includes(`service --space b1 ${format}`)
+    && !next.includes("ext add") && !next.includes("service start"), shown(absent));
 }
+const dashboardPreview = run(["service", "start", "web", "--space", "b1", "--no-open", "--dry-run", "--json"]);
+check("the built-in dashboard preview reaches the credential check without saving or starting anything",
+  dashboardPreview.status === 2 && dashboardPreview.envelope?.error?.code === "DEPENDENCY_UNAVAILABLE" &&
+  dashboardPreview.envelope.error.message.includes("web.creds") && dashboardPreview.envelope.error.message.includes("nothing was saved or started") &&
+  !dashboardPreview.envelope.error.remedy?.includes("ext add"), shown(dashboardPreview));
 const first = run(["service", "start", "mymgr", "--space", "b1"]);
 check("rig: the start reached allocation; the binary is a verified entry for an adapter launch", first.envelope?.error?.code !== "UNSUPPORTED", shown(first));
 const instance = first.envelope?.target?.instanceId;
@@ -287,13 +292,13 @@ check("service remove of a stack member's definition refuses UNSUPPORTED, exit 2
   const pinned = mkdtempSync(join(home, "pinned-")), decoy = mkdtempSync(join(home, "decoy-")), ran = join(home, "ran.log"), file = join(home, "bare.json");
   for (const [dir, mark] of [[pinned, "pinned"], [decoy, "decoy"]]) writeFileSync(join(dir, "smoke-tick"), `#!/bin/sh\necho ${mark} >> ${ran}\nexec sleep 60\n`, { mode: 0o700 });
   writeFileSync(file, JSON.stringify({ schemaVersion: 1, space: "b1", launch: { type: "process", executable: "smoke-tick", args: [], cwd: root }, readiness: { type: "process", timeoutMs: 3000 } }));
-  const hostPath = process.env.PATH ?? "";
+  const hostPath = "/usr/bin:/bin";
   const refusedLookup = (r: ReturnType<typeof run>) => r.status === 2 && r.envelope?.error?.code === "UNSUPPORTED" && /this PATH has a relative or empty entry; nothing was saved/.test(r.envelope.error.message);
   const relative = run(["service", "add", "bare", "--file", file, "--space", "b1"], { PATH: `.:${pinned}:${hostPath}` });
   check("add with a relative PATH entry refuses the lookup UNSUPPORTED, exit 2", refusedLookup(relative), shown(relative));
   const empty = run(["service", "add", "bare", "--file", file, "--space", "b1"], { PATH: `${pinned}::${hostPath}` });
   check("add with an empty PATH entry refuses it the same way", refusedLookup(empty), shown(empty));
-  const missing = run(["service", "add", "bare", "--file", file, "--space", "b1"]);
+  const missing = run(["service", "add", "bare", "--file", file, "--space", "b1"], { PATH: hostPath });
   check("add of a name not on PATH refuses DEPENDENCY_UNAVAILABLE, exit 2", missing.status === 2 && missing.envelope?.error?.code === "DEPENDENCY_UNAVAILABLE", shown(missing));
   const afterRefused = run(["service", "--space", "b1"]);
   const definitionsNow = afterRefused.envelope?.result?.definitions as { name?: string }[] | undefined;
