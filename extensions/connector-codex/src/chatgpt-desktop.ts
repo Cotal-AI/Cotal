@@ -68,7 +68,7 @@ function readStatus(target: Target): Promise<ChatgptStatus> {
   return new Promise((resolve) => {
     execFile(target.path, COTAL_PLUGIN_LIST, {
       cwd: target.profile, env: { ...process.env, CODEX_HOME: target.profile },
-      timeout: 5_000, killSignal: "SIGKILL", maxBuffer: 1024 * 1024,
+      timeout: 5_000, killSignal: "SIGKILL", maxBuffer: 1024 * 1024, windowsHide: true,
     }, (error, stdout) => {
       resolve(error ? unknown(error.killed ? "listing-timeout" : "listing-failed") : parseListing(stdout));
     });
