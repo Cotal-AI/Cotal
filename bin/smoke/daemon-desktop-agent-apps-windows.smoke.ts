@@ -19,10 +19,12 @@ const root = mkdtempSync(join(realpathSync(tmpdir()), "cotal-agent-apps-"));
 const cli = fileURLToPath(new URL("../dist/cotal.js", import.meta.url));
 const preload = new URL("fixtures/daemon-agent-apps-windows.preload.mjs", import.meta.url).href;
 const privateOutput = "private_fixture_maker_output_493";
+const observeLate = process.argv.includes("--observe-late");
 let checks = 0;
 const check = (condition: unknown, message: string) => { assert.ok(condition, message); checks++; };
 
 function childFixture(mode: "desktop" | "desktop-agent-app-session") {
+  const start = Date.now();
   const dir = join(root, mode);
   mkdirSync(dir);
   const home = join(dir, "profile");
@@ -43,7 +45,8 @@ function childFixture(mode: "desktop" | "desktop-agent-app-session") {
   writeFileSync(join(dir, "install-claude.ps1"), ["$ErrorActionPreference = 'Stop'", "$target = Join-Path $env:USERPROFILE '.local\\bin'",
     "if (($env:PATH -split ';') -notcontains $target) { exit 42 }", "[IO.Directory]::CreateDirectory($target) | Out-Null",
     "[IO.File]::Copy((Join-Path $env:COTAL_WINDOWS_AGENT_APP_SMOKE 'claude.fixture.cmd.txt'), (Join-Path $target 'claude.cmd'))",
-    `Write-Output '${privateOutput}'`, `Write-Error '${privateOutput}' -ErrorAction Continue`, "exit 0"].join("\r\n"));
+    `Write-Output '${privateOutput}'`, `Write-Error '${privateOutput}' -ErrorAction Continue`,
+    "[IO.File]::WriteAllText((Join-Path $env:COTAL_WINDOWS_AGENT_APP_SMOKE 'maker-finished'), [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds().ToString())", "exit 0"].join("\r\n"));
   const child = spawn(process.execPath, [`--import=${preload}`, cli, "daemon", mode, "--daemon-home", state], {
     cwd: dir, windowsHide: true, stdio: ["pipe", "pipe", "pipe"], env: {
       SystemRoot: systemRoot, windir: systemRoot, ComSpec: comspec, PATHEXT: ".COM;.EXE;.BAT;.CMD", PATH: native,
@@ -52,11 +55,20 @@ function childFixture(mode: "desktop" | "desktop-agent-app-session") {
     },
   });
   const closed = once(child, "close");
-  const timer = setTimeout(() => child.kill(), 100_000);
+  const timer = setTimeout(() => child.kill(), observeLate ? 180_000 : 100_000);
   let stderr = "";
   child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
   const calls = () => readFileSync(join(dir, "calls"), "utf8").trim().split("\n");
-  return { child, closed, calls, expectedPath, appFolder, loginMarker, stderr: () => stderr, finish: () => clearTimeout(timer) };
+  function report(phase: string) {
+    const lifetimes = join(dir, "lifetimes");
+    const maker = join(dir, "maker-finished");
+    const childEvents = existsSync(lifetimes) ? readFileSync(lifetimes, "utf8").trim().split("\n").map(line => {
+      const [at, ...event] = line.split(" ");
+      return `${Number(at) - start}ms ${event.join(" ")}`;
+    }) : [];
+    console.log(`${mode} ${phase} after ${Date.now() - start}ms: ${[...childEvents, `maker-finished=${existsSync(maker) ? `${Number(readFileSync(maker, "utf8")) - start}ms` : "no"}`].join("; ")}`);
+  }
+  return { child, closed, calls, expectedPath, appFolder, loginMarker, report, stderr: () => stderr, finish: () => clearTimeout(timer) };
 }
 
 async function legacyInstall() {
@@ -75,7 +87,7 @@ async function legacyInstall() {
     check(!existsSync(fx.loginMarker), "install never starts sign-in");
     check(readFileSync(fx.expectedPath, "utf8").split(";").at(-1) === fx.appFolder, "the installer folder was added to the fixture account PATH");
     check(fx.calls().filter(step => step === "install-claude" || step === "append-path").join(",") === "install-claude,append-path", "one Windows installer, then one PATH append");
-  } finally { fx.finish(); }
+  } finally { fx.report("after close"); fx.finish(); }
 }
 
 async function retainedInstall() {
@@ -102,26 +114,37 @@ async function retainedInstall() {
     const started = await request({ op: "install", app: "claude" });
     assert.equal(started.kind, "operation");
     check(started.state === "running", "the Windows retained operation starts asynchronously");
-    const deadline = Date.now() + 30_000;
+    const pollStarted = Date.now();
+    const deadline = pollStarted + 30_000;
     let result = started;
-    while (result.state === "running" && Date.now() < deadline) {
+    async function poll() {
       await delay(300);
       const polled = await request({ op: "operation", operationId: started.operationId });
       assert.equal(polled.kind, "operation");
-      result = polled;
+      return polled;
     }
+    while (result.state === "running" && Date.now() < deadline) result = await poll();
     const observed = `operation=${result.state}, app=${result.app.state}, version=${result.app.version ?? "missing"}`;
     const stages = result.events.map(event => event.stage).join(",");
     const calls = fx.calls().filter(step => ["read-path", "install-claude", "append-path"].includes(step));
     const detail = `${observed}; stages=${stages}; fixture calls=${calls.join(",")}`;
+    console.log(`retained poll after ${Date.now() - pollStarted}ms: ${detail}`);
+    if (observeLate && result.state === "running") {
+      fx.report("at original deadline");
+      let late = result;
+      while (late.state === "running" && Date.now() < pollStarted + 75_000) late = await poll();
+      console.log(`retained late poll after ${Date.now() - pollStarted}ms: operation=${late.state}, app=${late.app.state}, version=${late.app.version ?? "missing"}; stages=${late.events.map(event => event.stage).join(",")}`);
+    }
     check(result.state === "succeeded", `Windows retained install expected succeeded: ${detail}`);
     check(result.app.state === "signed-out", `Windows retained install expected signed-out: ${detail}`);
     check(result.app.version === "9.8.7", `Windows retained install expected version 9.8.7: ${detail}`);
     check(stages === "started,downloading,verifying,finished", `progress uses the host's stages: ${detail}`);
     check(!existsSync(fx.loginMarker) && !fx.stderr().includes(privateOutput), "no sign-in and no vendor output on stderr");
   } finally {
+    fx.report("before EOF");
     fx.child.stdin.end();
     await fx.closed;
+    fx.report("after EOF");
     fx.finish();
     reader.close();
   }

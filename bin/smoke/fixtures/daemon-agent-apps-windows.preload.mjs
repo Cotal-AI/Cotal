@@ -27,6 +27,12 @@ childProcess.spawn = (file, args, options) => {
     throw new Error("Unexpected PowerShell call in agent-app bridge fixture");
   }
   appendFileSync(join(fixture, "calls"), `${step}\n`);
-  return spawn(file, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encode(script)], options);
+  const child = spawn(file, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encode(script)], options);
+  const mark = event => appendFileSync(join(fixture, "lifetimes"), `${Date.now()} ${step} ${event}\n`);
+  child.once("spawn", () => mark("spawn"));
+  child.once("error", () => mark("error"));
+  child.once("exit", (code, signal) => mark(`exit=${code ?? signal ?? "unknown"}`));
+  child.once("close", (code, signal) => mark(`close=${code ?? signal ?? "unknown"}`));
+  return child;
 };
 syncBuiltinESMExports();
