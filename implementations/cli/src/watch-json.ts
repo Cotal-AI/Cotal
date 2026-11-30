@@ -1,8 +1,9 @@
 import type { CotalEndpoint, Presence } from "@cotal-ai/core";
-import { oneLine, renderReport, streamRecord, writeStreamRecord } from "@cotal-ai/workspace";
+import { oneLine, renderReport, streamRecord, writeStreamRecord, type StreamRecord } from "@cotal-ai/workspace";
 import { feedLine, isFeedView, matchesWatchFilter, observedText, watchReport, type WatchFilter } from "./watch-data.js";
 import { MeshView, type FeedEntry, type MeshSnapshot } from "@cotal-ai/workspace/view";
 import { outputFailed, ownStdoutErrors } from "./lib/stdout-owner.js";
+import { exitAfterStreamSetupFailure } from "./lib/stream-setup-failure.js";
 import { recordTelemetryError } from "./telemetry.js";
 
 const WINDOW = 300;
@@ -18,6 +19,8 @@ export async function runWatchStream(ep: CotalEndpoint, space: string, tapSubjec
   let lastConnected: boolean | undefined;
   let stopped = false;
   let closed = false;
+  let wroteRecord = false;
+  let terminalRecords: StreamRecord[] | undefined;
   let reason = "interrupted";
   let end: () => void = () => {};
   const ended = new Promise<void>((resolve) => { end = resolve; });
@@ -28,8 +31,11 @@ export async function runWatchStream(ep: CotalEndpoint, space: string, tapSubjec
   const emit = (type: "snapshot" | "event" | "connection" | "gap" | "error" | "end", data: unknown) => {
     if (closed) return;
     try {
-      if (presentation === "json") writeStreamRecord(streamRecord("watch", type, target, data));
-      else if (type === "snapshot" && currentSnapshot && !isFeedView(filter)) {
+      if (presentation === "json") {
+        const record = streamRecord("watch", type, target, data);
+        if (terminalRecords) terminalRecords.push(record);
+        else { writeStreamRecord(record); wroteRecord = true; }
+      } else if (type === "snapshot" && currentSnapshot && !isFeedView(filter)) {
         const report = renderReport({ ...watchReport(currentSnapshot, filter), space }, "plain", process.stdout);
         if (report !== lastReport) { lastReport = report; console.log(report); }
       } else if (type === "event" && data && typeof data === "object" && "row" in data) console.log(oneLine(`[${space}] ${feedLine(data.row as FeedEntry & { omittedCodeUnits?: number }, space)}`));
@@ -88,6 +94,7 @@ export async function runWatchStream(ep: CotalEndpoint, space: string, tapSubjec
     reason = "observer-failed";
     process.exitCode = 4;
     const message = "Observer setup or observation failed. No complete snapshot or history is implied.";
+    if (presentation === "json" && !closed && !wroteRecord) terminalRecords = [];
     recordTelemetryError(message);
     emit("error", { code: "OPERATION_PARTIAL", message });
   } finally {
@@ -99,5 +106,6 @@ export async function runWatchStream(ep: CotalEndpoint, space: string, tapSubjec
     process.off("SIGTERM", terminate);
     emit("end", { reason });
     releaseOutput();
+    if (terminalRecords) exitAfterStreamSetupFailure(terminalRecords, Number(process.exitCode ?? 4));
   }
 }
