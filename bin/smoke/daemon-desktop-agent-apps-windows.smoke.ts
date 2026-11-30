@@ -19,10 +19,8 @@ const root = mkdtempSync(join(realpathSync(tmpdir()), "cotal-agent-apps-"));
 const cli = fileURLToPath(new URL("../dist/cotal.js", import.meta.url));
 const preload = new URL("fixtures/daemon-agent-apps-windows.preload.mjs", import.meta.url).href;
 const privateOutput = "private_fixture_maker_output_493";
-// Some Windows hosts spend 17–18 seconds on each cold PowerShell invocation. The fixture
-// runs several sequentially, then probes the installed shim. Bound the fixture, not the maker.
-const operationWaitMs = 180_000;
-const fixtureWatchdogMs = 300_000;
+const operationWaitMs = 30_000;
+const fixtureWatchdogMs = 100_000;
 let checks = 0;
 const check = (condition: unknown, message: string) => { assert.ok(condition, message); checks++; };
 
