@@ -1,5 +1,19 @@
 # @cotal-ai/connector-core
 
+## 0.188.0
+
+### Minor Changes
+
+- 0e30acb: Embedded chats can start and stop agents when their host supplies a separate manager-call bearer and enables the tools for that connection.
+- 8493b06: Check who is present and what is waiting without clearing your inbox using `cotal_overview`. Gateway hosts can also offer a presence-only overview without a conversation connection. `MeshAgent.overviewInbox()` returns the waiting messages and the held role request count without taking anything, and `InboxItem.previewText` holds only the text parts of a message that also carries structured parts or artifact handles.
+
+### Patch Changes
+
+- be11c00: A message that wakes `cotal_wait` from ChatGPT now ends with a line telling the model to tell the person now and not wait again in this turn. ChatGPT shows a reply, and in voice speaks it, only when the tool run ends, so a listening chat or voice session used to hold a message for a minute or more while it chained waits. It is now shown or spoken within seconds. Other clients get the same reply as before.
+- 86e8412: Route shared connector diagnostics to the private Codex host log after terminal handoff so they do not interrupt the TUI. Startup and headless diagnostics still go to stderr.
+- 826c8e6: Cotal chats get connection and roster instructions up front, and Codex still asks before sending messages or starting agents.
+- 724e103: Recover a pending workflow turn on reconnect when the previous pull reply was lost and its retry fell while the seat was offline. Idle seats with no pending pull still do not poll.
+
 ## 0.187.0
 
 ### Minor Changes
