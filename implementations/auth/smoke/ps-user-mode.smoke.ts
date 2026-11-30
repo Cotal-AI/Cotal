@@ -615,7 +615,7 @@ try {
   };
   const callout = await loadCalloutAuth(workspaceSecretStore(root), SPACE);
   if (!callout) throw new Error("fixture has no callout sentinel credential");
-  let catalogFails = false;
+  let catalogFailure: 401 | 503 | undefined;
   let catalogRequests = 0;
   let includeJoining = false;
   let includeListed = false;
@@ -637,7 +637,7 @@ try {
     }
     if (url.pathname === "/catalog") {
       catalogRequests++;
-      if (catalogFails) return void res.writeHead(503).end();
+      if (catalogFailure) return void res.writeHead(catalogFailure).end();
       res.writeHead(200, { "content-type": "application/json", etag: '"ps-catalog-v1"' });
       const registration = (space: string) => ({
         space,
@@ -793,7 +793,7 @@ try {
   check("meshes refreshes discovery despite a manual current and local root",
     discoveredMeshes.status === 0 && catalogRequests === beforeMeshesRefresh + 1 && discoveredMeshes.out.includes("listed") && findMesh("listed")?.origin === "catalog",
     { out: discoveredMeshes.out.slice(-600), catalogRequests, beforeMeshesRefresh });
-  catalogFails = true;
+  catalogFailure = 503;
   await wait(5_100);
   const beforeLocalRm = catalogRequests;
   const localRm = await cotal(["meshes", "rm", "ghost"], 20_000);
@@ -806,6 +806,23 @@ try {
   const expiredJson = await cotal(["ps", "--json", "--space", SPACE], 20_000);
   check("under --json that refusal is one DEPENDENCY_UNAVAILABLE envelope",
     expiredJson.status === 2 && /"code":"DEPENDENCY_UNAVAILABLE"/.test(expiredJson.out) && /"outcome":"refused"/.test(expiredJson.out), expiredJson.out.slice(-400));
+  const catalogError = (r: Run) => {
+    const json = r.out.split("\n").find((line) => line.startsWith('{"schemaVersion"'));
+    return json === undefined ? undefined : (JSON.parse(json) as { error?: { code?: string; message?: string; remedy?: string } }).error;
+  };
+  const unavailable = catalogError(expiredJson);
+  const scopedSync = unavailable?.remedy?.includes(`cotal sync --idp ${base}`) === true;
+  check("target catalog HTTP 503 gives scoped sync recovery", expiredJson.status === 2 && unavailable?.code === "DEPENDENCY_UNAVAILABLE" &&
+    unavailable.message?.includes("HTTP 503") === true && scopedSync && !unavailable.remedy?.includes("sign in"),
+    { code: unavailable?.code, http503: unavailable?.message?.includes("HTTP 503"), hasRemedy: unavailable?.remedy !== undefined, scopedSync });
+  catalogFailure = 401;
+  const rejected = await cotal(["ps", "--json", "--space", SPACE], 20_000);
+  mustHaveRun(rejected, "the rejected target catalog read");
+  const rejectedError = catalogError(rejected);
+  check("target catalog HTTP 401 gives authentication recovery", rejected.status === 2 && rejectedError?.code === "AUTH_REQUIRED" &&
+    rejectedError.message?.includes("rejected the cached session") === true && rejectedError.remedy?.includes("sign in again") === true,
+    { code: rejectedError?.code, rejectedSession: rejectedError?.message?.includes("rejected the cached session"), hasRemedy: rejectedError?.remedy !== undefined });
+  catalogFailure = undefined;
 
   console.log("4) kill manager — ps says no manager answered, never a bare empty list");
   // 3b leaves this space as a discovered entry whose catalog now fails, and ps refuses that target
