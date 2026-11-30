@@ -165,7 +165,7 @@ const echoOf = (r: ServiceAuthorityRequest): Echo =>
  *  422 refused input, 429 a bound, 403 every other authority refusal. */
 export function serviceAuthorityDenied(request: ServiceAuthorityRequest, reason: string): ServiceAuthorityReply {
   const computer = reason.startsWith("computer-") ? computerAssertionRefusals[reason as keyof typeof computerAssertionRefusals] : undefined;
-  return { status: computer?.[0] ?? STATUS[reason] ?? 403, body: { ...echoOf(request), state: "denied", reason, ...(computer ? { message: computer[1] } : {}) } };
+  return { status: computer?.[0] ?? STATUS[reason] ?? 403, body: { ...echoOf(request), state: "denied", reason } };
 }
 
 const unknown = (detail: string): ServiceAuthorityReply =>

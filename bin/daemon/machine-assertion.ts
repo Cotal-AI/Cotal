@@ -1,30 +1,49 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, type KeyObject } from "node:crypto";
 import { join } from "node:path";
 import { decodeJwt, SignJWT } from "jose";
-import { mkSecretDir, writeSecretFileAtomic, type ServiceComputerProof } from "@cotal-ai/core";
+import { mkSecretDir, writeSecretFileCreateOnly, type ServiceComputerProof } from "@cotal-ai/core";
 import { findMesh, readLocalRecordSource } from "@cotal-ai/workspace";
 import { signedInMachineAccounts } from "@cotal-ai/auth";
 import { accountRecordDir } from "./account-identity.js";
 import { readDaemonServiceIdentity } from "./connect.js";
 
 type Account = { issuer: string; sub: string; ownerKey: string };
-type Slot = { owner: string; instanceId: string; token: string; expiresAt: number; refreshAt: number; key: KeyObject };
+type Slot = { owner: string; instanceId: string; token: string; issuedAt: number; expiresAt: number; refreshAt: number; key: KeyObject };
 const assertions = new Map<string, Map<string, Slot>>();
 const supported = new Map<string, Set<string>>();
 const now = () => Math.floor(Date.now() / 1000);
 
+export class ComputerDeviceKeyError extends Error {
+  constructor(file: string, reason: string) { super(`Computer device key at ${JSON.stringify(file)} ${reason}. Restore the original key or repair its access, then check again.`); }
+}
+
+function readKey(file: string): KeyObject | undefined {
+  let bytes: Buffer | undefined;
+  try { bytes = readLocalRecordSource(file, 4096, true); }
+  catch { throw new ComputerDeviceKeyError(file, "cannot be read as a private local file"); }
+  if (bytes === undefined) return undefined;
+  try {
+    const key = createPrivateKey({ key: JSON.parse(bytes.toString("utf8")), format: "jwk" });
+    if (key.asymmetricKeyType === "ed25519") return key;
+  } catch { /* A parser exception can quote private file contents. */ }
+  throw new ComputerDeviceKeyError(file, "does not contain a valid Ed25519 private key");
+}
+
 function loadKey(home: string, account: Account): KeyObject {
   const dir = accountRecordDir(home, account), file = join(dir, "computer-device-key.json");
-  try {
-    const bytes = readLocalRecordSource(file, 4096, true);
-    if (bytes) {
-      const key = createPrivateKey({ key: JSON.parse(bytes.toString("utf8")), format: "jwk" });
-      if (key.asymmetricKeyType === "ed25519") return key;
-    }
-  } catch { /* The computer's live sign-in can recover an unreadable key. */ }
+  const existing = readKey(file);
+  if (existing) return existing;
   const { privateKey } = generateKeyPairSync("ed25519");
-  mkSecretDir(dir);
-  writeSecretFileAtomic(file, JSON.stringify(privateKey.export({ format: "jwk" })));
+  try {
+    mkSecretDir(dir);
+    writeSecretFileCreateOnly(file, JSON.stringify(privateKey.export({ format: "jwk" })));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      const winner = readKey(file);
+      if (winner) return winner;
+    }
+    throw new ComputerDeviceKeyError(file, "could not be created securely");
+  }
   return privateKey;
 }
 
@@ -42,11 +61,24 @@ export function noteMachineAssertionSupport(home: string, space: string, enabled
   supported.set(home, set);
 }
 
-export function machineAssertionFor(home: string, space: string, instanceId?: string): ServiceComputerProof | undefined {
+function liveAssertion(home: string, space: string, instanceId?: string): Slot | undefined {
   const row = assertions.get(home)?.get(space);
   if (!row || row.expiresAt <= now() || (instanceId !== undefined && row.instanceId !== instanceId) || !supported.get(home)?.has(space)) return undefined;
   if (findMesh(space)?.catalogOwner !== row.owner || !signedInMachineAccounts(home).some(account => account.ownerKey === row.owner)) return undefined;
-  return { token: row.token, sign: (url, nonce) => sign(row.key, "POST", url, nonce, row.token) };
+  return row;
+}
+
+export function machineAssertionFor(home: string, space: string, instanceId?: string): ServiceComputerProof | undefined {
+  const row = liveAssertion(home, space, instanceId);
+  return row && { token: row.token, sign: (url, nonce) => sign(row.key, "POST", url, nonce, row.token) };
+}
+
+export function machineAssertionIssueTime(home: string, space: string, owner: string): number | undefined {
+  if (!liveAssertion(home, space)) return undefined;
+  try {
+    const row = liveAssertion(home, space, readDaemonServiceIdentity(space, home).instanceId);
+    return row?.owner === owner ? row.issuedAt : undefined;
+  } catch { return undefined; }
 }
 
 export function machineAssertionExpired(home: string, space: string): boolean {
@@ -90,7 +122,7 @@ export function machineAssertionHeartbeat(home: string, account: Account, machin
             || typeof p.iat !== "number" || typeof p.exp !== "number" || !Number.isSafeInteger(p.iat) || !Number.isSafeInteger(p.exp) || p.exp <= now()
             || p.exp <= p.iat || p.exp - p.iat > 300) continue;
           rows.set(identity.space, { owner, instanceId: identity.instanceId, token: raw.token,
-            expiresAt: p.exp, refreshAt: p.iat + Math.floor((p.exp - p.iat) / 2), key });
+            issuedAt: p.iat, expiresAt: p.exp, refreshAt: p.iat + Math.floor((p.exp - p.iat) / 2), key });
         } catch { /* The authority accepts only a verifiable assertion. */ }
       }
       assertions.set(home, rows);

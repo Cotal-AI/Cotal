@@ -1,12 +1,13 @@
 import { createHash, randomBytes } from "node:crypto";
 import { join } from "node:path";
-import { compactVerify, createRemoteJWKSet, calculateJwkThumbprint, decodeProtectedHeader, errors, importJWK } from "jose";
+import { compactVerify, createRemoteJWKSet, calculateJwkThumbprint, customFetch, decodeProtectedHeader, errors, importJWK } from "jose";
 import { assertLifecycleToken, isAccountNkey, isCredentialTransportUrl } from "@cotal-ai/core";
 import { readLocalRecordSource } from "@cotal-ai/workspace";
 
 const ENDPOINT = "ai.cotal.machine";
 const TTL = 300;
 const PROOF_TTL = 30;
+const JWKS_COOLDOWN_MS = 1000;
 const JWT = /^[\w-]+\.[\w-]+\.[\w-]+$/;
 const KEY_HASH = /^[\w-]{43}$/;
 const now = () => Math.floor(Date.now() / 1000);
@@ -32,6 +33,17 @@ type Reason = keyof typeof computerAssertionRefusals;
 export class ComputerAssertionRefusal extends Error {
   constructor(readonly reason: Reason) { super(computerAssertionRefusals[reason][1]); }
 }
+
+function pinnedKeys(url: URL) {
+  let nextAttempt = 0;
+  return createRemoteJWKSet(url, { cacheMaxAge: TTL * 1000, cooldownDuration: JWKS_COOLDOWN_MS, timeoutDuration: 3000,
+    async [customFetch](input, init) {
+      const started = performance.now();
+      if (started < nextAttempt) return refuse("unavailable");
+      nextAttempt = started + JWKS_COOLDOWN_MS;
+      return fetch(input, init);
+    } });
+}
 const refuse = (reason: Reason): never => { throw new ComputerAssertionRefusal(reason); };
 
 interface Coordinates { idpIssuer: string; subject: string; space: string; accountPublicKey: string; endpoint: string; instanceId: string }
@@ -51,8 +63,7 @@ export function computerAssertionVerifier(stateDir: string) {
       if (!isCredentialTransportUrl(url) || !isCredentialTransportUrl(issuer) || url.username || url.password || url.hash
         || issuer.username || issuer.password || issuer.hash || issuer.search) throw new Error("invalid pin URL");
       if (cache?.issuer === raw.issuer && cache.jwksUri === raw.jwksUri) return cache;
-      cache = { issuer: raw.issuer, jwksUri: raw.jwksUri,
-        keys: createRemoteJWKSet(url, { cacheMaxAge: TTL * 1000, cooldownDuration: 1000, timeoutDuration: 3000 }) };
+      cache = { issuer: raw.issuer, jwksUri: raw.jwksUri, keys: pinnedKeys(url) };
       return cache;
     } catch { cache = undefined; return refuse("unavailable"); }
   }

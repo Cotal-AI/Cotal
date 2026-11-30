@@ -358,12 +358,16 @@ let catalog: unknown;
 const accountTargets = new Map<string, string>();
 const closedProposal = process.argv.includes("--account-closed-proposal");
 const assertedProposal = process.argv.includes("--account-asserted-proposal");
+const assertedBackoff = process.argv.includes("--account-asserted-backoff");
 const computerSigner = assertedProposal ? await generateKeyPair("EdDSA") : undefined;
 const computerSigningJwk = computerSigner && { ...await exportJWK(computerSigner.publicKey), kid: "fixture-computer" };
 let computerEnabled = false, computerOffline = false, computerAccountKey = "", assertedHeartbeats = 0;
 let assertedHeartbeatExp = 0;
 let assertedCredentialExp = 0;
 let assertedProbeWithoutProof = 0;
+let refusedAssertion: { space: string; token: string } | undefined;
+let repairAssertion = false;
+let lastFixtureAssertion: string | undefined;
 async function fixtureComputerAssertions(raw: unknown, proof: string | undefined, machineId: string | undefined, path: string) {
   const request = raw as { computerAssertion?: { spaces?: Array<{ space: string; instanceId: string }> } };
   if (!proof || !machineId || !computerSigner || !request.computerAssertion?.spaces) return [];
@@ -375,15 +379,29 @@ async function fixtureComputerAssertions(raw: unknown, proof: string | undefined
   const rows = [];
   for (const { space, instanceId } of request.computerAssertion.spaces) {
     if (space !== catalogSpace) continue;
-    const exp = now + 24;
+    if (assertedBackoff && !repairAssertion && refusedAssertion) return [refusedAssertion];
+    const exp = now + (assertedBackoff && !repairAssertion ? 150 : 24);
     const token = await new SignJWT({ idp_iss: idpOrigin, computer_id: machineId, registration_id: 1, space, account_public_key: computerAccountKey,
       endpoint: "ai.cotal.machine", instance_id: instanceId, cnf: { jkt } }).setProtectedHeader({ alg: "EdDSA", typ: "cotal-computer-assertion+jwt", kid: "fixture-computer" })
-      .setIssuer(`${idpOrigin}/computer-assertion`).setAudience("ai.cotal.machine").setSubject("machine-owner").setIssuedAt(now).setExpirationTime(exp).setJti(randomUUID()).sign(computerSigner.privateKey);
+      .setIssuer(`${idpOrigin}/computer-assertion`).setAudience("ai.cotal.machine").setSubject("machine-owner").setIssuedAt(now).setExpirationTime(exp).setJti(randomUUID()).sign(assertedBackoff && !repairAssertion ? key.privateKey : computerSigner.privateKey);
+    if (assertedBackoff && !repairAssertion) refusedAssertion = { space, token };
+    lastFixtureAssertion = token;
     rows.push({ space, token }); assertedHeartbeats++; assertedHeartbeatExp = exp;
   }
   return rows;
 }
 const accountRegisters: { requestId: string; status: number; proposalId?: string; reason?: string }[] = [];
+let lastAssertionRefusalAt = 0, firstRepairedRegisterAt = 0;
+
+async function observeRefusedAssertionRetries() {
+  const start = Date.now(), poll = accountPolls, first = accountRegisters.length;
+  await sleep(60_000);
+  const replies = accountRegisters.slice(first);
+  const refused = replies.filter(r => r.reason === "computer-assertion-bad-signature").length;
+  console.log("  assertion retry observation", JSON.stringify({ seconds: 60, polls: accountPolls - poll, registerRequests: replies.length, refused }));
+  check("unchanged refused assertion honors the standard retry delay", Date.now() - start >= 60_000 && accountPolls - poll >= 10
+    && refused >= 1 && refused <= 2 && replies.length === refused, { seconds: 60, polls: accountPolls - poll, registerRequests: replies.length, refused });
+}
 let catalogSpace: string | undefined;
 let catalogTarget: string | undefined;
 let deregisterMode: "unsupported" | "unknown" | undefined;
@@ -538,6 +556,8 @@ const idp = createHttpServer(async (req: IncomingMessage, res: ServerResponse) =
       if (request?.operation === "register") {
         const { proposalId, reason } = await answer.clone().json() as { proposalId?: string; reason?: string };
         accountRegisters.push({ requestId: request.requestId, status: answer.status, proposalId, reason });
+        if (reason === "computer-assertion-bad-signature") lastAssertionRefusalAt = Date.now();
+        if (repairAssertion && answer.status === 200) firstRepairedRegisterAt ||= Date.now();
       }
       if (assertedProposal && request?.operation === "activate" && answer.ok) {
         const { accessExpiresAt } = await answer.clone().json() as { accessExpiresAt?: number };
@@ -3215,6 +3235,20 @@ process.stdin.once('data', () => {
                 computerAccountKey = ctx[0]!.auth.account.pub;
                 writeFileSync(join(ctx[0]!.stateDir, "computer-assertion.json"), JSON.stringify({ issuer: `${idpOrigin}/computer-assertion`, jwksUri: `${idpOrigin}/computer-jwks` }), { mode: 0o600 });
                 computerEnabled = true;
+                if (assertedBackoff) {
+                  await waitAccount(s => accountRow(s)?.lastRefusal === "computer-assertion-bad-signature", "live authority gives a lasting assertion refusal", detail);
+                  await observeRefusedAssertionRetries();
+                  const waitUntil = Date.now() + 10_000;
+                  while (Date.now() - lastAssertionRefusalAt > 10_000 && Date.now() < waitUntil) await sleep(250);
+                  await sleep(1100);
+                  repairAssertion = true;
+                  await ask(paths.socket, { op: "spaces", refresh: true }, 25_000);
+                  const resumed = await waitAccount(s => assertedCredentialExp > 0 && liveComputer(s), "a newer assertion retries immediately during the backoff", detail);
+                  check("new assertion reconnects without waiting out another 30 seconds or restarting the Manager",
+                    firstRepairedRegisterAt > lastAssertionRefusalAt && firstRepairedRegisterAt - lastAssertionRefusalAt < 30_000 && managerRow(resumed)?.pid === managerRow(pending)?.pid,
+                    { retryAfterMs: firstRepairedRegisterAt - lastAssertionRefusalAt });
+                  return;
+                }
                 const managerPid = managerRow(pending)?.pid;
                 const instance = identityOf(ON)?.instanceId;
                 const approvals = deviceCodeRequests;
@@ -3229,6 +3263,18 @@ process.stdin.once('data', () => {
                 child = await startDaemon();
                 const restarted = await waitAccount(s => assertedHeartbeats > beforeRestart && liveComputer(s), "restart reacquires proof and reconnects silently", detail);
                 check("restart preserves the selector and needs no new sign-in", identityOf(ON)?.instanceId === instance && deviceCodeRequests === approvals);
+                const deviceKey = readdirSync(join(home, "daemon", "accounts"), { recursive: true }).map(String).find(file => file.endsWith("computer-device-key.json"));
+                assert.ok(deviceKey);
+                const keyFile = join(home, "daemon", "accounts", deviceKey), originalKey = readFileSync(keyFile);
+                const damaged = "{private-fixture-bytes";
+                writeFileSync(keyFile, damaged);
+                try {
+                  const reported = await waitAccount(s => s.account?.message?.includes(keyFile) && s.account?.message?.includes("valid Ed25519"), "an unusable device key reports its path and reason");
+                  check("the daemon does not overwrite or expose an unusable device key", readFileSync(keyFile, "utf8") === damaged
+                    && !JSON.stringify(reported).includes(damaged) && !!lastFixtureAssertion && !JSON.stringify(reported).includes(lastFixtureAssertion)
+                    && managerRow(reported)?.pid === managerRow(restarted)?.pid);
+                } finally { writeFileSync(keyFile, originalKey); }
+                await waitAccount(s => s.account?.message === undefined && liveComputer(s), "restoring the device key clears the warning without a restart", detail);
                 computerOffline = true;
                 const paused = await waitAccount(s => accountRow(s)?.machineService === "paused-offline", "machine status pauses when its assertion expires offline", detail);
                 check("an account-host outage does not restart the hosted Manager", !!managerRow(restarted)?.pid && managerRow(paused)?.pid === managerRow(restarted)?.pid);

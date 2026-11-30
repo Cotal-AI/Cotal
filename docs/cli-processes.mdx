@@ -1952,8 +1952,10 @@ awaiting approval reports `approval-pending` for the rest of that daemon process
 registration or connection attempt updates it or an explicit disconnect clears it. Registration
 alone never claims a connection and does not replace a live connection's state. `service-disconnect`
 drains the responder and closes the connection, then removes that space's resume intent, renewal
-credentials, ready records, registration request and service identity. It lists the removed records
-without their contents. A later connection needs a new registration and approval. Stopping the
+credentials and ready records. For a legacy registration it also removes the registration request
+and service identity, so a later connection needs a new registration and approval. For an asserted
+registration it keeps the request and identity so the same computer can reconnect to the same
+instance with a fresh assertion. It lists the removed records without their contents. Stopping the
 daemon alone closes its connections without removing these records. The lifetime lock remains;
 its empty file is not a credential. Local cleanup does not revoke remote authority: remove the
 computer in the dashboard for that, since its remote record may remain. For a registered open or
@@ -1963,7 +1965,7 @@ including a startup resume, before waiting for the connection attempt to settle.
 This also applies to a pending `daemon register`. If removing any service record fails, disconnect
 exits non-zero and status reports `local-state-error`. Some records may already have been removed.
 Repair their permissions and retry disconnect. After successful removal, status reports
-`not-requested` because no registration request remains.
+`not-requested` for legacy registrations and `disconnected` when the asserted request is retained.
 
 The service answers its existing `machine-status` command with `null`. This is a liveness response
 with no vitals, hostname or machine metadata. On a space whose auth service trusts computer
@@ -1973,10 +1975,15 @@ approving it. Separate accounts in the same space get separate instances. An ass
 answers Describe and liveness only on its exact instance routes. The account that holds the
 instance controls caller grants for it. Connecting the daemon does not grant caller access.
 
-The background service keeps the device key in its protected local account records. It obtains
+The background service keeps the device key in `computer-device-key.json` in its protected local
+account records. If that file exists but cannot be used, restore the original key or repair its
+permissions at the reported path. The daemon does not overwrite the file. It obtains
 assertions through the account heartbeat at sign-in and after restart, normally once a minute, and
 starts refreshing at half the assertion's lifetime if an ordinary heartbeat has not refreshed it.
 A lease lasts at most five minutes.
+An unchanged assertion follows the ordinary 30-second registration retry delay after a refusal.
+An assertion issued after the refusal can be tried immediately. An older client receives a
+plain refusal if it tries to claim an asserted instance without proof.
 Removing a computer or its space access stops issuance, and its status connection expires within
 that window. The daemon never prints the assertion or the device key. Acquiring or renewing an
 assertion does not stop or restart a running Manager or agent.

@@ -148,7 +148,7 @@ export type ServiceAuthorityResult = ServiceAuthorityCoordinates & { operation: 
       basis: "principal-policy-v1"; commands: string[]; validForMs: number }
   | { state: "status"; status: ServiceAuthorityStatus }
   | { state: "retired"; operationId: string; witness: ServiceRegistrationWitness }
-  | { state: "denied"; reason: string; message?: string }
+  | { state: "denied"; reason: string }
 );
 
 const COMMON = ["v", "kind", "operation", "requestId", "space", "accountPublicKey", "endpoint", "instanceId"] as const;
@@ -524,8 +524,7 @@ export function parseServiceAuthorityResult(raw: unknown, expected: ServiceAutho
       break;
     }
     case "denied":
-      closed(o, [...common, "reason"], ["message"]); text(o.reason, "reason");
-      if (o.message !== undefined) text(o.message, "message", 256); break;
+      closed(o, [...common, "reason"]); text(o.reason, "reason"); break;
   }
   return JSON.parse(boundedJson(o)) as ServiceAuthorityResult;
 }

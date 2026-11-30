@@ -7,7 +7,7 @@ import { accountRecordDir } from "./account-identity.js";
 import type { AccountComputerStatus } from "./account-state.js";
 import type { createAccountReconciler } from "./account-reconcile.js";
 import { REPAIR_CAPABILITY, type CloudRepair } from "./cloud-repair.js";
-import { machineAssertionHeartbeat } from "./machine-assertion.js";
+import { ComputerDeviceKeyError, machineAssertionHeartbeat } from "./machine-assertion.js";
 
 const ACCOUNT_RETRY_EARLY_WINDOW_MS = 600_000;
 const ACCOUNT_RETRY_CEILING_MS = 300_000;
@@ -92,6 +92,7 @@ export interface AccountPollContext {
   lastHeartbeat: number;
   assertionSupport?: boolean;
   lastAssertionAttempt?: number;
+  assertionKeyWarning?: string;
   sentHosting?: string;
   sentAck?: string;
   snapshot?: SpaceCatalogSnapshot;
@@ -107,6 +108,19 @@ interface AccountPollHooks {
   beginRetry: (context: AccountPollContext, reason: AccountCloudReason, retryAfterMs?: number) => void;
   finishRetry: (context: AccountPollContext) => void;
   requireSignIn: (context: AccountPollContext, reason?: "computer-removed") => void;
+}
+
+function prepareAssertion(assertion: ReturnType<typeof machineAssertionHeartbeat>, context: AccountPollContext) {
+  try {
+    const prepared = assertion?.prepare();
+    if (prepared) { context.lastAssertionAttempt = Date.now(); delete context.assertionKeyWarning; }
+    return prepared;
+  } catch (error) {
+    if (!(error instanceof ComputerDeviceKeyError)) throw error;
+    context.lastAssertionAttempt = Date.now();
+    context.assertionKeyWarning = error.message;
+    return undefined;
+  }
 }
 
 /** Ask the token route whether this cached session still stands. The call carries a cancel signal, so the answer is not a JWT held from an earlier call. A rejection is final. A transport problem is not. */
@@ -154,8 +168,7 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
     || (assertion?.refresh && Date.now() - (context.lastAssertionAttempt ?? 0) >= 5000)) {
     context.abort.signal.throwIfAborted();
     const sentName = name;
-    const prepared = assertion?.prepare();
-    if (prepared) context.lastAssertionAttempt = Date.now();
+    const prepared = prepareAssertion(assertion, context);
     const result = await call("PUT", prepared?.request ?? "probe");
     const outcome = await settle(result);
     if (outcome.kind !== "answered") return { transient: outcome.kind === "transient" };

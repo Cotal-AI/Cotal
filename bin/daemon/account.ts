@@ -16,6 +16,11 @@ import type { AccountScope, CloudRepair } from "./cloud-repair.js";
 const ACCOUNT_POLL_MS = 5_000;
 type AccountContext = AccountPollContext & { work?: Promise<void>; pollAt?: number; logged?: string };
 
+function reportedAccount(context: AccountContext): AccountComputerStatus {
+  const { state, assertionKeyWarning } = context;
+  return assertionKeyWarning && state.mode === "account" && !state.message ? { ...state, message: assertionKeyWarning } : state;
+}
+
 async function refreshComputerAssertions(owners: ReadonlySet<string>, contexts: ReadonlyMap<string, AccountContext>, settle: (owner: string) => Promise<void>) {
   await Promise.all([...owners].map(async owner => {
     const context = contexts.get(owner);
@@ -299,7 +304,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
       const ordered = [...contexts.values()].sort((a, b) => Number(b.state.hostSupport === "supported") - Number(a.state.hostSupport === "supported") || (a.state.idpUrl ?? "").localeCompare(b.state.idpUrl ?? "") || (a.state.sub ?? "").localeCompare(b.state.sub ?? ""));
       const computers = new Map<string | undefined, typeof ordered[number]>();
       for (const context of ordered) if (!computers.has(context.state.machineId)) computers.set(context.state.machineId, context);
-      return { ...(ordered[0]?.state ?? state), accounts: [...computers.values()].map(context => ({ ...context.state, spaces: reconciler.view().filter(row => context.snapshot?.spaces.some(space => space.slug === row.space) || !row.desired) })), sessions: ordered.map(context => ({ idpUrl: context.state.idpUrl, sub: context.state.sub, mode: context.state.mode, cloud: context.state.cloud, reason: context.state.reason })), spaces: reconciler.view() };
+      return { ...(ordered[0] ? reportedAccount(ordered[0]) : state), accounts: [...computers.values()].map(context => ({ ...reportedAccount(context), spaces: reconciler.view().filter(row => context.snapshot?.spaces.some(space => space.slug === row.space) || !row.desired) })), sessions: ordered.map(context => ({ idpUrl: context.state.idpUrl, sub: context.state.sub, mode: context.state.mode, cloud: context.state.cloud, reason: context.state.reason })), spaces: reconciler.view() };
     },
     async close() { stopped = true; if (timer) clearTimeout(timer); await repair?.close(); abort.abort(); await work; await Promise.all([...tasks]); await reconciler.settled(); },
   };
