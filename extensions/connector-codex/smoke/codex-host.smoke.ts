@@ -1149,40 +1149,50 @@ try {
     shutLaunchErr.slice(-300),
   );
 
-  // (10b-4) MESH READINESS. A live app-server and MCP tool surface do not make a Cotal peer ready:
-  // its endpoint must have completed every NATS bind and published initial presence too. The old
-  // fire-and-forget `agent.start()` printed ready and opened the interactive TUI immediately, so
-  // the person landed in a healthy-looking Codex whose first cotal_orientation said it was offline.
-  const meshFailLog = join(dir, "meshfail.log.jsonl");
-  const meshFail = spawn(TSX, [HOST_ENTRY], {
-    env: {
-      ...cleanEnv,
-      COTAL_SPACE: space,
-      COTAL_NAME: "meshfailpeer",
-      COTAL_SERVERS: deadServers,
-      COTAL_SUBSCRIBE: "team",
-      COTAL_CODEX_BIN: BIN,
-      COTAL_CODEX_HOME: dir,
-      COTAL_CODEX_TUI: "1",
-      FAKE_CODEX_LOG: meshFailLog,
-    },
-    stdio: ["ignore", "ignore", "pipe"],
-  });
-  let meshFailErr = "";
-  meshFail.stderr!.setEncoding("utf8");
-  meshFail.stderr!.on("data", (d: string) => (meshFailErr += d));
-  const meshFailExit = await Promise.race([
-    new Promise<number | null>((r) => meshFail.on("exit", (code) => r(code))),
-    sleep(30_000).then(() => "timeout" as const),
-  ]);
-  const meshFailEntries = readJsonLines<LogEntry>(meshFailLog);
-  check("the startup failure names mesh readiness and the unreachable broker", /mesh did not become ready/.test(meshFailErr) && meshFailErr.includes(deadServers), meshFailErr.slice(-500));
-  check("a Codex host with no mesh fails within the bounded readiness window", typeof meshFailExit === "number" && meshFailExit !== 0, {
-    meshFailExit,
-    err: meshFailErr.slice(-300),
-  });
-  check("an offline Codex host never announces ready", !/^\[cotal-codex\] ready —/m.test(meshFailErr), meshFailErr.slice(-500));
-  check("an offline Codex host never hands the terminal to a TUI", !meshFailEntries.some((entry) => entry.ev === "tui"));
+  // (10b-4) MESH READINESS. The initial app-server or its replacement can own startup. Neither
+  // may announce ready, open a TUI, or leave a listening child when the broker is unreachable.
+  for (const restart of [false, true]) {
+    const label = restart ? "Codex replacement" : "initial Codex host";
+    const meshFailLog = join(dir, restart ? "meshfail-restart.log.jsonl" : "meshfail.log.jsonl");
+    const meshFail = spawn(TSX, [HOST_ENTRY], {
+      env: {
+        ...cleanEnv,
+        COTAL_SPACE: space,
+        COTAL_NAME: restart ? "meshfailrestart" : "meshfailpeer",
+        COTAL_SERVERS: deadServers,
+        COTAL_SUBSCRIBE: "team",
+        COTAL_CODEX_BIN: BIN,
+        COTAL_CODEX_HOME: dir,
+        COTAL_CODEX_TUI: "1",
+        FAKE_CODEX_LOG: meshFailLog,
+        ...(restart ? { FAKE_CODEX_DIE_BEFORE_MCP: "1" } : {}),
+      },
+      detached: true,
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    let meshFailErr = "";
+    meshFail.stderr!.setEncoding("utf8").on("data", (d: string) => (meshFailErr += d));
+    let reaped = false;
+    try {
+      const [code] = await once(meshFail, "close", { signal: AbortSignal.timeout(30_000) });
+      const entries = readJsonLines<LogEntry>(meshFailLog);
+      const launches = entries.filter((entry) => entry.ev === "argv" && entry.argv?.[0] === "app-server").length;
+      check(`${label} exercised the expected startup path`, launches === (restart ? 2 : 1) && (!restart || meshFailErr.includes("restarting it")), launches);
+      check(`${label} fails with a handled mesh readiness diagnostic`, code === 1 && /^\[cotal-codex\] fatal: .*mesh did not become ready/m.test(meshFailErr) && meshFailErr.includes(deadServers), { code });
+      check(`${label} never announces ready or opens a TUI`, !/^\[cotal-codex\] ready —/m.test(meshFailErr) && !entries.some((entry) => entry.ev === "tui"));
+      reaped = await waitFor(`${label} process group to be reaped`, () => {
+        try { process.kill(-meshFail.pid!, 0); }
+        catch (e) { if ((e as NodeJS.ErrnoException).code === "ESRCH") return true; throw e; }
+        return undefined;
+      }, 3_000);
+      check(`${label} leaves no app-server listening`, reaped);
+    } finally {
+      if (!reaped && meshFail.pid !== undefined) {
+        try { process.kill(-meshFail.pid, "SIGKILL"); }
+        catch (e) { if ((e as NodeJS.ErrnoException).code !== "ESRCH") throw e; }
+      }
+    }
+  }
 
   // (10c) the app-server capability token is written FAIL-CLOSED. The agent's home sits under
   // agent-writable workspace, so a sibling (or this agent's own command) can pre-plant

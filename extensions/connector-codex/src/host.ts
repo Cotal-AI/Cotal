@@ -861,9 +861,15 @@ export async function runCodexHost(): Promise<void> {
         await die(`app-server restarted without the cotal tools: ${(e as Error).message}`);
         return;
       }
-      // A crash DURING the initial launch lands here with the mesh side never brought up at all
-      // (the launch tail died before `agent.start()`), so this is also the completion path for it.
-      await comeOnline(tid);
+      // A replacement may own the initial mesh join. If it fails, reap the replacement instead of
+      // letting a rejected readiness wait terminate the host without teardown.
+      try {
+        await comeOnline(tid);
+      } catch (e) {
+        if (superseded(gen)) return;
+        await die(`app-server restarted but ${(e as Error).message}`);
+        return;
+      }
       if (superseded(gen)) return;
       // A restarted thread is a NEW Codex context: it never saw the channel briefing.
       briefed = false;

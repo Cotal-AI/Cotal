@@ -43,7 +43,8 @@ pipe, which is what lets Codex's own TUI attach to the very thread the mesh is d
 - **Ready means on the mesh.** The host announces `ready` and hands the terminal to Codex only
   after the app-server, MCP surface, and mesh endpoint are all live (including the initial
   presence publish). If the broker cannot be reached, startup fails within 15 seconds with the
-  broker address and latest connection error; it never opens an offline-looking TUI.
+  broker address and latest connection error. If the app-server restarted during startup, the
+  host stops the replacement on the same failure. It does not open the TUI.
 - **At-least-once delivery.** A turn's surfaced messages are acked (by exact id) when the turn
   completes, and also when the operator interrupts it (Escape in the attached TUI): that dismisses
   the batch rather than redelivering it. A failed turn retries with backoff for three turns total,
