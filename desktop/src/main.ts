@@ -89,6 +89,8 @@ let manualCheckRunning = false;
 let acknowledgedCheck = false;
 let appApplyRunning = false;
 let appMoveRunning = false;
+/** A Move to Applications started from the main-screen banner is still copying. */
+let bannerMoving = false;
 const busyCheckMessage = "Finish the current operation, then check for updates again.";
 const updatingCheckMessage = "An app update or move is already in progress.";
 let nextAppApplyTick = 0;
@@ -298,11 +300,15 @@ function renderSettings(): void {
   el("restart-update").hidden = !canRestart;
   el("move-update").hidden = !moveRequired;
   // The banner offers the same action as Settings. Where the built-in updater runs (macOS and Windows) the
-  // installer is never offered: it is Restart to update, Move to Applications for a temporary copy, or no
-  // action while the verified download is still arriving. Only a build that cannot update itself downloads.
+  // installer is offered only while the newest release is still being prepared: otherwise it is Restart to
+  // update, Move to Applications for a temporary copy, or no action while the verified download is still
+  // arriving. A build that cannot update itself always downloads.
   const selfUpdating = appUpdaterConfigured() && ["darwin", "win32"].includes(appPlatform);
-  const bannerAction = moveRequired ? "move" : canRestart ? "restart" : selfUpdating ? undefined : "download";
-  text("update-banner-copy", !latest ? "" : selfUpdating && appUpdate?.phase === "downloading" ? `Cotal ${latest} is downloading.` : `Cotal ${latest} is available.`);
+  // While the newest release is still being prepared the updater has nothing to install yet, so the banner
+  // says what Settings says and offers the installer Settings offers.
+  const preparing = selfUpdating && appUpdate?.phase === "preparing";
+  const bannerAction = moveRequired ? "move" : canRestart ? "restart" : selfUpdating && !preparing ? undefined : "download";
+  text("update-banner-copy", !latest ? "" : bannerMoving ? "Moving Cotal to Applications…" : preparing ? "The newest release is still being prepared." : selfUpdating && appUpdate?.phase === "downloading" ? `Cotal ${latest} is downloading.` : `Cotal ${latest} is available.`);
   el("update-restart").hidden = bannerAction !== "restart";
   el("update-move").hidden = bannerAction !== "move";
   el("update-download").hidden = bannerAction !== "download";
@@ -1666,11 +1672,13 @@ async function moveForUpdate(button: string): Promise<void> {
   if (el<HTMLButtonElement>(button).disabled || !appUpdate?.moveRequired) return;
   const fromBanner = !settingsOpen;
   appMoveRunning = true;
+  // Copying the whole app takes a while: the person sees it where they pressed the button.
+  bannerMoving = fromBanner;
   text("settings-message", "Moving Cotal to Applications…");
   renderSettings();
   try { await invoke("move_to_applications", { forUpdate: true }); text("settings-message", ""); }
   catch (error) { const message = error instanceof Error ? error.message : String(error); text("settings-message", message); if (fromBanner) notice(message, true); }
-  finally { appMoveRunning = false; renderSettings(); }
+  finally { appMoveRunning = false; bannerMoving = false; renderSettings(); }
 }
 el("restart-update").addEventListener("click", () => void applyAppUpdate(true));
 el("update-restart").addEventListener("click", () => { if (!el<HTMLButtonElement>("update-restart").disabled) void applyAppUpdate(true); });

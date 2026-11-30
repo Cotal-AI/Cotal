@@ -39,9 +39,15 @@ export function nativeStub(scenario) {
       if (command === "app_update_apply") {
         state.appApplies = [...(state.appApplies ?? []), { explicit: args.explicit }];
         if (state.applyError) throw state.applyError;
+        if (state.applyResult) return state.applyResult;
         return state.appUpdate ?? { phase: "unconfigured" };
       }
-      if (command === "move_to_applications") { state.updateMoves = [...(state.updateMoves ?? []), args]; return null; }
+      if (command === "move_to_applications") {
+        state.updateMoves = [...(state.updateMoves ?? []), args];
+        if (state.moveHold) await new Promise(resolve => { window.__releaseMove = resolve; });
+        if (state.moveError) throw state.moveError;
+        return null;
+      }
       if (command === "app_update_download") { state.appDownloads = (state.appDownloads ?? 0) + 1; return state.appUpdate = { phase: "ready", version: state.appUpdate.version }; }
       if (command === "first_paint") { state.paintReports = (state.paintReports ?? 0) + 1; return state.startedHidden ? false : true; }
       if (command === "plugin:deep-link|get_current") return state.link ? [state.link] : null;
@@ -801,6 +807,65 @@ export const scenarios = [
       assert.equal(await page.locator("#notice").evaluate(node => node.classList.contains("error")), true);
       assert.equal(await page.locator("#update-restart").isEnabled(), true, "it can be chosen again");
     } },
+  // While Move runs from the banner, the banner says so: a full copy of the app takes a while, and quitting
+  // part way leaves a partial copy in Applications.
+  { name: "banner-move-progress", state: { installed: true, signedIn: true, connected: true, autoUpdates: false, update, moveHold: true, appUpdate: { phase: "available", version: "0.161.0", moveRequired: true } },
+    expect: async page => {
+      await page.locator("#update-banner:visible").waitFor();
+      await page.locator("#update-banner").getByRole("button", { name: "Move to Applications" }).click();
+      await page.waitForFunction(() => typeof window.__releaseMove === "function");
+      assert.equal(await page.locator("#update-banner-copy").textContent(), "Moving Cotal to Applications…", "the banner says what is happening");
+      assert.equal(await page.locator("#update-move").isDisabled(), true);
+      await page.evaluate(() => window.__releaseMove());
+      await page.waitForFunction(() => !document.querySelector("#update-move").disabled);
+      assert.notEqual(await page.locator("#update-banner-copy").textContent(), "Moving Cotal to Applications…", "cleared when the move ends");
+    } },
+  // A refused or failed Move from the banner is said on the main screen, and the button can be chosen again.
+  ...[["refused", "MOVE_NOT_PERMITTED: This account can't add apps to Applications. Ask an administrator to install Cotal."], ["failed", "Cotal could not be copied to Applications. Try again."]].map(([kind, message]) => ({
+    name: `banner-move-${kind}`,
+    state: { installed: true, signedIn: true, connected: true, autoUpdates: false, update, moveError: message, appUpdate: { phase: "available", version: "0.161.0", moveRequired: true } },
+    act: async page => { await page.locator("#update-banner").getByRole("button", { name: "Move to Applications" }).click(); },
+    expect: async page => {
+      await page.locator("#notice:visible").waitFor();
+      assert.match(await page.locator("#notice").textContent(), kind === "refused" ? /administrator/ : /could not be copied/);
+      assert.equal(await page.locator("#notice").evaluate(node => node.classList.contains("error")), true);
+      await page.waitForFunction(() => !document.querySelector("#update-move").disabled);
+      assert.notEqual(await page.locator("#update-banner-copy").textContent(), "Moving Cotal to Applications…");
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies ?? []), [], "a move never applies an update");
+    },
+  })),
+  // The common refusal: the updater answers with its state and a reason instead of throwing.
+  { name: "banner-restart-refused-view", state: { installed: true, signedIn: true, connected: true, autoUpdates: false, update, appUpdate: { phase: "ready", version: "0.161.0" },
+      applyResult: { phase: "ready", version: "0.161.0", reason: "An app operation is still running. Finish it, then choose Restart to update." } },
+    act: async page => { await page.locator("#update-banner").getByRole("button", { name: "Restart to update" }).click(); },
+    expect: async page => {
+      await page.locator("#notice:visible").waitFor();
+      assert.equal(await page.locator("#notice").textContent(), "An app operation is still running. Finish it, then choose Restart to update.");
+      await page.waitForFunction(() => !document.querySelector("#update-restart").disabled);
+      assert.equal(await page.locator("#update-restart").isVisible(), true, "it can be chosen again");
+    } },
+  // While the newest release is still being prepared, the banner says what Settings says and offers the
+  // same installer download, so the two screens never disagree.
+  ...["darwin", "win32"].map(platform => ({
+    name: `banner-preparing-${platform}`,
+    state: { installed: true, signedIn: true, connected: true, platform, arch: platform === "win32" ? "x64" : "arm64", update,
+      appUpdate: { phase: "preparing", version: "0.161.0" },
+      releaseAssets: ["Cotal_0.161.0_aarch64.dmg", "Cotal_0.161.0_x64-setup.exe"].map(name => ({ name, url: `https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/${name}` })) },
+    expect: async page => {
+      await page.locator("#update-banner:visible").waitFor();
+      assert.equal(await page.locator("#update-banner-copy").textContent(), "The newest release is still being prepared.");
+      await page.waitForFunction(() => document.querySelector("#update-download").textContent === "Download update");
+      assert.equal(await page.locator("#update-download").isVisible(), true, "the installer step Settings offers");
+      assert.equal(await page.locator("#update-restart").isVisible(), false);
+      await page.click("#view-settings");
+      assert.equal(await page.locator("#settings-update-summary").textContent(), "The newest release is still being prepared.");
+      assert.equal(await page.locator("#settings-download-row").isVisible(), true);
+      await page.click("#view-connection");
+      await page.click("#update-download");
+      await page.waitForFunction(() => window.__renderState.browserOpens === 1);
+      assert.equal(await page.evaluate(() => window.__renderState.openedUrls.at(-1)), `https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/${platform === "win32" ? "Cotal_0.161.0_x64-setup.exe" : "Cotal_0.161.0_aarch64.dmg"}`);
+    },
+  })),
   // While the verified download is still arriving there is nothing to choose yet, and no installer either.
   { name: "banner-downloading-no-installer", state: { installed: true, signedIn: true, connected: true, update, appUpdate: { phase: "downloading", version: "0.161.0", downloaded: 25, total: 100 } },
     expect: async page => {
