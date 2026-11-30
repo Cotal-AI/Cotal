@@ -174,6 +174,7 @@ a later terminal run still shows it. An environment-selected level does not trig
 | `ci` | boolean | Whether `CI` is set to anything but `0` or `false`. |
 
 When the `help` command encounters an unknown command or subcommand, it reports `refused` and exits 1. At `regular`, its code is `USAGE_INVALID`. The event omits the requested topic, diagnostic text and stack.
+When another command rejects an unknown subcommand before running, the event reports `USAGE_INVALID` with the fixed diagnostic `unknown subcommand`. The supplied word and any spelling suggestion stay in the local diagnostic.
 
 At `regular` the event also carries:
 
