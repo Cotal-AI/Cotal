@@ -317,6 +317,24 @@ function stopNotSentText(message: string): string | undefined {
   }
 }
 
+/** The named release's downloadable files, read from the public release record with a bounded time and size. */
+async function readReleaseAssets(version: string): Promise<{ name: string; url: string }[]> {
+  const response = await fetch(`https://api.github.com/repos/Cotal-AI/Cotal/releases/tags/v${version}`, { headers: { Accept: "application/vnd.github+json", "User-Agent": "Cotal-desktop" }, signal: AbortSignal.timeout(5000), redirect: "error" });
+  if (!response.ok) throw new Error("The release could not be read.");
+  const length = Number(response.headers.get("content-length"));
+  if (length > 256 * 1024) throw new Error("The release response is too large.");
+  let body = "";
+  if (!response.body) throw new Error("The release response is empty.");
+  const decoder = new TextDecoder();
+  const reader = response.body.getReader();
+  try { for (;;) { const { done, value } = await reader.read(); if (done) break; body += decoder.decode(value, { stream: true }); if (body.length > 256 * 1024) throw new Error("The release response is too large."); } }
+  finally { await reader.cancel(); }
+  const release = JSON.parse(body);
+  if (release.tag_name !== `v${version}` || !Array.isArray(release.assets)) throw new Error("The release response is unsupported.");
+  const assets = release.assets.filter((asset: { name?: unknown; browser_download_url?: unknown }) => typeof asset.name === "string" && typeof asset.browser_download_url === "string").map((asset: { name: string; browser_download_url: string }) => ({ name: asset.name, url: asset.browser_download_url }));
+  return assets;
+}
+
 /** Run one app operation through the stock local client. Closing the UI never stops the service. */
 export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void> {
   const output = opts.output ?? process.stdout;
@@ -346,20 +364,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       return;
     }
     if (req.op === "update-release") {
-      const response = await fetch(`https://api.github.com/repos/Cotal-AI/Cotal/releases/tags/v${req.version}`, { headers: { Accept: "application/vnd.github+json", "User-Agent": "Cotal-desktop" }, signal: AbortSignal.timeout(5000), redirect: "error" });
-      if (!response.ok) throw new Error("The release could not be read.");
-      const length = Number(response.headers.get("content-length"));
-      if (length > 256 * 1024) throw new Error("The release response is too large.");
-      let body = "";
-      if (!response.body) throw new Error("The release response is empty.");
-      const decoder = new TextDecoder();
-      const reader = response.body.getReader();
-      try { for (;;) { const { done, value } = await reader.read(); if (done) break; body += decoder.decode(value, { stream: true }); if (body.length > 256 * 1024) throw new Error("The release response is too large."); } }
-      finally { await reader.cancel(); }
-      const release = JSON.parse(body);
-      if (release.tag_name !== `v${req.version}` || !Array.isArray(release.assets)) throw new Error("The release response is unsupported.");
-      const assets = release.assets.filter((asset: { name?: unknown; browser_download_url?: unknown }) => typeof asset.name === "string" && typeof asset.browser_download_url === "string").map((asset: { name: string; browser_download_url: string }) => ({ name: asset.name, url: asset.browser_download_url }));
-      emit({ v: 1, event: "result", ok: true, result: { assets } }); return;
+      emit({ v: 1, event: "result", ok: true, result: { assets: await readReleaseAssets(req.version) } }); return;
     }
     if (req.op === "status" || req.op === "status-watch" || req.op === "install" || req.op === "setup") assertDesktopSetupComplete();
     target = opts.resolveTarget();
