@@ -693,6 +693,14 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   const failure = new CommandFailure("failed", "OPERATION_FAILED", message, { native: { code: "failed" } });
   const text = telemetryErrorText("spawn", failure);
   check("native spawn messages and stacks stay local", text.message === null && text.stack === null && failure.message === message);
+  const guardMessage = "the launch precondition refused /fixture/home private-launch-marker";
+  const guard = new CommandFailure("refused", "LIFECYCLE_BLOCKED", guardMessage, { native: { code: "failed-precondition", outcome: "not-executed" } });
+  const refused = telemetryErrorText("spawn", guard);
+  check("spawn reports a confirmed pre-execution refusal without native launch details",
+    guard.message === guardMessage && refused.message === "the manager refused the launch before execution" && refused.stack === null);
+  const unproven = new CommandFailure("refused", "LIFECYCLE_BLOCKED", guardMessage, { native: { code: "failed-precondition" } });
+  const generic = telemetryErrorText("spawn", unproven);
+  check("spawn does not report pre-execution without that native outcome", generic.message === null && generic.stack === null);
   const usage = telemetryErrorText("spawn", new CommandFailure("refused", "USAGE_INVALID", "expected a flag"));
   check("local spawn usage errors still carry masked diagnostics", usage.message === "expected a flag" && typeof usage.stack === "string");
 }
