@@ -167,28 +167,26 @@ test("each native pipe has its own requester and disconnects it on EOF or lost o
   assert.equal(closed.length, 2);
 });
 
-test("EOF cancels a native request before it can return a reply", async () => {
+test("EOF cancels a retained native operation after the start reply", async () => {
   const input = new PassThrough(), output = new PassThrough();
-  let called!: () => void;
-  const entered = new Promise<void>(resolve => { called = resolve; });
-  let disconnected = 0;
-  let replies = "";
-  output.on("data", chunk => { replies += String(chunk); });
+  const ops = new AgentAppOperations<string, string, string>();
+  let operationSignal: AbortSignal | undefined;
+  const received = new Promise<void>(resolve => output.once("data", () => resolve()));
   const session = runNativeAgentAppSession(input, output, {
     decode: decodeAgentAppSessionRequest,
-    request: async (_req, _scope, signal) => {
-      called();
+    request: async (_req, scope) => ops.start(scope, "claude", 2_000, async ({ signal }) => {
+      operationSignal = signal;
       await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
-      return { kind: "fixture" };
-    },
-    disconnect: () => { disconnected++; },
+      return { state: "cancelled" };
+    }),
+    disconnect: scope => ops.disconnect(scope),
   });
-  input.write('{"v":1,"id":"1","request":{"op":"list"}}\n');
-  await entered;
+  input.write('{"v":1,"id":"1","request":{"op":"install","app":"claude"}}\n');
+  await received;
+  assert.equal(operationSignal?.aborted, false);
   input.end();
   await session;
-  assert.equal(disconnected, 1);
-  assert.equal(replies, "");
+  assert.equal(operationSignal?.aborted, true);
 });
 
 test("native app requests name one command and never supply a caller, path or redirect", () => {
