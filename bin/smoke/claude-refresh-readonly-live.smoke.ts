@@ -96,7 +96,7 @@ for (const name of [
       mkdirSync(join(home, ".codex", "plugins", "cache", "cotal-mesh", "cotal", "0.1.0"), { recursive: true, mode: 0o700 });
       mkdirSync(protectedDir, { mode: 0o700 });
       writeFileSync(join(native, "codex"), `#!/bin/sh
-if [ "$1 $2" = "plugin list" ]; then echo "cotal@cotal-mesh  installed, enabled  0.1.0"; exit 0; fi
+if [ "$1 $2 $3 $4" = "plugin list --marketplace cotal-mesh" ]; then echo "cotal@cotal-mesh  installed, enabled  0.1.0"; exit 0; fi
 if [ "$1 $2 $3 $4" = "plugin marketplace list --json" ]; then printf '{"marketplaces":[{"name":"cotal-mesh","root":"%s"}]}\\n' "${protectedDir}"; exit 0; fi
 exit 1
 `, { mode: 0o700 });
@@ -246,7 +246,7 @@ const args = process.argv.slice(2).join(" ");
 const cacheRoot = ${JSON.stringify(codexCache)};
 const market = ${JSON.stringify(market)};
 if (args === "--version") console.log("0.172.0");
-else if (args === "plugin list") {
+else if (args === "plugin list --marketplace cotal-mesh") {
   const versions = readdirSync(cacheRoot).sort();
   if (versions.length) console.log("cotal@cotal-mesh  installed, enabled  " + versions.at(-1));
 } else if (args === "plugin marketplace list") console.log("cotal-mesh");

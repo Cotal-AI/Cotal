@@ -39,12 +39,18 @@ export interface AgentConfig {
    *  the sentinel creds content it presents alongside its bearers, and the argv it EXECS for a
    *  fresh bearer (initial connect + every refresh — the exchange protocol stays behind that
    *  command). All four env vars come from the spawner together; mutually exclusive with creds.
-   *  A host that runs agents in its own process passes `bearer` instead of `bearerCmd`: a function
-   *  returning a fresh bearer. Such an agent has no manager-call bearer, so manager operations
-   *  (spawn, despawn, persona, run) refuse. */
+   *  A host that runs agents in its own process passes `bearer` instead of `bearerCmd`. On that
+   *  path manager operations require a separate `managerBearer` source. */
   userAuth?: { owner: string; actor: string; sentinelCreds: string } & (
-    | { bearerCmd: string[]; bearer?: undefined }
-    | { bearer: () => Promise<string>; bearerCmd?: undefined }
+    | { bearerCmd: string[]; bearer?: undefined; managerBearer?: undefined }
+    | {
+        bearer: () => Promise<string>;
+        bearerCmd?: undefined;
+        /** Obtain a fresh `manager-caller` bearer for this agent and the requested instance.
+         *  With no instance, let the issuer select a manager or refuse with its candidates.
+         *  Honor cancellation and keep secrets out of errors, which reach the caller. */
+        managerBearer?: (opts: { managerInstanceId?: string; signal?: AbortSignal }) => Promise<string>;
+      }
   );
   name: string;
   /** The display name the card starts with, when it differs from `name`: the name `set-name` last

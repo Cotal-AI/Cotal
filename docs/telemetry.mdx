@@ -101,6 +101,7 @@ If a project command refuses to use a control directory as the project folder, t
 When a foreground launch or its preview refuses a missing or malformed persona, the file path and validation details stay in the local diagnostic. A connection refusal for a space that has not started also keeps its restart path and space name local.
 If a foreground connector reports an overlong control socket path, the CLI shows the path and the shorter-directory remedy locally. The command event reports `USAGE_INVALID` without the message or stack.
 When no local daemon answers, the command event reports that fact with `TARGET_UNAVAILABLE`. The endpoint path and stack stay out of telemetry.
+When `daemon serve` refuses an occupied endpoint, the event reports `CONFLICT` and says the endpoint was occupied. The socket path, ownership details and stack stay local.
 If `endpoint check` cannot open its local contract file because of permissions or a refused link, the local diagnostic names the path. The event carries `PERMISSION_DENIED` without the message or stack.
 If `setup` rejects a destination, an unknown runtime, or a scripted project path that is not a directory, its diagnostic stays local. The command event still reports `USAGE_INVALID`.
 If `update` refuses an unprotected parent of the config folder, the event records `refused` and `PERMISSION_DENIED`. The folder path and repair instructions stay local.
@@ -109,6 +110,7 @@ If built-in connector and extension reconciliation fails without a typed reason,
 If refreshing connector integrations fails without a typed reason, `update` reports `OPERATION_FAILED` and names that step. Connector names, local paths and diagnostic details stay local.
 When npm completes an extension install without putting the package in the managed folder, the event reports `OPERATION_FAILED`. If npm leaves a candidate with an invalid `package.json`, the event reports `SCHEMA_INVALID`. For both, package names, diagnostics and stacks stay local.
 If `models` cannot read every catalog, the event reports `OPERATION_PARTIAL` and says a catalog could not be read. The application names, catalog details and stack stay local.
+If `status` cannot read the default launch persona, the event reports `OPERATION_PARTIAL` and names that step. The persona name, path and validation details stay local.
 Use `minimal` to exclude all error text or `off` to send nothing.
 
 The install id is a persistent identifier for the settings file. The `account` field at

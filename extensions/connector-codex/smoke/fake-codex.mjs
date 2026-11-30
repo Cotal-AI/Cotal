@@ -33,6 +33,23 @@ const journal = (entry) => {
 const argv = process.argv.slice(2);
 journal({ ev: "argv", argv, pid: process.pid });
 
+if (argv[0] === "plugin" && argv[1] === "list") {
+  if (argv.length !== 4 || argv[2] !== "--marketplace" || argv[3] !== "cotal-mesh") {
+    console.error("Expected plugin list scoped to the cotal-mesh marketplace");
+    process.exit(1);
+  }
+  const output = process.env.FAKE_CODEX_LARGE_PLUGIN_LIST === "1"
+    ? "noise\n".repeat(700_000) + "cotal@cotal-mesh  installed, enabled  0.164.0+fixture\n"
+    : "No plugins found in marketplace `cotal-mesh`.\n";
+  await new Promise((resolve) => process.stdout.write(output, resolve));
+  process.exit(0);
+}
+
+if (argv.join(" ") === "plugin marketplace list --json") {
+  await new Promise((resolve) => process.stdout.write('{"marketplaces":[]}\n', resolve));
+  process.exit(0);
+}
+
 // `codex resume --remote …` is the TUI, not the app-server. Journal how the host invoked it (the
 // smoke asserts the url / token-env / thread-id wiring, and that the token really is passed by
 // env name rather than on argv), then sit here like a running UI until killed. The top-level

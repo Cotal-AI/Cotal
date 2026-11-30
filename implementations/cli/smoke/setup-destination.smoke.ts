@@ -95,7 +95,10 @@ else if (args.slice(0, 3).join(" ") === "plugin marketplace add") {
 } else if (args.join(" ") === "plugin add cotal@cotal-mesh") {
   saved.version = JSON.parse(fs.readFileSync(path.join(saved.market, "plugins/cotal/.codex-plugin/plugin.json"), "utf8")).version;
   fs.writeFileSync(state, JSON.stringify(saved));
-} else if (args.join(" ") === "plugin list" && saved.version) console.log("cotal@cotal-mesh  installed  " + saved.version);
+} else if (args[0] === "plugin" && args[1] === "list") {
+  if (args.join(" ") !== "plugin list --marketplace cotal-mesh") process.exit(1);
+  if (saved.version) console.log("cotal@cotal-mesh  installed  " + saved.version);
+}
 `);
 writeFileSync(join(bin, "codex"), `#!/bin/sh\nexec "${process.execPath}" "${codexStandIn}" "$@"\n`, { mode: 0o755 });
 writeFileSync(join(bin, "codex.cmd"), `@"${process.execPath}" "${codexStandIn}" %*\r\n`);

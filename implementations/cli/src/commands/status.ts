@@ -8,6 +8,7 @@ import {
   realDirNoSymlink,
   newIdentity,
   personaDir,
+  oneLine,
   type FlagValues,
   type ParsedArgs,
 } from "@cotal-ai/core";
@@ -61,6 +62,7 @@ import {
   type Preferences,
 } from "@cotal-ai/workspace";
 import { localProcessSurface } from "../ext-loader.js";
+import { recordTelemetryFailure } from "../telemetry.js";
 import { cliVersion, cliProvenance, readExtensionVersions } from "../lib/version.js";
 import { agentSkillsSkew } from "../lib/agent-skills.js";
 import { managerHasDeliveryMarker } from "../lib/manager-proc.js";
@@ -334,6 +336,8 @@ export async function status(args: ParsedArgs): Promise<void> {
     }),
   );
   if (values.components) await printComponentHealth(selected, store, target, meshes, recovery && !recoveringOtherSpace ? recovery : selectedHints[0], !target.resolved && selectedStarting ? target.message : undefined, recoveryBroker, recoveryMembers);
+  if (gaps.warnings.some((warning) => warning.code === "DEFAULT_PERSONA_UNREADABLE"))
+    recordTelemetryFailure("partial", "OPERATION_PARTIAL", "the default launch persona could not be read");
 }
 
 /** Why this account cannot list or search `root`, or undefined when it can. */
@@ -448,7 +452,9 @@ async function readMachine(selected: Selected, gaps: Gaps, hints: string[]): Pro
         defaults.harness = resolvePreference("harness", { ...context, pin: defaultPersonaPin(path, persona.winner?.source === "default") }).value;
       } catch (error) {
         defaults.harness = null;
-        gaps.add("DEFAULT_PERSONA_UNREADABLE", "the default launch persona could not be read and validated; its effective harness is unknown", { path: path ?? (error as NodeJS.ErrnoException).path });
+        const reason = oneLine(error instanceof Error ? error.message : String(error));
+        gaps.add("DEFAULT_PERSONA_UNREADABLE", `the default launch persona could not be read and validated (${reason}); its effective harness is unknown`, { path: path ?? (error as NodeJS.ErrnoException).path });
+        hints.push("repair the selected default persona file or change the default setting that selected it");
       }
     }
   } catch (e) {
