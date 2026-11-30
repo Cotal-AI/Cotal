@@ -181,6 +181,7 @@ Use `cotal_disconnect` to end the approval.
 
 Codex starts the plugin's server once for each conversation.
 The server binds to the conversation Codex names in each tool call's request metadata, not to a tool argument, and reads that conversation's record from Codex itself.
+If the local Codex queue helper fails to initialize, retry `cotal_connect` in the same conversation. The retry starts a fresh helper.
 After you decide on a signed-in request, Codex starts a short turn in the idle conversation that reports your decision, and the conversation finishes its own connection.
 If the space then refuses the request, the plugin stops polling and queues a separate refusal notice.
 The conversation reads the saved reason without making another request.
@@ -192,13 +193,15 @@ Unknown outcomes keep their recovery records until the original request is recon
 When a message arrives, Cotal queues one labelled notice in the conversation with `thread/queue/add`.
 Codex starts it as a turn when the conversation is idle, about every 10 seconds.
 The notice says that messages are waiting for the connection and never contains them; the conversation reads them with `cotal_inbox`.
-At most one notice waits per connection. Disconnecting withdraws it and retires the identity.
+At most one notice waits per connection. If Codex returns an internal error on the queue read before a notice is submitted, Cotal retries the read once. It does not replay a submission with an unconfirmed result.
+Disconnecting withdraws the notice and retires the identity.
 When Codex exits, it ends the plugin's server without letting it retire, so the next connection on this computer retires what that server held on an open or static mesh.
 The conversation's own activity is published from the moment it connects; nothing recorded before then is published.
 
 The plugin needs a Codex release that serves `thread/queue/add`; tested on 0.156.1, 0.163.0 and 0.166.0-alpha.6.
 The marketplace filter works on those releases and on 0.171.0.
-On an older release `cotal_connect` refuses before it requests anything.
+If Codex reports that the queue method is unavailable, `cotal_connect` asks you to update before it requests a connection.
+If the queue read fails for another reason, retry `cotal_connect` in the same conversation.
 Waking a conversation is supported on Linux, macOS and Windows.
 On Windows the plugin asks PowerShell once, when the conversation first connects, which Codex program started it.
 A Cotal installed inside WSL does not reach the ChatGPT app or Codex running on Windows: install Cotal on Windows for those.

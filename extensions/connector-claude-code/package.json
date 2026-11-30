@@ -1,7 +1,7 @@
 {
   "name": "@cotal-ai/connector-claude-code",
   "description": "Cotal connector for Claude Code: an installed plugin that joins a session to the mesh.",
-  "version": "0.188.0",
+  "version": "0.190.0",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -61,7 +61,7 @@
   ],
   "cotal": {
     "contract": 1,
-    "core": "0.188.0",
+    "core": "0.190.0",
     "provides": [
       {
         "kind": "connector",

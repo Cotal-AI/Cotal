@@ -15,6 +15,8 @@ export type SentKind = "turn" | "command";
 export type SentState = CommandState | { readonly kind: "lost"; readonly message: string };
 
 export interface SentItem {
+  /** The id the seat's reply named, or `local-<n>` for an item the seat may have taken but whose
+   *  reply named no usable id. The seat never knows a local id, so nothing is read for it. */
   readonly id: string;
   readonly kind: SentKind;
   /** The turn's text or the command's name, as the owner sent it. */
@@ -35,8 +37,11 @@ export function isFinal(state: SentState): boolean {
 /** The items the owner sent this session, by id, in the order they were sent. */
 export class SentTracker {
   private readonly items = new Map<string, SentItem>();
+  private locals = 0;
 
-  /** Record an id a `turn` or `command` reply named. */
+  /** Record an id a `turn` or `command` reply named. An id already held keeps its item: a seat never
+   *  names one id twice, so a caller checks {@link get} first and records a repeat with
+   *  {@link unconfirmed}. */
   sent(id: string, kind: SentKind, label: string, at: number): SentItem {
     const item: SentItem = { id, kind, label, state: { kind: "queued" }, at };
     if (!this.items.has(id)) this.items.set(id, item);
@@ -61,6 +66,15 @@ export class SentTracker {
     const next: SentItem = { ...item, state: { kind: "lost", message } };
     this.items.set(id, next);
     return next;
+  }
+
+  /** Record something the owner sent that the seat may have taken with no usable id to follow it
+   *  by: a refusal whose effect is `executed` or `unknown`, or a reply naming no id or one already
+   *  held. It is `lost` from the start, under a local id, so it shows and is never sent again. */
+  unconfirmed(kind: SentKind, label: string, at: number, message: string): SentItem {
+    const item: SentItem = { id: `local-${++this.locals}`, kind, label, state: { kind: "lost", message }, at };
+    this.items.set(item.id, item);
+    return item;
   }
 
   get(id: string): SentItem | undefined {

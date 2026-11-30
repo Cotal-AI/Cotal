@@ -447,6 +447,7 @@ export class EndpointPresence {
       prompts: this.parts.principalServe.servedPrompts(),
       agentEndpoint: this.parts.principalServe.servedAgentEndpoint(),
       sent: this.parts.principalServe.servedSent(),
+      options: this.parts.principalServe.servedOptions(),
       ts: Date.now(),
     };
     // Wire contract (SPEC §6): an OFFLINE record must not carry the advisory attention fields or
@@ -779,7 +780,7 @@ export class EndpointPresence {
     if (p.status !== "asleep" && p.sleep === undefined) return p;
     const { sleep, ...row } = p;
     if (row.status !== "asleep") return row;
-    const { runtime, statusSince, activity, activitySince, activeAt, condition, environment, attention, channelModes, prompts, agentEndpoint, ...asleep } = row;
+    const { runtime, statusSince, activity, activitySince, activeAt, condition, environment, attention, channelModes, prompts, agentEndpoint, sent, options, ...asleep } = row;
     const at = sleep?.at;
     return validSleepAt(at) ? { ...asleep, sleep: { at } } : asleep;
   }
@@ -858,6 +859,7 @@ export class EndpointPresence {
       prev.prompts?.seq === p.prompts?.seq &&
       prev.sent?.waiting === p.sent?.waiting &&
       prev.sent?.seq === p.sent?.seq &&
+      prev.options?.seq === p.options?.seq &&
       sameAgentEndpoint(prev.agentEndpoint, p.agentEndpoint)
     ) {
       this.roster.set(id, p);
@@ -882,7 +884,7 @@ export class EndpointPresence {
    *  well, with `agentEndpoint` and `sent`: an offline process serves nothing. card/activity/ts are kept. */
   private toOffline(p: Presence): Presence {
     const { sleep, ...row } = p;
-    return { ...row, status: "offline", statusSince: undefined, attention: undefined, channelModes: undefined, prompts: undefined, agentEndpoint: undefined, sent: undefined };
+    return { ...row, status: "offline", statusSince: undefined, attention: undefined, channelModes: undefined, prompts: undefined, agentEndpoint: undefined, sent: undefined, options: undefined };
   }
 
   /** Mark a known peer offline (on KV delete/purge), keeping it in the roster. */
@@ -976,5 +978,5 @@ function sameMetaValue(a: unknown, b: unknown): boolean {
 }
 
 function sameAgentEndpoint(a: PresenceAgentEndpoint | undefined, b: PresenceAgentEndpoint | undefined): boolean {
-  return a?.interrupt === b?.interrupt && a?.turn === b?.turn && a?.images === b?.images && a?.usage === b?.usage && a?.setModel === b?.setModel && a?.sent === b?.sent;
+  return a?.interrupt === b?.interrupt && a?.turn === b?.turn && a?.images === b?.images && a?.usage === b?.usage && a?.setModel === b?.setModel && a?.sent === b?.sent && a?.steer === b?.steer && a?.options === b?.options && a?.setOption === b?.setOption;
 }

@@ -32,6 +32,12 @@ export interface SessionFrame {
   readonly ts: number;
 }
 
+/** The seat a reader follows: the principal whose event channel and payload rail it reads. */
+export interface SeatId {
+  readonly owner: string;
+  readonly actor: string;
+}
+
 /** The fields of a Cotal message the decoder reads. */
 export interface FrameMessage {
   readonly channel?: string;
@@ -48,21 +54,46 @@ export interface FrameGap {
 }
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
+const filled = (v: unknown): v is string => typeof v === "string" && v.length > 0;
+
+/** The sender a delivery subject names, when it is the subject a frame of `plane` rides: the
+ *  sender's chat subject for an event frame (`cotal.<space>.chat.<owner>.<actor>.<channel...>`, with
+ *  the channel it names) and its payload rail for a payload frame (`cotal.<space>.evp.<owner>.<actor>`).
+ *  The broker polices these sender slots (SPEC 5), so they, and not the body, say who published. */
+function subjectSender(subject: string, plane: FramePlane): { sender: string; channel?: string } | undefined {
+  const t = subject.split(".");
+  if (t[0] !== "cotal" || t.some((s) => s.length === 0)) return undefined;
+  if (plane === "payloads") return t.length === 5 && t[2] === "evp" ? { sender: `${t[3]}.${t[4]}` } : undefined;
+  return t.length >= 6 && t[2] === "chat" ? { sender: `${t[3]}.${t[4]}`, channel: t.slice(5).join(".") } : undefined;
+}
 
 /** The frame a message carries, or undefined when it carries none or was not sent by the agent whose
- *  event channel it names. A payload frame's envelope names the event channel it belongs to. */
-export function decodeFrame(msg: FrameMessage, plane: FramePlane = "events"): SessionFrame | undefined {
+ *  event channel it names. A payload frame's envelope names the event channel it belongs to.
+ *
+ *  `subject` is the subject the message was delivered on. With it, the frame is read only when that
+ *  subject's sender is the agent and, for an event frame, its channel is the agent's event channel:
+ *  the body's `from.id` alone is what any publisher writes. A host may leave it out only for a message
+ *  its client already checked against its subject, as core's tap and history reads do.
+ *
+ *  A frame the agent's emitter could not have written is none too: thread, run and epoch are
+ *  non-empty strings and `seq` is a non-negative integer. Without an epoch, frames of different
+ *  threads would share one and collide on `seq`. */
+export function decodeFrame(msg: FrameMessage, plane: FramePlane = "events", subject?: string): SessionFrame | undefined {
   const seat = msg.channel === undefined ? null : eventChannelPrincipal(msg.channel);
   if (!seat || msg.from?.id !== `${seat.owner}.${seat.actor}`) return undefined;
+  if (subject !== undefined) {
+    const by = subjectSender(subject, plane);
+    if (!by || by.sender !== msg.from.id || (by.channel !== undefined && by.channel !== msg.channel)) return undefined;
+  }
   const part = Array.isArray(msg.parts) ? (msg.parts as unknown[]).find((p) => isRecord(p) && p.kind === AGUI_FRAME_KIND) : undefined;
-  if (!isRecord(part) || typeof part.runId !== "string" || typeof part.threadId !== "string" || !Number.isSafeInteger(part.seq) || !Array.isArray(part.events)) return undefined;
+  if (!isRecord(part) || !filled(part.runId) || !filled(part.threadId) || !filled(part.epoch) || !Number.isSafeInteger(part.seq) || (part.seq as number) < 0 || !Array.isArray(part.events)) return undefined;
   return {
     plane,
     owner: seat.owner,
     actor: seat.actor,
     threadId: part.threadId,
     runId: part.runId,
-    epoch: typeof part.epoch === "string" ? part.epoch : "",
+    epoch: part.epoch,
     seq: part.seq as number,
     events: (part.events as unknown[]).filter((e): e is AguiEventLike => isRecord(e) && typeof e.type === "string"),
     ts: msg.ts,
@@ -78,15 +109,30 @@ const slotKey = (f: SessionFrame): string => `${f.epoch}:${f.seq}`;
  * overlap. Event frames are ordered by epoch, in the order epochs were first seen, then by sequence;
  * each payload frame sits right before the event frame with its epoch and sequence, and one whose
  * event frame has not arrived waits for it.
+ *
+ * The keys are one writer's epoch and sequence, so the log holds one seat's frames: a frame of any
+ * other seat is refused and counted, never merged into this transcript.
  */
 export class FrameLog {
   private readonly seen = new Set<string>();
   private readonly epochs: string[] = [];
   private readonly events = new Map<string, SessionFrame[]>();
   private readonly payloads = new Map<string, SessionFrame[]>();
+  private refusedCount = 0;
 
-  /** Add a frame. False when it was already in the log. */
+  constructor(readonly seat: SeatId) {}
+
+  /** How many frames of another seat were handed to this log and refused. */
+  get refused(): number {
+    return this.refusedCount;
+  }
+
+  /** Add a frame. False when it was already in the log, or is another seat's. */
   add(frame: SessionFrame): boolean {
+    if (frame.owner !== this.seat.owner || frame.actor !== this.seat.actor) {
+      this.refusedCount++;
+      return false;
+    }
     const key = frameKey(frame);
     if (this.seen.has(key)) return false;
     this.seen.add(key);
@@ -133,14 +179,14 @@ export class FrameLog {
   }
 }
 
-/** The retained frames of both rails as one transcript, and why the payload rail was not read when
- *  it was not. A failed payload read never discards the event transcript: its tool calls then show
- *  by name and status only. A failed event read is the session's own failure. */
-export function joinHistory(events: { frames: readonly SessionFrame[] } | { error: string }, payloads: { frames: readonly SessionFrame[] } | { error: string }): { frames: SessionFrame[]; payloadsUnread?: string } {
+/** The retained frames of both rails of `seat` as one transcript, and why the payload rail was not
+ *  read when it was not. A failed payload read never discards the event transcript: its tool calls
+ *  then show by name and status only. A failed event read is the session's own failure. Another
+ *  seat's frames are left out, and `refused` counts them when there are any. */
+export function joinHistory(seat: SeatId, events: { frames: readonly SessionFrame[] } | { error: string }, payloads: { frames: readonly SessionFrame[] } | { error: string }): { frames: SessionFrame[]; payloadsUnread?: string; refused?: number } {
   if ("error" in events) throw new Error(events.error);
-  const log = new FrameLog();
+  const log = new FrameLog(seat);
   log.addAll(events.frames);
-  if ("error" in payloads) return { frames: log.frames(), payloadsUnread: payloads.error };
-  log.addAll(payloads.frames);
-  return { frames: log.frames() };
+  if (!("error" in payloads)) log.addAll(payloads.frames);
+  return { frames: log.frames(), ...("error" in payloads ? { payloadsUnread: payloads.error } : {}), ...(log.refused ? { refused: log.refused } : {}) };
 }

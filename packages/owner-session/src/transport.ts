@@ -4,8 +4,8 @@
  * I/O of its own, so the same session runs in a browser over a backend route and in a terminal
  * over a NATS connection.
  */
-import type { PresenceAgentEndpoint, PresencePrompts } from "@cotal-ai/core/agent-contract";
-import type { SessionFrame } from "./frames.js";
+import type { PresenceAgentEndpoint, PresencePrompts, PresenceSent } from "@cotal-ai/core/agent-contract";
+import type { SeatId, SessionFrame } from "./frames.js";
 
 /** The process a call reaches: the seat's lifecycle and the `runtime.id` its presence publishes. */
 export interface ProcessPin {
@@ -21,6 +21,8 @@ export interface SeatPresence {
   readonly runtime?: { readonly id: string };
   readonly prompts?: PresencePrompts;
   readonly agentEndpoint?: PresenceAgentEndpoint;
+  /** The seat's read-back store: how many items wait, and its `seq`. */
+  readonly sent?: PresenceSent;
 }
 
 /** One call's answer: the command's output and the process that took the call. The host validates
@@ -55,6 +57,9 @@ export class CallRefused extends Error {
 export type RailRead = { readonly frames: readonly SessionFrame[] } | { readonly error: string };
 
 export interface SessionTransport {
+  /** The one seat this transport serves. The session keeps only this seat's frames, whatever
+   *  {@link frames} and {@link history} hand it. */
+  readonly seat: SeatId;
   /** Call one `agent` endpoint command as the seat's owner. With `pin`, only that process may take
    *  it. Rejects with {@link CallRefused}. */
   call(command: string, args: Record<string, unknown>, pin?: ProcessPin): Promise<CallAnswer>;
@@ -62,7 +67,8 @@ export interface SessionTransport {
   presence(): SeatPresence | undefined;
   /** Call `onChange` on every presence change of the seat. Returns a function that stops. */
   watchPresence(onChange: () => void): () => void;
-  /** Follow the seat's live frames on both rails. Returns a function that stops. */
+  /** Follow the seat's live frames on both rails. Returns a function that stops. A frame of another
+   *  seat is refused and counted in `SessionState.framesRefused`. */
   frames(onFrame: (frame: SessionFrame) => void): () => void;
   /** The frames the space retains for the seat, each rail on its own. */
   history(): Promise<{ readonly events: RailRead; readonly payloads: RailRead }>;

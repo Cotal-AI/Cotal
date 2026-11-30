@@ -62,7 +62,7 @@ import {
   type Preferences,
 } from "@cotal-ai/workspace";
 import { localProcessSurface } from "../ext-loader.js";
-import { recordTelemetryFailure } from "../telemetry.js";
+import { recordTelemetryError, recordTelemetryFailure } from "../telemetry.js";
 import { cliVersion, cliProvenance, readExtensionVersions } from "../lib/version.js";
 import { agentSkillsSkew } from "../lib/agent-skills.js";
 import { managerHasDeliveryMarker } from "../lib/manager-proc.js";
@@ -336,16 +336,20 @@ export async function status(args: ParsedArgs): Promise<void> {
       beyondService: serviceHiddenApplicationNames(),
     }),
   );
-  if (values.components) await printComponentHealth(selected, store, target, meshes, recovery && !recoveringOtherSpace ? recovery : selectedHints[0], !target.resolved && selectedStarting ? target.message : undefined, recoveryBroker, recoveryMembers);
-  recordUnreadableDefaults(gaps.warnings);
+  if (values.components) return printComponentHealth(selected, store, target, meshes, recovery && !recoveringOtherSpace ? recovery : selectedHints[0], !target.resolved && selectedStarting ? target.message : undefined, recoveryBroker, recoveryMembers);
+  recordPartialStatus(gaps.warnings);
 }
 
-/** Records in telemetry that the report printed without a saved default it could not read. */
-function recordUnreadableDefaults(warnings: readonly { code: string }[]): void {
+/** Report fixed text for an incomplete infrastructure read. Warning details stay local. */
+function recordPartialStatus(warnings: readonly { code: string }[]): void {
   if (warnings.some((warning) => warning.code === "DEFAULT_PERSONA_UNREADABLE"))
     recordTelemetryFailure("partial", "OPERATION_PARTIAL", "the default launch persona could not be read");
   else if (warnings.some((warning) => warning.code === "PREFERENCES_UNREADABLE"))
     recordTelemetryFailure("partial", "OPERATION_PARTIAL", "the saved agent defaults could not be read");
+  else if (warnings.length)
+    recordTelemetryError(warnings.some((warning) => warning.code === "MESH_REGISTRY_UNREADABLE")
+      ? "the mesh registry could not be read"
+      : "the infrastructure status report was incomplete");
 }
 
 /** Why this account cannot list or search `root`, or undefined when it can. */

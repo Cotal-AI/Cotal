@@ -8,6 +8,9 @@ import { createCommandLane, servedCommands, type CommandDispatcher, type Command
 import { createModelLane } from "./agent-model.js";
 import { createNameLane } from "./agent-name.js";
 import { PROMPT_DESK_MIN_MAX_PAYLOAD, createPromptDesk, type PromptDesk } from "./prompt-desk.js";
+import { steerHandler, steerLaneFor } from "./agent-steer.js";
+import type { SteerAttachment } from "./steer-lane.js";
+import { optionHandlers, optionLaneFor } from "./agent-options.js";
 import { createSentStore, type SentReports } from "./sent-store.js";
 
 export interface AgentEndpoint {
@@ -60,20 +63,50 @@ export async function openAgentEndpoint(
   };
   const desk = createPromptDesk(ep, warn);
   let showSent = (): void => {};
+  // A store opened again under this runtime starts above every `seq` an earlier one used, and records
+  // each step, so a reader never sees a lower counter for one runtime (SPEC 13.22).
+  const authed = opts.authed === true;
   const store = createSentStore({
-    authed: opts.authed === true,
-    changed: () => showSent(),
+    authed,
+    ...(authed ? { seqStart: ep.nextSentSeqStart() } : {}),
+    changed: (now) => {
+      ep.noteSentSeq(now.seq);
+      showSent();
+    },
   });
   const lane = createCommandLane(opts.dispatcher, opts.onQueued ?? (() => {}), opts.first, store.serves ? store : undefined);
   const naming = createNameLane(ep, warn, opts.onNamed);
-  const model = createModelLane(opts.dispatcher, { show: opts.showModel ?? ((s) => ep.setCardModel(s.model, s.variant)), warn, policed: opts.policed });
-  const serve = ep.servePrincipal({ handlers: [...desk.handlers(), ...lane.handlers, ...naming.handlers, model.handler, ...store.handlers] });
+  // The settings lane is the runtime's, and `set-model` runs through it. A serve attaches only once
+  // `servePrincipal` accepted it, so a second serve this endpoint refuses leaves the first serve's
+  // connector in place, and detaches when the close starts.
+  let showOptions = (): void => {};
+  const options = optionLaneFor(ep.runtimeId, { warn });
+  const model = createModelLane(opts.dispatcher, { show: opts.showModel ?? ((s) => ep.setCardModel(s.model, s.variant)), warn, policed: opts.policed, exclusive: (fn) => options.runExclusive(fn) });
+  // The steer lane is the runtime's: attach once the serve is accepted, detach when the close starts,
+  // so no steer is handed over while the serve drains.
+  const steerLane = steerLaneFor(ep.runtimeId, warn);
+  let steer: SteerAttachment | undefined;
+  const steerFor: SteerAttachment = {
+    served: () => steer?.served() ?? false,
+    steer: (req, budget, signal) => steer!.steer(req, budget, signal),
+    detach: () => steer?.detach(),
+  };
+  const serve = ep.servePrincipal({ handlers: [...desk.handlers(), ...lane.handlers, ...naming.handlers, model.handler, ...store.handlers, steerHandler(steerFor), ...optionHandlers(options)] });
+  steer = steerLane.attach(opts.dispatcher?.steer);
+  const detachOptions = options.attach(opts.dispatcher?.options, () => showOptions());
   desk.served(serve.ready);
 
   let closing: Promise<void> | undefined;
   const showServed = (): void => {
     if (closing) return;
-    ep.setAgentEndpointPresence({ ...servedCommands(opts.dispatcher), sent: store.serves }).catch((e) => warn(`presence does not show what the agent endpoint serves: ${(e as Error).message}`));
+    ep.setAgentEndpointPresence({ ...servedCommands(opts.dispatcher), sent: store.serves, steer: steerFor.served(), ...options.flags() }).catch((e) => warn(`presence does not show what the agent endpoint serves: ${(e as Error).message}`));
+    // The settings counter is shown exactly while the flag says `options` is served (SPEC §6).
+    showOptions();
+  };
+  showOptions = (): void => {
+    if (closing) return;
+    const cursor = options.flags().options ? { seq: options.seq } : undefined;
+    ep.setOptionsPresence(cursor).catch((e) => warn(`presence does not show the settings counter: ${(e as Error).message}`));
   };
   showSent = (): void => {
     if (closing || !store.serves) return;
@@ -84,6 +117,8 @@ export async function openAgentEndpoint(
   opts.dispatcher?.watch?.(showServed);
   const close = (): Promise<void> => (closing ??= (() => {
     ep.off("transport", onTransport);
+    steerFor.detach();
+    detachOptions();
     desk.close();
     lane.close();
     naming.close();

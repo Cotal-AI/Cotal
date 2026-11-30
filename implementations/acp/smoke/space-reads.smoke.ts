@@ -3,7 +3,8 @@
  * static space and an open one, each on its own broker:
  *
  *  - a seat's event frames and payload frames reach the live tap, and history returns each payload
- *    frame before its event frame;
+ *    frame before its event frame; a payload message whose parts are not a list is no frame and
+ *    raises no error on the space connection;
  *  - a space with no payload stream, as one set up before the payload rail, still replays the event
  *    frames;
  *  - a credential without the payload history row is refused the read the bridge makes;
@@ -100,15 +101,26 @@ async function refusedRead(s: Space): Promise<Error | undefined> {
   } finally { await reader.stop(); }
 }
 
+/** A message on the seat's own payload rail whose parts are not a list. Core reads the payload
+ *  rail's parts unchecked, so only the bridge's reader stands between it and the live tap. */
+async function publishShapeless(s: Space, nc: Nats): Promise<void> {
+  await jetstream(nc).publish(eventPayloadSubject(s.name, seat.owner, seat.actor), new TextEncoder().encode(JSON.stringify({
+    id: `shapeless-${s.name}`, space: s.name, ts: Date.now(), channel: eventChannel(seat), from: { id: principalKey(seat.owner, seat.actor).key, name: seat.name }, parts: "not-a-list",
+  })));
+}
+
 async function checkSpace(label: string, s: Space): Promise<void> {
-  const mesh: Mesh = await openLiveMesh({ space: s.name, log: () => {}, stop: () => {}, startManager, recordedManager });
+  const logs: string[] = [];
+  const mesh: Mesh = await openLiveMesh({ space: s.name, log: (line) => logs.push(line), stop: () => {}, startManager, recordedManager });
   const frames: SeatFrame[] = [];
   mesh.followFrames((f) => frames.push(f));
   await tick(300);
   const nc = await dial(s, "seat");
   try {
+    await publishShapeless(s, nc);
     await publishCall(s, nc);
     await tick(500);
+    check(`${label}: a payload message whose parts are not a list is no frame, and the space connection reports no error`, !logs.some((l) => l.startsWith("space connection:")), logs);
     check(`${label}: the live tap gets the seat's payload frame`, frames.some((f) => f.plane === "payloads" && f.seq === 1), frames.map((f) => [f.plane, f.seq]));
     check(`${label}: the live tap gets the seat's event frame`, frames.some((f) => f.plane === "events" && f.seq === 1), frames.map((f) => [f.plane, f.seq]));
     const history = await mesh.frameHistory(seat).catch((e: Error) => e);
