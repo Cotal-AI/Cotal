@@ -126,6 +126,29 @@ check("linear serve --json is refused naming the flag, that serve has no --json 
 // after a space, and an option typed with a typographic dash is named with hyphens.
 const dashWord = run(["send", "-c", "general", "-n is a flag here"]);
 check("an unknown option names -- for a word that starts with -", usageShape(dashWord, /Unknown option '-n'/) && /put -- before it/.test(dashWord.stderr), shown(dashWord));
+{
+  const scope = ["--space", "fixture-send", "--server", "nats://127.0.0.1:4222", "--creds", "fixture-private.creds", "--json"];
+  const text = "--fixture-private-body";
+  for (const [tag, selector, next] of [
+    ["missing", [], "add one destination option and its value to the original command before any `--` separator"],
+    ["conflicting", ["--to", "fixture-peer", "--channel", "general"], "keep only the intended destination option and its value"],
+  ] as const) {
+    const refusal = run(["send", ...scope, ...selector, "--", text]);
+    const error = parsed(refusal)?.error;
+    check(`send ${tag} destination advice leaves the original body and scope in place`, refusal.status === 1
+      && error?.code === "USAGE_INVALID" && error.message === "choose one destination: --to/-t, --channel/-c, or --role/-r"
+      && error.remedy?.includes(next) === true && error.remedy.includes("the body and other options")
+      && ![text, "fixture-private.creds", "nats://127.0.0.1:4222"].some(word => error.remedy!.includes(word)), shown(refusal));
+  }
+  for (const [option, recipient] of [["--channel", "invalid channel"], ["--role", "invalid role"], ["--to", "invalid\\peer"]] as const) {
+    const noBody = run(["send", ...scope, option, recipient]);
+    const hasBody = run(["send", ...scope, option, recipient, "fixture body"]);
+    const error = parsed(noBody)?.error;
+    check(`send ${option} refuses an invalid address before offering a body retry`, noBody.status === 1 && hasBody.status === 1
+      && error?.code === "USAGE_INVALID" && error.message === parsed(hasBody)?.error?.message
+      && !error.message.includes("choose exactly one body") && !error.remedy?.includes(recipient), shown(noBody));
+  }
+}
 const spaceTypo = run(["space", "--json", "--unlisted-option"]);
 check("an unknown option cannot become the space subcommand", spaceTypo.status === 1 && spaceTypo.stderr === ""
   && JSON.parse(spaceTypo.stdout).error.remedy === "run `cotal help space`", shown(spaceTypo));

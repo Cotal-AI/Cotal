@@ -29,11 +29,14 @@ that is empty or contains only whitespace.
 The refusal names the mesh the send was aimed at when this machine's records name one. The retry
 uses a quoted body and keeps the destination and any `--space`, `--server` and `--creds` options.
 It also keeps `--json` or `--plain` and any `--verbose` flag.
-No destination, several destinations, several body sources or an empty message is refused. A lone
-`-` is refused too, because stdin is read only through `--stdin` or `--file -`. The suggested
-stdin command keeps the same receipt options. An empty
-`--to`, `--channel` or `--role` value is refused before reading the body. Set that destination in the original command to keep the body source, space and output format.
-The recipient grammar is checked before connector installation or target preparation. Channel
+If the destination is missing, add one destination option and value before any `--` separator.
+If several are present, keep only the intended one. Leave the body and other options unchanged.
+Several body sources or an empty message are refused. A lone `-` is refused too, because stdin is
+read only through `--stdin` or `--file -`. The suggested stdin command keeps the same receipt
+options. Set an empty `--to`, `--channel` or `--role` value in the original command to keep the
+body source, space and output format.
+The CLI checks the recipient before suggesting a body retry, installing a connector, or preparing
+a target. Channel
 and role names use the native subject grammar. A channel name holding `*` or `>` is refused with
 `name one concrete channel, without wildcards`, and a channel or role name outside the grammar is
 refused with the rule it breaks.
