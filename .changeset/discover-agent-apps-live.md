@@ -1,5 +1,6 @@
 ---
 "cotal-ai": patch
+"@cotal-ai/manager": patch
 ---
 
-A hosted Manager can find agent applications installed after Setup, including in a new folder on your account’s PATH. The next status check and agent launch look again without restarting the background service or Manager. If an application’s pinned executable leaves PATH, Cotal refuses to launch a different copy in its place.
+A hosted Manager can find agent applications installed after Setup, including in a new folder on your account’s PATH. The next status check or agent launch looks again without restarting the background service or Manager. If the account PATH read fails or takes longer than 1.5 seconds, Cotal keeps the last known PATH and explains the failed read when it can’t find an app. If a pinned executable goes missing, Cotal refuses to launch a different copy. For Claude, an explicit status check starts wake setup in the background. Claude stays unavailable until setup succeeds.

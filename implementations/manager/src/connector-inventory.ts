@@ -7,6 +7,12 @@ import type { ManagerConnectorStatus } from "./manager-service-contract.js";
 import type { ManagerParts } from "./manager-parts.js";
 import { bearerEntryArgv } from "./preserved-resume.js";
 
+/** The hosted composition supplies only a PATH or a user-facing, host-owned diagnostic. */
+export type ApplicationPathRead = { path: string } | { unavailableReason: string };
+
+const APPLICATION_PATH_UNREADABLE = "Could not read the account's application PATH. Check that the account's startup shell works, then try again.";
+const APPLICATION_PATH_EMPTY = "The account returned no absolute application PATH entries. Check the account's PATH, then try again.";
+
 /** The construction facts the inventory reads. Every one is fixed once the Manager is built. */
 export interface ConnectorInventorySettings {
   execution: "runtime" | "none";
@@ -14,7 +20,7 @@ export interface ConnectorInventorySettings {
   machineSetupCommand?: string;
   expectedConnectorGeneration: string;
   /** Read only this OS account's application PATH, never a seat's environment. */
-  readApplicationPath?: () => Promise<string>;
+  readApplicationPath?: () => Promise<ApplicationPathRead>;
 }
 
 /** The connector inventory taken at boot: which harnesses resolve on this host and the notes for those that do not.
@@ -29,6 +35,7 @@ export class ConnectorInventory {
   private pinnedBinaries = new Map<string, Readonly<Record<string, string>>>();
   private claudeWakeRecheck?: Promise<void>;
   private applicationPath?: string;
+  private applicationPathFailure?: string;
   private initialProfilePath?: Set<string>;
   private pathRead?: Promise<void>;
   /** The boot inventory's warnings, printed once start completes, so a refused start prints none. */
@@ -75,7 +82,7 @@ export class ConnectorInventory {
       requires, needsClaudeWake: !!this.settings.machineSetupCommand && name === "claude" && pkg === OFFICIAL_CONNECTORS.claude,
     }]));
     for (const { name, requires, eventPlane, prompts = false, askPermissions = false, reasoningEvents = false } of declared) {
-      const { binaries, reason: missing } = resolveHarness(name, requires, undefined, this.applicationEnv());
+      const { binaries, reason: missing } = this.resolveApplication(name, requires, undefined, this.applicationEnv());
       const reason = missing ?? (this.connectorRequirements.get(name)?.needsClaudeWake ? await this.prepareClaudeWake() : undefined);
       const facts = { binaries, eventPlane, prompts, askPermissions, reasoningEvents };
       if (reason) {
@@ -111,13 +118,27 @@ export class ConnectorInventory {
     return this.applicationPath === undefined ? process.env : { ...process.env, PATH: this.applicationPath };
   }
 
+  private resolveApplication(name: string, requires: readonly string[], pinned: Readonly<Record<string, string>> | undefined, env: NodeJS.ProcessEnv) {
+    const result = resolveHarness(name, requires, pinned, env);
+    if (!result.reason || !this.applicationPathFailure) return result;
+    const refusal = pinned ? "Its pinned executable is not usable on the last known PATH. No substitute will be launched. " : "";
+    return { ...result, reason: `${refusal}${this.applicationPathFailure}` };
+  }
+
   /** Share a read in flight, but do not freeze a successful PATH for the Manager's lifetime. */
   private readApplicationPath(): Promise<void> | undefined {
     const read = this.settings.readApplicationPath;
     if (!read) return undefined;
-    return this.pathRead ??= Promise.resolve().then(read).then(path => {
-      if (!path) return;
-      const entries = path.split(delimiter).filter(isAbsolute);
+    return this.pathRead ??= Promise.resolve().then(read).then(result => {
+      if ("unavailableReason" in result) {
+        this.applicationPathFailure = result.unavailableReason;
+        return;
+      }
+      const entries = result.path.split(delimiter).filter(isAbsolute);
+      if (!entries.length) {
+        this.applicationPathFailure = APPLICATION_PATH_EMPTY;
+        return;
+      }
       // Keep the service's precedence, but stop considering profile entries that were
       // inherited at boot and have since been removed from the account's PATH.
       const key = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
@@ -127,7 +148,8 @@ export class ConnectorInventory {
       const serviceEntries = servicePath.split(delimiter).filter(dir => isAbsolute(dir) && (!initialProfilePath.has(key(dir)) || fromProfile.has(key(dir))));
       const seen = new Set<string>();
       this.applicationPath = [...serviceEntries, ...entries].filter(dir => !seen.has(key(dir)) && !!seen.add(key(dir))).join(delimiter);
-    }, () => { /* A failed shell probe does not revoke the last known inventory. */ }).finally(() => { this.pathRead = undefined; });
+      this.applicationPathFailure = undefined;
+    }, () => { this.applicationPathFailure = APPLICATION_PATH_UNREADABLE; }).finally(() => { this.pathRead = undefined; });
   }
 
   /** Recheck on explicit status and launch. Synchronous internal views use the last PATH snapshot. */
@@ -148,7 +170,7 @@ export class ConnectorInventory {
         const pinned = this.pinnedBinaries.get(row.agent) ?? { ...row.binaries };
         this.pinnedBinaries.set(row.agent, pinned);
         const requires = requirements?.requires ?? Object.keys(pinned);
-        const { binaries, reason } = resolveHarness(row.agent, requires, pinned, env);
+        const { binaries, reason } = this.resolveApplication(row.agent, requires, pinned, env);
         row.binaries = binaries;
         if (reason) {
           row.state = "unavailable";
@@ -163,7 +185,7 @@ export class ConnectorInventory {
         continue;
       }
       const pinned = this.pinnedBinaries.get(row.agent);
-      const { binaries, reason } = resolveHarness(row.agent, requirements.requires, pinned, env);
+      const { binaries, reason } = this.resolveApplication(row.agent, requirements.requires, pinned, env);
       if (reason) {
         row.binaries = binaries;
         row.reason = reason;
@@ -171,7 +193,7 @@ export class ConnectorInventory {
         const release = setupClaude ? this.beginLifecycle(true) : undefined;
         if (!release) continue;
         pending = this.claudeWakeRecheck = this.prepareClaudeWake().then((failure) => {
-          const rechecked = resolveHarness(row.agent, requirements.requires, pinned ?? binaries, this.applicationEnv());
+          const rechecked = this.resolveApplication(row.agent, requirements.requires, pinned ?? binaries, this.applicationEnv());
           row.binaries = rechecked.binaries;
           if (failure || rechecked.reason) { row.reason = failure ?? rechecked.reason; return; }
           const alreadyEnabled = this.parts.seatLaunch.classSpawnEnabled();
