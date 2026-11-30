@@ -58,10 +58,10 @@ export function nativeStub(scenario) {
         const apps = state.agentApps ?? defaultApps;
         if (request.op === "list") return { kind: "list", management: state.appManagement ?? "local", apps: apps.map(app => ({ ...app, actions: app.state === "missing" ? ["install"] : [] })) };
         if (request.op === "install") {
-          assert.equal(request.app, "claude");
+          if (request.app !== "claude") throw new Error("Expected the Claude fixture");
           return { kind: "operation", state: "running", operationId: "claude-install", app: apps.find(app => app.name === "claude"), events: [{ seq: 1, stage: "downloading", line: "private fixture output" }] };
         }
-        assert.equal(request.operationId, "claude-install");
+        if (request.operationId !== "claude-install") throw new Error("Unexpected fixture operation handle");
         if (state.retainedInstall === "lost") throw "fixture reply lost with private output";
         const app = { ...apps.find(app => app.name === "claude"), state: "signed-out", version: "2.1.332" };
         delete app.missing;
@@ -333,7 +333,7 @@ const appsScenarios = [
     act: installClaude,
     expect: async page => {
       assert.deepEqual(await page.evaluate(() => window.__renderState.appActions ?? []), [], "the Desktop install must never use or replay the legacy command");
-      await page.waitForFunction(() => window.__renderState.retainedRequests?.some(request => request.op === "operation"));
+      await page.waitForFunction(() => window.__renderState.retainedRequests?.some(request => request.op === "operation"), null, { timeout: 3000 });
       const requests = () => page.evaluate(() => window.__renderState.retainedRequests);
       assert.deepEqual((await requests()).filter(request => request.op !== "list"), [{ op: "install", app: "claude" }, { op: "operation", operationId: "claude-install", after: 1 }]);
       assert.doesNotMatch(await page.locator("#apps-panel").textContent(), /private (?:fixture )?output/);
