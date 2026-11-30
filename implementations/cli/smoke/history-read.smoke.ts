@@ -155,7 +155,8 @@ async function checkHistoryReaderDial(): Promise<void> {
   try {
     const address = relay.address();
     if (!address || typeof address === "string") throw new Error("the history fixture relay did not bind a TCP port");
-    const args = ["history", "general", "--json", "--space", openSpace, "--server", `nats://127.0.0.1:${address.port}`];
+    const target = ["--json", "--space", openSpace, "--server", `nats://127.0.0.1:${address.port}`];
+    const args = ["history", "general", ...target];
     const healthy = await run(args);
     check("history reads through a healthy relay after both preflights", healthy.status === 0 && healthy.envelope?.result?.kind === "history" && connections === 3, shown(healthy));
     connections = 0;
@@ -166,16 +167,25 @@ async function checkHistoryReaderDial(): Promise<void> {
       connections === 3 && stalled.status === 2 && stalled.envelope?.outcome === "refused" && stalled.envelope.result === null &&
       (stalled.envelope.target as { space?: string } | null)?.space === openSpace && stalled.envelope.error?.code === "TARGET_UNAVAILABLE" &&
       stalled.envelope.error.message === "the history reader's broker connection timed out", { connections, ...shown(stalled) });
-    connections = 0;
-    forwarded = 2;
-    const followed = await run([...args, "--follow"], shell, {}, 45_000);
-    const records = followed.stdout.trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as {
-      type: string; stream: string; target: { space?: string }; data: { code?: string; message?: string; reason?: string };
-    });
-    check("history follow exits after its setup failure without waiting for the silent socket to close",
-      connections === 3 && followed.status === 2 && followed.stderr === "" && records.map(record => record.type).join() === "error,end" &&
-      records.every(record => record.stream === "history" && record.target.space === openSpace) && records[0]?.data.code === "TARGET_UNAVAILABLE" &&
-      records[0]?.data.message === stalled.envelope?.error?.message && records[1]?.data.reason === "setup-failed", { connections, ...shown(followed) });
+    for (const fixture of [
+      { label: "history follow", words: ["history", "general", "--follow"], stream: "history", status: 2,
+        code: "TARGET_UNAVAILABLE", reason: "setup-failed", message: stalled.envelope?.error?.message },
+      { label: "watch", words: ["watch"], stream: "watch", status: 4, code: "OPERATION_PARTIAL", reason: "observer-failed" },
+      { label: "membership follow", words: ["channel", "members", "general", "--follow"], stream: "membership", status: 3,
+        code: "OPERATION_UNKNOWN", reason: "setup-failed" },
+    ]) {
+      connections = 0;
+      forwarded = 2;
+      const followed = await run([...fixture.words, ...target], shell, {}, 45_000);
+      const records = followed.stdout.trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as {
+        type: string; stream: string; target: { space?: string }; data: { code?: string; message?: string; reason?: string };
+      });
+      check(`${fixture.label} exits after its setup failure without waiting for the silent socket to close`,
+        connections === 3 && followed.status === fixture.status && followed.stderr === "" && records.map(record => record.type).join() === "error,end" &&
+        records.every(record => record.stream === fixture.stream && record.target.space === openSpace) && records[0]?.data.code === fixture.code &&
+        (fixture.message === undefined || records[0]?.data.message === fixture.message) && records[1]?.data.reason === fixture.reason,
+        { connections, ...shown(followed) });
+    }
   } finally {
     for (const socket of peers) socket.destroy();
     await new Promise<void>(resolve => relay.close(() => resolve()));

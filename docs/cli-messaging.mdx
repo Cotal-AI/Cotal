@@ -597,6 +597,7 @@ the id. A member the roster has not named says `name not reported`. JSON keeps t
 or null when the roster has none. With `--follow --json`, it emits membership NDJSON
 records. If it refuses invalid arguments or setup fails before the snapshot, it writes an `error`
 with the code and any remedy, then an `end` with `reason: "setup-failed"` and `lastAsOf: null`.
+It exits without waiting for the broker to close its socket.
 Both records name the requested channel and the space when known, including the name retained by
 a directly started local space after it stops. If `--space` has a missing or blank value,
 `target.space` is `null` even if a later `--space` supplies a value.
