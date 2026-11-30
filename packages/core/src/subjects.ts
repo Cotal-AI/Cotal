@@ -555,7 +555,7 @@ export function presenceKeySubject(space: string, owner: string, actor: string):
 const PRESENCE_STATUSES: Record<PresenceStatus, true> = { idle: true, waiting: true, working: true, asleep: true, offline: true };
 const AGENT_ENDPOINT_FLAGS: readonly (keyof PresenceAgentEndpoint)[] = ["interrupt", "turn", "images", "usage"];
 /** A flag a newer process adds: absent from an older one's record, and a boolean where present. */
-const AGENT_ENDPOINT_LATER_FLAGS: readonly (keyof PresenceAgentEndpoint)[] = ["setModel", "sent"];
+const AGENT_ENDPOINT_LATER_FLAGS: readonly (keyof PresenceAgentEndpoint)[] = ["setModel", "sent", "steer", "options", "setOption"];
 
 function presenceRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -605,6 +605,10 @@ function presenceRowProblem(value: unknown, key: string): string | undefined {
     if (!presenceRecord(value.prompts)) return "prompts";
     for (const k of ["open", "seq"] as const)
       if (!Number.isSafeInteger(value.prompts[k]) || (value.prompts[k] as number) < 0) return `prompts.${k}`;
+  }
+  if (value.options !== undefined) {
+    if (!presenceRecord(value.options)) return "options";
+    if (!Number.isSafeInteger(value.options.seq) || (value.options.seq as number) < 0) return "options.seq";
   }
   if (value.sent !== undefined) {
     if (!presenceRecord(value.sent)) return "sent";

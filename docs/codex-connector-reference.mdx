@@ -202,6 +202,33 @@ turn, and a new thread that refuses it stops the agent. The host does not see a 
 with or last switched to. `thread/settings/update` belongs to Codex's experimental app-server API,
 which the host already turns on.
 
+### Session settings
+
+On a per-user mesh the owner reads the agent's session settings with the `agent` endpoint's
+`options` command and changes one with `set-option`. The host lists three:
+
+| Setting | Values | Changeable |
+| --- | --- | --- |
+| `collaboration-mode` | `default` or `plan`, Codex's two collaboration modes | Yes, from the next turn |
+| `approval-policy` | Codex's approval policy as the thread reports it | No, `locked` |
+| `sandbox` | Codex's sandbox as the thread reports it | No, `locked` |
+
+`set-option collaboration-mode plan` sends `thread/settings/update` with the mode. A mode write
+also carries a model and an effort, and Codex runs the thread on them, so the host sends the ones
+the thread runs now and the mode changes nothing else. Codex answers the write and then reports the
+thread's settings to every attached client. The thread takes the mode from its next turn, so the
+answer shows `plan` as `pending` with `default` still in force, and `plan` is in force once a turn
+starts with it. Plan mode adds instructions that keep Codex planning with you before it changes
+anything, and `default` removes them. A mode Codex does not list is refused as `bad-request`. A
+`set-model` keeps the mode, and an app-server restart sends the owner's mode to the new thread
+before it runs a turn.
+
+The host reads every settings report Codex sends, so a mode picked in the attached TUI shows at the
+next read, and each report moves presence `options.seq`. Approvals and sandbox are shown as Codex
+reports them and are `locked`: changing either can let Codex do more without asking, and a seat
+cannot yet learn which values its launcher fixed. Set them at launch with `--opt` (see
+[Sandbox options](#sandbox-options)).
+
 ## Sandbox options
 
 A spawned Codex agent is woken by peer messages, which arrive when nobody is watching the

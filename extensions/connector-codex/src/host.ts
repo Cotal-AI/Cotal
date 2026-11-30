@@ -290,7 +290,7 @@ export async function runCodexHost(): Promise<void> {
   const baseOverrides = configOverrides(model, variant, config.askPermissions === true, process.env.COTAL_CODEX_SERVICE_TIER?.trim() || undefined);
   const agent = new MeshAgent(config, undefined, {
     writeDiagnostic: writeLogLine,
-    commands: codexCommands(() => driver),
+    commands: codexCommands(() => driver, { armed: eventPlaneArmed(config), openRun: () => events?.openRun() }),
     naming: codexNaming({ bin: codexBin ?? "codex", codexHome, overrides: baseOverrides, model: () => driver.model, launchPrompt: process.env.COTAL_CODEX_PROMPT }),
   });
   // The cotal_* tools must be LISTENING before the child spawns: the child's config names this

@@ -114,6 +114,7 @@ When no reply is selected or bound, a scoped `contextId` takes precedence over t
 
 `MeshAgent.withCorrelation` supplies correlation for one host call.
 For implicit reply selection, a scope with `replyTo` uses that message if it came from the peer.
+A DM to another peer does not copy the bound waiting message's reply or conversation ID.
 A scope with only `contextId` suppresses implicit replies to other peers.
 For its peer, the runtime uses the same waiting-message selection described above, without requiring the scope's own `contextId` to match.
 A connector serving several host sessions, such as Hermes, can assign each question its own ID.

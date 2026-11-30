@@ -9,6 +9,8 @@
  */
 import { randomBytes } from "node:crypto";
 import type { SentAdmission } from "./sent-store.js";
+import type { SteerDispatcher } from "./steer-lane.js";
+import type { OptionDispatcher } from "./option-lane.js";
 import {
   AGENT_COMMAND_MESSAGE_MAX, AGENT_COMMAND_STATE_DETAIL, AGENT_CONTRACTS, EpEnvelopeError, fitCommandEntries,
   type CommandEntry, type CommandIdInput, type CommandInput, type CommandOutput, type CommandState, type CommandStateOutput, type CommandTarget,
@@ -61,10 +63,12 @@ export interface CommandDispatcher {
    *  rejection is the caller's error reply. */
   list(): Promise<CommandEntry[]>;
   /** Start the command, resolving once the harness accepted it. A command that runs the model runs as
-   *  a turn of its own, and some, such as OpenCode's `goal clear`, run no turn. Throw
+   *  a turn of its own, and some, such as OpenCode's `goal clear`, run no turn. Resolve with `output`
+   *  when the harness answered text the owner should read; the agent keeps it on `sent-item`, which
+   *  only the owner reads, and never on the event channel (SPEC 13.22). Throw
    *  {@link CommandRefused} when the harness refused it and nothing started; any other throw leaves
    *  the outcome unknown. */
-  dispatch(command: AgentCommand): Promise<void>;
+  dispatch(command: AgentCommand): Promise<void | { readonly output?: string }>;
   /** The connector publishes an owner's turn as a user message on the seat's event channel, as
    *  Claude Code does. The agent's read-back store marks such turns `published` (SPEC 13.22). */
   readonly publishesTurns?: boolean;
@@ -89,6 +93,15 @@ export interface CommandDispatcher {
    *  nothing changed; any other throw leaves the model unknown. Without it, `set-model` is
    *  `unimplemented`. */
   setModel?(model: string | undefined, variant: string | undefined): Promise<SetModelOutput>;
+  /** What the connector provides to serve `steer` (SPEC 13.22): its map from a displayed run to the
+   *  native turn and the harness's own guarded hand-over. A connector serves it only with a native
+   *  expected-turn guard and native evidence that a success means the words were enqueued and that a
+   *  refusal means they were not. Without it, `steer` is `unimplemented`. */
+  readonly steer?: SteerDispatcher;
+  /** What the connector provides to serve `options` and `set-option` (SPEC 13.22): fresh reads of the
+   *  harness's settings, and writes it checks against its own state when it sends. Without it, both
+   *  are `unimplemented`. */
+  readonly options?: OptionDispatcher;
 }
 
 /** The harness refused a command, and nothing started. */
@@ -137,13 +150,17 @@ function cut(text: string, max: number): string {
 }
 
 /** Mark `e` taken, hand it to the dispatcher, and end it with what the harness did: started when it
- *  accepted, refused when it refused, unknown when it failed in another way. */
-async function runEntry(e: Entry | undefined, dispatcher: CommandDispatcher | undefined, end: (e: Entry, state: CommandState) => void, taken: (e: Entry) => void): Promise<CommandDispatch> {
+ *  accepted, refused when it refused, unknown when it failed in another way. A command's answer goes
+ *  to `answered` before the entry ends, so a reader that sees `started` can already read it. */
+async function runEntry(e: Entry | undefined, dispatcher: CommandDispatcher | undefined, end: (e: Entry, state: CommandState) => void, taken: (e: Entry) => void, answered: (e: Entry, output: string) => void = () => {}): Promise<CommandDispatch> {
   if (!e) return "empty";
   taken(e);
   try {
     if ("turn" in e.job) await dispatcher!.turn!(e.job.turn);
-    else await dispatcher!.dispatch(e.job.command);
+    else {
+      const out = await dispatcher!.dispatch(e.job.command);
+      if (out && typeof out.output === "string" && out.output !== "") answered(e, out.output);
+    }
     end(e, { kind: "started" });
     return "dispatched";
   } catch (err) {
@@ -244,6 +261,8 @@ async function readUsage(dispatcher: CommandDispatcher | undefined): Promise<Usa
 export interface LaneObserver {
   admit(item: SentAdmission): boolean;
   state(id: string, state: CommandState): void;
+  /** A command answered with `output`. */
+  output?(id: string, output: string): void;
 }
 
 /** `first` is the command the launch handed this agent. It is queued before any other, under the
@@ -353,7 +372,7 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
   }
 
   /** Take the oldest queued entry, hand it to the dispatcher, and end it with what the harness did. */
-  const take = (): Promise<CommandDispatch> => runEntry(queued()[0], dispatcher, end, taken);
+  const take = (): Promise<CommandDispatch> => runEntry(queued()[0], dispatcher, end, taken, (e, output) => observer?.output?.(e.id, output));
   // Settles on close, so a call waiting on a take that never settles still answers.
   let closing!: () => void;
   const closed$ = new Promise<void>((resolve) => { closing = resolve; });

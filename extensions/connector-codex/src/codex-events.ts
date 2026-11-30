@@ -91,6 +91,8 @@ export class CodexEventBinding {
   private journal?: DeltaJournal;
   private merged?: DeltaMergedSource<CodexRecord>;
   private mapper?: CodexMapper;
+  /** The native thread the mapper displays, set with the mapper. */
+  private threadId?: string;
   /** Agent messages and reasoning summaries with text in the journal that Codex has not finished. */
   private readonly streaming = new Set<string>();
   /** Messages that began before the journal opened. None of their text is journaled, so no stream
@@ -153,6 +155,14 @@ export class CodexEventBinding {
     this.streaming.clear();
   }
 
+  /** The run this binding displays as open, with the native turn it was opened for: the map `steer`
+   *  resolves a displayed run through (SPEC 13.22). It follows the records the plane has read, so it
+   *  can name a turn that has just ended; Codex's expected-turn guard refuses a steer for that one. */
+  openRun(): { threadId: string; runId: string; turnId: string } | undefined {
+    const run = this.mapper?.openRun();
+    return run && this.threadId !== undefined ? { threadId: this.threadId, ...run } : undefined;
+  }
+
   /** Release the journal once the holder is drained. */
   close(): void {
     this.journal?.close();
@@ -202,6 +212,7 @@ export class CodexEventBinding {
     const seed = await streamSeed(deltaJournalPath, at, brackets);
     const mapper = createCodexMapper({ threadId, mintRunId: () => randomUUID(), resumeRunId: brackets?.run, seed, reasoning: config.reasoningEvents });
     this.mapper = mapper;
+    this.threadId = threadId;
     // `startCursor` is the boundary this bind captured before it announced itself. Nothing
     // above writes it into the log: see `BoundStartSource` for what that buys and what it
     // costs. The wrapper is held in a variable rather than inlined because the persist below

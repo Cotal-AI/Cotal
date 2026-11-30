@@ -8,16 +8,12 @@
  * inherited COTAL_* is stripped. COTAL_SKIP_CONNECTOR_SEED is a reconcile skip, not a store fence;
  * the seed store follows XDG_CONFIG_HOME (via globalConfigDir()), not COTAL_HOME.
  *
- * Leak check (#4091): each one-shot send reads presence and the channel registry once, with no watch
- * consumer, and a channel send reads that channel's policy with a Direct Get, so the consumer count
- * on both buckets is the same before and after the sends. The old watch, and the policy read's scan,
- * left one consumer per send on the bucket they read for five minutes. `cotal channel` on the same
- * operator credential reads the registry with a Direct Get and leaves no consumer either. An operator
- * credential passed with `--creds` reads the same way. An agent credential, which holds no Direct
- * Get row, watches instead, and one that may not read presence is refused.
- * operator credential reads the registry with a Direct Get and leaves no consumer either. A post to
- * an unregistered channel reads that channel's retained count once with STREAM.INFO, which opens no
- * consumer.
+ * Leak check (#4091): the one-shot sends read presence, and only a channel send reads the channel
+ * registry and policy. The fixture credentials allow Direct Get, so the consumer count on both
+ * buckets is the same before and after the sends. A credential that may not read presence is refused.
+ * `cotal channel` on the operator credential reads the registry with a Direct Get and leaves no
+ * consumer either. A post to an unregistered channel reads its retained count with STREAM.INFO,
+ * which opens no consumer.
  *
  * Run: pnpm smoke:send
  */

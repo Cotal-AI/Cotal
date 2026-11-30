@@ -67,14 +67,18 @@ export function jcodeCommands(
       if (!command) throw new CommandRefused("not-found", `Jcode has no command named "${name}"`);
       const { client, sessionId } = host;
       if (!client || !sessionId) throw new CommandRefused("failed-precondition", "Jcode's session is not ready");
+      let answer: unknown;
       try {
-        await command.run(client, sessionId, args.trim());
+        answer = await command.run(client, sessionId, args.trim());
       } catch (e) {
         // An `invalid_request` answer is Jcode refusing the operation; any other failure may have
         // reached the session.
         if (e instanceof HarnessError && e.code === "invalid_request") refuse(e.message);
         throw e;
       }
+      // `compact` answers Jcode's own line about the compaction it scheduled. It is for the owner,
+      // who reads it on `sent-item`; the event channel never carries it.
+      return typeof answer === "string" && answer !== "" ? { output: answer } : undefined;
     },
     // Jcode ends a cancelled turn with `turn_done`, as it does when its user stops one, so the host
     // ends that turn on its usual path. A cancel sent to an idle session would leave a `cancelled`

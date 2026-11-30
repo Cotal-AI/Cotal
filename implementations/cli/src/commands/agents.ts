@@ -222,7 +222,7 @@ export async function stop(args: ParsedArgs): Promise<void> {
     // The lookup diagnostic can repeat the supplied name and native store details.
     if (reply.preSubmitRefusal) recordTelemetryError("the stop target could not be resolved before submission");
     throw unansweredDescribeRefusal(reply, "agent stop", target, unansweredActionRemedy(v, target))
-      ?? managerFailure(reply, "agent stop", target, rosterCommand(v, v.on !== undefined && on ? ["--on", on] : []));
+      ?? managerFailure(reply, "agent stop", target, rosterCommand({ ...v, space: t.space }, v.on !== undefined && on ? ["--on", on] : []));
   }
   const data = reply.data as { name?: unknown; stopped?: unknown; graceful?: unknown } | undefined;
   if (!data || typeof data.name !== "string" || typeof data.stopped !== "boolean" || typeof data.graceful !== "boolean")
