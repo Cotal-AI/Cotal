@@ -1,0 +1,187 @@
+// Side-by-side connector writes on real processes, from an installed CLI (retention is off in a checkout).
+// Usage: node bin/smoke/connector-copy-live.mjs <installed-cotal-ai-root>   (from build-daemon-upgrade-fixture.mjs)
+// Every write must leave the copy a live seat launched from byte-for-byte unchanged, publish a new copy, and free the
+// old one only once nothing holds it.
+import { spawn, spawnSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join, relative } from "node:path";
+
+const installed = process.argv[2];
+if (!installed || !existsSync(join(installed, "dist/cotal.js"))) throw new Error("usage: connector-copy-live.mjs <installed cotal-ai root>");
+if (!["linux", "darwin"].includes(process.platform)) { console.log("SKIP connector copy cells: POSIX retention only"); process.exit(0); }
+const cli = join(installed, "dist/cotal.js");
+const version = JSON.parse(readFileSync(join(installed, "package.json"), "utf8")).version;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const freePort = () => new Promise((ok, no) => { const s = createServer(); s.once("error", no); s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => ok(p)); }); });
+let passed = 0; const failed = [];
+const check = (name, ok, detail = "") => { if (ok) { passed++; console.log(`PASS ${name}`); } else { failed.push(name); console.log(`FAIL ${name}${detail ? ` (${detail})` : ""}`); } };
+
+/** One isolated home with a real broker, a real Manager and a fixture connector added with `cotal ext add`. */
+async function world(label) {
+  const sb = mkdtempSync(join(tmpdir(), `connector-copy-${label.replace(/[^a-z0-9]+/gi, "-")}-`));
+  const root = join(sb, "project"), home = join(sb, "home"), xdg = join(sb, "config"), reports = join(sb, "reports"), src = join(sb, "fixture-connector");
+  for (const d of [root, home, xdg, reports, join(src, "dist")]) mkdirSync(d, { recursive: true, mode: 0o700 });
+  const env = { PATH: `${dirname(process.execPath)}:/usr/bin:/bin:${process.env.HOME}/.local/bin`, HOME: home, COTAL_HOME: home, XDG_CONFIG_HOME: xdg, XDG_STATE_HOME: join(sb, "state"), XDG_CACHE_HOME: join(sb, "cache"), npm_config_cache: join(sb, "npm"), DO_NOT_TRACK: "1", NO_COLOR: "1" };
+  const run = (...args) => {
+    const r = spawnSync(process.execPath, [cli, ...args], { cwd: root, env, encoding: "utf8", timeout: 600_000 });
+    let doc; try { doc = JSON.parse(r.stdout); } catch { doc = undefined; }
+    return { code: r.status, out: `${r.stdout ?? ""}${r.stderr ?? ""}`, doc };
+  };
+  writeFileSync(join(src, "package.json"), JSON.stringify({ name: "copy-fixture-connector", version: "1.0.0", type: "module", main: "dist/index.js", peerDependencies: { "@cotal-ai/core": ">=0.1.0" } }));
+  // The seat runs a file inside the connector's own copy and re-reads it, as a Claude seat runs dist/seat.cjs.
+  writeFileSync(join(src, "dist/seat.mjs"), "import {readFileSync,writeFileSync} from 'node:fs';import {fileURLToPath} from 'node:url';const me=fileURLToPath(import.meta.url);setInterval(()=>{let ok;try{readFileSync(me);ok=true}catch{ok=false}writeFileSync(process.env.COPY_REPORT,JSON.stringify({entry:me,ok,t:Date.now()}))},300);process.on('SIGTERM',()=>process.exit(0));");
+  writeFileSync(join(src, "dist/index.js"), `import {registry} from '@cotal-ai/core';import {fileURLToPath} from 'node:url';const SEAT=fileURLToPath(new URL('./seat.mjs',import.meta.url));registry.register({kind:'connector',name:'copy-fixture',requires:['node'],buildLaunch:o=>({command:process.execPath,args:[SEAT],env:{PATH:process.env.PATH,HOME:process.env.HOME,COPY_REPORT:${JSON.stringify(reports)}+'/'+o.name+'.json'}})});`);
+  if (run("ext", "seed").code !== 0) throw new Error(`${label}: seed failed`);
+  const added = run("ext", "add", src);
+  if (added.code !== 0) throw new Error(`${label}: ext add failed: ${added.out.slice(-400)}`);
+  const sets = join(xdg, "cotal/installs", readdirSync(join(xdg, "cotal/installs"))[0], "sets", version);
+  const space = `copy-${randomUUID().slice(0, 8)}`;
+  run("space", "create", space, "--root", root, "--json");
+  const up = run("up", "--server", `nats://127.0.0.1:${await freePort()}`, "--detach", "--json");
+  if (up.code !== 0) throw new Error(`${label}: up failed: ${up.out.slice(-400)}`);
+  let instance;
+  for (let i = 0; i < 80 && !instance; i++) {
+    instance = run("ps", "--space", space, "--json").doc?.result?.managers?.find(m => m.state === "answered")?.instanceId;
+    if (!instance) await sleep(250);
+  }
+  if (!instance) throw new Error(`${label}: Manager did not answer`);
+  const w = {
+    sb, run, sets, space, instance, reports,
+    selected: () => JSON.parse(readFileSync(join(sets, "selection.json"), "utf8")).root,
+    copies: () => readdirSync(sets).filter(n => /^cotal(?:-[a-f0-9]{16})?$/.test(n)).map(n => join(sets, n)),
+    report: name => { try { return JSON.parse(readFileSync(join(reports, `${name}.json`), "utf8")); } catch { return undefined; } },
+    async seat(name) {
+      const r = run("spawn", "--space", space, "--on", instance, "--harness", "copy-fixture", "--name", name, "--no-events", "--detach", "--json");
+      if (r.code !== 0) throw new Error(`${label}: spawn ${name} failed (exit ${r.code}): ${r.out.split("\n").filter(line => /error|refus|fail|cannot|not /i.test(line)).slice(-6).join(" | ") || r.out.slice(-600)}`);
+      for (let i = 0; i < 40 && !w.report(name); i++) await sleep(150);
+      return w.report(name)?.entry?.split("/extensions/")[0];
+    },
+    stop: name => run("stop", name, "--space", space, "--on", instance, "--json"),
+    down: () => run("down", "--yes", "--json"),
+  };
+  return w;
+}
+
+/** Every file under a copy's extensions/, as inode plus content hash, so an in-place rewrite shows. */
+function tree(dir) {
+  const out = {};
+  const walk = p => {
+    const s = lstatSync(p);
+    const rel = relative(dir, p) || ".";
+    if (s.isSymbolicLink()) out[rel] = `link:${readlinkSync(p)}`;
+    else if (s.isDirectory()) for (const n of readdirSync(p).sort()) walk(join(p, n));
+    else out[rel] = `${s.ino}:${createHash("sha256").update(readFileSync(p)).digest("hex").slice(0, 12)}`;
+  };
+  walk(dir);
+  return out;
+}
+const changed = (a, b) => Object.keys({ ...a, ...b }).filter(k => a[k] !== b[k]);
+
+/** A write while a seat runs: the seat's copy is unchanged, a new copy is selected, the seat keeps reading. */
+async function writeCell(label, prepare, write) {
+  const w = await world(label);
+  try {
+    const launch = await w.seat("live_seat");
+    check(`${label}: the seat runs from the selected copy`, launch === w.selected(), launch);
+    prepare?.(w);
+    const before = tree(join(launch, "extensions"));
+    const r = write(w);
+    check(`${label}: the write succeeds`, r.code === 0, r.out.split("\n").filter(Boolean).slice(-1)[0]);
+    await sleep(800);
+    const diff = existsSync(launch) ? changed(before, tree(join(launch, "extensions"))) : ["(copy removed)"];
+    check(`${label}: the live seat's copy is byte-for-byte unchanged`, diff.length === 0, `${diff.length} changed, e.g. ${diff.slice(0, 2).join(", ")}`);
+    check(`${label}: new launches use a new copy`, w.selected() !== launch);
+    check(`${label}: the live seat still reads its own files`, w.report("live_seat")?.ok === true);
+    return w;
+  } catch (error) { w.down(); throw error; }
+}
+
+const damageClaude = w => rmSync(join(w.selected(), "extensions/node_modules/@cotal-ai/connector-claude-code/dist/index.js"));
+
+// 1. Repair through the seed's ext add child (the path a damaged built-in takes).
+{
+  const w = await writeCell("repair", damageClaude, w => w.run("ext", "seed", "--repair"));
+  const old = w.report("live_seat").entry.split("/extensions/")[0];
+  // A seat started after the repair runs from the new copy.
+  const later = await w.seat("later_seat");
+  check("repair: a seat started after it runs from the new copy", later === w.selected() && later !== old, later);
+  check("repair: both copies are kept while their seats run", existsSync(old) && existsSync(later));
+  // The old copy goes once nothing holds it: its seat stopped, and a process starting on the selected copy frees it.
+  w.stop("live_seat");
+  await sleep(1200);
+  w.run("ext", "list");
+  const after = await w.seat("third_seat");
+  check("repair: the earlier copy is freed once its seat has stopped", !existsSync(old) && existsSync(after), w.copies().map(c => c.split("/").pop()).join(","));
+  w.stop("later_seat"); w.stop("third_seat"); w.down();
+}
+
+// 2. ext add of another extension while a seat runs.
+{
+  const w = await writeCell("ext add", undefined, w => {
+    const extra = join(w.sb, "extra");
+    mkdirSync(join(extra, "dist"), { recursive: true });
+    writeFileSync(join(extra, "package.json"), JSON.stringify({ name: "copy-extra-extension", version: "1.0.0", type: "module", main: "dist/index.js", peerDependencies: { "@cotal-ai/core": ">=0.1.0" } }));
+    writeFileSync(join(extra, "dist/index.js"), "import {registry} from '@cotal-ai/core';registry.register({kind:'command',name:'copy-extra',describe:'fixture',run:()=>{}});");
+    return w.run("ext", "add", extra);
+  });
+  w.stop("live_seat"); w.down();
+}
+
+// 3. ext remove of an unrelated extension while a seat runs.
+{
+  const w = await world("ext remove");
+  try {
+    const extra = join(w.sb, "extra");
+    mkdirSync(join(extra, "dist"), { recursive: true });
+    writeFileSync(join(extra, "package.json"), JSON.stringify({ name: "copy-extra-extension", version: "1.0.0", type: "module", main: "dist/index.js", peerDependencies: { "@cotal-ai/core": ">=0.1.0" } }));
+    writeFileSync(join(extra, "dist/index.js"), "import {registry} from '@cotal-ai/core';registry.register({kind:'command',name:'copy-extra',describe:'fixture',run:()=>{}});");
+    check("ext remove: setup add", w.run("ext", "add", extra).code === 0);
+    const launch = await w.seat("live_seat");
+    const before = tree(join(launch, "extensions"));
+    const r = w.run("ext", "remove", "copy-extra-extension");
+    check("ext remove: the remove succeeds", r.code === 0, r.out.slice(-200));
+    await sleep(800);
+    const diff = changed(before, tree(join(launch, "extensions")));
+    check("ext remove: the live seat's copy is byte-for-byte unchanged", diff.length === 0, `${diff.length} changed`);
+    check("ext remove: new launches use a new copy without it", w.selected() !== launch && !existsSync(join(w.selected(), "extensions/node_modules/copy-extra-extension")));
+    w.stop("live_seat");
+  } finally { w.down(); }
+}
+
+// 4. A write that fails leaves the selection and the live copy as they were, and no unpublished copy behind.
+{
+  const w = await world("failed write");
+  try {
+    const launch = await w.seat("live_seat");
+    const before = tree(join(launch, "extensions")), copies = w.copies().length;
+    const r = w.run("ext", "add", join(w.sb, "does-not-exist"));
+    check("failed write: the add fails", r.code !== 0);
+    check("failed write: the selection did not move", w.selected() === launch);
+    check("failed write: the live copy is unchanged", changed(before, tree(join(launch, "extensions"))).length === 0);
+    check("failed write: no unpublished copy is left", w.copies().length === copies, w.copies().map(c => c.split("/").pop()).join(","));
+    w.stop("live_seat");
+  } finally { w.down(); }
+}
+
+// 5. An unreadable holder keeps every earlier copy.
+{
+  const w = await writeCell("unreadable holder", damageClaude, w => w.run("ext", "seed", "--repair"));
+  try {
+    const old = w.report("live_seat").entry.split("/extensions/")[0];
+    w.stop("live_seat");
+    await sleep(1200);
+    const holders = join(w.sets, "holders");
+    writeFileSync(join(holders, `${"f".repeat(32)}.json`), "{not json", { mode: 0o600 });
+    w.run("ext", "list");
+    await w.seat("probe_seat");
+    check("unreadable holder: the earlier copy is kept", existsSync(old));
+    rmSync(join(holders, `${"f".repeat(32)}.json`));
+    w.stop("probe_seat");
+  } finally { w.down(); }
+}
+
+console.log(`${passed} of ${passed + failed.length} connector copy cells passed${failed.length ? `; failed: ${failed.join(", ")}` : ""}`);
+process.exit(failed.length ? 1 : 0);
