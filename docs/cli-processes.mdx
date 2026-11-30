@@ -1285,6 +1285,17 @@ registration request and identity. Removal failures exit non-zero and keep the i
 for retry. The lifetime lock file and unrelated records remain. Remote records may remain until you
 remove the computer in the dashboard. A later install has no Manager or machine-service connection
 to resume from those removed intents. Pause and rename are not implemented.
+
+Before restoring the previous CLI after an interrupted update, the default Linux service saves
+the two versions and the rollback reason in `<COTAL_HOME>/daemon/service-startup-rollback.json`.
+It holds `<COTAL_HOME>/daemon/service-startup-recovery.lock` while it parks the installation receipt
+at `<COTAL_HOME>/daemon/service-startup-recovery.json` and the restored CLI reconciles.
+The service puts the receipt back when the child exits. If the service is killed first, a later
+start or `cotal update` that understands the rollback record finishes the receipt recovery.
+This restores eligibility for automatic updates without changing the saved on or off preference.
+Older releases can start but cannot finish the receipt recovery. The receipt can remain parked
+and automatic updates unavailable until you run `cotal update` with a release that understands the record.
+
 On Windows, uninstall and installed restart keep waiting when the same pinned process lifetime
 still answers after clearing its lifetime record. Nothing is sent on that refused connection.
 A different process, birth or nonempty record still refuses. Completion requires endpoint absence
