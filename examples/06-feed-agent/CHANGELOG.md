@@ -1,5 +1,13 @@
 # @cotal-ai/example-06-feed-agent
 
+## 0.0.77
+
+### Patch Changes
+
+- Updated dependencies [937fcd5]
+- Updated dependencies [4f09783]
+  - @cotal-ai/core@0.191.0
+
 ## 0.0.76
 
 ### Patch Changes
