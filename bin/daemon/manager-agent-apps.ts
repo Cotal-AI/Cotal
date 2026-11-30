@@ -41,10 +41,22 @@ export interface ServiceAgentAppOptions {
 const unconfirmed = () => new CommandFailure("refused", "LIFECYCLE_BLOCKED", "The background service could not be confirmed. Nothing was checked.");
 
 /**
- * The host one daemon generation attaches for its hosted Managers. Read-only: it lists, and its
- * install path refuses without running any maker command. Ownership is read on every list before
- * any probe. Missing, unknown, not-owned or failed reads reject, so the Manager answers
- * `unavailable`/`not-executed` instead of an empty list that would read as "no apps".
+ * The host one daemon generation attaches for its hosted Managers. Read-only: it lists, and every
+ * other request is refused before anything runs. `createAgentAppRequest` answers a Manager caller's
+ * named action with an `unsupported` refusal before this host sees it, and a follow-up with
+ * `not-found`, because no operation is ever started. The install callback below also refuses
+ * without running any maker, so no install path is left dormant.
+ *
+ * On every list the host consults the generation's ownership callback before any probe. That is
+ * the `stopAllowed` a native `daemon serve` supplies, which caches a verified owned result for the
+ * generation, so this is not a fresh native read each time. Only a completed callback that reports
+ * owned lets the probes run. Missing, unknown, not-owned or a failed callback reject, so the
+ * Manager answers `unavailable`/`not-executed` instead of an empty list that would read as "no
+ * apps". That answer means the callback completed with a negative result. A callback still running
+ * when the Manager's own 60 s parent bound expires (the native check may take up to 65 s) reaches
+ * the caller as an `unknown` outcome instead. If that late callback then reports owned while the
+ * Manager child is still alive, the read-only probes still run and their answer is dropped; if the
+ * child was lost meanwhile, no probe runs.
  */
 export function serviceAgentApps(opts: ServiceAgentAppOptions): ManagerAgentAppHost {
   return createAgentAppRequest(serviceAgentAppHost(opts));

@@ -25,7 +25,7 @@
  *
  * Capability labels (describe/grant vocabulary, one per tier class):
  *   manager.vitals read host CPU, memory and filesystem capacity on this exact Manager
- *   manager.agent-apps manage the agent apps on this exact Manager's computer (the `agent-apps` scope)
+ *   manager.agent-apps list the agent apps on this exact Manager's computer (the `agent-apps` scope)
  *   manager.read     status / ps / inspect / models / list-personas / show-persona
  *   manager.spawn    spawn / resolve-cwd / resolve-agent / list-dir / harness-commands   (privileged-grade creation)
  *   manager.lifecycle despawn / attach / input             (owner-mode terminal/interactive)
@@ -1376,9 +1376,10 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *  against the connector's model catalog. The input schema is closed, so a revision-57 contract
  *  rejects the field.
  *
- *  59 = `agent-apps` manages the agent apps on this Manager's computer: list, install, update,
- *  remove, sign in, sign out and switch account, with operation, cancel and answer follow-ups. A new
- *  served command cannot fold into 58. */
+ *  59 = `agent-apps`: in this release, an inventory of the agent apps on this Manager's computer.
+ *  `list` is the only operation that runs. install, update, remove, sign-in, sign-out and switch,
+ *  and the operation, cancel and answer follow-ups, are reserved wire vocabulary that the computer
+ *  refuses before anything runs. A new served command cannot fold into 58. */
 export function managerClusterDocument(): ClusterDocument {
   return buildClusterDocument(MANAGER_CLUSTER_URN, 59, ROWS);
 }

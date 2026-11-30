@@ -7,6 +7,10 @@
  * Every object is closed. Progress and refusal text is the computer's own fixed wording, never a
  * child process's output. The one value a caller supplies beyond a name is `answer.code`, the
  * maker's one-time sign-in code, which goes to that one live operation and is never echoed back.
+ *
+ * The vocabulary is wider than what works today. In this release the computer answers `list` only.
+ * Every named action and every follow-up is reserved wire vocabulary that the computer refuses
+ * before anything runs, so a later release can enable one without a new revision.
  */
 
 const APP_NAME = { type: "string", pattern: "^[a-z0-9][a-z0-9_-]{0,63}$" } as const;

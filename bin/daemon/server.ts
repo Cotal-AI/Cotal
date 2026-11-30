@@ -244,8 +244,9 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   let watchNotifyQueued = false;
   let notifyStatusWatchers = (): void => {};
   const services = createServiceConnections(machineHome, observeDiskFull);
-  // One read-only agent-app host per generation, shared by its hosted Managers. Ownership is read on
-  // every list before any maker probe; Desktop's own pipe and the legacy service route are separate.
+  // One read-only agent-app host per generation, shared by its hosted Managers. Every list consults
+  // this generation's ownership callback (which caches a verified owned result) before any maker
+  // probe. Desktop's own pipe and the legacy service route are separate and unchanged.
   const agentApps = serviceAgentApps({
     ...(opts.stopAllowed ? { stopAllowed: () => opts.stopAllowed!() } : {}),
     read: async () => {

@@ -9,18 +9,21 @@
  * the account's seeded installer folder that records each run with its parent PID, so a probe this
  * daemon ran is told apart from anything else.
  *
- *  H  the guarded host alone: missing, unknown, not-owned and failed ownership reads reject before
- *     the probe reader runs; the install callback refuses without reading or probing.
+ *  H  the guarded host alone: missing, unknown, not-owned, false and failed ownership callbacks reject
+ *     with top-level LIFECYCLE_BLOCKED before the probe reader runs; the install callback refuses
+ *     UNSUPPORTED without reading or probing; a lost caller after ownership probes nothing.
  *  E1 an owned list reaches the guarded host through the real child IPC and runs the account probe;
  *     the stored-login state is redacted for a Manager caller.
  *  E2 the reply is pinned to the selected instance.
  *  E3 a view of the same person without `agent-apps` is broker-denied `permission-denied` /
  *     `not-executed`, never `not-found`.
  *  E4 an exchange for an instance id this person does not own is refused 401, so no view exists.
- *  E5 unknown, not-owned and a failed ownership read each answer `unavailable` / `not-executed`, read
- *     ownership again on every list, and run no probe.
- *  E6 a remote install is refused and runs no maker, installer or probe.
- *  E7 the daemon and the hosted Manager kept their PIDs and instance through E1-E6.
+ *  E5 unknown, not-owned and a failed ownership callback each answer `unavailable` / `not-executed`
+ *     (a completed negative result), consult the callback again on every list, and run no probe.
+ *  E6 a remote install answers an `unsupported` refusal with no operation id, consults no ownership
+ *     and runs no maker, installer or probe. E6b a follow-up answers `not-found`.
+ *  E7 the daemon (this process, holding its lifetime lock) and the hosted Manager kept their PIDs
+ *     and instance through E1-E6.
  *  E8 the Manager child lost while ownership is being read: the list runs no probe afterwards.
  *
  * No real maker binary, installer, account or network install. Linux and macOS only.
@@ -65,6 +68,7 @@ const dist = (file: string) => pathToFileURL(join(runtime, "dist", file)).href;
 const core = await import(pathToFileURL(join(runtime, "node_modules", "@cotal-ai", "core", "dist", "index.js")).href) as typeof import("@cotal-ai/core");
 const { serveDaemon } = await import(dist("daemon/server.js")) as typeof import("../daemon/server.js");
 const { daemonPaths } = await import(dist("daemon/endpoint.js")) as typeof import("../daemon/endpoint.js");
+const { readLifetimeRecord } = await import(dist("daemon/lifetime.js")) as typeof import("../daemon/lifetime.js");
 const { serviceAgentAppHost } = await import(dist("daemon/manager-agent-apps.js")) as typeof import("../daemon/manager-agent-apps.js");
 // The hosted Manager is this CLI's own child: re-exec resolves from the built entry. Set after the
 // imports so no module reads this process as the CLI itself.
@@ -79,21 +83,21 @@ console.log("H. guarded host");
   let reads = 0;
   const read = async () => { reads++; return { apps: [], management: "service" as const }; };
   const refused = async (stopAllowed?: () => Promise<Observation>) => {
-    try { await serviceAgentAppHost({ ...(stopAllowed ? { stopAllowed } : {}), read }).list(); return false; }
-    catch (e) { return (e as { native?: { code?: string } }).native?.code === "LIFECYCLE_BLOCKED" || /could not be confirmed/.test(String(e)); }
+    try { await serviceAgentAppHost({ ...(stopAllowed ? { stopAllowed } : {}), read }).list(); return "listed"; }
+    catch (e) { return (e as { code?: string }).code ?? "no-code"; }
   };
   const rows = [
     await refused(undefined), await refused(async () => ({ state: "unknown" })), await refused(async () => ({ state: "not-owned" })),
     await refused(async () => false), await refused(async () => { throw new Error("ownership worker failed"); }),
   ];
-  check("H1 missing, unknown, not-owned, false and failed ownership reads reject before the probe reader runs", rows.every(Boolean) && reads === 0, { rows, reads });
+  check("H1 missing, unknown, not-owned, false and failed ownership reads reject with top-level LIFECYCLE_BLOCKED before the probe reader runs", rows.every((code) => code === "LIFECYCLE_BLOCKED") && reads === 0, { rows, reads });
   const owned = serviceAgentAppHost({ stopAllowed: async () => ({ state: "owned" }), read });
   const listed = await owned.list().catch(() => undefined);
   check("H2 an owned read reaches the probe reader once", reads === 1 && listed?.management === "service", { reads, listed });
-  let installRefused = false;
+  let installRefused: string | undefined;
   try { await owned.install("codex", () => {}, new AbortController().signal); }
-  catch (e) { installRefused = /only be installed from the Cotal app/.test(String(e)); }
-  check("H3 the install callback refuses without reading or probing", installRefused && reads === 1, { installRefused, reads });
+  catch (e) { installRefused = (e as { code?: string }).code; }
+  check("H3 the install callback refuses UNSUPPORTED without reading or probing", installRefused === "UNSUPPORTED" && reads === 1, { installRefused, reads });
   const lost = new AbortController(); lost.abort();
   check("H4 a lost caller after the ownership read runs no probe", !(await owned.list(undefined, lost.signal).then(() => true, () => false)) && reads === 1, reads);
 }
@@ -115,6 +119,7 @@ try {
   }
   if (!manager) throw new Error(`hosted Manager did not answer: ${String(lastStart)}`);
   const managerPid = manager.pid, instanceId = manager.instanceId;
+  const daemonPid = readLifetimeRecord(daemonPaths().lock)?.pid;
 
   fixture.grant("web", ["spawn", "run", "agent-apps", "role:default"]);
   fixture.grant("narrow", ["spawn", "run", "role:default"]);
@@ -183,13 +188,22 @@ try {
 
   clearProbes();
   ownership = async () => ({ state: "owned" });
+  const beforeInstall = ownershipReads;
   const installReply = await ask({ op: "install", app: "codex" });
-  check("E6 a remote install is refused and runs no maker, installer or probe",
-    installReply.reply.ok === true && installReply.reply.data?.kind === "refusal" && installReply.reply.data.operationId === undefined && ownProbes().length === 0,
-    { reply: installReply.reply, probes: ownProbes() });
+  const followUp = await ask({ op: "operation", operationId: "never-started" });
+  check("E6 a remote install answers an unsupported refusal with no operation, no ownership read and no maker, installer or probe",
+    installReply.reply.ok === true && installReply.reply.data?.kind === "refusal" && installReply.reply.data.reason?.code === "unsupported"
+      && installReply.reply.data.operationId === undefined && ownershipReads === beforeInstall && ownProbes().length === 0,
+    { reply: installReply.reply, reads: ownershipReads - beforeInstall, probes: ownProbes() });
+  check("E6b a follow-up answers not-found because no operation was ever started",
+    followUp.reply.ok === true && followUp.reply.data?.kind === "refusal" && followUp.reply.data.reason?.code === "not-found" && ownershipReads === beforeInstall,
+    followUp.reply);
 
   const after = daemon.status();
-  check("E7 the daemon and the hosted Manager kept their PIDs and instance", after.managers?.[0]?.pid === managerPid && after.managers?.[0]?.instanceId === instanceId, { managerPid, instanceId, after: after.managers });
+  check("E7 the daemon (this process, the lifetime lock's holder) and the hosted Manager kept their PIDs and instance",
+    daemonPid === process.pid && readLifetimeRecord(daemonPaths().lock)?.pid === daemonPid
+      && after.managers?.[0]?.pid === managerPid && after.managers?.[0]?.instanceId === instanceId,
+    { daemonPid, lock: readLifetimeRecord(daemonPaths().lock)?.pid, managerPid, instanceId, after: after.managers });
 
   // Hold the ownership read, lose the Manager child under it, then let ownership succeed.
   clearProbes();

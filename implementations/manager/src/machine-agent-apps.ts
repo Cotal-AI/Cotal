@@ -85,7 +85,7 @@ export function serveAgentApps(ctx: EpServeContext, parent: MachineParentChannel
   if (ctx.subject.route !== "inst")
     return Promise.reject(new EpEnvelopeError("failed-precondition", "agent-apps answers only a request pinned to this exact Manager instance", undefined, "not-executed"));
   if (!parent)
-    return Promise.reject(new EpEnvelopeError("failed-precondition", "this Manager is not run by this computer's Cotal service, so it cannot manage the computer's agent apps. Use the Manager the service runs for this account", undefined, "not-executed"));
+    return Promise.reject(new EpEnvelopeError("failed-precondition", "this Manager is not run by this computer's Cotal service, so it cannot read the computer's agent apps. Use the Manager the service runs for this account", undefined, "not-executed"));
   const args = (ctx.request.args ?? {}) as Record<string, unknown>;
   return askMachineAgentApps(parent, { owner: ctx.subject.caller.owner, actor: ctx.subject.caller.actor }, requestOf(args));
 }

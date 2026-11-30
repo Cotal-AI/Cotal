@@ -282,7 +282,7 @@ try {
     assert.equal(findInteractiveActor(dir, owner, "rev")?.label, "Lead reviewer", "a refused label writes nothing");
 
     // `--full` with no `--scope` grants the default actor scope, which holds `agent-apps`, so a person
-    // granted the usual way can manage the agent apps on their own computers from Cloud.
+    // granted the usual way can list the agent apps on their own computers.
     const fullGrant = await run(actorCommand, root, { space, owner, full: true }, ["grant", "web"]);
     assert.equal(fullGrant.failure, undefined, `actor grant --full succeeds: ${fullGrant.failure?.message}`);
     assert.deepEqual(findInteractiveActor(dir, owner, "web")?.scope, ["spawn", "run", "agent-apps", "role:default"], "the omitted-scope default is spawn,run,agent-apps,role:default");
