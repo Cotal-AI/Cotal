@@ -83,7 +83,7 @@ export class ConnectorInventory {
     }]));
     for (const { name, requires, eventPlane, prompts = false, askPermissions = false, reasoningEvents = false } of declared) {
       const { binaries, reason: missing } = this.resolveApplication(name, requires, undefined, this.applicationEnv());
-      const reason = missing ?? (this.connectorRequirements.get(name)?.needsClaudeWake ? await this.prepareClaudeWake() : undefined);
+      const reason = missing ?? (this.connectorRequirements.get(name)?.needsClaudeWake ? await this.prepareClaudeWake(binaries) : undefined);
       const facts = { binaries, eventPlane, prompts, askPermissions, reasoningEvents };
       if (reason) {
         rows.push({ agent: name, state: "unavailable", ...facts, reason });
@@ -99,7 +99,7 @@ export class ConnectorInventory {
   }
 
   /** Install and verify the hosted Claude wake channel, or report the cause and remedy. */
-  private async prepareClaudeWake(): Promise<string | undefined> {
+  private async prepareClaudeWake(resolvedBinaries: Readonly<Record<string, string>>): Promise<string | undefined> {
     try {
       const connector = await this.parts.harnessResolution.resolveConnector("claude");
       if (!connector.setup) throw new Error("Claude connector has no setup provider");
@@ -107,7 +107,7 @@ export class ConnectorInventory {
       if (!provider.connector) throw new Error("Claude connector has no install action");
       const cotal = bearerEntryArgv();
       cotal[cotal.length - 1] = logicalExecutionEntry() ?? cotal.at(-1)!;
-      await provider.connector.run({ cotal, machineHost: true });
+      await provider.connector.run({ cotal, machineHost: true, resolvedBinaries });
     } catch (error) {
       const detail = oneLine(rejectionText(error).replace(/eyJ[A-Za-z0-9_.-]*/g, "<redacted>").slice(0, 800)).replace(/[.!?]+$/, "");
       return `Claude wake channel setup failed: ${detail}. Correct the cause and run \`${this.settings.machineSetupCommand}\` on this computer`;
@@ -192,7 +192,7 @@ export class ConnectorInventory {
       } else if (requirements.needsClaudeWake) {
         const release = setupClaude ? this.beginLifecycle(true) : undefined;
         if (!release) continue;
-        pending = this.claudeWakeRecheck = this.prepareClaudeWake().then((failure) => {
+        pending = this.claudeWakeRecheck = this.prepareClaudeWake(binaries).then((failure) => {
           const rechecked = this.resolveApplication(row.agent, requirements.requires, pinned ?? binaries, this.applicationEnv());
           row.binaries = rechecked.binaries;
           if (failure || rechecked.reason) { row.reason = failure ?? rechecked.reason; return; }
