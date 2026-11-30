@@ -490,7 +490,8 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   const usage = await s.run(["ext", "frobnicate"]);
   await settled();
   check("a usage refusal is an event too: refused, USAGE_INVALID, exit 1", usage.status === 1 && usage.sent.length === 1 && usage.sent[0]?.outcome === "refused" && usage.sent[0]?.errorCode === "USAGE_INVALID" && usage.sent[0]?.subcommand === null, { ...shown(usage), sent: usage.sent });
-  check("…whose message masks the unknown word the user typed", typeof usage.sent[0]?.errorMessage === "string" && !(usage.sent[0]!.errorMessage as string).includes("frobnicate") && (usage.sent[0]!.errorMessage as string).includes("<value>"), usage.sent[0]?.errorMessage);
+  check("the refusal shows the unknown word locally and sends only a fixed category", usage.stderr.includes('no subcommand "frobnicate"') &&
+    usage.sent[0]?.errorMessage === "unknown subcommand" && usage.sent[0]?.errorStack === null && !JSON.stringify(usage.sent).includes("frobnicate"));
   for (const path of [[], ["ext"]]) {
     const help = await s.run(["help", ...path, "frobnicate"]);
     await settled();
