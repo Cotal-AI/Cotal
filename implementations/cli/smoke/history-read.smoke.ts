@@ -166,6 +166,16 @@ async function checkHistoryReaderDial(): Promise<void> {
       connections === 3 && stalled.status === 2 && stalled.envelope?.outcome === "refused" && stalled.envelope.result === null &&
       (stalled.envelope.target as { space?: string } | null)?.space === openSpace && stalled.envelope.error?.code === "TARGET_UNAVAILABLE" &&
       stalled.envelope.error.message === "the history reader's broker connection timed out", { connections, ...shown(stalled) });
+    connections = 0;
+    forwarded = 2;
+    const followed = await run([...args, "--follow"], shell, {}, 45_000);
+    const records = followed.stdout.trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as {
+      type: string; stream: string; target: { space?: string }; data: { code?: string; message?: string; reason?: string };
+    });
+    check("history follow exits after its setup failure without waiting for the silent socket to close",
+      connections === 3 && followed.status === 2 && followed.stderr === "" && records.map(record => record.type).join() === "error,end" &&
+      records.every(record => record.stream === "history" && record.target.space === openSpace) && records[0]?.data.code === "TARGET_UNAVAILABLE" &&
+      records[0]?.data.message === stalled.envelope?.error?.message && records[1]?.data.reason === "setup-failed", { connections, ...shown(followed) });
   } finally {
     for (const socket of peers) socket.destroy();
     await new Promise<void>(resolve => relay.close(() => resolve()));

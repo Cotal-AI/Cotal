@@ -882,8 +882,9 @@ An `error` record names a failure on the live feed, and a lost
 connection is one `TARGET_UNAVAILABLE` error. A
 `gap` record says the connection was re-established and messages sent while it was down are not
 shown. If the follow refuses invalid read arguments, cannot open its target or cannot read the
-snapshot, it writes an `error` with the code and any remedy, then an `end` with `reason: "setup-failed"`,
-without a snapshot. Invalid arguments include a missing `--limit` value, an invalid `--server` URL
+snapshot, it writes an `error` with the code and any remedy, then an `end` with `reason: "setup-failed"`.
+It exits without a snapshot or waiting for an unresponsive broker to close the connection.
+Invalid arguments include a missing `--limit` value, an invalid `--server` URL
 and an empty `--space` value.
 Both targets include the requested `channel` (`null` if none) and `dms` flag, along with any known
 space or project root. If `--space` has a missing or blank value, `target.space` is `null` even if
