@@ -527,6 +527,31 @@ if (args === "plugin list --marketplace cotal-mesh") {
       const { version } = JSON.parse(readFileSync(manifest, "utf8")) as { version: string };
       assert.ok(afterRefresh.stdout.includes(version), afterRefresh.stdout);
       assert.ok(!beforeRefresh.stdout.includes(version), beforeRefresh.stdout);
+
+      const installedMcp = join(cacheDir, version, ".mcp.json");
+      const expectedMcp = readFileSync(installedMcp);
+      const currentInode = statSync(installedMcp).ino;
+      await codexSetupProvider.refresh!.run({ cotal: changed });
+      assert.equal(statSync(installedMcp).ino, currentInode, "a healthy current cache is not replaced");
+      renameSync(installedMcp, join(f.root, "original-mcp.json"));
+      const incomplete = list();
+      assert.equal(incomplete.status, 0);
+      assert.ok(incomplete.stdout.includes(version), "Codex still lists the version without its MCP config");
+      chmodSync(cacheDir, 0o500);
+      try {
+        assert.match(await codexSetupProvider.refresh!.run({ cotal: changed }), /refresh deferred.*read-only/);
+        assert.equal(existsSync(installedMcp), false);
+        assert.equal(statSync(cacheDir).mode & 0o777, 0o500);
+      } finally {
+        chmodSync(cacheDir, 0o700);
+      }
+      await codexSetupProvider.refresh!.run({ cotal: changed });
+      assert.deepEqual(readFileSync(installedMcp), expectedMcp, "repair restores the current plugin's MCP config");
+      const installedServer = join(cacheDir, version, "dist/personal.js");
+      const expectedServer = readFileSync(installedServer);
+      writeFileSync(installedServer, "// incomplete cache fixture\n");
+      await codexSetupProvider.refresh!.run({ cotal: changed });
+      assert.deepEqual(readFileSync(installedServer), expectedServer, "repair restores the current plugin's server");
       assert.deepEqual(readFileSync(config), original);
       assert.equal(statSync(config).ino, inode);
       assert.equal(statSync(config).mode & 0o777, 0o444);
