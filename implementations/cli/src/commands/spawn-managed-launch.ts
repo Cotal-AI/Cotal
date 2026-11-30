@@ -56,7 +56,7 @@ import {
 import { readManagedLaunch, requestManagedLaunch, type ManagedLaunchResult } from "@cotal-ai/workspace/launch";
 import { c, stderrLine } from "../ui.js";
 import { displayCmd } from "../lib/self-exec.js";
-import { localDiagnostic } from "../telemetry.js";
+import { localDiagnostic, recordTelemetryFailure } from "../telemetry.js";
 import { runningStackManagerPid, stackManagerAbsent, stackManagerStarting } from "../lib/stack-journal.js";
 import { cliControl, failIfNotOk, onRerun } from "../lib/control.js";
 import { askManagerFolder, managerPin, managerSelection, managersWithPersona, rerunOn, rerunWithCwd, type FolderCheck } from "../lib/manager-choice.js";
@@ -346,10 +346,13 @@ export async function launchManagedPersona(
         : reply.details?.some((d) => d.kind === EP_UNDECLARED_ARG) ? "nothing was launched; update the side the refusal names, then run the spawn again"
         : "nothing was launched; fix what the manager reported, then run the spawn again" });
     }
-    // A committed `failed` terminal is the manager's answer: the launch ran and failed, as an agent
-    // that exits at once does, and the manager says why.
+    // A failed terminal can mean preparation failed or a child exited. It is not an effect claim.
     if (reply.code === "failed") {
       const retry = spawnModelRetry(values, positionals, reply.error);
+      // A reply for an accepted goal distinguishes a failed terminal from an observation error.
+      // A composite command reports its own outcome.
+      if (!observer && reply.answered && reply.request?.goalId !== undefined && (reply.nativeOutcome === undefined || reply.nativeOutcome === "executed"))
+        recordTelemetryFailure("failed", "OPERATION_FAILED", "the manager confirmed the launch failed");
       throw new CommandFailure("failed", "OPERATION_FAILED", reply.error ? oneLine(reply.error) : "the manager reported that the launch failed", {
         target, native, ...(retry ? { remedy: retry, remedyIsCommand: true } : { remedy: "fix what the manager reported, then run the spawn again" }),
       });
