@@ -29,6 +29,7 @@ import {
 import { refreshServiceSessions } from "./service-sessions.js";
 import { conversationLogoutWarnings, previousAccountConversationsNotice, signOutIdpSession } from "./logout.js";
 import { inspectHandleFile } from "./handle-inspect.js";
+import { inspectHandleFileOnline } from "./handle-verification.js";
 import { checkedEviction } from "./barrier-evict.js";
 import { deriveOwnerForIdpSubject } from "./derive.js";
 import { withDeliveryAdminEndpoint } from "./delivery-admin.js";
@@ -1052,7 +1053,7 @@ async function authGroup(args: ParsedArgs): Promise<void> {
   }
   if (mode === "handle") {
     const online = args.values.space === undefined ? undefined
-      : await (await import("./handle-verification.js")).inspectHandleFileOnline(args.positionals[2]!, String(args.values.space));
+      : await inspectHandleFileOnline(args.positionals[2]!, String(args.values.space));
     const result = online ?? inspectHandleFile(args.positionals[2]!);
     const readerCloseUnconfirmed = online !== undefined && !online.verification.readerClosed;
     writeResult(presentationOf(args.values), { command: "auth handle inspect", target: { path: result.path, ...("space" in result ? { space: result.space } : {}) }, result,
