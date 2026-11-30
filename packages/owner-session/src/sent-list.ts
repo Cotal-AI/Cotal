@@ -83,6 +83,11 @@ export class SentList {
     this.failedRead = why;
   }
 
+  /** The list must be read again whatever presence shows, as after a reconnect (SPEC 13.22). */
+  invalidate(): void {
+    this.read = undefined;
+  }
+
   /** The rows to show, oldest first: the evicted ones, then the kept list. */
   rows(): SentRow[] {
     return [...this.gone.map((item) => ({ item, kept: false as const })), ...(this.list?.items ?? []).map((item) => ({ item, kept: true as const }))];

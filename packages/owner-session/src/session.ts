@@ -21,7 +21,7 @@ import {
 } from "@cotal-ai/core/agent-contract";
 import { FrameLog, joinHistory, type FrameGap, type SessionFrame } from "./frames.js";
 import { OptionList, type OptionsOutput, type SessionOption, type SetOptionOutput, type UnlistedWrite } from "./options.js";
-import { PromptList, promptRefusal } from "./prompts.js";
+import { PromptList, promptRefusal, promptStateDefect } from "./prompts.js";
 import { SentTracker, type SentItem, type SentKind } from "./sent.js";
 import { SentList, type SentDetail, type SentRow } from "./sent-list.js";
 import { STEER_STATE_DETAIL, steerKey, steerState, type SteerRun } from "./steer.js";
@@ -89,6 +89,12 @@ export function servesOf(p: SeatPresence | undefined): Serves {
 const pinOf = (p: SeatPresence | undefined): ProcessPin | undefined =>
   p?.runtime && p.lifecycleUid ? { uid: p.lifecycleUid, runtimeId: p.runtime.id } : undefined;
 
+/** A failure's text as a stale note shows it: never empty, whatever was thrown. */
+const messageOf = (e: unknown): string => {
+  const text = e instanceof Error ? e.message : typeof e === "string" ? e : "";
+  return text.trim() ? text : `the call failed with no message (${e instanceof Error ? e.name : typeof e})`;
+};
+
 /** The extra fields of an answer: a note, or form values. */
 export type AnswerExtra = { note?: string; values?: Record<string, string | number | boolean | string[]> };
 
@@ -114,6 +120,7 @@ export class OwnerSession {
     this.log = new FrameLog(transport.seat);
     this.current = this.build();
     this.stops = [transport.watchPresence(() => { void this.refreshPrompts(); void this.refreshSent(); void this.refreshOptions(); }), transport.frames((f) => { const before = this.log.refused; if (this.log.add(f) || this.log.refused !== before) this.changed(); })];
+    if (transport.watchReconnect) this.stops.push(transport.watchReconnect(() => this.reconnected()));
   }
 
   state(): SessionState {
@@ -135,26 +142,40 @@ export class OwnerSession {
       this.historyRefused += joined.refused ?? 0;
       if (joined.payloadsUnread) this.extra = { ...this.extra, payloadsUnread: joined.payloadsUnread };
     } catch (e) {
-      this.extra = { ...this.extra, historyUnread: (e as Error).message };
+      this.extra = { ...this.extra, historyUnread: messageOf(e) };
     }
     this.changed();
   }
 
-  /** Read the prompt list when presence shows it changed. A failed read leaves it stale. */
-  async refreshPrompts(): Promise<void> {
+  /** Read the prompt list when presence shows it changed. A failed read leaves it stale. Presence
+   *  that moved while the read was out is read once more, as `sent` is. */
+  async refreshPrompts(again = true): Promise<void> {
     const p = this.transport.presence();
     this.promptList.presence(p?.prompts && p.runtime ? { runtime: p.runtime.id, seq: p.prompts.seq } : undefined);
     const pin = pinOf(p);
     if (!this.promptList.dirty || this.reading || !pin) return this.changed();
     this.reading = true;
+    const asked = p?.prompts?.seq;
     try {
       this.promptList.take(await this.call<PromptsOutput>(AGENT_CMD_PROMPTS, {}, pin));
     } catch (e) {
-      this.promptList.failed((e as Error).message);
+      this.promptList.failed(messageOf(e));
     } finally {
       this.reading = false;
     }
     this.changed();
+    if (again && this.transport.presence()?.prompts?.seq !== asked) void this.refreshPrompts(false);
+  }
+
+  /** The host's connection came back (SPEC 13.22 "after it reconnects"): what it may have missed is
+   *  read again, the prompt list, the read-back list and the settings whatever presence shows. */
+  reconnected(): void {
+    this.promptList.invalidate();
+    this.sentList.invalidate();
+    this.optionList.invalidate();
+    void this.refreshPrompts();
+    void this.refreshSent();
+    void this.refreshOptions();
   }
 
   /** Read the read-back list when presence shows the seat's store changed (SPEC 13.22). A failed or
@@ -170,7 +191,7 @@ export class OwnerSession {
     try {
       this.sentList.take(await this.call<SentOutput>(AGENT_CMD_SENT, {}, pin));
     } catch (e) {
-      this.sentList.failed((e as Error).message);
+      this.sentList.failed(messageOf(e));
     } finally {
       this.readingSent = false;
     }
@@ -202,7 +223,7 @@ export class OwnerSession {
     try {
       this.optionList.take(await this.call<OptionsOutput>(AGENT_CMD_OPTIONS, {}, pin));
     } catch (e) {
-      this.optionList.failed((e as Error).message);
+      this.optionList.failed(messageOf(e));
     } finally {
       this.readingOptions = false;
     }
@@ -272,10 +293,13 @@ export class OwnerSession {
     return this.call<InterruptOutput>(AGENT_CMD_INTERRUPT, {}, this.need("interrupt", "interrupt"));
   }
 
-  /** The full prompt, refused when its options repeat an id or its digest does not match. */
+  /** The full prompt, refused when the reply names another prompt, its options repeat an id, its
+   *  digest does not match, or its state is not a prompt state. A refused reply changes no state. */
   async prompt(id: string): Promise<AgentPrompt> {
     const out = await this.call<{ prompt: AgentPrompt }>(AGENT_CMD_PROMPT, { id }, this.need("prompts", "prompts"));
-    const why = await promptRefusal(out.prompt);
+    const got = (out as { prompt?: { id?: unknown } } | null)?.prompt;
+    if (got?.id !== id) throw new Error(`prompt ${id} is not shown: the agent answered with prompt ${String(got?.id)}`);
+    const why = (await promptRefusal(out.prompt)) ?? promptStateDefect(out.prompt.state);
     if (why) throw new Error(`prompt ${id} is not shown: ${why}`);
     this.promptList.observe(id, out.prompt.state);
     this.changed();
@@ -283,15 +307,17 @@ export class OwnerSession {
   }
 
   /** Answer a prompt with the digest of the content the caller rendered. A refusal that carries
-   *  the prompt's state still moves the state on. */
+   *  the prompt's state still moves the state on; a detail that is not a prompt state is dropped. */
   async answer(prompt: AgentPrompt, option: string, extra: AnswerExtra = {}): Promise<PromptState> {
     const pin = this.need("prompts", "prompts");
     try {
-      const out = await this.call<{ state: PromptState }>(AGENT_CMD_PROMPT_ANSWER, { id: prompt.id, digest: prompt.digest, option, ...extra }, pin);
-      return this.promptList.observe(prompt.id, out.state);
+      const out = await this.call<{ state: unknown }>(AGENT_CMD_PROMPT_ANSWER, { id: prompt.id, digest: prompt.digest, option, ...extra }, pin);
+      const why = promptStateDefect((out as { state?: unknown } | null)?.state);
+      if (why) throw new Error(`the answer to prompt ${prompt.id} was sent, but its reply is not used: ${why}`);
+      return this.promptList.observe(prompt.id, out.state)!;
     } catch (e) {
       const detail = e instanceof CallRefused ? e.details?.find((d) => d.kind === AGENT_PROMPT_STATE_DETAIL) : undefined;
-      if (detail && typeof detail.state === "object" && detail.state !== null) this.promptList.observe(prompt.id, detail.state as PromptState);
+      if (detail) this.promptList.observe(prompt.id, detail.state);
       throw e;
     } finally {
       this.changed();
