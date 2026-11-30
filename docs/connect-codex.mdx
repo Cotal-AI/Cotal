@@ -199,7 +199,8 @@ The conversation's own activity is published from the moment it connects; nothin
 
 The plugin needs a Codex release that serves `thread/queue/add`; tested on 0.156.1, 0.163.0 and 0.166.0-alpha.6.
 The marketplace filter works on those releases and on 0.171.0.
-On an older release `cotal_connect` refuses before it requests anything.
+If Codex reports that the queue method is unavailable, `cotal_connect` asks you to update before it requests a connection.
+If the queue read fails for another reason, retry `cotal_connect` in the same conversation.
 Waking a conversation is supported on Linux, macOS and Windows.
 On Windows the plugin asks PowerShell once, when the conversation first connects, which Codex program started it.
 A Cotal installed inside WSL does not reach the ChatGPT app or Codex running on Windows: install Cotal on Windows for those.
