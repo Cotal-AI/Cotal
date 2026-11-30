@@ -204,6 +204,10 @@ signal without a stack. The exit stays 130 or 143, respectively. If setup or obs
 the plain or JSON stream, the `OPERATION_PARTIAL` event keeps the stream's fixed diagnostic.
 Broker details and the stack stay local.
 
+When foreground `up` ends after handling `SIGINT`, `SIGTERM` or `SIGHUP` for a controller stack,
+regular telemetry names the signal. It omits the stack paths, recovery instructions and stack trace.
+The signal exit status and stack lifecycle behavior stay unchanged.
+
 ## The `install` event
 
 Sent at `regular` only, at most once per UTC day, before that day's first `command` event. It
