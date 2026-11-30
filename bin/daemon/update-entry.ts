@@ -734,6 +734,9 @@ const composed: Command = { ...command, async run(args) {
   // asked for from here would stop this process with the rest of the service.
   if (admission?.disposition === "deferred") {
     if (recoveryAdmission?.phase === "restoring") return;
+    // The staging parent reports the same launch deferral after the installed child exits.
+    if (inheritedAdmission?.disposition === "deferred" && admission.reason === inheritedAdmission.reason && isLaunchDeferral(admission.reason)
+        && process.env.COTAL_UPDATE_PARENT === String(process.ppid) && recoveryAdmission?.owner?.pid === process.ppid) return;
     if (systemdActivationDeferred()) {
       console.log(`machine daemon: ${admission.reason}. Activation was not attempted.`);
       return;
