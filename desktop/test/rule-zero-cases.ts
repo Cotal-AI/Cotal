@@ -28,7 +28,7 @@ export const REFUSAL_CODES: Readonly<Record<string, RuleZeroAction>> = {
   // when it can work; Open the copy already in Applications when one is there. Only an administrator
   // can add Cotal to Applications for a standard account, and Finder is the last step when even
   // opening it from here fails.
-  TRANSIENT_LOCATION: "move", MOVE_COPY_FAILED: "move", MOVE_COPY_INCOMPLETE: "move", MOVE_INSTALLED_MISSING: "move",
+  TRANSIENT_LOCATION: "move", MOVE_COPY_FAILED: "move", MOVE_COPY_INCOMPLETE: "move", MOVE_INSTALLED_MISSING: "move", MOVE_QUARANTINE_KEPT: "move",
   MOVE_DESTINATION_EXISTS: "open", MOVE_REOPEN_FAILED: "open",
   MOVE_NOT_PERMITTED: "none", MOVE_OPEN_FAILED: "none", MOVE_NOT_NEEDED: "refresh",
 };

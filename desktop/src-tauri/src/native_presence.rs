@@ -328,6 +328,9 @@ pub async fn move_to_applications(app: AppHandle, for_update: Option<bool>, for_
         crate::presence::copy_into_new(&destination, || {
             std::process::Command::new("/usr/bin/ditto").arg(&source).arg(&destination).status().is_ok_and(|status| status.success())
         })?;
+        // Only the bundle this move just made, and only after the copy succeeded: ditto keeps the source's
+        // com.apple.quarantine, and with it macOS would reopen this copy translocated.
+        crate::presence::clear_moved_quarantine(&destination, crate::presence::remove_quarantine)?;
         tauri_plugin_single_instance::destroy(&app);
         // Best effort: without the record the reopened copy just waits for Connect, and the copy
         // already in Applications is never left behind by a failed write here.

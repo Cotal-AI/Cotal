@@ -73,7 +73,7 @@ test("rule 0: Details after a failed Repair step never carries a command line or
 });
 
 test("rule 0: each move failure from the native command gets its own screen, never the generic retry", () => {
-  for (const code of ["MOVE_DESTINATION_EXISTS", "MOVE_NOT_PERMITTED", "MOVE_COPY_FAILED", "MOVE_COPY_INCOMPLETE", "MOVE_REOPEN_FAILED", "MOVE_NOT_NEEDED", "MOVE_INSTALLED_MISSING", "MOVE_OPEN_FAILED"]) {
+  for (const code of ["MOVE_DESTINATION_EXISTS", "MOVE_NOT_PERMITTED", "MOVE_COPY_FAILED", "MOVE_COPY_INCOMPLETE", "MOVE_REOPEN_FAILED", "MOVE_NOT_NEEDED", "MOVE_INSTALLED_MISSING", "MOVE_OPEN_FAILED", "MOVE_QUARANTINE_KEPT"]) {
     const refusal = moveFailure(`${code}: the native sentence`);
     assert.ok(refusal instanceof DaemonRefusal, code);
     assert.equal(refusal.code, code);

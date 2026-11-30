@@ -255,7 +255,7 @@ export function connectionView(state: string): { title: string; description: str
 }
 
 /** The codes `move_to_applications` refuses with, as `CODE: sentence`. */
-export const MOVE_FAILURES = ["MOVE_DESTINATION_EXISTS", "MOVE_NOT_PERMITTED", "MOVE_COPY_FAILED", "MOVE_COPY_INCOMPLETE", "MOVE_REOPEN_FAILED", "MOVE_NOT_NEEDED", "MOVE_INSTALLED_MISSING", "MOVE_OPEN_FAILED"] as const;
+export const MOVE_FAILURES = ["MOVE_DESTINATION_EXISTS", "MOVE_NOT_PERMITTED", "MOVE_COPY_FAILED", "MOVE_COPY_INCOMPLETE", "MOVE_REOPEN_FAILED", "MOVE_NOT_NEEDED", "MOVE_INSTALLED_MISSING", "MOVE_OPEN_FAILED", "MOVE_QUARANTINE_KEPT"] as const;
 /** A move refusal becomes a coded DaemonRefusal, so it gets its own RefusalView rather than the generic retry. */
 export function moveFailure(error: unknown): unknown {
   const message = error instanceof Error ? error.message : String(error);
@@ -286,6 +286,8 @@ export function refusalView(code: string, applications: readonly string[] = []):
     case "MOVE_NOT_PERMITTED": return { title: "This account can't add apps to Applications", description: "Ask an administrator to install Cotal in Applications, then open it from there.", action: "none", label: "" };
     case "MOVE_COPY_FAILED": return { title: "Cotal could not be copied", description: "Nothing was added to Applications. Try the move again.", action: "move", label: "Try again" };
     case "MOVE_COPY_INCOMPLETE": return { title: "Cotal was only partly copied", description: "A partial copy remains in Applications. Remove it in Finder, then move Cotal again.", action: "move", label: "Move to Applications" };
+    // The move removed the copy it had just made, so moving again starts clean.
+    case "MOVE_QUARANTINE_KEPT": return { title: "Cotal could not finish moving", description: "macOS would still have opened the copy in Applications from a temporary place, so Cotal removed that copy again. Nothing else was changed. Try the move again.", action: "move", label: "Try again" };
     case "MOVE_REOPEN_FAILED": return { title: "Open Cotal from Applications", description: "Cotal was copied to Applications but could not reopen by itself. Open it from Applications to continue.", action: "open", label: "Open Cotal from Applications" };
     case "MOVE_OPEN_FAILED": return { title: "Open Cotal from Applications", description: "Cotal is in Applications but could not be opened from here. Open it from Applications in Finder.", action: "none", label: "" };
     case "MOVE_INSTALLED_MISSING": return { title: "Cotal isn't in Applications", description: "There is no copy of Cotal in Applications to open. Move this copy there first.", action: "move", label: "Move to Applications" };

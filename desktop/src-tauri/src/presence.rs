@@ -100,6 +100,40 @@ where
     (fresh && !record.space.is_empty()).then_some(record.space)
 }
 
+/// Why removing `com.apple.quarantine` from the moved copy didn't happen: the attribute wasn't there
+/// (nothing to do), or anything else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuarantineError { Absent, Other }
+
+/// After a successful copy, removes `com.apple.quarantine` from the bundle the move just made, and only
+/// from it: `bundle` is that new copy in Applications, never the source and never another installation.
+/// Without this, macOS reopens the moved copy from a new App Translocation folder, so the person ends up
+/// in a temporary copy again. The attribute being absent already is not a failure. Any other failure
+/// removes the copy this move made, as a failed copy does, so the one step is to try the move again;
+/// a quarantined copy left in Applications would only reopen translocated. If that removal fails too,
+/// the copy that remains is named, as for a copy that could not be removed.
+pub fn clear_moved_quarantine(bundle: &Path, remove: impl FnOnce(&Path) -> Result<(), QuarantineError>) -> Result<(), String> {
+    match remove(bundle) {
+        Ok(()) | Err(QuarantineError::Absent) => Ok(()),
+        Err(QuarantineError::Other) => match std::fs::remove_dir_all(bundle) {
+            Ok(()) => Err("MOVE_QUARANTINE_KEPT: Cotal was copied, but macOS would still open the copy from a temporary place, so it was removed again. Try again.".into()),
+            Err(_) => Err("MOVE_COPY_INCOMPLETE: Cotal could not be moved. A copy remains in Applications; remove it in Finder before trying again.".into()),
+        },
+    }
+}
+
+/// Removes `com.apple.quarantine` from `bundle` itself, the folder the move just made. Its files are left
+/// as they are: macOS judges an app by the attribute on its bundle, which is what `xattr -d` on the
+/// bundle removes. `XATTR_NOFOLLOW` keeps it from following a symlink anywhere else.
+#[cfg(target_os = "macos")]
+pub fn remove_quarantine(bundle: &Path) -> Result<(), QuarantineError> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let path = CString::new(bundle.as_os_str().as_bytes()).map_err(|_| QuarantineError::Other)?;
+    let name = CString::new("com.apple.quarantine").expect("a constant name");
+    if unsafe { libc::removexattr(path.as_ptr(), name.as_ptr(), libc::XATTR_NOFOLLOW) } == 0 { return Ok(()); }
+    if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOATTR) { Err(QuarantineError::Absent) } else { Err(QuarantineError::Other) }
+}
+
 /// Copy into `destination`, which this call creates exclusively, so another installation is never
 /// replaced. A copy that fails leaves nothing behind: this call made the folder a moment before, so it
 /// removes it, and the next Move works. Only a removal that fails too leaves a partial copy.
@@ -312,6 +346,59 @@ mod tests {
         for (bundle, mount, temporary) in rows {
             assert_eq!(temporary_copy(Path::new(bundle), mount), temporary, "{bundle} on {mount:?}");
         }
+    }
+    #[test]
+    fn the_move_clears_only_the_quarantine_on_the_copy_it_made() {
+        let root = std::env::temp_dir().join(format!("cotal-quarantine-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let source = root.join("image").join("Cotal.app");
+        let destination = root.join("Applications").join("Cotal.app");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        // Copy with the attribute, as ditto does, then clear it on the copy only.
+        let mut cleared = Vec::new();
+        let copied = copy_into_new(&destination, || { std::fs::write(destination.join("Info.plist"), b"x").is_ok() });
+        assert_eq!(copied, Ok(()));
+        let result = clear_moved_quarantine(&destination, |path| { cleared.push(path.to_path_buf()); Ok(()) });
+        assert_eq!(result, Ok(()));
+        assert_eq!(cleared, vec![destination.clone()], "only the bundle the move just made, and only once");
+        // The attribute is already absent: nothing to clear is not a failure.
+        assert_eq!(clear_moved_quarantine(&destination, |_| Err(QuarantineError::Absent)), Ok(()));
+        // Any other failure removes the copy this move made, so the next Move starts clean, and names its code.
+        let refused = clear_moved_quarantine(&destination, |_| Err(QuarantineError::Other));
+        assert!(refused.unwrap_err().starts_with("MOVE_QUARANTINE_KEPT: "));
+        assert!(!destination.exists(), "the quarantined copy is not left to reopen translocated");
+        assert!(source.is_dir(), "the source is never touched");
+        assert_eq!(copy_into_new(&destination, || true), Ok(()), "the next Move works");
+        // A copy that cannot be removed either (here the path is no longer a folder, so removing it as one
+        // fails) is named as a copy left in Applications, never as moved.
+        std::fs::write(destination.join("Info.plist"), b"x").unwrap();
+        let stuck = clear_moved_quarantine(&destination, |path| { std::fs::remove_dir_all(path).unwrap(); std::fs::write(path, b"not a folder").unwrap(); Err(QuarantineError::Other) });
+        assert!(stuck.unwrap_err().starts_with("MOVE_COPY_INCOMPLETE: "));
+        assert!(destination.exists(), "what remains is reported, not hidden");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn on_macos_the_real_attribute_is_removed_from_the_bundle_folder_only() {
+        let root = std::env::temp_dir().join(format!("cotal-xattr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bundle = root.join("Cotal.app");
+        let inside = bundle.join("Contents");
+        std::fs::create_dir_all(&inside).unwrap();
+        let other = root.join("Other.app");
+        std::fs::create_dir_all(&other).unwrap();
+        let set = |path: &Path| assert!(std::process::Command::new("/usr/bin/xattr").args(["-w", "com.apple.quarantine", "0083;00000000;Safari;"]).arg(path).status().unwrap().success());
+        let has = |path: &Path| std::process::Command::new("/usr/bin/xattr").args(["-p", "com.apple.quarantine"]).arg(path).output().unwrap().status.success();
+        set(&bundle); set(&inside); set(&other);
+        assert_eq!(remove_quarantine(&bundle), Ok(()));
+        assert!(!has(&bundle), "the moved bundle no longer carries it");
+        assert!(has(&other), "another app is never touched");
+        assert!(has(&inside), "only the bundle folder itself, as xattr -d on the bundle does");
+        assert_eq!(remove_quarantine(&bundle), Err(QuarantineError::Absent), "nothing to remove is reported as absent");
+        assert_eq!(clear_moved_quarantine(&bundle, remove_quarantine), Ok(()), "and absent is not a failure of the move");
+        assert_eq!(remove_quarantine(&root.join("gone.app")), Err(QuarantineError::Other));
+        let _ = std::fs::remove_dir_all(&root);
     }
     #[test]
     fn a_failed_copy_leaves_nothing_so_the_next_move_works() {

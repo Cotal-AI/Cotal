@@ -398,7 +398,7 @@ test("manual updater offers Move to Applications for a disk-image copy", async (
   } finally { a.dom.window.close(); }
 });
 
-for (const [code, button] of [["MOVE_DESTINATION_EXISTS", "Open Cotal from Applications"], ["MOVE_NOT_PERMITTED", undefined], ["MOVE_REOPEN_FAILED", "Open Cotal from Applications"], ["MOVE_COPY_FAILED", "Move to Applications"], ["MOVE_COPY_INCOMPLETE", "Move to Applications"]] as const) test(`a Settings move that fails with ${code} shows its own sentence and ${button ?? "no button"}`, async () => {
+for (const [code, button] of [["MOVE_DESTINATION_EXISTS", "Open Cotal from Applications"], ["MOVE_NOT_PERMITTED", undefined], ["MOVE_REOPEN_FAILED", "Open Cotal from Applications"], ["MOVE_COPY_FAILED", "Move to Applications"], ["MOVE_COPY_INCOMPLETE", "Move to Applications"], ["MOVE_QUARANTINE_KEPT", "Move to Applications"]] as const) test(`a Settings move that fails with ${code} shows its own sentence and ${button ?? "no button"}`, async () => {
   const a = await app({ installed: true, connected: true, platform: "darwin", autoUpdates: false, appUpdate: { phase: "current" }, moveFails: `${code}: native sentence` });
   try {
     await a.emit("desktop-open-settings");

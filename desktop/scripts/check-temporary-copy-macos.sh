@@ -1,15 +1,20 @@
 #!/bin/bash
-# Reproduces, on a real Mac, what #11097 claims about a temporary copy, and changes nothing about the
-# quarantine attribute in the app:
+# Reproduces, on a real Mac, what Move to Applications does with a temporary copy:
 #   1. temporaryCopy, run by the app's own bundled runtime against the live mount table, calls the
 #      copy on the mounted disk image temporary and /Applications ordinary.
-#   2. A quarantined copy moved to /Applications with ditto (as Move to Applications does) and
-#      reopened with `open`: what a person sees, and where the reopened copy runs. Two variants:
-#        plain     the quarantine a download leaves (0083, never opened);
-#        approved  the state an approved first launch leaves (flag bit 0x40 set: 0083 -> 00c3).
+#   2. A quarantined copy moved to /Applications with ditto and reopened with `open`: what a person sees,
+#      and where the reopened copy runs. Three variants:
+#        plain     the quarantine a download leaves (0083, never opened), with nothing removed. Recorded:
+#                  macOS reopens it from App Translocation, the loop Move must not leave a person in;
+#        approved  the state an approved first launch leaves (flag bit 0x40 set: 0083 -> 00c3), also
+#                  nothing removed. Recorded the same way.
 #                  Source: Howard Oakley, "Ventura has changed app quarantine with a new xattr",
 #                  The Eclectic Light Company, 13 March 2023 (a cleared flag gains 0x40; AirDrop's
 #                  0081 becomes 00c1).
+#        moved     what Move to Applications does: ditto, then com.apple.quarantine removed from the
+#                  moved bundle folder only (the app's removexattr on that folder, the same as `xattr -d`
+#                  on it). This must reopen from /Applications, through the move's own reopen and
+#                  through Open Cotal from Applications.
 #      Phase 2 runs on a notarized app. If this build isn't notarized (`spctl -a` rejects it), it
 #      runs on the released 0.185.4 dmg instead: translocation is macOS behaviour, not this PR's code.
 # Every outside call is bounded and names itself when it runs out. A reopen that doesn't return
@@ -95,7 +100,7 @@ fi
 
 reopen() {
   local variant=$1 flag=$2 strip=${3:-}
-  echo "== variant $variant (quarantine flag $flag${strip:+, then com.apple.quarantine removed from the moved copy})"
+  echo "== variant $variant (quarantine flag $flag${strip:+, then com.apple.quarantine removed from the moved bundle, as Move does})"
   local staged="$work/$variant/Downloads/Cotal.app"
   mkdir -p "$(dirname "$staged")"
   attach "$source_dmg"
@@ -104,28 +109,29 @@ reopen() {
   xattr -w com.apple.quarantine "$flag;$(printf '%x' "$(date +%s)");Safari;" "$staged"
   bounded 300 "ditto to /Applications ($variant)" /usr/bin/ditto "$staged" "$app"
   created=1
-  # Test-only: removes com.apple.quarantine from the moved copy by hand, to see what a reopen does without it.
-  # The app itself is not changed.
+  # What Move to Applications does after ditto: remove the attribute from the moved bundle folder only.
   [ -z "$strip" ] || xattr -d com.apple.quarantine "$app"
   echo "quarantine on the moved copy: $(xattr -p com.apple.quarantine "$app" 2>&1 || echo '(none)')"
-  observe "$variant" "--relocated"
+  observe "$variant" "--relocated" "$strip"
   # Open Cotal from Applications (open_installed_app) opens the copy already there, without --relocated.
-  # It runs only once this copy has quit, so the reopen above is stopped first. For the plain variant this
-  # records the dead end (the Applications copy is still quarantined); for stripped it tests the fix.
+  # It runs only once this copy has quit, so the reopen above is stopped first. For plain this records the
+  # dead end without the removal; for moved it is the second button that must work.
   if [ "$variant" = plain ] || [ -n "$strip" ]; then
     [ -z "$opened" ] || kill $opened 2>/dev/null || true
     opened=
     sleep 2
-    observe "$variant-open-installed" ""
+    observe "$variant-open-installed" "" "$strip"
   fi
   [ -z "$opened" ] || kill $opened 2>/dev/null || true
   opened=
   rm -rf "$app"; created=
 }
 # One reopen of $app, judged on all three: whether `open` returned within 60 s, the reopened PID's
-# real path, and whether a new App Translocation mount appeared for it.
+# real path, and whether a new App Translocation mount appeared for it. With $3 set (the move's path)
+# it must run from /Applications. Without it the row is the recorded behaviour of a copy that still
+# carries the attribute: translocated, which is why Move removes it; anything else is reported.
 observe() {
-  local label=$1 args=$2
+  local label=$1 args=$2 product=${3:-}
   local mounts_before; mounts_before=$(/sbin/mount | grep -ci translocation || true)
   local before; before=$(cotal_pids)
   local result
@@ -154,6 +160,14 @@ observe() {
   if [ "$assessments" = off ]; then
     checks=$((checks - 1))
     echo "SKIP $label: Gatekeeper assessments are off on this runner (spctl --status), so a reopen here proves nothing about translocation; the copy runs from: $where"
+  elif [ -z "$product" ]; then
+    # Recorded: without the removal macOS translocates the copy (and may leave open waiting on a prompt).
+    if [ "$where" = translocated ]; then
+      echo "ok   $label (recorded): with the attribute kept, macOS reopens it from App Translocation (open ${result}), which is why Move removes it"
+    else
+      failures=$((failures + 1))
+      echo "FAIL $label (recorded): expected macOS to translocate a copy that keeps the attribute; it runs from $where, open $result. If macOS changed, this row and the removal need a new look."
+    fi
   elif [ "$result" = timeout ] && [ "$where" = applications ]; then
     # A prompt without translocation is its own finding, never a pass.
     failures=$((failures + 1))
@@ -170,9 +184,9 @@ observe() {
 }
 reopen plain 0083
 reopen approved 00c3
-# An open question, tried by hand: Move's ditto, then only com.apple.quarantine
-# removed. Both the relocated reopen and Open Cotal from Applications are judged.
-reopen stripped 0083 strip
+# The product path: Move's ditto, then com.apple.quarantine removed from the moved bundle only. Both the
+# move's own reopen and Open Cotal from Applications must run from /Applications.
+reopen moved 0083 strip
 
 echo "$checks checks, $failures failed"
 [ "$failures" -eq 0 ]
