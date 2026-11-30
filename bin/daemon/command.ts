@@ -33,7 +33,7 @@ import { chooseAccountChoice, IdpConfigurationError, normalizeIdpUrl } from "@co
 import { EndpointRefusal, defaultPeerUid, defaultPeerPid, checkDir, daemonPaths, daemonPathsFor, daemonUserServiceEnv, ensureStateDir, type DaemonPaths } from "./endpoint.js";
 import { serveDaemon } from "./server.js";
 import { loginFailure, loginFromCli } from "./cli-login.js";
-import { connectCheckViaDaemon, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
+import { connectCheckViaDaemon, isDaemonConnectBusy, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
 import { admitWindowsNativeDaemon, applyInstall, applyUninstall, linuxAutostartUnverified, linuxAutostartWarning, observeDaemonOwnedService, personStopped, type DaemonOwnershipObservation, planInstall, planUninstall, repairMissingInstalledProgram, startInstalled, stopInstalled } from "./install.js";
 import { exchangeDesktopRequest, runDesktopBridge } from "./desktop.js";
 import { installedUnitForSetup, listSavedSetupAccounts, runAccountSetup, runSetup } from "./setup.js";
@@ -512,8 +512,7 @@ async function unitCommand(args: ParsedArgs, op: "install" | "uninstall"): Promi
     planUninstall(paths, home);
   }
   const r = dry ? { ...planUninstall(paths, home), state: "would-remove" as const } : await applyUninstall(paths, home).catch((error: unknown) => {
-    const native = error as (NodeJS.ErrnoException & { address?: string }) | null | undefined;
-    if (native?.code !== "EAGAIN" || native.syscall !== "connect" || native.address !== paths.socket) throw error;
+    if (!isDaemonConnectBusy(error, paths.socket)) throw error;
     const status = codeSpan(daemonCommandCopy("status", home));
     const retry = codeSpan(daemonCommandCopy("uninstall", home, values.yes ? ["--yes"] : []));
     throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the local daemon endpoint is busy; uninstall was not confirmed", {

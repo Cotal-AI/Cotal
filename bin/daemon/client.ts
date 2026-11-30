@@ -118,6 +118,12 @@ export interface QueryOptions {
   readonly rawLine?: string;
 }
 
+/** Match a busy connect to this exact socket, not an EAGAIN from another operation. */
+export function isDaemonConnectBusy(error: unknown, path: string): boolean {
+  const native = error as (NodeJS.ErrnoException & { address?: string }) | null | undefined;
+  return native?.code === "EAGAIN" && native.syscall === "connect" && native.address === path;
+}
+
 function connectTo(path: string, timeoutMs: number): Promise<Socket> {
   return new Promise((resolve, reject) => {
     const s = netConnect(path);
