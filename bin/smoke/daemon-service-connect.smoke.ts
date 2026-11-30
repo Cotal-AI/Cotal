@@ -3137,6 +3137,39 @@ process.stdin.once('data', () => {
             await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.machineService === undefined), "A1 desired 200 connects real broker service");
             await waitAccount(s => s.managers?.some((r: any) => r.space === ON && r.state === "answering"), "A2 account desired starts answering Manager");
           } finally { await stopStatusPoll?.(); }
+          if (process.argv.includes("--local-signout-isolation")) {
+            const before = (await observed()).managers.find((row: any) => row.space === ON && row.state === "answering");
+            assert.equal(typeof before?.pid, "number", "the other account's Manager must be running");
+            const seat = "foreign_logout_seat";
+            const launched = await askManager(client, ON, servers, "start", { name: seat, agent: "daemon-smoke", events: false,
+              persona: { prompt: "Keep running during local sign-out", subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: [] } }, ctx[0]!.auth, "owner", 40_000, { instanceId: before.instanceId });
+            assert.ok(launched.ok, JSON.stringify(launched.error));
+            const readSeat = (s: Record<string, any>) => s.agents?.some((row: any) => row.space === ON && row.state === "read" && row.agents.some((agent: any) => agent.name === seat && agent.state === "running"));
+            const withSeat = await waitAccount(readSeat, "foreign agent is running before local-only sign-out");
+            assert.ok(readSeat(withSeat));
+            const intent = join(home, "daemon", spaceSegment(ON), "manager-host.json");
+            const intentBefore = readFileSync(intent);
+            const foreignLogin = loadIdpSession(home, idpUrl);
+            const selected = new URL("/second-auth", idpUrl).href;
+            saveIdpSession(home, selected, { token: "separate-local-signout-session", sub: "separate-local-signout-owner", expiresAt: Math.floor(Date.now() / 1000) + 3600 });
+            const damage = join(home, "meshes", "local-signout-damaged.json");
+            writeFileSync(damage, "{damaged", { mode: 0o600 });
+            const bridge = spawn(process.execPath, [cliEntry, "daemon", "desktop"], { cwd: root, env, stdio: ["pipe", "pipe", "pipe"], timeout: 60_000, killSignal: "SIGKILL" });
+            let text = "";
+            bridge.stdout.on("data", chunk => { text += String(chunk); });
+            bridge.stderr.resume();
+            bridge.stdin.end(`${JSON.stringify({ op: "logout", idp: selected, stopAgents: true, localOnly: true })}\n`);
+            const status = await new Promise<number | null>((resolve, reject) => { bridge.once("error", reject); bridge.once("close", resolve); });
+            rmSync(damage);
+            const reply = JSON.parse(text.trim().split("\n").at(-1) ?? "{}");
+            const after = await observed();
+            check("local-only signs out the selected account", status === 0 && reply.ok === true && reply.result?.serverRevoked === false && loadIdpSession(home, selected) === undefined, reply);
+            check("local-only leaves the foreign Manager PID, agent, hosting intent and sign-in intact",
+              after.managers.some((row: any) => row.space === ON && row.pid === before.pid && row.instanceId === before.instanceId)
+              && readSeat(after) && existsSync(intent) && readFileSync(intent).equals(intentBefore)
+              && loadIdpSession(home, idpUrl)?.token === foreignLogin?.token, after.managers);
+            return;
+          }
           if (process.argv.includes("--logout-disconnect-repro")) {
             const publicCli = async (...args: string[]) => {
               const command = spawn(process.execPath, [cliEntry, ...args], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
