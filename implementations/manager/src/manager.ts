@@ -39,7 +39,7 @@ import { ReadinessWait, readinessWaitDeps } from "./readiness-wait.js";
 import { BrokerTransport, brokerTransportDeps } from "./broker-transport.js";
 import { StartDoors, startDoorsDeps } from "./start-doors.js";
 import { HarnessResolution, harnessResolutionDeps } from "./harness-resolution.js";
-import { ConnectorInventory } from "./connector-inventory.js";
+import { ConnectorInventory, type ApplicationPathRead } from "./connector-inventory.js";
 import type { ManagerParts } from "./manager-parts.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 import { Preservation, preservationDeps } from "./preservation.js";
@@ -151,7 +151,7 @@ export interface ManagerOptions {
   /** The machine daemon's command for repairing host setup. Absent outside daemon hosting. */
   machineSetupCommand?: string;
   /** Optional, same-user application PATH reader supplied by the hosted composition root. */
-  readApplicationPath?: () => Promise<string>;
+  readApplicationPath?: () => Promise<ApplicationPathRead>;
   /** The {@link SecretStore} for EVERY secret this manager touches — the daemon-cred renewal write side
    *  (`remintDaemonCreds`) AND the per-agent standing-secret kinds (static creds / actor tokens /
    *  sentinel creds). ONE store, so a hosted composition (KMS/Vault) can never end up with the manager

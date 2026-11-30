@@ -53,15 +53,16 @@ export function readHostedAgents(child: ChildProcess): Promise<HostedAgent[]> {
 }
 
 /** Read connector readiness from the same child, without testing its broker connection. */
-export function readHostedConnectors(child: ChildProcess): Promise<NonNullable<HostedManager["connectors"]>> {
-  return askChild(child, "machine-connectors", ({ connectors }) => {
-    if (!Array.isArray(connectors) || Buffer.byteLength(JSON.stringify(connectors)) > 24 * 1024) throw new Error("invalid connector inventory");
-    return connectors.map((row: unknown) => {
+export function readHostedConnectors(child: ChildProcess): Promise<{ connectors: NonNullable<HostedManager["connectors"]>; fresh: boolean }> {
+  return askChild(child, "machine-connectors", ({ connectors, fresh }) => {
+    if (typeof fresh !== "boolean" || !Array.isArray(connectors) || Buffer.byteLength(JSON.stringify(connectors)) > 24 * 1024) throw new Error("invalid connector inventory");
+    const rows = connectors.map((row: unknown) => {
       if (!row || typeof row !== "object") throw new Error("invalid connector row");
       const { agent, state, reason } = row as Record<string, unknown>;
       if (typeof agent !== "string" || (state !== "available" && state !== "unavailable") || (reason !== undefined && typeof reason !== "string")) throw new Error("invalid connector row");
       return { agent, state, ...(typeof reason === "string" ? { reason } : {}) };
     });
+    return { connectors: rows, fresh };
   }, "could not read local connectors", 2500);
 }
 

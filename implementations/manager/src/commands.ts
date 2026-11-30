@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { ApplicationPathRead } from "./connector-inventory.js";
 import { drainAndClose } from "@cotal-ai/core";
 import { existsSync, readFileSync, rmSync, writeSync } from "node:fs";
 import { join } from "node:path";
@@ -346,11 +347,11 @@ function answerConnectionQuestion(frame: { kind?: unknown; attemptId?: unknown }
 }
 
 /** The machine daemon's private composition path can supply its same-user PATH reader. */
-export function runMachineManager(args: ParsedArgs, readApplicationPath: () => Promise<string>): Promise<void> {
+export function runMachineManager(args: ParsedArgs, readApplicationPath: () => Promise<ApplicationPathRead>): Promise<void> {
   return runManager(args, "auto", undefined, readApplicationPath);
 }
 
-async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service?: ManagerServiceChild, readApplicationPath?: () => Promise<string>): Promise<void> {
+async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service?: ManagerServiceChild, readApplicationPath?: () => Promise<ApplicationPathRead>): Promise<void> {
   stampConsole();
   const { values: v, root: managerRoot } = service ? { values: args.values as Values, root: service.root } : superviseSelection(args.values as Values);
   const execution = superviseExecution(v);
