@@ -16,7 +16,7 @@
  */
 import { EventEmitter } from "node:events";
 import { HarnessError, type ApiEvent, type JcodeClient, type RunOptions } from "@1jehuang/jcode-sdk";
-import { CommandRefused, type AgentTurn, type InboxItem, type MeshAgent } from "@cotal-ai/connector-core";
+import { CommandRefused, type AgentCommand, type AgentTurn, type InboxItem, type MeshAgent } from "@cotal-ai/connector-core";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 import { jcodeCommands } from "../src/commands.js";
 import { createHostTurns, type HostTurnDeps, type HostTurnState } from "../src/host-turns.js";
@@ -52,6 +52,11 @@ class FakeClient extends EventEmitter {
   async request(): Promise<Record<string, unknown>> {
     return { v: 1, ev: "runtime_info", model: this.switches.at(-1)?.model ?? "gpt-6" };
   }
+  /** Each `compact` is held until the smoke releases it, as a native command Jcode is still running. */
+  readonly compacts: Array<() => void> = [];
+  compact(): Promise<string> {
+    return new Promise((resolve) => this.compacts.push(() => resolve("compaction scheduled")));
+  }
   run(sessionId: string, content: string, options?: RunOptions): Promise<unknown> {
     const answer = this.answer;
     return new Promise((resolve, reject) => {
@@ -76,7 +81,7 @@ function seat(eventsOn = false) {
   const client = new FakeClient();
   const outcomes: string[] = [];
   const closes: string[] = [];
-  const jobs: AgentTurn[] = [];
+  const jobs: (AgentTurn | AgentCommand)[] = [];
   let inbox: InboxItem[] = [];
   const hostState = {
     client: client as unknown as JcodeClient, sessionId: SESSION, initialized: true, stopping: false, reconnecting: false,
@@ -96,7 +101,8 @@ function seat(eventsOn = false) {
       const job = jobs.shift();
       if (!job) return "empty";
       try {
-        await dispatcher.turn!(job);
+        if ("name" in job) await dispatcher.dispatch(job);
+        else await dispatcher.turn!(job);
         outcomes.push("started");
       } catch (e) {
         outcomes.push(e instanceof CommandRefused ? `refused ${e.code}: ${e.message}` : `unknown: ${(e as Error).message}`);
@@ -142,7 +148,7 @@ function seat(eventsOn = false) {
   // As the host binds it: a switch that released the session drives what waited for it.
   released = () => { if (!hostState.driving && !hostState.turnActive) void turns.drive(); };
   turns.watchClient(client as unknown as JcodeClient);
-  const queue = (turn: AgentTurn) => jobs.push(turn);
+  const queue = (job: AgentTurn | AgentCommand) => jobs.push(job);
   const dm = (text: string) => inbox.push({ id: text, recvKey: text, ts: Date.now(), fromId: "u_peer.peer", fromName: "peer", kind: "dm", mentionsMe: false, historical: false, text } as InboxItem);
   const stop = () => { hostState.stopping = true; };
   const frame = (ev: string, extra: Record<string, unknown> = {}) => client.emit(ev === "error" ? "harness_error" : ev, { ev, session_id: SESSION, ...extra });
@@ -350,6 +356,26 @@ console.log("a model switch Jcode refuses releases the session");
   void s.drive();
   await tick();
   check("the next drive starts a turn", s.client.sent.length === 1, s.client.sent.map((x) => x.content));
+  s.client.sent[0]?.finish();
+  await tick();
+  s.stop();
+}
+
+for (const eventsOn of [false, true]) {
+  console.log(`a native command holds turns out until Jcode answers it, events ${eventsOn ? "on" : "off"}`);
+  const s = seat(eventsOn);
+  s.queue({ target: "command", name: "compact", args: "" });
+  s.dm("peer asks during the compact");
+  // Two drives at once, as the host's wake and command listeners both start one.
+  void s.drive();
+  void s.drive();
+  await tick();
+  check("the compact is sent to Jcode", s.client.compacts.length === 1);
+  check("while Jcode has not answered the compact, no drive starts a turn", s.client.sent.length === 0, s.client.sent.map((x) => x.content));
+  s.client.compacts[0]!();
+  await tick();
+  check("once Jcode answers it, the inbox waiting behind it goes in one turn", s.client.sent.length === 1 && s.client.sent[0]!.content.includes("peer asks during the compact"),
+    s.client.sent.map((x) => x.content));
   s.client.sent[0]?.finish();
   await tick();
   s.stop();
