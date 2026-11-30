@@ -166,7 +166,9 @@ try {
     const permissionChecks = process.getuid && process.getuid() !== 0 ? 5 : 0;
     // The lane already counts both Unix retry checks. Main adds one provenance check
     // and one additional five-check manifest-repair case on every platform.
-    const expected = (process.platform === "win32" ? 128 : process.platform === "linux" ? 209 : 203) + permissionChecks;
+    const declaredRepairChecks = 7; // Three manifest rebuilds check both factory inode and receipt; one checks factory restoration.
+    const preservedCopyChecks = 5; // Three manifest rebuilds, malformed recovery, and a partially torn seed.
+    const expected = (process.platform === "win32" ? 128 : process.platform === "linux" ? 209 : 203) + permissionChecks + declaredRepairChecks + preservedCopyChecks;
     if (passed !== expected) throw new Error(`seed smoke: expected ${expected} checks, observed ${passed}`);
     console.log(`seed smoke: ${passed} passed, 0 failed`);
     emitSentinel({ passed, failed: 0 });
