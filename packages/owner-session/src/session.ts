@@ -48,6 +48,9 @@ export interface SessionState {
   readonly process?: ProcessPin;
   readonly frames: readonly SessionFrame[];
   readonly gaps: readonly FrameGap[];
+  /** How many payload frames wait for an event frame the session does not hold. Their tool calls
+   *  show by name and status only. Absent at zero. */
+  readonly payloadsWaiting?: number;
   /** How many frames of another seat the transport handed over and the session refused. Absent at
    *  zero. Any count means the host mixes seats, which a UI may report. */
   readonly framesRefused?: number;
@@ -102,6 +105,7 @@ export type AnswerExtra = { note?: string; values?: Record<string, string | numb
 export class OwnerSession {
   private readonly log: FrameLog;
   private historyRefused = 0;
+  private readingHistory = false;
   private readonly promptList = new PromptList();
   private readonly tracker = new SentTracker();
   private readonly sentList = new SentList();
@@ -133,16 +137,25 @@ export class OwnerSession {
     return () => void this.listeners.delete(onChange);
   }
 
-  /** Read the retained history of both rails, each on its own. */
+  /** Read the retained history of both rails, each on its own. Its order of epochs is the writer's,
+   *  so an epoch seen live first still follows the older ones. A read that works clears an earlier
+   *  failure's note; one that fails leaves the live frames and says why, and is read again on the
+   *  next reconnect. */
   async loadHistory(): Promise<void> {
+    if (this.readingHistory) return;
+    this.readingHistory = true;
     try {
       const { events, payloads } = await this.transport.history();
       const joined = joinHistory(this.transport.seat, events, payloads);
-      this.log.addAll(joined.frames);
+      this.log.addHistory(joined.frames);
+      this.log.addAll(joined.waiting);
       this.historyRefused += joined.refused ?? 0;
-      if (joined.payloadsUnread) this.extra = { ...this.extra, payloadsUnread: joined.payloadsUnread };
+      const { historyUnread: _h, payloadsUnread: _p, ...rest } = this.extra;
+      this.extra = { ...rest, ...(joined.payloadsUnread ? { payloadsUnread: joined.payloadsUnread } : {}) };
     } catch (e) {
       this.extra = { ...this.extra, historyUnread: messageOf(e) };
+    } finally {
+      this.readingHistory = false;
     }
     this.changed();
   }
@@ -168,11 +181,13 @@ export class OwnerSession {
   }
 
   /** The host's connection came back (SPEC 13.22 "after it reconnects"): what it may have missed is
-   *  read again, the prompt list, the read-back list and the settings whatever presence shows. */
+   *  read again, the retained frames, the prompt list, the read-back list and the settings whatever
+   *  presence shows. */
   reconnected(): void {
     this.promptList.invalidate();
     this.sentList.invalidate();
     this.optionList.invalidate();
+    void this.loadHistory();
     void this.refreshPrompts();
     void this.refreshSent();
     void this.refreshOptions();
@@ -368,9 +383,10 @@ export class OwnerSession {
     const process = pinOf(presence);
     const stale = this.promptList.stale;
     const refused = this.log.refused + this.historyRefused;
+    const waiting = this.log.waitingPayloads;
     return {
       ...(presence ? { presence } : {}), serves: servesOf(presence), ...(process ? { process } : {}),
-      frames: this.log.frames(), gaps: this.log.gaps(), ...(refused ? { framesRefused: refused } : {}), prompts: this.promptList.open(), ...(stale ? { promptsStale: stale } : {}),
+      frames: this.log.frames(), gaps: this.log.gaps(), ...(waiting ? { payloadsWaiting: waiting } : {}), ...(refused ? { framesRefused: refused } : {}), prompts: this.promptList.open(), ...(stale ? { promptsStale: stale } : {}),
       sent: this.tracker.list(), readBack: this.sentList.rows(), ...(this.sentList.stale ? { readBackStale: this.sentList.stale } : {}),
       options: this.optionList.options(), optionsUnlisted: this.optionList.unlisted(), ...(this.optionList.stale ? { optionsStale: this.optionList.stale } : {}), ...this.extra,
     };
