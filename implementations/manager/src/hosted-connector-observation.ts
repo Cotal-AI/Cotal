@@ -7,6 +7,6 @@ export function answerConnectorQuestion(frame: { kind?: unknown; attemptId?: unk
   const answer = (result: object) => {
     if (process.connected) process.send?.({ ...base, ...result }, () => { /* The parent may have stopped waiting. */ });
   };
-  void manager.hostedConnectors().then(connectors => answer({ ok: true, connectors }), () => answer({ ok: false }));
+  void manager.hostedConnectors().then(observation => answer({ ok: true, ...observation }), () => answer({ ok: false }));
   return true;
 }

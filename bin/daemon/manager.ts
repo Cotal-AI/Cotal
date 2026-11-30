@@ -66,7 +66,7 @@ export interface Live {
   exited?: Promise<void>;
   starting?: Promise<HostedManager>;
   refreshing?: Promise<HostedManager>;
-  refreshingConnectors?: Promise<boolean | undefined>;
+  refreshingConnectors?: Promise<{ changed: boolean; fresh: boolean }>;
   probeSession?: ProbeSession;
   probeOpening?: Promise<ProbeSession>;
   exchangeFailedUntil?: number;
@@ -229,20 +229,21 @@ function hostedConnectorMaintenance(version: string) {
 /** Refresh only connector snapshots over the retained child channel. */
 async function refreshHostedConnectors(live: ReadonlyMap<string, Live>, blocked: () => boolean, notify: () => void): Promise<boolean> {
   if (blocked()) return false;
+  const unavailable = { changed: false, fresh: false };
   const observed = await Promise.all([...live.values()].map(l => {
     const child = l.child, instance = l.view.instanceId;
-    if (!child) return l.starting ? undefined : false;
-    if (l.stopping || l.starting || l.view.state !== "answering") return undefined;
-    return l.refreshingConnectors ??= readHostedConnectors(child).then(connectors => {
-      if (l.child !== child || l.view.instanceId !== instance || l.stopping || l.view.state !== "answering" || blocked()) return undefined;
+    if (!child) return l.starting ? unavailable : { changed: false, fresh: true };
+    if (l.stopping || l.starting || l.view.state !== "answering") return unavailable;
+    return l.refreshingConnectors ??= readHostedConnectors(child).then(({ connectors, fresh }) => {
+      if (l.child !== child || l.view.instanceId !== instance || l.stopping || l.view.state !== "answering" || blocked()) return unavailable;
       const old = l.view.connectors?.map(({ agent, state, reason }) => ({ agent, state, ...(reason === undefined ? {} : { reason }) }));
-      if (JSON.stringify(old) === JSON.stringify(connectors)) return false;
-      l.view = { ...l.view, connectors };
-      return true;
-    }, () => undefined).finally(() => { l.refreshingConnectors = undefined; });
+      const changed = JSON.stringify(old) !== JSON.stringify(connectors);
+      if (changed) l.view = { ...l.view, connectors };
+      return { changed, fresh };
+    }, () => unavailable).finally(() => { l.refreshingConnectors = undefined; });
   }));
-  if (observed.some(changed => changed === true)) notify();
-  return observed.every(changed => changed !== undefined);
+  if (observed.some(result => result.changed)) notify();
+  return observed.every(result => result.fresh);
 }
 
 export function createHostedManagers(home = homeCotalDir(), version = installedGenerationVersion(), daemonHome?: string, onChange?: () => void, writes?: ManagerWriteObserver, options: { agentApps?: ManagerAgentAppHost } = {}) {

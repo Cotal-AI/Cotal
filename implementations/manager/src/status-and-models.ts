@@ -205,8 +205,8 @@ export class StatusAndModels {
     }));
   }
 
-  /** Return current connector observations without waiting for an installer or wake setup. */
-  hostedConnectors(): Promise<ManagerStatus["connectors"]> { return this.parts.connectorInventory.observeConnectors(); }
+  /** Return current connector observations and let admitted Claude wake setup continue in the background. */
+  hostedConnectors() { return this.parts.connectorInventory.observeConnectors(!this.resumeRequired); }
 
   /** The served manager-level health summary. Given an owner, `agentCount` counts only that owner's
    *  seats, as `ps` lists them ({@link psOwnerFilter}), so a person reading a shared Manager does not

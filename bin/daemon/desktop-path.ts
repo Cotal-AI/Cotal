@@ -18,6 +18,17 @@ function lastErrorOutput(stderr: string): string {
 
 /** Say what the PATH reader did when it failed, so the person can fix that exact startup step. */
 interface ReadError { readonly code?: number | string; readonly signal?: NodeJS.Signals | null }
+export class ApplicationPathProbeError extends CommandFailure {
+  constructor(readonly kind: "timeout" | "empty", message: string, remedy?: string) {
+    super("refused", "DEPENDENCY_UNAVAILABLE", message, { remedy });
+  }
+}
+
+function requireAbsoluteAccountEntries(raw: string, grammar: typeof posix | typeof win32): void {
+  if (!raw.split(grammar.delimiter).some(entry => grammar.isAbsolute(entry)))
+    throw new ApplicationPathProbeError("empty", "the account returned no absolute application PATH entries; no service was changed");
+}
+
 function readFailure(error: ReadError, stderr: string, reader: string): string {
   const what = error.code === "MAXBUFFER" ? `${reader} printed more than 64 KiB while starting`
     : typeof error.code === "number" ? `${reader} exited with status ${error.code}`
@@ -42,7 +53,7 @@ const run = (command: string, args: string[], reader: string, remedy: string, ti
     settled = true;
     clearTimeout(timer); clearTimeout(drain);
     child.stdout!.destroy(); child.stderr!.destroy();
-    if (stopped === "timeout") reject(new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `reading the account's application PATH timed out after ${timeoutMs / 1000} seconds; no service was changed`, { remedy: timeoutRemedy }));
+    if (stopped === "timeout") reject(new ApplicationPathProbeError("timeout", `reading the account's application PATH timed out after ${timeoutMs / 1000} seconds; no service was changed`, timeoutRemedy));
     else if (stopped || exit?.code !== 0) reject(new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", readFailure(stopped ? { code: stopped } : exit ?? {}, stderr, reader), { remedy }));
     else resolve(stdout);
   };
@@ -91,17 +102,18 @@ export function filterDesktopApplicationPath(raw: string, nodeDir: string): Disc
 }
 
 /** Windows tasks do not pin PATH. Read the current machine and user values on each native start. */
-export async function windowsApplicationPath(timeoutMs?: number): Promise<string> {
+export async function windowsApplicationPath(timeoutMs?: number, requireAccountEntries = false): Promise<string> {
   const root = process.env.SystemRoot ?? process.env.SYSTEMROOT;
   if (!root || !win32.isAbsolute(root)) throw new CommandFailure("refused", "UNSUPPORTED", "the Windows system directory is unavailable; no application PATH was guessed");
   const script = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $ErrorActionPreference = 'Stop'; $p = @([Environment]::GetEnvironmentVariable('Path','Machine'), [Environment]::GetEnvironmentVariable('Path','User')) | Where-Object { $_ }; [Console]::Write([Environment]::ExpandEnvironmentVariables(($p -join ';')))";
   const value = await run(join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], "PowerShell", "choose Try again, or run `cotal daemon install` in a terminal for diagnostics", "wait a moment and choose Try again", undefined, timeoutMs);
+  if (requireAccountEntries) requireAbsoluteAccountEntries(value, win32);
   return pinnedPath(`${value};${dirname(process.execPath)}`, win32);
 }
 
 /** Discover the desktop application PATH and any relative entries left out of it. No renderer-supplied executable, argument, shell or environment is accepted. */
-export async function discoverDesktopApplicationPath(timeoutMs?: number): Promise<DiscoveredApplicationPath> {
-  if (process.platform === "win32") return { path: await windowsApplicationPath(timeoutMs), omittedRelativeEntries: [] };
+export async function discoverDesktopApplicationPath(timeoutMs?: number, requireAccountEntries = false): Promise<DiscoveredApplicationPath> {
+  if (process.platform === "win32") return { path: await windowsApplicationPath(timeoutMs, requireAccountEntries), omittedRelativeEntries: [] };
   if (process.platform !== "linux" && process.platform !== "darwin") throw new CommandFailure("refused", "UNSUPPORTED", "this OS has no desktop application discovery");
   const shell = userInfo().shell;
   if (!shell || !posix.isAbsolute(shell)) throw new CommandFailure("refused", "UNSUPPORTED", "the account has no absolute login shell; no application PATH was guessed");
@@ -115,5 +127,6 @@ export async function discoverDesktopApplicationPath(timeoutMs?: number): Promis
   const output = await run(shell, csh ? ["-l"] : ["-l", "-i", "-c", print], `the login shell ${shell}`, "check that your login shell starts successfully, then choose Check again", undefined, csh ? `${print}\n` : undefined, timeoutMs);
   const parts = output.split(marker);
   if (parts.length !== 3) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the login shell returned no bounded application PATH; no service was changed");
+  if (requireAccountEntries) requireAbsoluteAccountEntries(parts[1]!, posix);
   return filterDesktopApplicationPath(parts[1]!, dirname(process.execPath));
 }

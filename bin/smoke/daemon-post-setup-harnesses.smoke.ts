@@ -94,6 +94,10 @@ try {
     { rel: ".pi/agent/bin", connector: "late-pi", binary: "late-pi-bin", seat: "seat_late_pi" },
   ] as const;
   const newPath = join(home, "programs-added-after-setup");
+  const profiles = [".bash_profile", ".bashrc", ".zprofile", ".zshrc", ".profile"];
+  const setProfile = (contents: string) => {
+    for (const profile of profiles) writeFileSync(join(home, profile), contents, { mode: 0o600 });
+  };
   const latePathConnector = { rel: "programs-added-after-setup", connector: "late-account-path", binary: "late-account-path-bin", seat: "seat_late_account_path" };
   const lateApps = [...folders, latePathConnector];
   for (const item of folders) {
@@ -414,6 +418,29 @@ for (const item of items) {
     beforeConnectors,
   );
 
+  const slowPath = `printf 'private-path-reader-fixture\n' >&2\n/bin/sleep 30\nexport PATH=${JSON.stringify(`${newPath}:${callerPath}`)}\n`;
+  setProfile(slowPath);
+  const slowStarted = Date.now();
+  const slow = await readStatus();
+  const slowRow = slow.managers[0]?.connectors?.find(row => row.agent === latePathConnector.connector);
+  check("daemon status reports a timed-out PATH read, not a missing application", slowRow?.state === "unavailable" && /PATH.*timed out after 1\.5 seconds/.test(slowRow.reason ?? "") && !slowRow.reason?.includes("private-path-reader-fixture"), slowRow);
+  check("status answers before the slow shell exits and leaves the daemon and Manager unchanged", Date.now() - slowStarted < 10_000 && slow.pid === daemonPidBefore && slow.managers[0]?.pid === managerPidBefore && slow.managers[0]?.instanceId === managerInstance, slow);
+  check("a previously available app stays available after a failed PATH refresh", slow.managers[0]?.connectors?.some(row => row.agent === "caller-existing" && row.state === "available") === true);
+  const slowLaunchStarted = Date.now();
+  const slowLaunch = await callCli(["spawn", "--on", managerInstance, "--space", fixture.space, "--harness", latePathConnector.connector, "--name", "seat_slow_path_refusal", "--no-events", "--detach", "--json"], fixture.participant);
+  const slowReply = slowLaunch.stdout + slowLaunch.stderr;
+  check("launch refuses within a bound and explains the failed account PATH read", slowLaunch.code !== 0 && Date.now() - slowLaunchStarted < 12_000 && /PATH.*timed out after 1\.5 seconds/.test(slowReply) && !slowReply.includes("private-path-reader-fixture") && !existsSync(join(root, "ready-seat_slow_path_refusal.json")), slowReply);
+
+  for (const probe of [
+    { profile: "printf 'private-path-reader-fixture\n' >&2\nexit 42\n", detail: "the read failed" },
+    { profile: "export PATH=''\n", detail: "the read returned no absolute entries" },
+  ]) {
+    setProfile(probe.profile);
+    const observation = await readStatus();
+    const row = observation.managers[0]?.connectors?.find(entry => entry.agent === latePathConnector.connector);
+    check(`daemon status says ${probe.detail} and does not expose the profile's output`, row?.state === "unavailable" && Boolean(row.reason?.includes(probe.detail)) && !row.reason?.includes("private-path-reader-fixture"), row);
+  }
+
   // Now create each per-user installer folder and install its stub executable (plus a shadow of caller-precedence-app in ~/.local/bin)
   // WITHOUT restarting the daemon, Manager, or running `daemon setup`.
   for (const item of lateApps) {
@@ -424,9 +451,7 @@ for (const item of items) {
     chmodSync(binPath, 0o755);
   }
   const pathLine = `export PATH=${JSON.stringify(`${newPath}:${callerPath}`)}\n`;
-  for (const profile of [".bash_profile", ".bashrc", ".zshrc", ".profile"]) {
-    writeFileSync(join(home, profile), pathLine, { mode: 0o600 });
-  }
+  setProfile(pathLine);
   const shadowTool = join(home, ".local/bin", "caller-precedence-app");
   writeFileSync(shadowTool, "#!/bin/sh\necho shadow-loses\n", { mode: 0o755 });
   check(
@@ -466,17 +491,25 @@ for (const item of items) {
   check("daemon and Manager PIDs remain unchanged after spawning from all folders", finalStatus.pid === daemonPidBefore && finalStatus.managers[0]?.pid === managerPidBefore);
 
   // Leave the selected executable on disk. A different PATH copy must not replace its pin.
-  const profiles = [".bash_profile", ".bashrc", ".zshrc", ".profile"];
   const substitute = join(home, "substitute-apps");
   mkdirSync(substitute, { mode: 0o700 });
   writeFileSync(join(substitute, latePathConnector.binary), "#!/bin/sh\necho wrong-copy\n", { mode: 0o700 });
-  for (const profile of profiles) writeFileSync(join(home, profile), `export PATH=${JSON.stringify(`${substitute}:${callerPath}`)}\n`, { mode: 0o600 });
+  setProfile(`export PATH=${JSON.stringify(`${substitute}:${callerPath}`)}\n`);
   const drift = await readStatus();
   const driftRow = drift.managers[0]?.connectors?.find(row => row.agent === latePathConnector.connector);
   check("removing the pinned directory from PATH does not change the Manager target or select the substitute", drift.managers[0]?.instanceId === managerInstance && driftRow?.state === "unavailable" && Boolean(driftRow.reason?.includes("pinned")), driftRow);
   const refused = await callCli(["spawn", "--on", managerInstance, "--space", fixture.space, "--harness", latePathConnector.connector, "--name", "seat_drift_refusal", "--no-events", "--detach", "--json"], fixture.participant);
   check("a fresh launch refuses PATH drift instead of using a substitute", refused.code !== 0 && /pinned/.test(refused.stdout + refused.stderr) && !existsSync(join(root, "ready-seat_drift_refusal.json")), refused.stdout || refused.stderr);
-  for (const profile of profiles) writeFileSync(join(home, profile), pathLine, { mode: 0o600 });
+  const pinned = join(newPath, latePathConnector.binary);
+  rmSync(pinned);
+  setProfile(`export PATH=${JSON.stringify(`${newPath}:${substitute}:${callerPath}`)}\n`);
+  const deleted = await readStatus();
+  const deletedRow = deleted.managers[0]?.connectors?.find(row => row.agent === latePathConnector.connector);
+  check("daemon status refuses the substitute after deletion of the pinned file", deletedRow?.state === "unavailable" && Boolean(deletedRow.reason?.includes("pinned")) && deleted.pid === daemonPidBefore && deleted.managers[0]?.pid === managerPidBefore && deleted.managers[0]?.instanceId === managerInstance, deletedRow);
+  const deletedLaunch = await callCli(["spawn", "--on", managerInstance, "--space", fixture.space, "--harness", latePathConnector.connector, "--name", "seat_deleted_pin_refusal", "--no-events", "--detach", "--json"], fixture.participant);
+  check("launch does not run the substitute after deletion of the pinned file", deletedLaunch.code !== 0 && /pinned/.test(deletedLaunch.stdout + deletedLaunch.stderr) && !existsSync(join(root, "ready-seat_deleted_pin_refusal.json")), deletedLaunch.stdout || deletedLaunch.stderr);
+  writeFileSync(pinned, `#!/bin/sh\necho "${latePathConnector.binary}-ready"\n`, { mode: 0o755 });
+  setProfile(pathLine);
   const restored = await readStatus();
   check("restoring the original PATH restores readiness without a restart", restored.pid === daemonPidBefore && restored.managers[0]?.pid === managerPidBefore && restored.managers[0]?.instanceId === managerInstance && restored.managers[0]?.connectors?.some(row => row.agent === latePathConnector.connector && row.state === "available"), restored.managers[0]?.connectors);
 } finally {

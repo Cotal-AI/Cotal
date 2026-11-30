@@ -2239,7 +2239,7 @@ process.stdin.once('data', () => {
 });
 `, { mode: 0o700 });
         if (!claudeCurrentUpdate) writeFileSync(join(home, "reject-claude-registration"), "");
-        env.PATH = `${claudeBin}:${env.PATH}`;
+        if (!claudeWakeLateRepro) env.PATH = `${claudeBin}:${env.PATH}`;
         if (claudeWakeLateRepro) assert.equal((spawnSync("claude", ["--version"], { env }).error as NodeJS.ErrnoException | undefined)?.code, "ENOENT");
         env.COTAL_NO_UPDATE_CHECK = "1";
         const seeded = spawnSync(process.execPath, [claudeUpdateEntry ?? join(repo, "bin/dist/cotal.js"), "ext", "seed"], { cwd: root, env, encoding: "utf8", timeout: 180_000 });
@@ -3636,10 +3636,16 @@ process.stdin.once('data', () => {
             const sameManager = (manager: typeof view) => manager.state === "answering" && manager.pid === view.pid && manager.instanceId === view.instanceId;
             const delayRegistration = join(home, "delay-claude-registration");
             check("hosted Manager booted without claude or a user MCP entry", view.state === "answering" && inventory(view)?.state === "unavailable" && inventory(view)?.reason?.includes("claude harness needs claude on PATH") && !existsSync(userConfig), view);
+            const daemonPid = resultOf(await ask(paths.socket, { op: "status" })).pid;
             writeFileSync(delayRegistration, "");
-            renameSync(join(root, "claude-bin", "claude.pending"), join(root, "claude-bin", "claude"));
-            await status();
+            const lateBin = join(root, "claude-bin");
+            renameSync(join(lateBin, "claude.pending"), join(lateBin, "claude"));
+            for (const profile of [".bash_profile", ".bashrc", ".zprofile", ".zshrc", ".profile"])
+              writeFileSync(join(home, profile), `export PATH=${JSON.stringify(`${lateBin}:${env.PATH}`)}\n`, { mode: 0o600 });
+            const started = Date.now();
+            const first = await cli("status", "--space", ON);
             const entered = join(home, "claude-registration-entered");
+            check("explicit daemon status returns the unavailable Claude row before wake registration completes", first.code === 0 && Date.now() - started < 10_000 && first.doc.result?.pid === daemonPid && sameManager(first.doc.result.managers[0]) && inventory(first.doc.result.managers[0])?.state === "unavailable" && !existsSync(userConfig), first);
             for (let i = 0; i < 100 && !existsSync(entered); i++) await sleep(50);
             const pending = await status();
             check("status starts wake setup and keeps answering while registration is pending", existsSync(entered) && sameManager(pending) && inventory(pending)?.state === "unavailable" && inventory(pending)?.reason?.includes("needs claude on PATH") && !existsSync(userConfig), pending);
@@ -3654,7 +3660,7 @@ process.stdin.once('data', () => {
             check("the same Manager joins Claude after successful wake setup", repaired.code === 0 && JSON.parse(repaired.out).result?.readiness === "joined", repaired);
             const ready = await status();
             const registered = existsSync(userConfig) ? JSON.parse(readFileSync(userConfig, "utf8")).mcpServers.cotal : undefined;
-            check("the same Manager advertises Claude only with the installed user wake channel", sameManager(ready) && inventory(ready)?.state === "available" && registered?.args.includes(join(home, "claude-plugin", "cotal", "dist", "seat.cjs")) && existsSync(join(home, "claude-installed")) && !existsSync(join(participant, ".mcp.json")), ready);
+            check("the same Manager advertises Claude from the new PATH directory only with the installed user wake channel", sameManager(ready) && inventory(ready)?.state === "available" && registered?.args.includes(join(home, "claude-plugin", "cotal", "dist", "seat.cjs")) && existsSync(join(home, "claude-installed")) && !existsSync(join(participant, ".mcp.json")), ready);
             if (repaired.code === 0) {
               const stopped = await run("stop", "daemon_claude_wake", "--space", ON, "--on", view.instanceId, "--json");
               check("the late-started Claude seat stops through its original Manager", stopped.code === 0, stopped);
