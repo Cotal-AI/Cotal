@@ -3784,12 +3784,12 @@ process.stdin.once('data', () => {
           const runInstalled = async (extraEnv: NodeJS.ProcessEnv, args: string[], onStdout?: (text: string) => void) => {
             const proc = spawn(join(globalPrefix, "bin", "cotal"), args, { cwd: root, env: { ...env, PATH: `${join(globalPrefix, "bin")}:${env.PATH}`, ...extraEnv, npm_config_prefix: globalPrefix }, stdio: ["ignore", "pipe", "pipe"], timeout: 360_000, killSignal: "SIGKILL" });
             let text = "";
-            let stdout = "";
+            let stdout = "", stderr = "";
             proc.stdout.on("data", b => { const chunk = String(b); text += chunk; stdout += chunk; onStdout?.(stdout); });
-            proc.stderr.on("data", b => { text += String(b); });
+            proc.stderr.on("data", b => { const chunk = String(b); text += chunk; stderr += chunk; });
             const code = await new Promise<number | null>((resolve, reject) => { proc.once("error", reject); proc.once("close", resolve); });
             console.log("DEFERRED_ACTIVATION command", JSON.stringify({ args, code, text }));
-            return { code, text };
+            return { code, text, stdout, stderr };
           };
           const installedWithEnv = (extraEnv: NodeJS.ProcessEnv, ...args: string[]) => runInstalled(extraEnv, args);
           const installed = (...args: string[]) => installedWithEnv({}, ...args);
@@ -3817,7 +3817,7 @@ process.stdin.once('data', () => {
             const validRecord = readFileSync(record, "utf8");
             if (ordinaryActivation) {
               const { pendingLaunchDeferral } = await import("../daemon/pending-launch-deferral.js");
-              const { inspectHostedLaunches } = await import("../daemon/client.js");
+              const { cachedDaemonStatus, inspectHostedLaunches } = await import("../daemon/client.js");
               const activate = () => installed("version", "--json");
               writeFileSync(record, JSON.stringify({ ...JSON.parse(validRecord), reason: pendingLaunchDeferral }));
               const plain = await installed("update");
@@ -3826,7 +3826,7 @@ process.stdin.once('data', () => {
               assert.equal((await daemon()).pid, before.pid);
               assert.ok((await request("stop", { name: seat })).ok);
               const reservedName = "ordinary_activation_reserved";
-              const reserved = request("start", { name: reservedName, agent: "daemon-smoke", events: false });
+              const reserved = request("start", { name: reservedName, agent: "daemon-smoke", events: false, persona: { prompt: "Hold readiness before deferred activation.", subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: [] } });
               try {
                 const reservation = () => inspectHostedLaunches(paths, ON, manager.instanceId!, 3000);
                 for (let attempt = 0; attempt < 80 && (await reservation())?.reserved !== 1; attempt++) await sleep(100);
@@ -3840,9 +3840,13 @@ process.stdin.once('data', () => {
                 writeFileSync(ordinaryJoinGate, "ready");
                 assert.ok((await reserved).ok);
                 assert.ok((await request("stop", { name: reservedName })).ok);
+                const locallyEmpty = async () => (await cachedDaemonStatus({ paths }))?.agents?.some(row => row.space === ON && row.state === "read" && row.agents.length === 0);
+                for (let attempt = 0; attempt < 80 && !await locallyEmpty(); attempt++) await sleep(100);
+                assert.ok(await locallyEmpty());
                 const activation = await activate();
                 assert.equal(activation.code, 0, activation.text);
-                assert.match(activation.text, /^Activating installed Cotal 0\.151\.3: this update was deferred for a hosted launch and the background service appears idle\.$/m);
+                assert.equal(JSON.parse(activation.stdout).result.version, "0.151.3");
+                assert.equal(activation.stderr.split(/\r?\n/).filter(line => line === "Activating installed Cotal 0.151.3: this update was deferred for a hosted launch and the background service appears idle.").length, 1, activation.text);
                 assert.doesNotMatch(activation.text, /Could not finish activating/);
                 const after = await daemon();
                 assert.equal(after.version, "0.151.3");
