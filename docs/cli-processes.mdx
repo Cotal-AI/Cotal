@@ -1474,6 +1474,8 @@ unknown outcome and retains the source and receipt for inspection and retry. A c
 during shutdown is rechecked within that bound, never counted as endpoint absence.
 Native stop can also close the pinned connection before its reply. That transport loss still
 requires confirmation that the original process is gone and the endpoint no longer answers.
+On Linux, uninstall retries once if the recorded daemon's socket is busy before shutdown starts.
+It checks the new connection against the same daemon lifetime and never retries a shutdown request.
 When the daemon is not running, uninstall takes its lifetime exclusion before native removal and
 confirms endpoint absence under that exclusion before deleting the source and receipt. A live
 recorded process without a verified answering endpoint remains an uncertain outcome.
