@@ -478,6 +478,25 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
 }
 
 {
+  const s = sandbox();
+  for (const [invocation, verb, format, word, marker] of [
+    ["run", "answer", "--plain", "--fixture-unsubmitted-answer", "fixture-unsubmitted-answer"],
+    ["r", "amend", "--json", "--answer'fixture-unsubmitted-quote", "fixture-unsubmitted-quote"],
+  ] as const) {
+    const r = await s.run([invocation, verb, "fixture-run", "fixture-step", "--by", "fixture-reviewer", word, format]);
+    const events = r.sent.filter(row => row.event === "command" && row.command === "run");
+    const [event] = events;
+    const shownLocally = (format === "--json" ? r.stdout : r.stderr).includes(marker);
+    const markerSent = JSON.stringify(r.sent).includes(marker);
+    check(`workflow ${verb} keeps a refused dash-leading word out of telemetry (${format})`,
+      r.status === 1 && shownLocally && !markerSent && events.length === 1 && event?.outcome === "refused" &&
+      event.subcommand === verb && event.errorCode === "USAGE_INVALID" && event.errorMessage === "invalid run arguments" && event.errorStack === null &&
+      JSON.stringify(event.flags) === JSON.stringify(["--by", format]),
+      { status: r.status, shownLocally, markerSent, events: events.length, code: event?.errorCode, subcommand: event?.subcommand });
+  }
+}
+
+{
   const s = sandbox(), marker = "fixture-service-reference", ref = join(s.home, `sample ${marker}`);
   const executable = join(s.home, "unused.exe"), spec = join(s.project, "service.json");
   writeFileSync(executable, "fixture", { mode: 0o700 });
