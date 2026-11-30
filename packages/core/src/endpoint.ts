@@ -547,8 +547,8 @@ export class CotalEndpoint extends EventEmitter {
   }
 
   /** Publish a payload frame on this principal's forge-locked sibling event rail. */
-  async publishEventPayload(opts: { parts: Part[]; id: string; expectedLastSubjectSeq: number }): Promise<{ ack: { seq: number; duplicate: boolean } }> {
-    return this.messaging.publishEventPayload(opts);
+  async publishEventPayload(opts: { parts: Part[]; id: string; expectedLastSubjectSeq: number }, retry = false): Promise<{ ack: { seq: number; duplicate: boolean } }> {
+    return this.messaging.publishEventPayload(opts, retry);
   }
 
   /** Read payload history through a single native-filtered consumer, never through CHAT. */
