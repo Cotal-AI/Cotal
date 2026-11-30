@@ -70,6 +70,10 @@ export interface SessionTransport {
   presence(): SeatPresence | undefined;
   /** Call `onChange` on every presence change of the seat. Returns a function that stops. */
   watchPresence(onChange: () => void): () => void;
+  /** Call `onReconnect` each time the host's connection comes back after it was lost, so the session
+   *  reads again what it may have missed (SPEC 13.22). A host that never reconnects leaves it out.
+   *  Returns a function that stops. */
+  watchReconnect?(onReconnect: () => void): () => void;
   /** Follow the seat's live frames on both rails. Returns a function that stops. A frame of another
    *  seat is refused and counted in `SessionState.framesRefused`. */
   frames(onFrame: (frame: SessionFrame) => void): () => void;

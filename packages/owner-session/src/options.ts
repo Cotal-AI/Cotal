@@ -115,6 +115,11 @@ export class OptionList {
     this.failedRead = why;
   }
 
+  /** The list must be read again whatever presence shows, as after a reconnect. */
+  invalidate(): void {
+    this.read = undefined;
+  }
+
   /** The settings on hand, empty before any list or when the harness reads none. */
   options(): readonly SessionOption[] {
     return this.list?.options ?? [];
