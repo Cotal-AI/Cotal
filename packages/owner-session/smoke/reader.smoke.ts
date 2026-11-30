@@ -70,6 +70,16 @@ const f = (plane: SessionFrame["plane"], epoch: string, seq: number, events: Agu
   ({ plane, owner: "u_alice", actor: "coder", threadId: "t", runId: "r", epoch, seq, events, ts: seq });
 const id = (x: SessionFrame) => `${x.plane[0]}${x.epoch}${x.seq}`;
 {
+  // A bound of three: an epoch seen live first, then history listing the older epoch before it. The
+  // bound drops the oldest frames once the order is the writer's, not the first epoch to arrive.
+  const log = new FrameLog(SEAT, 3);
+  log.add(f("events", "active", 1));
+  log.add(f("events", "active", 2));
+  log.addHistory([f("events", "old", 1), f("events", "old", 2), f("events", "active", 1)], new Set());
+  check("a bounded log fed history after live frames keeps the newest frames in the writer's order",
+    log.frames().map(id).join(",") === "eold2,eactive1,eactive2", log.frames().map(id));
+}
+{
   // One log is one seat's: another seat's frame in the same slot neither merges nor displaces.
   const log = new FrameLog(SEAT);
   const other: SessionFrame = { ...f("events", "e1", 1, [{ type: "TEXT_MESSAGE_CONTENT", delta: "other seat" }]), actor: "other" };

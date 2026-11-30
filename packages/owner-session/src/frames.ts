@@ -155,6 +155,8 @@ export class FrameLog {
   private size = 0;
   private version = 0;
   private cache?: { version: number; frames: SessionFrame[]; gaps: FrameGap[] };
+  /** Set while a history read is added, so the bound waits until the epochs are in order. */
+  private holdTrim = false;
 
   constructor(readonly seat: SeatId, private readonly max = FRAME_LOG_MAX) {}
 
@@ -204,23 +206,40 @@ export class FrameLog {
     return added;
   }
 
-  /** Add the frames of a retained history read, oldest first, and take the order of epochs it
-   *  lists as the writer's: those epochs go first, in that order, and any epoch only seen live
-   *  keeps its place after them. Says how many frames were new. */
-  addHistory(frames: readonly SessionFrame[]): number {
-    const added = this.addAll(frames);
+  /** Add the frames of a retained history read, oldest first, and take the order of the epochs it
+   *  lists as the writer's. An epoch it does not list keeps its side: one the log held before the
+   *  read began (`heldBefore`) is older, since a history cut at its front is the only way a held
+   *  epoch goes unlisted, and one first seen during the read is newer. So a history that returns only
+   *  a suffix of what the log holds never moves an older epoch after a newer one. The bound is applied
+   *  once the order is settled, so it drops the oldest frames, not whichever epoch arrived first.
+   *  Says how many frames were new. */
+  addHistory(frames: readonly SessionFrame[], heldBefore: ReadonlySet<string> = new Set(this.epochs)): number {
+    this.holdTrim = true;
+    let added: number;
+    try {
+      added = this.addAll(frames);
+    } finally {
+      this.holdTrim = false;
+    }
     const listed: string[] = [];
     for (const f of frames) if (f.plane === "events" && this.events.has(f.epoch) && !listed.includes(f.epoch)) listed.push(f.epoch);
-    const rest = this.epochs.filter((e) => !listed.includes(e));
-    this.epochs.splice(0, this.epochs.length, ...listed, ...rest);
+    const older = this.epochs.filter((e) => !listed.includes(e) && heldBefore.has(e));
+    const newer = this.epochs.filter((e) => !listed.includes(e) && !heldBefore.has(e));
+    this.epochs.splice(0, this.epochs.length, ...older, ...listed, ...newer);
     this.version++;
     this.trim();
     return added;
   }
 
+  /** The epochs the log holds, in transcript order. */
+  epochOrder(): readonly string[] {
+    return [...this.epochs];
+  }
+
   /** Drop the oldest event frames past the bound: the first epoch's lowest first, with the payload
    *  frames of their slots. An epoch left empty goes, and its floor is kept. */
   private trim(): void {
+    if (this.holdTrim) return;
     while (this.size > this.max && this.epochs.length) {
       const epoch = this.epochs[0]!;
       const list = this.events.get(epoch)!;

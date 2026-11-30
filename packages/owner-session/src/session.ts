@@ -137,6 +137,7 @@ export class OwnerSession {
   private readonly log: FrameLog;
   private historyRefused = 0;
   private readingHistory = false;
+  private historyAgain = false;
   private readonly promptList = new PromptList();
   private readonly tracker = new SentTracker(undefined, (id) => this.pins.delete(id));
   private readonly sentList = new SentList();
@@ -173,12 +174,18 @@ export class OwnerSession {
    *  failure's note; one that fails leaves the live frames and says why, and is read again on the
    *  next reconnect. */
   async loadHistory(): Promise<void> {
-    if (this.readingHistory) return;
+    if (this.readingHistory) {
+      // A reconnect while a read is out: that read may predate what was missed, so read once more.
+      this.historyAgain = true;
+      return;
+    }
     this.readingHistory = true;
+    // The epochs on hand when the read starts are older than anything live shows meanwhile.
+    const heldBefore = new Set(this.log.epochOrder());
     try {
       const { events, payloads } = await within(this.transport.history(), this.readDeadlineMs, "the space's history read");
       const joined = joinHistory(this.transport.seat, events, payloads);
-      this.log.addHistory(joined.frames);
+      this.log.addHistory(joined.frames, heldBefore);
       this.log.addAll(joined.waiting);
       this.historyRefused += joined.refused ?? 0;
       const { historyUnread: _h, payloadsUnread: _p, ...rest } = this.extra;
@@ -189,6 +196,10 @@ export class OwnerSession {
       this.readingHistory = false;
     }
     this.changed();
+    if (this.historyAgain) {
+      this.historyAgain = false;
+      await this.loadHistory();
+    }
   }
 
   /** Read the prompt list when presence shows it changed. A failed read leaves it stale. Presence
