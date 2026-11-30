@@ -41,8 +41,7 @@ import { runWorkflow, journalOutcomeOf, journalStepRow } from "../src/index.js";
 import { printRunDetail } from "../src/workflow-views.js";
 import { cotalLangRunHost } from "../src/run-host.js";
 import { pickFreePort } from "./_free-port.js";
-import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
-import { openTelemetryIntake } from "../../cli/smoke/_telemetry-intake.js";
+import { openTelemetryIntake, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
 // The command resolves its mesh through the registry under COTAL_HOME. Pin that to scratch and drop
 // every ambient COTAL_* so the operator's own meshes never enter the suite.
@@ -378,7 +377,7 @@ const takeoverRun = startedId()!;
     JSON.stringify(openView?.view?.journal?.filter((r) => r.step === "/checkpoint:approve#0").at(-1)?.schema) === JSON.stringify(CHECKPOINT_SCHEMA));
   const step = "/checkpoint:private-answer-step#0", intake = await openTelemetryIntake();
   const cli = join(import.meta.dirname, "../../../bin/cotal.ts");
-  const wrongAnswer = await new Promise<{ status: number | string | undefined; output: string }>(resolve => {
+  const wrongAnswer = await new Promise<{ status: number | string | null | undefined; output: string }>(resolve => {
     execFile(process.execPath, ["--import", import.meta.resolve("tsx"), cli, "run", "answer", cid, step,
       "--local", "--space", SPACE, "--by", "smoke", "--value", "null", "--json"], {
       cwd: root, timeout: 60_000, env: { ...process.env, HOME: home, DO_NOT_TRACK: undefined, CI: undefined,
