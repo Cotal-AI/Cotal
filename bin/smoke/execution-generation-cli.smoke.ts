@@ -31,11 +31,15 @@ function testPrunedRelease(repo: string, scratch: string): void {
   writeFileSync(probe, `
     import assert from "node:assert/strict";
     import { closeSync, openSync, rmSync } from "node:fs";
+    import { setTimeout as pause } from "node:timers/promises";
     ${seat ? `import { flockExclusiveNb, lockExclusiveNb } from ${entry(seat, "dist/index.js")};` : ""}
     import ${entry(bin, "manager-preload.mjs")};
     import { createHostedManagers } from ${entry(bin, "dist/daemon/manager.js")};
+    import { createAccountComputer } from ${entry(bin, "dist/daemon/account.js")};
 
-    const managers = createHostedManagers(${JSON.stringify(join(scratch, "pruned", "home"))}, "0.0.0");
+    const home = ${JSON.stringify(join(scratch, "pruned", "home"))};
+    const managers = createHostedManagers(home, "0.0.0");
+    const account = createAccountComputer(home, "0.0.0", { retainAccounts() {}, async settled() {} });
     for (const file of [${[entry(manager, "dist"), ...(seat ? [entry(seat, "build/Release")] : [])].join(", ")}]) {
       rmSync(new URL(file), { recursive: true });
     }
@@ -46,15 +50,18 @@ function testPrunedRelease(repo: string, scratch: string): void {
       await managers.preflightDisconnect("pruned", { local: true });
       await managers.disconnect("pruned", { local: true });
       assert.equal((await managers.repairCleanup("pruned")).repair.state, "kept");
-    } finally { await managers.close(); }
+      await account.start();
+      for (let i = 0; i < 100 && !account.vitals() && !account.vitalsError(); i++) await pause(25);
+      assert.ok(account.vitals(), account.vitalsError() ?? "no vitals sample arrived");
+    } finally { await account.close(); await managers.close(); }
   `);
   const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_")));
   const result = spawnSync(process.execPath, [probe], {
     env: { ...cleanEnv, HOME: scratch, COTAL_HOME: join(scratch, "home"), XDG_CONFIG_HOME: join(scratch, "config"), DO_NOT_TRACK: "1" },
-    cwd: scratch, encoding: "utf8", timeout: 15_000,
+    cwd: scratch, encoding: "utf8", timeout: 15_000, windowsHide: true,
   });
   assert.equal(result.status, 0, result.error?.message ?? result.stderr.slice(-4000));
-  console.log(`execution generation CLI: ${seat ? "seat lock and " : ""}Manager cleanup survive release pruning`);
+  console.log(`execution generation CLI: ${seat ? "seat lock, " : ""}Manager cleanup and computer vitals survive release pruning`);
 }
 
 if (!["linux", "darwin"].includes(process.platform)) {
