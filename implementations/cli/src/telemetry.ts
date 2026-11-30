@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { homedir, release } from "node:os";
 import { basename, join } from "node:path";
 import { Worker } from "node:worker_threads";
-import { findSubcommand, type Command, type Registry } from "@cotal-ai/core";
+import { findSubcommand, type Command, type FlagSpec, type Registry } from "@cotal-ai/core";
 import {
   CommandFailure,
   claimTelemetryInstallEvent,
@@ -23,6 +23,7 @@ import {
 } from "@cotal-ai/workspace";
 import { SERVICE_LOG_QUOTE } from "./lib/private-log.js";
 import { metadataPositionals } from "./lib/command-path.js";
+import { asksForHelp, GLOBAL_FLAG_WORDS } from "./lib/leading-flags.js";
 import { cliVersion, SeedWriterRefusal } from "./seed/paths.js";
 
 /**
@@ -164,16 +165,20 @@ const MAX_FLAGS = 32;
 const FLAG = /^--?[A-Za-z][\w-]*/;
 
 /** The names of the flags in `words`, values stripped: `--server=x` and `--server x` both read as
- *  `--server`, and a word after `--` is text. An unknown flag counts by name too. */
+ *  `--server`, and a word after `--` is text. Unknown flags count by name except on `send`, where
+ *  a dash-leading word can be unsent message text. */
 export function flagNames(cmd: Command, words: readonly string[]): string[] {
-  const valued = new Set((cmd.flags ?? []).flatMap((flag) => (flag.type === "string" ? [`--${flag.name}`, ...(flag.short ? [`-${flag.short}`] : [])] : [])));
+  const flags = cmd.flags ?? [];
+  const spellings = ({ name, short }: FlagSpec) => [`--${name}`, ...(short ? [`-${short}`] : [])];
+  const valued = new Set(flags.filter((flag) => flag.type === "string").flatMap(spellings));
+  const knownForSend = cmd.name === "send" ? new Set([...flags.flatMap(spellings), ...GLOBAL_FLAG_WORDS]) : undefined;
   const names = new Set<string>();
   for (let i = 0; i < words.length; i++) {
     const word = words[i]!;
     if (word === "--") break;
     const name = FLAG.exec(word)?.[0];
     if (!name) continue;
-    names.add(name);
+    if (!knownForSend || knownForSend.has(name) || asksForHelp([name])) names.add(name);
     if (valued.has(name) && name === word) i++;
   }
   return [...names].slice(0, MAX_FLAGS);

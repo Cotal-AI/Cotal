@@ -459,6 +459,25 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
 }
 
 {
+  const s = sandbox();
+  for (const [format, to, word, marker] of [
+    ["--plain", "--to", "--fixture-unposted-word", "fixture-unposted-word"],
+    ["--json", "-t", "--body'fixture-unposted-quote", "fixture-unposted-quote"],
+  ] as const) {
+    const r = await s.run(["send", to, "fixture-peer", word, format]);
+    const events = r.sent.filter(row => row.event === "command" && row.command === "send");
+    const [event] = events;
+    const shownLocally = (format === "--json" ? r.stdout : r.stderr).includes(marker);
+    const markerSent = JSON.stringify(r.sent).includes(marker);
+    check(`send keeps a refused dash-leading message word out of telemetry (${format})`,
+      r.status === 1 && shownLocally && !markerSent && events.length === 1 && event?.outcome === "refused" &&
+      event.errorCode === "USAGE_INVALID" && event.errorMessage === "invalid send arguments" && event.errorStack === null &&
+      JSON.stringify(event.flags) === JSON.stringify([to, format]),
+      { status: r.status, shownLocally, markerSent, events: events.length, code: event?.errorCode });
+  }
+}
+
+{
   const s = sandbox(), marker = "fixture-service-reference", ref = join(s.home, `sample ${marker}`);
   const executable = join(s.home, "unused.exe"), spec = join(s.project, "service.json");
   writeFileSync(executable, "fixture", { mode: 0o700 });
