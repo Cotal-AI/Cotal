@@ -23,6 +23,9 @@ export interface SeatPresence {
   readonly agentEndpoint?: PresenceAgentEndpoint;
   /** The seat's read-back store: how many items wait, and its `seq`. */
   readonly sent?: PresenceSent;
+  /** The seat's settings counter (presence `options`, SPEC 6): it moves on every change `options`
+   *  would show, and means something only with `runtime.id`. */
+  readonly options?: { readonly seq: number };
 }
 
 /** One call's answer: the command's output and the process that took the call. The host validates

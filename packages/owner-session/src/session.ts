@@ -1,5 +1,5 @@
 /**
- * One owner session over one seat, at agent cluster revision 8: one observable state a UI subscribes
+ * One owner session over one seat, at agent cluster revision 10: one observable state a UI subscribes
  * to, and typed methods for what the owner does. The session holds the frames of its transport's one
  * seat and refuses, and counts, any other seat's. The session reads what the seat serves from its
  * presence and never asks which harness it is. A control the seat does not serve is refused with a
@@ -7,18 +7,24 @@
  * `command` whose effect is `executed` or `unknown`, or whose reply names no usable id, is kept in
  * `sent` as `lost` and never sent again by the session. Every method reports a refusal by rejecting,
  * never by throwing before its Promise exists. Where the seat serves
- * `sent`, the session reads the seat's read-back list whenever presence shows it changed.
+ * `sent`, the session reads the seat's read-back list whenever presence shows it changed, and where
+ * it serves `options`, its settings the same way. `steer` hands the owner's words to the run the
+ * transcript shows as running, under a key the session keeps, so asking again with the item's key
+ * learns what became of a steer whose answer was lost and never hands the words over twice.
  */
 import {
-  AGENT_CMD_COMMAND, AGENT_CMD_COMMAND_CANCEL, AGENT_CMD_COMMAND_STATE, AGENT_CMD_COMMANDS, AGENT_CMD_INTERRUPT, AGENT_CMD_PROMPT,
-  AGENT_CMD_PROMPT_ANSWER, AGENT_CMD_PROMPTS, AGENT_CMD_SENT, AGENT_CMD_SENT_ITEM, AGENT_CMD_SET_MODEL, AGENT_CMD_TURN, AGENT_CMD_USAGE, AGENT_PROMPT_STATE_DETAIL,
+  AGENT_CMD_COMMAND, AGENT_CMD_COMMAND_CANCEL, AGENT_CMD_COMMAND_STATE, AGENT_CMD_COMMANDS, AGENT_CMD_INTERRUPT, AGENT_CMD_OPTIONS, AGENT_CMD_PROMPT,
+  AGENT_CMD_PROMPT_ANSWER, AGENT_CMD_PROMPTS, AGENT_CMD_SENT, AGENT_CMD_SENT_ITEM, AGENT_CMD_SET_MODEL, AGENT_CMD_SET_OPTION, AGENT_CMD_STEER, AGENT_CMD_TURN, AGENT_CMD_USAGE,
+  AGENT_PROMPT_STATE_DETAIL,
   type AgentPrompt, type CommandInput, type CommandState, type CommandsOutput, type InterruptOutput, type PresenceAgentEndpoint,
   type PromptState, type PromptsOutput, type SentItemOutput, type SentOutput, type SetModelInput, type SetModelOutput, type TurnImage, type UsageOutput,
 } from "@cotal-ai/core/agent-contract";
 import { FrameLog, joinHistory, type FrameGap, type SessionFrame } from "./frames.js";
+import { OptionList, type OptionsOutput, type SessionOption, type SetOptionOutput, type UnlistedWrite } from "./options.js";
 import { PromptList, promptRefusal } from "./prompts.js";
 import { SentTracker, type SentItem, type SentKind } from "./sent.js";
 import { SentList, type SentDetail, type SentRow } from "./sent-list.js";
+import { STEER_STATE_DETAIL, steerKey, steerState, type SteerRun } from "./steer.js";
 import { CallRefused, type ProcessPin, type SeatPresence, type SessionTransport } from "./transport.js";
 
 /** What the seat serves now, from its presence. All false while it serves no `agent` endpoint. */
@@ -58,6 +64,13 @@ export interface SessionState {
   readonly readBack: readonly SentRow[];
   /** Why the read-back list may be out of date. Never shown as an empty list. */
   readonly readBackStale?: string;
+  /** The seat's settings, read from `options` whenever presence shows they changed and taken from
+   *  each `set-option` reply. Empty while the seat serves no `options` or its harness reads none. */
+  readonly options: readonly SessionOption[];
+  /** Writes the agent handed over for settings the list does not carry, or carries with a type that does not fit the value. */
+  readonly optionsUnlisted: readonly UnlistedWrite[];
+  /** Why the settings may be out of date. Never shown as an empty list. */
+  readonly optionsStale?: string;
   readonly commands?: CommandsOutput;
   readonly usage?: UsageOutput;
 }
@@ -86,6 +99,8 @@ export class OwnerSession {
   private readonly promptList = new PromptList();
   private readonly tracker = new SentTracker();
   private readonly sentList = new SentList();
+  private readonly optionList = new OptionList();
+  private readingOptions = false;
   private readingSent = false;
   private readonly pins = new Map<string, ProcessPin>();
   private readonly listeners = new Set<(s: SessionState) => void>();
@@ -98,7 +113,7 @@ export class OwnerSession {
   constructor(private readonly transport: SessionTransport, private readonly now: () => number) {
     this.log = new FrameLog(transport.seat);
     this.current = this.build();
-    this.stops = [transport.watchPresence(() => { void this.refreshPrompts(); void this.refreshSent(); }), transport.frames((f) => { const before = this.log.refused; if (this.log.add(f) || this.log.refused !== before) this.changed(); })];
+    this.stops = [transport.watchPresence(() => { void this.refreshPrompts(); void this.refreshSent(); void this.refreshOptions(); }), transport.frames((f) => { const before = this.log.refused; if (this.log.add(f) || this.log.refused !== before) this.changed(); })];
   }
 
   state(): SessionState {
@@ -172,6 +187,77 @@ export class OwnerSession {
     const detail = this.sentList.detail(id, out);
     if (!detail.agrees) void this.refreshSent();
     return detail;
+  }
+
+  /** Read the seat's settings when presence shows they changed (SPEC 13.22). A failed or refused
+   *  read keeps the settings on hand and leaves them stale. */
+  async refreshOptions(again = true): Promise<void> {
+    const p = this.transport.presence();
+    const serves = servesOf(p).options;
+    this.optionList.presence(serves && p?.options && p.runtime ? { runtime: p.runtime.id, seq: p.options.seq } : undefined);
+    const pin = pinOf(p);
+    if (!serves || !this.optionList.dirty || this.readingOptions || !pin) return this.changed();
+    this.readingOptions = true;
+    const asked = p?.options?.seq;
+    try {
+      this.optionList.take(await this.call<OptionsOutput>(AGENT_CMD_OPTIONS, {}, pin));
+    } catch (e) {
+      this.optionList.failed((e as Error).message);
+    } finally {
+      this.readingOptions = false;
+    }
+    this.changed();
+    if (again && this.transport.presence()?.options?.seq !== asked) void this.refreshOptions(false);
+  }
+
+  /** Read the seat's settings now, whatever presence shows, and resolve with them. */
+  async options(): Promise<readonly SessionOption[]> {
+    const pin = this.need("options", "its settings");
+    const why = this.optionList.take(await this.call<OptionsOutput>(AGENT_CMD_OPTIONS, {}, pin));
+    this.changed();
+    if (why) throw new Error(why);
+    return this.optionList.options();
+  }
+
+  /** Change one setting, and resolve with the settings after the write. A refusal rejects as the
+   *  seat sent it: `not-executed` changed nothing, and `unknown` may change the setting later, which
+   *  the read after the next counter move shows as `unsettled`. */
+  async setOption(id: string, value: string | boolean): Promise<readonly SessionOption[]> {
+    const pin = this.need("setOption", "changes to its settings");
+    const out = await this.call<SetOptionOutput>(AGENT_CMD_SET_OPTION, { id, value }, pin);
+    const why = this.optionList.take(out);
+    this.changed();
+    if (why) throw new Error(`the setting was written, but the settings in the reply were refused: ${why}`);
+    return this.optionList.options();
+  }
+
+  /** Hand the owner's words to the turn the seat is running, for `run` as the transcript shows it
+   *  (SPEC 13.22). It never starts or queues a turn. Resolves with the steer's item, `started` once
+   *  the harness enqueued the words into that turn.
+   *
+   *  `key` is made here for a new steer. Pass an earlier steer item's `steer.key`, with its text and
+   *  run, to ask what became of it: the agent hands nothing over again and answers what it answered
+   *  first. A refusal that carries the steer's own state records that state on the item and rejects.
+   *  One the seat may have taken with no state given stays in `sent` as `lost`, under its key. */
+  async steer(text: string, run: SteerRun, key: string = steerKey()): Promise<SentItem> {
+    const pin = this.need("steer", "steering its turn");
+    const steer = { key, run: { threadId: run.threadId, runId: run.runId } };
+    let data: unknown;
+    try {
+      data = await this.call<unknown>(AGENT_CMD_STEER, { text, run: steer.run, key }, pin);
+    } catch (e) {
+      const refused = e instanceof CallRefused ? e : undefined;
+      const own = steerState(refused?.details?.find((d) => d.kind === STEER_STATE_DETAIL));
+      if (own) this.steered(own.id, text, own.state, steer, pin);
+      else if ((refused?.outcome ?? "unknown") !== "not-executed" && !this.tracker.byKey(key)) this.unconfirmedSteer(text, steer, e as Error);
+      throw e;
+    }
+    const id = typeof data === "object" && data !== null && typeof (data as { id?: unknown }).id === "string" && (data as { id: string }).id.length > 0 ? (data as { id: string }).id : undefined;
+    if (id === undefined) {
+      if (!this.tracker.byKey(key)) this.unconfirmedSteer(text, steer, new Error("its reply named no item id"));
+      throw new Error("the steer cannot be followed: the agent took it but its reply named no item id");
+    }
+    return this.steered(id, text, { kind: "started" }, steer, pin);
   }
 
   /** Queue the owner's words and images as a turn. Resolves with the item the seat queued. A turn
@@ -259,7 +345,8 @@ export class OwnerSession {
     return {
       ...(presence ? { presence } : {}), serves: servesOf(presence), ...(process ? { process } : {}),
       frames: this.log.frames(), gaps: this.log.gaps(), ...(refused ? { framesRefused: refused } : {}), prompts: this.promptList.open(), ...(stale ? { promptsStale: stale } : {}),
-      sent: this.tracker.list(), readBack: this.sentList.rows(), ...(this.sentList.stale ? { readBackStale: this.sentList.stale } : {}), ...this.extra,
+      sent: this.tracker.list(), readBack: this.sentList.rows(), ...(this.sentList.stale ? { readBackStale: this.sentList.stale } : {}),
+      options: this.optionList.options(), optionsUnlisted: this.optionList.unlisted(), ...(this.optionList.stale ? { optionsStale: this.optionList.stale } : {}), ...this.extra,
     };
   }
 
@@ -312,6 +399,18 @@ export class OwnerSession {
     this.changed();
   }
 
+  private unconfirmedSteer(text: string, steer: NonNullable<SentItem["steer"]>, e: Error): void {
+    this.tracker.unconfirmed("steer", text, this.now(), `the words may have reached the turn; ask again with the same key to learn what became of them: ${e.message}`, steer);
+    this.changed();
+  }
+
+  private steered(id: string, text: string, state: CommandState, steer: NonNullable<SentItem["steer"]>, pin: ProcessPin): SentItem {
+    this.pins.set(id, pin);
+    const item = this.tracker.steered(id, text, this.now(), state, steer);
+    this.changed();
+    return item;
+  }
+
   /** Read or cancel a sent item at the process that queued it. No process answering, for an item
    *  never seen to end, makes it `lost`; a cancel the seat already took reads its state. */
   private async readItem(id: string, command: string): Promise<SentItem | undefined> {
@@ -337,5 +436,6 @@ export function openSession(transport: SessionTransport, opts: { now?: () => num
   void session.loadHistory();
   void session.refreshPrompts();
   void session.refreshSent();
+  void session.refreshOptions();
   return session;
 }
