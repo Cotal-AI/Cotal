@@ -1444,6 +1444,28 @@ export const scenarios = [
       }
     },
   })),
+  // A space removed on this computer leaves the main list. The quiet line opens it with Add.
+  { name: "removed-spaces-other", state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, catalogSpaces: [
+    { space: "acme-team", label: "Acme team", mode: "user", idp: "https://cloud.cotal.ai/api/auth", catalogId: "sp_acme", kind: "team", role: "owner" },
+    { space: "personal-space", label: "Personal space", mode: "user", idp: "https://cloud.cotal.ai/api/auth", catalogId: "sp_personal", kind: "personal", role: "owner" },
+  ], account: { mode: "account", hostSupport: "supported", spaces: [
+    { space: "acme-team", desired: true, observed: "connected" },
+    { space: "personal-space", desired: false, observed: "removed on this computer" },
+  ] } }, expect: async page => {
+    const main = page.locator('[data-testid="connected-space-row"]');
+    assert.deepEqual(await main.locator("strong").allTextContents(), ["Acme team"]);
+    assert.equal(await main.locator("button").textContent(), "Remove");
+    assert.equal(await page.locator("#spaces-heading").textContent(), "Spaces using this computer (1)");
+    const other = page.locator("#other-spaces");
+    assert.equal(await other.isVisible(), true);
+    assert.equal((await other.locator("summary").textContent())?.trim(), "Other spaces in your account (1)");
+    assert.equal(await page.locator('[data-testid="other-space-row"]').isVisible(), false);
+    await other.locator("summary").click();
+    const removed = page.locator('[data-testid="other-space-row"]');
+    assert.equal(await removed.locator("strong").textContent(), "Personal space");
+    assert.equal(await removed.locator("button").textContent(), "Add");
+    assert.deepEqual(await main.locator("strong").allTextContents(), ["Acme team"]);
+  } },
   ...[["offline", "Offline", "No internet connection"], ["unreachable", "Can't connect", "Can't reach your space"]].map(([observed, word, title]) => ({
     name: `account-network-${observed}`,
     state: { installed: true, signedIn: true, account: { mode: "account", hostSupport: "supported", spaces: [{ space: "acme-team", desired: true, observed }] } },

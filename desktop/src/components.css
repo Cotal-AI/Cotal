@@ -32,6 +32,12 @@
 #add-space-panel:empty { display: none; }
 #connected-space { display: none; }
 #dashboard-spaces-note { margin: 0; padding: 8px 12px; }
+#other-spaces { margin: 0; }
+#other-spaces summary { min-height: 44px; padding: 8px 12px; color: var(--dim); cursor: pointer; }
+#other-spaces-list { list-style: none; margin: 0; padding: 0; }
+#other-spaces-list li { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 6px 12px; }
+#other-spaces-list li > span { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
+#other-spaces-list li > button { margin-left: auto; }
 /* The space card keeps its distance from the action row, also when its heading is hidden. */
 #connected-actions + section .row-group { margin-top: 12px; }
 #connected-actions + section:has(#spaces-heading:not([hidden])) .row-group { margin-top: 0; }
