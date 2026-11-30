@@ -1,16 +1,16 @@
-// Time out or pause just the second enumeration. Both connections and other requests stay live.
+// Time out or pause just the second matching registry read. Other requests stay live.
 import { appendFileSync, existsSync } from "node:fs";
 import { setTimeout as wait } from "node:timers/promises";
 import { NatsConnectionImpl } from "@nats-io/transport-node";
 
-const { SMOKE_FREEZE_TRACE: trace, SMOKE_FREEZE_SUBJECT: subject, SMOKE_FREEZE_FILTER: filter, SMOKE_FREEZE_RELEASE: release } = process.env;
+const { SMOKE_FREEZE_TRACE: trace, SMOKE_FREEZE_SUBJECT: subject, SMOKE_FREEZE_FILTER: filter, SMOKE_FREEZE_FIELD: field = "subjects_filter", SMOKE_FREEZE_RELEASE: release } = process.env;
 if (!trace || !subject || !filter) throw new Error("the registry fault requires an exact fixture read and trace");
 const request = NatsConnectionImpl.prototype.request;
-let enumerations = 0;
+let reads = 0;
 NatsConnectionImpl.prototype.request = function (target, data, ...args) {
-  if (target !== subject || !data || JSON.parse(new TextDecoder().decode(data)).subjects_filter !== filter)
+  if (target !== subject || !data || JSON.parse(new TextDecoder().decode(data))[field] !== filter)
     return request.call(this, target, data, ...args);
-  if (++enumerations !== 2) {
+  if (++reads !== 2) {
     appendFileSync(trace, "forwarded\n");
     return request.call(this, target, data, ...args);
   }
