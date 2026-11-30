@@ -58,13 +58,13 @@ function sandbox(projectName = "project") {
   const env = { ...HOST_ENV, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), COTAL_HOME: join(home, ".cotal"), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1", COTAL_TELEMETRY_URL: url, SHELL: "/bin/zsh", TERM_PROGRAM: "smoke-term" };
   const settingsPath = join(home, ".cotal", "telemetry.json");
   // Asynchronous, so the intake in this process keeps answering while the child runs.
-  const run = async (args: string[], extra: Record<string, string | undefined> = {}) => {
+  const run = async (args: string[], extra: Record<string, string | undefined> = {}, entry = [BIN]) => {
     const before = received.length;
     const started = Date.now();
     const options = { cwd: project, env: { ...env, ...extra } };
     // This suite owns no stack. It inspects shutdown diagnostics but must never run a shutdown.
     assertSmokeSandboxDown(undefined, args, options);
-    const child = spawn(process.execPath, [BIN, ...args], { ...options, stdio: ["ignore", "pipe", "pipe"], timeout: 120_000 });
+    const child = spawn(process.execPath, [...entry, ...args], { ...options, stdio: ["ignore", "pipe", "pipe"], timeout: 120_000 });
     let stdout = "", stderr = "";
     child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
     child.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
@@ -424,6 +424,19 @@ for (const level of ["regular", "minimal"]) {
     commands.length === 1 && event?.command === "update" && event.exitCode === 1 && event.outcome === "error" &&
     event.errorCode === "OPERATION_FAILED" && event.errorMessage === "could not reconcile built-in connectors and extensions" &&
     event.errorStack === null && !JSON.stringify(r.sent).includes(marker), shown(r));
+}
+
+for (const level of ["regular", "minimal"] as const) {
+  const s = sandbox();
+  const fixture = ["--import", import.meta.resolve("tsx"), join(import.meta.dirname, "update-pass-telemetry.fixture.ts")];
+  const r = await s.run([], { COTAL_TELEMETRY: level, APPDATA: s.home, LOCALAPPDATA: s.home }, fixture);
+  const events = r.sent.filter(body => body.event === "command"), [event] = events;
+  check(`a refused update pass sends no lock details at ${level}`,
+    r.status === 1 && r.stderr.includes("could not reserve the extension update pass:") &&
+    events.length === 1 && event?.command === "update" && event.exitCode === 1 && event.outcome === "error" &&
+    !JSON.stringify(event).includes(s.home) && !JSON.stringify(event).includes(".extensions.lock") &&
+    (level === "minimal" ? sameKeys(event, MINIMAL) : event.errorCode === "OPERATION_FAILED" &&
+      event.errorMessage === "the extension update pass could not be reserved" && event.errorStack === null), shown(r));
 }
 
 for (const [invalidVersion, level] of [[true, "regular"], [false, "regular"], [false, "minimal"]] as const) {
