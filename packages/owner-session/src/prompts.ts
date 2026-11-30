@@ -101,6 +101,15 @@ export interface PromptCursor {
   readonly seq: number;
 }
 
+/** At most this many runtimes keep their highest `seq` in a reader's list, oldest dropped first. A
+ *  runtime that has gone does not come back, so only the recent ones fence a late reply. */
+export const RUNTIMES_KEPT_MAX = 8;
+
+/** Keep the last {@link RUNTIMES_KEPT_MAX} runtimes of a `highest` map, by insertion. */
+export function boundRuntimes(highest: Map<string, number>): void {
+  while (highest.size > RUNTIMES_KEPT_MAX) highest.delete(highest.keys().next().value!);
+}
+
 /**
  * The prompt list of one seat, kept by the reader rule of SPEC 13.22. It is dirty while the cursor
  * presence shows differs from the one the last successful `prompts` reply carried. A failed read
@@ -153,8 +162,13 @@ export class PromptList {
       return false;
     }
     this.highest.set(reply.runtime.id, reply.seq);
+    boundRuntimes(this.highest);
     this.read = { runtime: reply.runtime.id, seq: reply.seq };
     this.failedRead = undefined;
+    // States are kept for the prompts this list names. A prompt the list does not name has left the
+    // seat's lists, and its state is not needed to rank a later snapshot of it.
+    const named = new Set([...reply.open, ...reply.closed].map((s) => s.id));
+    for (const id of [...this.states.keys()]) if (!named.has(id)) this.states.delete(id);
     for (const s of [...reply.open, ...reply.closed]) this.states.set(s.id, laterState(this.states.get(s.id), s.state));
     this.list = reply;
     return true;

@@ -5,7 +5,7 @@
  * taken for its runtime is dropped, two different lists under one `seq` are refused, and a failed
  * read leaves the list stale, never empty.
  */
-import type { PromptCursor } from "./prompts.js";
+import { boundRuntimes, type PromptCursor } from "./prompts.js";
 
 /** One choice of a select setting. */
 export interface OptionChoice {
@@ -103,6 +103,7 @@ export class OptionList {
     if (top !== undefined && reply.seq < top) return refuse(`the agent answered seq ${reply.seq}, below ${top} already taken`);
     if (top !== undefined && reply.seq === top && this.list && !same(this.list, next)) return refuse(`the agent answered two different settings lists at seq ${top}`);
     this.highest.set(reply.runtime.id, reply.seq);
+    boundRuntimes(this.highest);
     // A `set-option` reply may carry a seq presence has not shown yet: it is the newer read.
     if (!this.read || this.read.runtime !== reply.runtime.id || reply.seq >= this.read.seq) this.read = { runtime: reply.runtime.id, seq: reply.seq };
     this.failedRead = undefined;
