@@ -129,6 +129,29 @@ async function codexSkillCatalog(opts: CommandListOpts): Promise<CommandCatalog>
   }
 }
 
+/** Refuse a launch this connector cannot honour, before anything is written. */
+function refuseUnsupported(opts: LaunchOpts): void {
+  if (opts.continueSession) throw new Error("codex connector does not support exact-session continuation");
+  // Resuming isn't wired: a thread brought up with `thread/resume` does not carry the cotal_*
+  // MCP surface. Verified against codex-cli 0.145.0 — the resume succeeds and the turn runs,
+  // but the model answers "mesh_ping tool unavailable" — so a resumed agent would come up mute
+  // on the mesh (silent degradation). Throw until a resumed thread gets its configured MCP
+  // servers. (`codex exec resume` is a same-thread HIJACK and is never an option.)
+  if (opts.resume)
+    throw new Error(
+      "codex connector: resuming an existing session (resume) is not supported — a resumed codex " +
+        "thread comes up without the cotal_* MCP tools, so the agent would be mute on the mesh",
+    );
+  // Tool-sharing isn't wired: rendering operator MCP servers into the per-agent codex config
+  // means resolving `${VAR}` secret refs into a child config surface; that expansion story is a
+  // separate feature. Throw rather than silently ignore (no fallbacks).
+  if (opts.mcpServers && Object.keys(opts.mcpServers).length > 0)
+    throw new Error("codex connector: tool-sharing (connectors.codex.mcpServers) is not implemented");
+  // A launch named a set its own start values lie outside: refused, not narrowed by a guess.
+  const outsideSet = launchRefusal(opts.fixedOptions, launchedWidening(opts.launchOptions, opts.askPermissions === true));
+  if (outsideSet) throw new Error(outsideSet);
+}
+
 export const codexConnector: Connector = {
   kind: "connector",
   name: "codex",
@@ -177,25 +200,7 @@ export const codexConnector: Connector = {
 
   supportsLaunchValidation: true,
   buildLaunch(opts: LaunchOpts): LaunchSpec {
-    if (opts.continueSession) throw new Error("codex connector does not support exact-session continuation");
-    // Resuming isn't wired: a thread brought up with `thread/resume` does not carry the cotal_*
-    // MCP surface. Verified against codex-cli 0.145.0 — the resume succeeds and the turn runs,
-    // but the model answers "mesh_ping tool unavailable" — so a resumed agent would come up mute
-    // on the mesh (silent degradation). Throw until a resumed thread gets its configured MCP
-    // servers. (`codex exec resume` is a same-thread HIJACK and is never an option.)
-    if (opts.resume)
-      throw new Error(
-        "codex connector: resuming an existing session (resume) is not supported — a resumed codex " +
-          "thread comes up without the cotal_* MCP tools, so the agent would be mute on the mesh",
-      );
-    // Tool-sharing isn't wired: rendering operator MCP servers into the per-agent codex config
-    // means resolving `${VAR}` secret refs into a child config surface; that expansion story is a
-    // separate feature. Throw rather than silently ignore (no fallbacks).
-    if (opts.mcpServers && Object.keys(opts.mcpServers).length > 0)
-      throw new Error("codex connector: tool-sharing (connectors.codex.mcpServers) is not implemented");
-    // A launch named a set its own start values lie outside: refused, not narrowed by a guess.
-    const outsideSet = launchRefusal(opts.fixedOptions, launchedWidening(opts.launchOptions, opts.askPermissions === true));
-    if (outsideSet) throw new Error(outsideSet);
+    refuseUnsupported(opts);
 
     // The launch's artifact list (core launch-artifacts): the launcher removes every entry once the
     // child has exited.

@@ -51,14 +51,16 @@ check("an empty map and no map both lock every setting",
 check("a seat under a role's model policy is locked whatever its map allows", /modelPolicy\.reviewer/.test(widenRefusal(FIXED, "sandbox", "read-only", { policed: "reviewer" }) ?? ""));
 
 // --- The launch path: material only, and a start value outside the set refused.
-const userAuth = { owner: "o", actor: "a", sentinelCredsPath: "/tmp/sc", bearerCmd: ["cmd"] };
+const sentinel = join(mkdtempSync(join(tmpdir(), "codex-fixed-sc-")), "sentinel.creds");
+writeFileSync(sentinel, "sentinel", { mode: 0o600 });
+const userAuth = { owner: "o", actor: "a", sentinelCredsPath: sentinel, bearerCmd: ["cmd"] };
 const build = (opts: Partial<LaunchOpts>) => codexConnector.buildLaunch({ space: "s", name: "n", events: false, userAuth, ...opts });
 check("the Codex connector enforces approval-policy and sandbox", isDeepStrictEqual(codexConnector.fixedOptions, ["approval-policy", "sandbox"]));
 const asking = build({ askPermissions: true, fixedOptions: FIXED });
 const materialPath = asking.env?.[LAUNCH_MATERIAL_ENV] as string;
 check("the map rides the launch material file", isDeepStrictEqual(readLaunchMaterial(materialPath).fixedOptions, FIXED), readLaunchMaterial(materialPath));
 check("and nowhere in the seat's environment", !Object.entries(asking.env ?? {}).some(([k, v]) => k !== LAUNCH_MATERIAL_ENV && /approval-policy|on-request/.test(`${k}=${v}`)), asking.env);
-const config = configFromEnv({ ...asking.env, COTAL_SPACE: "s", COTAL_NAME: "n" });
+const config = configFromEnv({ ...asking.env, COTAL_SPACE: "s", COTAL_NAME: "n", COTAL_LIFECYCLE_UID: "l".repeat(30) });
 check("the session reads it from the material", isDeepStrictEqual(config.fixedOptions, FIXED), config.fixedOptions);
 check("a launch with an empty map writes none, and its session reads none",
   readLaunchMaterial(build({ fixedOptions: {} }).env?.[LAUNCH_MATERIAL_ENV] as string).fixedOptions === undefined);
