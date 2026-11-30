@@ -18,9 +18,11 @@
  * Run: pnpm smoke:doctor-auth
  */
 import { strict as nodeAssert } from "node:assert";
+import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   createSpaceAuth,
   idFromCreds,
@@ -33,7 +35,7 @@ import {
   revokeAccountUser,
 } from "@cotal-ai/core";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
-import { agentCredsDir, authDir, isCommandFailure, readRenewalRecord, recordMesh, saveSpaceAuth, spaceMaterialDir, type CommandFailure } from "@cotal-ai/workspace";
+import { agentCredsDir, authDir, isCommandFailure, readRenewalRecord, recordMesh, saveSpaceAuth, spaceMaterialDir, userAuthStateDir, type CommandFailure } from "@cotal-ai/workspace";
 import { doctor } from "../src/commands/doctor.js";
 import { credentialExportStore, recordCredentialExport } from "../src/lib/credential-exports.js";
 
@@ -411,6 +413,37 @@ try {
       assert.equal(restored?.state, "healthy", "restoring the mode resolves the diagnostic");
       assert.equal(restored?.repair, null, "a readable private export needs no repair");
       assert.equal(readFileSync(privatePath, "utf8"), creds, "the credential contents are unchanged");
+    }
+
+    if (process.getuid && process.getuid() !== 0) {
+      const state = userAuthStateDir(root, SPACE);
+      const pin = join(state, "idp.json");
+      const marker = '{"fixture":"private-mode-marker"}';
+      const delivery = join(material, "delivery.creds");
+      const previousDelivery = readFileSync(delivery);
+      mkdirSync(state, { mode: 0o700 });
+      writeFileSync(pin, marker, { mode: 0o600 });
+      chmodSync(state, 0o600);
+      try {
+        const bin = fileURLToPath(new URL("../../../bin/cotal.ts", import.meta.url));
+        for (const flags of [[], ["--fix"]]) {
+          const run = spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), bin, "doctor", "auth", "--space", SPACE, "--json", ...flags], {
+            cwd: root, encoding: "utf8", timeout: 20_000,
+            env: { ...process.env, DO_NOT_TRACK: "1", COTAL_NO_UPDATE_CHECK: "1" },
+          });
+          assert.ok(run.status !== null && !run.error, "the real CLI exits on its own");
+          const result = JSON.parse(run.stdout) as { outcome: string; target?: unknown; error?: { code: string; remedy?: string } };
+          assert.equal(result.error?.code, "PERMISSION_DENIED", "doctor identifies the unavailable user-auth directory");
+          assert.equal(run.status, 2, "the inaccessible state refuses");
+          assert.equal(result.outcome, "refused", "no static mode or repair was inferred");
+          assert.deepEqual(result.target, { root, space: SPACE, path: state });
+          assert.ok(result.error?.remedy?.includes("chmod u+rx") && result.error.remedy.includes(state));
+          assert.ok(!(run.stdout + run.stderr).includes("private-mode-marker"), "the provider pin is not printed");
+        }
+      } finally { chmodSync(state, 0o700); }
+      assert.equal(readFileSync(pin, "utf8"), marker, "the provider pin stays unchanged");
+      assert.deepEqual(readFileSync(delivery), previousDelivery, "neither command changes daemon credentials");
+      renameSync(state, `${state}.checked`);
     }
 
     // #7542: if a root is registered as open even while leftover .cotal/auth files exist on disk,
