@@ -44,6 +44,12 @@ const ANNOTATIONS = {
       "Reads this session's MeshAgent directly. `lastDrainedAt` is omitted until a non-empty inbox drain has successfully committed.",
   },
   cotal_roster: { effect: "read-only", availability: "always" },
+  cotal_overview: {
+    effect: "read-only",
+    availability: "always with an active connection, or for presence only on a gateway with a host viewer",
+    notes:
+      "Shows up to five agents and up to three one-line previews, without internal IDs. For a gateway call, pass this conversation's `connection_id` to include inbox counts. A [gateway host](embedding-remote-clients.mdx#host-contract) with a viewer can answer without a connection and returns presence and activity only.",
+  },
   cotal_docs: {
     effect: "read-only",
     availability: "always",
@@ -227,7 +233,7 @@ lines.push(
   "",
   "| Tools | `readOnlyHint` | `destructiveHint` |",
   "|---|---|---|",
-  "| `cotal_orientation`, `cotal_connection_status`, `cotal_roster`, `cotal_docs`, `cotal_channel_info`, `cotal_channels`, `cotal_personas` | `true` | `false` |",
+  "| `cotal_orientation`, `cotal_connection_status`, `cotal_roster`, `cotal_overview`, `cotal_docs`, `cotal_channel_info`, `cotal_channels`, `cotal_personas` | `true` | `false` |",
   "| `cotal_connect`, `cotal_join`, `cotal_reconnect` | `false` | `false` |",
   "| `cotal_disconnect`, `cotal_wait`, `cotal_inbox`, `cotal_send`, `cotal_dm`, `cotal_anycast`, `cotal_status`, `cotal_channel_mode`, `cotal_leave`, `cotal_spawn`, `cotal_persona`, `cotal_despawn`, `cotal_run`, `cotal_turn_participate`, `cotal_yield` | `false` | `true` |",
   "",

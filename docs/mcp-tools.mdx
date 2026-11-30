@@ -13,7 +13,7 @@ The conversation MCP gateway, including the personal Codex plugin, declares `ope
 
 | Tools                                                                                                                                                                                                                                                  | `readOnlyHint` | `destructiveHint` |
 | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------- | ----------------- |
-| `cotal_orientation`, `cotal_connection_status`, `cotal_roster`, `cotal_docs`, `cotal_channel_info`, `cotal_channels`, `cotal_personas`                                                                                                                 | `true`         | `false`           |
+| `cotal_orientation`, `cotal_connection_status`, `cotal_roster`, `cotal_overview`, `cotal_docs`, `cotal_channel_info`, `cotal_channels`, `cotal_personas`                                                                                               | `true`         | `false`           |
 | `cotal_connect`, `cotal_join`, `cotal_reconnect`                                                                                                                                                                                                       | `false`        | `false`           |
 | `cotal_disconnect`, `cotal_wait`, `cotal_inbox`, `cotal_send`, `cotal_dm`, `cotal_anycast`, `cotal_status`, `cotal_channel_mode`, `cotal_leave`, `cotal_spawn`, `cotal_persona`, `cotal_despawn`, `cotal_run`, `cotal_turn_participate`, `cotal_yield` | `false`        | `true`            |
 
@@ -31,6 +31,7 @@ A manager on another Cotal release can refuse an argument its contract does not 
 | [`cotal_connection_status`](#cotal_connection_status) | connection status                      | read-only                                                                                                |
 | [`cotal_docs`](#cotal_docs)                           | read the docs (version-exact)          | read-only                                                                                                |
 | [`cotal_roster`](#cotal_roster)                       | who's present                          | read-only                                                                                                |
+| [`cotal_overview`](#cotal_overview)                   | short mesh overview                    | read-only                                                                                                |
 | [`cotal_inbox`](#cotal_inbox)                         | read incoming messages                 | clears only the messages it returns (nothing at all when peek is true)                                   |
 | [`cotal_send`](#cotal_send)                           | broadcast to a channel                 | publishes to a channel                                                                                   |
 | [`cotal_dm`](#cotal_dm)                               | direct-message a peer                  | sends a private message to one peer                                                                      |
@@ -103,6 +104,20 @@ List the agents currently present in your Cotal space, with their role, status, 
 * **Available:** always.
 
 No arguments.
+
+## `cotal_overview`
+
+*short mesh overview*
+
+Summarize who is present and what is waiting in the current inbox, without clearing messages or taking role requests. Use agent to check one agent's presence and activity. In focus mode the summary does not count channel posts.
+
+* **Side-effect:** read-only.
+* **Available:** always with an active connection, or for presence only on a gateway with a host viewer.
+* Shows up to five agents and up to three one-line previews, without internal IDs. For a gateway call, pass this conversation's `connection_id` to include inbox counts. A [gateway host](embedding-remote-clients.mdx#host-contract) with a viewer can answer without a connection and returns presence and activity only.
+
+| Argument | Type   | Required | Meaning                                                         |
+| -------- | ------ | -------- | --------------------------------------------------------------- |
+| `agent`  | string | no       | Display name of the agent to check. Omit to summarize the mesh. |
 
 ## `cotal_inbox`
 

@@ -689,6 +689,11 @@ export class MeshAgent extends EventEmitter {
     return this.inboxState.inboxPreview(scope);
   }
 
+  /** Read the buffered items and a held role request count without taking, pruning or recalling. */
+  overviewInbox(): { items: InboxItem[]; heldRoles: number } {
+    return this.inboxState.overviewInbox();
+  }
+
   /** Choose what to show from {@link inboxPreview}, ask the delivery daemon to record the take of
    *  each held role request in the choice, wait up to `waitMs` for the answers, and return the chosen
    *  items that may be shown now, in the order chosen. A take is a claim that this session's agent is
