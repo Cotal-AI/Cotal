@@ -19,7 +19,7 @@ Read [the sandbox defaults](#sandbox-autonomy) before launching an agent.
 
 ## Prepare Codex [#install]
 
-Install the `codex` binary on the execution host and authenticate it using [OpenAI's authentication guide](https://developers.openai.com/codex/auth/).
+For managed agents, install the `codex` binary on the execution host and authenticate it using [OpenAI's authentication guide](https://developers.openai.com/codex/auth/).
 Use file-based login credentials or `OPENAI_API_KEY`.
 The connector cannot use credentials held only in the OS keyring.
 Its app-server listener requires codex-cli 0.145.0 or later, although a newer release can still need a connector update.
@@ -205,6 +205,11 @@ In Codex's default `auto` mode, Codex asks before calls that send or consume mes
 Read-only tools and `cotal_connect`, `cotal_join`, and `cotal_reconnect` run without a Codex prompt in this mode.
 Connecting to a signed-in space still requires your approval in Cotal.
 See the [MCP tool catalog](mcp-tools.mdx) for the full list of tool annotations.
+
+### ChatGPT desktop app
+
+On macOS and Linux, run `cotal setup` and select Codex to install the Cotal plugin for the ChatGPT desktop app. Setup uses the app's bundled Codex if there is no `codex` on PATH.
+The app and the Codex CLI both read `~/.codex` by default, so one install serves both. Open a new Codex conversation to load the plugin.
 
 ## Check the limits [#limits]
 
