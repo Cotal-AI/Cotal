@@ -486,6 +486,19 @@ jobs:
           deb_format=$(dpkg-deb --fsys-tarfile "$deb" | tar -xO --wildcards '*usr/lib/Cotal/package-format')
           echo "deb marker: $deb_format"
           test "$deb_format" = deb
+      - name: Verify Linux package repository signatures
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD/desktop/scripts:/scripts:ro" debian:12 bash -ec '
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y apt-utils gnupg systemd
+            bash /scripts/check-linux-repository.sh apt /scripts/build-linux-repository.sh
+          '
+          docker run --rm -v "$PWD/desktop/scripts:/scripts:ro" fedora:44 bash -ec '
+            dnf install -y rpm-build rpm-sign createrepo_c gnupg2 systemd
+            bash /scripts/check-linux-repository.sh rpm /scripts/build-linux-repository.sh
+          '
       - name: Verify the cotal command from the Linux deb
         if: runner.os == 'Linux'
         run: |

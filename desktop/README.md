@@ -102,6 +102,14 @@ Replacement and relaunch run together. On macOS, the background service's existi
 
 Linux deb/rpm builds require the matching platform installer because package installation needs administrator rights. There is no automatic rollback. The app does not update a command line installed separately through npm or the shell installer.
 
+### Build Linux package repositories
+
+`desktop/scripts/build-linux-repository.sh` stages existing Cotal `.deb` and `.rpm` files in a new directory. Set `COTAL_LINUX_REPO_SIGNING_FINGERPRINT` to the full fingerprint of the signing key in `GNUPGHOME`. Use `apt-ftparchive`, `dpkg-deb` and GnuPG for Debian packages, and `rpm`, `rpmsign`, `createrepo_c` and GnuPG for RPM packages. Run the script with `bash`, passing the output directory and the package files.
+
+The script writes a signed `stable` apt repository under `apt/` and a signed RPM repository per architecture under `rpm/`. APT verifies `InRelease` and the package index hashes. RPM packages are signed before the metadata is generated, and `repomd.xml.asc` signs the repository metadata. The source packages are unchanged. The script does not upload anything or add a repository to the machine.
+
+Run `bash desktop/scripts/check-linux-repository.sh apt desktop/scripts/build-linux-repository.sh` inside a disposable Debian container. Run the same check with `rpm` inside a disposable Fedora container with `rpm-build` and DNF. Each check builds two versions of a fixture package and makes two short-lived test keys. It upgrades the fixture through the repository with the pinned key and rejects metadata signed with the other key.
+
 ## Develop
 
 Install the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your OS and use Node 24 with the repository's pnpm version.
