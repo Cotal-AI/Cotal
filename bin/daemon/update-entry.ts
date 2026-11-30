@@ -230,6 +230,12 @@ function hasPendingLaunchActivation(entry: string | undefined, version: string):
   catch { return false; }
 }
 
+/** The staging parent reports unchanged launch deferrals when its installed child exits. */
+function parentReportsLaunchDeferral(reason: string, inherited: UpdateAdmission | undefined, owner: number | undefined): boolean {
+  return inherited?.disposition === "deferred" && reason === inherited.reason && isLaunchDeferral(reason)
+    && process.env.COTAL_UPDATE_PARENT === String(process.ppid) && owner === process.ppid;
+}
+
 async function repairUpdateDaemonProgram(): Promise<void> {
   let paths: DaemonPaths | undefined;
   try { paths = daemonPaths(); }
@@ -734,9 +740,7 @@ const composed: Command = { ...command, async run(args) {
   // asked for from here would stop this process with the rest of the service.
   if (admission?.disposition === "deferred") {
     if (recoveryAdmission?.phase === "restoring") return;
-    // The staging parent reports the same launch deferral after the installed child exits.
-    if (inheritedAdmission?.disposition === "deferred" && admission.reason === inheritedAdmission.reason && isLaunchDeferral(admission.reason)
-        && process.env.COTAL_UPDATE_PARENT === String(process.ppid) && recoveryAdmission?.owner?.pid === process.ppid) return;
+    if (parentReportsLaunchDeferral(admission.reason, inheritedAdmission, recoveryAdmission?.owner?.pid)) return;
     if (systemdActivationDeferred()) {
       console.log(`machine daemon: ${admission.reason}. Activation was not attempted.`);
       return;
