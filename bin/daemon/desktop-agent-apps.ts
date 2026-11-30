@@ -370,22 +370,30 @@ async function maintenanceFeed(url: string, opts: { maxBytes: number; timeoutMs:
   } catch { return undefined; }
 }
 
-export async function desktopMaintenanceContext(stateDir: string, signal: AbortSignal, stage?: MaintenanceContext["stage"], verifiedPath?: string) {
+export async function desktopMaintenanceContext(stateDir: string, signal: AbortSignal, opts: {
+  stage?: MaintenanceContext["stage"]; verifiedPath?: string; assertOwner?: () => Promise<void>;
+} = {}) {
   if (!system) return undefined;
-  const path = verifiedPath ?? await accountPath();
+  const path = opts.verifiedPath ?? await accountPath();
   const appFor = (name: string): MaintenanceApp | undefined => {
     const app = declaredApps().find(candidate => candidate.name === name);
     if (!app || !Object.hasOwn(OFFICIAL_CONNECTORS, name) || OFFICIAL_CONNECTORS[name] !== app.pkg) return undefined;
     return { ...app, official: true };
   };
   const ctx: MaintenanceContext = {
-    platform: system, home: userHome(), stateDir, path, signal, ...(stage ? { stage } : {}),
-    run(file, args, opts) {
+    platform: system, home: userHome(), stateDir, path, signal, ...(opts.stage ? { stage: opts.stage } : {}),
+    async run(file, args, execution) {
       if (!isAbsolute(file) || (system === "win32" && !/\.exe$/i.test(file))) throw new Error("An exact native application is required.");
-      return run(file, args, { ...opts, env: { ...process.env, PATH: path }, signal });
+      if (args.length !== 1 || args[0] !== "--version") {
+        if (!opts.assertOwner) throw new Error("A verified owner must admit the update.");
+        await opts.assertOwner();
+      }
+      return run(file, args, { ...execution, env: { ...process.env, PATH: path }, signal });
     },
     fetchText: (url, opts) => maintenanceFeed(url, opts, signal),
     async runMakerInstaller({ name }) {
+      if (!opts.assertOwner) throw new Error("A verified owner must admit the update.");
+      await opts.assertOwner();
       const installer = appFor(name)?.install?.installers[system];
       if (!installer) throw new Error("There is no verified installer for this application.");
       const { code, timedOut } = await runInstaller(installer, path, signal);
@@ -431,7 +439,7 @@ async function installAgentApp(app: Declared, progress: Emit, typed?: TypedAppIn
   const installed = await row(app, path);
   if (typed?.stateDir && name === "claude" && installed.state !== "missing") {
     try {
-      const host = await desktopMaintenanceContext(typed.stateDir, typed.signal, undefined, path);
+      const host = await desktopMaintenanceContext(typed.stateDir, typed.signal, { verifiedPath: path });
       const official = host?.appFor(name);
       if (host && official) await recordInstalled(official, host.ctx);
     } catch { /* Removal stays unavailable. */ }

@@ -29,17 +29,18 @@ export async function retainedAppList(refresh: boolean): Promise<AppResult> {
   return { ...details(reply), management: management as AppManagement, apps: parseApps(reply) };
 }
 
-export async function retainedAppInstall(name: string, onProgress: (line: string) => void): Promise<AppResult> {
+export async function retainedAppChange(op: "install" | "update", name: string, onProgress: (line: string) => void): Promise<AppResult> {
   const unknown = () => new DaemonRefusal("OPERATION_UNKNOWN", unknownAppChange);
   const call = async (request: object) => {
     try { return await invoke<Record<string, unknown>>("agent_app_request", { request }); }
     catch { throw unknown(); }
   };
-  let reply = await call({ op: "install", app: name });
+  const failure = op === "update" ? "The update did not finish" : "The installer did not finish";
+  let reply = await call({ op, app: name });
   if (reply?.kind === "refusal") {
     const reason = (reply.reason as { code?: unknown } | undefined)?.code;
     if (reason === "conflict" || reason === "not-found") throw unknown();
-    const message = reason === "busy" ? "Another change is still running" : reason === "prerequisite-missing" ? "A required application is missing" : "This application cannot be installed here";
+    const message = reason === "busy" ? "Another change is still running" : reason === "prerequisite-missing" ? "A required application is missing" : failure;
     throw new DaemonRefusal("OPERATION_FAILED", message);
   }
   const operationId = reply?.operationId;
@@ -49,7 +50,10 @@ export async function retainedAppInstall(name: string, onProgress: (line: string
     for (const event of reply.events) {
       if (!event || !Number.isSafeInteger(event.seq) || event.seq <= after) continue;
       after = event.seq;
-      if (typeof event.stage === "string" && Object.hasOwn(phases, event.stage)) onProgress(phases[event.stage as keyof typeof phases]);
+      if (typeof event.stage === "string" && Object.hasOwn(phases, event.stage)) {
+        const text = op === "update" && event.stage === "started" ? "Preparing the update." : phases[event.stage as keyof typeof phases];
+        onProgress(text);
+      }
     }
     if (reply.state === "succeeded") {
       try {
@@ -58,7 +62,8 @@ export async function retainedAppInstall(name: string, onProgress: (line: string
         return { ...details(reply.result as Record<string, unknown> ?? {}), app };
       } catch { throw unknown(); }
     }
-    if (reply.state === "failed" || reply.state === "refused") throw new DaemonRefusal("OPERATION_FAILED", "The installer did not finish");
+    if (reply.state === "refused" && op === "update") throw unknown();
+    if (reply.state === "failed" || reply.state === "refused") throw new DaemonRefusal("OPERATION_FAILED", failure);
     if (reply.state !== "running") break;
     await new Promise(resolve => window.setTimeout(resolve, 300));
     reply = await call({ op: "operation", operationId, after });

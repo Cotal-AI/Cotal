@@ -6,14 +6,15 @@ type AgentAppUpdate = { state: "available"; version: string } | { state: "curren
 export interface AgentApp {
   name: string; title: string; maker?: string; state: AgentAppState; version?: string;
   update?: AgentAppUpdate;
+  actions?: readonly string[];
   missing?: string[]; install?: { source: string; needs?: string[] }; signIn?: true;
   /** Set only for a connector that is not Cotal's own: the npm package that declared the installer. */
   package?: string;
 }
 /** What the person started on one row, and how it went. */
 export type Activity =
-  | { kind: "installing" | "signing-in"; line?: string; url?: string }
-  | { kind: "failed"; action: "install" | "sign-in"; message: string; detail?: string };
+  | { kind: "installing" | "signing-in" | "updating"; line?: string; url?: string }
+  | { kind: "failed"; action: "install" | "sign-in" | "update"; message: string; detail?: string };
 
 const ORDER = ["claude", "codex", "opencode", "pi", "jcode", "hermes"];
 const SYSTEM_NAMES: Record<string, string> = { win32: "Windows", darwin: "macOS", linux: "Linux" };
@@ -29,10 +30,12 @@ export function parseApps(result: Record<string, unknown>): AgentApp[] {
   return result.apps.map(raw => {
     const app = raw as AgentApp;
     if (!app || typeof app.name !== "string" || typeof app.title !== "string" || !["signed-in", "installed", "signed-out", "missing"].includes(app.state)) throw new Error("The agent app list is unsupported.");
+    const { actions, ...fields } = app;
+    const row = Array.isArray(actions) && actions.includes("update") ? { ...fields, actions: ["update"] } : fields;
     const update = app.update;
-    if (update?.state === "current") return { ...app, update: { state: "current" } };
-    if (update?.state === "available" && typeof update.version === "string" && /^v?\d{1,6}\.\d{1,6}(?:\.\d{1,6})?(?:-(?:alpha|beta|rc|preview)(?:[.-]?\d{1,6})?)?$/.test(update.version)) return { ...app, update: { state: "available", version: update.version } };
-    return { ...app, update: { state: "unknown" } };
+    if (update?.state === "current") return { ...row, update: { state: "current" } };
+    if (update?.state === "available" && typeof update.version === "string" && /^v?\d{1,6}\.\d{1,6}(?:\.\d{1,6})?(?:-(?:alpha|beta|rc|preview)(?:[.-]?\d{1,6})?)?$/.test(update.version)) return { ...row, update: { state: "available", version: update.version } };
+    return { ...row, update: { state: "unknown" } };
   });
 }
 
@@ -57,11 +60,16 @@ export function appUpdateLabel(app: AgentApp): string | undefined {
 /** What one row says and offers. Pure, so every state is tested without a window. */
 export function rowView(app: AgentApp, activity: Activity | undefined, platform: string): RowView {
   if (activity?.kind === "installing") return { tone: "busy", status: `Installing from ${app.install?.source ?? "its maker"}…`, ...(activity.line ? { line: activity.line } : {}) };
+  if (activity?.kind === "updating") return { tone: "busy", status: "Updating…", ...(activity.line ? { line: activity.line } : {}) };
   if (activity?.kind === "signing-in") return { tone: "busy", status: "Finish signing in in your browser", ...(activity.line ? { line: activity.line } : {}), ...(activity.url ? { action: { kind: "open-page", label: "Open sign-in page" } } : {}) };
   const version = app.version ? ` · version ${app.version}` : "";
   const update = appUpdateLabel(app);
   const noted = (status: string) => update ? `${status} · ${update}` : status;
-  if (activity?.kind === "failed") return { tone: "failed", status: `${activity.action === "install" ? "Couldn’t install" : "Couldn’t sign in"}: ${activity.message}`, action: { kind: activity.action, label: "Try again" }, ...(activity.detail ? { detail: activity.detail } : {}) };
+  if (activity?.kind === "failed") {
+    const verb = { install: "install", "sign-in": "sign in", update: "update" }[activity.action];
+    return { tone: "failed", status: `Couldn’t ${verb}: ${activity.message}`,
+      ...(activity.action !== "update" ? { action: { kind: activity.action, label: "Try again" } } : {}), ...(activity.detail ? { detail: activity.detail } : {}) };
+  }
   if (app.state === "signed-in") return { tone: "ready", status: noted(`Signed in${version}`) };
   if (app.state === "installed") return { tone: "ready", status: noted(`Installed${version}`) };
   if (app.state === "signed-out") return { tone: "warn", status: noted(`Installed${version}, not signed in`), action: { kind: "sign-in", label: "Sign in", primary: true } };

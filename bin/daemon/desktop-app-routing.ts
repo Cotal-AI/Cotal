@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import type { Socket } from "node:net";
 import { CommandFailure, isCommandFailure } from "@cotal-ai/workspace";
-import { agentApps, agentAppRequest, desktopMaintenanceContext, type AgentAppRequest, type AgentAppResult, type AppManagement, type ServiceAppResult, type TypedAppInstall } from "./desktop-agent-apps.js";
-import { probeMaintenance } from "./agent-app-maintenance/index.js";
+import { agentApps, agentAppRequest, desktopMaintenanceContext, type AgentApp, type AgentAppRequest, type AgentAppResult, type AppManagement, type ServiceAppResult, type TypedAppInstall } from "./desktop-agent-apps.js";
+import { probeMaintenance, runMaintenance, type MaintenanceContext, type MaintenanceOutcome } from "./agent-app-maintenance/index.js";
 import { ClosedPeerRefusal, EmptyLifetimeRefusal, openVerified, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, EndpointRefusal, ensureStateDir, MAX_LINE_BYTES } from "./endpoint.js";
 import { installationOwner, installedDaemonIdentity, installedDaemonActivity, nativeDaemonPresence, preflightInstalledDaemon } from "./install.js";
@@ -205,6 +205,32 @@ async function installApp(target: Target, req: Extract<AgentAppRequest, { op: "a
   });
 }
 
+async function updateApp(target: Target, name: string, stage: NonNullable<MaintenanceContext["stage"]>, signal: AbortSignal): Promise<MaintenanceOutcome & { app?: AgentApp }> {
+  return withAppMutation(target.paths, async () => {
+    const selected = await route(target);
+    if (selected.management === "service") {
+      await exchange(selected.socket, { op: "agent-apps" }, target.version, () => {});
+    } else if (selected.management !== "local") return { state: "refused", code: "conflict" };
+    const assertOwner = async () => {
+      signal.throwIfAborted();
+      if (selected.management === "service") return assertGeneration(target, selected.generation);
+      const fresh = await route(target);
+      if (fresh.management === "service") fresh.socket.destroy();
+      if (fresh.management !== "local") throw new AppOwnerRefusal("checking");
+      signal.throwIfAborted();
+    };
+    await assertOwner();
+    const host = await desktopMaintenanceContext(target.paths.state, signal, { stage, assertOwner });
+    const app = host?.appFor(name);
+    if (!host || !app) return { state: "refused", code: "unsupported" };
+    const outcome = await runMaintenance(app, "update", host.ctx);
+    if (outcome.state !== "succeeded") return outcome;
+    const confirmed = await host.observe(name);
+    if (confirmed.state === "missing" || confirmed.version !== outcome.version) return { state: "unknown", code: "failed" };
+    return { ...outcome, app: { ...confirmed, update: { state: "current" } } };
+  });
+}
+
 /** Retained Desktop sessions use the same ownership checks and exclusion as the legacy bridge. */
 export function desktopAgentAppHost(target: Target) {
   return {
@@ -228,6 +254,9 @@ export function desktopAgentAppHost(target: Target) {
           return [name, app && await probeMaintenance(app, host.ctx)] as const;
         }));
       } catch { return []; }
+    },
+    update(app: string, stage: NonNullable<MaintenanceContext["stage"]>, signal: AbortSignal) {
+      return updateApp(target, app, stage, signal);
     },
   };
 }

@@ -1,7 +1,7 @@
 import type { AgentApp, AgentAppResult, AppManagement } from "./desktop-agent-apps.js";
 import { AgentAppOperations, type AgentAppRequester, type OperationSnapshot } from "./agent-app-operations.js";
 import type { AgentAppAction, AgentAppSessionRequest } from "./agent-app-session-request.js";
-import type { MaintenanceProbe } from "./agent-app-maintenance/index.js";
+import type { MaintenanceContext, MaintenanceOutcome, MaintenanceProbe } from "./agent-app-maintenance/index.js";
 
 export interface AgentAppRow extends AgentApp {
   readonly actions: readonly AgentAppAction[];
@@ -24,6 +24,7 @@ interface Host {
   list(refresh?: true): Promise<List>;
   install(app: string, stage: (stage: "downloading" | "verifying") => void, signal: AbortSignal): Promise<Install>;
   maintenance?(names: readonly string[], signal: AbortSignal): Promise<readonly (readonly [string, MaintenanceProbe | undefined])[]>;
+  update?(name: string, stage: NonNullable<MaintenanceContext["stage"]>, signal: AbortSignal): Promise<MaintenanceOutcome & { app?: AgentApp }>;
 }
 
 function refusal(code: ReasonCode, app?: AgentAppRow): AgentAppReply {
@@ -62,11 +63,13 @@ export function createAgentAppRequest(host: Host) {
     if (req.op === "list") {
       const native = caller.kind === "native";
       const names = native && writable ? apps.filter(app => app.state !== "missing" && !app.package && (app.name === "claude" || app.name === "codex")).map(app => app.name) : [];
-      const probes = new Map(await host.maintenance?.(names, signal ?? new AbortController().signal));
+      const probes = new Map(names.length ? await host.maintenance?.(names, signal ?? new AbortController().signal) : undefined);
       return { kind: "list", apps: apps.map(app => {
         const row = publicApp(app, writable, caller);
         const checked = probes.get(app.name);
-        return checked ? { ...row, update: checked.update } : row;
+        if (!checked) return row;
+        const available = host.update && checked.update.state === "available" && checked.actions.includes("update");
+        return { ...row, update: checked.update, ...(available ? { actions: ["update"] as const, nextAction: "update" as const } : {}) };
       }), ...(native ? { management, ...(serviceOwner ? { serviceOwner } : {}), ...(serviceRefresh ? { serviceRefresh } : {}) } : {}) };
     }
     const observed = apps.find(app => app.name === req.app);
@@ -74,6 +77,21 @@ export function createAgentAppRequest(host: Host) {
     const app = publicApp(observed, writable, caller);
     if (!writable || signal?.aborted) return refusal("conflict", app);
     if (req.op === "sign-in" || req.op === "switch") return refusal("local-sign-in-required", app);
+    if (req.op === "update" && caller.kind === "native" && host.update && app.state !== "missing" && !app.package) {
+      const update = host.update;
+      const started = operations.start(caller, app, 16 * 60_000, async work => {
+        if (work.signal.aborted) return { state: "cancelled" };
+        work.event({ stage: "started" });
+        try {
+          const outcome = await update(req.app, stage => work.event({ stage }), work.signal);
+          if (outcome.state !== "succeeded") return { state: outcome.state, reason: { code: outcome.code } };
+          if (!outcome.app) return { state: "unknown" };
+          work.event({ stage: "finished" });
+          return { state: "succeeded", app: publicApp(outcome.app, true, caller) };
+        } catch { return { state: "unknown" }; }
+      });
+      return started ? reply(started) : refusal("busy", app);
+    }
     if (req.op !== "install" || !observed.install || (caller.kind === "manager" && observed.package)) return refusal("unsupported", app);
     if (observed.install.needs?.length) return refusal("prerequisite-missing", app);
     if (!app.actions.includes("install")) return refusal("conflict", app);

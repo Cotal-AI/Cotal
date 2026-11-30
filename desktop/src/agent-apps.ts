@@ -4,7 +4,8 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { DaemonRefusal, requireResult, type Frame } from "./model";
 import { icon } from "./icons";
 import { appManagementMessages, appManagementRefusals, installedMessage, orderedApps, otherCopyMessage, parseApps, refusalDetail, refusalMessage, rowView, serviceOwnerOf, signInUrl, unknownAppChange, type Activity, type AgentApp, type RowView, type ServiceOwner } from "./agent-apps-model";
-import { retainedAppInstall, retainedAppList, type AppResult } from "./agent-app-native";
+import { retainedAppChange, retainedAppList, type AppResult } from "./agent-app-native";
+import { renderMaintenanceActions } from "./agent-app-maintenance";
 import claudeLogo from "../../assets/agents/claude-code.svg";
 import codexLogo from "../../assets/agents/codex.svg";
 import opencodeLogo from "../../assets/agents/opencode.svg";
@@ -74,6 +75,9 @@ export function renderRow(row: HTMLElement, app: AgentApp, view: RowView, act: (
     details.querySelector("pre")!.textContent = view.detail;
   } else details?.remove();
   const holder = row.children[2] as HTMLElement;
+  if (holder.classList.contains("app-maintenance")) {
+    holder.classList.remove("app-maintenance"); delete holder.dataset.confirm; delete holder.dataset.key; holder.style.gridColumn = "";
+  }
   const key = view.action ? `${view.action.kind}:${view.action.label}` : view.tone === "ready" ? "ready" : "";
   if (holder.dataset.key === key) return;
   holder.dataset.key = key;
@@ -130,7 +134,7 @@ export class AgentApps {
   private servicePending = false;
   constructor(private readonly host: AgentAppsHost) {}
 
-  get busy(): boolean { return [...this.activity.values()].some(item => item.kind === "installing" || item.kind === "signing-in"); }
+  get busy(): boolean { return [...this.activity.values()].some(item => item.kind === "installing" || item.kind === "signing-in" || item.kind === "updating"); }
 
   observeRunningAgents(count: number | undefined, now = Date.now()): void {
     if (typeof count !== "number") return;
@@ -176,7 +180,7 @@ export class AgentApps {
     this.apps = orderedApps([...(this.apps ?? []).filter(item => item.name !== app.name), app]);
   }
 
-  private progress(name: string, kind: "installing" | "signing-in"): (line: string) => void {
+  private progress(name: string, kind: "installing" | "signing-in" | "updating"): (line: string) => void {
     return line => {
       const current = this.activity.get(name);
       const url = kind === "signing-in" ? signInUrl(line) : undefined;
@@ -207,7 +211,7 @@ export class AgentApps {
     this.lastIdlePickup = -Infinity;
     this.host.announce(`Installing ${title}.`);
     try {
-      const result = await retainedAppInstall(name, this.progress(name, "installing"));
+      const result = await retainedAppChange("install", name, this.progress(name, "installing"));
       this.activity.delete(name);
       if (result.app) this.replace(result.app);
       if (result.serviceOwner) {
@@ -226,6 +230,25 @@ export class AgentApps {
       if (this.recheckAfterRefusal(name, error)) return;
       this.activity.set(name, { kind: "failed", action: "install", message: refusalMessage(error), ...(refusalDetail(error) ? { detail: refusalDetail(error)! } : {}) });
       this.host.announce(`${title} could not be installed.`);
+    } finally { this.host.changed(); }
+  }
+
+  private async update(name: string): Promise<void> {
+    if (this.busy || this.loading || this.readOnly) return;
+    const app = this.apps?.find(item => item.name === name);
+    if (!app || app.update?.state !== "available" || !app.actions?.includes("update")) return;
+    this.activity.set(name, { kind: "updating" }); this.message = ""; this.host.changed();
+    this.host.announce(`Updating ${app.title}.`);
+    try {
+      const result = await retainedAppChange("update", name, this.progress(name, "updating"));
+      this.activity.delete(name);
+      if (result.app) this.replace(result.app);
+      this.message = `${app.title} was updated.`;
+      this.host.announce(this.message);
+    } catch (error) {
+      if (this.recheckAfterRefusal(name, error)) return;
+      this.activity.set(name, { kind: "failed", action: "update", message: refusalMessage(error) });
+      this.host.announce(`${app.title} could not be updated.`);
     } finally { this.host.changed(); }
   }
 
@@ -274,7 +297,17 @@ export class AgentApps {
       if (list.children[index] !== row) list.insertBefore(row, list.children[index] ?? null);
       const view = rowView(app, this.activity.get(app.name), this.host.platform());
       if (this.readOnly && view.action?.kind !== "open-page") delete view.action;
+      const action = row.querySelector<HTMLElement>(".app-action");
+      const confirm = action?.dataset.confirm;
       renderRow(row, app, view, kind => this.act(app, kind));
+      const holder = row.querySelector<HTMLElement>(".app-action")!;
+      if (!this.readOnly && !view.action && view.tone !== "busy" && app.update?.state === "available" && app.actions?.includes("update")) {
+        if (confirm === "update") holder.dataset.confirm = confirm;
+        renderMaintenanceActions(holder, { ...app, update: app.update, actions: ["update"] }, {
+          disabled: this.busy || !!this.loading, request: (op, name) => { if (op === "update") void this.update(name); },
+        });
+        return;
+      }
       row.querySelectorAll<HTMLButtonElement>(".app-action button:not(.text-button)").forEach(button => { button.disabled = this.busy; });
     });
   }
