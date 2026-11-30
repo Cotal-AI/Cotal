@@ -569,11 +569,52 @@ export const scenarios = [
       ]);
       await page.locator("#repair-apply").click();
       await page.waitForFunction(() => (window.__renderState.repairApplies ?? []).length === 1);
-      await page.waitForFunction(() => document.querySelector("#notice")?.textContent === "This computer is repaired.");
+      await page.waitForFunction(() => document.querySelector("#repair-title")?.textContent === "The agent app connectors were set up again. acme-team was started again.");
+      assert.equal(await page.locator("#repair-steps li").count(), 0, "nothing is left, so no row is listed");
+      assert.deepEqual(await page.locator("#repair-panel button:visible").allTextContents(), ["Done"], "one Done and no Cancel once finished");
       assert.deepEqual(await page.evaluate(() => window.__renderState.repairApplies), [{ op: "repair-apply", digest: "c".repeat(64), consent: [] }], "1 apply, asking for nothing");
       await page.locator("#repair-apply").click();
       await page.waitForFunction(() => document.querySelector("#connection-title")?.textContent === "This computer is connected");
       assert.equal(await page.locator("#sidebar-status-word").textContent(), "Connected");
+    } };
+  })(),
+  (() => {
+    // A reported Repair result: one step fixed, and the old registration in demo still left after
+    // the space said an older copy still answers. The applied list and the new check both name demo.
+    const running = { step: "service-running", outcome: "fix", found: "The background service runs a different version than this app.", change: "Restart the background service with this version." };
+    const stale = { step: "stale-registration", outcome: "fix", consent: "remove-old-registration", space: "demo", found: "An old copy of this computer's agent host is still registered in demo.", change: "Remove the old registration and start the agent host again." };
+    const fine = [
+      { step: "service-owner", outcome: "ok", found: "This copy of Cotal runs the background service." },
+      { step: "agent-apps", outcome: "ok", found: "The background service finds your agent apps." },
+      { step: "connectors", outcome: "ok", found: "The agent app connectors are set up." },
+      { step: "spaces", outcome: "ok", found: "Every space on this computer is running." },
+    ];
+    return { name: "repair-result-left-for-you", state: {
+      installed: true, signedIn: true, connected: true,
+      repairPlan: { digest: "e".repeat(64), steps: [fine[0], running, ...fine.slice(1), stale] },
+      repairApply: { repaired: false, remaining: [stale], steps: [fine[0], { ...running, changed: "The background service was restarted with this version." }, ...fine.slice(1), { ...stale, changed: "An older copy of this computer's agent host still answers in demo, so Repair left it alone." }] },
+    }, act: async page => {
+      await page.locator("#connected-panel:visible").waitFor();
+      await page.evaluate(() => window.__emitTauri("desktop-open-repair", null));
+      await page.locator("#repair-panel:not([hidden])").waitFor();
+      await page.locator("#repair-apply").click();
+      await page.waitForFunction(() => (window.__renderState.repairApplies ?? []).length === 1);
+      await page.waitForFunction(() => document.querySelector("#repair-apply")?.textContent === "Done");
+    }, expect: async page => {
+      const panel = page.locator("#repair-panel");
+      assert.equal(await page.locator("#repair-title").textContent(), "The background service was restarted with this version.", "one line says what was fixed");
+      assert.equal(await page.locator("#notice:visible").count(), 0, "no second boxed sentence");
+      assert.equal(await page.locator("#connection-description:visible").count(), 0, "no subtitle under the title while the result shows");
+      const rows = panel.locator("#repair-steps li");
+      assert.deepEqual(await rows.allTextContents(), ["An old copy of this computer's agent host is still registered in demo.Repair again"], "only the step left for the person, once");
+      assert.equal(await rows.locator("small").count(), 0, "no second grey sentence on a row");
+      assert.deepEqual(await rows.first().locator("button").allTextContents(), ["Repair again"], "the row's one button");
+      assert.deepEqual(await panel.locator("button:visible").allTextContents(), ["Repair again", "Done"], "one Done and no Cancel once finished");
+      const edge = await page.locator(".connection-card").evaluate(el => el.getBoundingClientRect().right);
+      for (const box of await panel.locator("li, li button, #repair-title").evaluateAll(els => els.map(el => el.getBoundingClientRect().right))) assert.ok(box <= edge + 0.5, "nothing past the card's right edge");
+      await rows.first().locator("button").click();
+      await page.waitForFunction(() => (window.__renderState.repairApplies ?? []).length === 2);
+      assert.deepEqual(await page.evaluate(() => window.__renderState.repairApplies[1]), { op: "repair-apply", digest: "e".repeat(64), consent: ["remove-old-registration"] }, "Repair again runs the same approved change again");
     } };
   })(),
   { name: "single-space-manager-details", state: { installed: true, signedIn: true, connected: true, managers: [{ space: "acme-team", state: "refused", restarts: 0, reason: "the space refused remote supervision", next: "run `cotal daemon login --idp https://cloud.cotal.ai/api/auth`, correct the reported cause, then run `cotal daemon setup --space acme-team`" }] }, expect: async page => {
