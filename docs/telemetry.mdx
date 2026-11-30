@@ -100,6 +100,7 @@ When the answering managers report that none hosts a requested agent, the local 
 If `stop` cannot resolve its target before submission, the event keeps the refusal code and a fixed diagnostic. The supplied name, native lookup details and stack stay local.
 When a send validation refusal names an invalid channel, role or recipient value, the event reports `USAGE_INVALID` with a fixed diagnostic. The supplied destination, validation details and stack stay local.
 When the shared parser refuses `send` or `run` arguments, the event reports `USAGE_INVALID` and a fixed diagnostic: `invalid send arguments` or `invalid run arguments`. The local diagnostic still explains the refusal. Unknown options on these commands stay local because they can contain unsubmitted message or workflow text.
+When `run answer` reports `TARGET_NOT_FOUND`, the event uses a fixed diagnostic. Run IDs, step keys, Manager details and the stack stay local.
 If the selected manager does not answer a `ps` roster read before the deadline, the event reports `TARGET_UNAVAILABLE`. The instance ID, native diagnostic and stack stay local.
 If a Manager registry read times out before `ps` or `--slots` submits a roster request, the event reports `TARGET_UNAVAILABLE` with a fixed diagnostic. The registry key and stack stay local.
 If `down` refuses because another project owns the stack, space names and paths stay in the local diagnostic. If `space add` refuses an explicit registration root, its path stays in the local remedy.

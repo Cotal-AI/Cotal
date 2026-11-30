@@ -113,6 +113,9 @@ export function telemetryErrorText(command: string, error: unknown, flags: reado
     if (error.native?.code === "ALREADY_RUNNING") return { message: "the selected daemon endpoint was already occupied", stack: null };
     if (error.native?.code === "LOCK_HELD") return { message: "the selected daemon lifetime lock was held", stack: null };
   }
+  // A workflow answer refusal can name a run, a step, or the selected Manager.
+  if (command === "run" && subcommand === "answer" && isCommandFailure(error) && error.code === "TARGET_NOT_FOUND")
+    return { message: "the workflow answer target was not found", stack: null };
   // A manager's negative attach lookup names the agent and the answering instance.
   if (command === "attach" && isCommandFailure(error) && error.code === "TARGET_NOT_FOUND" && error.native?.code === "not-found") return { message: null, stack: null };
   // A spawn diagnostic can include native terminal output or the original launch arguments.
