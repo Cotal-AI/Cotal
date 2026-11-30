@@ -104,10 +104,13 @@ const ROLLOUT_ATTEMPTS = 40;
  *  launch that fails before the UI is up still says why, on the terminal. */
 let logSink: WriteStream | undefined;
 
-function log(msg: string): void {
-  const line = `[cotal-codex] ${msg}\n`;
+function writeLogLine(line: string): void {
   if (logSink) logSink.write(line);
   else process.stderr.write(line);
+}
+
+function log(msg: string): void {
+  writeLogLine(`[cotal-codex] ${msg}\n`);
 }
 
 /** Say something on the TERMINAL even after the log has moved into the agent's home — for the
@@ -286,6 +289,7 @@ export async function runCodexHost(): Promise<void> {
   // with nothing left behind to reap.
   const baseOverrides = configOverrides(model, variant, config.askPermissions === true, process.env.COTAL_CODEX_SERVICE_TIER?.trim() || undefined);
   const agent = new MeshAgent(config, undefined, {
+    writeDiagnostic: writeLogLine,
     commands: codexCommands(() => driver),
     naming: codexNaming({ bin: codexBin ?? "codex", codexHome, overrides: baseOverrides, model: () => driver.model, launchPrompt: process.env.COTAL_CODEX_PROMPT }),
   });
