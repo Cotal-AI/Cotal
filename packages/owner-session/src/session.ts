@@ -347,14 +347,20 @@ export class OwnerSession {
     return out.prompt;
   }
 
-  /** Answer a prompt with the digest of the content the caller rendered. A refusal that carries
-   *  the prompt's state still moves the state on; a detail that is not a prompt state is dropped. */
+  /** Answer a prompt with the digest of the content the caller rendered. The prompt is checked again
+   *  before anything is sent: its content must hash to its digest and its options must not repeat an
+   *  id, so the answer never names a digest the caller's content does not have (SPEC 13.22), and the
+   *  option must be one of its options. A refusal that carries the prompt's state still moves the
+   *  state on; a detail that is not a prompt state is dropped. */
   async answer(prompt: AgentPrompt, option: string, extra: AnswerExtra = {}): Promise<PromptState> {
     const pin = this.need("prompts", "prompts");
+    const why = await promptRefusal(prompt);
+    if (why) throw new Error(`prompt ${prompt.id} is not answered: ${why}`);
+    if (!prompt.content.options.some((o) => o.id === option)) throw new Error(`prompt ${prompt.id} is not answered: it has no option ${option}`);
     try {
       const out = await this.call<{ state: unknown }>(AGENT_CMD_PROMPT_ANSWER, { id: prompt.id, digest: prompt.digest, option, ...extra }, pin);
-      const why = promptStateDefect((out as { state?: unknown } | null)?.state);
-      if (why) throw new Error(`the answer to prompt ${prompt.id} was sent, but its reply is not used: ${why}`);
+      const bad = promptStateDefect((out as { state?: unknown } | null)?.state);
+      if (bad) throw new Error(`the answer to prompt ${prompt.id} was sent, but its reply is not used: ${bad}`);
       return this.promptList.observe(prompt.id, out.state)!;
     } catch (e) {
       const detail = e instanceof CallRefused ? e.details?.find((d) => d.kind === AGENT_PROMPT_STATE_DETAIL) : undefined;

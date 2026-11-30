@@ -99,6 +99,24 @@ const outcomeOf = (p: Promise<unknown>): Promise<unknown> => p.then(() => "resol
   const malformed = await outcomeOf(s.answer(prompt, "allow"));
   check("an answer whose reply state is malformed rejects, and the prompt stays open", malformed instanceof Error && stateOf(s, P1)?.kind === "open", { malformed: String(malformed), state: stateOf(s, P1) });
   const answered = { kind: "closed", at: ts, outcome: { kind: "answered", answer: { by: { id: "u_alice.cli", uid: UID, authority: "owner" }, option: "allow", effect: "proceed", at: ts } } };
+  // States that fail the closed schema only past the tag: a bad time, an extra member, a bad answerer.
+  for (const [what, state] of [
+    ["a closed state whose time is not a timestamp", { ...answered, at: "not-a-time" }],
+    ["an expired outcome with a member the schema does not allow", { kind: "closed", at: ts, outcome: { kind: "expired", note: "x" } }],
+    ["a closed state with a member the schema does not allow", { ...answered, extra: 1 }],
+    ["an answer whose answerer authority is not owner or grant", { ...answered, outcome: { kind: "answered", answer: { ...answered.outcome.answer, by: { id: "u_alice.cli", uid: UID, authority: "root" } } } }],
+  ] as const) {
+    seat.answers.set("prompt-answer", () => { throw new CallRefused("the prompt is not open", "conflict", "not-executed", undefined, [{ kind: "ai.cotal.agent.prompt-state", state }]); });
+    await outcomeOf(s.answer(prompt, "allow"));
+    check(`a refusal whose prompt-state detail is ${what} is dropped: the prompt stays open`, stateOf(s, P1)?.kind === "open", stateOf(s, P1));
+  }
+  // The answer is checked against the content the caller holds before anything is sent.
+  const sentBefore = seat.count("prompt-answer");
+  const edited = { ...prompt, content: { ...prompt.content, title: "Allow something else?" } } as AgentPrompt;
+  const changed = await outcomeOf(s.answer(edited, "allow"));
+  check("an answer for content that does not match its digest is refused before it is sent", changed instanceof Error && /digest/.test((changed as Error).message) && seat.count("prompt-answer") === sentBefore, { changed: String(changed), sent: seat.count("prompt-answer") - sentBefore });
+  const noOption = await outcomeOf(s.answer(prompt, "always"));
+  check("an answer naming an option the prompt does not offer is refused before it is sent", noOption instanceof Error && seat.count("prompt-answer") === sentBefore, { noOption: String(noOption), sent: seat.count("prompt-answer") - sentBefore });
   seat.answers.set("prompt-answer", () => { throw new CallRefused("already answered", "conflict", "not-executed", undefined, [{ kind: "ai.cotal.agent.prompt-state", state: answered }]); });
   await outcomeOf(s.answer(prompt, "allow"));
   check("a well-formed closed detail still closes the prompt (control)", s.state().prompts.length === 0, s.state().prompts);
