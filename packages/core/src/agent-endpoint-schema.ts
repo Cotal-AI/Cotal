@@ -1,5 +1,5 @@
 /**
- * The node-free half of the `agent` endpoint, revision 8 (SPEC 13.22): its command names, bounds,
+ * The node-free half of the `agent` endpoint, revision 9 (SPEC 13.22): its command names, bounds,
  * types, closed schemas as data and command rows, and the Web Crypto prompt digest. A browser loads
  * this module through `@cotal-ai/core/agent-contract`, so it imports nothing that needs Node, and it
  * computes no digest when it loads. `agent-endpoint.ts` re-exports all of it beside the compiled
@@ -15,7 +15,7 @@ import type { PrincipalAuthority } from "./endpoint-subjects.js";
 
 export const AGENT_ENDPOINT = "agent";
 export const AGENT_CLUSTER_URN = "ai.cotal.agent";
-export const AGENT_CLUSTER_REVISION = 8;
+export const AGENT_CLUSTER_REVISION = 9;
 
 export const AGENT_CMD_PROMPTS = "prompts";
 export const AGENT_CMD_PROMPT = "prompt";
@@ -32,6 +32,10 @@ export const AGENT_CMD_USAGE = "usage";
 export const AGENT_CMD_SET_MODEL = "set-model";
 export const AGENT_CMD_SENT = "sent";
 export const AGENT_CMD_SENT_ITEM = "sent-item";
+export const AGENT_CMD_STEER = "steer";
+
+/** A `steer` carries at most this many code points of text (SPEC 13.22). */
+export const AGENT_STEER_TEXT_MAX = 16384;
 
 /** The canonical `content` of one prompt is at most this many bytes (SPEC 13.22). */
 export const AGENT_PROMPT_CONTENT_MAX_BYTES = 262144;
@@ -352,6 +356,20 @@ interface SentItemBase {
   run?: SentRun;
 }
 
+/** What `steer` takes: the words for the turn the agent is running, the run the owner is looking at
+ *  as the transcript shows it, and a key the caller makes for this one steer. */
+export interface SteerInput {
+  text: string;
+  run: { threadId: string; runId: string };
+  key: string;
+}
+
+/** What `steer` answers once the harness enqueued the words into that turn. */
+export interface SteerOutput {
+  id: string;
+  delivered: "running-turn";
+}
+
 /** One item of `sent` (SPEC 13.22). A turn has a `preview` or `images`. A steer is revision 9's and
  *  no revision 8 agent lists one. */
 export type SentItem =
@@ -661,11 +679,19 @@ export const AGENT_SENT_ITEM_OUTPUT_SCHEMA = deepFreeze(closed(["runtime", "seq"
   { if: { required: ["cut"], properties: { cut: { required: ["output"] } } }, then: { required: ["output"] } },
 ] }));
 
-/** The command rows of revision 8. Every command is untargeted. The prompt commands admit both
+export const AGENT_STEER_INPUT_SCHEMA = deepFreeze(closed(["text", "run", "key"], {
+  text: { type: "string", minLength: 1, maxLength: AGENT_STEER_TEXT_MAX },
+  run: closed(["threadId", "runId"], { threadId: RUN_TOKEN, runId: RUN_TOKEN }),
+  key: { type: "string", pattern: "^[A-Za-z0-9_-]{16,64}$" },
+}));
+export const AGENT_STEER_OUTPUT_SCHEMA = deepFreeze(closed(["id", "delivered"], { id: COMMAND_ID, delivered: { const: "running-turn" } }));
+
+/** The command rows of revision 9. Every command is untargeted. The prompt commands admit both
  *  authority words; `commands`, `command`, `command-cancel`, `command-state`, `interrupt`,
- *  `set-name`, `turn`, `usage`, `set-model`, `set-label`, `sent` and `sent-item` admit `owner` only,
- *  so only the owner's interactive session runs an agent's commands, gives it a turn, stops its turn,
- *  reads its usage, switches its model, renames it, labels it or reads back what it sent. */
+ *  `set-name`, `turn`, `usage`, `set-model`, `set-label`, `sent`, `sent-item` and `steer` admit
+ *  `owner` only, so only the owner's interactive session runs an agent's commands, gives it a turn,
+ *  steers its turn, stops its turn, reads its usage, switches its model, renames it, labels it or
+ *  reads back what it sent. */
 export const AGENT_COMMANDS = deepFreeze([
   { name: AGENT_CMD_PROMPTS, capability: "agent.prompts.read", authorities: ["owner", "grant"], input: AGENT_PROMPTS_INPUT_SCHEMA, output: AGENT_PROMPTS_OUTPUT_SCHEMA },
   { name: AGENT_CMD_PROMPT, capability: "agent.prompts.read", authorities: ["owner", "grant"], input: AGENT_PROMPT_INPUT_SCHEMA, output: AGENT_PROMPT_OUTPUT_SCHEMA },
@@ -682,4 +708,5 @@ export const AGENT_COMMANDS = deepFreeze([
   { name: AGENT_CMD_SET_LABEL, capability: "agent.profile.write", authorities: ["owner"], input: AGENT_SET_LABEL_INPUT_SCHEMA, output: AGENT_SET_LABEL_OUTPUT_SCHEMA },
   { name: AGENT_CMD_SENT, capability: "agent.sent.read", authorities: ["owner"], input: AGENT_SENT_INPUT_SCHEMA, output: AGENT_SENT_OUTPUT_SCHEMA },
   { name: AGENT_CMD_SENT_ITEM, capability: "agent.sent.read", authorities: ["owner"], input: AGENT_SENT_ITEM_INPUT_SCHEMA, output: AGENT_SENT_ITEM_OUTPUT_SCHEMA },
+  { name: AGENT_CMD_STEER, capability: "agent.turn.steer", authorities: ["owner"], input: AGENT_STEER_INPUT_SCHEMA, output: AGENT_STEER_OUTPUT_SCHEMA },
 ].map((row) => ({ ...row, targeted: false, authorities: row.authorities as PrincipalAuthority[] })));
