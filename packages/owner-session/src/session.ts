@@ -132,6 +132,16 @@ function sameState(a: SessionState, b: SessionState): boolean {
 /** The extra fields of an answer: a note, or form values. */
 export type AnswerExtra = { note?: string; values?: Record<string, string | number | boolean | string[]> };
 
+/** A detached copy of what `answer` checks and sends: the prompt's id, digest and content, the
+ *  option, and from `extra` only `note` and `values`. JSON values only, as the wire carries. */
+function answerSnapshot(prompt: AgentPrompt, option: string, extra: AnswerExtra): { prompt: AgentPrompt; option: string; extra: AnswerExtra } {
+  const copy = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
+  const picked: AnswerExtra = {};
+  if (extra.note !== undefined) picked.note = extra.note;
+  if (extra.values !== undefined) picked.values = copy(extra.values);
+  return { prompt: copy(prompt), option, extra: picked };
+}
+
 /** One session. Build it with {@link openSession}. */
 export class OwnerSession {
   private readonly log: FrameLog;
@@ -396,17 +406,22 @@ export class OwnerSession {
    *  state on; a detail that is not a prompt state is dropped. */
   async answer(prompt: AgentPrompt, option: string, extra: AnswerExtra = {}): Promise<PromptState> {
     const pin = this.need("prompts", "prompts");
-    const why = await promptRefusal(prompt);
-    if (why) throw new Error(`prompt ${prompt.id} is not answered: ${why}`);
-    if (!prompt.content.options.some((o) => o.id === option)) throw new Error(`prompt ${prompt.id} is not answered: it has no option ${option}`);
+    // What is checked is what is sent: a copy taken before the first await, so a caller that changes
+    // its prompt or its extra while the digest is computed cannot change the request. Only `note` and
+    // `values` are taken from `extra`, whatever else the object carries.
+    const held = answerSnapshot(prompt, option, extra);
+    const why = await promptRefusal(held.prompt);
+    if (why) throw new Error(`prompt ${held.prompt.id} is not answered: ${why}`);
+    if (!held.prompt.content.options.some((o) => o.id === held.option)) throw new Error(`prompt ${held.prompt.id} is not answered: it has no option ${held.option}`);
+    const id = held.prompt.id;
     try {
-      const out = await this.call<{ state: unknown }>(AGENT_CMD_PROMPT_ANSWER, { id: prompt.id, digest: prompt.digest, option, ...extra }, pin);
+      const out = await this.call<{ state: unknown }>(AGENT_CMD_PROMPT_ANSWER, { ...held.extra, id, digest: held.prompt.digest, option: held.option }, pin);
       const bad = promptStateDefect((out as { state?: unknown } | null)?.state);
-      if (bad) throw new Error(`the answer to prompt ${prompt.id} was sent, but its reply is not used: ${bad}`);
-      return this.promptList.observe(prompt.id, out.state)!;
+      if (bad) throw new Error(`the answer to prompt ${id} was sent, but its reply is not used: ${bad}`);
+      return this.promptList.observe(id, out.state)!;
     } catch (e) {
       const detail = e instanceof CallRefused ? e.details?.find((d) => d.kind === AGENT_PROMPT_STATE_DETAIL) : undefined;
-      if (detail) this.promptList.observe(prompt.id, detail.state);
+      if (detail) this.promptList.observe(id, detail.state);
       throw e;
     } finally {
       this.changed();
