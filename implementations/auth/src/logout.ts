@@ -1,5 +1,5 @@
 import { registry } from "@cotal-ai/core";
-import { CommandFailure, COTAL_CLOUD_IDP, loginRecoveryCommand, oneLine, recordOperationWarning, removeCatalogAccount, type ConversationSignOut, type UnconfirmedConversation } from "@cotal-ai/workspace";
+import { CommandFailure, COTAL_CLOUD_IDP, loginRecoveryCommand, removeCatalogAccount, type ConversationSignOut, type KeptCatalogCredential, type UnconfirmedConversation } from "@cotal-ai/workspace";
 import { clearSharedServiceSessions } from "./service-sessions.js";
 import { conversationAccountKey, deleteIdpSession, deleteIdpSpaceCatalog, loadIdpSession, normalizeIdpUrl, revokeIdpSession, withIdpSessionLock } from "./login.js";
 import { withConversationLogoutSession, withIdpSessionDir } from "./session-context.js";
@@ -57,10 +57,11 @@ export function conversationLogoutWarnings(result: ConversationCleanupResult): s
 }
 
 /** Revoke or locally forget one provider session and remove its discovered spaces. */
-export async function signOutIdpSession({ dir, idp, local }: {
+export async function signOutIdpSession({ dir, idp, local, onCredentialKept }: {
   dir: string;
   idp: string;
   local: boolean;
+  onCredentialKept?: (credential: KeptCatalogCredential) => void;
 }): Promise<SignOutIdpSessionResult> {
   let session: ReturnType<typeof loadIdpSession>;
   try { session = loadIdpSession(dir, idp); }
@@ -85,8 +86,7 @@ export async function signOutIdpSession({ dir, idp, local }: {
       if (session!.sub) {
         const cleanup = removeCatalogAccount(deleteIdpSpaceCatalog(dir, idp, session!.sub));
         removed = cleanup.removed;
-        for (const { path, reason } of cleanup.credentialsKept)
-          recordOperationWarning({ code: "OPERATION_PARTIAL", target: { idp }, message: `Signed out, but could not delete the sentinel credential at ${oneLine(String(path))}: ${oneLine(reason)}.` });
+        cleanup.credentialsKept.forEach(credential => onCredentialKept?.(credential));
       }
     });
     localCleared = true;

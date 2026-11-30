@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, execFileSync, spawnSync } from "node:child_process";
 import { createServer } from "node:https";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -40,24 +40,51 @@ function checkMovedCatalogCleanup(cleanEnv: NodeJS.ProcessEnv): void {
     ] as const) {
       const key = (origin: string) => createHash("sha256").update(`${origin}\0${subject}`).digest("hex");
       const oldUrl = `${issuer}/api/auth`, nextUrl = `${destination}/api/auth`;
-      for (const action of ["logout", "switch"] as const) {
+      const actions = ["logout", "switch"];
+      if (move === "migrate" && process.platform !== "win32") actions.push("linked-catalog", "linked-prior-key", "warn");
+      for (const action of actions) {
         const dir = mkdtempSync(join(home, `${move}-${action}-`));
+        if (action === "linked-catalog") symlinkSync(mkdtempSync(join(home, "catalog-target-")), join(dir, "catalog"));
         const run = (sub: string, ...args: string[]) => {
-          const child = spawnSync(process.execPath, ["--import", pathToFileURL(preload).href, "bin/dist/cotal.js", ...args, "--plain"], {
+          const child = spawnSync(process.execPath, ["--import", pathToFileURL(preload).href, "bin/dist/cotal.js", ...args], {
             env: { ...cleanEnv, HOME: dir, COTAL_HOME: dir, XDG_CONFIG_HOME: join(dir, "config"), COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_ALLOW_CHECKOUT_SEED: "1", FIXTURE_ISSUER: issuer, FIXTURE_DESTINATION: destination, FIXTURE_SUBJECT: sub },
             encoding: "utf8", timeout: 30_000,
           });
           assert.ifError(child.error);
           assert.equal(child.status, 0, `${move} ${action}: ${child.stderr}\n${child.stdout}`);
+          return child;
         };
         const record = join(dir, "meshes", `${spaceSegment("alpha")}.json`);
         const sentinel = (origin: string) => join(userAuthStateDir(join(dir, "catalog", key(origin), "alpha"), "alpha", { readOnly: true }), "sentinel.creds");
-        run(subject, "login", "--idp", oldUrl, "--no-browser");
+        run(subject, "login", "--idp", oldUrl, "--no-browser", "--plain");
         assert.ok(existsSync(sentinel(issuer)), "initial login saves the original sentinel");
-        run(subject, "login", ...(move === "migrate" ? ["--migrate-from", oldUrl] : ["--idp", nextUrl]), "--no-browser");
-        assert.equal(JSON.parse(readFileSync(record, "utf8")).catalogOwner, key(destination));
-        if (action === "logout") run(subject, "logout", "--idp", nextUrl);
-        else run("replacement-person", "login", "--idp", nextUrl, "--no-browser");
+        if (action !== "linked-catalog") {
+          run(subject, "login", ...(move === "migrate" ? ["--migrate-from", oldUrl] : ["--idp", nextUrl]), "--no-browser", "--plain");
+          assert.equal(JSON.parse(readFileSync(record, "utf8")).catalogOwner, key(destination));
+        }
+        if (action === "linked-prior-key") {
+          const account = join(dir, "catalog", key(issuer));
+          const physical = join(dir, "original-owner");
+          renameSync(account, physical);
+          symlinkSync(physical, account);
+        }
+        if (action === "warn") {
+          const path = sentinel(issuer), physical = join(dir, "sentinel-target");
+          renameSync(path, physical);
+          symlinkSync(physical, path);
+          const { stdout, stderr } = run(subject, "logout", "--idp", nextUrl, "--json");
+          const result = JSON.parse(stdout);
+          assert.equal(result.outcome, "ok");
+          assert.ok(result.warnings.some((warning: { code: string; message: string }) =>
+            warning.code === "OPERATION_PARTIAL" && warning.message.includes(path) && warning.message.includes("it is a symbolic link")));
+          assert.doesNotMatch(stderr, /could not delete the sentinel credential/);
+          assert.equal(existsSync(record), false);
+          assert.ok(existsSync(path) && existsSync(physical), "the sentinel link and its target stay");
+          console.log("Built CLI logout reports a kept sentinel only in the JSON envelope and exits 0");
+          continue;
+        }
+        if (action === "logout") run(subject, "logout", "--idp", nextUrl, "--plain");
+        else run("replacement-person", "login", "--idp", action === "linked-catalog" ? oldUrl : nextUrl, "--no-browser", "--plain");
         assert.equal(existsSync(record), false);
         assert.equal(existsSync(sentinel(issuer)), false, `${move} ${action} removes the original sentinel`);
         assert.equal(existsSync(sentinel(destination)), false, `${move} ${action} leaves no replacement sentinel`);

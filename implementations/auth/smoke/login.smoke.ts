@@ -759,6 +759,14 @@ console.log("C2) advertised space catalog cache");
   recordMesh({ ...moved, space: "shared", catalogRoot: undefined, origin: "manual" });
   const shared = removeCatalogAccount("next-owner");
   check("account cleanup leaves a sentinel referenced by a retained registration", shared.credentialsKept.length === 0 && existsSync(movedSentinel) && findMesh("shared") !== undefined && findMesh("moved") === undefined, shared);
+  if (process.platform !== "win32") {
+    const alias = join(project, "shared-sentinel");
+    symlinkSync(movedSentinel, alias);
+    recordMesh({ ...findMesh("shared")!, userAuth: userAuth(alias) });
+    recordMesh(moved);
+    const linkedShare = removeCatalogAccount("next-owner");
+    check("account cleanup leaves a sentinel reached through a retained registration's link", linkedShare.credentialsKept.length === 0 && existsSync(alias) && existsSync(movedSentinel) && findMesh("moved") === undefined, linkedShare);
+  }
   recordMesh({ ...findMesh("shared")!, userAuth: userAuth(manualSentinel) });
   recordMesh(moved);
   const unshared = removeCatalogAccount("next-owner");

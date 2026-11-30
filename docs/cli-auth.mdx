@@ -365,9 +365,10 @@ If a command cannot reach the identity provider for its proof, it refuses with
 `DEPENDENCY_UNAVAILABLE` (exit 2). Check the connection to the provider and retry the original
 command. A failed proof read leaves the cached sign-in intact. A sign-in that ends with this
 refusal saves no new session. `logout` revokes the IdP session and clears its cache. It removes only
-that account's discovered registry entries and deletes sentinel credential files no remaining
-registration uses. It warns if it cannot delete a file. Logout does not enumerate open terminal sessions or
-send their detach frames. Those session grants stay in the attach process, not the login cache.
+that account's discovered registry entries and deletes their own sentinel credential files when no
+remaining registration uses them. The CLI warns if it cannot delete one of those files. Logout does
+not enumerate open terminal sessions or send their detach frames. Those session grants stay in the
+attach process, not the login cache.
 Detach the terminal to end its session. Signing out at the provider on another machine also
 does not close an admitted terminal connection. See
 [identity & auth](identity-and-auth.mdx).

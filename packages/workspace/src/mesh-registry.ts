@@ -464,8 +464,8 @@ export function localMeshesForRoot(root: string): MeshEntry[] {
   return meshesForRoot(root).filter((m) => m.origin !== "manual" && m.origin !== "catalog");
 }
 
-/** Remove only the discovered entries owned by one proved account. Manual and local entries with
- *  the same root or IdP are never included. Returns removed names and clears a matching selection. */
+/** Remove only the discovered entries owned by one proved account. This registry-only API does
+ *  not delete credentials. Sign-out and account switches use {@link removeCatalogAccount}. */
 export function removeCatalogMeshes(ownerKey: string): string[] {
   const removed = loadMeshes().filter((m) => m.origin === "catalog" && m.catalogOwner === ownerKey).map((m) => m.space);
   removeMeshesReleasingCurrent(removed);
@@ -480,20 +480,26 @@ export interface KeptCatalogCredential {
   readonly reason: string;
 }
 
+function catalogCredentialPath(path: string): string {
+  try { return realpathSync.native(path); }
+  catch { return resolve(path); }
+}
+
 /** Remove one account's discovered registrations on sign-out or account switch. Delete unshared
- *  sentinel files before removing the registrations. A file that cannot be deleted is returned for
- *  the caller to report, and its registration is still removed. Manual and local entries stay. */
+ *  sentinel files before removing the registrations, so a crash between the two steps does not
+ *  leave a credential without a registration that names it. A file that cannot be deleted is
+ *  returned for the caller to report, and its registration is still removed. Manual and local entries stay. */
 export function removeCatalogAccount(ownerKey: string): { removed: string[]; credentialsKept: KeptCatalogCredential[] } {
   const entries = loadMeshes();
   const owned = entries.filter((m) => m.origin === "catalog" && m.catalogOwner === ownerKey);
   const removing = new Set(owned);
   const retainedPaths = new Set(entries.flatMap((m) => {
     const path = m.userAuth?.sentinelCredsPath;
-    return !removing.has(m) && typeof path === "string" ? [resolve(path)] : [];
+    return !removing.has(m) && typeof path === "string" ? [catalogCredentialPath(path)] : [];
   }));
   const credentialsKept = owned.flatMap((m) => {
     const path = m.userAuth?.sentinelCredsPath;
-    if (typeof path === "string" && retainedPaths.has(resolve(path))) return [];
+    if (typeof path === "string" && retainedPaths.has(catalogCredentialPath(path))) return [];
     const kept = removeCatalogCredential(m, ownerKey);
     return kept ? [kept] : [];
   });
@@ -513,28 +519,31 @@ export function keptCatalogCredentials(kept: readonly KeptCatalogCredential[]): 
   };
 }
 
-/** Delete only a regular sentinel inside this space's catalog custody, without following links.
+/** Delete only a regular sentinel inside this space's catalog custody, with no links below the account folder.
  *  A transferred registration may still point to the canonical sentinel under its first owner key. */
 function removeCatalogCredential(entry: MeshEntry, ownerKey: string): KeptCatalogCredential | undefined {
   const path = entry.userAuth?.sentinelCredsPath;
   if (path === undefined) return undefined;
   const kept = (reason: string): KeptCatalogCredential => ({ space: entry.space, path, reason });
   try {
-    const home = resolve(homeCotalDir());
-    const catalog = join(home, "catalog");
-    const custodyRoot = resolve(entry.catalogRoot ?? entry.root);
+    const catalog = resolve(homeCotalDir(), "catalog");
+    const custodyRoot = entry.catalogRoot ?? entry.root;
     const custody = userAuthStateDir(custodyRoot, entry.space, { readOnly: true });
-    const file = resolve(path);
-    if (!file.startsWith(custody + sep)) return kept("it is outside the space's catalog credential folder");
-    if (!file.startsWith(join(catalog, ownerKey) + sep)) {
-      const [priorKey, slug, ...rest] = relative(catalog, custodyRoot).split(sep);
-      if (!entry.catalogRoot || !/^[a-f0-9]{64}$/.test(priorKey ?? "") || slug !== encodeURIComponent(entry.space) || rest.length || path !== join(custody, "sentinel.creds"))
+    if (!resolve(path).startsWith(resolve(custody) + sep)) return kept("it is outside the space's catalog credential folder");
+    const parent = resolve(dirname(path));
+    let account = join(catalog, ownerKey);
+    let below = relative(account, parent);
+    if (below === ".." || below.startsWith(`..${sep}`) || isAbsolute(below)) {
+      const [priorKey = "", slug, ...rest] = relative(catalog, resolve(custodyRoot)).split(sep);
+      if (!entry.catalogRoot || !/^[a-f0-9]{64}$/.test(priorKey) || slug !== encodeURIComponent(entry.space) || rest.length || path !== join(resolve(custody), "sentinel.creds"))
         return kept("it is outside this account's catalog folder");
+      account = join(catalog, priorKey);
+      below = relative(account, parent);
     }
     const stat = lstatSync(path, { throwIfNoEntry: false });
     if (!stat) return undefined;
     if (!stat.isFile()) return kept(stat.isSymbolicLink() ? "it is a symbolic link" : "it is not a regular file");
-    if (realpathSync(dirname(path)) !== join(realpathSync(home), relative(home, dirname(file)))) return kept("a folder above it is a symbolic link");
+    if (realpathSync(dirname(path)) !== join(realpathSync(account), below)) return kept("a folder above it is a symbolic link");
     rmSync(path);
     return undefined;
   } catch (e) {
