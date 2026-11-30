@@ -37,10 +37,13 @@ export interface AgentCommand {
   readonly args: string;
 }
 
-/** A turn the agent's owner asked for: their own words and the images they attached. */
+/** A turn the agent's owner asked for: their own words and the images they attached. `id` is the id
+ *  `turn` answered with, which the read-back store keeps the turn under (SPEC 13.22): a connector that
+ *  can tie it to the run its mapper displays reports that run with {@link MeshAgent.reportSentRun}. */
 export interface AgentTurn {
   readonly text: string;
   readonly images: readonly TurnImage[];
+  readonly id?: string;
 }
 
 /** What a harness reports about its context window and cost. */
@@ -156,7 +159,7 @@ async function runEntry(e: Entry | undefined, dispatcher: CommandDispatcher | un
   if (!e) return "empty";
   taken(e);
   try {
-    if ("turn" in e.job) await dispatcher!.turn!(e.job.turn);
+    if ("turn" in e.job) await dispatcher!.turn!({ ...e.job.turn, id: e.id });
     else {
       const out = await dispatcher!.dispatch(e.job.command);
       if (out && typeof out.output === "string" && out.output !== "") answered(e, out.output);

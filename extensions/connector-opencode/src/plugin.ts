@@ -68,6 +68,7 @@ import { principalKey } from "@cotal-ai/core";
 import { randomUUID } from "node:crypto";
 import { OpenCodeSessionSource, type OpenCodeMessageWithParts, type OpenCodeRecord } from "./agui-source.js";
 import { createOpenCodeMapper, type OpenCodeMapper } from "./agui-map.js";
+import { OwnerMessages, withAnswerRunOpened } from "./sent-runs.js";
 import { OpenCode1DeltaStream } from "./stream1.js";
 import type { Plugin, Hooks, ToolDefinition } from "@opencode-ai/plugin";
 import { buildCotalTools } from "./tools.js";
@@ -140,6 +141,7 @@ export const cotal: Plugin = async () => {
     primed: () => { primed = true; },
     launch: { model: config.model, variant: config.variant },
     warn: log,
+    owned: new OwnerMessages((id, run) => agent.reportSentRun(id, run)),
   });
   const agent = new MeshAgent(config, undefined, { commands: commands.dispatcher });
   const { reapRetiredWal, opencodeApi, isMessageAbortedError, runErrorOf } = pluginIo({ agent, config, serverUrl, serverAuth });
@@ -298,7 +300,7 @@ export const cotal: Plugin = async () => {
           wal,
           subjectFrontier,
           source,
-          map: mapper.mapMerged,
+          map: withAnswerRunOpened(mapper.mapMerged, (messageId, runId) => commands.owned?.opened(threadId, messageId, runId)),
           onUnreadable: (gap) =>
             log(`AG-UI source: skipped an unreadable ${gap.file ? "delta journal line" : "session record"} at offset ${gap.offset} (${gap.bytes} bytes): ${gap.reason}`),
         });

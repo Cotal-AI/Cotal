@@ -20,6 +20,7 @@ import {
   signedInMachineAccounts,
   deleteIdpSpaceCatalog,
   establishIdpSession,
+  IdpDeviceCodeExpiredError,
   IdpUnreachableError,
   listIdpAccounts,
   normalizeIdpUrl,
@@ -35,7 +36,7 @@ import { INTERACTIVE_RETIRE_PATH } from "./service.js";
 import { runAuthService } from "./service-host.js";
 import { loadAuthServiceInfo, loadOwnerSecret, loadPinnedIdp } from "./store.js";
 
-import { isDiscoveryName, resolveDiscoveryLogin, resolveNativeMigration, COTAL_CLOUD_IDP, cloudAuthUrl, openLoginBrowser, readCurrent, recordOperationWarning, setAdoptedCurrent } from "@cotal-ai/workspace";
+import { isDiscoveryName, resolveDiscoveryLogin, resolveNativeMigration, COTAL_CLOUD_IDP, cloudAuthUrl, openLoginBrowser, readCurrent, recordOperationContext, recordOperationWarning, setAdoptedCurrent } from "@cotal-ai/workspace";
 
 const DEFAULT_CLIENT_ID = "cotal-cli";
 
@@ -49,6 +50,11 @@ async function legibly(fn: () => Promise<void>, failure?: () => CommandFailure):
     if (isCommandFailure(e)) throw e;
     if (failure) throw failure();
     console.error(e instanceof Error ? e.message : String(e));
+    if (e instanceof IdpDeviceCodeExpiredError) {
+      recordOperationContext({ reportedFailure: { outcome: "refused", code: "AUTH_REQUIRED", diagnostic: "the device code expired before approval" } });
+      process.exitCode = 1;
+      return;
+    }
     process.exit(1);
   }
 }

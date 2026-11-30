@@ -12,6 +12,7 @@ import { CommandRefused, type AgentTurn, type AgentUsage, type CommandDispatcher
 import type { CommandEntry, CommandTarget } from "@cotal-ai/core";
 import { RECONNECT_COMMAND } from "./reconnect-command.js";
 import { opencode1ModelChoice, type PromptModel1 } from "./model-switch.js";
+import type { OwnerMessages } from "./sent-runs.js";
 
 export interface Commands1Deps {
   /** The plugin's OpenCode HTTP client. An answer that is not 2xx throws an Error with its `status`. */
@@ -29,10 +30,15 @@ export interface Commands1Deps {
   /** The model and variant the launch pinned on the `cotal` agent, each absent when it pinned none. */
   launch: { model?: string; variant?: string };
   warn(message: string): void;
+  /** The owner turns' message ids, so each turn's run ties back to it (sent-runs.ts). Absent:
+   *  OpenCode picks the id. */
+  owned?: OwnerMessages;
 }
 
 export interface Commands1 {
   readonly dispatcher: CommandDispatcher;
+  /** The owner turns' message ids the deps passed in. */
+  readonly owned?: OwnerMessages;
   /** The `command.execute.before` hook: OpenCode is about to store a command's prompt. */
   starting(sessionID: string, command: string): void;
   /** OpenCode reported `session` busy: a turn started in it. */
@@ -144,7 +150,7 @@ export function opencode1Commands(deps: Commands1Deps): Commands1 {
   }
 
   /** The owner's words as the user's own prompt. `prompt_async` answers once OpenCode took it. */
-  async function turn({ text, images }: AgentTurn): Promise<void> {
+  async function turn({ text, images, id: owned }: AgentTurn): Promise<void> {
     const session = await deps.ensureSession();
     if (!session) throw new CommandRefused("failed-precondition", "this agent has no OpenCode session yet");
     const system = deps.firstTurnSystem();
@@ -152,8 +158,9 @@ export function opencode1Commands(deps: Commands1Deps): Commands1 {
       ...(text ? [{ type: "text", text }] : []),
       ...images.map(({ mimeType, data }) => ({ type: "file", mime: mimeType, url: `data:${mimeType};base64,${data}` })),
     ];
+    const messageID = owned !== undefined ? deps.owned?.send(owned) : undefined;
     try {
-      await deps.api(`/session/${encodeURIComponent(session)}/prompt_async`, { method: "POST", body: JSON.stringify({ parts, ...models.prompt(), ...(system ? { system } : {}) }) });
+      await deps.api(`/session/${encodeURIComponent(session)}/prompt_async`, { method: "POST", body: JSON.stringify({ ...(messageID ? { messageID } : {}), parts, ...models.prompt(), ...(system ? { system } : {}) }) });
     } catch (e) {
       const status = (e as { status?: unknown }).status;
       if (typeof status === "number" && status >= 400 && status < 500) throw new CommandRefused("failed-precondition", (e as Error).message);
@@ -212,6 +219,7 @@ export function opencode1Commands(deps: Commands1Deps): Commands1 {
 
   return {
     dispatcher,
+    ...(deps.owned ? { owned: deps.owned } : {}),
     starting(sessionID, command) {
       if (waiting?.session !== sessionID || waiting.name !== command) return;
       waiting.hooked = true;

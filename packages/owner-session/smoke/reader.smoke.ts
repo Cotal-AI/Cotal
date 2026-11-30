@@ -2,7 +2,9 @@
  * The session reader's pure rules, from source, with no broker and no transport.
  *
  *  - `decodeFrame` keeps thread, run, epoch, sequence and plane, reads only the agent's own frames on
- *    its own event channel, and drops a malformed part;
+ *    its own event channel, by the delivery subject's sender when the host passes it, and drops a
+ *    malformed part or a frame the emitter would refuse;
+ *  - a `FrameLog` and `joinHistory` hold one seat: another seat's frame is refused and counted;
  *  - `FrameLog` orders frames by epoch and sequence whatever order they arrive in, keeps a frame seen
  *    twice once, puts a payload frame right before its event frame whichever came first, holds a
  *    payload frame back until its event frame arrives, and reports a gap;
@@ -28,6 +30,7 @@ const { check, finish } = createSuite();
 
 // ── frames ──
 const msg = (channel: string, from: string, parts: unknown[], ts = 7) => ({ channel, from: { id: from }, parts, ts });
+const SEAT = { owner: "u_alice", actor: "coder" };
 const part = (over: Record<string, unknown> = {}) => ({ kind: "ag-ui.frame", protocol: "ag-ui/0.0.57", threadId: "t", runId: "r", epoch: "e", seq: 3, events: [{ type: "RUN_STARTED" }, { nope: 1 }], ...over });
 const read = decodeFrame(msg("events.u_alice.coder", "u_alice.coder", [{ kind: "text", text: "x" }, part()]));
 check("decodeFrame keeps thread, run, epoch, sequence, plane and the channel's principal, and drops a malformed event",
@@ -37,12 +40,42 @@ check("decodeFrame drops a frame another sender put on an agent's event channel"
 check("decodeFrame drops a message off an event channel", decodeFrame(msg("general", "u_alice.coder", [part()])) === undefined);
 check("decodeFrame drops a part with a non-integer sequence", decodeFrame(msg("events.u_alice.coder", "u_alice.coder", [part({ seq: 1.5 })])) === undefined);
 check("decodeFrame drops a message with no frame part", decodeFrame(msg("events.u_alice.coder", "u_alice.coder", [{ kind: "text", text: "x" }])) === undefined);
+// The delivery subject: its sender slots are what the broker polices, the body's from.id is not.
+const mine = msg("events.u_alice.coder", "u_alice.coder", [part()]);
+check("decodeFrame reads an event frame delivered on the agent's own chat subject", decodeFrame(mine, "events", "cotal.s.chat.u_alice.coder.events.u_alice.coder")?.seq === 3);
+check("decodeFrame reads a payload frame delivered on the agent's own payload rail", decodeFrame(mine, "payloads", "cotal.s.evp.u_alice.coder")?.plane === "payloads");
+for (const [what, plane, subject] of [
+  ["an event frame whose body names the agent, delivered on another sender's subject", "events", "cotal.s.chat.u_mallory.bot.events.u_alice.coder"],
+  ["an event frame on the agent's subject but another channel", "events", "cotal.s.chat.u_alice.coder.general"],
+  ["a payload frame whose body names the agent, delivered on another sender's rail", "payloads", "cotal.s.evp.u_mallory.bot"],
+  ["an event frame delivered on a payload rail", "events", "cotal.s.evp.u_alice.coder"],
+  ["a payload frame delivered on a chat subject", "payloads", "cotal.s.chat.u_alice.coder.events.u_alice.coder"],
+  ["a frame on a subject outside the grammar", "events", "other.s.chat.u_alice.coder.events.u_alice.coder"],
+] as const)
+  check(`decodeFrame drops ${what}`, decodeFrame(mine, plane, subject) === undefined, decodeFrame(mine, plane, subject));
+// The emitter's own frame rules (connector-core agui.ts): a frame it refuses to write is none.
+for (const [what, over] of [["no epoch", { epoch: undefined }], ["an empty epoch", { epoch: "" }], ["an empty thread", { threadId: "" }], ["an empty run", { runId: "" }], ["seq -1", { seq: -1 }]] as const)
+  check(`decodeFrame drops a frame with ${what}`, decodeFrame(msg("events.u_alice.coder", "u_alice.coder", [part(over)])) === undefined, decodeFrame(msg("events.u_alice.coder", "u_alice.coder", [part(over)])));
+check("decodeFrame reads seq 0", decodeFrame(msg("events.u_alice.coder", "u_alice.coder", [part({ seq: 0 })]))?.seq === 0);
 
 const f = (plane: SessionFrame["plane"], epoch: string, seq: number, events: AguiEventLike[] = [{ type: "CUSTOM" }]): SessionFrame =>
   ({ plane, owner: "u_alice", actor: "coder", threadId: "t", runId: "r", epoch, seq, events, ts: seq });
 const id = (x: SessionFrame) => `${x.plane[0]}${x.epoch}${x.seq}`;
 {
-  const log = new FrameLog();
+  // One log is one seat's: another seat's frame in the same slot neither merges nor displaces.
+  const log = new FrameLog(SEAT);
+  const other: SessionFrame = { ...f("events", "e1", 1, [{ type: "TEXT_MESSAGE_CONTENT", delta: "other seat" }]), actor: "other" };
+  const otherOwner: SessionFrame = { ...f("events", "e1", 2), owner: "u_bob" };
+  const added = [log.add(other), log.add(otherOwner), log.add(f("events", "e1", 1)), log.add(f("payloads", "e1", 1)), log.add({ ...f("payloads", "e1", 1), actor: "other" })];
+  check("a log refuses another actor's and another owner's frames", JSON.stringify(added) === JSON.stringify([false, false, true, true, false]), added);
+  check("...so its transcript is its own seat's alone, in the slot the other seat's frame came first",
+    log.frames().every((x) => x.owner === SEAT.owner && x.actor === SEAT.actor) && log.frames().map(id).join(",") === "pe11,ee11", log.frames());
+  check("...and it counts the frames it refused", log.refused === 3, log.refused);
+  const joined = joinHistory(SEAT, { frames: [other, f("events", "e1", 1)] }, { frames: [{ ...f("payloads", "e1", 1), owner: "u_bob" }] });
+  check("history of two seats keeps this seat's frames and counts the others", joined.frames.map(id).join(",") === "ee11" && joined.refused === 2, joined);
+}
+{
+  const log = new FrameLog(SEAT);
   // Live arrivals out of order: a payload before its event frame, a later frame before an earlier one, a duplicate.
   const arrivals = [f("events", "e1", 2), f("payloads", "e1", 3), f("events", "e1", 1), f("events", "e1", 3), f("events", "e1", 2), f("payloads", "e1", 3)];
   const added = arrivals.map((a) => log.add(a));
@@ -52,7 +85,7 @@ const id = (x: SessionFrame) => `${x.plane[0]}${x.epoch}${x.seq}`;
   check("no gap in 1..3", log.gaps().length === 0, log.gaps());
 }
 {
-  const log = new FrameLog();
+  const log = new FrameLog(SEAT);
   log.add(f("payloads", "e1", 5));
   check("a payload frame whose event frame has not arrived is held back", log.frames().length === 0);
   log.addAll([f("events", "e1", 5), f("events", "e1", 1), f("events", "e2", 1)]);
@@ -61,13 +94,13 @@ const id = (x: SessionFrame) => `${x.plane[0]}${x.epoch}${x.seq}`;
 }
 {
   const events = { frames: [f("events", "e1", 1), f("events", "e1", 2)] };
-  const kept = joinHistory(events, { error: "this sign-in may not read the payload rail" });
+  const kept = joinHistory(SEAT, events, { error: "this sign-in may not read the payload rail" });
   check("a failed payload read keeps the whole event transcript and says why",
     kept.frames.length === 2 && kept.payloadsUnread === "this sign-in may not read the payload rail", kept);
-  const both = joinHistory(events, { frames: [f("payloads", "e1", 2)] });
+  const both = joinHistory(SEAT, events, { frames: [f("payloads", "e1", 2)] });
   check("a payload read that worked is paired in", both.frames.map(id).join(",") === "ee11,pe12,ee12" && both.payloadsUnread === undefined, both.frames.map(id));
   let threw = "";
-  try { joinHistory({ error: "event history unreadable" }, { frames: [] }); } catch (e) { threw = (e as Error).message; }
+  try { joinHistory(SEAT, { error: "event history unreadable" }, { frames: [] }); } catch (e) { threw = (e as Error).message; }
   check("a failed event read is the history's own failure", threw === "event history unreadable", threw);
 }
 
