@@ -7,6 +7,7 @@ import { daemonPaths } from "./endpoint.js";
 import { installedDaemonIdentity, preflightInstalledDaemon } from "./install.js";
 import { observeUpdateDaemon, sameUpdateDaemon } from "./update-lifetime.js";
 import { processBirth } from "./lifetime.js";
+import { withStartupReceiptForUpdate } from "./startup-recovery.js";
 
 export interface ExecutionPreinstallRequest {
   readonly v: 1;
@@ -23,7 +24,7 @@ export async function readExecutionPreinstall(request: ExecutionPreinstallReques
   const deferred = (reason: string): UpdateAdmission => ({ disposition: "deferred", occupied: null, hostedSpaces: [], reason: reason.slice(0, 2000) });
   try {
     const state = { state: join(homeCotalDir(), "daemon") };
-    const recorded = preflightInstalledDaemon(state, undefined, request.daemonArgv);
+    const recorded = await withStartupReceiptForUpdate(state, () => preflightInstalledDaemon(state, undefined, request.daemonArgv));
     if (!daemon) {
       // No daemon runs, so nothing is hosted and nothing can be interrupted. The installed lifecycle
       // goes on to start a recorded service, or to report why it stays stopped.
