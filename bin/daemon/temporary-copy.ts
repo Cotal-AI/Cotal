@@ -80,8 +80,9 @@ export function thisCopyTemporary(): boolean {
   return entry !== undefined && temporaryAppCopy(entry);
 }
 
-/** A new registration names this CLI's entry; refuse it from a temporary copy before anything is
- *  written or stopped. Updating or repairing a recorded service never comes here. */
+/** A new registration, or a takeover of a working service, names this CLI's entry; refuse it from a
+ *  temporary copy before anything is written or stopped, so a takeover never stops a working service
+ *  only to be refused. Updating or repairing a recorded service never comes here. */
 export function refuseTemporaryEntry(): void {
   const entry = ownEntry();
   if (entry) refuseTemporaryRegistration(entry);
