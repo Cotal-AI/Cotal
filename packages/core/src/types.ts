@@ -172,6 +172,10 @@ export interface Presence {
    *  counter that moves on every change `sent` would show. Present under the same gate as `prompts`,
    *  and only while the process serves `sent`. Advisory: it carries no item and no authority. */
   sent?: PresenceSent;
+  /** The agent's settings counter (SPEC §6, §13.22): it moves on every change `options` would show, so a
+   *  reader reads again. Present under the same gate as `prompts`, and only while the process serves
+   *  `options`. Advisory: it carries no setting and no authority. */
+  options?: PresenceOptions;
   /** Epoch ms of the last heartbeat. */
   ts: number;
 }
@@ -198,11 +202,19 @@ export interface PresenceAgentEndpoint {
   setModel?: boolean;
   sent?: boolean;
   steer?: boolean;
+  options?: boolean;
+  setOption?: boolean;
 }
 
 /** How many items a process's read-back store holds `queued`, the launch's first command included,
  *  and the store's `seq`, which moves on every change `sent` would show. The counter restarts with the
  *  store, so it means something only together with `runtime.id`. */
+/** The settings counter: it moves on every change `options` would show, and restarts with the
+ *  runtime, so it means something only together with `runtime.id`. */
+export interface PresenceOptions {
+  seq: number;
+}
+
 export interface PresenceSent {
   waiting: number;
   seq: number;

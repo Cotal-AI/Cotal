@@ -1,5 +1,5 @@
 /**
- * The node-free half of the `agent` endpoint, revision 9 (SPEC 13.22): its command names, bounds,
+ * The node-free half of the `agent` endpoint, revision 10 (SPEC 13.22): its command names, bounds,
  * types, closed schemas as data and command rows, and the Web Crypto prompt digest. A browser loads
  * this module through `@cotal-ai/core/agent-contract`, so it imports nothing that needs Node, and it
  * computes no digest when it loads. `agent-endpoint.ts` re-exports all of it beside the compiled
@@ -15,7 +15,7 @@ import type { PrincipalAuthority } from "./endpoint-subjects.js";
 
 export const AGENT_ENDPOINT = "agent";
 export const AGENT_CLUSTER_URN = "ai.cotal.agent";
-export const AGENT_CLUSTER_REVISION = 9;
+export const AGENT_CLUSTER_REVISION = 10;
 
 export const AGENT_CMD_PROMPTS = "prompts";
 export const AGENT_CMD_PROMPT = "prompt";
@@ -33,6 +33,13 @@ export const AGENT_CMD_SET_MODEL = "set-model";
 export const AGENT_CMD_SENT = "sent";
 export const AGENT_CMD_SENT_ITEM = "sent-item";
 export const AGENT_CMD_STEER = "steer";
+export const AGENT_CMD_OPTIONS = "options";
+export const AGENT_CMD_SET_OPTION = "set-option";
+
+/** An `options` reply lists at most this many settings, and a select offers at most this many choices. */
+export const AGENT_OPTIONS_MAX = 16;
+/** The detail kind of a `set-option` refused because an earlier write to the option is unsettled. */
+export const AGENT_OPTION_UNSETTLED_DETAIL = "ai.cotal.agent.option-unsettled";
 
 /** A `steer` carries at most this many code points of text (SPEC 13.22). */
 export const AGENT_STEER_TEXT_MAX = 16384;
@@ -686,12 +693,44 @@ export const AGENT_STEER_INPUT_SCHEMA = deepFreeze(closed(["text", "run", "key"]
 }));
 export const AGENT_STEER_OUTPUT_SCHEMA = deepFreeze(closed(["id", "delivered"], { id: COMMAND_ID, delivered: { const: "running-turn" } }));
 
-/** The command rows of revision 9. Every command is untargeted. The prompt commands admit both
+// Revision 10's settings. A select carries 1 to 16 choices; a boolean carries none. `pending` exists
+// only with `applies: "next-turn"`. `unsettled` and `unlisted` are the agent's own overlays: a value it
+// handed the harness and has no answer for yet.
+const SETTING_ID = { type: "string", pattern: "^[a-z0-9-]{1,64}$" };
+const OPTION_TOKEN = { type: "string", pattern: "^[^\\s\\p{C}]{1,64}$" };
+const optionText = (n: number) => ({ type: "string", pattern: `^[^\\p{Cc}\\p{Cs}\\p{Co}\\p{Cn}\\u2028\\u2029]{1,${n}}$` });
+const OPTION_CATEGORY = { anyOf: [{ const: "mode" }, REVERSE_DNS] };
+const OPTION_CHOICE = closed(["value", "name"], { value: OPTION_TOKEN, name: optionText(80), description: optionText(200) });
+const OPTION_CHOICES = { type: "array", minItems: 1, maxItems: AGENT_OPTIONS_MAX, items: OPTION_CHOICE };
+const optionShape = (type: "select" | "boolean", applies: "now" | "next-turn") => {
+  const value = type === "select" ? OPTION_TOKEN : { type: "boolean" };
+  return closed(type === "select" ? ["id", "name", "type", "applies", "value", "choices"] : ["id", "name", "type", "applies", "value"], {
+    id: SETTING_ID, name: optionText(80), description: optionText(200), category: OPTION_CATEGORY,
+    type: { const: type }, applies: { const: applies }, value, unsettled: value, locked: optionText(200),
+    ...(applies === "next-turn" ? { pending: value } : {}),
+    ...(type === "select" ? { choices: OPTION_CHOICES } : {}),
+  });
+};
+const SESSION_OPTION = { anyOf: [optionShape("select", "now"), optionShape("select", "next-turn"), optionShape("boolean", "now"), optionShape("boolean", "next-turn")] };
+const OPTION_VALUE = { anyOf: [OPTION_TOKEN, { type: "boolean" }] };
+const UNLISTED = { type: "array", maxItems: AGENT_OPTIONS_MAX, items: closed(["id", "value"], { id: SETTING_ID, value: OPTION_VALUE }) };
+const OPTION_LIST = { type: "array", maxItems: AGENT_OPTIONS_MAX, items: SESSION_OPTION };
+export const AGENT_OPTIONS_INPUT_SCHEMA = deepFreeze(closed([], {}));
+export const AGENT_OPTIONS_OUTPUT_SCHEMA = deepFreeze({ anyOf: [
+  closed(["supported", "runtime", "seq"], { supported: { const: false }, runtime: RUNTIME, seq: uint, unlisted: UNLISTED }),
+  closed(["supported", "runtime", "seq", "options"], { supported: { const: true }, runtime: RUNTIME, seq: uint, options: OPTION_LIST, unlisted: UNLISTED }),
+] });
+export const AGENT_SET_OPTION_INPUT_SCHEMA = deepFreeze(closed(["id", "value"], { id: SETTING_ID, value: OPTION_VALUE }));
+export const AGENT_SET_OPTION_OUTPUT_SCHEMA = deepFreeze(closed(["runtime", "seq", "written", "options"], {
+  runtime: RUNTIME, seq: uint, written: SETTING_ID, options: OPTION_LIST, unlisted: UNLISTED,
+}));
+
+/** The command rows of revision 10. Every command is untargeted. The prompt commands admit both
  *  authority words; `commands`, `command`, `command-cancel`, `command-state`, `interrupt`,
- *  `set-name`, `turn`, `usage`, `set-model`, `set-label`, `sent`, `sent-item` and `steer` admit
- *  `owner` only, so only the owner's interactive session runs an agent's commands, gives it a turn,
- *  steers its turn, stops its turn, reads its usage, switches its model, renames it, labels it or
- *  reads back what it sent. */
+ *  `set-name`, `turn`, `usage`, `set-model`, `set-label`, `sent`, `sent-item`, `steer`, `options` and
+ *  `set-option` admit `owner` only, so only the owner's interactive session runs an agent's commands,
+ *  gives it a turn, steers its turn, stops its turn, reads its usage, switches its model, reads or
+ *  changes its settings, renames it, labels it or reads back what it sent. */
 export const AGENT_COMMANDS = deepFreeze([
   { name: AGENT_CMD_PROMPTS, capability: "agent.prompts.read", authorities: ["owner", "grant"], input: AGENT_PROMPTS_INPUT_SCHEMA, output: AGENT_PROMPTS_OUTPUT_SCHEMA },
   { name: AGENT_CMD_PROMPT, capability: "agent.prompts.read", authorities: ["owner", "grant"], input: AGENT_PROMPT_INPUT_SCHEMA, output: AGENT_PROMPT_OUTPUT_SCHEMA },
@@ -709,4 +748,6 @@ export const AGENT_COMMANDS = deepFreeze([
   { name: AGENT_CMD_SENT, capability: "agent.sent.read", authorities: ["owner"], input: AGENT_SENT_INPUT_SCHEMA, output: AGENT_SENT_OUTPUT_SCHEMA },
   { name: AGENT_CMD_SENT_ITEM, capability: "agent.sent.read", authorities: ["owner"], input: AGENT_SENT_ITEM_INPUT_SCHEMA, output: AGENT_SENT_ITEM_OUTPUT_SCHEMA },
   { name: AGENT_CMD_STEER, capability: "agent.turn.steer", authorities: ["owner"], input: AGENT_STEER_INPUT_SCHEMA, output: AGENT_STEER_OUTPUT_SCHEMA },
+  { name: AGENT_CMD_OPTIONS, capability: "agent.options.read", authorities: ["owner"], input: AGENT_OPTIONS_INPUT_SCHEMA, output: AGENT_OPTIONS_OUTPUT_SCHEMA },
+  { name: AGENT_CMD_SET_OPTION, capability: "agent.options.write", authorities: ["owner"], input: AGENT_SET_OPTION_INPUT_SCHEMA, output: AGENT_SET_OPTION_OUTPUT_SCHEMA },
 ].map((row) => ({ ...row, targeted: false, authorities: row.authorities as PrincipalAuthority[] })));

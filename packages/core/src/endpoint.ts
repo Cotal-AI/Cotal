@@ -47,6 +47,7 @@ import type {
   PresencePrompts,
   PresenceAgentEndpoint,
   PresenceSent,
+  PresenceOptions,
   PresenceStatus,
   PresenceCondition,
   AttentionMode,
@@ -1794,6 +1795,14 @@ export class CotalEndpoint extends EventEmitter {
    *  served, and a TypeError for a count that is not a non-negative safe integer. */
   async setSentPresence(sent: PresenceSent | undefined): Promise<void> {
     return this.principalServe.setSentPresence(sent);
+  }
+
+  /** Set this process's `options` presence field (SPEC §6): the settings counter, shown under the same
+   *  gate as `prompts`, or remove it with `undefined`. Presence is written when it changed. Throws when
+   *  the `agent` endpoint is not served, and a TypeError for a counter that is not a non-negative safe
+   *  integer. */
+  async setOptionsPresence(options: PresenceOptions | undefined): Promise<void> {
+    return this.principalServe.setOptionsPresence(options);
   }
 
   /**
