@@ -1364,13 +1364,25 @@ async function executeStoppedLocalOnlyLogout(home: string, normalized: string, v
     catch (error) { if (!(error instanceof SyntaxError)) return localOnlyFailure("Cotal couldn't inspect its saved space ownership.", []); }
     const step = await performLocalOnlyLogoutSteps({ home, normalized, stopAgents: true, managers, services, reconciler });
     if (!step.ok) return step;
-    if (step.cleared && step.owner && reconciler) { try { reconciler.logoutOwner(step.owner); } catch {} }
-    if (step.cleared) { try { saveSignedOutIdp(home, normalized); } catch {} }
+    try {
+      if (step.cleared && step.owner && reconciler) reconciler.logoutOwner(step.owner);
+      if (step.cleared) saveSignedOutIdp(home, normalized);
+    } catch {
+      return localOnlyFailure("Cotal cleared your saved sign-in but couldn't finish updating the computer's saved state.", step.disconnectedSpaces, step.cleared);
+    }
     return localOnlyLogoutResult(step);
   } finally {
     await managers.close();
     await services.close();
   }
+}
+
+function stoppedLocalOnlyLockFailure(path: string): DaemonLogoutOutcome {
+  try {
+    const folder = lstatSync(dirname(path), { throwIfNoEntry: false });
+    if (folder && !folder.isDirectory()) return localOnlyFailure("A file is in the way of the background service's settings folder. Cotal kept your saved sign-in.", []);
+  } catch { /* Access was not confirmed. No local state was changed. */ }
+  return localOnlyFailure("Cotal couldn't secure the stopped service's settings before sign-out. It kept your saved sign-in.", []);
 }
 
 export async function runStoppedDaemonLogout(opts: {
@@ -1450,13 +1462,7 @@ export async function runStoppedDaemonLogout(opts: {
       }
     }
     if (localOnly) {
-      if (!exclusion) {
-        const folder = lstatSync(dirname(paths.lock), { throwIfNoEntry: false });
-        const message = folder && !folder.isDirectory()
-          ? "A file is in the way of the background service's settings folder. Cotal kept your saved sign-in."
-          : "Cotal couldn't secure the stopped service's settings before sign-out. It kept your saved sign-in.";
-        return localOnlyFailure(message, []);
-      }
+      if (!exclusion) return stoppedLocalOnlyLockFailure(paths.lock);
       return await executeStoppedLocalOnlyLogout(home, normalized, version, daemonHome);
     }
     const services = createServiceConnections(home);
