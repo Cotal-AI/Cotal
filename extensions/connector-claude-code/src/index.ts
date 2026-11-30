@@ -1,3 +1,4 @@
+/** @module index */
 import { registry } from "@cotal-ai/core";
 import register from "./factory.js";
 
