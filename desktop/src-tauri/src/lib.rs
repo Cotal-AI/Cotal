@@ -370,6 +370,31 @@ mod tests {
         assert!(DesktopRequest::UpdateRelease { version: "../latest".into() }.validate().is_err());
         // Names are stdin JSON values, never concatenated into argv or interpreted by a shell.
     }
+    fn assert_native_logout_forwards(option: &str) {
+        let input = format!(
+            r#"{{"op":"logout","idp":"https://example.com/api/auth","{option}":true}}"#
+        );
+        let request = serde_json::from_str::<DesktopRequest>(&input)
+            .unwrap_or_else(|error| panic!("native logout rejected {option}: {error}"));
+        request.validate().unwrap();
+        let forwarded = serde_json::to_vec(&request).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&forwarded).unwrap(),
+            serde_json::from_str::<serde_json::Value>(&input).unwrap(),
+            "native logout must forward {option} without adding fields"
+        );
+    }
+
+    #[test]
+    fn logout_fix_permissions_crosses_native_request_boundary() {
+        assert_native_logout_forwards("fixPermissions");
+    }
+
+    #[test]
+    fn logout_local_only_crosses_native_request_boundary() {
+        assert_native_logout_forwards("localOnly");
+    }
+
     #[test]
     fn browser_refuses_non_web_and_credential_urls() {
         for input in [
