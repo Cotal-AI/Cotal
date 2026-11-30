@@ -120,7 +120,12 @@ export function telemetryErrorText(command: string, error: unknown, flags: reado
       return { message: null, stack: null };
   }
   // Unhosted or unreadable space status diagnostics name local spaces, hosted sets, and record paths.
-  if (command === "daemon" && subcommand === "status" && isCommandFailure(error) && ["NOT_REGISTERED", "NOT_REQUESTED", "ACCOUNT_DESIRED", "UNAVAILABLE"].includes(String(error.native?.code))) return { message: null, stack: null };
+  if (command === "daemon" && isCommandFailure(error)) {
+    const native = error.native?.code;
+    if ((subcommand === "status" && ["NOT_REGISTERED", "NOT_REQUESTED", "ACCOUNT_DESIRED", "UNAVAILABLE"].includes(String(native))) ||
+        ((subcommand === "service-status" || subcommand === "service-connect") && error.code === "TARGET_NOT_FOUND" && native === "NOT_REGISTERED"))
+      return { message: null, stack: null };
+  }
   // A roster deadline can echo the selected Manager's full instance ID.
   if (command === "ps" && isCommandFailure(error) && error.code === "TARGET_UNAVAILABLE" && error.native?.code === "deadline-exceeded" &&
       error.target !== null && typeof error.target === "object" && "managerInstanceId" in error.target &&
