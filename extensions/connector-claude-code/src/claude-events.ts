@@ -7,7 +7,7 @@ import {
 } from "@cotal-ai/connector-core";
 import { createClaudeMapper, type ClaudeEntry, type ClaudeMapper } from "./agui-map.js";
 import { createBoundClaudeTranscriptSource } from "./agui-source.js";
-import { OrderedTranscript, StreamJournal, primeStreamOrder, type ClaudeTextDelta } from "./claude-stream.js";
+import { ClaudeStreamPrimer, OrderedTranscript, StreamJournal, type ClaudeTextDelta } from "./claude-stream.js";
 
 /** The session's AG-UI emitter holder, over the transcript merged with the delta journal. Before it
  *  closes a turn's run, it ends the streams of the turn no saved entry closed, so their end is read
@@ -51,6 +51,7 @@ export function createClaudeEventPlane(agent: MeshAgent, config: AgentConfig, en
   const workspaceRoot = resolveEventsStateRoot(env);
   let source = initialSource;
   let mapper: ClaudeMapper | undefined;
+  let streamPrimer: ClaudeStreamPrimer | undefined;
   const journal = new StreamJournal({
     path: async (threadId) => (await ensureEventWalDir({ workspaceRoot, space: config.space, principal, threadId })).deltaJournalPath,
     wake: (path) => events.flush(path),
@@ -67,7 +68,7 @@ export function createClaudeEventPlane(agent: MeshAgent, config: AgentConfig, en
     const brackets = wal.pending === null ? wal.brackets : wal.pending.brackets;
     const cursor = wal.frontier.sourceCursor;
     const stream = {
-      order: await primeStreamOrder(transcriptPath, cursor === undefined ? undefined : merged.harnessOf(cursor)),
+      order: await (streamPrimer ??= new ClaudeStreamPrimer(transcriptPath)).at(cursor === undefined ? undefined : merged.harnessOf(cursor)),
       parts: new StreamedParts(await streamSeed(s.journalPath, cursor, brackets ?? null)),
     };
     mapper = createClaudeMapper({ threadId, mintRunId: () => randomUUID(), resumeRunId: brackets?.run, reasoning: config.reasoningEvents, stream });
