@@ -337,8 +337,9 @@ export async function launchManagedPersona(
     const absent = reply.nativeOutcome === "not-executed" && reply.error !== undefined ? hintedConnector(reply.error) : undefined;
     if (absent !== undefined) {
       const answered = reply.managerInstanceId ?? on;
+      if (!observer) recordTelemetryFailure("refused", "DEPENDENCY_UNAVAILABLE", "the selected manager did not have the requested connector");
       throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `no connector "${absent}" is installed on ${answered ? await managerNamed(seat ? undefined : flags, t, answered) : "the manager"}; nothing was launched`, { target, native,
-        remedy: `add it where that manager runs, such as ${extAddFor(absent)}, then restart that manager; it reads its agent applications when it starts` });
+        remedy: missingManagerConnectorRemedy(absent) });
     }
     if (reply.nativeOutcome === "not-executed" && code) {
       // A manager without the persona: it is created on that manager's host, or the spawn goes to
@@ -580,6 +581,13 @@ async function managerNamed(flags: ConnectFlags | undefined, t: ControlTarget, i
 
 /** The `cotal ext add` that installs connector `name`, quoted for a refusal. */
 const extAddFor = (name: string): string => OFFICIAL_CONNECTORS[name] ? `\`cotal ext add ${OFFICIAL_CONNECTORS[name]}\`` : `\`cotal ext add <npm-package>\` for "${name}"`;
+
+function missingManagerConnectorRemedy(name: string): string {
+  const restart = "then restart that manager; it reads its agent applications when it starts";
+  return Object.hasOwn(OFFICIAL_CONNECTORS, name)
+    ? `add it where that manager runs, such as ${extAddFor(name)}, ${restart}`
+    : `check the harness name. If it is correct, add its integration where that manager runs with \`cotal ext add <npm-package>\`, ${restart}`;
+}
 
 /** The harness the manager's `spawn` resolves for this persona, read with the same fields `start` sends. */
 async function launchAgentOrExit(t: ControlTarget, on: string | undefined, fields: { name: string; config?: string; defaultAgent?: string }): Promise<string> {

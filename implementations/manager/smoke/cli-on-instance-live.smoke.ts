@@ -88,6 +88,7 @@ import {
 import { authDir, saveExtensionsManifest, saveSpaceAuth, recordMesh } from "@cotal-ai/workspace";
 import { Manager } from "../src/manager.js";
 import { SMOKE_BROKER_TOKEN, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { openTelemetryIntake } from "../../cli/smoke/_telemetry-intake.js";
 const TSX = join(import.meta.dirname, "..", "..", "..", "node_modules", ".bin", "tsx");
 const repoRoot = join(import.meta.dirname, "..", "..", "..");
 
@@ -849,6 +850,24 @@ try {
   check("...and its --json refusal carries the same code, manager and Next",
     pinnedAppJson.status === 2 && pinnedAppEnv?.error?.code === "DEPENDENCY_UNAVAILABLE" && pinnedAppEnv.error.message?.includes(onHost) === true && pinnedAppEnv.error.remedy?.startsWith(addThere) === true,
     { status: pinnedAppJson.status, stdout: pinnedAppJson.stdout.slice(-900) });
+  const connectorIntake = await openTelemetryIntake();
+  try {
+    for (const [harness, packageName, custom] of [["claude", "@cotal-ai/connector-claude-code", false], ["fixture-missing-connector", "<npm-package>", true]] as const) {
+      const beforeEvent = connectorIntake.received.length;
+      const refused = await cotal(["spawn", "bare", "--detach", "--on", IID5, "--harness", harness, "--space", space, "--json"], root1, 90_000, "ignore", {
+        DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: connectorIntake.url,
+      });
+      mustHaveRun(refused, "a pinned spawn with a missing connector and loopback telemetry");
+      const error = (JSON.parse(refused.stdout) as { error?: { code?: string; message?: string; remedy?: string; cause?: { outcome?: string } } }).error;
+      const event = connectorIntake.received.slice(beforeEvent).find(row => row.event === "command" && row.command === "spawn");
+      check(`a missing ${custom ? "custom" : "official"} connector keeps the local refusal and recovery`, refused.status === 2 && error?.code === "DEPENDENCY_UNAVAILABLE" &&
+        error.cause?.outcome === "not-executed" && error.message?.includes(onHost) === true && error.message.includes("nothing was launched") &&
+        error.remedy?.includes(packageName) === true && error.remedy.includes("check the harness name") === custom);
+      check(`a missing ${custom ? "custom" : "official"} connector reports fixed telemetry without identifying details`, event?.exitCode === 2 &&
+        event.outcome === "refused" && event.errorCode === "DEPENDENCY_UNAVAILABLE" && event.errorMessage === "the selected manager did not have the requested connector" &&
+        event.errorStack === null && ![IID5, harness].some(value => JSON.stringify(event).includes(value)));
+    }
+  } finally { await new Promise<void>(resolve => connectorIntake.server.close(() => resolve())); }
   const unpinnedApp = await cotal(["spawn", "bare", "--detach", "--harness", "claude", "--space", space], root1);
   mustHaveRun(unpinnedApp, "an unpinned spawn with no agent application");
   const unpinnedAppOut = strip(unpinnedApp.out);
