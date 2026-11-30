@@ -1335,6 +1335,8 @@ export const scenarios = [
     expect: async page => {
       await page.waitForFunction(() => !document.querySelector("#applied-update")?.hidden);
       assert.equal(await page.locator("#applied-update").textContent(), "Cotal 0.161.0 wasn't installed because Cotal was still closing. Nothing changed. Choose Try again.");
+      // The banner's own button offers the same action under the same name.
+      if (await page.locator("#update-restart").isVisible()) assert.equal(await page.locator("#update-restart").textContent(), "Try again");
       await page.click("#view-settings");
       assert.equal(await page.locator("#restart-update").textContent(), "Try again");
       await page.click("#restart-update");

@@ -327,7 +327,9 @@ function renderSettings(): void {
   const canRestart = !moveRequired && ["darwin", "win32"].includes(appPlatform) && appUpdate?.version && ["available", "ready", "failed"].includes(appUpdate.phase);
   el("restart-update").hidden = !canRestart;
   // After setup found Cotal still closing, or stopped partway, running the same update again is the one fix (rule 0).
-  text("restart-update", updateStillClosing(appliedUpdate) ? "Try again" : updateStoppedPartway(appliedUpdate) ? "Install again" : "Restart to update");
+  const restartLabel = updateStillClosing(appliedUpdate) ? "Try again" : updateStoppedPartway(appliedUpdate) ? "Install again" : "Restart to update";
+  text("restart-update", restartLabel);
+  text("update-restart", restartLabel);
   el("move-update").hidden = !moveRequired;
   // The banner offers the same action as Settings. Where the built-in updater runs (macOS and Windows) the
   // installer is offered only while the newest release is still being prepared: otherwise it is Restart to
