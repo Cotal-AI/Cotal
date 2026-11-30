@@ -866,15 +866,48 @@ export const scenarios = [
       assert.equal(await page.evaluate(() => window.__renderState.openedUrls.at(-1)), `https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/${platform === "win32" ? "Cotal_0.161.0_x64-setup.exe" : "Cotal_0.161.0_aarch64.dmg"}`);
     },
   })),
+  // A temporary Mac copy's banner says why a move is needed, as Settings does, not only "available".
+  { name: "banner-move-says-why", state: { installed: true, signedIn: true, connected: true, autoUpdates: false, update, appUpdate: { phase: "available", version: "0.161.0", moveRequired: true } },
+    expect: async page => {
+      await page.locator("#update-banner:visible").waitFor();
+      assert.equal(await page.locator("#update-banner-copy").textContent(), "Cotal 0.161.0 is available. Move Cotal to Applications to update it.");
+    } },
+  // A failed update's reason on the main screen ends with the step that retries it.
+  { name: "banner-restart-failed-says-retry", state: { installed: true, signedIn: true, connected: true, autoUpdates: false, update, appUpdate: { phase: "ready", version: "0.161.0" },
+      applyResult: { phase: "failed", version: "0.161.0", reason: "The update file could not be verified" } },
+    act: async page => { await page.locator("#update-banner").getByRole("button", { name: "Restart to update" }).click(); },
+    expect: async page => {
+      await page.locator("#notice:visible").waitFor();
+      assert.equal(await page.locator("#notice").textContent(), "Desktop update failed: The update file could not be verified. Choose Restart to update to try again.");
+      await page.waitForFunction(() => !document.querySelector("#update-restart").disabled);
+      assert.equal(await page.locator("#update-restart").isVisible(), true, "the step the sentence names is there");
+    } },
+  // With Settings open the refusal is shown there, not as a second notice behind it.
+  { name: "settings-restart-refused-no-banner-notice", state: { installed: true, signedIn: true, connected: true, autoUpdates: false, update, appUpdate: { phase: "ready", version: "0.161.0" },
+      applyResult: { phase: "ready", version: "0.161.0", reason: "An app operation is still running. Finish it, then choose Restart to update." } },
+    act: async page => { await page.click("#view-settings"); await page.click("#restart-update"); },
+    expect: async page => {
+      await page.waitForFunction(() => (window.__renderState.appApplies ?? []).length === 1 && !document.querySelector("#restart-update").disabled);
+      assert.match(await page.locator("#settings-update-summary").textContent(), /An app operation is still running/);
+      assert.equal(await page.locator("#notice").isVisible(), false, "no main-screen notice from Settings");
+    } },
+  // Two quick presses of the banner's Restart to update make one update, never two.
+  { name: "banner-restart-double-press", state: { installed: true, signedIn: true, connected: true, autoUpdates: false, update, appUpdate: { phase: "ready", version: "0.161.0" } },
+    act: async page => { await page.locator("#update-restart").evaluate(button => { button.click(); button.click(); }); },
+    expect: async page => {
+      await page.waitForFunction(() => (window.__renderState.appApplies ?? []).length >= 1);
+      await page.waitForTimeout(300);
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies), [{ explicit: true }]);
+    } },
   // While the verified download is still arriving there is nothing to choose yet, and no installer either.
-  { name: "banner-downloading-no-installer", state: { installed: true, signedIn: true, connected: true, update, appUpdate: { phase: "downloading", version: "0.161.0", downloaded: 25, total: 100 } },
+  ...["darwin", "win32"].map(platform => ({ name: platform === "darwin" ? "banner-downloading-no-installer" : "banner-downloading-no-installer-win32", state: { installed: true, signedIn: true, connected: true, platform, arch: platform === "win32" ? "x64" : "arm64", update, appUpdate: { phase: "downloading", version: "0.161.0", downloaded: 25, total: 100 } },
     expect: async page => {
       await page.locator("#update-banner:visible").waitFor();
       assert.equal(await page.locator("#update-banner-copy").textContent(), "Cotal 0.161.0 is downloading.");
       assert.equal(await page.locator("#update-download").isVisible(), false);
       assert.equal(await page.locator("#update-restart").isVisible(), false);
       assert.equal(await page.locator("#update-move").isVisible(), false);
-    } },
+    } })),
   // A Mac or Windows build without the built-in updater still offers its installer.
   ...["darwin", "win32"].map(platform => ({
     name: `banner-installer-only-${platform}`,

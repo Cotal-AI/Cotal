@@ -148,7 +148,8 @@ async function applyAppUpdate(explicit = false, tick = false): Promise<void> {
   const fromBanner = explicit && !settingsOpen;
   try {
     appUpdate = await invoke<AppUpdate>("app_update_apply", { explicit });
-    if (fromBanner && appUpdate.reason && ["available", "ready", "failed"].includes(appUpdate.phase)) notice(appUpdate.reason, true);
+    // A failed update keeps Restart to update in the banner, so its reason ends with that step.
+    if (fromBanner && appUpdate.reason && ["available", "ready", "failed"].includes(appUpdate.phase)) notice(appUpdate.phase === "failed" ? `Desktop update failed: ${appUpdate.reason}. Choose Restart to update to try again.` : appUpdate.reason, true);
   }
   catch (error) { const message = error instanceof Error ? error.message : String(error); text("settings-message", message); if (fromBanner) notice(message, true); }
   finally { if (!explicit) nextAppApplyTick = Date.now() + 600_000; appApplyRunning = false; renderSettings(); }
@@ -308,7 +309,7 @@ function renderSettings(): void {
   // says what Settings says and offers the installer Settings offers.
   const preparing = selfUpdating && appUpdate?.phase === "preparing";
   const bannerAction = moveRequired ? "move" : canRestart ? "restart" : selfUpdating && !preparing ? undefined : "download";
-  text("update-banner-copy", !latest ? "" : bannerMoving ? "Moving Cotal to Applications…" : preparing ? "The newest release is still being prepared." : selfUpdating && appUpdate?.phase === "downloading" ? `Cotal ${latest} is downloading.` : `Cotal ${latest} is available.`);
+  text("update-banner-copy", !latest ? "" : bannerMoving ? "Moving Cotal to Applications…" : preparing ? "The newest release is still being prepared." : selfUpdating && appUpdate?.phase === "downloading" ? `Cotal ${latest} is downloading.` : moveRequired ? `Cotal ${latest} is available. Move Cotal to Applications to update it.` : `Cotal ${latest} is available.`);
   el("update-restart").hidden = bannerAction !== "restart";
   el("update-move").hidden = bannerAction !== "move";
   el("update-download").hidden = bannerAction !== "download";
