@@ -151,10 +151,12 @@ export class PromptList {
   private list?: PromptsOutput;
   private failedRead?: string;
 
-  /** Record what presence shows now; undefined while the seat serves no prompts. */
+  /** Record what presence shows now; undefined while the seat serves no prompts. A process that
+   *  exits takes its prompts with it (SPEC 13.22): presence that shows no prompts, or another
+   *  runtime, drops the list on hand, so no prompt of a process that is gone stays shown as open. */
   presence(cursor: PromptCursor | undefined): void {
     this.shown = cursor;
-    if (cursor && this.list && this.list.runtime.id !== cursor.runtime) {
+    if (this.list && (!cursor || this.list.runtime.id !== cursor.runtime)) {
       this.list = undefined;
       this.states.clear();
     }

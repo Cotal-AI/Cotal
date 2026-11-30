@@ -92,6 +92,11 @@ export function servesOf(p: SeatPresence | undefined): Serves {
 const pinOf = (p: SeatPresence | undefined): ProcessPin | undefined =>
   p?.runtime && p.lifecycleUid ? { uid: p.lifecycleUid, runtimeId: p.runtime.id } : undefined;
 
+/** A presence counter as one comparable value: the runtime with its `seq`, so a move to another
+ *  runtime at the same `seq` counts as a move. */
+const cursorOf = (p: SeatPresence | undefined, c: { readonly seq: number } | undefined): string | undefined =>
+  p?.runtime && c ? `${p.runtime.id}:${c.seq}` : undefined;
+
 /** A failure's text as a stale note shows it: never empty, whatever was thrown. */
 const messageOf = (e: unknown): string => {
   const text = e instanceof Error ? e.message : typeof e === "string" ? e : "";
@@ -177,7 +182,7 @@ export class OwnerSession {
       this.log.addAll(joined.waiting);
       this.historyRefused += joined.refused ?? 0;
       const { historyUnread: _h, payloadsUnread: _p, ...rest } = this.extra;
-      this.extra = { ...rest, ...(joined.payloadsUnread ? { payloadsUnread: joined.payloadsUnread } : {}) };
+      this.extra = { ...rest, ...(joined.payloadsUnread !== undefined ? { payloadsUnread: joined.payloadsUnread.trim() ? joined.payloadsUnread : "the payload history read failed with no reason given" } : {}) };
     } catch (e) {
       this.extra = { ...this.extra, historyUnread: messageOf(e) };
     } finally {
@@ -194,7 +199,7 @@ export class OwnerSession {
     const pin = pinOf(p);
     if (!this.promptList.dirty || this.reading || !pin) return this.changed();
     this.reading = true;
-    const asked = p?.prompts?.seq;
+    const asked = cursorOf(p, p?.prompts);
     try {
       this.promptList.take(await this.read<PromptsOutput>(AGENT_CMD_PROMPTS, pin));
     } catch (e) {
@@ -203,7 +208,7 @@ export class OwnerSession {
       this.reading = false;
     }
     this.changed();
-    if (again && this.transport.presence()?.prompts?.seq !== asked) void this.refreshPrompts(false);
+    if (again && cursorOf(this.transport.presence(), this.transport.presence()?.prompts) !== asked) void this.refreshPrompts(false);
   }
 
   /** The host's connection came back (SPEC 13.22 "after it reconnects"): what it may have missed is
@@ -228,7 +233,7 @@ export class OwnerSession {
     const pin = pinOf(p);
     if (!serves || !this.sentList.dirty || this.readingSent || !pin) return this.changed();
     this.readingSent = true;
-    const asked = p?.sent?.seq;
+    const asked = cursorOf(p, p?.sent);
     try {
       this.sentList.take(await this.read<SentOutput>(AGENT_CMD_SENT, pin));
     } catch (e) {
@@ -238,7 +243,7 @@ export class OwnerSession {
     }
     this.changed();
     // Presence moved while the read was out: read once more, and leave the rest to the next event.
-    if (again && this.transport.presence()?.sent?.seq !== asked) void this.refreshSent(false);
+    if (again && cursorOf(this.transport.presence(), this.transport.presence()?.sent) !== asked) void this.refreshSent(false);
   }
 
   /** Read one item's words, answer and state message (SPEC 13.22). A detail that disagrees with the
@@ -260,7 +265,7 @@ export class OwnerSession {
     const pin = pinOf(p);
     if (!serves || !this.optionList.dirty || this.readingOptions || !pin) return this.changed();
     this.readingOptions = true;
-    const asked = p?.options?.seq;
+    const asked = cursorOf(p, p?.options);
     try {
       this.optionList.take(await this.read<OptionsOutput>(AGENT_CMD_OPTIONS, pin));
     } catch (e) {
@@ -269,7 +274,7 @@ export class OwnerSession {
       this.readingOptions = false;
     }
     this.changed();
-    if (again && this.transport.presence()?.options?.seq !== asked) void this.refreshOptions(false);
+    if (again && cursorOf(this.transport.presence(), this.transport.presence()?.options) !== asked) void this.refreshOptions(false);
   }
 
   /** Read the seat's settings now, whatever presence shows, and resolve with them. */
