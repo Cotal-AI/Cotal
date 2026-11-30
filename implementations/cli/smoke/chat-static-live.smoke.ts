@@ -51,6 +51,39 @@ const cli = (...args: string[]) => {
   return spawnSync(TSX, [CLI, ...args], options);
 };
 
+function checkUnansweredDescribe(space: string, server: string): void {
+  const roster = cli("ps", "--space", space, "--server", server, "--json");
+  const on = (JSON.parse(roster.stdout) as { result?: { managers: { instanceId: string; state: string }[] } }).result?.managers.find(row => row.state === "answered")?.instanceId;
+  const manager = readStackJournal(root)?.journal.members.find(row => row.role === "manager")?.process;
+  if (roster.status !== 0 || !on || !manager || assertRecordIdentity(manager).kind !== "match")
+    throw new Error("the fixture did not establish the answering manager and its owned process");
+  const built = join(WT, "bin", "dist", "cotal.js");
+  const scope = ["--space", space, "--server", server, "--on", on, "--json"];
+  const note = "fixture-private-terminal-text";
+  const expected = `cotal ps --on ${on} --json --space ${space} --server ${server}`;
+  let recovery: string | undefined;
+  process.kill(manager.pid, "SIGSTOP");
+  try {
+    for (const [verb, ...args] of [["stop", "fixture-seat"], ["input", "fixture-seat", "--text", note]] as const) {
+      const reply = spawnSync(process.execPath, [built, verb, ...args, ...scope], { cwd: home, env, encoding: "utf8", timeout: 45_000 });
+      const error = (JSON.parse(reply.stdout) as { error?: { code: string; message: string; remedy?: string; cause?: { code?: string } } }).error;
+      const unsent = reply.status === 2 && error?.code === "TARGET_UNAVAILABLE" && error.cause?.code === "deadline-exceeded" && error.message.includes("was not sent");
+      check(`${verb}: the registered manager's describe deadline refuses without sending the action`, unsent, { exit: reply.status, code: error?.code, native: error?.cause?.code });
+      const command = /`(cotal ps [^`]+)`/.exec(error?.remedy ?? "")?.[1];
+      check(`${verb}: the unanswered describe points to the original manager, space and broker`,
+        command === expected && error?.remedy?.includes("retry the original command only once the manager answers") === true && !error.remedy.includes(note));
+      if (command === expected) recovery = command;
+    }
+  } finally {
+    if (assertRecordIdentity(manager).kind === "match") process.kill(manager.pid, "SIGCONT");
+  }
+  if (recovery !== undefined) {
+    const followed = spawnSync(process.execPath, [built, ...recovery.slice("cotal ".length).split(" ")], { cwd: home, env, encoding: "utf8", timeout: 45_000 });
+    const target = (JSON.parse(followed.stdout) as { target?: { space: string; managerInstanceId: string } }).target;
+    check("the suggested roster read reaches the original manager after it resumes", followed.status === 0 && target?.space === space && target.managerInstanceId === on);
+  }
+}
+
 try {
   // A bare up can use the retained launcher. The retirement case needs the controller's process pin.
   const space = "chat-static";
@@ -65,6 +98,7 @@ try {
     if (!answered) await sleep(2000);
   }
   check("the detached manager answers", answered);
+  if (process.platform === "linux") checkUnansweredDescribe(space, `nats://127.0.0.1:${PORT}`);
   check("general starts durable with replay off", cli("channel", "set", "general", "--delivery", "durable", "--no-replay").status === 0);
   check("the channel #-audit is registered", cli("channel", "set", "#-audit", "--desc", "Audit channel").status === 0);
 
