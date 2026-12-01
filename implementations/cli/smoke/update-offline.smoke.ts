@@ -305,15 +305,24 @@ async function assertOfflineSkew(assert: typeof strictAssert): Promise<void> {
           writeFileSync(meta, JSON.stringify({ ...JSON.parse(readFileSync(meta, "utf8")), scripts: { install: "node write-then-fail.cjs" } }));
           writeFileSync(join(payload, "write-then-fail.cjs"), `require('node:fs').writeFileSync('partial-write', 'partial'); console.error('fixture failed after writing'); process.exit(1);`);
         }
-        const packed = await npm("pack", "--ignore-scripts", "--json", "--pack-destination", home, payload);
+        // Local packing can populate npm's content store. Only the explicit warmup should touch the update cache.
+        const packed = await npm("pack", "--ignore-scripts", "--json", "--pack-destination", home, "--cache", join(home, "pack-cache"), payload);
         archive = readFileSync(join(home, JSON.parse(packed.stdout)[0].filename));
-        integrity = cell.includes("missing-integrity") || cell === "cache-mismatch" ? undefined : `sha512-${createHash("sha512").update(archive).digest("base64")}`;
+        const digest = createHash("sha512").update(archive).digest();
+        integrity = cell.includes("missing-integrity") ? undefined : `sha512-${digest.toString("base64")}`;
         const warmStart = requests.length;
         if (cell !== "cache-miss") {
           await npm("cache", "add", `${operator}@${current}`);
           assert.ok(requests.slice(warmStart).includes("/tmux.tgz"));
         }
-        if (cell === "cache-mismatch") integrity = `sha512-${createHash("sha512").update("not these cached bytes").digest("base64")}`;
+        if (cell === "cache-mismatch") {
+          // A content-store hit is not itself proof of integrity.
+          const hex = digest.toString("hex");
+          const bucket = join(env.npm_config_cache, "_cacache", "content-v2", "sha512", hex.slice(0, 2), hex.slice(2, 4));
+          const content = join(bucket, hex.slice(4));
+          assert.deepEqual(readFileSync(content), archive);
+          writeFileSync(content, "not these cached bytes");
+        }
         // Keep the packument in the same cache even when only the tarball is cold.
         await npm("view", `${operator}@${current}`, "--prefer-online", "--json");
       }
@@ -349,7 +358,7 @@ async function assertOfflineSkew(assert: typeof strictAssert): Promise<void> {
       assert.match(repaired.stderr, /added @cotal-ai\/connector-claude-code@/, repaired.stdout + repaired.stderr);
       if (hasOperator && !fixed) {
         const detail = cell === "cache-miss" ? /ENOTCACHED/ : cell === "cache-missing-integrity" ? /metadata for .* is incomplete or invalid/
-          : cell === "cache-mismatch" ? /EINTEGRITY|does not match the cached integrity value/ : /fixture failed after writing/;
+          : cell === "cache-mismatch" ? /does not match the cached integrity value/ : /fixture failed after writing/;
         assert.match(repaired.stderr, /Offline extension repair for @cotal-ai\/tmux.*did not finish:/);
         assert.match(repaired.stderr, detail);
         assert.match(repaired.stdout, /Extension reconciliation remains for @cotal-ai\/tmux\. When npm can reach the configured registry and offline mode is off, run `[^`]+ update --self` again\./);

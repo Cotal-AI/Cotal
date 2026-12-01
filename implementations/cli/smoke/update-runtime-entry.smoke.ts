@@ -68,7 +68,7 @@ export async function repairRuntimeEntry(assert: typeof strictAssert): Promise<v
       COTAL_ALLOW_CHECKOUT_SEED: "1", COTAL_NO_UPDATE_CHECK: "1", COTAL_TELEMETRY: "off" });
     mkdirSync(env.COTAL_HOME!, { mode: 0o700 });
     mkdirSync(join(home, ".cotal"), { mode: 0o700 });
-    const packed = spawnSync("npm", ["pack", "--ignore-scripts", "--json", "--pack-destination", home], {
+    const packed = spawnSync("npm", ["pack", "--ignore-scripts", "--json", "--pack-destination", home, "--cache", join(home, "pack-cache")], {
       cwd: join(repo, "extensions/tmux"), env, encoding: "utf8", shell: process.platform === "win32", timeout: 30_000,
     });
     assert.equal(packed.status, 0, packed.stdout + packed.stderr);
@@ -245,7 +245,7 @@ async function repairPackedOffline(assert: typeof strictAssert, repo: string, ve
     assert.equal(npm.status, 0, npm.stderr);
     const seeded = await success("ext", "seed");
     assert.match(seeded.output, /built-in claude reconciled/);
-    const packed = spawnSync(npm.stdout.trim(), ["pack", "--ignore-scripts", "--json", "--pack-destination", home], {
+    const packed = spawnSync(npm.stdout.trim(), ["pack", "--ignore-scripts", "--json", "--pack-destination", home, "--cache", join(home, "pack-cache")], {
       cwd: join(repo, "extensions/tmux"), env, encoding: "utf8", timeout: 30_000,
     });
     assert.equal(packed.status, 0, packed.stdout + packed.stderr);
