@@ -12,12 +12,14 @@ type Entry = { runId: string; events: AguiEvent[] };
 const RUN_EVENTS_MAX = 16_384;
 const TEXT_BYTES_MAX = 2 * 1024 * 1024;
 const MAX_EVENT_DELTA = 8192;
+const PIPE_PENDING_MAX_BYTES = 8 * 1024 * 1024;
 
 /** The journal receives projections, never native control frames or an owner's words. */
 export class StructuredEvents {
   private readonly journal: string;
   private readonly emitter: Promise<AguiEmitter<Entry>>;
   private pending = Promise.resolve();
+  private pendingBytes = 0;
   private failed = false;
 
   constructor(agent: MeshAgent, config: AgentConfig, readonly threadId: string, private readonly onError: () => void) {
@@ -51,7 +53,11 @@ export class StructuredEvents {
   track(runId: string): StructuredRunEvents {
     return new StructuredRunEvents(this.threadId, runId, (events) => {
       if (!events.length || this.failed) return;
-      this.pending = this.pending.then(() => this.write({ runId, events })).catch(() => this.fail());
+      const entry = { runId, events };
+      const bytes = Buffer.byteLength(JSON.stringify(entry));
+      if (this.pendingBytes + bytes > PIPE_PENDING_MAX_BYTES) { this.fail(); return; }
+      this.pendingBytes += bytes;
+      this.pending = this.pending.then(() => this.write(entry)).catch(() => this.fail()).finally(() => { this.pendingBytes -= bytes; });
     });
   }
 

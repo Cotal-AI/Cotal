@@ -650,7 +650,7 @@ function seatCalls(options: LiveMeshOptions, c: Connected, p: Controls, agent: R
 
     async input(seat: SeatRef, text: string) {
       const reply = await seatCommand("input", seat, { name: seat.name, text, enter: true });
-      if (!reply.ok) throw failure(reply, `${seat.name} did not get the prompt`);
+      if (!reply.ok) throw new AgentCallFailed(failure(reply, `${seat.name} did not get the prompt`).message, reply.code ?? "unavailable");
     },
 
     async rename(seat: SeatRef, name: string) {

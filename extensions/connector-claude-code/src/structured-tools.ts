@@ -1,7 +1,7 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createConnection, createServer, type Socket } from "node:net";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { once } from "node:events";
 import { writeSecretFile } from "@cotal-ai/core";
 import { DOCS_VERSION, registerCotalTools, type AgentConfig, type MeshAgent } from "@cotal-ai/connector-core";
@@ -35,7 +35,7 @@ export async function startStructuredTools(agent: MeshAgent, config: AgentConfig
   const key = randomBytes(TOKEN_BYTES);
   const path = join(dir, "mcp.json");
   // Keep the socket beside the existing short Manager control socket, in its private directory.
-  const socketPath = `${process.env.COTAL_CONTROL_SOCKET!}.mcp`;
+  const socketPath = join(dirname(process.env.COTAL_CONTROL_SOCKET!), "mcp");
   const credential = join(dir, "mcp-key.json");
   writeSecretFile(credential, JSON.stringify({ socketPath, key: key.toString("base64") }));
   writeSecretFile(path, JSON.stringify({ mcpServers: {
@@ -50,7 +50,7 @@ export async function startStructuredTools(agent: MeshAgent, config: AgentConfig
     socket.once("close", () => sockets.delete(socket));
     authenticate(socket, key, () => {
       const server = new McpServer({ name: "cotal", version: DOCS_VERSION });
-      registerCotalTools(server, agent, config, "claude-code", process.env);
+      registerCotalTools(server, agent, config, "claude-code", process.env, undefined, "pull-only");
       socket.once("close", () => void server.close().catch(() => {}));
       void server.connect(new StdioServerTransport(socket, socket)).then(() => socket.resume(), () => socket.destroy());
     });

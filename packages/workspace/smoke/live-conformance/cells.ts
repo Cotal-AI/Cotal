@@ -324,7 +324,8 @@ export const CELLS: [number, string, Cell][] = [
     await until(() => idle(p), 30_000);
     const payload = await until(() => p.frames().slice(at).find((f) => f.plane === "payloads" && JSON.stringify(f.events).includes(file)), 10_000);
     const types = payload ? [...new Set(payload.events.map((e) => e.type))].join(",") : "";
-    return cell(12, "payloads", payload ? "pass" : "fail", payload ? `payload frame ${types} names the file` : `no payload frame names ${file}; tool ran: ${ctx.fileExists(file)}`);
+    const paired = !p.harness.structured || Boolean(payload && p.frames().slice(at).some((f) => f.plane === "events" && f.runId === payload.runId && f.events.some((e) => e.type === "TOOL_CALL_START")));
+    return cell(12, "payloads", payload && paired ? "pass" : "fail", payload ? `payload frame ${types} names the file; paired tool marker: ${paired}` : `no payload frame names ${file}; tool ran: ${ctx.fileExists(file)}`);
   }],
 
   [13, "sent: the turn and a command read back from a second connection", async (p, ctx) => {

@@ -1,5 +1,6 @@
 ---
 "@cotal-ai/connector-claude-code": minor
+"@cotal-ai/connector-core": patch
 "@cotal-ai/core": patch
 "@cotal-ai/manager": patch
 "@cotal-ai/workspace": patch

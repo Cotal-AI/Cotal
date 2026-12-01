@@ -35,6 +35,7 @@ export class StructuredSeat implements CommandDispatcher {
   private turnState?: Turn;
   private entries: CommandEntry[] = [];
   private pullHint = false;
+  private readonly terminals = new Set<string>();
 
   constructor(private readonly agent: MeshAgent, private readonly transport: ClaudeStructuredTransport,
     private readonly prompts: StructuredPrompts, private readonly threadId: string,
@@ -118,7 +119,7 @@ export class StructuredSeat implements CommandDispatcher {
 
   frame(frame: Frame): void {
     const target = this.turnState;
-    if (frame.type === "control_request") { this.prompts.request(frame, Boolean(target?.acknowledged)); return; }
+    if (frame.type === "control_request") { this.prompts.request(frame, Boolean(target?.acknowledged && !target.terminal && !target.interrupted)); return; }
     if (frame.type === "control_cancel_request") { this.prompts.cancel(frame.request_id); return; }
     if (frame.session_id !== this.threadId || frame.parent_tool_use_id != null || !target) return;
     if (frame.type === "user" && frame.uuid === target.uuid && frame.isReplay === true && !target.acknowledged) {
@@ -128,6 +129,11 @@ export class StructuredSeat implements CommandDispatcher {
     if (!target.acknowledged || target.terminal) return;
     if (frame.type === "user") this.prompts.observed(frame);
     if (frame.type !== "result") { target.event?.frame(frame, this.agent.config.reasoningEvents === true); return; }
+    if (typeof frame.uuid === "string") {
+      if (this.terminals.has(frame.uuid)) return;
+      this.terminals.add(frame.uuid);
+      if (this.terminals.size > 512) this.terminals.delete(this.terminals.values().next().value!);
+    }
     target.terminal = true;
     if (target.interrupted) target.stopped?.();
     else this.finish(target, frame.subtype === "success" && frame.is_error !== true ? "success" : "failed");

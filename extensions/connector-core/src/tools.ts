@@ -24,7 +24,7 @@ function toContent(r: ToolResult) {
  *  channel_info, join, leave, spawn, feedback) on an MCP server. `source` names the
  *  hosting connector for outgoing feedback. `emptyInboxNote` describes a prior hook handoff
  *  only when an ordinary inbox read has no unread items. */
-export function registerCotalTools(server: McpServer, agent: MeshAgent, config: AgentConfig, source?: string, env?: NodeJS.ProcessEnv, emptyInboxNote?: () => string | undefined): void {
+export function registerCotalTools(server: McpServer, agent: MeshAgent, config: AgentConfig, source?: string, env?: NodeJS.ProcessEnv, emptyInboxNote?: () => string | undefined, inboxScope?: "pull-only"): void {
   // No schemaless branch. Registering a tool WITHOUT an `inputSchema` is what let a no-argument
   // tool accept `{owner, actor}` and drop it: the host has nothing to check against, so it forwards
   // whatever arrived. Every spec now carries a closed object, empty ones included, and the host
@@ -33,7 +33,8 @@ export function registerCotalTools(server: McpServer, agent: MeshAgent, config: 
     server.registerTool(
       spec.name,
       { title: spec.title, description: spec.description, inputSchema: spec.schema, annotations: spec.annotations },
-      async (args: Record<string, unknown>) => toContent(await spec.run(agent, config, args)),
+      async (args: Record<string, unknown>, extra) => toContent(await spec.run(agent, config,
+        inboxScope && spec.name === "cotal_inbox" ? { ...args, scope: inboxScope } : args, { signal: extra.signal })),
     );
   }
 }
