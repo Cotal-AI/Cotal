@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { isAbsolute } from "node:path";
 import { promisify } from "node:util";
-import type { SavedSessionListOpts } from "@cotal-ai/core";
+import type { SavedSessionList, SavedSessionListOpts } from "@cotal-ai/core";
 import { launchEnv } from "@cotal-ai/connector-core";
 import { CLAUDE_PROVIDER_KEYS } from "./provider-keys.js";
 import { claudeLocalStore, hasClaudeProjectOverride } from "./saved-session-record.js";
@@ -22,9 +22,9 @@ function readerEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   };
 }
 
-/** Private until the Manager can bind a handle to the store and guard its fork at launch. The
- * reader is a connector-owned entry point, not a public option or a path supplied by the caller. */
-export async function readClaudeSavedSessionProfile(opts: SavedSessionListOpts, reader: string, source?: NodeJS.ProcessEnv) {
+/** Read the launch profile through a connector-owned child. Neither its path nor the profile's
+ * store identity is a public option. */
+export async function readClaudeSavedSessionProfile(opts: SavedSessionListOpts, reader: string, source?: NodeJS.ProcessEnv): Promise<SavedSessionList> {
   const env = launchEnv({ providerKeys: CLAUDE_PROVIDER_KEYS, envAllow: opts.envAllow }, source);
   const bin = opts.resolvedBinaries?.claude;
   if (process.platform !== "linux" || !bin || !isAbsolute(bin) || !isAbsolute(reader))

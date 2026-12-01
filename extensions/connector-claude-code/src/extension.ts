@@ -14,6 +14,7 @@ import { CLAUDE_PROVIDER_KEYS } from "./provider-keys.js";
 import { claudeNamingLaunchEnv } from "./naming.js";
 import { claudeCommandCatalog } from "./command-catalog.js";
 import { assertClaudeSavedSessionFork } from "./saved-session-fork.js";
+import { readClaudeSavedSessionProfile } from "./saved-session-profile.js";
 import { hasClaudeProjectOverride } from "./saved-session-record.js";
 import { buildStructuredLaunch, claudeSeatMode, claudeSeatModes, PERMISSION_MODE_ID } from "./structured-launch.js";
 
@@ -40,6 +41,7 @@ const PLUGIN_ROOT = fileURLToPath(new URL("..", import.meta.url));
  *  names the seat entry, which enables Node's compile cache and then loads `dist/mcp.cjs`. */
 const SEAT_ENTRY = resolve(PLUGIN_ROOT, "dist", "seat.cjs");
 const STRUCTURED_ENTRY = resolve(PLUGIN_ROOT, "dist", "structured-host.cjs");
+const SAVED_SESSION_READER = resolve(PLUGIN_ROOT, "dist", "saved-session-reader.mjs");
 /** Preserve the operator's documented native MCP switches without choosing new values. */
 const CLAUDE_MCP_KEYS = ["ENABLE_CLAUDEAI_MCP_SERVERS", "ENABLE_TOOL_SEARCH", "MCP_TIMEOUT", "MCP_CONNECTION_NONBLOCKING"] as const;
 
@@ -134,6 +136,7 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
   supportsModelVariant: true, // variant = claude's `--effort` level
   supportsModes: true, // fast and ultracode, rendered as claude's `--settings`
   supportsResume: true, // renders `--resume <id> --fork-session` (fork-from, never hijack) — see buildLaunch
+  sessions: { list: (opts) => readClaudeSavedSessionProfile(opts, SAVED_SESSION_READER) },
   resumeTranscript: claudeResumeTranscript,
   supportsToolListAnnounce: true, // MCP McpServer.registerTool; SDK fires tools/list_changed
   supportsPrompt: true, // a leading positional is auto-submitted as the first turn — see buildLaunch

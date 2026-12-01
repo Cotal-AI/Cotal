@@ -441,14 +441,16 @@ try {
         && otherRows[0]?.updatedAt === rows[0]?.updatedAt && otherRows[0]?.handle !== handle);
       await refusedSpawn("Claude owner: an identical native ID and mtime in another store cannot redeem the handle", launcher, launch, /store|profile/i);
     });
-    await fixture.replaceSourceAtSameMtime();
-    await refusedSpawn("Claude owner: replacing the record at the same mtime invalidates the handle", launcher, launch, /changed|revision/i);
     const relist = async (): Promise<string> => {
       const result = await call(launcher, "harness-sessions", { agent: "claude", cwd });
       const freshHandle = result.kind === "answered" && result.data.sessions.supported && result.data.sessions.items[0]?.handle;
       assert.equal(typeof freshHandle, "string", "Claude did not issue a fresh saved-session handle");
       return freshHandle;
     };
+    const revisionHandle = await relist();
+    await fixture.replaceSourceAtSameMtime();
+    await refusedSpawn("Claude owner: replacing the record at the same mtime invalidates the handle", launcher,
+      { ...launch, resume: revisionHandle }, /changed or is gone since it was listed/);
     await refusedSpawn("Claude owner: a raw native flag cannot redirect a handle fork", launcher,
       { ...launch, resume: await relist(), launchOptions: { resume: "another-session" } }, /raw native launch options/);
     await refusedSpawn("Claude owner: a saved handle cannot start a structured seat", launcher,
