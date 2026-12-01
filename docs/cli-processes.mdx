@@ -421,8 +421,10 @@ fingerprint before loading provider code. The launch hook receives the definitio
 names, never their values, and returns executable, argv and working directory separately. It must not launch children, mint credentials or start dependencies while
 planning. A changed adapter is not adopted by a retained instance. Native stop declarations add
 closed impact and terminal hooks; a missing hook refuses instead of using generic signals. The
-manager's adapter supplies its own native policy and receipts. A preset is not installed under an
-OS supervisor.
+manager's adapter supplies its own native policy and receipts. If a Manager stop was interrupted
+before its request was published and its process is gone, `start` reports the unconfirmed stop
+and names the instance to inspect. It does not launch a replacement on that boot. A preset is not
+installed under an OS supervisor.
 
 Readiness hooks receive the pinned process and a bounded cancellation signal. Ready observations
 must match that process and carry a current observation time. An endpoint-serving declaration
