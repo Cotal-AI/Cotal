@@ -5026,8 +5026,8 @@ maximum-capability fixture**, not an adjective: the reference fixture is an agen
 every baseline grant plus capabilities on 3 endpoints x 12 commands each, each targeted
 command in both `self` and `owner` modes, plus journaled submissions and per-goal read
 scopes for all of them. Minting MUST fail loud before emitting a credential that exceeds the
-policy gate (reference: 16 KiB before the §15.11 switch). Once enabled, the gate is
-65,024 bytes on every mint path. A credential released for CONNECT MUST fit both the gate and
+policy gate (reference: 16 KiB before the §15.11 switch). Once a space enables that switch, the
+gate for that space is 65,024 bytes on every mint path. A credential released for CONNECT MUST fit both the gate and
 the CONNECT control line (`max_control_line`, §13.12). The mint
 MUST also refuse, before any issuance record is written, a user JWT that it releases for the
 CONNECT line whose byte size exceeds the control line minus the CONNECT envelope
@@ -8521,7 +8521,8 @@ unknown or malformed selector or exception. It MUST NOT treat a failed exception
 The tag trust and edit checks (§15.2, §15.3) apply to exception tags.
 
 Each rule has one `action` and an `effect` of `may` (grant) or `may-not` (forbid). The following
-object actions are the actions an admission can originate. `read` includes retained content.
+object actions are the actions an admission can originate, under the recommendation for pending
+owner decision 10 (§15.8). `read` includes retained content.
 
 | Target kind | Object actions | Controller for object-side rules |
 | --- | --- | --- |
@@ -8550,12 +8551,14 @@ This revision does not specify `"*"` as a command selector.
 `tags` governs assignments on the object being tagged. `access` governs the side on which a rule
 is written: `who` for delegation, `which` for admission (§15.8). Each new rule write MUST state
 one side. The authority MUST record that side and the writer's verified scope. An object-side
-`may` is an admission. An object-side `may-not` forbids the selected subjects from acting on the
-controlled object. Neither side may be inferred from the effect.
+`may` is an admission (pending owner decision 10, §15.8). An object-side `may-not` forbids the
+selected subjects from acting on the controlled object. Neither side may be inferred from the
+effect.
 
 The baseline is a separate authority record, at most one per space. It holds independent grants
 and has the absence and replacement semantics of §15.8. A later revision defines the encoding of
-the baseline and of the recorded side and scope. This section does not extend the message
+the baseline and of the recorded side and scope. Until it does, a space has only the stock
+baseline (§15.8). This section does not extend the message
 envelope or assign a management endpoint, request subject, error code or CLI exit status. The
 later write interface MUST return the tag-edit refusal in §15.2.
 
@@ -8710,7 +8713,8 @@ A grant written on the object's side under its controller's authority is an admi
 each contributing recorded tag writer must hold `access` reaching that object, not the admitted
 action. Tagging someone into an admission requires the same authority as admitting them directly.
 If the author loses that authority or is retired, the admission supplies no access until an
-authorized writer writes it again (§15.8).
+authorized writer writes it again (§15.8). Whether an admission originates access or only
+consents inside a ceiling the subject's owner granted is pending owner decision 10 (§15.8).
 
 An action is justified only if at least one applicable source grants it and no applicable rule
 forbids it. Visibility also enters the final decision (§15.7). A match on `may-not` overrides
@@ -8829,18 +8833,20 @@ bypass an incomplete enforcement boundary.
 
 The authority MUST automatically reissue and reconnect affected online agents without another
 owner sign-in or approval and without replacing their lifecycle. For a large set it MUST reconnect
-in batches under the authority's own budget (§15.10), without postponing
+in batches under the reissue budget (§15.10), without postponing
 revocation or verified eviction until a reconnect batch. Reconnect MUST preserve authorized
 durable backlog within retention and subscription state. It can lose live-channel copies and
 replies in flight.
 
 For an affected asleep or offline principal, the same revocation and consumer steps apply even
-when there is no live connection to evict. Do not reconnect it solely because its access changed.
-On wake or reconnect, the authority MUST issue against current policy on the same lifecycle if
-the principal remains admitted, after confirming the enforcement boundary. Superseded material
-MUST NOT be reused. A policy change alone MUST NOT make wake refuse or require a new agent or
-fresh owner approval. The explicit space-owner switch in §15.16 is the only scoped-discovery
-exception. This does not authorize a revoked principal to wake or reconnect.
+when there is no live connection to evict. Do not reconnect it solely because its access
+changed. On wake or reconnect, the authority MUST issue against current policy on the same
+lifecycle if the principal remains admitted, after confirming the enforcement boundary.
+Superseded material MUST NOT be reused. A policy change alone MUST NOT make wake refuse or
+require a new agent or fresh owner approval. Under the recommendation for pending owner decision
+13 (§15.11) this includes the size switch. The explicit space-owner switch in §15.16 is the only
+scoped-discovery exception (pending owner decision 7). This does not authorize a revoked
+principal to wake or reconnect.
 
 ### 15.6 Audit trail
 
@@ -8878,7 +8884,8 @@ period is configured, the authority MUST NOT automatically expire audit entries.
 For a concrete subject, action and object in one space, the evaluator MUST decide as follows:
 
 1. Fix the forbids that match on either recorded side, within its stored scope, including a
-   launcher's inherited forbids (§15.9). Apply the two exceptions below at this step.
+   launcher's inherited forbids (§15.9, pending owner decision 6). Apply the two exceptions
+   below at this step.
 2. Start with independent grants. Add grants justified by their sources and caps (§15.3, §15.8).
 3. An action is justified when at least one grant covers it and no forbid does.
 4. For a kind with `discover`, the object is visible when no `discover` forbid covers it and at
@@ -8943,7 +8950,7 @@ endpoints, or the space for the space owner. The authority MUST check ID, owner,
 `all` selectors over everything they can ever select. It MUST NOT subtract exceptions to make a
 write fit the scope. For an object-side write, check `access` on each object. An `owner` or `all`
 selector requires unnarrowed `access` over its whole recorded scope at the write. Only the space
-owner can use object-side `all`, and nobody can use it for endpoints (§15.1).
+owner can use object-side `all`, and nobody can use it for endpoints.
 
 Check a governed tag selector against matching objects within the recorded scope at the write.
 Test each later tag edit under §15.2, including `access` on an object that would join the rule.
@@ -8962,15 +8969,16 @@ agent. An endpoint's object-side `call` and `discover` rules remain its service 
 At launch and each renewal, walk the launch chain through the admin or parentless root. Collect
 the root's forbids before stopping. A forbid whose `who` covers an ancestor covers each descendant
 for the same action on the same object. Naming the ancestor as an object does not pass a forbid
-to descendants. A delegated grant stays within the launcher's access. An admission to the child
+to descendants. A sibling started by someone else is not a descendant. A delegated grant stays
+within the launcher's access. An admission to the child
 remains its own. A change covering an ancestor MUST be enforced for every affected descendant
 under §15.5, from commit for mediation and by fenced reissue for changed rows.
 
 Each new launch edge MUST record the parent's permanent agent ID or verified person key. Refuse
 a cycle or a missing parent. A restart linked to the same permanent ID keeps its place. Only the
-owner or an owner-registered launcher may choose to continue that ID. A new holder of the parent
-alias cannot take its place. An unresolved parent requires restoration under the same ID or a new
-launch of the child.
+owner, or a launcher the owner registered for that purpose, may choose to continue that ID. A
+new holder of the parent alias cannot take its place. An unresolved parent requires restoration
+under the same ID or a new launch of the child.
 
 An older edge that records only an alias keeps its existing lookup for unchanged operation. The
 current holder does not prove who launched the child. Refuse a policy write, including a tag edit,
@@ -8989,7 +8997,7 @@ each listing path MUST include a selector that covers everyone except one.
 | Access path | Where the decision takes effect |
 | --- | --- |
 | Channel `read` and `post` | Broker on live subjects (§15.4), broker or trusted reader on retained content (§15.23) |
-| Direct and relayed `message` | Delivery daemon on direct messages and directed mentions, trusted component on relays (§15.13) |
+| Direct and relayed `message` | Delivery daemon on direct messages (pending owner decision 3, §15.14) and directed mentions, trusted component on relays (§15.13) |
 | Role `message` | Broker on queue entry, delivery daemon on release to a holder when mediation is on (§15.15) |
 | `discover` in a scoped space | Registry on reads, and the authority wherever a hide changes broker rows |
 | Endpoint `call` | Broker, with instance admission only for the service owner's own restrictions (§15.20) |
@@ -9015,8 +9023,22 @@ refused for credential size. This includes a gain served only by the trusted his
 change to a compiled row reissues only the principals whose rows change, under §15.4 and §15.5.
 A `message` forbid can remove a principal-route row even when it changes no direct-message row.
 A tag write is subject to the same preview, size check and fences as the rule that reads it.
-Authority-initiated reissue runs in batches under the authority's budget and MUST NOT consume
-the client exchange rate limit. Large sweeps MUST be resumable with renewable authority.
+Reissue caused by a policy change runs in batches under the authority's **reissue budget**,
+which MUST be finite and separate from the client exchange rate limit (§10). The budget counts
+credentials reissued in a window, per space and within it per member. Count every reissue a
+write causes, within the writer's reach or outside it, against the space and against the member
+the writer acts for. Count a retirement or end of lifecycle that a member's own principal
+requested against that member too. Set each member's limit below the space's, so no one member
+can spend the space's budget. When either count is spent, refuse a write that newly allows
+access. The refusal stores nothing and gives a reason that names the budget and when it refills.
+A write that only withdraws access, an unwritten loss and a change with no compiled effect MUST
+proceed whatever the budget. Their reissues wait for room in later batches, without postponing
+revocation or verified eviction (§15.5). An unwritten loss that no member requested is charged
+to nobody, and an activation is charged under §15.12. Each follows a write or a lifecycle that
+the budget or the exchange rate limit already bounded. The numbers are deployment settings. A
+later revision specifies defaults. Until it does, conformance checks only that both limits are
+finite and enforced. Large sweeps, such as the space owner's switch in §15.16, MUST be resumable
+with renewable authority and may take as many windows as they need.
 
 Installing support for these rules MUST NOT change an existing credential, interrupt a renewal
 or switch a path. Each mode starts at an explicit fenced write. An open development space has no
@@ -9026,11 +9048,13 @@ policy writes (§15).
 ### 15.11 Credential issuance
 
 Once enabled in a space, the size bound is **65,024 bytes on the signed user credential** on
-every mint path. A receiver that checks its size MUST use the same bound. This replaces the
-deployment's §13.9 policy gate for that space. The CONNECT and sealed-response transport bounds
-still apply. Check before recording issuance. A new space starts with the bound on. In an
-existing space only the space owner acting as a person may switch it on, after a census that
-names each credential above it and every grant or stored rule that contributes to its size.
+every mint path. A receiver that checks the size of a credential it is given MUST accept one up
+to 65,024 bytes in every space. The issuer enforces the lower gate where the switch is off. This
+replaces the deployment's §13.9 policy gate for that space. The CONNECT and sealed-response
+transport bounds still apply. Check before recording issuance. A new space starts with the bound
+on. In an existing space only the space owner acting as a person may switch it on, after a
+census that names each credential above it and every grant or stored rule that contributes to
+its size.
 
 > **Pending owner decision 13.** If an admitted credential exceeds the bound, the recommendation refuses the switch rather than stopping the credential.
 
@@ -9112,26 +9136,30 @@ charge. A mediated-only change costs nothing. Apply both of the following bounds
   MUST NOT cause refusal of a protective write. There is no aggregate rate bound on the reissues
   several members cause together.
 
-The numeric share, rate and window are not specified in this revision. A refusal under either
+The numeric share, rate and window are not specified in this revision. Until they are,
+conformance checks only that each is finite and enforced. A refusal under either
 bound stores nothing and gives a generic reason, with no principal, rule or count the writer
 may not see. An unwritten loss such as retirement, lapse or end of lifecycle is the authority's
-change. Charge no member. No budget keeps lapsed access in force.
+change. Charge no member under these two bounds. The reissue budget of §15.10 still counts a
+retirement a member's own principal requested. No budget keeps lapsed access in force.
 
 A member's hide or forbid on their own object MUST NOT require an additional allowed row on
-another member's credential or fail for that credential's size or share. Direct messages are
-mediated. In a scoped space no channel grant pattern reaches another owner's agent's event posts.
-A service owner can narrow a held class row at instance admission (§15.20). Removing a concrete
-row from a viewer's credential still reissues that viewer. For the first hide that enables scoped
-discovery, commit both parts together, but charge the switch as the authority's change with
-policy otherwise unchanged. Charge the member only the hide's effect in the scoped space.
+another member's credential or fail for that credential's size or share. This relies on the
+recommendation for pending owner decision 3 (§15.14): direct messages are mediated. In a scoped
+space no channel grant pattern reaches another owner's agent's event posts. A service owner can
+narrow a held class row at instance admission (§15.20). Removing a concrete row from a viewer's
+credential still reissues that viewer. For the first hide that enables scoped discovery, commit
+both parts together, but charge the switch as the authority's change with policy otherwise
+unchanged. Charge the member only the hide's effect in the scoped space.
 
-A change of holder counts under the rate as a change by the alias's owner. At the activation
-fence, compute support for the successor. A held row counts as newly charged when its bytes are
-unchanged but only others support it now. An already charged held row is not newly charged.
-Check the alias's group at step 5 of §15.11. If it does not fit, omit every row of the group,
-including any newly charged held row. Withdraw held rows under the fence before activation. Do
-not remove other rows to make room. The launch goes ahead, with reduced access recorded for
-viewers whose rows were omitted.
+A change of holder counts under the rate as a change by the alias's owner. The activation fence
+is the §15.5 fence that orders a successor's activation at an alias against the credential
+changes it causes. At the activation fence, compute support for the successor. A held row counts
+as newly charged when its bytes are unchanged but only others support it now. An already charged
+held row is not newly charged. Check the alias's group at step 5 of §15.11. If it does not fit,
+omit every row of the group, including any newly charged held row. Withdraw held rows under the
+fence before activation. Do not remove other rows to make room. The launch goes ahead, with
+reduced access recorded for viewers whose rows were omitted.
 
 Always apply the withdrawal. Above the rate, defer the addition until the viewer's own scheduled
 renewal, even if the share would also keep it out. A pending replacement after withdrawal, any
@@ -9154,12 +9182,12 @@ output. On loss of either, close the whole attachment and refuse pending redempt
 reporting the change applied. The Manager's `input` command also requires `message`.
 
 A relay MUST use the initiator recorded when work was admitted. A run's actor inherits the
-starter's forbids but gains none of the starter's access. Check a turn to an existing agent
-for the run's actor and that target before sending its notice and before handing over its brief.
-Recheck anything not yet released against current policy at release, even if the target pulls
-for it. A refused release MUST settle promptly through the existing outcome for the initiator,
-with a generic reason, no target or rule detail and no wake. Do not recall content already
-handed over.
+starter's forbids but gains none of the starter's access (pending owner decision 6, §15.9).
+Check a turn to an existing agent for the run's actor and that target before sending its notice
+and before handing over its brief. Recheck anything not yet released against current policy at
+release, even if the target pulls for it. A refused release MUST settle promptly through the
+existing outcome for the initiator, with a generic reason, no target or rule detail and no wake.
+Do not recall content already handed over.
 
 On a reply path accept only a reply correlated to an open request by responder or holder,
 caller, nonce and request identity, or a trusted notice bound to the admitted work and the
@@ -9174,6 +9202,7 @@ before sending a directed copy or wake. A conforming client MUST wake on the dae
 only. The raw live post remains ambient, including for a target allowed to read it. Refusal
 produces the ordinary outcome for the directed part and leaves the post in place. The number
 of directed mentions per post MUST be bounded. A later revision specifies the common limit.
+Until it does, conformance checks only that a finite limit is enforced.
 For a target with sessions that wake on a raw mention, report enforcement as pending for
 mention wakes and applied for the other paths once confirmed. Name these targets in preview
 and explanation to their controllers. Do not stop their sessions on that account.
@@ -9281,7 +9310,7 @@ agents' events, the admin profile loses its read of every payload, and retained 
 pattern or of event channels go through the trusted reader. Explain that pre-switch posts a
 managed agent made under its own event name count as events, even if intended as ordinary posts.
 
-Reissue every principal in batches under the authority's budget. Revoke all credentials still
+Reissue every principal in batches under the reissue budget (§15.10). Revoke all credentials still
 carrying a withdrawn bulk read and verify eviction. Remove every consumer those reads created,
 including presence and registry watches, or verify it cannot deliver to any destination a client
 still holds. Fence the old event publishers and history consumers (§15.22, §15.23). Report the
@@ -9304,9 +9333,11 @@ for a command too large to project. Nothing from a hidden instance or target may
 fields. A listed form does not guarantee instance admission. Withdraw wildcard endpoint `describe`.
 Keep a concrete `describe` row only alongside a `call` row for that endpoint.
 
-The following inventory is closed. Every row MUST have a conformance check. A new server view
-that can show a governed entity MUST join the inventory before it is served. Projection (§15.18)
-applies to the final answer as well as to its inputs.
+The following inventory lists the scoped reads this revision specifies. Every row MUST have a
+conformance check. An implementation MUST map every answer it serves that can carry a governed
+entity to a row of this inventory, to a `message` path (§15.13) or to an observation §15.18
+states, and MUST NOT serve an unmapped answer in a scoped space. Projection (§15.18) applies to
+every server answer, listed or not, and to the final answer as well as to its inputs.
 
 | Read | Required scoped behavior |
 | --- | --- |
@@ -9320,7 +9351,7 @@ applies to the final answer as well as to its inputs.
 | Channel patterns on the chat rail | Keep ordinary posts under matching names. Move managed event posts off this rail. Preserve eligible own-owner reads under §15.22. |
 | Observer and admin channel membership feed | Project for the governed person or refuse to issue the profile. |
 | Daemon's boot and single-channel membership answer | Project before returning it. The daemon MUST end the agent's membership of a hidden channel. |
-| Manager run list, `run-status` and journal | Substitute the fixed value for an unknown principal for a hidden identity before counts and paging. Whether a step was answered remains visible. |
+| Manager run list, `run-status` and journal | Replace a hidden identity with one fixed placeholder, the same for every hidden identity, before counts and paging. A later revision names the placeholder. Whether a step was answered remains visible. |
 | Role holder's task `STREAM.INFO` | Withdraw. Section 15.15 specifies the shared-queue bind read. |
 | Mention resolution, notice, wake and copy | A hidden target is unresolved. Do not send a directed wake or copy. Check target channel read. |
 | Holder list, request status and take notice | Project for the sender. |
@@ -9372,16 +9403,17 @@ in a separate space.
 On the §13.21 route both `describe` and a command whose capability ends in `.read` read about
 the target and require its visibility. Every other current command acts on the target and
 requires `message`, even without a body. This includes `interrupt` and `command-cancel`. A new
-command MUST declare which check it requires. Apply the decision to each eligible `grant` and
-`owner` form for that command on the caller's credential. Keep an allowed `grant` pin to its
-original lifecycle or omit it. No target-side check replaces that omission.
+command declares which check it requires through the same capability suffix. Apply the decision
+to each eligible `grant` and `owner` form for that command on the caller's credential. Keep an
+allowed `grant` pin to its original lifecycle or omit it. No target-side check replaces that
+omission.
 
 A person's `owner` row spans that person's agents and interactive sessions. The person always
 discovers their own agents and themselves. Only an acting command can require narrowing of
 that row. Evaluate a session target as `message` to the verified person. If every later target
 would be allowed, keep the wildcard and deny the actor of each forbidden target on each acting
 command across all its lifecycles. A restart needs no change to the deny. Remove it under the
-alias fence when the alias is released.
+§15.5 fence that orders the alias's release.
 
 Otherwise replace the acting wildcard with a list. For each eligible target pin the owner, actor
 and lifecycle in the head of the §13.21 `owner` caller row, leaving the runtime position open.
@@ -9439,8 +9471,9 @@ before commit. Tell the caller of a refused call or request without naming the b
 
 A person is a policy identity across all their interactive principals. Apply the same decision to
 every profile they can obtain, including CLI operator mints, observers and admins. A profile that
-retains an unfiltered read around the decision MUST NOT be issued. With scoped discovery off,
-the admin's existing payload read is subject to the preexisting rail restrictions in §15.24.
+retains an unfiltered read around the decision MUST NOT be issued. The one exception is the
+admin profile's existing payload read while scoped discovery is off. For that read the decision
+is the rail-by-rail enforcement of §15.24.
 With scoped discovery on, remove the all-payload read and apply §15.22 to the person.
 
 A `read` forbid for one person on one channel narrows each credential's live subscriptions and
@@ -9530,20 +9563,22 @@ predecessor's events by acquiring a live grant on the current holder.
 ### 15.24 Change of holder
 
 On direct-message intake use alias patterns over an owner or kind, never a compiled grant naming
-one recipient. Resolve messages by original position (§15.14). On a scoped live event or payload
-rail, a grant by name follows the alias. For an own-owner pattern, deny a hidden publisher inside
-the pattern only if every later publisher would be allowed. Otherwise replace the pattern with
-rows naming the eligible publishers, as when a tag or owner forbid can reach future publishers
-or a closed baseline does not grant them access. Lower a `read` forbid inside an event pattern
-on the same terms. These exact event rows name aliases, not lifecycle pins.
+one recipient (pending owner decision 3, §15.14). Resolve messages by original position
+(§15.14). On a scoped live event or payload rail, a grant by name follows the alias. For an
+own-owner pattern, deny a hidden publisher inside the pattern only if every later publisher
+would be allowed. Otherwise replace the pattern with rows naming the eligible publishers, as
+when a tag or owner forbid can reach future publishers or a closed baseline does not grant them
+access. Lower a `read` forbid inside an event pattern on the same terms. These exact event rows
+name aliases, not lifecycle pins.
 
 A fresh issuance lists active allowed publishers only. A credential already issued keeps its
 live row through a vacancy until the next issuance. Before confirming a successor's activation,
 the authority MUST check reach through each such row under the §15.5 fence. Remove the row
 before an unreachable successor activates. A permitted successor uses a surviving row without
 reissue unless support has changed as in §15.12. For a viewer issued during the vacancy, or a
-new publisher not on its list, a live read starts only with reissue. Apply the size, share, rate and group order in §15.11
-and §15.12. Do not refuse the launch to fit the viewer's row. Only changed rows reissue viewers.
+new publisher not on its list, a live read starts only with reissue. Apply the size, share, rate
+and group order in §15.11 and §15.12. Do not refuse the launch to fit the viewer's row. Only
+changed rows reissue viewers.
 
 Without scoped discovery, native retained readers keep their owner-and-actor filters. Install
 changes no live or retained read. A `read` forbid stored before install keeps its enforcement
@@ -9615,7 +9650,8 @@ historical authors or replaced records.
 Before enabling writes, deploy the registry questions, daemon and evaluator on all applicable
 paths with the new modes dormant. Serve the stock baseline in the absence of a stored baseline
 and continue to enforce existing §15 rules. Installation MUST NOT write policy. New launch edges
-record stable parent IDs from this release without changing the admission of running children.
+record stable parent IDs from this release without changing the admission of running children
+(pending owner decision 6, §15.9).
 
 Extend the complete census and admission fence of §15.3 with two independent checks:
 
@@ -9633,13 +9669,16 @@ incompatible starts, reconnects, downgrades and restores before serving. Servers
 clients rely on a new path and before writers may store a record that depends on it. If the
 census is incomplete or a serving path cannot confirm enforcement, do not enable the write.
 
-A client declares at credential exchange and every renewal that it reads through scoped discovery.
-The declaration belongs to one session and its credential. It can only narrow what is offered
-and MUST NOT restore any bulk read. No session declares support for another. In a scoped space
-refuse a credential, including on wake, to a session that has not declared support, and identify
-the required client update. The space owner's explicit switch is the §15.5 exception described
-in §15.16. A member-triggered switch MUST NOT stop a session or make an admitted old client
-unable to wake. A later revision specifies the exchange field's encoding.
+A client declares at credential exchange and every renewal that it reads through scoped
+discovery. The declaration belongs to one session and its credential. It can only narrow what is
+offered and MUST NOT restore any bulk read. No session declares support for another. In a scoped
+space refuse a credential, including on wake, to a session that has not declared support, and
+identify the required client update. Refuse only after the exchange's proof verifies. Before
+that the exchange answers as §10 requires for a refused proof. The space owner's explicit switch
+is the §15.5 exception described in §15.16 (pending owner decision 7). A member-triggered switch
+MUST NOT stop a session or make an admitted old client unable to wake. A later revision
+specifies the exchange field's encoding. Until it does, scoped discovery
+and every requirement that depends on the declaration are dormant.
 
 ---
 
@@ -10111,6 +10150,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-01 | **Messages, discovery, roles and admission under access rules (§13.9, §13.20, §13.21, §15), additive except where marked.** Add the `role` kind, the `message` and `discover` actions, the `owner`, `all` and `except` selectors, `call` with a command list, the per-space baseline and admission (§15.1, §15.7 to §15.9). Specify mediated direct messages and their outcomes, role release, scoped discovery and its registry questions, projection, pinned `owner` rows on the principal route, endpoint calls, people on channels, event channels, retained reads, change of holder, change records and mixed versions (§15.13 to §15.26). Not additive: the §13.9 policy gate becomes 65,024 bytes on every mint path in a space that switches it on (§15.11); reissue after a policy change runs under the authority's reissue budget instead of the client exchange rate limit (§15.5, §15.10); and §15.4 states that a `read` forbid alone does not hide stream metadata without scoped discovery. Several parts follow recommendations marked as pending owner decisions. |
 | 2026-12-01 | **Tags and access rule contract (§9, §15, Appendix B), additive.** Define tag assignments, rule reach and evaluation, authorized tag edits, the audit trail, reader-first rollout, and verified credential replacement. This revision defines no management endpoint and enables no writes. |
 | 2026-11-30 | **A setting that widens is writable only to what its launch names (§13.22), additive.** `set-option` on an approval policy, a sandbox or another setting that widens what the harness may do without asking takes only the values the launch's `fixedOptions` names; any other setting and any other value stays `locked` and is refused `failed-precondition`. The map rides the launch material file only, the Manager writes it fresh from its launch record on every relaunch, a delegated runtime refuses it, and a launch whose own start value lies outside its set is refused. No public launch field names the map yet. A harness client the seat does not control can still widen: the seat detects it afterwards, writes the allowed value back and interrupts a turn outside the set, and the harness's managed requirements remain the boundary. No cluster revision or digest changes. |
 | 2026-11-30 | **`options` and `set-option` on the `agent` endpoint (§6, §13.21, §13.22), additive.** The `agent` cluster advances to revision 10 with the owner-only `options` (`agent.options.read`) and `set-option` (`agent.options.write`): the harness's session settings, read fresh from the connector, and one write at a time in turn with `set-model`. A write the harness has not answered shows as `unsettled` until its own late answer. Presence `agentEndpoint` gains optional `options` and `setOption` flags, and a new `options: { seq }` field moves on every change a read would show. The earlier commands and their digests are unchanged. |
