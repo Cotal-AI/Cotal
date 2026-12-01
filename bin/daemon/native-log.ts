@@ -1,7 +1,7 @@
 /** Bounded native-service output, retained when Task Scheduler has no terminal to show it in. */
 import { closeSync, renameSync, rmSync, writeSync } from "node:fs";
 import { join } from "node:path";
-import { createPrivateRecord, openPrivateAppend, writeSecretFile, writeSecretFileAtomic } from "@cotal-ai/core";
+import { createPrivateRecord, hardenPrivate, openPrivateAppend, writeSecretFile, writeSecretFileAtomic } from "@cotal-ai/core";
 import { readLocalRecordSource } from "@cotal-ai/workspace";
 
 export const nativeDaemonLog = (state: string): string => join(state, "daemon.log");
@@ -19,8 +19,8 @@ function archivePreviousLog(state: string, file: string): boolean {
   }
 }
 
-/** The newest `limit` bytes of `output`, copied so nothing larger stays allocated. A short fragment of
- *  a line at the cut is dropped. The end of a line longer than half the limit is kept. */
+/** The newest `limit` bytes of `output`, copied so nothing larger stays allocated. A leading fragment
+ *  of a line is dropped only when what follows it is at least half the limit. */
 function newest(output: Buffer, limit: number): Buffer {
   if (output.length <= limit) return output;
   let start = output.length - limit;
@@ -30,9 +30,9 @@ function newest(output: Buffer, limit: number): Buffer {
 }
 
 /** Appends each write to the launch log. When the log would pass the limit, it is replaced through a
- *  temporary file by the newest output that fits, so the last saved log stays readable until its
- *  successor is saved, and later writes append to the published file. A failed write is never thrown
- *  to the logging caller: the next write replaces the log from the output kept in memory. */
+ *  temporary file, hardened like the launch log, by the newest output that fits. A failed replacement
+ *  leaves the saved log as it was, and later writes append to the published file. A failed write is
+ *  never thrown to the logging caller: the next write replaces the log from the output kept in memory. */
 function launchLog(file: string, header: Buffer) {
   let fd: number | undefined = openPrivateAppend(file);
   let kept: Buffer = Buffer.alloc(0);
@@ -44,6 +44,7 @@ function launchLog(file: string, header: Buffer) {
     rmSync(temporary, { force: true });
     try {
       createPrivateRecord(temporary, Buffer.concat([header, kept]));
+      hardenPrivate(temporary, "file");
       const old = fd;
       fd = undefined;
       if (old !== undefined) closeSync(old);

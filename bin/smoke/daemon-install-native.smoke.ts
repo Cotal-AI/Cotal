@@ -47,7 +47,7 @@
  * Run: tsx bin/smoke/daemon-install-native.smoke.ts   (POSIX; the Windows adapter runs on its fake)
  */
 import { createHash } from "node:crypto";
-import { spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { availableParallelism, homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -480,6 +480,40 @@ try {
     check("a long line keeps its newest bytes with the lines after it, and a write after the log is removed publishes a new log",
       long.status === 0 && body(longLog) === `${longLine}fatal\nafter-unlink\n`.slice(-64 * 1024), body(longLog).slice(-80));
     check("the next launch archives the ordered tail of the launch before it", readFileSync(previousLog, "utf8") === orderedLog);
+    if (process.platform !== "win32") console.log("  · N3 win32 log ACL and held-reader cells skipped: they need NTFS ACLs and a reader without delete sharing");
+    else {
+      const acl = (path: string) => execFileSync(join(process.env.SystemRoot ?? "C:\\Windows", "System32", "icacls.exe"), [path], { encoding: "utf8" })
+        .split(/\r?\n/).slice(0, -1).map((line, i) => (i === 0 ? line.slice(path.length) : line).trim()).filter(Boolean).filter((line) => !/^Successfully processed/.test(line)).sort();
+      const launchAcl = acl(log);
+      capture(`for (let i = 0; i < 3000; i++) process.stderr.write("acl " + String(i).padStart(4, "0") + " " + "n".repeat(40) + "\\n");`);
+      const rotatedAcl = acl(log);
+      check("win32: the rotated log keeps the launch ACL (user, SYSTEM, Administrators, nothing inherited)", JSON.stringify(rotatedAcl) === JSON.stringify(launchAcl)
+        && rotatedAcl.some((line) => /\\SYSTEM:/i.test(line)) && rotatedAcl.some((line) => /\\Administrators:/i.test(line))
+        && !rotatedAcl.some((line) => /\(I\)|Everyone|Authenticated Users|\\Users:/i.test(line)), { launchAcl, rotatedAcl });
+      const held = capture(`const { spawn } = await import("node:child_process");
+        const { readFileSync, writeSync } = await import("node:fs");
+        const before = readFileSync(log, "utf8");
+        const reader = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+          "$f = [System.IO.File]::Open($env:HELD_LOG, 'Open', 'Read', 'ReadWrite'); [Console]::Out.WriteLine('held'); [Console]::In.ReadLine() | Out-Null; $f.Close()"],
+          { env: { ...process.env, HELD_LOG: log }, stdio: ["pipe", "pipe", "inherit"] });
+        await new Promise((resolve, reject) => { reader.stdout.once("data", resolve); reader.once("exit", (code) => reject(new Error("reader exited " + code))); });
+        let returned = 0;
+        for (let i = 0; i < 3000; i++) { process.stderr.write("held " + String(i).padStart(4, "0") + " " + "n".repeat(40) + "\\n"); returned++; }
+        const whileHeld = readFileSync(log, "utf8");
+        reader.stdin.end("\\n");
+        await new Promise((resolve) => reader.once("exit", resolve));
+        process.stderr.write("after-release\\n");
+        writeSync(1, JSON.stringify({ returned, before, whileHeld }) + "\\n");`);
+      const heldReport = JSON.parse(held.stdout.trim().split("\n").at(-1) ?? "{}") as { returned?: number; before?: string; whileHeld?: string };
+      const heldLog = readFileSync(log, "utf8");
+      const heldLines = Array.from({ length: 3000 }, (_, i) => `held ${String(i).padStart(4, "0")} ${"n".repeat(40)}\n`).concat("after-release\n");
+      let heldFirst = 0;
+      while (Buffer.byteLength(heldLines.slice(heldFirst).join("")) > 64 * 1024) heldFirst++;
+      check("win32: with a reader that denies delete holding daemon.log, every write returns", held.status === 0 && heldReport.returned === 3000, held.stderr.slice(-300));
+      check("win32: the held daemon.log stays readable and intact while it is held",
+        typeof heldReport.whileHeld === "string" && typeof heldReport.before === "string" && heldReport.whileHeld.startsWith(heldReport.before.slice(0, heldReport.before.indexOf("\n") + 1)) && Buffer.byteLength(heldReport.whileHeld) <= 64 * 1024 + 128);
+      check("win32: after the reader releases it, the next write publishes the ordered tail", body(heldLog) === heldLines.slice(heldFirst).join(""), body(heldLog).slice(-120));
+    }
     const sid = "S-1-5-21-1004336348-1177238915-682003330-1001";
     check("default task name carries the SID", scheduledTaskName(undefined, sid) === `cotal-daemon-${sid}`);
     check("home task name is derived from the home", scheduledTaskName("C:\\h", sid) === `cotal-daemon-${sha("C:\\h").slice(0, 16)}-${sid}`);
