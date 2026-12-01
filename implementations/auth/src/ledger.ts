@@ -45,6 +45,7 @@ import {
   assertValidOwnerToken,
   capabilityWithin,
   eventChannel,
+  isDerivedOwner,
   isLinkOperationId,
   mintLifecycleUid,
   mkSecretDir,
@@ -146,8 +147,8 @@ function spaceDir(dir: string, kind: ActorKind): string {
 
 function assertRowSpaceDirectory(dir: string, kind: ActorKind): string | undefined {
   const path = spaceDir(dir, kind);
-  if (!existsSync(path)) return undefined;
-  const stat = lstatSync(path);
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (!stat) return undefined;
   if (stat.isSymbolicLink() || !stat.isDirectory())
     throw new Error(`${path}: actor row space must be a real directory, not a symlink or non-directory`);
   return path;
@@ -255,7 +256,7 @@ export function loadActorLedger(dir: string): Array<ActorRow & { kind: ActorKind
 function findIn(dir: string, kind: ActorKind, owner: string, actor: string): ActorRow | undefined {
   const p = rowPath(dir, kind, owner, actor);
   if (!assertRowSpaceDirectory(dir, kind)) return undefined;
-  if (!existsSync(p)) return undefined;
+  if (!lstatSync(p, { throwIfNoEntry: false })) return undefined;
   const row = readRow(p, kind);
   if (row.owner !== owner || row.actor !== actor)
     throw new Error(
@@ -859,6 +860,16 @@ export function hashActorToken(actorToken: string): string {
   return createHash("sha256").update(actorToken, "utf8").digest("hex");
 }
 
+/** Read and authenticate a managed row. A lookup failure throws, not a negative proof. */
+export function readAgentExchangeRow(dir: string, owner: string, actor: string, actorToken: string): ActorRow | undefined {
+  if (!isDerivedOwner(owner) || chatSessionAliasPresent(dir, owner, actor)) return undefined;
+  const row = findManagedActor(dir, owner, actor);
+  if (!row?.tokenHash) return undefined;
+  const presented = Buffer.from(hashActorToken(actorToken), "hex");
+  const stored = Buffer.from(row.tokenHash, "hex");
+  return presented.length === stored.length && timingSafeEqual(presented, stored) ? row : undefined;
+}
+
 /** Authorize one AGENT exchange (`{ owner, actor, actorToken }`, no IdP proof) — MANAGED rows only,
  *  by construction. The presented secret must hash to the row's (constant-time over the two fixed
  *  32-byte digests). Every failure is the SAME sentence — a prober must not learn whether an
@@ -884,18 +895,9 @@ export function ledgerAuthorizeAgentExchange(
   const deny = () =>
     new Error("agent exchange refused: unknown agent or wrong secret - if this agent should exist, respawn it (`cotal spawn`) to rotate its grant");
   let row: ActorRow | undefined;
-  try {
-    // Reader isolation: a chat alias is refused with the SAME sentence as every other
-    // failure here, so this unauthenticated surface never reveals that a chat session exists.
-    if (chatSessionAliasPresent(dir, owner, actor)) throw deny();
-    row = findManagedActor(dir, owner, actor);
-  } catch {
-    throw deny(); // a corrupt row denies exactly like a missing one on this unauthenticated surface
-  }
-  if (!row?.tokenHash) throw deny();
-  const presented = Buffer.from(hashActorToken(actorToken), "hex");
-  const stored = Buffer.from(row.tokenHash, "hex");
-  if (presented.length !== stored.length || !timingSafeEqual(presented, stored)) throw deny();
+  try { row = readAgentExchangeRow(dir, owner, actor, actorToken); }
+  catch { throw deny(); }
+  if (!row) throw deny();
   // Post-authentication (the secret matched), so a SPECIFIC refusal is safe on this surface — and
   // required: rechecking the envelope here makes it a STANDING invariant (an operator narrowing or
   // revoking the spawner bites its agents at their next ≤ AGENT_BEARER_TTL_SEC refresh), the same

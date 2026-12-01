@@ -1,7 +1,14 @@
 import { assertLifecycleToken, canonicalJson, type ConversationGrant } from "@cotal-ai/core";
-import { ledgerAuthorizeAgentExchange } from "./ledger.js";
+import { assertWithinSpawnerGrant, readAgentExchangeRow } from "./ledger.js";
 
-/** Confirm an exact existing approval without issuing, changing or extending a credential. */
+function canonicalResumeGrant(grant: ConversationGrant): string {
+  const { scope, allowSubscribe, allowPublish } = grant;
+  if (![scope, allowSubscribe, allowPublish].every((list) => Array.isArray(list) && list.every((entry) => typeof entry === "string")))
+    return canonicalJson(grant);
+  return canonicalJson({ ...grant, scope: [...scope].sort(), allowSubscribe: [...allowSubscribe].sort(), allowPublish: [...allowPublish].sort() });
+}
+
+/** Confirm an existing approval without issuing, changing or extending a credential. */
 export async function checkConversationResumeExchange(dir: string, owner: string, actor: string, actorToken: string, value: unknown, readRouting: () => Promise<{ enabled: boolean }>) {
   const resume = value as { v?: unknown; lifecycleUid?: unknown; grant?: ConversationGrant } | null;
   const bad = { status: 400, body: { error: "invalid conversation resume request" } };
@@ -10,10 +17,15 @@ export async function checkConversationResumeExchange(dir: string, owner: string
   const lifecycleUid = resume.lifecycleUid;
   try { assertLifecycleToken(lifecycleUid); } catch { return bad; }
   const refused = { status: 401, body: { v: 1, lifecycleUid, status: "refused" } };
-  let live: Awaited<ReturnType<typeof ledgerAuthorizeAgentExchange>>;
-  try { live = await ledgerAuthorizeAgentExchange(dir, owner, actor, actorToken, readRouting); }
-  catch { return refused; }
-  if (live.lifecycleUid !== lifecycleUid || canonicalJson(resume.grant) !== canonicalJson({
+  let live: ReturnType<typeof readAgentExchangeRow>;
+  try {
+    if (readAgentExchangeRow(dir, owner, actor, actorToken)?.lifecycleUid !== lifecycleUid) return refused;
+    const { enabled } = await readRouting();
+    live = readAgentExchangeRow(dir, owner, actor, actorToken);
+    if (live?.lifecycleUid !== lifecycleUid) return refused;
+    assertWithinSpawnerGrant(dir, live, "exchange", enabled);
+  } catch { return { status: 503, body: { error: "conversation resume check unavailable" } }; }
+  if (canonicalResumeGrant(resume.grant) !== canonicalResumeGrant({
     scope: live.scope, role: live.role ?? null, allowSubscribe: live.allowSubscribe, allowPublish: live.allowPublish, subscribe: [], endpoints: [],
   })) return refused;
   return { status: 200, body: { v: 1, lifecycleUid, status: "resumed" } };

@@ -26,12 +26,14 @@ redirect following. The body is:
 }
 ```
 
-`grant` is the exact grant from issuance, compared as canonical JSON, not an empty object or a new selection. The
+`grant` is the exact grant from issuance, not an empty object or a new selection. The authority compares
+the grant as canonical JSON after sorting the `scope`, `allowSubscribe` and `allowPublish` lists. The
 authority verifies the actor secret in constant time, checks the exact live lifecycle and
 grant, and applies current approval and revocation policy. It MUST NOT issue a bearer,
 recreate a retired lifecycle, or extend an approval. It returns HTTP 200 with
 `{ "v": 1, "lifecycleUid": "<uid>", "status": "resumed" }` only if that approval still holds.
 Its definitive refusal is HTTP 401 with `{ "v": 1, "lifecycleUid": "<uid>", "status": "refused" }`.
+If the authority cannot complete the check, it returns HTTP 503 instead of a definitive refusal.
 An unknown or malformed answer proves neither outcome. The authority sends `Retry-After` on
 HTTP 429. The client retains the approval on 429 or 5xx and reports that it can be retried
 later, including the wait when provided: only whole seconds (one to eight digits, above zero)

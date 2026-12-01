@@ -360,7 +360,7 @@ includes both the proof and the device key. Anyone who also has the original com
 machine identity can derive the actor credential and use the ordinary exchange while its grant is
 live. Protect backups of the Cotal home as credentials.
 If the authority refuses to resume, the connector explains why and starts a fresh approval request.
-If the authority cannot be reached, the connector keeps the saved proof for a later retry.
+If the authority cannot be reached or cannot complete the check, the connector keeps the saved proof for a later retry.
 
 An approval can last until you disconnect, sign out or revoke the identity. Disconnect conversations
 you no longer use with `cotal_disconnect`, or revoke the identity on the space's agent management
