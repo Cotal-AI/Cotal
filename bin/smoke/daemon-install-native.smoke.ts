@@ -554,7 +554,7 @@ try {
         const { readFileSync, writeSync } = await import("node:fs");
         const reader = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
           "$ErrorActionPreference = 'Stop'; try { $f = [System.IO.File]::Open($env:HELD_LOG, 'Open', 'Read', 'ReadWrite') } catch { [Console]::Error.WriteLine($_); exit 3 }; [Console]::Out.WriteLine('HELD-READY'); [Console]::In.ReadLine() | Out-Null; $f.Close()"],
-          { env: { ...process.env, HELD_LOG: log }, stdio: ["pipe", "pipe", "inherit"] });
+          { env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HELD_LOG: log }, stdio: ["pipe", "pipe", "inherit"] });
         const marker = await new Promise((resolve) => { let out = ""; reader.stdout.setEncoding("utf8"); reader.stdout.on("data", (c) => { out += c; if (out.includes("\\n")) resolve(out.trim()); }); reader.once("exit", (code) => resolve("exit " + code)); });
         if (marker !== "HELD-READY") { writeSync(1, JSON.stringify({ marker }) + "\\n"); process.exit(2); }
         let returned = 0;
