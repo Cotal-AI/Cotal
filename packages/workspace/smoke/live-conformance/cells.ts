@@ -638,7 +638,7 @@ async function structuredNativeReadProof(p: SeatProbe, ctx: RunCtx): Promise<Cel
   const catalog = await read("catalog");
   if (!catalog.ok || catalog.data.kind !== "catalog") return cell(16, "native discovery", "fail", `native catalog: ${catalog.ok ? "wrong kind" : catalog.code}`);
   const { items } = catalog.data;
-  const available = ["mcp", "settings"].every((kind) => items.some((entry) => entry.kind === kind)) && !items.some((entry) => entry.kind === "limits");
+  const available = ["mcp", "settings", "rules", "hooks"].every((kind) => items.some((entry) => entry.kind === kind)) && !items.some((entry) => entry.kind === "limits");
   const pinnedCatalog = catalog.data.runtime.id === runtimeId && /^[A-Za-z0-9_-]{16,64}$/.test(catalog.data.revision);
   const [mcp, limits, settings, stale, usage] = await Promise.all([
     read("mcp"), read("limits"), read("settings"), call(p, "native-controls", { runtimeId: "stale-runtime", kind: "catalog" }), call<UsageOutput>(p, "usage"),
@@ -661,11 +661,23 @@ async function structuredNativeReadProof(p: SeatProbe, ctx: RunCtx): Promise<Cel
       && after.data.items.some((row) => row.id === server?.id && row.connection === "connected"));
   } finally { await second.close(); }
   const staleRefused = !stale.ok && stale.code === "failed-precondition";
+  const policy = p.providerSaw ? await structuredPolicyProof(p, runtimeId) : true;
   const quiet = p.providerSaw?.(started).length === 0 || p.providerSaw === undefined;
   const saved = p.providerSaw ? await structuredSavedReadProof(p, ctx, runtimeId, items.map(({ kind }) => kind)) : { ok: true, detail: "not observed outside fixture" };
   const extensions = p.providerSaw ? await structuredExtensionsProof(p, ctx, runtimeId) : true;
-  const ok = serves?.nativeControls === true && serves.nativeActions !== true && available && pinnedCatalog && server && context && limitsRefused && mode && readOnly && sameServer && staleRefused && quiet && saved.ok && unobserved && extensions;
-  return cell(16, "native discovery", ok ? "pass" : "fail", `catalog ${available}, pinned reply ${pinnedCatalog}, Cotal MCP ${Boolean(server)}, context on usage ${context}, native limits refused ${limitsRefused}, applied mode ${mode}, write refused ${readOnly}, second owner connection saw same server ${sameServer}, stale runtime refused ${staleRefused}, quiet reads ${p.providerSaw ? quiet : "not observed"}; saved reads: ${saved.detail}; extensions unobserved before turn ${unobserved}, owner snapshot ${p.providerSaw ? extensions : "not observed"}`);
+  const ok = serves?.nativeControls === true && serves.nativeActions !== true && available && pinnedCatalog && server && context && limitsRefused && mode && readOnly && sameServer && staleRefused && quiet && policy && saved.ok && unobserved && extensions;
+  return cell(16, "native discovery", ok ? "pass" : "fail", `catalog ${available}, pinned reply ${pinnedCatalog}, Cotal MCP ${Boolean(server)}, context on usage ${context}, native limits refused ${limitsRefused}, applied mode ${mode}, write refused ${readOnly}, second owner connection saw same server ${sameServer}, stale runtime refused ${staleRefused}, quiet reads ${p.providerSaw ? quiet : "not observed"}; saved reads: ${saved.detail}; extensions unobserved before turn ${unobserved}, owner snapshot ${p.providerSaw ? extensions : "not observed"}; owner policy reads ${p.providerSaw ? policy : "not observed"}`);
+}
+
+async function structuredPolicyProof(p: SeatProbe, runtimeId: string): Promise<boolean> {
+  const [rules, hooks] = await Promise.all(["rules", "hooks"].map((kind) =>
+    call<NativeControlsOutput>(p, "native-controls", { runtimeId, kind })));
+  if (!rules?.ok || rules.data.kind !== "rules" || !hooks?.ok || hooks.data.kind !== "hooks") return false;
+  const rule = rules.data.items.find((row) => row.subject === "Read" && row.effect === "deny" && row.scope === "profile");
+  const hook = hooks.data.items.find((row) => row.event === "PreCompact" && row.scope === "profile");
+  const rows = [...rules.data.items, ...hooks.data.items];
+  return Boolean(rule && hook && rows.every((row) => !row.editable && !row.actions.length) &&
+    !/private-claude-(policy|hook)-fixture/.test(JSON.stringify([rules.data, hooks.data, p.mesh.presence(p.seat), p.frames()])));
 }
 
 async function structuredExtensionsProof(p: SeatProbe, ctx: RunCtx, runtimeId: string): Promise<boolean> {

@@ -5,10 +5,11 @@ import type { AskClaude } from "./claude-initialize.js";
 import { CLAUDE_EFFORT_LEVELS } from "./models.js";
 import { readMode } from "./structured-commands.js";
 import type { structuredExtensions } from "./structured-extensions.js";
+import { claudeHookRows, claudeRuleRows } from "./structured-policy-rows.js";
 import type { StructuredSessionReads } from "./structured-session-reads.js";
 import { record } from "./structured-transport.js";
 
-const READ_KINDS: ReadonlySet<NativeKind> = new Set(["mcp", "settings"]);
+const READ_KINDS: ReadonlySet<NativeKind> = new Set(["mcp", "settings", "rules", "hooks"]);
 const MAX_ROWS = 4096;
 const DISPLAY_NAME = /^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,119}$/u;
 
@@ -85,6 +86,8 @@ export function structuredNative(ask: AskClaude, permissionMode: () => unknown, 
     switch (query.kind) {
       case "mcp": items = mcpRows(await ask({ subtype: "mcp_status" }), salt); break;
       case "settings": items = settingsRows(await ask({ subtype: "get_settings" }), permissionMode(), salt); break;
+      case "rules": items = claudeRuleRows(await ask({ subtype: "list_permission_rules" }), (key) => rowId(salt, "rules", key)); break;
+      case "hooks": items = claudeHookRows(await ask({ subtype: "get_hooks_listing" }), (key) => rowId(salt, "hooks", key)); break;
       case "extensions": {
         if (!extensions?.items) throw new Error("Claude Code has not reported its session extensions.");
         items = extensions.items.map((row) => ({ ...row, id: rowId(salt, "extensions", `${row.category}\0${row.title}`) }))
