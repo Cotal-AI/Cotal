@@ -41,7 +41,7 @@ import {
 } from "@cotal-ai/core";
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
 import { codeSpan, FsSecretStore, findMesh, homeCotalDir, spaceSegment, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
-import { DAEMON_REGISTRATION, daemonWitness, registerDaemon, storedServiceState } from "./register.js";
+import { closedProposalReason, DAEMON_REGISTRATION, daemonWitness, registerDaemon, storedServiceState } from "./register.js";
 import { ACCOUNT_MISMATCH_MESSAGE } from "./connect.js";
 import type { RegisterResult, ServiceConnectionResult, ServiceConnectionState } from "./protocol.js";
 import { daemonCommandCopy } from "./guidance.js";
@@ -194,7 +194,7 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
       : state === "not-signed-in" ? l?.remedy : undefined;
     return { space, state, message: SENTENCE[state], ...(l?.instanceId ? { instanceId: l.instanceId } : {}),
       ...(remedy !== undefined ? { remedy } : {}),
-      ...(state === "ended" && l?.reason ? { reason: l.reason } : {}) };
+      ...((state === "ended" || state === "refused") && l?.reason ? { reason: l.reason } : {}) };
   };
   /** One operation per space at a time: concurrent connects share the outcome of the first. */
   const serial = <T>(space: string, op: () => Promise<T>): Promise<T> => {
@@ -311,7 +311,11 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
     if (!entry || entry.mode !== "user" || !entry.userAuth) { l.state = entry ? "unsupported" : "not-registered"; return result(space); }
     const w = await daemonWitness(space, home, signal, observe);
     signal.throwIfAborted();
-    if ("outcome" in w) { l.state = fromRegister(w); l.remedy = "remedy" in w ? w.remedy : undefined; return result(space); }
+    if ("outcome" in w) {
+      l.state = fromRegister(w); l.remedy = "remedy" in w ? w.remedy : undefined;
+      if ("reason" in w && closedProposalReason(w.reason)) l.reason = w.reason;
+      return result(space);
+    }
     const witness = w.witness;
     l.instanceId = witness.instanceId;
     const provider = resolveAuthProvider();
@@ -427,6 +431,7 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
         // Registration alone cannot replace a live transport's state or revive ended authority.
         if (!abort.signal.aborted && !closed && !current?.endpoint && current?.state !== "ended") {
           live.set(space, { abort: new AbortController(), state: r.outcome === "registered" ? "disconnected" : fromRegister(r),
+            ...("reason" in r && closedProposalReason(r.reason) ? { reason: r.reason } : {}),
             brokerUp: false, serving: new Set(), ...("remedy" in r ? { remedy: r.remedy } : {}) });
         }
         return r;

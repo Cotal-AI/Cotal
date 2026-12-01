@@ -298,6 +298,27 @@ and with neither it is refused as `failed-precondition`. A prompt that names the
 variant runs at the launch variant, so a switch to the launch model with no variant answers that
 variant.
 
+### Session mode
+
+On a per-user mesh and OpenCode 2.x, the owner reads the agent's session settings with the `agent`
+endpoint's `options` command and changes one with `set-option`. The plugin lists one setting, `mode`,
+either `default` or `plan`, and it applies from the next turn.
+
+The mode is the session's OpenCode agent. A launch that pins a model, a variant or a launch option
+installs two primary agents: `cotal`, the default, and `cotal-plan`, a copy of it with the same model,
+variant and launch options, plus a plan instruction, and with edit and bash denied. In plan mode the
+model may read, search and discuss but has no edit, write or shell tool, also when the launch allows
+every tool. So the switch only takes tools away. `set-option mode plan` posts
+`/api/session/:id/agent` with `cotal-plan`, and `default` posts `cotal`. OpenCode stores any agent
+name it is given, and a session on an agent that does not exist runs no turn, so the plugin sends only
+those two names. Any other value is refused as `bad-request`. A 4xx answer refuses the switch as
+`failed-precondition`.
+
+OpenCode reports every switch as `session.agent.selected`, so an agent picked in the attached TUI
+shows at the next read, and each report moves presence `options.seq`. An agent the launch did not
+install shows under its own name. A launch that pins nothing installs no agent of its own and keeps the
+operator's default agent, so it serves no mode. Neither does an OpenCode 1.x seat.
+
 ## Event plane
 
 The shared launch and emitter carry payload-withholding safety controls. This release does not
@@ -343,7 +364,12 @@ the tool, so a client shows the call while it runs, and its result once it has c
 OpenCode 2.x keeps a streaming text empty in that list until its step ends. A 2.x session's activity
 on the event stream is what prompts each read. Each finished tool call is followed by a
 `cotal.toolResult` marker, which carries the call id and whether OpenCode recorded the call as
-failed, and nothing the tool read or returned.
+failed, and nothing the tool read or returned. On both lines the arguments of `bash`, `shell`,
+`execute`, `read`, `write`, `edit`, `apply_patch`, `patch`, `glob`, `grep`, `list`, `webfetch` and
+`websearch` carry a `cotal.view` on the payload rail: the call's kind, a one-line title, the files
+it touches and, for an edit, a write or a patch, its diff
+([SPEC 13.19](../SPEC.md#1319-private-tool-results)). `todowrite`, MCP tools and every other tool
+carry none.
 
 A reply also streams. OpenCode 1.x creates a text or reasoning part empty, sends its text as
 `message.part.delta` events and then saves the part whole. OpenCode 2.x sends an element's text as

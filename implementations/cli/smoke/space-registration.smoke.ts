@@ -167,6 +167,37 @@ const SERVED = ["open1", "open3", "open4", "open5"];
   await seedChannelRegistry({ servers: LIVE, space: "open1", file: { channels: { general: { description: "General" } } } });
 }
 
+{
+  const client = mkdtempSync(join(home, "registration-after-seed-failure-"));
+  const project = join(client, "project"), config = join(client, "xdg"), seed = join(config, "cotal", "seed");
+  mkdirSync(project, { recursive: true, mode: 0o700 });
+  mkdirSync(seed, { recursive: true, mode: 0o700 });
+  const cursor = join(seed, "reconcile.cursor.json");
+  const failed = JSON.stringify({ nonce: "fixture-seed-attempt", package: "claude", phase: "add", failed: "fixture unrelated connector installation failed" });
+  writeFileSync(cursor, failed, { mode: 0o600 });
+  const clientEnv = { HOME: client, USERPROFILE: client, LOCALAPPDATA: config, XDG_CONFIG_HOME: config, COTAL_HOME: join(client, ".cotal"), COTAL_SKIP_CONNECTOR_SEED: "0" };
+  const register = async (...args: string[]) => {
+    const child = await run([...args, "--json"], clientEnv, project);
+    const report = child.stdout ? JSON.parse(child.stdout) as { outcome?: string; error?: { code: string; message: string }; result?: { verified?: boolean; space?: { space: string } } } : {};
+    return { status: child.status, report };
+  };
+  const added = await register("space", "add", "open1", "--server", LIVE, "--root", project, "--mode", "open");
+  check("space add verifies the real broker and saves its registration without repairing connectors",
+    added.status === 0 && added.report.outcome === "ok" && added.report.result?.verified === true && added.report.result.space?.space === "open1",
+    { exit: added.status, code: added.report.error?.code });
+  const listed = await register("space", "show", "open1");
+  check("the standalone client reads the new saved registration", listed.status === 0 && listed.report.outcome === "ok", { exit: listed.status, code: listed.report.error?.code });
+  const trust = await register("space", "add", "fixture-no-trust", "--server", LIVE, "--root", project, "--mode", "auth");
+  check("space add still refuses an auth registration without its trust",
+    trust.status === 2 && trust.report.error?.code === "DEPENDENCY_UNAVAILABLE" && trust.report.error.message.includes("trust material"),
+    { exit: trust.status, code: trust.report.error?.code });
+  const create = await register("space", "create", "fixture-seed-needed");
+  check("space create still refuses the retained connector seed failure",
+    create.status === 2 && create.report.error?.code === "DEPENDENCY_UNAVAILABLE" && create.report.error.message.includes("previous connector seed failed"),
+    { exit: create.status, code: create.report.error?.code });
+  check("the failed connector journal is unchanged", readFileSync(cursor, "utf8") === failed);
+}
+
 const root = projectRoot("proj");
 const ISSUER = "https://idp.example.test/";
 const bundle = (over: Record<string, unknown> = {}) => ({
@@ -1002,7 +1033,8 @@ if (process.platform === "linux") {
     status.status === 4 && status.env?.error?.code === "OPERATION_PARTIAL" && broker?.state === "unknown" &&
       warning?.target?.root === awayRoot && warning?.target?.space === "away" && /member records are missing/.test(warning.message ?? "") &&
       status.env?.result?.selected?.code === "not-started" && /member records are missing/.test(status.env.result.selected.message ?? "") &&
-      status.env?.result?.hints?.some((hint: string) => hint.includes("COTAL_HOME set to the Cotal home the stack was started under")),
+      status.env?.result?.hints?.some((hint: string) => hint.includes("original stack member records")) &&
+      !status.env.result.hints.some((hint: string) => /down --(?:dry-run|yes)/.test(hint)),
     { status: status.status, broker, selected: status.env?.result?.selected, warnings: status.env?.warnings, error: status.env?.error, hints: status.env?.result?.hints });
   removePreparedSpace("away");
   await new Promise((done) => { awayManager.once("exit", done); awayManager.kill("SIGKILL"); });
@@ -1164,6 +1196,14 @@ if (process.platform === "linux") {
   check("whoami names the stopped space and tells how to restart the broker without a Manager",
     identity.status === 0 && /^  server: +stopped$/m.test(identity.stdout) && identity.stdout.includes('"selsecond" is stopped') &&
       restart !== null && identity.stdout.includes(`in ${second}`), shown(identity));
+  writeFileSync(join(second, "start.cotal.js"), 'log("fixture");');
+  const hostedStart = await json(["run", "start", "start.cotal.js", "--space", "selsecond"], second);
+  const localStart = await run(["run", "start", "start.cotal.js", "--space", "selsecond", "--local", "--admit-read", "none", "--admit-publish", "none"], {}, second);
+  const hosting = "Before retrying the hosted workflow start, make sure a Manager can host runs in this space";
+  check("a stopped broker-only space keeps its restart and names the requirement for hosted workflows",
+    refused(hostedStart, 2, "TARGET_UNAVAILABLE") && hostedStart.env?.error?.remedy?.includes("up --no-manager") && hostedStart.env.error.remedy.includes(hosting), shown(hostedStart));
+  check("a local workflow's broker restart does not require a Manager",
+    localStart.status === 2 && localStart.stderr.includes("TARGET_UNAVAILABLE") && localStart.stderr.includes("up --no-manager") && !localStart.stderr.includes(hosting), shown(localStart));
   if (restart?.[1]) {
     const restarted = await json(restart[1].split(" "), second);
     check("the printed restart works with the saved payload below the Manager minimum", restarted.status === 0, shown(restarted));

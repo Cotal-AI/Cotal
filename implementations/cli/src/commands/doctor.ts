@@ -1,7 +1,7 @@
 import { cliVersion } from "../lib/version.js";
 import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { hostname } from "node:os";
-import { basename, isAbsolute, join, relative, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import {
   accountRevocations,
   credentialLifetime,
@@ -81,6 +81,7 @@ import { RESPONDER_UNBOUND_CONSEQUENCE } from "../lib/delivery-responder.js";
 import { noExpiryRecordPath, noExpiryRequestedAt } from "../lib/no-expiry-record.js";
 import { credentialExportStore } from "../lib/credential-exports.js";
 import { readStackJournal } from "../lib/stack-journal.js";
+import { recordTelemetryError } from "../telemetry.js";
 import { checkSpaceName } from "./meshes-add.js";
 
 export const doctorFlags = [jsonFlag, plainFlag,
@@ -229,6 +230,28 @@ function trustRootStep(root: string, space: string | undefined, fix: boolean, mi
   return registered ? `run \`${command}\` in the folder space ${space} is registered at: ${registered}` : `run \`${command}\` in ${space === undefined ? "a" : "that"} space's root folder; \`cotal space\` lists each space's root`;
 }
 
+function credentialDirectoryAccessRemedy(dir: string): string {
+  try {
+    const stat = lstatSync(dir);
+    if (process.getuid && stat.isDirectory() && stat.uid === process.getuid() && (stat.mode & 0o500) !== 0o500)
+      return `restore owner access with ${codeSpan(`chmod u+rx ${shellWord(dir)}`)}, then retry`;
+  } catch { /* A parent may prevent even inspecting the directory. */ }
+  return `check this account's access to ${dir} and its parent folders, then retry`;
+}
+
+function doctorUserAuthMode(root: string, space: string): boolean {
+  try { return hasUserAuthState(root, space, { readOnly: true }); }
+  catch (error) {
+    const { code, path } = error as NodeJS.ErrnoException;
+    if ((code !== "EACCES" && code !== "EPERM") || typeof path !== "string" || dirname(dirname(path)) !== authDir(root)) throw error;
+    // The selected space's pin could not be inspected. Keep the mode unknown and do not repair.
+    const dir = dirname(path);
+    throw new CommandFailure("refused", "PERMISSION_DENIED", "this account cannot inspect the selected space's user-auth state directory; no repair was attempted", {
+      target: { root, space, path: dir }, remedy: credentialDirectoryAccessRemedy(dir),
+    });
+  }
+}
+
 /** Local credential observations only; native repair remains an explicit, separately labeled phase. */
 export async function doctor(args: ParsedArgs): Promise<void> {
   validateDoctorArguments(args);
@@ -272,6 +295,7 @@ export async function doctor(args: ParsedArgs): Promise<void> {
     const missingModeStep = legacy && legacy.space === undefined ? `restore ${codeSpan(legacy.path)} with its recorded space name to diagnose a stopped open stack here` : undefined;
     const remedy = trustRootStep(root, values.space, values.fix === true, missingModeStep);
     if (values.fix || values.space) throw new CommandFailure("refused", "AUTH_REQUIRED", "no validated signing trust for the named local diagnostic scope is present; no open mode or broader authority was inferred", { target: { root, space: values.space ?? null }, remedy });
+    recordTelemetryError("no local credential scope was established");
     writeResult(presentationOf(values), { command: "doctor auth", target: { root }, result: { kind: "credential-health", update: cachedUpdateSummary(cliVersion()), root, space: null, localFindings: null, credentialScope: "not-established", brokerAuthorization: "not-checked", repair }, completeness: "not-checked", partial: { message: "No local static authority was established. This is not proof of an open or healthy mesh.", remedy } }, () => ({ sections: [{ title: "Local credential scope not established", blocks: [{ kind: "fields", rows: [["Root", root], ["Space", "not established"], ["Live authorization", "not checked"], ["Repair", "not requested"]] }] }] }));
     return;
   }
@@ -279,7 +303,7 @@ export async function doctor(args: ParsedArgs): Promise<void> {
   let reports: CredReport[];
   let userMode: boolean;
   try {
-    userMode = hasUserAuthState(root, auth.space, { readOnly: true });
+    userMode = doctorUserAuthMode(root, auth.space);
     if (values.fix && userMode) throw new CommandFailure("refused", "UNSUPPORTED", "this static daemon repair cannot replace a user-auth space's supported issuer authority", { target });
     repair.migrationAttempted = values.fix === true;
     const revocations = accountRevocations(auth.account.jwt);
@@ -311,6 +335,7 @@ export async function doctor(args: ParsedArgs): Promise<void> {
   const findings = items.filter((row) => row.problem !== null).length;
   const refused = renewal.state === "present" && renewal.brokerAcceptance === "recorded-refusal";
   const incomplete = renewal.state === "unreadable";
+  if (incomplete) recordTelemetryError("the credential renewal record could not be read");
   const result = { kind: "credential-health", update: cachedUpdateSummary(cliVersion()), root, space: auth.space, mode: userMode ? "user" : "static", scope: "local credential claims and recorded renewal only", items, exported, findings, renewal, repair, brokerAuthorization: "not-checked", liveAgentHealth: "not-checked", systemAccountRotated: false, agentCredentialsReminted: false };
   // A recorded refusal names the renewal owner to repair, so the finding keeps its next step.
   const failure = incomplete ? new CommandFailure("partial", "OPERATION_PARTIAL", "credential observations were collected but the renewal record is unreadable; a complete healthy verdict was not inferred", { target, remedy: readRemedy ?? `restore ${renewalRecordPath(root, auth.space)} from backup, then start or repair this space's manager to record its next renewal; do not replace it with an inferred acceptance` }) : findings || refused ? new CommandFailure(repair.results.some((row) => row.ok) || repair.migrations.length ? "partial" : "failed", repair.results.some((row) => row.ok) || repair.migrations.length ? "OPERATION_PARTIAL" : "OPERATION_FAILED", refused ? "the recorded renewal was not broker-accepted; local re-signing alone cannot clear that finding" : "local credential findings remain; per-file native repair guidance is retained", { target, ...(refused ? { remedy: "start or repair this space's manager, the renewal owner, so it re-signs the daemon credentials and the broker accepts them; do not respawn agents for this finding" } : {}) }) : undefined;
@@ -682,15 +707,10 @@ function inventory(root: string, space: string, sysPub?: string, readOnly = fals
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOTDIR" && lstatSync(agentDir, { throwIfNoEntry: false })?.isFile())
       throw new CommandFailure("refused", "CONFLICT", "a regular file occupies the selected space's agent credential directory", { target: { root, space, path: agentDir }, remedy: `move the file at ${codeSpan(agentDir)} aside without discarding it, restore the credential directory if one was present, then retry` });
-    if (code === "EACCES" || code === "EPERM") {
-      let remedy = `check this account's access to ${agentDir} and its parent folders, then retry`;
-      try {
-        const stat = lstatSync(agentDir);
-        if (process.getuid && stat.isDirectory() && stat.uid === process.getuid() && (stat.mode & 0o500) !== 0o500)
-          remedy = `restore owner access with ${codeSpan(`chmod u+rx ${shellWord(agentDir)}`)}, then retry`;
-      } catch { /* A parent may prevent even inspecting the directory. */ }
-      throw new CommandFailure("refused", "PERMISSION_DENIED", "this account cannot list the selected space's agent credential directory", { target: { root, space, path: agentDir }, remedy });
-    }
+    if (code === "EACCES" || code === "EPERM")
+      throw new CommandFailure("refused", "PERMISSION_DENIED", "this account cannot list the selected space's agent credential directory", {
+        target: { root, space, path: agentDir }, remedy: credentialDirectoryAccessRemedy(agentDir),
+      });
     if (code !== "ENOENT") throw error;
   }
   for (const f of files.filter((f) => f.endsWith(".creds") && !f.endsWith(".sentinel.creds")).sort()) {

@@ -8,10 +8,13 @@ import { createSuite } from "@cotal-ai/smoke-kit";
 const root = mkdtempSync(join(tmpdir(), "cotal-fresh-guidance-"));
 const home = join(root, "home");
 const cwd = join(root, "project");
-for (const dir of [home, cwd]) mkdirSync(dir, { mode: 0o700 });
+const cotalHome = join(cwd, ".cotal");
+// The private machine home stops project discovery without making cwd a mesh project.
+// The parent marker exercises this boundary even when TMPDIR has no project above it.
+for (const dir of [home, cwd, cotalHome, join(root, ".cotal")]) mkdirSync(dir, { mode: 0o700 });
 const env = {
   ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") && !["FORCE_COLOR", "NO_COLOR"].includes(key))),
-  HOME: home, USERPROFILE: home, COTAL_HOME: join(home, "cotal"), XDG_CONFIG_HOME: join(home, "config"),
+  HOME: home, USERPROFILE: home, COTAL_HOME: cotalHome, XDG_CONFIG_HOME: join(home, "config"),
   COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_TELEMETRY: "off", NO_COLOR: "1",
 };
 const bin = join(import.meta.dirname, "..", "dist", "cotal.js");

@@ -50,11 +50,14 @@ An entry that already runs `cotal acp` for the space, such as one you added by h
 In T3 Code, setup uses a different provider ID if another provider already has the ID Cotal would use.
 Setup keeps your other settings, and in Zed it keeps your comments.
 Before it changes a settings file, it copies it next to the original as `settings.json.cotal-backup-<time>`.
+Setup and update refuse a settings file that is not valid UTF-8 and leave its bytes unchanged. Save it as UTF-8 before retrying.
 Both apps load the change without a restart.
 When a settings file cannot be read or written, setup says which one and why, saves the rest, and reports the run as partial.
 
 `cotal update` points every Cotal entry at the Cotal it installed, for example after Cotal moved to another folder.
 It leaves other Zed agents unchanged, even if they use the same `acp --space` arguments.
+If update refuses a client settings file, correct the reported problem and repeat the original update command. You do not need to set up the space again.
+When the client refreshes fail for the same classified reason, regular update telemetry records that code without the settings path or text. It assigns no common code to different failures.
 `cotal status` lists the spaces each client reaches, and shows an entry whose command is gone.
 
 To add an entry by hand, give the absolute path of `cotal` (`command -v cotal` prints it) and `acp --space <name>` as its arguments.
@@ -106,6 +109,8 @@ That sign-in runs in a terminal. It installs Cotal with `curl -fsSL https://get.
 | Deleting a session | Hides that agent run from the list. The agent keeps running. |
 
 A later prompt sent as a `turn` joins the agent's queue, as one of the agent's own commands does. While the agent finishes earlier work, the prompt waits there and its turn stays open, however long that takes. The turn shows only the agent's run for that prompt.
+A new prompt to an asleep agent fails without sending input. Ask the Manager that holds the agent to wake it.
+If an agent goes to sleep during a prompt, the prompt fails as soon as the client sees the change. The agent may still finish the work when it wakes. Both failures carry `L4030` in the error data.
 If the agent does not start working on a later prompt within 30 seconds of taking it, or of having it typed in, the turn ends with a note saying so.
 The agent still has the prompt, and answers it when it gets to it.
 
@@ -119,10 +124,11 @@ Hermes shows its own error reply, such as a provider failure, as the agent's mes
 A turn shows the agent's messages, its reasoning when the application publishes it, and its tool calls.
 A tool call shows its arguments and its result, and a file edit shows as a diff.
 They come from the agent's payload rail ([SPEC 13.19](../SPEC.md#1319-private-tool-results)), so a call shows by name and status until its payload arrives, and a result over the rail's size limit is replaced by a note.
-Importing a session and `/open` replay the rail's history too. When it cannot be read, they fail and say that the agent's earlier tool inputs and results cannot be read, and why.
+Importing a session and `/open` replay the rail's history too. When it cannot be read, they still replay the agent's messages and show its earlier tool calls by name and status, and the thread says that the agent's earlier tool inputs and results cannot be read, and why.
 A to-do list the agent keeps, such as Claude Code's tasks, Codex's plan, or the to-do lists of OpenCode, Jcode and Hermes, shows as the thread's plan.
 On current models Claude Code keeps tasks only when the operator opts in ([Claude connector](claude-connector-reference.mdx#event-plane)).
-The thread knows the file and shell tools of Claude Code, Pi, Codex, OpenCode, Jcode and Hermes. Any other tool shows by name, with its arguments and result as the agent sent them.
+The thread draws a tool call from the view the agent publishes with its arguments, when it publishes one ([SPEC 13.19](../SPEC.md#1319-private-tool-results)): its kind, title, files and diffs.
+A call with no view, from an agent on an older Cotal or replayed from before views, is drawn from the thread's own knowledge of the file and shell tools of Claude Code, Pi, Codex, OpenCode, Jcode and Hermes, and so are the to-do and task tools. Any other tool shows by name, with its arguments and result as the agent sent them.
 
 The thread also uses the agent's `agent` endpoint ([SPEC 13.22](../SPEC.md#1322-the-agent-endpoint)), on every space.
 On a static space the bridge calls it through a connection that holds only the calls an owner makes to their agents, minted from the space's signing key on this machine.
@@ -213,7 +219,7 @@ person controls every agent under their own owner (see
 - A manager that does not answer leaves its agents out of the list until it answers again. While it does not answer, loading or deleting any thread the list does not show fails, because its agent may run there. On a space where people do not sign in, a registered manager whose host is gone is not waited for. Where they do, it is waited for like one that does not answer, until you remove it with `cotal endpoint deregister manager <id> --space <space> --yes`, which needs the `supervise` scope. The error names that command when one of your own registrations does not answer a read. The space's own manager is not yours to remove; ask the space's operator. A manager that died less than a minute ago can still look current, and then a new thread fails reading its lists. Try again once its presence lapses, or remove the registration. A sleeping laptop's manager is not gone, so it holds those loads up until the laptop wakes.
 - Every manager read and command opens its own connection. A list opens one for each manager it reads, a new or loaded thread opens about three more, and each prompt, cancel or `/despawn` opens one. A space limits how many connections one sign-in opens a minute (60 by default), and your other `cotal` commands count too. Opening many threads at once can be refused, and the refusal names the limit. The allowance refills through the minute, so a retry a few seconds later can pass.
 - When your sign-in is granted again, or this machine signs in as another account, while `cotal acp` runs, it stops and says why. It sends nothing as the new sign-in. Start the agent again in your client.
-- Switching a running agent's model needs an application whose connector can switch it. Hermes cannot yet.
+- Switching a running agent's model needs an application whose connector can switch it. Hermes switches it only on a profile Cotal manages, not on an adopted one.
 - A title you give a thread in the client becomes its agent's label only through a thread server, and only once the thread loads or you send its next prompt. An agent whose connector predates `set-label` refuses it.
 - `/open` finds the agents the thread list would show. If another thread in the same client drives that agent, the agent moves to the new thread.
 - A rollback in T3 Code starts a fresh session, which spawns a new agent.

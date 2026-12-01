@@ -1,0 +1,3 @@
+# A Codex seat's settings in an ACP thread over a real broker and the real Codex host (fixture app-server):
+# the collaboration mode shown and written, approvals and sandbox locked, a terminal switch sent to the thread.
+smoke:acp-codex-options

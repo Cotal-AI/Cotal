@@ -58,8 +58,9 @@ may end the agent. On `SIGTERM` or `SIGHUP`, a spawn in this terminal forwards t
 child process, waits for it to stop, retires the seat's provisioned credentials and launch files,
 and exits with the signal's status. A manager runs the launch only when you
 ask for one. `--detach` (`-d`) hands it to a manager, waits until the agent joins, and returns
-without attaching. If no manager is running, the launch starts nothing and names the local project
-where `cotal up` starts the manager. For a space that runs elsewhere, start its manager there.
+without attaching. Without a live manager registration, an unpinned launch starts nothing. If
+the local stack's manager is stopped, run `cotal up` from its project folder. For a space that
+runs elsewhere, start its manager there.
 `--on <instance>` hands it to that manager and attaches this terminal to the
 agent (see [Managed launch view](cli-agent-views.mdx#managed-launch-view)), when that manager's runtime streams a
 terminal. The built-in `pty` runtime streams one. The `tmux`, `cmux`, `orca` and `herdr` runtimes
@@ -83,7 +84,7 @@ On POSIX, if you own the regular file and it lacks owner read permission, the re
 `chmod u+r <path>` and a retry. The CLI does not change the file's permissions.
 If an explicit persona path runs through a file where a directory is needed, foreground spawn and
 its preview name the blocking component. The launch exits 1 and the preview refuses with
-`TARGET_NOT_FOUND` (exit 2). Pass the correct persona file path with `--file`.
+`TARGET_NOT_FOUND` (exit 2). Pass the correct persona file path with `--file`. Regular telemetry records `TARGET_NOT_FOUND` for both refusals and omits their diagnostic text and stack.
 If a named persona is a symbolic link with a missing target, both commands name the link and its target.
 Restore the target, or move the link aside and put a regular persona file in its place.
 A persona path with a symbolic-link loop also refuses with `SCHEMA_INVALID`, naming the path.
@@ -275,6 +276,8 @@ this terminal reads the catalog from the application for that check, and only af
 own launch check accepts the variant, so a level the connector rejects gets the preview's refusal and
 starts nothing.
 A managed launch is checked by its manager, against the catalog it read last.
+If the manager has no connector for the harness, the refusal names where to install it. For an
+unrecognized name, check the spelling before installing a custom integration.
 The managed preview shows the requested model override without checking whether the manager can use it.
 To launch without an override, omit `--model` and its value. An empty value is refused.
 A managed preview warns about an unknown local harness and reports `not-checked`, since the
@@ -753,7 +756,8 @@ when its output is piped or redirected, so
 `personas show <name> > <file>` copies it. It refuses a missing persona, an invalid definition and a
 name no persona can have with the codes `persona show` uses. Only its explicit `--running` overlay
 connects to the mesh.
-That overlay checks the mesh even if the local catalog is empty and refuses if the mesh cannot be reached.
+That overlay reads authorized presence without opening the channel registry, even if the local
+catalog is empty. It refuses if the mesh cannot be reached or the credential cannot read presence.
 It heads the list with the mesh it read and marks each persona `running` when a live presence entry
 matches the file's `name:` field, or `not running` when none matches. The list shows the catalog
 filename as the selector. The match does not verify which persona a session loaded or track a session

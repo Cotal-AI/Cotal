@@ -515,6 +515,9 @@ It is gitignored because it holds secrets and local process state.
 | `config.json` | Space-local connector config |
 | `nats.pid` · `nats.log` | Background nats-server PID and log |
 | `manager.<key>.pid` · `manager.<key>.log` | Per-space supervisor PID and log. Console entries begin with their UTC write time in ISO 8601. A multiline entry stamps its first line |
+| `space.<key>/interrupted-run-recovery.json` | Released runs this manager is still retrying. The next boot continues them |
+| `space.<key>/interrupted-run-recovery.lock` | Held while that note is rewritten, so two processes cannot drop each other's rows |
+| `space.<key>/interrupted-run-recovery.json.<pid>.<ms>.tmp` | The private temporary file the note is rewritten through. It is removed when the rewrite finishes |
 | `delivery.<key>.pid` · `delivery.<key>.log` · `space.<key>/delivery.creds` | Per-space delivery daemon PID, log, and scoped credential in auth mode |
 | `web.pid` · `web.log` | Web dashboard PID and log |
 | `space.<key>/membership.json` · `space.<key>/membership-*.creds` | Per-space membership feed state and scoped credentials |

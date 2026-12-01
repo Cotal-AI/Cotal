@@ -92,6 +92,27 @@ await cell("W1: the spaces step leaves out a space the person disconnected and o
   assert.deepEqual(started, ["alpha"], "apply rechecks the intent too");
 });
 
+await cell("first-start repair rechecks account intent and never starts a withdrawn space", async () => {
+  const manager = { ...refused("team", "connector setup failed", false), startupFailure: "connector-setup-failed" as const };
+  const snapshot = (desired: boolean, observed: string, row: HostedManager = manager) => status({
+    managers: [row], account: { mode: "account", hostSupport: "supported", spaces: [{ space: row.space, desired, observed }] },
+  });
+  const plan = (state: DaemonStatus) => planFrom({ status: state, statusUnknown: false, service: { kind: "this" } }, VERSION);
+  const active = snapshot(true, "not-requested");
+  const spaces = plan(active).steps.find(item => item.step === "spaces")!;
+  assert.deepEqual(spaces.spaces, ["team"]);
+  const started: string[] = [];
+  const start = async (space: string) => { started.push(space); return { space, state: "answering" as const, restarts: 0 }; };
+  for (const withdrawn of [snapshot(false, "not-requested"), snapshot(true, "removed on this computer"), snapshot(true, "not-requested", { ...manager, registrationCleanup: "unknown" })]) {
+    assert.equal(plan(withdrawn).steps.find(item => item.step === "spaces")?.outcome, "ok");
+    assert.equal(plan(withdrawn).steps.find(item => item.step === "connectors")?.outcome, "ok");
+    await startSpaces(spaces, async () => withdrawn, start);
+  }
+  assert.deepEqual(started, []);
+  await startSpaces(spaces, async () => active, start);
+  assert.deepEqual(started, ["team"]);
+});
+
 await cell("W2: an old registration in a disconnected space says the space stays disconnected", () => {
   const stale = (hosted: boolean) => ({ ...refused("team", "Manager cleanup identity differs from its recorded instance", hosted) });
   const step = (hosted: boolean) => planFrom({ status: status({ managers: [stale(hosted)] }), statusUnknown: false, service: { kind: "this" } }, VERSION).steps.find(item => item.step === "stale-registration")!;

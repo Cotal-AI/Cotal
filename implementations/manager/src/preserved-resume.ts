@@ -1,4 +1,4 @@
-import { copyPersonaEndpoints, DEV_OWNER, discardLaunchArtifacts, EpEnvelopeError, identityFromCreds, idFromCreds, loadCotalConfig, modelPolicyEnv, parsePrincipalKey, principalKey, rejectionText, resolveAuthProvider } from "@cotal-ai/core";
+import { copyPersonaEndpoints, DEV_OWNER, discardLaunchArtifacts, EpEnvelopeError, identityFromCreds, idFromCreds, isDelegableCapability, loadCotalConfig, modelPolicyEnv, parsePrincipalKey, principalKey, rejectionText, resolveAuthProvider } from "@cotal-ai/core";
 import type { Connector, ControlReply, LaunchOpts, LaunchSpec, MeshLaunchAgent, Presence, RuntimeReference, UserAuthLaunch } from "@cotal-ai/core";
 import { agentCredsDir, agentLifecycleSecretFilePaths, agentSecretFilePaths, agentSecretKeyForFile, isTrustedProject, loadTrustCheckedPersona, manifestPersonaLaunchOptionsRefusal, userAuthStateDir } from "@cotal-ai/workspace";
 import { createHash, randomBytes } from "node:crypto";
@@ -11,16 +11,17 @@ import { checkSeatRecordLaunch, HeldSeatRecordError, MAX_AGENTS, parseResumeComm
 import { requireRuntimeReap } from "./runtime/index.js";
 import type { CustodialRuntime } from "./runtime/index.js";
 import type { ManagerParts } from "./manager-parts.js";
-import { optInLaunchFields } from "./harness-resolution.js";
+import { launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
 import { foreignEventChannels } from "./seat-launch.js";
 import type { ManagedAgent } from "./seat-types.js";
 import { ownedBySibling } from "./static-lifecycle.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 
-/** Scope written by local user-mode provisioning from the persona capabilities. */
+/** Scope written by local user-mode provisioning from the persona capabilities: the tokens a spawner
+ *  may hand on ({@link isDelegableCapability}), so a token the mint understands is never dropped here. */
 export function localUserAgentScope(capabilities: readonly string[] = []): string[] {
-  return capabilities.filter((c) => c === "spawn" || c === "run" || c === "admin" || /^role:[A-Za-z0-9_-]+$/.test(c));
+  return capabilities.filter(isDelegableCapability);
 }
 
 /** How often a resumed seat whose readiness was uncertain is checked for a join its predecessor's
@@ -532,7 +533,7 @@ export class PreservedResume {
       // The principal and lifecycle name the incarnation. `card.name` is display data that `set-name`
       // changes, so it proves nothing here.
       if (!roster.some((presence) =>
-        presence.card.id === expectedPrincipal && presence.status !== "offline" &&
+        presence.card.id === expectedPrincipal && presence.status !== "offline" && presence.status !== "asleep" &&
         presence.lifecycleUid === entry.identity.lifecycleUid))
         inactive.push(`${entry.name} incarnation ${entry.identity.lifecycleUid} (principal ${expectedPrincipal}) is not exactly present`);
     }
@@ -564,7 +565,8 @@ export class PreservedResume {
       const principals = new Set<string>();
       const orphans: Array<{ principal: string; reference: RuntimeReference }> = [];
       await this.ep.waitForPresenceSnapshot();
-      const liveRoster = this.ep.getRoster().filter((presence) => presence.status !== "offline");
+      const roster = this.ep.getRoster();
+      const liveRoster = roster.filter((presence) => presence.status !== "offline" && presence.status !== "asleep");
       const occupancy = this.occupancy();
       if (occupancy.used + entries.length > MAX_AGENTS)
         return { ok: false, agents: [], error: `resume inventory of ${entries.length} would exceed manager capacity (${this.parts.namesCapacity.occupancyText(occupancy)})` };
@@ -598,6 +600,8 @@ export class PreservedResume {
         if (principals.has(principal))
           return { ok: false, agents: [], error: `resume inventory contains duplicate principal "${principal}"` };
         principals.add(principal);
+        if (roster.some((p) => p.status === "asleep" && p.card.id === principal))
+          return { ok: false, agents: [], error: `retained agent "${entry.name}" is already managed or reserved` };
         const confirmedPredecessor = this.retirement.predecessor(entry.name);
         const principalIsLive = liveRoster.some((presence) => {
           if (presence.card.id !== principal) return false;
@@ -886,7 +890,7 @@ export class PreservedResume {
       return `retained principal "${principal}" is already live and its recorded seat ${reference.kind}:${reference.id} could not be reaped: ${rejectionText(e)}`;
     }
     const deadline = Date.now() + ORPHAN_PRESENCE_CLEAR_MS;
-    while (this.ep.getRoster().some((p) => p.card.id === principal && p.status !== "offline")) {
+    while (this.ep.getRoster().some((p) => p.card.id === principal && p.status !== "offline" && p.status !== "asleep")) {
       if (Date.now() >= deadline)
         return `retained principal "${principal}" is still live after its recorded seat ${reference.kind}:${reference.id} was reaped, so another process holds it and this runtime cannot authoritatively adopt it`;
       await new Promise((resolveWait) => setTimeout(resolveWait, 250));
@@ -1060,6 +1064,7 @@ export class PreservedResume {
           events: entry.launch.events,
           eventPayloads: this.config.eventPayloadsWithheld ? false : entry.launch.eventPayloads,
           ...optInLaunchFields(entry.launch),
+          ...launchFixedOptions(entry.launch),
           cwd: entry.launch.cwd,
         };
         const spec = connector.buildLaunch(launchOpts);
@@ -1280,7 +1285,7 @@ export class PreservedResume {
         done();
         return;
       }
-      if (!this.ep.getRoster().some((p) => p.card.id === wanted && p.status !== "offline" && p.lifecycleUid === a.lifecycleUid && (joinedAfter === undefined || p.ts >= joinedAfter))) return;
+      if (!this.ep.getRoster().some((p) => p.card.id === wanted && p.status !== "offline" && p.status !== "asleep" && p.lifecycleUid === a.lifecycleUid && (joinedAfter === undefined || p.ts >= joinedAfter))) return;
       if (!this.resumeRequired) a.suppressCleanup = false;
       done();
       adopted().catch((error) => console.error(`! ${a.name}: joined after its readiness window, but ${rejectionText(error)}`));
