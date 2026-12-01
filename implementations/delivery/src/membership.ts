@@ -29,7 +29,7 @@ import type { DeliveryLog } from "./delivery.js";
 type MembershipStart = { handle: MembershipFeedHandle; down?: undefined } | { handle?: undefined; down: string };
 
 export async function startMembership(
-  opts: { space: string; server: string; accountId: string; root?: string },
+  opts: { space: string; server: string; accountId: string; root?: string; tls: boolean },
   store?: SecretStore,
   log: DeliveryLog = { out: (line) => console.log(line), err: (line) => console.error(line) },
 ): Promise<MembershipStart> {
@@ -127,6 +127,7 @@ export async function startMembership(
   const intervalMs = Number(process.env.COTAL_MEMBERSHIP_INTERVAL_MS) || undefined; // test/ops override
   const handle = await startMembershipFeed({
     servers: opts.server,
+    tls: opts.tls,
     space: opts.space,
     accountId: opts.accountId,
     // Read through the store on each renewal: a host that keeps a registered system signer re-mints
