@@ -14,6 +14,10 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 const ROOT = realpathSync(mkdtempSync(join(tmpdir(), "cotal-codex-refresh-")));
 const keys = ["HOME", "USERPROFILE", "CODEX_HOME", "COTAL_HOME", "PATH"] as const;
 const before = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+const brokerEnv = Object.assign(
+  Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))),
+  { PATH: before.PATH },
+);
 const BUILT_CLI = fileURLToPath(new URL("../../../bin/dist/cotal.js", import.meta.url));
 const bin = join(ROOT, "empty-bin");
 mkdirSync(bin);
@@ -364,7 +368,7 @@ async function checkRunningPersonalServer(root: string, cache: string, refresh: 
   const servers = `nats://127.0.0.1:${port}`;
   const store = mkdtempSync(join(root, SMOKE_BROKER_TOKEN));
   const broker = spawn("nats-server", ["-js", "-a", "127.0.0.1", "-p", String(port), "-sd", store], {
-    stdio: "ignore", env: { ...process.env, PATH: before.PATH },
+    stdio: "ignore", env: brokerEnv,
   });
   const unregister = teardownOnSignal(broker, store);
   const impersonator = join(root, "codex");
@@ -453,7 +457,7 @@ try {
   assert.ok(statSync(BUILT_CLI, { throwIfNoEntry: false })?.isFile(),
     "The Codex setup refresh smoke needs bin/dist/cotal.js. Run `pnpm build` first.");
   if (process.platform !== "win32") {
-    const nats = spawnSync("nats-server", ["--version"], { env: { ...process.env, PATH: before.PATH }, encoding: "utf8", timeout: 10_000 });
+    const nats = spawnSync("nats-server", ["--version"], { env: brokerEnv, encoding: "utf8", timeout: 10_000 });
     assert.equal(nats.status, 0, `The live Codex setup refresh smoke needs nats-server on PATH: ${nats.error ?? nats.stderr}`);
   }
   const { codexSetupProvider } = await import("../src/setup.js");

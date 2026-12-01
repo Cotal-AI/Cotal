@@ -136,8 +136,8 @@ writeFileSync(
     'import { readFileSync } from "node:fs";\n' +
     'import { join } from "node:path";\n' +
     'import { gunzipSync } from "node:zlib";\n\n' +
-    "declare const COTAL_PIN_DOC_ASSETS: boolean;\n\n" +
-    'const pinDocAssets = typeof COTAL_PIN_DOC_ASSETS !== "undefined" && COTAL_PIN_DOC_ASSETS;\n\n' +
+    "declare const __pinCodexPersonalDocs: boolean;\n\n" +
+    'const pinDocAssets = typeof __pinCodexPersonalDocs !== "undefined" && __pinCodexPersonalDocs;\n\n' +
     "/** Each personal Codex conversation keeps about 2 MB of compressed docs buffers from startup. */\n" +
     "function assetReader(file: string): () => Buffer {\n" +
     "  const read = () => readFileSync(join(import.meta.dirname, file));\n" +
