@@ -5,8 +5,8 @@
  * the installed binary on a private CODEX_HOME with one stdio MCP fixture, one missing command and one
  * unreachable HTTP server).
  *
- * Covered: the catalog lists exactly the eight kinds Codex reads, none writable, and `checkpoints`,
- * `rules` and `settings` answer `unimplemented`. Every kind's page passes the wire's own row schema.
+ * Covered: the catalog lists the nine kinds Codex reads. Only sessions are writable. `checkpoints`
+ * and `rules` answer `unimplemented`. Every kind's page passes the wire's own row schema.
  * MCP rows tell connected, failed and needs-auth apart, count tools only for a connected server, take
  * transport and scope from the config, and carry no path, URL or error text. Extensions list installed
  * plugins and skills, not the catalog, with no path. Sessions put the seat's own thread first as
@@ -95,23 +95,23 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   const host = new FakeHost(base());
   const lane = laneFor(host);
   const cat = await read(lane, "catalog");
-  check("the catalog lists the eight kinds Codex reads, in schema order, only sessions writable",
-    cat.ok && JSON.stringify((cat.data as { items: unknown[] }).items) === JSON.stringify(["mcp", "extensions", "sessions", "history", "tasks", "accounts", "limits", "hooks"].map((kind) => ({ kind, writable: kind === "sessions" }))),
+  check("the catalog lists the nine kinds Codex reads, in schema order, only sessions writable",
+    cat.ok && JSON.stringify((cat.data as { items: unknown[] }).items) === JSON.stringify(["mcp", "extensions", "sessions", "history", "tasks", "accounts", "limits", "hooks", "settings"].map((kind) => ({ kind, writable: kind === "sessions" }))),
     cat.ok ? cat.data : cat);
   check("the presence flags: native controls and native actions served", JSON.stringify(lane.flags()) === JSON.stringify({ nativeControls: true, nativeActions: true }), lane.flags());
-  for (const kind of ["checkpoints", "rules", "settings"]) {
+  for (const kind of ["checkpoints", "rules"]) {
     const r = await read(lane, kind);
     check(`${kind} is not served: unimplemented`, !r.ok && r.code === "unimplemented", r);
   }
   check("no app-server request for the catalog or an unserved kind", host.calls.length === 0, host.calls);
-  check("the dispatcher's kinds are the catalog's", [...CODEX_NATIVE_KINDS].length === 8);
+  check("the dispatcher's kinds are the catalog's", [...CODEX_NATIVE_KINDS].length === 9);
 }
 
 // ---- every served kind passes the wire schema and leaks nothing -----------------------------------
 {
   const host = new FakeHost(base());
   const lane = laneFor(host);
-  for (const kind of ["mcp", "extensions", "sessions", "tasks", "accounts", "hooks"] as const) {
+  for (const kind of ["mcp", "extensions", "sessions", "tasks", "accounts", "hooks", "settings"] as const) {
     const out = await page(lane, kind);
     const defects = out.items.map((r) => nativeRowDefect(kind, r)).filter(Boolean);
     // Only the seat's own session row offers an action, and that action is a rename.
@@ -151,6 +151,38 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   } });
   const placed = (await page(laneFor(unplaced), "mcp")).items.map((r) => r.title);
   check("mcp: a configured server whose layer is unreported or unknown is left out", JSON.stringify(placed) === JSON.stringify(["fixture"]), placed);
+}
+
+// ---- settings ---------------------------------------------------------------------------------------
+{
+  const config = { model_verbosity: "low", check_for_update_on_startup: false, web_search: "cached", model: CWD, auth_token: SECRETS[3] };
+  const origins = {
+    model_verbosity: { name: { type: "project", dotCodexFolder: CWD } },
+    check_for_update_on_startup: { name: { type: "user", file: `${CWD}/config.toml` } },
+    web_search: { name: { type: "sessionFlags" } },
+  };
+  const host = new FakeHost({ ...base(), "config/read": () => ({ config, origins }) });
+  const lane = laneFor(host);
+  const out = await page(lane, "settings");
+  check("settings: only reported and placed scalars are returned, including false; no edits or private details",
+    valid(out) && out.items.every((r) => !nativeRowDefect("settings", r) && !r.editable && !r.actions.length) && !leaks(out).length &&
+    JSON.stringify(out.items.map((row) => [row.setting, row.scope, row.value])) === JSON.stringify([
+      ["response-verbosity", "project", "low"], ["check-updates-on-startup", "profile", false], ["web-search", "session", "cached"],
+    ]), out.items);
+  check("settings: only a config read for the seat's working directory, without source layers",
+    JSON.stringify(host.calls) === JSON.stringify([{ method: "config/read", params: { includeLayers: false, cwd: CWD } }]));
+  const first = await page(lane, "settings", { limit: 1 });
+  config.web_search = "indexed";
+  const stale = first.nextCursor ? await read(lane, "settings", { limit: 1, cursor: first.nextCursor }) : undefined;
+  check("settings: a changed scalar invalidates a continuation even without a native notification", stale?.ok === false && stale.code === "failed-precondition", stale);
+  config.web_search = CWD;
+  origins.model_verbosity.name.type = "__proto__";
+  const changed = await page(lane, "settings");
+  check("settings: an unknown scope and out-of-set value are omitted, and the unchanged row retains its id",
+    changed.items.length === 1 && changed.items[0]?.id === out.items[1]?.id && !leaks(changed).length, changed.items);
+  host.answers["config/read"] = () => ({});
+  const missing = await read(lane, "settings");
+  check("settings: a malformed config reply is unavailable, not an empty view", !missing.ok && missing.code === "unavailable", missing);
 }
 
 // ---- extensions -------------------------------------------------------------------------------------

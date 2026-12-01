@@ -1,13 +1,13 @@
 /**
  * Cells 16 to 24 for Codex (revision 11 native controls), against the real `codex app-server` the
- * seat runs. The Codex seat reads eight kinds and renames its own session; each cell observes a read
+ * seat runs. The Codex seat reads nine kinds and renames its own session; each cell observes a read
  * against what the seat's own Codex holds, the refusals for what it does not serve, and the rename
  * against Codex's own session index on disk.
  */
 import type { NativeActionOutput } from "@cotal-ai/core";
 import { call, cell, idle, nativeRead, nativeUnavailable, notServed, steerKey, token, turnFor, until, type Cell, type CellResult, type PiRead, type SeatProbe } from "./cells.js";
 
-const KINDS = "mcp,extensions,sessions,history,tasks,accounts,limits,hooks";
+const KINDS = "mcp,extensions,sessions,history,tasks,accounts,limits,hooks,settings";
 
 /** The Codex native cells, by number, each with its name. */
 export const CODEX_NATIVE_CELLS: Readonly<Record<number, readonly [string, Cell]>> = {
@@ -107,6 +107,7 @@ async function codexHistoryProof(p: SeatProbe, ctx: Parameters<Cell>[1]): Promis
 
 async function codexAccountProof(p: SeatProbe): Promise<CellResult> {
   const name = "native account and settings";
+  const started = Date.now();
   const [accounts, limits, hooks, settings, rules] = await Promise.all([
     nativeRead(p, "accounts"), nativeRead(p, "limits"), nativeRead(p, "hooks"), nativeRead(p, "settings"), nativeRead(p, "rules"),
   ]);
@@ -116,13 +117,18 @@ async function codexAccountProof(p: SeatProbe): Promise<CellResult> {
   // Limits need a ChatGPT login: without one the read is refused, never an empty list.
   const limitsHonest = limits.ok ? limits.data.items.every((r) => r.unit === "percent") : limits.code === "unavailable";
   const hooksOk = hooks.ok && hooks.data.items.every((r) => !r.editable && r.actions.length === 0);
-  const unserved = !settings.ok && settings.code === "unimplemented" && !rules.ok && rules.code === "unimplemented";
+  const unserved = !rules.ok && rules.code === "unimplemented";
+  const settingsOk = settings.ok && settings.data.items.every((r) => !r.editable && !r.actions.length) &&
+    (!p.providerSaw || JSON.stringify(settings.data.items.map((row) => [row.setting, row.scope, row.value])) === JSON.stringify([
+      ["response-verbosity", "session", "low"], ["check-updates-on-startup", "session", false], ["web-search", "session", "cached"],
+    ]));
+  const quiet = !p.providerSaw || p.providerSaw(started).length === 0;
   const options = await call<{ options?: { id: string; value: unknown; locked?: string }[] }>(p, "options");
   const locked = options.ok ? (options.data.options ?? []).filter((o) => o.id !== "collaboration-mode" && o.locked) : [];
   const widen = locked[0] ? await call(p, "set-option", { id: locked[0].id, value: locked[0].id === "sandbox" ? "danger-full-access" : "never" }) : undefined;
   const held = widen === undefined || !widen.ok;
-  const ok = honest && limitsHonest && hooksOk && unserved && held;
-  return cell(22, name, ok ? "pass" : "fail", `account ${account?.state}${account?.provider ? ` (${account.provider})` : ""}, no identity ${honest}; limits ${limits.ok ? `${limits.data.items.length} windows` : limits.code}; hooks ${hooks.ok ? hooks.data.items.length : hooks.code}; settings and rules ${unserved ? "unimplemented" : "answered"}; locked ${locked.map((o) => o.id).join(",") || "none"} ${held ? "held" : "widened"}`);
+  const ok = honest && limitsHonest && hooksOk && settingsOk && quiet && unserved && held;
+  return cell(22, name, ok ? "pass" : "fail", `account ${account?.state}${account?.provider ? ` (${account.provider})` : ""}, no identity ${honest}; limits ${limits.ok ? `${limits.data.items.length} windows` : limits.code}; hooks ${hooks.ok ? hooks.data.items.length : hooks.code}; settings ${settingsOk ? "read-only" : "missing or changed"}, quiet ${quiet}; rules ${unserved ? "unimplemented" : "answered"}; locked ${locked.map((o) => o.id).join(",") || "none"} ${held ? "held" : "widened"}`);
 }
 
 async function codexFenceProof(p: SeatProbe, ctx: Parameters<Cell>[1]): Promise<CellResult> {

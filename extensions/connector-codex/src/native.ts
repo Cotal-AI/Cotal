@@ -15,10 +15,11 @@
  * | `accounts` | `account/read` without a token refresh |
  * | `limits` | `account/rateLimits/read` |
  * | `hooks` | `hooks/list` of the seat's thread |
+ * | `settings` | selected scalars and layer scopes from `config/read` for the seat's working directory |
  *
- * `checkpoints`, `rules` and `settings` are not served: Codex lists no checkpoints (its
- * `thread/revert` rewinds a thread's history and restores no files), the app-server has no typed
- * permission rule listing, and the seat's own settings are its `options` (revision 10).
+ * `checkpoints` and `rules` are not served: Codex lists no checkpoints (its `thread/revert`
+ * rewinds a thread's history and restores no files), and the app-server has no typed permission
+ * rule listing. Thread options remain on `options` (revision 10).
  *
  * The one native action is `session-rename` of the seat's own thread, offered only on its `current`
  * row: `thread/name/set`, then `thread/read` to see the name Codex keeps. It is refused while a turn
@@ -31,10 +32,10 @@ import { createHmac, randomBytes } from "node:crypto";
 import { NativeRefused, type NativeActRequest, type NativeDispatcher, type NativeReadPage, type NativeReadQuery, type NativeSettlement } from "@cotal-ai/connector-core";
 import type { NativeKind, NativeSessionRow } from "@cotal-ai/core";
 import { AppServerRpcError } from "./app-server.js";
-import { accountRows, extensionRows, historyRow, hookRows, limitRows, mcpRows, sessionRow, taskRows, type CodexHistoryItem } from "./native-rows.js";
+import { accountRows, extensionRows, historyRow, hookRows, limitRows, mcpRows, sessionRow, settingRows, taskRows, type CodexHistoryItem } from "./native-rows.js";
 
 /** The kinds the Codex seat reads. */
-export const CODEX_NATIVE_KINDS: ReadonlySet<NativeKind> = new Set(["mcp", "extensions", "sessions", "history", "tasks", "accounts", "limits", "hooks"]);
+export const CODEX_NATIVE_KINDS: ReadonlySet<NativeKind> = new Set(["mcp", "extensions", "sessions", "history", "tasks", "accounts", "limits", "hooks", "settings"]);
 /** The one action the Codex seat carries out. */
 export const CODEX_NATIVE_ACTIONS: ReadonlySet<"session-rename"> = new Set(["session-rename"]);
 
@@ -117,6 +118,10 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
     },
     async hooks(q) {
       return pageOf(hookRows(await ask("hooks/list", { threadId: thread() }), (n) => idOf("hooks", n)), q, snapshot("hooks"));
+    },
+    async settings(q) {
+      const rows = settingRows(await ask("config/read", { includeLayers: false, cwd: host().cwd }), (n) => idOf("settings", n));
+      return pageOf(rows, q, idOf(snapshot("settings"), JSON.stringify(rows)));
     },
   };
 
