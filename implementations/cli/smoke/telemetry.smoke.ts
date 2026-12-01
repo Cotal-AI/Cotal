@@ -1216,6 +1216,27 @@ for (const { level, extra, name } of [
   }
 }
 
+{
+  const valid = "12345678-9abc-4def-8abc-1234567890ab";
+  for (const [label, installId] of [["valid", valid], ["missing separators", "1".repeat(36)],
+    ["wrong version", valid.replace("-4def", "-1def")], ["wrong variant", valid.replace("-8abc", "-0abc")]] as const) {
+    const s = sandbox();
+    mkdirSync(dirname(s.settingsPath), { recursive: true });
+    const saved = JSON.stringify({ v: 1, level: "regular", installId, createdAt: new Date().toISOString() });
+    writeFileSync(s.settingsPath, saved, { mode: 0o600 });
+    const r = await s.run(["version", "--json"]);
+    if (label === "valid") {
+      check("a valid v4 install id is reported unchanged", r.status === 0 && r.sent.some(row => row.event === "command" && row.installId === valid));
+    } else {
+      check(`a saved install id with ${label} refuses before sending or changing the file`, r.status === 1 &&
+        (r.envelope?.error as Body | undefined)?.code === "SCHEMA_INVALID" && r.sent.length === 0 && readFileSync(s.settingsPath, "utf8") === saved,
+        { status: r.status, sent: r.sent.length });
+      const off = await s.run(["version"], { DO_NOT_TRACK: "1" });
+      check(`environment opt-out skips an install id with ${label}`, off.status === 0 && off.sent.length === 0);
+    }
+  }
+}
+
 // ---- an invalid intake cannot block off or a report of off ----
 {
   const s = sandbox();

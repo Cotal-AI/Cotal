@@ -41,7 +41,7 @@ carries its unit's. `cotal telemetry off` is in the file every one of them reads
 
 The settings live in the OS user's own Cotal directory, `~/.cotal/telemetry.json`
 (`%LOCALAPPDATA%\Cotal\telemetry.json` on Windows), mode `0600`: the level, a random install id
-(uuid v4), the file's creation time, and the times of the one-time notice and the last install
+(a lowercase UUID v4), the file's creation time, and the times of the one-time notice and the last install
 event. `COTAL_HOME` does not move this file, so every workspace one person runs under their own
 account reports the same install id, across upgrades and git worktrees too. An invalid file is not
 replaced: a command that reads telemetry settings refuses with `SCHEMA_INVALID`. Environment
