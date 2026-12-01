@@ -666,7 +666,7 @@ async function structuredNativeReadProof(p: SeatProbe, ctx: RunCtx): Promise<Cel
   const saved = p.providerSaw ? await structuredSavedReadProof(p, ctx, runtimeId, items.map(({ kind }) => kind)) : { ok: true, detail: "not observed outside fixture" };
   const extensions = p.providerSaw ? await structuredExtensionsProof(p, ctx, runtimeId) : true;
   const ok = serves?.nativeControls === true && serves.nativeActions !== true && available && pinnedCatalog && server && context && limitsRefused && mode && readOnly && sameServer && staleRefused && quiet && policy && saved.ok && unobserved && extensions;
-  return cell(16, "native discovery", ok ? "pass" : "fail", `catalog ${available}, pinned reply ${pinnedCatalog}, Cotal MCP ${Boolean(server)}, context on usage ${context}, native limits refused ${limitsRefused}, applied mode ${mode}, write refused ${readOnly}, second owner connection saw same server ${sameServer}, stale runtime refused ${staleRefused}, quiet reads ${p.providerSaw ? quiet : "not observed"}; saved reads: ${saved.detail}; extensions unobserved before turn ${unobserved}, owner snapshot ${p.providerSaw ? extensions : "not observed"}; owner policy reads ${p.providerSaw ? policy : "not observed"}`);
+  return cell(16, "native discovery", ok ? "pass" : "fail", `owner policy reads ${p.providerSaw ? policy : "not observed"}; catalog ${available}, pinned ${pinnedCatalog}, MCP ${Boolean(server)}, context ${context}, limits refused ${limitsRefused}, mode ${mode}, write refused ${readOnly}, second owner ${sameServer}, stale refused ${staleRefused}, quiet ${p.providerSaw ? quiet : "not observed"}; saved: ${saved.detail}; extensions unobserved before turn ${unobserved}, owner snapshot ${p.providerSaw ? extensions : "not observed"}`);
 }
 
 async function structuredPolicyProof(p: SeatProbe, runtimeId: string): Promise<boolean> {
@@ -674,9 +674,10 @@ async function structuredPolicyProof(p: SeatProbe, runtimeId: string): Promise<b
     call<NativeControlsOutput>(p, "native-controls", { runtimeId, kind })));
   if (!rules?.ok || rules.data.kind !== "rules" || !hooks?.ok || hooks.data.kind !== "hooks") return false;
   const rule = rules.data.items.find((row) => row.subject === "Read" && row.effect === "deny" && row.scope === "profile");
+  const launch = rules.data.items.find((row) => row.subject === "EnterPlanMode" && row.effect === "deny" && row.scope === "session");
   const hook = hooks.data.items.find((row) => row.event === "PreCompact" && row.scope === "profile");
   const rows = [...rules.data.items, ...hooks.data.items];
-  return Boolean(rule && hook && rows.every((row) => !row.editable && !row.actions.length) &&
+  return Boolean(rule && launch && hook && rows.every((row) => !row.editable && !row.actions.length) &&
     !/private-claude-(policy|hook)-fixture/.test(JSON.stringify([rules.data, hooks.data, p.mesh.presence(p.seat), p.frames()])));
 }
 

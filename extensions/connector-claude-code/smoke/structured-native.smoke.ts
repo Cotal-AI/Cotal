@@ -81,22 +81,24 @@ const ruleFixtures = [
   { source: "projectSettings", behavior: "deny", rule: `Write(/private/${hidden})` },
   { source: "localSettings", behavior: "ask", rule: `mcp__${hidden}__create` },
   { source: "flagSettings", behavior: "deny", rule: `Bash(${hidden})` },
+  { source: "cliArg", behavior: "deny", rule: "EnterPlanMode" },
 ];
 replies.list_permission_rules = { state: { rules: ruleFixtures, originalCwd: "/private/workspace" } };
 const rulePage = await native.read({ kind: "rules", limit: 10 });
 checkRows("rules", rulePage.items);
-assert.equal(rulePage.items.length, 4);
+assert.equal(rulePage.items.length, 5);
 assert.ok(rulePage.items.some((row) => row.title === "Read" && row.scope === "profile" && "effect" in row && row.effect === "allow"));
 assert.ok(rulePage.items.some((row) => row.title === "Write" && row.scope === "project" && "effect" in row && row.effect === "deny"));
 assert.ok(rulePage.items.some((row) => row.title === "MCP tool" && row.scope === "project" && "effect" in row && row.effect === "ask"));
 assert.ok(rulePage.items.some((row) => row.title === "Bash" && row.scope === "session"));
+assert.ok(rulePage.items.some((row) => row.title === "EnterPlanMode" && row.scope === "session" && "effect" in row && row.effect === "deny"));
 assert.ok(rulePage.items.every((row) => !row.actions.length && "editable" in row && !row.editable));
 assert.doesNotMatch(JSON.stringify(rulePage), /fixture-secret|\/private\//);
 ruleFixtures.reverse();
-const policyFirst = await native.read({ kind: "rules", limit: 2 });
+const policyFirst = await native.read({ kind: "rules", limit: 3 });
 assert.equal(policyFirst.snapshot, rulePage.snapshot);
 assert.ok(policyFirst.next);
-const policySecond = await native.read({ kind: "rules", limit: 2, position: policyFirst.next });
+const policySecond = await native.read({ kind: "rules", limit: 3, position: policyFirst.next });
 assert.deepEqual([...policyFirst.items, ...policySecond.items], rulePage.items);
 replies.list_permission_rules = { state: { rules: [{ ...ruleFixtures[0], source: hidden }] } };
 await assert.rejects(native.read({ kind: "rules", limit: 20 }), /policy source this connector cannot place/);
