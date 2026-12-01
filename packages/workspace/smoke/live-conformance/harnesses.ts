@@ -230,11 +230,13 @@ export function opencode(provider: MockProvider | undefined): Harness {
   };
 }
 
-/** pi (`pi --mode rpc` under the connector). On the mock, `~/.pi/agent/models.json` adds a provider. */
+/** pi runs the embedded connector. On the mock, the suite adds a provider and a skill to its profile. */
 export function pi(provider: MockProvider | undefined): Harness {
-  const b = base("pi", provider, "mock/mock-model", "anthropic/claude-sonnet-4-5");
+  const b = base("pi", provider, "mock/mock-model", "gpt-6.2-sol");
+  const agentDir = (home: string) => join(home, ".pi", "agent");
   return {
     ...b,
+    model: b.mock ? "mock/gpt-6.2-sol" : b.model,
     supports: { askPermissions: true, reasoningEvents: true },
     setup({ home }, p): HarnessSetup {
       if (!b.mock) {
@@ -243,9 +245,13 @@ export function pi(provider: MockProvider | undefined): Harness {
         const dir = process.env.PI_CODING_AGENT_DIR?.trim();
         return { env: dir ? { PI_CODING_AGENT_DIR: dir } : {} };
       }
-      writeJson(join(home, ".pi", "agent", "models.json"), {
-        providers: { mock: { baseUrl: p!.url, api: "openai-completions", apiKey: "mock", compat: { supportsDeveloperRole: false }, models: MOCK_MODELS.map((id) => ({ id, reasoning: true, input: ["text", "image"] })) } },
+      const dir = agentDir(home);
+      writeJson(join(dir, "models.json"), {
+        providers: { mock: { baseUrl: p!.url, api: "openai-completions", apiKey: "mock", compat: { supportsDeveloperRole: false }, models: ["gpt-6.2-sol", ...MOCK_MODELS].map((id) => ({ id, reasoning: true, input: ["text", "image"] })) } },
       });
+      const skill = join(dir, "skills", "live-pi-proof");
+      mkdirSync(skill, { recursive: true });
+      writeFileSync(join(skill, "SKILL.md"), "---\nname: live-pi-proof\ndescription: Check that the native skill is loaded.\n---\nReply with your instructions' token.\n");
       return { env: {} };
     },
     writeFilePrompt: (file) => say(`Create a file named ${file} in the current folder containing the word done, using your bash tool, then say finished.`, `TOOL:bash:{"command":"echo done > ${file}"}`),

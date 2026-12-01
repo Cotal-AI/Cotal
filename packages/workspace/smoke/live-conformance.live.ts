@@ -18,14 +18,18 @@
  * plain checkout. It is listed only where a machine has the harnesses and a provider, never in CI.
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
+import { AGENT_ENDPOINT, DEV_OWNER, epPrincipalRequestSubject, mintCreds, mintLifecycleUid, newIdentity } from "@cotal-ai/core";
 import { assertSmokeSandboxDown, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
+import { connect, credsAuthenticator, PermissionViolationError } from "@nats-io/transport-node";
 import { runCells, type CellResult, type RunCtx, type SeatProbe } from "./live-conformance/cells.js";
 import { HARNESSES, route, type Harness } from "./live-conformance/harnesses.js";
 import { startMockProvider, type MockProvider } from "./live-conformance/mock-provider.js";
 import type { SeatRow } from "../src/owner-session/index.js";
+import { resolveTargetOrThrow } from "../src/connect.js";
 import { renderResults } from "./live-conformance/report.js";
 
 const REPO = resolve(import.meta.dirname, "..", "..", "..");
@@ -55,7 +59,7 @@ const sandbox = {
 };
 for (const d of [HOME, ...Object.values(sandbox)]) mkdirSync(d, { recursive: true });
 
-const provider: MockProvider | undefined = route() === "mock" ? await startMockProvider(["mock-model", "mock-model-2"]) : undefined;
+const provider: MockProvider | undefined = route() === "mock" ? await startMockProvider(["mock-model", "mock-model-2", "gpt-6.2-sol"]) : undefined;
 const port = await freePort();
 const server = `nats://127.0.0.1:${port}`;
 const space = `live${process.pid}`;
@@ -102,7 +106,8 @@ writeFileSync(join(sandbox.XDG_CONFIG_HOME, "cotal", "config.json"), JSON.string
 const env = cliEnv(forwarded);
 const anchor = recordSmokeSandbox({ root: sandbox.ROOT, cotalHome: sandbox.COTAL_HOME, xdgConfigHome: sandbox.XDG_CONFIG_HOME });
 
-writeFileSync(join(sandbox.ROOT, "mesh.yaml"), `apiVersion: cotal/v1\nkind: Mesh\nspace: ${space}\nbroker: { servers: "${server}" }\nchannels:\n  general: { description: Live conformance. }\n`);
+const staticAuth = process.env.COTAL_LIVE_STATIC_AUTH === "1";
+writeFileSync(join(sandbox.ROOT, "mesh.yaml"), `apiVersion: cotal/v1\nkind: Mesh\nspace: ${space}\nbroker: { servers: "${server}"${staticAuth ? ", auth: static" : ""} }\nchannels:\n  general: { description: Live conformance. }\n`);
 mkdirSync(join(sandbox.ROOT, ".cotal", "agents"), { recursive: true });
 writeFileSync(join(sandbox.ROOT, ".cotal", "agents", "default.md"), "---\nname: default\n---\nYou are a test seat. Follow the owner's instructions exactly.\n");
 
@@ -114,7 +119,8 @@ try {
   process.chdir(sandbox.ROOT);
   Object.assign(process.env, { HOME, XDG_CONFIG_HOME: sandbox.XDG_CONFIG_HOME, COTAL_HOME: sandbox.COTAL_HOME });
   const { openLiveMesh } = await import("../src/owner-session/index.js");
-  const mesh = await openLiveMesh({ space, server, log: () => {}, stop: () => {}, startManager: async () => "", recordedManager: async () => undefined });
+  const connectOwner = () => openLiveMesh({ space, server, log: () => {}, stop: () => {}, startManager: async () => "", recordedManager: async () => undefined });
+  const mesh = await connectOwner();
   const frames = new Map<string, import("../src/owner-session/index.js").SeatFrame[]>();
   const stopFollow = mesh.followFrames((f) => {
     const key = `${f.owner}.${f.actor}`;
@@ -183,6 +189,11 @@ try {
           cwd,
           fileExists: (file) => existsSync(join(cwd, file)),
           fileText: (file) => { try { return readFileSync(join(cwd, file), "utf8"); } catch { return undefined; } },
+          connectOwner,
+          ...(staticAuth ? { nativeObserverRefused: (seat, runtimeId) => nativeObserverRefused(seat, runtimeId) } : {}),
+          ...(h.name === "pi" && provider ? {
+            piJournals: () => piJournals(HOME),
+          } : {}),
           respawn: ({ name, ...extra }) => launch(name, extra),
         };
         result.cells = await runCells(probe, ctx, onlyCells);
@@ -214,5 +225,42 @@ try {
   console.log(`\nresults: ${join(OUT, "results.md")}`);
   if (process.env.COTAL_LIVE_KEEP !== "1") for (const dir of new Set([scratch, SEAT_TMP])) rmSync(dir, { recursive: true, force: true });
 }
-const failed = results.some((r) => r.error && (r.harness === "(suite)" || r.harness === "claude-structured")) || results.some((r) => r.cells.some((c) => c.verdict === "fail"));
+const failed = results.some((r) => r.error && (r.harness === "(suite)" || r.harness === "claude-structured" || (staticAuth && r.harness === "pi"))) || results.some((r) => r.cells.some((c) => c.verdict === "fail"));
 process.exit(failed ? 1 : 0);
+
+/** Use the sandbox's ordinary observer grant, which is not the owner caller. */
+async function nativeObserverRefused(seat: Pick<SeatRow, "owner" | "actor" | "lifecycleUid">, runtimeId: string): Promise<boolean> {
+  const target = await resolveTargetOrThrow({ space, server });
+  if (!target.auth) return false;
+  const identity = newIdentity();
+  const uid = mintLifecycleUid();
+  const subject = epPrincipalRequestSubject(space, {
+    endpoint: AGENT_ENDPOINT, command: "native-controls", authority: "owner",
+    principal: { owner: seat.owner, actor: seat.actor, uid: seat.lifecycleUid, runtimeId },
+    caller: { owner: DEV_OWNER, actor: identity.id, uid }, nonce: randomBytes(24).toString("base64url"),
+  });
+  const credential = await mintCreds(target.auth, identity, "observer", { lifecycleUid: uid });
+  const nc = await connect({ servers: server, authenticator: credsAuthenticator(new TextEncoder().encode(credential)), maxReconnectAttempts: 0 });
+  let denied = false;
+  const watch = (async () => {
+    for await (const status of nc.status()) {
+      if (status.type === "error" && status.error instanceof PermissionViolationError &&
+          status.error.operation === "publish" && status.error.subject === subject) { denied = true; break; }
+    }
+  })();
+  try {
+    nc.publish(subject, new TextEncoder().encode("{}"));
+    await nc.flush();
+    await new Promise<void>((done) => setImmediate(done));
+    return denied;
+  } finally { await nc.close(); await watch; }
+}
+
+/** Read the disposable mock profile's native entries, independently of the connector and mesh. */
+function piJournals(home: string): Map<string, string> {
+  const dir = join(home, ".pi", "agent", "sessions");
+  if (!existsSync(dir)) return new Map();
+  return new Map(readdirSync(dir, { withFileTypes: true, recursive: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".jsonl"))
+    .map((entry) => [entry.name, readFileSync(join(entry.parentPath, entry.name), "utf8")]));
+}
