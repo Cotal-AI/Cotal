@@ -653,8 +653,45 @@ async function structuredNativeReadProof(p: SeatProbe, ctx: RunCtx): Promise<Cel
   } finally { await second.close(); }
   const staleRefused = !stale.ok && stale.code === "failed-precondition";
   const quiet = p.providerSaw?.(started).length === 0 || p.providerSaw === undefined;
-  const ok = serves?.nativeControls === true && serves.nativeActions !== true && available && pinnedCatalog && server && context && limitsRefused && mode && readOnly && sameServer && staleRefused && quiet;
-  return cell(16, "native discovery", ok ? "pass" : "fail", `catalog ${available}, pinned reply ${pinnedCatalog}, Cotal MCP ${Boolean(server)}, context on usage ${context}, native limits refused ${limitsRefused}, applied mode ${mode}, write refused ${readOnly}, second owner connection saw same server ${sameServer}, stale runtime refused ${staleRefused}, quiet reads ${p.providerSaw ? quiet : "not observed"}`);
+  const saved = p.providerSaw ? await structuredSavedReadProof(p, ctx, runtimeId, items.map(({ kind }) => kind)) : { ok: true, detail: "not observed outside fixture" };
+  const ok = serves?.nativeControls === true && serves.nativeActions !== true && available && pinnedCatalog && server && context && limitsRefused && mode && readOnly && sameServer && staleRefused && quiet && saved.ok;
+  return cell(16, "native discovery", ok ? "pass" : "fail", `catalog ${available}, pinned reply ${pinnedCatalog}, Cotal MCP ${Boolean(server)}, context on usage ${context}, native limits refused ${limitsRefused}, applied mode ${mode}, write refused ${readOnly}, second owner connection saw same server ${sameServer}, stale runtime refused ${staleRefused}, quiet reads ${p.providerSaw ? quiet : "not observed"}; saved reads: ${saved.detail}`);
+}
+
+async function structuredSavedReadProof(p: SeatProbe, ctx: RunCtx, runtimeId: string, kinds: readonly string[]): Promise<{ ok: boolean; detail: string }> {
+  if (!kinds.includes("sessions") || !kinds.includes("history")) return { ok: false, detail: "qualified catalog is missing saved reads" };
+  const tokens = [token("CLAUDE-NATIVE-HISTORY-FIRST"), token("CLAUDE-NATIVE-HISTORY-SECOND")];
+  for (const mark of tokens) {
+    const turn = await turnFor(p, p.harness.prompt(`Reply with ${mark}.`, `ECHO:${mark}`), mark, ctx.turnMs);
+    if (!turn.replied || !await until(() => idle(p), 10_000)) return { ok: false, detail: "fixture turn did not settle" };
+  }
+  const started = Date.now();
+  const read = (kind: "sessions" | "history", extra: Record<string, unknown> = {}) =>
+    call<NativeControlsOutput>(p, "native-controls", { runtimeId, kind, ...extra });
+  const listed = await read("sessions", { limit: 32 });
+  const current = listed.ok && listed.data.kind === "sessions" && listed.data.items.find((row) => row.current && row.state === "active");
+  if (!current) return { ok: false, detail: `current session unavailable (${listed.ok ? "no row" : listed.code})` };
+  const foreign = await read("history", { resourceId: "foreign-resource-does-not-exist" });
+  const refused = !foreign.ok && foreign.code === "not-found";
+  let cursor: string | undefined, revision: string | undefined;
+  const ids = new Set<string>(), replies: string[] = [];
+  for (let i = 0; i < 12; i++) {
+    const page = await read("history", { resourceId: current.id, limit: 1, ...(cursor ? { cursor } : {}) });
+    if (!page.ok || page.data.kind !== "history" || page.data.items.length !== 1 || (revision && revision !== page.data.revision)) {
+      return { ok: false, detail: `history page ${i + 1} refused or changed (${page.ok ? "shape" : page.code})` };
+    }
+    revision = page.data.revision;
+    const row = page.data.items[0]!;
+    ids.add(row.id);
+    if (row.role === "assistant") replies.push(row.text);
+    cursor = page.data.nextCursor;
+    if (cursor) continue;
+    const quiet = p.providerSaw?.(started).length === 0;
+    const ordered = replies.length === tokens.length && replies.every((reply, at) => reply.includes(tokens[at]!));
+    return { ok: quiet && refused && ordered && ids.size === 4 && i === 3,
+      detail: `history rows ${i + 1}, ordered replies ${ordered}, unknown resource refused ${refused}, quiet ${quiet}` };
+  }
+  return { ok: false, detail: "history did not end within the fixture bound" };
 }
 
 async function structuredLaunchProof(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {

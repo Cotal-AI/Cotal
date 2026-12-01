@@ -25,6 +25,7 @@ export function hasClaudeProjectOverride(env: NodeJS.ProcessEnv): boolean {
 export interface ClaudeLocalStore {
   readonly identity: string;
   readonly project: string;
+  readonly initialized: boolean;
 }
 
 /** Resolve only the pinned Linux layout with a plain project key. A custom key or a truncated
@@ -51,6 +52,7 @@ export async function claudeLocalStore(cwd: string, env: NodeJS.ProcessEnv): Pro
     return {
       identity: digest([root, dirIdentity(configInfo), info ? dirIdentity(info) : "absent"]),
       project: join(projects, projectKey),
+      initialized: info !== undefined,
     };
   } catch (error) {
     if (missing(error)) return undefined;
