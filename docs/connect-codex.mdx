@@ -199,8 +199,9 @@ When a message arrives, Cotal queues one labelled notice in the conversation wit
 Codex starts it as a turn when the conversation is idle, about every 10 seconds.
 The notice says that messages are waiting for the connection and never contains them; the conversation reads them with `cotal_inbox`.
 At most one notice waits per connection. If Codex returns an internal error on the queue read before a notice is submitted, Cotal retries the read once. It does not replay a submission with an unconfirmed result.
-Disconnecting withdraws the notice and retires the identity.
+Disconnecting withdraws the notice and retires the conversation's saved signed-in approvals on this computer. It reports any retirement it cannot confirm.
 Ending or restarting the plugin process keeps an approved signed-in identity and its grant.
+Reconnecting without a new approval requires a saved resume proof. If a conversation without a proof is gone for good, revoke its identity at the space to free its name.
 When Codex exits, it ends the plugin's server without letting it retire, so the next connection on this computer retires what that server held on an open or static mesh.
 The conversation's own activity is published from the moment it connects; nothing recorded before then is published.
 

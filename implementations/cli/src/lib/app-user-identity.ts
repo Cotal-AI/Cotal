@@ -453,8 +453,10 @@ async function prepareSavedIdentity(dir: string, expected: {
   }
   if (!previous.proof && previous.remote?.material && previous.state === "ready" &&
       (changed || previous.tokenHashOnly || previous.consumer.pid !== process.ppid)) {
-    if (previous.trust === expected.trust && authority?.approval && matchesSavedAuthority(previous, authority))
+    if (previous.trust === expected.trust && authority?.approval && matchesSavedAuthority(previous, authority)) {
+      if (consumerGone(previous.consumer)) releaseUserApp(dir, false);
       return replacementApproval(changed ? "This request differs from the saved approval." : "The saved approval has no resume proof.");
+    }
     throw new Error(RESUME_UNAVAILABLE);
   }
   if (previous.session !== expected.session || previous.trust !== expected.trust) return {};
@@ -634,15 +636,20 @@ export function releaseUserApp(dir: string, ownsConsumer = true): void {
     const record = read(dir);
     if (record.proof || !record.remote?.material ||
         !(ownsConsumer && record.consumer.pid === process.ppid) && !consumerGone(record.consumer)) return;
-    if (!record.tokenHashOnly) {
-      record.token = hash(record.token);
-      record.tokenHashOnly = true;
-      save(dir, record);
-    }
-    const token = join(dir, "actor.token");
-    if (existsSync(token)) unlinkSync(token);
-    if (process.platform !== "win32") syncFile(dir);
+    discardProoflessSecret(dir, record);
   } finally { lock.release(); }
+}
+
+function discardProoflessSecret(dir: string, record: SavedIdentity): void {
+  if (record.proof || !record.remote?.material) return;
+  if (!record.tokenHashOnly) {
+    record.token = hash(record.token);
+    record.tokenHashOnly = true;
+    save(dir, record);
+  }
+  const token = join(dir, "actor.token");
+  if (existsSync(token)) unlinkSync(token);
+  if (process.platform !== "win32") syncFile(dir);
 }
 
 /** Retire a native session's approvals without touching another process's live consumer. */
@@ -654,7 +661,7 @@ export async function retireUserAppSession(session: string): Promise<void> {
   const lock = acquireLock(join(root, `session-${hash(session)}.lock`), { waitMs: 0 });
   try {
     const remaining: string[] = [];
-    for (const { dir, record } of savedSessionRecords(session, true)) {
+    for (const { dir, record } of [...savedSessionRecords(session, true)]) {
       try {
         await retire(dir, (current) => {
           if (current.session !== session || current.requestId !== record.requestId || current.proof && !matchesResumeBinding(current, current.proof) ||
@@ -662,8 +669,10 @@ export async function retireUserAppSession(session: string): Promise<void> {
             throw new Error("the saved record changed or is still held by another process");
           return true;
         }, homeCotalDir(), true);
-      } catch {
-        remaining.push(`${JSON.stringify(oneLine(record.label))} in ${JSON.stringify(oneLine(record.space))}`);
+      } catch (error) {
+        const detail = error instanceof Error
+          ? /^conversation identity retirement is pending at phase "(?:retired|draining)"/.exec(error.message)?.[0] : undefined;
+        remaining.push(`${JSON.stringify(oneLine(record.label))} in ${JSON.stringify(oneLine(record.space))}${detail ? `: ${detail}` : ""}`);
       }
     }
     if (remaining.length) throw new Error(`retirement was not confirmed for ${remaining.join(", ")}; retry disconnect or revoke the listed approvals at their space authorities`);
@@ -734,7 +743,7 @@ function matchesUnconfirmed(entry: string, record: SavedIdentity): boolean {
   return record.state === "retiring" && (entry === prefix || (entry.startsWith(prefix) && /^-[a-f0-9]{16}$/.test(entry.slice(prefix.length))));
 }
 
-const hasIssuedApproval = (r: SavedIdentity): boolean => r.state === "ready" && !!r.remote?.material?.approval;
+const hasIssuedApproval = (r: SavedIdentity): boolean => r.state === "ready" && !!r.remote?.material;
 
 /** Clean up dead consumers in this mesh. Issued approvals stay saved unless retirement is
  *  underway. A live or unknown consumer keeps its identity and is never locked. */
@@ -800,6 +809,7 @@ async function retire(dir: string, when?: (record: SavedIdentity) => boolean, ho
     const provider = resolveAuthProvider();
     record.state = "retiring";
     save(dir, record);
+    if (record.consumer.pid === process.ppid || consumerGone(record.consumer)) discardProoflessSecret(dir, record);
     if (record.remote) {
       let unavailable = false;
       const originalRequest = async (args: Parameters<ReturnType<typeof request>>[0]) => {

@@ -62,6 +62,17 @@ interface Held {
   unfinished?: string;
 }
 
+async function closeApproval(h: Held, call: (args: string[]) => Promise<Reply>, retire: (dir?: string) => Promise<void>): Promise<void> {
+  if (h.retireRequested && h.retireSession && h.session) {
+    const reply = await call(["retire-session", "--session", h.session]);
+    if (!reply.ok) throw new Error(("error" in reply && reply.error) || "conversation approval retirement is unconfirmed");
+  } else if (h.retireRequested || !h.resumable) await retire(h.dir);
+  else if (h.releaseProofless && h.dir) {
+    const reply = await call(["release", "--dir", h.dir]);
+    if (!reply.ok) throw new Error(("error" in reply && reply.error) || "proofless credential cleanup is unconfirmed");
+  }
+}
+
 type Reply = { ok: true; env: Record<string, string>; retire?: { dir: string }; grant?: ConversationGrant; savedApproval?: string }
   | ({ ok: false; pending: true; error?: string; watchOnly?: true } & ConversationPending)
   | { ok: false; pending?: false; taken?: true; error?: string; refused?: "denied" | "expired" | "refused"; retryable?: boolean };
@@ -132,6 +143,21 @@ function launchEnv(base: NodeJS.ProcessEnv, printed: Record<string, string>): No
   return { ...env, ...printed };
 }
 
+function identityCall(o: AppHostOptions, args: string[]): Promise<Reply> {
+  return new Promise((resolve, reject) => {
+    const cotal = o.cotal();
+    execFile(cotal[0]!, [...cotal.slice(1), "app-identity", ...args], { cwd: o.cwd, env: o.env, timeout: PLUMBING_MS, windowsHide: true }, (error, stdout, stderr) => {
+      try { resolve(JSON.parse(stdout.trim().split("\n").at(-1) ?? "") as Reply); }
+      catch {
+        const diagnostic = args[0] === "provision" && typeof error?.code === "number"
+          ? appIdentityDiagnostic(stderr, "The recorded Cotal CLI cannot enforce permission approval. Update Cotal, run `cotal setup`, then reopen Claude. No connection was started.")
+          : undefined;
+        reject(new Error(diagnostic ?? "the Cotal CLI did not return an identity result; any saved request was retained for recovery"));
+      }
+    });
+  });
+}
+
 export function createAppHost(o: AppHostOptions): AppHost {
   const held = new Map<string, Held>();
   const bindings = new Map<string, NativeBinding>();
@@ -151,18 +177,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
   let reaping: Promise<void> | undefined;
   let reapAgain = false;
   let reapSpace: string | undefined;
-  const plumbing = (args: string[]): Promise<Reply> => new Promise((resolve, reject) => {
-    const cotal = o.cotal();
-    execFile(cotal[0]!, [...cotal.slice(1), "app-identity", ...args], { cwd: o.cwd, env: o.env, timeout: PLUMBING_MS, windowsHide: true }, (error, stdout, stderr) => {
-      try { resolve(JSON.parse(stdout.trim().split("\n").at(-1) ?? "") as Reply); }
-      catch {
-        const diagnostic = args[0] === "provision" && typeof error?.code === "number"
-          ? appIdentityDiagnostic(stderr, "The recorded Cotal CLI cannot enforce permission approval. Update Cotal, run `cotal setup`, then reopen Claude. No connection was started.")
-          : undefined;
-        reject(new Error(diagnostic ?? "the Cotal CLI did not return an identity result; any saved request was retained for recovery"));
-      }
-    });
-  });
+  const plumbing = (args: string[]) => identityCall(o, args);
   const retire = async (dir?: string): Promise<void> => {
     if (!dir) return;
     const reply = await plumbing(["retire", "--dir", dir]);
@@ -339,15 +354,8 @@ export function createAppHost(o: AppHostOptions): AppHost {
         h.stopped = true;
       }
       try {
-        if (h.retireRequested && h.retireSession && h.session) {
-          stopWatch(h.session);
-          const reply = await plumbing(["retire-session", "--session", h.session]);
-          if (!reply.ok) throw new Error(("error" in reply && reply.error) || "conversation approval retirement is unconfirmed");
-        } else if (h.retireRequested || !h.resumable) await retire(h.dir);
-        else if (h.releaseProofless && h.dir) {
-          const reply = await plumbing(["release", "--dir", h.dir]);
-          if (!reply.ok) throw new Error(("error" in reply && reply.error) || "proofless credential cleanup is unconfirmed");
-        }
+        if (h.retireRequested && h.session) stopWatch(h.session);
+        await closeApproval(h, plumbing, retire);
       }
       catch (error) { h.unfinished = reason(error); throw new Error(unfinished(id, h.unfinished)); }
       held.delete(id);

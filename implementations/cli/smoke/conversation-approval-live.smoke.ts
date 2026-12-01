@@ -219,7 +219,8 @@ try {
   const saved = JSON.parse(readFileSync(join(home, "app-identities", dir!, "identity.json"), "utf8"));
   await check("a new request answers pending through the CLI with no credential, secret or path, and nothing is issued", () => {
     assert.equal(first.code, 1);
-    assert.deepEqual(Object.keys(first.reply).sort(), ["approval", "ok", "pending", "proposed", "requestId"]);
+    assert.deepEqual(Object.keys(first.reply).sort(), ["approval", "ok", "pending", "proposed", "requestId", "watchOnly"]);
+    assert.equal(first.reply.watchOnly, true);
     assert.equal(first.reply.pending, true);
     assert.equal(first.reply.requestId, saved.requestId);
     assert.equal(first.reply.approval.url, `${base}/approve/${first.reply.approval.id}`);

@@ -53,6 +53,17 @@ interface Held {
   unfinished?: string;
 }
 
+async function closeApproval(h: Held, call: (args: string[]) => Promise<Reply>, retire: (dir?: string) => Promise<void>): Promise<void> {
+  if (h.retireRequested && h.retireSession) {
+    const reply = await call(["retire-session", "--session", h.thread]);
+    if (!reply.ok) throw new Error(("error" in reply && reply.error) || "conversation approval retirement is unconfirmed");
+  } else if (h.retireRequested || !h.resumable) await retire(h.dir);
+  else if (h.releaseProofless && h.dir) {
+    const reply = await call(["release", "--dir", h.dir]);
+    if (!reply.ok) throw new Error(("error" in reply && reply.error) || "proofless credential cleanup is unconfirmed");
+  }
+}
+
 type Reply = { ok: true; env: Record<string, string>; retire?: { dir: string }; grant?: ConversationGrant; savedApproval?: string }
   | ({ ok: false; pending: true; error?: string; watchOnly?: true } & ConversationPending)
   | { ok: false; pending?: false; taken?: true; error?: string; refused?: "denied" | "expired" | "refused"; retryable?: boolean };
@@ -104,6 +115,17 @@ function launchEnv(base: NodeJS.ProcessEnv, printed: Record<string, string>): No
   return { ...env, ...printed };
 }
 
+function identityCall(o: CodexPersonalHostOptions, args: string[], cwd: string): Promise<Reply> {
+  return new Promise((resolve, reject) => {
+    const cotal = o.cotal();
+    execFile(cotal[0]!, [...cotal.slice(1), "app-identity", ...args], { cwd, env: o.env, timeout: PLUMBING_MS, windowsHide: true }, (error, stdout, stderr) => {
+      try { resolve(JSON.parse(stdout.trim().split("\n").at(-1) ?? "") as Reply); }
+      catch { reject(new Error((args[0] === "provision" && typeof error?.code === "number" ? appIdentityDiagnostic(stderr) : undefined)
+        ?? "the Cotal CLI did not return an identity result; any saved request was retained for recovery")); }
+    });
+  });
+}
+
 export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPersonalHost {
   const held = new Map<string, Held>();
   const watches = new Map<string, Watch>();
@@ -122,14 +144,7 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
     return next;
   };
   let reaping: Promise<void> | undefined;
-  const plumbing = (args: string[], cwd: string): Promise<Reply> => new Promise((resolve, reject) => {
-    const cotal = o.cotal();
-    execFile(cotal[0]!, [...cotal.slice(1), "app-identity", ...args], { cwd, env: o.env, timeout: PLUMBING_MS, windowsHide: true }, (error, stdout, stderr) => {
-      try { resolve(JSON.parse(stdout.trim().split("\n").at(-1) ?? "") as Reply); }
-      catch { reject(new Error((args[0] === "provision" && typeof error?.code === "number" ? appIdentityDiagnostic(stderr) : undefined)
-        ?? "the Cotal CLI did not return an identity result; any saved request was retained for recovery")); }
-    });
-  });
+  const plumbing = (args: string[], cwd: string) => identityCall(o, args, cwd);
   const retire = async (dir: string | undefined, cwd: string): Promise<void> => {
     if (!dir) return;
     const reply = await plumbing(["retire", "--dir", dir], cwd);
@@ -278,15 +293,8 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
         h.stopped = true;
       }
       try {
-        if (h.retireRequested && h.retireSession) {
-          stopWatch(h.thread);
-          const reply = await plumbing(["retire-session", "--session", h.thread], lastCwd);
-          if (!reply.ok) throw new Error(("error" in reply && reply.error) || "conversation approval retirement is unconfirmed");
-        } else if (h.retireRequested || !h.resumable) await retire(h.dir, lastCwd);
-        else if (h.releaseProofless && h.dir) {
-          const reply = await plumbing(["release", "--dir", h.dir], lastCwd);
-          if (!reply.ok) throw new Error(("error" in reply && reply.error) || "proofless credential cleanup is unconfirmed");
-        }
+        if (h.retireRequested) stopWatch(h.thread);
+        await closeApproval(h, (args) => plumbing(args, lastCwd), (dir) => retire(dir, lastCwd));
       }
       catch (error) { h.unfinished = reason(error); throw new Error(unfinished(id, h.unfinished)); }
       held.delete(id);

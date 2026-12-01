@@ -304,8 +304,8 @@ A connection is offered the tools its grant can use: `cotal_spawn`, `cotal_perso
 `cotal_turn_participate` and `cotal_yield` with `run`, plus `cotal_reconnect`.
 Its manager calls exchange the conversation's own secret for a manager-call view, so they carry only
 its grant and name the manager instance when more than one could answer. A conversation is not a
-managed seat. `cotal_despawn` without a name refuses rather than stopping your app, and
-`cotal_disconnect` retires only that connection.
+managed seat. `cotal_despawn` without a name refuses rather than stopping your app. For a signed-in
+native connection, `cotal_disconnect` retires approvals for that conversation, not other conversations.
 
 `cotal_turn_participate` opts the exact personal lifecycle into workflow turns for a short lease.
 Call it before starting a program that uses `participant()`, and renew it before expiry or after a
@@ -400,12 +400,11 @@ credentials and do not confirm retirement. No credential is sent to the replacem
 If the earlier identity still holds its name, a matching terminal refusal releases only the fresh,
 unissued request. The person can then choose another name and approve a new connection, or retire
 an earlier agent they no longer use before reusing its name. Offline alone does not mean unused.
-A different issuer or audience never authorizes reuse of the old request. After each connection, the plugin
-retires the same mesh's saved identities whose plugin server process no longer exists, such as one
-killed before it could retire them. This runs in the background, so the connection does not wait
-for it. A server process that still exists keeps its identity, and a retirement that does not finish
-stays saved for a later run. A mesh requiring events refuses a connection without a native
-transcript source.
+A different issuer or audience never authorizes reuse of the old request. After each connection,
+the plugin checks the same mesh's records in the background. It reaps dead consumers' unclaimed
+requests and retries unfinished retirement. It keeps claimed approvals, but drops a dead proofless
+consumer's raw exchange secret. A live consumer keeps its credential. A mesh requiring events
+refuses a connection without a native transcript source.
 
 The gateway's MCP annotations distinguish read-only queries from updates. Orientation, connection
 status, the roster, the docs and channel information are read-only. Sending messages, connecting and joining
