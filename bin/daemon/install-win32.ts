@@ -32,6 +32,7 @@ import { basename, join, win32 } from "node:path";
 import { writeSecretFileCreateOnly } from "@cotal-ai/core/secret-fs";
 import { CommandFailure, readLocalRecordSource } from "@cotal-ai/workspace/local-observation";
 import { xmlText } from "./install-xml.js";
+import type { DaemonPaths } from "./endpoint.js";
 import type { NativePlan, NativeRun, NativeService, UnitReceipt } from "./install.js";
 
 /** A System32 tool, resolved from the Windows directory and never from `PATH`. */
