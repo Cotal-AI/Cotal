@@ -10,7 +10,6 @@ const exec = promisify(execFile);
 
 export async function claudeSavedSessionFixture(bin: string, root: string, cwd: string) {
   assert.ok(isAbsolute(bin), "the fixture requires the absolute pinned Claude binary");
-  assert.equal((await exec(bin, ["--version"], { timeout: 10_000 })).stdout.trim(), "2.1.332 (Claude Code)");
   const profile = join(await realpath(root), "claude-profile");
   const model = "claude-opus-5-5";
   const project = join(profile, "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"));
@@ -19,6 +18,8 @@ export async function claudeSavedSessionFixture(bin: string, root: string, cwd: 
   const forkToken = "CLAUDE-OWNER-FORK";
   const freshToken = "CLAUDE-OWNER-FRESH";
   await mkdir(profile);
+  const childEnv = { HOME: profile, PATH: process.env.PATH, DO_NOT_TRACK: "1" };
+  assert.equal((await exec(bin, ["--version"], { cwd, env: childEnv, timeout: 10_000 })).stdout.trim(), "2.1.332 (Claude Code)");
   await writeFile(join(profile, ".claude.json"), JSON.stringify({ hasCompletedOnboarding: true, bypassPermissionsModeAccepted: true,
     mcpServers: { cotal: { command: "node", args: ["cotal-seat"] } } }), { mode: 0o600 });
   await writeFile(join(profile, "settings.json"), JSON.stringify({ skipDangerousModePermissionPrompt: true }), { mode: 0o600 });
@@ -35,7 +36,7 @@ export async function claudeSavedSessionFixture(bin: string, root: string, cwd: 
   try {
     const { stdout } = await exec(bin, ["-p", "--output-format", "json", "--strict-mcp-config", "--setting-sources", "", "--model", model,
       "--session-id", source, `Reply with ${sourceToken}. ECHO:${sourceToken}`], {
-      cwd, env: { HOME: profile, PATH: process.env.PATH, DO_NOT_TRACK: "1", ...profileEnv }, timeout: 45_000, maxBuffer: 512 * 1024,
+      cwd, env: { ...childEnv, ...profileEnv }, timeout: 45_000, maxBuffer: 512 * 1024,
     });
     const reply = JSON.parse(stdout);
     assert.ok(reply.subtype === "success" && reply.session_id === source && reply.result.includes(sourceToken), "fixture source did not finish");
@@ -44,7 +45,7 @@ export async function claudeSavedSessionFixture(bin: string, root: string, cwd: 
     const before = await hash(sourcePath);
     const copyWithMtime = async (target: string) => {
       await copyFile(sourcePath, target);
-      await exec("touch", ["-r", sourcePath, target], { timeout: 10_000 });
+      await exec("touch", ["-r", sourcePath, target], { cwd, env: childEnv, timeout: 10_000 });
       assert.equal((await stat(target, { bigint: true })).mtimeNs, (await stat(sourcePath, { bigint: true })).mtimeNs);
     };
     const otherProfile = join(await realpath(root), "other-claude-profile");
