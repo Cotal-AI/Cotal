@@ -25,7 +25,6 @@ assert.notEqual(statSync(home).dev, statSync(records).dev, "name and settings mu
 const cli = fileURLToPath(new URL("../dist/cotal.js", import.meta.url));
 const atomicMessage = "The disk is full, so this change wasn't saved. Free up space on this computer, then try again.";
 const multiMessage = "The disk is full, so Cotal can't tell whether this change was saved. Free up space on this computer, then try again.";
-const diskRemedy = "free up space on this computer, then run the same command again";
 const cacheFile = join(home, "update-check.json");
 const checkedAt = Date.now();
 writeFileSync(cacheFile, JSON.stringify({ v: 1, latest: "0.0.1", checkedAt, attemptedAt: checkedAt, firstSeenAt: checkedAt }), { mode: 0o600, flag: "wx" });
@@ -150,7 +149,7 @@ async function settingsCell() {
   const before = snapshot(file);
   assert.deepEqual(before.files, ["update-settings.json"]);
   const fill = exhaust(disk);
-  assert.deepEqual(await update(true), { v: 1, id: "probe", ok: false, error: { code: "OPERATION_FAILED", message: atomicMessage, remedy: diskRemedy } });
+  assert.deepEqual(await update(true), { v: 1, id: "probe", ok: false, error: { code: "OPERATION_FAILED", message: atomicMessage } });
   assert.deepEqual(snapshot(file), before, "failed dual-field update preserves bytes and record count");
   assert.equal((await status()).diskFull, true);
   const rename = await frame("name", { name: "healthy-mount" });
@@ -226,13 +225,13 @@ async function managerCell() {
   const before = snapshot(file);
   const inode = statSync(file).ino;
   const inodes = exhaustInodes();
-  assert.deepEqual(await start(), { v: 1, id: "probe", ok: false, error: { code: "OPERATION_FAILED", message: multiMessage, remedy: diskRemedy } });
+  assert.deepEqual(await start(), { v: 1, id: "probe", ok: false, error: { code: "OPERATION_FAILED", message: multiMessage } });
   const { managerViaDaemon } = await import("../dist/daemon/client.js");
   const { daemonPaths } = await import("../dist/daemon/endpoint.js");
   await assert.rejects(managerViaDaemon({ paths: daemonPaths() }, { op: "manager-start", space }), error => {
     assert.match(error.message, /OPERATION_FAILED The disk is full/);
-    assert.equal(error.remedy, diskRemedy);
-    assert.doesNotMatch(JSON.stringify(error), /inspect the daemon's hosting records/);
+    assert.equal(error.remedy, undefined);
+    assert.doesNotMatch(JSON.stringify(error), /inspect the daemon's hosting records|run the same command/);
     return true;
   });
   assert.deepEqual(snapshot(file), before);
@@ -337,7 +336,34 @@ async function handoffAndMountCell() {
 }
 
 await waitReady();
-const cells = [nameCell, cachedUpdateCell, settingsCell, managerCell, accountCleanupCell, handoffAndMountCell];
+
+function nativeLogCell() {
+  const state = join(disk, "native-log");
+  mkdirSync(state, { mode: 0o700 });
+  const logger = new URL("../dist/daemon/native-log.js", import.meta.url).href;
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    import { closeSync, openSync, rmSync, statfsSync, writeSync } from "node:fs";
+    const { captureNativeDaemonOutput } = await import(${JSON.stringify(logger)});
+    const [state, fill] = process.argv.slice(1);
+    captureNativeDaemonOutput(state);
+    process.stderr.write("before-full\\n");
+    const fd = openSync(fill, "wx", 0o600);
+    const page = Buffer.alloc(statfsSync(state).bsize);
+    try { for (;;) writeSync(fd, page); } catch (error) { if (error.code !== "ENOSPC") throw error; } finally { closeSync(fd); }
+    for (let i = 0; i < 3; i++) process.stderr.write("while-full " + "y".repeat(8192) + "\\n");
+    rmSync(fill);
+    process.stderr.write("after-free\\n");
+    process.stdout.write("returned\\n");`, state, join(disk, "native-fill")], { encoding: "utf8", timeout: 20_000, killSignal: "SIGKILL" });
+  assert.equal(child.status, 0, child.stderr);
+  assert.ok(child.stdout.endsWith("returned\n"), child.stdout);
+  assert.equal([...child.stderr.matchAll(/^while-full /gm)].length, 3, "the original stream still receives every write");
+  const log = readFileSync(join(state, "daemon.log"), "utf8");
+  assert.match(log, /^daemon service launch \S+\nbefore-full\n(?:.|\n)*after-free\nreturned\n$/, `${log.slice(0, 80)} ... ${log.slice(-80)}`);
+  rmSync(state, { recursive: true });
+  console.log("  ✓ a full disk never throws from a service log write, and the log is whole again once there is room");
+}
+
+const cells = [nameCell, cachedUpdateCell, settingsCell, managerCell, accountCleanupCell, handoffAndMountCell, nativeLogCell];
 for (const cell of cells) await cell();
 console.log(`COTAL_SMOKE_SENTINEL cells=${cells.length} passed=${cells.length} failed=0`);
 // Exiting PID 1 reaps the daemon and any descendants, even after a failed assertion.

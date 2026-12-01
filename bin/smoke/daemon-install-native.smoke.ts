@@ -443,14 +443,15 @@ try {
     const logging = spawnSync(process.execPath, ["--input-type=module", "-e",
       `import { captureNativeDaemonOutput } from ${JSON.stringify(new URL("../dist/daemon/native-log.js", import.meta.url).href)};
        captureNativeDaemonOutput(process.argv[1]);
-       process.stderr.write("eyJhbGciOiJIUzI1NiJ9.payload.signature\\n");
-       process.stdout.write("x".repeat(100000));`, nativeHome], {
+       process.stdout.write("x".repeat(100000) + "\\n");
+       process.stderr.write("eyJhbGciOiJIUzI1NiJ9.payload.signature\\n");`, nativeHome], {
       cwd: root, encoding: "utf8", timeout: 10_000, env: nativeEnv,
     });
     const bounded = readFileSync(log, "utf8");
-    check("native launch output is replaced, bounded and credential-redacted", logging.status === 0
+    check("native launch output is replaced, bounded to its latest lines and credential-redacted", logging.status === 0
       && bounded.includes("<redacted>") && !bounded.includes("eyJ") && !bounded.includes("COTAL_IDP_TIMEOUT_MS")
-      && Buffer.byteLength(bounded) <= 64 * 1024 + 128);
+      && bounded.startsWith("daemon service launch ") && bounded.endsWith("x\n<redacted>\n")
+      && Buffer.byteLength(bounded) <= 64 * 1024 + 128, bounded.slice(0, 200));
     check("native launch log is private", process.platform === "win32" || (lstatSync(log).mode & 0o777) === 0o600);
     check("previous native log retains the refusal", existsSync(previousLog) && readFileSync(previousLog, "utf8") === refusalLog);
     const restarted = launchNative();
