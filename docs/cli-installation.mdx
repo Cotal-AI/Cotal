@@ -45,7 +45,7 @@ Setup saves preparation before a separate startup decision. Configure-only is th
 application, runtimes, project folder and space.
 It shows the answers before it writes: Save writes them, Change asks every question again with the
 answers kept, and Cancel saves nothing.
-An empty `--project` is refused before setup writes anything. Use `--project .` for the current folder.
+Setup refuses an empty or whitespace-only `--project` before writing anything. Use `--project .` for the current folder.
 If a directory occupies a demo persona's filename, setup refuses `CONFLICT` before saving the space
 or personas. Move the named directory aside and run the same setup again.
 
