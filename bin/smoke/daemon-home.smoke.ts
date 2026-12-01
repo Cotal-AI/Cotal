@@ -515,6 +515,21 @@ try {
     }
   });
 
+  await cell("catalog sign-in advice targets the daemon that refused refresh", async () => {
+    for (const [label, extra, daemon] of [["default", [], legacyServe], ["managed", ["--daemon-home", managed], managedServe]] as const) {
+      const args = ["spaces", "--refresh", ...extra];
+      const result = await builtCli([...args, "--json"]);
+      const login = /`(cotal daemon login --idp (?:'<url>'|<url>)([^`]*))`/.exec(result.doc.error?.remedy ?? "");
+      check(`${label} refresh refuses without a sign-in`, result.status === 2 && result.doc.error?.code === "AUTH_REQUIRED" && login !== null);
+      if (!login) continue;
+      // Resolve the printed daemon selector with a read-only command. No sign-in is started.
+      const selected = await cli(`cotal daemon status${login[2]}`);
+      check(`${label} login advice selects the daemon that refused`, selected.status === 0 && selected.doc.result?.pid === daemon?.child.pid);
+      const plain = await builtCli([...args, "--plain"]);
+      check(`${label} plain refresh gives the same login command`, plain.status === 2 && plain.err.includes(login[1]!));
+    }
+  });
+
   await cell("H1b remedies retain the selected daemon and known provider or space", async () => {
     recordMesh(userMesh("needs-login"));
     const quotedHome = `'${managed.replace(/'/g, `'\\''`)}'`;

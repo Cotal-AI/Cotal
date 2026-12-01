@@ -293,7 +293,12 @@ test('an uninstall refusal records which step refused and the line it printed, a
   assert.match(fn, /FileWrite \$3 "\$2: \$1\$\\r\$\\n"/);
   assert.ok(fn.indexOf('Push $3') < fn.indexOf('FileOpen') && fn.lastIndexOf('Pop $3') > fn.indexOf('FileClose'), 'restores the register it uses');
   assert.doesNotMatch(fn, /CotalSetup\\(?:result\.json|message\.txt)"/, 'setup\'s own result files are left alone');
-  // The presence check puts the record in its failure.
+  // The presence check puts the record in its failure, for the NSIS uninstall only: the record is the NSIS
+  // uninstaller's, and the msi pass runs after the nsis one, so a record left by an NSIS refusal must
+  // never be shown as the reason an msi uninstall failed.
   const presence = readFileSync(new URL('../scripts/check-presence-windows.ps1', import.meta.url), 'utf8');
+  const exitCheck = presence.slice(presence.indexOf('if ($p.ExitCode -notin @(0, 3010)) {'), presence.indexOf('throw "$kind uninstall exited'));
+  assert.match(exitCheck, /\$reason = if \(\$kind -eq 'nsis' -and \(Test-Path -LiteralPath \$why\)\)/);
+  assert.equal(presence.split('uninstall-message.txt').length, 2, 'read in one place');
   assert.match(presence, /CotalSetup\\uninstall-message\.txt'[\s\S]{0,200}throw "\$kind uninstall exited \$\(\$p\.ExitCode\)\$reason"/);
 });
