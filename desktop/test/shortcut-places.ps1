@@ -1,10 +1,14 @@
 # Places Cotal.lnk files for one case, calls the Shortcuts function of the given check-presence-windows.ps1 (read
-# from the file unchanged), checks its verdict and removes the links. Runs only in a profile without a Cotal.lnk.
-#   A        two Start menu links, no desktop link: refused for both counts
-#   B        one Start menu link, no desktop link: refused for the desktop count alone
-#   C        two desktop links, no Start menu link: refused for both counts
-#   Control  one Start menu link and one desktop link: accepted
-param([Parameter(Mandatory)][string]$Script, [Parameter(Mandatory)][ValidateSet('A', 'B', 'C', 'Control')][string]$Case)
+# from the file unchanged) with the case's installer kind, checks its verdict and removes the links. Runs only in an
+# elevated session (the MSI cases write the common folders) of a profile without a Cotal.lnk.
+#   A            NSIS, two Start menu links, no desktop link
+#   B            NSIS, one Start menu link, no desktop link
+#   C            NSIS, a user and a common desktop link, no Start menu link
+#   D            MSI, a common Start menu link, a desktop link only in the user profile (wrong scope)
+#   E            NSIS, a Start menu link, a desktop link in a desktop subfolder (not on the desktop)
+#   NsisControl  NSIS, one user Start menu link and one user desktop link: accepted
+#   MsiControl   MSI, one common Start menu link and one common desktop link: accepted
+param([Parameter(Mandatory)][string]$Script, [Parameter(Mandatory)][ValidateSet('A', 'B', 'C', 'D', 'E', 'NsisControl', 'MsiControl')][string]$Case)
 $ErrorActionPreference = 'Stop'
 Add-Type @'
 using System;
@@ -51,12 +55,25 @@ $before = @($roots | ForEach-Object { Get-ChildItem $_ -Filter 'Cotal.lnk' -Recu
 if ($before.Count) { throw "This profile already holds Cotal.lnk files: $($before.FullName -join ', ')" }
 
 $programs = Join-Path ([Environment]::GetFolderPath('StartMenu')) 'Programs'
+$commonPrograms = Join-Path ([Environment]::GetFolderPath('CommonStartMenu')) 'Programs'
 $desktop = [Environment]::GetFolderPath('Desktop')
-$cases = @{
-  A = @{ dirs = @((Join-Path $programs 'CellShortcutA'), (Join-Path $programs 'CellShortcutB')); expect = 'Expected one Start menu shortcut, found 2. Expected one desktop shortcut, found 0. Found: '; what = 'two Start menu links and no desktop link' }
-  B = @{ dirs = @((Join-Path $programs 'CellShortcutA')); expect = 'Expected one desktop shortcut, found 0. Found: '; what = 'one Start menu link and no desktop link' }
-  C = @{ dirs = @((Join-Path $desktop 'CellShortcutA'), (Join-Path $desktop 'CellShortcutB')); expect = 'Expected one Start menu shortcut, found 0. Expected one desktop shortcut, found 2. Found: '; what = 'two desktop links and no Start menu link' }
-  Control = @{ dirs = @((Join-Path $programs 'CellShortcutA'), $desktop); expect = $null; what = 'one Start menu link and one desktop link' }
+$commonDesktop = [Environment]::GetFolderPath('CommonDesktopDirectory')
+$start = @{ nsis = [Environment]::GetFolderPath('StartMenu'); msi = [Environment]::GetFolderPath('CommonStartMenu') }
+$desk = @{ nsis = $desktop; msi = $commonDesktop }
+function Refusal($kind, $startCount, $deskCount) {
+  $parts = @()
+  if ($startCount -ne 1) { $parts += "Expected one $kind Start menu shortcut in $($start[$kind]), found $startCount." }
+  if ($deskCount -ne 1) { $parts += "Expected one $kind desktop shortcut in $($desk[$kind]), found $deskCount." }
+  "$($parts -join ' ') Found: "
+}
+$cases = [ordered]@{
+  A = @{ kind = 'nsis'; dirs = @((Join-Path $programs 'CellShortcutA'), (Join-Path $programs 'CellShortcutB')); expect = (Refusal nsis 2 0); what = 'NSIS: two Start menu links and no desktop link' }
+  B = @{ kind = 'nsis'; dirs = @((Join-Path $programs 'CellShortcutA')); expect = (Refusal nsis 1 0); what = 'NSIS: one Start menu link and no desktop link' }
+  C = @{ kind = 'nsis'; dirs = @($desktop, $commonDesktop); expect = (Refusal nsis 0 1); what = 'NSIS: a user and a common desktop link and no Start menu link' }
+  D = @{ kind = 'msi'; dirs = @((Join-Path $commonPrograms 'CellShortcutA'), $desktop); expect = (Refusal msi 1 0); what = 'MSI: a common Start menu link and a desktop link only in the user profile' }
+  E = @{ kind = 'nsis'; dirs = @((Join-Path $programs 'CellShortcutA'), (Join-Path $desktop 'CellShortcutA')); expect = (Refusal nsis 1 0); what = 'NSIS: a Start menu link and a desktop link in a desktop subfolder' }
+  NsisControl = @{ kind = 'nsis'; dirs = @((Join-Path $programs 'CellShortcutA'), $desktop); expect = $null; what = 'NSIS: a user Start menu link and a user desktop link' }
+  MsiControl = @{ kind = 'msi'; dirs = @((Join-Path $commonPrograms 'CellShortcutA'), $commonDesktop); expect = $null; what = 'MSI: a common Start menu link and a common desktop link' }
 }
 $plan = $cases[$Case]
 $cell = Join-Path ([IO.Path]::GetTempPath()) ('cell-shortcuts-' + [guid]::NewGuid().ToString('N'))
@@ -71,7 +88,7 @@ try {
     [CellLink]::Create((Join-Path $dir 'Cotal.lnk'), $path, 'ai.cotal.desktop')
     $made += (Join-Path $dir 'Cotal.lnk')
   }
-  try { $found = @(Shortcuts $path); Write-Output "accepted: $($found -join ', ')" } catch { $refusal = $_.Exception.Message; Write-Output "refused: $refusal" }
+  try { $found = @(Shortcuts $path $plan.kind); Write-Output "accepted: $($found -join ', ')" } catch { $refusal = $_.Exception.Message; Write-Output "refused: $refusal" }
 } finally {
   [array]::Reverse($made)
   foreach ($item in $made) { if (Test-Path -LiteralPath $item) { Remove-Item -LiteralPath $item -Force } }

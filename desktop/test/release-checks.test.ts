@@ -115,7 +115,7 @@ test("the native updater proof needs every expected test to pass by name", {
 test("the Windows shortcut proof needs one Start menu and one desktop shortcut", {
   skip: process.platform === "win32" && hosted ? false : "needs a disposable hosted Windows runner", timeout: 120_000,
 }, () => {
-  for (const shortcutCase of ["A", "B", "C", "Control"]) {
+  for (const shortcutCase of ["A", "B", "C", "D", "E", "NsisControl", "MsiControl"]) {
     const run = spawnSync("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", join(desktop, "test", "shortcut-places.ps1"), "-Script", script("check-presence-windows.ps1"), "-Case", shortcutCase], { encoding: "utf8" });
     assert.equal(run.status, 0, run.stdout + run.stderr);
     assert.match(run.stdout, new RegExp(`CASE ${shortcutCase} PASS`));

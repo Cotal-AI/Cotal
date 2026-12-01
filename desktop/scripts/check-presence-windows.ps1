@@ -83,16 +83,19 @@ function Wait-Window($path) {
   Screenshot 'window-timeout.png'
   throw 'Cotal did not present one top-level window.'
 }
-function Shortcuts($path) {
-  $places = [ordered]@{ 'Start menu' = @('StartMenu', 'CommonStartMenu'); desktop = @('Desktop', 'CommonDesktopDirectory') }
+function Shortcuts($path, $kind) {
+  # NSIS installs for the current user and the MSI per machine, so each must put its links in its own scope. The Start
+  # menu link may sit in a subfolder; a desktop link must sit on the desktop itself.
+  $scope = @{ nsis = @('StartMenu', 'Desktop'); msi = @('CommonStartMenu', 'CommonDesktopDirectory') }[$kind]
+  $places = [ordered]@{ "$kind Start menu" = @{ root = $scope[0]; recurse = $true }; "$kind desktop" = @{ root = $scope[1]; recurse = $false } }
   $shell = New-Object -ComObject Shell.Application
   $wsh = New-Object -ComObject WScript.Shell
   $all = @()
   $wrong = @()
   foreach ($place in $places.Keys) {
-    $roots = @($places[$place] | ForEach-Object { [Environment]::GetFolderPath($_) } | Where-Object { $_ -and (Test-Path $_) })
-    $links = @($roots | ForEach-Object { Get-ChildItem $_ -Filter 'Cotal.lnk' -Recurse })
-    if ($links.Count -ne 1) { $wrong += "Expected one $place shortcut, found $($links.Count)." }
+    $root = [Environment]::GetFolderPath($places[$place].root)
+    $links = @(if ($root -and (Test-Path $root)) { Get-ChildItem $root -Filter 'Cotal.lnk' -Recurse:$places[$place].recurse })
+    if ($links.Count -ne 1) { $wrong += "Expected one $place shortcut in $root, found $($links.Count)." }
     $all += $links
   }
   if ($wrong) { throw "$($wrong -join ' ') Found: $(if ($all) { $all.FullName -join ', ' } else { 'none' })" }
@@ -194,7 +197,7 @@ foreach ($kind in $(if ($LoginScopeOnly) { @('nsis') } else { @('nsis', 'msi') }
       $installed = $false
       return
     }
-    $links = @(Shortcuts $path)
+    $links = @(Shortcuts $path $kind)
     $links | Set-Content (Join-Path $out "$kind-shortcuts.txt")
     $launch = Start-Process -FilePath $path -PassThru -RedirectStandardOutput (Join-Path $out "$kind-stdout.log") -RedirectStandardError (Join-Path $out "$kind-stderr.log")
     $launch.Id | Set-Content (Join-Path $out "$kind-launched-pid.txt")
