@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
+import ts from "typescript";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { anchorProblems, categories, grantReachProblems, mappingProblems, type InventoryMap } from "./access-inventory/map.js";
+import { anchorProblems, categories, grantReachProblems, hasAnchor, mappingProblems, type InventoryMap } from "./access-inventory/map.js";
 import { notCarriedYet } from "./access-inventory/not-carried.js";
 import { answerFields, commands, delivers, grants, registrationProblems } from "./access-inventory/sources.js";
 
@@ -13,7 +14,8 @@ import { answerFields, commands, delivers, grants, registrationProblems } from "
  * contract and verb. A declared answer field is a wire path, with `[]` for array items and `{*}`
  * for map values. Alternate schema branches sharing a path count once. See `sources.ts` for the
  * coordinate and delivery predicates. Content hidden by open schemas and uncontracted responses
- * is inventoried by source anchor in `not-carried.ts`, not inferred from arbitrary prose or bytes.
+ * is pinned by source anchor in `not-carried.ts`. That list detects drift of known paths, not
+ * the addition of uncontracted paths. `grants()` states which issuance cases the fixtures omit.
  */
 const { check, finish } = createSuite();
 const registered = commands();
@@ -52,10 +54,33 @@ const control = {
 check("nested arrays and alternative branches produce distinct governed paths, not arbitrary fields",
   answerFields(control).join(", ") === ".rows[].channel, .rows[].targetPrincipal");
 check("rollup counts do not hide missing per-fixture grant reach", grantReachProblems(new Map([["row", new Set(["new"])]]), { row: ["old"] }).length === 2);
+const mapControl = mappingProblems("commands", new Set(["fixture:new"]), [{ mapsTo: "none: synthetic command fixture", items: ["fixture:old"] }]);
+check("a census addition and a stale mapping are both reported", mapControl.join("\n") ===
+  "commands: fixture:old: stale mapping (no such census item)\ncommands: fixture:new: missing mapping", mapControl);
+
+const file = "fixture.ts";
+const anchorControl = ts.createSourceFile(file, `
+const allowlist = ["/api/removed"];
+const decoy = { cancel: true, transcriptReceive: true };
+class Main { status() {} }
+class Other { cancel() {} }
+function dispatch(path: string) {
+  if (path === "/api/kept") return { transcriptReceive: true };
+}
+function other(path: string) { if (path === "/api/removed") return; }
+`, ts.ScriptTarget.Latest, true);
+check("source anchors require the declaration or handler rather than an unrelated name or literal",
+  hasAnchor(anchorControl, { file, symbol: "status", within: "Main" }) &&
+  hasAnchor(anchorControl, { file, guard: 'path === "/api/kept"', within: "dispatch" }) &&
+  hasAnchor(anchorControl, { file, property: "transcriptReceive", within: "dispatch" }) &&
+  !hasAnchor(anchorControl, { file, symbol: "transcriptReceive" }) &&
+  !hasAnchor(anchorControl, { file, symbol: "cancel", within: "Main" }) &&
+  !hasAnchor(anchorControl, { file, guard: 'path === "/api/removed"', within: "dispatch" }) &&
+  !hasAnchor(anchorControl, { file, property: "transcriptReceive", within: "other" }));
 
 if (problems.length === 0 && serveSites.length === 0) {
   const profiles = new Set(grantRows.map(({ profile }) => profile)).size;
-  console.log(`  Broker grant rows: ${grantRows.length} across ${profiles} profile variants (${census.grants.size} distinct normalized rows)`);
+  console.log(`  Fixture grant rows: ${grantRows.length} across ${profiles} profile variants (${census.grants.size} distinct normalized rows)`);
   console.log(`  Declared commands: ${census.commands.size}`);
   console.log(`  Governed answer fields: ${census.fields.size}`);
   console.log(`  Delivering commands: ${census.delivers.size}`);

@@ -50,12 +50,11 @@ export interface MappingGroup {
   items: string[];
 }
 
-export interface SourceAnchor {
-  file: string;
-  // Match a named declaration or an exact string literal, never a comment or substring.
-  symbol?: string;
-  literal?: string;
-}
+export type SourceAnchor = { file: string } & (
+  { symbol: string; within?: string } |
+  { guard: string; within: string } |
+  { property: string; within: string }
+);
 
 export interface ManualRow {
   item: string;
@@ -102,6 +101,32 @@ export function mappingProblems(category: Category, census: ReadonlySet<string>,
   return problems;
 }
 
+function declarationName(node: ts.Node): string | undefined {
+  if (!(ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node) || ts.isVariableDeclaration(node) ||
+        ts.isTypeAliasDeclaration(node) || ts.isInterfaceDeclaration(node) || ts.isClassDeclaration(node) ||
+        ts.isPropertyDeclaration(node))) return;
+  const name = node.name;
+  if (name && (ts.isIdentifier(name) || ts.isStringLiteral(name))) return name.text;
+}
+
+/** A name on an unrelated object or a route string in an allowlist is not a source anchor. */
+export function hasAnchor(source: ts.SourceFile, anchor: SourceAnchor): boolean {
+  const flat = (expression: string) => expression.replace(/\s+/g, " ");
+  let found = false;
+  visit(source, (node) => {
+    if (found) return;
+    if ("symbol" in anchor && declarationName(node) !== anchor.symbol) return;
+    if ("guard" in anchor && (!ts.isIfStatement(node) || flat(node.expression.getText(source)) !== flat(anchor.guard))) return;
+    if ("property" in anchor && (!ts.isPropertyAssignment(node) ||
+        !(ts.isIdentifier(node.name) || ts.isStringLiteral(node.name)) || node.name.text !== anchor.property)) return;
+    if (!anchor.within) { found = true; return; }
+    for (let parent = node.parent; parent; parent = parent.parent) {
+      if (declarationName(parent) === anchor.within) { found = true; return; }
+    }
+  });
+  return found;
+}
+
 export function anchorProblems(rows: ManualRow[]): string[] {
   const problems: string[] = [];
   const seen = new Set<string>();
@@ -111,9 +136,10 @@ export function anchorProblems(rows: ManualRow[]): string[] {
     seen.add(item);
     if (!validDestination(mapsTo)) problems.push(`notCarriedYet: ${item}: invalid destination ${JSON.stringify(mapsTo)}`);
     if (!at.length) problems.push(`notCarriedYet: ${item}: no source anchors`);
-    for (const { file, symbol, literal } of at) {
+    for (const anchor of at) {
+      const { file, within } = anchor;
       const target = relative(repo, resolve(repo, file));
-      if (!target || target === ".." || target.startsWith(`..${sep}`) || (symbol === undefined) === (literal === undefined)) {
+      if (!target || target === ".." || target.startsWith(`..${sep}`)) {
         problems.push(`notCarriedYet: ${item}: invalid anchor in ${file}`);
         continue;
       }
@@ -126,17 +152,9 @@ export function anchorProblems(rows: ManualRow[]): string[] {
         problems.push(`notCarriedYet: ${item}: source file ${file} is missing`);
         continue;
       }
-      let found = false;
-      visit(source, (node) => {
-        if (literal !== undefined && ts.isStringLiteralLike(node) && node.text === literal) found = true;
-        if (symbol === undefined) return;
-        if (!(ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node) || ts.isVariableDeclaration(node) ||
-              ts.isTypeAliasDeclaration(node) || ts.isInterfaceDeclaration(node) || ts.isClassDeclaration(node) ||
-              ts.isPropertyDeclaration(node) || ts.isPropertyAssignment(node))) return;
-        const name = node.name;
-        if (name && (ts.isIdentifier(name) || ts.isStringLiteral(name)) && name.text === symbol) found = true;
-      });
-      if (!found) problems.push(`notCarriedYet: ${item}: ${file} no longer declares ${symbol ?? JSON.stringify(literal)}`);
+      const mark = "symbol" in anchor ? anchor.symbol : "guard" in anchor ? anchor.guard : anchor.property;
+      if (!hasAnchor(source, anchor))
+        problems.push(`notCarriedYet: ${item}: ${file} no longer has ${mark}${within ? ` within ${within}` : ""}`);
     }
   }
   return problems;

@@ -87,6 +87,7 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // 27 → 28 on 2026-11-30: the live conformance suite drives every installed harness CLI.
 // 28 → 24 on 2026-12-01: backup-usermode, backup-perms, backup-conservation and manager-singleton were
 // run alone in a private home, passed, and were gated through `ci-suites.d` fragments.
+// 24 → 25 on 2026-12-01: the access inventory checks draft SPEC text outside the gate.
 const EXPECTED_EXEMPTIONS = 25;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install

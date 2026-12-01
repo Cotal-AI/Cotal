@@ -45,6 +45,11 @@ function normalize(row: string): string {
     .replace(/(?<![a-z0-9])worker(?=$|[^a-z0-9])/g, "<worker>");
 }
 
+/** Reuse the issued-profile fixtures, not a census of all issuance inputs. In particular these
+ * fixtures omit listing-enabled and own accepted-row reads, isolated plugin channel grants and
+ * denies, interactive agent owner rows, endpointCapabilities, eventPayloads disabled, the
+ * service-endpoint and manager-service token views, and the SYS membership-observer,
+ * account-census and connection-evictor credentials. */
 export async function grants(): Promise<Grant[]> {
   const out: Grant[] = [];
   for (const { profile, variant, permissions } of await profileFixtures(SPACE)) {
