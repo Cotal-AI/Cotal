@@ -270,9 +270,14 @@ try {
     [["--exchange-public-port", "43033"], /--exchange-public-port can only be used with user auth/, 1],
     [["--runtime", "missing-restore-runtime"], /runtime did not pass preflight/, 2],
     [["--json"], /retained native launcher, which has no structured or plain receipt/, 2],
+    [["--json", "--space", space], /retained native launcher, which has no structured or plain receipt/, 2],
     [["--plain"], /retained native launcher, which has no structured or plain receipt/, 2],
   ] as const) {
     const result = runSync(["up", "--restore", artifact, "--detach", ...flags]);
+    if (flags[0] === "--json") {
+      const refusal = JSON.parse(result.stdout);
+      ok("the restore refusal names the preserved space and project root", refusal.target?.space === space && refusal.target?.root === root && refusal.error?.code === "UNSUPPORTED", refusal.target);
+    }
     const after = lstatSync(store, { bigint: true });
     ok(`${flags.join(" ")} refuses with the preserved store and ready journal untouched`,
       result.status === code && message.test(tail(result)) && readFileSync(journalPath).equals(before)
