@@ -468,27 +468,58 @@ test('a stop partway (code 25) records which files were held and by what, and ne
   // The helper's held mode leaves setup's result in place: only the other modes clear it on start.
   assert.match(helper, /\['prepare', 'drain', 'close-app', 'held', 'finish', 'abort'\]/);
   assert.match(helper, /if \(mode !== 'held'\) \{\n  rmSync\(resultFile, \{ force: true \}\);\n  rmSync\(messageFile, \{ force: true \}\);\n\}/);
-  assert.doesNotMatch(helper.slice(helper.indexOf('function recordHeld'), helper.indexOf('\n}\n', helper.indexOf('function recordHeld'))), /outcome\(|resultFile|messageFile|process\.exitCode/);
+  assert.doesNotMatch(helper.slice(helper.indexOf('function recordHeld'), helper.indexOf('\n}\n', helper.indexOf('function recordHeld'))), /outcome\(|messageFile/);
   // The record's lines, run in isolation: one per held file, or one that says none or why it could not be read.
   const start = helper.indexOf('function heldLines(');
   const end = helper.indexOf('\n/**\n * Runs after setup has closed the app', start);
-  function exercise(answer: (action: string) => unknown) {
-    const written: string[] = [], printed: string[] = [];
+  const stoppedResult = JSON.stringify({ schema: 1, outcome: 'refused', code: 25, message: 'Setup could not replace a file and stopped partway. Cotal opens so you can finish the update.', activeAgents: 0, fromVersion: null, toVersion: '0.191.2000', phase: 'copy' });
+  const handover = JSON.stringify({ schema: 1, phase: 'copying', executableNames: ['cotal-desktop.exe', 'node.exe', 'OpenConsole.exe', 'uninstall.exe'], skippedProcesses: [] });
+  function run(answer: (action: string) => unknown, files: Record<string, string> = { 'result.json': stoppedResult, 'service-update.json': handover }) {
+    const written: string[] = [], printed: string[] = [], results: Record<string, unknown>[] = [];
+    const proc = { exitCode: undefined as number | undefined, stdout: { write: (text: string) => { printed.push(text); } } };
     const record = runInNewContext(`let lastStep;\n${helper.slice(start, end)}\nrecordHeld;`, {
-      heldFile: 'held.txt', task: answer,
+      heldFile: 'held.txt', resultFile: 'result.json', stateFile: 'service-update.json', task: answer,
       writeFileSync: (_path: string, text: string) => { written.push(text); },
-      process: { stdout: { write: (text: string) => { printed.push(text); } } },
+      readFileSync: (path: string) => { if (!(path in files)) throw Object.assign(new Error(`ENOENT: ${path}`), { code: 'ENOENT' }); return files[path]; },
+      write: (_path: string, value: Record<string, unknown>) => { results.push(JSON.parse(JSON.stringify(value))); },
+      process: proc,
     }) as () => void;
     record();
     assert.equal(written.length, 1);
-    return written[0];
+    return { text: written[0], results, exitCode: proc.exitCode };
   }
+  const exercise = (answer: (action: string) => unknown) => run(answer).text;
   assert.equal(exercise(() => ({ held: [{ file: 'runtime\\node_modules\\@cotal-ai\\seat\\build\\Release\\win32-x64\\peercred.node', pid: 6500, name: 'Node.js JavaScript Runtime' }] })),
     'runtime\\node_modules\\@cotal-ai\\seat\\build\\Release\\win32-x64\\peercred.node: Node.js JavaScript Runtime (6500)\r\n');
   assert.equal(exercise(() => ({ held: [{ file: 'runtime\\package.json', pid: 12, name: '' }] })), 'runtime\\package.json: a program (12)\r\n');
   assert.equal(exercise(() => ({ held: [] })), 'No file of the installation was held open when setup looked.\r\n');
   assert.equal(exercise(() => { throw new Error('The owned task could not complete held: timed out'); }), 'The files held open could not be listed (The owned task could not complete held: timed out).\r\n');
   assert.equal(exercise(() => ({})), 'The files held open could not be listed (The owned task returned an invalid held-files response.).\r\n');
+  // Setup's code-25 result is always completed with the census prepare recorded in the handover, and
+  // nothing else in it changes. Without a census in the handover, or without a code-25 result, the step
+  // refuses by name, writes no result, and exits 1; the held-file lines are still recorded.
+  const census = ['cotal-desktop.exe', 'node.exe', 'OpenConsole.exe', 'uninstall.exe'];
+  const completed = run(() => ({ held: [] }));
+  assert.deepEqual(completed.results, [{ ...JSON.parse(stoppedResult), skippedProcesses: [], executableNames: census }]);
+  assert.equal(completed.exitCode, undefined);
+  assert.equal(completed.text, 'No file of the installation was held open when setup looked.\r\n');
+  // A result that already carries a census is overwritten with the handover's, never kept by chance.
+  assert.deepEqual(run(() => ({ held: [] }), { 'result.json': JSON.stringify({ ...JSON.parse(stoppedResult), executableNames: ['x.exe'], skippedProcesses: [{ pid: 1 }] }), 'service-update.json': handover }).results,
+    [{ ...JSON.parse(stoppedResult), skippedProcesses: [], executableNames: census }]);
+  const refusals: [string, Record<string, string>, string][] = [
+    ['no census in the handover', { 'result.json': stoppedResult, 'service-update.json': JSON.stringify({ schema: 1, phase: 'copying' }) }, 'the setup handover has no process census'],
+    ['no handover', { 'result.json': stoppedResult }, 'ENOENT: service-update.json'],
+    ['another result', { 'result.json': JSON.stringify({ ...JSON.parse(stoppedResult), code: 24 }), 'service-update.json': handover }, 'setup has not stopped partway (no code-25 result)'],
+    ['no result', { 'service-update.json': handover }, 'ENOENT: result.json'],
+  ];
+  for (const [why, files, reason] of refusals) {
+    const refused = run(() => ({ held: [{ file: 'runtime\\package.json', pid: 12, name: 'Windows PowerShell' }] }), files);
+    assert.deepEqual(refused.results, [], `${why}: no result is written`);
+    assert.equal(refused.exitCode, 1, `${why}: the step fails`);
+    assert.equal(refused.text, `runtime\\package.json: Windows PowerShell (12)\r\nThe code-25 result could not be completed with the process census: ${reason}.\r\n`, why);
+  }
+  // The installer goes on to its stop either way: the held step's own exit code never changes setup's 25.
+  assert.match(copied, /service-update\.mjs" held "\$INSTDIR" "\$CotalVersion"'\n    Pop \$0\n    Call CotalStoppedPartway/);
   // The task's held action reads only: Restart Manager's list, one session per batch and per narrowed file,
   // and nothing that ends, restarts or changes a process.
   const action = task.slice(task.indexOf("if ($Action -eq 'held')"), task.indexOf('$owned = Get-OwnedTask'));

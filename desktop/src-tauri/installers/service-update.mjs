@@ -245,6 +245,20 @@ function recordHeld() {
   } catch (error) {
     lines = [`The files held open could not be listed (${error.message}).`];
   }
+  // Setup's code-25 result is written by the installer, which has no census. This step always completes
+  // it with the census prepare recorded in the handover, as every other result carries one. Without a
+  // census to write, or without a code-25 result, it refuses by name and leaves the result as it is:
+  // never a result that silently lacks the census.
+  try {
+    const handover = JSON.parse(readFileSync(stateFile, 'utf8'));
+    if (!Array.isArray(handover?.executableNames) || !Array.isArray(handover?.skippedProcesses)) throw new Error('the setup handover has no process census');
+    const result = JSON.parse(readFileSync(resultFile, 'utf8'));
+    if (result?.code !== 25) throw new Error('setup has not stopped partway (no code-25 result)');
+    write(resultFile, { ...result, skippedProcesses: handover.skippedProcesses, executableNames: handover.executableNames });
+  } catch (error) {
+    lines.push(`The code-25 result could not be completed with the process census: ${error.message}.`);
+    process.exitCode = 1;
+  }
   writeFileSync(heldFile, `${lines.join('\r\n')}\r\n`);
   process.stdout.write(`${lines.join('\n')}\n`);
 }
