@@ -638,12 +638,10 @@ export class SeatStart {
     // collision, a manifest name and a `--name` override all meet it, and before the reservation.
     if (name.startsWith(CHAT_ALIAS_PREFIX))
       return { ok: false, error: `the name "${name}" starts with "${CHAT_ALIAS_PREFIX}", which is reserved for chat sessions; pick another name` };
-    // THE PER-OWNER CEILING, read in the same synchronous window as the reserve below rather than
-    // beside the host capacity gate higher up: the count it takes must be the one the reservation
-    // lands against, or a burst of concurrent launches for one owner each reads a count taken
-    // before any of the others reserved, and they all pass. Nothing between here and the reserve
-    // awaits. It refuses BEFORE `onEffect`, so the launch states `not-executed` and leaves no
-    // name, no mint and no footprint behind.
+    // Read both limits after the preflight awaits and in the same synchronous window as the
+    // reservation. Refuse before `onEffect` so the launch leaves no name or provisioned state.
+    occupancy = this.namesCapacity.occupancy();
+    if (occupancy.used >= MAX_AGENTS) return { ok: false, error: this.namesCapacity.capacityRefusal(occupancy) };
     const overCap = this.parts.namesCapacity.seatCapRefusal(owner);
     if (overCap) return { ok: false, code: overCap.code, error: overCap.message, ...(overCap.details ? { details: overCap.details } : {}) };
     // Set once the agent's footprint (durables + creds, or the user-mode grant + secret files)
