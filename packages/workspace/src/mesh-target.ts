@@ -319,6 +319,10 @@ export function targetFromEntry(m: MeshEntry, server: string, source: MeshTarget
     // the stale entry and fail loud rather than connect wrong.
     if (!auth) {
       const found = listSpaceAccounts(authDir(m.root));
+      if (found.includes(m.space))
+        throw new MeshTargetError("unreadable-auth", "the space account is present but its static trust is incomplete; the registration was kept", {
+          space: m.space, root: m.root, trustRemedy: "check the broker trust in the registered project directory; if it is missing, restore the matching record from backup and retry",
+        });
       if (found.length) {
         const removed = readOnly ? false : pruneMesh(m.space);
         throw new MeshTargetError(
