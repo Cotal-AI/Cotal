@@ -191,8 +191,10 @@ try {
         && diagnostic?.errorStack === null && !privateTextSeen, { privateTextSeen });
     }
 
-    const implicit = await measured(["stop", absent, "--on", answered, "--json"]);
-    const implicitError = (JSON.parse(implicit.stdout) as Envelope).error;
+    const lookups = {
+      stop: cotal("stop", absent, "--on", answered, "--json"),
+      input: cotal("input", absent, "fixture text", "--on", answered, "--json"),
+    };
     const other = join(home, "other-project"), otherSpace = `${space}-other`;
     if (cotal("space", "create", otherSpace, "--root", other, "--json").status !== 0 || from(other, "use", otherSpace, "--json").status !== 0)
       throw new Error("could not prepare and select a second project for the stop recovery check");
@@ -202,13 +204,15 @@ try {
       check("the second project needs the original space to read this Manager",
         unscoped.status === 2 && unscoped.env?.error?.code === "TARGET_UNAVAILABLE" && scoped.status === 0,
         { unscoped: unscoped.status, unscopedCode: unscoped.env?.error?.code, scoped: scoped.status });
-      const recovery = /`cotal ps ([^`]+)`/.exec(implicitError?.remedy ?? "")?.[1];
-      const roster = recovery === undefined ? undefined : from(other, "ps", ...recovery.split(" "));
-      check("a pinned stop lookup from an implicit space gives a roster read usable in another project",
-        implicit.status === 2 && implicitError?.code === "TARGET_NOT_FOUND" && implicitError.cause?.detail?.actionSubmitted === false
-        && recovery === `--on ${answered} --json --space ${space}` && roster?.status === 0,
-        { stopExit: implicit.status, stopCode: implicitError?.code, actionSubmitted: implicitError?.cause?.detail?.actionSubmitted,
-          retainedSpace: recovery?.includes(`--space ${space}`), rosterExit: roster?.status });
+      for (const [command, lookup] of Object.entries(lookups)) {
+        const error = lookup.env?.error;
+        const recovery = /`cotal ps ([^`]+)`/.exec(error?.remedy ?? "")?.[1];
+        const roster = recovery === undefined ? undefined : from(other, "ps", ...recovery.split(" "));
+        check(`a pinned ${command} lookup from an implicit space gives a roster read usable in another project`,
+          lookup.status === 2 && error?.code === "TARGET_NOT_FOUND" && error.cause?.detail?.actionSubmitted === false
+          && recovery === `--on ${answered} --json --space ${space}` && roster?.status === 0,
+          { exit: lookup.status, code: error?.code, actionSubmitted: error?.cause?.detail?.actionSubmitted, rosterExit: roster?.status });
+      }
     } finally {
       if (cotal("use", "--clear", "--json").status !== 0) throw new Error("could not restore fixture space selection");
     }
