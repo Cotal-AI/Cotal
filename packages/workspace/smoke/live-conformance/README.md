@@ -100,6 +100,24 @@ Codex runs its own cells 16 to 24 against its real app-server, from `codex-nativ
 23. The thread's tasks offer no stop.
 24. A read pinned to another runtime is refused, two owners read one view, a finished turn makes the earlier view's revision and cursor stale, and `native-action` is `unimplemented`.
 
+Jcode runs its own cells 16 to 24 against its real binary, from `jcode-native-cells.ts`:
+
+16. The catalog lists `extensions`, `sessions` (writable) and `history`, the same on a second owner connection, and presence shows both native flags.
+17. A restricted static observer cannot read Jcode's native controls, and session rows carry no native session id or seat path.
+18. Jcode refuses native MCP reads.
+19. Jcode lists the project skill fixture as a project skill, with no path and no install or reload offer.
+20. The current session's history pages one row at a time under one revision through the owner's prompt and the assistant's token. After a bash tool turn, history holds the reply and not the tool's output. No archive or fork action is served.
+21. Jcode refuses native checkpoint reads.
+22. Jcode refuses native settings, rules, hooks, accounts and limits reads.
+23. Jcode refuses native task reads.
+24. A read pinned to another runtime, a title that reads as a command, a link or two lines, and a rename during a turn are refused, and the saved title stays the same. Two owners race one rename key: one applies, the other is refused, and a second owner reads Jcode's new title back.
+
+Run the Jcode native cases with Jcode v0.99.0 on `PATH`:
+
+```sh
+COTAL_LIVE_STATIC_AUTH=1 COTAL_LIVE_HARNESSES=jcode packages/workspace/smoke/live-conformance/run.sh
+```
+
 ## The scripted provider
 
 `mock-provider.ts` speaks OpenAI Responses, OpenAI Chat Completions and Anthropic Messages. Its reply

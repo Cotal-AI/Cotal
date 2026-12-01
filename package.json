@@ -237,6 +237,7 @@
     "smoke:codex-tui-live": "tsx extensions/connector-codex/smoke/codex-tui-live.smoke.ts",
     "smoke:jcode-args": "tsx extensions/connector-jcode/smoke/jcode-args.smoke.ts",
     "smoke:jcode-commands": "tsx extensions/connector-jcode/smoke/jcode-commands.smoke.ts",
+    "smoke:jcode-native-controls": "tsx extensions/connector-jcode/smoke/jcode-native-controls.smoke.ts && tsx extensions/connector-jcode/smoke/jcode-native-live.smoke.ts",
     "smoke:jcode-endpoint": "tsx extensions/connector-jcode/smoke/jcode-endpoint.smoke.ts",
     "smoke:jcode-stream": "tsx extensions/connector-jcode/smoke/jcode-stream.smoke.ts",
     "smoke:jcode-journal-lifecycle": "pnpm --filter @cotal-ai/connector-core build && tsx extensions/connector-jcode/smoke/journal-lifecycle.smoke.ts",
