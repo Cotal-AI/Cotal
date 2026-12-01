@@ -8466,10 +8466,16 @@ admission requirements for starting an agent. This section defines neither the c
 format nor a way to write a template or request its launch.
 
 When storing an assignment or rule, the authority MUST resolve an exact reference to an existing
-object in this space.
-A reference to a deleted object does not match while the object is absent. Channel assignments
-and exact rules are keyed by channel name. Deleting a channel does not remove its policy records.
-If that name is recreated, its retained tags and name-based rules apply again, including forbids.
+object in this space. For policy writes and evaluation, a retained channel name is a channel
+object even while the channel is absent. A reference to any other deleted object does not match
+while that object is absent.
+
+Channel assignments and exact rules are keyed by channel name. Deleting a channel does not remove
+its policy records. A retained tagged name remains in every selector its tags satisfy, including
+for tag-edit checks and compiled permission rows. The name does not appear in channel listings
+while the channel is absent. The channel's return under that name does not by itself change any
+policy decision or cause credential reissue. To change the tag-based policy for a returning
+name, change its assignments through the ordinary authorized and fenced tag write (§15.2, §15.5).
 A revoked permanent agent ID cannot pass tags or exact access rules to an agent that later uses
 the same alias. A new lifecycle inherits that ID's policy only through an authorized link under
 §13.1.
@@ -8538,8 +8544,10 @@ space owner may remove an assignment. The assigning owner may act as a person or
 their agents. In every case the caller MUST hold `tags`. The object's controller is a principal
 the authority recognizes as having control of that object, not merely visibility. Removal names
 one full assignment key and MUST NOT remove another assignment as a side effect. A tag is visible
-only to a caller who can see the object it is on. `access` permits writing and removing access
-rules within the caller's authorized reach. Neither permission grants access to the target by itself.
+only to a caller who can see the object it is on. The policy interface may resolve an absent
+channel by its known name for a caller who may see its retained policy. This does not add the
+channel to listings. `access` permits writing and removing access rules within the caller's
+authorized reach. Neither permission grants access to the target by itself.
 Authority over an assignment lets the caller request its removal, not bypass the rule edit check.
 The authority MUST check these actions against committed policy before applying the proposed
 write. For an `access` check, the caller MUST be allowed to manage rules for the entire scope
